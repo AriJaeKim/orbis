@@ -4,6 +4,8 @@ const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const html = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/index.html"), "utf8");
 const slice = (a,b) => html.slice(html.indexOf(a),html.indexOf(b,html.indexOf(a)));
+const scheduleSource = slice("function scheduleActivity(", "function collectScheduledItems(")
+  + slice("function openScheduleAsThread(", "function collectSubagentEntries(");
 function el(tag, className, textContent) {
   return { tag, className, textContent, dataset:{}, children:[], style:{}, classList:{toggle(){}},
     append(...items){ this.children.push(...items); }, appendChild(item){ this.append(item); },
@@ -23,7 +25,7 @@ test("schedule detail renders complete replies and preserves collapse data and l
       assert.equal(url,"/v1/schedules/daily");
       return {schedule:{run_history:[firstRun,{run_number:2,occurrence_id:"occ:daily:2:1",summary:"preview",output:full}]}};
     }};
-  const open=vm.runInNewContext(slice("function openScheduleAsThread(", "function collectSubagentEntries(")+";openScheduleAsThread",context);
+  const open=vm.runInNewContext(scheduleSource+";openScheduleAsThread",context);
   await open("daily","");
   for (const header of [context.titleEl,context.orchTitleEl]) assert.equal(header.children[0].textContent,full);
   const [first,last]=streamEl.children;
@@ -64,7 +66,7 @@ test("drawer schedules load full artifacts without discarding previews or trusti
       return {output, truncated:true}; // Pruned between detail and artifact requests.
     }
   };
-  const open = vm.runInNewContext(slice("function openScheduleAsThread(", "function collectSubagentEntries(")
+  const open = vm.runInNewContext(scheduleSource
     + ";openScheduleAsThread", context);
   await open("daily");
   assert.deepEqual(requests, ["/v1/schedules/daily", ...[1,2,3,6].map(n=>"/v1/schedules/daily/runs/"+n+"/artifact")]);
@@ -157,6 +159,28 @@ test("custom schedules filter Delegate providers and keep rejected edits open", 
   assert.equal(ctx.dlgSaveBtn.disabled,false);
 });
 
+test("Schedules opens the linked chat while retaining separate menu and keyboard controls", () => {
+  const opened = [], menus = [];
+  const ctx = {
+    FWX_W4_DEMO:false, window:{__fwLoadChatThread:(...args)=>opened.push(args)},
+    fwsBtn:(_label,_cls,click)=>({click}), openScheduleActionMenu:(kind, item)=>menus.push([kind,item])
+  };
+  const wire = vm.runInNewContext(slice("function wireScheduleRow(", "function openScheduleActionMenu(")+"wireScheduleRow",ctx);
+  const native = {id:"night", target_thread_id:"shared"}, t3 = {task_id:"daily",thread_id:"child",last_run_status:"running"};
+  for (const [kind, item] of [["fw",native],["t3",t3]]) {
+    const row = el("div"), right = el("div");
+    wire(row, right, kind, item, "Task");
+    right.children[0].click({stopPropagation(){}});
+    row.keydown({target:right.children[0], key:"Enter"});
+    row.keydown({target:row, key:"Enter", preventDefault(){}});
+    assert.equal(row.dataset.runSchedule, kind === "fw" ? native.id : undefined);
+  }
+  assert.deepEqual(menus,[["fw",native],["t3",t3]]);
+  assert.deepEqual(opened.map(args=>args[0]),["schedule:night","t3:child"]);
+  assert.equal(opened[0][3].schedule,native);
+  assert.equal(opened[1][2].status,"running");
+});
+
 test("Fleet keeps full native and T3 names, destinations and run summaries", () => {
   const name = "????".repeat(60), output = "destination".repeat(40), summary = (name + "\n").repeat(6);
   const list = el("div");
@@ -164,6 +188,7 @@ test("Fleet keeps full native and T3 names, destinations and run summaries", () 
     $:()=>({querySelector:sel=>sel.endsWith("list") ? list : el("span")}),
     t3SchedLabel:()=>"daily", fwsCadenceLabel:()=>"daily", fwsOutputLabel:s=>s.output_thread,
     fwsEnabled:()=>false, fwsIsoFrom:()=>null, FWS:{nameMax:96} };
+  vm.runInNewContext(slice("function wireScheduleRow(", "function openScheduleActionMenu("), Object.assign(context, { fwsBtn: el }));
   const render = vm.runInNewContext(slice("function renderSched(st,", "function t3LocalInput(")+"renderSched",context);
   render({items:[{task_id:"t3",title:name,output_thread:output}]});
   const native = vm.runInNewContext(slice("const renderRow = (s) =>", "const validItems = items.filter")+"renderRow",context);

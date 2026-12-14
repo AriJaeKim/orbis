@@ -208,7 +208,7 @@ function fwCreatePressHold(opts) {
     swallow = null; // a new gesture: the click that ended the last one is already dispatched
     const type = e.pointerType || "mouse";
     if (e.isPrimary === false || (type === "mouse" && e.button !== 0) || (pointerTypes && pointerTypes.indexOf(type) < 0)) return;
-    const el = find(e.target); if (!el) return;
+    const el = find(e.target, e); if (!el) return;
     const p = { pointerId: e.pointerId, el: el, x: e.clientX || 0, y: e.clientY || 0, timer: null };
     press = p; watchOthers(true); setPressing(el, true);
     p.timer = timers.set(() => {
@@ -50690,9 +50690,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         right.appendChild(sw);
       }
       row.append(main, right);
-      const openMenu = () => openScheduleActionMenu("t3", it);
-      row.addEventListener("click", openMenu);
-      row.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); openMenu(); } });
+      wireScheduleRow(row, right, "t3", it, name);
       list.appendChild(row);
     });
   }
@@ -51000,6 +50998,21 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     return "FW Server Log (headless)";
   }
 
+  function wireScheduleRow(row, right, kind, item, name) {
+    const menu = () => openScheduleActionMenu(kind, item);
+    const native = kind === "fw", id = native ? item.id : item.thread_id;
+    const open = () => {
+      if (!id || FWX_W4_DEMO || !window.__fwLoadChatThread) return menu();
+      if (native) return window.__fwLoadChatThread("schedule:" + id, null, null, { schedule: item });
+      window.__fwLoadChatThread("t3:" + id, null, { id, title: name, status: item.last_run_status });
+    };
+    if (native && id && !FWX_W4_DEMO) row.dataset.runSchedule = id;
+    right.appendChild(fwsBtn("⋯", "", ev => { ev.stopPropagation(); menu(); }, "Actions for " + name));
+    row.addEventListener("click", open);
+    row.addEventListener("keydown", ev => {
+      if (ev.target === row && (ev.key === "Enter" || ev.key === " ")) { ev.preventDefault(); open(); }
+    });
+  }
   function openScheduleActionMenu(kind, item) {
     let dlg = $("fwSchedMenuDialog");
     if (!dlg) {
@@ -51142,9 +51155,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       });
       right.appendChild(sw);
       row.append(main, right);
-      const openMenu = () => openScheduleActionMenu("fw", s);
-      row.addEventListener("click", openMenu);
-      row.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); openMenu(); } });
+      wireScheduleRow(row, right, "fw", s, name);
       return row;
     };
     const validItems = items.filter((s) => s && typeof s === "object" && typeof s.id === "string");
@@ -57666,9 +57677,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
   function appendInlineRich(parent, text) {
     const src = String(text || "");
-    const pattern = /(`[^`\n]+?`|!\[([^\]\n]*)\]\(([^)\s]+)\)|\[([^\]\n]+)\]\((orbis-thread:\/\/([A-Za-z0-9][A-Za-z0-9._:-]{0,95})|https?:\/\/[^\s)]+)\)|\*\*[^*\n]+?\*\*|\*[^*\n]+?\*|\bthread:([A-Za-z0-9][A-Za-z0-9._:-]{1,95}))/g;
-    let last = 0;
-    let match;
+    const pattern = new RegExp("(" + [
+      /`[^`\n]+?`|!\[([^\]\n]*)\]\(([^)\s]+)\)/.source,
+      /\[([^\]\n]+)\]\((orbis-thread:\/\/([A-Za-z0-9][\w.:-]{0,95})|https?:\/\/[^\s)]+|file:\/\/\/[^)\n]+)\)/.source,
+      /\*\*[^*\n]+?\*\*|\*[^*\n]+?\*|\bthread:([A-Za-z0-9][\w.:-]{1,95})/.source
+    ].join("|") + ")", "g");
+    let last = 0, match;
     while ((match = pattern.exec(src)) !== null) {
       if (match.index > last) parent.appendChild(document.createTextNode(src.slice(last, match.index)));
       const token = match[0];
@@ -57706,11 +57720,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           a.textContent = label;
           parent.appendChild(a);
         } else {
-          parent.appendChild(document.createTextNode(label));
+          // Local paths are display-only, never navigation targets.
+          const path = document.createElement("code");
+          path.textContent = label; path.title = href;
+          parent.appendChild(path);
         }
       } else if (token.startsWith("**") && token.endsWith("**")) {
         const strong = document.createElement("strong");
-        strong.textContent = token.slice(2, -2);
+        appendInlineRich(strong, token.slice(2, -2));
         parent.appendChild(strong);
       } else if (token.startsWith("*") && token.endsWith("*")) {
         const em = document.createElement("em");
@@ -70529,18 +70546,10 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   threadActionDialog.className = "fw-thread-actions-dialog";
   threadActionDialog.setAttribute("aria-label", "Thread actions");
   document.body.appendChild(threadActionDialog);
-  let pendingThreadPress = null;
-  let suppressThreadClick = null;
   let actionAnchor = null;
   let threadActionBusy = false;
   let archivedThreads = [];
   const renderedThreads = new Map();
-
-  function cancelThreadPress(pointerId) {
-    if (!pendingThreadPress || (pointerId !== undefined && pendingThreadPress.id !== pointerId)) return;
-    clearTimeout(pendingThreadPress.timer);
-    pendingThreadPress = null;
-  }
 
   function threadActionRow(event) {
     return event.target instanceof Element ? event.target.closest("[data-chat-tid]") : null;
@@ -70571,11 +70580,9 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   }
 
   function openThreadActions(row, coords) {
-    cancelThreadPress();
     const item = renderedThreads.get(row.dataset.chatTid);
     if (!item || !row.isConnected || threadActionDialog.open) return;
     actionAnchor = row;
-    suppressThreadClick = item.id;
     showThreadActionStep(item, "actions");
     threadActionDialog.showModal();
     positionThreadActionBlurb(row, coords);
@@ -70763,52 +70770,43 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     void fetchThreads(true);
   }
 
-  listEl.addEventListener("pointerdown", (event) => {
-    cancelThreadPress();
-    if (event.isPrimary === false || event.button !== 0) return;
-    suppressThreadClick = null;
-    const row = threadActionRow(event);
-    if (!row || !["touch", "pen"].includes(event.pointerType)) return;
-    pendingThreadPress = {
-      id: event.pointerId,
-      x: event.clientX,
-      y: event.clientY,
-      timer: setTimeout(() => openThreadActions(row, { x: event.clientX, y: event.clientY }), LONG_PRESS_MS)
-    };
-  });
-  window.addEventListener("pointermove", (event) => {
-    const press = pendingThreadPress;
-    if (press && press.id === event.pointerId &&
-        Math.hypot(event.clientX - press.x, event.clientY - press.y) > LONG_PRESS_MOVE_THRESHOLD_PX) {
-      cancelThreadPress(event.pointerId);
-    }
-  }, true);
-  for (const type of ["pointerup", "pointercancel"]) {
-    window.addEventListener(type, (event) => cancelThreadPress(event.pointerId), true);
+  const runningSchedules = new Set();
+  async function runScheduleNow(id) {
+    if (!id || runningSchedules.has(id)) return;
+    runningSchedules.add(id);
+    try {
+      const res = await fwTimedRequest(THREAD_FETCH_TIMEOUT_MS, signal => fetch("/v1/schedules/" + encodeURIComponent(id) + "/run", {
+        method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: "{}", signal
+      }));
+      window.showToast?.(res.ok ? "Run queued · " + id : "Run Now failed (HTTP " + res.status + ")");
+      if (res.ok) fetchSchedulesForChats(true);
+    } catch { window.showToast?.("Run Now unconfirmed. Check schedule history before retrying."); }
+    finally { runningSchedules.delete(id); }
   }
-  window.addEventListener("scroll", () => cancelThreadPress(), true);
-  window.addEventListener("blur", () => cancelThreadPress());
-  listEl.addEventListener("contextmenu", (event) => {
-    const row = threadActionRow(event);
-    if (!row) return;
-    event.preventDefault();
-    if (event.button === 2 && event.pointerType !== "touch" && event.pointerType !== "pen") {
+  const pendingThreadPress = window.__fwCreatePressHold({
+    holdMs: LONG_PRESS_MS, slopPx: LONG_PRESS_MOVE_THRESHOLD_PX, findKey: () => null,
+    find(target, event) {
+      const row = target.closest?.("#chatsThreadList [data-chat-tid], #fwW4Sched [data-run-schedule]");
+      if (!row || (!row.matches("button") && target.closest("button"))) return null;
+      return row.dataset.runSchedule || ["touch", "pen"].includes(event.pointerType) ? row : null;
+    },
+    onHold(row, { event }) {
+      if (!row.isConnected) return;
+      if (row.dataset.runSchedule) return runScheduleNow(row.dataset.runSchedule);
       openThreadActions(row, { x: event.clientX, y: event.clientY });
     }
   });
-  listEl.addEventListener("keydown", (event) => {
+  listEl.addEventListener("contextmenu", event => {
+    const row = threadActionRow(event);
+    if (!row) return;
+    event.preventDefault();
+    if (event.button === 2 && !["touch", "pen"].includes(event.pointerType)) openThreadActions(row, { x: event.clientX, y: event.clientY });
+  });
+  listEl.addEventListener("keydown", event => {
     if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
     const row = threadActionRow(event);
     if (row) { event.preventDefault(); openThreadActions(row); }
   });
-  listEl.addEventListener("click", (event) => {
-    const row = threadActionRow(event);
-    if (!row || row.dataset.chatTid !== suppressThreadClick) return;
-    suppressThreadClick = null;
-    if (event.detail === 0) return;
-    event.preventDefault();
-    event.stopPropagation();
-  }, true);
   threadActionDialog.addEventListener("click", (event) => {
     if (event.target === threadActionDialog && !threadActionBusy) threadActionDialog.close();
   });
@@ -71060,7 +71058,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   }
 
   function isRunningStatus(st) {
-    return st === "running" || st === "active" || st === "working" || st === "starting";
+    return ["running", "active", "working", "starting", "pending", "streaming"].includes(st);
   }
 
   function isCompletedStatus(st) {
@@ -71107,10 +71105,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
 
   function collectRunningIdSet() {
     const runningIds = new Set();
-    if (window.__fwOrchPromptActive) {
-      const cur = String(window.__fwActiveChatThreadId || activeThreadId || "");
-      if (cur && !cur.startsWith("schedule:")) runningIds.add(cur);
-    }
+    for (const turn of window.__fwWorkingTurns?.values() || []) runningIds.add(turn.threadId || MAIN_CONSOLE_ID);
     (allDelegates || []).forEach((d) => {
       if (!d || typeof d !== "object") return;
       if (isRunningStatus(normStatus(d))) {
@@ -71143,7 +71138,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
 
     // 1. Active prompt thread (when orchestrator prompt is live)
     if (window.__fwOrchPromptActive) {
-      const curTid = String(window.__fwActiveChatThreadId || activeThreadId || "");
+      const curTid = String(window.__fwWorkingTurn?.threadId || window.__fwOrchRunningThreadId || MAIN_CONSOLE_ID);
       const matched = curTid ? (allThreads || []).find((t) => String(t && (t.thread_id || t.id) || "") === curTid) : null;
       if (matched) {
         const tid = String(matched.thread_id || matched.id || "");
@@ -71471,6 +71466,11 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     sortItems: (items, mode) => sortScheduledItems(items, mode)
   };
 
+  function scheduleActivity(s) {
+    const last = (Array.isArray(s?.run_history) && s.run_history.at(-1)) || s?.lastRun;
+    return s?.running || ["pending", "running", "streaming"].includes(last?.status || s?.last_run_status || s?.status)
+      ? { status: "running", started_at_ms: last?.fired_at_ms || last?.started_at_ms || s.last_run_at_ms } : null;
+  }
   function collectScheduledItems() {
     const out = [];
     const seen = new Set();
@@ -71492,17 +71492,13 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     const nativeList = Array.isArray(allSchedules) ? allSchedules : [];
     nativeList.forEach((s) => {
       if (!s || typeof s !== "object") return;
-      const sid = String(s.id || s.schedule_id || s.name || "");
-      const key = "sch:" + sid;
+      const sid = String(s.id || s.schedule_id || s.name || ""), key = "sch:" + sid;
       if (!sid || seen.has(key)) return;
       seen.add(key);
-      const rawStatus = String(s.status || "").toLowerCase();
-      const paused = rawStatus === "paused" || s.enabled === false || s.paused === true;
-      const hasHist = Array.isArray(s.run_history);
-      const hist = hasHist ? s.run_history : [];
-      const lastRun = hist.length ? hist[hist.length - 1] : (s.lastRun && typeof s.lastRun === "object" ? s.lastRun : null);
-      const lastSt = lastRun ? String(lastRun.status || "").toLowerCase() : "";
-      const isRunningNow = lastSt === "pending" || lastSt === "running";
+      const paused = s.status === "paused" || s.enabled === false || s.paused === true;
+      const hist = Array.isArray(s.run_history) ? s.run_history : null;
+      const lastRun = hist?.at(-1) || s.lastRun, lastSt = String(lastRun?.status || s.last_run_status || "").toLowerCase();
+      const isRunningNow = scheduleActivity(s);
       const cadenceObj = s.cadence;
       let cadence = String(s.cron || s.schedule || s.expression || "");
       if (!cadence && cadenceObj && typeof cadenceObj === "object") {
@@ -71515,16 +71511,12 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         cadence = cadenceObj;
       }
       if (!cadence) cadence = "scheduled";
-      const runCount = parseScheduledRunCount(s, hasHist ? hist : null);
+      const runCount = parseScheduledRunCount(s, hist);
       const runCountDisplay = runCount !== null ? runCount : 0;
       // Native schedules have their own history even when they share a target.
       out.push({
-        id: "schedule:" + sid,
-        thread_id: "schedule:" + sid,
-        schedule_id: sid,
-        _isScheduleEntry: true,
-        _scheduleObj: s,
-        _targetThreadId: "",
+        id: "schedule:" + sid, thread_id: "schedule:" + sid, schedule_id: sid,
+        _isScheduleEntry: true, _scheduleObj: s,
         _nextRunMs: firstScheduledTimestampMs(s.next_run_at, s.next_run_ms, s.next_fire_at, s.next_at),
         _lastRunMs: firstScheduledTimestampMs(s.last_run_at, s.last_run_ms, lastRun && lastRun.finished_at, lastRun && lastRun.started_at, s.updated_at),
         _runCount: runCount,
@@ -71541,8 +71533,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       : (ldSched && Array.isArray(ldSched.items) ? ldSched.items : (ldSched && Array.isArray(ldSched.schedules) ? ldSched.schedules : []));
     liveItems.forEach((s) => {
       if (!s || typeof s !== "object") return;
-      const sid = String(s.id || s.schedule_id || s.name || "");
-      const key = "sch:" + sid;
+      const sid = String(s.task_id || s.id || s.schedule_id || s.name || ""), key = "sch:" + sid;
       if (!sid || seen.has(key)) return;
       seen.add(key);
       const enabled = s.enabled !== false && s.paused !== true;
@@ -71551,16 +71542,13 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       const liveHist = Array.isArray(s.run_history) ? s.run_history : (Array.isArray(s.history) ? s.history : null);
       const liveLastRun = liveHist && liveHist.length ? liveHist[liveHist.length - 1] : (s.lastRun && typeof s.lastRun === "object" ? s.lastRun : null);
       out.push({
-        id: targetTid || ("schedule:" + sid),
-        thread_id: targetTid || ("schedule:" + sid),
-        schedule_id: sid,
-        _isScheduleEntry: true,
-        _targetThreadId: targetTid,
+        id: "schedule:" + sid, thread_id: "schedule:" + sid, schedule_id: sid,
+        _isScheduleEntry: true, _t3Task: s, _targetThreadId: targetTid,
         _nextRunMs: firstScheduledTimestampMs(s.next_run_at, s.next_run_ms, s.next_fire_at, s.next_at),
         _lastRunMs: firstScheduledTimestampMs(s.last_run_at, s.last_run_ms, liveLastRun && liveLastRun.finished_at, liveLastRun && liveLastRun.started_at, s.updated_at),
         _runCount: parseScheduledRunCount(s, liveHist),
         title: String(s.name || s.title || sid),
-        status: enabled ? "scheduled" : "paused",
+        status: scheduleActivity(s) ? "running" : enabled ? "scheduled" : "paused",
         source: "Schedule · " + cadence,
         snippet: String(s.next_run_at ? ("next " + s.next_run_at) : (s.prompt || ""))
       });
@@ -71684,6 +71672,11 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         snapshot.set(id, { id, openRun: true, status });
       }
       t3Snapshot = Array.from(snapshot.values());
+      const chat = currentT3(), live = chat && snapshot.get(chat.id);
+      if (chat && (live || Array.isArray(leases))) {
+        chat.work = live || {};
+        syncRemoteWork(chat.work);
+      }
       t3Connected = bridge?.up === true || Array.isArray(leases) || Array.isArray(page?.threads);
       t3PublishAgents();
       if (!Array.isArray(leases)) rows.push("Open runs unknown");
@@ -71707,7 +71700,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   }
   const T3_RECENT_ROWS = 3;
   function t3Row(thread) {
-    const row = t3Button("", () => t3Open(thread));
+    const row = t3Button("", () => loadThread("t3:" + thread.id, null, thread));
     row.className = "fw-chats-thread-item" + (isScheduledThreadRecord(thread) ? " is-scheduled" : "");
     row.innerHTML = '<div class="fw-chats-thread-row1"><span class="tag">T3</span><span class="fw-chats-thread-title">' +
       esc(thread.title || thread.id) + '</span></div><div class="fw-chats-thread-snippet">' +
@@ -71760,56 +71753,35 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       t3Next = null;
     } finally { t3Loading = false; t3Render(); t3Recent(); }
   }
-  async function t3Open(thread) {
+  document.getElementById("t3Handoff").onclick = async () => {
     const source = activeThreadId;
     const dialog = document.createElement("dialog");
     dialog.style.cssText = "width:min(44rem,92vw);background:var(--panel,#17202c);color:inherit;border:1px solid var(--line);border-radius:1rem";
-    const title = document.createElement("h3");
-    title.textContent = thread ? "T3 / " + (thread.title || thread.id) : "Hand off to T3 Code";
+    const title = Object.assign(document.createElement("h3"), { textContent: "Hand off to T3 Code" });
     const log = document.createElement("div");
     log.style.cssText = "max-height:50vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere";
     const note = document.createElement("p");
     note.role = "status";
-    const field = document.createElement(thread ? "textarea" : "select");
+    const field = document.createElement("select");
     field.style.width = "100%";
-    field.setAttribute("aria-label", thread ? "Reply to T3" : "Target T3 project");
+    field.setAttribute("aria-label", "Target T3 project");
     const close = t3Button("Close", () => dialog.close());
-    const path = thread ? T3_THREADS + "/" + encodeURIComponent(thread.id) : T3_THREADS;
-    const send = t3Button(thread ? "Send to T3" : "Start in T3", async () => {
+    const send = t3Button("Start in T3", async () => {
       if (!field.value.trim()) return;
       send.disabled = field.disabled = true;
       note.textContent = "Sending...";
       try {
-        await t3Request(thread ? path + "/send" : path, thread ? { message: field.value } : { project_id: field.value, thread_id: source });
-        note.textContent = thread ? "Sent to T3" : "Handoff accepted by T3";
-        if (!thread) { t3Load(); return; }
-        field.value = "";
+        await t3Request(T3_THREADS, { project_id: field.value, thread_id: source });
+        note.textContent = "Handoff accepted by T3";
+        t3Load(); return;
       } catch (e) { note.textContent = "Delivery unconfirmed. Check T3 before retrying. " + e.message; }
       send.disabled = field.disabled = false;
-      if (thread) refresh();
     });
     send.disabled = true;
     dialog.append(close, title, log, note, field, send);
     document.body.append(dialog);
     dialog.showModal();
-    let busy = false;
-    async function refresh() {
-      if (busy || !dialog.open) return;
-      busy = true;
-      try {
-        const data = await t3Request(path);
-        const text = data.subagents.map(a => (a.title || a.id) + " / " + a.status)
-          .concat(data.messages.map(m => m.role + "\n" + m.content + (m.truncated ? " [truncated]" : ""))).join("\n\n");
-        const follow = log.scrollTop + log.clientHeight >= log.scrollHeight;
-        log.textContent = text || "No messages yet";
-        if (follow) log.scrollTop = log.scrollHeight;
-        if (!field.disabled) send.disabled = false;
-      } catch (_) { log.textContent = "T3 conversation unavailable"; send.disabled = true; }
-      finally { busy = false; }
-    }
-    const timer = thread && fwVisibleInterval(refresh, T3_REFRESH_MS);
-    dialog.onclose = () => { fwStopInterval(timer); dialog.remove(); };
-    if (thread) return refresh();
+    dialog.onclose = () => dialog.remove();
     if (!source || !allThreads.some(t => (t.thread_id || t.id) === source && !isMainConsoleThread(t))) {
       note.textContent = "Open a saved Orbis chat first.";
       return;
@@ -71819,14 +71791,13 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     if (!status?.t3_projects?.length) { note.textContent = "No available T3 projects"; return; }
     for (const project of status.t3_projects) field.add(new Option(project.title + " / " + project.root, project.id));
     send.disabled = false;
-  }
-  document.getElementById("t3Handoff").onclick = () => t3Open(null);
+  };
   fwVisibleInterval(() => {
     if (document.hidden) return;
     if (["all", "t3"].includes(activeFilter) && listEl.offsetParent && !listEl.scrollTop && !searchInput.value) t3Load();
     const chat = currentT3();
     if (chat) refreshNativeT3(chat);
-    if (t3Status.offsetParent || t3Console.checked || t3Running.checked) t3Monitor();
+    if (chat || t3Status.offsetParent || t3Console.checked || t3Running.checked) t3Monitor();
   }, T3_REFRESH_MS);
   t3Load();
 
@@ -71834,7 +71805,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   function renderThreadList(items, isSearch) {
     if (typeof syncScheduledSortBarVisibility === "function") syncScheduledSortBarVisibility(Boolean(isSearch));
     if (activeFilter === "t3") return;
-    if (pendingThreadPress) return;
+    if (pendingThreadPress?.isPressing()) return;
     renderedThreads.clear();
     const runningIds = collectRunningIdSet();
     const viewingArchive = activeFilter === "archived";
@@ -71966,7 +71937,9 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       const src = formatThreadSource(t);
       const snippet = t.snippet || t.preview || "";
       const activeCls = (tid && tid === activeThreadId ? " is-active" : "") + (useScheduledSort || isScheduledThreadRecord(t) ? " is-scheduled" : "");
-      const isSchedAttr = t._isScheduleEntry ? ' data-chat-is-sched="1" data-chat-target-tid="' + esc(t._targetThreadId || "") + '"' : '';
+      const scheduleId = t._scheduleObj ? t.schedule_id : t.schedule_id && allSchedules.find(s => s?.id === t.schedule_id)?.id;
+      const isSchedAttr = t._t3Task ? ' data-t3-task="1"' : !scheduleId ? ""
+        : ' data-chat-is-sched="1" data-run-schedule="' + esc(scheduleId) + '" title="Hold to run now"';
       const isDelAttr = t._isDelegateEntry ? ' data-chat-is-delegate="1" data-chat-delegate-id="' + esc(t._delegateId || "") + '" data-chat-delegate-tid="' + esc(t._delegateThreadId || "") + '"' : '';
       const isActAttr = t._isActivePrompt ? ' data-chat-is-active-prompt="1"' : '';
       return (
@@ -71997,26 +71970,18 @@ html[data-mode="default"] .fw-inline-traces.is-active {
 
     listEl.querySelectorAll("[data-chat-tid]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        if (btn.getAttribute("data-chat-is-sched") === "1") {
-          const rawTid = btn.getAttribute("data-chat-tid") || "";
-          const sid = rawTid.replace(/^schedule:/, "");
-          const targetTid = btn.getAttribute("data-chat-target-tid") || "";
-          if (targetTid && !targetTid.startsWith("schedule:")) loadThread(targetTid);
-          else openScheduleAsThread(sid);
+        if (btn.dataset.t3Task) {
+          const task = renderedThreads.get(btn.dataset.chatTid)?.thread, id = task?._targetThreadId;
+          if (id) loadThread("t3:" + id, null, { id, title: task.title, status: task.status });
+          else window.showToast?.("No linked T3 thread for this task.");
           return;
         }
         if (btn.getAttribute("data-chat-is-delegate") === "1") {
           const delTid = btn.getAttribute("data-chat-delegate-tid") || "";
           const delId = btn.getAttribute("data-chat-delegate-id") || "";
           setDrawerOpen(false);
-          if (delTid && !delTid.startsWith("delegate:")) {
-            loadThread(delTid);
-            return;
-          }
-          if (delId) {
-            loadThread(delId);
-            return;
-          }
+          if (delTid && !delTid.startsWith("delegate:")) return loadThread(delTid);
+          if (delId) return loadThread(delId);
           if (typeof window.__fwOpenSubagentInspector === "function") {
             window.__fwOpenSubagentInspector(delId || null);
           } else {
@@ -72035,16 +72000,9 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     });
   }
 
-  function openScheduleAsThread(schedId) {
-    if (activeThreadId === MAIN_CONSOLE_ID || !activeThreadId) saveMainConsoleSnapshot();
-    const sched = (allSchedules || []).find((s) => s && String(s.id || s.schedule_id || s.name || "") === schedId)
-      || collectScheduledItems().map((x) => x._scheduleObj).find((s) => s && String(s.id || s.schedule_id || s.name || "") === schedId);
-    activeThreadId = "schedule:" + schedId;
-    window.__fwActiveChatThreadId = activeThreadId;
-    window.__fwSyncComposerButtons?.();
-    window.chatContext?.select();
-    renderThreadList(allThreads, false);
-    setDrawerOpen(false);
+  function openScheduleAsThread(schedId, seed) {
+    const sched = seed || allSchedules.find(s => s && String(s.id || s.schedule_id || s.name) === schedId);
+    activeThreadId = window.__fwActiveChatThreadId = "schedule:" + schedId;
     const sName = (sched && (sched.name || sched.title)) || schedId;
     for (const header of [titleEl, orchTitleEl]) if (header) {
       const heading = Object.assign(document.createElement("span"), { className: "fw-schedule-heading", textContent: sName });
@@ -72055,6 +72013,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     if (!targetStream) return;
     const path = schedId && "/v1/schedules/" + encodeURIComponent(schedId);
     targetStream.textContent = "Loading schedule…";
+    const work = scheduleActivity(sched);
+    if (work || window.__fwWorkingTurn) reattachWorkingTurn(targetStream, work);
     const render = data => {
       if (activeThreadId !== "schedule:" + schedId) return;
       const detail = data?.schedule || sched;
@@ -72120,6 +72080,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         }, unavailable);
       } else unavailable();
     }
+    const work = scheduleActivity(sched);
+    if (work || window.__fwWorkingTurn) reattachWorkingTurn(targetStream, work);
     targetStream.scrollTop = targetStream.scrollHeight;
   }
 
@@ -73037,7 +72999,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         if (it.id) {
           row.addEventListener("click", () => {
             if (it.kind === "t3") {
-              t3Open(it.thread);
+              loadThread("t3:" + it.thread.id, null, it.thread);
             } else if (it.kind === "delegate" && typeof window.__fwOpenSubagentInspector === "function") {
               window.__fwOpenSubagentInspector(it.id);
             } else {
@@ -73150,12 +73112,16 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         content: String(m.content ?? "") + (m.truncated ? " [truncated]" : "")
       }));
       renderConversation(chat.tid, chat.thread, messages, [], true);
+      reattachWorkingTurn(stream, chat.work, messages.at(-1));
       if (!follow) stream.scrollTop = top;
       chat.snapshot = snapshot;
     } catch {
       if (currentT3() !== chat) return;
-      if (!chat.snapshot) (isDockedOrch && orchStream ? orchStream : streamEl).textContent = "T3 conversation unavailable. Retrying…";
-      else if (srcTagEl) srcTagEl.textContent = "T3 · Refresh failed";
+      if (!chat.snapshot) {
+        const stream = isDockedOrch && orchStream ? orchStream : streamEl;
+        stream.textContent = "T3 conversation unavailable. Retrying…";
+        reattachWorkingTurn(stream, chat.work);
+      } else if (srcTagEl) srcTagEl.textContent = "T3 · Refresh failed";
     } finally { chat.loading = false; }
   }
 
@@ -73236,21 +73202,24 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       localThreadsCache.set(tid, bubbleReplies.map(([model, content]) => ({ role: "assistant", model, content })));
     }
     const prevTid = activeThreadId;
-    if (tid === MAIN_CONSOLE_ID && prevTid === MAIN_CONSOLE_ID) {
-      setDrawerOpen(false);
-      return;
+    setDrawerOpen(false);
+    const known = allThreads.find(t => (t.thread_id || t.id) === tid);
+    if (!t3Thread && (String(tid).startsWith("t3:") || String(known?.source).toLowerCase() === "t3")) {
+      const id = tid.replace(/^t3:/, "");
+      t3Thread = t3Snapshot.find(t => t.id === id) || t3Page.find(t => t.id === id) || { ...known, id };
+      tid = "t3:" + id;
     }
+
+    if (tid === MAIN_CONSOLE_ID && prevTid === MAIN_CONSOLE_ID) return;
     if (tid !== MAIN_CONSOLE_ID && (prevTid === MAIN_CONSOLE_ID || !prevTid)) {
       saveMainConsoleSnapshot();
     }
     nativeT3 = null;
-    window.__fwSyncComposerButtons?.();
     activeThreadId = tid;
     window.__fwActiveChatThreadId = tid;
     window.__fwSyncComposerButtons?.();
-    window.chatContext?.select(allThreads.find(t => String(t.thread_id || t.id) === tid));
+    window.chatContext?.select(known);
     if (tid === "subs-console") {
-      setDrawerOpen(false);
       if (titleEl) titleEl.textContent = "Subs";
       if (orchTitleEl) orchTitleEl.textContent = "Subs";
       if (srcTagEl) srcTagEl.textContent = "Subagents";
@@ -73267,28 +73236,23 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       return;
     }
     renderThreadList(allThreads);
-    if (typeof window.__fwRefreshSideChats === "function") {
-      try { window.__fwRefreshSideChats(); } catch (_) {}
-    }
-    setDrawerOpen(false);
+    try { window.__fwRefreshSideChats?.(); } catch (_) {}
     if (tid === MAIN_CONSOLE_ID) {
       restoreMainConsoleView();
       reattachWorkingTurn((isDockedOrch && orchStream) ? orchStream : streamEl);
       return;
     }
-    if (String(tid).startsWith("schedule:")) {
-      openScheduleAsThread(String(tid).replace(/^schedule:/, ""));
-      return;
-    }
+    if (String(tid).startsWith("schedule:")) return openScheduleAsThread(tid.slice(9), opts?.schedule);
     const tsDirect = (isDockedOrch && orchStream) ? orchStream : streamEl;
     if (t3Thread) {
       const title = t3Thread.title || t3Thread.id;
-      nativeT3 = { tid, thread: { title, source: "T3", model: t3Thread.model },
+      nativeT3 = { tid, id: t3Thread.id, work: t3Thread, thread: { title, source: "T3", model: t3Thread.model },
         path: T3_THREADS + "/" + encodeURIComponent(t3Thread.id) };
       if (titleEl) titleEl.textContent = title;
       if (orchTitleEl) orchTitleEl.textContent = title;
       if (srcTagEl) srcTagEl.textContent = "T3";
       tsDirect.textContent = "Loading T3 conversation…";
+      reattachWorkingTurn(tsDirect, nativeT3.work);
       window.__fwSyncComposerButtons?.();
       return refreshNativeT3(nativeT3);
     }
@@ -73318,6 +73282,9 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       const fastSub = findSubagentById(tid);
       if (fastSub && renderSubagentThreadFallback(fastSub, tsDirect)) return;
     }
+    let work = known, last = localThreadsCache.get(tid)?.at(-1) || known?.messages?.at(-1);
+    if (tsDirect && prevTid !== tid) tsDirect.textContent = "Loading conversation…";
+    reattachWorkingTurn(tsDirect, work, last);
     try {
       const resp = await fetch("/v1/threads/" + encodeURIComponent(tid), { credentials: "same-origin" });
       if (!resp.ok) throw new Error("HTTP " + resp.status);
@@ -73329,6 +73296,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       const cachedMsgs = localThreadsCache.get(String(tid)) || [];
       const msgs = serverMsgs.length > 0 ? serverMsgs : cachedMsgs;
       const delegates = Array.isArray(data.delegates) ? data.delegates : [];
+      work = thread.status || thread.state ? thread : work;
+      last = msgs.at(-1);
       renderConversation(tid, thread, msgs, delegates);
     } catch (e) {
       if (activeThreadId !== tid) return;
@@ -73372,8 +73341,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       if (subMatch && renderSubagentThreadFallback(subMatch, ts)) return;
       const schedMatch = (allSchedules || []).find((s) => s && (String(s.thread_id || "") === String(tid) || String(s.output_thread_id || "") === String(tid) || String(s.target_thread_id || "") === String(tid) || String(s.id || "") === String(tid)));
       if (schedMatch) {
-        openScheduleAsThread(String(schedMatch.id || schedMatch.schedule_id || schedMatch.name || tid));
-        return;
+        return loadThread("schedule:" + (schedMatch.id || schedMatch.schedule_id || schedMatch.name || tid));
       }
       const knownThr = (allThreads || []).concat(archivedThreads || []).find((t) => t && String(t.thread_id || t.id || "") === String(tid));
       if (knownThr && ts) {
@@ -73400,17 +73368,41 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       }
       if (ts) ts.innerHTML = '<div class="live-empty-note">Could not load thread: ' + esc(e && e.message ? e.message : e) + '</div>';
     } finally {
-      if (activeThreadId === tid) reattachWorkingTurn(tsDirect);
+      if (activeThreadId === tid) reattachWorkingTurn(tsDirect, work, last);
     }
   }
 
-  // The viewed thread's live turn keeps its bubble, timer and trace cursor while another thread is on screen.
-  function reattachWorkingTurn(targetStream) {
-    const turn = window.__fwWorkingTurn;
-    if (!targetStream || !turn?.wrap) return;
-    targetStream.appendChild(turn.wrap);
+  // Only local turns own a trace or Stop control. Remote activity follows the existing list polls.
+  function syncRemoteWork(work) {
+    const stream = isDockedOrch && orchStream ? orchStream : streamEl;
+    if (!window.__fwWorkingTurn && activeThreadId !== MAIN_CONSOLE_ID) reattachWorkingTurn(stream, work);
+  }
+  function reattachWorkingTurn(targetStream, work, last) {
+    if (!targetStream) return;
+    const turn = window.__fwWorkingTurn, old = targetStream.querySelector?.(".fw-remote-work");
+    if (turn?.wrap) {
+      old?.remove();
+      targetStream.appendChild(turn.wrap);
+      window.__fwAdoptWorkingTurn?.(turn);
+    } else {
+      const active = item => item?.openRun || item?.streaming || ["pending", "starting", "running", "working", "streaming"].includes(item?.status || item?.state);
+      if (!active(work) && !active(last)) { old?.remove(); return; }
+      if (old) return;
+      const row = document.createElement("div");
+      row.className = "fw-working-bubble fw-remote-work";
+      row.setAttribute("role", "status");
+      const start = Number(work?.started_at_ms) || Date.parse(work?.started_at || last?.started_at);
+      const tick = () => {
+        const sec = Math.max(0, Math.floor((Date.now() - start) / 1000));
+        row.textContent = Number.isFinite(sec) ? "Working · " + Math.floor(sec / 60) + "m " + sec % 60 + "s" : "Working…";
+      };
+      tick();
+      targetStream.appendChild(row);
+      if (start) {
+        const timer = fwVisibleInterval(() => row.isConnected ? tick() : fwStopInterval(timer), 1000);
+      }
+    }
     targetStream.scrollTop = targetStream.scrollHeight;
-    window.__fwAdoptWorkingTurn?.(turn);
   }
 
   function renderConversation(tid, thread, msgs, delegates, isT3 = false) {
@@ -73660,6 +73652,12 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       allSchedules = Array.isArray(data.items)
         ? data.items
         : (Array.isArray(data.schedules) ? data.schedules : (Array.isArray(data) ? data : []));
+      const current = allSchedules.find(s => s && "schedule:" + s.id === activeThreadId);
+      if (current) {
+        const stream = isDockedOrch && orchStream ? orchStream : streamEl;
+        if (Boolean(scheduleActivity(current)) !== Boolean(stream?.querySelector(".fw-remote-work")))
+          openScheduleAsThread(current.id, current);
+      }
       if (activeFilter === "scheduled" && (!searchInput || !searchInput.value.trim())) {
         const uiSnap = typeof window.__fwCapturePollUiState === "function" ? window.__fwCapturePollUiState() : null;
         try {
@@ -73746,7 +73744,9 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         allThreads = withMainConsole(mergeAdhocThreads(localUnsynced.concat(items), allThreads));
         window.__fwAllThreads = allThreads;
         window.__fwMessageBubblePoll?.(items);
-        window.chatContext?.refresh(items.find(t => String(t.thread_id || t.id) === activeThreadId));
+        const current = items.find(t => String(t.thread_id || t.id) === activeThreadId);
+        window.chatContext?.refresh(current);
+        if (current?.status || current?.state) syncRemoteWork(current);
       }
       const recovered = threadErrors.delete(key);
       const graceMs = window.__fwPollInteractionGraceMs || THREAD_POLL_GRACE_MS;
