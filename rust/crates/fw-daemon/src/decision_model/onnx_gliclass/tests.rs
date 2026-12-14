@@ -30,6 +30,49 @@ fn decide(c: &dyn DecisionClassifier, labels: &[&str], min_confidence: f64) -> D
         .remove(0)
 }
 
+#[cfg(windows)]
+#[test]
+fn only_fixed_and_ram_drives_are_local() {
+    for kind in [0, 1, 2, 4, 5, 7, u32::MAX] {
+        assert!(!local_drive_type(kind), "{kind}");
+    }
+    assert!(local_drive_type(3));
+    assert!(local_drive_type(6));
+}
+
+#[cfg(windows)]
+#[test]
+fn mapped_drives_fail_before_file_inspection() {
+    for name in ["model.onnx", "tokenizer.json", "onnxruntime.dll"] {
+        let path = Path::new(r"Z:\models").join(name);
+        let seen = std::cell::Cell::new(None);
+        let remote = |letter| {
+            seen.set(Some(letter));
+            4
+        };
+        assert!(windows_local_file(&path, remote, |_| panic!("probed {path:?}")).is_none());
+        assert_eq!(seen.get(), Some(b'Z'));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn canonical_drive_must_also_be_local() {
+    let path = Path::new(r"C:\models\model.onnx");
+    let resolve = |letter| if letter == b'C' { 3 } else { 4 };
+    for target in [
+        r"Z:\model.onnx",
+        r"\\?\Z:\model.onnx",
+        r"\\?\UNC\host\share\model.onnx",
+    ] {
+        assert!(windows_local_file(path, resolve, |_| Some(target.into())).is_none());
+    }
+    assert_eq!(
+        windows_local_file(path, resolve, |_| Some(r"\\?\C:\models\model.onnx".into())),
+        Some(path)
+    );
+}
+
 #[test]
 fn stable_scores() {
     assert_eq!(best(&[0.]), Some((0, 0.5)));
@@ -65,8 +108,8 @@ fn runtime_library_rejects_redirects() {
     let f = RedirectFixture::new("gli-runtime");
     let file = f.target.join("onnxruntime.dll");
     fs::write(&file, b"fixture").unwrap();
-    assert_eq!(runtime_library(&file), Some(file.as_path()));
-    assert!(runtime_library(&f.link.join("onnxruntime.dll")).is_none());
+    assert_eq!(verified_file(&file), Some(file.as_path()));
+    assert!(verified_file(&f.link.join("onnxruntime.dll")).is_none());
 }
 
 #[test]

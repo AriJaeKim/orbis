@@ -45,24 +45,61 @@ fn local_path(path: &Path) -> bool {
     path.is_absolute() && !path.components().any(|c| c == Component::ParentDir)
 }
 
-fn artifact(path: &Path, limit: usize, pin: Option<[u8; 32]>) -> Option<Vec<u8>> {
+#[cfg(windows)]
+fn local_drive_type(kind: u32) -> bool {
+    matches!(kind, 3 | 6) // DRIVE_FIXED or DRIVE_RAMDISK
+}
+
+#[cfg(windows)]
+fn drive_type(letter: u8) -> u32 {
+    let root = [letter as u16, b':' as u16, b'\\' as u16, 0];
+    // SAFETY: root is a NUL-terminated UTF-16 drive root valid for this call.
+    unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) }
+}
+
+#[cfg(windows)]
+fn windows_local_file(
+    path: &Path,
+    resolve: impl Fn(u8) -> u32,
+    inspect: impl FnOnce(&Path) -> Option<PathBuf>,
+) -> Option<&Path> {
+    use std::path::Prefix;
+    let local = |p: &Path| {
+        matches!(p.components().next(), Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::Disk(d) | Prefix::VerbatimDisk(d)
+                if local_drive_type(resolve(d))))
+    };
+    // Only canonicalization may introduce a verbatim disk prefix.
+    if !local_path(path) || !local(path) {
+        return None;
+    }
+    local(&inspect(path)?).then_some(path)
+}
+
+#[cfg(windows)]
+fn verified_file(path: &Path) -> Option<&Path> {
+    windows_local_file(path, drive_type, |p| {
+        // Reject redirected ancestors and leaves before following any target.
+        storage::verify_file_no_reparse(p).ok()?;
+        p.canonicalize().ok()
+    })
+}
+
+#[cfg(not(windows))]
+fn verified_file(path: &Path) -> Option<&Path> {
     if !local_path(path) {
         return None;
     }
-    let bytes = storage::read(path, limit).ok()?;
+    storage::verify_file_no_reparse(path).ok()?;
+    Some(path)
+}
+
+fn artifact(path: &Path, limit: usize, pin: Option<[u8; 32]>) -> Option<Vec<u8>> {
+    let bytes = storage::read(verified_file(path)?, limit).ok()?;
     if pin.is_some_and(|expected| Sha256::digest(&bytes)[..] != expected) {
         return None;
     }
     Some(bytes)
-}
-
-fn runtime_library(path: &Path) -> Option<&Path> {
-    if !local_path(path) {
-        return None;
-    }
-    // Reject redirected ancestors and leaves without following their targets.
-    storage::verify_file_no_reparse(path).ok()?;
-    Some(path)
 }
 
 impl OnnxGliClassClassifier {
@@ -85,7 +122,7 @@ impl Model {
         if !local_path(root) {
             return None;
         }
-        let runtime = runtime_library(&runtime)?;
+        let runtime = verified_file(&runtime)?;
         let json = artifact(
             &root.join("tokenizer.json"),
             MAX_TOKENIZER_BYTES,
