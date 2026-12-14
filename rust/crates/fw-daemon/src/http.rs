@@ -1001,6 +1001,7 @@ enum Resource<'a> {
     ProviderCapabilities,
     ProviderEval,
     ProviderOutcome,
+    ModelDrift(crate::model_drift::routes::DriftRoute),
     LegacyThreadDetail,
     ExportConfigsMd,
     ExportInfo,
@@ -1120,6 +1121,15 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         }
         PROVIDER_EVAL_PATH | LEGACY_PROVIDER_EVAL_PATH => Some(Resource::ProviderEval),
         PROVIDER_OUTCOME_PATH | LEGACY_PROVIDER_OUTCOME_PATH => Some(Resource::ProviderOutcome),
+        crate::model_drift::MODEL_DRIFT_PATH => Some(Resource::ModelDrift(
+            crate::model_drift::routes::DriftRoute::View,
+        )),
+        crate::model_drift::MODEL_DRIFT_OUTCOME_PATH => Some(Resource::ModelDrift(
+            crate::model_drift::routes::DriftRoute::Outcome,
+        )),
+        crate::model_drift::MODEL_DRIFT_CONFIG_PATH => Some(Resource::ModelDrift(
+            crate::model_drift::routes::DriftRoute::Config,
+        )),
         "/api/thread" => Some(Resource::LegacyThreadDetail),
         crate::export_import_routes::EXPORT_CONFIGS_MD_PATH
         | crate::export_import_routes::LEGACY_EXPORT_CONFIGS_MD_PATH => {
@@ -1587,6 +1597,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::PreviewScreenshot
         | Resource::PreviewHtmlValidate => "POST",
         Resource::ColabSettings => "PATCH",
+        Resource::ModelDrift(route) => route.allow(),
         Resource::FeatureRequest(_) => "PATCH, DELETE",
         Resource::Review(_) => "GET",
         Resource::Worktree(_) => "DELETE",
@@ -1767,6 +1778,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::PreviewScreenshot
         | Resource::PreviewHtmlValidate => method == "POST",
         Resource::ColabSettings => method == "PATCH",
+        Resource::ModelDrift(route) => route.accepts(method),
         Resource::FeatureRequest(_) => matches!(method, "PATCH" | "DELETE"),
         Resource::Review(_) => method == "GET",
         Resource::Worktree(_) => method == "DELETE",
@@ -1894,6 +1906,7 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
         Resource::CustomScriptRun(_) => MAX_SCRIPT_RUN_BODY_BYTES,
         Resource::ProviderEval => MAX_EVAL_BODY_BYTES,
         Resource::ProviderOutcome => MAX_OUTCOME_BODY_BYTES,
+        Resource::ModelDrift(route) => route.max_body_bytes(),
         Resource::Projects | Resource::Project(_) => projects::LIMIT,
         Resource::ProjectDesignDoc(_) => MAX_DESIGN_DOC_BODY_BYTES,
         Resource::MemoryFile(_) => MAX_MEMORY_FILE_BODY_BYTES,
@@ -2518,6 +2531,7 @@ fn representation(
         | Resource::ProviderCapabilities
         | Resource::ProviderEval
         | Resource::ProviderOutcome
+        | Resource::ModelDrift(_)
         | Resource::LegacyThreadDetail
         | Resource::ExportConfigsMd
         | Resource::ExportInfo
@@ -2877,6 +2891,7 @@ fn preflight_head<'a>(
     if matches!(
         res,
         Resource::Experiments(_)
+            | Resource::ModelDrift(crate::model_drift::routes::DriftRoute::Config)
             | Resource::CustomHarnesses
             | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
             | Resource::ReviewProcess(_)
@@ -3017,6 +3032,7 @@ fn preflight_head<'a>(
                 | Resource::HookTimers
                 | Resource::HookTimer(_)
                 | Resource::HookTimerRun(_)
+                | Resource::ModelDrift(_)
                 | Resource::HookTimerLogs(_)
                 | Resource::UpdaterStatus
                 | Resource::UpdaterCheck
@@ -6099,6 +6115,10 @@ fn respond_preflighted(
     }
     if matches!(res, Resource::Reviews | Resource::Review(_)) {
         return respond_review(res, head, worktrees, token, now);
+    }
+    if let Resource::ModelDrift(route) = res {
+        let drift = provider_eval.map(ProviderEvalStore::drift);
+        return crate::model_drift::routes::respond(route, head, drift, now);
     }
     if matches!(res, Resource::Backlog | Resource::BacklogSummary | Resource::BacklogClose) {
         return crate::backlog::respond(head, feature_requests);
