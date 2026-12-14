@@ -1,0 +1,227 @@
+use super::*;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+#[derive(Serialize)]
+pub(super) struct Item {
+    id: String,
+    #[serde(flatten)]
+    entry: Entry,
+    created_at: String,
+    updated_at: String,
+    terminal_receipt_json: Option<TerminalReceipt>,
+}
+const SELECT: &str = "SELECT id,repo,title,priority,status,owner,source,branch,worktree,pr_number,head_sha,notes,created_at,updated_at,terminal_receipt_json FROM backlog_items";
+fn read(r: &rusqlite::Row) -> rusqlite::Result<Item> {
+    Ok(Item {
+        id: r.get(0)?,
+        entry: Entry {
+            repo: r.get(1)?,
+            title: r.get(2)?,
+            priority: r.get(3)?,
+            status: r.get(4)?,
+            owner: r.get(5)?,
+            source: r.get(6)?,
+            branch: r.get(7)?,
+            worktree: r.get(8)?,
+            pr_number: r.get(9)?,
+            head_sha: r.get(10)?,
+            notes: r.get(11)?,
+        },
+        created_at: r.get(12)?,
+        updated_at: r.get(13)?,
+        terminal_receipt_json: r
+            .get::<_, Option<String>>(14)?
+            .map(|s| {
+                serde_json::from_str(&s).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        14,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })
+            })
+            .transpose()?,
+    })
+}
+pub(super) fn item(db: &Connection, id: &str) -> Result<Item> {
+    Ok(db.query_row(&format!("{SELECT} WHERE id=?"), [id], read)?)
+}
+#[derive(Default)]
+pub(super) struct Filter {
+    pub status: Option<String>,
+    pub priority: Option<String>,
+    pub repo: Option<String>,
+    pub limit: Option<u32>,
+    pub offset: Option<i64>,
+}
+pub(super) const DEFAULT_LIST_LIMIT: u32 = 100;
+pub(super) const MAX_LIST_LIMIT: u32 = 250;
+pub(super) const MAX_RAG_BACKLOG_DOCS: u32 = 500;
+pub(super) const MAX_LIST_OFFSET: i64 = 10_000;
+pub(super) const MAX_SUMMARY_ITEMS: i64 = 32;
+pub(super) const MAX_SUMMARY_P0_ITEMS: i64 = 16;
+pub(super) const MAX_SUMMARY_BYTES: usize = 4096;
+const SUMMARY_TITLE_CHARS: usize = 100;
+const SUMMARY_REPO_CHARS: usize = 48;
+const SUMMARY_BRANCH_CHARS: usize = 48;
+const SUMMARY_TIMESTAMP_CHARS: usize = 64;
+const SUMMARY_REASON_CHARS: usize = 100;
+// Two continuation lines, each with up to 20 decimal digits.
+const CONTINUATION_BYTES: usize = 64;
+
+const FILTER: &str = "WHERE (?1 IS NULL OR status=?1) AND (?2 IS NULL OR priority=?2)
+ AND (?3 IS NULL OR repo=?3) AND (?4=0 OR terminal_receipt_json IS NULL)";
+fn items(db: &Connection, f: &Filter, limit: u32) -> Result<Vec<Item>> {
+    let offset = f.offset.unwrap_or_default();
+    if !(0..=MAX_LIST_OFFSET).contains(&offset) {
+        return Err(Error::Invalid);
+    }
+    let mut stmt = db.prepare(&format!(
+        "{SELECT} {FILTER}
+ ORDER BY CASE WHEN priority='P0' THEN 0 WHEN status='orphan_no_pr' THEN 1 ELSE 2 END,priority,seq
+ LIMIT ?5 OFFSET ?6"
+    ))?;
+    Ok(stmt
+        .query_map(
+            params![f.status, f.priority, f.repo, false, limit, offset],
+            read,
+        )?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+#[derive(Default, Serialize)]
+struct Counts {
+    total: i64,
+    by_status: BTreeMap<String, i64>,
+    by_priority: BTreeMap<String, i64>,
+}
+fn counts(db: &Connection, f: &Filter, active_only: bool) -> Result<Counts> {
+    let mut stmt = db.prepare(&format!(
+        "SELECT status, priority, COUNT(*) FROM backlog_items {FILTER} GROUP BY status, priority"
+    ))?;
+    let mut rows = stmt.query(params![f.status, f.priority, f.repo, active_only])?;
+    let mut counts = Counts::default();
+    while let Some(row) = rows.next()? {
+        let n: i64 = row.get(2)?;
+        counts.total += n;
+        *counts.by_status.entry(row.get(0)?).or_default() += n;
+        *counts.by_priority.entry(row.get(1)?).or_default() += n;
+    }
+    Ok(counts)
+}
+pub(super) fn list(db: &mut Connection, f: Filter) -> Result<Value> {
+    let tx = db.transaction()?;
+    let counts = counts(&tx, &f, false)?;
+    let rows = items(
+        &tx,
+        &f,
+        f.limit.unwrap_or(DEFAULT_LIST_LIMIT).min(MAX_LIST_LIMIT),
+    )?;
+    tx.commit()?;
+    Ok(json!({"items":rows,"counts":counts}))
+}
+fn compact(s: &str, n: usize) -> String {
+    let mut escaped = String::new();
+    for c in s.chars().take(n) {
+        if c.is_control() || c.is_whitespace() {
+            escaped.push(' ');
+        } else {
+            if "[]()<>*_|\\&!~#`".contains(c) {
+                escaped.push('\\');
+            }
+            escaped.push(c);
+        }
+    }
+    escaped
+}
+
+fn append_slice(db: &Connection, out: &mut String, urgent: bool, limit: i64) -> Result<i64> {
+    let mut stmt = db.prepare(
+        "SELECT priority,id,status,repo,title,branch FROM backlog_items
+         WHERE terminal_receipt_json IS NULL AND (priority='P0')=?1
+         ORDER BY CASE WHEN status IN ('orphan_no_pr','pr_closed_unmerged','worktree_missing','blocked') THEN 0
+                       WHEN status='todo' THEN 2 ELSE 1 END,priority,seq LIMIT ?2"
+    )?;
+    let mut rows = stmt.query(params![urgent, limit])?;
+    let mut shown = 0;
+    while let Some(row) = rows.next()? {
+        let line = format!(
+            "- {} {} [{}] {} {} {}\n",
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            compact(&row.get::<_, String>(3)?, SUMMARY_REPO_CHARS),
+            compact(
+                &row.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                SUMMARY_BRANCH_CHARS
+            ),
+            compact(&row.get::<_, String>(4)?, SUMMARY_TITLE_CHARS)
+        );
+        if out.len() + line.len() + CONTINUATION_BYTES > MAX_SUMMARY_BYTES {
+            break;
+        }
+        out.push_str(&line);
+        shown += 1;
+    }
+    Ok(shown)
+}
+
+impl Ledger {
+    pub fn summary(&mut self) -> Result<String> {
+        let tx = self.0.transaction()?;
+        let counts = counts(&tx, &Filter::default(), true)?;
+        let sync = tx
+            .query_row(
+                "SELECT last_reconciled_at,degraded FROM backlog_sync WHERE singleton=1",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            )
+            .optional()?;
+        let (at, degraded) =
+            sync.unwrap_or_else(|| ("never".into(), Some("no reconciliation yet".into())));
+        let at = compact(&at, SUMMARY_TIMESTAMP_CHARS);
+        let mut out = format!(
+            "## Backlog\nCounts: {}\nlast_reconciled_at: {at}\n",
+            json!(counts)
+        );
+        if let Some(reason) = degraded {
+            out.push_str(&format!(
+                "**degraded** {}\n",
+                compact(&reason, SUMMARY_REASON_CHARS)
+            ));
+        }
+        let urgent = counts.by_priority.get("P0").copied().unwrap_or_default();
+        let shown = append_slice(&tx, &mut out, true, MAX_SUMMARY_P0_ITEMS)?;
+        if urgent > shown {
+            out.push_str(&format!("+{} more P0\n", urgent - shown));
+        }
+        let other = append_slice(&tx, &mut out, false, MAX_SUMMARY_ITEMS - shown)?;
+        let remaining = counts.total - urgent - other;
+        if remaining > 0 {
+            out.push_str(&format!("+{remaining} more\n"));
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+}
+/// Recall-only projection for the indexer. Re-read the ledger for live status.
+#[derive(Serialize)]
+pub struct Document {
+    pub source: &'static str,
+    pub id: String,
+    pub text: String,
+}
+pub fn backlog_documents(ledger: &Ledger) -> Result<Vec<Document>> {
+    items(&ledger.0, &Filter::default(), MAX_RAG_BACKLOG_DOCS)?
+        .into_iter()
+        .map(|row| {
+            let text = serde_json::to_string(&row).map_err(|_| Error::Unavailable)?;
+            Ok(Document {
+                source: "backlog",
+                id: row.id,
+                text,
+            })
+        })
+        .collect()
+}
