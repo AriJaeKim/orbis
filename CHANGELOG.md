@@ -4,19 +4,36 @@ All notable changes to Orbis are recorded here. Versions follow the `VERSION` fi
 
 ## 0.3.0
 
+Major feature, token-economics, RAG hygiene, security, and mobile UX release for **Orbis** (69 merged PRs on `dev` since `5e74740f`, bumping all workspace manifests to `0.3.0`).
+
 ### Downgrade
 
 Back up `toggles.json` before upgrading. After you apply Engine preferences,
 0.2.x rejects the new `engine_settings` field. Restore the backup before
 restarting the older daemon. This also rolls back later preference changes.
+Ensure your Colab warm runner (`qwen4_colab_warm_server.py`) supports `--expected-daily-cap`.
 
 ### Added
 
-- **OSS Competitor & Ecosystem Harvest loop:** Opt-in weekly, read-only Improvement Loop (`oss_competitor_harvest`) that watches open-source competitors for permissively licensed code or crates. Its non-overridable license gate (MIT, Apache-2.0, BSD-2/3-Clause, ISC, CC0-1.0, Unlicense only; never GPL/AGPL/LGPL, source-available or unlicensed code) is prepended to every run, even with a custom prompt, and the dispatched prompt is capped at 6144 bytes.
+- **Antigravity Token Guard (`#317`, `BL-0034`):** Protects prompt prefixes against cold-miss invalidation, bounds large file reads, and preserves middle error blocks in compact output.
+- **90% Optimal Cache-Hit Goal Marker & Mobile Token Economics (`#318`):** Visual optimal cache-hit goal line and responsive mobile Token Economics chart/card polish.
+- **RAG Withdrawal & Tombstone Purge (`#321`):** Unchecking sources, excluding paths, or deleting local files purges stale symbol/document/FTS5 rows and managed built-in vector shards; default `lesson_search` omits rejected, retired, and rolled-back Coach lessons.
+- **Guarded Coach Loop Runtime Worker & `"Run Tick Now"` (`#320`, `#322`):** Single-flight automatic and manual Coach intake in `fw-daemon` with Windows junction-safe primary state resolution and live diagnostics.
+- **Polymath Investigation Loop (`#311`):** Opt-in investigation loop with bounded advisory guardrails.
+- **OSS Competitor & Ecosystem Harvest Loop (`#310`):** Opt-in weekly, read-only Improvement Loop (`oss_competitor_harvest`) with a non-overridable permissive-license gate (MIT, Apache-2.0, BSD-2/3-Clause, ISC, CC0-1.0, Unlicense only) and 6,144-byte prompt cap.
+- **Authoritative SQLite `/v1/backlog` Ledger & RAG Projection (`#304`):** Durable SQLite backlog ledger with reconciler and RAG index projection.
+- **Tailscale MagicDNS Pairing & Serve Guidance (`#309`):** Automatic MagicDNS pairing URL derivation, Serve telemetry, and live host prefill.
+- **Auto-Loaded Bounded Additive Project Rules (`#307`) & Pure Replayable Policy Evaluator (`#316`):** Project rules auto-loaded with credential redaction; deterministic replayable policy evaluator in `fw-core`.
+- **Guarded Managed Worktree Auto-Cleanup (`#306`):** Safe scheduled cleanup and quarantine for merged managed worktrees.
+- **Zero/Low-Token Model Capability & Load Drift Engine (`#305`), Advisory Local Decision Engine (`#303`), & Transcript Tail Compaction Benchmark (`#315`):** Tracks provider/model drift without burning inference tokens, adds opt-in GLiClass ONNX local decision support, and amortizes transcript tail compaction with a Criterion benchmark.
+- **Retained Schedule Run Artifacts (`#312`) & Press-and-Hold Run Now (`#323`):** Authenticated schedule history cards with retained artifacts, scheduled-task auto-open, press-and-hold **Run Now**, direct T3 thread open, and immediate active-chat working console.
 
 ### Fixed
 
-- About now displays the running daemon version from `/v1/health` once available.
+- **HTTP Accept & Health Probe Isolation (`#308`, `BL-0013`):** Isolated HTTP accept and `/healthz` probes from blocking handlers so dev/prod dashboards stay responsive under load.
+- **Security, Colab Admission, Engine Settings & Dashboard Polish (`#322`):** Enforced same-origin `Origin` checks on all cookie-authenticated mutations while preserving Bearer API clients; added durable `colab_balance.json` + `--expected-daily-cap` fail-closed admission; added typed `EngineSettings` validation (`<= 100,000` ceilings) and pre-hydration Apply safety; About displays the live daemon version from `/v1/health` with local fallback licensing; connected Orbit Hooks guard telemetry.
+- **Mobile Main Console Layout & Scheduler Orphan Recovery (`#323`):** Removed the 70px mobile Orbit right gutter, stretched scheduled run cards to full mobile width, right-aligned `Collapse`, fixed Markdown bold-code and `file:///` rendering, added cross-process exclusive scheduler lock orphan-`pending` recovery, and bounded busy-console retries.
+- **Verified File Visibility (`#281`), Honest Scheduler State (`#300`), Desktop Pacing Persistence (`#301`), & Modular Refactors (`#270`, `#302`, `#314`, `#319`):** Split `web_host_routes.rs` (9 submodules), Coach lessons, `dynamic_rag`, and `provider_ingest`; added ESLint `useEffect` guard for Desktop (`BL-0014`).
 - **Android Main Console bubble and notifications (0.2.1):** Main Console conversation notifications now post whenever Android notifications are allowed, even under the Android 12+ and One UI default "Selected conversations can bubble". The old gate refused to post the first notification, so the conversation channel never existed and could never be selected. The app also asks for `POST_NOTIFICATIONS` once on first launch, creates the Orbis Messages channel when it is granted, resumes a pending **Float as Bubble**, and only suppresses the shade notification when Android will show an expanded bubble.
 - **One default skill directory (#203):** `fw-daemon`, `fleet-watch`, and `fw-mcp` resolve the same default folder through `fw_core::skill_dir`, and `fw-mcp` honors `FW_SKILL_DIR` and `FLEET_WATCH_SKILL_DIR`. Explicit `--skill-dir` and `--state-dir` still win.
 - **Windows console and `--run` after `--stop` (#205):** `fw-daemon.exe` is a console program, so PowerShell waits for it and shows its JSON. Background runs release any console they were given and spawns keep `CREATE_NO_WINDOW`. `fw-daemon --run` from a terminal clears `stopped.json`; supervised runs report `stopped_marker_present` instead of exiting silently.
