@@ -6235,7 +6235,7 @@ impl PromptExecutorScheduleDispatcher {
 }
 
 /// Marks `provider` (and its aliases) disabled in a providers map so re-selection skips it.
-fn disable_provider_in_map(providers: &mut Value, provider: &str) {
+pub(crate) fn disable_provider_in_map(providers: &mut Value, provider: &str) {
     if !providers.is_object() {
         *providers = Value::Object(Map::new());
     }
@@ -6268,7 +6268,7 @@ fn disable_provider_in_map(providers: &mut Value, provider: &str) {
 }
 
 #[path = "schedule_runner.rs"]
-mod schedule_runner;
+pub(crate) mod schedule_runner;
 
 /// [`crate::feature_requests::DispatchSink`] backed by a [`PromptExecutor`] (such as
 /// [`HarnessPromptExecutor`]). Dispatches queued feature requests through `"auto"`
@@ -9045,6 +9045,13 @@ fn respond_api_prompt_inner(
     } else {
         None
     };
+    let assignment = if let Some(store) = config.and_then(|cfg| cfg.prompt_threads.as_deref()) {
+        let Ok(threads) = store.lock() else { return error(503, "threads_unavailable") };
+        match threads.project_assignment(req.project.as_deref()) {
+            Ok(ids) => ids,
+            Err(code) => return error(503, code),
+        }
+    } else { None };
     let original_prompt = req.core_id.as_ref().map(|_| req.prompt.clone());
     let mut evidence = false;
     if let Some(id) = req.core_id.as_deref() {
@@ -9066,6 +9073,31 @@ fn respond_api_prompt_inner(
         Err((status, code)) => return error(status, code),
     };
 
+    let toggles = config
+        .and_then(|cfg| cfg.task_routing_toggles.as_ref())
+        .map(ToggleStore::load)
+        .transpose();
+    let toggle_unavailable = toggles.is_err();
+    let toggle_state = toggles.ok().flatten();
+
+    if let Some(ids) = &assignment {
+        let provider = match crate::threads::project_assignment::select(ids, |id| {
+            !toggle_unavailable
+                && !endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), id)
+                && schedule_runner::check_provider(snap.status, snap.providers, id, now).is_ok()
+                && !provider_name_aliases(id).iter().copied().chain([id]).any(|key| {
+                    snap.providers[key]["enabled"] == false || snap.providers[key]["available"] == false
+                })
+        }) {
+            Ok(id) => id,
+            Err(code) => return error(503, code),
+        };
+        if provider == "auto" || !req.provider.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(provider)) {
+            req.model = None;
+            req.resolved_model = None;
+        }
+        req.provider = Some(provider.to_owned());
+    }
     let req_resolved_model = match req
         .resolved_model
         .as_deref()
@@ -9156,13 +9188,6 @@ fn respond_api_prompt_inner(
     let is_auto = matches!(raw_provider.as_deref(), None | Some("auto"));
     let has_image = req.attachments.iter().any(is_image_attachment);
 
-    let toggles = config
-        .and_then(|cfg| cfg.task_routing_toggles.as_ref())
-        .map(ToggleStore::load)
-        .transpose();
-    let toggle_unavailable = toggles.is_err();
-    let toggle_state = toggles.ok().flatten();
-
     let mut pacing_status;
     let pacing_snapshot;
     let snap = if toggle_state.is_some() || toggle_unavailable {
@@ -9179,6 +9204,10 @@ fn respond_api_prompt_inner(
         snap
     };
 
+    if assignment.is_some() && !is_auto && (toggle_unavailable ||
+        endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), raw_provider.as_deref().unwrap_or_default())) {
+        return error(503, "project_provider_unavailable");
+    }
     let mut auto_route_policy = if is_auto {
         let mut policy = AutoRoutePolicy::from_stores(
             auto_policy,
@@ -17430,6 +17459,26 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 .len(),
             2
         );
+
+        let path = root.join("projects.json");
+        std::fs::write(&path, br#"[{"id":"demo","providers":["codex"]}]"#).unwrap();
+        let blocked = Snapshot { status: &json!({}), providers: &json!({"codex":{"enabled":false}}) };
+        let result = route_with_web_host(&raw, &blocked, &config, Some(&token), fixed_now());
+        assert_eq!(result.status, 503);
+        assert_eq!(exec.calls.lock().unwrap().len(), 1);
+        std::fs::write(&path, br#"[{"id":"demo","providers":["claude"]}]"#).unwrap();
+        let mut conflicting = payload.clone();
+        conflicting["provider"] = json!("codex");
+        let other = http_post("/api/prompt", conflicting.to_string().as_bytes(), &auth);
+        let result = route_with_web_host(&other, &snap, &config, Some(&token), fixed_now());
+        assert_eq!(result.status, 200, "{:?}", result.body);
+        assert_eq!(exec.calls.lock().unwrap().last().unwrap().0, "claude");
+        std::fs::write(&path, br#"[{"id":"demo","target":null}]"#).unwrap();
+        let status = quota_status_with_meters(10.0, 10.0, 20.0, 20.0, 30.0, 30.0, json!({}));
+        let auto = Snapshot { status: &status, providers: &providers };
+        let result = route_with_web_host(&other, &auto, &config, Some(&token), fixed_now());
+        assert_eq!(result.status, 200, "{:?}", result.body);
+        assert_ne!(exec.calls.lock().unwrap().last().unwrap().0, "codex");
     }
 
     struct ModelRecordingExecutor {

@@ -37843,6 +37843,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
 
       const sec = data.latency_ms ? (data.latency_ms / 1000).toFixed(1) + "s" : "ok";
+      if (project && data.provider) window.FW_PROJECTS_API?.resolved?.(project, data.provider);
       const metaParts = ["Live Prompter", data.model || data.provider || "local", sec];
       if (data.fallback_note) metaParts.push(data.fallback_note);
       $("composerOutputMeta").textContent = metaParts.join(" · ");
@@ -55896,9 +55897,16 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   let projects = loadProjects();
 
   function targetLabel(t) {
-    return t ? [t.provider, t.model, t.effort].join(" · ") : "Automatic";
+    return t && t.provider.toLowerCase() !== "auto" ? [t.provider, t.model, t.effort].join(" · ") : "Auto";
   }
 
+  function projectProviderLabel(p, resolved) {
+    const ids = p.providers?.length ? p.providers : p.assigned_providers;
+    const label = ids?.length ? ids.join(", ") : p.target ? targetLabel(p.target) : p.default_provider || "Auto";
+    return label.toLowerCase() === "auto" ? (resolved ? "Auto → " + resolved : "Auto") : label;
+  }
+
+  const resolvedProjects = new Map();
   function projectRecord(raw) {
     const { designDoc, milestones, ...p } = raw;
     delete p.pendingSync;
@@ -55923,7 +55931,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     p.threads ??= [];
     const parts = String(p.orchestrator || "").split(" · ");
     if (!("target" in p)) p.target = parts[1] ? { provider: parts[0], model: parts[1], effort: parts[2] || "Auto" } : null;
-    p.orchestrator = p.target ? targetLabel(p.target) : p.orchestrator || "Automatic";
+    p.orchestrator = projectProviderLabel(p);
     p.designText ??= [p.goal, ...(designDoc || []).map(pair => pair.q + "\nAnswer: " + pair.a)].join("\n\n");
     if (!p.revision && !p.docs.some(d => d.id === "design-" + p.id)) {
       p.docs.unshift({ id: "design-" + p.id, title: "Design Doc", ref: p.designText });
@@ -56069,6 +56077,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
 
   window.FW_PROJECTS_API = {
+    resolved(p, provider) {
+      resolvedProjects.set(p.id, provider);
+      const label = projectProviderLabel(p, provider);
+      if (p.id === activeProjectId && byId("fwProjDetOrchSel")) byId("fwProjDetOrchSel").textContent = label;
+    },
     list: () => projects.slice(), addProject, sync: syncProjects, populateRoots, targetLabel,
     forThread: id => id && projects.find(p => p.mainThreadId === id),
     open: id => openProjectDetail(id)
@@ -56911,7 +56924,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     window.fwReplySettings.mountProject(byId("fwProjectReplySettings"), p.id);
     if (byId("fwProjDetTitle")) byId("fwProjDetTitle").textContent = p.name;
     if (byId("fwProjDetRepoTag")) byId("fwProjDetRepoTag").textContent = p.repoTag || (p.status || "active").toUpperCase();
-    if (byId("fwProjDetOrchSel")) byId("fwProjDetOrchSel").textContent = p.orchestrator;
+    if (byId("fwProjDetOrchSel")) byId("fwProjDetOrchSel").textContent = projectProviderLabel(p, resolvedProjects.get(p.id));
     if (byId("fwProjContinue")) byId("fwProjContinue").disabled = !p.mainThreadId;
     syncProjectModeControls();
     if (byId("fwProjDetGoalInput")) byId("fwProjDetGoalInput").value = p.goal || "";
@@ -57212,6 +57225,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const p = projects.find(x => x.id === activeProjectId);
     if (!p) return;
     window.fwPickProjectModel(p.target, target => {
+      resolvedProjects.delete(p.id);
+      delete p.providers;
+      delete p.assigned_providers;
+      delete p.default_provider;
       p.target = target;
       p.orchestrator = targetLabel(target);
       saveProjects();
