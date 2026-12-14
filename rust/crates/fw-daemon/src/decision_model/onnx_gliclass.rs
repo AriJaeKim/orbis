@@ -144,7 +144,9 @@ impl Model {
             Some(loaded) if loaded != &canonical_runtime => return None,
             Some(_) => {}
             None => {
-                ort::init_from(runtime).ok()?.commit();
+                if !ort::init_from(runtime).ok()?.commit() {
+                    return None;
+                }
                 *init_guard = Some(canonical_runtime);
             }
         }
