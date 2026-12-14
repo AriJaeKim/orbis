@@ -65,7 +65,7 @@ describe("release panels: imports and shell wiring", () => {
   });
 
   it("adds a Flowchart tab without dropping any existing view", () => {
-    expect(VIEWS.map((v) => v.id)).toEqual(["overview", "providers", "graph", "flowchart", "diagnostics", "updates", "schedules"]);
+    expect(VIEWS.map((v) => v.id)).toEqual(["overview", "providers", "graph", "flowchart", "diagnostics", "updates", "schedules", "panels"]);
     const html = renderToStaticMarkup(<App />);
     expect(html).toContain(`id="${tabId("flowchart")}"`);
     expect(html).toMatch(/class="bottom-tab"[^>]*>Flowchart<\/button>/);

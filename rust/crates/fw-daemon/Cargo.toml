@@ -37,6 +37,7 @@ ed25519-dalek.workspace = true
 zstd = { version = "=0.13.3", default-features = false, features = ["no_asm"] }
 flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
 fw-core = { path = "../fw-core" }
+fw-hooks = { path = "../fw-hooks" }
 fw-meters = { path = "../fw-meters" }
 getrandom = "=0.3.4"
 hex.workspace = true
@@ -56,7 +57,6 @@ windows-sys = { version = "=0.61.2", features = ["Win32_System_Console", "Win32_
 
 [dev-dependencies]
 rcgen = { version = "=0.14.12", default-features = false, features = ["aws_lc_rs"] }
-fw-hooks = { path = "../fw-hooks" }
 criterion = { version = "=0.5.1", default-features = false }
 
 [[bench]]

@@ -8,9 +8,11 @@
 //! - `POST /v1/colab/start`
 //! - `POST /v1/colab/stop`
 //! - `PATCH /v1/colab/settings`
+//! - `POST /v1/colab/clear-lock` (see [`crate::colab_clear_lock`])
 
 #![forbid(unsafe_code)]
 
+pub use crate::colab_clear_lock::ColabClearLockRequest;
 use crate::http::{Head, Response, SCHEMA_VERSION, error, error_with_allow, json_response};
 use crate::storage::{
     atomic, ensure_dir_no_reparse, is_reparse_or_symlink, read as storage_read,
@@ -34,6 +36,7 @@ pub const COLAB_STATUS_PATH: &str = "/v1/colab/status";
 pub const COLAB_START_PATH: &str = "/v1/colab/start";
 pub const COLAB_STOP_PATH: &str = "/v1/colab/stop";
 pub const COLAB_SETTINGS_PATH: &str = "/v1/colab/settings";
+pub const COLAB_CLEAR_LOCK_PATH: &str = "/v1/colab/clear-lock";
 
 /// Upper bound on request bodies for Colab control routes (8 KiB).
 pub const MAX_COLAB_BODY_BYTES: usize = 8 * 1024;
@@ -61,6 +64,8 @@ pub enum ColabRuntimeState {
     Running,
     Stopped,
     Starting,
+    /// A stop runner is in flight; teardown is not yet verified.
+    Stopping,
     Unknown,
 }
 
@@ -140,6 +145,8 @@ impl ColabStatus {
 }
 
 fn sanitize_colab_error_detail(raw: &str) -> Option<String> {
+    let scrubbed = crate::colab_redact::scrub_colab_text(raw);
+    let raw = scrubbed.as_str();
     let mut out = String::new();
     let mut prev_ws = false;
     let mut count = 0usize;
@@ -263,6 +270,12 @@ pub trait ColabController: Send + Sync {
     fn stop(&self) -> Result<ColabStatus, ColabError>;
     /// Update persistent Colab runtime settings (e.g. `always_active`).
     fn update_settings(&self, req: &ColabSettingsRequest) -> Result<ColabStatus, ColabError>;
+    /// Clear a stale admission/teardown lock and `last_error`; `Conflict` while a runner is live.
+    fn clear_lock(&self, _req: &ColabClearLockRequest) -> Result<ColabStatus, ColabError> {
+        Err(ColabError::Unavailable(
+            "clear lock is not supported by this colab controller".into(),
+        ))
+    }
 }
 
 /// Lifecycle action passed to [`ColabProcessRunner`].
@@ -563,11 +576,11 @@ impl ColabProcessRunner for StdColabProcessRunner {
             .unwrap_or_default();
 
         if !status.success() {
-            return Err(ColabError::Unavailable(format!(
-                "colab runner exited with status {}",
-                status
-                    .code()
-                    .map_or_else(|| "signal".to_owned(), |c| c.to_string())
+            let code = status
+                .code()
+                .map_or_else(|| "signal".to_owned(), |c| c.to_string());
+            return Err(ColabError::Unavailable(runner_failure_message(
+                spec, &code, &stdout, &stderr,
             )));
         }
 
@@ -576,6 +589,72 @@ impl ColabProcessRunner for StdColabProcessRunner {
             stdout,
             stderr,
         })
+    }
+}
+
+/// Longest runner-reported reason kept in a failure message, so the log hint survives
+/// [`MAX_COLAB_ERROR_DETAIL_CHARS`] truncation.
+const MAX_COLAB_RUNNER_REASON_CHARS: usize = 120;
+
+/// The runner's own failure reason: the last stdout JSON object's `error`, or its non-ready
+/// `status` and `reason`; else the last stderr line naming an `...Error:`.
+fn runner_failure_reason(stdout: &str, stderr: &str) -> Option<String> {
+    let from_json = |line: &str| -> Option<String> {
+        let value = serde_json::from_str::<Value>(line).ok()?;
+        let obj = value.as_object()?;
+        let text = |key: &str| {
+            obj.get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+        };
+        if let Some(err) = text("error") {
+            return Some(err.to_owned());
+        }
+        let status = text("status").filter(|s| !s.eq_ignore_ascii_case("ready"))?;
+        Some(text("reason").map_or_else(
+            || format!("runtime {status}"),
+            |reason| format!("runtime {status}: {reason}"),
+        ))
+    };
+    let reason = stdout
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|line| line.starts_with('{'))
+        .find_map(from_json)
+        .or_else(|| {
+            stderr
+                .lines()
+                .rev()
+                .map(str::trim)
+                .find(|line| line.contains("Error:"))
+                .map(str::to_owned)
+        })?;
+    let clean = sanitize_colab_error_detail(&reason)?;
+    Some(clean.chars().take(MAX_COLAB_RUNNER_REASON_CHARS).collect())
+}
+
+/// Actionable `last_error` for a non-zero runner exit: action, exit code, the runner's own
+/// reason when it gave one, and the profile log that holds the full trace.
+fn runner_failure_message(
+    spec: &ColabCommandSpec,
+    code: &str,
+    stdout: &str,
+    stderr: &str,
+) -> String {
+    let action = spec.action.as_str();
+    let dir = COLAB_PROFILE_SPECS
+        .iter()
+        .find(|p| p.profile_name == spec.profile)
+        .map_or("qwen4-*-colab-*-warm", |p| p.dir_name);
+    match runner_failure_reason(stdout, stderr) {
+        Some(reason) => format!(
+            "colab {action} failed (exit {code}): {reason}; see ~/.fleet-watch/{dir}/last-error.txt"
+        ),
+        None => {
+            format!("colab {action} failed (exit {code}); see ~/.fleet-watch/{dir}/last-error.txt")
+        }
     }
 }
 
@@ -743,6 +822,7 @@ pub struct LocalColabController {
     runner: Arc<dyn ColabProcessRunner>,
     lock: Mutex<()>,
     in_flight: Arc<Mutex<InFlightState>>,
+    admission_lock_path: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for LocalColabController {
@@ -774,7 +854,15 @@ impl LocalColabController {
             runner,
             lock: Mutex::new(()),
             in_flight: Arc::new(Mutex::new(InFlightState::default())),
+            admission_lock_path: crate::colab_clear_lock::default_admission_lock_path(),
         }
+    }
+
+    /// Override the shared Colab admission lock path cleared by `POST /v1/colab/clear-lock`.
+    #[must_use]
+    pub fn with_admission_lock_path(mut self, path: Option<PathBuf>) -> Self {
+        self.admission_lock_path = path;
+        self
     }
 
     /// Construct a controller using `<fw_dir>/personal-live/toggles.json` and the default
@@ -1255,16 +1343,8 @@ impl ColabController for LocalColabController {
                     st.gpu_tier = Some(tier);
                 }
             }
-            Some(ColabAction::Stop) => {
-                if matches!(
-                    st.status,
-                    ColabRuntimeState::Running
-                        | ColabRuntimeState::Starting
-                        | ColabRuntimeState::Unknown
-                ) {
-                    st.status = ColabRuntimeState::Stopped;
-                }
-            }
+            // Teardown is unverified until the stop runner exits: never report `Stopped` early.
+            Some(ColabAction::Stop) => st.status = ColabRuntimeState::Stopping,
             None => {}
         }
         st.last_error = inflight.last_error;
@@ -1362,14 +1442,7 @@ impl ColabController for LocalColabController {
             match inflight.action {
                 Some(ColabAction::Stop) => {
                     let mut updated = current;
-                    if matches!(
-                        updated.status,
-                        ColabRuntimeState::Running
-                            | ColabRuntimeState::Starting
-                            | ColabRuntimeState::Unknown
-                    ) {
-                        updated.status = ColabRuntimeState::Stopped;
-                    }
+                    updated.status = ColabRuntimeState::Stopping;
                     updated.last_error = inflight.last_error.clone();
                     return Ok(updated);
                 }
@@ -1389,14 +1462,30 @@ impl ColabController for LocalColabController {
         self.spawn_runner_async(spec)?;
 
         let mut updated = current;
-        if matches!(
-            updated.status,
-            ColabRuntimeState::Running | ColabRuntimeState::Starting | ColabRuntimeState::Unknown
-        ) {
-            updated.status = ColabRuntimeState::Stopped;
-        }
+        updated.status = ColabRuntimeState::Stopping;
         updated.last_error = None;
         Ok(updated)
+    }
+
+    fn clear_lock(&self, _req: &ColabClearLockRequest) -> Result<ColabStatus, ColabError> {
+        {
+            let mut inflight = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if inflight.action.is_some() {
+                return Err(ColabError::Conflict(
+                    "a colab start/stop runner is still running; wait for it to finish".into(),
+                ));
+            }
+            crate::colab_clear_lock::clear_stale_locks(
+                self.admission_lock_path.as_deref(),
+                &self.fw_dir,
+                &crate::launcher_watch::is_process_alive,
+            )?;
+            inflight.last_error = None;
+        }
+        self.status()
     }
 
     fn update_settings(&self, req: &ColabSettingsRequest) -> Result<ColabStatus, ColabError> {
@@ -1521,7 +1610,7 @@ pub fn check_cu_cap(status: &ColabStatus) -> Result<(), ColabError> {
     Ok(())
 }
 
-fn status_json_response(status: ColabStatus) -> Response {
+pub(crate) fn status_json_response(status: ColabStatus) -> Response {
     let status = status.sanitized();
     let mut payload = json!({
         "schema_version": SCHEMA_VERSION,
@@ -1543,21 +1632,41 @@ fn status_json_response(status: ColabStatus) -> Response {
     json_response(200, &payload)
 }
 
-fn map_colab_error(err: ColabError) -> Response {
+/// Fixed explanation for `cu_budget_unknown`: the start guard refuses fail-closed.
+const COLAB_CU_BUDGET_UNKNOWN_MESSAGE: &str = "Colab CU budget unknown: no readable CU ledger (~/.fleet-watch/qwen4-*-colab-*-warm/budget.json) or toggles.json; refusing to start fail-closed";
+/// Fixed explanation when the daemon has no Colab controller attached.
+pub(crate) const COLAB_NO_CONTROLLER_MESSAGE: &str =
+    "fw-daemon has no Colab controller attached; restart fw-daemon with its HTTP API enabled";
+
+/// Error body with a daemon-authored `message`. Messages never echo request bytes.
+pub(crate) fn colab_error_message(status: u16, code: &str, message: &str) -> Response {
+    json_response(
+        status,
+        &json!({
+            "schema_version": SCHEMA_VERSION,
+            "error": { "code": code, "message": message }
+        }),
+    )
+}
+
+/// 503 for a daemon without a Colab controller (shared by every Colab route).
+pub(crate) fn colab_no_controller() -> Response {
+    colab_error_message(503, "colab_controller_unavailable", COLAB_NO_CONTROLLER_MESSAGE)
+}
+
+/// Error body with the sanitized controller-authored detail, or the bare code when empty.
+fn colab_error_detail(status: u16, code: &str, detail: &str) -> Response {
+    match sanitize_colab_error_detail(detail) {
+        Some(message) => colab_error_message(status, code, &message),
+        None => error(status, code),
+    }
+}
+
+pub(crate) fn map_colab_error(err: ColabError) -> Response {
     match err {
-        ColabError::Unavailable(detail) => match sanitize_colab_error_detail(&detail) {
-            Some(message) => json_response(
-                503,
-                &json!({
-                    "schema_version": SCHEMA_VERSION,
-                    "error": {
-                        "code": "colab_controller_unavailable",
-                        "message": message,
-                    }
-                }),
-            ),
-            None => error(503, "colab_controller_unavailable"),
-        },
+        ColabError::Unavailable(detail) => {
+            colab_error_detail(503, "colab_controller_unavailable", &detail)
+        }
         ColabError::CuCapReached { settled_cu, cap_cu } => json_response(
             409,
             &json!({
@@ -1566,17 +1675,22 @@ fn map_colab_error(err: ColabError) -> Response {
                     "code": "cu_cap_reached",
                     "settled_cu": settled_cu,
                     "cap_cu": cap_cu,
+                    "message": format!(
+                        "Colab CU cap reached ({settled_cu:.2}/{cap_cu:.2} CU); raise the Colab CU/day limit or wait for the daily reset"
+                    ),
                 }
             }),
         ),
-        ColabError::CuBudgetUnknown => error(503, "cu_budget_unknown"),
-        ColabError::InvalidRequest(_) => error(400, "invalid_request"),
-        ColabError::Conflict(_) => error(409, "colab_state_conflict"),
-        ColabError::Internal(_) => error(500, "colab_internal_error"),
+        ColabError::CuBudgetUnknown => {
+            colab_error_message(503, "cu_budget_unknown", COLAB_CU_BUDGET_UNKNOWN_MESSAGE)
+        }
+        ColabError::InvalidRequest(detail) => colab_error_detail(400, "invalid_request", &detail),
+        ColabError::Conflict(detail) => colab_error_detail(409, "colab_state_conflict", &detail),
+        ColabError::Internal(detail) => colab_error_detail(500, "colab_internal_error", &detail),
     }
 }
 
-fn parse_strict_json<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Result<T, Response> {
+pub(crate) fn parse_strict_json<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Result<T, Response> {
     if body.len() > MAX_COLAB_BODY_BYTES {
         return Err(error(413, "payload_too_large"));
     }
@@ -1588,7 +1702,7 @@ fn parse_strict_json<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Result<T, Res
     serde_json::from_value(value).map_err(|_| error(400, "invalid_request"))
 }
 
-fn reject_query(head: &Head<'_>) -> Result<(), Response> {
+pub(crate) fn reject_query(head: &Head<'_>) -> Result<(), Response> {
     if head.query.is_some_and(|q| !q.is_empty()) {
         return Err(error(400, "unknown_query_parameter"));
     }
@@ -1647,7 +1761,7 @@ pub(crate) fn respond_colab_start(
         return error(400, "invalid_project");
     }
     let Some(controller) = controller else {
-        return error(503, "colab_controller_unavailable");
+        return colab_no_controller();
     };
     let current = match controller.status() {
         Ok(status) => status,
@@ -1680,7 +1794,7 @@ pub(crate) fn respond_colab_stop(
         return error(400, "unexpected_body");
     }
     let Some(controller) = controller else {
-        return error(503, "colab_controller_unavailable");
+        return colab_no_controller();
     };
     match controller.stop() {
         Ok(status) => status_json_response(status),
@@ -1712,13 +1826,17 @@ pub(crate) fn respond_colab_settings(
         return error(400, code);
     }
     let Some(controller) = controller else {
-        return error(503, "colab_controller_unavailable");
+        return colab_no_controller();
     };
     match controller.update_settings(&req) {
         Ok(status) => status_json_response(status),
         Err(err) => map_colab_error(err),
     }
 }
+
+#[cfg(test)]
+#[path = "colab_routes_hardening_tests.rs"]
+mod hardening_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2767,7 +2885,7 @@ mod tests {
             stderr: String::new(),
         });
         let stopped = ctrl.stop().unwrap();
-        assert_eq!(stopped.status, ColabRuntimeState::Stopped);
+        assert_eq!(stopped.status, ColabRuntimeState::Stopping);
         wait_until(|| !ctrl.is_in_flight() && runner.calls.lock().unwrap().len() == 2);
 
         let calls = runner.calls.lock().unwrap();
@@ -3019,7 +3137,7 @@ mod tests {
             stop_elapsed < Duration::from_millis(150),
             "stop() blocked for {stop_elapsed:?}"
         );
-        assert_eq!(stopped.status, ColabRuntimeState::Stopped);
+        assert_eq!(stopped.status, ColabRuntimeState::Stopping);
 
         let t1 = Instant::now();
         let live = ctrl.status().expect("status should not block");
@@ -3028,7 +3146,7 @@ mod tests {
             status_elapsed < Duration::from_millis(50),
             "status() blocked for {status_elapsed:?} while stop was in-flight"
         );
-        assert_eq!(live.status, ColabRuntimeState::Stopped);
+        assert_eq!(live.status, ColabRuntimeState::Stopping);
 
         wait_until(|| !ctrl.is_in_flight());
         assert_eq!(runner.calls.load(Ordering::SeqCst), 1);
@@ -3146,5 +3264,131 @@ mod tests {
         assert!(body_empty["error"].get("message").is_none());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn start_spec(profile: &'static str) -> ColabCommandSpec {
+        ColabCommandSpec {
+            program: "python".into(),
+            args: Vec::new(),
+            action: ColabAction::Start,
+            profile,
+            tier: GpuTier::T4,
+        }
+    }
+
+    #[test]
+    fn runner_failure_message_surfaces_the_runner_reason_and_log_path() {
+        let spec = start_spec("t4-qwen4-abliterated");
+        // GuardError JSON on stdout (the warm-server's own failure line).
+        let msg = runner_failure_message(
+            &spec,
+            "1",
+            "noise\n{\"error\": \"Verified idle Colab and 1 CU available balance required\"}\n",
+            "",
+        );
+        assert_eq!(
+            msg,
+            "colab start failed (exit 1): Verified idle Colab and 1 CU available balance required; \
+             see ~/.fleet-watch/qwen4-abliterated-colab-t4-warm/last-error.txt"
+        );
+        // Non-ready result JSON -> status and reason.
+        let msg = runner_failure_message(
+            &spec,
+            "1",
+            r#"{"status": "unverified", "reason": "Teardown unverified; admission remains locked"}"#,
+            "",
+        );
+        assert!(
+            msg.contains("runtime unverified: Teardown unverified; admission remains locked"),
+            "{msg}"
+        );
+        // A ready result never counts as the reason; stderr Error line is used, URLs redacted.
+        let msg = runner_failure_message(
+            &spec,
+            "1",
+            r#"{"status": "ready"}"#,
+            "trace\nColabRequestError: Failed POST https://colab.research.google.com/tun/m/assign?nbh=abc: Service Unavailable\n",
+        );
+        assert!(
+            msg.contains("ColabRequestError: Failed POST <url> Service Unavailable"),
+            "{msg}"
+        );
+        assert!(!msg.contains("nbh=") && !msg.contains("https://"), "{msg}");
+        // No reason at all -> exit code and log path only.
+        assert_eq!(
+            runner_failure_message(&spec, "signal", "", "plain text\n"),
+            "colab start failed (exit signal); see ~/.fleet-watch/qwen4-abliterated-colab-t4-warm/last-error.txt"
+        );
+        // A long reason is clipped so the log hint survives sanitize truncation.
+        let long = format!("{{\"error\": \"{}\"}}", "x".repeat(400));
+        let msg = runner_failure_message(&spec, "1", &long, "");
+        let clipped = sanitize_colab_error_detail(&msg).expect("non-empty");
+        assert!(clipped.ends_with("last-error.txt"), "{clipped}");
+    }
+
+    #[test]
+    fn colab_error_bodies_carry_actionable_messages_and_keep_codes() {
+        let body = |resp: Response| (resp.status, parse_body(&resp));
+        let (status, b) = body(map_colab_error(ColabError::CuBudgetUnknown));
+        assert_eq!(status, 503);
+        assert_eq!(b["error"]["code"], "cu_budget_unknown");
+        assert!(
+            b["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("budget.json")
+        );
+
+        let (status, b) = body(map_colab_error(ColabError::CuCapReached {
+            settled_cu: 30.0,
+            cap_cu: 25.0,
+        }));
+        assert_eq!(status, 409);
+        assert_eq!(b["error"]["code"], "cu_cap_reached");
+        assert_eq!(b["error"]["settled_cu"], 30.0);
+        assert!(
+            b["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("30.00/25.00 CU")
+        );
+
+        let (status, b) = body(map_colab_error(ColabError::Conflict(
+            "colab stop already in progress".into(),
+        )));
+        assert_eq!(status, 409);
+        assert_eq!(b["error"]["code"], "colab_state_conflict");
+        assert_eq!(b["error"]["message"], "colab stop already in progress");
+
+        let (status, b) = body(map_colab_error(ColabError::InvalidRequest(
+            "disallowed colab profile".into(),
+        )));
+        assert_eq!(status, 400);
+        assert_eq!(b["error"]["message"], "disallowed colab profile");
+
+        let (status, b) = body(map_colab_error(ColabError::Internal(" \n ".into())));
+        assert_eq!(status, 500);
+        assert_eq!(b["error"]["code"], "colab_internal_error");
+        assert!(b["error"].get("message").is_none());
+
+        // No controller attached: start explains how to recover, not just a bare code.
+        let (s, p) = empty_snap();
+        let snap = Snapshot {
+            status: &s,
+            providers: &p,
+        };
+        let tok = test_token();
+        let auth = format!("Bearer {TEST_TOKEN}");
+        let resp = route_with_colab(
+            &req_bytes("POST", COLAB_START_PATH, Some(&auth), r#"{"tier":"t4"}"#),
+            &snap,
+            None,
+            Some(&tok),
+            Utc::now(),
+        );
+        let (status, b) = body(resp);
+        assert_eq!(status, 503);
+        assert_eq!(b["error"]["code"], "colab_controller_unavailable");
+        assert_eq!(b["error"]["message"], COLAB_NO_CONTROLLER_MESSAGE);
     }
 }

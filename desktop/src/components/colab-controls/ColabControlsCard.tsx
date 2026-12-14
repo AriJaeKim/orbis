@@ -121,7 +121,7 @@ export function ColabControlsCard({
   const stateBadgeClass =
     status.status === "running"
       ? "badge health-running"
-      : status.status === "starting"
+      : status.status === "starting" || status.status === "stopping"
         ? "badge health-degraded"
         : "badge health-unknown";
 

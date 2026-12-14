@@ -125,7 +125,7 @@
           ...doc.profiles.map(p => option(p.id, "Use " + p.name, current === p.id))
         ]);
         select.onchange = () => saveOverride(scope, select.value);
-        const outcome = r.enabled ? "reviews with " + r.profile_id : "no review";
+        const outcome = r.enabled ? "Advisory profile " + r.profile_id : "Profile selection off";
         return el("div", { className: "setting-row" }, [
           el("span", { textContent: scope }), select,
           el("span", { className: "setting-desc", textContent: outcome + " (" + r.reason + ")" })

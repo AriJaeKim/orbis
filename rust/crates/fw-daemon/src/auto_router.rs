@@ -316,6 +316,25 @@ impl LocalConcurrencyTracker {
         })
     }
 
+    /// Reserve across all local endpoints before persisting an automatic delegate.
+    pub(crate) fn reserve_local_delegate(
+        self: &Arc<Self>,
+        base_url: &str,
+        limit: usize,
+    ) -> Option<LocalConcurrencyPermit> {
+        let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.local_in_flight.values().sum::<usize>() >= limit
+            || guard.local_in_flight.get(base_url).copied().unwrap_or_default() >= self.max_concurrent
+        {
+            return None;
+        }
+        *guard.local_in_flight.entry(base_url.to_owned()).or_default() += 1;
+        Some(LocalConcurrencyPermit {
+            tracker: Arc::clone(self),
+            kind: ConcurrencyPermitKind::Local(base_url.to_owned()),
+        })
+    }
+
     /// Try to acquire the global Colab in-flight work slot using `self.max_concurrent_colab`.
     /// Returns `None` when saturated.
     pub fn try_acquire_colab(self: &Arc<Self>) -> Option<LocalConcurrencyPermit> {
@@ -1005,6 +1024,25 @@ mod tests {
                 model: "qwen4-colab".into(),
             },
         ]
+    }
+
+    #[test]
+    fn auto_delegate_reservations_are_atomic_across_endpoints() {
+        let tracker = Arc::new(LocalConcurrencyTracker::new(2));
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let workers = ["a", "b"].map(|endpoint| {
+            let tracker = tracker.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                tracker.reserve_local_delegate(endpoint, 1)
+            })
+        });
+        let permits = workers.map(|worker| worker.join().unwrap());
+        assert_eq!(permits.iter().flatten().count(), 1);
+        assert_eq!(tracker.local_in_flight_total(), 1);
+        drop(permits);
+        assert!(tracker.reserve_local_delegate("c", 1).is_some());
     }
 
     #[test]
