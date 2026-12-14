@@ -245,7 +245,11 @@ impl LocalColabController {
         Ok(spec)
     }
 
-    fn spawn_runner_async(&self, spec: ColabCommandSpec) -> Result<(), ColabError> {
+    fn spawn_runner_async(
+        &self,
+        spec: ColabCommandSpec,
+        expected_daily_cap: Option<f64>,
+    ) -> Result<(), ColabError> {
         let runner = Arc::clone(&self.runner);
         let in_flight = Arc::clone(&self.in_flight);
         if let Err(e) = thread::Builder::new()
@@ -255,7 +259,7 @@ impl LocalColabController {
                     in_flight: Arc::clone(&in_flight),
                     completed: false,
                 };
-                let outcome = runner.run(&spec);
+                let outcome = runner.run_with_daily_cap(&spec, expected_daily_cap);
                 let mut state = in_flight
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -373,17 +377,21 @@ impl ColabController for LocalColabController {
         {
             return Err(ColabError::InvalidRequest("invalid_project".into()));
         }
-        let (current, tier, spec) = {
+        let (current, tier, spec, daily_cap) = {
             let _guard = self
                 .lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let (current, first_start_cap) = self.scan_status_unlocked();
             self.check_local_budget(&current, || first_start_cap)?;
+            let daily_cap = current
+                .daily_cu_cap
+                .filter(|cap| validate_local_daily_cu_cap(*cap))
+                .ok_or(ColabError::CuBudgetUnknown)?;
             let tier = req.tier.or(current.gpu_tier).unwrap_or(GpuTier::L4);
             let profile = abliterated_profile_for_tier(tier);
             let spec = self.build_command_spec(ColabAction::Start, tier, profile)?;
-            (current, tier, spec)
+            (current, tier, spec, daily_cap)
         };
 
         {
@@ -421,7 +429,7 @@ impl ColabController for LocalColabController {
             }
         }
 
-        self.spawn_runner_async(spec)?;
+        self.spawn_runner_async(spec, Some(daily_cap))?;
 
         let mut updated = current;
         if matches!(
@@ -475,7 +483,7 @@ impl ColabController for LocalColabController {
             }
         }
 
-        self.spawn_runner_async(spec)?;
+        self.spawn_runner_async(spec, None)?;
 
         let mut updated = current;
         updated.status = ColabRuntimeState::Stopping;

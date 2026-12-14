@@ -107,7 +107,9 @@ with C++ CMake tools. The pinned AWS-LC build enables prebuilt NASM objects.
 Settings → Engine saves the disk floor, tailnet preferences and stream limits
 in the daemon's `engine_settings` toggle. These are preferences. Saving them
 does not configure Tailscale Serve or change host admission policy. An empty
-host field uses the current machine's MagicDNS name when available. TLS saves
+host field initially uses the current machine's MagicDNS name when available.
+Clearing the field disables that prefill on this device. Applying other Engine
+settings also saves any prefilled name. The host list allows 240 UTF-8 bytes. TLS saves
 on selection. The routing rules editor keeps its draft on this device.
 
 Colab Start reads the saved balance from `<state-dir>/colab_balance.json`.
@@ -116,6 +118,12 @@ snapshot has no age limit. A first start requires a positive balance, a clean
 scan with no warm ledger and an explicit daily cap matching the runner.
 Corrupt or incomplete spend records, a zero balance or a reached cap block
 startup. Missing spend stays unknown.
+
+Before upgrading the daemon, check that the installed Colab warm server
+supports `--expected-daily-cap` for both start and detached serve. It must
+validate the admitted cap against the explicit setting before allocation.
+Older runners reject the flag and cannot start a new session. Stop remains
+available. If the cap changes during launch, check the setting and retry.
 
 ## Balance delegation across machines
 

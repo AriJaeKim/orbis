@@ -4,6 +4,12 @@ All notable changes to Orbis are recorded here. Versions follow the `VERSION` fi
 
 ## 0.3.0
 
+### Downgrade
+
+Back up `toggles.json` before upgrading. After you apply Engine preferences,
+0.2.x rejects the new `engine_settings` field. Restore the backup before
+restarting the older daemon. This also rolls back later preference changes.
+
 ### Added
 
 - **OSS Competitor & Ecosystem Harvest loop:** Opt-in weekly, read-only Improvement Loop (`oss_competitor_harvest`) that watches open-source competitors for permissively licensed code or crates. Its non-overridable license gate (MIT, Apache-2.0, BSD-2/3-Clause, ISC, CC0-1.0, Unlicense only; never GPL/AGPL/LGPL, source-available or unlicensed code) is prepended to every run, even with a custom prompt, and the dispatched prompt is capped at 6144 bytes.

@@ -88,7 +88,7 @@ test("Engine blocks invalid disk input and allows a corrected value", async () =
 test("Engine prefill and Apply exclude sample hosts, unrelated forms and routing defaults", () => {
   const field = { value: "" }, window = {};
   const state = {proEnv:{tailscale:{hosts:""}}};
-  const ctx = vm.createContext({window, state, document:{}, $: id => id === "settingsTailscaleHostsInput" ? field : null});
+  const ctx = vm.createContext({TextEncoder, window, state, document:{}, $: id => id === "settingsTailscaleHostsInput" ? field : null});
   vm.runInContext(between("  function cleanTailnetHosts", "  function cloneProEnv") +
     between("  function renderLiveTailscaleStatus", "  async function fetchLiveTailscaleStatus"), ctx);
   ctx.renderLiveTailscaleStatus({available:true, self_dns_name:"pc.tail.ts.net."});
@@ -100,7 +100,7 @@ test("Engine prefill and Apply exclude sample hosts, unrelated forms and routing
   window.fwUxW2 = {collectEngine: () => ({engine_settings: { parallel_streams:null,
     slot_refill: {enabled:false,min_active_streams:4}}, limits:{max_open_prs:5}, routing_rules:[{}]})};
   ctx.snapshot = () => now;
-  const payload = vm.runInContext(between("      const now = snapshot(), w2", "      applyBtn.disabled = true;") + "payload", ctx);
+  const payload = vm.runInContext("(() => {" + between("      const now = snapshot(), w2", "      applyBtn.disabled = true;") + "return payload; })()", ctx);
   assert.deepEqual(JSON.parse(JSON.stringify(payload)), {engine_settings:{disk_free_gb:50,
     tailscale_hosts:"lab", tailscale_enabled:true, phone_https_bridge:false,
     limits:{max_open_prs:5}, parallel_streams:null, slot_refill:{enabled:false,min_active_streams:4}}});
@@ -119,16 +119,23 @@ function engineHarness(data = new Map(), reply = jsonRes(200, {ok:true})) {
     set id(id) { this.key = id; ids[id] = this; }
     get id() { return this.key; }
     set innerHTML(markup) {
-      for (const [, id] of markup.matchAll(/\bid="([^"]+)"/g)) new Control(id, this);
+      for (const [tag, id] of markup.matchAll(/<[^>]*\bid="([^"]+)"[^>]*>/g)) {
+        const el = new Control(id, this);
+        for (const [, k, v] of tag.matchAll(/\b(role|aria-checked|value)="([^"]*)"/g)) el.setAttribute(k, v);
+        el.disabled = /\bdisabled\b/.test(tag);
+      }
     }
     appendChild(el) { el.parentElement = this; this.children.push(el); }
     append(...els) { els.forEach(el => this.appendChild(el)); }
     replaceChildren() { this.children = []; }
     contains(el) { return !!el && (el === this || this.contains(el.parentElement)); }
     querySelectorAll(sel) {
-      return Object.values(ids).filter(el => this.contains(el) && sel.split(/,\s*/).includes("#" + el.id));
+      const selectors = sel.split(/,\s*/);
+      return Object.values(ids).filter(el => this.contains(el) && (selectors.includes("#" + el.id) ||
+        (selectors.includes("#fwxLimitsGroup input") && el.parentElement?.id === "fwxLimitsGroup")));
     }
-    matches() { return false; }
+    matches(sel) { return sel === '[role="switch"]' && this.role === "switch"; }
+    focus() { document.activeElement = this; }
     setAttribute(k, v) { this[k] = v; }
     getAttribute(k) { return this[k]; }
     removeAttribute(k) { delete this[k]; }
@@ -146,10 +153,11 @@ function engineHarness(data = new Map(), reply = jsonRes(200, {ok:true})) {
   document.getElementById = $;
   const host = new Control("settingsTailscaleHostsInput", page);
   const disk = new Control("settingsDiskGateInput", page);
+  for (const id of ["settingsTailscaleToggle", "settingsPhoneBridgeToggle"]) new Control(id, page).role = "switch";
   new Control("fwW4SafetyCols", document);
   const localStorage = {getItem:key => data.get(key), setItem:(key,value) => data.set(key,value)};
-  const window = {localStorage}, state = {proEnv:{gates:{},tailscale:{hosts:""}}};
-  const ctx = vm.createContext({document, $, state, window, localStorage, Event, CustomEvent, setTimeout, clearTimeout,
+  const window = {localStorage}, state = {};
+  const ctx = vm.createContext({TextEncoder, document, $, state, window, localStorage, Event, CustomEvent, setTimeout, clearTimeout,
     PRO_ENV_STORAGE_KEY:"env", PRO_HOOK_DEFS:[], PRO_COMPUTE_FLEET_DEFS:[], safe:fn=>fn(),
     fetch:async (_, opts) => {
       if (opts.method !== "POST") return pending.promise;
@@ -158,10 +166,10 @@ function engineHarness(data = new Map(), reply = jsonRes(200, {ok:true})) {
     }});
   vm.runInContext(between("  function createDefaultProEnv()", "  function normalizeAgentCount") +
     between("  function countActiveProHooks", "  function buildGranularHooksHtml") +
-    between("  function renderProEnvSettings()", "  function validateCoreEndpoint") +
+    between("  function renderProEnvSettings(", "  function validateCoreEndpoint") +
     between("  function renderLiveTailscaleStatus", "  async function fetchLiveTailscaleStatus") +
-    between('    if ($("settingsTailscaleHostsInput")) {', '    if ($("settingsPhoneBridgeToggle")) {') +
-    "loadProEnv(); renderProEnvSettings();", ctx);
+    between("    const syncSettingsGateToOb =", '    if ($("uthOpenCoreBtn")) {') +
+    "state.proEnv = createDefaultProEnv(); loadProEnv(); renderProEnvSettings();", ctx);
   vm.runInContext("(() => {" + between("  const FWX_W2_DEMO =", "  function initTokenEconomics") +
     between("  function toast(", "  /* ---------- (3) Stage", html.indexOf("  const FWX_W2_DEMO =")) +
     between("  let rules = DEFAULT_RULES", "  /* ---------- (4) Orbis flowchart") +
@@ -174,11 +182,166 @@ function engineHarness(data = new Map(), reply = jsonRes(200, {ok:true})) {
   vm.runInContext(between('    rs.addEventListener("click", () => { const b = $("fwxEngineReset")', "    btns.append(rs, ap)") +
     between('    moveGroups();\n    document.addEventListener("fw:engine-dirty"', "\n  }\n  function moveGroups()") +
     between("  function moveGroups()", "  async function initPacing()"), ctx);
-  return {ap, rs, host, disk, posts, data, state, name:() => $("fwxRoutingList").children[0].children[0].children[0],
+  return {ap, rs, host, disk, posts, data, state, $, name:() => $("fwxRoutingList").children[0].children[0].children[0],
     render:() => ctx.renderProEnvSettings(),
     poll:() => ctx.renderLiveTailscaleStatus({available:true, self_dns_name:"pc.tail.ts.net."}),
     hydrate:async toggles => { pending.resolve(jsonRes(200, {toggles})); await flush(); }};
 }
+
+function serverEngine(disk = 10) {
+  return {engine_settings:{disk_free_gb:disk, tailscale_hosts:"server", tailscale_enabled:true, phone_https_bridge:false,
+    parallel_streams:6, slot_refill:{enabled:true, min_active_streams:3}, limits:{max_open_prs:7}}};
+}
+
+test("a late initial GET cannot roll back a completed disk Apply", async () => {
+  const h = engineHarness();
+  h.disk.edit("50");
+  h.ap.click();
+  await flush();
+  assert.equal(h.posts[0].engine_settings.disk_free_gb, 50);
+  await h.hydrate(serverEngine());
+  h.render();
+  assert.equal(h.disk.value, "50");
+  assert.equal(h.state.proEnv.gates.diskFreeGateGb, 50);
+  assert.equal(h.ap.disabled, true);
+});
+
+test("a pending routing edit leaves server hydration intact and Apply local", async () => {
+  const h = engineHarness();
+  h.name().edit("Private route");
+  await h.hydrate(serverEngine());
+  assert.equal(h.disk.value, "10");
+  assert.equal(h.host.value, "server");
+  assert.equal(h.$("fwxLimitPrs").value, "7");
+  assert.equal(h.$("fwxMinStreams").value, "3");
+  assert.equal(h.name().value, "Private route");
+  assert.equal(h.ap.disabled, false);
+  h.ap.click();
+  await flush();
+  assert.deepEqual(h.posts, []);
+  assert.equal(h.ap.disabled, true);
+  assert.equal(engineHarness(h.data).name().value, "Private route");
+  h.host.edit("new");
+  h.ap.click();
+  await flush();
+  assert.deepEqual(h.posts, [{engine_settings:{...serverEngine().engine_settings, tailscale_hosts:"new",
+    limits:{max_concurrent_agents:null, max_open_prs:7, max_backlog_items:null}}}]);
+});
+
+test("Reset restores Auto through disk change and the next routing Apply stays local", async () => {
+  const h = engineHarness();
+  await h.hydrate(serverEngine(null));
+  assert.equal(h.disk.value, "");
+  h.disk.edit("50");
+  h.disk.dispatchEvent(new Event("change", {bubbles:true}));
+  assert.equal(h.state.proEnv.gates.diskFreeGateGb, 50);
+  h.rs.click();
+  h.render();
+  assert.equal(h.disk.value, "");
+  assert.equal(h.state.proEnv.gates.diskFreeGateGb, "auto");
+  assert.equal(h.ap.disabled, true);
+  h.name().edit("Local only");
+  h.ap.click();
+  await flush();
+  assert.deepEqual(h.posts, []);
+  assert.equal(h.ap.disabled, true);
+});
+
+test("initial hydration preserves drafts and Reset restores the actual server preferences", async () => {
+  const h = engineHarness();
+  h.poll();
+  h.host.edit("");
+  h.disk.edit("50");
+  h.$("fwxMinStreams").edit("8");
+  await h.hydrate(serverEngine());
+  h.poll();
+  assert.equal(h.host.value, "");
+  assert.equal(h.disk.value, "50");
+  assert.equal(h.$("fwxMinStreams").value, "8");
+  assert.equal(h.$("fwxLimitStreams").value, "6");
+  assert.equal(h.ap.disabled, false);
+  h.rs.click();
+  assert.equal(h.disk.value, "10");
+  assert.equal(h.host.value, "server");
+  assert.equal(h.$("fwxMinStreams").value, "3");
+  assert.equal(h.ap.disabled, true);
+});
+
+test("a late GET cannot turn an invalid disk draft into a valid submission", async () => {
+  const h = engineHarness();
+  h.disk.reportValidity = () => +h.disk.value >= 5;
+  h.disk.edit("3");
+  await h.hydrate(serverEngine());
+  assert.equal(h.disk.value, "3");
+  h.ap.click();
+  await flush();
+  assert.deepEqual(h.posts, []);
+  h.rs.click();
+  assert.equal(h.disk.value, "10");
+});
+
+test("a GET during a rejected Apply still supplies the Reset baseline", async () => {
+  const reply = Promise.withResolvers(), h = engineHarness(new Map(), reply.promise);
+  h.disk.edit("50");
+  h.ap.click();
+  await h.hydrate(serverEngine());
+  reply.resolve(jsonRes(400, {error:{code:"invalid_request"}}));
+  await flush();
+  assert.equal(h.disk.value, "50");
+  assert.match(h.$("fwxEngineStatus").textContent, /Not applied/);
+  assert.equal(h.host.value, "server");
+  assert.equal(h.ap.disabled, false);
+  h.rs.click();
+  assert.equal(h.disk.value, "10");
+  assert.equal(h.ap.disabled, true);
+});
+
+test("a GET during a successful Apply leaves the submitted revision and newer draft intact", async () => {
+  const reply = Promise.withResolvers(), h = engineHarness(new Map(), reply.promise);
+  h.disk.edit("50");
+  h.ap.click();
+  h.disk.edit("60");
+  await h.hydrate(serverEngine());
+  reply.resolve(jsonRes(200, {ok:true}));
+  await flush();
+  assert.equal(h.disk.value, "60");
+  assert.equal(h.ap.disabled, false);
+  h.rs.click();
+  assert.equal(h.disk.value, "50");
+  assert.equal(h.ap.disabled, true);
+});
+
+test("a pending finite limit stays paired with its switch through hydration and Reset", async () => {
+  const h = engineHarness();
+  const limit = h.$("fwxLimitPrs"), unlimited = h.$("fwxLimitPrsUnl");
+  unlimited.click();
+  limit.edit("9");
+  await h.hydrate(serverEngine());
+  assert.equal(limit.value, "9");
+  assert.equal(limit.disabled, false);
+  assert.equal(h.disk.value, "10");
+  h.rs.click();
+  assert.equal(limit.value, "7");
+  assert.equal(unlimited.getAttribute("aria-checked"), "false");
+  assert.equal(h.ap.disabled, true);
+});
+
+test("Engine rejects oversized UTF-8 host lists without cutting off names", async () => {
+  const h = engineHarness();
+  const exact = "\u00e9".repeat(120);
+  for (const value of [exact + "a", "a".repeat(241)]) {
+    h.host.edit(value);
+    h.ap.click();
+    await flush();
+    assert.equal(h.posts.length, 0);
+    assert.equal(h.host.value, value);
+    assert.equal(h.ap.disabled, false);
+  }
+  h.host.edit(exact);
+  h.ap.click();
+  await flush();
+  assert.equal(h.posts[0].engine_settings.tailscale_hosts, exact);
+});
 
 test("Safety routing edits reset and apply locally, and survive daemon hydration on reload", async () => {
   const h = engineHarness();

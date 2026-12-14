@@ -273,6 +273,17 @@ pub trait ColabProcessRunner: Send + Sync {
         None
     }
 
+    /// The controller supplies the daily ceiling from its locked admission snapshot
+    /// on start only. Runners that can allocate must enforce it before spending.
+    /// Keep the seven allowlisted spec arguments independent of transport details.
+    fn run_with_daily_cap(
+        &self,
+        spec: &ColabCommandSpec,
+        _expected_daily_cap: Option<f64>,
+    ) -> Result<ColabCommandOutput, ColabError> {
+        self.run(spec)
+    }
+
     fn run(&self, spec: &ColabCommandSpec) -> Result<ColabCommandOutput, ColabError>;
 }
 

@@ -204,6 +204,14 @@ impl LocalColabController {
                     continue;
                 }
             };
+            // The warm server treats a key marker without a ledger as damage.
+            // Use metadata only. An uncertain marker lookup also blocks admission.
+            if budget.is_none()
+                && regular_exists_no_follow(&dir.join("api_key.txt")).unwrap_or(true)
+            {
+                any_corrupt = true;
+                continue;
+            }
             let last_result = match read_strict_json_object(&dir.join("last-result.json")) {
                 Ok(v) => v,
                 Err(_) => {
@@ -233,12 +241,21 @@ impl LocalColabController {
             if let Some((ref map, mtime)) = budget {
                 latest_mtime = latest_mtime.max(mtime);
                 budget_mtime = mtime;
+                if !map.keys().all(|key| {
+                    matches!(
+                        key.as_str(),
+                        "spent" | "active" | "daily_date" | "daily_spent"
+                    )
+                }) {
+                    any_corrupt = true;
+                    continue;
+                }
                 match map.get("spent").and_then(parse_nonneg_finite) {
                     Some(spent) => budget_spent = Some(spent),
                     None => profile_corrupt = true,
                 }
                 let parsed_daily_date = match map.get("daily_date") {
-                    None | Some(Value::Null) => None,
+                    None => None,
                     Some(Value::String(s)) => {
                         match chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d") {
                             Ok(d) if d <= today_utc => Some(d),
@@ -254,7 +271,7 @@ impl LocalColabController {
                     }
                 };
                 let parsed_daily_spent = match map.get("daily_spent") {
-                    None | Some(Value::Null) => None,
+                    None => None,
                     Some(v) => match parse_nonneg_finite(v) {
                         Some(n) => Some(n),
                         None => {
@@ -271,9 +288,9 @@ impl LocalColabController {
                     };
                 }
                 match map.get("active") {
-                    None | Some(Value::Null) => {}
+                    Some(Value::Null) => {}
                     Some(Value::Object(_)) => budget_active = true,
-                    Some(_) => profile_corrupt = true,
+                    _ => profile_corrupt = true,
                 }
             }
 

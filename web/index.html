@@ -24792,15 +24792,23 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
 
   function cleanTailnetHosts(value) {
-    return String(value || "").split(",").map(h => h.trim()).filter(h => h && !/(^|\.)example\.com\.?$/i.test(h)).join(", ").slice(0, 240);
+    return String(value || "").split(",").map(h => h.trim()).filter(h => h && !/(^|\.)example\.com\.?$/i.test(h)).join(", ");
   }
-  window.fwEngineEnv = { cleanTailnetHosts, restore(es) {
-    if (typeof es.tailscale_hosts !== "string") return;
-    const hosts = cleanTailnetHosts(es.tailscale_hosts);
-    state.proEnv.tailscale = { enabled: es.tailscale_enabled, hosts, phoneHttpsBridge: es.phone_https_bridge,
-      hostsCleared: !hosts && state.proEnv.tailscale.hostsCleared === true };
-    state.proEnv.gates.diskFreeGateGb = normalizeDiskFreeGate(es.disk_free_gb ?? "auto");
-    saveProEnv(); renderProEnvSettings();
+  window.fwEngineEnv = { cleanTailnetHosts, restore(es, accept = () => true) {
+    const tail = state.proEnv.tailscale, hosts = cleanTailnetHosts(es.tailscale_hosts), disk = $("settingsDiskGateInput");
+    if (typeof es.tailscale_hosts === "string" && accept({settingsTailscaleHostsInput: hosts})) {
+      tail.hosts = hosts; tail.hostsCleared = !hosts && tail.hostsCleared === true;
+      if ($("settingsTailscaleHostsInput")) $("settingsTailscaleHostsInput").value = hosts;
+    }
+    if (typeof es.tailscale_enabled === "boolean" && accept({settingsTailscaleToggle: es.tailscale_enabled})) tail.enabled = es.tailscale_enabled;
+    if (typeof es.phone_https_bridge === "boolean" && accept({settingsPhoneBridgeToggle: es.phone_https_bridge})) tail.phoneHttpsBridge = es.phone_https_bridge;
+    let preserveDisk = false;
+    if ("disk_free_gb" in es && disk) {
+      const gb = normalizeDiskFreeGate(es.disk_free_gb ?? "auto"), value = gb === "auto" ? "" : String(gb);
+      preserveDisk = !accept({settingsDiskGateInput: value});
+      if (!preserveDisk) { state.proEnv.gates.diskFreeGateGb = gb; disk.value = value; }
+    }
+    saveProEnv(); renderProEnvSettings(preserveDisk);
   } };
   function cloneProEnv(src) {
     const base = createDefaultProEnv();
@@ -24901,7 +24909,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     return val === "auto" ? "Auto" : val + "GB";
   }
 
-  function renderProEnvSettings() {
+  function renderProEnvSettings(preserveDisk = false) {
     const env = state.proEnv;
     if (!env) return;
 
@@ -24986,7 +24994,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     });
 
     if ($("settingsDiskGateTag")) $("settingsDiskGateTag").textContent = formatDiskFreeGateLabel(env.gates.diskFreeGateGb);
-    if ($("settingsDiskGateInput") && document.activeElement !== $("settingsDiskGateInput")) {
+    if (!preserveDisk && $("settingsDiskGateInput") && document.activeElement !== $("settingsDiskGateInput")) {
       if (env.gates.diskFreeGateGb === "auto") {
         $("settingsDiskGateInput").value = "";
         $("settingsDiskGateInput").placeholder = "Auto";
@@ -39470,7 +39478,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     });
     if ($("settingsDiskGateInput")) {
       $("settingsDiskGateInput").addEventListener("change", (e) => {
-        syncSettingsGateToOb("diskFreeGateGb", normalizeDiskFreeGate(e.target.value));
+        syncSettingsGateToOb("diskFreeGateGb", normalizeDiskFreeGate(e.target.value || "auto"));
       });
     }
     document.querySelectorAll("[data-env-disk]").forEach((btn) => {
@@ -48230,10 +48238,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const n = Number(String(value).trim());
     return Number.isInteger(n) && n >= 1 && n <= CFG.limitMax ? n : null;
   }
-  function setLimitUI(spec, value) {
-    const input = $(spec.id), sw = $(spec.id + "Unl");
-    if (!input || !sw) return;
-    const unlimited = value == null;
+  function setLimitUI(spec, value, accept) {
+    const input = $(spec.id), sw = $(spec.id + "Unl"), unlimited = value == null;
+    if (!input || !sw || !accept({[spec.id]: unlimited ? "" : String(value), [spec.id + "Unl"]: unlimited})) return;
     setSwitch(sw, unlimited);
     input.disabled = unlimited;
     input.value = unlimited ? "" : String(value);
@@ -48371,18 +48378,18 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
     return true;
   }
-  function applyEngineState(state) {
+  function applyEngineState(state, accept = () => true) {
     if (!state || typeof state !== "object") return;
     const limits = state.limits && typeof state.limits === "object" ? state.limits : {};
     LIMITS.forEach((spec) => {
       const v = spec.key === "parallel_streams" ? state.parallel_streams : limits[spec.key];
-      if (v === null || parsePositive(v) != null) setLimitUI(spec, v === null ? null : parsePositive(v));
+      if (v === null || parsePositive(v) != null) setLimitUI(spec, v === null ? null : parsePositive(v), accept);
     });
     const refill = state.slot_refill;
     if (refill && typeof refill === "object") {
-      if (typeof refill.enabled === "boolean" && $("fwxRefillToggle")) setSwitch($("fwxRefillToggle"), refill.enabled);
+      if (typeof refill.enabled === "boolean" && $("fwxRefillToggle") && accept({fwxRefillToggle: refill.enabled})) setSwitch($("fwxRefillToggle"), refill.enabled);
       const min = parsePositive(refill.min_active_streams);
-      if (min != null && $("fwxMinStreams")) $("fwxMinStreams").value = String(min);
+      if (min != null && $("fwxMinStreams") && accept({fwxMinStreams: String(min)})) $("fwxMinStreams").value = String(min);
     }
     const r = sanitizeRules(state.routing_rules);
     if (r) { rules = r; writeRulesHidden(); renderRules(); }
@@ -48484,16 +48491,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     writeRulesHidden();
     renderRules();
     applyEngineState(store.get(CFG.engineKey));
-    serverToggles().then((t) => {
-      if (!t) return;
-      const es = t.engine_settings && typeof t.engine_settings === "object" ? t.engine_settings : {};
-      if (window.fwUx5Engine?.dirty() || window.fwEngineEnv.hostEdited) return;
-      window.fwEngineEnv.restore(es);
-      const state = { limits: es.limits || t.limits };
-      if ("parallel_streams" in es) state.parallel_streams = es.parallel_streams;
-      if (es.slot_refill) state.slot_refill = es.slot_refill;
-      applyEngineState(state);
-      window.fwUx5Engine?.rebaseline();
+    serverToggles().then(async t => {
+      const engine = window.fwUx5Engine;
+      if (!t || engine?.saved || (engine?.saving && (await engine.saving).ok)) return;
+      const es = t.engine_settings;
+      if (es && typeof es === "object") window.fwEngineEnv.restore(es, engine?.accept);
+      applyEngineState({limits: es?.limits || t.limits, parallel_streams: es?.parallel_streams, slot_refill: es?.slot_refill}, engine?.accept);
+      engine?.hydrated();
     });
   }
 
@@ -49046,15 +49050,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       '<span class="fwx-apply-btns"><button class="keycap-btn" type="button" id="fwxEngineReset" disabled>Reset</button>' +
       '<button class="keycap-btn is-accent" type="button" id="fwxEngineApply" disabled>Apply Changes</button></span>';
     page.appendChild(bar);
-    const statusEl = $("fwxEngineStatus");
-    const applyBtn = $("fwxEngineApply");
-    const resetBtn = $("fwxEngineReset");
+    const statusEl = $("fwxEngineStatus"), applyBtn = $("fwxEngineApply"), resetBtn = $("fwxEngineReset");
     // TLS, safety switches and automation have their own save handlers.
     const SEL = "#settingsDiskGateInput, #settingsTailscaleToggle, #settingsTailscaleHostsInput, #settingsPhoneBridgeToggle, " +
       "#fwxLimitsGroup input, #fwxLimitsGroup [role=switch], #fwxRoutingJson";
-    function valueOf(el) {
-      return el.matches('[role="switch"]') ? el.getAttribute("aria-checked") === "true" : el.value;
-    }
+    const valueOf = el => el.matches('[role="switch"]') ? el.getAttribute("aria-checked") === "true" : el.value;
     // Keep references to the same controls when Safety reparents the routing editor.
     const controls = new Map(Array.from(document.querySelectorAll(SEL), el => ["#" + el.id, el]));
     const snapshot = () => Object.fromEntries(Array.from(controls, ([key, el]) => [key, valueOf(el)]));
@@ -49063,16 +49063,24 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     window.fwUx5Engine = {
       prefillHost(value) { baseline[hostKey] = value; },
       hostDirty: () => controls.get(hostKey)?.value !== baseline[hostKey],
-      dirty: () => dirtyKeys().length > 0,
-      rebaseline() { baseline = snapshot(); refresh(); }
+      get saving() { return applying; },
+      hydrated() { refresh(statusEl.dataset.tone === "bad" ? statusEl.textContent : "", "bad"); },
+      // Keep drafts, but make Reset target the server value. A limit and its Unlimited switch form one preference.
+      accept(values) {
+        let clean = true;
+        for (const [id, value] of Object.entries(values)) {
+          const key = "#" + id, el = controls.get(key);
+          if (el && (valueOf(el) !== baseline[key] || (key === hostKey && window.fwEngineEnv.hostEdited))) clean = false;
+          baseline[key] = value;
+        }
+        return clean;
+      }
     };
-    function dirtyKeys() {
-      return Array.from(controls.keys()).filter(k => valueOf(controls.get(k)) !== baseline[k]);
-    }
+    const dirtyKeys = () => Array.from(controls.keys()).filter(k => valueOf(controls.get(k)) !== baseline[k]);
     function refresh(note, tone) {
       const dirty = dirtyKeys();
       bar.dataset.dirty = dirty.length ? "1" : "0";
-      applyBtn.disabled = resetBtn.disabled = applying || !dirty.length;
+      applyBtn.disabled = resetBtn.disabled = !!applying || !dirty.length;
       if (note) { statusEl.textContent = note; statusEl.dataset.tone = tone || ""; }
       else { statusEl.dataset.tone = ""; statusEl.textContent = dirty.length ? (dirty.length + " unsaved change" + (dirty.length === 1 ? "" : "s")) : "No pending changes"; }
       try { document.dispatchEvent(new CustomEvent("fw:engine-dirty", { detail: { dirty: dirty.length, text: statusEl.textContent, tone: statusEl.dataset.tone || "" } })); } catch (err) { /* ignore */ }
@@ -49098,12 +49106,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         tailscale_hosts: window.fwEngineEnv.cleanTailnetHosts(now["#settingsTailscaleHostsInput"]), limits: w2.limits
       } };
       Object.assign(payload.engine_settings, w2.engine_settings);
+      if (new TextEncoder().encode(payload.engine_settings.tailscale_hosts).length > 240) return refresh("Shorten the Tailnet host list to 240 UTF-8 bytes or fewer.", "bad");
       applyBtn.disabled = true; resetBtn.disabled = true;
       statusEl.textContent = "Applying…"; statusEl.dataset.tone = "";
-      applying = true;
-      const r = await postToggles(payload);
+      applying = postToggles(payload);
+      const r = await applying;
       applying = false;
       if (!r.ok) { refresh("✗ Not applied: daemon rejected the change (" + r.error + "). Changes are still unsaved.", "bad"); toast("Engine settings not applied: " + r.error); return; }
+      window.fwUx5Engine.saved = true;
       store.set(KEYS.engine, payload.engine_settings);
       const current = snapshot(), changed = Object.keys(now).filter(k => current[k] !== now[k]);
       const saved = window.fwUxW2.onApplied(r, w2);
@@ -49130,9 +49140,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           el.dispatchEvent(new Event("input", { bubbles: true }));
           el.dispatchEvent(new Event("change", { bubbles: true }));
         });
-      } finally {
-        resetting = false;
-      }
+      } finally { resetting = false; }
       refresh("↺ Reverted to last applied settings", "ok");
     });
     refresh();

@@ -123,22 +123,38 @@ fn local_colab_start_positive_balance_cannot_replace_existing_spend() {
         always_active: None,
     })
     .unwrap();
-    // A ledger can appear after HTTP preflight but before locked admission.
+    // An empty profile is fresh until a marker appears, even after preflight.
     assert!(ctrl.check_start_budget(&ctrl.status().unwrap()).is_ok());
+    fs::write(profile.join("api_key.txt"), b"").unwrap();
+    assert_start_refused(&ctrl, ColabError::CuBudgetUnknown);
+
     let budget = profile.join("budget.json");
     for contents in [
-        r#"{"spent":1}"#,
-        r#"{"spent":1,"daily_date":"2020-01-01"}"#,
-        r#"{"spent":-1}"#,
+        r#"{"spent":1,"active":null}"#,
+        r#"{"spent":1,"active":null,"daily_date":"2020-01-01"}"#,
+        r#"{"spent":-1,"active":null}"#,
         "{broken",
     ] {
         fs::write(&budget, contents).unwrap();
         assert_start_refused(&ctrl, ColabError::CuBudgetUnknown);
     }
     let today = Utc::now().date_naive().to_string();
+    for damaged in [
+        json!({"spent":1,"daily_date":today,"daily_spent":1}),
+        json!({"spent":1,"active":false,"daily_date":today,"daily_spent":1}),
+        json!({"spent":1,"active":null,"daily_date":today,"daily_spent":1,"extra":0}),
+        json!({"spent":1,"active":null,"daily_date":null,"daily_spent":1}),
+        json!({"spent":1,"active":null,"daily_date":today,"daily_spent":null}),
+    ] {
+        fs::write(&budget, damaged.to_string()).unwrap();
+        let status = ctrl.status().unwrap();
+        assert_eq!(status.settled_cu, None);
+        assert_eq!(status.daily_settled_cu, None);
+        assert_start_refused(&ctrl, ColabError::CuBudgetUnknown);
+    }
     fs::write(
         &budget,
-        json!({"spent":150,"daily_date":today,"daily_spent":100}).to_string(),
+        json!({"spent":150,"active":null,"daily_date":today,"daily_spent":100}).to_string(),
     )
     .unwrap();
     assert_start_refused(
@@ -150,10 +166,32 @@ fn local_colab_start_positive_balance_cannot_replace_existing_spend() {
     );
     fs::write(
         &budget,
-        json!({"spent":150,"daily_date":today,"daily_spent":10}).to_string(),
+        json!({"spent":150,"active":null,"daily_date":today,"daily_spent":10}).to_string(),
     )
     .unwrap();
     assert!(ctrl.check_start_budget(&ctrl.status().unwrap()).is_ok());
+    // A healthy L4 ledger cannot mask damage on another tier.
+    let h100 = root.join("qwen4-colab-h100-warm");
+    fs::create_dir_all(&h100).unwrap();
+    fs::write(h100.join("api_key.txt"), b"").unwrap();
+    assert_start_refused(&ctrl, ColabError::CuBudgetUnknown);
+    let other_budget = h100.join("budget.json");
+    fs::write(
+        &other_budget,
+        json!({"spent":2,"daily_date":today,"daily_spent":2}).to_string(),
+    )
+    .unwrap();
+    assert_start_refused(&ctrl, ColabError::CuBudgetUnknown);
+    fs::write(
+        &other_budget,
+        json!({"spent":2,"active":null,"daily_date":today,"daily_spent":2}).to_string(),
+    )
+    .unwrap();
+    let repaired = ctrl.status().unwrap();
+    assert_eq!(repaired.settled_cu, Some(152.0));
+    assert_eq!(repaired.daily_settled_cu, Some(12.0));
+    assert!(ctrl.check_start_budget(&repaired).is_ok());
+
     let other = root.join("qwen4-colab-warm");
     fs::create_dir_all(&other).unwrap();
     fs::write(other.join("last-result.json"), "{broken").unwrap();
