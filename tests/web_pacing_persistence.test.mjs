@@ -153,3 +153,38 @@ test("a hydrate that started before a Hold save cannot overwrite the saved Hold 
   gates[gates.length - 1](); await save2;
   assert.equal(h2.adv.anthropic.pacing, "hold");
 });
+
+test("overlapping saves: a failing Burn after a confirmed Hold reverts to Hold, not the stale Auto", async () => {
+  const gates = {};
+  const h = harness({
+    fetchImpl: async (url, init) => {
+      const mode = JSON.parse(init.body).mode;
+      await new Promise((r) => { gates[mode] = r; });
+      return mode === "burn" ? resp(500, { error: { code: "config_write_failed" } }) : resp(200, {});
+    },
+  });
+  const c = h.cards.anthropic;
+  c.btns.forEach((b) => b.classList.toggle("is-active", b.dataset.value === "hold"));
+  const holdSave = h.ctx.saveAdv("anthropic", { pacing: "hold" }, c);
+  c.btns.forEach((b) => b.classList.toggle("is-active", b.dataset.value === "burn"));
+  const burnSave = h.ctx.saveAdv("anthropic", { pacing: "burn" }, c);
+  gates.hold(); await holdSave;
+  assert.equal(h.adv.anthropic.pacing, "hold");
+  assert.deepEqual(active(c), ["burn"], "older response does not touch the newer pending click");
+  gates.burn(); await burnSave;
+  assert.equal(h.adv.anthropic.pacing, "hold", "confirmed cache is Hold");
+  assert.deepEqual(active(c), ["hold"], "selector shows latest confirmed Hold, not stale Auto");
+  assert.match(c.flag.textContent, /config_write_failed/);
+});
+
+test("overlapping saves: an older response landing after a newer confirmed save cannot clobber it", async () => {
+  const gates = {};
+  const h = harness({ fetchImpl: async (url, init) => { const m = JSON.parse(init.body).mode; await new Promise((r) => { gates[m] = r; }); return resp(200, {}); } });
+  const c = h.cards.anthropic;
+  const holdSave = h.ctx.saveAdv("anthropic", { pacing: "hold" }, c);
+  const burnSave = h.ctx.saveAdv("anthropic", { pacing: "burn" }, c);
+  gates.burn(); await burnSave;
+  gates.hold(); await holdSave;
+  assert.equal(h.adv.anthropic.pacing, "burn");
+  assert.deepEqual(active(c), ["burn"]);
+});

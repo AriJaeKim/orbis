@@ -48825,6 +48825,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       b.classList.toggle("is-active", on); b.setAttribute("aria-checked", String(on));
     });
   }
+  const pacingSeq = {}, pacingDone = {};
   let pacingEpoch = 0, pacingSaves = 0; /* a hydrate that overlaps a save is stale: it must not overwrite the save */
   async function hydratePacing() {
     if (FWX_DEMO || pacingSaves) return;
@@ -48848,18 +48849,20 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const flag = card && card.querySelector("[data-fwx-saved]");
     const say = (t) => { if (flag) flag.textContent = t; };
     if (Object.prototype.hasOwnProperty.call(patch, "pacing")) {
-      const prev = provAdv(id).pacing;
+      /* Per-provider sequence: only the newest save may reconcile the selector, and a response older than an
+         already-confirmed save never overwrites the confirmed cache. A failure reverts to the latest confirmed mode. */
+      const seq = pacingSeq[id] = (pacingSeq[id] || 0) + 1;
       say("Saving pacing…");
       pacingSaves++; pacingEpoch++;
       const r = await postPacing(id, patch.pacing).finally(() => { pacingSaves--; pacingEpoch++; });
-      if (r.ok) {
+      if (r.ok && seq > (pacingDone[id] || 0)) {
+        pacingDone[id] = seq;
         adv[id] = Object.assign(provAdv(id), { pacing: patch.pacing });
         store.set(KEYS.adv, adv);
-        say("✓ Pacing saved to daemon " + clock());
-      } else {
-        if (card) showPacing(card, prev);
-        say("⚠ " + r.msg);
       }
+      if (r.ok) say("✓ Pacing saved to daemon " + clock());
+      else say("⚠ " + r.msg);
+      if (card && seq === pacingSeq[id]) showPacing(card, provAdv(id).pacing);
       return;
     }
     adv[id] = Object.assign(provAdv(id), patch);
