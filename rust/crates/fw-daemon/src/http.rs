@@ -9535,6 +9535,15 @@ mod tests {
         for key in ["queue", "target"] {
             assert_eq!(p[key], row[key]);
         }
+        assert_eq!(send("PATCH", item, &hdr, json!({"assigned_providers":["Claude","agy"]})).status, 200);
+        let saved = body(&send("GET", "/api/projects", &hdr, Value::Null));
+        assert_eq!(saved["projects"][0]["providers"], json!(["claude","gemini"]));
+        assert_eq!(send("PATCH", item, &hdr, json!({"providers":["codex",null]})).status, 400);
+        let saved = body(&send("GET", "/api/projects", &hdr, Value::Null));
+        assert_eq!(saved["projects"][0]["providers"], json!(["claude","gemini"]));
+        assert_eq!(send("PATCH", item, &hdr, json!({"target":null})).status, 200);
+        let saved = body(&send("GET", "/api/projects", &hdr, Value::Null));
+        assert!(saved["projects"][0].get("providers").is_none());
         assert_eq!(send("DELETE", item, &hdr, Value::Null).status, 200);
         assert_eq!(send("GET", item, &hdr, Value::Null).status, 404);
     }
