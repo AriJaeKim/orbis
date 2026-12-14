@@ -224,6 +224,7 @@ impl ScheduleService {
         &self,
         runs: Vec<DueScheduleRun>,
         now_ms: i64,
+        started: std::time::Instant,
         mut report: ScheduleTickReport,
     ) -> ScheduleTickReport {
         let _keep_awake_guard = if runs.is_empty() {
@@ -308,6 +309,17 @@ impl ScheduleService {
                         return Err("core_evidence_missing".into());
                     }
                     return Ok(reply);
+                }
+                // Earlier runs and claim I/O can consume the remaining busy
+                // window after the tick's initial reconciliation.
+                if effective_mode == ExecutionMode::Console
+                    && let Some(since) = self.lock_retries().busy_since.get(&run.occurrence_id)
+                    && now_ms
+                        .saturating_add(started.elapsed().as_millis() as i64)
+                        .saturating_sub(*since)
+                        >= crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as i64
+                {
+                    return Err("timed out waiting for console admission".into());
                 }
                 self.dispatcher.dispatch(run)
             }));

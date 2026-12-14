@@ -71999,7 +71999,6 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       });
     });
   }
-
   function openScheduleAsThread(schedId, seed) {
     const sched = seed || allSchedules.find(s => s && String(s.id || s.schedule_id || s.name) === schedId);
     activeThreadId = window.__fwActiveChatThreadId = "schedule:" + schedId;
@@ -72012,6 +72011,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     const targetStream = (isDockedOrch && orchStream) ? orchStream : streamEl;
     if (!targetStream) return;
     const path = schedId && "/v1/schedules/" + encodeURIComponent(schedId);
+    targetStream._fwScheduleRun = sched?.run_history?.at(-1);
     targetStream.textContent = "Loading schedule…";
     const work = scheduleActivity(sched);
     if (work || window.__fwWorkingTurn) reattachWorkingTurn(targetStream, work);
@@ -72031,7 +72031,6 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     };
     return path ? fetchChatList(path).then(render, () => render()) : render();
   }
-
   function renderScheduleHistory(targetStream, sched, path) {
     const node = (tag, className = "", textContent = "") =>
       Object.assign(document.createElement(tag), { className, textContent });
@@ -72044,6 +72043,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       targetStream.appendChild(prompt);
     }
     const hist = Array.isArray(sched.run_history) ? sched.run_history : [];
+    targetStream._fwScheduleRun = hist.at(-1);
     if (!hist.length) {
       const note = node("div", "live-empty-note", "No runs recorded yet. Next scheduled run will appear here.");
       note.style.padding = "12px 4px";
@@ -73636,7 +73636,6 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     });
   }
   window.__fwRefreshSideChats = renderSideChatsBar;
-
   async function fetchSchedulesForChats(force) {
     const generation = ++scheduleGeneration;
     const reqEpoch = Number(window.__fwLivePollEpoch || 0);
@@ -73655,7 +73654,9 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       const current = allSchedules.find(s => s && "schedule:" + s.id === activeThreadId);
       if (current) {
         const stream = isDockedOrch && orchStream ? orchStream : streamEl;
-        if (Boolean(scheduleActivity(current)) !== Boolean(stream?.querySelector(".fw-remote-work")))
+        const last = current.run_history?.at(-1), shown = stream?._fwScheduleRun;
+        if (last?.occurrence_id !== shown?.occurrence_id || last?.status !== shown?.status ||
+            Boolean(scheduleActivity(current)) !== Boolean(stream?.querySelector(".fw-remote-work")))
           openScheduleAsThread(current.id, current);
       }
       if (activeFilter === "scheduled" && (!searchInput || !searchInput.value.trim())) {
@@ -73668,7 +73669,6 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       }
     } catch (_) {}
   }
-
   window.__fwRefreshChatThreadsList = () => {
     if (!searchInput || !searchInput.value.trim()) {
       renderThreadList(allThreads, false);

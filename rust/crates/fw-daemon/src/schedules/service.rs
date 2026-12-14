@@ -38,6 +38,7 @@ pub struct ScheduleService {
     ram_probe: Option<RamProbe>,
     last_deferred_reason: Mutex<Option<String>>,
     retries: Mutex<RetryState>,
+    worker_lock: Mutex<Option<std::fs::File>>,
 }
 
 /// Deferred Console admissions and one-shot CLI retries waiting for backoff.
@@ -85,6 +86,7 @@ impl ScheduleService {
             store,
             dispatcher,
             pending: Mutex::new(VecDeque::new()),
+            worker_lock: Mutex::new(None),
             wake: Condvar::new(),
             last_tick: Mutex::new(None),
             modular_choices: None,
@@ -268,10 +270,30 @@ impl ScheduleService {
             .saturating_add(self.lock_retries().waiting.len())
     }
 
+    // Acquire before creating any Pending record, including manual requests
+    // before the first tick. Keep ownership through busy waits and shutdown.
+    // Edit-only services never enqueue or tick, so they never take this lock.
+    fn ensure_worker(&self) -> Result<(), ScheduleError> {
+        let Some(path) = &self.store.path else {
+            return Ok(());
+        };
+        let mut guard = self.worker_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                crate::storage::ensure_dir_no_reparse(parent)?;
+            }
+            let lock = crate::storage::lock(&path.with_extension("worker.lock"))?
+                .ok_or_else(|| ScheduleError::Io("another scheduler owns this store".into()))?;
+            *guard = Some(lock);
+        }
+        Ok(())
+    }
+
     /// Record a manual run and queue it for the next tick. Never dispatches on
     /// the caller's thread. Fails with [`ScheduleError::Backlogged`] when the
     /// backlog is full, before anything is recorded.
     pub fn request_run(&self, id: &str, now_ms: i64) -> Result<ScheduleRecord, ScheduleError> {
+        self.ensure_worker()?;
         let mut pending = self.lock_pending();
         if pending
             .len()
@@ -528,7 +550,12 @@ impl ScheduleService {
     /// `loops-config.json` (when attached), then dispatch each run and record
     /// all occurrence outcomes in a single batched store write.
     pub fn tick(&self, now_ms: i64) -> ScheduleTickReport {
+        let started = std::time::Instant::now();
         let mut report = ScheduleTickReport::default();
+        if let Err(err) = self.ensure_worker() {
+            report.store_error = Some(format_error_outcome(&err));
+            return report;
+        }
         self.flush_pending_commits(&mut report);
         self.reconcile_pending(now_ms, &mut report);
         // Manual runs go first and bypass the RAM guard, but spend the tick's budget.
@@ -580,7 +607,7 @@ impl ScheduleService {
                 }
                 let before = report.deferred_busy;
                 let attempted = runs.len();
-                report = self.dispatch_runs(std::mem::take(&mut runs), now_ms, report);
+                report = self.dispatch_runs(std::mem::take(&mut runs), now_ms, started, report);
                 spent += attempted - (report.deferred_busy - before);
                 budget = self
                     .limits
@@ -616,13 +643,18 @@ impl ScheduleService {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
                 Some(SCHEDULE_DEFER_REASON_RAM.to_owned());
         }
-        self.dispatch_runs(runs, now_ms, report)
+        self.dispatch_runs(runs, now_ms, started, report)
     }
 
     /// Drain only already-queued pending runs (used during graceful shutdown so
     /// accepted manual runs are not dropped without firing new cadence slots).
     pub fn drain_pending(&self, now_ms: i64) -> ScheduleTickReport {
+        let started = std::time::Instant::now();
         let mut report = ScheduleTickReport::default();
+        if let Err(err) = self.ensure_worker() {
+            report.store_error = Some(format_error_outcome(&err));
+            return report;
+        }
         self.flush_pending_commits(&mut report);
         self.reconcile_pending(now_ms, &mut report);
         let mut runs: Vec<DueScheduleRun> = self.lock_pending().drain(..).collect();
@@ -634,7 +666,7 @@ impl ScheduleService {
         if retry_budget != Some(0) {
             runs.extend(self.take_ready_retries(now_ms, retry_budget, &mut report, &ram_blocked));
         }
-        self.dispatch_runs(runs, now_ms, report)
+        self.dispatch_runs(runs, now_ms, started, report)
     }
 
     /// Block until a manual run is queued, `stop` is set, or `timeout` passes.

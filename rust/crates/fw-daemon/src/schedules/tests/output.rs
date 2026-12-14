@@ -146,7 +146,12 @@ fn schedule_core_id_forces_direct_mode_for_local_only_core() {
     let (_, run) = store.run_now(&id, 2).unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let svc = ScheduleService::new(store, Box::new(Capture(seen.clone())));
-    let report = svc.dispatch_runs(vec![run], 3, ScheduleTickReport::default());
+    let report = svc.dispatch_runs(
+        vec![run],
+        3,
+        std::time::Instant::now(),
+        ScheduleTickReport::default(),
+    );
     assert_eq!(report.succeeded, 1);
     let captured = seen.lock().unwrap();
     assert_eq!(captured.len(), 1);
@@ -185,7 +190,12 @@ fn schedule_prior_claim_suppresses_replay_after_mode_switch_to_direct() {
     run.execution_mode = ExecutionMode::Direct;
     let calls = Arc::new(AtomicUsize::new(0));
     let svc = ScheduleService::new(store, Box::new(Count(calls.clone())));
-    let report = svc.dispatch_runs(vec![run], 4, ScheduleTickReport::default());
+    let report = svc.dispatch_runs(
+        vec![run],
+        4,
+        std::time::Instant::now(),
+        ScheduleTickReport::default(),
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert_eq!(report.succeeded, 0);
     let row = svc.store().get(&id).unwrap().unwrap();
@@ -230,6 +240,7 @@ fn direct_crash_after_acknowledgement() {
         ScheduleService::new(store, Box::new(Provider(dir))).dispatch_runs(
             vec![run],
             3,
+            std::time::Instant::now(),
             Default::default(),
         );
         panic!("provider never called");
@@ -294,7 +305,7 @@ fn durable_provider_errors_keep_claim() {
         let id = store.create(req, 1).unwrap().id;
         let (_, run) = store.run_now(&id, 2).unwrap();
         let svc = ScheduleService::new(store, Box::new(Provider(reason)));
-        let report = svc.dispatch_runs(vec![run], 3, Default::default());
+        let report = svc.dispatch_runs(vec![run], 3, std::time::Instant::now(), Default::default());
         assert_eq!((report.failed, report.retried), (1, 0));
         assert_eq!(
             svc.store().get(&id).unwrap().unwrap().run_history[0].status,
@@ -314,12 +325,7 @@ fn schedule_orphan_recovery_respects_live_claims_and_bypasses_ram_and_budget() {
     let dir = crate::storage::tests::temp_root("schedule-orphans");
     let path = dir.join(SCHEDULES_FILE_NAME);
     let store = ScheduleStore::open(&path).unwrap();
-    let req = serde_json::from_value(serde_json::json!({
-        "name":"console","prompt":"work","execution_mode":"console","provider":"codex",
-        "target_thread_id":"main-console","cadence":{"kind":"interval","interval_secs":3600}
-    }))
-    .unwrap();
-    let id = store.create(req, 1).unwrap().id;
+    let id = create_console(&store);
     let (_, first) = store.run_now(&id, 2).unwrap();
     let active = store.claim(&first, 2).unwrap().unwrap();
     let (_, second) = store.run_now(&id, 3).unwrap();
@@ -354,4 +360,71 @@ fn schedule_orphan_recovery_respects_live_claims_and_bypasses_ram_and_budget() {
     assert_eq!(after.run_count, before.run_count);
     assert_eq!(after.next_run_at_ms, before.next_run_at_ms);
     assert_eq!(after.last_outcome, row.last_outcome);
+}
+
+fn create_console(store: &ScheduleStore) -> String {
+    let req = serde_json::from_value(serde_json::json!({
+        "name":"console","prompt":"work","execution_mode":"console","provider":"codex",
+        "target_thread_id":"main-console","cadence":{"kind":"interval","interval_secs":3600}
+    }))
+    .unwrap();
+    store.create(req, 1).unwrap().id
+}
+
+#[test]
+fn schedule_worker_protects_unclaimed_and_busy_runs_until_owner_drops() {
+    struct Busy;
+    impl ScheduleDispatcher for Busy {
+        fn durable_claim(&self) -> bool {
+            true
+        }
+        fn dispatch(&self, _: &DueScheduleRun) -> Result<String, String> {
+            Err(CONSOLE_BUSY.into())
+        }
+    }
+    let path = crate::storage::tests::temp_root("schedule-worker-lock").join(SCHEDULES_FILE_NAME);
+    let store = ScheduleStore::open(&path).unwrap();
+    let id = create_console(&store);
+    let owner = ScheduleService::new(store, Box::new(Busy));
+    let peer = ScheduleService::new(
+        ScheduleStore::open(path).unwrap(),
+        Box::new(RecordOnlyDispatcher),
+    );
+    let queued = owner.request_run(&id, 2).unwrap();
+    assert!(peer.tick(3).store_error.is_some());
+    assert!(peer.request_run(&id, 3).is_err());
+    assert_eq!(owner.tick(4).deferred_busy, 1);
+    assert!(peer.drain_pending(5).store_error.is_some());
+    assert_eq!(peer.store().get(&id).unwrap().unwrap(), queued);
+    drop(owner);
+    assert_eq!(peer.tick(6).failed, 1);
+}
+
+#[test]
+fn schedule_busy_retry_expires_between_tick_and_dispatch() {
+    let store = ScheduleStore::in_memory();
+    let id = create_console(&store);
+    let (_, run) = store.run_now(&id, 2).unwrap();
+    let svc = ScheduleService::new(store, Box::new(RecordOnlyDispatcher));
+    svc.lock_retries()
+        .busy_since
+        .insert(run.occurrence_id.clone(), 2);
+    let timeout = crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT;
+    let started = std::time::Instant::now() - std::time::Duration::from_secs(2);
+    let report = svc.dispatch_runs(
+        vec![run],
+        2 + timeout.as_millis() as i64 - 1000,
+        started,
+        Default::default(),
+    );
+    assert_eq!(
+        (report.failed, report.succeeded, report.deferred_busy),
+        (1, 0, 0)
+    );
+    let row = svc.store().get(&id).unwrap().unwrap();
+    assert!(
+        row.last_outcome
+            .unwrap()
+            .contains("timed out waiting for console admission")
+    );
 }

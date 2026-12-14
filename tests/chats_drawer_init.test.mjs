@@ -189,6 +189,31 @@ test("pending schedule opens in Chats before detail arrives, then reconciles the
   assert.match(get(".orch-schedule-run").textContent, /Done/);
 });
 
+test("schedule polls refresh completed runs by occurrence and status only when changed", async t => {
+  const { get, schedule, pending, calls } = await navigation(t);
+  const path = "/v1/schedules/night%2F1";
+  const poll = async () => { get('[data-chat-filter="scheduled"]').click(); await tick(); };
+  const finish = async () => {
+    pending.get(path)(response(200, { schedule }));
+    pending.delete(path);
+    await tick();
+  };
+  schedule.run_history = [{ occurrence_id: "1", status: "succeeded", output: "First" }];
+  await poll();
+  get('[data-chat-is-sched="1"]').click();
+  await finish();
+  for (const [occurrence_id, status, output] of [["2", "succeeded", "Second"], ["2", "failed", "Error"]]) {
+    schedule.run_history = [{ occurrence_id, status, output }];
+    await poll();
+    assert.ok(pending.has(path));
+    await finish();
+    assert.ok(get(".orch-schedule-run").textContent.includes(output));
+    await poll();
+    assert.equal(pending.has(path), false);
+  }
+  assert.equal(calls.filter(c => c.pathname === path).length, 3);
+});
+
 test("hold queues the schedule once, consumes release, and leaves the next tap usable", async t => {
   const { get, w, calls, notices, pending } = await navigation(t);
   get('[data-chat-filter="scheduled"]').click();
