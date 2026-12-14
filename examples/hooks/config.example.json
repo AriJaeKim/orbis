@@ -50,6 +50,15 @@
       "enabled": false,
       "target_shell": "none"
     },
+    "prompt_cache_guard": {
+      "enabled": false,
+      "strict": false,
+      "on_error": "ask"
+    },
+    "surgical_read_guard": {
+      "enabled": false,
+      "on_error": "allow"
+    },
     "guard_commands": {
       "enabled": false,
       "on_error": "ask",
