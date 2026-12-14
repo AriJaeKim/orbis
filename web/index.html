@@ -17830,8 +17830,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <span class="tag mono" id="fwCoachLessonsTag">Lessons (—)</span>
             </div>
             <p class="section-sub" id="fwCoachSummary" style="margin-top:0;">Checking Coach Loop status…</p>
-            <button type="button" class="btn" id="fwCoachRunTick">Run Tick Now</button>
-            <span role="status" class="section-sub" id="fwCoachTickResult"></span>
+            <div style="display:flex;align-items:center;flex-wrap:wrap;gap:12px;">
+              <button type="button" class="mini-btn" id="fwCoachRunTick">Run Tick Now</button>
+              <span role="status" class="section-sub" id="fwCoachTickResult"></span>
+            </div>
             <div style="display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 12px;" id="fwCoachGatesRow">
               <span class="tag ok mono">eval_gate (#1263)</span>
               <span class="tag ok mono">secret_redactor (#1264)</span>
@@ -59570,7 +59572,8 @@ function subsCardPreview(item) {
           return reconnecting();
         }
         hasCounts = true;
-        const active = cl.enabled && cl.closed_loop && cl.tick_state === "active" && cl.last_outcome === "success";
+        const manual = cl.tick_source === "manual" || cl.tick_state === "manual";
+        const active = !manual && cl.enabled && cl.closed_loop && cl.tick_state === "active" && cl.last_outcome === "success";
         const state = cl.last_outcome === "off" ? "TICKER OFF"
           : cl.tick_state === "stale" ? "STALE"
           : cl.tick_state === "manual" ? "MANUAL REFRESH"
@@ -59592,8 +59595,14 @@ function subsCardPreview(item) {
           tag.className = "tag mono " + (active ? "ok" : "amber");
         }
         if (ltag) ltag.textContent = cl.lessons_enabled ? ("Lessons · " + liveText) : "Lessons Off";
-        if (summary) summary.textContent = (active ? "Automatic tick & refresh active" : "Automatic tick & refresh unconfirmed")
-          + " · Last tick: " + outcomeText
+        const automatic = active ? "Automatic tick & refresh active"
+          : cl.mode === "off" ? "Coach mode is off"
+          : cl.tick_enabled === false ? "Automatic ticks are disabled"
+          : cl.refresh_enabled === false ? "Automatic refresh is disabled"
+          : manual ? "No automatic intake recorded"
+          : "Automatic tick & refresh unconfirmed";
+        if (summary) summary.textContent = automatic
+          + (manual ? " · Manual refresh: " : " · Last tick: ") + outcomeText
           + (cl.last_success_at > 0 ? " · Last success: " + new Date(cl.last_success_at * COACH_MS_PER_SECOND).toLocaleString() : "");
         if (pendHdr) pendHdr.textContent = "Pending L2 Approvals (" + pendCount + ")";
         if (pendList) {
