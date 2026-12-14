@@ -124,6 +124,11 @@ fn persisted_delegate_and_summary_survive_restart() {
             chrono::Utc::now(),
         )
         .unwrap();
+    assert!(
+        !store
+            .all_delegates(|| false, |_| panic!("read after deadline"))
+            .unwrap()
+    );
     let sessions = Arc::new(SessionService::without_runner(store));
     let service = Arc::new(svc);
     service.start_cleanup(&f.base, &sessions, false).unwrap();
@@ -294,7 +299,12 @@ fn resumes_interrupted_quarantine_only_after_guard_and_verification_release() {
     let reservation = svc.reserve_verification("wt_gc").unwrap();
     assert_eq!(prune(&fresh, false).skipped_active, 1);
     drop(reservation);
-    assert_eq!(prune(&fresh, true).removed_count, 0);
+    let preview = prune(&fresh, true);
+    assert_eq!(preview.removed_count, 0);
+    assert_eq!(
+        preview.candidates,
+        [hidden.file_name().unwrap().to_str().unwrap()]
+    );
     assert!(hidden.join("README.md").exists());
     assert_eq!(prune(&fresh, false).removed_count, 1);
     assert!(!hidden.exists());
@@ -324,8 +334,12 @@ fn recovery_honors_shared_state_and_claims_on_both_paths() {
         crate::threads::ThreadStore::open(&f.base).unwrap(),
     ));
     let shared = Arc::new(svc);
+    let summary = f.base.join(SUMMARY);
+    fs::write(&summary, b"primary").unwrap();
     shared.start_cleanup(&f.base, &sessions, true).unwrap();
     assert_eq!(prune(&shared, false).skipped_active, 1);
+    assert!(prune(&shared, true).candidates.is_empty());
+    assert_eq!(fs::read(&summary).unwrap(), b"primary");
     let local = Arc::new(WorktreeService::new(&f.worktree_root, &f.repo).unwrap());
     local.start_cleanup(&f.base, &sessions, false).unwrap();
     for path in [&hidden, &original] {
@@ -504,6 +518,8 @@ fn cleanup_requires_checkout_to_point_back_to_exact_registration() {
         format!("gitdir: {}\n", f.repo.join(".git").display()),
     )
     .unwrap();
+    assert!(svc.remove("wt_gc", false).is_err());
+    assert!(svc.remove("wt_gc", true).is_err());
     assert!(prune(&svc, true).candidates.is_empty());
     assert_eq!(prune(&svc, false).removed_count, 0);
     assert!(path.join("README.md").is_file());
@@ -554,6 +570,7 @@ fn recovery_preserves_all_files_on_added_or_changed_content_even_after_grace() {
         let (_f, svc, _) = fixture();
         let hidden = interrupt(&svc);
         fs::write(hidden.join(name), b"new content\n").unwrap();
+        assert!(prune(&svc, true).candidates.is_empty());
         assert_eq!(prune(&svc, false).removed_count, 0);
         assert_eq!(fs::read(hidden.join(name)).unwrap(), b"new content\n");
         assert!(hidden.join(".git").is_file());
@@ -627,4 +644,50 @@ fn competing_rename_is_denied_or_rolled_back_without_deleting_replacement() {
         assert!(away.join("README.md").exists());
         assert_eq!(fs::read(target.join("keep")).unwrap(), b"replacement");
     }
+}
+
+#[test]
+fn manual_removal_rejects_dangling_admin_markers() {
+    let (f, svc, target) = fixture();
+    let admin = f.repo.join(".git").join("worktrees").join("wt_gc");
+    for marker in ["modules", "locked", "index.lock"] {
+        let _link = RedirectGuard::new(admin.join(marker), &f.base.join("missing"));
+        assert!(
+            matches!(check_admin_markers(&admin), Err(WorktreeError::Conflict(_))),
+            "{marker}"
+        );
+        // Git itself can reject an unreadable lock during ownership resolution.
+        assert!(svc.remove("wt_gc", true).is_err(), "{marker}");
+        assert!(target.join("README.md").is_file());
+    }
+}
+
+#[test]
+fn replacement_checkout_blocks_recovery_and_unregistration() {
+    let (f, svc, original) = fixture();
+    let hidden = interrupt(&svc);
+    fs::create_dir(&original).unwrap();
+    fs::copy(hidden.join(".git"), original.join(".git")).unwrap();
+    fs::copy(hidden.join("README.md"), original.join("README.md")).unwrap();
+    let record = Record::read(&f.repo.join(".git/worktrees/wt_gc")).unwrap();
+    assert!(resume_quarantine(svc.worktree_root(), &record).is_err());
+    assert!(original.join("README.md").is_file());
+    assert!(hidden.join("README.md").is_file());
+    assert!(run_test_git(&f.repo, &["worktree", "list"]).contains("wt_gc"));
+}
+
+#[cfg(windows)]
+#[test]
+fn cleanup_preserves_file_held_for_writing() {
+    let (_f, svc, original) = fixture();
+    let path = original.join("README.md");
+    let _writer = fs::File::options().write(true).open(&path).unwrap();
+    assert_eq!(prune(&svc, false).removed_count, 0);
+    let hidden = fs::read_dir(svc.worktree_root())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(hidden.join("README.md").is_file());
 }

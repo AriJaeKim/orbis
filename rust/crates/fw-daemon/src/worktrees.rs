@@ -8,9 +8,8 @@
 //! - Worktrees may only be created, inspected via [`WorktreeService`], or removed as direct
 //!   children of a validated, canonicalized, non-redirected `worktree_root` directory that is
 //!   never a forbidden system directory or overlapping the source repository.
-//! - Manual teardown uses `git worktree remove` after verifying direct-child containment,
-//!   symlink/reparse absence, and linked-worktree membership. Cleanup quarantines idle
-//!   children under the same root and unregisters only the selected checkout.
+//! - Manual and automatic teardown quarantine linked worktrees after verifying
+//!   containment and registration. Only the selected Git admin entry is retired.
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
@@ -59,7 +58,7 @@ const MAX_LIST_BYTES: usize = 4096 * 1024;
 const MAX_STDERR_BYTES: usize = 16 * 1024;
 /// Byte cap on single-path `git rev-parse` output (toplevel, git dirs).
 const MAX_REV_PARSE_PATH_BYTES: usize = 4096;
-/// Byte cap on stdout of mutating commands (`worktree add`, `reset`, `worktree remove`).
+/// Byte cap on stdout of mutating commands (`worktree add`, `reset`).
 const MAX_COMMAND_STDOUT_BYTES: usize = 16 * 1024;
 /// Byte cap on ignored-file inventory before a non-force removal fails closed.
 const MAX_IGNORED_INVENTORY_BYTES: usize = 256 * 1024;

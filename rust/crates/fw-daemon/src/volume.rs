@@ -65,7 +65,7 @@ pub(crate) fn rename_directory(file: &File, destination: &Path) -> io::Result<()
     Ok(())
 }
 
-pub(crate) fn remove_empty_directory(file: &File) -> io::Result<()> {
+pub(crate) fn mark_for_deletion(file: &File) -> io::Result<()> {
     let info = FILE_DISPOSITION_INFO { DeleteFile: true };
     // SAFETY: file owns the handle, and info is a live initialized disposition
     // structure of the exact size supplied for this synchronous call.

@@ -264,7 +264,7 @@ impl WorktreeService {
         )
     }
 
-    /// Safely tear down `<worktree_root>/<worktree_id>` via `git worktree remove`.
+    /// Quarantine the selected checkout and retire only its verified Git registration.
     pub fn remove(&self, worktree_id: &str, force: bool) -> Result<WorktreeRemoval, WorktreeError> {
         validate_worktree_id(worktree_id)?;
         let canonical_root = validate_worktree_root(&self.worktree_root)?;

@@ -70,8 +70,8 @@ impl Cleanup {
 }
 #[path = "cleanup_guard.rs"]
 mod guard;
-pub(super) use guard::local;
 use guard::*;
+pub(super) use guard::{local, verify_backlink, verify_registration};
 
 thread_local! {static END: std::cell::Cell<Option<Instant>> = const {std::cell::Cell::new(None)};}
 pub(crate) fn running() -> bool {
@@ -200,13 +200,16 @@ impl WorktreeService {
             }
             // The cursor mutex covers both fresh and interrupted deletions.
             if id.starts_with(QUARANTINE_PREFIX) {
-                if !req.dry_run {
-                    match self.recover(&root, &id, ttl) {
-                        Ok(true) => result.removed_count += 1,
-                        Ok(false) => {}
-                        Err(WorktreeError::Conflict(_)) => result.skipped_active += 1,
-                        Err(_) => result.skipped_unknown += 1,
+                match self.recover(&root, &id, ttl, req.dry_run) {
+                    Ok(true) => {
+                        result.candidates.push(id);
+                        if !req.dry_run {
+                            result.removed_count += 1;
+                        }
                     }
+                    Ok(false) => {}
+                    Err(WorktreeError::Conflict(_)) => result.skipped_active += 1,
+                    Err(_) => result.skipped_unknown += 1,
                 }
                 continue;
             }
@@ -222,7 +225,7 @@ impl WorktreeService {
             }
         }
         result.last_run_ms = chrono::Utc::now().timestamp_millis();
-        if let Some(rt) = c.runtime.get() {
+        if let Some(rt) = c.runtime.get().filter(|rt| !rt.shared) {
             storage::atomic(
                 &rt.dir.join(SUMMARY),
                 &serde_json::to_vec(&result).map_err(io::Error::other)?,
@@ -232,7 +235,13 @@ impl WorktreeService {
         *c.last.lock().map_err(|_| conflict())? = Some(result.clone());
         Ok(result)
     }
-    fn recover(&self, root: &Path, name: &str, ttl: Duration) -> Result<bool, WorktreeError> {
+    fn recover(
+        &self,
+        root: &Path,
+        name: &str,
+        ttl: Duration,
+        dry_run: bool,
+    ) -> Result<bool, WorktreeError> {
         if self.cleanup.runtime.get().is_some_and(|rt| rt.shared) {
             return Err(conflict());
         }
@@ -285,23 +294,20 @@ impl WorktreeService {
                         .try_acquire_lease(&hidden)
                         .ok_or_else(conflict)?;
                     verify_worktree_absent(original, id)?;
-                    let gitdir = storage::read(&admin.join("gitdir"), MAX_REV_PARSE_PATH_BYTES)?;
-                    let pointer = std::str::from_utf8(&gitdir).map_err(|_| conflict())?.trim();
                     let pin = record.pin_hidden()?;
-                    if key(&path_for_git(&admin).join(pointer)).ok_or_else(conflict)?
-                        != key(&original.join(".git")).ok_or_else(conflict)?
-                        || !idle(&admin, ttl, 0, &mut { MAX_REMOVE_WALK_ENTRIES })
+                    if !idle(&admin, ttl, 0, &mut { MAX_REMOVE_WALK_ENTRIES })
                         || !idle(&hidden, ttl, 0, &mut { MAX_REMOVE_WALK_ENTRIES })
                     {
                         return Err(conflict());
                     }
-                    drop(pin); // finish reopens and checks the same identity before deletion.
-                    let mut drivers = BTreeSet::new();
-                    collect_filter_drivers(git_command(repo), &mut drivers, timeout)?;
+                    drop(pin);
                     self.while_idle(&[original, &hidden], || remaining(ttl))?;
-                    let _mutation = diff::DiffCacheMutation::begin(&self.diff_cache);
-                    resume_quarantine(root, &record)?;
-                    unregister(repo, original, id, &drivers, timeout)?;
+                    if dry_run {
+                        record.preflight()?;
+                    } else {
+                        let _mutation = diff::DiffCacheMutation::begin(&self.diff_cache);
+                        resume_quarantine(root, &record)?;
+                    }
                     Ok(true)
                 });
             }
@@ -359,10 +365,7 @@ impl WorktreeService {
                 let timeout = self.git_timeout();
                 let dir = resolve_registered_worktree_git_dir(repo, &target, timeout)?;
                 verify_registration(&target, &dir)?;
-                if !idle(&dir, ttl, 0, &mut { MAX_REMOVE_WALK_ENTRIES })
-                    || dir.join("locked").try_exists()?
-                    || dir.join("index.lock").try_exists()?
-                {
+                if !idle(&dir, ttl, 0, &mut { MAX_REMOVE_WALK_ENTRIES }) {
                     return Err(conflict());
                 }
                 collect_filter_drivers(removal_command(&dir, &target), &mut drivers, timeout)?;
@@ -370,7 +373,8 @@ impl WorktreeService {
                 let inventory = inventory(&target)?;
                 let head = git(&["rev-parse", "HEAD"])?;
                 check_removal_index(&dir, &target, &drivers, timeout)?;
-                if dir.join("modules").try_exists()? || target.join(".gitmodules").try_exists()? {
+                check_admin_markers(&dir)?;
+                if entry_present(&target.join(".gitmodules"))? {
                     return Err(conflict());
                 }
                 if !git(&[
@@ -431,7 +435,6 @@ impl WorktreeService {
                 // but let unrelated sessions use the store during the file walk.
                 if let Some((record, _guard)) = pending {
                     resume_quarantine(root, &record)?;
-                    unregister(repo, &target, id, &drivers, self.git_timeout())?;
                 }
                 s.removed_count += 1;
             }
@@ -454,16 +457,18 @@ impl WorktreeService {
             .map(|s| s.try_lock().map_err(|_| conflict()))
             .transpose()?;
         if let Some(store) = guard.as_ref()
-            && store
-                .list_delegates()
+            && !store
+                .all_delegates(
+                    || remaining(Duration::from_secs(1)).is_ok(),
+                    |d| {
+                        d.state.is_terminal()
+                            || !d
+                                .worktree
+                                .as_deref()
+                                .is_some_and(|w| targets.iter().any(|target| overlaps(target, w)))
+                    },
+                )
                 .map_err(|_| conflict())?
-                .iter()
-                .any(|d| {
-                    !d.state.is_terminal()
-                        && d.worktree
-                            .as_deref()
-                            .is_some_and(|w| targets.iter().any(|target| overlaps(target, w)))
-                })
         {
             return Err(conflict());
         }

@@ -38,7 +38,29 @@ pub(super) fn overlaps(target: &Path, raw: &str) -> bool {
             .is_some_and(|id| id.eq_ignore_ascii_case(raw))
 }
 
-pub(super) fn verify_registration(target: &Path, admin: &Path) -> Result<(), WorktreeError> {
+pub(in crate::worktrees) fn verify_backlink(
+    target: &Path,
+    admin: &Path,
+) -> Result<(), WorktreeError> {
+    let bytes = storage::read(&admin.join("gitdir"), MAX_REV_PARSE_PATH_BYTES)?;
+    let pointer = std::str::from_utf8(&bytes)
+        .map_err(|_| conflict())?
+        .trim_end_matches(['\r', '\n']);
+    if pointer.is_empty()
+        || pointer.contains(['\r', '\n', '\0'])
+        || key(&path_for_git(admin).join(pointer)).ok_or_else(conflict)?
+            != key(&target.join(".git")).ok_or_else(conflict)?
+    {
+        return Err(conflict());
+    }
+    Ok(())
+}
+
+pub(in crate::worktrees) fn verify_registration(
+    target: &Path,
+    admin: &Path,
+) -> Result<(), WorktreeError> {
+    verify_backlink(target, admin)?;
     let bytes = storage::read(&target.join(".git"), MAX_REV_PARSE_PATH_BYTES)?;
     let pointer = std::str::from_utf8(&bytes)
         .map_err(|_| conflict())?

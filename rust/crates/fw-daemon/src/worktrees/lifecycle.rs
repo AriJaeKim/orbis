@@ -390,7 +390,9 @@ fn create_worktree_locked(
 mod removal;
 #[cfg(test)]
 pub(super) use removal::SWAP_AT_RENAME;
-pub(super) use removal::{Directory, QuarantineGuard, RECORD, Record, inventory, unregister};
+pub(super) use removal::{
+    Directory, QuarantineGuard, RECORD, Record, check_admin_markers, entry_present, inventory,
+};
 pub(super) use removal::{
     QUARANTINE_PREFIX, quarantine, remove_worktree_with_options_and_timeout, resume_quarantine,
 };

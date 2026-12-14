@@ -17,8 +17,9 @@ fn component(name: &OsStr) -> io::Result<CString> {
     }
     CString::new(bytes).map_err(io::Error::other)
 }
-const DIRECTORY_FLAGS: libc::c_int =
-    libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+const CHILD_FLAGS: libc::c_int =
+    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+const DIRECTORY_FLAGS: libc::c_int = libc::O_DIRECTORY | CHILD_FLAGS;
 
 pub(crate) fn probe(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -46,15 +47,21 @@ pub(crate) fn open_root(root: &Path) -> io::Result<File> {
 
 // Ancestors may legitimately cross onto the volume containing the managed root.
 pub(crate) fn open_ancestor(parent: &File, name: &OsStr) -> io::Result<File> {
+    open_child(parent, name, DIRECTORY_FLAGS)
+}
+
+pub(crate) fn open_regular(parent: &File, name: &OsStr) -> io::Result<File> {
+    let file = open_child(parent, name, CHILD_FLAGS)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("expected regular file"));
+    }
+    Ok(file)
+}
+
+fn open_child(parent: &File, name: &OsStr, flags: libc::c_int) -> io::Result<File> {
     let name = component(name)?;
     // SAFETY: both arguments live through openat; a successful fd is newly owned.
-    let fd = unsafe {
-        libc::openat(
-            parent.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_RDONLY | DIRECTORY_FLAGS,
-        )
-    };
+    let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -103,7 +110,13 @@ pub(crate) fn open(parent: &File, name: &OsStr) -> io::Result<File> {
     Ok(child)
 }
 
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+pub(crate) fn rename_exclusive(_: &File, _: &OsStr, _: &OsStr) -> io::Result<()> {
+    Err(io::Error::other("exclusive rename unsupported"))
+}
+
 // Never overwrite a replacement, including when rolling a raced rename back.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 pub(crate) fn rename_exclusive(parent: &File, from: &OsStr, to: &OsStr) -> io::Result<()> {
     let from = component(from)?;
     let to = component(to)?;
@@ -117,25 +130,47 @@ pub(crate) fn rename_exclusive(parent: &File, from: &OsStr, to: &OsStr) -> io::R
     // SAFETY: same live parent descriptor and NUL-terminated components as above.
     let result =
         unsafe { libc::renameatx_np(fd, from.as_ptr(), fd, to.as_ptr(), libc::RENAME_EXCL) };
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
-    let result = {
-        let _ = (fd, from, to);
-        -1
-    };
     if result != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
 }
 
-pub(crate) fn unlink(parent: &File, name: &OsStr, dir: bool) -> io::Result<()> {
+pub(crate) fn unlink(parent: &File, name: &OsStr, pinned: &File) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
     let name = component(name)?;
+    let meta = pinned.metadata()?;
+    let dir = meta.is_dir();
+    // unlinkat takes a name. Recheck it relative to the same parent immediately
+    // before unlinking, including after a long hash or recursive walk.
+    let current = stat_child(parent, &name)?;
+    if current.st_dev as u64 != meta.dev() || current.st_ino as u64 != meta.ino() {
+        return Err(io::Error::other("quarantine entry replaced"));
+    }
     let flags = if dir { libc::AT_REMOVEDIR } else { 0 };
     // SAFETY: parent and the NUL-terminated child name remain live.
     if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), flags) } != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+fn stat_child(parent: &File, name: &CStr) -> io::Result<libc::stat> {
+    let mut stat = std::mem::MaybeUninit::uninit();
+    // SAFETY: both arguments live through fstatat, which initializes stat on success.
+    if unsafe {
+        libc::fstatat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fstatat succeeded.
+    Ok(unsafe { stat.assume_init() })
 }
 
 struct Stream(*mut libc::DIR);
@@ -171,21 +206,7 @@ pub(crate) fn visit<E: From<io::Error>>(
         if matches!(name.to_bytes(), b"." | b"..") {
             continue;
         }
-        let mut stat = std::mem::MaybeUninit::uninit();
-        // SAFETY: stat is initialized only on success; name belongs to stream.
-        if unsafe {
-            libc::fstatat(
-                dir.as_raw_fd(),
-                name.as_ptr(),
-                stat.as_mut_ptr(),
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        } != 0
-        {
-            return Err(io::Error::last_os_error().into());
-        }
-        // SAFETY: the successful fstatat initialized the entire result.
-        let kind = unsafe { stat.assume_init() }.st_mode & libc::S_IFMT;
+        let kind = stat_child(dir, name)?.st_mode & libc::S_IFMT;
         if !matches!(kind, libc::S_IFDIR | libc::S_IFREG) {
             return Err(io::Error::other("unsafe quarantine entry").into());
         }
@@ -200,4 +221,23 @@ fn worktree_walk_refuses_proc_mount() {
     assert!(open_ancestor(&root, OsStr::new("proc")).is_ok());
     assert!(open(&root, OsStr::new("proc")).is_err());
     assert!(same_mount(&root, &root).is_ok());
+}
+
+#[cfg(test)]
+#[test]
+fn worktree_unlink_rejects_name_swapped_after_open() {
+    let root = std::env::temp_dir().join(format!("orbis-unlink-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let parent = probe(&root).unwrap();
+    let name = OsStr::new("child");
+    let child = root.join(name);
+    std::fs::write(&child, "original").unwrap();
+    let pinned = open_regular(&parent, name).unwrap();
+    std::fs::rename(&child, root.join("old")).unwrap();
+    std::fs::write(&child, "replacement").unwrap();
+    assert!(unlink(&parent, name, &pinned).is_err());
+    assert_eq!(std::fs::read(&child).unwrap(), b"replacement");
+    unlink(&parent, OsStr::new("old"), &pinned).unwrap();
+    std::fs::remove_file(child).unwrap();
+    std::fs::remove_dir(root).unwrap();
 }
