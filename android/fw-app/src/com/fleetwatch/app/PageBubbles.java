@@ -163,7 +163,7 @@ final class PageBubbles {
                     : new NotificationChannel(channelId, "Orbis Pages", NotificationManager.IMPORTANCE_DEFAULT);
             parent.setAllowBubbles(true);
             manager.createNotificationChannel(parent);
-        } else if (!messages && "Fleet Watch pages".contentEquals(parent.getName())) {
+        } else if (!messages && parent.getName() != null && "Fleet Watch pages".contentEquals(parent.getName())) {
             NotificationChannel renamed = new NotificationChannel(channelId, "Orbis Pages", parent.getImportance());
             renamed.setAllowBubbles(parent.canBubble());
             manager.createNotificationChannel(renamed);

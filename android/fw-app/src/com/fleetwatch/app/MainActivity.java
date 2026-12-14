@@ -212,7 +212,7 @@ public final class MainActivity extends Activity {
         }
         if (savedInstanceState == null && isNotificationPreferencesIntent(getIntent())) {
             handleNotificationPreferencesIntent(getIntent());
-        } else {
+        } else if (savedInstanceState == null && !pendingFloatBubble && !pendingBubbleSettings) {
             requestNotificationsOnFirstLaunch();
         }
     }
@@ -247,7 +247,7 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             openOrRequestBubbleSettings();
         } else {
-            openAppNotificationSettings();
+            showSettingsDialog();
         }
     }
 
@@ -809,6 +809,9 @@ public final class MainActivity extends Activity {
         } else if (!startup || floatPending || settingsPending) {
             Toast.makeText(this, "Bubbles need notifications. You can enable them in Android settings.",
                     Toast.LENGTH_LONG).show();
+            if (settingsPending) {
+                openAppNotificationSettings();
+            }
         }
     }
 
