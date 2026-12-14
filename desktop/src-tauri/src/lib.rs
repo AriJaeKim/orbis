@@ -2,6 +2,7 @@
 
 pub mod contract;
 pub mod daemon_client;
+pub mod daemon_state;
 pub mod license_diag;
 pub mod providers;
 pub mod release_ipc;
@@ -15,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use contract::{DashboardSnapshot, DiagnosticsExport, LicenseStatus, ProviderConfig, ShellError, ShellErrorCode};
-use providers::{PacingMode, PacingOverrides, ProviderRegistryEnvelopeV1, ProvidersPacingView};
+use providers::{PacingMode, ProviderRegistryEnvelopeV1, ProvidersPacingView};
 use runner::{process_env, skill_dir};
 
 pub(crate) fn is_regular_non_reparse(meta: &Metadata) -> bool {
@@ -217,10 +218,35 @@ pub fn provider_registry() -> Result<ProviderRegistryEnvelopeV1, ShellError> {
     provider_registry_in(&skill, &env_is_set)
 }
 
-type OverrideMap = std::collections::BTreeMap<String, PacingMode>;
+/// Per-provider pacing modes plus whether they are the daemon's effective modes. When the daemon cannot be read the
+/// modes come from `config.json` and `verified` is false: a persisted `hold` toggle may still be enforced, so the
+/// window must not present these as authoritative.
+pub struct PersistedModes {
+    pub modes: std::collections::BTreeMap<String, PacingMode>,
+    pub verified: bool,
+}
 
-fn lock_overrides(state: &PacingOverrides) -> Result<std::sync::MutexGuard<'_, OverrideMap>, ShellError> {
-    state.0.lock().map_err(|_| ShellError::new(ShellErrorCode::Internal))
+/// The daemon's effective modes when it answers (verified), else `config.json` marked unverified.
+pub fn persisted_pacing_modes_in(skill: &Path) -> Result<PersistedModes, ShellError> {
+    match daemon_client::with_local_api_in(skill, daemon_state::effective_modes) {
+        Ok(modes) => Ok(PersistedModes { modes, verified: true }),
+        Err(_) => {
+            let modes = read_config(skill)?.map(|c| providers::modes_from_config(&c)).unwrap_or_default();
+            Ok(PersistedModes { modes, verified: false })
+        }
+    }
+}
+
+fn pacing_view_in(skill: &Path, env_is_set: &dyn Fn(&str) -> bool) -> Result<ProvidersPacingView, ShellError> {
+    let registry = provider_registry_in(skill, env_is_set)?;
+    let persisted = persisted_pacing_modes_in(skill)?;
+    let mut view = providers::pacing_view(registry, &persisted.modes);
+    view.effective_verified = persisted.verified;
+    Ok(view)
+}
+
+fn pacing_view_now() -> Result<ProvidersPacingView, ShellError> {
+    pacing_view_in(&skill_dir(&process_env)?, &env_is_set)
 }
 
 pub fn license_status_in(skill: &Path) -> Result<LicenseStatus, ShellError> {
@@ -539,24 +565,53 @@ async fn get_provider_config() -> Result<ProviderConfig, ShellError> {
 }
 
 #[tauri::command]
-async fn get_providers_pacing(state: tauri::State<'_, PacingOverrides>) -> Result<ProvidersPacingView, ShellError> {
-    let registry = blocking(provider_registry).await?;
-    let mut overrides = lock_overrides(&state)?;
-    overrides.retain(|id, _| registry.ok && registry.providers.contains_key(id));
-    Ok(providers::pacing_view(registry, &overrides))
+async fn get_providers_pacing() -> Result<ProvidersPacingView, ShellError> {
+    blocking(pacing_view_now).await
 }
 
-/// Session-only: the override lives in this window's memory and config.json is never written.
+/// Persisted: the mode is written through the daemon (`POST /v1/providers/pacing-mode`, the same route Web uses), and
+/// a refusal or an unreachable daemon is returned to the window instead of being kept as a window-local preview.
 #[tauri::command]
 async fn set_provider_pacing_mode(
-    state: tauri::State<'_, PacingOverrides>,
     provider_id: String,
     mode: PacingMode,
-) -> Result<ProvidersPacingView, ShellError> {
-    let registry = blocking(provider_registry).await?;
-    let mut overrides = lock_overrides(&state)?;
-    providers::apply_override(&registry, &mut overrides, &provider_id, mode)?;
-    Ok(providers::pacing_view(registry, &overrides))
+) -> Result<ProvidersPacingView, daemon_client::DaemonClientError> {
+    blocking_daemon(move |api| daemon_state::set_pacing_mode(api, &provider_id, mode)).await?;
+    Ok(blocking(pacing_view_now).await?)
+}
+
+#[tauri::command]
+async fn daemon_list_projects() -> Result<serde_json::Value, daemon_client::DaemonClientError> {
+    blocking_daemon(daemon_state::list_projects).await
+}
+
+#[tauri::command]
+async fn daemon_save_project(payload: serde_json::Value) -> Result<serde_json::Value, daemon_client::DaemonClientError> {
+    blocking_daemon(move |api| daemon_state::save_project(api, &payload)).await
+}
+
+#[tauri::command]
+async fn daemon_list_custom_providers() -> Result<serde_json::Value, daemon_client::DaemonClientError> {
+    blocking_daemon(daemon_state::list_custom_providers).await
+}
+
+#[tauri::command]
+async fn daemon_save_custom_provider(
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, daemon_client::DaemonClientError> {
+    blocking_daemon(move |api| daemon_state::save_custom_provider(api, &payload)).await
+}
+
+#[tauri::command]
+async fn daemon_get_balance() -> Result<serde_json::Value, daemon_client::DaemonClientError> {
+    blocking_daemon(daemon_state::get_balance).await
+}
+
+#[tauri::command]
+async fn daemon_put_balance_policy(
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, daemon_client::DaemonClientError> {
+    blocking_daemon(move |api| daemon_state::put_balance_policy(api, &payload)).await
 }
 
 #[tauri::command]
@@ -572,7 +627,6 @@ async fn export_diagnostics_bundle() -> Result<DiagnosticsExport, ShellError> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .manage(PacingOverrides::default())
         .invoke_handler(tauri::generate_handler![
             get_dashboard_snapshot,
             get_daemon_live_view,
@@ -594,6 +648,12 @@ pub fn run() {
             get_provider_config,
             get_providers_pacing,
             set_provider_pacing_mode,
+            daemon_list_projects,
+            daemon_save_project,
+            daemon_list_custom_providers,
+            daemon_save_custom_provider,
+            daemon_get_balance,
+            daemon_put_balance_policy,
             get_license_status,
             export_diagnostics_bundle,
             license_diag::get_license_details,
@@ -625,6 +685,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn pacing_view_marks_config_fallback_unverified_when_the_daemon_read_fails() {
+        let dir = temp_test_dir("pacing-unverified");
+        let cfg = r#"{"providers": {"openrouter": {"auth_mode": "api_key", "protocol": "openai",
+            "base_url": "https://openrouter.ai/api/v1", "api_key_env": "FW_TEST_OR_KEY"}},
+            "provider_pacing_modes": {"openrouter": "burn"}}"#;
+        std::fs::write(dir.join(runner::CONFIG_FILE), cfg).unwrap();
+        // No daemon record at all: config is the fallback, and it is flagged instead of passing as authoritative.
+        let view = pacing_view_in(&dir, &|_| true).unwrap();
+        assert!(!view.effective_verified);
+        assert_eq!(view.pacing[0].mode, PacingMode::Burn);
+        // A daemon record pointing at a dead port is the same failure.
+        write_local_api(&dir, daemon_client::test_support::unused_port(), "SECRETtokenVALUE0123456789abcdefghijklmnop");
+        assert!(!pacing_view_in(&dir, &|_| true).unwrap().effective_verified);
+        // When the daemon answers, its effective mode (hold wins over config burn) is shown and verified.
+        let body = r#"{"schema_version":1,"status":{"provider_pacing_modes":{"openrouter":"hold"}}}"#;
+        let (port, handle) = daemon_client::test_support::serve_once(http_reply("200 OK", body));
+        write_local_api(&dir, port, "SECRETtokenVALUE0123456789abcdefghijklmnop");
+        let view = pacing_view_in(&dir, &|_| true).unwrap();
+        handle.join().unwrap();
+        assert!(view.effective_verified);
+        assert_eq!(view.pacing[0].mode, PacingMode::Hold);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

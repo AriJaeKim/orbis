@@ -317,7 +317,8 @@ describe("browserDaemonTransport", () => {
     fetchMock
       .mockResolvedValueOnce(jsonResponse({ schema_version: 1, ok: true, service: "fw-daemon" }))
       .mockResolvedValueOnce(jsonResponse(liveProvidersPayload))
-      .mockResolvedValueOnce(jsonResponse(liveProvidersPayload));
+      .mockResolvedValueOnce(jsonResponse(liveProvidersPayload))
+      .mockResolvedValueOnce(jsonResponse({ schema_version: 1, status: { provider_pacing_modes: { anthropic: "hold" } } }));
 
     expect(await probeBrowserDaemon()).toBe(true);
     expect(isBrowserDaemonActive()).toBe(true);
@@ -344,15 +345,18 @@ describe("browserDaemonTransport", () => {
       {
         provider_id: "anthropic",
         configured_mode: "burn",
-        mode: "burn",
-        session_override: false,
+        // The daemon's persisted mode (GET /v1/status provider_pacing_modes) wins over config.json's burn flag.
+        mode: "hold",
+        session_override: true,
         meter_source: "claude",
         unmetered: false,
       },
     ]);
+    expect(pacing.overrides_persisted).toBe(true);
 
     expect(fetchMock.mock.calls[1][0]).toBe(ROUTE_PROVIDERS);
     expect(fetchMock.mock.calls[2][0]).toBe(ROUTE_PROVIDERS);
+    expect(fetchMock.mock.calls[3][0]).toBe("/v1/status");
     expect(tauriMocks.invoke).not.toHaveBeenCalled();
   });
 
