@@ -42,9 +42,13 @@ const byClass = (node, cls) => findAll(node, n => n.classList.contains(cls));
 const svgs = node => findAll(node, n => n.tag === "svg");
 const titles = node => findAll(node, n => n.tag === "title").map(n => n.textContent);
 
-function load({ ids = {} } = {}) {
+function load({ ids = {}, storage = null } = {}) {
   const registry = { ...ids };
-  const window = { dispatched: [], dispatchEvent(ev) { this.dispatched.push(ev.type); return true; } };
+  const window = {
+    dispatched: [],
+    dispatchEvent(ev) { this.dispatched.push(ev.type); return true; },
+  };
+  if (storage) window.localStorage = { getItem: k => (k in storage ? storage[k] : null) };
   const document = {
     readyState: "complete",
     createElement: tag => new Node(tag),
@@ -160,10 +164,70 @@ test("partial pricing stays honest: priced-subset labels, unpriced badges, and n
 
 test("unknown cache hit is not drawn as 0%", () => {
   const { api } = load();
-  const root = api.buildCharts({ available: true, cost_complete: true, cache_hit_pct: null, daily: [], by_provider: [], by_model: [] }, "all");
+  const payload = {
+    available: true, cost_complete: true, cache_hit_pct: null,
+    daily: [], by_provider: [], by_model: [],
+  };
+  const root = api.buildCharts(payload, "all");
   assert.ok(root.textContent.includes("unknown (not 0%)"));
   assert.ok(!root.textContent.includes("0%") || root.textContent.includes("unknown (not 0%)"));
-  assert.equal(findAll(root, n => n.tag === "path" && n.attrs.stroke && n.attrs.stroke !== undefined && n.attrs["stroke-linecap"] === "round" && n.attrs.fill === "none").length, 0, "no value arc for unknown");
+  const arcs = findAll(root, n => n.tag === "path" && n.attrs.stroke
+    && n.attrs["stroke-linecap"] === "round" && n.attrs.fill === "none");
+  assert.equal(arcs.length, 0, "no value arc for unknown");
+  assert.equal(byClass(root, "fwte-goal").length, 1, "goal marker still marks target");
+  assert.equal(byClass(root, "fwte-goal-cue").length, 0, "no target cue when unknown");
+  assert.ok(!root.textContent.includes("Below 90% goal"));
+  assert.ok(!root.textContent.includes("On target"));
+});
+
+test("gauge renders 90% optimal goal marker, honest status cue, and clear subtitle", () => {
+  const { api } = load();
+  assert.equal(api.CACHE_HIT_OPTIMAL_GOAL_PCT, 90);
+  const G = api.GEOM.gauge;
+  const lowRoot = api.buildCharts(completePayload(), "all");
+  const goal = byClass(lowRoot, "fwte-goal")[0];
+  assert.equal(goal.attrs["data-goal-pct"], "90");
+  const tick = byClass(goal, "fwte-goal-tick")[0];
+  const dot = byClass(goal, "fwte-goal-dot")[0];
+  const lbl = byClass(goal, "fwte-goal-lbl")[0];
+  assert.equal(tick.tag, "line");
+  assert.equal(dot.tag, "circle");
+  assert.equal(lbl.textContent, "Goal 90%");
+  const th = Math.PI * (1 - 90 / 100);
+  const rOut = G.r + G.stroke / 2 + G.tickOut;
+  assert.ok(Math.abs(Number(tick.attrs.x2) - (G.w / 2 + rOut * Math.cos(th))) < 0.05);
+  assert.ok(Math.abs(Number(tick.attrs.y2) - (G.cy - rOut * Math.sin(th))) < 0.05);
+  assert.equal(dot.attrs.cx, tick.attrs.x2);
+  assert.equal(dot.attrs.cy, tick.attrs.y2);
+  const sub = byClass(lowRoot, "fwte-gauge-sub")[0];
+  assert.equal(sub.textContent, "of input served from cache");
+  assert.ok(Number(sub.attrs.y) >= G.cy + G.stroke / 2 + 12, "subtitle clears arc tips");
+  const lowCue = byClass(lowRoot, "fwte-goal-cue")[0];
+  assert.ok(lowCue.classList.contains("is-low"));
+  assert.equal(lowCue.textContent, "Below 90% goal");
+  const okRoot = api.buildCharts(completePayload(), "7d");
+  const okCue = byClass(okRoot, "fwte-goal-cue")[0];
+  assert.ok(okCue.classList.contains("is-ok"));
+  assert.equal(okCue.textContent, "On target · Goal 90%");
+});
+
+test("gauge goal supports local override and ignores invalid values", () => {
+  const custom = load({ storage: { fw_cache_hit_goal_pct: "80" } }).api;
+  const g1 = custom.gaugeChart({ totals: { cache_hit_pct: 85 } });
+  assert.equal(byClass(g1, "fwte-goal")[0].attrs["data-goal-pct"], "80");
+  assert.equal(byClass(g1, "fwte-goal-lbl")[0].textContent, "Goal 80%");
+  assert.equal(byClass(g1, "fwte-goal-cue")[0].textContent, "On target · Goal 80%");
+  for (const bad of ["", "0", "-5", "101", "nope"]) {
+    const fallback = load({ storage: { fw_cache_hit_goal_pct: bad } }).api;
+    const g = fallback.gaugeChart({ totals: { cache_hit_pct: 85 } });
+    assert.equal(byClass(g, "fwte-goal")[0].attrs["data-goal-pct"], "90");
+  }
+});
+
+test("mobile Token Economics cards reserve right padding for floating controls", () => {
+  const style = html.match(/<style id="fwTokenEconChartsStyle">([\s\S]*?)<\/style>/)[1];
+  assert.match(style, /@media\s*\(max-width:\s*768px\)/);
+  assert.match(style, /\.fwte-card,\s*\.fwte-toolbar\s*\{[^}]*padding-right:/);
 });
 
 test("empty and unavailable states render honestly with no SVG chart and no invented numbers", () => {
