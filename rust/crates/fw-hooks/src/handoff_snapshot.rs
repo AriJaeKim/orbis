@@ -1711,6 +1711,11 @@ fn evaluate_event_with_env_hint(
             ATOMIC_WRITE_RETRIES,
             ATOMIC_WRITE_RETRY_BASE_MS,
         )?;
+        if read_under_roots(&handoff_path, &config.reference_roots, data.len()).as_deref()
+            != Some(data.as_slice())
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "snapshot verification failed"));
+        }
         return Ok(true);
     }
     Ok(false)

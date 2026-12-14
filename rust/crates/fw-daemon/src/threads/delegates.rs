@@ -72,7 +72,15 @@ impl ThreadStore {
         // Parent thread must exist and be readable.
         let parent_path = self.thread_path(&input.parent_thread_id)?;
         let _guard = self.thread_lock()?;
-        let _ = self.load_thread(&input.parent_thread_id, &parent_path)?;
+        let parent = self.load_thread(&input.parent_thread_id, &parent_path)?;
+        if let Some(ids) = self.project_assignment(parent.project_id.as_deref())
+            .map_err(|code| StoreError::InvalidInput(code.into()))?
+            && !ids.is_empty()
+            && !ids.contains(&super::project_assignment::canonical(&input.provider)
+                .map_err(|code| StoreError::InvalidInput(code.into()))?)
+        {
+            return Err(StoreError::InvalidInput("project_provider_not_assigned".into()));
+        }
         let id = match input.id {
             Some(id) => {
                 validate_id(&id)?;

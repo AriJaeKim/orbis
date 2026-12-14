@@ -47,9 +47,9 @@ pub(super) struct RetryState {
     /// Occurrences that already used their retry.
     pub(super) attempted: BTreeSet<String>,
     /// Completed outcomes awaiting retry of store persistence (never re-dispatched).
-    pub(super) pending_commits: Vec<(DispatchedOccurrenceOutcome, String)>,
+    pub(super) pending_commits: Vec<(DispatchedOccurrenceOutcome, super::schedule_output::Output)>,
     /// Output files whose atomic write failed and should be retried without re-dispatching.
-    pub(super) pending_outputs: Vec<(String, String, String)>,
+    pub(super) pending_outputs: Vec<(String, String, super::schedule_output::Output)>,
 }
 
 pub(super) struct RetryEntry {

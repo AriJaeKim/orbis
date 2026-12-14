@@ -103,7 +103,7 @@ impl Export {
         };
         // Reserve the widest counters and the entire envelope before selecting history.
         let mut room = (cap as usize).saturating_sub(encoded(&packet).len());
-        let (history, cleared) = thread.post_clear_messages();
+        let (history, cleared) = thread.verified_history()?;
         let dropped: HashSet<_> = history
             .iter()
             .filter(|m| rolled_back(m))

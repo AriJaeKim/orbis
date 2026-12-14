@@ -1,0 +1,583 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/AriJaeKim/orbis/schemas/llm_work_templates/v1",
+  "title": "Orbis LLM Work & Capability Templates",
+  "description": "Strict schemas for the six templates in docs/LLM_WORK_TEMPLATES.md. Pick the schema by the `template` field.",
+  "schema_version": 1,
+  "x-registry": [
+    {
+      "number": 1,
+      "id": "model_ingestion_profile",
+      "title": "Model Ingestion & Capability Profile",
+      "heading": "Template 1: Model Ingestion & Capability Profile",
+      "schema": "#/$defs/model_ingestion_profile"
+    },
+    {
+      "number": 2,
+      "id": "auto_delegation_brief",
+      "title": "Auto-Delegation Brief",
+      "heading": "Template 2: Auto-Delegation Brief",
+      "schema": "#/$defs/auto_delegation_brief"
+    },
+    {
+      "number": 3,
+      "id": "failover_handoff",
+      "title": "Auto-Orchestration & Failover Handoff",
+      "heading": "Template 3: Auto-Orchestration & Failover Handoff",
+      "schema": "#/$defs/failover_handoff"
+    },
+    {
+      "number": 4,
+      "id": "change_packet",
+      "title": "Change / PR Packet",
+      "heading": "Template 4: Change / PR Packet",
+      "schema": "#/$defs/change_packet"
+    },
+    {
+      "number": 5,
+      "id": "blind_review_verdict",
+      "title": "Blind Adversarial Review Verdict",
+      "heading": "Template 5: Blind Adversarial Review Verdict",
+      "schema": "#/$defs/blind_review_verdict"
+    },
+    {
+      "number": 6,
+      "id": "oss_harvest_proposal",
+      "title": "Scheduled Investigation / OSS Harvest Proposal",
+      "heading": "Template 6: Scheduled Investigation / OSS Harvest Proposal",
+      "schema": "#/$defs/oss_harvest_proposal"
+    }
+  ],
+  "x-license_allowlist": ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "CC0-1.0"],
+  "oneOf": [
+    {"$ref": "#/$defs/model_ingestion_profile"},
+    {"$ref": "#/$defs/auto_delegation_brief"},
+    {"$ref": "#/$defs/failover_handoff"},
+    {"$ref": "#/$defs/change_packet"},
+    {"$ref": "#/$defs/blind_review_verdict"},
+    {"$ref": "#/$defs/oss_harvest_proposal"}
+  ],
+  "$defs": {
+    "model_ingestion_profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "template",
+        "schema_version",
+        "model_id",
+        "provider_id",
+        "family",
+        "discovered_at",
+        "source",
+        "provenance",
+        "probe_status",
+        "capabilities",
+        "efficiency_profile",
+        "billing_class",
+        "concurrency_cap"
+      ],
+      "properties": {
+        "template": {"const": "model_ingestion_profile"},
+        "schema_version": {"const": 1},
+        "model_id": {"$ref": "#/$defs/identifier"},
+        "provider_id": {"$ref": "#/$defs/identifier"},
+        "family": {"$ref": "#/$defs/identifier"},
+        "discovered_at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\\.[0-9]{1,9})?Z(?![\\s\\S])",
+          "format": "date-time"
+        },
+        "source": {"enum": ["auto_ingested", "user_custom", "builtin"]},
+        "provenance": {"enum": ["observed", "inferred_from_family", "unknown"]},
+        "probe_status": {"enum": ["pending", "observed"]},
+        "capabilities": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "context_window_tokens",
+            "max_output_tokens",
+            "supports_tools",
+            "supports_vision",
+            "supports_reasoning_effort",
+            "supports_prompt_cache"
+          ],
+          "properties": {
+            "context_window_tokens": {"$ref": "#/$defs/tokenLimit"},
+            "max_output_tokens": {"$ref": "#/$defs/tokenLimit"},
+            "supports_tools": {"type": ["boolean", "null"]},
+            "supports_vision": {"type": ["boolean", "null"]},
+            "supports_reasoning_effort": {"type": ["boolean", "null"]},
+            "supports_prompt_cache": {"type": ["boolean", "null"]}
+          }
+        },
+        "efficiency_profile": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "cache_hit_rate",
+            "output_to_input_ratio",
+            "ttft_ms_p50",
+            "first_pass_accept_rate",
+            "sample_count",
+            "recommended_compact_threshold_tokens",
+            "recommended_reasoning_effort",
+            "recommended_roles",
+            "recommended_cost_ratio_preset",
+            "pinned_by_user"
+          ],
+          "properties": {
+            "cache_hit_rate": {"$ref": "#/$defs/rate"},
+            "output_to_input_ratio": {"type": ["number", "null"], "minimum": 0},
+            "ttft_ms_p50": {"type": ["integer", "null"], "minimum": 0, "maximum": 18446744073709551615},
+            "first_pass_accept_rate": {"$ref": "#/$defs/rate"},
+            "sample_count": {"type": "integer", "minimum": 0, "maximum": 32},
+            "recommended_compact_threshold_tokens": {"$ref": "#/$defs/tokenLimit"},
+            "recommended_reasoning_effort": {"enum": ["minimal", "low", "medium", "high", "xhigh", null]},
+            "recommended_roles": {"type": "array", "items": {"enum": ["coding", "review", "research", "fast"]}, "uniqueItems": true},
+            "recommended_cost_ratio_preset": {"enum": ["api_pay_per_token", "subscription_quota", null]},
+            "pinned_by_user": {"type": "boolean"}
+          },
+          "allOf": [
+            {
+              "if": {"properties": {"sample_count": {"const": 0}}},
+              "then": {
+                "properties": {
+                  "cache_hit_rate": {"const": null},
+                  "output_to_input_ratio": {"const": null},
+                  "ttft_ms_p50": {"const": null},
+                  "first_pass_accept_rate": {"const": null}
+                }
+              }
+            },
+            {
+              "if": {"properties": {"sample_count": {"maximum": 2}, "pinned_by_user": {"const": false}}},
+              "then": {
+                "properties": {
+                  "recommended_roles": {"maxItems": 0},
+                  "recommended_reasoning_effort": {"const": null},
+                  "recommended_compact_threshold_tokens": {"const": null}
+                }
+              }
+            }
+          ]
+        },
+        "billing_class": {"enum": ["api", "subscription", "local", null]},
+        "concurrency_cap": {"anyOf": [{"$ref": "#/$defs/providerCap"}, {"const": null}]}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"provenance": {"const": "observed"}}},
+          "then": {"properties": {"probe_status": {"const": "observed"}}}
+        },
+        {
+          "if": {"properties": {"probe_status": {"const": "observed"}}},
+          "then": {"properties": {"efficiency_profile": {"properties": {"sample_count": {"minimum": 1}}}}},
+          "else": {"properties": {"efficiency_profile": {"properties": {"sample_count": {"const": 0}}}}}
+        },
+        {
+          "if": {"properties": {"provenance": {"const": "inferred_from_family"}}},
+          "then": {"properties": {"probe_status": {"const": "pending"}}}
+        },
+        {
+          "if": {"properties": {"provenance": {"const": "unknown"}}},
+          "then": {
+            "properties": {
+              "capabilities": {
+                "const": {
+                  "context_window_tokens": null,
+                  "max_output_tokens": null,
+                  "supports_tools": null,
+                  "supports_vision": null,
+                  "supports_reasoning_effort": null,
+                  "supports_prompt_cache": null
+                }
+              },
+              "efficiency_profile": {
+                "properties": {
+                  "recommended_roles": {"maxItems": 0},
+                  "recommended_reasoning_effort": {"const": null},
+                  "recommended_compact_threshold_tokens": {"const": null}
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "auto_delegation_brief": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "template",
+        "schema_version",
+        "task_id",
+        "role",
+        "worktree_path",
+        "branch",
+        "base_sha",
+        "owned_scope",
+        "invariants",
+        "verification_gates",
+        "done_criteria",
+        "do_not_touch",
+        "output_contract"
+      ],
+      "properties": {
+        "template": {"const": "auto_delegation_brief"},
+        "schema_version": {"const": 1},
+        "task_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{2,63}(?![\\s\\S])"},
+        "role": {"enum": ["implementer", "reviewer", "researcher", "verifier", "orchestrator"]},
+        "worktree_path": {"$ref": "#/$defs/line"},
+        "branch": {"$ref": "#/$defs/line"},
+        "base_sha": {"$ref": "#/$defs/sha"},
+        "owned_scope": {"type": "array", "items": {"$ref": "#/$defs/line"}, "minItems": 1},
+        "invariants": {"type": "array", "items": {"$ref": "#/$defs/line"}, "minItems": 1},
+        "verification_gates": {"type": "array", "items": {"$ref": "#/$defs/line"}, "minItems": 1},
+        "done_criteria": {"type": "array", "items": {"$ref": "#/$defs/line"}, "minItems": 1},
+        "do_not_touch": {"type": "array", "items": {"$ref": "#/$defs/line"}},
+        "output_contract": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["format", "must_include"],
+          "properties": {
+            "format": {"enum": ["markdown", "json"]},
+            "must_include": {"type": "array", "items": {"$ref": "#/$defs/line"}, "minItems": 1}
+          }
+        }
+      }
+    },
+    "failover_handoff": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "template",
+        "schema_version",
+        "generated_at",
+        "active_orchestrator",
+        "failover_reason",
+        "quota_and_concurrency_caps",
+        "cross_family_review_rule",
+        "open_prs",
+        "staged_accepted_branches",
+        "in_flight_workers",
+        "next_actions",
+        "blockers",
+        "previous_slot"
+      ],
+      "properties": {
+        "template": {"const": "failover_handoff"},
+        "schema_version": {"const": 1},
+        "generated_at": {"$ref": "#/$defs/utc"},
+        "active_orchestrator": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "family", "slot"],
+          "properties": {
+            "name": {"$ref": "#/$defs/line"},
+            "family": {"$ref": "#/$defs/family"},
+            "slot": {"enum": ["primary", "fallback"]}
+          }
+        },
+        "failover_reason": {"enum": ["none", "quota", "sustained_drift", "recovery"]},
+        "quota_and_concurrency_caps": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["quota_remaining_pct", "health", "sustained_drift", "max_workers", "max_open_prs", "providers"],
+          "properties": {
+            "quota_remaining_pct": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+            "health": {"enum": ["Healthy", "Degraded", "Throttled", "Unknown"]},
+            "sustained_drift": {"type": "boolean"},
+            "max_workers": {"type": "integer", "minimum": 0, "maximum": 6},
+            "max_open_prs": {"type": "integer", "minimum": 0, "maximum": 10},
+            "providers": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["provider_id", "max_concurrent_tasks"],
+                "properties": {
+                  "provider_id": {"$ref": "#/$defs/identifier"},
+                  "max_concurrent_tasks": {"$ref": "#/$defs/providerCap"}
+                }
+              },
+              "minItems": 1,
+              "uniqueItems": true
+            }
+          }
+        },
+        "cross_family_review_rule": {"const": "blind_exclude_all_directing_families"},
+        "open_prs": {
+          "type": "array",
+          "maxItems": 10,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["number", "head_sha", "state", "directing_families", "reviewer_family"],
+            "properties": {
+              "number": {"type": "integer", "minimum": 1},
+              "head_sha": {"$ref": "#/$defs/sha"},
+              "state": {"enum": ["draft", "ready", "reviewing", "blocked", "approved"]},
+              "directing_families": {"type": "array", "items": {"$ref": "#/$defs/family"}, "minItems": 1, "uniqueItems": true},
+              "reviewer_family": {"anyOf": [{"$ref": "#/$defs/family"}, {"const": null}]}
+            },
+            "if": {"properties": {"state": {"enum": ["reviewing", "approved"]}}},
+            "then": {"properties": {"reviewer_family": {"$ref": "#/$defs/family"}}}
+          }
+        },
+        "staged_accepted_branches": {
+          "type": "array",
+          "maxItems": 6,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["branch", "accepted_sha"],
+            "properties": {"branch": {"$ref": "#/$defs/line"}, "accepted_sha": {"$ref": "#/$defs/sha"}}
+          }
+        },
+        "in_flight_workers": {
+          "type": "array",
+          "maxItems": 6,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["task_id", "role", "model", "provider_id", "branch"],
+            "properties": {
+              "task_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{2,63}(?![\\s\\S])"},
+              "role": {"enum": ["implementer", "reviewer", "researcher", "verifier", "orchestrator"]},
+              "model": {"$ref": "#/$defs/identifier"},
+              "provider_id": {"$ref": "#/$defs/identifier"},
+              "branch": {"$ref": "#/$defs/line"}
+            }
+          }
+        },
+        "next_actions": {"type": "array", "items": {"$ref": "#/$defs/line"}, "maxItems": 5},
+        "blockers": {"type": "array", "items": {"$ref": "#/$defs/line"}, "maxItems": 5},
+        "previous_slot": {"enum": ["primary", "fallback"]}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"quota_and_concurrency_caps": {"properties": {"sustained_drift": {"const": true}}}}},
+          "then": {
+            "properties": {"quota_and_concurrency_caps": {"properties": {"health": {"enum": ["Degraded", "Throttled"]}}}}
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "quota_and_concurrency_caps": {"properties": {"quota_remaining_pct": {"type": "number", "maximum": 10}}}
+            }
+          },
+          "then": {
+            "properties": {
+              "failover_reason": {"const": "quota"},
+              "active_orchestrator": {"properties": {"slot": {"const": "fallback"}}}
+            }
+          },
+          "else": {
+            "if": {"properties": {"quota_and_concurrency_caps": {"properties": {"sustained_drift": {"const": true}}}}},
+            "then": {
+              "properties": {
+                "failover_reason": {"const": "sustained_drift"},
+                "active_orchestrator": {"properties": {"slot": {"const": "fallback"}}}
+              }
+            },
+            "else": {
+              "if": {
+                "properties": {
+                  "quota_and_concurrency_caps": {
+                    "properties": {"quota_remaining_pct": {"type": "number", "minimum": 50}, "health": {"const": "Healthy"}}
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "failover_reason": {"enum": ["none", "recovery"]},
+                  "active_orchestrator": {"properties": {"slot": {"const": "primary"}}}
+                }
+              },
+              "else": {"properties": {"failover_reason": {"const": "none"}}}
+            }
+          }
+        },
+        {
+          "if": {"properties": {"failover_reason": {"const": "none"}}},
+          "then": {
+            "if": {"properties": {"previous_slot": {"const": "primary"}}},
+            "then": {"properties": {"active_orchestrator": {"properties": {"slot": {"const": "primary"}}}}},
+            "else": {"properties": {"active_orchestrator": {"properties": {"slot": {"const": "fallback"}}}}}
+          }
+        },
+        {
+          "if": {"properties": {"failover_reason": {"const": "recovery"}}},
+          "then": {"properties": {"previous_slot": {"const": "fallback"}}}
+        }
+      ]
+    },
+    "change_packet": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "template",
+        "schema_version",
+        "summary",
+        "risk_tier",
+        "regression",
+        "callers_checked",
+        "unverified_scope",
+        "rollback_notes"
+      ],
+      "properties": {
+        "template": {"const": "change_packet"},
+        "schema_version": {"const": 1},
+        "summary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["human", "ai"],
+          "properties": {"human": {"$ref": "#/$defs/line"}, "ai": {"$ref": "#/$defs/line"}}
+        },
+        "risk_tier": {"enum": ["routine", "high_risk"]},
+        "regression": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "sha", "command", "counts"],
+          "properties": {
+            "status": {"enum": ["PASS", "FAIL", "NOT_RUN"]},
+            "sha": {"$ref": "#/$defs/sha"},
+            "command": {"$ref": "#/$defs/line"},
+            "counts": {"$ref": "#/$defs/line"}
+          }
+        },
+        "callers_checked": {
+          "type": "array",
+          "items": {"allOf": [{"$ref": "#/$defs/line"}, {"type": "string", "pattern": "^(?:[\\s.:;,-]*[^\\s.:;,-]){3}"}]},
+          "minItems": 1
+        },
+        "unverified_scope": {"type": "array", "items": {"$ref": "#/$defs/line"}},
+        "rollback_notes": {"$ref": "#/$defs/line"},
+        "blind_review_sha": {"$ref": "#/$defs/sha"},
+        "blind_review_families": {"type": "array", "items": {"$ref": "#/$defs/family"}, "minItems": 2, "uniqueItems": true}
+      },
+      "if": {"properties": {"risk_tier": {"const": "high_risk"}}, "required": ["risk_tier"]},
+      "then": {"required": ["blind_review_sha", "blind_review_families"]},
+      "else": {"not": {"anyOf": [{"required": ["blind_review_sha"]}, {"required": ["blind_review_families"]}]}}
+    },
+    "blind_review_verdict": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "template",
+        "schema_version",
+        "verdict",
+        "reviewed_sha",
+        "reviewer",
+        "findings",
+        "verified_safeguards",
+        "verification_limits",
+        "blind"
+      ],
+      "properties": {
+        "template": {"const": "blind_review_verdict"},
+        "schema_version": {"const": 1},
+        "verdict": {"enum": ["ACCEPT", "REVISE"]},
+        "reviewed_sha": {"$ref": "#/$defs/sha"},
+        "reviewer": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["model", "family"],
+          "properties": {"model": {"$ref": "#/$defs/identifier"}, "family": {"$ref": "#/$defs/family"}}
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["severity", "file_line", "evidence"],
+            "properties": {
+              "severity": {"enum": ["blocker", "high", "medium", "low", "nit", "P0", "P1", "P2", "P3"]},
+              "file_line": {
+                "type": "string",
+                "pattern": "^(?!.*(?:^|/)\\.\\.?(?:/|:))(?:[^/\\\\\\s:\\x00-\\x1f\\x7f]+/)*[^/\\\\\\s:\\x00-\\x1f\\x7f]+:[1-9][0-9]*(?![\\s\\S])"
+              },
+              "evidence": {"$ref": "#/$defs/line"}
+            }
+          },
+          "uniqueItems": true
+        },
+        "verified_safeguards": {"type": "array", "items": {"$ref": "#/$defs/line"}},
+        "verification_limits": {"type": "array", "items": {"$ref": "#/$defs/line"}},
+        "blind": {"const": true}
+      },
+      "if": {"properties": {"verdict": {"const": "REVISE"}}},
+      "then": {"properties": {"findings": {"minItems": 1}}},
+      "else": {
+        "properties": {
+          "verified_safeguards": {"minItems": 1},
+          "findings": {"items": {"properties": {"severity": {"enum": ["medium", "low", "nit", "P2", "P3"]}}}}
+        }
+      }
+    },
+    "oss_harvest_proposal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["template", "schema_version", "generated_at", "proposals"],
+      "properties": {
+        "template": {"const": "oss_harvest_proposal"},
+        "schema_version": {"const": 1},
+        "generated_at": {"$ref": "#/$defs/utc"},
+        "proposals": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 3,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "source_url",
+              "spdx_license",
+              "attribution_required",
+              "target_orbis_surface",
+              "estimated_roi",
+              "risk"
+            ],
+            "properties": {
+              "source_url": {
+                "type": "string",
+                "pattern": "^https://(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\\.)+[A-Za-z]{2,63}/(?:[A-Za-z0-9._~!$&()*+,;=:@/-]|%[0-9A-Fa-f]{2})+(?![\\s\\S])",
+                "format": "uri",
+                "maxLength": 2048
+              },
+              "spdx_license": {"enum": ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "CC0-1.0"]},
+              "attribution_required": {"type": "boolean"},
+              "target_orbis_surface": {"$ref": "#/$defs/line"},
+              "estimated_roi": {"enum": ["low", "medium", "high"]},
+              "risk": {"enum": ["low", "medium", "high"]}
+            },
+            "if": {"properties": {"attribution_required": {"const": false}}},
+            "then": {"properties": {"spdx_license": {"const": "CC0-1.0"}}}
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "line": {"type": "string", "pattern": "^(?=[^\\s])[^\\x00-\\x1f\\x7f-\\x9f\\u2028\\u2029]+(?![\\s\\S])"},
+    "sha": {"type": "string", "pattern": "^[0-9a-f]{40}(?![\\s\\S])"},
+    "identifier": {
+      "type": "string",
+      "pattern": "^(?!.*\\.\\.)[A-Za-z0-9](?:[A-Za-z0-9._:-]*[A-Za-z0-9_:])?(?![\\s\\S])",
+      "maxLength": 128
+    },
+    "family": {
+      "type": "string",
+      "pattern": "^(?!.*\\.\\.)[a-z0-9](?:[a-z0-9._:-]*[a-z0-9_:])?(?![\\s\\S])",
+      "maxLength": 128
+    },
+    "utc": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]Z(?![\\s\\S])",
+      "format": "date-time"
+    },
+    "providerCap": {"type": "integer", "minimum": 1, "maximum": 1024},
+    "tokenLimit": {"type": ["integer", "null"], "minimum": 1, "maximum": 18446744073709551615},
+    "rate": {"type": ["number", "null"], "minimum": 0, "maximum": 1}
+  }
+}

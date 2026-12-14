@@ -1,0 +1,243 @@
+use super::*;
+
+#[test]
+fn pre_reset_burn_window_persists_per_provider_and_rejects_invalid_patches() {
+    let dir = crate::storage::tests::temp_root("pacing-reset-window");
+    let store = ToggleStore::new(&dir);
+    let patch = parse_toggle_patch(br#"{"provider_pacing":{"claude":{"pre_reset_burn_window_mins":0},"codex":{"pre_reset_burn_window_mins":180}}}"#).unwrap();
+    store.apply_patch(&patch, 1).unwrap();
+    let saved = ToggleStore::new(&dir).load().unwrap();
+    assert_eq!(
+        saved.provider_pacing["claude"].pre_reset_burn_window_mins,
+        Some(0)
+    );
+    assert_eq!(
+        saved.provider_pacing["codex"].pre_reset_burn_window_mins,
+        Some(180)
+    );
+    assert!(
+        parse_toggle_patch(br#"{"provider_pacing":{"codex":{"pre_reset_burn_window_mins":181}}}"#)
+            .is_err()
+    );
+
+    let clear = parse_toggle_patch(
+        br#"{"provider_pacing":{"claude":{"pre_reset_burn_window_mins":null}}}"#,
+    )
+    .unwrap();
+    let saved = store.apply_patch(&clear, 2).unwrap();
+    assert_eq!(
+        saved.provider_pacing["claude"].pre_reset_burn_window_mins,
+        None
+    );
+    assert_eq!(
+        saved.provider_pacing["codex"].pre_reset_burn_window_mins,
+        Some(180)
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn provider_pacing_daily_cu_cap_validates_bounds_and_persists() {
+    let root = temp_root("fw-toggles-provider-pacing-cu");
+    let store = ToggleStore::new(&root);
+    let (st, pr) = snap_values();
+    let snap = Snapshot {
+        status: &st,
+        providers: &pr,
+    };
+    let tok = bearer();
+    let now = at_now();
+    let hdr = auth_hdr();
+
+    // Direct validator accepts 1..=3000 and rejects 0, <1, negative, NaN, Inf, >3000.
+    for valid in [1.0, 1.5, 200.0, 500.0, 3000.0] {
+        assert!(validate_daily_cu_cap(valid), "expected valid: {valid}");
+    }
+    for invalid in [
+        0.0,
+        -0.0,
+        0.5,
+        0.999,
+        -1.0,
+        -50.0,
+        3000.001,
+        3001.0,
+        1e9,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ] {
+        assert!(
+            !validate_daily_cu_cap(invalid),
+            "expected invalid: {invalid}"
+        );
+    }
+
+    // Valid updates via /api/toggles for 1, 200, 3000, and null.
+    for (payload, expected) in [
+        (
+            br#"{"provider_pacing":{"colab":{"daily_cu_cap":1}}}"#.as_slice(),
+            json!(1.0),
+        ),
+        (
+            br#"{"provider_pacing":{"colab":{"always_active":true,"daily_cu_cap":500}}}"#,
+            json!(500.0),
+        ),
+        (
+            br#"{"provider_pacing":{"colab":{"daily_cu_cap":3000}}}"#,
+            json!(3000.0),
+        ),
+        (
+            br#"{"provider_pacing":{"colab":{"daily_cu_cap":null}}}"#,
+            Value::Null,
+        ),
+    ] {
+        let h = format!("{hdr}Content-Length: {}\r\n", payload.len());
+        let resp = route_with_toggles(
+            &req_bytes("POST", "/api/toggles", &h, payload),
+            &snap,
+            Some(&store),
+            Some(&tok),
+            now,
+        );
+        assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(payload));
+        let body = parsed_body(&resp);
+        assert_eq!(body["ok"], true);
+        assert_eq!(
+            body["provider_pacing"]["colab"]["daily_cu_cap"], expected,
+            "{body}"
+        );
+        assert_eq!(
+            body["toggles"]["provider_pacing"]["colab"]["daily_cu_cap"],
+            expected
+        );
+        // Existing always_active stays preserved once set.
+        if expected == json!(3000.0) || expected.is_null() {
+            assert_eq!(body["provider_pacing"]["colab"]["always_active"], true);
+        }
+    }
+
+    // Reloading from disk preserves provider_pacing state.
+    let get_resp = route_with_toggles(
+        &req_bytes("GET", "/api/toggles", &hdr, b""),
+        &snap,
+        Some(&store),
+        Some(&tok),
+        now,
+    );
+    assert_eq!(get_resp.status, 200);
+    let get_body = parsed_body(&get_resp);
+    assert_eq!(get_body["provider_pacing"]["colab"]["always_active"], true);
+    assert!(get_body["provider_pacing"]["colab"]["daily_cu_cap"].is_null());
+
+    // Set a known cap, then verify invalid caps fail closed without mutating persisted state.
+    let seed = br#"{"provider_pacing":{"colab":{"daily_cu_cap":250}}}"#;
+    let seed_h = format!("{hdr}Content-Length: {}\r\n", seed.len());
+    assert_eq!(
+        route_with_toggles(
+            &req_bytes("POST", "/api/toggles", &seed_h, seed),
+            &snap,
+            Some(&store),
+            Some(&tok),
+            now,
+        )
+        .status,
+        200
+    );
+
+    for (bad_payload, expected_code) in [
+        (
+            br#"{"provider_pacing":{"colab":{"daily_cu_cap":0}}}"#.as_slice(),
+            "invalid_daily_cu_cap",
+        ),
+        (
+            br#"{"provider_pacing":{"colab":{"daily_cu_cap":0.5}}}"#,
+            "invalid_daily_cu_cap",
+        ),
+        (
+            br#"{"provider_pacing":{"colab":{"daily_cu_cap":-10}}}"#,
+            "invalid_daily_cu_cap",
+        ),
+        (
+            br#"{"provider_pacing":{"colab":{"daily_cu_cap":3001}}}"#,
+            "invalid_daily_cu_cap",
+        ),
+        (
+            br#"{"provider_pacing":{"colab":{"daily_cu_cap":3000.1}}}"#,
+            "invalid_daily_cu_cap",
+        ),
+        (
+            br#"{"provider_pacing":{"colab":{"daily_cu_cap":"NaN"}}}"#,
+            "invalid_request",
+        ),
+        (
+            br#"{"provider_pacing":{"colab":{"daily_cu_cap":NaN}}}"#,
+            "invalid_json",
+        ),
+    ] {
+        let h = format!("{hdr}Content-Length: {}\r\n", bad_payload.len());
+        let bad = route_with_toggles(
+            &req_bytes("POST", "/api/toggles", &h, bad_payload),
+            &snap,
+            Some(&store),
+            Some(&tok),
+            now,
+        );
+        assert_eq!(bad.status, 400, "{}", String::from_utf8_lossy(bad_payload));
+        assert_eq!(
+            parsed_body(&bad)["error"]["code"],
+            expected_code,
+            "{}",
+            String::from_utf8_lossy(bad_payload)
+        );
+    }
+
+    // Persisted state remains untouched at 250.0.
+    let after = store.load().unwrap();
+    assert_eq!(after.provider_pacing["colab"].daily_cu_cap, Some(250.0));
+
+    // Corrupt on-disk out-of-range cap fails closed with StoreUnavailable (503).
+    let corrupt = concat!(
+        r#"{"schema_version":1,"auto_clear":false,"auto_restore":false,"#,
+        r#""ad_hoc_mode":false,"gate_queue_enabled":false,"#,
+        r#""providers":{},"provider_pacing":{"colab":{"always_active":true,"daily_cu_cap":3001}},"updated_at_ms":0}"#,
+).as_bytes();
+    fs::write(store.path(), corrupt).unwrap();
+    assert_eq!(store.load().unwrap_err(), ToggleError::StoreUnavailable);
+    assert_eq!(fs::read(store.path()).unwrap(), corrupt);
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn post_toggles_accepts_ui_provider_pacing_with_burn_mode_aliases() {
+    let root = temp_root("toggles-pace-burn-mode");
+    let store = ToggleStore::new(&root);
+    let (st, pr) = snap_values();
+    let snap = Snapshot {
+        status: &st,
+        providers: &pr,
+    };
+    let tok = bearer();
+    let now = at_now();
+    let hdr = auth_hdr();
+
+    let payload = br#"{"provider_pacing":{"claude":{"mode":"burn"},"gemini":{"mode":"slow"}},"burn_mode":{"anthropic":true,"gemini":false}}"#;
+    let h = format!("{hdr}Content-Length: {}\r\n", payload.len());
+    let resp = route_with_toggles(
+        &req_bytes("POST", "/api/toggles", &h, payload),
+        &snap,
+        Some(&store),
+        Some(&tok),
+        now,
+    );
+    assert_eq!(resp.status, 200);
+    let body = parsed_body(&resp);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["provider_pacing"]["claude"]["mode"], "burn");
+    assert_eq!(body["provider_pacing"]["gemini"]["mode"], "slow");
+    assert_eq!(body["toggles"]["providers"]["claude"]["burn_mode"], true);
+    assert_eq!(body["toggles"]["providers"]["gemini"]["burn_mode"], false);
+
+    let _ = fs::remove_dir_all(root);
+}
