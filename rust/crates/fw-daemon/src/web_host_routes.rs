@@ -6594,6 +6594,17 @@ pub(crate) fn select_vision_candidate_from_map(
     Ok((selected, model))
 }
 
+/// Trims a requested project id once, before assignment lookup, backlog, ad-hoc and execution,
+/// so a whitespace-padded id cannot miss the project's provider assignment and then be trimmed
+/// into the real project at dispatch.
+fn normalize_request_project(project: &mut Option<String>) {
+    *project = project
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+}
+
 pub(crate) fn auto_project(project: &str) -> bool {
     project.eq_ignore_ascii_case("Auto (RAG)") || project.eq_ignore_ascii_case("auto")
 }
@@ -8815,6 +8826,7 @@ fn respond_api_prompt_inner(
         Ok(v) => v,
         Err(_) => return error(400, "invalid_request"),
     };
+    normalize_request_project(&mut req.project);
     if req.prompt.trim().is_empty() {
         return error(400, "empty_prompt");
     }
@@ -9041,6 +9053,7 @@ fn respond_api_prompt_inner(
         }
         req.resolved_model = None;
         req.project = thread.project_id;
+        normalize_request_project(&mut req.project);
         Some((store, id))
     } else {
         None
@@ -17514,6 +17527,31 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         // An Auto project honors an explicit eligible provider instead of forcing "auto".
         std::fs::write(root.join("projects.json"), br#"[{"id":"demo","target":null}]"#).unwrap();
         assert_eq!(run("codex"), "codex");
+    }
+
+    #[test]
+    fn whitespace_padded_project_cannot_bypass_assigned_providers() {
+        let root = temp_dir("project-padded");
+        let store = Arc::new(Mutex::new(ThreadStore::open(&root).unwrap()));
+        let exec = Arc::new(ModelRecordingExecutor { calls: Mutex::new(vec![]), missing: vec![] });
+        let config = WebHostConfig::new()
+            .with_prompt_threads(store.clone())
+            .with_prompt_executor(exec.clone());
+        let token_value = "0123456789abcdef0123456789abcdef";
+        let token = BearerToken::new(token_value).unwrap();
+        let auth = format!("Authorization: Bearer {token_value}\r\n");
+        let providers = json!({"claude":{"enabled":true},"codex":{"enabled":true},"gemini":{"enabled":true}});
+        let snap = Snapshot { status: &json!({}), providers: &providers };
+        std::fs::write(root.join("projects.json"), br#"[{"id":"demo","providers":["claude"]}]"#).unwrap();
+        for project in ["demo", " demo ", "\tdemo\n"] {
+            let payload = json!({"prompt":"ping","project":project,"provider":"gemini"});
+            let raw = http_post("/api/prompt", payload.to_string().as_bytes(), &auth);
+            let result = route_with_web_host(&raw, &snap, &config, Some(&token), fixed_now());
+            assert_eq!(result.status, 200, "{project:?}: {:?}", result.body);
+            let call = exec.calls.lock().unwrap().last().unwrap().clone();
+            assert_eq!(call.0, "claude", "{project:?} bypassed the assignment");
+        }
+        assert_eq!(exec.calls.lock().unwrap().len(), 3);
     }
 
     struct ModelRecordingExecutor {
