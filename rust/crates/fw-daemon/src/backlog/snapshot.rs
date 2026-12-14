@@ -58,6 +58,7 @@ pub(super) struct Filter {
 pub(super) const DEFAULT_LIST_LIMIT: u32 = 100;
 pub(super) const MAX_LIST_LIMIT: u32 = 250;
 pub(super) const MAX_RAG_BACKLOG_DOCS: u32 = 500;
+pub(super) const MAX_LIST_OFFSET: i64 = 10_000;
 pub(super) const MAX_SUMMARY_ITEMS: i64 = 32;
 pub(super) const MAX_SUMMARY_P0_ITEMS: i64 = 16;
 pub(super) const MAX_SUMMARY_BYTES: usize = 4096;
@@ -72,6 +73,10 @@ const CONTINUATION_BYTES: usize = 64;
 const FILTER: &str = "WHERE (?1 IS NULL OR status=?1) AND (?2 IS NULL OR priority=?2)
  AND (?3 IS NULL OR repo=?3) AND (?4=0 OR terminal_receipt_json IS NULL)";
 fn items(db: &Connection, f: &Filter, limit: u32) -> Result<Vec<Item>> {
+    let offset = f.offset.unwrap_or_default();
+    if !(0..=MAX_LIST_OFFSET).contains(&offset) {
+        return Err(Error::Invalid);
+    }
     let mut stmt = db.prepare(&format!(
         "{SELECT} {FILTER}
  ORDER BY CASE WHEN priority='P0' THEN 0 WHEN status='orphan_no_pr' THEN 1 ELSE 2 END,priority,seq
@@ -79,14 +84,7 @@ fn items(db: &Connection, f: &Filter, limit: u32) -> Result<Vec<Item>> {
     ))?;
     Ok(stmt
         .query_map(
-            params![
-                f.status,
-                f.priority,
-                f.repo,
-                false,
-                limit,
-                f.offset.unwrap_or_default()
-            ],
+            params![f.status, f.priority, f.repo, false, limit, offset],
             read,
         )?
         .collect::<rusqlite::Result<_>>()?)

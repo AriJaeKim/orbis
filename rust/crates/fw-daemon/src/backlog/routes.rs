@@ -26,7 +26,7 @@ fn filter(query: Option<&str>) -> Result<snapshot::Filter> {
             }
             "offset" if f.offset.is_none() => {
                 let offset = v.parse().map_err(|_| Error::Invalid)?;
-                if offset < 0 {
+                if !(0..=snapshot::MAX_LIST_OFFSET).contains(&offset) {
                     return Err(Error::Invalid);
                 }
                 f.offset = Some(offset);
