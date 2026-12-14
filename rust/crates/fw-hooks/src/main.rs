@@ -4,7 +4,7 @@ use fw_hooks::lesson_prompt_inject;
 use fw_hooks::rag_inject;
 use fw_hooks::usage_hook;
 use fw_hooks::usage_statusline;
-use fw_hooks::{auto_refill, dispatch_gate_hook};
+use fw_hooks::{auto_refill, dispatch_gate_hook, prompt_cache_guard, surgical_read_guard};
 use std::env;
 use std::ffi::OsStr;
 use std::io::{self, Write};
@@ -74,7 +74,11 @@ fn parse_cli(args: impl IntoIterator<Item = std::ffi::OsString>) -> Option<Mode>
 
     let module = module?;
     match module.as_str() {
-        PATHS | BRANCHES | COMMANDS => {
+        PATHS
+        | BRANCHES
+        | COMMANDS
+        | prompt_cache_guard::MODULE_NAME
+        | surgical_read_guard::MODULE_NAME => {
             if skill_dir.is_some() || quiet || wrap || compact {
                 return None;
             }
@@ -199,7 +203,7 @@ fn main() {
             let _ = writeln!(
                 io::stderr().lock(),
                 "usage:\n  \
-                 fw-hook-shim --config PATH --module guard_paths|guard_protected_branches|guard_commands\n  \
+                 fw-hook-shim --config PATH --module guard_paths|guard_protected_branches|guard_commands|prompt_cache_guard|surgical_read_guard\n  \
                  fw-hook-shim --module usage_hook --skill-dir DIR [--compact]\n  \
                  fw-hook-shim --module usage_statusline --skill-dir DIR [--quiet] [--wrap] [--compact]\n  \
                  fw-hook-shim --module dispatch_gate_hook --skill-dir DIR\n  \

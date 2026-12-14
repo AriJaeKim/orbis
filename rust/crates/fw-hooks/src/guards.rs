@@ -3,6 +3,7 @@
 use crate::core_compat::json::{
     parse_strict, to_python_json_string_literal, JsonLimits, NonFinitePolicy,
 };
+use crate::{prompt_cache_guard, surgical_read_guard};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::fs::File;
@@ -12,6 +13,7 @@ use std::path::{Path, PathBuf};
 pub const COMMANDS: &str = "guard_commands";
 pub const PATHS: &str = "guard_paths";
 pub const BRANCHES: &str = "guard_protected_branches";
+const MAX_PATH_BYTES: usize = 4096;
 const MAX_INPUT: usize = 1024 * 1024;
 const INVALID: &str = "The guard configuration is missing or invalid; confirm to proceed.";
 const ERROR: &str = "A configured guard could not evaluate this tool call; confirm to proceed.";
@@ -107,6 +109,12 @@ fn action(opts: &Value) -> Checked<()> {
 fn guard(name: &str, opts: &mut Value) -> Checked<()> {
     let enabled = opts["enabled"].as_bool().ok_or(Invalid)?;
     require(matches!(opts["on_error"].as_str(), Some("ask" | "allow")))?;
+    if name == prompt_cache_guard::MODULE_NAME {
+        return require(!opts["strict"].as_bool().ok_or(Invalid)? || opts["on_error"] == "ask");
+    }
+    if name == surgical_read_guard::MODULE_NAME {
+        return Ok(());
+    }
     if name == BRANCHES {
         names(&opts["tools"], false)?;
         names(&opts["branches"], true)?;
@@ -186,6 +194,10 @@ fn config_with_switch(doc: &Value, module: &str, switch: Option<bool>) -> Checke
         .map_or(Ok(MAX_INPUT as u64), |v| v.as_u64().ok_or(Invalid))?;
     require((1..=MAX_INPUT as u64).contains(&limit))?;
     let mut opts = match module {
+        prompt_cache_guard::MODULE_NAME => {
+            serde_json::json!({"enabled":false,"strict":false,"on_error":"ask"})
+        }
+        surgical_read_guard::MODULE_NAME => serde_json::json!({"enabled":false,"on_error":"allow"}),
         PATHS => serde_json::json!({"enabled":false,"rules":[],"on_error":"ask"}),
         COMMANDS => {
             serde_json::json!({"enabled":false,"rules":[],"on_error":"ask","coach_decision":"deny"})
@@ -222,7 +234,7 @@ fn drive_absolute(path: &str) -> bool {
     b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')
 }
 
-fn windows_prefix(path: &str) -> bool {
+pub(crate) fn windows_prefix(path: &str) -> bool {
     !path.starts_with('/') || path.starts_with("//")
 }
 
@@ -394,6 +406,76 @@ pub fn envelope(module: &str, action: &str, rule: &str, message: &str) -> String
     format!("{{\"hookSpecificOutput\": {{\"hookEventName\": \"PreToolUse\", \"permissionDecision\": \"{action}\", \"permissionDecisionReason\": {ascii}}}}}\n")
 }
 
+pub(crate) fn advisory(event: &str, message: &str) -> String {
+    serde_json::json!({"hookSpecificOutput": {
+        "hookEventName": event, "additionalContext": message
+    }})
+    .to_string()
+}
+
+pub(crate) fn tool_path<'a>(tool: &str, input: &'a Value) -> Checked<&'a str> {
+    // Select the tool's native field first. A malformed native field must
+    // not silently redirect the check to a different alias.
+    let native = match tool {
+        "read_file" | "write_file" | "edit_file" => "Path",
+        "view_file" => "AbsolutePath",
+        "write_to_file" | "replace_file_content" | "multi_replace_file_content" => "TargetFile",
+        _ => "file_path",
+    };
+    [
+        native,
+        "TargetFile",
+        "AbsolutePath",
+        "absolute_path",
+        "Path",
+        "file_path",
+        "path",
+    ]
+    .iter()
+    .find_map(|key| input.get(*key))
+    .and_then(Value::as_str)
+    .filter(|path| !path.is_empty() && path.len() <= MAX_PATH_BYTES && !path.contains('\0'))
+    .ok_or(Invalid)
+}
+
+fn under_root(target: &str, root: &str) -> bool {
+    target
+        .strip_prefix(root.trim_end_matches('/'))
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+pub(crate) fn in_workspace(path: &str, cwd: &str) -> Checked<bool> {
+    let windows = windows_prefix(cwd);
+    let root = absolute(cwd, windows).ok_or(Invalid)?;
+    if windows {
+        let bytes = path.as_bytes();
+        let first_sep = bytes.first().is_some_and(|b| matches!(b, b'/' | b'\\'));
+        let second_sep = bytes.get(1).is_some_and(|b| matches!(b, b'/' | b'\\'));
+        if first_sep && second_sep {
+            let target = absolute(path, true).ok_or(Invalid)?;
+            return Ok(under_root(&target, &root));
+        }
+        if first_sep {
+            let (vol, _) = windows_root(&root).ok_or(Invalid)?;
+            let joined = format!("{vol}{path}");
+            let volume_target = absolute(&joined, true).ok_or(Invalid)?;
+            if under_root(&volume_target, &root) {
+                return Ok(true);
+            }
+            if path.starts_with('/') {
+                if let Some(msys_target) = absolute(path, true) {
+                    return Ok(under_root(&msys_target, &root));
+                }
+            }
+            return Ok(false);
+        }
+    }
+    let Some(target) = candidate(path, Some(cwd), windows)? else {
+        return Ok(false);
+    };
+    Ok(under_root(&target, &root))
+}
+
 fn ask(module: &str) -> String {
     envelope(module, "ask", "guard_error", ERROR)
 }
@@ -401,6 +483,9 @@ fn ask(module: &str) -> String {
 pub fn evaluate(module: &str, cfg: &Config, event: &Value) -> Checked<String> {
     let name = event["hook_event_name"].as_str().ok_or(Invalid)?;
     require(event.get("stop_hook_active").is_none_or(Value::is_boolean))?;
+    if module == prompt_cache_guard::MODULE_NAME && name == "UserPromptSubmit" {
+        return prompt_cache_guard::evaluate(event, false);
+    }
     if name != "PreToolUse" {
         require(matches!(
             name,
@@ -420,6 +505,12 @@ pub fn evaluate(module: &str, cfg: &Config, event: &Value) -> Checked<String> {
     let tool = event["tool_name"].as_str().ok_or(Invalid)?;
     let input = &event["tool_input"];
     require(!tool.is_empty() && tool.chars().count() <= 100 && input.is_object())?;
+    if module == prompt_cache_guard::MODULE_NAME {
+        return prompt_cache_guard::evaluate(event, cfg.opts["strict"] == true);
+    }
+    if module == surgical_read_guard::MODULE_NAME {
+        return surgical_read_guard::evaluate(tool, input, event["cwd"].as_str());
+    }
     for key in ["command", "file_path", "notebook_path"] {
         let field = &input[key];
         require(
@@ -495,18 +586,51 @@ pub fn run_with_reader(cli: &GuardCli, reader: impl Read) -> String {
             let enabled = installed_switch(&cli.config, &cli.module)?;
             config_with_switch(&doc, &cli.module, enabled)
         });
+    let mut data = Vec::new();
     let cfg = match cfg {
         Ok(c) if !c.enabled => return ALLOW.to_owned(),
         Ok(c) => c,
-        Err(_) => return envelope(&cli.module, "ask", "invalid_config", INVALID),
+        Err(_) if cli.module == surgical_read_guard::MODULE_NAME => return ALLOW.to_owned(),
+        Err(_) => {
+            if cli.module == prompt_cache_guard::MODULE_NAME {
+                // Even a partial event can identify an advisory-only submission.
+                let _ = reader.take(MAX_INPUT as u64).read_to_end(&mut data);
+                if prompt_cache_guard::is_prompt_submit(&data) {
+                    return ALLOW.to_owned();
+                }
+            }
+            return envelope(&cli.module, "ask", "invalid_config", INVALID);
+        }
     };
-    let Ok(data) = bounded(reader, cfg.input_limit) else {
-        return ask(&cli.module);
+    let advisory_only = cli.module == surgical_read_guard::MODULE_NAME
+        || cli.module == prompt_cache_guard::MODULE_NAME && cfg.opts["strict"] != true;
+    let input_error = |data: &[u8]| {
+        if advisory_only
+            || cli.module == prompt_cache_guard::MODULE_NAME
+                && prompt_cache_guard::is_prompt_submit(data)
+        {
+            ALLOW.to_owned()
+        } else {
+            ask(&cli.module)
+        }
     };
-    if data.len() > cfg.input_limit {
-        return ask(&cli.module);
+    let read = reader
+        .take((cfg.input_limit + 1) as u64)
+        .read_to_end(&mut data);
+    if read.is_err() || data.len() > cfg.input_limit {
+        return input_error(&data);
     }
-    match parse(&data).and_then(|e| evaluate(&cli.module, &cfg, &e)) {
+    let Ok(event) = parse(&data) else {
+        return if cfg.opts["on_error"] == "allow" {
+            ALLOW.to_owned()
+        } else {
+            input_error(&data)
+        };
+    };
+    match evaluate(&cli.module, &cfg, &event) {
+        Err(_) if advisory_only || event["hook_event_name"] == "UserPromptSubmit" => {
+            ALLOW.to_owned()
+        }
         Ok(s) => s,
         Err(Failure::ParserBudgetExceeded) => envelope(
             &cli.module,
