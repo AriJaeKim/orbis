@@ -116,7 +116,6 @@ const { fwVisibleInterval, fwStopInterval, fwOnResume } = (() => {
     clearTimeout(task.resume);
     clearInterval(task.interval);
   }
-
   function start(task) {
     if (task.period != null) {
       task.interval = setInterval(() => {
@@ -124,7 +123,6 @@ const { fwVisibleInterval, fwStopInterval, fwOnResume } = (() => {
       }, task.period);
     }
   }
-
   document.addEventListener("visibilitychange", () => {
     let delay = RESUME_DEBOUNCE_MS;
     for (const task of tasks) {
@@ -145,16 +143,13 @@ const { fwVisibleInterval, fwStopInterval, fwOnResume } = (() => {
     if (!document.hidden) start(task);
     return task;
   }
-
   function fwStopInterval(task) {
     if (tasks.delete(task)) pause(task);
   }
-
   // Adaptive pollers schedule their own next tick after the request completes.
   function fwOnResume(run) {
     tasks.add({ run });
   }
-
   return { fwVisibleInterval, fwStopInterval, fwOnResume };
 })();
 </script>
@@ -319,7 +314,6 @@ window.__fwCreatePressHold = fwCreatePressHold;
     if (raw === "safety" || raw === "fleet") return "fleet";
     return "overview";
   }
-
   var prefs = null;
   try {
     prefs = parseSafe(window.localStorage.getItem(PREFS_KEY));
@@ -327,7 +321,6 @@ window.__fwCreatePressHold = fwCreatePressHold;
   if (!prefs) {
     prefs = parseSafe(readCookie(PREFS_KEY));
   }
-
   var m = normalizeMode(prefs && prefs.mode);
   if (!m) {
     try {
@@ -338,7 +331,6 @@ window.__fwCreatePressHold = fwCreatePressHold;
   if (m) {
     root.setAttribute("data-mode", m);
   }
-
   if (prefs) {
     var th = prefs.theme;
     var thId = prefs.themeId || "";
@@ -364,21 +356,18 @@ window.__fwCreatePressHold = fwCreatePressHold;
     }
     window.__fwBootPrefs = prefs;
   }
-
   try {
     var dt = window.localStorage.getItem("fw.designTheme") || "";
     if (dt === "gallery" || dt === "instrument" || dt === "glass") {
       root.setAttribute("data-design-theme", dt);
     }
   } catch (_) {}
-
   try {
     var surf = window.localStorage.getItem("fw_surface_style_v1") || "ultra_clear";
     if (surf === "transparent" || surf === "ultra_clear") {
       root.dataset.fwSurface = surf;
     }
   } catch (_) {}
-
   window.__fwBootTab = normalizeTab(prefs && prefs.tab);
 })();
 </script>
@@ -477,7 +466,6 @@ window.__fwCreatePressHold = fwCreatePressHold;
     --radius-lg: 10px;
     --t-fast: 130ms cubic-bezier(0.2, 0, 0, 1);
   }
-
   [data-theme="light"] {
     /* Swiss Light */
     --bg: #ECECE7;
@@ -525,7 +513,6 @@ window.__fwCreatePressHold = fwCreatePressHold;
     --orbit-accent-line: rgba(226, 68, 0, 0.36);
     --orbit-glow: rgba(226, 68, 0, 0.24);
   }
-
   [data-theme="high-contrast"] {
     /* High-Contrast Instrument */
     --bg: #000000;
@@ -573,16 +560,13 @@ window.__fwCreatePressHold = fwCreatePressHold;
     --orbit-accent-line: rgba(255, 138, 31, 0.85);
     --orbit-glow: rgba(255, 138, 31, 0.45);
   }
-
   :root {
     --orbit-accent: #FF5500;
     --orbit-accent-soft: rgba(255, 85, 0, 0.14);
     --orbit-accent-line: rgba(255, 85, 0, 0.42);
     --orbit-glow: rgba(255, 85, 0, 0.34);
   }
-
   *, *::before, *::after { box-sizing: border-box; }
-
   html, body {
     margin: 0;
     padding: 0;
@@ -595,24 +579,20 @@ window.__fwCreatePressHold = fwCreatePressHold;
     text-rendering: optimizeLegibility;
     overflow-x: clip;
   }
-
   button, select, input, textarea {
     font: inherit;
     color: inherit;
   }
-
   button {
     cursor: pointer;
     background: none;
     border: none;
     padding: 0;
   }
-
   button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-visible {
     outline: 1.5px solid var(--accent);
     outline-offset: 1px;
   }
-
   .mono {
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;
@@ -71657,12 +71637,22 @@ function fwRecentWork(host, work) {
   function t3Outputs() {
     if (!t3Console.checked) return [];
     return t3Snapshot.flatMap(t => {
-      const outs = Array.isArray(t.recent_outputs) ? t.recent_outputs : [];
-      if (!outs.length && !(t.openRun || t.settled || (t.status && t.status !== "idle"))) return [];
-      const status = t.settled && !t.openRun ? "settled" : t.status || "running";
-      const base = { kind: "t3", id: t.id, thread: t, title: "T3 · " + (t.title || t.id), meta: [status, t.model || t.provider].filter(Boolean).join(" · ") };
-      if (!outs.length) return [{ ...base, status, text: finishedClip(t.preview || status), ts: t.updated_at }];
-      return outs.map((o, i) => ({ ...base, outputId: "t3:" + t.id + ":" + (o?.id || i), status: o?.streaming ? "running" : status, text: finishedClip(o?.text || ""), ts: o?.created_at || t.updated_at })).filter(x => x.text);
+      const hasRecent = Array.isArray(t.recent_outputs), outs = hasRecent ? t.recent_outputs : [];
+      const title = "T3 · " + (t.title || t.id), model = t.model || t.provider;
+      const base = { kind: "t3", id: t.id, thread: t, title };
+      if (!hasRecent) {
+        if (!(t.openRun || t.settled || (t.status && t.status !== "idle"))) return [];
+        const st = t.settled && !t.openRun ? "settled" : t.status || "running";
+        const meta = [st, model].filter(Boolean).join(" · ");
+        return [{ ...base, status: st, meta, text: outputClip(t.preview || st), ts: t.updated_at }];
+      }
+      return outs.map((o, i) => {
+        const st = o?.streaming ? "running" : (t.settled ? "settled" : "completed");
+        const meta = [st, model].filter(Boolean).join(" · ");
+        const oid = "t3:" + t.id + ":" + (o?.id || i);
+        return { ...base, outputId: oid, status: st, meta,
+          text: outputClip(o?.text || ""), ts: o?.created_at || t.updated_at };
+      }).filter(x => x.text);
     });
   }
   let t3Pending;
@@ -72607,21 +72597,32 @@ function fwRecentWork(host, work) {
   }
 
   function collectOrchestratorOutputItems() {
-    const out = t3Outputs();
-    const seen = new Set();
+    const ORCH_OUTPUTS_CAP = 24, NATIVE_OUTPUTS_PER_THREAD = 4, out = t3Outputs(), seen = new Set();
     function add(kind, id, title, source, status, text, ts, outputId) {
       const key = outputId || (kind + ":" + id);
       if (!id || seen.has(key) || (!outputId && isRunningStatus(status))) return;
       seen.add(key);
-      out.push({ kind, id, outputId: key, title, status, ts, text: finishedClip(text || status),
-        meta: [source.provider, source.model, status].filter(Boolean).join(" · ") });
+      const meta = [source.provider, source.model, status].filter(Boolean).join(" · ");
+      out.push({ kind, id, outputId: key, title, status, ts, text: outputClip(text || status), meta });
     }
+    const asstMsgs = (arr) => (Array.isArray(arr) ? arr : []).filter(m =>
+      m && m.role === "assistant" && !(m.partial && !m.streaming) && String(m.content || m.text || "").trim());
     for (const t of (typeof allThreads !== "undefined" ? (allThreads || []) : [])) {
       const tid = String(t && (t.thread_id || t.id) || "");
-      if (!tid || tid === MAIN_CONSOLE_ID || tid === "subs-console" || t.archived || String(t.source || "").toLowerCase() === "t3") continue;
-      const msgs = (Array.isArray(t.messages) && t.messages.length ? t.messages : localThreadsCache?.get(tid)) || [];
-      msgs.filter(m => m && m.role === "assistant" && String(m.content || m.text || "").trim()).slice(-4).forEach((m, i) => {
-        add("thread", tid, String(t.title || tid), m.model ? m : t, m.streaming ? "running" : (t.status || "completed"), m.content || m.text, m.created_at || t.updated_at, "thread:" + tid + ":" + (m.id || m.message_id || i));
+      const skip = !tid || tid === MAIN_CONSOLE_ID || tid === "subs-console" || t.archived || t.ad_hoc;
+      if (skip || String(t.source || "").toLowerCase() === "t3") continue;
+      const merged = [], msgSeen = new Set();
+      const cached = typeof localThreadsCache !== "undefined" && localThreadsCache?.get(tid);
+      for (const m of [...asstMsgs(t.messages), ...asstMsgs(cached)]) {
+        const mk = m.id || m.message_id || String(m.content || m.text || "").trim().slice(0, 160);
+        if (!msgSeen.has(mk)) { msgSeen.add(mk); merged.push(m); }
+      }
+      const baseIdx = Math.max(0, merged.length - NATIVE_OUTPUTS_PER_THREAD);
+      merged.slice(baseIdx).forEach((m, i) => {
+        const oid = "thread:" + tid + ":" + (m.id || m.message_id || (baseIdx + i));
+        const st = m.streaming ? "running" : "completed";
+        add("thread", tid, String(t.title || tid), m.model ? m : t, st,
+          m.content || m.text, m.created_at || t.updated_at, oid);
       });
     }
     for (const s of allSchedules) {
@@ -72662,33 +72663,27 @@ function fwRecentWork(host, work) {
       const key = "collab:" + (c.id || idx) + ":" + heading.slice(0, 32);
       if (seen.has(key)) return;
       seen.add(key);
-      out.push({ id: "", outputId: key, kind: "collab", title: heading, status: "ok", meta: String(c.author || "Orchestrator"), text: finishedClip(body), ts: String(c.timestamp || c.ts || "") });
+      out.push({ id: "", outputId: key, kind: "collab", title: heading, status: "ok",
+        meta: String(c.author || "Orchestrator"), text: outputClip(body), ts: String(c.timestamp || c.ts || "") });
     });
-
     out.sort((a, b) => parseScheduledTimestampMs(b.ts) - parseScheduledTimestampMs(a.ts));
     return out.slice(0, ORCH_OUTPUTS_CAP);
   }
-
-  const ORCH_OUTPUTS_CAP = 24;
   const ORCH_OUTPUTS_COLLAPSED_KEY = "fw.orchOutputsCollapsed.v1";
   let orchOutputsCollapsed = false;
   try { orchOutputsCollapsed = localStorage.getItem(ORCH_OUTPUTS_COLLAPSED_KEY) === "1"; } catch (_) {}
-
-  let lastMainFeedSig = "";
-  let lastMainFeedStructSig = "";
+  let lastMainFeedSig = "", lastMainFeedStructSig = "", mainFeedExpanded = true;
   const MAIN_FEED_EXPANDED_KEY = "fw.mainFeedExpanded.v1";
-  let mainFeedExpanded = true;
   try { mainFeedExpanded = localStorage.getItem(MAIN_FEED_EXPANDED_KEY) !== "0"; } catch (_) {}
-  const FINISHED_THREADS_CAP = 12;
-  const FINISHED_RENDER_CAP = 6;
-  const FINISHED_RECENT_MS = 15 * 60 * 1000;
-  const FINISHED_PREVIEW_CHARS = 1200;
-  const finishedThreads = [];
-  const finishedClip = (value) => {
-    const raw = typeof redactAgentPreview === "function" ? redactAgentPreview(value) : String(value == null ? "" : value);
-    const text = String(raw == null ? "" : raw).replace(/\r\n/g, "\n").trim();
-    return text.length > FINISHED_PREVIEW_CHARS ? text.slice(0, FINISHED_PREVIEW_CHARS - 1).trimEnd() + "\u2026" : text;
+  const FINISHED_THREADS_CAP = 12, FINISHED_RENDER_CAP = 6, FINISHED_RECENT_MS = 15 * 60 * 1000;
+  const FINISHED_PREVIEW_CHARS = 400, OUTPUT_PREVIEW_CHARS = 1200, finishedThreads = [];
+  const clipPreview = (v, n) => {
+    const raw = typeof redactAgentPreview === "function" ? redactAgentPreview(v) : v;
+    const s = String(raw ?? "").replace(/\r\n/g, "\n").trim();
+    return s.length > n ? s.slice(0, n - 1).trimEnd() + "\u2026" : s;
   };
+  const finishedClip = (v) => clipPreview(v, FINISHED_PREVIEW_CHARS);
+  const outputClip = (v) => clipPreview(v, OUTPUT_PREVIEW_CHARS);
   const finishedAgo = (ms) => {
     const sec = Math.max(0, Math.round((Date.now() - ms) / 1000));
     if (sec < 45) return "just now";
@@ -72772,8 +72767,8 @@ function fwRecentWork(host, work) {
       runningItems.push(row);
     }
     const orchItems = collectOrchestratorOutputItems();
-    const finishedItems = collectFinishedItems(runningById).filter(it =>
-      !orchItems.some(out => (out.kind === "t3" ? "t3:" + out.id : out.id) === it.threadId));
+    const finishedItems = collectFinishedItems(runningById).filter(it => !orchItems.some(out =>
+      (out.kind === "t3" ? "t3:" + out.id : out.id) === it.threadId && finishedClip(out.text) === it.reply));
     const finMeta = (it) => ["completed", it.provider, it.model, finishedAgo(it.finishedAt)].filter(Boolean).join(" \u00b7 ");
     if (!runningItems.length && !orchItems.length && !finishedItems.length) {
       if (existing) existing.remove();
@@ -73077,10 +73072,12 @@ function fwRecentWork(host, work) {
       const top = stream.scrollTop;
       const follow = !chat.snapshot || top + stream.clientHeight >= stream.scrollHeight;
       const messages = data.messages.map(m => ({ ...m, model: chat.thread.model || "T3", content: String(m.content ?? "") + (m.truncated ? " [truncated]" : "") }));
+      const wasTracesOpen = Boolean(stream?.querySelector("details[data-t3-traces]")?.open);
       renderConversation(chat.tid, chat.thread, messages, [], true);
       if (Array.isArray(data.traces) && data.traces.length && stream) {
         const d = document.createElement("details"), s = document.createElement("summary"), pre = document.createElement("pre");
-        d.className = "fw-t3-wake"; s.textContent = "Thinking & tool calls (" + data.traces.length + ")";
+        d.className = "fw-t3-wake"; d.dataset.t3Traces = "1"; d.open = wasTracesOpen;
+        s.textContent = "Thinking & tool calls (" + data.traces.length + ")";
         pre.style.cssText = "margin:6px 0 0;white-space:pre-wrap;font-size:11.5px;";
         pre.textContent = data.traces.map(tr => "[" + (tr.type || "trace") + (tr.status ? " · " + tr.status : "") + "] " + (tr.summary || "")).join("\n");
         d.append(s, pre); stream.appendChild(d);

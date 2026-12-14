@@ -177,4 +177,23 @@ it("surfaces all recent intermediate and final assistant outputs for a T3 thread
   expect(stream.textContent).toContain("Restored from checkpoint");
   (cards[1].querySelector("button") as HTMLButtonElement).click();
   expect(open.mock.calls.map(([t]) => t.id)).toEqual(["orch"]);
+  expect(cards[0].textContent).toContain("completed");
+});
+
+it("does not leak user prompt preview when recent_outputs is an empty array", async () => {
+  localStorage.setItem("fw.t3Console.v1", "1");
+  const { stream, refresh } = mountViews();
+  request.mockResolvedValueOnce(reply({ t3_leases: [{ thread_id: "u1", status: "running" }] }))
+    .mockResolvedValueOnce(reply({
+      threads: [{
+        id: "u1",
+        title: "User Prompt Only",
+        status: "running",
+        preview: "Secret user prompt",
+        recent_outputs: [],
+      }],
+    }));
+  await refresh();
+  expect(stream.querySelectorAll("article.orch-feed-output")).toHaveLength(0);
+  expect(stream.querySelector(".orch-feed-body")).toBeNull();
 });
