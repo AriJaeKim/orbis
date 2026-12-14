@@ -66,10 +66,10 @@ impl Output {
         if let Some(text) = &self.artifact {
             crate::storage::atomic(&full, text.as_bytes(), None)?;
         }
-        let meta = serde_json::json!({
-            "original_bytes": self.original_bytes,
-            "truncated": self.artifact.is_some(),
-            "artifact_truncated": self.omitted,
+        let meta = serde_json::json!(Metadata {
+            original_bytes: self.original_bytes as u64,
+            truncated: self.artifact.is_some(),
+            artifact_truncated: self.omitted,
         });
         crate::storage::atomic(
             &file.with_extension("meta"),
@@ -121,20 +121,58 @@ fn prune(dir: &Path, current: &Path, now: SystemTime, reserve: bool) -> io::Resu
     Ok(())
 }
 
+#[derive(Deserialize, Serialize)]
+struct Metadata {
+    original_bytes: u64,
+    truncated: bool,
+    artifact_truncated: bool,
+}
+
+fn metadata(file: &Path) -> io::Result<Metadata> {
+    let bytes = crate::storage::read(&file.with_extension("meta"), MAX_METADATA_BYTES)?;
+    serde_json::from_slice(&bytes).map_err(|_| crate::storage::invalid("invalid output metadata"))
+}
+
+pub(super) fn read_artifact(file: &Path) -> io::Result<serde_json::Value> {
+    use crate::storage::{read, regular_exists_no_follow, verify_parent_no_reparse};
+
+    verify_parent_no_reparse(file)?;
+    let full = file.with_extension("full");
+    let has_full = regular_exists_no_follow(&full)?;
+    let bytes = if has_full {
+        read(&full, MAX_ARTIFACT_BYTES)?
+    } else if regular_exists_no_follow(file)? {
+        read(file, LIMIT)?
+    } else {
+        return Err(io::ErrorKind::NotFound.into());
+    };
+    let output = String::from_utf8(bytes)
+        .map_err(|_| crate::storage::invalid("invalid schedule output"))?;
+    let meta = match metadata(file) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Metadata {
+            original_bytes: output.len() as u64,
+            truncated: has_full || output.ends_with(MARKER),
+            artifact_truncated: has_full && output.contains(GAP),
+        },
+        Err(err) => return Err(err),
+    };
+    // Keep the detail contract: truncated describes the inline copy.
+    let mut response = serde_json::json!(meta);
+    response["output"] = output.into();
+    Ok(response)
+}
+
 pub(super) fn attach_metadata(file: &Path, row: &mut serde_json::Value) {
-    let Some(meta) = crate::storage::read(&file.with_extension("meta"), MAX_METADATA_BYTES)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-    else {
+    let Ok(meta) = metadata(file) else {
         return;
     };
-    for key in ["original_bytes", "truncated", "artifact_truncated"] {
-        row[key] = meta[key].clone();
-    }
+    row["original_bytes"] = meta.original_bytes.into();
+    row["truncated"] = meta.truncated.into();
+    row["artifact_truncated"] = meta.artifact_truncated.into();
     let full = file.with_extension("full");
     row["artifact_ref"] = serde_json::Value::Null;
-    if meta["truncated"] == true && crate::storage::regular_exists_no_follow(&full).unwrap_or(false)
-    {
+    if meta.truncated && crate::storage::regular_exists_no_follow(&full).unwrap_or(false) {
         row["artifact_ref"] = format!(
             "schedule-outputs/{}/{}",
             file.parent()
@@ -170,9 +208,45 @@ mod tests {
         let text = format!("{}終", "界".repeat(MAX_ARTIFACT_BYTES / 3 + 1));
         let output = Output::new(&text);
         assert!(output.omitted);
+        let dir = crate::storage::tests::temp_root("schedule-artifact-omitted");
+        let file = dir.join("1.txt");
+        output.write(&file).unwrap();
+        let response = read_artifact(&file).unwrap();
+        assert_eq!(response["original_bytes"], text.len());
+        assert_eq!(response["artifact_truncated"], true);
         let full = output.artifact.unwrap();
+        assert_eq!(response["output"], full);
         assert!(full.len() <= MAX_ARTIFACT_BYTES && full.ends_with('終'));
         assert!(full.contains(GAP));
+    }
+
+    #[test]
+    fn artifact_reads_are_bounded_and_reject_redirects_before_fallback() {
+        use crate::storage::tests::{RedirectGuard, temp_root};
+        let dir = temp_root("schedule-artifact-read");
+        let file = dir.join("1.txt");
+        let full = file.with_extension("full");
+        std::fs::write(&file, "legacy inline").unwrap();
+        let inline = read_artifact(&file).unwrap();
+        assert_eq!(inline["output"], "legacy inline");
+        assert_eq!(inline["truncated"], false);
+
+        let target = temp_root("schedule-artifact-target");
+        std::fs::write(target.join("1.full"), "outside").unwrap();
+        let parent = RedirectGuard::new(dir.join("redirect"), &target);
+        assert!(read_artifact(&parent.0.join("1.txt")).is_err());
+        {
+            let _leaf = RedirectGuard::new(full.clone(), &target);
+            assert!(read_artifact(&file).is_err());
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target.join("1.full"), &full).unwrap();
+            assert!(read_artifact(&file).is_err());
+            std::fs::remove_file(&full).unwrap();
+        }
+        std::fs::write(&full, vec![b'x'; MAX_ARTIFACT_BYTES + 1]).unwrap();
+        assert!(read_artifact(&file).is_err());
     }
 
     #[test]

@@ -936,6 +936,8 @@ enum Resource<'a> {
     Schedule(&'a str),
     /// `POST /v1/schedules/{id}/run`.
     ScheduleRun(&'a str),
+    /// `GET /v1/schedules/{id}/runs/{number}/artifact`.
+    ScheduleArtifact(&'a str, u64),
     /// `GET`/`POST /v1/hook-timers`.
     HookTimers,
     /// `GET`/`PATCH`/`DELETE /v1/hook-timers/{id}`.
@@ -1414,6 +1416,13 @@ fn resource(path: &str) -> Option<Resource<'_>> {
                 .or_else(|| path.strip_prefix(API_SCHEDULE_ITEM_PREFIX))
             {
                 let single_segment = |id: &str| !id.is_empty() && !id.contains('/');
+                if let Some(path) = rest.strip_suffix("/artifact") {
+                    let (id, raw) = path.split_once("/runs/")?;
+                    crate::threads::validate_id(id).ok()?;
+                    let number = raw.parse::<u64>().ok()?;
+                    return (number > 0 && raw == number.to_string())
+                        .then_some(Resource::ScheduleArtifact(id, number));
+                }
                 if let Some(id) = rest.strip_suffix(SCHEDULE_RUN_SUFFIX) {
                     return single_segment(id).then_some(Resource::ScheduleRun(id));
                 }
@@ -1626,7 +1635,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::HookTimers => "GET, HEAD, POST",
         Resource::HookTimer(_) => "GET, HEAD, PATCH, DELETE",
         Resource::HookTimerRun(_) => "POST",
-        Resource::HookTimerLogs(_) => ALLOW,
+        Resource::HookTimerLogs(_) | Resource::ScheduleArtifact(..) => ALLOW,
         Resource::WakeInbox | Resource::PrWatches | Resource::PrCiLogs(_) => ALLOW,
         Resource::PrWatchCreate | Resource::PrCiRerun(_) => "POST",
         Resource::PrUnwatch(_) => "DELETE",
@@ -1808,7 +1817,9 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::HookTimers => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::HookTimer(_) => matches!(method, "GET" | "HEAD" | "PATCH" | "DELETE"),
         Resource::HookTimerRun(_) => method == "POST",
-        Resource::HookTimerLogs(_) => matches!(method, "GET" | "HEAD"),
+        Resource::HookTimerLogs(_) | Resource::ScheduleArtifact(..) => {
+            matches!(method, "GET" | "HEAD")
+        }
         Resource::WakeInbox | Resource::PrWatches | Resource::PrCiLogs(_) => {
             matches!(method, "GET" | "HEAD")
         }
@@ -2486,6 +2497,7 @@ fn representation(
         | Resource::Schedules
         | Resource::Schedule(_)
         | Resource::ScheduleRun(_)
+        | Resource::ScheduleArtifact(..)
         | Resource::HarnessPrompt
         | Resource::WebUiIndex
         | Resource::WebUiSpaFallback
@@ -3041,6 +3053,7 @@ fn preflight_head<'a>(
                 | Resource::Schedules
                 | Resource::Schedule(_)
                 | Resource::ScheduleRun(_)
+                | Resource::ScheduleArtifact(..)
                 | Resource::HookTimers
                 | Resource::HookTimer(_)
                 | Resource::HookTimerRun(_)
@@ -3684,7 +3697,10 @@ fn respond_dispatch_evaluate(
 fn is_schedule_resource(res: Resource<'_>) -> bool {
     matches!(
         res,
-        Resource::Schedules | Resource::Schedule(_) | Resource::ScheduleRun(_)
+        Resource::Schedules
+            | Resource::Schedule(_)
+            | Resource::ScheduleRun(_)
+            | Resource::ScheduleArtifact(..)
     )
 }
 
