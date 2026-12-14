@@ -1,4 +1,7 @@
 use super::*;
+use crate::storage::verify_dir_no_reparse;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -63,7 +66,10 @@ impl RetrievalReceipt {
 }
 #[cfg(test)]
 mod tests {
+    use super::super::tail::{TAIL_OVERHEAD, format_hits_for_tail};
     use super::*;
+    use serde_json::json;
+    use std::{path::PathBuf, sync::Arc, time::Duration};
 
     #[test]
     fn budget_counts_whole_citations_only() {

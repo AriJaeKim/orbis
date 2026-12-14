@@ -1,0 +1,630 @@
+use super::{
+    BYTES_PER_TOKEN_EST, DeviceTier, INLINE_CONTEXT_SKIP_MAX_WORDS, MAX_RAG_INJECT_BYTES,
+    META_CHAT_MAX_WORDS, MIN_RAG_STAGE_TIMEOUT_MS, ModeRagDefaults, ProjectRagOverride,
+    RAG_STAGE_TIMEOUT_MS, RagEngineKind, RagPolicyConfig, RagUiMode, THIN_WEARABLE_TOKEN_BUDGET,
+    TRIVIAL_PROMPT_MAX_CHARS, TRIVIAL_PROMPT_MAX_WORDS,
+};
+use crate::{
+    auto_policy::{
+        CATEGORY_CODING_REFACTORING, CATEGORY_GENERAL_CHAT, CATEGORY_HIGH_RISK_SENSITIVE,
+        CATEGORY_RESEARCH_ANALYSIS, CATEGORY_REVIEW_QA, CATEGORY_TESTING_VERIFICATION,
+        CATEGORY_WRITING_COMMS,
+    },
+    thread_rag::extract_substantive_terms,
+};
+use serde::{Deserialize, Serialize};
+
+const TRIVIAL_GREETINGS: &[&str] = &[
+    "hi",
+    "hello",
+    "hey",
+    "thanks",
+    "thank you",
+    "thx",
+    "ty",
+    "ok",
+    "okay",
+    "yes",
+    "no",
+    "yep",
+    "nope",
+    "sure",
+    "got it",
+    "sounds good",
+    "lgtm",
+    "ping",
+    "good morning",
+    "good afternoon",
+    "good evening",
+    "good night",
+    "bye",
+    "goodbye",
+    "cool",
+    "nice",
+    "great",
+    "awesome",
+];
+
+const CODE_KEYWORDS: &[&str] = &[
+    "refactor",
+    "implement",
+    "fix",
+    "bug",
+    "caller",
+    "callers",
+    "struct",
+    "function",
+    "method",
+    "compile",
+    "clippy",
+    "stack trace",
+    "panic",
+    "module",
+    "endpoint",
+    "symbol",
+    "ast",
+    "unittest",
+    "unit test",
+    "regression",
+    "typecheck",
+    "cargo",
+    "pytest",
+    "rust",
+    "typescript",
+    "python",
+];
+
+const DOC_THREAD_KEYWORDS: &[&str] = &[
+    "spec",
+    "specification",
+    "design doc",
+    "prior decision",
+    "previous decision",
+    "earlier thread",
+    "last thread",
+    "what did we decide",
+    "ui",
+    "layout",
+    "wireframe",
+    "readme",
+    "roadmap",
+    "changelog",
+    "meeting",
+    "memo",
+    "policy",
+    "convention",
+    "prd",
+    "onboarding",
+    "marketing copy",
+    "ui copy",
+    "copywriting",
+    "documentation",
+];
+
+const RECALL_SEARCH_CUES: &[&str] = &[
+    "recall",
+    "remember",
+    "find in",
+    "search for",
+    "search our",
+    "look up",
+    "what did we",
+    "did we discuss",
+    "from before",
+    "last time we",
+    "previous thread",
+    "prior thread",
+];
+
+const META_CONVERSATION_PHRASES: &[&str] = &[
+    "this convo",
+    "this conversation",
+    "this chat",
+    "our convo",
+    "our conversation",
+    "our chat",
+    "copy and paste",
+    "copy and pastable",
+    "copy and pasteable",
+    "copy-paste",
+    "copy-pastable",
+    "copy-pasteable",
+    "copy paste",
+    "pastable",
+    "pasteable",
+    "copyable",
+    "summarize this",
+    "summarize above",
+    "reformat this",
+    "rewrite this",
+    "format this",
+    "clean this up",
+    "make this shorter",
+    "make this concise",
+    "make this readable",
+    "make it shorter",
+    "make it concise",
+    "make it readable",
+    "plain text",
+];
+
+const CONCEPTUAL_KEYWORDS: &[&str] = &[
+    "how does",
+    "explain",
+    "architecture",
+    "compare",
+    "investigate",
+    "research",
+    "overview",
+    "concept",
+    "why does",
+    "where is",
+    "across the repo",
+    "summarize",
+    "tradeoff",
+    "tradeoffs",
+    "brainstorm",
+];
+
+const CROSS_REPO_SEARCH_CUES: &[&str] = &[
+    "across",
+    "other files",
+    "callers",
+    "references",
+    "prior decision",
+    "earlier thread",
+    "where else",
+    "whole repo",
+    "codebase",
+];
+
+const CODE_FILE_EXTENSIONS: &[&str] = &[
+    ".rs", ".ts", ".tsx", ".js", ".jsx", ".py", ".go", ".java", ".kt", ".swift", ".c", ".cc",
+    ".cpp", ".h", ".hpp", ".cs", ".rb", ".sh", ".ps1", ".sql", ".toml",
+];
+
+const DOC_FILE_EXTENSIONS: &[&str] = &[".md", ".mdx", ".txt", ".rst", ".adoc", ".html", ".css"];
+
+/// Inputs evaluated by [`DynamicRagRouter::route`].
+#[derive(Debug, Clone)]
+pub struct RagRouteInput<'a> {
+    pub prompt: &'a str,
+    pub category: Option<&'a str>,
+    pub touched_paths: &'a [String],
+    pub project: Option<&'a str>,
+    pub mode: Option<&'a str>,
+    pub device_tier_override: Option<DeviceTier>,
+    pub rag_auto_inject_override: Option<bool>,
+    pub has_inline_file_context: bool,
+}
+
+impl<'a> RagRouteInput<'a> {
+    /// Construct minimal route input for a prompt string.
+    #[must_use]
+    pub fn for_prompt(prompt: &'a str) -> Self {
+        Self {
+            prompt,
+            category: None,
+            touched_paths: &[],
+            project: None,
+            mode: None,
+            device_tier_override: None,
+            rag_auto_inject_override: None,
+            has_inline_file_context: false,
+        }
+    }
+}
+
+/// Deterministic routing decision emitted by [`DynamicRagRouter`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RagRouteDecision {
+    pub engine: RagEngineKind,
+    pub token_budget: u32,
+    pub max_inject_bytes: usize,
+    pub max_hits: usize,
+    pub timeout_ms: u64,
+    pub metadata_only: bool,
+    pub device_tier: DeviceTier,
+    pub mode: RagUiMode,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_source_ids: Vec<String>,
+}
+
+/// Task-aware, mode-aware, device-aware, and project-aware Dynamic RAG router.
+#[derive(Debug, Clone)]
+pub struct DynamicRagRouter {
+    config: RagPolicyConfig,
+}
+
+impl Default for DynamicRagRouter {
+    fn default() -> Self {
+        Self::new(RagPolicyConfig::default())
+    }
+}
+
+impl DynamicRagRouter {
+    /// Create a router from a validated (or default) [`RagPolicyConfig`].
+    #[must_use]
+    pub fn new(config: RagPolicyConfig) -> Self {
+        Self { config }
+    }
+
+    /// Borrow the active [`RagPolicyConfig`].
+    #[must_use]
+    pub fn config(&self) -> &RagPolicyConfig {
+        &self.config
+    }
+
+    /// Deterministically select the RAG engine, token/byte budget, and retrieval mode.
+    #[must_use]
+    pub fn route(&self, input: &RagRouteInput<'_>) -> RagRouteDecision {
+        let mode = input
+            .mode
+            .and_then(RagUiMode::parse)
+            .unwrap_or(RagUiMode::Default);
+        let mode_defaults = self.config.defaults_for_mode(mode);
+        let project_override = input
+            .project
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|pid| self.config.project_overrides.get(pid));
+
+        let device_tier = input
+            .device_tier_override
+            .or_else(|| project_override.and_then(|o| o.device_tier))
+            .unwrap_or(self.config.device_tier);
+
+        let timeout_ms = self
+            .config
+            .stage_timeout_ms
+            .clamp(MIN_RAG_STAGE_TIMEOUT_MS, RAG_STAGE_TIMEOUT_MS);
+
+        let effective_enabled = match input.rag_auto_inject_override {
+            Some(flag) => flag,
+            None => project_override
+                .and_then(|o| o.enabled)
+                .unwrap_or(self.config.rag_auto_inject),
+        };
+
+        let mut token_budget = project_override
+            .and_then(|o| o.max_tokens)
+            .unwrap_or(mode_defaults.max_tokens);
+        if device_tier == DeviceTier::ThinWearable {
+            token_budget = token_budget.min(THIN_WEARABLE_TOKEN_BUDGET);
+        }
+        let token_byte_cap = (token_budget as usize).saturating_mul(BYTES_PER_TOKEN_EST);
+        let configured_byte_cap = project_override
+            .and_then(|o| o.max_inject_bytes)
+            .unwrap_or_else(|| {
+                mode_defaults
+                    .max_inject_bytes
+                    .min(self.config.max_inject_bytes)
+            });
+        let max_inject_bytes = configured_byte_cap
+            .min(token_byte_cap)
+            .min(MAX_RAG_INJECT_BYTES);
+        let max_hits = device_tier.default_max_hits();
+        let metadata_only =
+            device_tier == DeviceTier::ThinWearable && !self.config.federated_peer_available;
+
+        let custom_source_ids = self.resolve_custom_sources(mode_defaults, project_override);
+
+        if !effective_enabled {
+            return RagRouteDecision {
+                engine: RagEngineKind::None,
+                token_budget: 0,
+                max_inject_bytes: 0,
+                max_hits: 0,
+                timeout_ms,
+                metadata_only,
+                device_tier,
+                mode,
+                reason: "rag_auto_inject_disabled".to_owned(),
+                custom_source_ids: Vec::new(),
+            };
+        }
+
+        // Self-contained, trivial, and meta-conversation prompts skip retrieval even when
+        // a project is attached, unless explicit code/doc/repo/domain or topical recall cues exist.
+        let trimmed = input.prompt.trim();
+        let prompt_lower = trimmed.to_ascii_lowercase();
+        let substantive_terms = extract_substantive_terms(trimmed);
+        let has_substantive_topic = !substantive_terms.is_empty();
+        let has_recall_cue = contains_any_phrase(&prompt_lower, RECALL_SEARCH_CUES);
+        let has_recall_with_topic = has_recall_cue && has_substantive_topic;
+        let has_code_or_doc_cue = !input.touched_paths.is_empty()
+            || contains_any_phrase(&prompt_lower, CODE_KEYWORDS)
+            || contains_any_phrase(&prompt_lower, DOC_THREAD_KEYWORDS)
+            || contains_any_phrase(&prompt_lower, CROSS_REPO_SEARCH_CUES)
+            || has_domain_identifier_cue(trimmed);
+        let is_chat_or_writing_category = matches!(
+            input.category,
+            None | Some(CATEGORY_GENERAL_CHAT | CATEGORY_WRITING_COMMS)
+        );
+        let no_domain_cue =
+            is_chat_or_writing_category && !has_code_or_doc_cue && !has_recall_with_topic;
+        let casual_chat = matches!(input.category, None | Some(CATEGORY_GENERAL_CHAT))
+            && input.project.is_none()
+            && !has_code_or_doc_cue
+            && !has_recall_with_topic
+            && !contains_any_phrase(&prompt_lower, CONCEPTUAL_KEYWORDS);
+        let skip_reason = if no_domain_cue && is_trivial_greeting(&prompt_lower) {
+            Some("trivial_prompt")
+        } else if input.has_inline_file_context && should_skip_for_inline_file(&prompt_lower) {
+            Some("exact_file_provided")
+        } else if no_domain_cue && is_meta_conversation_prompt(&prompt_lower) {
+            Some("meta_conversation_prompt")
+        } else if no_domain_cue && !has_substantive_topic {
+            if is_trivial_prompt(&prompt_lower) {
+                Some("trivial_prompt")
+            } else {
+                Some("meta_conversation_prompt")
+            }
+        } else if casual_chat && is_trivial_prompt(&prompt_lower) {
+            Some("trivial_prompt")
+        } else if casual_chat {
+            Some("casual_chat_no_repo_cue")
+        } else {
+            None
+        };
+        if let Some(reason) = skip_reason {
+            return RagRouteDecision {
+                engine: RagEngineKind::None,
+                token_budget: 0,
+                max_inject_bytes: 0,
+                max_hits: 0,
+                timeout_ms,
+                metadata_only,
+                device_tier,
+                mode,
+                reason: reason.to_owned(),
+                custom_source_ids: Vec::new(),
+            };
+        }
+
+        // Per-project explicit engine override takes precedence over auto heuristics.
+        if let Some(forced) = project_override.and_then(|o| o.forced_engine) {
+            let active = forced.is_active();
+            return RagRouteDecision {
+                engine: forced,
+                token_budget: if active { token_budget } else { 0 },
+                max_inject_bytes: if active { max_inject_bytes } else { 0 },
+                max_hits: if active { max_hits } else { 0 },
+                timeout_ms,
+                metadata_only,
+                device_tier,
+                mode,
+                reason: "project_override".to_owned(),
+                custom_source_ids: if active {
+                    custom_source_ids
+                } else {
+                    Vec::new()
+                },
+            };
+        }
+
+        // Thin / wearable / low-RAM device prefers Federated Tailscale Peer RAG when available.
+        if device_tier == DeviceTier::ThinWearable && self.config.federated_peer_available {
+            return RagRouteDecision {
+                engine: RagEngineKind::Federated,
+                token_budget,
+                max_inject_bytes,
+                max_hits,
+                timeout_ms,
+                metadata_only: false,
+                device_tier,
+                mode,
+                reason: "thin_device_federated".to_owned(),
+                custom_source_ids,
+            };
+        }
+
+        // Task-aware engine selection when auto_select is enabled; otherwise mode default.
+        let (engine, reason) = if mode_defaults.auto_select {
+            select_engine_for_task(
+                &prompt_lower,
+                input.category,
+                input.touched_paths,
+                mode_defaults.default_engine,
+            )
+        } else {
+            (mode_defaults.default_engine, "mode_default")
+        };
+
+        let final_reason = if metadata_only && engine.is_active() {
+            "thin_device_metadata_only"
+        } else {
+            reason
+        };
+
+        RagRouteDecision {
+            engine,
+            token_budget: if engine.is_active() { token_budget } else { 0 },
+            max_inject_bytes: if engine.is_active() {
+                max_inject_bytes
+            } else {
+                0
+            },
+            max_hits: if engine.is_active() { max_hits } else { 0 },
+            timeout_ms,
+            metadata_only,
+            device_tier,
+            mode,
+            reason: final_reason.to_owned(),
+            custom_source_ids: if engine.is_active() {
+                custom_source_ids
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    fn resolve_custom_sources(
+        &self,
+        mode_defaults: ModeRagDefaults,
+        project_override: Option<&ProjectRagOverride>,
+    ) -> Vec<String> {
+        if !mode_defaults.allow_custom_sources {
+            return Vec::new();
+        }
+        if let Some(ov) = project_override
+            && !ov.custom_source_ids.is_empty()
+        {
+            return ov
+                .custom_source_ids
+                .iter()
+                .filter(|id| {
+                    self.config
+                        .custom_sources
+                        .iter()
+                        .any(|s| s.enabled && s.id == **id)
+                })
+                .cloned()
+                .collect();
+        }
+        self.config
+            .custom_sources
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| s.id.clone())
+            .collect()
+    }
+}
+
+fn select_engine_for_task(
+    prompt_lower: &str,
+    category: Option<&str>,
+    touched_paths: &[String],
+    mode_default: RagEngineKind,
+) -> (RagEngineKind, &'static str) {
+    let has_code_path = touched_paths.iter().any(|p| is_code_path(p));
+    let has_doc_path = !touched_paths.is_empty() && touched_paths.iter().all(|p| is_doc_path(p));
+
+    if has_doc_path && !contains_any_phrase(prompt_lower, CODE_KEYWORDS) {
+        return (RagEngineKind::DocThread, "task_spec_doc_thread");
+    }
+
+    if has_code_path
+        || matches!(
+            category,
+            Some(
+                CATEGORY_CODING_REFACTORING
+                    | CATEGORY_REVIEW_QA
+                    | CATEGORY_TESTING_VERIFICATION
+                    | CATEGORY_HIGH_RISK_SENSITIVE
+            )
+        )
+        || contains_any_phrase(prompt_lower, CODE_KEYWORDS)
+    {
+        return (RagEngineKind::SymbolAst, "task_code_symbol_ast");
+    }
+
+    if matches!(category, Some(CATEGORY_WRITING_COMMS))
+        || contains_any_phrase(prompt_lower, DOC_THREAD_KEYWORDS)
+    {
+        return (RagEngineKind::DocThread, "task_spec_doc_thread");
+    }
+
+    if matches!(category, Some(CATEGORY_RESEARCH_ANALYSIS))
+        || contains_any_phrase(prompt_lower, CONCEPTUAL_KEYWORDS)
+    {
+        return (RagEngineKind::Hybrid, "task_conceptual_hybrid");
+    }
+
+    if contains_any_phrase(prompt_lower, RECALL_SEARCH_CUES) {
+        return (RagEngineKind::Hybrid, "task_recall_hybrid");
+    }
+
+    (mode_default, "mode_default")
+}
+
+fn is_trivial_greeting(prompt_lower: &str) -> bool {
+    let normalized = strip_edge_punctuation(prompt_lower);
+    normalized.is_empty() || TRIVIAL_GREETINGS.contains(&normalized.as_str())
+}
+
+fn is_meta_conversation_prompt(prompt_lower: &str) -> bool {
+    let normalized = strip_edge_punctuation(prompt_lower);
+    if normalized.is_empty() {
+        return true;
+    }
+    let word_count = normalized.split_whitespace().count();
+    word_count <= META_CHAT_MAX_WORDS && contains_any_phrase(&normalized, META_CONVERSATION_PHRASES)
+}
+
+fn is_trivial_prompt(prompt_lower: &str) -> bool {
+    let normalized = strip_edge_punctuation(prompt_lower);
+    if normalized.is_empty() || TRIVIAL_GREETINGS.contains(&normalized.as_str()) {
+        return true;
+    }
+    let word_count = normalized.split_whitespace().count();
+    let char_count = normalized.chars().count();
+    word_count <= TRIVIAL_PROMPT_MAX_WORDS && char_count <= TRIVIAL_PROMPT_MAX_CHARS
+}
+
+fn should_skip_for_inline_file(prompt_lower: &str) -> bool {
+    if contains_any_phrase(prompt_lower, CROSS_REPO_SEARCH_CUES) {
+        return false;
+    }
+    let word_count = prompt_lower.split_whitespace().count();
+    word_count <= INLINE_CONTEXT_SKIP_MAX_WORDS
+}
+
+fn has_domain_identifier_cue(text: &str) -> bool {
+    text.contains('_')
+        || text.contains('/')
+        || text.contains("::")
+        || text.contains('#')
+        || CODE_FILE_EXTENSIONS
+            .iter()
+            .chain(DOC_FILE_EXTENSIONS.iter())
+            .any(|ext| text.to_ascii_lowercase().contains(ext))
+}
+
+fn strip_edge_punctuation(text: &str) -> String {
+    let stripped = text.trim_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '!' | '?' | '.' | ',' | ';' | ':' | '"' | '\'')
+    });
+    stripped.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_code_path(path: &str) -> bool {
+    let lower = path.trim().to_ascii_lowercase();
+    CODE_FILE_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
+}
+
+fn is_doc_path(path: &str) -> bool {
+    let lower = path.trim().to_ascii_lowercase();
+    DOC_FILE_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
+}
+
+fn contains_any_phrase(haystack_lower: &str, phrases: &[&str]) -> bool {
+    phrases
+        .iter()
+        .any(|phrase| phrase_matches_boundary(haystack_lower, phrase))
+}
+
+fn phrase_matches_boundary(haystack_lower: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = haystack_lower.as_bytes();
+    let needle_len = needle.len();
+    let mut start = 0usize;
+    while let Some(rel) = haystack_lower[start..].find(needle) {
+        let idx = start + rel;
+        let end = idx + needle_len;
+        let before_ok = idx == 0 || !is_word_byte(bytes[idx - 1]);
+        let after_ok = end == bytes.len() || !is_word_byte(bytes[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
