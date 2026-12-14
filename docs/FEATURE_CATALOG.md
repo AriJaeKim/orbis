@@ -8,14 +8,14 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | --- | --- |
 | Workspace crates | 6 |
 | API route families | 79 |
-| Route literals and prefixes | 226 |
+| Route literals and prefixes | 227 |
 | MCP tools | 49 |
 | CLI commands | 12 |
 | Web tabs | 5 |
 | Settings groups | 53 |
 | Desktop views | 7 |
 | Desktop panels | 31 |
-| Test suites (files) | 285 |
+| Test suites (files) | 286 |
 
 Workspace · `fw-cli`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
 
@@ -77,7 +77,7 @@ Source · [http/delegate_guards](../rust/crates/fw-daemon/src/http/delegate_guar
 | Capability | API entry points |
 | --- | --- |
 | Colab pacing | `/api/colab/pacing`, `/v1/colab/pacing` |
-| Colab runtime | `/v1/colab/settings`, `/v1/colab/start`, `/v1/colab/status`, `/v1/colab/stop` |
+| Colab runtime | `/v1/colab/clear-lock`, `/v1/colab/settings`, `/v1/colab/start`, `/v1/colab/status`, `/v1/colab/stop` |
 | Delegation balance policy | `/v1/delegation/balance`, `/v1/delegation/balance/policy` |
 | Pacing modes | `/v1/pacing`, `/v1/providers/pacing-mode` |
 | Usage meters & token economics | `/v1/token-economics` |
@@ -126,7 +126,7 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 | Suite | Files | Discovery |
 | --- | --- | --- |
 | Python | 46 | `tests/test_*.py` |
-| Web & shell scripts | 48 | `tests/**/*.test.*` |
+| Web & shell scripts | 49 | `tests/**/*.test.*` |
 | Rust integration | 44 | `rust/crates/*/tests/*.rs` |
 | Desktop | 138 | `desktop/src/**/*.test.*` |
 | Mobile | 1 | `mobile/tests/*.test.*` |
