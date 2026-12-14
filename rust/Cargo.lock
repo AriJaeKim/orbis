@@ -606,6 +606,7 @@ dependencies = [
 name = "fw-core"
 version = "0.2.0"
 dependencies = [
+ "base64",
  "caseless",
  "chrono",
  "curve25519-dalek",

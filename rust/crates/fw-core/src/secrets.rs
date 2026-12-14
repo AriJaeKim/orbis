@@ -1,5 +1,7 @@
 //! Canonical credential detection shared by the CLI provider registry and the
 //! daemon's loopback read API. One denylist, one raw-secret pattern set.
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -29,7 +31,7 @@ static RAW_SECRETS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 
 // Outside headers, distinguish base64 tokens from prose like "basic validation".
 static BASIC_TOKEN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i:\bbasic)\s+([A-Za-z0-9+/]{6,}={0,2})").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i:\bbasic)\s+([A-Za-z0-9+/=]{4,})").unwrap());
 
 // Prefix-only shapes, applied when a field must hold an env-var name, not a value.
 static ENV_FIELD_SECRETS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
@@ -101,6 +103,24 @@ pub fn is_forbidden_secret_field(key: &str) -> bool {
         || FORBIDDEN_SUFFIXES.iter().any(|s| norm.ends_with(s))
 }
 
+fn is_basic_credential(token: &str) -> bool {
+    let engine = if token.ends_with('=') {
+        &STANDARD
+    } else {
+        &STANDARD_NO_PAD
+    };
+    let Ok(bytes) = engine.decode(token) else {
+        return false;
+    };
+    let Ok(decoded) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    decoded
+        .split_once(':')
+        .is_some_and(|(user, password)| !user.is_empty() && !password.is_empty())
+        && !decoded.chars().any(char::is_control)
+}
+
 /// True when `value` contains a known token shape, a bearer/basic credential, a
 /// PEM private key, or a `NAME=value` / `key=value` assignment. `strict_env_field`
 /// also rejects any `=` and short token prefixes, for fields that must hold an
@@ -109,13 +129,10 @@ pub fn looks_like_raw_secret(value: &str, strict_env_field: bool) -> bool {
     if RAW_SECRETS.iter().any(|r| r.is_match(value)) {
         return true;
     }
-    if BASIC_TOKEN.captures_iter(value).any(|caps| {
-        let token = &caps[1];
-        token.len() >= 8
-            && (token.bytes().any(|b| !b.is_ascii_alphabetic())
-                || (token.bytes().any(|b| b.is_ascii_uppercase())
-                    && token.bytes().any(|b| b.is_ascii_lowercase())))
-    }) {
+    if BASIC_TOKEN
+        .captures_iter(value)
+        .any(|caps| is_basic_credential(&caps[1]))
+    {
         return true;
     }
     if strict_env_field {
@@ -204,6 +221,12 @@ mod tests {
     fn basic_prose_survives_credential_redaction() {
         for rule in [
             "Run basic checks before merging",
+            "Use basic JavaScript examples",
+            "Basic OnB3",   // :pw
+            "Basic dXM6",   // us:
+            "Basic dToK",   // u: followed by a newline
+            "Basic dTr/",   // invalid UTF-8
+            "Basic dTpw==", // invalid padding
             "Use basic authentication",
             "Run basic validation",
         ] {
@@ -212,6 +235,11 @@ mod tests {
         for credential in [
             "Use Authorization: Bearer exampleCredential123",
             "Use Authorization: Basic dXNlcjpwYXNz",
+            "Use Bearer exampleCredential123",
+            "Use Authorization: Basic example",
+            "Use Basic dTpw",
+            "Use Basic dTpwYQ",
+            "Use Basic w7w6cA==", // UTF-8 username
             "Use Basic dXNlcjpwYXNz",
             "Use Basic dTpwYQ==",
             "Use Basic dXNlcjpwYXNzd29yZA==",
