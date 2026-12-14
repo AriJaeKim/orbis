@@ -102,6 +102,29 @@ retain their original negotiation until reconnect.
 Source builds need a C compiler and CMake on PATH. On Windows use MSVC Build Tools
 with C++ CMake tools. The pinned AWS-LC build enables prebuilt NASM objects.
 
+## Dashboard preferences and Colab
+
+Settings → Engine saves the disk floor, tailnet preferences and stream limits
+in the daemon's `engine_settings` toggle. These are preferences. Saving them
+does not configure Tailscale Serve or change host admission policy. An empty
+host field initially uses the current machine's MagicDNS name when available.
+Clearing the field disables that prefill on this device. Applying other Engine
+settings also saves any prefilled name. The host list allows 240 UTF-8 bytes. TLS saves
+on selection. The routing rules editor keeps its draft on this device.
+
+Colab Start reads the saved balance from `<state-dir>/colab_balance.json`.
+It checks the parent directory only when the local file is absent. This
+snapshot has no age limit. A first start requires a positive balance, a clean
+scan with no warm ledger and an explicit daily cap matching the runner.
+Corrupt or incomplete spend records, a zero balance or a reached cap block
+startup. Missing spend stays unknown.
+
+Before upgrading the daemon, check that the installed Colab warm server
+supports `--expected-daily-cap` for both start and detached serve. It must
+validate the admitted cap against the explicit setting before allocation.
+Older runners reject the flag and cannot start a new session. Stop remains
+available. If the cap changes during launch, check the setting and retry.
+
 ## Balance delegation across machines
 
 Authenticated clients can read the daemon policy, current capacity and suggested placement at
@@ -162,6 +185,10 @@ has no host registration or invocation evidence.
   `hooks-config.json`. The dashboard prefers the former when both exist.
   The selected file still needs global enablement and valid rules. A standalone
   config with another name uses its own switches.
+* Open Hook Timers & Custom Scripts in Engine to load both lists using the
+  signed-in dashboard session. Hook timers require `daemon_hook_timers.enabled`
+  and a daemon restart. Orbit shows guard configuration separately from
+  evidence of client registration.
 * Handoff snapshots, lesson and RAG injection have independent opt-ins.
   Usage advice, status lines and dispatch gates need their own client commands.
   Auto-refill is advisory. With `slot_refill.enabled`, an external producer must

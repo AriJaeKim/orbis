@@ -228,7 +228,10 @@ where
     });
     // Registered services can retain the staging state path but lose --staging.
     // Both manual and automatic intake must use the primary daemon's lock.
-    let coach = (options.coach_daemon_dir.as_deref() == Some(dir)
+    let coach = (options
+        .coach_daemon_dir
+        .as_deref()
+        .is_some_and(|primary| super::coach::same_path(primary, dir))
         && !options.shared_state
         && options.environment == super::RuntimeEnvironment::Production)
         .then(|| Arc::new(super::coach::Runner::new(dir, &skill_dir)));

@@ -203,6 +203,9 @@ impl ToggleStore {
                 }
             }
         }
+        if let Some(settings) = &patch.engine_settings {
+            next.engine_settings = Some(settings.clone());
+        }
         if let Some(mode) = patch.pq_tls {
             next.pq_tls = mode;
         }

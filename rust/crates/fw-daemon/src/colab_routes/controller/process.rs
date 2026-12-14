@@ -97,8 +97,12 @@ fn drain_bounded_pipe<R: Read + Send + 'static>(
     })
 }
 
-impl ColabProcessRunner for StdColabProcessRunner {
-    fn run(&self, spec: &ColabCommandSpec) -> Result<ColabCommandOutput, ColabError> {
+impl StdColabProcessRunner {
+    pub(in crate::colab_routes) fn prepare_command(
+        spec: &ColabCommandSpec,
+        expected_daily_cap: Option<f64>,
+        home: Option<&Path>,
+    ) -> Result<Command, ColabError> {
         validate_colab_command_spec(spec)?;
         let script_path = Path::new(&spec.args[3]);
         verify_file_no_reparse(script_path).map_err(|_| {
@@ -106,8 +110,44 @@ impl ColabProcessRunner for StdColabProcessRunner {
         })?;
 
         let mut cmd = Command::new(&spec.program);
-        cmd.args(&spec.args)
-            .stdin(Stdio::null())
+        cmd.args(&spec.args);
+        match (spec.action, expected_daily_cap) {
+            (ColabAction::Start, Some(cap)) if validate_local_daily_cu_cap(cap) => {
+                let fw_dir = script_path
+                    .parent()
+                    .and_then(Path::parent)
+                    .ok_or(ColabError::CuBudgetUnknown)?;
+                if home.and_then(|dir| status::warm_runner_cap(dir, fw_dir)) != Some(cap) {
+                    return Err(ColabError::CuBudgetUnknown);
+                }
+                // Older runners must reject the flag, never silently use their own cap.
+                cmd.arg("--expected-daily-cap").arg(cap.to_string());
+            }
+            (ColabAction::Stop, None) => {}
+            _ => return Err(ColabError::CuBudgetUnknown),
+        }
+        Ok(cmd)
+    }
+}
+
+impl ColabProcessRunner for StdColabProcessRunner {
+    fn first_start_cap(&self, fw_dir: &Path) -> Option<f64> {
+        let home = std::env::var_os(fw_core::skill_dir::HOME_ENV)?;
+        status::warm_runner_cap(Path::new(&home), fw_dir)
+    }
+
+    fn run(&self, spec: &ColabCommandSpec) -> Result<ColabCommandOutput, ColabError> {
+        self.run_with_daily_cap(spec, None)
+    }
+
+    fn run_with_daily_cap(
+        &self,
+        spec: &ColabCommandSpec,
+        expected_daily_cap: Option<f64>,
+    ) -> Result<ColabCommandOutput, ColabError> {
+        let home = std::env::var_os(fw_core::skill_dir::HOME_ENV).map(PathBuf::from);
+        let mut cmd = Self::prepare_command(spec, expected_daily_cap, home.as_deref())?;
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         #[cfg(windows)]

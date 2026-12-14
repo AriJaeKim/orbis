@@ -2,7 +2,13 @@
 
 All notable changes to Orbis are recorded here. Versions follow the `VERSION` file.
 
-## [Unreleased]
+## 0.3.0
+
+### Downgrade
+
+Back up `toggles.json` before upgrading. After you apply Engine preferences,
+0.2.x rejects the new `engine_settings` field. Restore the backup before
+restarting the older daemon. This also rolls back later preference changes.
 
 ### Added
 
@@ -10,6 +16,7 @@ All notable changes to Orbis are recorded here. Versions follow the `VERSION` fi
 
 ### Fixed
 
+- About now displays the running daemon version from `/v1/health` once available.
 - **Android Main Console bubble and notifications (0.2.1):** Main Console conversation notifications now post whenever Android notifications are allowed, even under the Android 12+ and One UI default "Selected conversations can bubble". The old gate refused to post the first notification, so the conversation channel never existed and could never be selected. The app also asks for `POST_NOTIFICATIONS` once on first launch, creates the Orbis Messages channel when it is granted, resumes a pending **Float as Bubble**, and only suppresses the shade notification when Android will show an expanded bubble.
 - **One default skill directory (#203):** `fw-daemon`, `fleet-watch`, and `fw-mcp` resolve the same default folder through `fw_core::skill_dir`, and `fw-mcp` honors `FW_SKILL_DIR` and `FLEET_WATCH_SKILL_DIR`. Explicit `--skill-dir` and `--state-dir` still win.
 - **Windows console and `--run` after `--stop` (#205):** `fw-daemon.exe` is a console program, so PowerShell waits for it and shows its JSON. Background runs release any console they were given and spawns keep `CREATE_NO_WINDOW`. `fw-daemon --run` from a terminal clears `stopped.json`; supervised runs report `stopped_marker_present` instead of exiting silently.

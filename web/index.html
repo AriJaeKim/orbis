@@ -19630,7 +19630,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <div class="settings-fold-body">
             <section id="automationPanel" style="display:grid;gap:10px;margin:16px 0">
               <div class="setting-group-label">Hook Timers &amp; Custom Scripts</div>
-              <div class="setting-desc">Connect with the private daemon bearer above, then refresh. Only run trusted files. Arguments and settings are stored in plain text. Network and read-only flags are advisory. Output is capped and redacted.</div>
+              <div class="setting-desc">Dashboard session · Run only trusted files. Settings and arguments use plain text. Network and read-only flags are advisory. Output is capped and redacted.</div>
               <div><button class="mini-btn" type="button" id="automationRefresh">Refresh</button></div>
               <div id="scriptRows"></div>
               <div id="timerRows"></div>
@@ -19942,7 +19942,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <div class="trust-pill" data-trust-pill="settings"><span class="led ok"></span><span>100% Local · Zero Phone-Home</span></div>
             <div class="setting-row">
               <div>
-                <div class="setting-name">Fleet Watch v4.0.0</div>
+                <div class="setting-name" id="settingsBuildName">Orbis</div>
                 <div class="setting-desc mono">100% live /api/live · Private tailnet :8444</div>
               </div>
               <span class="tag ok" id="settingsLicenseTag">Personal Live</span>
@@ -22479,7 +22479,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const show = data => { output.textContent = JSON.stringify(data, null, 2); };
     async function request(path, method = "GET", body) {
       const response = await fetch(path, {
-        method, headers: harnessHeaders(), cache: "no-store", redirect: "error",
+        method, credentials: "same-origin", cache: "no-store", redirect: "error",
+        headers: harnessBearer ? harnessHeaders() : { "Content-Type": "application/json" },
         body: body === undefined ? undefined : JSON.stringify(body)
       });
       const text = await response.text();
@@ -22585,10 +22586,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
     $("automationRefresh").onclick = () => perform(async () => {
       form.hidden = true;
-      if (!harnessBearer) throw new Error("Connect with the private daemon bearer above.");
       await Promise.all([load(scripts), load(timers)]);
       output.textContent = "";
     });
+    const fold = panel.closest("details");
+    fold.addEventListener("toggle", () => { if (fold.open && form.hidden && !panel.inert) $("automationRefresh").click(); });
     $("automationCancel").onclick = () => { form.hidden = true; };
     form.onsubmit = event => {
       event.preventDefault();
@@ -23553,7 +23555,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       },
       tailscale: {
         enabled: true,
-        hosts: "workstation.example.com, linux-ci.example.com",
+        hosts: "",
         phoneHttpsBridge: true
       }
     };
@@ -24789,6 +24791,25 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     return 25;
   }
 
+  function cleanTailnetHosts(value) {
+    return String(value || "").split(",").map(h => h.trim()).filter(h => h && !/(^|\.)example\.com\.?$/i.test(h)).join(", ");
+  }
+  window.fwEngineEnv = { cleanTailnetHosts, restore(es, accept = () => true) {
+    const tail = state.proEnv.tailscale, hosts = cleanTailnetHosts(es.tailscale_hosts), disk = $("settingsDiskGateInput");
+    if (typeof es.tailscale_hosts === "string" && accept({settingsTailscaleHostsInput: hosts})) {
+      tail.hosts = hosts; tail.hostsCleared = !hosts && tail.hostsCleared === true;
+      if ($("settingsTailscaleHostsInput")) $("settingsTailscaleHostsInput").value = hosts;
+    }
+    if (typeof es.tailscale_enabled === "boolean" && accept({settingsTailscaleToggle: es.tailscale_enabled})) tail.enabled = es.tailscale_enabled;
+    if (typeof es.phone_https_bridge === "boolean" && accept({settingsPhoneBridgeToggle: es.phone_https_bridge})) tail.phoneHttpsBridge = es.phone_https_bridge;
+    let preserveDisk = false;
+    if ("disk_free_gb" in es && disk) {
+      const gb = normalizeDiskFreeGate(es.disk_free_gb ?? "auto"), value = gb === "auto" ? "" : String(gb);
+      preserveDisk = !accept({settingsDiskGateInput: value});
+      if (!preserveDisk) { state.proEnv.gates.diskFreeGateGb = gb; disk.value = value; }
+    }
+    saveProEnv(); renderProEnvSettings(preserveDisk);
+  } };
   function cloneProEnv(src) {
     const base = createDefaultProEnv();
     if (!src || typeof src !== "object") return base;
@@ -24811,7 +24832,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
     if (src.tailscale && typeof src.tailscale === "object") {
       if (typeof src.tailscale.enabled === "boolean") base.tailscale.enabled = src.tailscale.enabled;
-      if (typeof src.tailscale.hosts === "string") base.tailscale.hosts = src.tailscale.hosts.slice(0, 240);
+      if (typeof src.tailscale.hosts === "string") base.tailscale.hosts = cleanTailnetHosts(src.tailscale.hosts);
+      base.tailscale.hostsCleared = src.tailscale.hostsCleared === true;
       if (typeof src.tailscale.phoneHttpsBridge === "boolean") base.tailscale.phoneHttpsBridge = src.tailscale.phoneHttpsBridge;
     }
     return base;
@@ -24887,7 +24909,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     return val === "auto" ? "Auto" : val + "GB";
   }
 
-  function renderProEnvSettings() {
+  function renderProEnvSettings(preserveDisk = false) {
     const env = state.proEnv;
     if (!env) return;
 
@@ -24972,7 +24994,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     });
 
     if ($("settingsDiskGateTag")) $("settingsDiskGateTag").textContent = formatDiskFreeGateLabel(env.gates.diskFreeGateGb);
-    if ($("settingsDiskGateInput") && document.activeElement !== $("settingsDiskGateInput")) {
+    if (!preserveDisk && $("settingsDiskGateInput") && document.activeElement !== $("settingsDiskGateInput")) {
       if (env.gates.diskFreeGateGb === "auto") {
         $("settingsDiskGateInput").value = "";
         $("settingsDiskGateInput").placeholder = "Auto";
@@ -24999,7 +25021,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     if ($("settingsTailscaleToggle")) {
       $("settingsTailscaleToggle").setAttribute("aria-checked", String(!!env.tailscale.enabled));
     }
-    if ($("settingsTailscaleHostsInput") && document.activeElement !== $("settingsTailscaleHostsInput")) {
+    if ($("settingsTailscaleHostsInput") && document.activeElement !== $("settingsTailscaleHostsInput") && !window.fwUx5Engine?.hostDirty()) {
       $("settingsTailscaleHostsInput").value = env.tailscale.hosts || "";
     }
     if ($("settingsPhoneBridgeToggle")) {
@@ -31104,16 +31126,17 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         isOff: false
       });
 
+      const guards = guardModules(hooks), knownGuards = guards.length > 0, hooksOff = knownGuards && hooks.enabled === false;
       setN("hooks", {
         label: "FW Hooks",
         desc: guardSummary(hooks) + ". Enforcement unverified.",
         loadText: guardSummary(hooks),
         latText: "registration unknown",
-        status: guardModules(hooks).length ? "SETTINGS" : "UNKNOWN",
-        tone: "unknown",
-        colorKey: "unknown",
-        isUnknown: true,
-        isOff: false
+        status: !knownGuards ? "UNKNOWN" : hooksOff ? "OFF" : !guards.some(m => m.enabled) ? "NONE SELECTED" : hooks.enabled === true ? "CONFIGURED ON" : "SETTINGS",
+        tone: !knownGuards ? "unknown" : hooksOff ? "off" : "info",
+        colorKey: knownGuards && !hooksOff ? "info" : "unknown",
+        isUnknown: !knownGuards,
+        isOff: hooksOff
       });
 
       const runLen = (gq.running || []).length;
@@ -34240,7 +34263,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     try {
       const res = await fetch("/v1/license", { cache: "no-store", credentials: "same-origin" });
       const d = res.ok ? await res.json().catch(() => null) : null;
-      if (d && typeof d.status === "string") setLicenseTag(d.valid === true ? "Licensed" : "License " + d.status, d.valid === true);
+      if (d?.status === "missing" && d.perpetual_fallback === true) setLicenseTag("Local · Unlocked", true);
+      else if (d && typeof d.status === "string") setLicenseTag(d.valid === true ? "Licensed" : "License " + d.status, d.valid === true);
       else setLicenseTag("License status unknown", false);
     } catch (_) { setLicenseTag("License status unknown", false); }
   }
@@ -39454,7 +39478,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     });
     if ($("settingsDiskGateInput")) {
       $("settingsDiskGateInput").addEventListener("change", (e) => {
-        syncSettingsGateToOb("diskFreeGateGb", normalizeDiskFreeGate(e.target.value));
+        syncSettingsGateToOb("diskFreeGateGb", normalizeDiskFreeGate(e.target.value || "auto"));
       });
     }
     document.querySelectorAll("[data-env-disk]").forEach((btn) => {
@@ -39471,7 +39495,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
     if ($("settingsTailscaleHostsInput")) {
       $("settingsTailscaleHostsInput").addEventListener("input", (e) => {
-        state.proEnv.tailscale.hosts = String(e.target.value || "").slice(0, 240);
+        window.fwEngineEnv.hostEdited = true;
+        state.proEnv.tailscale.hosts = cleanTailnetHosts(e.target.value);
+        state.proEnv.tailscale.hostsCleared = !state.proEnv.tailscale.hosts;
         saveProEnv();
       });
     }
@@ -43675,6 +43701,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       return;
     }
 
+    const field = $("settingsTailscaleHostsInput");
+    if (field && !field.value.trim() && document.activeElement !== field && !state.proEnv.tailscale.hosts && !state.proEnv.tailscale.hostsCleared) {
+      field.value = cleanTailnetHosts(statusData.self_dns_name || statusData.self_host).replace(/\.$/, "");
+      window.fwUx5Engine?.prefillHost(field.value);
+    }
     const backendState = statusData.backend_state ? String(statusData.backend_state) : "Unknown";
     const hasPeerCounts = typeof statusData.online_peers === "number" && typeof statusData.total_peers === "number";
     const peersLabel = hasPeerCounts
@@ -46796,7 +46827,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   const $ = (id) => document.getElementById(id);
   const store = {
     get(key) { try { const v = localStorage.getItem(key); return v ? JSON.parse(v) : null; } catch (_) { return null; } },
-    set(key, value) { try { localStorage.setItem(key, JSON.stringify(value)); } catch (_) {} },
+    set(key, value) { try { localStorage.setItem(key, JSON.stringify(value)); return true; } catch (_) { return false; } },
     del(key) { try { localStorage.removeItem(key); } catch (_) {} }
   };
   function post(update) {
@@ -46809,7 +46840,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     if (!serverTogglesPromise) {
       serverTogglesPromise = fetch("/api/toggles", { cache: "no-store" })
         .then((res) => (res.ok ? res.json() : null))
-        .then((body) => (body && typeof body === "object" ? (body.toggles && typeof body.toggles === "object" ? body.toggles : body) : null))
+        .then(body => body && typeof body === "object" && "toggles" in body ? body.toggles : body)
+        .then(t => t && typeof t === "object" && !Array.isArray(t) ? t : null)
         .catch(() => null);
     }
     return serverTogglesPromise;
@@ -48207,10 +48239,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const n = Number(String(value).trim());
     return Number.isInteger(n) && n >= 1 && n <= CFG.limitMax ? n : null;
   }
-  function setLimitUI(spec, value) {
-    const input = $(spec.id), sw = $(spec.id + "Unl");
-    if (!input || !sw) return;
-    const unlimited = value == null;
+  function setLimitUI(spec, value, accept) {
+    const input = $(spec.id), sw = $(spec.id + "Unl"), unlimited = value == null;
+    if (!input || !sw || !accept({[spec.id]: unlimited ? "" : String(value), [spec.id + "Unl"]: unlimited})) return;
     setSwitch(sw, unlimited);
     input.disabled = unlimited;
     input.value = unlimited ? "" : String(value);
@@ -48223,7 +48254,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
   function writeRulesHidden() {
     const hidden = $("fwxRoutingJson");
-    if (hidden) hidden.value = JSON.stringify(rules);
+    if (!hidden) return;
+    hidden.value = JSON.stringify(rules);
+    hidden.dispatchEvent(new Event("input"));
   }
   function ruleField(labelText, value, onInput, opts) {
     const label = document.createElement("label");
@@ -48336,29 +48369,28 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
     return out;
   }
-  function rulesForServer() {
-    const out = [];
+  function validRules() {
     for (const r of rules) {
       const name = clean(r.name, 80), task = clean(r.task_match, 200), primary = String(r.primary || "").trim();
       const fallbacks = (r.fallbacks || []).map((m) => String(m).trim()).filter(Boolean);
       const offload = r.offload == null ? null : String(r.offload).trim() || null;
-      if (!name || !task || !SAFE_MODEL.test(primary) || fallbacks.length > CFG.fallbacksMax || !fallbacks.every((m) => SAFE_MODEL.test(m)) || (offload && !SAFE_MODEL.test(offload)) || !SAFE_ID.test(r.id)) return null;
-      out.push({ id: r.id, enabled: !!r.enabled, name, task_match: task, primary, fallbacks, offload, priority: r.priority });
+      if (!name || !task || !SAFE_MODEL.test(primary) || fallbacks.length > CFG.fallbacksMax ||
+          !fallbacks.every((m) => SAFE_MODEL.test(m)) || (offload && !SAFE_MODEL.test(offload)) || !SAFE_ID.test(r.id)) return false;
     }
-    return out;
+    return true;
   }
-  function applyEngineState(state) {
+  function applyEngineState(state, accept = () => true) {
     if (!state || typeof state !== "object") return;
     const limits = state.limits && typeof state.limits === "object" ? state.limits : {};
     LIMITS.forEach((spec) => {
       const v = spec.key === "parallel_streams" ? state.parallel_streams : limits[spec.key];
-      if (v === null || parsePositive(v) != null) setLimitUI(spec, v === null ? null : parsePositive(v));
+      if (v === null || parsePositive(v) != null) setLimitUI(spec, v === null ? null : parsePositive(v), accept);
     });
     const refill = state.slot_refill;
     if (refill && typeof refill === "object") {
-      if (typeof refill.enabled === "boolean" && $("fwxRefillToggle")) setSwitch($("fwxRefillToggle"), refill.enabled);
+      if (typeof refill.enabled === "boolean" && $("fwxRefillToggle") && accept({fwxRefillToggle: refill.enabled})) setSwitch($("fwxRefillToggle"), refill.enabled);
       const min = parsePositive(refill.min_active_streams);
-      if (min != null && $("fwxMinStreams")) $("fwxMinStreams").value = String(min);
+      if (min != null && $("fwxMinStreams") && accept({fwxMinStreams: String(min)})) $("fwxMinStreams").value = String(min);
     }
     const r = sanitizeRules(state.routing_rules);
     if (r) { rules = r; writeRulesHidden(); renderRules(); }
@@ -48367,29 +48399,16 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const limits = {};
     LIMITS.forEach((spec) => { if (spec.key !== "parallel_streams") limits[spec.key] = limitValue(spec); });
     const minStreams = parsePositive($("fwxMinStreams") ? $("fwxMinStreams").value : "") || CFG.minStreamsDefault;
-    const serverRules = rulesForServer();
-    const out = {
-      engine_settings: {
-        parallel_streams: limitValue(LIMITS[0]),
-        slot_refill: { enabled: isOn($("fwxRefillToggle")), min_active_streams: minStreams }
-      },
-      limits,
-      routing_rules: serverRules,
-      routingInvalid: serverRules == null
+    return {
+      engine_settings: { parallel_streams: limitValue(LIMITS[0]), slot_refill: { enabled: isOn($("fwxRefillToggle")), min_active_streams: minStreams } },
+      limits, routing_rules: JSON.parse(JSON.stringify(rules)), routingInvalid: !validRules()
     };
-    if (serverRules == null) delete out.routing_rules;
-    return out;
   }
-  function onApplied(result, collected) {
-    const c = collected || collectEngine();
-    store.set(CFG.engineKey, {
-      parallel_streams: c.engine_settings.parallel_streams,
-      slot_refill: c.engine_settings.slot_refill,
-      limits: c.limits,
-      routing_rules: JSON.parse(JSON.stringify(rules)),
-      saved_at: new Date().toISOString()
-    });
-    if (c.routingInvalid) toast("Routing rules kept on this device: fix the highlighted fields");
+  function onApplied(result, c = collectEngine()) {
+    const settings = result?.ok ? { ...c.engine_settings, limits: c.limits } : store.get(CFG.engineKey);
+    const saved = store.set(CFG.engineKey, { ...settings, routing_rules: c.routing_rules, saved_at: new Date().toISOString() });
+    if (saved && c.routingInvalid) toast("Routing rules kept on this device: fix the highlighted fields");
+    return saved;
   }
   function initEngine() {
     const page = $("settingsPageEngine");
@@ -48473,14 +48492,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     writeRulesHidden();
     renderRules();
     applyEngineState(store.get(CFG.engineKey));
-    serverToggles().then((t) => {
-      if (!t) return;
-      const es = t.engine_settings && typeof t.engine_settings === "object" ? t.engine_settings : {};
-      const state = { limits: t.limits, routing_rules: t.routing_rules };
-      if ("parallel_streams" in es) state.parallel_streams = es.parallel_streams;
-      if (es.slot_refill) state.slot_refill = es.slot_refill;
-      applyEngineState(state);
-      if (window.fwUx5Engine && typeof window.fwUx5Engine.rebaseline === "function") window.fwUx5Engine.rebaseline();
+    window.fwUxW2.engineReady = serverToggles().then(t => {
+      if (!t) return false;
+      const engine = window.fwUx5Engine, es = t.engine_settings;
+      if (es && typeof es === "object") window.fwEngineEnv.restore(es, engine?.accept);
+      applyEngineState({limits: es?.limits || t.limits, parallel_streams: es?.parallel_streams, slot_refill: es?.slot_refill}, engine?.accept);
+      return true;
     });
   }
 
@@ -49033,114 +49050,97 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       '<span class="fwx-apply-btns"><button class="keycap-btn" type="button" id="fwxEngineReset" disabled>Reset</button>' +
       '<button class="keycap-btn is-accent" type="button" id="fwxEngineApply" disabled>Apply Changes</button></span>';
     page.appendChild(bar);
-    const statusEl = $("fwxEngineStatus");
-    const applyBtn = $("fwxEngineApply");
-    const resetBtn = $("fwxEngineReset");
-    const SEL = 'input, select, textarea, [role="switch"], [role="radio"]';
-
-    function keyOf(el) {
-      if (el.id) return "#" + el.id;
-      if (el.name) return "@" + el.name + (el.type === "radio" ? "=" + el.value : "");
-      const data = Array.from(el.attributes).filter((a) => a.name.indexOf("data-") === 0 && a.name !== "data-state").map((a) => a.name + "=" + a.value).join("&");
-      return data ? "[" + data + "]" : null;
-    }
-    function valueOf(el) {
-      if (el.matches('[role="switch"], [role="radio"]')) return el.getAttribute("aria-checked") === "true";
-      if (el.type === "checkbox" || el.type === "radio") return !!el.checked;
-      return el.value;
-    }
-    function controls() {
-      const map = new Map();
-      [page].concat(Array.from(document.querySelectorAll("[data-fw-engine-scope]"))).forEach((sc) => sc.querySelectorAll(SEL).forEach((el) => {
-        if (bar.contains(el) || (el.closest && el.closest(".fw4"))) return;
-        const k = keyOf(el);
-        if (k && !map.has(k)) map.set(k, el);
-      }));
-      return map;
-    }
-    function snapshot() {
-      const out = {};
-      controls().forEach((el, k) => { out[k] = valueOf(el); });
-      return out;
-    }
-    let baseline = snapshot();
-    let before = null;
-    const touched = new Set();
-    let resetting = false;
-    window.fwUx5Engine = { rebaseline() { if (dirtyKeys().length) return false; baseline = snapshot(); touched.clear(); refresh(); return true; } };
-
-    function dirtyKeys() {
-      const now = snapshot();
-      return Array.from(touched).filter((k) => Object.prototype.hasOwnProperty.call(now, k) && now[k] !== baseline[k]);
-    }
+    const statusEl = $("fwxEngineStatus"), applyBtn = $("fwxEngineApply"), resetBtn = $("fwxEngineReset");
+    // TLS, safety switches and automation have their own save handlers.
+    const SEL = "#settingsDiskGateInput, #settingsTailscaleToggle, #settingsTailscaleHostsInput, #settingsPhoneBridgeToggle, " +
+      "#fwxLimitsGroup input, #fwxLimitsGroup [role=switch], #fwxRoutingJson";
+    const valueOf = el => el.matches('[role="switch"]') ? el.getAttribute("aria-checked") === "true" : el.value;
+    // Keep references to the same controls when Safety reparents the routing editor.
+    const controls = new Map(Array.from(document.querySelectorAll(SEL), el => ["#" + el.id, el]));
+    const snapshot = () => Object.fromEntries(Array.from(controls, ([key, el]) => [key, valueOf(el)]));
+    const routeKey = "#fwxRoutingJson", hostKey = "#settingsTailscaleHostsInput";
+    let baseline = snapshot(), applying = false, resetting = false, hydrated = null;
+    Promise.resolve(window.fwUxW2?.engineReady).catch(() => false).then(ok => { hydrated = !!ok; refresh(); });
+    window.fwUx5Engine = {
+      prefillHost(value) { baseline[hostKey] = value; },
+      hostDirty: () => controls.get(hostKey)?.value !== baseline[hostKey],
+      // Keep drafts, but make Reset target the server value. A limit and its Unlimited switch form one preference.
+      accept(values) {
+        let clean = true;
+        for (const [id, value] of Object.entries(values)) {
+          const key = "#" + id, el = controls.get(key);
+          if (el && (valueOf(el) !== baseline[key] || (key === hostKey && window.fwEngineEnv.hostEdited))) clean = false;
+          baseline[key] = value;
+        }
+        return clean;
+      }
+    };
+    const dirtyKeys = () => Array.from(controls.keys()).filter(k => valueOf(controls.get(k)) !== baseline[k]);
     function refresh(note, tone) {
-      const dirty = dirtyKeys();
+      const dirty = dirtyKeys(), waiting = !hydrated && dirty.some(k => k !== routeKey);
       bar.dataset.dirty = dirty.length ? "1" : "0";
-      applyBtn.disabled = !dirty.length;
-      resetBtn.disabled = !dirty.length;
+      resetBtn.disabled = !!applying || !dirty.length;
+      applyBtn.disabled = resetBtn.disabled || waiting;
+      if (waiting) note = hydrated === false ? "Could not load settings. Reload before applying." : "Loading saved settings...";
       if (note) { statusEl.textContent = note; statusEl.dataset.tone = tone || ""; }
       else { statusEl.dataset.tone = ""; statusEl.textContent = dirty.length ? (dirty.length + " unsaved change" + (dirty.length === 1 ? "" : "s")) : "No pending changes"; }
       try { document.dispatchEvent(new CustomEvent("fw:engine-dirty", { detail: { dirty: dirty.length, text: statusEl.textContent, tone: statusEl.dataset.tone || "" } })); } catch (err) { /* ignore */ }
     }
-    function capture(ev) {
-      if (resetting || bar.contains(ev.target)) return;
-      before = snapshot();
-    }
     function settle(ev) {
-      if (resetting || bar.contains(ev.target)) return;
-      const pre = before || baseline;
-      setTimeout(() => {
-        const now = snapshot();
-        Object.keys(now).forEach((k) => { if (now[k] !== pre[k]) touched.add(k); });
-        refresh();
-      }, 0);
+      if (!resetting && !applying && !bar.contains(ev.target)) refresh();
     }
-    ["pointerdown", "keydown", "focusin"].forEach((type) => page.addEventListener(type, capture, true));
-    ["click", "change", "input"].forEach((type) => page.addEventListener(type, settle));
-    const inScope = (ev) => !page.contains(ev.target) && !!(ev.target && ev.target.closest && ev.target.closest("[data-fw-engine-scope]"));
-    ["pointerdown", "keydown", "focusin"].forEach((type) => document.addEventListener(type, (ev) => { if (inScope(ev)) capture(ev); }, true));
-    ["click", "change", "input"].forEach((type) => document.addEventListener(type, (ev) => { if (inScope(ev)) settle(ev); }));
-
+    ["click", "change", "input"].forEach(type => page.addEventListener(type, settle));
+    controls.get(routeKey)?.addEventListener("input", settle);
     applyBtn.addEventListener("click", async () => {
       const dirty = dirtyKeys();
-      if (!dirty.length) return;
-      const now = snapshot();
-      const payload = { engine_settings: { controls: now, applied_at: new Date().toISOString(), changed: dirty } };
-      const w2 = window.fwUxW2 && typeof window.fwUxW2.collectEngine === "function" ? window.fwUxW2.collectEngine() : null;
-      if (w2) {
-        Object.assign(payload.engine_settings, w2.engine_settings);
-        if (w2.limits) payload.limits = w2.limits;
-        if (w2.routing_rules) payload.routing_rules = w2.routing_rules;
+      if (applying || !dirty.length) return;
+      if (dirty.length === 1 && dirty[0] === routeKey) {
+        if (!window.fwUxW2.onApplied()) return refresh("Routing rules could not be saved on this device", "bad");
+        baseline[routeKey] = controls.get(routeKey).value;
+        return refresh("Routing rules saved on this device", "ok");
       }
+      if (!hydrated || $("settingsDiskGateInput")?.reportValidity?.() === false) return;
+      const now = snapshot(), w2 = window.fwUxW2.collectEngine();
+      const payload = { engine_settings: {
+        disk_free_gb: now["#settingsDiskGateInput"] ? Number(now["#settingsDiskGateInput"]) : null,
+        tailscale_enabled: now["#settingsTailscaleToggle"], phone_https_bridge: now["#settingsPhoneBridgeToggle"],
+        tailscale_hosts: window.fwEngineEnv.cleanTailnetHosts(now["#settingsTailscaleHostsInput"]), limits: w2.limits
+      } };
+      Object.assign(payload.engine_settings, w2.engine_settings);
+      if (new TextEncoder().encode(payload.engine_settings.tailscale_hosts).length > 240) return refresh("Shorten the Tailnet host list to 240 UTF-8 bytes or fewer.", "bad");
       applyBtn.disabled = true; resetBtn.disabled = true;
       statusEl.textContent = "Applying…"; statusEl.dataset.tone = "";
-      const r = await postToggles(payload);
+      applying = postToggles(payload);
+      const r = await applying;
+      applying = false;
       if (!r.ok) { refresh("✗ Not applied: daemon rejected the change (" + r.error + "). Changes are still unsaved.", "bad"); toast("Engine settings not applied: " + r.error); return; }
       store.set(KEYS.engine, payload.engine_settings);
-      if (w2 && typeof window.fwUxW2.onApplied === "function") { try { window.fwUxW2.onApplied(r, w2); } catch (err) { console.warn("[FW] engine W2 apply", err); } }
-      baseline = now; touched.clear();
-      refresh("✓ Applied " + clock() + " · saved to server", "ok");
+      const current = snapshot(), changed = Object.keys(now).filter(k => current[k] !== now[k]);
+      const saved = window.fwUxW2.onApplied(r, w2);
+      if (!saved) now[routeKey] = baseline[routeKey];
+      baseline = now;
+      if (!changed.length) {
+        window.fwEngineEnv.restore(payload.engine_settings);
+        baseline[hostKey] = controls.get(hostKey)?.value;
+      }
+      if (!saved && dirty.includes(routeKey)) return refresh("Server preferences applied. Routing rules could not be saved on this device", "bad");
+      refresh(changed.length ? "" : "✓ Applied " + clock() + " · preferences saved to server, routing rules on this device", "ok");
       toast("Engine settings applied");
     });
     resetBtn.addEventListener("click", () => {
       const dirty = dirtyKeys();
-      const ctl = controls();
       resetting = true;
       try {
         dirty.forEach((k) => {
-          const el = ctl.get(k);
+          const el = controls.get(k);
           if (!el) return;
           const want = baseline[k];
-          if (el.matches('[role="radio"]')) { if (want === true && valueOf(el) !== true) el.click(); return; }
           if (el.matches('[role="switch"]')) { if (valueOf(el) !== want) el.click(); return; }
-          if (el.type === "checkbox" || el.type === "radio") el.checked = !!want; else el.value = want;
+          el.value = want;
           el.dispatchEvent(new Event("input", { bubbles: true }));
           el.dispatchEvent(new Event("change", { bubbles: true }));
         });
-      } finally {
-        resetting = false;
-      }
-      touched.clear();
+      } finally { resetting = false; }
       refresh("↺ Reverted to last applied settings", "ok");
     });
     refresh();
@@ -50464,7 +50464,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       bar.style.display = d.dirty ? "" : "none";
       st.textContent = d.text || "No pending changes";
       st.dataset.tone = d.tone || "";
-      rs.disabled = !d.dirty; ap.disabled = !d.dirty;
+      rs.disabled = !d.dirty; ap.disabled = !d.dirty || $("fwxEngineApply").disabled;
       if (!d.dirty && d.tone === "ok") {
         [bar, $("fwxEngineBar")].forEach((b) => { if (b) b.dataset.w4Flash = "1"; });
         clearTimeout(initSafety.t);
@@ -50482,7 +50482,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       g.open = true;
       cols.appendChild(g);
       g.classList.add("fw4-moved-group");
-      if (window.fwUx5Engine && typeof window.fwUx5Engine.rebaseline === "function") safe(() => window.fwUx5Engine.rebaseline(), "rebaseline");
     }
   }
 
@@ -59633,18 +59632,19 @@ function subsCardPreview(item) {
       generation++;
       result.textContent = "Checking lessons…";
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), COACH_TIMEOUT_MS);
+      const timer = setTimeout(() => controller.abort(), 100_000); // Intake can run for 90 seconds.
       try {
         const r = await fetch("/api/coach/tick", {
-          method: "POST", headers: { "Content-Type": "application/json" },
+          method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" },
           body: "{}", signal: controller.signal, redirect: "error"
         });
-        const tick = r.ok && await r.json();
-        result.textContent = tick && tick.outcome === "success" && isCount(tick.pending_l2_count)
+        const tick = await r.json().catch(() => null), err = tick?.error;
+        const reason = err?.message || err?.code || (typeof err === "string" && err) || tick?.outcome || "Invalid response";
+        result.textContent = r.ok && tick?.outcome === "success" && isCount(tick.pending_l2_count)
           ? "Refreshed · " + tick.pending_l2_count + " pending L2 approvals"
-          : "Refresh failed. Try again.";
-      } catch (_) {
-        result.textContent = "Couldn’t confirm refresh. Try again.";
+          : "Refresh failed (HTTP " + r.status + "): " + String(reason).slice(0, 512);
+      } catch (err) {
+        result.textContent = "Couldn’t confirm refresh: " + (controller.signal.aborted ? "request timed out" : err.message);
       } finally {
         clearTimeout(timer);
         run.disabled = false;
@@ -59698,7 +59698,7 @@ function subsCardPreview(item) {
           : manual ? "No automatic intake recorded"
           : "Automatic tick & refresh unconfirmed";
         if (summary) summary.textContent = automatic
-          + (manual ? " · Manual refresh: " : " · Last tick: ") + outcomeText
+          + (manual ? " · Manual refresh: " : " · Last tick: ") + outcomeText + (cl.last_error ? " · " + cl.last_error : "")
           + (cl.last_success_at > 0 ? " · Last success: " + new Date(cl.last_success_at * COACH_MS_PER_SECOND).toLocaleString() : "");
         if (pendHdr) pendHdr.textContent = "Pending L2 Approvals (" + pendCount + ")";
         if (pendList) {
@@ -74865,6 +74865,14 @@ details.new-advanced-menu > summary:hover {
   body.fw-on-chats-tab .app-main {
     padding-bottom: 0 !important;
   }
+  html body #toast.toast {
+    top: calc(env(safe-area-inset-top, 0px) + 12px); bottom: auto !important; width: max-content; box-sizing: border-box;
+    background: #182234 !important; color: #fff !important; border-radius: 14px !important; white-space: normal; overflow-wrap: anywhere;
+  }
+  html body #toast.toast:has(+ #fwTailscaleReconnectPill:not([hidden])) { top: calc(env(safe-area-inset-top, 0px) + 52px); }
+  html body #orchPage #fwScrollBottomBtn.fw-scroll-bottom-btn { left: auto !important; right: 12px !important; transform: none !important; }
+  #orchPage.is-docked-main #orchStream { padding-inline-end: max(60px, calc(70px * var(--fw-menu-scale, 1))) !important; box-sizing: border-box; }
+  #tab-constellation #orbInspectorPanel .orb-panel-head { padding-inline-end: calc(68px * var(--fw-menu-scale, 1)) !important; }
   /* Draggable floating Orbit bubble: primary mobile navigation across ALL tabs (replaces bottom banner) */
   #fwNavOrbToggle,
   #fwNavPillClose {
@@ -76237,13 +76245,19 @@ details.new-advanced-menu > summary:hover {
     };
   }
 
-  function clampOrbPos(x, y, { vw, vh } = orbViewport()) {
+  const inspectorControls = document.querySelector("#orbInspectorPanel .fw-head-right");
+  function clampOrbPos(x, y, { vw, vh, scale } = orbViewport()) {
     const maxX = Math.max(ORB_MARGIN, vw - ORB_SIZE - ORB_MARGIN);
     const maxY = Math.max(ORB_MARGIN + 44, vh - ORB_SIZE - ORB_MARGIN);
-    return {
-      x: Math.round(Math.min(maxX, Math.max(ORB_MARGIN, x))),
-      y: Math.round(Math.min(maxY, Math.max(ORB_MARGIN + 44, y))),
-    };
+    x = Math.round(Math.min(maxX, Math.max(ORB_MARGIN, x)));
+    y = Math.round(Math.min(maxY, Math.max(ORB_MARGIN + 44, y)));
+    // Use the inspector header's reserved end padding only when the bubble would cover its buttons.
+    const r = inspectorControls?.getBoundingClientRect();
+    if (r?.width && x * scale < r.right && (x + ORB_SIZE) * scale > r.left &&
+        y * scale < r.bottom && (y + ORB_SIZE) * scale > r.top) {
+      x = Math.round(maxX) * scale >= r.right ? Math.round(maxX) : Math.max(ORB_MARGIN, Math.floor(r.left / scale) - ORB_SIZE - 4);
+    }
+    return { x, y };
   }
 
   function applyOrbPos(x, y, viewport) {
@@ -76256,28 +76270,19 @@ details.new-advanced-menu > summary:hover {
 
   function loadSavedOrbPos() {
     try {
-      const raw = localStorage.getItem(ORB_POS_KEY);
-      if (!raw) return;
-      const parsed = JSON.parse(raw);
+      const parsed = JSON.parse(localStorage.getItem(ORB_POS_KEY));
       if (parsed && Number.isFinite(parsed.rx) && Number.isFinite(parsed.ry)) {
         savedRatio = {
           rx: Math.min(1, Math.max(0, parsed.rx)),
           ry: Math.min(1, Math.max(0, parsed.ry)),
         };
       }
-    } catch (_) {
-      // ignore storage errors
-    }
+    } catch (_) { /* Storage unavailable or invalid. */ }
   }
-
   function saveOrbPos(x, y) {
     const { vw, vh } = orbViewport();
     savedRatio = { rx: x / Math.max(1, vw - ORB_SIZE), ry: y / Math.max(1, vh - ORB_SIZE) };
-    try {
-      localStorage.setItem(ORB_POS_KEY, JSON.stringify(savedRatio));
-    } catch (_) {
-      // ignore storage errors
-    }
+    try { localStorage.setItem(ORB_POS_KEY, JSON.stringify(savedRatio)); } catch (_) { /* Storage unavailable. */ }
   }
 
   const mode = nav.querySelector(".bottom-mode");
@@ -76479,13 +76484,12 @@ details.new-advanced-menu > summary:hover {
   // Track live composer height so the default Orbit bubble always sits well above composer + floating pills
   const compose = document.getElementById("orchCompose");
   function syncComposerHeight() {
-    if (compose) {
-      const h = Math.ceil(compose.getBoundingClientRect().height || 0);
-      if (h > 40) {
-        document.documentElement.style.setProperty("--fw-composer-h", h + "px");
-      }
-    }
-    if (savedRatio && window.innerWidth <= 1023) {
+    const h = Math.ceil(compose?.getBoundingClientRect().height || 0);
+    if (h > 40) document.documentElement.style.setProperty("--fw-composer-h", h + "px");
+    syncSavedOrbPos();
+  }
+  function syncSavedOrbPos() {
+    if (savedRatio && !dragState && window.innerWidth <= 1023) {
       const viewport = orbViewport();
       applyOrbPos(savedRatio.rx * (viewport.vw - ORB_SIZE), savedRatio.ry * (viewport.vh - ORB_SIZE), viewport);
     }
@@ -76495,7 +76499,11 @@ details.new-advanced-menu > summary:hover {
   if (compose && typeof ResizeObserver === "function") {
     const ro = new ResizeObserver(syncComposerHeight);
     ro.observe(compose);
+    if (inspectorControls) ro.observe(inspectorControls);
   }
+  document.addEventListener("scroll", (ev) => {
+    if (savedRatio && ev.target.contains(inspectorControls)) syncSavedOrbPos();
+  }, { capture: true, passive: true });
 
   function clearStaleComposerFocus() {
     if (document.activeElement?.id !== "orchDraft") document.body.classList.remove("fw-composer-focused");
@@ -76511,7 +76519,7 @@ details.new-advanced-menu > summary:hover {
       syncComposerHeight();
     });
   }
-  window.addEventListener("fw-tab-change", recoverNav);
+  window.addEventListener("fw-tab-change", () => { recoverNav(); syncSavedOrbPos(); });
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) recoverNav();
     else clearStaleComposerFocus();
@@ -97077,7 +97085,11 @@ html body #settingsSheetBody .fw-sg-chevron-btn[aria-expanded="false"] svg {
       }, { passive: true });
     }
 
-    let syncTimer = null;
+    let syncTimer = null, inspectorVisible = false;
+    const inspector = document.querySelector("#orbInspectorPanel .orb-panel-head");
+    if (inspector && window.IntersectionObserver) new IntersectionObserver(([entry]) => {
+      inspectorVisible = entry.isIntersecting; syncCompactChatsBubble();
+    }).observe(inspector);
     function syncCompactChatsBubble() {
       const vw = window.innerWidth || 0;
       const isCompact = vw > 0 && vw <= 1023;
@@ -97086,7 +97098,7 @@ html body #settingsSheetBody .fw-sg-chevron-btn[aria-expanded="false"] svg {
       const onChats = Boolean(document.getElementById("tab-overview")?.classList.contains("is-active"));
       chatsBtn.classList.toggle("is-active", onChats);
 
-      if (!isCompact || pillOpen || morphing || onChats || isDismissed()) {
+      if (!isCompact || pillOpen || morphing || onChats || inspectorVisible || isDismissed()) {
         chatsBtn.classList.add("is-hidden");
         return;
       }
@@ -98956,7 +98968,7 @@ html body #composerToolsMenu.fw-ov-tools-menu {
     #fwModelSheet .fw-ms-panel, .glossary-modal, .orb-guide-modal, .onboarding-modal,
     .orch-t3-drawer, .orbis-flow__drawer, .fw-cmd-modal, .app-header,
     .bottom-nav, #orchPage.is-docked-main .orch-topbar, .mode-switcher-menu, .orch-delegate-sheet,
-    .fw-attach-popover, .toast, #fwNavMorphGhost.fw-nav-morph-ghost, #fwOrbChatsBtn.fw-orb-chats-btn,
+    .fw-attach-popover, #fwNavMorphGhost.fw-nav-morph-ghost, #fwOrbChatsBtn.fw-orb-chats-btn,
     .fw-sheet, .customize-sheet, .fw-mode-picker-sheet, .fw-thread-actions-sheet,
     .fw-secret-modal, .fw4-modal, .fw-menu, .fws-menu,
     .mobile-menu, .mode-menu, .delegate-menu, .composer-target-menu,
@@ -99589,7 +99601,11 @@ html:root[data-mode="vibe"] body #orchFloatingPill .orch-floating-badge { displa
     let label = "UNKNOWN";
     try {
       const res = await fetch("/v1/health", { cache:"no-store", signal:AbortSignal.timeout(TIMEOUT_MS) });
-      if (res.ok) label = badgeLabel((await res.json()).environment);
+      if (res.ok) {
+        const health = await res.json(), build = document.getElementById("settingsBuildName");
+        label = badgeLabel(health.environment);
+        if (build && typeof health.version === "string" && /^v?\d+\.\d+\.\d+[-+.\w]*$/.test(health.version)) build.textContent = "Orbis v" + health.version.replace(/^v/, "");
+      }
     } catch { /* An unreachable daemon has no verified environment. */ }
     badge.textContent = badge.dataset.env = label;
     badge.title = "Environment profiles (" + label + ")";

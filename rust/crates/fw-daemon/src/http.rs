@@ -1120,8 +1120,8 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         AUTO_POLICY_PATH | LEGACY_AUTO_POLICY_PATH => Some(Resource::AutoPolicy),
         AUTO_CLASSIFY_PATH | LEGACY_AUTO_CLASSIFY_PATH => Some(Resource::AutoClassify),
         ADHOC_THREADS_PATH | LEGACY_ADHOC_THREADS_PATH => Some(Resource::AdHocThreads),
-        CUSTOM_SCRIPTS_PATH | "/v1/custom-scripts" => Some(Resource::CustomScripts),
-        CUSTOM_SCRIPTS_CONFIG_PATH | "/v1/custom-scripts/config" => Some(Resource::CustomScriptsConfig),
+        CUSTOM_SCRIPTS_PATH | "/v1/custom-scripts" | "/api/custom-scripts" => Some(Resource::CustomScripts),
+        CUSTOM_SCRIPTS_CONFIG_PATH | "/v1/custom-scripts/config" | "/api/custom-scripts/config" => Some(Resource::CustomScriptsConfig),
         PROVIDER_CAPABILITIES_PATH | LEGACY_PROVIDER_CAPABILITIES_PATH => {
             Some(Resource::ProviderCapabilities)
         }
@@ -1357,7 +1357,8 @@ fn resource(path: &str) -> Option<Resource<'_>> {
                 return None;
             }
             if let Some(rest) = path.strip_prefix(CUSTOM_SCRIPTS_ITEM_PREFIX)
-                .or_else(|| path.strip_prefix("/v1/custom-scripts/")) {
+                .or_else(|| path.strip_prefix("/v1/custom-scripts/"))
+                .or_else(|| path.strip_prefix("/api/custom-scripts/")) {
                 if let Some(id) = rest.strip_suffix(CUSTOM_SCRIPTS_RUN_SUFFIX) {
                     return (!id.is_empty() && !id.contains('/'))
                         .then_some(Resource::CustomScriptRun(id));
@@ -2677,6 +2678,8 @@ fn loopback_host(host: &str) -> bool {
 pub(crate) struct Head<'a> {
     pub(crate) tls_group: &'static str,
     pub(crate) secure_cookie: bool,
+    pub(crate) host: Option<&'a str>,
+    pub(crate) origin: Option<&'a str>,
     pub(crate) method: &'a str,
     pub(crate) path: &'a str,
     pub(crate) query: Option<&'a str>,
@@ -2727,6 +2730,7 @@ pub(crate) fn parse_head(raw: &[u8]) -> Result<Head<'_>, Response> {
         });
     }
     let mut host = None;
+    let mut origin = None;
     let mut if_none_match = None;
     let mut secure_cookie = false;
     let mut if_modified_since = None;
@@ -2754,6 +2758,9 @@ pub(crate) fn parse_head(raw: &[u8]) -> Result<Head<'_>, Response> {
             if host.replace(value).is_some() {
                 return Err(error(400, "duplicate_host"));
             }
+        } else if name.eq_ignore_ascii_case("origin") {
+            // Repeated Origin fields can never identify a single caller.
+            origin = Some(if origin.is_some() { "" } else { value });
         } else if name.eq_ignore_ascii_case("x-forwarded-proto") {
             secure_cookie |= value.eq_ignore_ascii_case("https");
         } else if name.eq_ignore_ascii_case("if-modified-since") {
@@ -2824,6 +2831,8 @@ pub(crate) fn parse_head(raw: &[u8]) -> Result<Head<'_>, Response> {
     Ok(Head {
         tls_group: "unknown",
         secure_cookie,
+        host,
+        origin,
         method,
         path,
         query,
@@ -3090,6 +3099,14 @@ fn preflight_head<'a>(
             || token.is_some_and(|token| !authorized(head, token, web_host_cookie_auth)))
     {
         return Err(error(401, "unauthorized"));
+    }
+    // Scoped browser bearers also rely on the session cookie. Only the
+    // primary API bearer can authorize a mutation independently of Origin.
+    if web_host_cookie_auth
+        && matches!(head.method, "POST" | "PATCH" | "PUT" | "DELETE")
+        && token.is_some_and(|t| !t.authorizes(head.authorization) && t.authorizes_cookie(head.cookie))
+    {
+        auth::check_origin(head)?;
     }
     if !method_allowed(res, head.method) {
         return Err(error_with_allow(
@@ -6973,7 +6990,10 @@ impl LoopbackServer {
             .or(self.web_host.core_dir.as_deref());
         let source = peer.ip().to_string();
         let seconds = Utc::now().timestamp().max(0) as u64;
-        let parsed = parse_head(&raw);
+        let mut parsed = parse_head(&raw);
+        if let Ok(head) = &mut parsed {
+            head.secure_cookie |= secure;
+        }
         if let Ok(head) = &parsed && auth::is_route(head.path) {
             let length = match auth::preflight(head) {
                 Ok(n) => n,
@@ -8576,6 +8596,196 @@ mod tests {
         assert!(!is_tailscale_ip_host("192.168.1.1"));
         assert!(!is_tailscale_ip_host("8.8.8.8"));
         assert!(!is_tailscale_ip_host("fd7a:115c:a1e0::1"));
+    }
+
+    #[test]
+    fn dashboard_cookie_mutations_require_same_origin() {
+        let root = crate::storage::tests::temp_root("dashboard-origin");
+        let web = WebHostConfig::new().with_web_ui_index_path(root.join("index.html"));
+        let scripts = CustomScriptsStore::new(&root);
+        std::fs::create_dir_all(scripts.default_scripts_dir()).unwrap();
+        let path = scripts.default_scripts_dir().join("inert.py");
+        std::fs::write(&path, "# inert fixture").unwrap();
+        let script = json!({"name":"inert", "path":path, "invocation":"python",
+            "permissions":{"policy":"confirm","enabled":false}})
+        .to_string();
+
+        crate::runtime::coach::tests::fixture(&root, "return {'ran': True}");
+        rusqlite::Connection::open(root.join("lessons.sqlite3")).unwrap()
+            .execute_batch("CREATE TABLE events(id INTEGER PRIMARY KEY, lesson_id, seq, kind, actor, payload, created_at);")
+            .unwrap();
+        let mut live = crate::live_routes::LiveServices::new().with_fw_dir(&root);
+        live.coach = Some(Arc::new(crate::runtime::coach::Runner::new(&root, &root)));
+        let token = bearer();
+        let snap = Snapshot {
+            status: &status(),
+            providers: &providers(),
+        };
+        let send = |raw: Vec<u8>| {
+            route_full(
+                &raw,
+                &snap,
+                RouteServices {
+                    web_host: Some(&web),
+                    custom_scripts: Some(&scripts),
+                    live_services: Some(&live),
+                    ..RouteServices::default()
+                },
+                Some(&token),
+                &T3QuotaConfig::default(),
+                at(NOW),
+            )
+        };
+        let cookie = format!("Cookie: fw_session={TOKEN}\r\n");
+        let same = format!("{cookie}Origin: http://127.0.0.1:7777\r\n");
+        let cross = format!("{cookie}Origin: http://127.0.0.1:7778\r\n");
+        let tick = "/v1/coach/tick";
+        let list = "/v1/custom-scripts";
+        for headers in [
+            &cookie,
+            &cross,
+            &format!("{same}Origin: null\r\n"),
+            &format!("{cookie}Origin: https://127.0.0.1:7777\r\n"),
+        ] {
+            for req in [
+                post(tick, headers, b"{}"),
+                post(list, headers, script.as_bytes()),
+            ] {
+                let denied = send(req);
+                assert_eq!(denied.status, 403);
+                assert_eq!(code(&denied), "origin_mismatch");
+            }
+        }
+        assert!(!root.join("calls").exists());
+        assert_eq!(send(post(tick, &same, b"{}")).status, 200);
+        assert_eq!(send(post(list, &same, script.as_bytes())).status, 201);
+        let item = "/v1/custom-scripts/inert";
+        for req in [
+            post(&format!("{item}/run"), &cross, b"{}"),
+            json_request("PATCH", item, &cross, b"{}"),
+            json_request("PUT", item, &cross, b"{}"),
+            delete_req(item, &cross),
+        ] {
+            let denied = send(req);
+            assert_eq!(denied.status, 403);
+            assert_eq!(code(&denied), "origin_mismatch");
+        }
+        let bearer = auth(&format!("Bearer {TOKEN}"));
+        assert_eq!(send(post(tick, &bearer, b"{}")).status, 200);
+        assert_eq!(send(get(list, &cross)).status, 200);
+    }
+
+    #[test]
+    fn dashboard_cookie_authenticates_automation_and_coach_aliases() {
+        use crate::hook_timers::{
+            HookExecutionResult, HookTimerExecutor, HookTimerRecord, HookTimerService, HookTimerStore,
+        };
+
+        struct NeverRun;
+        impl HookTimerExecutor for NeverRun {
+            fn execute(&self, _: &HookTimerRecord, _: i64) -> HookExecutionResult {
+                panic!("timer CRUD must not execute commands")
+            }
+        }
+        let timers = HookTimerAccess::Ready(Arc::new(HookTimerService::new(
+            HookTimerStore::in_memory(),
+            Box::new(NeverRun),
+        )));
+        let root = crate::storage::tests::temp_root("dashboard-auth");
+        let web = WebHostConfig::new().with_web_ui_index_path(root.join("index.html"));
+        let scripts = CustomScriptsStore::new(&root);
+        let (s, p) = (status(), providers());
+        let snap = Snapshot {
+            status: &s,
+            providers: &p,
+        };
+        let token = bearer();
+        let send = |raw: &[u8]| {
+            route_full(
+                raw,
+                &snap,
+                RouteServices {
+                    web_host: Some(&web),
+                    hook_timers: Some(&timers),
+                    custom_scripts: Some(&scripts),
+                    ..RouteServices::default()
+                },
+                Some(&token),
+                &T3QuotaConfig::default(),
+                at(NOW),
+            )
+        };
+        let cookie = format!("Cookie: fw_session={TOKEN}\r\nOrigin: http://127.0.0.1:7777\r\n");
+        let json = |method, path: &str, payload: Value| {
+            send(&json_request(method, path, &cookie, &serde_json::to_vec(&payload).unwrap()))
+        };
+
+        let collection = "/v1/hook-timers";
+        assert_eq!(send(&get(collection, "")).status, 401);
+        let created = json("POST", collection, json!({
+            "name": "repo-health", "command": "git", "args": ["status"],
+            "cadence": {"kind": "interval", "interval_secs": 60},
+            "timeout_ms": 5000
+        }));
+        assert_eq!(created.status, 201);
+        let id = body(&created)["hook_timer"]["id"].as_str().unwrap().to_owned();
+        let item = format!("{collection}/{id}");
+        let listed = send(&get(collection, &cookie));
+        assert_eq!(listed.status, 200);
+        assert_eq!(body(&listed)["hook_timers"][0]["id"], id);
+        let patched = json("PATCH", &item, json!({"name": "renamed"}));
+        assert_eq!(patched.status, 200);
+        let detail = send(&get(&item, &cookie));
+        assert_eq!(detail.status, 200);
+        assert_eq!(body(&detail)["hook_timer"]["name"], "renamed");
+        let deleted = send(&delete_req(&item, &cookie));
+        assert_eq!(deleted.status, 200);
+        assert_eq!(body(&deleted)["id"], id);
+        assert_eq!(send(&get(&item, &cookie)).status, 404);
+
+        // Disabled as a backstop. Confirmation must be checked before execution eligibility.
+        std::fs::create_dir_all(scripts.default_scripts_dir()).unwrap();
+        let path = scripts.default_scripts_dir().join("confirm.py");
+        std::fs::write(&path, "# inert fixture").unwrap();
+        let registered = json("POST", "/api/custom-scripts", json!({
+            "name": "confirm", "path": path, "invocation": "python",
+            "permissions": {"policy": "confirm", "enabled": false}
+        }));
+        assert_eq!(registered.status, 201);
+        let script = &body(&registered)["script"];
+        let script_id = script["id"].as_str().unwrap();
+        let revision = script["updated_at_ms"].as_i64().unwrap();
+        let edited = json("PATCH", &format!("/v1/custom-scripts/{script_id}"), json!({
+            "name": "edited"
+        }));
+        assert_eq!(edited.status, 200);
+        assert!(body(&edited)["script"]["updated_at_ms"].as_i64().unwrap() > revision);
+
+        for prefix in ["/api", "/v1"] {
+            let list = format!("{prefix}/custom-scripts");
+            assert_eq!(send(&get(&list, "")).status, 401);
+            assert_eq!(send(&get(&list, &cookie)).status, 200);
+            assert_eq!(
+                send(&get(
+                    &list,
+                    &format!("{cookie}Authorization: Bearer bad\r\n")
+                ))
+                .status,
+                401
+            );
+            let run = format!("{list}/{script_id}/run");
+            for request in [json!({}), json!({"confirmed_revision": revision})] {
+                let refused = json("POST", &run, request);
+                assert_eq!(refused.status, 403);
+                assert_eq!(body(&refused)["error"]["code"], "script_confirmation_required");
+            }
+            let tick = format!("{prefix}/coach/tick");
+            assert_eq!(send(&post(&tick, "", b"{}")).status, 401);
+            // Authenticated and dispatched, but this fixture has no intake runner.
+            let result = send(&post(&tick, &cookie, b"{}"));
+            assert_eq!(result.status, 503);
+            assert!(String::from_utf8_lossy(&result.body).contains("coach_unavailable"));
+        }
     }
 
     #[test]
@@ -12650,7 +12860,9 @@ mod tests {
         assert_ne!(scoped, TOKEN);
         let scoped_header = auth(&format!("Bearer {scoped}"));
         assert!(request("PUT", CONFIG, &scoped_header, &config).starts_with("HTTP/1.1 401"));
-        let browser = format!("{scoped_header}{cookie}");
+        let cross = format!("{scoped_header}{cookie}Origin: http://localhost:7778\r\n");
+        assert!(request("PUT", CONFIG, &cross, &config).starts_with("HTTP/1.1 403"));
+        let browser = format!("{scoped_header}{cookie}Origin: http://localhost\r\n");
         assert!(request("GET", "/api/providers/auth", &browser, b"").starts_with("HTTP/1.1 401"));
         assert!(request("PUT", CONFIG, &browser, &config).starts_with("HTTP/1.1 200"));
         assert!(request("GET", START, &primary, b"").starts_with("HTTP/1.1 405"));
@@ -15863,7 +16075,7 @@ mod tests {
         let index_path = dir.join("index.html");
         std::fs::write(&index_path, "<!doctype html><html><body>OK</body></html>").unwrap();
         let (access, _) = ready_schedules();
-        let cookie_hdr = format!("Cookie: fw_session={TOKEN}\r\n");
+        let cookie_hdr = format!("Cookie: fw_session={TOKEN}\r\nOrigin: http://127.0.0.1:7777\r\n");
 
         // 1. With web_host_cookie_auth enabled, Cookie: fw_session=... works across /api/fw-schedules*.
         let server = LoopbackServer::bind(0, Some(bearer()))
@@ -15935,7 +16147,7 @@ mod tests {
         let design_docs = crate::design_docs::DesignDocStore::new(&dir);
         let feature_requests =
             std::sync::Arc::new(crate::feature_requests::FeatureRequestStore::new(&dir));
-        let cookie_hdr = format!("Cookie: fw_session={TOKEN}\r\n");
+        let cookie_hdr = format!("Cookie: fw_session={TOKEN}\r\nOrigin: http://127.0.0.1:7777\r\n");
 
         let server = LoopbackServer::bind(0, Some(bearer()))
             .unwrap()

@@ -7,8 +7,8 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | Surface | Count |
 | --- | --- |
 | Workspace crates | 6 |
-| API route families | 78 |
-| Route literals and prefixes | 228 |
+| API route families | 79 |
+| Route literals and prefixes | 231 |
 | MCP tools | 50 |
 | CLI commands | 12 |
 | Web tabs | 5 |
@@ -25,11 +25,11 @@ Route families follow the architecture map. Each namespace groups single-segment
 
 These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. API families need dispatch and a client request for every literal or prefix. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Built includes external hooks and opt-in features. Legacy includes duplicate controls and aliases that may still serve callers.
 
-Found client requests for **102 of 228** cataloged routes and reachable mounts for **7 of 31** desktop panels before applying behavioral overrides. Static checks determine **188** entries. Manifest overrides determine **83** entries.
+Found client requests for **102 of 231** cataloged routes and reachable mounts for **7 of 31** desktop panels before applying behavioral overrides. Static checks determine **189** entries. Manifest overrides determine **83** entries.
 
 | Surface | Live & Wired | Built / Unwired | Partially Wired / Drifted | Dead / Legacy | Total |
 | --- | --- | --- | --- | --- | --- |
-| API route families | 18 | 24 | 17 | 19 | 78 |
+| API route families | 18 | 25 | 17 | 19 | 79 |
 | MCP tools | 21 | 26 | 3 | 0 | 50 |
 | CLI commands | 8 | 4 | 0 | 0 | 12 |
 | Web tabs | 3 | 0 | 2 | 0 | 5 |
@@ -39,14 +39,14 @@ Found client requests for **102 of 228** cataloged routes and reachable mounts f
 | Hook modes | 0 | 12 | 0 | 0 | 12 |
 | Curated loops | 0 | 13 | 3 | 0 | 16 |
 | Mobile shells and screens | 4 | 1 | 1 | 0 | 6 |
-| **Total** | 103 | 105 | 42 | 21 | 271 |
+| **Total** | 103 | 106 | 42 | 21 | 272 |
 
 <details><summary>Per-surface status matrix (API families omit the leading slash)</summary>
 
 | Surface | Status | Entries |
 | --- | --- | --- |
 | API route families | Live & Wired | `api/adhoc`, `api/coach`, `api/export`, `api/fleet`, `api/import`, `api/regression`, `api/tailscale`, `v1/dashboard`, `v1/delegation`, `v1/devices`, `v1/events`, `v1/license`, `v1/mcp`, `v1/packs`, `v1/preview`, `v1/projects`, `v1/secrets`, `v1/threads` |
-| API route families | Built / Unwired | `api/fw-schedules`, `api/orchestrator`, `v1/adhoc`, `v1/auth`, `v1/backlog`, `v1/coach`, `v1/custom-scripts`, `v1/cutover`, `v1/delegates`, `v1/diagnostics`, `v1/dispatch`, `v1/experiments`, `v1/feature-requests`, `v1/file-policy`, `v1/harness`, `v1/hook-timers`, `v1/integrations`, `v1/memory-files`, `v1/models`, `v1/prs`, `v1/reviews`, `v1/standalone`, `v1/telemetry`, `v1/wake` |
+| API route families | Built / Unwired | `api/custom-scripts`, `api/fw-schedules`, `api/orchestrator`, `v1/adhoc`, `v1/auth`, `v1/backlog`, `v1/coach`, `v1/custom-scripts`, `v1/cutover`, `v1/delegates`, `v1/diagnostics`, `v1/dispatch`, `v1/experiments`, `v1/feature-requests`, `v1/file-policy`, `v1/harness`, `v1/hook-timers`, `v1/integrations`, `v1/memory-files`, `v1/models`, `v1/prs`, `v1/reviews`, `v1/standalone`, `v1/telemetry`, `v1/wake` |
 | API route families | Partially Wired / Drifted | `api/(root)`, `api/auto`, `api/hooks`, `api/local-llm`, `api/prompt`, `api/providers`, `api/rag`, `api/workspace`, `v1/(root)`, `v1/colab`, `v1/loops`, `v1/providers`, `v1/rag`, `v1/schedules`, `v1/updater`, `v1/workspace`, `v1/worktrees` |
 | API route families | Dead / Legacy | `api/colab`, `api/feature-requests`, `api/file-policy`, `api/loops`, `api/memory-files`, `api/models`, `api/projects`, `api/schedules`, `api/standalone`, `api/threads`, `v1/auto`, `v1/export`, `v1/fleet`, `v1/import`, `v1/prompt`, `v1/regression`, `v1/scripts`, `v1/t3`, `v1/tailscale` |
 | MCP tools | Live & Wired | `device_action`, `device_list`, `device_screenshot`, `orchestrator_capabilities`, `pace_status`, `preview_open`, `preview_screenshot`, `preview_status`, `project_rules`, `rag_search`, `request_secret`, `task_cancel`, `task_list`, `task_status`, `team_gate`, `thread_interrupt`, `thread_list`, `thread_organize`, `thread_read`, `usage_history`, `usage_status` |
@@ -100,8 +100,8 @@ The [classifier](../tools/feature_reality.py) checks client requests, command an
 | Web tabs | `chats` | [index.html](../web/index.html) · Check the error fallback for delegate polling. |
 | Web tabs | `monitor` | [index.html](../web/index.html) · Check background polling when the Monitor tab is hidden. |
 | Settings groups | `Providers & Models`, `Experience Level` | [index.html](../web/index.html) · Consolidate duplicate controls after checking both entry points. |
-| Settings groups | `Engine Limits & Refill` | [index.html](../web/index.html) · Verify engine fields persist after applying the patch. |
-| Settings groups | `Pro Routing Rules` | [index.html](../web/index.html) · Match the routing field to the daemon patch schema. |
+| Settings groups | `Engine Limits & Refill` | [index.html](../web/index.html) · Engine preferences persist. Verify runtime enforcement separately. |
+| Settings groups | `Pro Routing Rules` | [index.html](../web/index.html) · Routing drafts stay on this device. The daemon auto-routing model uses a separate schema. |
 | Settings groups | `RAG Engine Type` | [index.html](../web/index.html) · Verify retrieval uses the selected engine after saving. |
 | Settings groups | `Improvement & 24/7 Autopilot Loops` | [service.rs](../rust/crates/fw-daemon/src/schedules/service.rs) · Show enrollment and actual runner state separately from enabled flags. |
 | Settings groups | `Hook Timers & Custom Scripts` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Check timer worker enablement separately from script configuration. |
@@ -212,7 +212,7 @@ The project page exposes **Project Rules**.
 | --- | --- |
 | File visibility policy | `/api/file-policy`, `/api/file-policy/check`, `/v1/file-policy`, `/v1/file-policy/check`, `/v1/file-policy/session` |
 | Grants | `/v1/grants` |
-| Hooks, timers & scripts | `/api/hooks/toggle`, `/v1/custom-scripts`, `/v1/custom-scripts/`, `/v1/custom-scripts/config`, `/v1/hook-timers`, `/v1/hook-timers/`, `/v1/scripts`, `/v1/scripts/`, `/v1/scripts/config` |
+| Hooks, timers & scripts | `/api/custom-scripts`, `/api/custom-scripts/`, `/api/custom-scripts/config`, `/api/hooks/toggle`, `/v1/custom-scripts`, `/v1/custom-scripts/`, `/v1/custom-scripts/config`, `/v1/hook-timers`, `/v1/hook-timers/`, `/v1/scripts`, `/v1/scripts/`, `/v1/scripts/config` |
 | Review process | `/v1/review-process`, `/v1/reviews`, `/v1/reviews/` |
 | Verification gates & regression | `/api/regression/summary`, `/v1/regression/summary`, `/v1/verify` |
 

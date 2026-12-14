@@ -233,6 +233,124 @@ fn local_controller_records_and_clears_background_error_and_surfaces_unavailable
     let _ = fs::remove_dir_all(&root);
 }
 
+#[test]
+fn async_start_keeps_admitted_cap_across_settings_change_and_stop_has_none() {
+    struct CapturingRunner {
+        resume: Mutex<std::sync::mpsc::Receiver<()>>,
+        calls: Mutex<Vec<(ColabAction, Option<f64>)>>,
+    }
+
+    impl ColabProcessRunner for CapturingRunner {
+        fn first_start_cap(&self, _fw_dir: &Path) -> Option<f64> {
+            Some(75.25)
+        }
+
+        fn run_with_daily_cap(
+            &self,
+            spec: &ColabCommandSpec,
+            expected_daily_cap: Option<f64>,
+        ) -> Result<ColabCommandOutput, ColabError> {
+            if spec.action == ColabAction::Start {
+                self.resume
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            }
+            assert_eq!(spec.args.len(), 7);
+            self.calls
+                .lock()
+                .unwrap()
+                .push((spec.action, expected_daily_cap));
+            Ok(ColabCommandOutput::default())
+        }
+
+        fn run(&self, _: &ColabCommandSpec) -> Result<ColabCommandOutput, ColabError> {
+            panic!("controller bypassed cap-aware dispatch")
+        }
+    }
+
+    let root = crate::storage::tests::temp_root("colab-pinned-start");
+    let (resume, rx) = std::sync::mpsc::channel();
+    let runner = Arc::new(CapturingRunner {
+        resume: Mutex::new(rx),
+        calls: Mutex::new(Vec::new()),
+    });
+    let ctrl = LocalColabController::new(&root, root.join("toggles.json"), runner.clone());
+    let set_cap = |cap| {
+        ctrl.update_settings(&ColabSettingsRequest {
+            daily_cu_cap: Some(cap),
+            always_active: None,
+        })
+        .unwrap();
+    };
+    fs::write(root.join("colab_balance.json"), br#"{"balance_cu":300}"#).unwrap();
+    set_cap(75.25);
+    ctrl.start(&ColabStartRequest::default()).unwrap();
+    set_cap(250.0);
+    resume.send(()).unwrap();
+    wait_until(|| !ctrl.is_in_flight());
+    ctrl.stop().unwrap();
+    wait_until(|| !ctrl.is_in_flight());
+    assert_eq!(
+        *runner.calls.lock().unwrap(),
+        [(ColabAction::Start, Some(75.25)), (ColabAction::Stop, None)]
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn standard_command_requires_matching_explicit_cap_only_for_start() {
+    let home = crate::storage::tests::temp_root("colab-command-cap");
+    let fw = home.join(".fleet-watch");
+    let script = fw.join(COLAB_WARM_SCRIPT_REL);
+    let toggles = home.join("Documents/Skills/usage-ledger/daemon/toggles.json");
+    fs::create_dir_all(script.parent().unwrap()).unwrap();
+    fs::create_dir_all(toggles.parent().unwrap()).unwrap();
+    fs::write(&script, "# fixture only").unwrap();
+    let mut spec = start_spec("t4-qwen4-abliterated");
+    spec.args = vec![
+        "-I".into(),
+        "-X".into(),
+        "utf8".into(),
+        script.to_str().unwrap().into(),
+        "start".into(),
+        "--profile".into(),
+        spec.profile.into(),
+    ];
+    let prepare = |spec: &ColabCommandSpec, cap| {
+        StdColabProcessRunner::prepare_command(spec, cap, Some(&home))
+    };
+    let refused = |cap| {
+        assert!(matches!(
+            prepare(&spec, cap),
+            Err(ColabError::CuBudgetUnknown)
+        ));
+    };
+    refused(Some(DEFAULT_COLAB_DAILY_CU_CAP));
+    fs::write(
+        &toggles,
+        r#"{"provider_pacing":{"colab":{"daily_cu_cap":75.25}}}"#,
+    )
+    .unwrap();
+    refused(None);
+    for cap in [0.0, 3001.0, f64::NAN, f64::INFINITY, 75.0, 76.0] {
+        refused(Some(cap));
+    }
+    let start = prepare(&spec, Some(75.25)).unwrap();
+    assert_eq!(
+        start.get_args().skip(7).collect::<Vec<_>>(),
+        ["--expected-daily-cap", "75.25"]
+    );
+    fs::write(&toggles, "{broken").unwrap();
+    refused(Some(75.25));
+    spec.action = ColabAction::Stop;
+    spec.args[4] = "stop".into();
+    let stop = prepare(&spec, None).unwrap();
+    assert_eq!(stop.get_args().count(), 7);
+    let _ = fs::remove_dir_all(&home);
+}
+
 fn start_spec(profile: &'static str) -> ColabCommandSpec {
     ColabCommandSpec {
         program: "python".into(),

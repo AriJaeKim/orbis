@@ -8,14 +8,18 @@ use crate::runtime::coach::{
 
 #[test]
 fn coach_worker_starts_with_daemon_and_http_reports_busy_without_second_intake() {
-    let skill = temp_root("coach-runtime");
+    let install = crate::storage::tests::RedirectFixture::new("coach-runtime");
+    let skill = install.target.clone();
     let dir = skill.join("daemon");
+    fs::create_dir_all(&dir).unwrap();
     fixture(
         &skill,
         "while not (skill / 'release').exists(): time.sleep(0.02)\nreturn {'ran': True}",
     );
     let mut options = Options::for_daemon_dir(&dir).unwrap();
-    options.coach_daemon_dir = Some(dir.clone());
+    // A registered service supplies the physical path while the default
+    // installation is reached through a junction.
+    options.coach_daemon_dir = Some(install.link.join("daemon"));
     options.http.enabled = true;
     with_live_daemon(&dir, options, |port, token| {
         wait_for(&skill.join("calls"));
