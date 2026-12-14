@@ -371,14 +371,6 @@ window.__fwCreatePressHold = fwCreatePressHold;
   window.__fwBootTab = normalizeTab(prefs && prefs.tab);
 })();
 </script>
-<script type="importmap">
-{
-  "imports": {
-    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
-    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
-  }
-}
-</script>
 <style>
   html.fw-booting {
     background: var(--gem-bg, var(--bg, #131314));
@@ -26372,7 +26364,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const selPinned = !!plan.pinnedSet[selectedItem.id];
       detailBar.innerHTML =
         '<div>' +
-          '<strong>' + (selectedItem.url ? ('<a class="live-pr-link" href="' + escapeHtml(selectedItem.url) + '" target="_blank" rel="noopener">' + escapeHtml(selectedItem.fullTitle || selectedItem.title) + '</a>') : escapeHtml(selectedItem.title)) + '</strong>' +
+          '<strong>' + (selectedItem.url ? ('<a class="live-pr-link" href="' + escapeHtml(safeHttpUrl(selectedItem.url)) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(selectedItem.fullTitle || selectedItem.title) + '</a>') : escapeHtml(selectedItem.title)) + '</strong>' +
           ' <span class="mono" style="color:var(--ink-3);">(' + escapeHtml(selectedItem.category) + ' · ' + selectedItem.cost + 'd · Impact ' + selectedItem.impact + ')</span>' +
           '<div style="color:var(--ink-2);margin-top:2px;">' + escapeHtml(selectedItem.summary) + '</div>' +
         '</div>' +
@@ -27982,9 +27974,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   // ── OPT-IN COMPANION WIDGET (Zero external URLs, live /api/live mood, local chat) ──
   const companionChatHistory = [];
 
+  function safeHttpUrl(raw) {
+    try { const u = new URL(String(raw || "").trim()); return (u.protocol === "http:" || u.protocol === "https:") ? u.href : "#"; } catch (_) { return "#"; }
+  }
+
   function readCustomCompanionAvatarUrl() {
     try {
-      return window.localStorage.getItem(COMPANION_AVATAR_STORAGE_KEY) || "";
+      const url = window.localStorage.getItem(COMPANION_AVATAR_STORAGE_KEY) || "";
+      return isLocalImage(url) ? url : "";
     } catch (_) {
       return "";
     }
@@ -28747,7 +28744,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           row.className = "list-row";
           row.innerHTML =
             '<div class="list-row-main">' +
-              '<div class="list-row-title"><a class="live-pr-link" href="' + escapeHtml(pr.url || "#") + '" target="_blank" rel="noopener">#' + escapeHtml(pr.number) + ' ' + escapeHtml(pr.title || "") + '</a></div>' +
+              '<div class="list-row-title"><a class="live-pr-link" href="' + escapeHtml(safeHttpUrl(pr.url)) + '" target="_blank" rel="noopener noreferrer">#' + escapeHtml(pr.number) + ' ' + escapeHtml(pr.title || "") + '</a></div>' +
               '<div class="list-row-sub mono">HEAD ' + escapeHtml(pr.head_short || "—") + (pr.isDraft ? " · Draft" : " · Ready") + '</div>' +
             '</div>' +
             '<span class="tag ' + cls + '">' + escapeHtml(pr.isDraft ? "DRAFT" : m) + '</span>';
@@ -29285,8 +29282,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const row = document.createElement("div");
       row.className = "rag-chunk";
       row.innerHTML =
-        '<span class="rag-chunk-path">' + ch.path + '</span>' +
-        '<span class="rag-chunk-meta"><span>' + ch.kind + '</span><span class="rag-score">' + ch.score + '</span><span>' + ch.tok + '</span></span>';
+        '<span class="rag-chunk-path">' + escapeHtml(ch.path) + '</span>' +
+        '<span class="rag-chunk-meta"><span>' + escapeHtml(ch.kind) + '</span><span class="rag-score">' + escapeHtml(ch.score) + '</span><span>' + escapeHtml(ch.tok) + '</span></span>';
       list.appendChild(row);
     });
   }
@@ -40445,7 +40442,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         const reader = new FileReader();
         reader.onload = () => {
           const dataUrl = String(reader.result || "");
-          if (!dataUrl.startsWith("data:image/")) return;
+          if (!isLocalImage(dataUrl)) return;
           try {
             window.localStorage.setItem(COMPANION_AVATAR_STORAGE_KEY, dataUrl);
           } catch (_) {
@@ -42368,7 +42365,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           const row = document.createElement("div");
           row.className = "rag-chunk";
           row.innerHTML =
-            '<span class="rag-chunk-path"><a class="live-pr-link" href="' + escapeHtml(pr.url || "#") + '" target="_blank" rel="noopener">#' + escapeHtml(pr.number) + ' ' + escapeHtml(pr.title || "") + '</a></span>' +
+            '<span class="rag-chunk-path"><a class="live-pr-link" href="' + escapeHtml(safeHttpUrl(pr.url)) + '" target="_blank" rel="noopener noreferrer">#' + escapeHtml(pr.number) + ' ' + escapeHtml(pr.title || "") + '</a></span>' +
             '<span class="rag-chunk-meta"><span>' + escapeHtml(pr.head_short || "—") + '</span><span class="rag-score">' + escapeHtml(gateLbl) + '</span></span>';
           list.appendChild(row);
         });
@@ -44150,14 +44147,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           const statusSub = runSet[String(pr.number)]
             ? "Auto-Tests running"
             : (m === "CONFLICTING" ? "Needs rebase (conflict)" : (pr.isDraft ? "Draft PR · " + m : m));
-          const href = pr.url || "#";
+          const href = safeHttpUrl(pr.url);
           return '<div class="dfh-item">' +
             '<div class="dfh-item-main">' +
               '<span class="dfh-item-title">#' + escapeHtml(pr.number) + ' ' + escapeHtml(pr.title || "") + '</span>' +
               '<span class="dfh-item-sub">' + escapeHtml(statusSub) + '</span>' +
             '</div>' +
             '<div class="dfh-item-actions">' +
-              '<a class="mini-btn is-accent" href="' + escapeHtml(href) + '" target="_blank" rel="noopener">View</a>' +
+              '<a class="mini-btn is-accent" href="' + escapeHtml(href) + '" target="_blank" rel="noopener noreferrer">View</a>' +
             '</div>' +
           '</div>';
         }).join("");
@@ -57557,10 +57554,16 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       '">';
     const cleaned = String(rawHtml || "").replace(PREVIEW_MARKER_PREFIX_RE, "");
     if (PREVIEW_FULL_DOC_RE.test(cleaned)) {
-      if (/<head\b[^>]*>/i.test(cleaned)) {
-        return cleaned.replace(/<head\b[^>]*>/i, (m) => m + cspMeta);
+      if (typeof DOMParser === "function") {
+        const doc = new DOMParser().parseFromString(cleaned, "text/html");
+        doc.querySelectorAll('meta[http-equiv="Content-Security-Policy" i]').forEach((m) => m.remove());
+        const meta = doc.createElement("meta");
+        meta.setAttribute("http-equiv", "Content-Security-Policy");
+        meta.setAttribute("content", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';");
+        (doc.head || doc.documentElement).prepend(meta);
+        return "<!doctype html>" + doc.documentElement.outerHTML;
       }
-      return cleaned.replace(/<html\b[^>]*>/i, (m) => m + "<head>" + cspMeta + "</head>");
+      return "<!doctype html><html><head>" + cspMeta + "</head><body></body></html>";
     }
     return (
       "<!doctype html><html><head><meta charset=\"utf-8\">" +
@@ -76920,8 +76923,8 @@ html, body {
     }
     cmdList.innerHTML = currentItems.map((it, idx) =>
       '<button type="button" class="fw-cmd-item' + (idx === selIdx ? ' is-selected' : '') + '" data-cmd-idx="' + idx + '">' +
-      '<span>' + it.label.replace(/</g, "&lt;") + '</span>' +
-      '<span class="fw-cmd-kbd">' + it.kbd + '</span>' +
+      '<span>' + escapeHtml(it.label) + '</span>' +
+      '<span class="fw-cmd-kbd">' + escapeHtml(it.kbd) + '</span>' +
       '</button>'
     ).join("");
     cmdList.querySelectorAll("[data-cmd-idx]").forEach((btn) => {

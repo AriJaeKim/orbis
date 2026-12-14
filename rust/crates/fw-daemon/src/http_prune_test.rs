@@ -22,7 +22,8 @@ fn worktree_prune_requires_auth_and_reports_preview() {
 #[test]
 fn worktree_prune_rejects_cookie_in_preflight_and_handler() {
     let token = bearer();
-    let cookie = format!("Cookie: fw_session={TOKEN}\r\n");
+    let legacy = token.legacy_browser_cookie();
+    let cookie = format!("Cookie: fw_session={legacy}\r\n");
     let raw = post("/v1/worktrees/prune", &cookie, br#"{"dry_run":false}"#);
     let head = parse_head(&raw).unwrap();
     assert!(authorized(&head, &token, true));

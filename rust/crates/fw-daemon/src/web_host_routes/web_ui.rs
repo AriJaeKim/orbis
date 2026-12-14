@@ -208,17 +208,25 @@ pub(super) fn serve_web_ui_index_response(
         .map(|(bytes, tag)| (bytes.as_slice(), tag, Some(coding)))
     });
     let (bytes, tag, coding) = variant.unwrap_or((&cached.raw_bytes, &cached.etag, None));
+    let csp = if cfg.ui_dir.is_some() {
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    } else {
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    };
     let session_cookie = token.filter(|t| t.issues_browser_bearer()).map(|tok| {
         let secure = if secure_cookie { "; Secure" } else { "" };
         ("Set-Cookie", format!(
             "{}={}; HttpOnly; SameSite=Strict; Path=/{secure}",
-            tok.environment.session_cookie(), tok.raw_token()
+            tok.environment.session_cookie(), tok.legacy_browser_cookie()
         ))
     });
     if if_none_match.is_some_and(|h| none_match(h, tag)) {
         let mut headers = vec![
             ("Cache-Control", cache_control.into()),
             ("X-Content-Type-Options", "nosniff".into()),
+            ("X-Frame-Options", "DENY".into()),
+            ("Referrer-Policy", "no-referrer".into()),
+            ("Content-Security-Policy", csp.into()),
             ("Connection", "close".into()),
             ("Vary", "Accept-Encoding".into()),
             ("ETag", tag.clone()),
@@ -234,6 +242,9 @@ pub(super) fn serve_web_ui_index_response(
     let mut headers = vec![
         ("Cache-Control", cache_control.into()),
         ("X-Content-Type-Options", "nosniff".into()),
+        ("X-Frame-Options", "DENY".into()),
+        ("Referrer-Policy", "no-referrer".into()),
+        ("Content-Security-Policy", csp.into()),
         ("Connection", "close".into()),
         ("Content-Type", WEB_UI_CONTENT_TYPE_HTML.into()),
         ("Vary", "Accept-Encoding".into()),

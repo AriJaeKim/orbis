@@ -2129,9 +2129,17 @@ impl BearerToken {
             environment: RuntimeEnvironment::Production,
         })
     }
-    /// Raw token string for crate-internal `Set-Cookie` emission on `GET /`.
+    /// Raw token string for internal domain-separated credential derivation.
     pub(crate) fn raw_token(&self) -> &str {
         &self.secret
+    }
+    /// Domain-separated browser cookie derived from the daemon secret for local
+    /// legacy mode. One-way derived so `GET /` never exposes the master bearer token.
+    pub(crate) fn legacy_browser_cookie(&self) -> String {
+        let mut digest = Sha256::new();
+        digest.update(b"orbis.web-ui.legacy-cookie.v1\0");
+        digest.update(self.secret.as_bytes());
+        hex::encode(digest.finalize())
     }
     /// Constant-time comparison against a presented secret.
     pub fn matches(&self, presented: &str) -> bool {
@@ -2158,7 +2166,11 @@ impl BearerToken {
         credential.len() <= MAX_TOKEN_LEN
             && is_token68(credential)
             && match &self.browser {
-                auth::Browser::Legacy => self.matches(credential),
+                auth::Browser::Legacy => {
+                    let expected: [u8; 32] =
+                        Sha256::digest(self.legacy_browser_cookie().as_bytes()).into();
+                    digest_eq(&expected, credential.as_bytes())
+                }
                 auth::Browser::Denied => false,
                 auth::Browser::Session(hash) => digest_eq(hash, credential.as_bytes()),
             }
@@ -2673,6 +2685,28 @@ fn loopback_host(host: &str) -> bool {
         && (matches!(lower.as_str(), "127.0.0.1" | "localhost" | "[::1]")
             || is_tailscale_magicdns_host(&lower)
             || is_tailscale_ip_host(&lower))
+}
+
+/// True only for literal loopback Host authorities (`127.0.0.1`, `localhost`, `[::1]`),
+/// excluding Tailscale MagicDNS (`*.ts.net`) and Tailscale IP hosts.
+pub(crate) fn is_strict_loopback_host(host: Option<&str>) -> bool {
+    let Some(host) = host else {
+        return false;
+    };
+    let split = if host.starts_with('[') {
+        host.find(']').map(|i| i + 1)
+    } else {
+        Some(host.find(':').unwrap_or(host.len()))
+    };
+    let Some(at) = split else {
+        return false;
+    };
+    let (name, port) = host.split_at(at);
+    let port_ok = port.is_empty()
+        || port
+            .strip_prefix(':')
+            .is_some_and(|p| (1..=5).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()));
+    port_ok && matches!(name.to_ascii_lowercase().as_str(), "127.0.0.1" | "localhost" | "[::1]")
 }
 
 pub(crate) struct Head<'a> {
@@ -8636,7 +8670,8 @@ mod tests {
                 at(NOW),
             )
         };
-        let cookie = format!("Cookie: fw_session={TOKEN}\r\n");
+        let legacy_cookie = token.legacy_browser_cookie();
+        let cookie = format!("Cookie: fw_session={legacy_cookie}\r\n");
         let same = format!("{cookie}Origin: http://127.0.0.1:7777\r\n");
         let cross = format!("{cookie}Origin: http://127.0.0.1:7778\r\n");
         let tick = "/v1/coach/tick";
@@ -8715,7 +8750,8 @@ mod tests {
                 at(NOW),
             )
         };
-        let cookie = format!("Cookie: fw_session={TOKEN}\r\nOrigin: http://127.0.0.1:7777\r\n");
+        let legacy_cookie = bearer().legacy_browser_cookie();
+        let cookie = format!("Cookie: fw_session={legacy_cookie}\r\nOrigin: http://127.0.0.1:7777\r\n");
         let json = |method, path: &str, payload: Value| {
             send(&json_request(method, path, &cookie, &serde_json::to_vec(&payload).unwrap()))
         };
@@ -8833,15 +8869,24 @@ mod tests {
         assert_eq!(unauth.status, 401);
 
         // Cookie auth WITHOUT web_host -> 401.
-        let cookie_hdr = format!("Cookie: fw_session={TOKEN}\r\n");
+        let legacy_cookie = bearer().legacy_browser_cookie();
+        let cookie_hdr = format!("Cookie: fw_session={legacy_cookie}\r\n");
         let no_wh = route_threads(&get("/api/threads", &cookie_hdr), None);
         assert_eq!(no_wh.status, 401);
 
-        // Cookie auth WITH web_host (and Tailscale MagicDNS Host) -> 200 matching /v1/threads.
+        // Legacy cookie auth on Tailscale MagicDNS Host (without auth_store) -> 401 (fails closed).
         let magic_req = format!(
             "GET /api/threads?limit=30 HTTP/1.1\r\nHost: dev-host.tail1234.ts.net:8444\r\n{cookie_hdr}\r\n"
         );
-        let via_cookie = route_threads(magic_req.as_bytes(), Some(&web_host));
+        let magic_denied = route_threads(magic_req.as_bytes(), Some(&web_host));
+        assert_eq!(magic_denied.status, 401);
+
+        // Raw master bearer token presented as legacy cookie -> 401 even on loopback.
+        let raw_cookie_hdr = format!("Cookie: fw_session={TOKEN}\r\n");
+        assert_eq!(route_threads(&get("/api/threads?limit=30", &raw_cookie_hdr), Some(&web_host)).status, 401);
+
+        // Cookie auth WITH web_host on literal loopback -> 200 matching /v1/threads.
+        let via_cookie = route_threads(&get("/api/threads?limit=30", &cookie_hdr), Some(&web_host));
         assert_eq!(via_cookie.status, 200);
         let via_v1 = route_threads(&get("/v1/threads", &bearer_hdr), Some(&web_host));
         assert_eq!(via_v1.status, 200);
@@ -9030,12 +9075,16 @@ mod tests {
     #[test]
     fn cookie_auth_parser_rejects_malformed_and_duplicate_values_and_requires_web_host() {
         let tok = bearer();
-        assert!(tok.authorizes_cookie(Some(&format!("fw_session={TOKEN}"))));
-        assert!(tok.authorizes_cookie(Some(&format!("a=1; fw_session={TOKEN}; b=2"))));
-        assert!(tok.authorizes_cookie(Some(&format!("fw_session={TOKEN};"))));
+        let legacy = tok.legacy_browser_cookie();
+        assert_ne!(legacy, TOKEN);
+        assert!(!tok.authorizes(Some(&format!("Bearer {legacy}"))));
+        assert!(!tok.authorizes_cookie(Some(&format!("fw_session={TOKEN}"))));
+        assert!(tok.authorizes_cookie(Some(&format!("fw_session={legacy}"))));
+        assert!(tok.authorizes_cookie(Some(&format!("a=1; fw_session={legacy}; b=2"))));
+        assert!(tok.authorizes_cookie(Some(&format!("fw_session={legacy};"))));
 
-        let mut flipped = TOKEN.to_owned().into_bytes();
-        flipped[TOKEN.len() - 1] = b'0';
+        let mut flipped = legacy.clone().into_bytes();
+        flipped[legacy.len() - 1] = if flipped[legacy.len() - 1] == b'0' { b'1' } else { b'0' };
         let flipped = String::from_utf8(flipped).unwrap();
         let long = "a".repeat(MAX_TOKEN_LEN + 1);
         for bad in [
@@ -9045,31 +9094,32 @@ mod tests {
             Some("fw_session"),
             Some("fw_session="),
             Some("fw_session= "),
+            Some(&*format!("fw_session={TOKEN}")),
             Some(&*format!("fw_session={flipped}")),
-            Some(&*format!("fw_session=\"{TOKEN}\"")),
-            Some(&*format!("fw_session= {TOKEN}")),
-            Some(&*format!("fw_session = {TOKEN}")),
-            Some(&*format!("FW_SESSION={TOKEN}")),
+            Some(&*format!("fw_session=\"{legacy}\"")),
+            Some(&*format!("fw_session= {legacy}")),
+            Some(&*format!("fw_session = {legacy}")),
+            Some(&*format!("FW_SESSION={legacy}")),
             Some(&*format!("fw_session={long}")),
-            Some(&*format!("fw_session={TOKEN}; fw_session={TOKEN}")),
-            Some(&*format!("garbage; fw_session={TOKEN}")),
+            Some(&*format!("fw_session={legacy}; fw_session={legacy}")),
+            Some(&*format!("garbage; fw_session={legacy}")),
         ] {
             assert!(!tok.authorizes_cookie(bad), "unexpected match for {bad:?}");
         }
 
         // Without web_host (index_html_path) configured, even the exact right cookie returns 401.
-        let r = send_auth(&get("/v1/status", &format!("Cookie: fw_session={TOKEN}\r\n")));
+        let r = send_auth(&get("/v1/status", &format!("Cookie: fw_session={legacy}\r\n")));
         assert_unauthorized(&r, "cookie without web_host");
-        assert!(!String::from_utf8_lossy(&r.to_bytes()).contains(TOKEN));
+        assert!(!String::from_utf8_lossy(&r.to_bytes()).contains(&legacy));
 
         // Duplicate Cookie headers return 400 duplicate_cookie without echoing the secret.
         let dup = send_auth(&get(
             "/v1/status",
-            &format!("Cookie: a=1\r\nCookie: fw_session={TOKEN}\r\n"),
+            &format!("Cookie: a=1\r\nCookie: fw_session={legacy}\r\n"),
         ));
         assert_eq!(dup.status, 400);
         assert_eq!(code(&dup), "duplicate_cookie");
-        assert!(!String::from_utf8_lossy(&dup.to_bytes()).contains(TOKEN));
+        assert!(!String::from_utf8_lossy(&dup.to_bytes()).contains(&legacy));
     }
 
     #[test]
@@ -12833,7 +12883,8 @@ mod tests {
         const START: &str = "/api/local-llm/start";
         const STOP: &str = "/api/local-llm/stop";
         const CONFIG: &str = "/api/local-llm/config";
-        let cookie = format!("Cookie: fw_session={TOKEN}\r\n");
+        let legacy_cookie = bearer().legacy_browser_cookie();
+        let cookie = format!("Cookie: fw_session={legacy_cookie}\r\n");
         let primary = auth(&format!("Bearer {TOKEN}"));
         for (method, path) in [
             ("GET", STATUS),
@@ -16075,7 +16126,8 @@ mod tests {
         let index_path = dir.join("index.html");
         std::fs::write(&index_path, "<!doctype html><html><body>OK</body></html>").unwrap();
         let (access, _) = ready_schedules();
-        let cookie_hdr = format!("Cookie: fw_session={TOKEN}\r\nOrigin: http://127.0.0.1:7777\r\n");
+        let legacy_cookie = bearer().legacy_browser_cookie();
+        let cookie_hdr = format!("Cookie: fw_session={legacy_cookie}\r\nOrigin: http://127.0.0.1:7777\r\n");
 
         // 1. With web_host_cookie_auth enabled, Cookie: fw_session=... works across /api/fw-schedules*.
         let server = LoopbackServer::bind(0, Some(bearer()))
@@ -16147,7 +16199,8 @@ mod tests {
         let design_docs = crate::design_docs::DesignDocStore::new(&dir);
         let feature_requests =
             std::sync::Arc::new(crate::feature_requests::FeatureRequestStore::new(&dir));
-        let cookie_hdr = format!("Cookie: fw_session={TOKEN}\r\nOrigin: http://127.0.0.1:7777\r\n");
+        let legacy_cookie = bearer().legacy_browser_cookie();
+        let cookie_hdr = format!("Cookie: fw_session={legacy_cookie}\r\nOrigin: http://127.0.0.1:7777\r\n");
 
         let server = LoopbackServer::bind(0, Some(bearer()))
             .unwrap()
