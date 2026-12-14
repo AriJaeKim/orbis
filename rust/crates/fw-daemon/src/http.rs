@@ -22,8 +22,10 @@
 #![forbid(unsafe_code)]
 
 mod auth;
+mod dispatch_pool;
 mod projects;
 mod status;
+mod worktree_activity;
 
 const AUTH_STATUS: &str = "/v1/auth/status";
 const AUTH_LOGIN: &str = "/v1/auth/login";
@@ -2351,6 +2353,16 @@ fn dashboard_snapshot_response(
     )
 }
 
+fn health_value(environment: RuntimeEnvironment) -> Value {
+    json!({
+        "schema_version": SCHEMA_VERSION,
+        "ok": true,
+        "service": "fw-daemon",
+        "version": env!("CARGO_PKG_VERSION"),
+        "environment": environment.as_str(),
+    })
+}
+
 fn representation(
     res: Resource<'_>,
     snap: &Snapshot,
@@ -2366,16 +2378,7 @@ fn representation(
             }),
             "no-store",
         ),
-        Resource::Health => (
-            json!({
-                "schema_version": SCHEMA_VERSION,
-                "ok": true,
-                "service": "fw-daemon",
-                "version": env!("CARGO_PKG_VERSION"),
-                "environment": environment.as_str(),
-            }),
-            "no-store",
-        ),
+        Resource::Health => (health_value(environment), "no-store"),
         Resource::Status => (
             json!({
                 "schema_version": SCHEMA_VERSION,
@@ -6554,7 +6557,9 @@ pub struct LoopbackServer {
     secrets_prompt: Arc<SecretPromptStore>,
     preview_sessions: PreviewSessionStore,
     shutdown: Arc<AtomicBool>,
-    verifying_worktree: Arc<Mutex<Option<String>>>,
+    #[cfg(test)]
+    dispatch_test: dispatch_pool::TestConfig,
+    worktree_activity: Arc<worktree_activity::Activity>,
     active_connections: Arc<AtomicUsize>,
     max_active_connections: usize,
     active_web_prompts: Arc<AtomicUsize>,
@@ -6565,17 +6570,6 @@ pub struct LoopbackServer {
     active_secret_waits: Arc<AtomicUsize>,
     active_device_ops: Arc<AtomicUsize>,
     active_preview_ops: Arc<AtomicUsize>,
-}
-
-struct ActiveVerifyGuard(Arc<Mutex<Option<String>>>);
-
-impl Drop for ActiveVerifyGuard {
-    fn drop(&mut self) {
-        *self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    }
 }
 
 struct ActiveSlotGuard(Arc<AtomicUsize>);
@@ -6662,7 +6656,9 @@ impl LoopbackServer {
             secrets_prompt: Arc::new(SecretPromptStore::new()),
             preview_sessions: PreviewSessionStore::new(),
             shutdown: Arc::new(AtomicBool::new(false)),
-            verifying_worktree: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            dispatch_test: Default::default(),
+            worktree_activity: Arc::default(),
             active_connections: Arc::new(AtomicUsize::new(0)),
             max_active_connections: MAX_ACTIVE_CONNECTIONS,
             active_web_prompts: Arc::new(AtomicUsize::new(0)),
@@ -7015,149 +7011,29 @@ impl LoopbackServer {
         sessions: Option<&SessionService>,
         worktrees: Option<&WorktreeService>,
     ) -> io::Result<bool> {
-        self.serve_one_with_verifier(snap, sessions, worktrees, None)
-    }
-    /// Serve one request and dispatch native verification to a single bounded worker.
-    pub(crate) fn serve_one_with_verifier(
-        &self,
-        snap: &Snapshot,
-        sessions: Option<&SessionService>,
-        worktrees: Option<&WorktreeService>,
-        verifier: Option<Arc<dyn VerifyBackend>>,
-    ) -> io::Result<bool> {
-        let plain = self.serve_listener(snap, sessions, worktrees, verifier.clone(), None)?;
-        if let Some(tls) = &self.tls {
-            return Ok(self.serve_listener(snap, sessions, worktrees, verifier, Some(tls))? || plain);
+        let mut accepted = false;
+        for tls in self.listeners() {
+            if let Some(socket) = self.accept(tls)? {
+                accepted = true;
+                if let Some(request) = self.read_head(socket, tls) {
+                    self.serve_request(request, snap, sessions, worktrees, None);
+                }
+            }
         }
-        Ok(plain)
+        Ok(accepted)
     }
 
-    fn serve_listener(
+    fn serve_request(
         &self,
+        request: dispatch_pool::Request,
         snap: &Snapshot,
         sessions: Option<&SessionService>,
         worktrees: Option<&WorktreeService>,
         verifier: Option<Arc<dyn VerifyBackend>>,
-        tls: Option<&crate::tls::Listener>,
-    ) -> io::Result<bool> {
-        let listener = tls.map_or(&self.listener, |t| &t.socket);
-        let (stream, peer) = match listener.accept() {
-            Ok(pair) => pair,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock
-                        | io::ErrorKind::Interrupted
-                        | io::ErrorKind::ConnectionReset
-                        | io::ErrorKind::ConnectionAborted
-                ) =>
-            {
-                return Ok(false);
-            }
-            Err(e) => return Err(e),
-        };
-        if !peer.ip().is_loopback()
-            || stream.set_nonblocking(false).is_err()
-            || stream.set_read_timeout(Some(IO_DEADLINE)).is_err()
-            || stream.set_write_timeout(Some(IO_DEADLINE)).is_err()
-        {
-            let _ = stream.shutdown(Shutdown::Both);
-            return Ok(true);
-        }
-        let mut stream = if let Some(tls) = tls {
-            let Some(state) = self.toggles.as_ref().and_then(|s| s.load().ok()) else {
-                return Ok(true);
-            };
-            let Ok(stream) = tls.handshake(stream, state.pq_tls, IO_DEADLINE) else {
-                return Ok(true);
-            };
-            stream
-        } else {
-            stream.into()
-        };
-        let Some(conn_slot) =
-            try_acquire_slot(&self.active_connections, self.max_active_connections)
-        else {
-            // Even when all connection slots are occupied (for example by SSE streams or
-            // slow proxy clients), allow fast liveness probes through so `/v1/health` and
-            // `/healthz` are never starved.
-            let probe_until = Instant::now() + HEALTH_OVERFLOW_READ_DEADLINE;
-            if let Ok(raw) = read_request_head(&mut stream, probe_until)
-                && let Ok(head) = parse_head(&raw)
-                && matches!(head.method, "GET" | "HEAD")
-                && let Some(res @ (Resource::Health | Resource::Healthz)) = resource(head.path)
-            {
-                let mut resp = if res == Resource::Healthz {
-                    respond_healthz(head.query, self.environment)
-                } else {
-                    respond_preflighted(
-                        Resource::Health,
-                        &head,
-                        None,
-                        snap,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        &self.t3_quota,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        self.environment,
-                        Utc::now(),
-                        None,
-                        None,
-                        None,
-                    )
-                };
-                encode_api_json(&head, &mut resp);
-                if head.method == "HEAD" {
-                    resp.body.clear();
-                }
-                write_response(&mut stream, resp);
-            } else {
-                write_response(
-                    &mut stream,
-                    error_with_retry_after(
-                        503,
-                        "too_many_connections",
-                        "Active HTTP connection limit reached; retry shortly.",
-                        1,
-                    ),
-                );
-            }
-            return Ok(true);
-        };
-        let until = Instant::now() + IO_DEADLINE;
-        let Ok(mut raw) = read_request_head(&mut stream, until) else {
-            let _ = stream.shutdown(Shutdown::Both);
-            return Ok(true);
-        };
+    ) {
+        let dispatch_pool::Request {
+            mut stream, peer, secure, mut raw, conn_slot,
+        } = request;
         let root = self.rw_options.as_ref().map(|rw| rw.daemon_dir.as_path())
             .or(self.web_host.core_dir.as_deref());
         let source = peer.ip().to_string();
@@ -7168,17 +7044,18 @@ impl LoopbackServer {
                 Ok(n) => n,
                 Err(response) => {
                     reject_from_head(&mut stream, &response);
-                    return Ok(true);
+                    return;
                 }
             };
             let start = head.body_start;
+            let until = Instant::now() + IO_DEADLINE;
             if read_request_body(&mut stream, &mut raw, start, length, until).is_ok() {
                 let response = auth::respond(
-                    &raw, root, &source, seconds, tls.is_some(), self.environment,
+                    &raw, root, &source, seconds, secure, self.environment,
                 );
                 write_response(&mut stream, response);
             }
-            return Ok(true);
+            return;
         }
         let scoped = self.token.as_ref().and_then(|token| {
             auth::scoped(token, root, parsed.as_ref().ok()?, &source, seconds)
@@ -7203,7 +7080,7 @@ impl LoopbackServer {
                             error(503, "harness_requires_auth")
                         };
                         reject_from_head(&mut stream, &response);
-                        return Ok(true);
+                        return;
                     }
                     if res == Resource::EventsStream && head.method == "GET" {
                         let last_event_id = crate::sse::request_cursor(head.last_event_id);
@@ -7233,7 +7110,7 @@ impl LoopbackServer {
                                 reject_from_head(&mut stream, &error(503, code));
                             }
                         }
-                        return Ok(true);
+                        return;
                     }
                     if res == Resource::PromptTrace && head.method == "GET" {
                         let wants_sse = head
@@ -7268,12 +7145,12 @@ impl LoopbackServer {
                                 } else {
                                     reject_from_head(&mut stream, &error(503, "too_many_subscribers"));
                                 }
-                                return Ok(true);
+                                return;
                             }
                             Ok(_) => {}
                             Err(code) => {
                                 reject_from_head(&mut stream, &error(400, code));
-                                return Ok(true);
+                                return;
                             }
                         }
                     }
@@ -7289,30 +7166,30 @@ impl LoopbackServer {
                         response.body.clear();
                     }
                     reject_from_head(&mut stream, &response);
-                    return Ok(true);
+                    return;
                 }
             },
             Err(response) => {
                 reject_from_head(&mut stream, &response);
-                return Ok(true);
+                return;
             }
         };
 
         if let Some(content_len) = need_body {
-            let body_until = if content_len > MAX_BODY_BYTES {
-                Instant::now() + LARGE_BODY_IO_DEADLINE
+            let body_until = Instant::now() + if content_len > MAX_BODY_BYTES {
+                LARGE_BODY_IO_DEADLINE
             } else {
-                until
+                IO_DEADLINE
             };
             if read_request_body(&mut stream, &mut raw, body_start, content_len, body_until)
                 .is_err()
             {
                 let _ = stream.shutdown(Shutdown::Both);
-                return Ok(true);
+                return;
             }
             if raw.len().saturating_sub(body_start) != content_len {
                 write_response(&mut stream, error(400, "malformed_request"));
-                return Ok(true);
+                return;
             }
         }
 
@@ -7320,7 +7197,7 @@ impl LoopbackServer {
             && let Some(res) = resource(head.path)
         {
             head.tls_group = stream.group;
-            head.secure_cookie |= tls.is_some();
+            head.secure_cookie |= secure;
             if let Resource::LocalLlm(action) = res {
                 let unavailable = |code| {
                     let mut response = error(503, code);
@@ -7331,11 +7208,11 @@ impl LoopbackServer {
                 };
                 let Some(slot) = try_acquire_slot(&self.active_local_llm, 1) else {
                     write_response(&mut stream, unavailable("local_llm_busy"));
-                    return Ok(true);
+                    return;
                 };
                 let Ok(mut reply) = stream.try_clone() else {
                     write_response(&mut stream, unavailable("local_llm_unavailable"));
-                    return Ok(true);
+                    return;
                 };
                 let web_host = self.web_host.clone();
                 let live = self.live_services.clone();
@@ -7365,17 +7242,17 @@ impl LoopbackServer {
                 {
                     write_response(&mut stream, unavailable("local_llm_unavailable"));
                 }
-                return Ok(true);
+                return;
             }
             if res == Resource::HarnessPrompt {
                 self.serve_harness(stream, &head, sessions, conn_slot, request_token);
-                return Ok(true);
+                return;
             }
             if res == Resource::WebPrompt {
                 let Some(slot) = try_acquire_slot(&self.active_web_prompts, MAX_CONCURRENT_WEB_PROMPTS)
                 else {
                     write_response(&mut stream, error(429, "prompt_busy"));
-                    return Ok(true);
+                    return;
                 };
                 let status_owned = snap.status.clone();
                 let providers_owned = snap.providers.clone();
@@ -7426,57 +7303,45 @@ impl LoopbackServer {
                 {
                     // Guard drops if spawn failed.
                 }
-                return Ok(true);
+                return;
             }
-            if res == Resource::Verify
-                && let Some(verifier) = verifier
-            {
+            if res == Resource::Verify {
                 if self.token.is_none() {
                     write_response(&mut stream, error(503, "endpoint_auth_required"));
-                } else {
-                    match verify_job(&head, sessions, worktrees) {
-                        Err(response) => write_response(&mut stream, response),
-                        Ok(job) => {
-                            let mut active = self
-                                .verifying_worktree
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            if active.is_some() {
-                                drop(active);
-                                write_response(&mut stream, error(503, "verify_at_capacity"));
-                            } else {
-                                *active = Some(job.worktree_id.clone());
-                                drop(active);
-                                let active = Arc::clone(&self.verifying_worktree);
-                                let cleanup = Arc::clone(&active);
-                                match std::thread::Builder::new().name("fw-verify".into()).spawn(
-                                    move || {
-                                        let _conn_slot = conn_slot;
-                                        let _permit = ActiveVerifyGuard(active);
-                                        let response = verify_response(job, verifier.as_ref());
-                                        write_response(&mut stream, response);
-                                    },
-                                ) {
-                                    Ok(_) => {}
-                                    Err(_) => {
-                                        *cleanup
-                                            .lock()
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                            None;
-                                    }
-                                }
-                            }
+                    return;
+                }
+                let job = verify_job(&head, sessions, worktrees).and_then(|job| {
+                    let permit = self.worktree_activity.verify(&job.worktree_id)?;
+                    Ok((job, permit))
+                });
+                match job {
+                    Err(response) => write_response(&mut stream, response),
+                    Ok((job, permit)) => {
+                        if let Some(verifier) = verifier {
+                            // A failed spawn drops the closure, releasing both permits.
+                            let _ = std::thread::Builder::new().name("fw-verify".into()).spawn(
+                                move || {
+                                    let _conn_slot = conn_slot;
+                                    let _permit = permit;
+                                    let response = verify_response(job, verifier.as_ref());
+                                    write_response(&mut stream, response);
+                                },
+                            );
+                        } else {
+                            let service = worktrees.expect("verified worktree service");
+                            let response = verify_response(job, service);
+                            write_response(&mut stream, response);
                         }
                     }
                 }
-                return Ok(true);
+                return;
             }
             if res == Resource::SecretsRequest {
                 let Some(slot) =
                     try_acquire_slot(&self.active_secret_waits, MAX_CONCURRENT_SECRET_WAITS)
                 else {
                     write_response(&mut stream, error(429, "secret_wait_busy"));
-                    return Ok(true);
+                    return;
                 };
                 let store_owned = Arc::clone(&self.secrets_prompt);
                 let shutdown_owned = Arc::clone(&self.shutdown);
@@ -7500,7 +7365,7 @@ impl LoopbackServer {
                 {
                     // Guard drops if spawn failed.
                 }
-                return Ok(true);
+                return;
             }
             if let Resource::CustomScriptRun(id) = res {
                 let Some(slot) = try_acquire_slot(
@@ -7508,7 +7373,7 @@ impl LoopbackServer {
                     crate::custom_scripts::MAX_CONCURRENT_SCRIPT_RUNS,
                 ) else {
                     write_response(&mut stream, error(429, "script_concurrency_limit"));
-                    return Ok(true);
+                    return;
                 };
                 let script_id = id.to_owned();
                 let store_owned = self.custom_scripts.clone();
@@ -7533,7 +7398,7 @@ impl LoopbackServer {
                 {
                     // Guard drops if spawn failed.
                 }
-                return Ok(true);
+                return;
             }
             if matches!(
                 res,
@@ -7543,7 +7408,7 @@ impl LoopbackServer {
                     try_acquire_slot(&self.active_device_ops, MAX_CONCURRENT_DEVICE_OPS)
                 else {
                     write_response(&mut stream, error(429, "device_busy"));
-                    return Ok(true);
+                    return;
                 };
                 let web_host_owned = self.web_host.clone();
                 let daemon_dir_owned = self
@@ -7592,14 +7457,14 @@ impl LoopbackServer {
                 {
                     // Guards drop if spawn failed.
                 }
-                return Ok(true);
+                return;
             }
             if res == Resource::PreviewScreenshot {
                 let Some(slot) =
                     try_acquire_slot(&self.active_preview_ops, MAX_CONCURRENT_PREVIEW_OPS)
                 else {
                     write_response(&mut stream, error(429, "preview_busy"));
-                    return Ok(true);
+                    return;
                 };
                 let preview_store = self.preview_sessions.clone();
                 let web_host_owned = self.web_host.clone();
@@ -7631,15 +7496,8 @@ impl LoopbackServer {
                 {
                     // Guards drop if spawn failed.
                 }
-                return Ok(true);
+                return;
             }
-            let is_removing_verified = matches!(res, Resource::Worktree(id) if head.method == "DELETE"
-                && self
-                    .verifying_worktree
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .as_deref()
-                    == Some(id));
             if res == Resource::Delegates && head.method == "POST" {
                 let response = match sessions {
                     Some(svc) => place_delegate(
@@ -7668,11 +7526,20 @@ impl LoopbackServer {
                         write_response(&mut stream, response);
                     }
                 }
-                return Ok(true);
+                return;
             }
-            let mut response = if is_removing_verified {
-                error(409, "verification_in_progress")
-            } else if matches!(res, Resource::CodexApiSettings | Resource::ProviderPacingMode | Resource::ProviderAuth) {
+            let removal = if let (Resource::Worktree(id), "DELETE") = (res, head.method) {
+                match self.worktree_activity.remove(id) {
+                    Ok(permit) => Some(permit),
+                    Err(response) => {
+                        write_response(&mut stream, response);
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+            let mut response = if matches!(res, Resource::CodexApiSettings | Resource::ProviderPacingMode | Resource::ProviderAuth) {
                 rw_options_response(res, &head, self.rw_options.as_ref())
             } else if matches!(
                 res,
@@ -7740,6 +7607,7 @@ impl LoopbackServer {
                     self.workload_balancer.as_ref(),
                 )
             };
+            drop(removal);
             encode_api_json(&head, &mut response);
             if is_head {
                 response.body.clear();
@@ -7751,8 +7619,6 @@ impl LoopbackServer {
             }
             write_response(&mut stream, response);
         }
-        drop(conn_slot);
-        Ok(true)
     }
 
     fn serve_peer_dispatch(
@@ -7883,11 +7749,17 @@ fn write_response(stream: &mut crate::tls::HttpStream, response: Response) {
     }
     let _ = stream.shutdown(Shutdown::Write);
 }
-impl Drop for LoopbackServer {
-    fn drop(&mut self) {
+impl LoopbackServer {
+    fn signal_shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
         self.events.notify_all();
         self.secrets_prompt.notify_all();
+    }
+}
+
+impl Drop for LoopbackServer {
+    fn drop(&mut self) {
+        self.signal_shutdown();
     }
 }
 
