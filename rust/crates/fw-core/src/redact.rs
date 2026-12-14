@@ -580,7 +580,7 @@ mod tests {
         assert_eq!(scrubbed.as_ref(), scrub_for_export(&dirty, None));
 
         let clean_path = "rust/crates/fw-core/src/redact.rs:289";
-        let home = ["C:\\", "Users\\", "Fixture"].concat();
+        let home = ["C:\\", "Users\\", "example"].concat();
         assert!(
             matches!(scrub_for_export_cow(clean_path, Some(&home)), Cow::Borrowed(s) if s == clean_path)
         );
@@ -589,8 +589,8 @@ mod tests {
     #[test]
     fn ascii_home_fast_path_matches_regex_across_edge_cases() {
         let homes = [
-            ["C:\\", "Users\\", "Fixture"].concat(),
-            ["C:\\", "Users\\", "Fixture\\"].concat(),
+            ["C:\\", "Users\\", "example"].concat(),
+            ["C:\\", "Users\\", "example\\"].concat(),
             ["/", "srv/", "CanaryHome"].concat(),
             ["/", "srv//", "CanaryHome"].concat(),
             ["//", "srv/", "CanaryHome"].concat(),
@@ -605,8 +605,8 @@ mod tests {
         ];
         let texts = [
             "rust/crates/fw-core/src/redact.rs".to_owned(),
-            ["C:\\", "Users\\", "Fixture\\Documents\\a.rs"].concat(),
-            ["c:/", "users//", "FIXTURE\\Docs and C:\\USERS\\fixture"].concat(),
+            ["C:\\", "Users\\", "example\\Documents\\a.rs"].concat(),
+            ["c:/", "users//", "EXAMPLE\\Docs and C:\\USERS\\example"].concat(),
             ["////", "srv//", "canaryhome/file.log"].concat(),
             ["/", "srv/", "canaryhome and //srv//CANARYHOME/x"].concat(),
             ["/", "a/", "a/b /a/b/a/b /aa/b /aaa/b"].concat(),

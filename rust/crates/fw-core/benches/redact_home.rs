@@ -11,7 +11,7 @@ use std::time::Instant;
 
 const ROUNDS: usize = 9;
 const ITERS_PER_ROUND: usize = 500;
-const HOME: &str = r"C:\Users\Fixture";
+const HOME: &str = r"C:\Users\example";
 
 /// Exact pre-optimization `home` regex compilation step applied to `scrub_for_export_cow(text, None)`.
 fn baseline_scrub_with_home_regex<'a>(text: &'a str, home: &str) -> Cow<'a, str> {
@@ -101,20 +101,20 @@ fn main() {
         "src/components/TokenEconomicsPanel.tsx",
     ];
     let home_hit = [
-        r"C:\Users\Fixture\Documents\orbis\rust\crates\fw-core\src\redact.rs",
-        "c:/users/fixture/Documents/orbis/docs/FEATURE_CATALOG.md",
-        r"open C:\Users\Fixture\.fleet-watch\index\docs.sqlite3 (read-only)",
-        r"diff C:\Users\Fixture\a.rs -> C:/Users/Fixture/b.rs",
+        r"C:\Users\example\Documents\orbis\rust\crates\fw-core\src\redact.rs",
+        "c:/users/example/Documents/orbis/docs/FEATURE_CATALOG.md",
+        r"open C:\Users\example\.fleet-watch\index\docs.sqlite3 (read-only)",
+        r"diff C:\Users\example\a.rs -> C:/Users/example/b.rs",
     ];
     let mixed_batch = [
         "rust/crates/fw-daemon/src/live_routes/rag.rs",
         "rust/crates/fw-core/src/redact.rs",
         "docs/ARCHITECTURE_MAP.md",
         "2026-12-14T09:00:00Z status=ok latency_ms=15.5",
-        r"C:\Users\Fixture\Documents\orbis\src\main.rs",
+        r"C:\Users\example\Documents\orbis\src\main.rs",
         "https://api.example.com/v1/health",
         "tests/redaction_adversarial.rs",
-        r"C:/Users/Fixture/.fleet-watch/backlog-queue.json",
+        r"C:/Users/example/.fleet-watch/backlog-queue.json",
     ];
 
     run_scenario("rag_path_miss", &rag_miss, ITERS_PER_ROUND);
