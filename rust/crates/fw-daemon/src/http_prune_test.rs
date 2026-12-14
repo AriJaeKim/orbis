@@ -37,6 +37,21 @@ fn worktree_prune_rejects_cookie_in_preflight_and_handler() {
 }
 
 #[test]
+fn worktree_prune_spawn_failure_returns_503() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let (stream, _) = listener.accept().unwrap();
+    dispatch_prune(stream.into(), |_| Err(io::ErrorKind::WouldBlock.into()));
+    let mut wire = String::new();
+    client.read_to_string(&mut wire).unwrap();
+    assert!(wire.starts_with("HTTP/1.1 503"));
+    assert!(wire.contains("prune_at_capacity"));
+}
+
+#[test]
 fn worktree_prune_worker_is_bounded_and_delete_resolves_id() {
     let f = crate::worktrees::tests::TempGitFixture::new("fw-http-prune-worker");
     let svc = WorktreeService::new(&f.worktree_root, &f.repo).unwrap();

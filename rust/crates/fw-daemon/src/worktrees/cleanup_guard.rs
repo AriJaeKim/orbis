@@ -105,7 +105,15 @@ pub(super) fn idle(path: &Path, ttl: Duration, depth: usize, left: &mut usize) -
 pub(super) fn local_drive(kind: u32) -> bool {
     matches!(kind, 3 | 6)
 }
+#[cfg(test)]
+thread_local! {
+    pub(super) static NONLOCAL_VOLUME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 pub(in crate::worktrees) fn local(path: &Path) -> Result<(), WorktreeError> {
+    #[cfg(test)]
+    if NONLOCAL_VOLUME.get() {
+        return Err(conflict());
+    }
     #[cfg(windows)]
     if !local_drive(crate::volume::drive_type(path)) {
         return Err(conflict());

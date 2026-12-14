@@ -170,9 +170,7 @@ impl WorktreeService {
         let ttl = Duration::from_secs(valid_idle(req.min_idle_secs.unwrap_or(c.ttl))?);
         END.set(Some(Instant::now() + Duration::from_secs(60)));
         let _budget = Budget;
-        local(self.worktree_root())?;
-        let root = validate_worktree_root(self.worktree_root())?;
-        local(&root)?;
+        let root = validate_removal_root(self.worktree_root())?;
         let mut result = Summary {
             dry_run: req.dry_run,
             ..Default::default()
@@ -366,35 +364,10 @@ impl WorktreeService {
                     &mut drivers,
                     timeout,
                 )?;
-                let git = |args: &[&str]| -> Result<String, WorktreeError> {
-                    let mut cmd = git_command_with_dirs(&dir, &target);
-                    neutralize_filter_drivers(&mut cmd, &drivers);
-                    cmd.arg("--no-replace-objects").args(args);
-                    let out = run_git_bounded_with_timeout(
-                        cmd,
-                        MAX_LIST_BYTES,
-                        MAX_STDERR_BYTES,
-                        timeout,
-                    )?;
-                    if !out.status.success() || out.stdout_truncated {
-                        return Err(WorktreeError::LimitExceeded(
-                            "cleanup probe incomplete".into(),
-                        ));
-                    }
-                    String::from_utf8(out.stdout)
-                        .map_err(|_| WorktreeError::InvalidInput("invalid Git output".into()))
-                };
+                let git = |args: &[&str]| removal_probe(&dir, &target, &drivers, timeout, args);
                 let head = git(&["rev-parse", "HEAD"])?;
-                // Only ordinary, cached entries are eligible. With -v, Git
-                // lowercases assume-unchanged tags and uses S for skip-worktree.
-                let index = git(&["ls-files", "-v", "--stage", "-z"])?;
-                if index.split_terminator('\0').any(|entry| {
-                    !entry.starts_with("H ")
-                        || entry.starts_with("H 160000 ")
-                        || entry.ends_with("\t.gitmodules")
-                }) || dir.join("modules").try_exists()?
-                    || target.join(".gitmodules").try_exists()?
-                {
+                check_removal_index(&dir, &target, &drivers, timeout)?;
+                if dir.join("modules").try_exists()? || target.join(".gitmodules").try_exists()? {
                     return Err(conflict());
                 }
                 if !git(&[

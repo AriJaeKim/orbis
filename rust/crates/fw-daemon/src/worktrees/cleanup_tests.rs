@@ -179,6 +179,28 @@ fn local_upstream_is_not_remote_coverage() {
     assert!(p.exists());
 }
 #[test]
+fn nonlocal_volume_allows_creation_and_listing_but_blocks_removal() {
+    NONLOCAL_VOLUME.set(true);
+    let (_f, svc, path) = fixture();
+    assert_eq!(svc.list().unwrap().len(), 1);
+    assert!(matches!(
+        svc.prune(Request {
+            dry_run: false,
+            min_idle_secs: Some(60)
+        }),
+        Err(WorktreeError::Conflict(_))
+    ));
+    for force in [false, true] {
+        assert!(matches!(
+            svc.remove("wt_gc", force),
+            Err(WorktreeError::Conflict(_))
+        ));
+    }
+    assert!(path.is_dir());
+    NONLOCAL_VOLUME.set(false);
+}
+
+#[test]
 fn drive_types_fail_closed() {
     for kind in 0..=8 {
         assert_eq!(local_drive(kind), kind == 3 || kind == 6)
@@ -361,6 +383,10 @@ fn refuses_hidden_tracked_changes() {
         fs::write(path.join("README.md"), "private").unwrap();
         assert!(run_test_git(&path, &["status", "--porcelain"]).is_empty());
         assert_eq!(prune(&svc, false).removed_count, 0, "{flag}");
+        assert!(
+            matches!(svc.remove("wt_gc", false), Err(WorktreeError::Conflict(_))),
+            "{flag}"
+        );
         assert_eq!(fs::read(path.join("README.md")).unwrap(), b"private");
     }
 }
@@ -384,6 +410,10 @@ fn rejects_gitlinks_without_gitmodules_and_untracked_nested_git_metadata() {
     run_test_git(&path, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
     fs::create_dir_all(path.join("sub")).unwrap();
     assert_eq!(prune(&svc, false).skipped_active, 1);
+    assert!(matches!(
+        svc.remove("wt_gc", false),
+        Err(WorktreeError::Conflict(_))
+    ));
     assert!(path.exists() && !path.join(".gitmodules").exists());
     run_test_git(&path, &["reset", "--hard", sha.trim()]);
     fs::create_dir_all(path.join("nested/.git")).unwrap();
@@ -393,4 +423,17 @@ fn rejects_gitlinks_without_gitmodules_and_untracked_nested_git_metadata() {
     }));
     assert_eq!(prune(&svc, false).removed_count, 0);
     assert!(f.worktree_root.join("wt_gc/nested/.git").exists());
+}
+
+#[test]
+fn manual_removal_preserves_deep_nested_git_metadata() {
+    let (_f, svc, path) = fixture();
+    let nested = path.join("a/b/.git");
+    fs::create_dir_all(&nested).unwrap();
+    assert!(run_test_git(&path, &["status", "--porcelain", "--untracked-files=all"]).is_empty());
+    assert!(matches!(
+        svc.remove("wt_gc", false),
+        Err(WorktreeError::Conflict(_))
+    ));
+    assert!(nested.is_dir());
 }

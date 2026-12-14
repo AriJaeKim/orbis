@@ -218,9 +218,6 @@ pub(super) fn validate_existing_safe_dir(
     label: &str,
 ) -> Result<PathBuf, WorktreeError> {
     check_raw_path_shape(dir, label)?;
-    if label == "worktree_root" {
-        super::cleanup::local(dir)?;
-    }
     verify_dir_no_reparse(dir).map_err(|err| {
         if err.kind() == io::ErrorKind::InvalidData {
             WorktreeError::ForbiddenPath(format!("{label} is redirected or invalid: {err}"))
@@ -246,9 +243,6 @@ pub(super) fn validate_existing_safe_dir(
         )));
     }
     let canonical = fs::canonicalize(dir)?;
-    if label == "worktree_root" {
-        super::cleanup::local(&canonical)?;
-    }
     if is_forbidden_directory(&canonical) {
         return Err(WorktreeError::ForbiddenPath(format!(
             "{label} is inside a forbidden directory"
@@ -260,6 +254,13 @@ pub(super) fn validate_existing_safe_dir(
 /// Validate and canonicalize a configured `worktree_root` directory.
 pub fn validate_worktree_root(worktree_root: &Path) -> Result<PathBuf, WorktreeError> {
     validate_existing_safe_dir(worktree_root, "worktree_root")
+}
+
+pub(super) fn validate_removal_root(root: &Path) -> Result<PathBuf, WorktreeError> {
+    super::cleanup::local(root)?;
+    let canonical = validate_worktree_root(root)?;
+    super::cleanup::local(&canonical)?;
+    Ok(canonical)
 }
 
 pub(super) fn validate_repo_path(
@@ -312,6 +313,7 @@ pub(super) fn verify_tree_no_reparse_bounded(
     root: &Path,
     max_entries: usize,
     max_depth: usize,
+    force: bool,
 ) -> Result<(), WorktreeError> {
     let root_meta = fs::symlink_metadata(root)?;
     if is_reparse_or_symlink(&root_meta) {
@@ -350,6 +352,10 @@ pub(super) fn verify_tree_no_reparse_bounded(
                 return Err(WorktreeError::ForbiddenPath(
                     "worktree contains a symlink or reparse point".into(),
                 ));
+            }
+            // The linked checkout's own .git file is at depth one.
+            if !force && depth > 0 && entry.file_name().eq_ignore_ascii_case(".git") {
+                return Err(WorktreeError::Conflict("nested Git metadata".into()));
             }
             if meta.is_dir() {
                 if depth >= max_depth {

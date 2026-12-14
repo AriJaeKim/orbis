@@ -38,7 +38,7 @@ pub(in crate::worktrees) fn remove_worktree_with_options_and_timeout(
     timeout: Duration,
 ) -> Result<WorktreeRemoval, WorktreeError> {
     validate_worktree_id(worktree_id)?;
-    let canonical_root = validate_worktree_root(worktree_root)?;
+    let canonical_root = crate::worktrees::validation::validate_removal_root(worktree_root)?;
     let canonical_repo = validate_repo_path(repo_path, &canonical_root)?;
     let candidate = canonical_root.join(worktree_id);
     verify_direct_child(&canonical_root, &candidate, worktree_id)?;
@@ -121,6 +121,7 @@ pub(in crate::worktrees) fn remove_worktree_locked(
         &canonical_target,
         MAX_REMOVE_WALK_ENTRIES,
         MAX_REMOVE_WALK_DEPTH,
+        force,
     )?;
 
     // Preserve operator-owned ignored files unless the caller used the explicit force path.
@@ -146,6 +147,12 @@ pub(in crate::worktrees) fn remove_worktree_locked(
         timeout,
     )?;
     if !force {
+        crate::worktrees::git::check_removal_index(
+            &wt_git_dir,
+            &canonical_target,
+            &drivers,
+            timeout,
+        )?;
         let mut status = git_command_with_dirs(&wt_git_dir, &canonical_target);
         neutralize_filter_drivers(&mut status, &drivers);
         status.args([

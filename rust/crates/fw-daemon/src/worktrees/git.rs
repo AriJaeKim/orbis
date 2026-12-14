@@ -75,6 +75,50 @@ pub(super) fn git_command_with_dirs(git_dir: &Path, work_tree: &Path) -> Command
     cmd
 }
 
+pub(super) fn removal_probe(
+    dir: &Path,
+    target: &Path,
+    drivers: &BTreeSet<String>,
+    timeout: Duration,
+    args: &[&str],
+) -> Result<String, WorktreeError> {
+    let mut cmd = git_command_with_dirs(dir, target);
+    neutralize_filter_drivers(&mut cmd, drivers);
+    cmd.arg("--no-replace-objects").args(args);
+    let out = run_git_bounded_with_timeout(cmd, MAX_LIST_BYTES, MAX_STDERR_BYTES, timeout)?;
+    if !out.status.success() || out.stdout_truncated {
+        return Err(WorktreeError::LimitExceeded(
+            "removal probe incomplete".into(),
+        ));
+    }
+    String::from_utf8(out.stdout)
+        .map_err(|_| WorktreeError::InvalidInput("invalid Git output".into()))
+}
+
+pub(super) fn check_removal_index(
+    dir: &Path,
+    target: &Path,
+    drivers: &BTreeSet<String>,
+    timeout: Duration,
+) -> Result<(), WorktreeError> {
+    let index = removal_probe(
+        dir,
+        target,
+        drivers,
+        timeout,
+        &["ls-files", "-v", "--stage", "-z"],
+    )?;
+    // With -v, assume-unchanged tags are lowercase and skip-worktree uses S.
+    if index.split_terminator('\0').any(|entry| {
+        !entry.starts_with("H ")
+            || entry.starts_with("H 160000 ")
+            || entry.ends_with("\t.gitmodules")
+    }) {
+        return Err(WorktreeError::Conflict("unsafe worktree index".into()));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub(super) fn run_git_bounded(
     cmd: Command,
