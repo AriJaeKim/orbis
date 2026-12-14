@@ -27,6 +27,7 @@ const INJECTION_INTRO: &str =
     "Confirmed workflow lessons that match this task; follow them where they apply.";
 const SUMMARY_CUT: &str = "...";
 
+const TERMINAL_STATES: &[&str] = &["rejected", "retired", "rolled_back"];
 const ENGINE_LEXICAL: &str = "lexical";
 
 fn lesson_edges(lessons: &BTreeMap<String, Lesson>) -> Vec<Value> {
@@ -307,7 +308,11 @@ pub(super) fn handle_search(
     let mut ranked: Vec<(f64, String, Vec<String>)> = Vec::new();
     if !words.is_empty() {
         for (lid, lesson) in &store.lessons {
-            if status.is_some_and(|st| lesson.state != st) {
+            // Terminal lessons remain available for explicit audit queries only.
+            if match status {
+                Some(st) => lesson.state != st,
+                None => TERMINAL_STATES.contains(&lesson.state.as_str()),
+            } {
                 continue;
             }
             if category.is_some_and(|cat| lesson.category != cat) {

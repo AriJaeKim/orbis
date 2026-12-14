@@ -33,7 +33,7 @@ fn indexed() -> AutoFixture {
     )
     .unwrap();
     assert_eq!(
-        sync(&fx.path, &fx.store, &fx.state).unwrap().files_updated,
+        fx.sync().unwrap().files_updated,
         1
     );
     fx
@@ -80,7 +80,7 @@ fn post_index_revocation_and_redacted_receipt() {
     assert_hidden(&fx);
     assert_eq!(query(&fx, None).prompt, PROMPT);
     assert_eq!(
-        sync(&fx.path, &fx.store, &fx.state).unwrap().files_pruned,
+        fx.sync().unwrap().files_pruned,
         1
     );
 }
@@ -111,7 +111,7 @@ fn renamed_root_and_reparse_swap_hide_existing_rows() {
     fs::rename(&src, &moved).unwrap();
     storage::tests::create_dir_redirect(&src, &moved).unwrap();
     assert_hidden(&fx);
-    let progress = sync(&fx.path, &fx.store, &fx.state).unwrap();
+    let progress = fx.sync().unwrap();
     assert_eq!((progress.files_pruned, progress.files_scanned), (1, 1));
     storage::tests::remove_dir_redirect(&src);
 }
@@ -128,7 +128,7 @@ fn same_symbol_is_scoped_before_ranking() {
             [other.0.to_str().unwrap()],
         )
         .unwrap();
-    sync(&fx.path, &fx.store, &fx.state).unwrap();
+    fx.sync().unwrap();
     for (id, expected, denied) in [
         ("demo", "guard.rs", "other.rs"),
         ("other", "other.rs", "guard.rs"),

@@ -92,7 +92,7 @@ impl RagPolicyStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let previous = self.load_unlocked()?;
-        let next = RagPolicyConfig {
+        let mut next = RagPolicyConfig {
             schema_version: DYNAMIC_RAG_POLICY_SCHEMA_VERSION,
             rag_auto_inject: update.rag_auto_inject,
             device_tier: update.device_tier,
@@ -102,13 +102,18 @@ impl RagPolicyStore {
             mode_defaults: update.mode_defaults,
             project_overrides: update.project_overrides,
             custom_sources: update.custom_sources,
-            pc_indexing_enabled: update
-                .pc_indexing_enabled
-                .unwrap_or(previous.pc_indexing_enabled),
-            pc_roots: update.pc_roots.unwrap_or(previous.pc_roots),
+            pc_indexing_enabled: previous.pc_indexing_enabled,
+            pc_roots: previous.pc_roots,
+            withdrawn_roots: previous.withdrawn_roots,
             excluded_paths: update.excluded_paths.unwrap_or(previous.excluded_paths),
             updated_at_ms: update.updated_at_ms.unwrap_or(now_ms),
         };
+        if let Some(roots) = update.pc_roots {
+            Self::set_roots(&mut next, roots);
+        }
+        if let Some(enabled) = update.pc_indexing_enabled {
+            next.pc_indexing_enabled = enabled;
+        }
         self.save_unlocked(next)
     }
 
@@ -124,10 +129,27 @@ impl RagPolicyStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut next = self.load_unlocked()?;
         personal_rag::validate_source_update(&pc_roots, &excluded_paths)?;
-        next.pc_roots = pc_roots;
+        Self::set_roots(&mut next, pc_roots);
         next.excluded_paths = excluded_paths;
         next.updated_at_ms = now_ms;
         self.save_unlocked(next)
+    }
+
+    // A registered repo is independent of personal search until explicitly withdrawn.
+    // Persist the difference in the same atomic file so multiple edits and restarts
+    // before the next tick cannot lose a removal. Re-adding a root cancels it.
+    fn set_roots(policy: &mut RagPolicyConfig, roots: Vec<String>) {
+        let key = |s: &String| personal_rag::path_key(Path::new(s));
+        let mut seen: std::collections::BTreeSet<_> = roots.iter().map(key).collect();
+        let old = std::mem::replace(&mut policy.pc_roots, roots);
+        // Built-in defaults are suggestions until a policy has been saved.
+        // First-time setup must not deselect every unrelated repo under Documents.
+        if policy.pc_indexing_enabled || old != personal_rag::default_roots() {
+            policy.withdrawn_roots.extend(old);
+        }
+        // Never evict an older withdrawal to make space: that would silently
+        // re-enable a child of a retained root. Validation rejects overflow.
+        policy.withdrawn_roots.retain(|root| seen.insert(key(root)));
     }
 
     fn save_unlocked(&self, next: RagPolicyConfig) -> Result<RagPolicyConfig, RagPolicyError> {
@@ -135,8 +157,12 @@ impl RagPolicyStore {
         ensure_dir_no_reparse(&self.state_dir).map_err(|_| RagPolicyError::StoreUnavailable)?;
         let path = self.policy_path();
         let _ = regular_exists_no_follow(&path).map_err(|_| RagPolicyError::StoreUnavailable)?;
+        let mut stored = json!(next);
+        if !next.withdrawn_roots.is_empty() {
+            stored["withdrawn_roots"] = json!(next.withdrawn_roots);
+        }
         let bytes =
-            serde_json::to_vec_pretty(&next).map_err(|_| RagPolicyError::StoreUnavailable)?;
+            serde_json::to_vec_pretty(&stored).map_err(|_| RagPolicyError::StoreUnavailable)?;
         if bytes.len() > MAX_RAG_POLICY_FILE_BYTES {
             return Err(RagPolicyError::InvalidInput("policy_too_large"));
         }

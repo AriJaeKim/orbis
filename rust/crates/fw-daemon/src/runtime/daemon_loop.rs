@@ -272,7 +272,7 @@ where
         // The worker always runs (idle while off) so `POST /v1/rag/sync/config` can retune it live.
         if let Some(path) = local_rag_backend
             .as_deref()
-            .and_then(crate::live_routes::RagBackend::symbol_rebuild_path)
+            .and_then(crate::live_routes::RagBackend::sync_path)
             .map(Path::to_owned)
         {
             live_services.sync.set_auto_interval(options.rag_auto_sync);
@@ -403,6 +403,7 @@ where
             crate::rag_indexer::AutoSyncWorker::spawn(
                 state,
                 path,
+                fw_dir,
                 crate::dynamic_rag::RagPolicyStore::new(dir),
                 || crate::host::sample_memory().map(|snap| snap.used_percent),
             )

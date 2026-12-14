@@ -7,7 +7,7 @@ use crate::{
         extract_query_terms, truncate_utf8_bytes,
     },
     html_render_safety::{MIME_SVG, file_header_mime_type},
-    storage::{is_reparse_or_symlink, read, verify_dir_no_reparse},
+    storage::{is_reparse_or_symlink, read, verify_dir_no_reparse, verify_parent_no_reparse},
     workspace_routes::{BLOCKED_DIRS, is_blocked_file, is_windows_device_name},
 };
 use std::{
@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_PATHS_PER_LIST: usize = 64;
+pub(crate) const MAX_PATHS_PER_LIST: usize = 64;
 const MAX_PC_ROOTS: usize = 32;
 const MAX_POLICY_PATH_CHARS: usize = 512;
 const MAX_FILE_BYTES: usize = 64 * 1024;
@@ -70,6 +70,9 @@ pub(crate) fn validate_paths(roots: &[String], excluded: &[String]) -> Result<()
         if list.len() > MAX_PATHS_PER_LIST {
             return Err(RagPolicyError::InvalidInput("too_many_pc_paths"));
         }
+        if list.iter().any(|value| value.chars().count() > MAX_POLICY_PATH_CHARS) {
+            return Err(RagPolicyError::InvalidInput("pc_path_too_long"));
+        }
         if !list.iter().all(|value| valid_path(value)) {
             return Err(RagPolicyError::InvalidInput("invalid_pc_path"));
         }
@@ -118,27 +121,34 @@ fn resolve_policy_path(value: &str, directory: bool) -> Result<PathBuf, RagPolic
     }) {
         return Err(invalid);
     }
-    let parent = path.parent().ok_or(invalid.clone())?;
-    verify_dir_no_reparse(parent).map_err(|_| invalid.clone())?;
-    match fs::symlink_metadata(path) {
-        Ok(meta) if is_reparse_or_symlink(&meta) || (directory && !meta.is_dir()) => {
-            return Err(invalid);
-        }
-        Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(_) => return Err(invalid),
+    resolve_no_reparse(path, directory, true).map_err(|_| invalid)
+}
+
+// Check the entire chain before resolving a spelling. Only targets and source
+// validation may use an existing ancestor for a missing suffix.
+fn resolve_no_reparse(path: &Path, directory: bool, allow_missing: bool) -> io::Result<PathBuf> {
+    // A trailing separator can make a Unix lstat follow the final symlink.
+    let path = path.components().as_path();
+    if path.parent().is_some() {
+        verify_parent_no_reparse(path)?;
     }
     for ancestor in path.ancestors() {
-        match ancestor.canonicalize() {
-            Ok(canonical) => {
-                let suffix = path.strip_prefix(ancestor).map_err(|_| invalid.clone())?;
+        match fs::symlink_metadata(ancestor) {
+            Ok(meta) => {
+                if is_reparse_or_symlink(&meta)
+                    || ((directory || ancestor != path) && !meta.is_dir())
+                {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                let canonical = ancestor.canonicalize()?;
+                let suffix = path.strip_prefix(ancestor).map_err(|_| io::ErrorKind::InvalidData)?;
                 return Ok(canonical.join(suffix));
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => return Err(invalid),
+            Err(err) if allow_missing && err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
         }
     }
-    Err(invalid)
+    Err(io::ErrorKind::NotFound.into())
 }
 
 pub(crate) fn valid_path(value: &str) -> bool {
@@ -158,7 +168,7 @@ pub(crate) fn valid_path(value: &str) -> bool {
 }
 
 // Component boundaries keep an exclusion for "private" from affecting "private-notes".
-fn path_key(path: &Path) -> Vec<String> {
+pub(crate) fn path_key(path: &Path) -> Vec<String> {
     path.components()
         .map(|part| {
             #[cfg(windows)]
@@ -183,6 +193,10 @@ fn path_key(path: &Path) -> Vec<String> {
 }
 
 pub(crate) fn blocked(path: &Path, excluded: &[Vec<String>]) -> bool {
+    try_blocked(path, excluded).unwrap_or(true)
+}
+
+pub(crate) fn try_blocked(path: &Path, excluded: &[Vec<String>]) -> io::Result<bool> {
     #[cfg(unix)]
     if [
         "/etc", "/proc", "/sys", "/dev", "/run", "/System", "/Library",
@@ -190,9 +204,9 @@ pub(crate) fn blocked(path: &Path, excluded: &[Vec<String>]) -> bool {
     .iter()
     .any(|root| path.starts_with(root))
     {
-        return true;
+        return Ok(true);
     }
-    path.components().any(|component| {
+    if path.components().any(|component| {
         let Component::Normal(name) = component else {
             return false;
         };
@@ -203,26 +217,135 @@ pub(crate) fn blocked(path: &Path, excluded: &[Vec<String>]) -> bool {
         EXCLUDED_COMPONENTS.contains(&name.as_str())
             || BLOCKED_DIRS.contains(&name.as_str())
             || is_blocked_file(&name)
+            || name.starts_with(".env")
+            || (name.starts_with("local-api") && name.ends_with(".json"))
             || (cfg!(windows) && is_windows_device_name(&name))
-    }) || (!excluded.is_empty() && {
-        let key = path_key(path);
-        excluded.iter().any(|rule| key.starts_with(rule))
-    })
+    }) {
+        return Ok(true);
+    }
+    try_explicitly_excluded(path, excluded)
+}
+
+pub(crate) fn explicitly_excluded(path: &Path, excluded: &[Vec<String>]) -> bool {
+    try_explicitly_excluded(path, excluded).unwrap_or(true)
+}
+
+pub(crate) fn try_explicitly_excluded(path: &Path, excluded: &[Vec<String>]) -> io::Result<bool> {
+    if excluded.is_empty() {
+        return Ok(false);
+    }
+    let matches = |key: &[String]| excluded.iter().any(|rule| key.starts_with(rule));
+    if matches(&path_key(path)) {
+        return Ok(true);
+    }
+    Ok(canonical_key(path, false, true)?.is_some_and(|key| matches(&key)))
+}
+
+pub(crate) struct Withdrawals {
+    removed: Vec<Vec<Vec<String>>>,
+    selected: Vec<Vec<String>>,
+}
+
+impl Withdrawals {
+    pub(crate) fn new(policy: &RagPolicyConfig) -> io::Result<Self> {
+        let removed = grouped_path_keys(&policy.withdrawn_roots, true)?;
+        let selected = if removed.is_empty() {
+            Vec::new()
+        } else {
+            path_keys(&policy.pc_roots, true)?
+        };
+        Ok(Self { removed, selected })
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        !self.removed.is_empty()
+    }
+
+    pub(crate) fn contains(&self, target: &Path, registered: Option<&Path>) -> io::Result<bool> {
+        if !self.active() {
+            return Ok(false);
+        }
+        let lexical = path_key(target);
+        let canonical = canonical_key(target, false, true)?;
+        let paths = || std::iter::once(&lexical).chain(&canonical);
+        let under = |root: &[String]| paths().any(|path| path.starts_with(root));
+        let mut removed = self
+            .removed
+            .iter()
+            .filter(|group| group.iter().any(|root| under(root)))
+            .peekable();
+        if removed.peek().is_none() {
+            return Ok(false);
+        }
+        let mut registrations = Vec::new();
+        if let Some(live) = registered {
+            registrations.push(path_key(live));
+            registrations.extend(canonical_key(live, true, true)?);
+        }
+        for group in removed {
+            // An explicit child registration survives a parent withdrawal.
+            // An exact withdrawal still wins over the same repo registration.
+            if registrations.iter().any(|live| {
+                group
+                    .iter()
+                    .any(|root| live.len() > root.len() && live.starts_with(root))
+                    && under(live)
+            }) {
+                continue;
+            }
+            let mut selected = self
+                .selected
+                .iter()
+                .filter(|live| group.iter().any(|root| live.starts_with(root)));
+            if selected.clone().any(|live| under(live)) {
+                continue;
+            }
+            // Traverse only directories leading to an explicitly reselected child.
+            if canonical.is_some() && selected.any(|live| paths().any(|path| live.starts_with(path))) {
+                match fs::symlink_metadata(target) {
+                    Ok(meta) if meta.is_dir() && !is_reparse_or_symlink(&meta) => continue,
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                    _ => {}
+                }
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
 }
 
 pub(crate) fn exclusion_keys(paths: &[String]) -> io::Result<Vec<Vec<String>>> {
-    let mut keys = Vec::new();
+    path_keys(paths, false)
+}
+
+fn grouped_path_keys(paths: &[String], roots: bool) -> io::Result<Vec<Vec<Vec<String>>>> {
+    let mut groups = Vec::with_capacity(paths.len());
     for value in paths {
         let path = Path::new(value);
-        keys.push(path_key(path));
-        // Include the filesystem's canonical spelling, such as an existing Windows short name.
-        match path.canonicalize() {
-            Ok(canonical) => keys.push(path_key(&canonical)),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
+        let mut group = vec![path_key(path)];
+        if let Some(key) = canonical_key(path, roots, false)?
+            && group.last() != Some(&key)
+        {
+            group.push(key);
         }
+        groups.push(group);
     }
-    Ok(keys)
+    Ok(groups)
+}
+
+fn path_keys(paths: &[String], roots: bool) -> io::Result<Vec<Vec<String>>> {
+    Ok(grouped_path_keys(paths, roots)?.into_iter().flatten().collect())
+}
+
+fn canonical_key(path: &Path, directory: bool, allow_missing: bool) -> io::Result<Option<Vec<String>>> {
+    use io::ErrorKind::{InvalidData, NotADirectory, NotFound};
+    match resolve_no_reparse(path, directory, allow_missing) {
+        Ok(canonical) => Ok(Some(path_key(&canonical))),
+        // A replaced path keeps its lexical key, never its redirect's destination.
+        Err(err) if matches!(err.kind(), NotFound | InvalidData) => Ok(None),
+        Err(err) if !allow_missing && err.kind() == NotADirectory => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 fn text_file(path: &Path, remaining_bytes: &mut usize) -> Option<String> {
@@ -259,6 +382,7 @@ pub(crate) fn search(
     }
     let _guard = SCAN.try_lock().ok()?;
     let excluded = exclusion_keys(&policy.excluded_paths).ok()?;
+    let withdrawn = Withdrawals::new(policy).ok()?;
     let mut dirs = VecDeque::new();
     let mut visited = BTreeSet::new();
     for value in &policy.pc_roots {
@@ -271,6 +395,7 @@ pub(crate) fn search(
             && verify_dir_no_reparse(path).is_ok()
             && let Ok(root) = path.canonicalize()
             && !blocked(&root, &excluded)
+            && !withdrawn.contains(&root, None).ok()?
             && visited.insert(path_key(&root))
         {
             dirs.push_back((root.clone(), root));
@@ -298,7 +423,9 @@ pub(crate) fn search(
             remaining_entries -= 1;
             let Ok(entry) = entry else { continue };
             let path = entry.path();
-            if !crate::file_policy::visible_path(&path, visibility) || blocked(&path, &excluded)
+            if !crate::file_policy::visible_path(&path, visibility)
+                || blocked(&path, &excluded)
+                || withdrawn.contains(&path, None).ok()?
             {
                 continue;
             }
@@ -371,6 +498,86 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn withdrawal_matches_the_canonical_child_under_a_retained_parent() {
+        let fixture = crate::rag_indexer::Fixture::new();
+        let child = fixture.0.join("dynamic_rag");
+        fs::create_dir(&child).unwrap();
+        let short = fixture.0.join("DYNAMI~1");
+        // On NTFS with 8.3 enabled this uses the real short spelling.
+        let alias = if short.exists() { short } else { child.clone() };
+        assert_eq!(alias.canonicalize().unwrap(), child.canonicalize().unwrap());
+        let replaced = fixture.0.join("replaced");
+        let sibling = fixture.0.join("sibling");
+        fs::create_dir(&sibling).unwrap();
+        let _redirect = crate::storage::tests::RedirectGuard::new(replaced.clone(), &sibling);
+        let policy = RagPolicyConfig {
+            pc_roots: vec![fixture.0.display().to_string()],
+            withdrawn_roots: vec![alias.display().to_string(), replaced.display().to_string()],
+            ..Default::default()
+        };
+        let withdrawn = Withdrawals::new(&policy).unwrap();
+        for root in [alias, child, replaced] {
+            assert!(withdrawn.contains(&root.join("guide.md"), None).unwrap());
+        }
+        assert!(!withdrawn.contains(&sibling.join("guide.md"), None).unwrap());
+    }
+
+    #[test]
+    fn withdrawal_and_exclusion_match_aliased_targets_and_registrations() {
+        let fixture = crate::rag_indexer::Fixture::new();
+        let child = fixture.0.join("dynamic_rag");
+        let repo = child.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("guide.md"), "live").unwrap();
+        let short = fixture.0.join("DYNAMI~1");
+        // Exercise a distinct spelling even on volumes without 8.3 names.
+        let alias = if short.exists() {
+            short
+        } else {
+            fs::create_dir(fixture.0.join("other")).unwrap();
+            fixture.0.join("other/../dynamic_rag")
+        };
+        assert_ne!(path_key(&alias), path_key(&child));
+        let target = alias.join("repo/guide.md");
+        assert_eq!(target.canonicalize().unwrap(), repo.join("guide.md").canonicalize().unwrap());
+        let policy = RagPolicyConfig {
+            withdrawn_roots: vec![child.display().to_string()],
+            ..Default::default()
+        };
+        let withdrawn = Withdrawals::new(&policy).unwrap();
+        let excluded = exclusion_keys(&policy.withdrawn_roots).unwrap();
+        assert!(withdrawn.contains(&target, None).unwrap());
+        assert!(explicitly_excluded(&target, &excluded));
+        let missing = alias.join("repo/deleted.md");
+        assert!(withdrawn.contains(&missing, None).unwrap());
+        assert!(explicitly_excluded(&missing, &excluded));
+        assert!(!withdrawn.contains(&target, Some(&repo)).unwrap());
+        assert!(!withdrawn.contains(&repo.join("guide.md"), Some(&alias.join("repo"))).unwrap());
+        let reselected = Withdrawals::new(&RagPolicyConfig {
+            withdrawn_roots: vec![alias.display().to_string()],
+            pc_roots: vec![repo.display().to_string()],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!reselected.contains(&target, None).unwrap());
+    }
+
+    #[test]
+    fn exclusion_does_not_transfer_through_redirects_or_replaced_parents() {
+        let f = crate::storage::tests::RedirectFixture::new("rag-exclusion");
+        let live = f.target.join("guide.md");
+        fs::write(&live, "live").unwrap();
+        for path in [f.link.clone(), f.link.join(""), f.link.join("guide.md"), live.join("missing")] {
+            let excluded = exclusion_keys(&[path.display().to_string()]).unwrap();
+            assert_eq!(excluded, [path_key(&path)]);
+            assert!(explicitly_excluded(&path, &excluded));
+            assert!(!explicitly_excluded(&live, &excluded));
+        }
+        let excluded = exclusion_keys(&[live.display().to_string()]).unwrap();
+        assert!(!explicitly_excluded(&f.link.join("guide.md"), &excluded));
     }
 
     #[test]
@@ -449,6 +656,20 @@ mod tests {
         deny.mode = fw_core::file_policy::Mode::FullAccess;
         deny.blocked_globs.push("*".into());
         assert!(search(&deny, &policy, prompt, 5, Duration::from_secs(1)).is_some());
+        // A retained parent must not reopen a withdrawn child. An explicitly
+        // selected grandchild and a sibling with the same prefix remain live.
+        for child in ["app", "app2", "app/selected"] {
+            fs::create_dir(root.join(child)).unwrap();
+            fs::write(root.join(child).join("guide.md"), "opalnotes").unwrap();
+        }
+        policy.withdrawn_roots.push(root.join("app").display().to_string());
+        policy.pc_roots.push(root.join("app/selected").display().to_string());
+        let hits = search(&deny, &policy, "opalnotes", 5, Duration::from_secs(1)).unwrap();
+        assert_eq!(hits.len(), 2);
+        for child in ["app2", "app/selected"] {
+            let expected = root.join(child).join("guide.md").canonicalize().unwrap();
+            assert!(hits.iter().any(|hit| Path::new(&hit.path_or_id) == expected));
+        }
         let enabled = DynamicRagStage::with_static_policy(policy, None);
         let result = enabled.execute(&input, prompt);
         assert_eq!(result.trace.rag_status, "ok");

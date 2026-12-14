@@ -201,7 +201,7 @@ impl Default for CompositeLocalRagRetriever {
 
 impl RagRetriever for CompositeLocalRagRetriever {
     fn index_path(&self) -> Option<&Path> {
-        self.rag_backend.as_deref()?.symbol_rebuild_path()
+        self.rag_backend.as_deref()?.sync_path()
     }
 
     fn retrieve(

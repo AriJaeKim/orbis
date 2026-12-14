@@ -267,7 +267,7 @@ fn load_table_names(conn: &Connection) -> Option<BTreeSet<String>> {
     Some(tables)
 }
 
-fn load_table_columns(conn: &Connection, table: &str) -> Vec<String> {
+pub(crate) fn load_table_columns(conn: &Connection, table: &str) -> Vec<String> {
     let sql = format!("PRAGMA table_info(\"{table}\")");
     let Ok(mut stmt) = conn.prepare(&sql) else {
         return Vec::new();
@@ -318,7 +318,7 @@ fn has_index_prefix(indexes: &[Vec<String>], prefix: &[&str]) -> bool {
     })
 }
 
-fn first_col<'a>(cols: &[String], candidates: &[&'a str]) -> Option<&'a str> {
+pub(crate) fn first_col<'a>(cols: &[String], candidates: &[&'a str]) -> Option<&'a str> {
     candidates
         .iter()
         .copied()

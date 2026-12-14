@@ -167,7 +167,7 @@ pub(crate) fn respond_rag_contents(
     }
     let db = live
         .and_then(|s| s.rag.as_deref())
-        .and_then(|b| b.symbol_rebuild_path());
+        .and_then(|b| b.sync_path());
     let Some(policy) = crate::file_policy::Disclosure::current(policy_dir, db) else {
         return error(403, "file_policy_blocked");
     };
@@ -209,7 +209,7 @@ pub(crate) fn respond_rag_probe(
     };
     let db = live
         .and_then(|s| s.rag.as_deref())
-        .and_then(|b| b.symbol_rebuild_path());
+        .and_then(|b| b.sync_path());
     let Some(policy) = crate::file_policy::Disclosure::current(policy_dir, db) else {
         return error(403, "file_policy_blocked");
     };

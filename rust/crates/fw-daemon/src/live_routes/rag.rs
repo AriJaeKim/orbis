@@ -135,6 +135,10 @@ pub trait RagBackend: Send + Sync {
         None
     }
 
+    fn sync_path(&self) -> Option<&Path> {
+        self.symbol_rebuild_path()
+    }
+
     fn symbol_rebuild_path(&self) -> Option<&Path> {
         None
     }
@@ -525,6 +529,11 @@ impl RagBackend for LocalRagBackend {
     {
         let (path, docs_path) = self.search_paths(true)?;
         self.search_cache.query(path, docs_path.as_deref(), terms, limit, project_id)
+    }
+
+    fn sync_path(&self) -> Option<&Path> {
+        self.validated_path()
+            .filter(|p| p.ends_with("symbols.sqlite3") || p.ends_with("docs.sqlite3"))
     }
 
     fn symbol_rebuild_path(&self) -> Option<&Path> {

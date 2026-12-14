@@ -173,3 +173,33 @@ fn http_rag_policy_route_reads_validates_and_persists_fail_closed() {
     assert_eq!(saved.pc_roots, [root]);
     assert_eq!(saved.excluded_paths, [exclusion.to_str().unwrap()]);
 }
+
+#[test]
+fn first_enable_and_repeated_root_edits_keep_bounded_unique_withdrawals() {
+    let dir = crate::storage::tests::temp_root("fw-dyn-rag-roots");
+    let store = RagPolicyStore::new(&dir);
+    let update = |roots: Vec<std::path::PathBuf>| {
+        serde_json::from_value::<RagPolicyUpdate>(json!({
+            "pc_indexing_enabled": true,
+            "pc_roots": roots,
+        }))
+        .unwrap()
+    };
+    let app = dir.join("app");
+    let first = store
+        .replace(update(vec![app.clone(), app.join(".")]), 1)
+        .unwrap();
+    assert!(first.pc_indexing_enabled);
+    assert!(store.load().unwrap().withdrawn_roots.is_empty());
+    let max = crate::personal_rag::MAX_PATHS_PER_LIST;
+    let roots = (0..max).map(|n| dir.join(format!("other{n}"))).collect();
+    let next = store.replace(update(roots), 2).unwrap();
+    assert_eq!(next.withdrawn_roots, [app.display().to_string()]);
+    assert_eq!(
+        store.replace(update(Vec::new()), 3),
+        Err(RagPolicyError::InvalidInput("too_many_pc_paths"))
+    );
+    assert_eq!(store.load().unwrap(), next);
+    let restored = store.replace(update(vec![app]), 4).unwrap();
+    assert_eq!(restored.withdrawn_roots.len(), max);
+}

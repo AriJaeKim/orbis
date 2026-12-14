@@ -40,7 +40,7 @@ impl RetrievalReceipt {
             }
             None => config,
         };
-        let visibility = crate::file_policy::Disclosure::load(dir, db, &policy.excluded_paths)?;
+        let visibility = crate::file_policy::Disclosure::load(dir, db, policy)?;
         let before = hits.len();
         hits.retain_mut(|hit| {
             if hit.source == "personal_files" {
