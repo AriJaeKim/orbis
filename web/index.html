@@ -74861,6 +74861,7 @@ details.new-advanced-menu > summary:hover {
     top: calc(env(safe-area-inset-top, 0px) + 12px); bottom: auto !important; width: max-content; box-sizing: border-box;
     background: #182234 !important; color: #fff !important; border-radius: 14px !important; white-space: normal; overflow-wrap: anywhere;
   }
+  html body #toast.toast:has(+ #fwTailscaleReconnectPill:not([hidden])) { top: calc(env(safe-area-inset-top, 0px) + 52px); }
   html body #orchPage #fwScrollBottomBtn.fw-scroll-bottom-btn { left: auto !important; right: 12px !important; transform: none !important; }
   #orchPage.is-docked-main #orchStream { padding-inline-end: max(60px, calc(70px * var(--fw-menu-scale, 1))) !important; box-sizing: border-box; }
   #tab-constellation #orbInspectorPanel .orb-panel-head { padding-inline-end: calc(68px * var(--fw-menu-scale, 1)) !important; }
@@ -76236,13 +76237,19 @@ details.new-advanced-menu > summary:hover {
     };
   }
 
-  function clampOrbPos(x, y, { vw, vh } = orbViewport()) {
+  const inspectorControls = document.querySelector("#orbInspectorPanel .fw-head-right");
+  function clampOrbPos(x, y, { vw, vh, scale } = orbViewport()) {
     const maxX = Math.max(ORB_MARGIN, vw - ORB_SIZE - ORB_MARGIN);
     const maxY = Math.max(ORB_MARGIN + 44, vh - ORB_SIZE - ORB_MARGIN);
-    return {
-      x: Math.round(Math.min(maxX, Math.max(ORB_MARGIN, x))),
-      y: Math.round(Math.min(maxY, Math.max(ORB_MARGIN + 44, y))),
-    };
+    x = Math.round(Math.min(maxX, Math.max(ORB_MARGIN, x)));
+    y = Math.round(Math.min(maxY, Math.max(ORB_MARGIN + 44, y)));
+    // Use the inspector header's reserved end padding only when the bubble would cover its buttons.
+    const r = inspectorControls?.getBoundingClientRect();
+    if (r?.width && x * scale < r.right && (x + ORB_SIZE) * scale > r.left &&
+        y * scale < r.bottom && (y + ORB_SIZE) * scale > r.top) {
+      x = Math.round(maxX) * scale >= r.right ? Math.round(maxX) : Math.max(ORB_MARGIN, Math.floor(r.left / scale) - ORB_SIZE - 4);
+    }
+    return { x, y };
   }
 
   function applyOrbPos(x, y, viewport) {
@@ -76255,28 +76262,19 @@ details.new-advanced-menu > summary:hover {
 
   function loadSavedOrbPos() {
     try {
-      const raw = localStorage.getItem(ORB_POS_KEY);
-      if (!raw) return;
-      const parsed = JSON.parse(raw);
+      const parsed = JSON.parse(localStorage.getItem(ORB_POS_KEY));
       if (parsed && Number.isFinite(parsed.rx) && Number.isFinite(parsed.ry)) {
         savedRatio = {
           rx: Math.min(1, Math.max(0, parsed.rx)),
           ry: Math.min(1, Math.max(0, parsed.ry)),
         };
       }
-    } catch (_) {
-      // ignore storage errors
-    }
+    } catch (_) { /* Storage unavailable or invalid. */ }
   }
-
   function saveOrbPos(x, y) {
     const { vw, vh } = orbViewport();
     savedRatio = { rx: x / Math.max(1, vw - ORB_SIZE), ry: y / Math.max(1, vh - ORB_SIZE) };
-    try {
-      localStorage.setItem(ORB_POS_KEY, JSON.stringify(savedRatio));
-    } catch (_) {
-      // ignore storage errors
-    }
+    try { localStorage.setItem(ORB_POS_KEY, JSON.stringify(savedRatio)); } catch (_) { /* Storage unavailable. */ }
   }
 
   const mode = nav.querySelector(".bottom-mode");
@@ -76478,13 +76476,12 @@ details.new-advanced-menu > summary:hover {
   // Track live composer height so the default Orbit bubble always sits well above composer + floating pills
   const compose = document.getElementById("orchCompose");
   function syncComposerHeight() {
-    if (compose) {
-      const h = Math.ceil(compose.getBoundingClientRect().height || 0);
-      if (h > 40) {
-        document.documentElement.style.setProperty("--fw-composer-h", h + "px");
-      }
-    }
-    if (savedRatio && window.innerWidth <= 1023) {
+    const h = Math.ceil(compose?.getBoundingClientRect().height || 0);
+    if (h > 40) document.documentElement.style.setProperty("--fw-composer-h", h + "px");
+    syncSavedOrbPos();
+  }
+  function syncSavedOrbPos() {
+    if (savedRatio && !dragState && window.innerWidth <= 1023) {
       const viewport = orbViewport();
       applyOrbPos(savedRatio.rx * (viewport.vw - ORB_SIZE), savedRatio.ry * (viewport.vh - ORB_SIZE), viewport);
     }
@@ -76494,7 +76491,11 @@ details.new-advanced-menu > summary:hover {
   if (compose && typeof ResizeObserver === "function") {
     const ro = new ResizeObserver(syncComposerHeight);
     ro.observe(compose);
+    if (inspectorControls) ro.observe(inspectorControls);
   }
+  document.addEventListener("scroll", (ev) => {
+    if (savedRatio && ev.target.contains(inspectorControls)) syncSavedOrbPos();
+  }, { capture: true, passive: true });
 
   function clearStaleComposerFocus() {
     if (document.activeElement?.id !== "orchDraft") document.body.classList.remove("fw-composer-focused");
@@ -76510,7 +76511,7 @@ details.new-advanced-menu > summary:hover {
       syncComposerHeight();
     });
   }
-  window.addEventListener("fw-tab-change", recoverNav);
+  window.addEventListener("fw-tab-change", () => { recoverNav(); syncSavedOrbPos(); });
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) recoverNav();
     else clearStaleComposerFocus();

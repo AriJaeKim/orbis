@@ -37,7 +37,9 @@ function fixture(bubble, reduced = false) {
     innerWidth: 424, innerHeight: 800, CSS: { supports: () => true }, matchMedia: () => ({ matches: reduced }),
     addEventListener(name, handler) { this[name] = handler; },
   };
+  const inspector = { getBoundingClientRect: () => ({ width: 0 }) };
   const doc = {
+    querySelector: selector => selector === "#orbInspectorPanel .fw-head-right" ? inspector : null,
     body: { classList: { toggle() {}, add: name => body.add(name), remove: name => body.delete(name) } },
     getElementById: id => id === "fwChatsSidebar" ? sidebar : id === "orchCompose" ? null : element,
     addEventListener: win.addEventListener,
@@ -53,7 +55,7 @@ function fixture(bubble, reduced = false) {
   const api = new Function(...Object.keys(env), source + "\nreturn { set: setPillOpen, clampOrbPos, loadSavedOrbPos };")(
     ...Object.values(env));
   return { ...api, nav, classes, animations, resize: win.resize, reads: () => reads,
-    win, doc, body, timers, styles, sidebar, drawerChanged, storage: env.localStorage,
+    win, doc, body, timers, styles, sidebar, inspector, drawerChanged, storage: env.localStorage,
     zoom(value) { scale = value; } };
 }
 
@@ -134,6 +136,38 @@ test("zoomed saved positions stay visible through viewport changes and dragging"
   assert.equal(f.styles["--fw-orb-y"], 180);
   f.zoom(0);
   assert.deepEqual(f.clampOrbPos(999, 999), { x: f.win.innerWidth - 60, y: f.win.innerHeight - 60 });
+});
+
+test("Orbit keeps the inspector controls clear on drop, restore, scroll and zoom", () => {
+  const f = fixture({ left: 290, top: 680, width: 50, height: 50 });
+  f.win.innerWidth = 360;
+  const controls = { left: 173, right: 279, top: 750, bottom: 780, width: 106 };
+  f.inspector.getBoundingClientRect = () => controls;
+  const clear = (scale = 1) => {
+    const x = f.styles["--fw-orb-x"] * scale, y = f.styles["--fw-orb-y"] * scale;
+    assert.ok(x >= 0 && x + 50 * scale <= f.win.innerWidth);
+    assert.ok(x >= controls.right || x + 50 * scale <= controls.left ||
+      y >= controls.bottom || y + 50 * scale <= controls.top);
+  };
+  f.nav.pointerdown({ clientX: 315, clientY: 705 });
+  f.win.pointermove({ clientX: 210, clientY: 765, preventDefault() {} });
+  f.win.pointerup({});
+  clear();
+  f.storage.getItem = () => '{"rx":0.6,"ry":0.99}';
+  f.loadSavedOrbPos();
+  f.win.pageshow();
+  clear();
+  controls.top = 500;
+  controls.bottom = 530;
+  f.doc.scroll({ target: { contains: () => true } });
+  assert.equal(f.styles["--fw-orb-x"], 186);
+  controls.top = 750;
+  controls.bottom = 780;
+  f.doc.scroll({ target: { contains: () => true } });
+  clear();
+  f.zoom(1.3);
+  f.win.resize();
+  clear(1.3);
 });
 
 test("a dropped finish callback cannot leave the closing orb hidden or inert", () => {
