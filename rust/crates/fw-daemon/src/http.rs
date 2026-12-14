@@ -1485,6 +1485,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::Threads
         | Resource::Delegates
         | Resource::RagThreadsSearch
+        | Resource::RagQuery
         | Resource::RagEngine
         | Resource::RagCollections
         | Resource::RagRebuild
@@ -1527,7 +1528,6 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::FileCheck
         | Resource::CodexApiSettings
         | Resource::ProviderPacingMode
-        | Resource::RagQuery
         | Resource::RagSyncConfig => "POST",
         Resource::RagPolicy => "GET, HEAD, PUT, POST",
         Resource::ContextPolicy | Resource::AutoPolicy | Resource::Grants => {
@@ -1662,6 +1662,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::Threads
         | Resource::Delegates
         | Resource::RagThreadsSearch
+        | Resource::RagQuery
         | Resource::RagEngine
         | Resource::RagCollections
         | Resource::RagRebuild
@@ -1704,7 +1705,6 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::FileCheck
         | Resource::CodexApiSettings
         | Resource::ProviderPacingMode
-        | Resource::RagQuery
         | Resource::RagSyncConfig => {
             method == "POST"
         }
@@ -4129,9 +4129,11 @@ fn respond_session(
                 threads
             });
             match listed {
-                Ok(threads) => json_response(
-                    200,
-                    &json!({"schema_version": SCHEMA_VERSION, "threads": threads}),
+                Ok(threads) => tagged_json(
+                    head,
+                    serde_json::to_vec(&json!({"schema_version": SCHEMA_VERSION, "threads": threads}))
+                        .expect("serializable thread list"),
+                    "private, no-cache",
                 ),
                 Err(e) => map_service_error(e),
             }
@@ -4305,9 +4307,11 @@ fn respond_session(
                 Err(code) => return error(400, code),
             };
             match svc.list_delegates(limit) {
-                Ok(delegates) => json_response(
-                    200,
-                    &sanitize(&json!({"schema_version": SCHEMA_VERSION, "delegates": delegates})),
+                Ok(delegates) => tagged_json(
+                    head,
+                    serde_json::to_vec(&sanitize(&json!({"schema_version": SCHEMA_VERSION, "delegates": delegates})))
+                        .expect("serializable delegate list"),
+                    "private, no-cache",
                 ),
                 Err(e) => map_service_error(e),
             }
@@ -4529,7 +4533,7 @@ fn respond_pr_watch(
     }
 }
 
-fn decode_query_component(raw: &str) -> Result<String, &'static str> {
+pub(crate) fn decode_query_component(raw: &str) -> Result<String, &'static str> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -9526,96 +9530,7 @@ mod tests {
         assert_eq!(send("GET", item, &hdr, Value::Null).status, 404);
     }
 
-    #[test]
-    fn rag_query_requires_auth_and_returns_scoped_read_only_results() {
-        use crate::live_routes::{LiveServices, LocalRagBackend};
-        let dir = crate::storage::tests::temp_root("rag-query-route");
-        let path = dir.join("symbols.sqlite3");
-        let db = rusqlite::Connection::open(&path).unwrap();
-        db.execute_batch(crate::rag_sqlite::tests::SYMBOL_SCHEMA).unwrap();
-        db.execute_batch(
-            "INSERT INTO repos VALUES ('demo', '/workspace/demo'), ('other', '/workspace/other');
-             INSERT INTO symbols (id, repo, file, name, qualname, kind, start_line, end_line,
-                                  signature, doc_summary, is_private, is_test, sha, name_words)
-             VALUES (1, 'demo', 'src/demo.rs', 'route_example', 'route_example', 'function',
-                     1, 2, 'fn route_example()', 'Indexed playground excerpt', 0, 0, '', 'route example'),
-                    (2, 'other', 'src/other.rs', 'route_example', 'route_example', 'function',
-                     1, 2, 'fn route_example()', 'Other project excerpt', 0, 0, '', 'route example');
-             INSERT INTO symbols_fts(rowid, name, signature, doc_summary, path)
-                 SELECT id, name, signature, doc_summary, file FROM symbols;",
-        ).unwrap();
-        let secret_marker = "synthetic-secret-value";
-        let long_excerpt = format!("password={secret_marker} {}", "x".repeat(1_024));
-        db.execute("UPDATE symbols SET doc_summary = ? WHERE id = 2", [&long_excerpt]).unwrap();
-        let clean_excerpt = format!("Indexed playground excerpt {}", "x".repeat(1_024));
-        db.execute("UPDATE symbols SET doc_summary = ? WHERE id = 1", [&clean_excerpt]).unwrap();
-        drop(db);
-        let before = std::fs::read(&path).unwrap();
-        let live = LiveServices::new().with_rag(std::sync::Arc::new(LocalRagBackend::new(&path)));
-        let hdr = auth(&format!("Bearer {TOKEN}"));
-        let send = |raw: &[u8], token: Option<&BearerToken>| route_full(
-            raw,
-            &Snapshot { status: &status(), providers: &providers() },
-            RouteServices { live_services: Some(&live), ..Default::default() },
-            token, &T3QuotaConfig::default(), at(NOW),
-        );
-        let url = "/v1/rag/query";
-        let query = br#"{"query":"route_example","project_id":"demo","limit":1}"#;
-        assert_eq!(send(&post(url, "", query), Some(&bearer())).status, 401);
-        assert_eq!(send(&post(url, &hdr, query), None).status, 401);
-        assert_eq!(send(&get(url, &hdr), Some(&bearer())).status, 405);
-        let response = send(&post(url, &hdr, query), Some(&bearer()));
-        assert_eq!(response.status, 200, "{:?}", body(&response));
-        let report = body(&response);
-        assert_eq!(report["engine"], "sqlite");
-        assert_eq!(report["hit_count"], 1);
-        assert_eq!(report["hits"][0]["source"], "demo");
-        assert_eq!(report["hits"][0]["path"], "src/demo.rs");
-        assert_eq!(report["hits"][0]["symbol"], "route_example");
-        assert_eq!(report["hits"][0]["kind"], "function");
-        let snippet = report["hits"][0]["snippet"].as_str().unwrap();
-        assert!(snippet.starts_with("Indexed playground excerpt "));
-        assert_eq!(snippet.chars().count(), 512);
-        let all = send(
-            &post(url, &hdr, br#"{"query":"route_example"}"#),
-            Some(&bearer()),
-        );
-        let all = body(&all);
-        assert_eq!(all["hit_count"], 2);
-        let excerpt = all["hits"].as_array().unwrap().iter()
-            .find(|hit| hit["source"] == "other").unwrap()["snippet"].as_str().unwrap();
-        assert!(!excerpt.contains(secret_marker));
-        assert!(excerpt.contains("<redacted>"));
-        assert!(report["hits"][0]["score"].is_number());
-        assert!(report["total_ms"].is_number());
-        let empty = send(
-            &post(url, &hdr, br#"{"query":"route_example","project_id":"absent","limit":20}"#),
-            Some(&bearer()),
-        );
-        assert_eq!(body(&empty)["hits"], json!([]));
-        let invalid = [
-            (json!({"query": " \t"}), "invalid_query"),
-            (json!({"query": "\u{03bb}".repeat(513)}), "invalid_query"),
-            (json!({"query": "demo", "limit": 0}), "invalid_limit"),
-            (json!({"query": "demo", "limit": 21}), "invalid_limit"),
-            (json!({"query": "demo", "limit": 2.5}), "invalid_request"),
-            (json!({"query": "demo", "project_id": "../demo"}), "invalid_project_id"),
-            (json!({"query": "demo", "extra": true}), "invalid_request"),
-        ];
-        for (payload, code) in invalid {
-            let response = send(&post(url, &hdr, &serde_json::to_vec(&payload).unwrap()), Some(&bearer()));
-            assert_eq!(response.status, 400);
-            assert_eq!(body(&response)["error"]["code"], code);
-        }
-        for target in ["/v1/rag/query?project_id=demo", "/v1/rag/query?"] {
-            let response = send(&post(target, &hdr, query), Some(&bearer()));
-            assert_eq!(response.status, 400);
-            assert_eq!(body(&response)["error"]["code"], "unknown_query_parameter");
-        }
-        assert_eq!(std::fs::read(&path).unwrap(), before);
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
+    include!("http/retrieval_tests.rs");
 
     #[test]
     fn rag_policy_post_saves_atomically_and_rejects_invalid_sources_without_changes() {

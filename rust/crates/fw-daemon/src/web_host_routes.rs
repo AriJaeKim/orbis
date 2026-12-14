@@ -6875,7 +6875,7 @@ impl Coding {
 
     pub(crate) fn compress(self, bytes: &[u8]) -> io::Result<Vec<u8>> {
         match self {
-            Self::Gzip => gzip_compress(bytes),
+            Self::Gzip => gzip_with_level(bytes, flate2::Compression::fast()),
             Self::Zstd => zstd_compress(bytes),
         }
     }
@@ -6943,7 +6943,11 @@ pub fn zstd_compress(input: &[u8]) -> io::Result<Vec<u8>> {
 /// Exposed for the hot_paths benchmark.
 #[doc(hidden)]
 pub fn gzip_compress(input: &[u8]) -> io::Result<Vec<u8>> {
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gzip_with_level(input, flate2::Compression::default())
+}
+
+fn gzip_with_level(input: &[u8], level: flate2::Compression) -> io::Result<Vec<u8>> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), level);
     encoder.write_all(input)?;
     encoder.finish()
 }
@@ -7142,7 +7146,11 @@ fn serve_web_ui_index_response(
             Coding::Zstd => &cached.zstd,
         };
         slot.get_or_init(|| {
-            let bytes = coding.compress(&cached.raw_bytes).ok()?;
+            // Pay once per file generation for a smaller mobile transfer.
+            let bytes = match coding {
+                Coding::Gzip => gzip_compress(&cached.raw_bytes),
+                Coding::Zstd => zstd_compress(&cached.raw_bytes),
+            }.ok()?;
             let tag = etag(&bytes);
             Some((bytes, tag))
         })

@@ -191,6 +191,8 @@ impl RagSqliteProbeRunner for NativeSqliteRagProber {
     }
 }
 
+pub(crate) mod read_cache;
+
 pub(crate) fn validate_sidecars_no_reparse(db_path: &Path) -> bool {
     for suffix in SQLITE_SIDECAR_SUFFIXES {
         let mut sidecar_os = db_path.as_os_str().to_os_string();
@@ -232,7 +234,10 @@ pub(crate) fn open_readonly_sqlite(path: &Path, deadline: Instant) -> Option<Con
     let mut conn = Connection::open_with_flags(path, flags).ok()?;
     conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))
         .ok()?;
+    // The index owner chooses journal_mode. Never switch a read-only index to WAL.
     conn.pragma_update(None, "trusted_schema", false).ok()?;
+    conn.pragma_update(None, "synchronous", "NORMAL").ok()?;
+    conn.pragma_update(None, "mmap_size", 16 * 1024 * 1024).ok()?;
     conn.pragma_update(None, "query_only", "ON").ok()?;
     conn.pragma_update(None, "temp_store", "MEMORY").ok()?;
     conn.pragma_update(None, "cache_size", SQLITE_READ_CACHE_SIZE_KIB)
@@ -1203,8 +1208,10 @@ fn probe_one_db(
     let deadline = Instant::now() + Duration::from_millis(SQLITE_QUERY_DEADLINE_MS);
     let conn = open_readonly_sqlite(db_path, deadline)?;
     let tables = load_table_names(&conn)?;
-    let has_files = tables.contains("files");
-    let fcols = if has_files {
+    // Playground responses never use per-file token estimates. Keep file
+    // columns for repo scoping but avoid the size SELECT for each candidate.
+    let has_files = !excerpts && tables.contains("files");
+    let fcols = if tables.contains("files") {
         load_table_columns(&conn, "files")
     } else {
         Vec::new()
@@ -2883,6 +2890,9 @@ pub(crate) mod tests {
         assert_eq!(query_only, 1);
         assert_eq!(temp_store, 2); // SQLite MEMORY temp_store
         assert_eq!(cache_size, SQLITE_READ_CACHE_SIZE_KIB);
+        let mmap: i64 = ro.pragma_query_value(None, "mmap_size", |r| r.get(0)).unwrap();
+        assert!((0..=16 * 1024 * 1024).contains(&mmap));
+        assert_eq!(ro.pragma_query_value(None, "synchronous", |r| r.get::<_, i64>(0)).unwrap(), 1);
 
         drop(ro);
         let _ = std::fs::remove_dir_all(&dir);

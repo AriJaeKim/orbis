@@ -34,6 +34,24 @@ async function fwTimedRequest(timeoutMs, run) {
   }
 }
 
+// Share parsed reads only while in flight. Never retain a failed response.
+const fwPanelReads = new Map();
+function fwPanelRead(url) {
+  if (fwPanelReads.has(url)) return fwPanelReads.get(url);
+  const pending = fwTimedRequest(12000, async signal => {
+    const cache = url.startsWith("/api/threads?") || url.startsWith("/v1/delegates?") ? "no-cache" : "no-store";
+    const res = await fetch(url, { credentials: "same-origin", cache, signal });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    return { data: await res.json(), tag: res.headers?.get("ETag") };
+  }).finally(() => fwPanelReads.delete(url));
+  fwPanelReads.set(url, pending);
+  return pending;
+}
+
+function fwAfterPaint(work) {
+  window.requestAnimationFrame(() => setTimeout(work, 0));
+}
+
 function fwOnReconnect(recover) {
   const visible = () => { if (!document.hidden) recover(); };
   window.addEventListener("online", visible);
@@ -39855,18 +39873,23 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       if (body) body.scrollTop = 0;
     }
 
+    let settingsOpenId = 0;
     function openSettings(targetPage) {
+      const openId = ++settingsOpenId;
       resetSettingsSheetTransform();
-      renderCustomizeModal();
-      renderCoreConnect();
-      renderCompanionWidget();
       if (typeof targetPage === "string" && SETTINGS_PAGES.indexOf(targetPage) !== -1) {
         switchSettingsPage(targetPage);
       } else {
         switchSettingsPage(state.settingsPage || "general");
       }
       openExclusiveDrawer($("settingsBackdrop"), closeSettings);
-      $("closeSettingsBtn").focus();
+      $("closeSettingsBtn").focus({ preventScroll: true });
+      fwAfterPaint(() => {
+        if (openId !== settingsOpenId || !$("settingsBackdrop").classList.contains("is-open")) return;
+        renderCustomizeModal();
+        renderCoreConnect();
+        renderCompanionWidget();
+      });
     }
     let orbitSettingsHighlightTimer = null;
     function openOrbitSettings(e) {
@@ -43388,9 +43411,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     if (btn) btn.classList.add("is-loading");
     try {
       const url = "/api/live" + (force ? ("?refresh=1&t=" + Date.now()) : "");
-      const res = await fetch(url, { cache: "no-store", credentials: "same-origin" });
-      if (!res.ok) throw new Error("HTTP " + res.status);
-      const data = await res.json();
+      const { data } = await fwPanelRead(url);
       liveLastDurationMs = Date.now() - fetchStartedAt;
       liveLastFetchOkMs = Date.now();
       liveConsecutiveErrors = 0;
@@ -55794,7 +55815,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   window.addEventListener("fw-tab-change", (ev) => {
     const tab = ev && ev.detail && ev.detail.tab;
     if (tab === "project" || tab === "projects" || tab === "overview") {
-      if (connected) syncProjects(); else hydrateProjectsFromDaemonWorkspaces();
+      fwAfterPaint(() => connected ? syncProjects() : hydrateProjectsFromDaemonWorkspaces());
     }
   });
 
@@ -56019,13 +56040,20 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
   }
 
+  let projectSync = null;
   function syncProjects() {
     if (!connected) return Promise.resolve();
-    return serialize(async () => {
+    if (projectSync) return projectSync;
+    projectSync = serialize(async () => {
       const data = await requestProject("GET");
       if (!Array.isArray(data.projects)) throw new Error("Invalid project response");
-      roots = data.roots || [];
-      populateRoots();
+      const nextRoots = data.roots || [];
+      if (JSON.stringify(roots) !== JSON.stringify(nextRoots)) {
+        roots = nextRoots;
+        populateRoots();
+      }
+      if (!dirty.size && projects.length === data.projects.length &&
+          data.projects.every((p, i) => p.revision && p.id === projects[i].id && p.revision === projects[i].revision)) return;
       const remote = new Map(data.projects.map(p => [p.id, projectRecord(p)]));
       for (const local of [...projects]) {
         const existing = remote.get(local.id);
@@ -56057,6 +56085,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       cacheProjects();
       renderAll();
     });
+    const clear = () => { projectSync = null; };
+    projectSync.then(clear, clear);
+    return projectSync;
   }
 
   async function addProject(raw) {
@@ -58671,6 +58702,8 @@ function subsCardPreview(item) {
           if (!data.delegate || data.delegate.id !== node.delegate_id || agentStatus(data.delegate) === "working") {
             throw new Error("Stop was not confirmed");
           }
+          inspectorVersion = null;
+          threadLoadSequence += 1;
           const latest = agents.find((agent) => agent.delegate_id === node.delegate_id) || node;
           Object.assign(latest, data.delegate, { status: agentStatus(data.delegate) });
         } catch (_) {
@@ -59107,26 +59140,39 @@ function subsCardPreview(item) {
     else loadThreads();
   };
 
+  let inspectorVersion;
   async function loadThreads() {
     const request = ++threadLoadSequence;
     if (meta) meta.textContent = "Refreshing…";
+    if (!body.firstChild) body.textContent = "Loading threads…";
     try {
-      const [res, delRes] = await Promise.all([
-        fetch("/api/threads?limit=40", { credentials: "same-origin", cache: "no-store" }),
-        fetch("/v1/delegates?limit=500", { credentials: "same-origin", cache: "no-store" }).catch(() => null)
+      const [threadsRead, delegatesRead] = await Promise.allSettled([
+        fwPanelRead("/api/threads?limit=40"), fwPanelRead("/v1/delegates?limit=500")
       ]);
-      const data = await res.json().catch(() => ({})) || {};
-      const delData = delRes && delRes.ok ? await delRes.json().catch(() => null) : null;
       if (request !== threadLoadSequence || !dlg.open) return;
-      if (!Array.isArray(data.threads) && !Array.isArray(delData && delData.delegates)) {
+      const data = threadsRead.value?.data || {};
+      const delData = delegatesRead.value?.data;
+      if (!Array.isArray(data.threads) && !Array.isArray(delData?.delegates)) {
         if (meta) meta.textContent = "Unavailable";
+        if (!body.firstElementChild) body.textContent = "Threads unavailable.";
         return;
       }
-      const delegates = delData && Array.isArray(delData.delegates) ? delData.delegates : [];
+      const delegates = Array.isArray(delData?.delegates) ? delData.delegates : [];
+      const subCount = Number(data.subagent_count || 0) || delegates.length;
+      if (meta) meta.textContent = (data.threads || []).length + " threads · " + subCount + " subagents";
+      const tag = threadsRead.value?.tag;
+      const version = tag && JSON.stringify([tag, delegatesRead.value?.tag || delegates]);
+      if (version && version === inspectorVersion && !currentDetailId && body.querySelector(".fw-agent-list")) return;
+      const byParent = new Map();
+      for (const d of delegates) {
+        const parent = d.parent_thread_id || d.thread_id;
+        if (!byParent.has(parent)) byParent.set(parent, []);
+        byParent.get(parent).push(d);
+      }
       currentThreads = (data.threads || []).map((thread) => {
         const id = thread.thread_id || thread.id;
         const children = new Map((thread.children || []).map((child) => [child.thread_id || child.id, child]));
-        delegates.filter((d) => (d.parent_thread_id || d.thread_id) === id).forEach((d) => {
+        (byParent.get(id) || []).forEach((d) => {
           children.set(d.id, Object.assign({}, children.get(d.id), d, {
             thread_id: d.id,
             title: d.title || (children.get(d.id) || {}).title || d.role || "Subagent",
@@ -59136,16 +59182,20 @@ function subsCardPreview(item) {
         return Object.assign({}, thread, { thread_id: id, children: Array.from(children.values()) });
       });
       agents = collectAgentRows(currentThreads, delegates);
-      const subCount = Number(data.subagent_count || 0) || delegates.length;
-      if (meta) meta.textContent = currentThreads.length + " threads · " + subCount + " subagents";
       if (currentDetailId) loadDetail(currentDetailId, { skipHistory: true });
-      else renderTree();
+      else {
+        renderTree();
+        inspectorVersion = version;
+      }
     } catch (_) {
       if (request === threadLoadSequence && meta) meta.textContent = "Offline";
     }
   }
 
   dlg.addEventListener("close", () => {
+    inspectorVersion = null;
+    threadLoadSequence += 1;
+    if (currentDetailId) body.replaceChildren();
     stopAgentClock();
     detailLoadSequence += 1;
     currentDetailId = null;
@@ -59245,20 +59295,24 @@ function subsCardPreview(item) {
   if (orchInspBtn) orchInspBtn.addEventListener("click", () => openInspectorOverOrch(null));
   if (orchFloatPill) orchFloatPill.addEventListener("click", () => openInspectorOverOrch(null));
 
+  let stripBusy = false, stripVersion;
   async function refreshOrchSubagentStrip() {
+    if (stripBusy) return;
+    stripBusy = true;
     try {
       // Shared monotonic epoch: any newer /api/adhoc read or local create/dismiss supersedes this response.
       const adhocEpoch = (window.__fwAdhocFetchEpoch = (Number(window.__fwAdhocFetchEpoch) || 0) + 1);
-      const [res, delRes, adhocRes] = await Promise.all([
-        fetch("/api/threads?limit=20", { credentials: "same-origin", cache: "no-store" }).catch(() => null),
-        fetch("/v1/delegates?limit=500", { credentials: "same-origin", cache: "no-store" })
-          .then((r) => (r && r.ok ? r : fetch("/api/delegates?limit=500", { credentials: "same-origin", cache: "no-store" }).catch(() => null)))
-          .catch(() => null),
-        fetch("/api/adhoc", { credentials: "same-origin", cache: "no-store" }).catch(() => null)
+      const [threadsRead, delegatesRead, adhocRead] = await Promise.allSettled([
+        fwPanelRead("/api/threads?limit=20"),
+        fwPanelRead("/v1/delegates?limit=500").catch(() => fwPanelRead("/api/delegates?limit=500")),
+        fwTimedRequest(12000, async signal => {
+          const r = await fetch("/api/adhoc", { credentials: "same-origin", cache: "no-store", signal });
+          return r.ok ? r.json() : null;
+        })
       ]);
-      const data = res && res.ok ? await res.json().catch(() => null) : null;
-      const delData = delRes && delRes.ok ? await delRes.json().catch(() => null) : null;
-      const adhocData = adhocRes && adhocRes.ok ? await adhocRes.json().catch(() => null) : null;
+      const data = threadsRead.value?.data;
+      const delData = delegatesRead.value?.data;
+      const adhocData = adhocRead.value;
       const adhocStale = window.__fwAdhocFetchEpoch !== adhocEpoch;
       const threads = data && Array.isArray(data.threads) ? data.threads : [];
       const delList = delData
@@ -59391,6 +59445,9 @@ function subsCardPreview(item) {
       }
       const featured = running.concat(allSubs.filter((s) => s.status !== "running")).slice(0, 3);
       if (!orchSubStrip) return;
+      const version = JSON.stringify(featured.map(s => [s.thread_id, s.subagent_id, s.title, s.status, s.provider, s.model, s.summary]));
+      if (stripVersion === version) return syncOrchThreadsVisibility();
+      stripVersion = version;
       orchSubStrip.replaceChildren();
       featured.forEach((sub) => {
         const card = document.createElement("button");
@@ -59423,7 +59480,7 @@ function subsCardPreview(item) {
         orchSubStrip.appendChild(card);
       });
       syncOrchThreadsVisibility();
-    } catch (_) {}
+    } catch (_) {} finally { stripBusy = false; }
   }
   const orchOpenBtn = document.getElementById("orchOpen");
   if (orchOpenBtn) orchOpenBtn.addEventListener("click", () => window.setTimeout(refreshOrchSubagentStrip, 120));
@@ -65409,13 +65466,17 @@ function subsCardPreview(item) {
     if (previewTarget.path) insertAtFileRef(previewTarget.root, previewTarget.path);
   });
 
+  let treeRequest = 0, treeVersion, gitRequest = 0, gitVersion, gitRoot;
   async function loadTree(root, relPath) {
-    fList.textContent = "";
-    const loading = document.createElement("div");
-    loading.className = "orch-t3-meta";
-    loading.textContent = "Loading workspace tree…";
-    fList.appendChild(loading);
-
+    const request = ++treeRequest;
+    if (root !== curRoot || relPath !== curPath) {
+      previewTarget = { root: "", path: "" };
+      fPrev.hidden = true;
+    }
+    if (!treeVersion || root !== curRoot || relPath !== curPath) {
+      treeVersion = null;
+      fList.textContent = "Loading workspace tree…";
+    }
     let data;
     if (isDemo) {
       data = {
@@ -65433,15 +65494,18 @@ function subsCardPreview(item) {
     } else {
       try {
         const q = "?root=" + encodeURIComponent(root || "") + "&path=" + encodeURIComponent(relPath || "");
-        const r = await fetch("/api/workspace/tree" + q, { credentials: "same-origin", cache: "no-store" });
-        data = await r.json();
+        data = (await fwPanelRead("/api/workspace/tree" + q)).data;
       } catch (_) {
         data = { ok: false, error: "workspace_unavailable" };
       }
     }
-
+    if (request !== treeRequest) return;
+    if (!data) data = { ok: false };
+    const version = data.ok && JSON.stringify([data.root, data.path, data.roots, data.entries]);
+    if (version && treeVersion === version) return;
+    treeVersion = version;
     fList.textContent = "";
-    if (Array.isArray(data.roots) && data.roots.length && fRootSel.options.length !== data.roots.length) {
+    if (Array.isArray(data.roots) && data.roots.length) {
       fRootSel.textContent = "";
       data.roots.forEach((rn) => {
         const opt = document.createElement("option");
@@ -65516,7 +65580,7 @@ function subsCardPreview(item) {
   }
 
   async function loadFilePreview(root, relPath) {
-    previewTarget = { root, path: relPath };
+    const target = previewTarget = { root, path: relPath };
     fPrev.hidden = false;
     fPrevPath.textContent = relPath;
     fCode.textContent = "Loading…";
@@ -65528,6 +65592,7 @@ function subsCardPreview(item) {
       const q = "?root=" + encodeURIComponent(root) + "&path=" + encodeURIComponent(relPath);
       const r = await fetch("/api/workspace/file" + q, { credentials: "same-origin", cache: "no-store" });
       const d = await r.json();
+      if (previewTarget !== target) return;
       if (!d.ok) {
         fCode.textContent = "Cannot preview: " + String(d.error || "blocked");
       } else if (d.binary) {
@@ -65536,7 +65601,7 @@ function subsCardPreview(item) {
         fCode.textContent = d.content + (d.truncated ? "\n\n… [truncated at 64 KiB]" : "");
       }
     } catch (_) {
-      fCode.textContent = "Failed to load file preview.";
+      if (previewTarget === target) fCode.textContent = "Failed to load file preview.";
     }
   }
 
@@ -65574,28 +65639,36 @@ function subsCardPreview(item) {
   page.appendChild(gitDrawer);
 
   async function loadGitPanel() {
-    gBody.textContent = "";
-    const loading = document.createElement("div");
-    loading.className = "orch-t3-meta";
-    loading.textContent = "Loading live repo, PRs & worktrees…";
-    gBody.appendChild(loading);
-
+    const request = ++gitRequest, root = curRoot;
+    if (!gitVersion || gitRoot !== root) {
+      gitVersion = null;
+      gBody.textContent = "Loading live repo, PRs & worktrees…";
+    }
     let gitInfo = { ok: false, root: null, branch: null, dirty: null, ahead: null, behind: null };
-    let liveSnap = null;
-    try { liveSnap = (typeof liveData !== "undefined" && liveData) ? liveData : null; } catch (_) {}
+    let liveSnap = typeof liveData !== "undefined" ? liveData : null;
 
     if (!isDemo) {
-      const [gr, lr] = await Promise.all([
-        fetch("/api/workspace/git?root=" + encodeURIComponent(curRoot || ""), { credentials: "same-origin", cache: "no-store" }).then((r) => r.ok ? r.json() : null).catch(() => null),
-        liveSnap ? Promise.resolve(liveSnap) : fetch("/api/live", { credentials: "same-origin", cache: "no-store" }).then((r) => r.ok ? r.json() : null).catch(() => ({}))
+      const [gr, lr] = await Promise.allSettled([
+        fwPanelRead("/api/workspace/git?root=" + encodeURIComponent(root || "")),
+        liveSnap ? { data: liveSnap } : fwPanelRead("/api/live")
       ]);
-      if (gr?.ok === true) gitInfo = gr;
-      liveSnap = lr || {};
+      if (request !== gitRequest) return;
+      if (curRoot !== root) return loadGitPanel();
+      if (gr.value?.data?.ok === true) gitInfo = gr.value.data;
+      liveSnap = lr.value?.data || {};
     } else {
       gitInfo = { ok: true, root: "fleet-watch-demo", branch: "main", dirty: 0, ahead: 0, behind: 0 };
       liveSnap = window.fwDemoSnapshot || {};
     }
-
+    const items = (value) => Array.isArray(value) ? value : (Array.isArray(value?.items) ? value.items : null);
+    const prs = liveSnap.open_prs?.ok === false ? null : items(liveSnap.open_prs);
+    const wts = liveSnap.worktrees?.ok === false ? null : items(liveSnap.worktrees);
+    const gq = liveSnap.gate_queue || {};
+    const version = JSON.stringify([gitInfo, gq.running, gq.queued, prs?.slice(0, 15), prs?.length,
+      wts?.slice(0, 12), wts?.length, liveSnap.worktrees?.total_count]);
+    if (gitVersion === version && gitRoot === root) return;
+    gitRoot = root;
+    gitVersion = version;
     gBody.textContent = "";
 
     // Current Branch
@@ -65623,11 +65696,8 @@ function subsCardPreview(item) {
     gBody.appendChild(bCard);
 
     // Open PRs
-    const gq = liveSnap.gate_queue || {};
     const runningSet = new Set((Array.isArray(gq.running) ? gq.running : []).map((x) => Number(x.pr)));
     const queuedSet = new Set((Array.isArray(gq.queued) ? gq.queued : []).map((x) => Number(x.pr)));
-    const items = (value) => Array.isArray(value) ? value : (Array.isArray(value?.items) ? value.items : null);
-    const prs = liveSnap.open_prs?.ok === false ? null : items(liveSnap.open_prs);
     const secP = document.createElement("div");
     secP.className = "orch-t3-section";
     secP.textContent = "Open PRs (" + (prs?.length ?? "?") + ")";
@@ -65664,7 +65734,6 @@ function subsCardPreview(item) {
     }
 
     // Active Worktrees
-    const wts = liveSnap.worktrees?.ok === false ? null : items(liveSnap.worktrees);
     const secW = document.createElement("div");
     secW.className = "orch-t3-section";
     secW.textContent = "Active Worktrees (" + (wts ? liveSnap.worktrees.total_count ?? wts.length : "?") + ")";
@@ -71928,26 +71997,6 @@ html[data-mode="default"] .fw-inline-traces.is-active {
           if (rawTid && rawTid !== "active-prompt") loadThread(rawTid);
           return;
         }
-        if (btn.getAttribute("data-chat-tid") === "subs-console") {
-          const wasOnMainConsole = activeThreadId === MAIN_CONSOLE_ID || !activeThreadId;
-          activeThreadId = "subs-console";
-          window.__fwActiveChatThreadId = "subs-console";
-          window.__fwSyncComposerButtons?.();
-          window.chatContext?.select();
-          renderThreadList(allThreads, false);
-          setDrawerOpen(false);
-          if (titleEl) titleEl.textContent = "Subs";
-          if (orchTitleEl) orchTitleEl.textContent = "Subs";
-          if (srcTagEl) srcTagEl.textContent = "Subagents";
-          const targetStream = (isDockedOrch && orchStream) ? orchStream : streamEl;
-          if (targetStream) {
-            if (wasOnMainConsole) {
-              saveMainConsoleSnapshot();
-            }
-            renderSubsConsoleStream(targetStream);
-          }
-          return;
-        }
         loadThread(btn.getAttribute("data-chat-tid"));
       });
     });
@@ -73165,6 +73214,22 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     window.__fwActiveChatThreadId = tid;
     window.__fwSyncComposerButtons?.();
     window.chatContext?.select(allThreads.find(t => String(t.thread_id || t.id) === tid));
+    if (tid === "subs-console") {
+      setDrawerOpen(false);
+      if (titleEl) titleEl.textContent = "Subs";
+      if (orchTitleEl) orchTitleEl.textContent = "Subs";
+      if (srcTagEl) srcTagEl.textContent = "Subagents";
+      const target = (isDockedOrch && orchStream) ? orchStream : streamEl;
+      if (target && prevTid !== tid) target.textContent = "Loading subagents…";
+      fwAfterPaint(() => {
+        if (activeThreadId !== tid) return;
+        void pollChatList("delegates", "/v1/delegates?limit=" + DELEGATE_LIST_LIMIT, false);
+        renderSubsConsoleStream(target);
+        renderThreadList(allThreads, false);
+        window.__fwRefreshSideChats?.();
+      });
+      return;
+    }
     renderThreadList(allThreads);
     if (typeof window.__fwRefreshSideChats === "function") {
       try { window.__fwRefreshSideChats(); } catch (_) {}
@@ -73173,14 +73238,6 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     if (tid === MAIN_CONSOLE_ID) {
       restoreMainConsoleView();
       reattachWorkingTurn((isDockedOrch && orchStream) ? orchStream : streamEl);
-      return;
-    }
-    if (tid === "subs-console") {
-      if (titleEl) titleEl.textContent = "Subs";
-      if (orchTitleEl) orchTitleEl.textContent = "Subs";
-      if (srcTagEl) srcTagEl.textContent = "Subagents";
-      const targetStream = (isDockedOrch && orchStream) ? orchStream : streamEl;
-      if (targetStream) renderSubsConsoleStream(targetStream);
       return;
     }
     if (String(tid).startsWith("schedule:")) {
@@ -73599,8 +73656,9 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   }
 
   function fetchChatList(url, fallback) {
+    if (url.startsWith("/v1/delegates?")) return fwPanelRead(url).then(r => r.data);
     return fwTimedRequest(THREAD_FETCH_TIMEOUT_MS, async signal => {
-      const init = { credentials: "same-origin", cache: "no-store", signal };
+      const init = { credentials: "same-origin", cache: url.startsWith("/v1/threads?") ? "no-cache" : "no-store", signal };
       let response = await fetch(url, init);
       if (response.status === 400 && fallback) response = await fetch(fallback, init);
       if (!response.ok) throw new Error("HTTP " + response.status);
@@ -99697,7 +99755,7 @@ html:root[data-mode="vibe"] body #orchFloatingPill .orch-floating-badge { displa
   if (refreshBtn) refreshBtn.addEventListener("click", loadLanes);
   window.refreshParallelWorkLanes = loadLanes;
   loadLanes();
-  setInterval(() => { if (!document.hidden) loadLanes(); }, 15000);
+  fwVisibleInterval(loadLanes, 15000);
 })();
 </script>
 </body>
