@@ -6018,10 +6018,10 @@ fn respond_preflighted(
         );
     }
     if res == Resource::LoopsCatalog {
-        return respond_loops_catalog(head, modular_choices);
+        return respond_loops_catalog(head, modular_choices, schedules);
     }
     if res == Resource::LoopsToggle {
-        return respond_loops_toggle(head, modular_choices, now);
+        return respond_loops_toggle(head, modular_choices, schedules, now);
     }
     if res == Resource::AutoPolicy {
         return respond_auto_policy(head, auto_policy, now);
@@ -14677,6 +14677,120 @@ mod tests {
         body(&r)["schedule"].clone()
     }
 
+    fn send_loops(
+        access: Option<&ScheduleAccess>,
+        choices: &ModularChoicesStore,
+        raw: &[u8],
+    ) -> Response {
+        let (s, p) = (status(), providers());
+        route_full(
+            raw,
+            &Snapshot {
+                status: &s,
+                providers: &p,
+            },
+            RouteServices {
+                schedules: access,
+                modular_choices: Some(choices),
+                ..RouteServices::default()
+            },
+            Some(&bearer()),
+            &T3QuotaConfig::default(),
+            at(NOW),
+        )
+    }
+    fn loop_row(catalog: &Value, id: &str) -> Value {
+        catalog["loops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["id"] == id)
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn loops_catalog_reports_enrolled_loops_inactive_when_nothing_executes() {
+        let dir = crate::storage::tests::temp_root("fw-http-loops-honest");
+        let choices = ModularChoicesStore::new(&dir);
+        let hdr = schedule_auth();
+        let toggle = json!({"id": "rag_quality", "enabled": true}).to_string();
+        let (record_only, _) = ready_schedules();
+        let capture = Arc::new(ExecutingProbe);
+        let executing = ScheduleAccess::Ready(Arc::new(ScheduleService::new(
+            ScheduleStore::in_memory(),
+            Box::new(capture),
+        )));
+        let cases: [(Option<&ScheduleAccess>, bool, &str); 4] = [
+            (Some(&record_only), false, "record_only"),
+            (Some(&ScheduleAccess::Disabled), false, "disabled"),
+            (None, false, "disabled"),
+            (Some(&executing), true, "executing"),
+        ];
+        for (access, runs, mode) in cases {
+            let toggled = send_loops(
+                access,
+                &choices,
+                &post("/v1/loops/toggle", &hdr, toggle.as_bytes()),
+            );
+            assert_eq!(toggled.status, 200, "{}", body(&toggled));
+            let toggled = body(&toggled);
+            assert_eq!(toggled["loop"]["enabled"], true);
+            assert_eq!(toggled["loop"]["effective_active"], runs, "{mode}");
+            assert_eq!(toggled["scheduler"]["mode"], mode);
+
+            let catalog = body(&send_loops(
+                access,
+                &choices,
+                &get("/v1/loops/catalog", &hdr),
+            ));
+            assert_eq!(catalog["scheduler"]["executes"], runs, "{mode}");
+            let row = loop_row(&catalog, "rag_quality");
+            assert_eq!(
+                (row["enabled"].clone(), row["opted_in"].clone()),
+                (json!(true), json!(true))
+            );
+            assert_eq!(row["effective_active"], runs, "{mode}");
+            if !runs {
+                assert!(
+                    row["inactive_reason"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("scheduler_"),
+                    "{row}"
+                );
+            }
+            // Template-enabled loops with no enrollment are never effective.
+            let template = loop_row(&catalog, "dispatch_queue_tick");
+            assert_eq!(template["enabled"], true);
+            assert_eq!(template["effective_active"], false);
+            assert_eq!(template["inactive_reason"], "not_opted_in");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A dispatcher that launches real work (the default `executes() == true`).
+    struct ExecutingProbe;
+    impl crate::schedules::ScheduleDispatcher for ExecutingProbe {
+        fn dispatch(&self, _run: &crate::schedules::DueScheduleRun) -> Result<String, String> {
+            Ok("ok".to_owned())
+        }
+    }
+
+    #[test]
+    fn schedules_list_reports_executes_for_a_wired_dispatcher() {
+        let service = Arc::new(ScheduleService::new(
+            ScheduleStore::in_memory(),
+            Box::new(ExecutingProbe),
+        ));
+        let access = ScheduleAccess::Ready(service);
+        let listed = send_schedules(&access, &get(SCHEDULES_PATH, &schedule_auth()));
+        let listed = body(&listed);
+        assert_eq!(listed["scheduler"]["mode"], "executing");
+        assert_eq!(listed["scheduler"]["executes"], true);
+        assert_eq!(listed["scheduler"]["reason"], Value::Null);
+    }
+
     #[test]
     fn schedules_crud_matches_the_wire_contract() {
         let (access, service) = ready_schedules();
@@ -14691,6 +14805,13 @@ mod tests {
                 "schema_version": 1,
                 "schedules": [],
                 "counts": {"total": 0, "active": 0, "paused": 0, "completed": 0},
+                "scheduler": {
+                    "mode": "record_only",
+                    "executes": false,
+                    "degraded": false,
+                    "reason": "no prompt executor is wired; due runs are recorded but launch nothing",
+                    "last_tick": null,
+                },
             })
         );
 
@@ -14746,7 +14867,7 @@ mod tests {
         let listed = send_schedules(&access, &get(SCHEDULES_PATH, &hdr));
         assert_eq!(listed.status, 200);
         let listed = body(&listed);
-        assert_eq!(listed.as_object().unwrap().len(), 3, "{listed}");
+        assert_eq!(listed.as_object().unwrap().len(), 4, "{listed}");
         assert_eq!(listed["schema_version"], 1);
         assert_eq!(
             listed["counts"],
