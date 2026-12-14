@@ -570,12 +570,6 @@
       "lineage_id": "rust/crates/fw-daemon/src/export_import_routes.rs",
       "mode": "advisory"
     },
-    "rust/crates/fw-daemon/src/feature_requests.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 1793,
-      "lineage_id": "rust/crates/fw-daemon/src/feature_requests.rs",
-      "mode": "advisory"
-    },
     "rust/crates/fw-daemon/src/gemini.rs": {
       "advisory_until": "2027-03-31",
       "initial_lines": 1867,
@@ -908,6 +902,7 @@
     "desktop/src/components/theme-studio/theme-studio.css": "desktop/src/components/theme-studio/theme-studio.css",
     "desktop/src/components/timeline/timeline.css": "desktop/src/components/timeline/timeline.css",
     "rust/crates/fw-daemon/src/dispatch_ledger.rs": "rust/crates/fw-daemon/src/dispatch_ledger.rs",
+    "rust/crates/fw-daemon/src/feature_requests.rs": "rust/crates/fw-daemon/src/feature_requests.rs",
     "rust/crates/fw-daemon/src/live_routes.rs": "rust/crates/fw-daemon/src/live_routes.rs",
     "rust/crates/fw-daemon/src/model_catalog_routes.rs": "rust/crates/fw-daemon/src/model_catalog_routes.rs",
     "rust/crates/fw-daemon/src/native_harness.rs": "rust/crates/fw-daemon/src/native_harness.rs",
