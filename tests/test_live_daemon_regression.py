@@ -415,6 +415,8 @@ class LiveDaemonTest(unittest.TestCase):
             status, reply = self.call("POST", "/v1/rag/query", bad)
             self.assertEqual((status, self.error_code(reply)), (400, code), bad)
         status, reply = self.call("GET", "/v1/rag/query")
+        self.assertEqual((status, self.error_code(reply)), (400, "invalid_query"))
+        status, reply = self.call("DELETE", "/v1/rag/query")
         self.assertEqual((status, self.error_code(reply)), (405, "method_not_allowed"))
         self.assertEqual(self.call("POST", "/v1/rag/query", {"query": "x"}, auth=False)[0], 401)
 
