@@ -58,6 +58,7 @@ mod local_llm;
 mod mcp_manager;
 mod meters;
 pub mod model_catalog_routes;
+pub mod model_registry;
 pub mod modular_choices;
 pub mod native_harness;
 mod pace;

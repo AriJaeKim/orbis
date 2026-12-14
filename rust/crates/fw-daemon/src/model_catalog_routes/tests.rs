@@ -1,0 +1,400 @@
+use super::*;
+use crate::http::{BearerToken, Snapshot, route_with_auth};
+use std::cell::RefCell;
+use std::fs;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Default)]
+struct FakeProbe(RefCell<Vec<String>>);
+
+impl ModelCatalogProbe for FakeProbe {
+    fn discover(&self, provider: &str, refresh: bool) -> Option<ProviderDiscovery> {
+        if refresh {
+            self.0.borrow_mut().push(provider.to_owned());
+        }
+        if provider != "codex" {
+            return None;
+        }
+        let mut d = project_t3(&json!({
+            "enabled": true,
+            "installed": true,
+            "status": "ready",
+            "checkedAt": "2026-12-07T10:00:00Z",
+            "models": [
+                {"slug": "models/Gemini-4-Carbon"},
+                {"slug": "google/gemini-4-carbon:latest"},
+                {
+                    "slug": "observed",
+                    "name": "Observed",
+                    "tier": "high",
+                    "capabilities": {
+                        "optionDescriptors": [
+                            {"id": "reasoningEffort", "options": [{"id": "medium"}, {"id": "medium"}, {"id": "high"}]}
+                        ]
+                    }
+                }
+            ]
+        }))?;
+        d.live = refresh;
+        Some(d)
+    }
+}
+
+#[test]
+fn single_refresh_projects_only_discovered_allowed_models() {
+    let probe = FakeProbe::default();
+    let response = handle_request(&probe, true, br#"{"provider":"codex"}"#);
+    assert_eq!(response.status, 200);
+    assert_eq!(&*probe.0.borrow(), &["codex"]);
+    let body: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(body["schema_version"], SCHEMA_VERSION);
+    let entries = body["providers"].as_array().unwrap();
+    let codex = entries.iter().find(|p| p["provider"] == "codex").unwrap();
+    assert_eq!(codex["available"], true);
+    assert_eq!(codex["source"], "live_probe");
+    assert_eq!(
+        codex["models"],
+        json!([{
+            "id": "observed",
+            "label": "Observed",
+            "tier": "high",
+            "supported_effort_levels": ["medium", "high"]
+        }])
+    );
+    assert_eq!(
+        entries[0],
+        json!({
+            "provider": "antigravity",
+            "available": false,
+            "source": "unavailable",
+            "fetched_at": null,
+            "models": []
+        })
+    );
+}
+
+#[test]
+fn all_refresh_and_cache_read() {
+    let probe = FakeProbe::default();
+    let refresh_resp = handle_request(&probe, true, b"{}");
+    assert_eq!(refresh_resp.status, 200);
+    assert_eq!(&*probe.0.borrow(), PROVIDERS);
+
+    probe.0.borrow_mut().clear();
+    let empty_refresh = handle_request(&probe, true, b"");
+    assert_eq!(empty_refresh.status, 200);
+    assert_eq!(&*probe.0.borrow(), PROVIDERS);
+
+    probe.0.borrow_mut().clear();
+    let body: Value = serde_json::from_slice(&handle_request(&probe, false, b"").body).unwrap();
+    assert!(probe.0.borrow().is_empty());
+    assert!(
+        body["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["source"] == "cached")
+    );
+}
+
+#[test]
+fn rejects_invalid_selection_before_probe() {
+    let probe = FakeProbe::default();
+    for body in [
+        "{",
+        "null",
+        "[]",
+        r#"{"provider":null}"#,
+        r#"{"provider":"other"}"#,
+        r#"{"extra":true}"#,
+    ] {
+        assert_eq!(
+            handle_request(&probe, true, body.as_bytes()).status,
+            400,
+            "{body}"
+        );
+    }
+    assert!(probe.0.borrow().is_empty());
+}
+
+#[test]
+fn disabled_or_unauthenticated_provider_never_projects_advertised_models() {
+    for record in [
+        json!({"enabled": false, "installed": true, "status": "disabled", "models": [{"slug": "static"}], "checkedAt": "2026-12-07T10:00:00Z"}),
+        json!({"enabled": true, "installed": false, "status": "ready", "models": [{"slug": "static"}], "checkedAt": "2026-12-07T10:00:00Z"}),
+        json!({"enabled": true, "installed": true, "status": "error", "models": [{"slug": "static"}], "checkedAt": "2026-12-07T10:00:00Z"}),
+        json!({"enabled": true, "installed": true, "status": "ready", "auth": {"status": "unauthenticated"}, "models": [{"slug": "static"}], "checkedAt": "2026-12-07T10:00:00Z"}),
+    ] {
+        assert!(project_t3(&record).is_none(), "{record}");
+    }
+}
+
+#[test]
+fn denylist_enforced_even_if_custom_probe_returns_forbidden_model() {
+    struct LeakyProbe;
+    impl ModelCatalogProbe for LeakyProbe {
+        fn discover(&self, provider: &str, _refresh: bool) -> Option<ProviderDiscovery> {
+            if provider != "antigravity" {
+                return None;
+            }
+            Some(ProviderDiscovery {
+                models: vec![
+                    DiscoveredModel {
+                        id: "gemini-4-carbon".to_owned(),
+                        label: "Blocked".to_owned(),
+                        supported_effort_levels: vec!["high".to_owned()],
+                        tier: Some("flagship".to_owned()),
+                    },
+                    DiscoveredModel {
+                        id: "gemini-4-neon".to_owned(),
+                        label: "Allowed".to_owned(),
+                        supported_effort_levels: vec!["medium".to_owned()],
+                        tier: Some("standard".to_owned()),
+                    },
+                ],
+                fetched_at: "2026-12-07T10:00:00Z".parse().unwrap(),
+                live: false,
+            })
+        }
+    }
+
+    let resp = handle_request(&LeakyProbe, false, b"");
+    assert_eq!(resp.status, 200);
+    let body: Value = serde_json::from_slice(&resp.body).unwrap();
+    let ag = body["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["provider"] == "antigravity")
+        .unwrap();
+    let models = ag["models"].as_array().unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0]["id"], "gemini-4-neon");
+}
+
+#[test]
+fn registry_overrides_local_defaults_without_probing_disabled_endpoints() {
+    let urls = runtime_urls(&json!({
+        "ollama":{"enabled":false},
+        "custom":{"enabled":true,"auth_mode":"local","base_url":"http://localhost:9001/v1/"},
+        "remote":{"enabled":true,"auth_mode":"subscription","base_url":"https://example.com"}
+    }));
+    assert!(!urls.contains_key("ollama"));
+    assert!(!urls.contains_key("remote"));
+    assert_eq!(urls["custom"], "http://localhost:9001/v1/models");
+}
+
+#[test]
+fn runtime_formats_preserve_tags_and_filter_denied_models() {
+    assert_eq!(
+        runtime_models(&json!({"models":[{"name":"example:7b"}]}))[0].id,
+        "example:7b"
+    );
+    assert_eq!(
+        runtime_models(&json!({"data":[{"id":"example"},{"id":"gemini-4-carbon"}]})).len(),
+        1
+    );
+}
+
+#[test]
+fn local_probe_reads_t3_and_codex_caches_from_disk() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "fw-model-catalog-test-{}-{nonce}",
+        std::process::id()
+    ));
+    let t3_caches = root.join("t3").join("caches");
+    let codex_dir = root.join("codex");
+    fs::create_dir_all(&t3_caches).unwrap();
+    fs::create_dir_all(&codex_dir).unwrap();
+
+    fs::write(
+        t3_caches.join("codex.json"),
+        serde_json::to_vec(&json!({
+            "enabled": true,
+            "installed": true,
+            "status": "ready",
+            "checkedAt": "2026-12-07T10:00:00Z",
+            "models": [{"slug": "stale-codex", "name": "Stale Codex"}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    fs::write(
+        codex_dir.join("models_cache.json"),
+        serde_json::to_vec(&json!({
+            "fetched_at": "2026-12-07T11:00:00Z",
+            "models": [
+                {
+                    "slug": "gpt-5.4",
+                    "display_name": "GPT 5.4",
+                    "visibility": "list",
+                    "tier": "flagship",
+                    "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}]
+                },
+                {
+                    "slug": "hidden-model",
+                    "display_name": "Hidden",
+                    "visibility": "hide"
+                },
+                {
+                    "slug": "gemini-4-carbon",
+                    "display_name": "Blocked",
+                    "visibility": "list"
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    fs::write(
+        t3_caches.join("codex_2.json"),
+        serde_json::to_vec(&json!({
+            "enabled": true, "installed": true, "status": "ready",
+            "checkedAt": "2026-12-07T10:00:00Z",
+            "models": [{"slug": "api-only", "name": "API model"}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        t3_caches.join("extra_instance.json"),
+        json!({
+            "instanceId":"extra_instance","enabled":true,"installed":true,"status":"ready",
+            "checkedAt":"2026-12-07T10:00:00Z","models":[{"slug":"extra-model"}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut probe = LocalProbe::new(root.join("t3"), codex_dir);
+    let resp = handle_request(&probe, false, b"");
+    probe.t3_quota = T3QuotaConfig::from_config(&json!({
+        "t3_provider_instance_ids": {"codex_api": "work-API"}
+    }))
+    .unwrap();
+    assert!(probe.discover("codex_api", false).is_none());
+    fs::rename(
+        t3_caches.join("codex_2.json"),
+        t3_caches.join("work-API.json"),
+    )
+    .unwrap();
+    assert!(probe.discover("codex_api", false).is_some());
+    probe.t3_quota = T3QuotaConfig::from_config(&json!({
+        "t3_provider_instance_ids": {"codex_api": "../caches/work-API"}
+    }))
+    .unwrap();
+    assert!(probe.discover("codex_api", false).is_none());
+    let _ = fs::remove_dir_all(&root);
+
+    assert_eq!(resp.status, 200);
+    let body: Value = serde_json::from_slice(&resp.body).unwrap();
+    let entries = body["providers"].as_array().unwrap();
+    let codex = entries.iter().find(|p| p["provider"] == "codex").unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|p| p["provider"] == "extra_instance" && p["models"][0]["id"] == "extra-model")
+    );
+    assert_eq!(codex["available"], true);
+    assert_eq!(codex["source"], "cached");
+    let api = entries
+        .iter()
+        .find(|p| p["provider"] == "codex_api")
+        .unwrap();
+    assert_eq!(api["models"][0]["id"], "api-only");
+    assert_eq!(codex["fetched_at"], "2026-12-07T11:00:00Z");
+    assert_eq!(
+        codex["models"],
+        json!([{
+            "id": "gpt-5.4",
+            "label": "GPT 5.4",
+            "supported_effort_levels": ["low", "high"],
+            "tier": "flagship"
+        }])
+    );
+    let claude = entries
+        .iter()
+        .find(|p| p["provider"] == "claudeAgent")
+        .unwrap();
+    assert_eq!(claude["available"], false);
+    assert_eq!(claude["source"], "unavailable");
+    assert_eq!(claude["models"], json!([]));
+}
+
+#[test]
+fn http_routes_enforce_methods_auth_and_body_limits() {
+    let status = json!({});
+    let providers = json!({});
+    let snap = Snapshot {
+        status: &status,
+        providers: &providers,
+    };
+    let token = BearerToken::new("test-secret-token-0123456789abcdef01").unwrap();
+
+    // Auth required when token is configured
+    let unauth = route_with_auth(
+        b"GET /v1/models/catalog HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        &snap,
+        Some(&token),
+    );
+    assert_eq!(unauth.status, 401);
+
+    // Method enforcement on /v1/models/catalog and /v1/models/refresh
+    let wrong_catalog = route_with_auth(
+        b"POST /v1/models/catalog HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n",
+        &snap,
+        None,
+    );
+    assert_eq!(wrong_catalog.status, 405);
+
+    let wrong_refresh = route_with_auth(
+        b"GET /v1/models/refresh HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        &snap,
+        None,
+    );
+    assert_eq!(wrong_refresh.status, 405);
+
+    // Oversized POST body rejected before handler
+    let oversized = format!(
+        "POST /v1/models/refresh HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n",
+        MAX_MODEL_REFRESH_BODY_BYTES + 1
+    );
+    let too_large = route_with_auth(oversized.as_bytes(), &snap, None);
+    assert_eq!(too_large.status, 413);
+
+    // Invalid selection returns 400 through HTTP router
+    let bad_body = br#"{"provider":"unknown"}"#;
+    let bad_req = format!(
+        "POST /v1/models/refresh HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{}",
+        bad_body.len(),
+        std::str::from_utf8(bad_body).unwrap()
+    );
+    let bad_resp = route_with_auth(bad_req.as_bytes(), &snap, None);
+    assert_eq!(bad_resp.status, 400);
+
+    // HEAD /v1/models/catalog succeeds with empty body
+    let head_resp = route_with_auth(
+        b"HEAD /v1/models/catalog HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer test-secret-token-0123456789abcdef01\r\n\r\n",
+        &snap,
+        Some(&token),
+    );
+    assert_eq!(head_resp.status, 200);
+    assert!(head_resp.body.is_empty());
+}
+
+#[test]
+fn model_registry_receives_only_allowed_catalog_entries() {
+    let root = crate::storage::tests::temp_root("catalog-registry");
+    let r = crate::model_registry::ModelRegistry::new(root);
+    let response = discover(&FakeProbe::default(), false, b"", Some(&r), Utc::now());
+    assert_eq!(response.status, 200);
+    let rows = r.list().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].model_id, "observed");
+    assert_eq!(rows[0].capabilities.supports_reasoning_effort, Some(true));
+}
