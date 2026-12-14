@@ -222,12 +222,6 @@
       "lineage_id": "desktop/src/components/orbit/OrbitConstellationPanel.tsx",
       "mode": "advisory"
     },
-    "desktop/src/components/pretool-settings/preToolSettingsModel.ts": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 531,
-      "lineage_id": "desktop/src/components/pretool-settings/preToolSettingsModel.ts",
-      "mode": "advisory"
-    },
     "desktop/src/components/pro-power/ProPowerPanel.tsx": {
       "advisory_until": "2027-03-31",
       "initial_lines": 607,
@@ -258,22 +252,10 @@
       "lineage_id": "desktop/src/components/provider-connect/providerConnectPanelModel.ts",
       "mode": "advisory"
     },
-    "desktop/src/components/rag-directory/RagDirectoryPanel.tsx": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 517,
-      "lineage_id": "desktop/src/components/rag-directory/RagDirectoryPanel.tsx",
-      "mode": "advisory"
-    },
     "desktop/src/components/rag-directory/ragDirectoryModel.ts": {
       "advisory_until": "2027-03-31",
       "initial_lines": 881,
       "lineage_id": "desktop/src/components/rag-directory/ragDirectoryModel.ts",
-      "mode": "advisory"
-    },
-    "desktop/src/components/rule-builder/RuleBuilderPanel.tsx": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 540,
-      "lineage_id": "desktop/src/components/rule-builder/RuleBuilderPanel.tsx",
       "mode": "advisory"
     },
     "desktop/src/components/rule-builder/ruleBuilderModel.ts": {
@@ -358,18 +340,6 @@
       "advisory_until": "2027-03-31",
       "initial_lines": 1357,
       "lineage_id": "desktop/src/daemonChatUi.test.tsx",
-      "mode": "advisory"
-    },
-    "desktop/src/prompterShell.ts": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 530,
-      "lineage_id": "desktop/src/prompterShell.ts",
-      "mode": "advisory"
-    },
-    "desktop/src/threadsWorkspaceModel.ts": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 514,
-      "lineage_id": "desktop/src/threadsWorkspaceModel.ts",
       "mode": "advisory"
     },
     "rust/crates/fw-cli/src/diagnostics.rs": {
@@ -895,12 +865,17 @@
     "desktop/src/components/layout-canvas/layout-canvas.css": "desktop/src/components/layout-canvas/layout-canvas.css",
     "desktop/src/components/live-chat/live-chat.css": "desktop/src/components/live-chat/live-chat.css",
     "desktop/src/components/orchestrator-page/OrchestratorPage.tsx": "desktop/src/components/orchestrator-page/OrchestratorPage.tsx",
+    "desktop/src/components/pretool-settings/preToolSettingsModel.ts": "desktop/src/components/pretool-settings/preToolSettingsModel.ts",
     "desktop/src/components/pro-routing/proRoutingModel.ts": "desktop/src/components/pro-routing/proRoutingModel.ts",
     "desktop/src/components/provider-connect/ProviderConnectPanel.tsx": "desktop/src/components/provider-connect/ProviderConnectPanel.tsx",
+    "desktop/src/components/rag-directory/RagDirectoryPanel.tsx": "desktop/src/components/rag-directory/RagDirectoryPanel.tsx",
     "desktop/src/components/rag-visualizer/ragVisualizerModel.ts": "desktop/src/components/rag-visualizer/ragVisualizerModel.ts",
+    "desktop/src/components/rule-builder/RuleBuilderPanel.tsx": "desktop/src/components/rule-builder/RuleBuilderPanel.tsx",
     "desktop/src/components/rule-builder/guardPreview.ts": "desktop/src/components/rule-builder/guardPreview.ts",
     "desktop/src/components/theme-studio/theme-studio.css": "desktop/src/components/theme-studio/theme-studio.css",
     "desktop/src/components/timeline/timeline.css": "desktop/src/components/timeline/timeline.css",
+    "desktop/src/prompterShell.ts": "desktop/src/prompterShell.ts",
+    "desktop/src/threadsWorkspaceModel.ts": "desktop/src/threadsWorkspaceModel.ts",
     "rust/crates/fw-daemon/src/coach_lessons.rs": "rust/crates/fw-daemon/src/coach_lessons.rs",
     "rust/crates/fw-daemon/src/dispatch_ledger.rs": "rust/crates/fw-daemon/src/dispatch_ledger.rs",
     "rust/crates/fw-daemon/src/live_routes.rs": "rust/crates/fw-daemon/src/live_routes.rs",
