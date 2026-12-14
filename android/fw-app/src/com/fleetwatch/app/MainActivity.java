@@ -127,6 +127,8 @@ public final class MainActivity extends Activity {
     private static final int REQUEST_BUBBLE_PERMISSION = 4002;
     private static final int REQUEST_STARTUP_NOTIFICATIONS = 4003;
     private static final String PREF_ASKED_POST_NOTIFICATIONS = "asked_post_notifications";
+    private static final String STATE_PENDING_FLOAT_BUBBLE = "pending_float_bubble";
+    private static final String STATE_PENDING_BUBBLE_SETTINGS = "pending_bubble_settings";
     private volatile boolean updating = false;
 
     private WebView webView;
@@ -134,6 +136,7 @@ public final class MainActivity extends Activity {
     private PermissionRequest pendingAudioPermissionRequest;
     private boolean voiceRecognitionInFlight;
     private boolean pendingFloatBubble;
+    private boolean pendingBubbleSettings;
     private View errorOverlay;
     private TextView errorTitle;
     private View progress;
@@ -200,7 +203,52 @@ public final class MainActivity extends Activity {
         setContentView(root);
         updatePictureInPictureParams();
         loadSavedUrl();
-        requestNotificationsOnFirstLaunch();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            PageBubbles.migrateLegacyPageChannelName(this);
+        }
+        if (savedInstanceState != null) {
+            pendingFloatBubble = savedInstanceState.getBoolean(STATE_PENDING_FLOAT_BUBBLE, false);
+            pendingBubbleSettings = savedInstanceState.getBoolean(STATE_PENDING_BUBBLE_SETTINGS, false);
+        }
+        if (savedInstanceState == null && isNotificationPreferencesIntent(getIntent())) {
+            handleNotificationPreferencesIntent(getIntent());
+        } else if (savedInstanceState == null && !pendingFloatBubble && !pendingBubbleSettings) {
+            requestNotificationsOnFirstLaunch();
+        }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putBoolean(STATE_PENDING_FLOAT_BUBBLE, pendingFloatBubble);
+        outState.putBoolean(STATE_PENDING_BUBBLE_SETTINGS, pendingBubbleSettings);
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (isNotificationPreferencesIntent(intent)) {
+            handleNotificationPreferencesIntent(intent);
+        }
+    }
+
+    private static boolean isNotificationPreferencesIntent(Intent intent) {
+        return intent != null
+                && (intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0
+                && intent.hasCategory(android.app.Notification.INTENT_CATEGORY_NOTIFICATION_PREFERENCES);
+    }
+
+    private void handleNotificationPreferencesIntent(Intent intent) {
+        if (intent == null) return;
+        Intent consumed = new Intent(intent);
+        consumed.removeCategory(android.app.Notification.INTENT_CATEGORY_NOTIFICATION_PREFERENCES);
+        setIntent(consumed);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            openOrRequestBubbleSettings();
+        } else {
+            showSettingsDialog();
+        }
     }
 
     /** Android 13+ starts with notifications denied; ask once so the Main Console bubble can appear. */
@@ -443,6 +491,8 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             items.add("Float as Bubble");
             actions.add(this::floatAsBubble);
+            items.add("Android Bubbles: " + PageBubbles.bubblePreferenceLabel(this));
+            actions.add(this::openOrRequestBubbleSettings);
             items.add("Message bubbles");
             actions.add(() -> configureBubbles(true));
             items.add("Auto-float on leave: " + (isAutoBubbleOnLeaveEnabled() ? "On" : "Off"));
@@ -609,7 +659,7 @@ public final class MainActivity extends Activity {
     private boolean floatAsBubble() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false;
         if (!messageBubblesEnabled(this)) {
-            setMessageBubblesEnabled(true);
+            setMessageBubblesEnabled(true, false);
         }
         if (needsNotificationPermission()) {
             pendingFloatBubble = true;
@@ -656,10 +706,17 @@ public final class MainActivity extends Activity {
     }
 
     private void setMessageBubblesEnabled(boolean enabled) {
+        setMessageBubblesEnabled(enabled, true);
+    }
+
+    private void setMessageBubblesEnabled(boolean enabled, boolean promptSettings) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return;
         getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(MessageBubbles.PREF_ENABLED, enabled).apply();
         if (!enabled) MessageBubbles.clear(this);
-        else if (!MessageBubbles.available(this)) requestBubbleAccess();
+        else if (promptSettings && (!MessageBubbles.available(this)
+                || !PageBubbles.bubblesAllAllowed(this, MessageBubbles.CHANNEL_ID))) {
+            openOrRequestBubbleSettings();
+        }
     }
 
     private boolean getPageBubblesEnabled() {
@@ -673,10 +730,17 @@ public final class MainActivity extends Activity {
         if (enabled) requestBubbleAccess();
     }
 
+    private void openOrRequestBubbleSettings() {
+        if (needsNotificationPermission()) {
+            pendingBubbleSettings = true;
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQUEST_BUBBLE_PERMISSION);
+        } else {
+            openBubbleSettings();
+        }
+    }
+
     private void requestBubbleAccess() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
-                != PackageManager.PERMISSION_GRANTED) {
+        if (needsNotificationPermission()) {
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQUEST_BUBBLE_PERMISSION);
         } else {
             openBubbleSettings();
@@ -694,7 +758,7 @@ public final class MainActivity extends Activity {
                         + " Allow all conversations to bubble in Android settings.")
                 .setNegativeButton(R.string.action_cancel, null)
                 .setPositiveButton(enabled ? "Android settings" : "Enable", (d, which) -> {
-                    if (enabled) requestBubbleAccess();
+                    if (enabled) openOrRequestBubbleSettings();
                     else setter.set(true);
                 });
         if (enabled) dialog.setNeutralButton("Disable", (d, w) -> setter.set(false));
@@ -705,7 +769,16 @@ public final class MainActivity extends Activity {
         try {
             startActivity(new Intent(Settings.ACTION_APP_NOTIFICATION_BUBBLE_SETTINGS)
                     .putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName()));
-        } catch (ActivityNotFoundException unavailable) {
+        } catch (ActivityNotFoundException | SecurityException unavailable) {
+            openAppNotificationSettings();
+        }
+    }
+
+    private void openAppNotificationSettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    .putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName()));
+        } catch (ActivityNotFoundException | SecurityException unavailable) {
             Toast.makeText(this, "Check Bubbles in Android notification settings", Toast.LENGTH_LONG).show();
         }
     }
@@ -718,21 +791,27 @@ public final class MainActivity extends Activity {
             return;
         }
         boolean startup = code == REQUEST_STARTUP_NOTIFICATIONS;
-        if ((code != REQUEST_BUBBLE_PERMISSION && !startup) || results == null || results.length == 0) return;
+        if (code != REQUEST_BUBBLE_PERMISSION && !startup) return;
         boolean floatPending = pendingFloatBubble;
+        boolean settingsPending = pendingBubbleSettings;
         pendingFloatBubble = false;
+        pendingBubbleSettings = false;
+        if (results == null || results.length == 0) return;
         if (results[0] == PackageManager.PERMISSION_GRANTED) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return;
             try {
                 PageBubbles.ensureChannel(this, MessageBubbles.CHANNEL_ID);
                 if (floatPending) floatAsBubble();
-                else if (!startup && PageBubbles.bubblesDisabled(this)) openBubbleSettings();
+                else if (settingsPending || (!startup && PageBubbles.bubblesDisabled(this))) openBubbleSettings();
             } catch (RuntimeException unavailable) {
                 // Notification policy can change while the permission dialog is open; settings stay reachable.
             }
-        } else if (!startup || floatPending) {
+        } else if (!startup || floatPending || settingsPending) {
             Toast.makeText(this, "Bubbles need notifications. You can enable them in Android settings.",
                     Toast.LENGTH_LONG).show();
+            if (settingsPending) {
+                openAppNotificationSettings();
+            }
         }
     }
 
