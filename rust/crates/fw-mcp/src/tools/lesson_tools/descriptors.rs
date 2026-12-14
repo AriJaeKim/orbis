@@ -101,7 +101,7 @@ pub fn descriptors(skill_dir: &Path, pinned_agent: Option<&str>) -> Vec<Value> {
         json!({
             "name": SEARCH_TOOL,
             "annotations": read_only_annotations(),
-            "description": "Search coach lessons by keywords: ranked results with matched keywords and typed edges (supersedes, contradicts, relates_to). Read-only; records nothing.",
+            "description": "Rank lessons by keyword and show typed edges. Specify status to search rejected, retired or rolled-back history.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,

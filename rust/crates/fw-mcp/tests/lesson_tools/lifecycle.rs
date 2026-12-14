@@ -228,6 +228,12 @@ fn lifecycle(sqlite: bool) {
                 [id, kind],
             ).unwrap(), 1);
         };
+        // Proposals are searchable for review before they become eligible for injection.
+        let search = |server: &mut McpServer, query: &str| {
+            call_tool(server, SEARCH_TOOL, json!({"query":query}))["result"]["structuredContent"]
+                ["results"].as_array().unwrap().clone()
+        };
+        assert_eq!(search(&mut proposer, "focused")[0]["id"], "L000002");
         append("L000001", "rolled_back");
         cfg.enabled = true;
         assert!(evaluate_event(&event, &cfg).is_none());
@@ -250,12 +256,69 @@ fn lifecycle(sqlite: bool) {
                 .len(),
             1
         );
+        assert_eq!(search(&mut proposer, "focused")[0]["id"], "L000002");
+        append("L000002", "retired");
+        assert_eq!(snapshot().approved_count, Some(0));
+        assert!(evaluate_event(&event, &cfg).is_none());
+        let matched = call_tool(&mut proposer, MATCH_TOOL, json!({"text":"cargo clippy"}));
+        assert_eq!(matched["result"]["structuredContent"]["matches"], json!([]));
+        assert!(search(&mut proposer, "cargo clippy").is_empty());
+        let history = call_tool(
+            &mut proposer,
+            SEARCH_TOOL,
+            json!({"query":"focused","status":"retired"}),
+        );
+        assert_eq!(
+            history["result"]["structuredContent"]["results"][0]["id"],
+            "L000002"
+        );
         assert_eq!(
             db.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))
                 .unwrap(),
             "ok"
         );
     }
+}
+
+#[test]
+fn rejected_proposal_leaves_default_search_immediately() {
+    let dir = TempDir::new("reject-search");
+    let mut config = enabled_config("on", "off", true, 20);
+    config["workflow_rules"]["coach"]["store_file"] = json!("lessons.sqlite3");
+    dir.write("config.json", &config.to_string());
+    let mut proposer = server_for(&dir, Some("N"));
+    let mut verifier = server_for(&dir, Some("TC"));
+    let proposal = call_tool(
+        &mut proposer,
+        PROPOSE_TOOL,
+        json!({
+            "claim":"Check quartzlint before opening a draft PR.", "category":"engineering",
+            "op":"annotate","node_ids":["rust-gate"],"evidence":[{"kind":"pr_sha","ref":"1481@abcdef1"}]
+        }),
+    );
+    let id = &proposal["result"]["structuredContent"]["id"];
+    assert_eq!(id, "L000001");
+    let search = |server: &mut McpServer| {
+        call_tool(server, SEARCH_TOOL, json!({"query":"quartzlint"}))["result"]["structuredContent"]
+            ["results"]
+            .clone()
+    };
+    assert_eq!(&search(&mut proposer)[0]["id"], id);
+    let rejected = call_tool(
+        &mut verifier,
+        VERIFY_TOOL,
+        json!({
+            "lesson_id":id, "verdict":{"supported":false, "generalizable":false,
+            "duplicates":[], "conflicts":[], "class":"L3", "note":"Unsupported by the fixture."}
+        }),
+    );
+    assert_eq!(
+        rejected["result"]["structuredContent"]["state"], "rejected",
+        "{rejected}"
+    );
+    assert_eq!(search(&mut proposer), json!([]));
+    let matched = call_tool(&mut proposer, MATCH_TOOL, json!({"text":"quartzlint"}));
+    assert_eq!(matched["result"]["structuredContent"]["matches"], json!([]));
 }
 
 #[test]

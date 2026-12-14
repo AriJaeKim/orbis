@@ -318,6 +318,24 @@ impl Catalog {
     }
 }
 
+/// Visit only standard shards backed by the local inventory. Custom collections
+/// have independent producers, even if they happen to use the same digest.
+pub(crate) fn prune_shards(
+    root: &Path,
+    domain: &str,
+    mut prune: impl FnMut(&Path, Option<&str>) -> Result<()>,
+) -> Result<()> {
+    let _guard = LOCK.lock().map_err(|_| UNAVAILABLE)?;
+    for entry in Catalog::load(root)?.inventory(root)? {
+        if entry.key.domain.name() == domain && entry.key.id.is_none() {
+            for path in entry.key.parts(root)? {
+                prune(&path, entry.key.project_id.as_deref())?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Map physical files to logical names without exposing paths to HTTP clients.
 pub(crate) fn shard_files(root: &Path) -> Vec<(PathBuf, String, &'static str)> {
     let mut files = Vec::new();

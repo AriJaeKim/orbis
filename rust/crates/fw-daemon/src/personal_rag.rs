@@ -158,7 +158,7 @@ pub(crate) fn valid_path(value: &str) -> bool {
 }
 
 // Component boundaries keep an exclusion for "private" from affecting "private-notes".
-fn path_key(path: &Path) -> Vec<String> {
+pub(crate) fn path_key(path: &Path) -> Vec<String> {
     path.components()
         .map(|part| {
             #[cfg(windows)]

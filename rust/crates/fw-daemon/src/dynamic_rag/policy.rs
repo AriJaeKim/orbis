@@ -368,6 +368,9 @@ pub struct RagPolicyConfig {
     pub pc_indexing_enabled: bool,
     #[serde(default = "personal_rag::default_roots")]
     pub pc_roots: Vec<String>,
+    /// Local sync tombstones. Removed private paths must never be echoed by the API.
+    #[serde(default, skip_serializing)]
+    pub withdrawn_roots: Vec<String>,
     #[serde(default)]
     pub excluded_paths: Vec<String>,
     #[serde(default)]
@@ -388,6 +391,7 @@ impl Default for RagPolicyConfig {
             custom_sources: Vec::new(),
             pc_indexing_enabled: false,
             pc_roots: personal_rag::default_roots(),
+            withdrawn_roots: Vec::new(),
             excluded_paths: Vec::new(),
             updated_at_ms: 0,
         }
@@ -416,6 +420,13 @@ impl RagPolicyConfig {
             return Err(RagPolicyError::InvalidInput("too_many_custom_sources"));
         }
         personal_rag::validate_paths(&self.pc_roots, &self.excluded_paths)?;
+        if !self
+            .withdrawn_roots
+            .iter()
+            .all(|root| personal_rag::valid_path(root))
+        {
+            return Err(RagPolicyError::InvalidInput("invalid_pc_path"));
+        }
         let mut source_ids = BTreeSet::new();
         for src in &self.custom_sources {
             src.validate()?;

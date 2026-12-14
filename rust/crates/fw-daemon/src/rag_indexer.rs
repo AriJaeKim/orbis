@@ -111,7 +111,7 @@ pub(crate) fn respond(
         let Some(path) = live
             .rag
             .as_ref()
-            .and_then(|r| r.symbol_rebuild_path())
+            .and_then(|r| r.sync_path())
             .map(Path::to_owned)
         else {
             return error(503, "symbol_index_unavailable");
@@ -189,7 +189,7 @@ pub(crate) fn respond_config(head: &Head<'_>, live: Option<&LiveServices>) -> Re
             Some(Duration::from_secs(secs))
         }
     };
-    if live.rag.as_ref().and_then(|r| r.symbol_rebuild_path()).is_none() {
+    if live.rag.as_ref().and_then(|r| r.sync_path()).is_none() {
         return error(503, "symbol_index_unavailable");
     }
     let Some(skill_dir) = live.skill_dir.as_deref() else {
@@ -674,24 +674,33 @@ fn extract(text: &str, lang: &str, limit: usize) -> rusqlite::Result<Vec<Symbol>
     Ok(out)
 }
 
+mod purge;
+
 fn sync(path: &Path, store: &RagPolicyStore, state: &SyncJob) -> Result<Progress, &'static str> {
     let deadline = Instant::now() + SYNC_TIMEOUT;
     let policy = store.load().map_err(|_| "policy_unavailable")?;
     let excluded =
         personal_rag::exclusion_keys(&policy.excluded_paths).map_err(|_| "policy_unavailable")?;
+    let withdrawn = purge::withdrawals(&policy);
     let visibility =
         file_policy::load(Some(store.state_dir())).map_err(|_| "file_policy_blocked")?;
     let mut progress = Progress::default();
     let mut entries = 0;
     let mut bytes = 0;
-    crate::rag_rebuild::write_index(path, deadline, "sync_timeout", |tx| {
+    let docs = path.with_file_name("docs.sqlite3");
+    let allowed = |p: &Path| file_policy::index_visible(p, &visibility, &excluded) && !withdrawn(p);
+    if path == docs {
+        progress.files_pruned = purge::documents(&docs, &[], &BTreeSet::new(), deadline, allowed)?;
+        return Ok(progress);
+    }
+    crate::rag_rebuild::write_index(path, deadline, "sync_timeout", true, |tx| {
         let repos = tx
             .prepare("SELECT name,root FROM repos LIMIT ?")?
             .query_map([(file_policy::MAX_REPOS + 1) as i64], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        if repos.is_empty() || repos.len() > file_policy::MAX_REPOS {
+        if repos.len() > file_policy::MAX_REPOS {
             return Err(rusqlite::Error::InvalidQuery);
         }
         let edges: bool = tx.query_row(
@@ -702,6 +711,7 @@ fn sync(path: &Path, store: &RagPolicyStore, state: &SyncJob) -> Result<Progress
         if edges {
             tx.execute_batch("CREATE INDEX IF NOT EXISTS edges_source ON edges(repo,caller_file)")?;
         }
+        let vectors = purge::capture(tx, "symbols", "repo")?;
         let mut insert_file = tx.prepare(
             "INSERT INTO files(repo,file,language,sha,mtime_ns,size,is_test) VALUES(?,?,?,?,?,?,?)",
         )?;
@@ -713,21 +723,20 @@ fn sync(path: &Path, store: &RagPolicyStore, state: &SyncJob) -> Result<Progress
             "INSERT INTO symbols_fts(rowid,name,signature,doc_summary,path)
              SELECT id,name_words,signature,doc_summary,file FROM symbols WHERE repo=? AND file=?",
         )?;
-        for (repo, root) in repos {
-            if !personal_rag::valid_path(&root) {
+        for (repo, root) in &repos {
+            if !personal_rag::valid_path(root) {
                 return Err(rusqlite::Error::InvalidPath(root.into()));
             }
-            let root = Path::new(&root);
+            let root = Path::new(root);
             let mut old = tx
                 .prepare("SELECT file,sha FROM files WHERE repo=? LIMIT 100001")?
-                .query_map([&repo], |r| {
+                .query_map([repo], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
                 })?
                 .collect::<rusqlite::Result<HashMap<_, _>>>()?;
             if old.len() > MAX_ENTRIES {
                 return Err(rusqlite::Error::InvalidQuery);
             }
-            let allowed = |p: &Path| file_policy::index_visible(p, &visibility, &excluded);
             let mut dirs = Vec::new();
             if allowed(root) && storage::verify_dir_no_reparse(root).is_ok() {
                 dirs.push(root.to_owned());
@@ -787,7 +796,7 @@ fn sync(path: &Path, store: &RagPolicyStore, state: &SyncJob) -> Result<Progress
                         continue;
                     }
                     if old.remove(&file).is_some() {
-                        remove(tx, &repo, &file, edges)?;
+                        remove(tx, repo, &file, edges)?;
                     }
                     let symbols = extract(text, lang, MAX_SYMBOLS - progress.symbols_indexed)?;
                     let test = file.split('/').any(|part| {
@@ -831,17 +840,30 @@ fn sync(path: &Path, store: &RagPolicyStore, state: &SyncJob) -> Result<Progress
             }
             // Only prune after successfully enumerating this entire repository.
             for file in old.keys() {
-                if language(Path::new(file)).is_some() {
-                    remove(tx, &repo, file, edges)?;
+                let target = root.join(file);
+                if language(Path::new(file)).is_some()
+                    || !allowed(&target)
+                    || (Path::new(file).components().all(|c| matches!(c, std::path::Component::Normal(_)))
+                        && storage::verify_parent_no_reparse(&target).is_ok()
+                        && !storage::regular_exists_no_follow(&target).map_err(io_error)?)
+                {
+                    remove(tx, repo, file, edges)?;
                     progress.files_pruned += 1;
                 }
             }
         }
+        let (pruned, removed) = purge::unregistered(tx, edges)?;
+        progress.files_pruned += pruned;
         let current = store.load().map_err(|_| rusqlite::Error::InvalidQuery)?;
         let rules = file_policy::load(Some(store.state_dir())).map_err(io_error)?;
-        if current.excluded_paths != policy.excluded_paths || json!(rules) != json!(visibility) {
+        if current != policy || json!(rules) != json!(visibility) {
             return Err(rusqlite::Error::InvalidQuery);
         }
+        if vectors && (progress.files_pruned > 0 || progress.files_updated > 0) {
+            purge::prune_vectors(tx, path, deadline, true)?;
+        }
+        progress.files_pruned += purge::documents(&docs, &repos, &removed, deadline, allowed)
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
         Ok(progress)
     })
 }
@@ -891,6 +913,9 @@ impl Drop for Fixture {
 
 #[cfg(test)]
 mod retrieval;
+
+#[cfg(test)]
+mod withdrawal;
 
 #[cfg(test)]
 mod tests {

@@ -307,7 +307,11 @@ pub(super) fn handle_search(
     let mut ranked: Vec<(f64, String, Vec<String>)> = Vec::new();
     if !words.is_empty() {
         for (lid, lesson) in &store.lessons {
-            if status.is_some_and(|st| lesson.state != st) {
+            // Terminal lessons remain available for explicit audit queries only.
+            if match status {
+                Some(st) => lesson.state != st,
+                None => matches!(lesson.state.as_str(), "rejected" | "retired" | "rolled_back"),
+            } {
                 continue;
             }
             if category.is_some_and(|cat| lesson.category != cat) {
