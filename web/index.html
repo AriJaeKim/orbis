@@ -72613,8 +72613,8 @@ function fwRecentWork(host, work) {
       if (skip || String(t.source || "").toLowerCase() === "t3") continue;
       const merged = [], msgSeen = new Set();
       const cached = typeof localThreadsCache !== "undefined" && localThreadsCache?.get(tid);
-      for (const m of [...asstMsgs(cached), ...asstMsgs(t.messages)]) {
-        const mk = String(m.content || m.text || "").trim().slice(0, 160);
+      for (const m of [...asstMsgs(t.messages), ...asstMsgs(cached)]) {
+        const mk = String(m.content || m.text || "").trim();
         if (!msgSeen.has(mk)) { msgSeen.add(mk); merged.push(m); }
       }
       const baseIdx = Math.max(0, merged.length - NATIVE_OUTPUTS_PER_THREAD);
