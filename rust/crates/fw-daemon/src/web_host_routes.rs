@@ -6799,14 +6799,10 @@ fn respond_api_prompt_inner(
             return error(409, "recovery_superseded");
         }
         req.history = Some(recent_thread_history(&thread));
-        // Project feeds carry a role and a placeholder model. Use the selected
-        // project target, subject to the normal prompt validation below.
-        if thread.role.as_deref() != Some(crate::threads::PROJECT_FEED_ROLE) {
-            if config.is_some_and(|cfg| cfg.scheduled_turn)
-                && schedule_runner::check_provider(snap.status, snap.providers, &thread.provider, now).is_err()
-            {
-                return error(503, "scheduled_thread_provider_unavailable");
-            }
+        // Only the private scheduler and project feeds supply their own routing.
+        if !config.is_some_and(|cfg| cfg.scheduled_turn)
+            && thread.role.as_deref() != Some(crate::threads::PROJECT_FEED_ROLE)
+        {
             req.provider = Some(thread.provider);
             req.model = Some(thread.model);
         }
@@ -7154,7 +7150,11 @@ fn respond_api_prompt_inner(
             (id.to_owned(), requested_model.clone())
         }
     };
-
+    if config.is_some_and(|cfg| cfg.scheduled_turn)
+        && schedule_runner::check_provider(snap.status, snap.providers, &provider, now).is_err()
+    {
+        return error(503, "scheduled_thread_provider_unavailable");
+    }
     if let Some(ref model) = resolved_model
         && is_forbidden_model(model)
     {

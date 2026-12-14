@@ -169,11 +169,28 @@ impl CompletionSink for Completions {
 
 fn failure(response: Response) -> String {
     let body = serde_json::from_slice::<Value>(&response.body).unwrap_or_default();
-    format!(
+    let error = &body["error"];
+    let code = error["code"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("request failed");
+    let mut summary = format!(
         "schedule dispatch HTTP {}: {}",
         response.status,
-        body["error"]["code"].as_str().unwrap_or("request failed")
-    )
+        secrets::redact_string(code)
+    );
+    if let Some(message) = error["message"].as_str().map(str::trim)
+        && !message.is_empty()
+        && message != code
+    {
+        summary.push_str(" — ");
+        summary.push_str(&secrets::redact_string(message));
+    }
+    let single_line = summary.replace(char::is_control, " ");
+    crate::subprocess_runner::truncate_utf8_str(&single_line, crate::schedules::MAX_OUTCOME_LEN)
+        .trim_end()
+        .to_owned()
 }
 
 impl LoopbackServer {
@@ -244,6 +261,7 @@ impl ScheduleRoutes {
                 let _slot = try_acquire_slot(&self.slots, MAX_CONCURRENT_WEB_PROMPTS)
                     .ok_or(crate::schedules::CONSOLE_BUSY)?;
                 let body = json!({"thread_id":thread,"prompt":prompt,"record_in_thread":true,
+                    "provider":req.provider,"model":req.model,
                     "prompt_id":id,"rag_auto_inject":true,"ad_hoc":false,"effort":req.effort});
                 let response = crate::web_host_routes::respond_api_prompt_with_stores(
                     None,
@@ -340,6 +358,27 @@ impl ScheduleRoutes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn schedule_failure_preserves_safe_detail_and_bounds_the_outcome() {
+        let fail = |error: Value| failure(json_response(502, &json!({"error":error})));
+        let code = "prompt_backend_error";
+        let prefix = "schedule dispatch HTTP 502: prompt_backend_error";
+        assert_eq!(
+            fail(json!({"code":code,"message":" CLI unavailable "})),
+            format!("{prefix} — CLI unavailable")
+        );
+        for message in [Value::Null, json!(" "), json!(code)] {
+            assert_eq!(fail(json!({"code":code,"message":message})), prefix);
+        }
+        assert_eq!(fail(json!({})), "schedule dispatch HTTP 502: request failed");
+        let secret = "1234567890abcdef1234567890abcdef";
+        assert!(!fail(json!({"code":code,"message":format!("Bearer {secret}")})).contains(secret));
+        let long = fail(json!({"code":code,"message":"a\n界".repeat(128)}));
+        assert!(long.starts_with(&format!("{prefix} — a 界")));
+        assert!(long.len() <= crate::schedules::MAX_OUTCOME_LEN);
+        assert!(!long.contains(char::is_control));
+    }
+
     #[test]
     fn schedule_delegate_routes_captured_reply_beyond_event_summary() {
         let subscriptions = Completions::default();

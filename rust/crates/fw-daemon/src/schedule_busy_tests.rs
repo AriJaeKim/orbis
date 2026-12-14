@@ -1,4 +1,66 @@
     #[test]
+    fn schedule_console_uses_schedule_target_and_checks_its_hold() {
+        struct EchoTarget;
+        impl PromptExecutor for EchoTarget {
+            fn execute(&self, req: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
+                let model = req.model.clone().unwrap_or_default();
+                Ok(PromptExecutionOutput {
+                    reply: format!("{}:{model}", req.provider),
+                    provider: req.provider.clone(),
+                    model,
+                    latency_ms: None,
+                })
+            }
+        }
+        let (dir, svc, _) = session_harness();
+        let svc = Arc::new(svc);
+        assert_eq!(svc.get_thread("main-console").unwrap().provider, "bonsai");
+        let server = LoopbackServer::bind(0, Some(bearer())).unwrap()
+            .with_prompt_executor(Arc::new(EchoTarget));
+        let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let state = held.clone();
+        let dispatcher = PromptExecutorScheduleDispatcher::new(Arc::new(EchoTarget))
+            .with_cloud_fallback_snapshot(Arc::new(move || {
+                let provider = if state.load(Ordering::Acquire) { "codex" } else { "bonsai" };
+                Some((json!({"provider_pacing_modes":{(provider):"hold"}}), json!({})))
+            }));
+        server.attach_schedule_routes(&dispatcher.routes, svc.clone(), None);
+        let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
+        let service = access.service().unwrap();
+        let mut input: Value = serde_json::from_slice(&hourly_schedule("target")).unwrap();
+        input["provider"] = json!("codex");
+        input["model"] = json!("gpt-6.2-sol");
+        let row = create_schedule(&access, input.to_string().as_bytes());
+        let id = row["id"].as_str().unwrap();
+        let now = at(NOW).timestamp_millis();
+        service.request_run(id, now).unwrap();
+        assert_eq!(service.tick(now).succeeded, 1);
+        let thread = svc.get_thread("main-console").unwrap();
+        assert_eq!(thread.messages[1].content, "codex:gpt-6.2-sol");
+        assert_eq!(thread.provider, "bonsai");
+        held.store(true, Ordering::Release);
+        service.request_run(id, now + 1).unwrap();
+        assert_eq!(service.tick(now + 1).failed, 1);
+        assert_eq!(svc.get_thread("main-console").unwrap().messages.len(), 2);
+
+        // The same explicit target on an interactive request stays bound to the thread.
+        let web = WebHostConfig::default()
+            .with_prompt_threads(svc.thread_store())
+            .with_prompt_executor(Arc::new(EchoTarget));
+        let response = crate::web_host_routes::respond_api_prompt_with_stores(
+            None,
+            br#"{"prompt":"ping","thread_id":"main-console","record_in_thread":true,"provider":"codex","model":"gpt-6.2-sol"}"#,
+            &Snapshot { status: &json!({}), providers: &json!({}) },
+            Some(&web),
+            None,
+            None,
+            at(NOW),
+        );
+        assert_eq!(response.status, 200);
+        assert_eq!(body(&response)["reply"], format!("bonsai:{}", thread.model));
+    }
+
+    #[test]
     fn schedule_busy_console_releases_claim_then_posts_once_with_private_executor() {
         let (dir, svc, _) = session_harness();
         let svc = Arc::new(svc);
@@ -6,9 +68,7 @@
         let server = LoopbackServer::bind(0, Some(bearer())).unwrap();
         let web = WebHostConfig::default().with_prompt_executor(reply.clone());
         let dispatcher = PromptExecutorScheduleDispatcher::new(reply)
-            .with_cloud_fallback_snapshot(Arc::new(|| {
-                Some((json!({"provider_pacing_modes":{"codex":"hold"}}), json!({})))
-            }));
+            .with_cloud_fallback_snapshot(Arc::new(schedule_snapshot));
         server.attach_schedule_routes(&dispatcher.routes, svc.clone(), Some(web.clone()));
         let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
         let service = access.service().unwrap();
@@ -58,7 +118,7 @@
         let server = LoopbackServer::bind(0, Some(bearer())).unwrap();
         let web = WebHostConfig::default().with_prompt_executor(reply.clone());
         let dispatcher = PromptExecutorScheduleDispatcher::new(reply)
-            .with_cloud_fallback_snapshot(Arc::new(|| Some((json!({}), json!({})))));
+            .with_cloud_fallback_snapshot(Arc::new(schedule_snapshot));
         server.attach_schedule_routes(&dispatcher.routes, svc.clone(), Some(web.clone()));
         let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
         let service = access.service().unwrap();
@@ -90,7 +150,7 @@
         let server = LoopbackServer::bind(0, Some(bearer())).unwrap();
         let web = WebHostConfig::default().with_prompt_executor(reply.clone());
         let dispatcher = PromptExecutorScheduleDispatcher::new(reply)
-            .with_cloud_fallback_snapshot(Arc::new(|| Some((json!({}), json!({})))));
+            .with_cloud_fallback_snapshot(Arc::new(schedule_snapshot));
         server.attach_schedule_routes(&dispatcher.routes, Arc::new(svc), Some(web.clone()));
         let access = ScheduleAccess::open_with_limits(
             &dir,

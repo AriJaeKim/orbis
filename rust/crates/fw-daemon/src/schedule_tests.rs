@@ -85,7 +85,7 @@ mod schedule_routes {
             .unwrap()
             .with_prompt_executor(reply.clone());
         let dispatcher = PromptExecutorScheduleDispatcher::new(reply)
-            .with_cloud_fallback_snapshot(Arc::new(|| Some((json!({}), json!({})))));
+            .with_cloud_fallback_snapshot(Arc::new(schedule_snapshot));
         server.attach_schedule_routes(&dispatcher.routes, svc.clone(), None);
         let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
         let service = access.service().unwrap();
@@ -112,12 +112,14 @@ mod schedule_routes {
                 );
             }
             service.request_run(id, 1).unwrap();
-            assert_eq!(service.drain_pending(1).succeeded, 1);
+            let report = service.drain_pending(1);
+            assert_eq!(report.succeeded, 1, "{target}: {report:?} {:?}",
+                service.store().get(id).unwrap().unwrap().last_outcome);
         }
         assert_eq!(svc.get_thread("main-console").unwrap().messages.len(), 6);
     }
 
-    fn delegate_snapshot() -> Option<(Value, Value)> {
+    fn schedule_snapshot() -> Option<(Value, Value)> {
         let mut status = dispatch_status(15.0, 20.0, 10.0);
         let now = json!(Utc::now().to_rfc3339());
         status["snapshot_at"] = now.clone();
@@ -154,7 +156,7 @@ mod schedule_routes {
                 .with_auto_policy(AutoPolicyStore::new(&dir));
             let dispatcher = PromptExecutorScheduleDispatcher::new(Arc::new(Reply("unused".into())))
                 .with_toggle_store(toggles)
-                .with_cloud_fallback_snapshot(Arc::new(delegate_snapshot));
+                .with_cloud_fallback_snapshot(Arc::new(schedule_snapshot));
             server.attach_schedule_routes(&dispatcher.routes, Arc::new(svc), None);
             let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
             let service = access.service().unwrap();
@@ -201,7 +203,7 @@ mod schedule_routes {
             .with_auto_policy(AutoPolicyStore::new(&dir));
         let dispatcher = PromptExecutorScheduleDispatcher::new(reply)
             .with_toggle_store(toggles)
-            .with_cloud_fallback_snapshot(Arc::new(delegate_snapshot));
+            .with_cloud_fallback_snapshot(Arc::new(schedule_snapshot));
         server.attach_schedule_routes(&dispatcher.routes, Arc::new(svc), None);
         let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
         let service = access.service().unwrap();
@@ -468,7 +470,7 @@ mod schedule_routes {
             .with_prompt_executor(reply.clone());
         let open = || {
             let dispatcher = PromptExecutorScheduleDispatcher::new(reply.clone())
-                .with_cloud_fallback_snapshot(Arc::new(|| Some((json!({}), json!({})))));
+                .with_cloud_fallback_snapshot(Arc::new(schedule_snapshot));
             server.attach_schedule_routes(&dispatcher.routes, svc.clone(), None);
             ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher))
         };
