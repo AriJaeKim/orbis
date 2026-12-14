@@ -916,6 +916,9 @@ enum Resource<'a> {
     WorktreeDiff(&'a str),
     Reviews,
     Review(&'a str),
+    Backlog,
+    BacklogClose,
+    BacklogSummary,
     FeatureRequests,
     FeatureRequest(&'a str),
     ModelRegistry,
@@ -1239,10 +1242,11 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         "/v1/verify" => Some(Resource::Verify),
         "/v1/reviews" => Some(Resource::Reviews),
         "/v1/worktrees" => Some(Resource::Worktrees),
-        "/v1/feature-requests"
-        | "/api/feature-requests"
-        | "/v1/backlog"
-        | "/api/backlog" => Some(Resource::FeatureRequests),
+        "/v1/feature-requests" | "/api/feature-requests" => Some(Resource::FeatureRequests),
+        "/api/backlog" | "/v1/backlog" => Some(Resource::Backlog),
+        "/v1/backlog/status-summary" => Some(Resource::BacklogSummary),
+        _ if path.strip_prefix("/v1/backlog/").and_then(|s| s.strip_suffix("/close"))
+            .is_some_and(|id| !id.is_empty() && !id.contains('/')) => Some(Resource::BacklogClose),
         _ => {
             if let Some(name) = path.strip_prefix(crate::mcp_manager::SERVER_PREFIX) {
                 return Some(Resource::McpServer(name));
@@ -1319,8 +1323,6 @@ fn resource(path: &str) -> Option<Resource<'_>> {
             if let Some(id) = path
                 .strip_prefix("/v1/feature-requests/")
                 .or_else(|| path.strip_prefix("/api/feature-requests/"))
-                .or_else(|| path.strip_prefix("/v1/backlog/"))
-                .or_else(|| path.strip_prefix("/api/backlog/"))
             {
                 return (!id.is_empty() && !id.contains('/'))
                     .then_some(Resource::FeatureRequest(id));
@@ -1494,7 +1496,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::UpdaterStatus
         | Resource::SecretsPending
         | Resource::Devices
-        | Resource::PreviewStatus => ALLOW,
+        | Resource::BacklogSummary | Resource::PreviewStatus => ALLOW,
         Resource::Threads
         | Resource::Delegates
         | Resource::RagThreadsSearch
@@ -1504,7 +1506,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::RagRebuild
         | Resource::RagSync
         | Resource::Worktrees => "GET, HEAD, POST",
-        Resource::FeatureRequests => "GET, HEAD, POST",
+        Resource::Backlog | Resource::FeatureRequests => "GET, HEAD, POST",
         Resource::AdHocThreads => "GET, HEAD, POST",
         Resource::Thread(_) => "GET, HEAD, PATCH, DELETE",
         Resource::AdHocThread(_) => "GET, HEAD, DELETE",
@@ -1541,7 +1543,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::FileCheck
         | Resource::CodexApiSettings
         | Resource::ProviderPacingMode
-        | Resource::RagSyncConfig => "POST",
+        | Resource::BacklogClose | Resource::RagSyncConfig => "POST",
         Resource::RagPolicy => "GET, HEAD, PUT, POST",
         Resource::ContextPolicy | Resource::AutoPolicy | Resource::Grants => {
             "GET, HEAD, PUT"
@@ -1673,7 +1675,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::UpdaterStatus
         | Resource::SecretsPending
         | Resource::Devices
-        | Resource::PreviewStatus => matches!(method, "GET" | "HEAD"),
+        | Resource::BacklogSummary | Resource::PreviewStatus => matches!(method, "GET" | "HEAD"),
         Resource::Threads
         | Resource::Delegates
         | Resource::RagThreadsSearch
@@ -1685,7 +1687,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::Worktrees => {
             matches!(method, "GET" | "HEAD" | "POST")
         }
-        Resource::FeatureRequests => matches!(method, "GET" | "HEAD" | "POST"),
+        Resource::Backlog | Resource::FeatureRequests => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::AdHocThreads => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::Thread(_) => matches!(method, "GET" | "HEAD" | "PATCH" | "DELETE"),
         Resource::AdHocThread(_) => matches!(method, "GET" | "HEAD" | "DELETE"),
@@ -1720,7 +1722,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::FileCheck
         | Resource::CodexApiSettings
         | Resource::ProviderPacingMode
-        | Resource::RagSyncConfig => {
+        | Resource::BacklogClose | Resource::RagSyncConfig => {
             method == "POST"
         }
         Resource::RagPolicy => matches!(method, "GET" | "HEAD" | "PUT" | "POST"),
@@ -1875,7 +1877,7 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
         Resource::DiagnosticsExport => {
             crate::export_import_routes::MAX_DIAGNOSTICS_EXPORT_BODY_BYTES
         }
-        Resource::FeatureRequests | Resource::FeatureRequest(_) => MAX_FEATURE_REQUEST_BODY_BYTES,
+        Resource::Backlog | Resource::BacklogClose | Resource::FeatureRequests | Resource::FeatureRequest(_) => MAX_FEATURE_REQUEST_BODY_BYTES,
         Resource::CodexApiSettings => crate::codex_api::MAX_BODY_BYTES,
         Resource::Packs | Resource::Pack(_) | Resource::PackExport(_) => crate::packs::MAX_BODY_BYTES,
         Resource::ReviewProcess(_) => crate::review_process_routes::MAX_BODY_BYTES,
@@ -2452,7 +2454,7 @@ fn representation(
         | Resource::WorktreeDiff(_)
         | Resource::Reviews
         | Resource::Review(_)
-        | Resource::FeatureRequests
+        | Resource::Backlog | Resource::BacklogSummary | Resource::BacklogClose | Resource::FeatureRequests
         | Resource::FeatureRequest(_)
         | Resource::ModelRefresh
         | Resource::DispatchEvaluate
@@ -2979,7 +2981,7 @@ fn preflight_head<'a>(
                 | Resource::ColabClearLock
                 | Resource::ColabSettings
                 | Resource::RegressionSummary
-                | Resource::FeatureRequests
+                | Resource::Backlog | Resource::BacklogSummary | Resource::BacklogClose | Resource::FeatureRequests
                 | Resource::FeatureRequest(_)
                 | Resource::Projects
                 | Resource::Project(_)
@@ -6118,6 +6120,9 @@ fn respond_preflighted(
         let drift = provider_eval.map(ProviderEvalStore::drift);
         return crate::model_drift::routes::respond(route, head, drift, now);
     }
+    if matches!(res, Resource::Backlog | Resource::BacklogSummary | Resource::BacklogClose) {
+        return crate::backlog::respond(head, feature_requests);
+    }
     if matches!(
         res,
         Resource::FeatureRequests | Resource::FeatureRequest(_)
@@ -7888,6 +7893,7 @@ impl Drop for LoopbackServer {
 
 #[cfg(test)]
 mod tests {
+    include!("backlog/http_tests.rs");
     use std::net::TcpStream;
     use super::*;
 
