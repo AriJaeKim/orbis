@@ -212,6 +212,38 @@ pub(in crate::worktrees) fn remove_worktree_locked(
 }
 
 pub(in crate::worktrees) const QUARANTINE_PREFIX: &str = ".orbis-gc-deleting-";
+
+/// Process-wide set of quarantine directories currently being deleted by a live owner.
+fn in_flight() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
+    static SET: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(Default::default)
+}
+
+/// RAII registration of one quarantine path. Whoever holds it owns the deletion; a concurrent
+/// manual removal or cleanup pass must skip the path instead of racing its file handles.
+#[derive(Debug)]
+pub(in crate::worktrees) struct QuarantineGuard(PathBuf);
+impl QuarantineGuard {
+    /// `None` when another owner already registered this path.
+    pub(in crate::worktrees) fn acquire(path: &Path) -> Option<Self> {
+        // Normalize the parent so `root` spellings (verbatim prefix, 8.3, links) share one key.
+        let key = match (path.parent().map(fs::canonicalize), path.file_name()) {
+            (Some(Ok(parent)), Some(name)) => parent.join(name),
+            _ => path.to_path_buf(),
+        };
+        let mut set = in_flight().lock().unwrap_or_else(|e| e.into_inner());
+        set.insert(key.clone()).then(|| Self(key))
+    }
+}
+impl Drop for QuarantineGuard {
+    fn drop(&mut self) {
+        in_flight()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
 /// Orphans may only be unlinked empty. Never recurse through an untrusted name.
 pub(in crate::worktrees) fn quarantine(
     root: &Path,
@@ -256,6 +288,10 @@ pub(in crate::worktrees) fn quarantine(
         #[cfg(not(unix))]
         return Ok(fs::remove_dir(target)?);
     }
+    // Register before the rename so a concurrent cleanup pass never resumes this directory;
+    // the guard lives through `finish`.
+    let _guard = QuarantineGuard::acquire(&hidden)
+        .ok_or_else(|| WorktreeError::Conflict("quarantine in flight".into()))?;
     fs::rename(target, &hidden)?;
     verify_dir_no_reparse(&hidden)?;
     let after = fs::symlink_metadata(&hidden)?;
@@ -276,9 +312,15 @@ pub(in crate::worktrees) fn quarantine(
 pub(in crate::worktrees) fn resume_quarantine(root: &Path, id: &str) -> Result<(), WorktreeError> {
     let hidden = root.join(id);
     verify_direct_child(root, &hidden, id)?;
+    // Another live owner (manual removal or a concurrent resume) is mid-delete: skip cleanly.
+    let Some(_guard) = QuarantineGuard::acquire(&hidden) else {
+        return Ok(());
+    };
     #[cfg(windows)]
     let _root_pin = pin_directory(root)?;
     verify_dir_no_reparse(&hidden)?;
+    // Note: `before` is read once, after the guard, and `finish` re-verifies every entry it
+    // touches; a quarantined directory is already unregistered, so no idle/registry re-checks.
     let before = fs::symlink_metadata(&hidden)?;
     finish(root, hidden, &before)
 }

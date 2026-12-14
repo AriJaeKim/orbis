@@ -248,3 +248,27 @@ fn resumes_interrupted_quarantine() {
     assert!(!hidden.exists());
     assert!(active.exists());
 }
+
+#[test]
+fn in_flight_quarantine_is_skipped_until_guard_drops() {
+    let (f, svc, active) = fixture();
+    let hidden = f.worktree_root.join(".orbis-gc-deleting-in-flight");
+    fs::create_dir_all(hidden.join("nested")).unwrap();
+    fs::write(hidden.join("nested/file"), "partial").unwrap();
+    let prune = || {
+        svc.prune(Request {
+            dry_run: false,
+            min_idle_secs: Some(60),
+        })
+        .unwrap()
+    };
+    let guard = QuarantineGuard::acquire(&hidden).expect("first owner");
+    assert!(QuarantineGuard::acquire(&hidden).is_none());
+    let held = prune();
+    assert_eq!(held.skipped_unknown, 0);
+    assert!(hidden.join("nested/file").exists());
+    drop(guard);
+    prune();
+    assert!(!hidden.exists());
+    assert!(active.exists());
+}
