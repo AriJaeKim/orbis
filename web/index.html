@@ -51012,14 +51012,22 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const tag = card.querySelector(".fws-tag");
     if (!list || !tag) return;
     const items = st && Array.isArray(st.items) ? st.items : (st && Array.isArray(st.schedules) ? st.schedules : null);
-    const sig = items ? JSON.stringify(items) : "none";
+    const sched = st && typeof st.scheduler === "object" ? st.scheduler : null;
+    const idle = !!(sched && sched.executes === false);
+    const sig = items ? JSON.stringify([items, sched]) : "none";
     if (!force && sig === FWS.sig && list.childElementCount) return; // keep buttons stable between identical ticks
     FWS.sig = sig;
     list.replaceChildren();
     if (!items) { tag.textContent = "unavailable"; tag.className = "tag mono fws-tag"; list.appendChild(el("div", "section-sub", "FW schedule store unavailable.")); return; }
     const on = items.filter((i) => fwsEnabled(i)).length;
-    tag.textContent = on + "/" + items.length + " active";
-    tag.className = "tag mono fws-tag " + (on ? "ok" : "");
+    tag.textContent = on + "/" + items.length
+      + (idle ? " enabled · not running" : " active");
+    tag.className = "tag mono fws-tag " + (idle ? "amber" : on ? "ok" : "");
+    if (idle) {
+      const mode = String(sched.mode || "inactive").replace(/_/g, " ");
+      list.appendChild(el("div", "section-sub",
+        "Saved but NOT running: scheduler is " + mode + ". " + String(sched.reason || "")));
+    }
     if (!items.length) { list.appendChild(el("div", "section-sub", "No FW schedules yet. Tap “+ New Schedule” to add a recurring prompt.")); return; }
     const isCoreLoop = (s) => {
       const n = String(s.name || "").toLowerCase();
@@ -51030,7 +51038,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const isOn = fwsEnabled(s);
       const nextIso = fwsIsoFrom(s.next_run_at, s.next_run_at_ms);
       const running = s.running || s.last_run_status === "running";
-      const stv = running ? ["amber", "RUNNING"] : !isOn ? ["", "PAUSED"] : s.last_run_status === "failed" ? ["bad", "FAILED"] : ["ok", "ACTIVE"];
+      let stv = ["ok", "ACTIVE"];
+      if (running) stv = ["amber", "RUNNING"];
+      else if (!isOn) stv = ["", "PAUSED"];
+      else if (idle) stv = ["amber", "NOT RUNNING"];
+      else if (s.last_run_status === "failed") stv = ["bad", "FAILED"];
       const row = el("div", "list-row fws-compact-row");
       row.dataset.id = s.id;
       row.setAttribute("role", "button");
@@ -81638,7 +81650,16 @@ function openServerOrigin(raw) {
         store.custom[loopId].pending_sync = false;
         writeLoopOverrides(store);
       }
-      setBothLoopBanners("Saved to daemon · \"" + label + "\" " + (nextEnabled ? "active" : "paused") + ".", "is-ok");
+      const dres = res.data && typeof res.data === "object" ? res.data : {};
+      if (dres.scheduler && typeof dres.scheduler === "object") loopsScheduler = dres.scheduler;
+      const eff = [updatedFromDaemon, dres].find((o) => o && typeof o.effective_active === "boolean");
+      const idle = nextEnabled && ((eff && eff.effective_active === false) || loopsNotRunning());
+      const saved = "Saved to daemon · \"" + label + "\" ";
+      if (idle) {
+        const sc = loopsScheduler || {};
+        const why = String((eff && eff.inactive_reason) || sc.reason || sc.mode || "inactive");
+        setBothLoopBanners(saved + "enabled but NOT running (" + why.replace(/_/g, " ") + ").", "is-warn");
+      } else setBothLoopBanners(saved + (nextEnabled ? "active" : "paused") + ".", "is-ok");
       toast("Saved to daemon: " + label);
       renderAllLoops();
       return;
@@ -82202,7 +82223,8 @@ function openServerOrigin(raw) {
 
     const allItems = impItems.concat(autoItems);
     const total = allItems.length;
-    const activeCount = allItems.filter((x) => x.enabled === true && x.runs !== false).length;
+    const activeCount = loopsNotRunning() ? 0
+      : allItems.filter((x) => x.enabled === true && x.runs !== false).length;
     const hasLocalState = allItems.some((x) => x.enabled !== null);
     const idleSched = loopsBackendAvailable && loopsNotRunning();
     const badgeTxt = ((loopsBackendAvailable || hasLocalState) ? (activeCount + "/" + total + " active") : (total + " editable"))
