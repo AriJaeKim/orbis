@@ -68,6 +68,21 @@ pub(crate) fn scrub_colab_text(text: &str) -> String {
             redact_string(word)
         };
         if redact_next == 0 {
+            // `Authorization:Bearer tok` / `Authorization=Basic tok` (no space): the scheme is glued to the
+            // header name, so the credential is the next word.
+            let glued_scheme = word
+                .split_once([':', '='])
+                .filter(|(name, _)| {
+                    matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "authorization" | "proxy-authorization"
+                    )
+                })
+                .map(|(_, value)| value.to_ascii_lowercase())
+                .is_some_and(|value| matches!(value.as_str(), "bearer" | "basic"));
+            if glued_scheme {
+                redact_next = 1;
+            }
             match bare {
                 "authorization" | "proxy-authorization" => redact_next = 2,
                 "bearer" | "basic" => redact_next = 1,
@@ -108,6 +123,18 @@ mod tests {
         let out = scrub_colab_text("denied: Bearer abcDEF123 afterwards");
         assert!(!out.contains("abcDEF123"), "{out}");
         assert!(out.ends_with("afterwards"), "{out}");
+    }
+
+    #[test]
+    fn scrub_redacts_authorization_scheme_glued_to_header_name() {
+        let out = scrub_colab_text("failed Authorization:Bearer abc123 afterwards");
+        assert!(!out.contains("abc123"), "{out}");
+        assert!(out.ends_with("afterwards"), "{out}");
+        let out = scrub_colab_text("Authorization:Basic dXNlcjpwYXNz afterwards");
+        assert!(!out.contains("dXNlcjpwYXNz"), "{out}");
+        assert!(out.ends_with("afterwards"), "{out}");
+        let out = scrub_colab_text("proxy-authorization:bearer abc123 afterwards");
+        assert!(!out.contains("abc123"), "{out}");
     }
 
     #[test]

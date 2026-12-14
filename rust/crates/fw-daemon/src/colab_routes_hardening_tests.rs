@@ -173,8 +173,8 @@ fn clear_lock_route_clears_stale_lock_and_last_error() {
     assert!(body.get("last_error").is_none(), "{body}");
     assert!(!lock.exists() && !fw_dir.join(".colab-run-unverified").exists());
     assert!(ctrl.status().unwrap().last_error.is_none());
-    // Idempotent with an empty body.
-    assert_eq!(post_clear_lock(Some(&dynamic), true, "").0, 200);
+    // Idempotent with an empty object body.
+    assert_eq!(post_clear_lock(Some(&dynamic), true, "{}").0, 200);
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -193,7 +193,7 @@ fn clear_lock_route_returns_409_while_runner_alive() {
         LocalColabController::new(&fw_dir, &toggles, idle)
             .with_admission_lock_path(Some(lock.clone())),
     );
-    let (status, body) = post_clear_lock(Some(&ctrl), true, "");
+    let (status, body) = post_clear_lock(Some(&ctrl), true, "{}");
     assert_eq!(status, 409, "{body}");
     assert_eq!(body["error"]["code"], "colab_state_conflict");
     assert!(lock.exists());
@@ -213,11 +213,11 @@ fn clear_lock_route_returns_409_while_runner_in_flight() {
     );
     local.start(&ColabStartRequest::default()).unwrap();
     let ctrl: Arc<dyn ColabController> = local.clone();
-    let (status, _) = post_clear_lock(Some(&ctrl), true, "");
+    let (status, _) = post_clear_lock(Some(&ctrl), true, "{}");
     assert_eq!(status, 409);
     assert!(lock.exists());
     wait_until(|| !local.is_in_flight());
-    assert_eq!(post_clear_lock(Some(&ctrl), true, "").0, 200);
+    assert_eq!(post_clear_lock(Some(&ctrl), true, "{}").0, 200);
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -227,8 +227,11 @@ fn clear_lock_route_requires_auth_and_strict_object_body() {
     let idle = runner(0, Ok(ColabCommandOutput::default()));
     let ctrl: Arc<dyn ColabController> =
         Arc::new(LocalColabController::new(&fw_dir, &toggles, idle).with_admission_lock_path(None));
-    assert_eq!(post_clear_lock(Some(&ctrl), false, "").0, 401);
+    assert_eq!(post_clear_lock(Some(&ctrl), false, "{}").0, 401);
     for bad in [
+        "",
+        "   ",
+        "\r\n\t",
         "[]",
         "null",
         r#"{"tier":"v100"}"#,
@@ -237,6 +240,6 @@ fn clear_lock_route_requires_auth_and_strict_object_body() {
     ] {
         assert_eq!(post_clear_lock(Some(&ctrl), true, bad).0, 400, "{bad}");
     }
-    assert_eq!(post_clear_lock(None, true, "").0, 503);
+    assert_eq!(post_clear_lock(None, true, "{}").0, 503);
     let _ = fs::remove_dir_all(&root);
 }

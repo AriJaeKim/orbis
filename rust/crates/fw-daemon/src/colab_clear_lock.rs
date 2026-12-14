@@ -27,7 +27,7 @@ const TEARDOWN_MARKER: &str = ".colab-run-unverified";
 /// Largest admission lock file we will read (it only holds a small JSON record).
 const MAX_ADMISSION_LOCK_BYTES: u64 = 64 * 1024;
 
-/// Optional request payload for `POST /v1/colab/clear-lock` (an empty body is allowed).
+/// Request payload for `POST /v1/colab/clear-lock` (the body must still be a JSON object, e.g. `{}`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ColabClearLockRequest {
@@ -72,7 +72,23 @@ fn admission_holder_pid(path: &Path) -> Option<u32> {
     u32::try_from(value.get("pid")?.as_u64()?).ok()
 }
 
+/// Fail closed unless every ancestor of `path` is a real directory (no symlink, junction or other
+/// reparse point) and the canonicalized parent still contains the canonicalized file.
+fn verify_lock_parent_untouched(path: &Path) -> Result<(), ColabError> {
+    let unsafe_path = || ColabError::Unavailable("colab lock directory is redirected".into());
+    let parent = path.parent().ok_or_else(unsafe_path)?;
+    crate::storage::verify_dir_no_reparse(parent).map_err(|_| unsafe_path())?;
+    let canon_parent = fs::canonicalize(parent).map_err(|_| unsafe_path())?;
+    let canon_file = fs::canonicalize(path).map_err(|_| unsafe_path())?;
+    if canon_file.parent() == Some(canon_parent.as_path()) && canon_file != canon_parent {
+        Ok(())
+    } else {
+        Err(unsafe_path())
+    }
+}
+
 fn remove_lock_file(path: &Path) -> Result<(), ColabError> {
+    verify_lock_parent_untouched(path)?;
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -112,7 +128,7 @@ pub(crate) fn clear_stale_locks(
     Ok(())
 }
 
-/// Handle `POST /v1/colab/clear-lock`: strict JSON object body (or empty), optional `tier`.
+/// Handle `POST /v1/colab/clear-lock`: strict, non-empty JSON object body, optional `tier`.
 pub(crate) fn respond_colab_clear_lock(
     head: &Head<'_>,
     controller: Option<&Arc<dyn ColabController>>,
@@ -123,12 +139,13 @@ pub(crate) fn respond_colab_clear_lock(
     if let Err(resp) = reject_query(head) {
         return resp;
     }
+    if head.body.len() > MAX_COLAB_BODY_BYTES {
+        return error(413, "payload_too_large");
+    }
+    // An explicit JSON object (`{}` or `{"tier": ...}`) is required: empty bodies are rejected.
     let req = if head.body.iter().all(u8::is_ascii_whitespace) {
-        ColabClearLockRequest::default()
+        return error(400, "invalid_request");
     } else {
-        if head.body.len() > MAX_COLAB_BODY_BYTES {
-            return error(413, "payload_too_large");
-        }
         let limits = Limits {
             max_bytes: MAX_COLAB_BODY_BYTES,
             ..Limits::default()
@@ -188,6 +205,20 @@ mod tests {
         assert!(matches!(err, ColabError::Conflict(_)), "{err:?}");
         assert!(lock.exists() && root.join(TEARDOWN_MARKER).exists());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn redirected_lock_parent_fails_closed_and_keeps_target_files() {
+        let f = crate::storage::tests::RedirectFixture::new("fw-colab-clear-redirect");
+        let lock = f.target.join("admission.lock");
+        fs::write(&lock, r#"{"pid":4242}"#).unwrap();
+        fs::write(f.target.join(TEARDOWN_MARKER), "x").unwrap();
+        let via_link = f.link.join("admission.lock");
+        let err = clear_stale_locks(Some(&via_link), &f.root, &|_| false).unwrap_err();
+        assert!(matches!(err, ColabError::Unavailable(_)), "{err:?}");
+        let err = clear_stale_locks(None, &f.link, &|_| false).unwrap_err();
+        assert!(matches!(err, ColabError::Unavailable(_)), "{err:?}");
+        assert!(lock.exists() && f.target.join(TEARDOWN_MARKER).exists());
     }
 
     #[test]
