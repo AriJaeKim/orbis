@@ -93,6 +93,26 @@ final class PageBubbles {
         return bubblesAllAllowed(activity, channelId, null);
     }
 
+    /** Human-readable Android Bubbles mode for Phone Settings (matches system Bubbles screen). */
+    static String bubblePreferenceLabel(Activity activity) {
+        try {
+            NotificationManager manager = activity.getSystemService(NotificationManager.class);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                if (!manager.areBubblesEnabled()) return "Off globally";
+                int pref = manager.getBubblePreference();
+                if (pref == NotificationManager.BUBBLE_PREFERENCE_ALL) return "All";
+                if (pref == NotificationManager.BUBBLE_PREFERENCE_SELECTED) return "Selected only";
+                return "None";
+            }
+            if (Settings.Global.getInt(activity.getContentResolver(), "notification_bubbles", 1) == 0) {
+                return "Off globally";
+            }
+            return manager.areBubblesAllowed() ? "All" : "None";
+        } catch (RuntimeException unavailable) {
+            return "Unavailable";
+        }
+    }
+
     /** True when the user turned Android bubbles off for this app or for the whole device. */
     static boolean bubblesDisabled(Activity activity) {
         NotificationManager manager = activity.getSystemService(NotificationManager.class);
@@ -119,9 +139,14 @@ final class PageBubbles {
         if (parent == null) {
             parent = messages
                     ? new NotificationChannel(channelId, "Orbis Messages", NotificationManager.IMPORTANCE_HIGH)
-                    : new NotificationChannel(channelId, "Fleet Watch pages", NotificationManager.IMPORTANCE_DEFAULT);
+                    : new NotificationChannel(channelId, "Orbis Pages", NotificationManager.IMPORTANCE_DEFAULT);
             parent.setAllowBubbles(true);
             manager.createNotificationChannel(parent);
+        } else if (!messages && "Fleet Watch pages".contentEquals(parent.getName())) {
+            NotificationChannel renamed = new NotificationChannel(channelId, "Orbis Pages", parent.getImportance());
+            renamed.setAllowBubbles(parent.canBubble());
+            manager.createNotificationChannel(renamed);
+            parent = manager.getNotificationChannel(channelId);
         }
         if (parent.getImportance() == NotificationManager.IMPORTANCE_NONE) return null;
         NotificationChannel channel = shortcutId == null ? parent

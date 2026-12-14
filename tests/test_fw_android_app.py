@@ -716,6 +716,21 @@ class FwAndroidStaticGuardrailsTests(unittest.TestCase):
         self.assertIn("@mipmap/ic_launcher_foreground", adaptive)
         self.assertIn("@drawable/ic_launcher_bg", adaptive)
 
+    def test_android_bubbles_settings_and_notification_preferences(self) -> None:
+        manifest = (FW_APP / "AndroidManifest.xml").read_text(encoding="utf-8")
+        self.assertIn("android.intent.category.NOTIFICATION_PREFERENCES", manifest)
+        main_java = (FW_APP / "src" / "com" / "fleetwatch" / "app" / "MainActivity.java").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("INTENT_CATEGORY_NOTIFICATION_PREFERENCES", main_java)
+        self.assertIn("Android Bubbles: ", main_java)
+        self.assertIn("PageBubbles.bubblePreferenceLabel(this)", main_java)
+        bubbles_java = (FW_APP / "src" / "com" / "fleetwatch" / "app" / "PageBubbles.java").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('"Orbis Pages"', bubbles_java)
+        self.assertIn("static String bubblePreferenceLabel(Activity activity)", bubbles_java)
+
     def test_hygiene_lf_line_length_and_python39(self) -> None:
         files: list[Path] = []
         for base in (FW_APP, ROOT / "tests" / "fw_android"):

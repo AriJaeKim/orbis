@@ -201,6 +201,21 @@ public final class MainActivity extends Activity {
         updatePictureInPictureParams();
         loadSavedUrl();
         requestNotificationsOnFirstLaunch();
+        handleNotificationPreferencesIntent(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleNotificationPreferencesIntent(intent);
+    }
+
+    private void handleNotificationPreferencesIntent(Intent intent) {
+        if (intent == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return;
+        if (intent.hasCategory(android.app.Notification.INTENT_CATEGORY_NOTIFICATION_PREFERENCES)) {
+            requestBubbleAccess();
+        }
     }
 
     /** Android 13+ starts with notifications denied; ask once so the Main Console bubble can appear. */
@@ -443,6 +458,8 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             items.add("Float as Bubble");
             actions.add(this::floatAsBubble);
+            items.add("Android Bubbles: " + PageBubbles.bubblePreferenceLabel(this));
+            actions.add(this::requestBubbleAccess);
             items.add("Message bubbles");
             actions.add(() -> configureBubbles(true));
             items.add("Auto-float on leave: " + (isAutoBubbleOnLeaveEnabled() ? "On" : "Off"));
@@ -659,7 +676,10 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return;
         getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(MessageBubbles.PREF_ENABLED, enabled).apply();
         if (!enabled) MessageBubbles.clear(this);
-        else if (!MessageBubbles.available(this)) requestBubbleAccess();
+        else if (!MessageBubbles.available(this)
+                || !PageBubbles.bubblesAllAllowed(this, MessageBubbles.CHANNEL_ID)) {
+            requestBubbleAccess();
+        }
     }
 
     private boolean getPageBubblesEnabled() {
