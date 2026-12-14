@@ -301,13 +301,13 @@ fn build_docs(path: &std::path::Path, chunks: &[Chunk]) {
         // Source-file chunks are findable through the symbol index; only prose and config
         // are full-text indexed, so exact-symbol queries exercise the symbol path.
         conn.execute(
-            "INSERT INTO files VALUES ('docs', ?1, 4000, 1)",
-            params![c.file],
+            "INSERT INTO files VALUES (?2, ?1, 4000, 1)",
+            params![c.file, c.project],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO chunks VALUES (?1,'docs',?2,1,20,?3,80,?4)",
-            params![id, c.file, c.body, digest(i)],
+            "INSERT INTO chunks VALUES (?1,?5,?2,1,20,?3,80,?4)",
+            params![id, c.file, c.body, digest(i), c.project],
         )
         .unwrap();
         if c.domain == "docs" {
@@ -626,7 +626,7 @@ fn golden_queries_hybrid_recall_beats_lexical_without_regressions() {
 #[test]
 fn test_and_log_paths_are_demoted_in_vector_ranking() {
     let fx = fixture_with(synthetic(), false);
-    let VectorSearch::Hits(hits) = fx.provider.search(
+    let VectorSearch::Verified { hits, stale: 0 } = fx.provider.search(
         "which vendor does the scheduler pick",
         Some(PROJECT),
         false,
@@ -649,7 +649,10 @@ fn project_shards_isolate_vectors_and_cross_project_merge_is_explicit() {
     let vectors: HashMap<String, Vec<f32>> =
         HashMap::from([(QUERY.to_owned(), embed(OTHER_ROADMAP, 0.2))]);
     let isolated = fixture_with(Arc::new(SyntheticEmbedder(vectors.clone())), false);
-    let VectorSearch::Hits(own) = isolated
+    let VectorSearch::Verified {
+        hits: own,
+        stale: 0,
+    } = isolated
         .provider
         .search(QUERY, Some(PROJECT), false, RECALL_K)
     else {
@@ -659,10 +662,12 @@ fn project_shards_isolate_vectors_and_cross_project_merge_is_explicit() {
         rank_of(&own, OTHER_DOC).is_none(),
         "other project's shard leaked: {own:?}"
     );
-    let VectorSearch::Hits(theirs) =
-        isolated
-            .provider
-            .search(QUERY, Some(OTHER_PROJECT), false, RECALL_K)
+    let VectorSearch::Verified {
+        hits: theirs,
+        stale: 0,
+    } = isolated
+        .provider
+        .search(QUERY, Some(OTHER_PROJECT), false, RECALL_K)
     else {
         panic!("other project has its own shard")
     };
@@ -673,7 +678,10 @@ fn project_shards_isolate_vectors_and_cross_project_merge_is_explicit() {
     );
 
     let merged = fixture_with(Arc::new(SyntheticEmbedder(vectors)), true);
-    let VectorSearch::Hits(all) = merged
+    let VectorSearch::Verified {
+        hits: all,
+        stale: 0,
+    } = merged
         .provider
         .search(QUERY, Some(PROJECT), false, RECALL_K)
     else {
@@ -762,6 +770,7 @@ fn trace_timings_keep_legacy_fields_and_add_mode_and_total() {
         total_ms: Some(6),
         vector_mode: Some(VectorMode::HybridRrf),
         vector_fallback_reason: None,
+        ..Default::default()
     };
     assert_eq!(
         serde_json::to_value(times).unwrap(),

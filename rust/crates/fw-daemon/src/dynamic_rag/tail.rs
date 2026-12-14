@@ -5,12 +5,18 @@ use super::{
 use crate::native_harness::{ChatMessage, ChatRole};
 use fw_core::{redact::scrub_for_export, secrets};
 
+pub(super) const TAIL_OVERHEAD: usize = RAG_TAIL_MARKER_BEGIN.len() + RAG_TAIL_MARKER_END.len() + 1;
+
 pub(super) fn format_hits_for_tail(
     engine: RagEngineKind,
     hits: &[RagHitItem],
     max_hits: usize,
     metadata_only: bool,
+    max_bytes: usize,
 ) -> (String, usize, Vec<String>) {
+    let body_cap = max_bytes
+        .min(MAX_RAG_INJECT_BYTES)
+        .saturating_sub(TAIL_OVERHEAD);
     let mut out = String::new();
     out.push_str(&format!("engine={}\n", engine.as_str()));
     let mut sources = Vec::new();
@@ -32,12 +38,18 @@ pub(super) fn format_hits_for_tail(
         } else {
             ZERO_SCORE
         };
+        let start = out.len();
         if snippet_raw.is_empty() {
             out.push_str(&format!("- [{src}/{kind}] {loc} (score={score:.2})\n"));
         } else {
             out.push_str(&format!(
                 "- [{src}/{kind}] {loc} (score={score:.2}): {snippet_raw}\n"
             ));
+        }
+        // Keep citations whole. A snippet may itself contain list markers.
+        if out.trim_end().len() > body_cap {
+            out.truncate(start);
+            break;
         }
         count += 1;
         if sources.len() < MAX_TRACE_SOURCES {
@@ -46,6 +58,9 @@ pub(super) fn format_hits_for_tail(
                 sources.push(provenance);
             }
         }
+    }
+    if count == 0 {
+        out.clear();
     }
     (out, count, sources)
 }
@@ -92,18 +107,17 @@ pub fn attach_rag_context_to_user_tail(
         return (user_prompt.to_owned(), 0);
     }
 
-    let wrapper_overhead = RAG_TAIL_MARKER_BEGIN.len() + RAG_TAIL_MARKER_END.len() + 1;
-    if cap <= wrapper_overhead {
+    if cap <= TAIL_OVERHEAD {
         return (user_prompt.to_owned(), 0);
     }
-    let body_cap = cap - wrapper_overhead;
+    let body_cap = cap - TAIL_OVERHEAD;
     let scrubbed = secrets::redact_string(&scrub_for_export(trimmed, None));
     let bounded_body = truncate_utf8_bytes(scrubbed.trim(), body_cap);
     if bounded_body.is_empty() {
         return (user_prompt.to_owned(), 0);
     }
 
-    let mut suffix = String::with_capacity(wrapper_overhead + bounded_body.len());
+    let mut suffix = String::with_capacity(TAIL_OVERHEAD + bounded_body.len());
     suffix.push_str(RAG_TAIL_MARKER_BEGIN);
     suffix.push_str(bounded_body);
     suffix.push('\n');

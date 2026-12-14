@@ -1,5 +1,6 @@
-use super::{RagEngineKind, ZERO_SCORE};
+use super::{RagEngineKind, RetrievalReceipt, ZERO_SCORE};
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 /// One retrieved context item returned by a [`RagRetriever`].
@@ -102,8 +103,10 @@ pub trait RagVectorProvider: Send + Sync {
 /// Result of one vector-stage search.
 #[derive(Debug, Clone, PartialEq)]
 pub enum VectorSearch {
-    /// The vector index was searched (the list may be empty).
+    /// Ranked hits without chunk digest verification.
     Hits(Vec<RagHitItem>),
+    /// Completed digest lookup, including any unmatched candidates.
+    Verified { hits: Vec<RagHitItem>, stale: usize },
     /// Retrieval stays lexical-only for the stated reason. No semantic score is invented.
     Fallback(VectorFallbackReason),
 }
@@ -165,6 +168,8 @@ impl CompactQuery {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RagStageTimings {
+    #[serde(skip)]
+    pub retrieval: RetrievalReceipt,
     /// SQLite FTS5 BM25 stage (also accepted as `fts_ms`).
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "fts_ms")]
     pub lexical_ms: Option<u64>,
@@ -201,6 +206,10 @@ pub enum RagRetrievalOutcome {
 
 /// Pluggable read-only retrieval backend for [`DynamicRagStage`](super::DynamicRagStage).
 pub trait RagRetriever: Send + Sync {
+    fn index_path(&self) -> Option<&Path> {
+        None
+    }
+
     fn retrieve(
         &self,
         engine: RagEngineKind,
