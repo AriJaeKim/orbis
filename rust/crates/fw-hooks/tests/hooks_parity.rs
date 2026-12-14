@@ -1878,6 +1878,14 @@ fn installed_command_guard_uses_the_safety_switch_and_full_input_error_policy() 
         assert_eq!(run(b"{"), json!({}));
     }
     fs::write(&switches, r#"{"schema_version":1,"hooks":{"guard_commands":true}}"#).unwrap();
+    // A selected overlay cannot override the global opt-in. A corrupt
+    // overlay on an enabled guard must ask instead of silently allowing.
+    fs::write(&config, r#"{"enabled":false}"#).unwrap();
+    assert_eq!(run(event), json!({}));
+    fs::write(&config, r#"{"enabled":true}"#).unwrap();
+    fs::write(&switches, b"{").unwrap();
+    assert_eq!(run(event)["hookSpecificOutput"]["permissionDecision"], "ask");
+    fs::write(&switches, r#"{"schema_version":1,"hooks":{"guard_commands":true}}"#).unwrap();
     fs::write(&config, r#"{"enabled":true,"limits":{"input_bytes":16},"modules":{"guard_commands":{"on_error":"allow"}}}"#).unwrap();
     assert_eq!(run(event)["hookSpecificOutput"]["permissionDecision"], "ask");
 }
