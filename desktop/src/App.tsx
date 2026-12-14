@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentType, type CSSProperties } from "react";
+import { Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { api, isLiveTauri, isOfflineError } from "./api";
 import { isBrowserDaemonActive, isBrowserHostedOrigin, probeBrowserDaemon } from "./browserDaemonTransport";
 import { ErrorBanner, OfflineBanner } from "./Banners";
@@ -78,54 +78,22 @@ import type {
   BurnPolicy, DashboardSnapshot, LicenseStatus, MeterRow, PacingMode, ProviderConfig, ProvidersPacingView,
 } from "./types";
 
-export type View = "overview" | "providers" | "graph" | "flowchart" | "diagnostics" | "updates" | "schedules";
+import {
+  TimelinePanel, preloadTimeline,
+  FleetGraphPanel, preloadGraph,
+  ScheduledTasksPanel, preloadSchedules,
+  OrbisFlowchartView, preloadFlowchart,
+  LicenseDiagnosticsPanel, preloadDiagnostics,
+  UpdatesPanel, preloadUpdates,
+  ThemeStudioPanel, preloadThemeStudio,
+  ThreadsWorkspaceDrawer, preloadThreads,
+  OrchestratorPage, preloadPrompter,
+  OnboardingModal, preloadOnboarding,
+  SubagentInspectorDrawer, preloadSubagents,
+  PanelWorkbench, preloadWorkbench,
+} from "./lazyPanels";
 
-function lazyPanel<T extends ComponentType<any>>(load: () => Promise<{ default: T }>) {
-  let pending: ReturnType<typeof load> | undefined;
-  const loadOnce = () => pending ??= load().catch((error: unknown) => {
-    // A failed speculative load should still allow the first render to try again.
-    pending = undefined;
-    throw error;
-  });
-  return {
-    Panel: lazy(loadOnce),
-    preload: () => { void loadOnce().catch(() => undefined); },
-  };
-}
-
-const { Panel: TimelinePanel, preload: preloadTimeline } = lazyPanel(
-  () => import("./components/timeline/TimelinePanel").then((module) => ({ default: module.TimelinePanel })),
-);
-const { Panel: FleetGraphPanel, preload: preloadGraph } = lazyPanel(
-  () => import("./FleetGraphPanel").then((module) => ({ default: module.FleetGraphPanel })),
-);
-const { Panel: ScheduledTasksPanel, preload: preloadSchedules } = lazyPanel(
-  () => import("./components/scheduled-tasks/ScheduledTasksPanel").then((module) => ({ default: module.ScheduledTasksPanel })),
-);
-const { Panel: OrbisFlowchartView, preload: preloadFlowchart } = lazyPanel(
-  () => import("./components/orbis-flowchart/OrbisFlowchartView").then((module) => ({ default: module.OrbisFlowchartView })),
-);
-const { Panel: LicenseDiagnosticsPanel, preload: preloadDiagnostics } = lazyPanel(
-  () => import("./LicenseDiagnosticsPanel").then((module) => ({ default: module.LicenseDiagnosticsPanel })),
-);
-const { Panel: UpdatesPanel, preload: preloadUpdates } = lazyPanel(
-  () => import("./UpdatesPanel").then((module) => ({ default: module.UpdatesPanel })),
-);
-const { Panel: ThemeStudioPanel, preload: preloadThemeStudio } = lazyPanel(
-  () => import("./components/theme-studio/ThemeStudioPanel").then((module) => ({ default: module.ThemeStudioPanel })),
-);
-const { Panel: ThreadsWorkspaceDrawer, preload: preloadThreads } = lazyPanel(
-  () => import("./ThreadsWorkspace").then((module) => ({ default: module.ThreadsWorkspaceDrawer })),
-);
-const { Panel: OrchestratorPage, preload: preloadPrompter } = lazyPanel(
-  () => import("./components/orchestrator-page/OrchestratorPage").then((module) => ({ default: module.OrchestratorPage })),
-);
-const { Panel: OnboardingModal, preload: preloadOnboarding } = lazyPanel(
-  () => import("./OnboardingModal").then((module) => ({ default: module.OnboardingModal })),
-);
-const { Panel: SubagentInspectorDrawer, preload: preloadSubagents } = lazyPanel(
-  () => import("./components/SubagentInspectorDrawer").then((module) => ({ default: module.SubagentInspectorDrawer })),
-);
+export type View = "overview" | "providers" | "graph" | "flowchart" | "diagnostics" | "updates" | "schedules" | "panels";
 
 const viewPreloaders: Partial<Record<View, () => void>> = {
   providers: preloadTimeline,
@@ -134,6 +102,7 @@ const viewPreloaders: Partial<Record<View, () => void>> = {
   diagnostics: preloadDiagnostics,
   updates: () => { preloadUpdates(); preloadThemeStudio(); },
   schedules: preloadSchedules,
+  panels: preloadWorkbench,
 };
 
 function preloadView(view: View) {
@@ -205,6 +174,7 @@ export const VIEWS: { id: View; label: string }[] = [
   { id: "diagnostics", label: "Safety" },
   { id: "updates", label: "Fleet" },
   { id: "schedules", label: "Schedules" },
+  { id: "panels", label: "Panels" },
 ];
 /// Live token-economics payload as the card accepts it; `null` until a live source feeds one (renders Unknown).
 export type TokenEconomicsPayload = TokenEconomicsCardProps["payload"];
@@ -1318,6 +1288,7 @@ export function App(
               <ScheduledTasksPanel client={scheduleClient} />
             </Suspense>
           )}
+          {view === "panels" && <Suspense fallback={null}><PanelWorkbench sourceKind={source?.kind ?? null} live={connStatus?.live === true} /></Suspense>}
           {view === "flowchart" && (
             <Suspense fallback={null}>
               <OrbisFlowchartView

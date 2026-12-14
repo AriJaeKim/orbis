@@ -68,6 +68,16 @@
       "surface": "API route families",
       "status": "Partially Wired / Drifted",
       "items": [
+        "/v1/projects"
+      ],
+      "source": "desktop/src/App.tsx",
+      "source_token": "setCreatedProjects((prev) => [project, ...prev])",
+      "note": "Verify desktop projects survive a restart."
+    },
+    {
+      "surface": "API route families",
+      "status": "Partially Wired / Drifted",
+      "items": [
         "/v1/updater"
       ],
       "source": "desktop/src/UpdatesPanel.tsx",
@@ -459,16 +469,6 @@
       "surface": "Web tabs",
       "status": "Partially Wired / Drifted",
       "items": [
-        "fleet"
-      ],
-      "source": "web/index.html",
-      "source_token": "api: \"/api/t3-schedules/\"",
-      "note": "Check schedule edits against registered endpoints."
-    },
-    {
-      "surface": "Web tabs",
-      "status": "Partially Wired / Drifted",
-      "items": [
         "monitor"
       ],
       "source": "web/index.html",
@@ -525,8 +525,8 @@
       ],
       "source": "web/index.html",
       "route": "/v1/rag/engine",
-      "source_token": "custom_url: engine === \"custom_http\"",
-      "note": "Align engine IDs and external URL fields, then verify retrieval uses the selection."
+      "source_token": "engine === \"external_http\" ? { engine, external_url:",
+      "note": "Verify retrieval uses the selected engine after saving."
     },
     {
       "surface": "Settings groups",
@@ -555,8 +555,8 @@
         "Quick Connect"
       ],
       "source": "web/index.html",
-      "source_token": "root.fetch(\"/api/providers/install\",",
-      "note": "Check the provider installer against registered endpoints."
+      "source_token": "openScriptModal(r.provider, plat, installBtn)",
+      "note": "Provider installation requires running the displayed script manually."
     },
     {
       "surface": "Settings groups",
@@ -575,8 +575,8 @@
         "Install / Connect Your Own Core"
       ],
       "source": "web/index.html",
-      "source_token": "state.coreConfig.endpoint = check.value;\n    state.coreConfig.verified = true;",
-      "note": "Distinguish local input checks from remote or license verification."
+      "source_token": "Unverified: local binary and unix-socket paths cannot be checked from the browser.",
+      "note": "The browser checks network endpoints via /healthz but cannot verify local binaries or Unix sockets."
     },
     {
       "surface": "Settings groups",
@@ -622,6 +622,26 @@
       "surface": "Desktop views",
       "status": "Partially Wired / Drifted",
       "items": [
+        "Overview"
+      ],
+      "source": "desktop/src/App.tsx",
+      "source_token": "setCreatedProjects((prev) => [project, ...prev])",
+      "note": "Check project persistence after a restart."
+    },
+    {
+      "surface": "Desktop views",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "Timeline"
+      ],
+      "source": "desktop/src/App.tsx",
+      "source_token": "setSavedProviders((prev) => [",
+      "note": "Check provider persistence after a restart."
+    },
+    {
+      "surface": "Desktop views",
+      "status": "Partially Wired / Drifted",
+      "items": [
         "Safety"
       ],
       "source": "desktop/src/App.tsx",
@@ -637,6 +657,16 @@
       "source": "desktop/src/components/dynamic-rag/DynamicRagSettingsCard.tsx",
       "source_token": "saveDynamicRagConfig(config, storage)",
       "note": "Verify locally saved retrieval settings reach the daemon."
+    },
+    {
+      "surface": "Desktop panels",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "ProvidersPacingPanel"
+      ],
+      "source": "desktop/src-tauri/src/lib.rs",
+      "source_token": "providers::apply_override(&registry, &mut overrides,",
+      "note": "Identify window-only pacing overrides."
     },
     {
       "surface": "Desktop panels",
@@ -667,26 +697,6 @@
       "source": "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
       "source_token": "else if options.schedules.enabled && http.is_some()",
       "note": "Requires daemon scheduling to be enabled."
-    },
-    {
-      "surface": "Desktop panels",
-      "status": "Built / Unwired",
-      "items": [
-        "ScheduledTasksPanel"
-      ],
-      "source": "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
-      "source_token": "else if options.schedules.enabled && http.is_some()",
-      "note": "Requires daemon scheduling to be enabled."
-    },
-    {
-      "surface": "Desktop panels",
-      "status": "Built / Unwired",
-      "items": [
-        "ThemeStudioPanel"
-      ],
-      "source": "desktop/src/App.tsx",
-      "source_token": "<ThemeStudioPanel onThemeChange={setThemeState} />",
-      "note": "Theme changes are local preferences."
     },
     {
       "surface": "Mobile shells and screens",
