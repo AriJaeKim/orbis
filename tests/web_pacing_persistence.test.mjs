@@ -109,3 +109,47 @@ test("every inline script block in web/index.html parses", () => {
   assert.ok(scripts.length > 0);
   for (const [, , body] of scripts) assert.doesNotThrow(() => new vm.Script(body));
 });
+
+test("offline Hold reverts the selector at once and a reconnect hydrate keeps the confirmed Auto", async () => {
+  let up = false;
+  const h = harness({ fetchImpl: async (url) => { if (!up) throw new Error("down"); return resp(200, { status: { provider_pacing_modes: {} } }); } });
+  const c = h.cards.anthropic;
+  c.btns.forEach((b) => b.classList.toggle("is-active", b.dataset.value === "hold"));
+  await h.ctx.saveAdv("anthropic", { pacing: "hold" }, c);
+  assert.deepEqual(active(c), ["auto"], "reverted immediately, not left on Hold");
+  assert.match(c.flag.textContent, /Demo only/);
+  // Even if something re-highlighted Hold, a reconnect hydrate (daemon says Auto, cache already Auto) fixes the selector.
+  c.btns.forEach((b) => b.classList.toggle("is-active", b.dataset.value === "hold"));
+  up = true;
+  await h.ctx.hydratePacing();
+  assert.deepEqual(active(c), ["auto"]);
+  assert.equal(h.adv.anthropic, undefined, "Hold was never cached");
+});
+
+test("a hydrate that started before a Hold save cannot overwrite the saved Hold with stale Burn", async () => {
+  const gates = [];
+  const defer = () => new Promise((r) => gates.push(r));
+  const h = harness({
+    fetchImpl: async (url) => {
+      await defer();
+      return url === "/v1/status" ? resp(200, { status: { provider_pacing_modes: { anthropic: "burn" } } }) : resp(200, {});
+    },
+  });
+  const c = h.cards.anthropic;
+  const hydrating = h.ctx.hydratePacing();              // gates[0]: stale status read (Burn)
+  c.btns.forEach((b) => b.classList.toggle("is-active", b.dataset.value === "hold"));
+  const saving = h.ctx.saveAdv("anthropic", { pacing: "hold" }, c); // gates[1]: POST
+  gates[1](); await saving;
+  gates[0](); await hydrating;                           // stale hydrate lands after the save
+  assert.equal(h.adv.anthropic.pacing, "hold");
+  assert.deepEqual(active(c), ["hold"], "selector still shows the confirmed Hold");
+  assert.match(c.flag.textContent, /saved to daemon/);
+  // A hydrate that begins while a save is in flight is skipped outright.
+  let calls = 0;
+  const h2 = harness({ fetchImpl: async () => { calls++; await defer(); return resp(200, {}); } });
+  const save2 = h2.ctx.saveAdv("anthropic", { pacing: "hold" }, h2.cards.anthropic);
+  await h2.ctx.hydratePacing();
+  assert.equal(calls, 1, "only the POST went out");
+  gates[gates.length - 1](); await save2;
+  assert.equal(h2.adv.anthropic.pacing, "hold");
+});

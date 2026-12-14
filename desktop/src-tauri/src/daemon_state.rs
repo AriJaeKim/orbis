@@ -161,14 +161,25 @@ fn is_plain_text(text: &str, max: usize) -> bool {
     !text.trim().is_empty() && text.chars().count() <= max && !text.chars().any(char::is_control)
 }
 
+/// A base URL is plain `http(s)://host[:port][/path]`: no userinfo, query or fragment (each can carry a secret), no
+/// other scheme, a non-empty host, and no whitespace, control or backslash characters.
+fn is_plain_http_url(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else { return false };
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+        return false;
+    }
+    if url.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '?' | '#' | '\\' | '@')) {
+        return false;
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = authority.rsplit_once(':').map_or(authority, |(h, _)| h);
+    !host.is_empty()
+}
+
 fn checked_custom_provider(payload: &Value) -> Result<Value, DaemonClientError> {
     let invalid = || DaemonClientError::new(DaemonErrorCode::InvalidInput);
     let req: CustomProviderRequest = serde_json::from_value(payload.clone()).map_err(|_| invalid())?;
-    let url_ok = req.base_url.is_empty() || {
-        let rest = req.base_url.split_once("://").map(|(_, r)| r);
-        let authority = rest.map(|r| r.split(['/', '?', '#']).next().unwrap_or(""));
-        authority.is_some_and(|a| !a.is_empty() && !a.contains('@')) && !req.base_url.chars().any(|c| c.is_control() || c.is_whitespace())
-    };
+    let url_ok = req.base_url.is_empty() || is_plain_http_url(&req.base_url);
     let ok = is_provider_id(&req.id)
         && is_plain_text(&req.display_name, 128)
         && CUSTOM_KINDS.contains(&req.kind.as_str())
@@ -326,6 +337,14 @@ mod tests {
             with("kind", json!("mystery")),
             with("id", json!("../x")),
             with("base_url", json!("https://user:pass@x.test/v1")),
+            with("base_url", json!("https://x.test/v1?api_key=SECRET")),
+            with("base_url", json!("https://x.test/v1#token=SECRET")),
+            with("base_url", json!("https://x.test?k=v")),
+            with("base_url", json!("file:///etc/passwd")),
+            with("base_url", json!("ftp://x.test")),
+            with("base_url", json!("javascript://x.test")),
+            with("base_url", json!("https://:8080/v1")),
+            with("base_url", json!("x.test/v1")),
             with("ingested_models", json!([])),
         ];
         for payload in rejected {

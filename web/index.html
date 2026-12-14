@@ -48825,20 +48825,21 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       b.classList.toggle("is-active", on); b.setAttribute("aria-checked", String(on));
     });
   }
+  let pacingEpoch = 0, pacingSaves = 0; /* a hydrate that overlaps a save is stale: it must not overwrite the save */
   async function hydratePacing() {
-    if (FWX_DEMO) return;
+    if (FWX_DEMO || pacingSaves) return;
+    const epoch = pacingEpoch;
     try {
       const res = await fetch("/v1/status", { cache: "no-store", credentials: "same-origin" });
       const status = res.ok ? (await res.json()).status : null;
-      if (!status || typeof status !== "object") return;
+      if (!status || typeof status !== "object" || epoch !== pacingEpoch || pacingSaves) return;
       const modes = status.provider_pacing_modes && typeof status.provider_pacing_modes === "object" ? status.provider_pacing_modes : {};
       let changed = false;
       PROVIDERS.forEach((p) => {
         const raw = modes[p.id], web = DAEMON_TO_PACING[String(raw == null ? "normal" : raw).trim().toLowerCase()] || "auto";
         if (provAdv(p.id).pacing !== web) { adv[p.id] = Object.assign(provAdv(p.id), { pacing: web }); changed = true; }
       });
-      if (!changed) return;
-      store.set(KEYS.adv, adv);
+      if (changed) store.set(KEYS.adv, adv);
       const list = $("fwxAdvList");
       PROVIDERS.forEach((p) => { const c = list && list.querySelector('[data-prov="' + p.id + '"]'); if (c) showPacing(c, provAdv(p.id).pacing); });
     } catch (_) {}
@@ -48849,13 +48850,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     if (Object.prototype.hasOwnProperty.call(patch, "pacing")) {
       const prev = provAdv(id).pacing;
       say("Saving pacing…");
-      const r = await postPacing(id, patch.pacing);
+      pacingSaves++; pacingEpoch++;
+      const r = await postPacing(id, patch.pacing).finally(() => { pacingSaves--; pacingEpoch++; });
       if (r.ok) {
         adv[id] = Object.assign(provAdv(id), { pacing: patch.pacing });
         store.set(KEYS.adv, adv);
         say("✓ Pacing saved to daemon " + clock());
       } else {
-        if (!r.demo && card) showPacing(card, prev);
+        if (card) showPacing(card, prev);
         say("⚠ " + r.msg);
       }
       return;
@@ -48986,7 +48988,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const tab = $("settingsTabProviders");
     if (tab) tab.addEventListener("click", () => { if (!FWX_DEMO) { loadAuth(); hydratePacing(); } });
     window.addEventListener("focus", hydratePacing);
-    setInterval(() => { if (!document.hidden) hydratePacing(); }, 30000);
+    fwVisibleInterval(hydratePacing, 30000);
   }
 
   /* ═════════ 2. ENGINE: explicit Apply Changes / Reset bar ═════════ */
