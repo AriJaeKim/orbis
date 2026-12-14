@@ -61,13 +61,44 @@ fn request<T: DeserializeOwned>(head: &Head<'_>, max_bytes: usize) -> Result<T, 
     serde_json::from_value(value).map_err(|_| error(400, "invalid_request"))
 }
 
+fn query_input(head: &Head<'_>) -> Result<QueryRequest, Response> {
+    if head.method == "POST" {
+        return request(head, MAX_QUERY_BODY_BYTES);
+    }
+    let raw = head.query.unwrap_or_default();
+    if raw.len() > MAX_QUERY_BODY_BYTES {
+        return Err(error(413, "payload_too_large"));
+    }
+    let (mut query, mut project_id, mut limit) = (None, None, None);
+    for pair in raw.split('&').filter(|p| !p.is_empty()) {
+        let (name, value) = pair
+            .split_once('=')
+            .ok_or_else(|| error(400, "invalid_query"))?;
+        let value = crate::http::decode_query_component(&value.replace('+', " "))
+            .map_err(|code| error(400, code))?;
+        match name {
+            "q" | "query" if query.is_none() => query = Some(value),
+            "project_id" if project_id.is_none() => project_id = Some(value),
+            "limit" if limit.is_none() => {
+                limit = Some(value.parse().map_err(|_| error(400, "invalid_limit"))?);
+            }
+            _ => return Err(error(400, "unknown_query_parameter")),
+        }
+    }
+    Ok(QueryRequest {
+        query: query.ok_or_else(|| error(400, "invalid_query"))?,
+        project_id,
+        limit: limit.unwrap_or(DEFAULT_HIT_LIMIT),
+    })
+}
+
 pub(crate) fn respond_query(
     head: &Head<'_>,
     services: Option<&LiveServices>,
     policy_dir: Option<&Path>,
 ) -> Response {
     let started = Instant::now();
-    let input: QueryRequest = match request(head, MAX_QUERY_BODY_BYTES) {
+    let input: QueryRequest = match query_input(head) {
         Ok(input) => input,
         Err(response) => return response,
     };
@@ -119,16 +150,23 @@ pub(crate) fn respond_query(
             })
         })
         .collect();
-    json_response(
-        200,
-        &json!({
-            "ok": true,
-            "query": clean(query),
-            "engine": "sqlite",
-            "total_ms": started.elapsed().as_millis(),
-            "hit_count": hits.len(),
-            "hits": hits,
-        }),
+    let mut result = json!({
+        "ok": true,
+        "query": clean(query),
+        "engine": "sqlite",
+        "hit_count": hits.len(),
+        "hits": hits,
+    });
+    if head.method == "POST" {
+        result["total_ms"] = json!(started.elapsed().as_millis());
+        return json_response(200, &result);
+    }
+    // Keep volatile timing out of the GET representation. Recheck policy and
+    // redact every hit before computing or comparing the wire validator.
+    crate::http::tagged_json(
+        head,
+        serde_json::to_vec(&result).expect("JSON value"),
+        "private, no-cache",
     )
 }
 

@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { readCss } from "../../__tests__/readCss";
 import { cleanup, fireEvent, render, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDefaultProviderConfigs, saveProviderConnectConfigs, PROVIDER_CONNECT_STORAGE_KEY } from "../provider-connect";
@@ -8,17 +9,6 @@ import {
   liveChatReducer,
   type LiveChatState,
 } from "./index";
-
-interface FsReadSync {
-  readFileSync: (path: string, encoding: "utf8") => string;
-}
-
-async function readComposerCss(): Promise<string> {
-  const mod = "node:fs";
-  const fs = (await import(/* @vite-ignore */ mod)) as FsReadSync;
-  // jsdom gives import.meta.url an http: scheme, so resolve from the Vitest root (desktop/).
-  return fs.readFileSync("src/components/live-chat/live-chat.css", "utf8");
-}
 
 /** Body of the first top-level rule whose selector list is exactly `selector`. */
 function ruleBody(css: string, selector: string): string {
@@ -142,7 +132,7 @@ describe("mobile composer bar layout", () => {
   });
 
   it("right-aligns the action group in CSS and never hides the picker with a media query", async () => {
-    const css = await readComposerCss();
+    const css = await readCss("components/live-chat/live-chat.css");
 
     expect(ruleBody(css, ".lc-composer-bar")).toContain("justify-content: space-between;");
     expect(ruleBody(css, ".lc-composer-left")).toContain("justify-content: flex-start;");

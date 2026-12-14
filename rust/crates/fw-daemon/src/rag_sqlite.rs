@@ -191,6 +191,8 @@ impl RagSqliteProbeRunner for NativeSqliteRagProber {
     }
 }
 
+pub(crate) mod read_cache;
+
 pub(crate) fn validate_sidecars_no_reparse(db_path: &Path) -> bool {
     for suffix in SQLITE_SIDECAR_SUFFIXES {
         let mut sidecar_os = db_path.as_os_str().to_os_string();
@@ -232,7 +234,13 @@ pub(crate) fn open_readonly_sqlite(path: &Path, deadline: Instant) -> Option<Con
     let mut conn = Connection::open_with_flags(path, flags).ok()?;
     conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))
         .ok()?;
+    // The index owner chooses journal_mode. Never switch a read-only index to WAL.
     conn.pragma_update(None, "trusted_schema", false).ok()?;
+    // Windows mapped-file locks can block a concurrent WAL checkpoint/truncate by the index owner.
+    #[cfg(not(windows))]
+    conn.pragma_update(None, "mmap_size", 16 * 1024 * 1024).ok()?;
+    #[cfg(windows)]
+    conn.pragma_update(None, "mmap_size", 0).ok()?;
     conn.pragma_update(None, "query_only", "ON").ok()?;
     conn.pragma_update(None, "temp_store", "MEMORY").ok()?;
     conn.pragma_update(None, "cache_size", SQLITE_READ_CACHE_SIZE_KIB)
@@ -1203,8 +1211,11 @@ fn probe_one_db(
     let deadline = Instant::now() + Duration::from_millis(SQLITE_QUERY_DEADLINE_MS);
     let conn = open_readonly_sqlite(db_path, deadline)?;
     let tables = load_table_names(&conn)?;
+    // Playground responses never use per-file token estimates. Keep file
+    // columns for repo scoping but avoid the size SELECT for each candidate.
     let has_files = tables.contains("files");
-    let fcols = if has_files {
+    let load_file_sizes = !excerpts && has_files;
+    let fcols = if tables.contains("files") {
         load_table_columns(&conn, "files")
     } else {
         Vec::new()
@@ -1358,7 +1369,7 @@ fn probe_one_db(
                                                 .max(meta_u64 / CHARS_PER_TOKEN_EST);
                                             let file_tok = lookup_file_tokens(
                                                 &conn,
-                                                has_files,
+                                                load_file_sizes,
                                                 &fcols,
                                                 &src,
                                                 &r_path,
@@ -1420,7 +1431,7 @@ fn probe_one_db(
                                         .max(meta_u64 / CHARS_PER_TOKEN_EST);
                                     let file_tok = lookup_file_tokens(
                                         &conn,
-                                        has_files,
+                                        load_file_sizes,
                                         &fcols,
                                         &src,
                                         &r_path,
@@ -1508,7 +1519,7 @@ fn probe_one_db(
                                                 .max(meta_u64 / CHARS_PER_TOKEN_EST);
                                             let file_tok = lookup_file_tokens(
                                                 &conn,
-                                                has_files,
+                                                load_file_sizes,
                                                 &fcols,
                                                 &src,
                                                 &r_path,
@@ -1571,7 +1582,7 @@ fn probe_one_db(
                                         .max(meta_u64 / CHARS_PER_TOKEN_EST);
                                     let file_tok = lookup_file_tokens(
                                         &conn,
-                                        has_files,
+                                        load_file_sizes,
                                         &fcols,
                                         &src,
                                         &r_path,
@@ -1666,7 +1677,7 @@ fn probe_one_db(
                         };
                         let file_tok = lookup_file_tokens(
                             &conn,
-                            has_files,
+                            load_file_sizes,
                             &fcols,
                             &src,
                             &r_path,
@@ -1814,7 +1825,7 @@ fn probe_one_db(
                             let base = (thits.max(1)) as f64;
                             let file_tok = lookup_file_tokens(
                                 &conn,
-                                has_files,
+                                load_file_sizes,
                                 &fcols,
                                 &src,
                                 &r_path,
@@ -1891,7 +1902,7 @@ fn probe_one_db(
                     let score = symbol_relevance(rank_opt);
                     let file_tok = lookup_file_tokens(
                         &conn,
-                        has_files,
+                        load_file_sizes,
                         &fcols,
                         &src,
                         &r_path,
@@ -2011,7 +2022,7 @@ fn probe_one_db(
                             .map_or(DEFAULT_HIT_SCORE, |bm| (-bm).max(MIN_POSITIVE_SCORE));
                         let file_tok = lookup_file_tokens(
                             &conn,
-                            has_files,
+                            load_file_sizes,
                             &fcols,
                             &src,
                             &r_path,
@@ -2140,7 +2151,7 @@ fn probe_one_db(
                             };
                             let file_tok = lookup_file_tokens(
                                 &conn,
-                                has_files,
+                                load_file_sizes,
                                 &fcols,
                                 &src,
                                 &r_path,
@@ -2367,7 +2378,7 @@ pub(crate) mod tests {
     const BENCH_FILE_COUNT: usize = 200;
     const WARM_LATENCY_BUDGET_MS: f64 = 50.0;
 
-    fn build_realistic_symbols_db(path: &Path, total_rows: usize) {
+    fn build_realistic_symbols_db(path: &Path, total_rows: usize, root: &Path) {
         let conn = Connection::open(path).expect("create temp symbols.sqlite3");
         conn.execute_batch(
             "
@@ -2379,8 +2390,8 @@ pub(crate) mod tests {
         .expect("init schema");
 
         conn.execute(
-            "INSERT INTO repos(name, root) VALUES ('demo-repo', 'demo-repo')",
-            [],
+            "INSERT INTO repos(name, root) VALUES ('demo-repo', ?)",
+            [root.to_str().unwrap()],
         )
         .expect("insert repo");
 
@@ -2392,12 +2403,19 @@ pub(crate) mod tests {
                      VALUES ('demo-repo', ?1, 'rust', 'abc', 1, 8000, 0)",
                 )
                 .expect("prep file");
+            let create_source = |file: &str| {
+                let target = root.join(file);
+                std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+                std::fs::write(target, "// indexed fixture").unwrap();
+            };
+            create_source("crates/core/src/context_budget_guard.rs");
             for i in 0..BENCH_FILE_COUNT {
                 let file_path = format!("crates/module_{i:03}/src/handler_{i:03}.rs");
+                create_source(&file_path);
                 file_stmt.execute([file_path]).expect("insert file");
             }
             file_stmt
-                .execute(["crates/core/src/token_budget_guard.rs"])
+                .execute(["crates/core/src/context_budget_guard.rs"])
                 .expect("insert needle file");
 
             let mut sym_stmt = tx
@@ -2445,14 +2463,14 @@ pub(crate) mod tests {
             let exact_id = (total_rows + 1) as i64;
             let prefix_id = (total_rows + 2) as i64;
             let fts_only_id = (total_rows + 3) as i64;
-            let needle_file = "crates/core/src/token_budget_guard.rs";
+            let needle_file = "crates/core/src/context_budget_guard.rs";
 
             sym_stmt
                 .execute((
                     exact_id,
                     needle_file,
                     "enforce_token_budget",
-                    "token_budget_guard::enforce_token_budget",
+                    "context_budget_guard::enforce_token_budget",
                     "fn",
                     10i64,
                     55i64,
@@ -2476,7 +2494,7 @@ pub(crate) mod tests {
                     prefix_id,
                     needle_file,
                     "enforce_token_budget_relaxed",
-                    "token_budget_guard::enforce_token_budget_relaxed",
+                    "context_budget_guard::enforce_token_budget_relaxed",
                     "fn",
                     60i64,
                     90i64,
@@ -2500,7 +2518,7 @@ pub(crate) mod tests {
                     fts_only_id,
                     needle_file,
                     "check_context_ceiling",
-                    "token_budget_guard::check_context_ceiling",
+                    "context_budget_guard::check_context_ceiling",
                     "fn",
                     95i64,
                     120i64,
@@ -2520,6 +2538,37 @@ pub(crate) mod tests {
                 .expect("insert fts_only fts");
         }
         tx.commit().expect("commit fixture");
+    }
+
+    #[test]
+    fn excerpt_queries_still_match_file_path_only_fallback_hits() {
+        let dir = crate::storage::tests::temp_root("fw-excerpt-path-fallback");
+        let db = dir.join("symbols.sqlite3");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(SYMBOL_SCHEMA).unwrap();
+        conn.execute(
+            "INSERT INTO repos(name, root) VALUES ('demo-repo', 'demo-repo')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO files(repo, file, language, sha, mtime_ns, size, is_test) \
+             VALUES ('demo-repo', 'crates/core/src/zzpathonlyneedle_handler.rs', 'rust', 'abc', 1, 10, 0)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let terms = vec!["zzpathonlyneedle".to_string()];
+        for excerpts in [false, true] {
+            let hits = query_scoped_terms(&db, None, &terms, MAX_QUERY_TOP_K, None, excerpts)
+                .expect("query");
+            assert!(
+                hits.iter()
+                    .any(|h| h.path == "crates/core/src/zzpathonlyneedle_handler.rs"),
+                "excerpts={excerpts} missed path-only fallback hit: {hits:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2563,7 +2612,8 @@ pub(crate) mod tests {
         const RUNS: usize = 5;
         let dir = crate::storage::tests::temp_root("fw-broad-symbols");
         let db = dir.join("symbols.sqlite3");
-        build_realistic_symbols_db(&db, ROWS);
+        let fixture = crate::rag_indexer::Fixture::new();
+        build_realistic_symbols_db(&db, ROWS, &fixture.0);
         let backend = Arc::new(LocalRagBackend::new(&db));
         let retriever = CompositeLocalRagRetriever::new().with_rag_backend(backend.clone());
         let policy = RagPolicyConfig {
@@ -2624,7 +2674,8 @@ pub(crate) mod tests {
     fn native_sqlite_prober_large_fixture_is_fast_ordered_and_bounded() {
         let dir = crate::storage::tests::temp_root("fw-native-rag-sqlite-bench");
         let db_path = dir.join("symbols.sqlite3");
-        build_realistic_symbols_db(&db_path, BENCH_SYMBOL_ROWS);
+        let fixture = crate::rag_indexer::Fixture::new();
+        build_realistic_symbols_db(&db_path, BENCH_SYMBOL_ROWS, &fixture.0);
 
         let backend = Arc::new(LocalRagBackend::new(&db_path));
 
@@ -2659,7 +2710,7 @@ pub(crate) mod tests {
             report.hits
         );
         // Exact match on `enforce_token_budget` (46 lines) must rank strictly above secondary hits.
-        assert_eq!(report.hits[0].path, "crates/core/src/token_budget_guard.rs");
+        assert_eq!(report.hits[0].path, "crates/core/src/context_budget_guard.rs");
         assert_eq!(report.hits[0].lines, 46);
         assert!(
             report.hits[0].score.unwrap_or(0.0) > report.hits[1].score.unwrap_or(0.0),
@@ -2687,14 +2738,14 @@ pub(crate) mod tests {
         let retriever =
             Arc::new(CompositeLocalRagRetriever::new().with_rag_backend(rag_backend_dyn));
         let stage = DynamicRagStage::with_static_policy(RagPolicyConfig::default(), Some(retriever));
-        let prompt = "Refactor enforce_token_budget callers in crates/core/src/token_budget_guard.rs";
+        let prompt = "Refactor enforce_token_budget callers in crates/core/src/context_budget_guard.rs";
         let stage_started = Instant::now();
         let stage_res = stage.execute(&RagRouteInput::for_prompt(prompt), prompt);
         let stage_ms = stage_started.elapsed().as_secs_f64() * 1_000.0;
         assert_eq!(stage_res.decision.engine, RagEngineKind::SymbolAst);
         assert_eq!(stage_res.trace.rag_status, "ok");
         assert!(stage_res.trace.rag_hits >= 1);
-        assert!(stage_res.prompt.contains("token_budget_guard.rs"));
+        assert!(stage_res.prompt.contains("context_budget_guard.rs"));
         assert!(
             stage_ms < WARM_LATENCY_BUDGET_MS,
             "warm DynamicRagStage::execute took {stage_ms:.2} ms (budget < {WARM_LATENCY_BUDGET_MS} ms)"
@@ -2883,6 +2934,10 @@ pub(crate) mod tests {
         assert_eq!(query_only, 1);
         assert_eq!(temp_store, 2); // SQLite MEMORY temp_store
         assert_eq!(cache_size, SQLITE_READ_CACHE_SIZE_KIB);
+        let mmap: i64 = ro.pragma_query_value(None, "mmap_size", |r| r.get(0)).unwrap();
+        assert!((0..=16 * 1024 * 1024).contains(&mmap));
+        #[cfg(windows)]
+        assert_eq!(mmap, 0);
 
         drop(ro);
         let _ = std::fs::remove_dir_all(&dir);
