@@ -189,7 +189,7 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
     }
 }
 
-pub(super) fn check_provider(
+pub(crate) fn check_provider(
     status: &Value,
     providers: &Value,
     provider: &str,
