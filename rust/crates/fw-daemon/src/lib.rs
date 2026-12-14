@@ -75,6 +75,7 @@ mod poll;
 pub mod pr_watch;
 pub mod queued_run_order;
 pub mod preview_routes;
+pub mod project_rules;
 pub mod provider_eval;
 mod cores;
 mod custom_harnesses;

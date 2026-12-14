@@ -165,6 +165,7 @@ impl CompletionSink for CoordinatedSink {
 /// Coordinates the persistent [`ThreadStore`], the active [`AgentRunner`], and
 /// parent-thread wakeup [`CompletionEvent`] delivery.
 pub struct SessionService {
+    pub(crate) project_rules: Option<crate::project_rules::Source>,
     store: Arc<Mutex<ThreadStore>>,
     pub(crate) loopback_executor: Option<Arc<crate::web_host_routes::HarnessPromptExecutor>>,
     pub(crate) delegate_logs_enabled: bool,
@@ -197,6 +198,7 @@ impl SessionService {
     pub fn with_optional_runner(store: ThreadStore, runner: Option<Arc<dyn AgentRunner>>) -> Self {
         Self {
             store: Arc::new(Mutex::new(store)),
+            project_rules: None,
             loopback_executor: None,
             delegate_logs_enabled: false,
             verify_endpoint_enabled: false,
