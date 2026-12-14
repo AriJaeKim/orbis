@@ -158,7 +158,8 @@ fn shutdown_cancels_running_child_before_unlocking() {
     let start = Instant::now();
     drop(worker);
     assert!(start.elapsed() < TEST_DEADLINE);
-    assert_eq!(snapshot(&root, AUTO_DETAIL_FILE)["error"], "coach shutdown");
+    assert!(!root.join(AUTO_FILE).exists());
+    assert!(!root.join(AUTO_DETAIL_FILE).exists());
     assert!(lock(&root.join(".coach-tick.lock")).unwrap().is_some());
     assert!(matches!(runner.manual(&root), Err(TickError::Unavailable)));
 }

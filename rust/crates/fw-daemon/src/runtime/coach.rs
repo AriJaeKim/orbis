@@ -38,23 +38,26 @@ struct Config {
     interval: Duration,
 }
 
+pub(super) fn ticks_enabled(cfg: &Value) -> bool {
+    let coach = &cfg["workflow_rules"]["coach"];
+    let intake = &coach["intake"];
+    let policy = &coach["loop"];
+    matches!(coach["mode"].as_str(), Some("on" | "shadow"))
+        && matches!(intake["mode"].as_str(), Some("on" | "shadow"))
+        && policy["tick_enabled"] == true
+        && [coach, intake, policy]
+            .iter()
+            .all(|v| v.get("enabled").is_none_or(|b| b == true))
+        && policy.get("dispatch_enabled").is_none_or(|b| b == true)
+}
+
 impl Config {
     fn load(skill: &Path) -> Option<Self> {
         let cfg = load_skill_config(skill);
-        let coach = &cfg["workflow_rules"]["coach"];
-        let intake = &coach["intake"];
-        let policy = &coach["loop"];
-        if !matches!(coach["mode"].as_str(), Some("on" | "shadow"))
-            || !matches!(intake["mode"].as_str(), Some("on" | "shadow"))
-            || policy["tick_enabled"] != true
-            || [coach, intake, policy]
-                .iter()
-                .any(|v| v.get("enabled").is_some_and(|b| b != true))
-            || policy.get("dispatch_enabled").is_some_and(|b| b != true)
-        {
+        if !ticks_enabled(&cfg) {
             return None;
         }
-        let seconds = policy["tick_seconds"]
+        let seconds = cfg["workflow_rules"]["coach"]["loop"]["tick_seconds"]
             .as_u64()
             .unwrap_or(COACH_TICK_DEFAULT_INTERVAL_SECS);
         let interval = Duration::from_secs(
@@ -162,8 +165,11 @@ impl Runner {
             return Err(TickError::Unavailable);
         }
         let started = Instant::now();
-        let result = process::invoke(self, cfg)
-            .unwrap_or_else(|message| json!({"outcome":"error", "detail":message}));
+        let result = match process::invoke(self, cfg) {
+            Ok(Some(result)) => result,
+            Ok(None) => return Err(TickError::Unavailable),
+            Err(message) => json!({"outcome":"error", "detail":message}),
+        };
         let mut outcome = result["outcome"].as_str().unwrap_or("error");
         let mut detail = result["detail"].as_str().map(process::diagnostic);
         let pending = manual_fw.and_then(|fw| {

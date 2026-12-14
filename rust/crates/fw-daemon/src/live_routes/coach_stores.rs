@@ -51,6 +51,7 @@ fn project_coach_lesson_live(view: &CoachLessonView) -> Value {
 // Three missed five-minute Coach intervals mean we no longer have evidence of activity.
 pub(super) const COACH_TICK_STALE_SECS: f64 = 900.0;
 const COACH_TICK_JSON_DEPTH: usize = 16;
+const MICROS_PER_SECOND: f64 = 1_000_000.0;
 
 pub(super) fn read_coach_tick(dir: &Path) -> Value {
     // Only the intake scheduler owns coach_tick.json. Never mask its failures.
@@ -118,7 +119,7 @@ pub(super) fn coach_tick_state(tick: &Value, now: DateTime<Utc>, configured: boo
         timestamp.as_f64().is_some_and(|t| {
             t > 0.0
                 && (0.0..COACH_TICK_STALE_SECS)
-                    .contains(&(now.timestamp_micros() as f64 / 1_000_000.0 - t))
+                    .contains(&(now.timestamp_micros() as f64 / MICROS_PER_SECOND - t))
         })
     };
     if tick["outcome"] != "success" {

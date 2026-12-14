@@ -15,6 +15,7 @@ fn coach_worker_starts_with_daemon_and_http_reports_busy_without_second_intake()
         "while not (skill / 'release').exists(): time.sleep(0.02)\nreturn {'ran': True}",
     );
     let mut options = Options::for_daemon_dir(&dir).unwrap();
+    options.coach_daemon_dir = Some(dir.clone());
     options.http.enabled = true;
     with_live_daemon(&dir, options, |port, token| {
         wait_for(&skill.join("calls"));
@@ -33,6 +34,31 @@ fn coach_worker_starts_with_daemon_and_http_reports_busy_without_second_intake()
 }
 
 #[test]
+fn coach_non_primary_service_without_staging_flag_cannot_start_intake() {
+    let skill = temp_root("coach-service");
+    let primary = skill.join("daemon");
+    let dir = primary.join(STAGING_STATE_SUBDIR);
+    fixture(&skill, "return {'ran': True}");
+    let mut options = Options::for_daemon_dir(&dir).unwrap();
+    assert_eq!(options.environment, RuntimeEnvironment::Production);
+    assert_eq!(
+        options.coach_daemon_dir,
+        fw_core::skill_dir::default_daemon_state_dir()
+    );
+    options.coach_daemon_dir = Some(primary);
+    options.http.enabled = true;
+    with_live_daemon(&dir, options, |port, token| {
+        let (status, _, body) =
+            raw_http_request(port, "POST", "/api/coach/tick", Some(token), Some(b"{}"));
+        assert_eq!(status, 503, "{body}");
+        assert!(body.contains("coach_unavailable"));
+    });
+    assert!(!skill.join("calls").exists());
+    assert!(!dir.join(AUTO_FILE).exists());
+    assert!(!dir.join(MANUAL_FILE).exists());
+}
+
+#[test]
 fn coach_disabled_startup_does_not_run_intake() {
     let skill = temp_root("coach-disabled");
     let dir = skill.join("daemon");
@@ -42,6 +68,7 @@ fn coach_disabled_startup_does_not_run_intake() {
     cfg["workflow_rules"]["coach"]["loop"]["tick_enabled"] = json!(false);
     fs::write(config, cfg.to_string()).unwrap();
     let mut options = Options::for_daemon_dir(&dir).unwrap();
+    assert!(options.coach_daemon_dir.is_none());
     options.http.enabled = true;
     with_live_daemon(&dir, options, |port, token| {
         let (status, _, body) =

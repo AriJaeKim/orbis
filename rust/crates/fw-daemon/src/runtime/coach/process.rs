@@ -16,6 +16,7 @@ use std::{
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
+const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);
 const MAX_PIPE_BYTES: u64 = 16 * 1024;
 const MAX_ERROR_CHARS: usize = 512;
 
@@ -87,7 +88,8 @@ fn capture(mut pipe: impl Read + Send + 'static) -> io::Result<mpsc::Receiver<Ve
     Ok(receive)
 }
 
-pub(super) fn invoke(runner: &Runner, cfg: &Config) -> Result<Value, String> {
+/// Shutdown cancels the attempt without producing a tick or diagnostic.
+pub(super) fn invoke(runner: &Runner, cfg: &Config) -> Result<Option<Value>, String> {
     if verify_parent_no_reparse(&cfg.script).is_err()
         || !regular_exists_no_follow(&cfg.script).unwrap_or(false)
     {
@@ -109,7 +111,7 @@ pub(super) fn invoke(runner: &Runner, cfg: &Config) -> Result<Value, String> {
     let stderr = capture(child.child_mut().stderr.take().unwrap()).map_err(|_| "capture stderr")?;
     let status = loop {
         if runner.stopping() {
-            return Err("coach shutdown".into());
+            return Ok(None);
         }
         if start.elapsed() >= runner.timeout {
             return Err("coach intake timed out".into());
@@ -121,7 +123,12 @@ pub(super) fn invoke(runner: &Runner, cfg: &Config) -> Result<Value, String> {
     };
     // Close descendants holding either pipe before waiting for EOF.
     drop(child);
-    let remaining = || runner.timeout.saturating_sub(start.elapsed());
+    let remaining = || {
+        runner
+            .timeout
+            .saturating_sub(start.elapsed())
+            .max(PIPE_DRAIN_GRACE)
+    };
     let stdout = stdout
         .recv_timeout(remaining())
         .map_err(|_| "coach stdout failed")?;
@@ -143,7 +150,7 @@ pub(super) fn invoke(runner: &Runner, cfg: &Config) -> Result<Value, String> {
     ) {
         return Err("invalid coach outcome".into());
     }
-    Ok(result)
+    Ok(Some(result))
 }
 
 pub(crate) fn diagnostic(text: &str) -> String {
