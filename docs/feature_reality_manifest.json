@@ -68,16 +68,6 @@
       "surface": "API route families",
       "status": "Partially Wired / Drifted",
       "items": [
-        "/v1/projects"
-      ],
-      "source": "desktop/src/App.tsx",
-      "source_token": "setCreatedProjects((prev) => [project, ...prev])",
-      "note": "Verify desktop projects survive a restart."
-    },
-    {
-      "surface": "API route families",
-      "status": "Partially Wired / Drifted",
-      "items": [
         "/v1/updater"
       ],
       "source": "desktop/src/UpdatesPanel.tsx",
@@ -622,26 +612,6 @@
       "surface": "Desktop views",
       "status": "Partially Wired / Drifted",
       "items": [
-        "Overview"
-      ],
-      "source": "desktop/src/App.tsx",
-      "source_token": "setCreatedProjects((prev) => [project, ...prev])",
-      "note": "Check project persistence after a restart."
-    },
-    {
-      "surface": "Desktop views",
-      "status": "Partially Wired / Drifted",
-      "items": [
-        "Timeline"
-      ],
-      "source": "desktop/src/App.tsx",
-      "source_token": "setSavedProviders((prev) => [",
-      "note": "Check provider persistence after a restart."
-    },
-    {
-      "surface": "Desktop views",
-      "status": "Partially Wired / Drifted",
-      "items": [
         "Safety"
       ],
       "source": "desktop/src/App.tsx",
@@ -657,16 +627,6 @@
       "source": "desktop/src/components/dynamic-rag/DynamicRagSettingsCard.tsx",
       "source_token": "saveDynamicRagConfig(config, storage)",
       "note": "Verify locally saved retrieval settings reach the daemon."
-    },
-    {
-      "surface": "Desktop panels",
-      "status": "Partially Wired / Drifted",
-      "items": [
-        "ProvidersPacingPanel"
-      ],
-      "source": "desktop/src-tauri/src/lib.rs",
-      "source_token": "providers::apply_override(&registry, &mut overrides,",
-      "note": "Identify window-only pacing overrides."
     },
     {
       "surface": "Desktop panels",
