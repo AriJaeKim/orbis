@@ -1043,6 +1043,8 @@ pub struct RagTraceItem {
 /// Full redacted, bounded RAG retrieval trace attached to chat turn responses and turn metadata.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RagTracePayload {
+    #[serde(default)]
+    pub retrieval_receipt: crate::dynamic_rag::RetrievalReceipt,
     pub engine: String,
     pub status: String,
     pub hits: usize,
@@ -1183,6 +1185,7 @@ fn sanitize_rag_trace_payload(payload: RagTracePayload) -> RagTracePayload {
         status: bound_redacted_text(&payload.status, MAX_TRACE_TITLE_CHARS),
         hits: payload.hits,
         latency_ms: payload.latency_ms,
+        retrieval_receipt: payload.retrieval_receipt,
         stage_timings: payload.stage_timings,
         injected_bytes: payload.injected_bytes,
         sources: payload
@@ -1216,6 +1219,7 @@ fn build_rag_trace_payload(
         status: record.rag_status.clone(),
         hits: record.rag_hits,
         latency_ms: record.rag_latency_ms,
+        retrieval_receipt: record.retrieval_receipt,
         stage_timings: record.stage_timings,
         injected_bytes: record.injected_bytes,
         sources: record.rag_sources.clone(),
@@ -1386,6 +1390,7 @@ impl PromptTraceStore {
             status: record.rag_status.clone(),
             hits: record.rag_hits,
             latency_ms: record.rag_latency_ms,
+            retrieval_receipt: record.retrieval_receipt,
             stage_timings: record.stage_timings,
             injected_bytes: record.injected_bytes,
             sources: record.rag_sources.clone(),
@@ -1410,6 +1415,7 @@ impl PromptTraceStore {
             rag_engine: bound_redacted_text(&record.rag_engine, MAX_TRACE_TITLE_CHARS),
             rag_hits: record.rag_hits,
             rag_latency_ms: record.rag_latency_ms,
+            retrieval_receipt: record.retrieval_receipt,
             stage_timings: record.stage_timings,
             rag_status: bound_redacted_text(&record.rag_status, MAX_TRACE_TITLE_CHARS),
             rag_sources: record
@@ -20073,6 +20079,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             "{base_prompt}{RAG_TAIL_MARKER_BEGIN}engine=hybrid\n- [docs/spec] docs/guide.md (score=0.91): {oversized_snippet}\n{RAG_TAIL_MARKER_END}"
         );
         let record = RagTraceRecord {
+            retrieval_receipt: Default::default(),
             rag_engine: "hybrid".to_owned(),
             rag_hits: 1,
             rag_latency_ms: 12,
@@ -20083,6 +20090,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 total_ms: Some(11),
                 vector_mode: Some(crate::dynamic_rag::VectorMode::HybridRrf),
                 vector_fallback_reason: None,
+                ..Default::default()
             },
             rag_status: "ok".to_owned(),
             rag_sources: vec!["docs:docs/guide.md".to_owned()],

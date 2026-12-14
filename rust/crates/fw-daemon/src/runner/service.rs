@@ -1,0 +1,438 @@
+use super::{
+    AgentRunner, CompletionEvent, CompletionSink, DelegateLogPage, DelegateWorktrees, LogCursor,
+    OutputChunk, ServiceError, completion_message, completion_payload,
+};
+use crate::context_policy::ContextPolicy;
+use crate::threads::{
+    DelegateRun, DelegateState, NewMessage, NewThread, ThreadMessage, ThreadPatch, ThreadRecord,
+    ThreadStore,
+};
+use crate::wake_inbox::WakeInbox;
+use chrono::{DateTime, Utc};
+use fw_core::managed_policy::{PolicyPlatform, managed_policy_path};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::SyncSender;
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+
+mod dispatch;
+
+/// Per-subscriber bounded queue capacity for live [`OutputChunk`] fan-out.
+/// Slow or permanently blocking subscribers drop excess chunks rather than
+/// stalling other subscribers or piling up runner dispatch threads.
+pub(super) const SUBSCRIBER_OUTPUT_QUEUE_CAPACITY: usize = 64;
+
+#[derive(Clone)]
+struct SubscriberSlot {
+    sink: Arc<dyn CompletionSink>,
+    output_tx: Option<SyncSender<OutputChunk>>,
+    dropped_output_chunks: Arc<AtomicU64>,
+}
+
+impl SubscriberSlot {
+    fn new(sink: Arc<dyn CompletionSink>) -> Self {
+        let (output_tx, output_rx) =
+            mpsc::sync_channel::<OutputChunk>(SUBSCRIBER_OUTPUT_QUEUE_CAPACITY);
+        let worker_sink = Arc::clone(&sink);
+        let spawned = thread::Builder::new()
+            .name("fw-sub-output".into())
+            .spawn(move || {
+                for chunk in output_rx {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        worker_sink.emit_output(chunk);
+                    }));
+                }
+            });
+        let output_tx = spawned.ok().map(|_| output_tx);
+        Self {
+            sink,
+            output_tx,
+            dropped_output_chunks: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn try_send_output(&self, chunk: OutputChunk) {
+        let Some(tx) = &self.output_tx else {
+            self.dropped_output_chunks.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        if tx.try_send(chunk).is_err() {
+            self.dropped_output_chunks.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+pub(super) struct CoordinatedSink {
+    store: Arc<Mutex<ThreadStore>>,
+    wakeups: Arc<Mutex<Vec<CompletionEvent>>>,
+    subscribers: Arc<Mutex<Vec<SubscriberSlot>>>,
+    emitted_runs: Arc<Mutex<HashSet<String>>>,
+    cancel_reasons: Arc<Mutex<HashMap<String, String>>>,
+    inbox: Arc<WakeInbox>,
+}
+
+impl CompletionSink for CoordinatedSink {
+    fn emit(&self, event: CompletionEvent) {
+        self.emit_with_reply(event, None);
+    }
+
+    fn emit_with_reply(&self, mut event: CompletionEvent, reply: Option<&str>) {
+        let should_emit = self
+            .emitted_runs
+            .lock()
+            .map(|mut set| set.insert(event.run_id.clone()))
+            .unwrap_or(false);
+        if !should_emit {
+            return;
+        }
+        if event.state == DelegateState::Cancelled
+            && let Ok(mut reasons) = self.cancel_reasons.lock()
+            && let Some(reason) = reasons.remove(&event.run_id)
+        {
+            event.summary = Some(reason);
+        }
+        let at = DateTime::parse_from_rfc3339(&event.emitted_at)
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now());
+        let mut worktree = None;
+        let mut message_id = None;
+        if let Ok(store) = self.store.lock() {
+            if let Ok(current) = store.get_delegate(&event.run_id) {
+                worktree = current.worktree.clone();
+                if current.state.can_transition_to(event.state) {
+                    let _ = store.transition_delegate(
+                        &event.run_id,
+                        event.state,
+                        event.summary.clone(),
+                        at,
+                    );
+                }
+            }
+            // Structured completion message on the parent thread so the orchestrator sees the
+            // child's outcome in its own history. Best-effort: a deleted parent never blocks
+            // completion delivery.
+            if event.state.is_terminal()
+                && let Ok((message, _)) = store.append_message(
+                    &event.parent_thread_id,
+                    NewMessage {
+                        id: None,
+                        role: "delegate".into(),
+                        content: completion_message(&event, worktree.as_deref()),
+                        finish_reason: Some(format!("delegate_{}", event.state)),
+                        partial: false,
+                    },
+                    at,
+                )
+            {
+                message_id = Some(message.id);
+            }
+        }
+        if let Ok(mut queue) = self.wakeups.lock() {
+            queue.push(event.clone());
+        }
+        if event.state.is_terminal() {
+            self.inbox.complete_delegate(
+                &event.parent_thread_id,
+                &event.run_id,
+                completion_payload(&event, worktree.as_deref(), message_id.as_deref()),
+                event.emitted_at.clone(),
+            );
+        }
+        let slots = self
+            .subscribers
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        for slot in slots {
+            slot.sink.emit_with_reply(event.clone(), reply);
+        }
+    }
+
+    fn emit_output(&self, event: OutputChunk) {
+        let slots = self
+            .subscribers
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        for slot in slots {
+            slot.try_send_output(event.clone());
+        }
+    }
+}
+
+/// Coordinates the persistent [`ThreadStore`], the active [`AgentRunner`], and
+/// parent-thread wakeup [`CompletionEvent`] delivery.
+pub struct SessionService {
+    pub(crate) project_rules: Option<crate::project_rules::Source>,
+    store: Arc<Mutex<ThreadStore>>,
+    pub(crate) loopback_executor: Option<Arc<crate::web_host_routes::HarnessPromptExecutor>>,
+    pub(crate) delegate_logs_enabled: bool,
+    pub(crate) verify_endpoint_enabled: bool,
+    runner: Option<Arc<dyn AgentRunner>>,
+    pub(super) managed_policy_path: PathBuf,
+    wakeups: Arc<Mutex<Vec<CompletionEvent>>>,
+    subscribers: Arc<Mutex<Vec<SubscriberSlot>>>,
+    emitted_runs: Arc<Mutex<HashSet<String>>>,
+    cancel_reasons: Arc<Mutex<HashMap<String, String>>>,
+    inbox: Arc<WakeInbox>,
+    worktrees: Option<Arc<dyn DelegateWorktrees>>,
+    pr_watcher: Option<Arc<crate::pr_watch::PrWatcher>>,
+}
+
+impl SessionService {
+    pub fn new(store: ThreadStore, runner: Arc<dyn AgentRunner>) -> Self {
+        Self::with_optional_runner(store, Some(runner))
+    }
+
+    /// Create a [`SessionService`] without a configured [`AgentRunner`].
+    ///
+    /// Thread endpoints stay operational while delegate creation fails closed with
+    /// [`ServiceError::RunnerUnconfigured`] without persisting phantom runs.
+    pub fn without_runner(store: ThreadStore) -> Self {
+        Self::with_optional_runner(store, None)
+    }
+
+    pub(super) fn append_rules(&self, parent: &str, repo: Option<&str>, prompt: &mut String) {
+        if let Some(source) = &self.project_rules {
+            let id = self.get_thread(parent).ok().and_then(|t| t.project_id);
+            source.append(id.as_deref(), repo, prompt);
+        }
+    }
+
+    /// Create a [`SessionService`] with an optional [`AgentRunner`].
+    pub fn with_optional_runner(store: ThreadStore, runner: Option<Arc<dyn AgentRunner>>) -> Self {
+        Self {
+            store: Arc::new(Mutex::new(store)),
+            project_rules: None,
+            loopback_executor: None,
+            delegate_logs_enabled: false,
+            verify_endpoint_enabled: false,
+            runner,
+            managed_policy_path: managed_policy_path(PolicyPlatform::current()),
+            wakeups: Arc::new(Mutex::new(Vec::new())),
+            subscribers: Arc::new(Mutex::new(Vec::new())),
+            emitted_runs: Arc::new(Mutex::new(HashSet::new())),
+            cancel_reasons: Arc::new(Mutex::new(HashMap::new())),
+            inbox: Arc::new(WakeInbox::new()),
+            worktrees: None,
+            pr_watcher: None,
+        }
+    }
+
+    /// Shared wake inbox receiving delegate completions and PR watch transitions.
+    pub fn wake_inbox(&self) -> Arc<WakeInbox> {
+        Arc::clone(&self.inbox)
+    }
+
+    /// Configure the worktree manager used for `isolation: "worktree"` delegates.
+    pub fn set_worktree_provisioner(&mut self, worktrees: Option<Arc<dyn DelegateWorktrees>>) {
+        self.worktrees = worktrees;
+    }
+
+    /// Attach the PR/CI watcher served under `/v1/prs`.
+    pub fn set_pr_watcher(&mut self, watcher: Option<Arc<crate::pr_watch::PrWatcher>>) {
+        self.pr_watcher = watcher;
+    }
+
+    /// The configured PR/CI watcher, when enabled.
+    pub fn pr_watcher(&self) -> Option<&Arc<crate::pr_watch::PrWatcher>> {
+        self.pr_watcher.as_ref()
+    }
+
+    pub(crate) fn delegate_log_page(
+        &self,
+        id: &str,
+        cursor: Option<LogCursor>,
+        max_bytes: usize,
+    ) -> Result<DelegateLogPage, ServiceError> {
+        self.get_delegate(id)?;
+        let page = self
+            .runner
+            .as_ref()
+            .map(|runner| runner.log_page(id, cursor, max_bytes))
+            .transpose()
+            .map_err(|code| ServiceError::InvalidInput(code.into()))?;
+        Ok(page.flatten().unwrap_or(DelegateLogPage {
+            logs: None,
+            next_cursor: None,
+            gap: false,
+            gap_reason: None,
+        }))
+    }
+
+    /// Register a wakeup listener that receives every delegate [`CompletionEvent`]
+    /// and best-effort live [`OutputChunk`]s via a dedicated bounded non-blocking queue.
+    pub fn subscribe(&self, sink: Arc<dyn CompletionSink>) {
+        if let Ok(mut subs) = self.subscribers.lock() {
+            subs.push(SubscriberSlot::new(sink));
+        }
+    }
+
+    /// Total live [`OutputChunk`]s dropped across all subscribers due to
+    /// backpressure (slow or blocking consumers) or worker unavailability.
+    pub fn dropped_output_chunks(&self) -> u64 {
+        self.subscribers
+            .lock()
+            .map(|subs| {
+                subs.iter()
+                    .map(|s| s.dropped_output_chunks.load(Ordering::Relaxed))
+                    .sum()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Return all recorded parent-thread wakeup completion events in emission order.
+    pub fn wakeup_events(&self) -> Vec<CompletionEvent> {
+        self.wakeups.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    /// Return recorded wakeup completion events targeting one parent thread.
+    pub fn wakeups_for_thread(&self, parent_thread_id: &str) -> Vec<CompletionEvent> {
+        self.wakeup_events()
+            .into_iter()
+            .filter(|e| e.parent_thread_id == parent_thread_id)
+            .collect()
+    }
+
+    pub(super) fn coordinated_sink(&self) -> Arc<CoordinatedSink> {
+        Arc::new(CoordinatedSink {
+            store: self.store.clone(),
+            wakeups: self.wakeups.clone(),
+            subscribers: self.subscribers.clone(),
+            emitted_runs: self.emitted_runs.clone(),
+            cancel_reasons: self.cancel_reasons.clone(),
+            inbox: self.inbox.clone(),
+        })
+    }
+
+    pub fn list_threads(&self) -> Result<Vec<ThreadRecord>, ServiceError> {
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
+        Ok(store.list_threads()?)
+    }
+
+    pub fn list_threads_by_project(
+        &self,
+        project_id: &str,
+        limit: Option<usize>,
+    ) -> Result<Vec<ThreadRecord>, ServiceError> {
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
+        Ok(store.list_by_project(project_id, limit)?)
+    }
+
+    pub fn create_thread(
+        &self,
+        input: NewThread,
+        now: DateTime<Utc>,
+    ) -> Result<ThreadRecord, ServiceError> {
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
+        Ok(store.create_thread(input, now)?)
+    }
+
+    pub fn get_thread(&self, id: &str) -> Result<ThreadRecord, ServiceError> {
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
+        Ok(store.get_thread(id)?)
+    }
+
+    pub(crate) fn thread_store(&self) -> Arc<Mutex<ThreadStore>> {
+        Arc::clone(&self.store)
+    }
+
+    pub fn patch_thread(&self, id: &str, patch: ThreadPatch) -> Result<ThreadRecord, ServiceError> {
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
+        Ok(store.patch_thread(id, patch)?)
+    }
+
+    pub fn delete_thread(&self, id: &str) -> Result<(), ServiceError> {
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
+        Ok(store.delete_thread(id)?)
+    }
+
+    pub fn append_message(
+        &self,
+        thread_id: &str,
+        input: NewMessage,
+        now: DateTime<Utc>,
+    ) -> Result<(ThreadMessage, ThreadRecord), ServiceError> {
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
+        Ok(store.append_message(thread_id, input, now)?)
+    }
+
+    pub fn context_policy(&self) -> Result<ContextPolicy, ServiceError> {
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
+        Ok(store.context_policy()?)
+    }
+
+    pub fn set_context_policy(&self, policy: ContextPolicy) -> Result<ContextPolicy, ServiceError> {
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
+        Ok(store.set_context_policy(policy)?)
+    }
+
+    pub fn clear_with_handoff(
+        &self,
+        id: &str,
+        expected_last_message_id: &str,
+        summary: &str,
+        now: DateTime<Utc>,
+    ) -> Result<ThreadRecord, ServiceError> {
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
+        Ok(store.clear_with_handoff(id, expected_last_message_id, summary, now)?)
+    }
+
+    pub fn get_delegate(&self, id: &str) -> Result<DelegateRun, ServiceError> {
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
+        Ok(store.get_delegate(id)?)
+    }
+
+    /// Each live native delegate consumes one heavy job slot.
+    pub(crate) fn active_delegate_count(&self) -> Option<usize> {
+        self.runner.as_ref()?.active_delegate_count()
+    }
+
+    pub fn list_delegates(&self, limit: usize) -> Result<Vec<DelegateRun>, ServiceError> {
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
+        let mut runs = store.list_delegates()?;
+        runs.truncate(limit);
+        for run in &mut runs {
+            run.summary = run.summary.as_deref().map(crate::harness_api::redact_text);
+        }
+        Ok(runs)
+    }
+}
