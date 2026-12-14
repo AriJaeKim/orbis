@@ -717,19 +717,56 @@ class FwAndroidStaticGuardrailsTests(unittest.TestCase):
         self.assertIn("@drawable/ic_launcher_bg", adaptive)
 
     def test_android_bubbles_settings_and_notification_preferences(self) -> None:
-        manifest = (FW_APP / "AndroidManifest.xml").read_text(encoding="utf-8")
-        self.assertIn("android.intent.category.NOTIFICATION_PREFERENCES", manifest)
+        ns = {"android": "http://schemas.android.com/apk/res/android"}
+        root = ET.parse(FW_APP / "AndroidManifest.xml").getroot()
+        main_act = next(
+            (
+                a for a in root.findall("./application/activity")
+                if a.attrib.get(f"{{{ns['android']}}}name") == ".MainActivity"
+            ),
+            None,
+        )
+        self.assertIsNotNone(main_act)
+        has_notif_prefs = any(
+            any(
+                el.attrib.get(f"{{{ns['android']}}}name") == "android.intent.action.MAIN"
+                for el in flt.findall("action")
+            )
+            and any(
+                el.attrib.get(f"{{{ns['android']}}}name")
+                == "android.intent.category.NOTIFICATION_PREFERENCES"
+                for el in flt.findall("category")
+            )
+            for flt in main_act.findall("intent-filter")
+        )
+        self.assertTrue(has_notif_prefs)
+
         main_java = (FW_APP / "src" / "com" / "fleetwatch" / "app" / "MainActivity.java").read_text(
             encoding="utf-8"
         )
         self.assertIn("INTENT_CATEGORY_NOTIFICATION_PREFERENCES", main_java)
+        self.assertIn("FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY", main_java)
+        self.assertIn("consumed.removeCategory(", main_java)
+        self.assertIn("savedInstanceState == null && isNotificationPreferencesIntent(", main_java)
+        self.assertIn("setMessageBubblesEnabled(true, false)", main_java)
+        self.assertIn("catch (ActivityNotFoundException | SecurityException", main_java)
+        self.assertIn("Settings.ACTION_APP_NOTIFICATION_SETTINGS", main_java)
         self.assertIn("Android Bubbles: ", main_java)
         self.assertIn("PageBubbles.bubblePreferenceLabel(this)", main_java)
+        self.assertIn("PageBubbles.migrateLegacyPageChannelName(this)", main_java)
+
         bubbles_java = (FW_APP / "src" / "com" / "fleetwatch" / "app" / "PageBubbles.java").read_text(
             encoding="utf-8"
         )
         self.assertIn('"Orbis Pages"', bubbles_java)
+        self.assertIn('"Fleet Watch pages".contentEquals(', bubbles_java)
+        self.assertIn('"Selected or None"', bubbles_java)
         self.assertIn("static String bubblePreferenceLabel(Activity activity)", bubbles_java)
+        self.assertIn("static void migrateLegacyPageChannelName(Activity activity)", bubbles_java)
+
+        html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("autoExpand: manual || document.hidden || autoFloat", html)
+        self.assertIn("window.__fwMessageBubblePoll?.(data.threads || [], true)", html)
 
     def test_hygiene_lf_line_length_and_python39(self) -> None:
         files: list[Path] = []

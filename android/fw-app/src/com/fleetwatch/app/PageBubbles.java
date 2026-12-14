@@ -75,18 +75,22 @@ final class PageBubbles {
 
     /** True only when the app-wide preference is "all conversations can bubble" for this conversation. */
     static boolean bubblesAllAllowed(Activity activity, String channelId, String shortcutId) {
-        NotificationChannel[] resolved = resolveChannels(activity, channelId, shortcutId);
-        if (resolved == null) return false;
-        NotificationManager manager = activity.getSystemService(NotificationManager.class);
-        if (resolved[1].getConversationId() != null && !resolved[1].canBubble()) return false;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            if (!manager.areBubblesEnabled()
-                    || manager.getBubblePreference() != NotificationManager.BUBBLE_PREFERENCE_ALL) return false;
-        } else if (Settings.Global.getInt(activity.getContentResolver(), "notification_bubbles", 1) == 0
-                || !manager.areBubblesAllowed()) {
+        try {
+            NotificationChannel[] resolved = resolveChannels(activity, channelId, shortcutId);
+            if (resolved == null) return false;
+            NotificationManager manager = activity.getSystemService(NotificationManager.class);
+            if (resolved[1].getConversationId() != null && !resolved[1].canBubble()) return false;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                if (!manager.areBubblesEnabled()
+                        || manager.getBubblePreference() != NotificationManager.BUBBLE_PREFERENCE_ALL) return false;
+            } else if (Settings.Global.getInt(activity.getContentResolver(), "notification_bubbles", 1) == 0
+                    || !manager.areBubblesAllowed()) {
+                return false;
+            }
+            return resolved[0].canBubble();
+        } catch (RuntimeException unavailable) {
             return false;
         }
-        return resolved[0].canBubble();
     }
 
     static boolean bubblesAllAllowed(Activity activity, String channelId) {
@@ -107,7 +111,7 @@ final class PageBubbles {
             if (Settings.Global.getInt(activity.getContentResolver(), "notification_bubbles", 1) == 0) {
                 return "Off globally";
             }
-            return manager.areBubblesAllowed() ? "All" : "None";
+            return manager.areBubblesAllowed() ? "All" : "Selected or None";
         } catch (RuntimeException unavailable) {
             return "Unavailable";
         }
@@ -122,6 +126,23 @@ final class PageBubbles {
         }
         return Settings.Global.getInt(activity.getContentResolver(), "notification_bubbles", 1) == 0
                 || !manager.areBubblesAllowed();
+    }
+
+    /** Eagerly renames the legacy "Fleet Watch pages" channel if already created on existing installs. */
+    static void migrateLegacyPageChannelName(Activity activity) {
+        try {
+            NotificationManager manager = activity.getSystemService(NotificationManager.class);
+            if (manager == null) return;
+            NotificationChannel existing = manager.getNotificationChannel(CHANNEL_ID);
+            if (existing != null && "Fleet Watch pages".contentEquals(existing.getName())) {
+                NotificationChannel renamed = new NotificationChannel(
+                        CHANNEL_ID, "Orbis Pages", existing.getImportance());
+                renamed.setAllowBubbles(existing.canBubble());
+                manager.createNotificationChannel(renamed);
+            }
+        } catch (RuntimeException ignored) {
+            // Notification policy can be unavailable on locked profiles; resolveChannels retries later.
+        }
     }
 
     /** Creates the parent channel when needed so Android can later derive per-conversation channels from it. */
@@ -148,7 +169,7 @@ final class PageBubbles {
             manager.createNotificationChannel(renamed);
             parent = manager.getNotificationChannel(channelId);
         }
-        if (parent.getImportance() == NotificationManager.IMPORTANCE_NONE) return null;
+        if (parent == null || parent.getImportance() == NotificationManager.IMPORTANCE_NONE) return null;
         NotificationChannel channel = shortcutId == null ? parent
                 : manager.getNotificationChannel(channelId, shortcutId);
         if (channel == null) channel = parent;
