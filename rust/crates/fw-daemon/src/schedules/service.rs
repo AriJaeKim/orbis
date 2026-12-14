@@ -467,12 +467,16 @@ impl ScheduleService {
                         },
                         schedule_id,
                         name: entry.name.clone(),
-                        prompt: format!(
-                            "{}{} {}",
-                            loop_prompt_header(&entry.name, &entry.id),
-                            loop_prompt,
-                            BUILTIN_LOOP_PROMPT_GUARDRAIL
-                        ),
+                        prompt: if entry.id == crate::oss_harvest::OSS_HARVEST_ID {
+                            loop_dispatch_prompt(&entry)
+                        } else {
+                            format!(
+                                "{}{} {}",
+                                loop_prompt_header(&entry.name, &entry.id),
+                                loop_prompt,
+                                BUILTIN_LOOP_PROMPT_GUARDRAIL
+                            )
+                        },
                         legacy_target: false,
                         execution_mode: ExecutionMode::Direct,
                         target_thread_id: None,
@@ -623,4 +627,21 @@ impl Drop for ScheduleService {
             ka.shutdown();
         }
     }
+}
+
+/// Prompt dispatched for an enabled built-in catalog loop. The OSS harvest loop
+/// gets its non-overridable license guardrail prepended and a hard size cap.
+fn loop_dispatch_prompt(entry: &crate::modular_choices::LoopCatalogEntry) -> String {
+    let body = entry.prompt.as_deref().unwrap_or(&entry.description);
+    if entry.id == crate::oss_harvest::OSS_HARVEST_ID {
+        return crate::oss_harvest::dispatch_prompt(
+            &entry.name,
+            body,
+            BUILTIN_LOOP_PROMPT_GUARDRAIL,
+        );
+    }
+    format!(
+        "[Fleet Watch Loop: {} ({})] {} {}",
+        entry.name, entry.id, body, BUILTIN_LOOP_PROMPT_GUARDRAIL
+    )
 }

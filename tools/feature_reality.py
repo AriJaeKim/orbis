@@ -280,6 +280,10 @@ def hooks():
 def loops():
     source = rust(DAEMON / "modular_choices.rs")
     constants = dict(re.findall(r'const (\w+): &str = "([\w-]+)"', source))
+    for module in re.findall(r"use crate::(\w+)::", source):
+        path = DAEMON / f"{module}.rs"
+        if path.is_file():
+            constants.update(re.findall(r'const (\w+): &str = "([\w-]+)"', rust(path)))
     catalog = source.split("const LOOP_CATALOG:", 1)[1].split("];", 1)[0]
     enrolled = "!entry.opted_in" in rust(DAEMON / "schedules/service.rs")
     result = {}
