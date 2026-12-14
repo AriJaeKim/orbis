@@ -132,7 +132,11 @@ def evidence(settings, tools):
             details[group].append("Source · " + ", ".join(links))
     if "Subscription Optimization" in settings:
         details[ECONOMICS].append("Web Settings includes **Subscription Optimization**.")
-    dynamic = atlas.production(DAEMON / "dynamic_rag.rs")
+    dynamic = "\n".join(
+        atlas.production(p)
+        for p in [DAEMON / "dynamic_rag.rs", *sorted((DAEMON / "dynamic_rag").glob("*.rs"))]
+        if p.is_file()
+    )
     if "FTS5" in dynamic and (DAEMON / "rag_sqlite.rs").is_file():
         details[KNOWLEDGE].append("SQLite FTS5 supports lexical lookup.")
     if "int8" in atlas.production(DAEMON / "rag_vector_provider.rs") and "HybridRrf" in dynamic:
