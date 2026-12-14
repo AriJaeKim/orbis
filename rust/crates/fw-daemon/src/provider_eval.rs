@@ -323,6 +323,7 @@ pub struct ProviderEvalStore {
     state_dir: PathBuf,
     lock: Arc<Mutex<()>>,
     runner: Arc<dyn ProbeRunner>,
+    drift: crate::model_drift::ModelDriftStore,
 }
 
 impl fmt::Debug for ProviderEvalStore {
@@ -343,11 +344,19 @@ impl ProviderEvalStore {
     /// Construct a store rooted at `state_dir` with an injectable [`ProbeRunner`].
     #[must_use]
     pub fn with_runner(state_dir: impl Into<PathBuf>, runner: Arc<dyn ProbeRunner>) -> Self {
+        let state_dir = state_dir.into();
         Self {
-            state_dir: state_dir.into(),
+            drift: crate::model_drift::ModelDriftStore::new(state_dir.clone()),
+            state_dir,
             lock: Arc::new(Mutex::new(())),
             runner,
         }
+    }
+
+    /// The co-located model drift store fed by passive provider outcomes.
+    #[must_use]
+    pub fn drift(&self) -> &crate::model_drift::ModelDriftStore {
+        &self.drift
     }
 
     /// Return the configured state directory.
@@ -961,14 +970,30 @@ pub(crate) fn respond_provider_outcome(
         Err(resp) => return resp,
     };
     match store.record_outcome(&req, now.timestamp_millis()) {
-        Ok(profile) => json_response(
-            200,
-            &json!({
-                "schema_version": SCHEMA_VERSION,
-                "ok": true,
-                "profile": profile,
-            }),
-        ),
+        Ok(profile) => {
+            // Passive, zero-token drift signal. Advisory only: a drift-store
+            // failure or a disabled engine never affects this response.
+            store.drift().try_record_passive(
+                &crate::model_drift::telemetry::TurnOutcome {
+                    provider: req.provider.clone(),
+                    model: req.model.clone(),
+                    task_kind: crate::model_drift::store::task_kind_from_category(
+                        req.category.as_deref(),
+                    ),
+                    first_try_verify_pass: Some(req.outcome == TaskOutcome::Pass),
+                    ..Default::default()
+                },
+                now.timestamp_millis(),
+            );
+            json_response(
+                200,
+                &json!({
+                    "schema_version": SCHEMA_VERSION,
+                    "ok": true,
+                    "profile": profile,
+                }),
+            )
+        }
         Err(err) => map_error(err),
     }
 }
