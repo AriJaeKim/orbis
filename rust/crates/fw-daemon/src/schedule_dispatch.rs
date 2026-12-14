@@ -125,6 +125,7 @@ pub(crate) struct ScheduleRoutes {
     sessions: Arc<SessionService>,
     web: WebHostConfig,
     policy: Option<AutoPolicyStore>,
+    live: Option<crate::live_routes::LiveServices>,
     eval: Option<ProviderEvalStore>,
     toggles: Option<ToggleStore>,
     slots: Arc<AtomicUsize>,
@@ -186,6 +187,7 @@ impl LoopbackServer {
             web,
             sessions: svc,
             policy: self.auto_policy.clone(),
+            live: self.live_services.clone(),
             eval: self.provider_eval.clone(),
             toggles: self.toggles.clone(),
             slots: self.active_web_prompts.clone(),
@@ -199,6 +201,8 @@ impl ScheduleRoutes {
         &self,
         run: &DueScheduleRun,
         req: &ResolvedPromptRequest,
+        requested_auto: bool,
+        is_orchestrator: bool,
         snap: &Snapshot<'_>,
     ) -> Result<String, String> {
         let mut thread = run
@@ -256,13 +260,18 @@ impl ScheduleRoutes {
             }
             ExecutionMode::Delegate => {
                 let body = json!({"id":id,"parent_thread_id":thread,"prompt":prompt,"provider":req.provider,"model":req.model});
-                self.delegate(&id, body, snap)
+                self.delegate(&id, body, snap, BalanceContext {
+                    live: self.live.as_ref(),
+                    inherited_auto: requested_auto && req.provider != "auto",
+                    is_orchestrator,
+                    ..Default::default()
+                })
             }
             ExecutionMode::Direct => unreachable!("direct CLI is handled before console routing"),
         }
     }
 
-    fn delegate(&self, id: &str, body: Value, snap: &Snapshot<'_>) -> Result<String, String> {
+    fn delegate(&self, id: &str, body: Value, snap: &Snapshot<'_>, balance: BalanceContext<'_>) -> Result<String, String> {
         // Register before placement because a runner may complete synchronously.
         let (tx, rx) = mpsc::channel();
         self.completions
@@ -276,7 +285,7 @@ impl ScheduleRoutes {
             snap,
             self.toggles.as_ref(),
             self.policy.as_ref(),
-            BalanceContext::default(),
+            balance,
             Utc::now(),
         );
         let result = match placement {

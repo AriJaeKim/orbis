@@ -1,3 +1,4 @@
+import { readCss } from "../../__tests__/readCss";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 
@@ -1199,11 +1200,7 @@ describe("CommercialOpsPanel composition & CSS guarantees", () => {
   });
 
   it("includes mobile-first stacked layout, min-width: 0, and forced-colors safety in commercial-ops.css", async () => {
-    const mod = "node:fs";
-    const fs = (await import(/* @vite-ignore */ mod)) as {
-      readFileSync: (path: URL, encoding: "utf8") => string;
-    };
-    const css = fs.readFileSync(new URL("./commercial-ops.css", import.meta.url), "utf8");
+    const css = await readCss("components/commercial-ops/commercial-ops.css");
     expect(css).toContain("flex-direction: column");
     expect(css).toContain("min-width: 0");
     expect(css).toContain("@media (forced-colors: active)");

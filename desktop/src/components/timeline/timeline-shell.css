@@ -1,0 +1,222 @@
+/* Timeline Tab: Prioritization & MVP Board + Agent-First Work Swimlanes + Maximize Usage Control.
+ * Scoped with --fw-tl-* token bridges so it inherits desktop/src/styles.css variables cleanly
+ * and supports dark, light, high-contrast, and mobile (360px-430px) viewports with zero horizontal overflow. */
+
+.fw-timeline {
+  --fw-tl-bg-well: var(--bg-well, var(--bg, #07080a));
+  --fw-tl-bg-shell: var(--bg-shell, var(--panel, #0e0f12));
+  --fw-tl-bg-card: var(--bg-card, var(--panel, #14161a));
+  --fw-tl-bg-raised: var(--bg-raised, var(--panel-2, #1b1e24));
+  --fw-tl-bg-hover: var(--bg-hover, #21252d);
+  --fw-tl-bg-inset: var(--bg-inset, var(--bg, #0b0f17));
+  --fw-tl-track: var(--track, var(--panel-2, #1f232b));
+  --fw-tl-line: var(--line, rgba(255, 255, 255, 0.09));
+  --fw-tl-line-strong: var(--line-strong, rgba(255, 255, 255, 0.16));
+  --fw-tl-line-focus: var(--line-focus, rgba(255, 255, 255, 0.28));
+  --fw-tl-ink: var(--ink, var(--text, #edeff2));
+  --fw-tl-ink-2: var(--ink-2, var(--muted, #98a0ad));
+  --fw-tl-ink-3: var(--ink-3, #748096);
+  --fw-tl-accent: var(--info, #5a8dee);
+  --fw-tl-accent-soft: rgba(90, 141, 238, 0.14);
+  --fw-tl-accent-line: rgba(90, 141, 238, 0.38);
+  --fw-tl-ok: var(--ok, #34b37e);
+  --fw-tl-ok-soft: rgba(52, 179, 126, 0.13);
+  --fw-tl-ok-line: rgba(52, 179, 126, 0.34);
+  --fw-tl-amber: var(--warn, #e89b3c);
+  --fw-tl-amber-soft: rgba(232, 155, 60, 0.13);
+  --fw-tl-amber-line: rgba(232, 155, 60, 0.36);
+  --fw-tl-danger: var(--bad, #e05252);
+  --fw-tl-danger-soft: rgba(224, 82, 82, 0.13);
+  --fw-tl-danger-line: rgba(224, 82, 82, 0.38);
+  --fw-tl-radius-xs: 4px;
+  --fw-tl-radius-sm: 6px;
+  --fw-tl-radius-md: 8px;
+  --fw-tl-radius-lg: 10px;
+  --fw-tl-font-mono: ui-monospace, "SF Mono", "Cascadia Mono", Consolas, monospace;
+
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+  max-width: 100%;
+  width: 100%;
+  box-sizing: border-box;
+  overflow-x: clip;
+}
+
+.fw-timeline *,
+.fw-timeline *::before,
+.fw-timeline *::after {
+  box-sizing: border-box;
+}
+
+.fw-timeline-panel {
+  background: var(--fw-tl-bg-card);
+  border: 1px solid var(--fw-tl-line);
+  border-radius: var(--fw-tl-radius-md);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  max-width: 100%;
+  width: 100%;
+}
+
+.fw-timeline-panel.is-minimized > :not(.fw-timeline-head) {
+  display: none;
+}
+
+.fw-timeline-panel.is-minimized .fw-timeline-sub,
+.fw-timeline-panel.is-minimized .swimlane-legend {
+  display: none;
+}
+
+.fw-timeline-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 10px;
+  min-width: 0;
+}
+
+.fw-timeline-head-main {
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.fw-timeline-title {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--fw-tl-ink-2);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.fw-timeline-sub {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--fw-tl-ink-2);
+  overflow-wrap: break-word;
+}
+
+.fw-timeline-head-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.fw-tl-led {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--fw-tl-ink-3);
+}
+
+.fw-tl-led.ok { background: var(--fw-tl-ok); }
+.fw-tl-led.amber { background: var(--fw-tl-amber); }
+.fw-tl-led.accent { background: var(--fw-tl-accent); }
+.fw-tl-led.danger { background: var(--fw-tl-danger); }
+
+.fw-tl-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: var(--fw-tl-radius-xs);
+  font-family: var(--fw-tl-font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  border: 1px solid var(--fw-tl-line);
+  background: var(--fw-tl-bg-well);
+  color: var(--fw-tl-ink-2);
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fw-tl-tag.ok {
+  color: var(--fw-tl-ok);
+  background: var(--fw-tl-ok-soft);
+  border-color: var(--fw-tl-ok-line);
+}
+
+.fw-tl-tag.amber {
+  color: var(--fw-tl-amber);
+  background: var(--fw-tl-amber-soft);
+  border-color: var(--fw-tl-amber-line);
+}
+
+.fw-tl-tag.accent {
+  color: var(--fw-tl-accent);
+  background: var(--fw-tl-accent-soft);
+  border-color: var(--fw-tl-accent-line);
+}
+
+.fw-tl-tag.danger {
+  color: var(--fw-tl-danger);
+  background: var(--fw-tl-danger-soft);
+  border-color: var(--fw-tl-danger-line);
+}
+
+.fw-tl-mini-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 8px;
+  border-radius: var(--fw-tl-radius-xs);
+  border: 1px solid var(--fw-tl-line-strong);
+  background: var(--fw-tl-bg-raised);
+  color: var(--fw-tl-ink);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.fw-tl-mini-btn:hover {
+  background: var(--fw-tl-bg-hover);
+  border-color: var(--fw-tl-line-focus);
+}
+
+.fw-tl-mini-btn.is-accent {
+  background: var(--fw-tl-accent-soft);
+  border-color: var(--fw-tl-accent-line);
+  color: var(--fw-tl-accent);
+}
+
+.fw-tl-mini-btn.is-active {
+  background: var(--fw-tl-amber-soft);
+  border-color: var(--fw-tl-amber-line);
+  color: var(--fw-tl-amber);
+}
+
+.fw-tl-min-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: var(--fw-tl-radius-xs);
+  border: 1px solid var(--fw-tl-line-strong);
+  background: var(--fw-tl-bg-raised);
+  color: var(--fw-tl-ink-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.fw-tl-min-btn:hover {
+  color: var(--fw-tl-ink);
+  background: var(--fw-tl-bg-hover);
+}

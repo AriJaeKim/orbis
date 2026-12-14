@@ -1882,6 +1882,7 @@ impl SessionService {
         mut input: NewDelegate,
         prompt: String,
         pinned: Option<(crate::web_host_routes::HarnessPromptExecutor, String)>,
+        local_limit: Option<usize>,
         batch: Option<DelegateBatch>,
         now: DateTime<Utc>,
     ) -> Result<DelegateRun, ServiceError> {
@@ -1902,6 +1903,11 @@ impl SessionService {
             self.loopback_executor.as_ref().and_then(|exec| exec.delegate_endpoint(&input.provider))
         })
             .ok_or(ServiceError::Unavailable(unavailable))?;
+        // Both preferred and inherited local routes reserve before persistence.
+        let reserved = local_limit.filter(|_| input.provider == "qwen4")
+            .map(|limit| executor.reserve_pinned_local(limit)
+                .ok_or(ServiceError::Unavailable("local_request_limit_reached")))
+            .transpose()?;
         let runner = self.runner.as_ref().ok_or(ServiceError::RunnerUnconfigured)?;
         let permit = runner.reserve_capacity().map_err(ServiceError::Runner)?;
         if input.model == "auto" {
@@ -1934,7 +1940,7 @@ impl SessionService {
         let worker = std::thread::Builder::new().name("loopback-delegate".into()).spawn(move || {
             let _permit = permit;
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                executor.execute_via_loopback(&request)
+                executor.execute_via_loopback_with_policy(&request, None, reserved)
             }));
             let mut reply = None;
             if let Ok(Ok(output)) = result && !output.reply.trim().is_empty()
