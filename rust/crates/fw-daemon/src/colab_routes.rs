@@ -1649,6 +1649,11 @@ pub(crate) fn colab_error_message(status: u16, code: &str, message: &str) -> Res
     )
 }
 
+/// 503 for a daemon without a Colab controller (shared by every Colab route).
+pub(crate) fn colab_no_controller() -> Response {
+    colab_error_message(503, "colab_controller_unavailable", COLAB_NO_CONTROLLER_MESSAGE)
+}
+
 /// Error body with the sanitized controller-authored detail, or the bare code when empty.
 fn colab_error_detail(status: u16, code: &str, detail: &str) -> Response {
     match sanitize_colab_error_detail(detail) {
@@ -1756,11 +1761,7 @@ pub(crate) fn respond_colab_start(
         return error(400, "invalid_project");
     }
     let Some(controller) = controller else {
-        return colab_error_message(
-            503,
-            "colab_controller_unavailable",
-            COLAB_NO_CONTROLLER_MESSAGE,
-        );
+        return colab_no_controller();
     };
     let current = match controller.status() {
         Ok(status) => status,
@@ -1793,11 +1794,7 @@ pub(crate) fn respond_colab_stop(
         return error(400, "unexpected_body");
     }
     let Some(controller) = controller else {
-        return colab_error_message(
-            503,
-            "colab_controller_unavailable",
-            COLAB_NO_CONTROLLER_MESSAGE,
-        );
+        return colab_no_controller();
     };
     match controller.stop() {
         Ok(status) => status_json_response(status),
@@ -1829,11 +1826,7 @@ pub(crate) fn respond_colab_settings(
         return error(400, code);
     }
     let Some(controller) = controller else {
-        return colab_error_message(
-            503,
-            "colab_controller_unavailable",
-            COLAB_NO_CONTROLLER_MESSAGE,
-        );
+        return colab_no_controller();
     };
     match controller.update_settings(&req) {
         Ok(status) => status_json_response(status),

@@ -8,8 +8,8 @@
 #![forbid(unsafe_code)]
 
 use crate::colab_routes::{
-    COLAB_NO_CONTROLLER_MESSAGE, ColabController, ColabError, GpuTier, MAX_COLAB_BODY_BYTES,
-    colab_error_message, map_colab_error, reject_query, status_json_response,
+    ColabController, ColabError, GpuTier, MAX_COLAB_BODY_BYTES, colab_no_controller,
+    map_colab_error, reject_query, status_json_response,
 };
 use crate::http::{Head, Response, error, error_with_allow};
 use crate::storage::is_reparse_or_symlink;
@@ -145,11 +145,7 @@ pub(crate) fn respond_colab_clear_lock(
         }
     };
     let Some(controller) = controller else {
-        return colab_error_message(
-            503,
-            "colab_controller_unavailable",
-            COLAB_NO_CONTROLLER_MESSAGE,
-        );
+        return colab_no_controller();
     };
     match controller.clear_lock(&req) {
         Ok(status) => status_json_response(status),
