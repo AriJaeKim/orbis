@@ -48654,7 +48654,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   };
   const METHOD_LABEL = { cli_oauth: "CLI OAuth", api_key_env: "API key env var", api_key_file: "API key file", none: "No credentials found" };
   const EFFORTS = ["low", "medium", "high", "xhigh"];
-  const PACING = ["auto", "burn", "hold"];
+  const PACING = ["auto", "catch_up", "burn", "hold"];
   const MAX_STREAMS = Infinity; /* W4: no cap, empty = ∞ Unlimited */
   let authState = null;
   let authErr = null;
@@ -48900,7 +48900,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         '<label class="fwx-field"><span>Default model</span><input class="settings-input mono" type="text" maxlength="80" autocomplete="off" spellcheck="false" data-fwx-adv="model" value="' + esc(a.model) + '" placeholder="Provider default"' + (models ? ' list="fwxModels-' + p.id + '"' : "") + ">" + models + "</label>" +
         '<label class="fwx-field"><span>Reasoning effort</span><select class="tool-select" data-fwx-adv="effort">' + EFFORTS.map((e) => '<option value="' + e + '"' + (e === a.effort ? " selected" : "") + ">" + e + "</option>").join("") + "</select></label>" +
         '<label class="fwx-field"><span>Max parallel streams</span><input class="settings-input mono" type="text" inputmode="numeric" placeholder="∞ Unlimited" data-fwx-adv="streams" value="' + esc(a.streams === "unlimited" || a.streams == null ? "" : a.streams) + '"></label>' +
-        '<div class="fwx-field"><span>Pacing override</span>' + seg("pacing", PACING, a.pacing, ["Auto", "Burn", "Hold"]) + "</div>" +
+        '<div class="fwx-field"><span>Pacing override</span>' + seg("pacing", PACING, a.pacing, ["Auto", "Catch up", "Burn", "Hold"]) + "</div>" +
         "</div></div>";
     }).join("");
     list.querySelectorAll('[data-fwx-seg="pacing"]').forEach((group, index) => {
@@ -48908,13 +48908,50 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       if (typeof providerHelp === "function") group.previousElementSibling.append(providerHelp("Auto pacing", "pace" + index, auto));
     });
   }
-  function saveAdv(id, patch, card) {
-    adv[id] = Object.assign(provAdv(id), patch);
-    const persisted = store.set(KEYS.adv, adv);
-    const flag = card && card.querySelector("[data-fwx-saved]");
-    if (flag) { flag.textContent = persisted ? "✓ Saved " + clock() : "Not saved (storage blocked)"; }
+  const PACING_TO_DAEMON = { auto: "normal", catch_up: "catch_up", burn: "burn", hold: "hold" };
+  const DAEMON_TO_PACING = { normal: "auto", catch_up: "catch_up", burn: "burn", hold: "hold" }, PACING_DEMO = "Demo only (not saved to daemon)";
+  async function postPacing(id, value) {
+    if (FWX_DEMO) return { ok: false, demo: true, msg: PACING_DEMO };
+    try {
+      const res = await fetch("/v1/providers/pacing-mode", { method: "POST", cache: "no-store", credentials: "same-origin",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify({ provider_id: id, mode: PACING_TO_DAEMON[value] || "normal" }) });
+      if (res.ok) return { ok: true };
+      const body = await res.json().catch(() => null), code = body && body.error && body.error.code;
+      return { ok: false, msg: "Not saved: " + (code ? "the daemon reported " + code : "daemon returned HTTP " + res.status) };
+    } catch (_) { return { ok: false, demo: true, msg: PACING_DEMO + ": daemon unreachable" }; }
   }
-
+  function showPacing(root, mode) {
+    root.querySelectorAll('[data-fwx-seg="pacing"] .seg-btn').forEach((b) => { const on = b.dataset.value === mode; b.classList.toggle("is-active", on); b.setAttribute("aria-checked", String(on)); });
+  }
+  const pacingSeq = {}, pacingDone = {}, pacingPend = {}; let pacingEpoch = 0, pacingSaves = 0;
+  async function hydratePacing() {
+    if (FWX_DEMO || pacingSaves) return;
+    const epoch = pacingEpoch; try {
+      const res = await fetch("/v1/status", { cache: "no-store", credentials: "same-origin" }), status = res.ok ? (await res.json()).status : null;
+      if (!status || typeof status !== "object" || epoch !== pacingEpoch || pacingSaves) return;
+      const modes = status.provider_pacing_modes && typeof status.provider_pacing_modes === "object" ? status.provider_pacing_modes : {};
+      let changed = false;
+      PROVIDERS.forEach((p) => {
+        const raw = modes[p.id], web = DAEMON_TO_PACING[String(raw == null ? "normal" : raw).trim().toLowerCase()] || "auto";
+        if (provAdv(p.id).pacing !== web) { adv[p.id] = Object.assign(provAdv(p.id), { pacing: web }); changed = true; }
+      });
+      if (changed) store.set(KEYS.adv, adv);
+      const list = $("fwxAdvList"); PROVIDERS.forEach((p) => { const c = list && list.querySelector('[data-prov="' + p.id + '"]'); if (c) showPacing(c, provAdv(p.id).pacing); });
+    } catch (_) {}
+  }
+  async function saveAdv(id, patch, card) {
+    const flag = card && card.querySelector("[data-fwx-saved]"), say = (t) => { if (flag) flag.textContent = t; };
+    if (Object.prototype.hasOwnProperty.call(patch, "pacing")) {
+      const seq = pacingSeq[id] = (pacingSeq[id] || 0) + 1; say("Saving pacing…");
+      pacingSaves++; pacingEpoch++; pacingPend[id] = (pacingPend[id] || 0) + 1;
+      const r = await postPacing(id, patch.pacing).finally(() => { pacingSaves--; pacingEpoch++; pacingPend[id]--; });
+      if (r.ok && seq > (pacingDone[id] || 0)) { pacingDone[id] = seq; adv[id] = Object.assign(provAdv(id), { pacing: patch.pacing }); store.set(KEYS.adv, adv); }
+      if (seq === pacingSeq[id]) say(r.ok ? "✓ Pacing saved to daemon " + clock() : "⚠ " + r.msg);
+      if (card && !pacingPend[id]) showPacing(card, provAdv(id).pacing);
+      return;
+    }
+    adv[id] = Object.assign(provAdv(id), patch); say(store.set(KEYS.adv, adv) ? "✓ Saved " + clock() : "Not saved (storage blocked)");
+  }
   function initProviders() {
     const page = $("settingsPageProviders");
     if (!page || $("fwxProvShell")) return;
@@ -48942,98 +48979,61 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const quickOn = which !== "advanced";
       shell.querySelectorAll("[data-fwx-subtab]").forEach((b) => {
         const active = (b.dataset.fwxSubtab === "quick") === quickOn;
-        b.classList.toggle("is-active", active);
-        b.setAttribute("aria-selected", String(active));
-        b.tabIndex = active ? 0 : -1;
+        b.classList.toggle("is-active", active); b.setAttribute("aria-selected", String(active)); b.tabIndex = active ? 0 : -1;
       });
-      $("fwxPaneQuick").hidden = !quickOn;
-      $("fwxPaneAdv").hidden = quickOn;
+      $("fwxPaneQuick").hidden = !quickOn; $("fwxPaneAdv").hidden = quickOn;
       store.set(KEYS.subtab, quickOn ? "quick" : "advanced");
     }
     shell.addEventListener("click", (ev) => {
-      const t = ev.target.closest("button");
-      if (!t || !shell.contains(t)) return;
-      if (t.dataset.fwxSubtab) { setSub(t.dataset.fwxSubtab); return; }
-      if (t.id === "fwxQuickRefresh") { loadAuth(); return; }
-      if (t.dataset.apiAction) { saveApiProfile(t); return; }
-      if (t.dataset.fwxTest) { testProvider(t.dataset.fwxTest, t); return; }
+      const t = ev.target.closest("button"); if (!t || !shell.contains(t)) return;
+      if (t.dataset.fwxSubtab) return setSub(t.dataset.fwxSubtab);
+      if (t.id === "fwxQuickRefresh") return loadAuth();
+      if (t.dataset.apiAction) return saveApiProfile(t);
+      if (t.dataset.fwxTest) return testProvider(t.dataset.fwxTest, t);
       if (t.dataset.fwxCopy) {
-        const p = PROVIDERS.find((x) => x.id === t.dataset.fwxCopy);
-        const text = cmdOf(p);
+        const text = cmdOf(PROVIDERS.find((x) => x.id === t.dataset.fwxCopy));
         const done = () => { t.textContent = "Copied"; setTimeout(() => { t.textContent = "Copy"; }, 1200); };
         if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, () => { t.textContent = "Copy failed"; });
         else t.textContent = "Copy failed";
         return;
       }
       if (t.dataset.fwxOnoff) {
-        const p = PROVIDERS.find((x) => x.id === t.dataset.fwxOnoff);
-        quick[p.id] = !isOn(p);
-        store.set(KEYS.quick, quick);
-        renderQuick();
-        toast(p.name + (quick[p.id] ? " ON" : " OFF"));
-        return;
+        const p = PROVIDERS.find((x) => x.id === t.dataset.fwxOnoff); quick[p.id] = !isOn(p); store.set(KEYS.quick, quick);
+        renderQuick(); toast(p.name + (quick[p.id] ? " ON" : " OFF")); return;
       }
-      const segEl = t.closest("[data-fwx-seg]");
-      const card = t.closest(".fwx-adv-card");
+      const segEl = t.closest("[data-fwx-seg]"), card = t.closest(".fwx-adv-card");
       if (segEl && card) {
         segEl.querySelectorAll(".seg-btn").forEach((b) => { const on = b === t; b.classList.toggle("is-active", on); b.setAttribute("aria-checked", String(on)); });
-        const field = segEl.dataset.fwxSeg;
-        saveAdv(card.dataset.prov, { [field]: t.dataset.value }, card);
-        if (field === "authMode") {
-          const env = card.querySelector('[data-fwx-adv="envVar"]');
-          if (env) env.disabled = t.dataset.value !== "api_key_env";
-        }
+        const field = segEl.dataset.fwxSeg; saveAdv(card.dataset.prov, { [field]: t.dataset.value }, card);
+        if (field === "authMode") { const env = card.querySelector('[data-fwx-adv="envVar"]'); if (env) env.disabled = t.dataset.value !== "api_key_env"; }
       }
     });
     shell.addEventListener("fw4:provider-status", (ev) => {
-      const d = ev.detail || {};
-      const card = ev.target && ev.target.closest && ev.target.closest(".fwx-prov-card");
+      const d = ev.detail || {}, card = ev.target && ev.target.closest && ev.target.closest(".fwx-prov-card");
       if (card && card.getAttribute("data-prov") === d.provider) applyCardStatus(d.provider, card, d.status);
     });
     shell.addEventListener("change", (ev) => {
-      const el = ev.target;
-      const card = el.closest && el.closest(".fwx-adv-card");
-      if (!card || !el.dataset.fwxAdv) return;
-      const id = card.dataset.prov;
-      const field = el.dataset.fwxAdv;
-      const err = card.querySelector('[data-fwx-err="' + field + '"]');
+      const el = ev.target, card = el.closest && el.closest(".fwx-adv-card"); if (!card || !el.dataset.fwxAdv) return;
+      const id = card.dataset.prov, field = el.dataset.fwxAdv, err = card.querySelector('[data-fwx-err="' + field + '"]');
       if (field === "envVar" || field === "endpoint") {
         const r = field === "envVar" ? checkEnvName(el.value) : checkEndpoint(el.value);
-        if (!r.ok) {
-          if (err) err.textContent = r.msg;
-          el.value = provAdv(id)[field]; // never keep a rejected value (it may be a raw key)
-          return;
-        }
-        if (err) err.textContent = "";
-        el.value = r.value;
-        saveAdv(id, { [field]: r.value }, card);
+        if (!r.ok) { if (err) err.textContent = r.msg; el.value = provAdv(id)[field]; return; }
+        if (err) err.textContent = ""; el.value = r.value; saveAdv(id, { [field]: r.value }, card);
       } else if (field === "streams") {
-        const rawS = String(el.value || "").trim();
-        const num = Math.round(Number(rawS));
+        const rawS = String(el.value || "").trim(), num = Math.round(Number(rawS));
         const n = (!rawS || rawS === "∞" || /^unlimited$/i.test(rawS) || !Number.isFinite(num) || num < 1) ? "unlimited" : Math.min(MAX_STREAMS, num);
-        el.value = n === "unlimited" ? "" : n;
-        saveAdv(id, { streams: n }, card);
-      } else {
-        saveAdv(id, { [field]: el.value }, card);
-      }
+        el.value = n === "unlimited" ? "" : n; saveAdv(id, { streams: n }, card);
+      } else saveAdv(id, { [field]: el.value }, card);
     });
-    // Reject pasted raw keys before they ever render in the env var field.
     shell.addEventListener("paste", (ev) => {
-      const el = ev.target;
-      if (!el || el.dataset.fwxAdv !== "envVar") return;
+      const el = ev.target; if (!el || el.dataset.fwxAdv !== "envVar") return;
       const text = (ev.clipboardData || window.clipboardData).getData("text");
-      if (!checkEnvName(text).ok) {
-        ev.preventDefault();
-        const err = el.closest(".fwx-adv-card").querySelector('[data-fwx-err="envVar"]');
-        if (err) err.textContent = checkEnvName(text).msg;
-      }
+      if (!checkEnvName(text).ok) { ev.preventDefault(); const err = el.closest(".fwx-adv-card").querySelector('[data-fwx-err="envVar"]'); if (err) err.textContent = checkEnvName(text).msg; }
     });
-    renderQuick();
-    renderAdv();
-    setSub(store.get(KEYS.subtab, "quick"));
-    loadAuth();
+    renderQuick(); renderAdv(); setSub(store.get(KEYS.subtab, "quick")); loadAuth(); hydratePacing();
     const tab = $("settingsTabProviders");
-    if (tab) tab.addEventListener("click", () => { if (!FWX_DEMO) loadAuth(); });
+    if (tab) tab.addEventListener("click", () => { if (!FWX_DEMO) { loadAuth(); hydratePacing(); } });
+    window.addEventListener("focus", hydratePacing); fwVisibleInterval(hydratePacing, 30000);
   }
 
   /* ═════════ 2. ENGINE: explicit Apply Changes / Reset bar ═════════ */

@@ -37,7 +37,7 @@ Line counts include inline tests.
 | --- | --- | --- | --- |
 | fw-cli | `lib fw_cli`, `bin fleet-watch` | 17 | `lib.rs (1095)`, `main.rs (15)`, `doctor.rs (2061)`, `providers.rs (1184)`, `path_safety.rs (974)` |
 | fw-core | `lib fw_core` | 50 | `lib.rs (52)`, `maximize_usage.rs (2906)`, `standalone_cutover.rs (2155)`, `rag_compact.rs (1895)` |
-| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 417 | `lib.rs (136)`, `main.rs (402)`, `web_host_routes.rs (20147)`, `http.rs (17182)`, `rag_sqlite.rs (2945)` |
+| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 436 | `lib.rs (137)`, `main.rs (402)`, `web_host_routes.rs (20178)`, `http.rs (17074)`, `rag_sqlite.rs (2945)` |
 | fw-hooks | `lib fw_hooks`, `bin fw-hook-shim` | 18 | `lib.rs (22)`, `main.rs (236)`, `team_gate.rs (2496)`, `handoff_snapshot.rs (2231)`, `core_compat/storage.rs (1585)` |
 | fw-mcp | `lib fw_mcp`, `bin fw-mcp` | 49 | `lib.rs (46)`, `main.rs (273)`, `tools/team_gate.rs (1798)`, `tools/delegate_tools.rs (1451)`, `tools/usage_history.rs (1434)` |
 | fw-meters | `lib fw_meters` | 17 | `lib.rs (36)`, `process.rs (811)`, `ledger.rs (684)`, `meter.rs (638)` |
@@ -293,8 +293,8 @@ Main tabs (first button) · `chats L15652`, `project L15653`, `constellation L15
 | Model + Effort Routing | 22047 |
 | Engine Limits & Refill | 48421 |
 | Pro Routing Rules | 48434 |
-| Quick Connect | 48928 |
-| Per-Provider Granularity | 48933 |
+| Quick Connect | 48965 |
+| Per-Provider Granularity | 48970 |
 | Import & Export | 61344 |
 | Reset Layout (Per Page) | 75671 |
 | Drawer Swipes | 75810 |
@@ -368,9 +368,9 @@ Direct assignments across all scripts, including anonymous blocks. Prefix each w
 | Scope | Discovery or command |
 | --- | --- |
 | Rust workspace | `cargo test --manifest-path rust/Cargo.toml --workspace --locked` |
-| Web | 52 files matching `tests/*.test.cjs` and `tests/*.test.mjs` |
+| Web | 53 files matching `tests/*.test.cjs` and `tests/*.test.mjs` |
 | Live daemon E2E | `tests/test_live_daemon_regression.py` starts a built `fw-daemon` on a loopback port with a temporary state directory and checks the HTTP and dashboard contract |
-| Desktop | 140 files matching `desktop/src/**/*.test.*` |
+| Desktop | 142 files matching `desktop/src/**/*.test.*` |
 | OSS metadata and privacy | 2 files matching `tests/test_oss_*.py` |
 | CORE | `python -I -B -X utf8 tools/verify.py --suite core` on the proposed commit |
 

@@ -72,7 +72,16 @@ describe("ProvidersPacing panel", () => {
   it("notes a session preview override against the configured mode", () => {
     const held = applyPacingLocal(DEMO_PROVIDERS_PACING, "anthropic", "hold");
     const html = render({ ...demo, data: held });
-    expect(html).toContain("Session preview override (not yet applied to dispatch); config.json says Normal.");
+    expect(html).toContain("Demo override (not saved); config.json says Normal.");
+    expect(html).not.toContain("not yet applied to dispatch");
+  });
+
+  it("describes a daemon-persisted override as saved, with no demo wording", () => {
+    const held = { ...applyPacingLocal(DEMO_PROVIDERS_PACING, "anthropic", "hold"), overrides_persisted: true };
+    const html = render({ data: held, offline: null, error: null, errorCode: null });
+    expect(html).toContain("Saved pacing override; config.json says Normal.");
+    expect(html).not.toContain("Demo data: pacing changes stay in this window");
+    expect(html).not.toContain("not yet applied to dispatch");
   });
 
   it("disables the toggles while a change is pending", () => {
@@ -95,6 +104,16 @@ describe("ProvidersPacing panel", () => {
     expect(html).toContain("Provider registry blocked.");
     expect(html).toContain("providers.openrouter.api_key");
     expect(html).not.toContain('role="radio"');
+  });
+
+  it("flags config-fallback pacing as unverified instead of presenting it as the effective mode", () => {
+    const verified = render({ data: { ...DEMO_PROVIDERS_PACING, overrides_persisted: true }, offline: null, error: null, errorCode: null });
+    expect(verified).not.toContain("unverified");
+    const degraded = render({
+      data: { ...DEMO_PROVIDERS_PACING, overrides_persisted: true, effective_verified: false }, offline: null, error: null, errorCode: null,
+    });
+    expect(degraded).toContain("Could not read the daemon&#x27;s effective pacing");
+    expect(degraded).toContain("unverified");
   });
 
   it("tells a missing config.json apart from an empty registry", () => {

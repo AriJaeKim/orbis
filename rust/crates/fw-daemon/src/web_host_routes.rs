@@ -6742,7 +6742,7 @@ pub(crate) fn select_auto_provider_for_policy(
         now,
         TierSelection {
             tier: None,
-            calibration: policy.map(|p| &p.calibration),
+            policy,
         },
         |_| true,
     );
@@ -6861,7 +6861,7 @@ pub(crate) fn select_task_route_from_providers(
         now,
         TierSelection {
             tier: Some(rule.tier.model_tier()),
-            calibration: policy.map(|p| &p.calibration),
+            policy,
         },
         |provider| {
             matches!(provider, ProviderKind::Claude | ProviderKind::Codex)
@@ -18087,6 +18087,43 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
     }
 
     #[test]
+    fn model_drift_only_reorders_eligible_cloud_peers_at_equal_quota() {
+        use crate::model_drift::{routing::LiveSnapshot, state::LoadState};
+        let now = fixed_now();
+        let mut rule = crate::auto_task_routing::default_rules()
+            .into_iter()
+            .find(|r| r.tier == TaskTier::Standard)
+            .unwrap();
+        let mut policy = AutoRoutePolicy::default();
+        let choose = |policy: &AutoRoutePolicy, rule: &AutoRoutingRule, usage, providers: Value| {
+            let status = quota_status_with_meters(
+                usage, usage, 20.0, 20.0, 80.0, 80.0, json!({}),
+            );
+            select_task_route_from_providers(&status, &providers, rule, Some(policy), false, now)
+                .unwrap()
+                .provider
+        };
+        assert_eq!(choose(&policy, &rule, 20.0, json!({})), "codex");
+        policy.drift.insert(
+            ("codex".into(), "gpt-6.2-sol".into()),
+            LiveSnapshot {
+                state: LoadState::Throttled,
+                health: None,
+                canary_failed: false,
+                recovery_probe_eligible: false,
+            },
+        );
+        assert_eq!(choose(&policy, &rule, 20.0, json!({})), "claude");
+        assert_eq!(choose(&policy, &rule, 21.0, json!({})), "codex");
+        assert_eq!(
+            choose(&policy, &rule, 20.0, json!({"claude":{"enabled":false}})),
+            "codex"
+        );
+        rule.model = "gpt-6.2-sol".into();
+        assert_eq!(choose(&policy, &rule, 20.0, json!({})), "codex");
+    }
+
+    #[test]
     fn calibration_only_changes_ties_with_fresh_comparable_evidence() {
         let dir = crate::storage::tests::temp_root("calibration-routing");
         let eval = ProviderEvalStore::new(&dir);
@@ -18581,15 +18618,9 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         });
 
         let gemini_only = AutoRoutePolicy {
-            is_high_risk: false,
-            requires_action_confirmation: false,
             category: "custom_gemini".into(),
-            matched_rules: Vec::new(),
             allowed_providers: vec!["gemini".into()],
-            max_concurrent_local_requests: 1,
-            capability_scores: BTreeMap::new(),
-            calibration: Default::default(),
-            task_routing_applied: false,
+            ..AutoRoutePolicy::default()
         };
         let (picked, _) = select_auto_provider_for_policy(
             &status,

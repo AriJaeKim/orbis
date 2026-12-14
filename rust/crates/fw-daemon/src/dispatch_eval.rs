@@ -1093,7 +1093,7 @@ pub fn evaluate_at(
 #[derive(Default)]
 pub(crate) struct TierSelection<'a> {
     pub tier: Option<ModelTier>,
-    pub calibration: Option<&'a crate::calibration::Rankings>,
+    pub policy: Option<&'a crate::auto_router::AutoRoutePolicy>,
 }
 
 pub(crate) fn evaluate_for_tier(
@@ -1284,11 +1284,16 @@ pub(crate) fn evaluate_for_tier(
         )
     };
     ranked.sort_by_key(|(_, c)| (priority(c), c.tiebreak));
-    if let Some(calibration) = selection.calibration {
+    if let Some(policy) = selection.policy {
         for peers in ranked.chunk_by_mut(|a, b| priority(&a.1) == priority(&b.1)) {
-            calibration.break_tie(peers, |(_, c)| {
+            policy.calibration.break_tie(peers, |(_, c)| {
                 (c.provider.as_str().to_owned(), c.model.to_owned())
             });
+            // Preserve burn and quota priority, then calibration on equal drift.
+            if peers.len() > 1 && !policy.drift.is_empty() {
+                let score = |c: &RankedChoice| policy.drift_score(c.provider.as_str(), c.model, 1.0);
+                peers.sort_by(|(_, a), (_, b)| score(b).total_cmp(&score(a)));
+            }
         }
     }
 
