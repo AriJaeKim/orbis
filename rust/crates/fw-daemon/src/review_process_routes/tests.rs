@@ -84,6 +84,7 @@ fn toggle_edit_create_delete_and_reset_round_trip() {
     let empty = Value::Null;
     let initial = call(&store, "GET", ROOT, &empty, 200);
     assert_eq!(initial["enabled"], false);
+    assert_eq!(initial["enforcement"], "advisory_only");
     assert_eq!(initial["storage"]["persisted"], false);
     assert_eq!(
         initial["resolved"]["plan"]["reason"],
@@ -101,6 +102,7 @@ fn toggle_edit_create_delete_and_reset_round_trip() {
                     "scope_overrides": {"pr_low_risk": {"enabled": false}}});
     let doc = call(&store, "PUT", ROOT, &on, 200);
     assert_eq!(doc["revision"], 1);
+    assert_eq!(doc["enforcement"], "advisory_only");
     assert_eq!(doc["resolved"]["plan"]["profile_id"], DEFAULT_PROFILE_ID);
     assert_eq!(doc["resolved"]["pr_low_risk"]["reason"], "scope_disabled");
     let mut bad = on.clone();

@@ -4881,17 +4881,16 @@ impl HarnessPromptExecutor {
         Some((self.clone().with_loopback_endpoints(vec![endpoint.clone()]), endpoint.model.clone()))
     }
 
-    pub(crate) fn execute_via_loopback(
-        &self,
-        request: &ResolvedPromptRequest,
-    ) -> Result<PromptExecutionOutput, PromptError> {
-        self.execute_via_loopback_with_policy(request, None)
+    pub(crate) fn reserve_pinned_local(&self, limit: usize) -> Option<LocalConcurrencyPermit> {
+        let [endpoint] = self.loopback_endpoints.as_slice() else { return None };
+        self.local_concurrency.reserve_local_delegate(&endpoint.base_url, limit)
     }
 
-    fn execute_via_loopback_with_policy(
+    pub(crate) fn execute_via_loopback_with_policy(
         &self,
         request: &ResolvedPromptRequest,
         auto_policy: Option<&AutoRoutePolicy>,
+        mut reserved: Option<LocalConcurrencyPermit>,
     ) -> Result<PromptExecutionOutput, PromptError> {
         let Some(runner) = self.loopback_runner.as_ref() else {
             return Err(PromptError::Unavailable(format!(
@@ -4958,9 +4957,8 @@ impl HarnessPromptExecutor {
             }
             let _slot_permit: Option<LocalConcurrencyPermit> =
                 if is_local_provider(&endpoint.provider) {
-                    match self
-                        .local_concurrency
-                        .try_acquire_with_limit(&endpoint.base_url, local_limit)
+                    match reserved.take().or_else(|| self.local_concurrency
+                        .try_acquire_with_limit(&endpoint.base_url, local_limit))
                     {
                         Some(permit) => Some(permit),
                         None => {
@@ -5273,7 +5271,7 @@ impl HarnessPromptExecutor {
                     );
                 }
 
-                let resp = service.handle(&payload);
+                let resp = service.handle_with_history(&payload, &request.history);
                 let parsed: Value = serde_json::from_slice(&resp.body)
                     .map_err(|e| PromptError::Backend(format!("invalid harness response: {e}")))?;
 
@@ -5362,10 +5360,7 @@ impl HarnessPromptExecutor {
                 ),
             );
         }
-        let result = match auto_policy {
-            Some(policy) => self.execute_via_loopback_with_policy(request, Some(policy)),
-            None => self.execute_via_loopback(request),
-        };
+        let result = self.execute_via_loopback_with_policy(request, auto_policy, None);
         if let (Some(pid), Some(store)) = (trace_prompt_id, trace_store) {
             match &result {
                 Ok(out) => store.push_event(
@@ -6253,7 +6248,7 @@ impl PromptExecutorScheduleDispatcher {
 }
 
 /// Marks `provider` (and its aliases) disabled in a providers map so re-selection skips it.
-fn disable_provider_in_map(providers: &mut Value, provider: &str) {
+pub(crate) fn disable_provider_in_map(providers: &mut Value, provider: &str) {
     if !providers.is_object() {
         *providers = Value::Object(Map::new());
     }
@@ -6286,7 +6281,7 @@ fn disable_provider_in_map(providers: &mut Value, provider: &str) {
 }
 
 #[path = "schedule_runner.rs"]
-mod schedule_runner;
+pub(crate) mod schedule_runner;
 
 /// [`crate::feature_requests::DispatchSink`] backed by a [`PromptExecutor`] (such as
 /// [`HarnessPromptExecutor`]). Dispatches queued feature requests through `"auto"`
@@ -6346,7 +6341,7 @@ fn value_is_burn_mode(val: &Value) -> bool {
         .is_some_and(|s| s.trim().eq_ignore_ascii_case("burn"))
 }
 
-fn provider_name_aliases(provider: &str) -> &'static [&'static str] {
+pub(crate) fn provider_name_aliases(provider: &str) -> &'static [&'static str] {
     match provider {
         "claude" | "anthropic" => &["claude", "anthropic"],
         "codex" | "openai" => &["codex", "openai"],
@@ -6610,6 +6605,17 @@ pub(crate) fn select_vision_candidate_from_map(
         selected = "gemini".to_owned();
     }
     Ok((selected, model))
+}
+
+/// Trims a requested project id once, before assignment lookup, backlog, ad-hoc and execution,
+/// so a whitespace-padded id cannot miss the project's provider assignment and then be trimmed
+/// into the real project at dispatch.
+fn normalize_request_project(project: &mut Option<String>) {
+    *project = project
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
 }
 
 pub(crate) fn auto_project(project: &str) -> bool {
@@ -6893,7 +6899,7 @@ impl Coding {
 
     pub(crate) fn compress(self, bytes: &[u8]) -> io::Result<Vec<u8>> {
         match self {
-            Self::Gzip => gzip_compress(bytes),
+            Self::Gzip => gzip_with_level(bytes, flate2::Compression::fast()),
             Self::Zstd => zstd_compress(bytes),
         }
     }
@@ -6961,7 +6967,11 @@ pub fn zstd_compress(input: &[u8]) -> io::Result<Vec<u8>> {
 /// Exposed for the hot_paths benchmark.
 #[doc(hidden)]
 pub fn gzip_compress(input: &[u8]) -> io::Result<Vec<u8>> {
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gzip_with_level(input, flate2::Compression::default())
+}
+
+fn gzip_with_level(input: &[u8], level: flate2::Compression) -> io::Result<Vec<u8>> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), level);
     encoder.write_all(input)?;
     encoder.finish()
 }
@@ -7160,7 +7170,11 @@ fn serve_web_ui_index_response(
             Coding::Zstd => &cached.zstd,
         };
         slot.get_or_init(|| {
-            let bytes = coding.compress(&cached.raw_bytes).ok()?;
+            // Pay once per file generation for a smaller mobile transfer.
+            let bytes = match coding {
+                Coding::Gzip => gzip_compress(&cached.raw_bytes),
+                Coding::Zstd => zstd_compress(&cached.raw_bytes),
+            }.ok()?;
             let tag = etag(&bytes);
             Some((bytes, tag))
         })
@@ -8727,7 +8741,7 @@ fn recent_thread_history(thread: &ThreadRecord) -> Vec<Value> {
     const ITEM_ENVELOPE_RESERVE: usize = 128;
     let mut history = Vec::new();
     let mut bytes = 0;
-    for message in thread.messages.iter().rev() {
+    for message in thread.post_clear_messages().0.iter().rev() {
         if !matches!(message.role.as_str(), "user" | "assistant" | "system") {
             continue;
         }
@@ -8833,6 +8847,7 @@ fn respond_api_prompt_inner(
         Ok(v) => v,
         Err(_) => return error(400, "invalid_request"),
     };
+    normalize_request_project(&mut req.project);
     if req.prompt.trim().is_empty() {
         return error(400, "empty_prompt");
     }
@@ -9059,10 +9074,18 @@ fn respond_api_prompt_inner(
         }
         req.resolved_model = None;
         req.project = thread.project_id;
+        normalize_request_project(&mut req.project);
         Some((store, id))
     } else {
         None
     };
+    let assignment = if let Some(store) = config.and_then(|cfg| cfg.prompt_threads.as_deref()) {
+        let Ok(threads) = store.lock() else { return error(503, "threads_unavailable") };
+        match threads.project_assignment(req.project.as_deref()) {
+            Ok(ids) => ids,
+            Err(code) => return error(503, code),
+        }
+    } else { None };
     let original_prompt = req.core_id.as_ref().map(|_| req.prompt.clone());
     let mut evidence = false;
     if let Some(id) = req.core_id.as_deref() {
@@ -9084,6 +9107,31 @@ fn respond_api_prompt_inner(
         Err((status, code)) => return error(status, code),
     };
 
+    let toggles = config
+        .and_then(|cfg| cfg.task_routing_toggles.as_ref())
+        .map(ToggleStore::load)
+        .transpose();
+    let toggle_unavailable = toggles.is_err();
+    let toggle_state = toggles.ok().flatten();
+
+    if let Some(ids) = &assignment {
+        let provider = match crate::threads::project_assignment::select(ids, req.provider.as_deref(), |id| {
+            !toggle_unavailable
+                && !endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), id)
+                && schedule_runner::check_provider(snap.status, snap.providers, id, now).is_ok()
+                && !provider_name_aliases(id).iter().copied().chain([id]).any(|key| {
+                    snap.providers[key]["enabled"] == false || snap.providers[key]["available"] == false
+                })
+        }) {
+            Ok(id) => id,
+            Err(code) => return error(503, code),
+        };
+        if provider == "auto" || !req.provider.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&provider)) {
+            req.model = None;
+            req.resolved_model = None;
+        }
+        req.provider = Some(provider);
+    }
     let req_resolved_model = match req
         .resolved_model
         .as_deref()
@@ -9174,13 +9222,6 @@ fn respond_api_prompt_inner(
     let is_auto = matches!(raw_provider.as_deref(), None | Some("auto"));
     let has_image = req.attachments.iter().any(is_image_attachment);
 
-    let toggles = config
-        .and_then(|cfg| cfg.task_routing_toggles.as_ref())
-        .map(ToggleStore::load)
-        .transpose();
-    let toggle_unavailable = toggles.is_err();
-    let toggle_state = toggles.ok().flatten();
-
     let mut pacing_status;
     let pacing_snapshot;
     let snap = if toggle_state.is_some() || toggle_unavailable {
@@ -9197,6 +9238,10 @@ fn respond_api_prompt_inner(
         snap
     };
 
+    if assignment.is_some() && !is_auto && (toggle_unavailable ||
+        endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), raw_provider.as_deref().unwrap_or_default())) {
+        return error(503, "project_provider_unavailable");
+    }
     let mut auto_route_policy = if is_auto {
         let mut policy = AutoRoutePolicy::from_stores(
             auto_policy,
@@ -9499,7 +9544,7 @@ fn respond_api_prompt_inner(
         );
     }
 
-    let resolved = ResolvedPromptRequest {
+    let mut resolved = ResolvedPromptRequest {
         prompt: prompt_text,
         provider,
         model: resolved_model,
@@ -9516,11 +9561,18 @@ fn respond_api_prompt_inner(
             let Ok(store) = store.lock() else {
                 return error(503, "threads_unavailable");
             };
+            let Ok(thread) = store.get_thread(id) else {
+                return error(500, "thread_read_failed");
+            };
             if let Some(recovery) = recovery
-                && (!store.get_thread(id).is_ok_and(|thread| recovery.matches_thread(&thread))
-                    || !store.allows_limit_recovery(id, now.timestamp_millis()))
+                && (!recovery.matches_thread(&thread) || !store.allows_limit_recovery(id, now.timestamp_millis()))
             {
                 return error(409, "recovery_superseded");
+            }
+            match crate::harness_api::recorded_history(&store, &thread, &resolved) {
+                Ok(Some(history)) => resolved.history = history,
+                Ok(None) => {}
+                Err(response) => return response,
             }
             let Ok(message) = append_thread_prompt_message(&store, id, "user", &raw_prompt, now) else {
                 return error(500, "thread_user_message_save_failed");
@@ -10425,39 +10477,19 @@ pub(crate) fn respond_prompt_history(
 
 /// Strict allowlist of hook identifiers accepted by `POST /api/hooks/toggle`.
 pub const ALLOWED_HOOK_NAMES: &[&str] = &[
-    "handoff_snapshot",
     "guard_protected_branches",
     "guard_paths",
-    "lesson_prompt_inject",
     "guard_commands",
 ];
 
 const HOOK_METADATA: &[(&str, &str, &str)] = &[
     (
-        "handoff_snapshot",
-        "Handoff Snapshot",
-        "Persists live orchestrator state across resets",
-    ),
-    (
         "guard_protected_branches",
-        "Protected Branch Gate",
-        "Denies direct mutations on main / master",
+        "Protected Branch Guard",
+        "Checks configured branches and tools",
     ),
-    (
-        "guard_paths",
-        "Personal Folder Path Guard",
-        "Denies Read/Write/Edit on protected personal folders",
-    ),
-    (
-        "lesson_prompt_inject",
-        "Coach Lesson Inject",
-        "Injects approved Coach Loop lessons into prompts",
-    ),
-    (
-        "guard_commands",
-        "Command Safety Guard",
-        "Pre-tool command interceptor (guard_commands)",
-    ),
+    ("guard_paths", "Path Guard", "Checks configured path rules"),
+    ("guard_commands", "Command Guard", "Checks configured command rules"),
 ];
 
 /// Validate a hook identifier against the strict Safety tab allowlist (no traversal/control chars).
@@ -10502,11 +10534,15 @@ pub struct HookModuleStatus {
 }
 
 /// Live Safety tab hook summary projected into `/v1/live` and `/api/live`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HooksStatusReport {
     pub available: bool,
     pub enabled: Option<bool>,
-    pub active_count: usize,
+    /// Switch selections only. The host chooses the config and registers events.
+    pub selected_count: Option<usize>,
+    pub active_count: Option<usize>,
+    pub host_registered: Option<bool>,
+    pub last_invocation: Option<String>,
     pub total_count: usize,
     pub modules: Vec<HookModuleStatus>,
 }
@@ -10514,13 +10550,7 @@ pub struct HooksStatusReport {
 impl HooksStatusReport {
     #[must_use]
     pub fn unavailable() -> Self {
-        Self {
-            available: false,
-            enabled: None,
-            active_count: 0,
-            total_count: 0,
-            modules: Vec::new(),
-        }
+        Self::default()
     }
 }
 
@@ -10550,96 +10580,83 @@ fn read_hooks_toggles_file(path: &Path) -> io::Result<Option<HooksTogglesFile>> 
     // Ignore switches persisted by releases that still shipped these handlers.
     state.hooks.remove("auto_clear");
     state.hooks.remove("auto_restore");
+    // These modules read their own opt-in settings, never the guard overlay.
+    state.hooks.remove("handoff_snapshot");
+    state.hooks.remove("lesson_prompt_inject");
     if !state.hooks.keys().all(|k| is_valid_hook_name(k)) {
         return Err(invalid("invalid hook key in hooks_toggles.json"));
     }
     Ok(Some(state))
 }
 
-fn read_baseline_hook_config(
-    path: &Path,
-    out: &mut BTreeMap<String, bool>,
-) -> Option<bool> {
-    if has_parent_dir_component(path) || !regular_exists_no_follow(path).ok()? {
-        return None;
+// Prefer the dedicated guard file for display. A client can explicitly
+// point the shim at a different file, so this is only a configuration view.
+fn guard_baseline(fw: &Path) -> io::Result<Option<Value>> {
+    match validate_dir_path(fw) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
     }
-    let bytes = storage_read(path, MAX_HOOKS_CONFIG_FILE_BYTES).ok()?;
-    let parsed = parse_strict(
-        &bytes,
-        Limits {
-            max_bytes: MAX_HOOKS_CONFIG_FILE_BYTES,
-            max_depth: 32,
-        },
-    )
-    .ok()?;
-    let obj = parsed.as_object()?;
-    let global_enabled = obj.get("enabled").and_then(Value::as_bool);
-    if let Some(mods) = obj.get("modules").and_then(Value::as_object) {
-        for (k, v) in mods {
-            if is_valid_hook_name(k)
-                && let Some(enabled) = v.get("enabled").and_then(Value::as_bool)
-            {
-                out.insert(k.clone(), enabled);
-            }
+    for name in ["hooks-guard-config.json", "hooks-config.json"] {
+        let path = fw.join(name);
+        if !regular_exists_no_follow(&path)? {
+            continue;
         }
+        let bytes = storage_read(&path, MAX_HOOKS_CONFIG_FILE_BYTES)?;
+        let doc = parse_strict(
+            &bytes,
+            Limits {
+                max_bytes: MAX_HOOKS_CONFIG_FILE_BYTES,
+                max_depth: 32,
+            },
+        )
+        .map_err(|_| invalid("invalid hook configuration"))?;
+        if !doc.is_object()
+            || doc.get("enabled").is_some_and(|v| !v.is_boolean())
+            || doc.get("modules").is_some_and(|v| !v.is_object())
+            || ALLOWED_HOOK_NAMES.iter().any(|key| {
+                doc["modules"].get(*key).is_some_and(|m| {
+                    !m.is_object() || m.get("enabled").is_some_and(|v| !v.is_boolean())
+                })
+            })
+        {
+            return Err(invalid("malformed hook configuration"));
+        }
+        return Ok(Some(doc));
     }
-    global_enabled
+    Ok(None)
 }
 
-/// Read fail-closed Safety hook state from `<daemon_dir>/hooks_toggles.json` overlaid on
-/// optional `<fw_dir>/hooks-config.json` and `hooks-guard-config.json`.
+/// Report guard preferences separately from global enablement and host activity.
 #[must_use]
 pub fn read_hooks_status(
     daemon_dir: Option<&Path>,
     fw_dir: Option<&Path>,
 ) -> HooksStatusReport {
-    let mut baseline: BTreeMap<String, bool> = BTreeMap::new();
-    let mut global_enabled: Option<bool> = None;
-    let mut has_baseline = false;
-
-    if let Some(fw) = fw_dir
-        && !fw.as_os_str().is_empty()
-        && !has_parent_dir_component(fw)
-        && verify_dir_no_reparse(fw).is_ok()
-    {
-        if let Some(enabled) = read_baseline_hook_config(&fw.join("hooks-config.json"), &mut baseline)
-        {
-            has_baseline = true;
-            global_enabled = Some(enabled);
-        } else if !baseline.is_empty() {
-            has_baseline = true;
-        }
-        if read_baseline_hook_config(&fw.join("hooks-guard-config.json"), &mut baseline).is_some()
-        {
-            has_baseline = true;
-        }
-    }
-
-    let toggles_state = daemon_dir.and_then(|dir| {
-        if dir.as_os_str().is_empty()
-            || has_parent_dir_component(dir)
-            || verify_dir_no_reparse(dir).is_err()
-        {
-            return None;
-        }
-        read_hooks_toggles_file(&dir.join(HOOKS_TOGGLES_FILE_NAME))
-            .ok()
-            .flatten()
-    });
-
-    if toggles_state.is_none() && !has_baseline {
+    let Ok(baseline) = fw_dir.map(guard_baseline).transpose() else {
+        return HooksStatusReport::unavailable();
+    };
+    let baseline = baseline.flatten();
+    let Ok(overlay) = daemon_dir
+        .map(|dir| {
+            validate_dir_path(dir)?;
+            read_hooks_toggles_file(&dir.join(HOOKS_TOGGLES_FILE_NAME))
+        })
+        .transpose()
+    else {
+        return HooksStatusReport::unavailable();
+    };
+    let overlay = overlay.flatten();
+    if baseline.is_none() && overlay.is_none() {
         return HooksStatusReport::unavailable();
     }
-
-    let toggled_map = toggles_state
-        .as_ref()
-        .map(|s| &s.hooks);
-
+    let global_enabled = baseline.as_ref().map(|doc| doc["enabled"] == true);
     let mut modules = Vec::with_capacity(HOOK_METADATA.len());
     for &(key, label, desc) in HOOK_METADATA {
-        let enabled = toggled_map
-            .and_then(|m| m.get(key).copied())
-            .or_else(|| baseline.get(key).copied())
+        let enabled = overlay
+            .as_ref()
+            .and_then(|state| state.hooks.get(key).copied())
+            .or_else(|| baseline.as_ref()?["modules"][key]["enabled"].as_bool())
             .unwrap_or(false);
         modules.push(HookModuleStatus {
             key: key.to_owned(),
@@ -10648,14 +10665,15 @@ pub fn read_hooks_status(
             enabled,
         });
     }
-    let active_count = modules.iter().filter(|m| m.enabled).count();
+    let selected_count = modules.iter().filter(|m| m.enabled).count();
     let total_count = modules.len();
     HooksStatusReport {
         available: true,
-        enabled: global_enabled.or(Some(true)),
-        active_count,
+        enabled: global_enabled,
+        selected_count: Some(selected_count),
         total_count,
         modules,
+        ..HooksStatusReport::default()
     }
 }
 
@@ -10907,6 +10925,76 @@ pub(crate) mod tests {
         assert_eq!(limited.messages[1].content, crate::usage_limit_recovery::RESUME_TEXT);
         assert_eq!(sessions.get_thread("expired").unwrap().messages.len(), 1);
         assert_eq!(sessions.get_thread("superseded").unwrap().messages.len(), 2);
+    }
+
+    #[test]
+    fn context_policy_off_recorded_prompt_accepts_large_manual_handoff() {
+        let root = temp_dir("manual-handoff-budget");
+        let store = ThreadStore::open(&root).unwrap();
+        let id = crate::threads::MAIN_CONSOLE_THREAD_ID;
+        let tail =
+            append_thread_prompt_message(&store, id, "assistant", "old text", fixed_now()).unwrap();
+        let summary = "keep me.".repeat(2048);
+        assert_eq!(summary.len(), 16 * 1024);
+        store
+            .clear_with_handoff(id, &tail.id, &summary, fixed_now())
+            .unwrap();
+        let executor = Arc::new(StubPromptExecutor::new("recorded answer"));
+        let cfg = WebHostConfig::new()
+            .with_prompt_threads(Arc::new(Mutex::new(store.clone())))
+            .with_prompt_executor(executor.clone());
+        let providers =
+            json!({"bonsai":{"enabled":true,"models":[crate::native_harness::DEFAULT_BONSAI_MODEL]}});
+        let snap = Snapshot {
+            status: &json!({}),
+            providers: &providers,
+        };
+        for prompt in ["next", "again"] {
+            let body = json!({"prompt":prompt,"thread_id":id,"record_in_thread":true});
+            let request = http_post(API_PROMPT_PATH, body.to_string().as_bytes(), "");
+            let response = route_with_web_host(&request, &snap, &cfg, None, fixed_now());
+            assert_eq!(response.status, 200, "{}", String::from_utf8_lossy(&response.body));
+        }
+        let calls = executor.recorded.lock().unwrap();
+        assert_eq!(calls[0].history.len(), 1);
+        assert_eq!(calls[0].history[0], ChatMessage::assistant(summary));
+        assert_eq!(calls[1].history[0], calls[0].history[0]);
+        assert_eq!(calls[1].history[1], ChatMessage::user("next"));
+        assert_eq!(calls[1].history[2], ChatMessage::assistant("recorded answer"));
+        assert_eq!(store.get_thread(id).unwrap().messages.len(), 5);
+    }
+
+    #[test]
+    fn context_policy_recorded_turn_clears_before_dispatch_and_restores_on_followup() {
+        let root = temp_dir("recorded-lifecycle");
+        let store = ThreadStore::open(&root).unwrap();
+        let id = crate::threads::MAIN_CONSOLE_THREAD_ID;
+        store.set_context_policy(crate::context_policy::ContextPolicy {
+            auto_clear_enabled: true,
+            auto_clear_threshold_tokens: Some(4000),
+            ..Default::default()
+        }).unwrap();
+        append_thread_prompt_message(&store, id, "user", &"historical ".repeat(2000), fixed_now()).unwrap();
+        append_thread_prompt_message(&store, id, "assistant", "resume the checks", fixed_now()).unwrap();
+        let executor = Arc::new(StubPromptExecutor::new("recorded answer"));
+        let cfg = WebHostConfig::new()
+            .with_prompt_threads(Arc::new(Mutex::new(store.clone())))
+            .with_prompt_executor(executor.clone());
+        let providers = json!({"bonsai":{"enabled":true,"models":[crate::native_harness::DEFAULT_BONSAI_MODEL]}});
+        let snap = Snapshot { status: &json!({}), providers: &providers };
+        for prompt in ["next", "again"] {
+            let body = json!({"prompt":prompt,"thread_id":id,"record_in_thread":true});
+            let request = http_post(API_PROMPT_PATH, body.to_string().as_bytes(), "");
+            let response = route_with_web_host(&request, &snap, &cfg, None, fixed_now());
+            assert_eq!(response.status, 200, "{}", String::from_utf8_lossy(&response.body));
+        }
+        let calls = executor.recorded.lock().unwrap();
+        assert_eq!(calls[0].history.len(), 1);
+        assert!(calls[0].history[0].content.contains("resume the checks"));
+        assert_eq!(calls[1].history[0], calls[0].history[0]);
+        assert_eq!(calls[1].history[1], ChatMessage::user("next"));
+        assert_eq!(calls[1].history[2], ChatMessage::assistant("recorded answer"));
+        assert_eq!(store.get_thread(id).unwrap().clear_events.len(), 1);
     }
 
     #[test]
@@ -13049,7 +13137,7 @@ pub(crate) mod tests {
             effort: None,
             project: None,
             attachments: Vec::new(),
-            history: Vec::new(),
+            history: vec![ChatMessage::assistant("restored handoff")],
             prompt_id: None,
             permission_mode: None,
         };
@@ -13094,9 +13182,11 @@ pub(crate) mod tests {
         assert_eq!(out.reply, "looks good");
         assert_eq!(out.provider, "bonsai");
         assert_eq!(out.model, "bonsai-2.5-27b");
-        assert!(
-            transport.captured_bodies.lock().unwrap()[0].contains("Inspect C:/tmp/shot.png")
-        );
+        let body: Value = serde_json::from_str(&transport.captured_bodies.lock().unwrap()[0]).unwrap();
+        assert_eq!(body["messages"], json!([
+            {"role":"assistant","content":"restored handoff"},
+            {"role":"user","content":"Inspect C:/tmp/shot.png"}
+        ]));
 
         // 4. Unconfigured target provider fails closed with Unavailable.
         let bad_provider = ResolvedPromptRequest {
@@ -13621,6 +13711,68 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn saved_guard_switch_controls_a_registered_pre_tool_event() {
+        use fw_hooks::guards::{GuardCli, run_with_reader};
+        let root = temp_dir("guard-event");
+        let daemon = root.join("daemon");
+        fs::create_dir(&daemon).unwrap();
+        let cli = GuardCli {
+            config: root.join("hooks-guard-config.json"),
+            module: "guard_commands".into(),
+        };
+        fs::write(&cli.config, br#"{"enabled":true,"modules":{"guard_commands":{
+            "enabled":false,"rules":[{"id":"publish","pattern":"deploy prod"}]}}}"#).unwrap();
+        let event = br#"{"hook_event_name":"PreToolUse","tool_name":"Bash",
+            "tool_input":{"command":"deploy prod"}}"#;
+        for enabled in [true, false] {
+            let request = json!({"hook":cli.module, "enabled":enabled});
+            let response = respond_hooks_toggle(
+                None, request.to_string().as_bytes(), Some(&daemon), Some(&root), fixed_now(),
+            );
+            assert_eq!(response.status, 200);
+            let body = parse_json_body(&response);
+            assert_eq!(body["hooks"]["selected_count"], usize::from(enabled));
+            assert_eq!(body["hooks"]["active_count"], Value::Null);
+            let result = run_with_reader(&cli, &event[..]);
+            let decision: Value = serde_json::from_str(&result).unwrap();
+            if enabled {
+                assert_eq!(decision["hookSpecificOutput"]["permissionDecision"], "deny");
+            } else {
+                assert_eq!(decision, json!({}));
+            }
+        }
+    }
+
+    #[test]
+    fn guard_selections_are_neither_global_enablement_nor_host_activity() {
+        let dir = temp_dir("guard-status");
+        let status = || read_hooks_status(Some(&dir), Some(&dir));
+        assert_eq!(status(), HooksStatusReport::unavailable());
+        let overlay = dir.join(HOOKS_TOGGLES_FILE_NAME);
+        fs::write(&overlay, br#"{"schema_version":1,"hooks":{
+            "guard_commands":true,"handoff_snapshot":true,"lesson_prompt_inject":true}}"#).unwrap();
+        assert_eq!(status().enabled, None);
+        assert_eq!(status().selected_count, Some(1));
+        fs::write(dir.join("hooks-config.json"), br#"{"enabled":true}"#).unwrap();
+        let config = dir.join("hooks-guard-config.json");
+        for enabled in [false, true] {
+            fs::write(&config, json!({"enabled":enabled,"modules":{
+                "guard_commands":{"enabled":false},"guard_paths":{"enabled":true}
+            }}).to_string()).unwrap();
+            let report = status();
+            assert_eq!(report.enabled, Some(enabled));
+            assert_eq!(report.selected_count, Some(2));
+            assert_eq!(report.total_count, 3);
+            assert!(report.modules.iter().all(|m| m.key.starts_with("guard_")));
+            assert_eq!(report.active_count, None);
+            assert_eq!(report.host_registered, None);
+            assert_eq!(report.last_invocation, None);
+        }
+        fs::write(&overlay, b"{").unwrap();
+        assert_eq!(status(), HooksStatusReport::unavailable());
+    }
+
+    #[test]
     fn post_api_hooks_toggle_validates_authenticates_and_persists_atomically() {
         let dir = temp_dir("hooks-toggle");
         let token_raw = "0123456789abcdef0123456789abcdef";
@@ -13664,7 +13816,11 @@ pub(crate) mod tests {
         assert_eq!(no_token_resp.status, 401);
 
         // 3. Invalid / traversal hook names -> 400 and no file created
-        for bad_hook in ["../escape", "guard/paths", "evil_hook", "", "auto_clear", "auto_restore", "compact_nudge", "usage_advisory", "post_followups", "ps_reply_check", "clear_wake", "compaction_log"] {
+        for bad_hook in [
+            "handoff_snapshot", "lesson_prompt_inject", "../escape", "guard/paths",
+            "evil_hook", "", "auto_clear", "auto_restore", "compact_nudge",
+            "usage_advisory", "post_followups", "ps_reply_check", "clear_wake", "compaction_log",
+        ] {
             let bad_body = serde_json::to_vec(&json!({
                 "hook": bad_hook,
                 "enabled": true
@@ -17448,6 +17604,86 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 .len(),
             2
         );
+
+        let path = root.join("projects.json");
+        std::fs::write(&path, br#"[{"id":"demo","providers":["codex"]}]"#).unwrap();
+        let blocked = Snapshot { status: &json!({}), providers: &json!({"codex":{"enabled":false}}) };
+        let result = route_with_web_host(&raw, &blocked, &config, Some(&token), fixed_now());
+        assert_eq!(result.status, 503);
+        assert_eq!(exec.calls.lock().unwrap().len(), 1);
+        std::fs::write(&path, br#"[{"id":"demo","providers":["claude"]}]"#).unwrap();
+        let mut conflicting = payload.clone();
+        conflicting["provider"] = json!("codex");
+        let other = http_post("/api/prompt", conflicting.to_string().as_bytes(), &auth);
+        let result = route_with_web_host(&other, &snap, &config, Some(&token), fixed_now());
+        assert_eq!(result.status, 200, "{:?}", result.body);
+        assert_eq!(exec.calls.lock().unwrap().last().unwrap().0, "claude");
+        std::fs::write(&path, br#"[{"id":"demo","target":null}]"#).unwrap();
+        let status = quota_status_with_meters(10.0, 10.0, 20.0, 20.0, 30.0, 30.0, json!({}));
+        let auto = Snapshot { status: &status, providers: &providers };
+        let mut auto_request = payload.clone();
+        auto_request["provider"] = json!("auto");
+        let auto_raw = http_post("/api/prompt", auto_request.to_string().as_bytes(), &auth);
+        let result = route_with_web_host(&auto_raw, &auto, &config, Some(&token), fixed_now());
+        assert_eq!(result.status, 200, "{:?}", result.body);
+        assert_ne!(exec.calls.lock().unwrap().last().unwrap().0, "codex");
+    }
+
+    #[test]
+    fn project_with_multiple_providers_honors_permitted_request_and_rejects_unassigned() {
+        let root = temp_dir("project-multi");
+        let store = Arc::new(Mutex::new(ThreadStore::open(&root).unwrap()));
+        let feed = store.lock().unwrap().ensure_project_thread("demo", None).unwrap();
+        let exec = Arc::new(ModelRecordingExecutor { calls: Mutex::new(vec![]), missing: vec![] });
+        let config = WebHostConfig::new()
+            .with_prompt_threads(store.clone())
+            .with_prompt_executor(exec.clone());
+        let token_value = "0123456789abcdef0123456789abcdef";
+        let token = BearerToken::new(token_value).unwrap();
+        let auth = format!("Authorization: Bearer {token_value}\r\n");
+        let providers = json!({
+            "claude":{"enabled":true},"codex":{"enabled":true},"gemini":{"enabled":true}
+        });
+        let snap = Snapshot { status: &json!({}), providers: &providers };
+        std::fs::write(root.join("projects.json"), br#"[{"id":"demo","providers":["claude","codex"]}]"#).unwrap();
+        let run = |provider: &str| {
+            let payload = json!({"prompt":"ping","thread_id":feed.id,"record_in_thread":true,"provider":provider});
+            let raw = http_post("/api/prompt", payload.to_string().as_bytes(), &auth);
+            let result = route_with_web_host(&raw, &snap, &config, Some(&token), fixed_now());
+            assert_eq!(result.status, 200, "{:?}", result.body);
+            exec.calls.lock().unwrap().last().unwrap().0.clone()
+        };
+        assert_eq!(run("codex"), "codex");
+        assert_eq!(run("gemini"), "claude");
+        assert_eq!(run("claude"), "claude");
+        // An Auto project honors an explicit eligible provider instead of forcing "auto".
+        std::fs::write(root.join("projects.json"), br#"[{"id":"demo","target":null}]"#).unwrap();
+        assert_eq!(run("codex"), "codex");
+    }
+
+    #[test]
+    fn whitespace_padded_project_cannot_bypass_assigned_providers() {
+        let root = temp_dir("project-padded");
+        let store = Arc::new(Mutex::new(ThreadStore::open(&root).unwrap()));
+        let exec = Arc::new(ModelRecordingExecutor { calls: Mutex::new(vec![]), missing: vec![] });
+        let config = WebHostConfig::new()
+            .with_prompt_threads(store.clone())
+            .with_prompt_executor(exec.clone());
+        let token_value = "0123456789abcdef0123456789abcdef";
+        let token = BearerToken::new(token_value).unwrap();
+        let auth = format!("Authorization: Bearer {token_value}\r\n");
+        let providers = json!({"claude":{"enabled":true},"codex":{"enabled":true},"gemini":{"enabled":true}});
+        let snap = Snapshot { status: &json!({}), providers: &providers };
+        std::fs::write(root.join("projects.json"), br#"[{"id":"demo","providers":["claude"]}]"#).unwrap();
+        for project in ["demo", " demo ", "\tdemo\n"] {
+            let payload = json!({"prompt":"ping","project":project,"provider":"gemini"});
+            let raw = http_post("/api/prompt", payload.to_string().as_bytes(), &auth);
+            let result = route_with_web_host(&raw, &snap, &config, Some(&token), fixed_now());
+            assert_eq!(result.status, 200, "{project:?}: {:?}", result.body);
+            let call = exec.calls.lock().unwrap().last().unwrap().clone();
+            assert_eq!(call.0, "claude", "{project:?} bypassed the assignment");
+        }
+        assert_eq!(exec.calls.lock().unwrap().len(), 3);
     }
 
     struct ModelRecordingExecutor {

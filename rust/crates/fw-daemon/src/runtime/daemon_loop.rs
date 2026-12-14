@@ -243,6 +243,7 @@ where
             Arc::new(StdColabProcessRunner),
         ));
         let mut live_services = LiveServices::new()
+            .with_hardware_prober(Arc::new(crate::live_routes::LocalHardwareProber))
             .with_daemon_dir(dir.to_path_buf())
             .with_skill_dir(skill_dir.clone())
             .with_skills_dirs(default_skills_dirs(&skill_dir))

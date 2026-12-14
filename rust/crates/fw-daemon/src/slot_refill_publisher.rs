@@ -1,7 +1,7 @@
 //! Opt-in publisher for `daemon/slot_refill.json`, the observation read by the
 //! `fw-hooks` `auto_refill` PreToolUse advisory.
 //!
-//! The scheduler drops its raw view in `daemon/slot_refill_input.json` (an
+//! An external producer must supply its raw view in `daemon/slot_refill_input.json` (an
 //! explicit `observed_at` or `measured_at` sample timestamp in Unix seconds or
 //! RFC3339 plus `snapshot` and `candidates`). Each tick this module validates
 //! the sample timestamp, bounds, redacts and normalizes the payload, carries

@@ -152,11 +152,26 @@ pub(super) fn respond(
             {
                 return error(409, "project_changed");
             }
-            old.as_object_mut().unwrap().extend(fields);
+            let old_fields = old.as_object_mut().unwrap();
+            let keys = ["target", "providers", "assigned_providers", "default_provider"];
+            if keys.iter().any(|key| fields.contains_key(*key)) {
+                for key in keys {
+                    old_fields.remove(key);
+                }
+            }
+            old_fields.extend(fields);
             old
         } else {
             Value::Object(fields)
         };
+        let ids = match crate::threads::project_assignment::assignment(&p) {
+            Ok(ids) => ids,
+            Err(code) => return error(400, code),
+        };
+        if p.get("providers").is_some() || p.get("assigned_providers").is_some() {
+            p["providers"] = json!(ids);
+            p.as_object_mut().unwrap().remove("assigned_providers");
+        }
         if !valid(&p) {
             return error(400, "invalid_project");
         }

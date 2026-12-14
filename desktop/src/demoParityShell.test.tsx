@@ -387,13 +387,13 @@ describe("Honest Safety & Fleet local preference labels", () => {
 });
 
 describe("Navigation Shell", () => {
-  it("exposes all seven sections in desktop top bar and mobile bottom nav", () => {
-    expect(VIEWS.map((v) => v.label)).toEqual(["Overview", "Timeline", "Orbit", "Flowchart", "Safety", "Fleet", "Schedules"]);
+  it("exposes all eight sections in desktop top bar and mobile bottom nav", () => {
+    expect(VIEWS.map((v) => v.label)).toEqual(["Overview", "Timeline", "Orbit", "Flowchart", "Safety", "Fleet", "Schedules", "Panels"]);
     const html = renderToStaticMarkup(<App />);
     expect(html).toContain('class="nav" aria-label="Orbis"');
     expect(html).toContain('class="bottom-nav" aria-label="Mobile navigation"');
-    expect(html.match(/role="tab"/g)).toHaveLength(7);
-    expect(html.match(/class="bottom-tab/g)).toHaveLength(7);
+    expect(html.match(/role="tab"/g)).toHaveLength(8);
+    expect(html.match(/class="bottom-tab/g)).toHaveLength(8);
     expect(html).toContain('class="bottom-tab active" aria-current="page">Overview</button>');
   });
 });

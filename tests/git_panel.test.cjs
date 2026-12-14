@@ -8,7 +8,8 @@ const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
 const start = html.indexOf("async function loadGitPanel()");
 const end = html.indexOf("// Mount Files & Git panels", start);
 assert.ok(start >= 0 && end > start);
-const panel = new vm.Script(html.slice(start, end) + "\nloadGitPanel()");
+const reads = html.slice(html.indexOf("async function fwTimedRequest"), html.indexOf("function fwOnReconnect"));
+const panel = new vm.Script(reads + "let gitRequest = 0, gitVersion, gitRoot;\n" + html.slice(start, end) + "\nloadGitPanel()");
 
 function element() {
   const children = [];
@@ -25,10 +26,11 @@ async function render(snapshot, response, gitResponse) {
   const gBody = element();
   const requests = [];
   await panel.runInNewContext({
-    document: { createElement: element }, gBody, isDemo: false, curRoot: "", liveData: snapshot,
+    AbortController, setTimeout, clearTimeout, document: { createElement: element }, gBody, isDemo: false, curRoot: "", liveData: snapshot,
     async fetch(url, options) {
       if (url === "/api/live") {
-        requests.push({ ...options });
+        assert.ok(options.signal instanceof AbortSignal);
+        requests.push({ credentials: options.credentials, cache: options.cache });
         if (!response) throw new Error("offline");
         return response;
       }

@@ -347,7 +347,7 @@ impl HarnessConfig {
 }
 
 /// Strict request schema for `POST /v1/harness/prompt`.
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PromptBody {
     target: String,
@@ -369,198 +369,13 @@ struct PromptBody {
     effort: Option<crate::context_policy::ContextEffort>,
     model_max_tokens: Option<u64>,
     used_tokens: Option<u64>,
+    #[serde(default)]
+    task_handoff_complete: bool,
 }
 
-/// Assemble bounded chronological `user`/`assistant` context from one persisted thread.
-/// Honors the thread's clear boundary (including its sanitized handoff if it fits),
-/// deduplicates the current user message if already appended, and never exceeds `budget_bytes`
-/// for assembled history (nor total messages when `system` + `prompt` fit within `budget_bytes`).
-fn assemble_thread_messages(
-    thread: &ThreadRecord,
-    system: Option<String>,
-    prompt: String,
-    budget_bytes: usize,
-    input: &PromptBody,
-    policy: &crate::context_policy::ContextPolicy,
-) -> Option<Vec<ChatMessage>> {
-    use crate::context_policy::*;
-    let (post_clear, handoff_active) = thread.post_clear_messages();
-
-    let mut eligible: Vec<_> = post_clear
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| {
-            (m.role == "user" || m.role == "assistant")
-                && !m.content.is_empty()
-                && !m.content.bytes().any(|b| b == 0)
-        })
-        .map(|(i, m)| {
-            let content = if handoff_active && i == 0 {
-                redact_text(&m.content)
-            } else {
-                m.content.clone()
-            };
-            let message = match m.role.as_str() {
-                "user" => ChatMessage::user(content),
-                _ => ChatMessage::assistant(content),
-            };
-            let pinned = m
-                .metadata
-                .as_ref()
-                .and_then(|v| v.get("pinned"))
-                .and_then(Value::as_bool)
-                == Some(true);
-            (message, pinned || (handoff_active && i == 0))
-        })
-        .collect();
-
-    if eligible
-        .last()
-        .is_some_and(|(m, _)| m.role == ChatRole::User && m.content == prompt)
-    {
-        eligible.pop();
-    }
-
-    let fixed_bytes = system
-        .as_ref()
-        .map_or(0, String::len)
-        .saturating_add(prompt.len());
-    let mut remaining_history_bytes = budget_bytes.saturating_sub(fixed_bytes);
-
-    let capacity = input
-        .model_max_tokens
-        .unwrap_or(crate::handoff_budget::DEFAULT_CONTEXT_WINDOW);
-    let effective =
-        policy.effective_for_context(Some(&input.model), input.task, input.effort, capacity);
-    use crate::handoff_budget::estimate_text_tokens;
-    let decide = |used| {
-        evaluate_context_action_for_tokens(
-            &effective,
-            used,
-            capacity,
-            0,
-            false,
-            &mut CompactionHysteresis::armed(),
-        )
-    };
-    // Replay earlier prompt boundaries so a long append-only log cannot cause a
-    // permanent clear on every follow-up. The real transcript stays untouched.
-    let mut protected_tokens = system.as_deref().map_or(0, estimate_text_tokens);
-    let mut history_tokens = 0;
-    let mut start = 0;
-    if effective.auto_clear_enabled || effective.auto_compact_enabled {
-        for (index, (message, protected)) in eligible.iter().enumerate() {
-            let cost = estimate_text_tokens(&message.content);
-            if effective.auto_clear_enabled
-                && message.role == ChatRole::User
-                && decide(protected_tokens + history_tokens + cost)
-                    == ContextAction::ClearWithHandoff
-            {
-                start = index;
-                history_tokens = 0;
-            }
-            if *protected {
-                protected_tokens += cost;
-            } else {
-                history_tokens += cost;
-            }
-        }
-        if start > 0 {
-            eligible = eligible
-                .into_iter()
-                .enumerate()
-                .filter_map(|(index, row)| (index >= start || row.1).then_some(row))
-                .collect();
-        }
-    }
-    let used = input
-        .used_tokens
-        .unwrap_or_else(|| protected_tokens + history_tokens + estimate_text_tokens(&prompt));
-    let action = decide(used);
-    let mut summary = None;
-    match action {
-        ContextAction::ClearWithHandoff => {
-            // Keep the sanitized active restore handoff once, in its original role.
-            eligible.retain(|(_, protected)| *protected);
-        }
-        ContextAction::Compact => {
-            let turns: Vec<_> = eligible
-                .iter()
-                .map(|(msg, pinned)| {
-                    vec![CompactionEntry {
-                        kind: CompactionEntryKind::Conversation,
-                        content: msg.content.clone(),
-                        pinned: *pinned,
-                    }]
-                })
-                .collect();
-            if let Some(result) = compact_context(
-                &effective,
-                CompactionInput {
-                    turns: &turns,
-                    used_tokens: Some(used),
-                    model_max_tokens: Some(capacity),
-                    provider: &input.target,
-                    main_model: &input.model,
-                    explicit_model: None,
-                },
-                |_| None,
-            ) && let Some(CompactionSummary::Fallback(text)) = result.summary
-            {
-                eligible = eligible
-                    .into_iter()
-                    .zip(result.turns)
-                    .filter_map(|(msg, turn)| (!turn.is_empty()).then_some(msg))
-                    .collect();
-                summary = Some(ChatMessage::assistant(text));
-            }
-        }
-        ContextAction::None => {}
-    }
-
-    // Reserve protected history before spending the remaining budget on recent messages.
-    let mut selected = vec![false; eligible.len()];
-    for (index, (msg, protected)) in eligible.iter().enumerate() {
-        if *protected
-            && action == ContextAction::ClearWithHandoff
-            && msg.content.len() > remaining_history_bytes
-        {
-            return None;
-        }
-        if *protected && msg.content.len() <= remaining_history_bytes {
-            remaining_history_bytes -= msg.content.len();
-            selected[index] = true;
-        }
-    }
-    let mut messages = Vec::new();
-    if let Some(sys) = system {
-        messages.push(ChatMessage::system(sys));
-    }
-    if let Some(msg) = summary
-        && msg.content.len() <= remaining_history_bytes
-    {
-        remaining_history_bytes -= msg.content.len();
-        messages.push(msg);
-    }
-    for (index, (msg, protected)) in eligible.iter().enumerate().rev() {
-        if *protected {
-            continue;
-        }
-        if msg.content.len() > remaining_history_bytes {
-            break;
-        }
-        remaining_history_bytes -= msg.content.len();
-        selected[index] = true;
-    }
-    messages.extend(
-        eligible
-            .into_iter()
-            .zip(selected)
-            .filter_map(|((msg, _), keep)| keep.then_some(msg)),
-    );
-    messages.push(ChatMessage::user(prompt));
-    Some(messages)
-}
+mod context;
+use context::assemble_thread_messages;
+pub(crate) use context::recorded_history;
 
 /// A validated prompt ready to execute. Its `Debug` output carries no prompt text.
 pub struct PreparedPrompt {
@@ -569,6 +384,8 @@ pub struct PreparedPrompt {
     /// SSE-safe model label from [`HarnessTarget::event_model`]; never the raw request.
     event_model: String,
     request: NativeChatRequest,
+    context_action: &'static str,
+    pending_clear: Option<(Arc<Mutex<crate::threads::ThreadStore>>, crate::threads::PendingClear)>,
 }
 
 impl fmt::Debug for PreparedPrompt {
@@ -844,6 +661,8 @@ impl HarnessService {
         // Console is only loaded when explicitly named.
         let target_thread_id = input.thread_id.as_deref();
         let mut window = None;
+        let mut context_action = "hold";
+        let mut pending_clear = None;
         let messages = match target_thread_id {
             None => {
                 let mut messages = Vec::with_capacity(2);
@@ -887,18 +706,18 @@ impl HarnessService {
                     );
                 }
                 let system = (!system.is_empty()).then_some(system);
-                let policy = sessions
-                    .context_policy()
-                    .map_err(|_| error(500, "context_policy_unavailable"))?;
-                assemble_thread_messages(
-                    &thread,
-                    system,
-                    input.prompt.clone(),
-                    budget,
-                    &input,
-                    &policy,
-                )
-                .ok_or_else(|| error(400, "protected_context_too_large"))?
+                let store = sessions.thread_store();
+                let registry = store.lock().map_err(|_| error(500, "internal_error"))?.registry.clone();
+                let policy = sessions.context_policy().map_err(|_| error(500, "context_policy_unavailable"))?;
+                let assembly = assemble_thread_messages(
+                    &thread, system, input.prompt.clone(), budget, &input, &policy, &registry,
+                )?;
+                context_action = assembly.action;
+                if let Some(plan) = assembly.clear {
+                    window = Some(format!("{thread_id}:{}:{}", thread.created_at, plan.at.to_rfc3339()));
+                    pending_clear = Some((store, plan));
+                }
+                assembly.messages
             }
         };
         let mut request = NativeChatRequest::new(provider, messages);
@@ -915,6 +734,8 @@ impl HarnessService {
             event_model: target.event_model(&input.model),
             target: input.target,
             request,
+            context_action,
+            pending_clear,
         })
     }
 
@@ -932,7 +753,14 @@ impl HarnessService {
             target,
             event_model: model,
             request,
+            context_action,
+            pending_clear,
         } = prompt;
+        if let Some((store, plan)) = pending_clear
+            && !store.lock().is_ok_and(|s| s.commit_auto_clear(plan).is_ok())
+        {
+            return error(409, "handoff_commit_failed");
+        }
         self.publish(LiveEvent::HarnessPromptStarted {
             request_id: request_id.clone(),
             target: target.clone(),
@@ -976,6 +804,7 @@ impl HarnessService {
                         "content": redact_text(&content),
                         "finish_reason": finish_reason.as_deref().map(redact_text),
                         "usage": usage_json(&usage),
+                        "context_action": context_action,
                         "elapsed_ms": ms,
                     }),
                 )
@@ -1017,10 +846,20 @@ impl HarnessService {
 
     /// Validate, reserve a slot, and run one request synchronously.
     pub fn handle(self: &Arc<Self>, body: &[u8]) -> Response {
-        let prepared = match self.prepare(body) {
+        self.handle_with_history(body, &[])
+    }
+
+    pub(crate) fn handle_with_history(self: &Arc<Self>, body: &[u8], history: &[ChatMessage]) -> Response {
+        let mut prepared = match self.prepare(body) {
             Ok(p) => p,
             Err(r) => return r,
         };
+        if !history.is_empty() {
+            prepared.request.messages.splice(..0, history.iter().cloned());
+            if validate_chat_request(&prepared.request).is_err() {
+                return error(400, "invalid_request");
+            }
+        }
         let Some(_slot) = self.try_acquire() else {
             return error(429, "harness_busy");
         };

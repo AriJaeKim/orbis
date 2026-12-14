@@ -1,0 +1,106 @@
+use super::*;
+
+fn pace_models() -> Vec<serde_json::Value> {
+    use crate::dispatch_eval::{ModelTier, ProviderKind, model_for};
+    let mut rows = Vec::new();
+    for provider in [
+        ProviderKind::Claude,
+        ProviderKind::Codex,
+        ProviderKind::Antigravity,
+        ProviderKind::Bonsai,
+    ] {
+        for (tier, kind) in [
+            ("light", ModelTier::Lightweight),
+            ("standard", ModelTier::MidWeight),
+            ("complex", ModelTier::Flagship),
+        ] {
+            if let Some((model, _)) = model_for(provider, kind) {
+                rows.push(json!({"provider":provider.as_str(), "model":model, "tier":tier}));
+            }
+        }
+    }
+    rows
+}
+
+pub(super) fn parse_toggle_patch(body: &[u8]) -> Result<TogglePatch, Response> {
+    if body.is_empty() {
+        return Err(error(400, "empty_body"));
+    }
+    if body.len() > MAX_TOGGLES_BODY_BYTES {
+        return Err(error(413, "payload_too_large"));
+    }
+    let limits = Limits {
+        max_bytes: MAX_TOGGLES_BODY_BYTES,
+        ..Limits::default()
+    };
+    let value = parse_strict(body, limits).map_err(|_| error(400, "invalid_json"))?;
+    if !value.is_object() {
+        return Err(error(400, "invalid_request"));
+    }
+    if value.get("pq_tls").is_some_and(serde_json::Value::is_null) {
+        return Err(error(400, "invalid_request"));
+    }
+    let patch: TogglePatch =
+        serde_json::from_value(value).map_err(|_| error(400, "invalid_request"))?;
+    patch.validate().map_err(map_toggle_error)?;
+    Ok(patch)
+}
+
+fn map_toggle_error(err: ToggleError) -> Response {
+    match err {
+        ToggleError::StoreUnavailable => error(503, "store_unavailable"),
+        ToggleError::InvalidInput(code) => error(400, code),
+        ToggleError::TooManyProviders => error(400, "too_many_providers"),
+    }
+}
+
+/// Handle `GET` / `HEAD` / `POST` / `PATCH` `/v1/toggles` after auth preflight.
+pub(crate) fn respond_toggles(
+    head: &Head<'_>,
+    store: Option<&ToggleStore>,
+    now: DateTime<Utc>,
+) -> Response {
+    if !matches!(head.method, "GET" | "HEAD" | "POST" | "PATCH") {
+        return error_with_allow(405, "method_not_allowed", Some("GET, HEAD, POST, PATCH"));
+    }
+    if head.query.is_some_and(|q| !q.is_empty()) {
+        return error(400, "unknown_query_parameter");
+    }
+    let Some(store) = store else {
+        return error(503, "endpoint_unavailable");
+    };
+    if matches!(head.method, "GET" | "HEAD") {
+        return match store.load() {
+            Ok(toggles) => json_response(
+                200,
+                &json!({
+                    "schema_version": SCHEMA_VERSION,
+                    "tls_group": head.tls_group,
+                    "toggles": toggles,
+                    "pace_models": pace_models(),
+                    "provider_pacing": toggles.provider_pacing,
+                    "auto_routing_models": model_choices(),
+                }),
+            ),
+            Err(err) => map_toggle_error(err),
+        };
+    }
+    let patch = match parse_toggle_patch(head.body) {
+        Ok(patch) => patch,
+        Err(resp) => return resp,
+    };
+    match store.apply_patch(&patch, now.timestamp_millis()) {
+        Ok(toggles) => json_response(
+            200,
+            &json!({
+                "schema_version": SCHEMA_VERSION,
+                "ok": true,
+                "tls_group": head.tls_group,
+                "toggles": toggles,
+                "provider_pacing": toggles.provider_pacing,
+                "auto_routing_models": model_choices(),
+            }),
+        ),
+        Err(err) => map_toggle_error(err),
+    }
+}

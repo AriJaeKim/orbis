@@ -118,7 +118,7 @@ pub trait RagBackend: Send + Sync {
     fn contents(&self, force_refresh: bool) -> RagContentsReport;
     fn probe(&self, terms: &[String]) -> RagProbeReport;
 
-    /// Query indexed text without a cache update, provider call, or index write.
+    /// Query indexed text without a stats refresh, provider call, or index write.
     fn search_local(&self, _terms: &[String], _project_id: Option<&str>, _limit: usize)
         -> Option<Vec<RawRagProbeHit>>
     {
@@ -261,6 +261,7 @@ pub struct LocalRagBackend {
     prober: Option<Arc<dyn RagSqliteProbeRunner>>,
     ttl: Duration,
     state: Arc<Mutex<RagStatsCacheState>>,
+    search_cache: Arc<crate::rag_sqlite::read_cache::SearchCache>,
 }
 
 impl fmt::Debug for LocalRagBackend {
@@ -293,6 +294,7 @@ impl LocalRagBackend {
             prober,
             ttl,
             state: Arc::new(Mutex::new(RagStatsCacheState::default())),
+            search_cache: Arc::default(),
         }
     }
 
@@ -494,7 +496,7 @@ impl RagBackend for LocalRagBackend {
         -> Option<Vec<RawRagProbeHit>>
     {
         let (path, docs_path) = self.search_paths(true)?;
-        crate::rag_sqlite::query_scoped_terms(path, docs_path.as_deref(), terms, limit, project_id, true)
+        self.search_cache.query(path, docs_path.as_deref(), terms, limit, project_id)
     }
 
     fn symbol_rebuild_path(&self) -> Option<&Path> {
