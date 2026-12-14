@@ -57,7 +57,7 @@ mod tests {
     }
 
     #[test]
-    fn chunks_fts_bm25f_boosts_heading_and_path_matches_over_body_only() {
+    fn chunks_fts_bm25f_flips_baseline_ordering_for_heading_over_body() {
         let dir = crate::storage::tests::temp_root("fw-rag-chunks-bm25f-weighted");
         let db_path = dir.join("docs.sqlite3");
         let conn = Connection::open(&db_path).expect("create docs db");
@@ -75,35 +75,47 @@ mod tests {
                 token_estimate INTEGER
             );
             CREATE VIRTUAL TABLE chunks_fts USING fts5(heading, body, path, content='');
-            INSERT INTO chunks VALUES (1, 'docs', 'docs/notes.md', 'doc', 'Overview', 'prewake cost notes in body text', 1, 10, 40);
-            INSERT INTO chunks_fts(rowid, heading, body, path) VALUES (1, 'Overview', 'prewake cost notes in body text', 'docs/notes.md');
-            INSERT INTO chunks VALUES (2, 'docs', 'docs/PREWAKE_COST.md', 'doc', 'Prewake Cost', 'budget and latency reference', 1, 10, 40);
-            INSERT INTO chunks_fts(rowid, heading, body, path) VALUES (2, 'Prewake Cost', 'budget and latency reference', 'docs/PREWAKE_COST.md');
-            INSERT INTO chunks VALUES (3, 'docs', 'docs/a.md', 'doc', 'Alpha', 'unrelated routing architecture', 1, 10, 40);
-            INSERT INTO chunks_fts(rowid, heading, body, path) VALUES (3, 'Alpha', 'unrelated routing architecture', 'docs/a.md');
-            INSERT INTO chunks VALUES (4, 'docs', 'docs/b.md', 'doc', 'Beta', 'unrelated telemetry storage', 1, 10, 40);
-            INSERT INTO chunks_fts(rowid, heading, body, path) VALUES (4, 'Beta', 'unrelated telemetry storage', 'docs/b.md');
-            INSERT INTO chunks VALUES (5, 'docs', 'docs/c.md', 'doc', 'Gamma', 'unrelated desktop layout', 1, 10, 40);
-            INSERT INTO chunks_fts(rowid, heading, body, path) VALUES (5, 'Gamma', 'unrelated desktop layout', 'docs/c.md');
-            INSERT INTO chunks VALUES (6, 'docs', 'docs/d.md', 'doc', 'Delta', 'unrelated daemon lifecycle', 1, 10, 40);
-            INSERT INTO chunks_fts(rowid, heading, body, path) VALUES (6, 'Delta', 'unrelated daemon lifecycle', 'docs/d.md');
+            INSERT INTO chunks VALUES (1, 'docs', 'docs/a_body.md', 'doc', 'Alpha Notes', 'prewake prewake budget reference', 1, 10, 40);
+            INSERT INTO chunks_fts(rowid, heading, body, path) VALUES (1, 'Alpha Notes', 'prewake prewake budget reference', 'docs/a_body.md');
+            INSERT INTO chunks VALUES (2, 'docs', 'docs/z_head.md', 'doc', 'Prewake Notes', 'alpha beta budget reference', 1, 10, 40);
+            INSERT INTO chunks_fts(rowid, heading, body, path) VALUES (2, 'Prewake Notes', 'alpha beta budget reference', 'docs/z_head.md');
+            INSERT INTO chunks VALUES (3, 'docs', 'docs/c.md', 'doc', 'Gamma Notes', 'routing architecture overview guide', 1, 10, 40);
+            INSERT INTO chunks_fts(rowid, heading, body, path) VALUES (3, 'Gamma Notes', 'routing architecture overview guide', 'docs/c.md');
+            INSERT INTO chunks VALUES (4, 'docs', 'docs/d.md', 'doc', 'Delta Notes', 'telemetry storage overview guide', 1, 10, 40);
+            INSERT INTO chunks_fts(rowid, heading, body, path) VALUES (4, 'Delta Notes', 'telemetry storage overview guide', 'docs/d.md');
+            INSERT INTO chunks VALUES (5, 'docs', 'docs/e.md', 'doc', 'Epsilon Notes', 'desktop layout overview guide', 1, 10, 40);
+            INSERT INTO chunks_fts(rowid, heading, body, path) VALUES (5, 'Epsilon Notes', 'desktop layout overview guide', 'docs/e.md');
+            INSERT INTO chunks VALUES (6, 'docs', 'docs/f.md', 'doc', 'Zeta Notes', 'daemon lifecycle overview guide', 1, 10, 40);
+            INSERT INTO chunks_fts(rowid, heading, body, path) VALUES (6, 'Zeta Notes', 'daemon lifecycle overview guide', 'docs/f.md');
             ",
         )
         .expect("seed weighted db");
+
+        // Confirm unweighted baseline ranks the 2x-body doc first.
+        let baseline_first: i64 = conn
+            .query_row(
+                "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH 'prewake' ORDER BY rank LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .expect("baseline unweighted rank");
+        assert_eq!(baseline_first, 1, "unweighted BM25 must rank 2x-body hit first");
         drop(conn);
 
+        // Weighted BM25F (heading=4.0, body=1.0, path=3.0) flips ordering to the heading match.
         let hits = NativeSqliteRagProber
-            .query_terms(&db_path, None, &["prewake".into(), "cost".into()], 5)
+            .query_terms(&db_path, None, &["prewake".into()], 5)
             .expect("query weighted docs");
         assert_eq!(hits.len(), 2);
-        assert_eq!(hits[0].path, "docs/PREWAKE_COST.md");
+        assert_eq!(hits[0].path, "docs/z_head.md");
+        assert_eq!(hits[1].path, "docs/a_body.md");
         assert!(hits[0].score > hits[1].score);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn chunks_fts_non_matching_schema_fails_open_without_error() {
+    fn chunks_fts_non_matching_schema_fails_open_to_unweighted_fts5() {
         let dir = crate::storage::tests::temp_root("fw-rag-chunks-bm25f-failopen");
         let db_path = dir.join("docs.sqlite3");
         let conn = Connection::open(&db_path).expect("create legacy docs db");
@@ -120,8 +132,18 @@ mod tests {
                 token_estimate INTEGER
             );
             CREATE VIRTUAL TABLE chunks_fts USING fts5(text, path, content='');
-            INSERT INTO chunks VALUES (1, 'docs', 'docs/legacy.md', 'doc', 'legacy prewake budget guide', 1, 5, 20);
-            INSERT INTO chunks_fts(rowid, text, path) VALUES (1, 'legacy prewake budget guide', 'docs/legacy.md');
+            INSERT INTO chunks VALUES (1, 'docs', 'docs/a_single.md', 'doc', 'legacy prewake guide', 1, 5, 20);
+            INSERT INTO chunks_fts(rowid, text, path) VALUES (1, 'legacy prewake guide', 'docs/a_single.md');
+            INSERT INTO chunks VALUES (2, 'docs', 'docs/z_double.md', 'doc', 'prewake prewake guide', 1, 5, 20);
+            INSERT INTO chunks_fts(rowid, text, path) VALUES (2, 'prewake prewake guide', 'docs/z_double.md');
+            INSERT INTO chunks VALUES (3, 'docs', 'docs/c.md', 'doc', 'routing overview guide', 1, 5, 20);
+            INSERT INTO chunks_fts(rowid, text, path) VALUES (3, 'routing overview guide', 'docs/c.md');
+            INSERT INTO chunks VALUES (4, 'docs', 'docs/d.md', 'doc', 'telemetry overview guide', 1, 5, 20);
+            INSERT INTO chunks_fts(rowid, text, path) VALUES (4, 'telemetry overview guide', 'docs/d.md');
+            INSERT INTO chunks VALUES (5, 'docs', 'docs/e.md', 'doc', 'desktop overview guide', 1, 5, 20);
+            INSERT INTO chunks_fts(rowid, text, path) VALUES (5, 'desktop overview guide', 'docs/e.md');
+            INSERT INTO chunks VALUES (6, 'docs', 'docs/f.md', 'doc', 'daemon overview guide', 1, 5, 20);
+            INSERT INTO chunks_fts(rowid, text, path) VALUES (6, 'daemon overview guide', 'docs/f.md');
             ",
         )
         .expect("seed legacy db");
@@ -130,8 +152,10 @@ mod tests {
         let hits = NativeSqliteRagProber
             .query_terms(&db_path, None, &["prewake".into()], 5)
             .expect("query legacy docs");
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].path, "docs/legacy.md");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].path, "docs/z_double.md");
+        assert_eq!(hits[1].path, "docs/a_single.md");
+        assert!(hits[0].score > hits[1].score);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
