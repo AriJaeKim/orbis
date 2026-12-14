@@ -136,6 +136,11 @@ fn check_withdrawal(withdraw: impl FnOnce(&AutoFixture)) {
 fn removing_source_purges_every_projection() {
     check_withdrawal(|fx| {
         fx.store.replace_sources(vec![], vec![], 2).unwrap();
+        let disclosure =
+            file_policy::Disclosure::current(Some(fx.store.state_dir()), Some(&fx.path)).unwrap();
+        assert!(disclosure.restricted());
+        assert!(!disclosure.allows("demo", "guide.md"));
+        assert_rows(fx, 1);
         sync(&fx.path, &fx.store, &fx.state).unwrap();
         assert!(fx.root.join("guide.md").is_file());
     });
@@ -212,25 +217,62 @@ fn docs_only_sync_keeps_shared_digest_until_last_file_disappears() {
 }
 
 #[test]
-fn failed_vector_write_preserves_digest_evidence_for_retry() {
+fn failed_project_shard_keeps_global_vectors_and_retries_after_source_commit() {
     let fx = indexed();
-    let vectors = Connection::open(
-        fx.path
-            .with_file_name("vectors")
-            .join("docs.vectors.sqlite3"),
-    )
-    .unwrap();
-    vectors
+    let root = fx.path.with_file_name("vectors");
+    let project = Connection::open(root.join("projects/demo/docs.vectors.sqlite3")).unwrap();
+    let global = Connection::open(root.join("docs.vectors.sqlite3")).unwrap();
+    project
         .execute_batch(
             "CREATE TRIGGER deny BEFORE DELETE ON vectors BEGIN SELECT RAISE(ABORT,'deny'); END",
         )
         .unwrap();
     fs::remove_file(fx.root.join("guide.md")).unwrap();
     assert!(sync(&fx.path, &fx.store, &fx.state).is_err());
-    assert_rows(&fx, 1);
-    vectors.execute_batch("DROP TRIGGER deny").unwrap();
+    assert_eq!(fx.files(), 0);
+    let docs = Connection::open(fx.path.with_file_name("docs.sqlite3")).unwrap();
+    assert_eq!(count(&docs, "chunks"), 0);
+    assert_eq!(count(&docs, "rag_pending_vector_purge"), 1);
+    assert_eq!(count(&global, "vectors"), 1);
+    assert_eq!(count(&project, "vectors"), 1);
+    project.execute_batch("DROP TRIGGER deny").unwrap();
     sync(&fx.path, &fx.store, &fx.state).unwrap();
+    assert_eq!(count(&docs, "rag_pending_vector_purge"), 0);
     assert_rows(&fx, 0);
+}
+
+fn count(db: &Connection, table: &str) -> i64 {
+    db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn failed_global_retry_rechecks_reintroduced_digest() {
+    let fx = indexed();
+    let path = fx.path.with_file_name("docs.sqlite3");
+    let docs = Connection::open(&path).unwrap();
+    let global = Connection::open(
+        fx.path
+            .with_file_name("vectors")
+            .join("docs.vectors.sqlite3"),
+    )
+    .unwrap();
+    global
+        .execute_batch(
+            "CREATE TRIGGER deny BEFORE DELETE ON vectors BEGIN SELECT RAISE(ABORT,'deny'); END",
+        )
+        .unwrap();
+    fs::remove_file(fx.root.join("guide.md")).unwrap();
+    assert!(sync(&fx.path, &fx.store, &fx.state).is_err());
+    assert_eq!(count(&docs, "rag_pending_vector_purge"), 1);
+    global.execute_batch("DROP TRIGGER deny").unwrap();
+    fs::write(fx.root.join("live.txt"), "live").unwrap();
+    docs.execute_batch("INSERT INTO chunks VALUES(2,'demo','live.txt',1,1,'live',1,'digest')")
+        .unwrap();
+    sync(&fx.path, &fx.store, &fx.state).unwrap();
+    assert_eq!(count(&docs, "rag_pending_vector_purge"), 0);
+    assert_eq!(count(&global, "vectors"), 1);
+    assert_eq!(count(&docs, "chunks"), 1);
 }
 
 #[test]
@@ -292,4 +334,200 @@ fn removing_last_repo_retires_its_linked_documents() {
             .unwrap();
         sync(&fx.path, &fx.store, &fx.state).unwrap();
     });
+}
+
+#[test]
+fn registered_children_survive_parent_withdrawal_and_dot_docs_respect_explicit_exclusions() {
+    let fx = AutoFixture::new("child-roots");
+    let repo = fx.root.join("repo");
+    let docs = fx.root.join(".fleet-watch/docs");
+    fs::create_dir(&repo).unwrap();
+    fs::create_dir_all(&docs).unwrap();
+    fs::write(repo.join("one.rs"), "pub fn keep() {}").unwrap();
+    for name in ["guide.md", "config.json"] {
+        fs::write(docs.join(name), TERM).unwrap();
+    }
+    Connection::open(&fx.path)
+        .unwrap()
+        .execute("UPDATE repos SET root=?", [repo.to_str().unwrap()])
+        .unwrap();
+    let db = Connection::open(fx.path.with_file_name("docs.sqlite3")).unwrap();
+    db.execute_batch(
+        "
+        CREATE TABLE roots(name TEXT, path TEXT);
+        CREATE TABLE chunks(root TEXT, file TEXT);
+        INSERT INTO chunks VALUES ('docs','guide.md'),('docs','config.json');
+    ",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO roots VALUES('docs',?)",
+        [docs.to_str().unwrap()],
+    )
+    .unwrap();
+    fx.store
+        .replace_sources(vec![fx.root.display().to_string()], vec![], 1)
+        .unwrap();
+    sync(&fx.path, &fx.store, &fx.state).unwrap();
+    assert_eq!(count(&db, "chunks"), 2);
+    fx.store.replace_sources(vec![], vec![], 2).unwrap();
+    let disclosure =
+        file_policy::Disclosure::current(Some(fx.store.state_dir()), Some(&fx.path)).unwrap();
+    assert!(disclosure.allows("demo", "one.rs"));
+    assert!(disclosure.allows("docs", "guide.md"));
+    assert_eq!(
+        sync(&fx.path, &fx.store, &fx.state).unwrap().files_pruned,
+        0
+    );
+    assert_eq!(fx.files(), 1);
+    assert_eq!(count(&db, "chunks"), 2);
+    fx.store
+        .replace_sources(vec![], vec![docs.join("guide.md").display().to_string()], 3)
+        .unwrap();
+    assert_eq!(
+        sync(&fx.path, &fx.store, &fx.state).unwrap().files_pruned,
+        1
+    );
+    assert_eq!(
+        db.query_row("SELECT file FROM chunks", [], |r| r.get::<_, String>(0))
+            .unwrap(),
+        "config.json"
+    );
+}
+
+#[test]
+fn pre_sync_disclosure_and_sync_distinguish_child_sibling_and_reselected_grandchild() {
+    let fx = AutoFixture::new("child-policy");
+    for name in ["app", "app2", "app/selected"] {
+        fs::create_dir(fx.root.join(name)).unwrap();
+        fs::write(fx.root.join(name).join("guide.md"), "# guide").unwrap();
+    }
+    let roots = |names: &[&str]| {
+        names
+            .iter()
+            .map(|n| fx.root.join(n).display().to_string())
+            .collect()
+    };
+    fx.store
+        .replace_sources(roots(&["", "app"]), vec![], 1)
+        .unwrap();
+    sync(&fx.path, &fx.store, &fx.state).unwrap();
+    fx.store
+        .replace_sources(roots(&["", "app/selected"]), vec![], 2)
+        .unwrap();
+    let disclosure =
+        file_policy::Disclosure::current(Some(fx.store.state_dir()), Some(&fx.path)).unwrap();
+    assert!(!disclosure.allows("demo", "app/guide.md"));
+    assert!(disclosure.allows("demo", "app2/guide.md"));
+    assert!(disclosure.allows("demo", "app/selected/guide.md"));
+    assert_eq!(fx.files(), 3);
+    assert_eq!(
+        sync(&fx.path, &fx.store, &fx.state).unwrap().files_pruned,
+        1
+    );
+    assert_eq!(fx.files(), 2);
+}
+
+#[test]
+fn nocase_inventory_and_projection_deletes_use_exact_source_and_filename() {
+    let fx = AutoFixture::new("case-docs");
+    fs::write(fx.root.join("guide.md"), "live").unwrap();
+    let path = fx.path.with_file_name("docs.sqlite3");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "
+        CREATE TABLE roots(source TEXT, root TEXT);
+        CREATE TABLE files(repo TEXT COLLATE NOCASE, path TEXT COLLATE NOCASE);
+        CREATE TABLE chunks(id INTEGER PRIMARY KEY, source TEXT COLLATE NOCASE,
+            path TEXT COLLATE NOCASE, embed_digest TEXT);
+        CREATE VIRTUAL TABLE chunks_fts USING fts5(heading,body,path);
+        INSERT INTO files VALUES ('Demo','Guide.md'),('demo','guide.md');
+        INSERT INTO chunks VALUES(1,'Demo','Guide.md','gone'),(2,'demo','guide.md','live');
+        INSERT INTO chunks_fts(rowid,body,path) VALUES (1,'stale','Guide.md'),(2,'live','guide.md');
+    ",
+    )
+    .unwrap();
+    // Distinct root names make this exercise case collisions on Windows too.
+    db.execute(
+        "INSERT INTO roots VALUES ('demo',?)",
+        [fx.root.to_str().unwrap()],
+    )
+    .unwrap();
+    assert_eq!(sync(&path, &fx.store, &fx.state).unwrap().files_pruned, 1);
+    for table in ["chunks", "files", "chunks_fts"] {
+        assert_eq!(count(&db, table), 1);
+        let sql = format!("SELECT path FROM {table}");
+        assert_eq!(
+            db.query_row(&sql, [], |r| r.get::<_, String>(0)).unwrap(),
+            "guide.md"
+        );
+    }
+}
+
+#[test]
+fn unreadable_parent_defers_document_purge_but_not_a_missing_file() {
+    let fx = indexed();
+    let db = Connection::open(fx.path.with_file_name("docs.sqlite3")).unwrap();
+    // A non-directory parent reliably fails verification even in privileged CI.
+    db.execute_batch(
+        "INSERT INTO chunks VALUES
+        (2,'demo','guide.md/child.txt',1,1,'deferred',1,''),
+        (3,'demo','missing.txt',1,1,'gone',1,'');",
+    )
+    .unwrap();
+    assert_eq!(
+        sync(&fx.path, &fx.store, &fx.state).unwrap().files_pruned,
+        1
+    );
+    assert_eq!(count(&db, "chunks"), 2);
+    assert_eq!(
+        db.query_row("SELECT id FROM chunks WHERE id<>1", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+}
+
+#[test]
+fn docs_database_failure_does_not_rollback_symbols_or_lose_live_vectors() {
+    let fx = indexed();
+    let db = Connection::open(&fx.path).unwrap();
+    db.execute_batch(
+        "ALTER TABLE symbols ADD COLUMN embed_digest TEXT DEFAULT '';
+        UPDATE symbols SET embed_digest='live';",
+    )
+    .unwrap();
+    let vectors = fx.path.with_file_name("vectors");
+    put_for_test(&vectors, None, "symbols", "model", "live", &VECTOR);
+    let docs = Connection::open(fx.path.with_file_name("docs.sqlite3")).unwrap();
+    docs.execute_batch(
+        "CREATE TRIGGER deny BEFORE DELETE ON chunks BEGIN SELECT RAISE(ABORT,'deny'); END",
+    )
+    .unwrap();
+    fs::write(fx.root.join("new.rs"), "pub fn added() {}").unwrap();
+    assert!(sync(&fx.path, &fx.store, &fx.state).is_err());
+    assert_eq!(fx.files(), 2);
+    let global = Connection::open(vectors.join("symbols.vectors.sqlite3")).unwrap();
+    assert_eq!(count(&global, "vectors"), 1);
+    assert_eq!(count(&docs, "chunks"), 1);
+}
+
+#[test]
+fn unregistered_repo_cleanup_retries_after_docs_database_failure() {
+    let fx = indexed();
+    let symbols = Connection::open(&fx.path).unwrap();
+    let docs = Connection::open(fx.path.with_file_name("docs.sqlite3")).unwrap();
+    docs.execute_batch(
+        "CREATE TRIGGER deny BEFORE DELETE ON chunks BEGIN SELECT RAISE(ABORT,'deny'); END",
+    )
+    .unwrap();
+    symbols.execute("DELETE FROM repos", []).unwrap();
+    assert!(sync(&fx.path, &fx.store, &fx.state).is_err());
+    assert_eq!(fx.files(), 0);
+    assert_eq!(count(&symbols, "rag_pending_doc_purge"), 1);
+    assert_eq!(count(&docs, "chunks"), 1);
+    docs.execute_batch("DROP TRIGGER deny").unwrap();
+    sync(&fx.path, &fx.store, &fx.state).unwrap();
+    assert_eq!(count(&symbols, "rag_pending_doc_purge"), 0);
+    assert_rows(&fx, 0);
 }

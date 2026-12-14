@@ -1,44 +1,40 @@
 //! Remove only file-backed inventory. A bare project label with no path mapping
 //! is not proof that a document disappeared.
 use super::*;
-use crate::{dynamic_rag::RagPolicyConfig, rag_collections, rag_rebuild};
+use crate::{rag_collections, rag_rebuild, rag_sqlite};
 use rusqlite::{Error, Result};
 use std::path::Component;
-
-pub(super) fn withdrawals(policy: &RagPolicyConfig) -> impl Fn(&Path) -> bool {
-    let key = |s: &String| personal_rag::path_key(Path::new(s));
-    let removed: Vec<_> = policy.withdrawn_roots.iter().map(key).collect();
-    let selected: Vec<_> = policy.pc_roots.iter().map(key).collect();
-    move |path| {
-        if removed.is_empty() {
-            return false;
-        }
-        let path = personal_rag::path_key(path);
-        // A narrower selection overrides a withdrawn parent. Keep its ancestors
-        // traversable, but do not re-admit a removed child via a broader root.
-        removed.iter().any(|root| {
-            path.starts_with(root)
-                && !selected.iter().any(|live| {
-                    live.len() > root.len() && (path.starts_with(live) || live.starts_with(&path))
-                })
-        })
-    }
-}
 
 pub(super) fn unregistered(tx: &Transaction<'_>, edges: bool) -> Result<(usize, BTreeSet<String>)> {
     let files = tx
         .prepare(
-            "SELECT repo,file FROM files WHERE repo NOT IN (SELECT name FROM repos) LIMIT 100001",
+            "SELECT repo,file FROM files WHERE repo COLLATE BINARY NOT IN (SELECT name FROM repos) LIMIT ?",
         )?
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .query_map([(MAX_ENTRIES + 1) as i64], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
         .collect::<Result<Vec<_>>>()?;
     if files.len() > MAX_ENTRIES {
         return Err(Error::InvalidQuery);
     }
-    let mut removed = BTreeSet::new();
+    if files.is_empty() && !tx.table_exists(None, "rag_pending_doc_purge")? {
+        return Ok((0, BTreeSet::new()));
+    }
+    // When docs has no registry of its own, the removed file inventory is the
+    // only evidence linking its labels to a former repo. Preserve it for retry.
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS rag_pending_doc_purge(repo TEXT PRIMARY KEY);
+         DELETE FROM rag_pending_doc_purge WHERE repo IN (SELECT name FROM repos);",
+    )?;
+    let mut remember = tx.prepare("INSERT OR IGNORE INTO rag_pending_doc_purge VALUES(?)")?;
     for (repo, file) in &files {
+        remember.execute([repo])?;
         remove(tx, repo, file, edges)?;
-        removed.insert(repo.clone());
+    }
+    let removed = tx
+        .prepare("SELECT repo FROM rag_pending_doc_purge LIMIT ?")?
+        .query_map([(MAX_ENTRIES + 1) as i64], |r| r.get(0))?
+        .collect::<Result<BTreeSet<String>>>()?;
+    if removed.len() > MAX_ENTRIES {
+        return Err(Error::InvalidQuery);
     }
     Ok((files.len(), removed))
 }
@@ -59,41 +55,62 @@ pub(super) fn capture(tx: &Transaction<'_>, table: &str, source: &str) -> Result
     }
     tx.execute_batch(&format!(
         "CREATE TEMP TABLE previous_embeddings AS
-         SELECT {source} AS project, embed_digest AS digest FROM {table}
+         SELECT {source} COLLATE BINARY AS project, embed_digest COLLATE BINARY AS digest FROM {table}
          WHERE embed_digest <> '';"
     ))?;
     Ok(true)
 }
 
+// Commit the purge work with the source edit. If any shard fails or the process
+// stops, the next sync can retry even when there are no further file changes.
+pub(super) fn stage_vectors(tx: &Transaction<'_>, table: &str, source: &str) -> Result<bool> {
+    tx.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS rag_pending_vector_purge(
+             project TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(project,digest)
+         ) WITHOUT ROWID;
+         INSERT OR IGNORE INTO rag_pending_vector_purge
+         SELECT project,digest FROM temp.previous_embeddings
+         EXCEPT SELECT {source} COLLATE BINARY,embed_digest COLLATE BINARY
+         FROM {table} WHERE embed_digest <> '';"
+    ))?;
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM rag_pending_vector_purge)",
+        [],
+        |r| r.get(0),
+    )
+}
+
 pub(super) fn prune_vectors(
-    tx: &Transaction<'_>,
     path: &Path,
     deadline: Instant,
     symbols: bool,
-) -> Result<()> {
-    let (table, source, domain) = if symbols {
-        ("symbols", "repo", "symbols")
-    } else {
-        ("chunks", "root", "docs")
-    };
-    // Stream the difference through SQLite instead of collecting every digest
-    // in daemon memory. Only the last reference releases a shared vector.
-    tx.execute_batch(&format!(
-        "CREATE TEMP TABLE detached AS
-         SELECT project,digest FROM temp.previous_embeddings
-         EXCEPT SELECT {source},embed_digest FROM {table} WHERE embed_digest <> '';
-         CREATE INDEX temp.detached_project ON detached(project);
-         CREATE TEMP TABLE unused AS
-         SELECT digest FROM temp.detached
-         EXCEPT SELECT embed_digest FROM {table} WHERE embed_digest <> '';"
-    ))?;
-    // Shards commit first. If a shard fails, the source transaction rolls back
-    // and the next sync still has the digest evidence needed to retry.
-    let vectors = path.with_file_name("vectors");
-    rag_collections::prune_shards(&vectors, domain, |shard, project| {
-        prune_shard(tx, shard, project, deadline)
+) -> std::result::Result<(), &'static str> {
+    rag_rebuild::write_index(path, deadline, "sync_timeout", symbols, |tx| {
+        let (table, source, domain) = if symbols {
+            ("symbols", "repo", "symbols")
+        } else {
+            ("chunks", columns(tx, "chunks")?.0, "docs")
+        };
+        // Recheck references under the source write lock. A producer may have
+        // restored a digest between commits or before retrying a failed shard.
+        tx.execute_batch(&format!(
+            "CREATE TEMP TABLE detached AS
+             SELECT project,digest FROM rag_pending_vector_purge
+             EXCEPT SELECT {source} COLLATE BINARY,embed_digest COLLATE BINARY
+             FROM {table} WHERE embed_digest <> '';
+             CREATE INDEX temp.detached_project ON detached(project);
+             CREATE TEMP TABLE unused AS
+             SELECT digest FROM temp.detached
+             EXCEPT SELECT embed_digest COLLATE BINARY FROM {table} WHERE embed_digest <> '';"
+        ))?;
+        let vectors = path.with_file_name("vectors");
+        rag_collections::prune_shards(&vectors, domain, |shard, project| {
+            prune_shard(tx, shard, project, deadline)
+        })
+        .map_err(|_| Error::InvalidQuery)?;
+        tx.execute("DELETE FROM rag_pending_vector_purge", [])?;
+        Ok(())
     })
-    .map_err(|_| Error::InvalidQuery)
 }
 
 fn prune_shard(
@@ -135,102 +152,118 @@ fn prune_shard(
             insert.execute([digest?])?;
         }
         db.execute(
-            "DELETE FROM vectors WHERE digest IN (SELECT digest FROM temp.forgotten)",
+            "DELETE FROM vectors WHERE digest COLLATE BINARY IN (SELECT digest FROM temp.forgotten)",
             [],
         )?;
         Ok(())
     })
 }
 
+fn columns(tx: &Transaction<'_>, table: &str) -> Result<(&'static str, &'static str)> {
+    let cols = rag_sqlite::load_table_columns(tx, table);
+    let source = rag_sqlite::first_col(&cols, &["root", "repo", "source"]);
+    let file = rag_sqlite::first_col(&cols, &["file", "path"]);
+    source.zip(file).ok_or(Error::InvalidQuery)
+}
+
+fn inventory(table: &str, (source, file): (&str, &str)) -> String {
+    format!("SELECT DISTINCT {source} COLLATE BINARY,{file} COLLATE BINARY FROM {table}")
+}
+
+fn retired((source, file): (&str, &str)) -> String {
+    format!(
+        "({source} COLLATE BINARY,{file} COLLATE BINARY) IN (SELECT root,file FROM temp.withdrawn)"
+    )
+}
+
 pub(super) fn documents(
     path: &Path,
-    repos: &[(String, String)],
+    repos: &std::collections::BTreeMap<String, PathBuf>,
     removed: &BTreeSet<String>,
     deadline: Instant,
-    allowed: impl Fn(&Path) -> bool,
+    withdrawn: &personal_rag::Withdrawals,
+    excluded: &[Vec<String>],
 ) -> std::result::Result<usize, &'static str> {
     if !storage::regular_exists_no_follow(path).map_err(|_| "unsafe_doc_index")? {
         return Ok(0);
     }
-    rag_rebuild::write_index(path, deadline, "sync_timeout", false, |tx| {
+    let (count, pending) = rag_rebuild::write_index(path, deadline, "sync_timeout", false, |tx| {
         let registry = tx.table_exists(None, "roots")?;
-        let mut roots: HashMap<_, _> = if registry {
-            HashMap::new()
+        let registered;
+        let roots = if registry {
+            registered = file_policy::registered_roots(tx, "roots")?;
+            &registered
         } else {
-            repos.iter().cloned().collect()
+            repos
         };
-        if registry {
-            let sql = if has_column(tx, "roots", "path")? {
-                "SELECT name,path FROM roots LIMIT 65"
-            } else {
-                "SELECT name,root FROM roots LIMIT 65"
-            };
-            let mut stmt = tx.prepare(sql)?;
-            for (n, row) in stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                .enumerate()
-            {
-                let (name, root) = row?;
-                if !personal_rag::valid_path(&root) || n >= file_policy::MAX_REPOS {
-                    return Err(Error::InvalidQuery);
-                }
-                if roots.insert(name, root).is_some() {
-                    return Err(Error::InvalidQuery);
-                }
-            }
+        let chunks = columns(tx, "chunks")?;
+        let files = tx
+            .table_exists(None, "files")?
+            .then(|| columns(tx, "files"))
+            .transpose()?;
+        let mut sql = inventory("chunks", chunks);
+        if let Some(cols) = files {
+            sql.push_str(" UNION ");
+            sql.push_str(&inventory("files", cols));
         }
-        let files = tx.table_exists(None, "files")?;
-        let inventory = if files {
-            "SELECT root,file FROM files UNION SELECT root,file FROM chunks LIMIT 100001"
-        } else {
-            "SELECT DISTINCT root,file FROM chunks LIMIT 100001"
-        };
+        sql.push_str(" LIMIT ?");
         tx.execute_batch(
             "CREATE TEMP TABLE withdrawn(root TEXT,file TEXT,PRIMARY KEY(root,file))",
         )?;
         let mut insert = tx.prepare("INSERT INTO temp.withdrawn VALUES(?,?)")?;
-        let mut stmt = tx.prepare(inventory)?;
+        let mut stmt = tx.prepare(&sql)?;
         let mut count = 0;
         for (n, row) in stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .query_map([(MAX_ENTRIES + 1) as i64], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
             .enumerate()
         {
             if n >= MAX_ENTRIES || Instant::now() >= deadline {
                 return Err(Error::InvalidQuery);
             }
             let (source, file) = row?;
-            if !roots.contains_key(&source)
-                && (removed.contains(&source) || (registry && !personal_rag::valid_path(&source)))
-            {
+            let root = roots.get(&source).map(PathBuf::as_path);
+            if root.is_none() && (removed.contains(&source) || registry) {
                 count += insert.execute([source, file])?;
                 continue;
             }
             let target = if personal_rag::valid_path(&file) {
                 PathBuf::from(&file)
             } else {
-                let root = roots.get(&source).unwrap_or(&source);
-                if !personal_rag::valid_path(root) {
+                let Some(base) =
+                    root.or_else(|| personal_rag::valid_path(&source).then(|| Path::new(&source)))
+                else {
                     continue;
-                }
+                };
                 if !Path::new(&file)
                     .components()
                     .all(|c| matches!(c, Component::Normal(_)))
                 {
                     return Err(Error::InvalidQuery);
                 }
-                Path::new(root).join(&file)
+                base.join(&file)
             };
-            if !allowed(&target)
-                || storage::verify_parent_no_reparse(&target).is_err()
-                || !storage::regular_exists_no_follow(&target).map_err(io_error)?
+            // External docs have their own inclusion policy. A failed stat or
+            // unsafe parent isn't evidence of deletion. Only NotFound is.
+            if personal_rag::explicitly_excluded(&target, excluded)
+                || withdrawn.contains(&target, root)
+                || storage::verify_file_no_reparse(&target)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
             {
                 count += insert.execute([source, file])?;
             }
         }
         if count == 0 {
-            return Ok(0);
+            let pending = tx.table_exists(None, "rag_pending_vector_purge")?
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM rag_pending_vector_purge)",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )?;
+            return Ok((0, pending));
         }
-        let vectors = capture(tx, "chunks", "root")?;
+        let vectors = capture(tx, "chunks", chunks.0)?;
         if tx.table_exists(None, "chunks_fts")? {
             let supported: bool = tx.query_row(
                 "SELECT sql FROM sqlite_schema WHERE name='chunks_fts'",
@@ -247,24 +280,22 @@ pub(super) fn documents(
                 return Err(Error::InvalidQuery);
             }
             tx.execute(
-                "DELETE FROM chunks_fts WHERE rowid IN (
-                SELECT id FROM chunks JOIN temp.withdrawn USING(root,file))",
+                &format!(
+                    "DELETE FROM chunks_fts WHERE rowid IN (
+                    SELECT id FROM chunks WHERE {})",
+                    retired(chunks)
+                ),
                 [],
             )?;
         }
-        tx.execute(
-            "DELETE FROM chunks WHERE (root,file) IN (SELECT root,file FROM temp.withdrawn)",
-            [],
-        )?;
-        if files {
-            tx.execute(
-                "DELETE FROM files WHERE (root,file) IN (SELECT root,file FROM temp.withdrawn)",
-                [],
-            )?;
+        tx.execute(&format!("DELETE FROM chunks WHERE {}", retired(chunks)), [])?;
+        if let Some(cols) = files {
+            tx.execute(&format!("DELETE FROM files WHERE {}", retired(cols)), [])?;
         }
-        if vectors {
-            prune_vectors(tx, path, deadline, false)?;
-        }
-        Ok(count)
-    })
+        Ok((count, vectors && stage_vectors(tx, "chunks", chunks.0)?))
+    })?;
+    if pending {
+        prune_vectors(path, deadline, false)?;
+    }
+    Ok(count)
 }

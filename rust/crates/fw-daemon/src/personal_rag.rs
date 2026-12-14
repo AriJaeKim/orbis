@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_PATHS_PER_LIST: usize = 64;
+pub(crate) const MAX_PATHS_PER_LIST: usize = 64;
 const MAX_PC_ROOTS: usize = 32;
 const MAX_POLICY_PATH_CHARS: usize = 512;
 const MAX_FILE_BYTES: usize = 64 * 1024;
@@ -69,6 +69,9 @@ pub(crate) fn validate_paths(roots: &[String], excluded: &[String]) -> Result<()
     for list in [roots, excluded] {
         if list.len() > MAX_PATHS_PER_LIST {
             return Err(RagPolicyError::InvalidInput("too_many_pc_paths"));
+        }
+        if list.iter().any(|value| value.chars().count() > MAX_POLICY_PATH_CHARS) {
+            return Err(RagPolicyError::InvalidInput("pc_path_too_long"));
         }
         if !list.iter().all(|value| valid_path(value)) {
             return Err(RagPolicyError::InvalidInput("invalid_pc_path"));
@@ -204,10 +207,55 @@ pub(crate) fn blocked(path: &Path, excluded: &[Vec<String>]) -> bool {
             || BLOCKED_DIRS.contains(&name.as_str())
             || is_blocked_file(&name)
             || (cfg!(windows) && is_windows_device_name(&name))
-    }) || (!excluded.is_empty() && {
+    }) || explicitly_excluded(path, excluded)
+}
+
+pub(crate) fn explicitly_excluded(path: &Path, excluded: &[Vec<String>]) -> bool {
+    !excluded.is_empty() && {
         let key = path_key(path);
         excluded.iter().any(|rule| key.starts_with(rule))
-    })
+    }
+}
+
+pub(crate) struct Withdrawals {
+    removed: Vec<Vec<String>>,
+    selected: Vec<Vec<String>>,
+}
+
+impl Withdrawals {
+    pub(crate) fn new(policy: &RagPolicyConfig) -> Self {
+        let key = |s: &String| path_key(Path::new(s));
+        Self {
+            removed: policy.withdrawn_roots.iter().map(key).collect(),
+            selected: policy.pc_roots.iter().map(key).collect(),
+        }
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        !self.removed.is_empty()
+    }
+
+    pub(crate) fn contains(&self, path: &Path, registered: Option<&Path>) -> bool {
+        if !self.active() {
+            return false;
+        }
+        let target = path;
+        let path = path_key(path);
+        let registered = registered.map(path_key);
+        self.removed.iter().any(|root| {
+            // An explicit child registration survives a parent withdrawal.
+            // An exact withdrawal still wins over the same repo registration.
+            path.starts_with(root)
+                && !registered.as_ref().is_some_and(|live| {
+                    live.len() > root.len() && path.starts_with(live)
+                })
+                && !self.selected.iter().any(|live| {
+                    live.starts_with(root) && (path.starts_with(live)
+                        || (live.starts_with(&path)
+                            && fs::symlink_metadata(target).is_ok_and(|meta| meta.is_dir())))
+                })
+        })
+    }
 }
 
 pub(crate) fn exclusion_keys(paths: &[String]) -> io::Result<Vec<Vec<String>>> {
@@ -259,6 +307,7 @@ pub(crate) fn search(
     }
     let _guard = SCAN.try_lock().ok()?;
     let excluded = exclusion_keys(&policy.excluded_paths).ok()?;
+    let withdrawn = Withdrawals::new(policy);
     let mut dirs = VecDeque::new();
     let mut visited = BTreeSet::new();
     for value in &policy.pc_roots {
@@ -271,6 +320,7 @@ pub(crate) fn search(
             && verify_dir_no_reparse(path).is_ok()
             && let Ok(root) = path.canonicalize()
             && !blocked(&root, &excluded)
+            && !withdrawn.contains(&root, None)
             && visited.insert(path_key(&root))
         {
             dirs.push_back((root.clone(), root));
@@ -298,7 +348,9 @@ pub(crate) fn search(
             remaining_entries -= 1;
             let Ok(entry) = entry else { continue };
             let path = entry.path();
-            if !crate::file_policy::visible_path(&path, visibility) || blocked(&path, &excluded)
+            if !crate::file_policy::visible_path(&path, visibility)
+                || blocked(&path, &excluded)
+                || withdrawn.contains(&path, None)
             {
                 continue;
             }
@@ -449,6 +501,20 @@ mod tests {
         deny.mode = fw_core::file_policy::Mode::FullAccess;
         deny.blocked_globs.push("*".into());
         assert!(search(&deny, &policy, prompt, 5, Duration::from_secs(1)).is_some());
+        // A retained parent must not reopen a withdrawn child. An explicitly
+        // selected grandchild and a sibling with the same prefix remain live.
+        for child in ["app", "app2", "app/selected"] {
+            fs::create_dir(root.join(child)).unwrap();
+            fs::write(root.join(child).join("guide.md"), "opalnotes").unwrap();
+        }
+        policy.withdrawn_roots.push(root.join("app").display().to_string());
+        policy.pc_roots.push(root.join("app/selected").display().to_string());
+        let hits = search(&deny, &policy, "opalnotes", 5, Duration::from_secs(1)).unwrap();
+        assert_eq!(hits.len(), 2);
+        for child in ["app2", "app/selected"] {
+            let expected = root.join(child).join("guide.md").canonicalize().unwrap();
+            assert!(hits.iter().any(|hit| Path::new(&hit.path_or_id) == expected));
+        }
         let enabled = DynamicRagStage::with_static_policy(policy, None);
         let result = enabled.execute(&input, prompt);
         assert_eq!(result.trace.rag_status, "ok");

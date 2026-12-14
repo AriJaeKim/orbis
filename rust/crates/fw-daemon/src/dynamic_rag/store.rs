@@ -102,9 +102,7 @@ impl RagPolicyStore {
             mode_defaults: update.mode_defaults,
             project_overrides: update.project_overrides,
             custom_sources: update.custom_sources,
-            pc_indexing_enabled: update
-                .pc_indexing_enabled
-                .unwrap_or(previous.pc_indexing_enabled),
+            pc_indexing_enabled: previous.pc_indexing_enabled,
             pc_roots: previous.pc_roots,
             withdrawn_roots: previous.withdrawn_roots,
             excluded_paths: update.excluded_paths.unwrap_or(previous.excluded_paths),
@@ -112,6 +110,9 @@ impl RagPolicyStore {
         };
         if let Some(roots) = update.pc_roots {
             Self::set_roots(&mut next, roots);
+        }
+        if let Some(enabled) = update.pc_indexing_enabled {
+            next.pc_indexing_enabled = enabled;
         }
         self.save_unlocked(next)
     }
@@ -139,16 +140,16 @@ impl RagPolicyStore {
     // before the next tick cannot lose a removal. Re-adding a root cancels it.
     fn set_roots(policy: &mut RagPolicyConfig, roots: Vec<String>) {
         let key = |s: &String| personal_rag::path_key(Path::new(s));
-        let selected: Vec<_> = roots.iter().map(key).collect();
+        let mut seen: std::collections::BTreeSet<_> = roots.iter().map(key).collect();
         let old = std::mem::replace(&mut policy.pc_roots, roots);
         // Built-in defaults are suggestions until a policy has been saved.
         // First-time setup must not deselect every unrelated repo under Documents.
         if policy.pc_indexing_enabled || old != personal_rag::default_roots() {
             policy.withdrawn_roots.extend(old);
         }
-        policy
-            .withdrawn_roots
-            .retain(|root| !selected.contains(&key(root)));
+        // Never evict an older withdrawal to make space: that would silently
+        // re-enable a child of a retained root. Validation rejects overflow.
+        policy.withdrawn_roots.retain(|root| seen.insert(key(root)));
     }
 
     fn save_unlocked(&self, next: RagPolicyConfig) -> Result<RagPolicyConfig, RagPolicyError> {

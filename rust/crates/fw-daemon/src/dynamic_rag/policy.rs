@@ -420,13 +420,7 @@ impl RagPolicyConfig {
             return Err(RagPolicyError::InvalidInput("too_many_custom_sources"));
         }
         personal_rag::validate_paths(&self.pc_roots, &self.excluded_paths)?;
-        if !self
-            .withdrawn_roots
-            .iter()
-            .all(|root| personal_rag::valid_path(root))
-        {
-            return Err(RagPolicyError::InvalidInput("invalid_pc_path"));
-        }
+        personal_rag::validate_paths(&self.withdrawn_roots, &[])?;
         let mut source_ids = BTreeSet::new();
         for src in &self.custom_sources {
             src.validate()?;

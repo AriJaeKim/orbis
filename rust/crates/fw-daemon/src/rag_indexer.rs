@@ -681,28 +681,22 @@ fn sync(path: &Path, store: &RagPolicyStore, state: &SyncJob) -> Result<Progress
     let policy = store.load().map_err(|_| "policy_unavailable")?;
     let excluded =
         personal_rag::exclusion_keys(&policy.excluded_paths).map_err(|_| "policy_unavailable")?;
-    let withdrawn = purge::withdrawals(&policy);
+    let withdrawn = personal_rag::Withdrawals::new(&policy);
     let visibility =
         file_policy::load(Some(store.state_dir())).map_err(|_| "file_policy_blocked")?;
     let mut progress = Progress::default();
     let mut entries = 0;
     let mut bytes = 0;
     let docs = path.with_file_name("docs.sqlite3");
-    let allowed = |p: &Path| file_policy::index_visible(p, &visibility, &excluded) && !withdrawn(p);
+    let sync_docs = |repos, removed| {
+        purge::documents(&docs, repos, removed, deadline, &withdrawn, &excluded)
+    };
     if path == docs {
-        progress.files_pruned = purge::documents(&docs, &[], &BTreeSet::new(), deadline, allowed)?;
+        progress.files_pruned = sync_docs(&Default::default(), &BTreeSet::new())?;
         return Ok(progress);
     }
-    crate::rag_rebuild::write_index(path, deadline, "sync_timeout", true, |tx| {
-        let repos = tx
-            .prepare("SELECT name,root FROM repos LIMIT ?")?
-            .query_map([(file_policy::MAX_REPOS + 1) as i64], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        if repos.len() > file_policy::MAX_REPOS {
-            return Err(rusqlite::Error::InvalidQuery);
-        }
+    let (repos, removed, pending) = crate::rag_rebuild::write_index(path, deadline, "sync_timeout", true, |tx| {
+        let repos = file_policy::registered_roots(tx, "repos")?;
         let edges: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='edges')",
             [],
@@ -721,16 +715,16 @@ fn sync(path: &Path, store: &RagPolicyStore, state: &SyncJob) -> Result<Progress
         )?;
         let mut project = tx.prepare(
             "INSERT INTO symbols_fts(rowid,name,signature,doc_summary,path)
-             SELECT id,name_words,signature,doc_summary,file FROM symbols WHERE repo=? AND file=?",
+             SELECT id,name_words,signature,doc_summary,file FROM symbols WHERE repo COLLATE BINARY=? AND file COLLATE BINARY=?",
         )?;
         for (repo, root) in &repos {
-            if !personal_rag::valid_path(root) {
-                return Err(rusqlite::Error::InvalidPath(root.into()));
-            }
-            let root = Path::new(root);
+            let allowed = |p: &Path| {
+                file_policy::index_visible(p, &visibility, &excluded)
+                    && !withdrawn.contains(p, Some(root))
+            };
             let mut old = tx
-                .prepare("SELECT file,sha FROM files WHERE repo=? LIMIT 100001")?
-                .query_map([repo], |r| {
+                .prepare("SELECT file,sha FROM files WHERE repo COLLATE BINARY=? LIMIT ?")?
+                .query_map(params![repo, (MAX_ENTRIES + 1) as i64], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
                 })?
                 .collect::<rusqlite::Result<HashMap<_, _>>>()?;
@@ -738,8 +732,11 @@ fn sync(path: &Path, store: &RagPolicyStore, state: &SyncJob) -> Result<Progress
                 return Err(rusqlite::Error::InvalidQuery);
             }
             let mut dirs = Vec::new();
-            if allowed(root) && storage::verify_dir_no_reparse(root).is_ok() {
-                dirs.push(root.to_owned());
+            if allowed(root) {
+                storage::verify_dir_no_reparse(root).map_err(io_error)?;
+                if root.try_exists().map_err(io_error)? {
+                    dirs.push(root.to_owned());
+                }
             }
             while let Some(dir) = dirs.pop() {
                 storage::verify_dir_no_reparse(&dir).map_err(io_error)?;
@@ -772,7 +769,7 @@ fn sync(path: &Path, store: &RagPolicyStore, state: &SyncJob) -> Result<Progress
                         .to_string_lossy()
                         .replace('\\', "/");
                     let data = storage::read(&path, MAX_FILE).map_err(io_error)?;
-                    if !allowed(&path) || !storage::regular_exists_no_follow(&path).unwrap_or(false)
+                    if !allowed(&path) || !storage::regular_exists_no_follow(&path).map_err(io_error)?
                     {
                         continue;
                     }
@@ -859,13 +856,26 @@ fn sync(path: &Path, store: &RagPolicyStore, state: &SyncJob) -> Result<Progress
         if current != policy || json!(rules) != json!(visibility) {
             return Err(rusqlite::Error::InvalidQuery);
         }
-        if vectors && (progress.files_pruned > 0 || progress.files_updated > 0) {
-            purge::prune_vectors(tx, path, deadline, true)?;
-        }
-        progress.files_pruned += purge::documents(&docs, &repos, &removed, deadline, allowed)
-            .map_err(|_| rusqlite::Error::InvalidQuery)?;
-        Ok(progress)
-    })
+        let pending = vectors && purge::stage_vectors(tx, "symbols", "repo")?;
+        Ok((repos, removed, pending))
+    })?;
+    // A separate producer owns docs. Report its failure after finishing the
+    // already committed symbol work, so neither store can roll back the other.
+    let documents = sync_docs(&repos, &removed);
+    if pending {
+        purge::prune_vectors(path, deadline, true)?;
+    }
+    progress.files_pruned += documents?;
+    if !removed.is_empty() {
+        crate::rag_rebuild::write_index(path, deadline, "sync_timeout", true, |tx| {
+            let mut done = tx.prepare("DELETE FROM rag_pending_doc_purge WHERE repo=?")?;
+            for repo in removed {
+                done.execute([repo])?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(progress)
 }
 
 fn io_error(err: std::io::Error) -> rusqlite::Error {
@@ -874,14 +884,14 @@ fn io_error(err: std::io::Error) -> rusqlite::Error {
 
 fn remove(tx: &Transaction<'_>, repo: &str, file: &str, edges: bool) -> rusqlite::Result<()> {
     for sql in [
-        "DELETE FROM symbols_fts WHERE rowid IN (SELECT id FROM symbols WHERE repo=? AND file=?)",
-        "DELETE FROM symbols WHERE repo=? AND file=?",
-        "DELETE FROM files WHERE repo=? AND file=?",
+        "DELETE FROM symbols_fts WHERE rowid IN (SELECT id FROM symbols WHERE repo COLLATE BINARY=? AND file COLLATE BINARY=?)",
+        "DELETE FROM symbols WHERE repo COLLATE BINARY=? AND file COLLATE BINARY=?",
+        "DELETE FROM files WHERE repo COLLATE BINARY=? AND file COLLATE BINARY=?",
     ] {
         tx.prepare(sql)?.execute([repo, file])?;
     }
     if edges {
-        tx.prepare("DELETE FROM edges WHERE repo=? AND caller_file=?")?
+        tx.prepare("DELETE FROM edges WHERE repo COLLATE BINARY=? AND caller_file COLLATE BINARY=?")?
             .execute([repo, file])?;
     }
     Ok(())

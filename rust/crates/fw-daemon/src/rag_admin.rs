@@ -123,7 +123,7 @@ pub(crate) fn respond_query(
 
     let db = services
         .and_then(|s| s.rag.as_deref())
-        .and_then(|b| b.symbol_rebuild_path());
+        .and_then(|b| b.sync_path());
     let Some(policy) = crate::file_policy::Disclosure::current(policy_dir, db) else {
         return error(503, "rag_query_unavailable");
     };

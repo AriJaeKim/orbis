@@ -92,16 +92,22 @@ name or disabling retrieval leaves the file and its rows intact.
 
 **Sync Files** and **Auto-sync** prune missing and excluded files from the
 symbol and document inventories, including FTS5 rows. Removing a folder in
-Editable Source Manager records a local withdrawal for subsequent syncs.
-Adding it back lets the next scan index its symbols again. Document text
+Editable Source Manager immediately hides its files from search. A more
+specific selection or independent child registration remains active.
+Explicit exclusions still win. The personal scanner's built-in filename
+and directory filters do not purge externally registered documents.
+Adding a folder back lets the next scan index its symbols again. Document text
 and embeddings still come from their respective producers. Sync resolves
 relative document paths using the document root registry or a matching
 repository. It leaves unmapped labels alone when no registry exists.
 
 Sync removes a digest from a managed built-in shard after its last reference
 in that project or shared index disappears. Custom collections and legacy
-producer caches keep their own write ownership. A failed shard update fails
-the sync so it can retry with the original chunk digests.
+producer caches keep their own write ownership. Each index commits pending
+cleanup with its source changes. Sync checks references again before pruning
+project shards and then shared vectors. If a database or shard fails, sync
+reports the error and retries pending work on the next run. Successful
+source changes remain committed.
 
 Coach uses its event log for lesson retrieval. Default `lesson_search` omits
 rejected, retired and rolled-back lessons. Use an explicit `status` to review

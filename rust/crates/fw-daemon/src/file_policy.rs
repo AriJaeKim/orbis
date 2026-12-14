@@ -134,7 +134,7 @@ pub(crate) fn visible_path(path: &Path, policy: &FilePolicy) -> bool {
 }
 
 mod disclosure;
-pub(crate) use disclosure::{Disclosure, MAX_REPOS, index_visible};
+pub(crate) use disclosure::{Disclosure, index_visible, registered_roots};
 
 pub(crate) fn evaluate(path: &Path, p: &FilePolicy) -> FileAccessDecision {
     let deny = |reason, rule: Option<&String>| FileAccessDecision {

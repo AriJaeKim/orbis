@@ -326,7 +326,10 @@ pub(crate) fn prune_shards(
     mut prune: impl FnMut(&Path, Option<&str>) -> Result<()>,
 ) -> Result<()> {
     let _guard = LOCK.lock().map_err(|_| UNAVAILABLE)?;
-    for entry in Catalog::load(root)?.inventory(root)? {
+    let mut entries = Catalog::load(root)?.inventory(root)?;
+    // A project failure must leave all shared global shards untouched.
+    entries.sort_by_key(|entry| entry.key.project_id.is_none());
+    for entry in entries {
         if entry.key.domain.name() == domain && entry.key.id.is_none() {
             for path in entry.key.parts(root)? {
                 prune(&path, entry.key.project_id.as_deref())?;

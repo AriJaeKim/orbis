@@ -1,6 +1,6 @@
 //! Reconstruct registered paths in memory only. Never put roots in traces.
 use super::*;
-use crate::{personal_rag, rag_sqlite};
+use crate::{dynamic_rag::RagPolicyConfig, personal_rag, rag_sqlite};
 use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
@@ -22,10 +22,39 @@ pub(crate) fn index_visible(path: &Path, policy: &FilePolicy, excluded: &[Vec<St
         && visible_path(path, policy)
 }
 
+/// Only identifiers from the fixed candidate lists enter SQL.
+pub(crate) fn registered_roots(
+    conn: &rusqlite::Connection,
+    table: &str,
+) -> rusqlite::Result<BTreeMap<String, PathBuf>> {
+    let cols = rag_sqlite::load_table_columns(conn, table);
+    let name = rag_sqlite::first_col(&cols, &["name", "repo", "source"])
+        .ok_or(rusqlite::Error::InvalidQuery)?;
+    let path =
+        rag_sqlite::first_col(&cols, &["path", "root"]).ok_or(rusqlite::Error::InvalidQuery)?;
+    let mut stmt = conn.prepare(&format!("SELECT {name},{path} FROM {table} LIMIT ?"))?;
+    let rows = stmt.query_map([(MAX_REPOS + 1) as i64], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut roots = BTreeMap::new();
+    for row in rows {
+        let (name, root) = row?;
+        if !personal_rag::valid_path(&root)
+            || roots.len() >= MAX_REPOS
+            || roots.insert(name, root.into()).is_some()
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+    }
+    Ok(roots)
+}
+
 pub(crate) struct Disclosure {
+    withdrawn: personal_rag::Withdrawals,
     policy: FilePolicy,
     excluded: Vec<Vec<String>>,
     roots: BTreeMap<String, PathBuf>,
+    doc_roots: BTreeMap<String, PathBuf>,
 }
 
 impl Disclosure {
@@ -35,52 +64,57 @@ impl Disclosure {
             .transpose()
             .ok()?
             .unwrap_or_default();
-        Self::load(dir, db, &policy.excluded_paths)
+        Self::load(dir, db, &policy)
     }
 
     pub(crate) fn load(
         dir: Option<&Path>,
         db: Option<&Path>,
-        exclusions: &[String],
+        config: &RagPolicyConfig,
     ) -> Option<Self> {
         let mut roots = BTreeMap::new();
+        let mut doc_roots = BTreeMap::new();
         if let Some(db) = db {
             let deadline =
                 Instant::now() + Duration::from_millis(rag_sqlite::SQLITE_QUERY_DEADLINE_MS);
             let conn = rag_sqlite::open_readonly_sqlite(db, deadline)?;
             if conn.table_exists(None, "repos").ok()? {
-                let mut stmt = conn.prepare("SELECT name,root FROM repos LIMIT ?").ok()?;
-                let rows = stmt
-                    .query_map([(MAX_REPOS + 1) as i64], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            PathBuf::from(row.get::<_, String>(1)?),
-                        ))
-                    })
-                    .ok()?;
-                for row in rows {
-                    let (name, root) = row.ok()?;
-                    if roots.insert(name, root).is_some() || roots.len() > MAX_REPOS {
-                        return None;
-                    }
+                roots = registered_roots(&conn, "repos").ok()?;
+            }
+            let docs = db.with_file_name("docs.sqlite3");
+            if storage::regular_exists_no_follow(&docs).ok()? {
+                let docs = rag_sqlite::open_readonly_sqlite(&docs, deadline)?;
+                if docs.table_exists(None, "roots").ok()? {
+                    doc_roots = registered_roots(&docs, "roots").ok()?;
                 }
             }
         }
         Some(Self {
             roots,
-            excluded: personal_rag::exclusion_keys(exclusions).ok()?,
+            doc_roots,
+            withdrawn: personal_rag::Withdrawals::new(config),
+            excluded: personal_rag::exclusion_keys(&config.excluded_paths).ok()?,
             policy: load(dir).ok()?,
         })
     }
 
     pub(crate) fn restricted(&self) -> bool {
-        active(&self.policy) || !self.excluded.is_empty()
+        active(&self.policy) || !self.excluded.is_empty() || self.withdrawn.active()
     }
 
     pub(crate) fn allows(&self, source: &str, file: &str) -> bool {
         let path = Path::new(file);
+        let repo = self.roots.get(source);
+        let docs = self.doc_roots.get(source);
+        // Hits cannot disambiguate a label shared by different roots.
+        if let (Some(a), Some(b)) = (repo, docs)
+            && a != b
+        {
+            return false;
+        }
+        let registered = repo.or(docs).map(PathBuf::as_path);
         let resolved;
-        let target = if let Some(root) = self.roots.get(source) {
+        let target = if let Some(root) = registered {
             if !root.is_absolute()
                 || path.is_absolute()
                 || !path.components().all(|c| matches!(c, Component::Normal(_)))
@@ -94,10 +128,19 @@ impl Disclosure {
         } else {
             // Legacy identifiers carry no proof of membership under a restriction.
             return self.roots.is_empty()
+                && self.doc_roots.is_empty()
                 && !self.restricted()
                 && index_visible(path, &self.policy, &[]);
         };
-        index_visible(target, &self.policy, &self.excluded)
-            && storage::regular_exists_no_follow(target).unwrap_or(false)
+        if self.withdrawn.contains(target, registered) {
+            return false;
+        }
+        let visible = if docs.is_some() && repo.is_none() {
+            !personal_rag::explicitly_excluded(target, &self.excluded)
+                && visible_path(target, &self.policy)
+        } else {
+            index_visible(target, &self.policy, &self.excluded)
+        };
+        visible && storage::regular_exists_no_follow(target).unwrap_or(false)
     }
 }
