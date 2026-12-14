@@ -6,11 +6,15 @@ import "./panelWorkbench.css";
 export interface PanelWorkbenchProps {
   /// Where the dashboard data came from; `null` while the first load is in flight or after it failed.
   sourceKind: DataSourceKind | null;
+  /// Whether the connection is currently live and fresh (`connStatus.live`). A retained live source after a failed
+  /// refresh has `sourceKind === "live"` but `live === false`, and must never read as connected.
+  live?: boolean;
   initialPanelId?: string;
 }
 
 /// Fixed, user-facing text per connection state. Never a token, path or raw error.
-export function workbenchConnectionText(sourceKind: DataSourceKind | null): string {
+export function workbenchConnectionText(sourceKind: DataSourceKind | null, live = true): string {
+  if (sourceKind === "live" && !live) return "The daemon connection is not live; showing the last data received. No host action can be confirmed until it reconnects.";
   if (sourceKind === "live") return "Daemon connected. Panels still run without host callbacks until each one is wired to a host source.";
   if (sourceKind === "snapshot") return "Showing a saved snapshot. The daemon is not reachable, so no host action can be confirmed.";
   if (sourceKind === "demo") return "Demo mode. No daemon is connected, so no host action can be confirmed.";
@@ -32,7 +36,7 @@ class PanelBoundary extends Component<{ label: string; children: ReactNode }, Bo
   }
 }
 
-export function PanelWorkbench({ sourceKind, initialPanelId }: PanelWorkbenchProps) {
+export function PanelWorkbench({ sourceKind, live = true, initialPanelId }: PanelWorkbenchProps) {
   const [selectedId, setSelectedId] = useState<string>(
     () => (initialPanelId && findWorkbenchPanel(initialPanelId) ? initialPanelId : WORKBENCH_PANELS[0].id),
   );
@@ -42,8 +46,8 @@ export function PanelWorkbench({ sourceKind, initialPanelId }: PanelWorkbenchPro
     <div className="workbench" data-testid="panel-workbench">
       <header className="workbench-head">
         <h1>Panels</h1>
-        <p className="muted small" role="status" data-testid="workbench-connection" data-source={sourceKind ?? "pending"}>
-          {workbenchConnectionText(sourceKind)}
+        <p className="muted small" role="status" data-testid="workbench-connection" data-source={sourceKind === "live" && !live ? "stale" : sourceKind ?? "pending"}>
+          {workbenchConnectionText(sourceKind, live)}
         </p>
       </header>
       <div className="workbench-body">

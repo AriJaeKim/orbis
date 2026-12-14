@@ -55,6 +55,8 @@ export interface ProRoutingPanelViewProps {
   newRuleOffloadTarget: OffloadTarget;
   newRuleError: string | null;
   onApply: () => void;
+  /// False when no host apply callback is mounted: Apply is disabled and nothing is claimed as applied.
+  hostApplyAvailable?: boolean;
   onDiscard: () => void;
   onResetDefaults: () => void;
   onToggleRule: (id: string, enabled: boolean) => void;
@@ -92,6 +94,7 @@ export function ProRoutingPanelView(props: ProRoutingPanelViewProps) {
   const hasRuleErrors = Object.keys(configValidation.ruleErrors).length > 0;
   const hasAnyErrors = hasLimitErrors || hasRuleErrors;
   const showDirtyState = dirty || hasLimitErrors;
+  const hostApply = props.hostApplyAvailable !== false;
 
   const orderedRules = sortRulesByPriority(draft.rules);
   const enabledRulesCount = draft.rules.filter((r) => r.enabled).length;
@@ -133,10 +136,14 @@ export function ProRoutingPanelView(props: ProRoutingPanelViewProps) {
               ? "Fix validation errors before applying changes"
               : showDirtyState
                 ? "Unsaved routing or limit changes"
-                : "All changes applied"}
+                : hostApply
+                  ? "All changes applied"
+                  : "Saved in local draft only — not sent to daemon"}
           </span>
           <span className="muted small">
-            {showDirtyState
+            {!hostApply
+              ? "Apply is unavailable: no daemon is connected to this panel. Edits stay as a local draft."
+              : showDirtyState
               ? "Apply to commit this draft snapshot, Discard to revert, or Reset to Defaults."
               : "Limits default to Unlimited (null). Edit any rule or limit to stage changes."}
           </span>
@@ -146,10 +153,11 @@ export function ProRoutingPanelView(props: ProRoutingPanelViewProps) {
             type="button"
             className="btn primary"
             data-testid="pro-routing-apply-btn"
-            disabled={!dirty || hasAnyErrors}
+            disabled={!hostApply || !dirty || hasAnyErrors}
+            title={hostApply ? undefined : "Apply is unavailable: no daemon is connected, so changes stay a local draft."}
             onClick={props.onApply}
           >
-            Apply Changes
+            {hostApply ? "Apply Changes" : "Apply unavailable (local draft)"}
           </button>
           <button
             type="button"
@@ -571,7 +579,7 @@ export function ProRoutingPanel(props: ProRoutingPanelProps) {
   );
 
   const handleApply = () => {
-    if (hasRawLimitErrors) {
+    if (!props.onApply || hasRawLimitErrors) {
       return;
     }
     const result = applyDraft(routingState);
@@ -747,6 +755,7 @@ export function ProRoutingPanel(props: ProRoutingPanelProps) {
       newRuleOffloadTarget={newRuleOffloadTarget}
       newRuleError={newRuleError}
       onApply={handleApply}
+      hostApplyAvailable={Boolean(props.onApply)}
       onDiscard={handleDiscard}
       onResetDefaults={handleResetDefaults}
       onToggleRule={handleToggleRule}

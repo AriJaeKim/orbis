@@ -5,6 +5,7 @@ import { App } from "../App";
 import type { DataSourceKind } from "../daemonApi";
 import { ONBOARDING_STORAGE_KEY } from "../shellState";
 import { PanelWorkbench, workbenchConnectionText } from "./PanelWorkbench";
+import { ProRoutingPanel } from "../components/pro-routing/ProRoutingPanel";
 import { WORKBENCH_CONSOLIDATED, WORKBENCH_GROUPS, WORKBENCH_PANELS } from "./panelRegistry";
 
 const fsMod = "node:fs";
@@ -134,4 +135,41 @@ describe("fail-closed behaviour of the mounted panels", () => {
       }
     }
   }, 60_000);
+});
+
+describe("review fixes: stale live source, local-only routing, mobile nav columns", () => {
+  it("never says the daemon is connected when the source is a retained live source but the connection is not live", () => {
+    expect(workbenchConnectionText("live", false)).not.toMatch(/Daemon connected/);
+    expect(workbenchConnectionText("live", false)).toMatch(/not live/);
+    expect(workbenchConnectionText("live", true)).toMatch(/^Daemon connected/);
+    render(<PanelWorkbench sourceKind="live" live={false} />);
+    const banner = screen.getByTestId("workbench-connection");
+    expect(banner.textContent).not.toContain("Daemon connected");
+    expect(banner.getAttribute("data-source")).toBe("stale");
+  });
+
+  it("does not claim changes were applied for Routing and limits without a host apply callback", async () => {
+    render(<PanelWorkbench sourceKind="live" live initialPanelId="pro-routing" />);
+    const stage = await readyStage();
+    expect(stage.textContent).not.toContain("All changes applied");
+    expect(stage.textContent).toContain("local draft only — not sent to daemon");
+    const apply = within(stage).getByTestId("pro-routing-apply-btn") as HTMLButtonElement;
+    expect(apply.disabled).toBe(true);
+    expect(apply.textContent).toMatch(/unavailable/i);
+  });
+
+  it("keeps the 'All changes applied' confirmation when a host apply callback is mounted", () => {
+    render(<ProRoutingPanel onApply={vi.fn()} />);
+    expect(screen.getByTestId("pro-routing-dirty-banner").textContent).toContain("All changes applied");
+  });
+
+  it("defines one single-row mobile bottom-nav column per shell view", () => {
+    const { container } = render(<App />);
+    const tabs = container.querySelectorAll(".bottom-nav button.bottom-tab").length;
+    expect(tabs).toBe(8);
+    const css = fs.readFileSync("src/styles.css", "utf8") as string;
+    const declarations = css.split("\n").filter((line) => /\.bottom-nav\s*\{[^}]*grid-template-columns/.test(line));
+    expect(declarations.length).toBeGreaterThanOrEqual(2);
+    for (const line of declarations) expect(line).toMatch(new RegExp(`repeat\\(${tabs},`));
+  });
 });

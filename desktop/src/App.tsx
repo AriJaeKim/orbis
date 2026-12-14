@@ -1303,7 +1303,7 @@ export function App(
               <ScheduledTasksPanel client={scheduleClient} />
             </Suspense>
           )}
-          {view === "panels" && <Suspense fallback={null}><PanelWorkbench sourceKind={source?.kind ?? null} /></Suspense>}
+          {view === "panels" && <Suspense fallback={null}><PanelWorkbench sourceKind={source?.kind ?? null} live={connStatus?.live === true} /></Suspense>}
           {view === "flowchart" && (
             <Suspense fallback={null}>
               <OrbisFlowchartView
