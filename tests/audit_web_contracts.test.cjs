@@ -6,7 +6,7 @@ const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const fs = require("node:fs");
 
-const html = fs.readFileSync("web/index.html", "utf8");
+const html = fs.readFileSync("web/index.html", "utf8").replace(/\r\n/g, "\n");
 const rust = (f) => fs.readFileSync("rust/crates/fw-daemon/src/" + f, "utf8");
 const httpRs = rust("http.rs");
 const modular = rust("modular_choices.rs");
@@ -32,7 +32,7 @@ test("every dashboard <script> parses", () => {
 });
 
 // ───────────── Gap #1: Engine settings never claim "Applied" on rejection ─────────────
-const toggleSrc = between("  async function postToggles(update) {\n    if (FWX_DEMO)".replace(/\n/g, html.includes("\r\n") ? "\r\n" : "\n"), "  function queueToggles");
+const toggleSrc = between("  async function postToggles(update) {\n    if (FWX_DEMO)", "  function queueToggles");
 function runToggles(fetchImpl) {
   const ctx = { FWX_DEMO: false, fetch: fetchImpl, JSON, String };
   return vm.runInNewContext(toggleSrc + "\npostToggles", ctx);
@@ -217,9 +217,14 @@ test("custom core: invalid endpoints fail closed and a saved 'verified' flag is 
 });
 
 function licenseHarness(fetchImpl) {
-  const src = between("  function setLicenseTag(text, ok) {", "  /* ──────────────────────────────────────────────────────────\n     COMPOSER".replace(/\n/g, html.includes("\r\n") ? "\r\n" : "\n"));
+  const src = between("  function setLicenseTag(text, ok) {", "  /* ──────────────────────────────────────────────────────────\n     COMPOSER");
   const toasts = [];
-  const els = { honorRibbon: { classList: { add(c) { this.hidden = c === "is-hidden"; }, hidden: false } }, settingsLicenseTag: { textContent: "Personal Live", className: "tag ok" }, settingsLicenseBtn: { textContent: "Unlock" } };
+  const ribbon = { classList: { add(c) { this.hidden = c === "is-hidden"; }, hidden: false } };
+  const els = {
+    honorRibbon: ribbon,
+    settingsLicenseTag: { textContent: "Personal Live", className: "tag ok" },
+    settingsLicenseBtn: { textContent: "Unlock" }
+  };
   const state = { licensed: false };
   const ctx = { state, fetch: fetchImpl, JSON, String, $: (id) => els[id] || null, showToast: (m) => toasts.push(m) };
   const api = vm.runInNewContext(src + "\n({unlockLicense, refreshLicenseTag})", ctx);
