@@ -1,0 +1,367 @@
+{
+  "bindings": {
+    "File Visibility & Access": [
+      "visibilitySave",
+      "querySelector(\"#visibilitySave\").onclick",
+      "/v1/file-policy"
+    ],
+    "Universal Providers (+ Add Any Provider)": [
+      "fwWaProvRefreshBtn",
+      "waRefreshBtn.addEventListener(\"click\", loadCustomProviders)",
+      "/v1/providers/custom"
+    ],
+    "Custom Harnesses": [
+      "harnessAdd",
+      "add.onclick = () => edit(null)",
+      "/v1/harnesses"
+    ],
+    "Polymath Packs": [
+      "packLoad",
+      "$(\"packLoad\").onclick",
+      "/v1/packs"
+    ],
+    "User Cores": [
+      "coreSave",
+      "action(\"coreSave\",",
+      "/v1/cores"
+    ],
+    "Auto Task Delegation": [
+      "settingsAutoDelegateToggle",
+      "$(\"settingsAutoDelegateToggle\").addEventListener(\"click\"",
+      "/api/toggles"
+    ],
+    "Import & Export": [
+      "openExportConfigs",
+      "btn(\"Export Configs (MD)\", \"\", openExportConfigs",
+      "/api/export/configs-md"
+    ],
+    "Auto Mode Policy & Routing Matrix": [
+      "fwAutoPolicyReloadBtn",
+      "onclick: loadAndRenderPolicy",
+      "/api/auto/policy"
+    ],
+    "RAG Engine Type": [
+      "fwEngineRagApplyBtn",
+      "engRagApplyBtn.addEventListener(\"click\"",
+      "/v1/rag/engine"
+    ]
+  },
+  "gaps": [
+    {
+      "surface": "API route families",
+      "status": "Built / Unwired",
+      "items": ["/api/orchestrator", "/v1/delegates", "/v1/harness", "/v1/prs", "/v1/worktrees"],
+      "source": "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
+      "note": "Confirm executor, runner, PR polling and worktree configuration before use."
+    },
+    {
+      "surface": "API route families",
+      "status": "Partially Wired / Drifted",
+      "items": ["/api/hooks"],
+      "source": "rust/crates/fw-hooks/src/guards.rs",
+      "note": "An overlay write cannot establish hook registration."
+    },
+    {
+      "surface": "API route families",
+      "status": "Partially Wired / Drifted",
+      "items": ["/v1/projects", "/v1/colab", "/v1/updater"],
+      "source": "desktop/src/App.tsx",
+      "note": "Verify desktop project persistence, native Colab access and rollback parity."
+    },
+    {
+      "surface": "API route families",
+      "status": "Dead / Legacy",
+      "items": [
+        "/api/colab",
+        "/api/feature-requests",
+        "/api/file-policy",
+        "/api/loops",
+        "/api/memory-files",
+        "/api/models",
+        "/api/projects",
+        "/api/schedules",
+        "/api/standalone",
+        "/api/threads",
+        "/v1/auto",
+        "/v1/backlog",
+        "/v1/export",
+        "/v1/fleet",
+        "/v1/import",
+        "/v1/prompt",
+        "/v1/regression",
+        "/v1/scripts",
+        "/v1/t3",
+        "/v1/tailscale"
+      ],
+      "source": "rust/crates/fw-daemon/src/http.rs",
+      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
+    },
+    {
+      "surface": "API route families",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "/v1/schedules",
+        "/v1/loops"
+      ],
+      "source": "rust/crates/fw-daemon/src/schedules/dispatch.rs",
+      "route": "/v1/loops/catalog",
+      "note": "Distinguish enrollment, recording and actual execution."
+    },
+    {
+      "surface": "API route families",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "/v1/(root)"
+      ],
+      "source": "rust/crates/fw-daemon/src/harness_api.rs",
+      "route": "/v1/context-policy",
+      "note": "Verify context policy reaches ordinary prompt execution."
+    },
+    {
+      "surface": "MCP tools",
+      "status": "Built / Unwired",
+      "items": [
+        "collab_fetch",
+        "collab_headers",
+        "collab_post",
+        "collab_read",
+        "collab_status",
+        "roster_status",
+        "lesson_get",
+        "lesson_list",
+        "lesson_match",
+        "lesson_propose",
+        "lesson_search",
+        "lesson_status",
+        "lesson_verify",
+        "mcp_server_update",
+        "ci_logs",
+        "ci_rerun",
+        "pr_list",
+        "pr_unwatch",
+        "pr_watch",
+        "queue_status"
+      ],
+      "source": "rust/crates/fw-mcp/src/tools/mod.rs",
+      "note": "Check channel, queue, lesson and tool configuration before relying on availability."
+    },
+    {
+      "surface": "MCP tools",
+      "status": "Built / Unwired",
+      "items": [
+        "delegate_task",
+        "worktree_create",
+        "worktree_list",
+        "worktree_remove",
+        "schedule_list",
+        "schedule_delete"
+      ],
+      "source": "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
+      "note": "Confirm runner, worktree manager and scheduler enablement."
+    },
+    {
+      "surface": "MCP tools",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "thread_launch",
+        "thread_send",
+        "schedule_task"
+      ],
+      "source": "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
+      "note": "Verify execution with a configured runner after creating records."
+    },
+    {
+      "surface": "CLI commands",
+      "status": "Built / Unwired",
+      "items": [
+        "version",
+        "compact-output",
+        "update",
+        "harness"
+      ],
+      "source": "rust/crates/fw-cli/src/lib.rs",
+      "note": "Local utilities and separate release or opt-in harness workflows."
+    },
+    {
+      "surface": "Web tabs",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "chats",
+        "fleet",
+        "monitor"
+      ],
+      "source": "web/index.html",
+      "note": "Check delegate fallback, schedule edits and polling while hidden."
+    },
+    {
+      "surface": "Settings groups",
+      "status": "Dead / Legacy",
+      "items": [
+        "Providers & Models",
+        "Experience Level"
+      ],
+      "source": "web/index.html",
+      "note": "Consolidate duplicate controls after checking both entry points."
+    },
+    {
+      "surface": "Settings groups",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "Engine Limits & Refill",
+        "Pro Routing Rules",
+        "Subscription Optimization"
+      ],
+      "source": "rust/crates/fw-daemon/src/toggles.rs",
+      "route": "/v1/toggles",
+      "note": "Verify patch fields and read back limits and routing before reporting success."
+    },
+    {
+      "surface": "Settings groups",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "RAG Engine Type"
+      ],
+      "source": "rust/crates/fw-daemon/src/modular_choices.rs",
+      "route": "/v1/rag/engine",
+      "note": "Align engine IDs and external URL fields, then verify retrieval uses the selection."
+    },
+    {
+      "surface": "Settings groups",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "Improvement & 24/7 Autopilot Loops",
+        "Hook Timers & Custom Scripts"
+      ],
+      "source": "rust/crates/fw-daemon/src/schedules/service.rs",
+      "note": "Show enrollment and actual runner state separately from enabled flags."
+    },
+    {
+      "surface": "Settings groups",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "T3 Code",
+        "Quick Connect"
+      ],
+      "source": "web/index.html",
+      "note": "Check the schedule editor and provider installer against registered endpoints."
+    },
+    {
+      "surface": "Settings groups",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "FW Review Process",
+        "Safety & Hooks"
+      ],
+      "source": "rust/crates/fw-hooks/src/guards.rs",
+      "note": "Verify host registration and enforcement after editing policies."
+    },
+    {
+      "surface": "Settings groups",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "Install / Connect Your Own Core",
+        "License & Build"
+      ],
+      "source": "web/index.html",
+      "note": "Distinguish local input checks from remote or license verification."
+    },
+    {
+      "surface": "Settings groups",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "Per-Provider Granularity",
+        "Provider & Compute Blocks",
+        "Default Text-Gen / Local Model"
+      ],
+      "source": "web/index.html",
+      "note": "Label browser preferences and verify persistent provider writes separately."
+    },
+    {
+      "surface": "Settings groups",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "Pro Operator Envelope",
+        "Customizability Prompt"
+      ],
+      "source": "web/index.html",
+      "note": "Surface policy write failures and distinguish locally saved rules."
+    },
+    {
+      "surface": "Desktop views",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "Overview",
+        "Timeline",
+        "Safety",
+        "Fleet"
+      ],
+      "source": "desktop/src/App.tsx",
+      "note": "Verify project, provider, license and retrieval edits after restarting the app."
+    },
+    {
+      "surface": "Desktop panels",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "ProvidersPacingPanel"
+      ],
+      "source": "desktop/src-tauri/src/lib.rs",
+      "note": "Identify window-only pacing overrides."
+    },
+    {
+      "surface": "Desktop panels",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "TimelinePanel",
+        "UpdatesPanel"
+      ],
+      "source": "desktop/src/App.tsx",
+      "note": "Supply timeline lanes and verify updater action parity."
+    },
+    {
+      "surface": "Desktop views",
+      "status": "Built / Unwired",
+      "items": [
+        "Schedules"
+      ],
+      "source": "rust/crates/fw-daemon/src/runtime/options.rs",
+      "note": "Requires daemon scheduling to be enabled."
+    },
+    {
+      "surface": "Desktop panels",
+      "status": "Built / Unwired",
+      "items": [
+        "ScheduledTasksPanel"
+      ],
+      "source": "rust/crates/fw-daemon/src/runtime/options.rs",
+      "note": "Requires daemon scheduling to be enabled."
+    },
+    {
+      "surface": "Desktop panels",
+      "status": "Built / Unwired",
+      "items": [
+        "ThemeStudioPanel"
+      ],
+      "source": "desktop/src/App.tsx",
+      "note": "Theme changes are local preferences."
+    },
+    {
+      "surface": "Mobile shells and screens",
+      "status": "Built / Unwired",
+      "items": [
+        "cuw.companion"
+      ],
+      "source": "android/AndroidManifest.xml",
+      "note": "Standalone link launcher."
+    },
+    {
+      "surface": "Mobile shells and screens",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "ConsoleScreen"
+      ],
+      "source": "mobile/src/api/daemonClient.ts",
+      "route": "/api/orchestrator/chat",
+      "note": "Check prompt execution with the optional executor."
+    }
+  ]
+}
