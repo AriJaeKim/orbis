@@ -48366,7 +48366,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const name = clean(r.name, 80), task = clean(r.task_match, 200), primary = String(r.primary || "").trim();
       const fallbacks = (r.fallbacks || []).map((m) => String(m).trim()).filter(Boolean);
       const offload = r.offload == null ? null : String(r.offload).trim() || null;
-      if (!name || !task || !SAFE_MODEL.test(primary) || fallbacks.length > CFG.fallbacksMax || !fallbacks.every((m) => SAFE_MODEL.test(m)) || (offload && !SAFE_MODEL.test(offload)) || !SAFE_ID.test(r.id)) return false;
+      if (!name || !task || !SAFE_MODEL.test(primary) || fallbacks.length > CFG.fallbacksMax ||
+          !fallbacks.every((m) => SAFE_MODEL.test(m)) || (offload && !SAFE_MODEL.test(offload)) || !SAFE_ID.test(r.id)) return false;
     }
     return true;
   }
