@@ -179,3 +179,29 @@ test("Fleet keeps full native and T3 names, destinations and run summaries", () 
     assert.equal(wrap.children[0].textContent,summary);
   }
 });
+
+test("orchestrator disclosure follows the thread action and toggles only the reply", () => {
+  const action = el("button"), body = el("div", "orch-feed-body", "Details");
+  const row = el("article", "orch-feed-output"), toolbar = el("button");
+  row.classList.contains = name => name === row.className;
+  action.hidden = false;
+  row.append(action);
+  action.append(body);
+  body.closest = () => null;
+  row.querySelector = () => body;
+  const stream = { querySelectorAll: () => [row] };
+  const doc = { createElement: el, getElementById: id => id === "orchStream" ? stream : toolbar };
+  vm.runInNewContext(slice('<script id="orchReplyDisclosure">', '</script>').replace(/^[^>]*>/, ""), {
+    document: doc, window: {}, MutationObserver: class { observe() {} }
+  });
+  const [first, toggle, preview] = row.children;
+  assert.equal(first, action);
+  assert.equal(toggle.className, "reply-toggle");
+  assert.equal(preview.hidden, true);
+  toggle.click();
+  assert.equal(body.hidden, true);
+  assert.equal(preview.hidden, false);
+  assert.equal(action.hidden, false);
+  toggle.click();
+  assert.equal(body.hidden, false);
+});

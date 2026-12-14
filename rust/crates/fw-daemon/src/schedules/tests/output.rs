@@ -69,7 +69,7 @@ fn schedule_claim_distinguishes_active_and_interrupted_without_replay() {
     drop(active);
     assert!(store.claim(&run, 5).unwrap().is_none());
     let row = store.get(&id).unwrap().unwrap();
-    assert_eq!(row.run_history[0].status, OccurrenceStatus::Skipped);
+    assert_eq!(row.run_history[0].status, OccurrenceStatus::Failed);
     assert!(row.last_outcome.unwrap().contains("replay suppressed"));
 }
 
@@ -189,7 +189,7 @@ fn schedule_prior_claim_suppresses_replay_after_mode_switch_to_direct() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert_eq!(report.succeeded, 0);
     let row = svc.store().get(&id).unwrap().unwrap();
-    assert_eq!(row.run_history[0].status, OccurrenceStatus::Skipped);
+    assert_eq!(row.run_history[0].status, OccurrenceStatus::Failed);
     assert!(row.last_outcome.unwrap().contains("replay suppressed"));
 }
 
@@ -247,7 +247,7 @@ fn direct_crash_after_acknowledgement() {
         let service = ScheduleService::new(store, Box::new(Provider(dir.clone())));
         service.tick(4);
         let row = service.store().get(&id).unwrap().unwrap();
-        assert_eq!(row.run_history[0].status, OccurrenceStatus::Skipped);
+        assert_eq!(row.run_history[0].status, OccurrenceStatus::Failed);
         assert!(row.last_outcome.unwrap().contains("outcome unknown"));
         assert_eq!(std::fs::read(dir.join("effects")).unwrap(), b"x");
     }
@@ -307,4 +307,51 @@ fn durable_provider_errors_keep_claim() {
                 .is_file()
         );
     }
+}
+
+#[test]
+fn schedule_orphan_recovery_respects_live_claims_and_bypasses_ram_and_budget() {
+    let dir = crate::storage::tests::temp_root("schedule-orphans");
+    let path = dir.join(SCHEDULES_FILE_NAME);
+    let store = ScheduleStore::open(&path).unwrap();
+    let req = serde_json::from_value(serde_json::json!({
+        "name":"console","prompt":"work","execution_mode":"console","provider":"codex",
+        "target_thread_id":"main-console","cadence":{"kind":"interval","interval_secs":3600}
+    }))
+    .unwrap();
+    let id = store.create(req, 1).unwrap().id;
+    let (_, first) = store.run_now(&id, 2).unwrap();
+    let active = store.claim(&first, 2).unwrap().unwrap();
+    let (_, second) = store.run_now(&id, 3).unwrap();
+    drop(store.claim(&second, 3).unwrap().unwrap());
+    let (before, _) = store.run_now(&id, 4).unwrap();
+    drop(store);
+    let _editor = ScheduleAccess::edit_only(&dir);
+    let service = ScheduleService::new(
+        ScheduleStore::open(&path).unwrap(),
+        Box::new(RecordOnlyDispatcher),
+    )
+    .with_resource_limits(ScheduleResourceLimits::daemon_default())
+    .with_ram_probe(std::sync::Arc::new(|| Some(99.0)));
+    assert_eq!(service.store().get(&id).unwrap().unwrap(), before);
+    assert_eq!(service.tick(5).failed, 2);
+    let row = service.store().get(&id).unwrap().unwrap();
+    assert_eq!(row.run_history[0].status, OccurrenceStatus::Pending);
+    for entry in &row.run_history[1..] {
+        assert_eq!(entry.status, OccurrenceStatus::Failed);
+        assert_eq!(entry.finished_at_ms, Some(5));
+    }
+    drop(active);
+    assert_eq!(service.tick(6).failed, 1);
+    assert_eq!(service.tick(7), ScheduleTickReport::default());
+    let after = ScheduleStore::open(path)
+        .unwrap()
+        .get(&id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.run_history[0].status, OccurrenceStatus::Failed);
+    assert_eq!(after.run_history[0].finished_at_ms, Some(6));
+    assert_eq!(after.run_count, before.run_count);
+    assert_eq!(after.next_run_at_ms, before.next_run_at_ms);
+    assert_eq!(after.last_outcome, row.last_outcome);
 }

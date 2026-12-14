@@ -72090,7 +72090,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       targetStream.appendChild(note);
     }
     for (const run of hist) {
-      const row = node("article", "orch-entry");
+      const row = node("article", "orch-entry orch-schedule-run");
       const rNum = run.run_number != null ? ("Run #" + run.run_number) : "Run";
       const rSt = String(run.status || "done");
       const tsMs = run.finished_at_ms || run.fired_at_ms || run.scheduled_for_ms;
@@ -73015,7 +73015,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         if (it.id) row.type = "button";
         row.style.cssText = "display:flex;flex-direction:column;gap:2px;min-width:0;flex:1;text-align:left;padding:5px 6px;border:0;border-radius:6px;background:transparent;color:var(--ink,#e6ebf5);font-size:12.5px;line-height:1.4;cursor:" + (it.id ? "pointer" : "default") + ";";
         const topLine = document.createElement("div");
-        topLine.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap;";
+        topLine.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap;overflow-wrap:anywhere;";
         const dot = document.createElement("span");
         const isErr = it.status === "failed" || it.status === "error";
         dot.className = "fw-gem-dot " + (isErr ? "is-warn" : "is-idle");
@@ -74871,7 +74871,7 @@ details.new-advanced-menu > summary:hover {
   }
   html body #toast.toast:has(+ #fwTailscaleReconnectPill:not([hidden])) { top: calc(env(safe-area-inset-top, 0px) + 52px); }
   html body #orchPage #fwScrollBottomBtn.fw-scroll-bottom-btn { left: auto !important; right: 12px !important; transform: none !important; }
-  #orchPage.is-docked-main #orchStream { padding-inline-end: max(60px, calc(70px * var(--fw-menu-scale, 1))) !important; box-sizing: border-box; }
+  #orchPage.is-docked-main #orchStream > .orch-schedule-run { align-self: stretch; min-width: 0; }
   #tab-constellation #orbInspectorPanel .orb-panel-head { padding-inline-end: calc(68px * var(--fw-menu-scale, 1)) !important; }
   /* Draggable floating Orbit bubble: primary mobile navigation across ALL tabs (replaces bottom banner) */
   #fwNavOrbToggle,
@@ -99060,7 +99060,7 @@ html body #composerToolsMenu.fw-ov-tools-menu {
 }
 
 #orchStream .reply-toggle { margin: 0 0.5rem 0.35rem; }
-#orchStream .orch-outputs-header > .reply-toggle { margin: 0; }
+#orchStream :is(.orch-outputs-header, .orch-feed-output) > .reply-toggle { margin: 0; flex: none; }
 #fwOrchOutputs:not([hidden]) { display: flex; flex-direction: column; gap: inherit; }
 :root[data-theme="light"] .orch-outputs-header,
 :root[data-theme="light"] #fwOrchOutputs { --muted: var(--ink-2); }
@@ -99106,7 +99106,7 @@ html body #composerToolsMenu.fw-ov-tools-menu {
     preview.append(snippet, count);
     if (row.classList.contains("orch-feed-output")) {
       // Keep disclosure independent of the existing open-thread action.
-      row.prepend(button);
+      row.append(button);
       row.append(preview);
     } else {
       row.firstElementChild.after(button, preview);

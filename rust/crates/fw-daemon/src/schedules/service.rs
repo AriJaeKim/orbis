@@ -44,6 +44,9 @@ pub struct ScheduleService {
 #[derive(Default)]
 pub(super) struct RetryState {
     pub(super) waiting: Vec<RetryEntry>,
+    /// First refused admission, preserved across repeated busy responses.
+    pub(super) busy_since: BTreeMap<String, i64>,
+    pub(super) recover_orphans: bool,
     /// Occurrences that already used their retry.
     pub(super) attempted: BTreeSet<String>,
     /// Completed outcomes awaiting retry of store persistence (never re-dispatched).
@@ -78,35 +81,6 @@ fn loop_prompt_header(name: &str, id: &str) -> String {
 
 impl ScheduleService {
     pub fn new(store: ScheduleStore, dispatcher: Box<dyn ScheduleDispatcher>) -> Self {
-        let mut recovered = Vec::new();
-        if let Ok(records) = store.list() {
-            for record in records {
-                for entry in &record.run_history {
-                    if entry.status != OccurrenceStatus::Pending {
-                        continue;
-                    }
-                    recovered.push(RetryEntry {
-                        run: DueScheduleRun {
-                            core_id: record.core_id.clone(),
-                            category: record.category,
-                            schedule_id: record.id.clone(),
-                            name: record.name.clone(),
-                            prompt: record.prompt.clone(),
-                            legacy_target: record.legacy_target,
-                            execution_mode: record.execution_mode,
-                            target_thread_id: record.target_thread_id.clone(),
-                            provider: record.provider.clone(),
-                            model: record.model.clone(),
-                            reasoning_effort: record.reasoning_effort.clone(),
-                            scheduled_for_ms: entry.scheduled_for_ms,
-                            run_number: entry.run_number,
-                            occurrence_id: entry.occurrence_id.clone(),
-                        },
-                        ready_at_ms: 0,
-                    });
-                }
-            }
-        }
         Self {
             store,
             dispatcher,
@@ -120,7 +94,7 @@ impl ScheduleService {
             ram_probe: None,
             last_deferred_reason: Mutex::new(None),
             retries: Mutex::new(RetryState {
-                waiting: recovered,
+                recover_orphans: true,
                 ..RetryState::default()
             }),
         }
@@ -287,7 +261,7 @@ impl ScheduleService {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Manual and recovered runs accepted and not yet dispatched.
+    /// Manual and deferred runs accepted and not yet dispatched.
     pub fn pending_runs(&self) -> usize {
         self.lock_pending()
             .len()
@@ -493,6 +467,62 @@ impl ScheduleService {
         Ok(due)
     }
 
+    // Only the scheduler worker runs this, before draining its queues. Opening
+    // an edit-only view must never settle another daemon's work.
+    fn reconcile_pending(&self, now_ms: i64, report: &mut ScheduleTickReport) {
+        let pending = self.lock_pending();
+        let mut state = self.lock_retries();
+        if !state.recover_orphans && state.busy_since.is_empty() {
+            return;
+        }
+        let timeout = crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as i64;
+        let RetryState {
+            waiting,
+            busy_since,
+            ..
+        } = &mut *state;
+        let queued: BTreeSet<_> = waiting.iter().map(|e| &e.run.occurrence_id).collect();
+        busy_since.retain(|id, _| queued.contains(id));
+        let expired: BTreeSet<_> = state
+            .busy_since
+            .iter()
+            .filter(|(_, start)| now_ms.saturating_sub(**start) >= timeout)
+            .map(|(id, _)| id.clone())
+            .collect();
+        if !state.recover_orphans && expired.is_empty() {
+            return;
+        }
+        state
+            .waiting
+            .retain(|e| !expired.contains(&e.run.occurrence_id));
+        let owned: BTreeSet<_> = pending
+            .iter()
+            .map(|run| &run.occurrence_id)
+            .chain(state.waiting.iter().map(|e| &e.run.occurrence_id))
+            .chain(
+                state
+                    .pending_commits
+                    .iter()
+                    .map(|(outcome, _)| &outcome.occurrence_id),
+            )
+            .collect();
+        match self
+            .store
+            .reconcile_pending(now_ms, &owned, &expired, report)
+        {
+            Ok((failed, active)) => {
+                report.failed += failed;
+                state.recover_orphans = active;
+            }
+            Err(err) => {
+                state.recover_orphans = true;
+                report
+                    .store_error
+                    .get_or_insert_with(|| format_error_outcome(&err));
+            }
+        }
+    }
+
     /// Run one scheduler pass: take the manual backlog, collect cadence-due runs
     /// with [`ScheduleStore::tick_due`], reconcile enabled built-in loops from
     /// `loops-config.json` (when attached), then dispatch each run and record
@@ -500,6 +530,7 @@ impl ScheduleService {
     pub fn tick(&self, now_ms: i64) -> ScheduleTickReport {
         let mut report = ScheduleTickReport::default();
         self.flush_pending_commits(&mut report);
+        self.reconcile_pending(now_ms, &mut report);
         // Manual runs go first and bypass the RAM guard, but spend the tick's budget.
         let mut runs: Vec<DueScheduleRun> = self.lock_pending().drain(..).collect();
         let mut budget = self
@@ -591,9 +622,10 @@ impl ScheduleService {
     /// Drain only already-queued pending runs (used during graceful shutdown so
     /// accepted manual runs are not dropped without firing new cadence slots).
     pub fn drain_pending(&self, now_ms: i64) -> ScheduleTickReport {
-        let mut runs: Vec<DueScheduleRun> = self.lock_pending().drain(..).collect();
         let mut report = ScheduleTickReport::default();
         self.flush_pending_commits(&mut report);
+        self.reconcile_pending(now_ms, &mut report);
+        let mut runs: Vec<DueScheduleRun> = self.lock_pending().drain(..).collect();
         let ram_blocked = || self.ram_above_ceiling();
         let retry_budget = self
             .limits
