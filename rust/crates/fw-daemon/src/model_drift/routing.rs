@@ -99,17 +99,14 @@ pub fn rank_eligible_candidates(
     allowed_providers: Option<&[String]>,
     live: &dyn Fn(&Candidate) -> Option<LiveSnapshot>,
 ) -> Vec<RankedCandidate> {
-    let eligible: Vec<&Candidate> = candidates
+    let pinned = candidates.iter().any(|c| c.user_pinned);
+    let eligible = candidates
         .iter()
+        .filter(|c| !pinned || c.user_pinned)
         .filter(|c| !c.guard_blocked)
-        .filter(|c| {
-            allowed_providers.is_none_or(|allowed| allowed.contains(&c.provider))
-        })
-        .collect();
-    let pinned: Vec<&Candidate> = eligible.iter().copied().filter(|c| c.user_pinned).collect();
-    if !pinned.is_empty() {
-        return pinned
-            .into_iter()
+        .filter(|c| allowed_providers.is_none_or(|allowed| allowed.contains(&c.provider)));
+    if pinned {
+        return eligible
             .map(|c| RankedCandidate {
                 provider: c.provider.clone(),
                 model: c.model.clone(),
@@ -122,7 +119,6 @@ pub fn rank_eligible_candidates(
             .collect();
     }
     let mut ranked: Vec<(RankedCandidate, bool)> = eligible
-        .into_iter()
         .map(|c| {
             let snap = live(c);
             let eligible_probe =

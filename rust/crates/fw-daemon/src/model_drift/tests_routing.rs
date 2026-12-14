@@ -157,3 +157,84 @@ fn disabled_engine_records_nothing_and_config_is_strict() {
     );
     assert_eq!(store.load().unwrap().config, DriftConfig::default());
 }
+
+#[test]
+fn blocked_pins_never_fall_back_to_an_unpinned_candidate() {
+    let mut pin = cand("pinned", 0.8);
+    pin.user_pinned = true;
+    let other = cand("other", 0.9);
+    for blocked in [true, false] {
+        pin.guard_blocked = blocked;
+        pin.provider = if blocked { PROVIDER } else { "openai" }.into();
+        let ranked = super::routing::rank_eligible_candidates(
+            &[pin.clone(), other.clone()],
+            Some(&[PROVIDER.into()]),
+            &|_| None,
+        );
+        assert!(ranked.is_empty());
+    }
+}
+
+#[test]
+fn auto_router_shifts_only_unpinned_eligible_peers() {
+    use crate::{auto_router::AutoRoutePolicy, provider_eval::ProviderEvalStore};
+    let eval = ProviderEvalStore::new(temp_root("model_drift_auto"));
+    let store = eval.drift();
+    let mut t = T0;
+    let route = |now| {
+        AutoRoutePolicy::from_stores(
+            None,
+            Some(&eval),
+            "hello",
+            &[],
+            chrono::DateTime::from_timestamp_millis(now).unwrap(),
+        )
+    };
+    let peers = [("qwen4", "first"), ("bonsai", "second")];
+    let order = |policy: &AutoRoutePolicy, pinned: Option<&str>| {
+        policy.order_tier_candidates(&peers, |p| p.0, |p| p.1, pinned)
+    };
+    let initial = route(t);
+    assert_eq!(order(&initial, None)[0], &peers[0]);
+    store
+        .patch_config(
+            &DriftConfigPatch {
+                enabled: Some(true),
+                ..Default::default()
+            },
+            t,
+        )
+        .unwrap();
+    let mut signal = turn("first", 400.0);
+    signal.provider = "qwen4".into();
+    // Uncategorized samples inform general chat, but never unrelated categories.
+    feed(store, &signal, 20, &mut t);
+    signal.http_status = Some(429);
+    assert_eq!(
+        feed(store, &signal, 3, &mut t).load_state,
+        LoadState::Throttled
+    );
+    let coding = AutoRoutePolicy::from_stores(
+        None,
+        Some(&eval),
+        "implement a function",
+        &[],
+        chrono::DateTime::from_timestamp_millis(t).unwrap(),
+    );
+    assert_ne!(coding.category, initial.category);
+    assert!(coding.drift.is_empty());
+    let mut shifted = route(t);
+    assert_eq!(order(&shifted, None), [&peers[1], &peers[0]]);
+    assert_eq!(order(&shifted, Some("first"))[0], &peers[0]);
+    shifted.allowed_providers = vec!["qwen4".into()];
+    assert_eq!(order(&shifted, None), [&peers[0]]);
+    shifted
+        .capability_scores
+        .insert(("qwen4".into(), "first".into()), 0.1);
+    assert!(order(&shifted, None).is_empty());
+
+    signal.task_kind = Some(initial.category);
+    signal.http_status = Some(200);
+    feed(store, &signal, 20, &mut t);
+    assert_eq!(order(&route(t), None)[0], &peers[0], "exact task wins");
+}

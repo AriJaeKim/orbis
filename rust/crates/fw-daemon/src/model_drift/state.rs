@@ -57,13 +57,16 @@ struct Signals {
     healthy: bool,
 }
 
+pub(super) fn throttle_clear(a: &Assessment, cfg: &DriftConfig) -> bool {
+    a.server_error_rate
+        .is_none_or(|e| e <= cfg.throttled_exit_error_rate)
+}
+
 fn signals(a: &Assessment, cfg: &DriftConfig) -> Signals {
     let throttle_enter = a
         .server_error_rate
         .is_some_and(|e| e >= cfg.throttled_enter_error_rate);
-    let throttle_clear = a
-        .server_error_rate
-        .is_none_or(|e| e <= cfg.throttled_exit_error_rate);
+    let throttle_clear = throttle_clear(a, cfg);
     let degraded_enter = a.health.is_some_and(|h| h < cfg.degraded_enter_health);
     let healthy = throttle_clear && a.health.is_some_and(|h| h >= cfg.degraded_exit_health);
     Signals {

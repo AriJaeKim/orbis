@@ -332,3 +332,74 @@ fn backward_clock_cannot_reset_the_daily_count() {
             .ran
     );
 }
+
+#[test]
+fn historical_budget_ignores_current_denylist_but_still_validates_format() {
+    let store = enabled_store("historical", None, false);
+    let denied = crate::dispatch_eval::FORBIDDEN_MODELS[0];
+    assert!(store.record_outcome(&turn(denied, 400.0), T0).is_err());
+    let mut file = store.load().unwrap();
+    for model in [denied, "../invalid"] {
+        file.canary_budgets
+            .insert(budget_key(PROVIDER, model), Default::default());
+        fs::write(store.path(), serde_json::to_vec(&file).unwrap()).unwrap();
+        if model == denied {
+            assert_eq!(store.load().unwrap(), file);
+        } else {
+            assert_eq!(store.load(), Err(DriftError::StoreUnavailable));
+        }
+    }
+}
+
+#[test]
+fn passing_canary_cannot_clear_throttling_inside_hysteresis_band() {
+    let store = enabled_store("exit_band", Some(ScriptedRunner::new(100, true)), true);
+    let mut t = T0;
+    let good = turn(MODEL, 400.0);
+    feed(&store, &good, 20, &mut t);
+    let mut bad = good.clone();
+    bad.http_status = Some(429);
+    assert_eq!(
+        feed(&store, &bad, 1, &mut t).load_state,
+        LoadState::Throttled
+    );
+    t += COOLDOWN_MS;
+    // One good sample brings the error EWMA from 0.30 to 0.21 (exit is 0.10).
+    let r = feed(&store, &good, 1, &mut t);
+    assert_eq!(r.canary.result, Some(CanaryResult::Pass));
+    assert_eq!(r.load_state, LoadState::Throttled);
+}
+
+#[test]
+fn late_unconfigured_runner_cannot_refund_a_newer_reservation() {
+    use super::canary::{CanaryError, CanaryResponse, CanaryRunner};
+    use std::sync::Arc;
+    struct Delayed(ModelDriftStore, i64);
+    impl CanaryRunner for Delayed {
+        fn run(&self, _: &CanaryProbe) -> Result<CanaryResponse, CanaryError> {
+            let next = self.0.record_outcome(&turn(MODEL, 2000.0), self.1).unwrap();
+            assert_eq!(next.canary.result, Some(CanaryResult::Pass));
+            Err(CanaryError::Unconfigured)
+        }
+    }
+    for (delay, expected) in [(super::config::MS_PER_DAY, 1), (2 * COOLDOWN_MS, 2)] {
+        let newer = enabled_store("late", Some(ScriptedRunner::new(100, true)), true);
+        let store = ModelDriftStore::with_runner(
+            newer.state_dir(),
+            Arc::new(Delayed(newer.clone(), T0 + delay)),
+        );
+        let mut t = T0;
+        feed(&store, &turn(MODEL, 400.0), 20, &mut t);
+        let mut bad = turn(MODEL, 400.0);
+        bad.http_status = Some(429);
+        let r = feed(&store, &bad, 1, &mut t);
+        assert_eq!(r.canary.result, Some(CanaryResult::Unconfigured));
+        let file = store.load().unwrap();
+        let budget = &file.canary_budgets[&budget_key(PROVIDER, MODEL)];
+        assert_eq!((budget.attempts_total, budget.count_today), (2, expected));
+        assert_eq!(
+            file.models[&r.key].canary.last_result,
+            Some(CanaryResult::Pass)
+        );
+    }
+}

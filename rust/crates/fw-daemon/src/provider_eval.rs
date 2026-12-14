@@ -973,7 +973,7 @@ pub(crate) fn respond_provider_outcome(
         Ok(profile) => {
             // Passive, zero-token drift signal. Advisory only: a drift-store
             // failure or a disabled engine never affects this response.
-            let _ = store.drift().record_outcome(
+            store.drift().try_record_passive(
                 &crate::model_drift::telemetry::TurnOutcome {
                     provider: req.provider.clone(),
                     model: req.model.clone(),

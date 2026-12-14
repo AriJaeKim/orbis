@@ -12,14 +12,21 @@ use crate::model_drift::canary::{
 };
 use std::collections::BTreeMap;
 
+pub(super) struct Reservation {
+    probe: CanaryProbe,
+    day_bucket: i64,
+    attempt: u64,
+}
+
 impl ModelDriftStore {
     pub(super) fn run_canary(
         &self,
         key: &str,
-        probe: &CanaryProbe,
+        reservation: &Reservation,
         now_ms: i64,
         report: &mut OutcomeReport,
     ) -> Result<(), DriftError> {
+        let probe = &reservation.probe;
         let (result, tokens, fail_code) = match self.runner.run(probe) {
             Ok(resp) => match grade(probe, &resp) {
                 Ok(()) => (CanaryResult::Pass, resp.tokens_used, None),
@@ -32,30 +39,41 @@ impl ModelDriftStore {
                 (CanaryResult::Unavailable, 0, Some("provider_unavailable"))
             }
         };
+        report.canary = CanaryReport {
+            ran: true,
+            skipped: None,
+            result: Some(result),
+            fail_code: fail_code.map(str::to_owned),
+            tokens_used: tokens,
+        };
         let _g = self.guard()?;
         let mut file = self.load_unlocked()?;
+        if result == CanaryResult::Unconfigured {
+            // A later attempt owns the cooldown and ledger, even within the same day.
+            let key = budget_key(&probe.provider, &probe.model);
+            let Some(budget) = file.canary_budgets.get_mut(&key) else {
+                return Ok(());
+            };
+            if budget.day_bucket != reservation.day_bucket
+                || budget.attempts_total != reservation.attempt
+                || budget.last_attempt_ms != Some(now_ms)
+            {
+                return Ok(());
+            }
+            budget.release();
+        }
         file.canary_tokens_spent_total = file
             .canary_tokens_spent_total
             .saturating_add(u64::from(tokens));
         let cfg = file.config.clone();
         let mut transition = None;
-        if result == CanaryResult::Unconfigured
-            && let Some(b) = file
-                .canary_budgets
-                .get_mut(&budget_key(&probe.provider, &probe.model))
-        {
-            b.release();
-        }
         if let Some(entry) = file.models.get_mut(key) {
             entry.canary.settle(result, tokens, fail_code);
             let assessment = entry.telemetry.assess();
-            let throttling = assessment
-                .server_error_rate
-                .is_some_and(|e| e >= cfg.throttled_enter_error_rate);
             match result {
                 CanaryResult::Pass => {
                     entry.canary_failed = false;
-                    if !throttling {
+                    if crate::model_drift::state::throttle_clear(&assessment, &cfg) {
                         transition = entry.tracker.apply_canary(true, &cfg, now_ms);
                     }
                 }
@@ -74,13 +92,6 @@ impl ModelDriftStore {
             file.push_history(now_ms, key, t, TransitionCause::Canary);
         }
         self.save_unlocked(&mut file, now_ms)?;
-        report.canary = CanaryReport {
-            ran: true,
-            skipped: None,
-            result: Some(result),
-            fail_code: fail_code.map(str::to_owned),
-            tokens_used: tokens,
-        };
         Ok(())
     }
 }
@@ -94,7 +105,7 @@ pub(super) fn plan_canary(
     cfg: &DriftConfig,
     key: &str,
     now_ms: i64,
-) -> Result<CanaryProbe, CanarySkip> {
+) -> Result<Reservation, CanarySkip> {
     if !cfg.canaries_enabled {
         return Err(CanarySkip::Disabled);
     }
@@ -110,6 +121,9 @@ pub(super) fn plan_canary(
     let attempt = budget.attempts_total.saturating_add(1);
     let probe = CanaryProbe::new(&entry.provider, &entry.model, key, attempt)
         .ok_or(CanarySkip::TokenBudget)?;
-    budget.reserve(now_ms);
-    Ok(probe)
+    Ok(Reservation {
+        probe,
+        day_bucket: budget.day_bucket,
+        attempt: budget.reserve(now_ms),
+    })
 }

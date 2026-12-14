@@ -2889,6 +2889,7 @@ fn preflight_head<'a>(
     if matches!(
         res,
         Resource::Experiments(_)
+            | Resource::ModelDrift(crate::model_drift::routes::DriftRoute::Config)
             | Resource::CustomHarnesses
             | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
             | Resource::ReviewProcess(_)

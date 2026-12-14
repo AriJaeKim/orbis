@@ -264,3 +264,59 @@ fn invalid_persisted_config_is_503_but_invalid_payload_stays_400() {
         "store_unavailable"
     );
 }
+
+#[test]
+fn drift_config_rejects_valid_browser_cookie_without_private_bearer() {
+    use crate::{http::route_with_web_host_and_auto_stores, web_host_routes::WebHostConfig};
+    let h = Harness::new("cookie");
+    let host = WebHostConfig::new().with_web_ui_index_path(h.store.state_dir().join("index.html"));
+    let snap = Snapshot {
+        status: &h.status,
+        providers: &h.providers,
+    };
+    let body = r#"{"enabled":true,"canaries_enabled":true}"#;
+    let send = |method: &str, path: &str| {
+        let body = if method == "GET" { "" } else { body };
+        let raw = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: fw_session={TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        route_with_web_host_and_auto_stores(
+            raw.as_bytes(),
+            &snap,
+            &host,
+            None,
+            Some(&h.store),
+            Some(&h.token),
+            h.now,
+        )
+        .status
+    };
+    assert_eq!(send("GET", "/v1/models/drift"), 200);
+    assert_eq!(send("PATCH", "/v1/models/drift/config"), 401);
+    assert!(!h.store.drift().load().unwrap().config.canaries_enabled);
+}
+
+#[test]
+fn provider_outcome_skips_disabled_or_busy_drift_store() {
+    use std::time::{Duration, Instant};
+    let h = Harness::new("busy");
+    let send = || {
+        h.ok(
+            "POST",
+            "/v1/providers/outcome",
+            Some(r#"{"provider":"qwen4","model":"test","outcome":"pass"}"#),
+        )
+    };
+    let lock = h.store.drift().path().with_extension("json.lock");
+    send();
+    assert!(!lock.exists(), "disabled telemetry acquired the sidecar");
+    h.enable();
+    let _guard = fw_core::storage::lock_sidecar(&lock, Duration::ZERO, Duration::ZERO).unwrap();
+    std::thread::scope(|scope| {
+        let start = Instant::now();
+        scope.spawn(send).join().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(2));
+    });
+    assert!(h.store.drift().load().unwrap().models.is_empty());
+}

@@ -285,6 +285,24 @@ impl ModelDriftStore {
         o: &TurnOutcome,
         now_ms: i64,
     ) -> Result<OutcomeReport, DriftError> {
+        self.ingest(o, now_ms, false)
+    }
+
+    /// A provider response must never wait for a drift writer or run a probe.
+    pub(crate) fn try_record_passive(&self, o: &TurnOutcome, now_ms: i64) {
+        // Atomic replacement permits a lock-free preflight. Recheck under the
+        // write guard before modifying anything, including after a config change.
+        if self.load_unlocked().is_ok_and(|file| file.config.enabled) {
+            let _ = self.ingest(o, now_ms, true);
+        }
+    }
+
+    fn ingest(
+        &self,
+        o: &TurnOutcome,
+        now_ms: i64,
+        passive_only: bool,
+    ) -> Result<OutcomeReport, DriftError> {
         validate_provider_id(&o.provider)
             .map_err(|_| DriftError::InvalidInput("invalid_provider_id"))?;
         validate_model_id(&o.model).map_err(|_| DriftError::InvalidInput("invalid_model_id"))?;
@@ -297,8 +315,12 @@ impl ModelDriftStore {
         require_timestamp(now_ms)?;
         let key = model_key(&o.provider, &o.model, &task_kind);
 
-        let (mut report, probe) = {
-            let _g = self.guard()?;
+        let (mut report, reservation) = {
+            let _g = if passive_only {
+                self.try_guard()?
+            } else {
+                self.guard()?
+            };
             let mut file = self.load_unlocked()?;
             if !file.config.enabled {
                 return Ok(OutcomeReport {
@@ -345,7 +367,11 @@ impl ModelDriftStore {
                 entry.canary_failed = false;
             }
             entry.refresh(&assessment);
-            let plan = plan_canary(entry, &mut file.canary_budgets, &cfg, &key, now_ms);
+            let plan = if passive_only {
+                Err(CanarySkip::Disabled)
+            } else {
+                plan_canary(entry, &mut file.canary_budgets, &cfg, &key, now_ms)
+            };
             let report = OutcomeReport {
                 recorded: true,
                 key: key.clone(),
@@ -363,8 +389,8 @@ impl ModelDriftStore {
             self.save_unlocked(&mut file, now_ms)?;
             (report, plan.ok())
         };
-        if let Some(probe) = probe {
-            self.run_canary(&key, &probe, now_ms, &mut report)?;
+        if let Some(reservation) = reservation {
+            self.run_canary(&key, &reservation, now_ms, &mut report)?;
         }
         Ok(report)
     }

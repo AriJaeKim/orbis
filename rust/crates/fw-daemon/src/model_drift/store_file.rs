@@ -13,7 +13,7 @@ use crate::model_drift::{
     state::Transition,
     telemetry::{MAX_TIMESTAMP_MS, valid_timestamp_ms},
 };
-use crate::provider_eval::{validate_model_id, validate_provider_id};
+use crate::provider_eval::{validate_model_id_format, validate_provider_id};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -72,7 +72,7 @@ impl DriftFile {
         }
         for (key, b) in &self.canary_budgets {
             let named = key.split_once(BUDGET_SEPARATOR).is_some_and(|(p, m)| {
-                validate_provider_id(p).is_ok() && validate_model_id(m).is_ok()
+                validate_provider_id(p).is_ok() && validate_model_id_format(m).is_ok()
             });
             let day_ok = (0..=MAX_TIMESTAMP_MS / MS_PER_DAY).contains(&b.day_bucket);
             if !named || !day_ok || b.last_attempt_ms.is_some_and(|t| !valid_timestamp_ms(t)) {

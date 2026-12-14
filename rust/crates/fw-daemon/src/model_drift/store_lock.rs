@@ -33,12 +33,29 @@ impl ModelDriftStore {
     /// Mutex plus exclusive sidecar lock, for every read-modify-write.
     pub(super) fn guard(&self) -> Result<StoreGuard<'_>, DriftError> {
         let mutex = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        self.write_guard(mutex, LOCK_WAIT)
+    }
+
+    /// Passive telemetry is disposable when either lock is busy.
+    pub(super) fn try_guard(&self) -> Result<StoreGuard<'_>, DriftError> {
+        let mutex = self
+            .lock
+            .try_lock()
+            .map_err(|_| DriftError::StoreUnavailable)?;
+        self.write_guard(mutex, Duration::ZERO)
+    }
+
+    fn write_guard<'a>(
+        &self,
+        mutex: MutexGuard<'a, ()>,
+        wait: Duration,
+    ) -> Result<StoreGuard<'a>, DriftError> {
         ensure_dir_no_reparse(&self.state_dir).map_err(|_| DriftError::StoreUnavailable)?;
         let sidecar = lock_sidecar(
             &self
                 .state_dir
                 .join(format!("{MODEL_DRIFT_FILE_NAME}{LOCK_SUFFIX}")),
-            LOCK_WAIT,
+            wait,
             LOCK_POLL,
         )
         .map_err(|_| DriftError::StoreUnavailable)?;
