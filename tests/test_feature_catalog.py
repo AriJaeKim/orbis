@@ -1,4 +1,5 @@
 """Contract tests for the generated Orbis feature catalog."""
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -116,6 +117,14 @@ class FeatureCatalogTests(unittest.TestCase):
             total = [x + y for x, y in zip(total, values)]
             expected[surface] = dict(zip(reality.STATUSES, values))
         self.assertIn("| **Total** |", section)
+        manifest = json.loads(reality.MANIFEST.read_text(encoding="utf-8"))
+        overridden = sum(len(gap["items"]) for gap in manifest["gaps"])
+        self.assertIn(f"Static checks determine **{total[4] - overridden}** entries.", section)
+        self.assertIn(f"Manifest overrides determine **{overridden}** entries.", section)
+        wired = next(line for line in section.splitlines() if line.startswith("| Settings groups | Live & Wired |"))
+        for label in ("App & Connection", "Diagnostics & Reset"):
+            self.assertIn(f"`{label}`", wired)
+            self.assertNotIn(label, manifest["bindings"])
         entries = {key: set() for key in expected}
         matrix = section.split("<details>")[1].split("</details>")[0]
         for row in matrix.splitlines():
@@ -216,6 +225,69 @@ class FeatureCatalogTests(unittest.TestCase):
             ("Sync\nsyncBtn\nUnrelated", "sync.onclick", {"/v1/other"}, reality.BUILT),
         ):
             self.assertEqual(reality.settings_status(labels, page, event, paths, binding)["Sync"], status)
+
+    def test_settings_script_bindings_require_a_control_and_a_listener(self):
+        controls = ["fwCheckUpdatesBtn", "engineResetAppearanceBtn", "click", "change", "input", "save",
+                    "byId", "byNode", "unused", "readOnly", "otherScope", "example", "unbound"]
+        labels = {name: i for i, name in enumerate(controls, 1)}
+        page = "\n".join(f'<button id="{name}"></button>' for name in controls)
+        script = """
+            const checkUpdBtn = document.getElementById("fwCheckUpdatesBtn");
+            if (checkUpdBtn) checkUpdBtn.addEventListener("click", check);
+            $("engineResetAppearanceBtn").addEventListener("click", reset);
+            document.getElementById('click').onclick = run;
+            $('change').onchange = run;
+            document.querySelector('#input').oninput = run;
+            const btn = panel.querySelector("#save");
+            btn?.addEventListener('click', save);
+            function action(id, run) { $(id).onclick = run; }
+            action('byId', save);
+            function listen(node, run) { node.addEventListener("click", run); }
+            listen($("byNode"), save);
+            const unused = $('unused');
+            $('readOnly').value = "x";
+            { const btn = $('otherScope'); }
+            btn.onclick = save;
+            const example = "$('example').onclick = save";
+            // $("unbound").oninput = save;
+            document.getElementById('unbound').onclick === save;
+        """
+        result = reality.settings_status(labels, page, script, set(), {})
+        self.assertEqual({name for name, status in result.items() if status == reality.LIVE}, set(controls[:8]))
+        for name in controls[8:]:
+            self.assertEqual(result[name], reality.BUILT)
+
+    def test_settings_do_not_borrow_bindings_from_other_scripts_or_dialogs(self):
+        scripts = ["const btn = $('unused');", "btn.onclick = save; $('close').onclick = hide;"]
+        page = """<div class="setting-group"><input id='unused'></div>
+            <div class="sheet-backdrop"><button id="close"></button></div>"""
+        self.assertEqual(reality.settings_status({"Empty": 1}, page, scripts, set(), {}), {"Empty": reality.BUILT})
+        scripts[0] += "btn.onchange = save;"
+        self.assertEqual(reality.settings_status({"Empty": 1}, page, scripts, set(), {}), {"Empty": reality.LIVE})
+
+    def test_manifest_requires_current_evidence_and_effective_overrides(self):
+        matrix = {"Web tabs": {"chats": reality.LIVE}}
+        gap = dict(surface="Web tabs", items=["chats"], status=reality.DEAD,
+                   note="Check fallback.", source="web/index.html")
+        for update in ({}, {"source_token": " "}, {"source_token": "missing-control-12345"},
+                       {"route": "/v1/threads", "source_token": "stale-gap-token"},
+                       {"route": "/v1/threads", "source": "android/AndroidManifest.xml"}):
+            with self.subTest(update=update), self.assertRaises(ValueError):
+                reality.apply_gaps(matrix, [dict(gap, **update)], {"/v1/threads"})
+        gap["source_token"] = 'id="fwCheckUpdatesBtn"'
+        reality.apply_gaps(matrix, [gap], set())
+        self.assertEqual(matrix["Web tabs"]["chats"], reality.DEAD)
+        for status in (reality.DEAD, reality.PARTIAL, reality.BUILT):
+            matrix["Web tabs"]["chats"] = status
+            with self.subTest(status=status), self.assertRaisesRegex(ValueError, "No-effect"):
+                reality.apply_gaps(matrix, [dict(gap, status=status)], set())
+
+    def test_manifest_rejects_unsafe_notes(self):
+        for char in "|\n\r[]<>`":
+            gap = dict(surface="Web tabs", items=["chats"], status=reality.PARTIAL,
+                       note="Check" + char + "fallback.", source="web/index.html", route="/v1/threads")
+            with self.subTest(char=char), self.assertRaises(ValueError):
+                reality.apply_gaps({"Web tabs": {"chats": reality.LIVE}}, [gap], {"/v1/threads"})
 
     def test_manifest_rejects_stale_and_duplicate_evidence(self):
         matrix = {"Web tabs": {"chats": reality.LIVE}}

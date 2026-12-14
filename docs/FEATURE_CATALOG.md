@@ -23,9 +23,9 @@ Route families follow the architecture map. Each namespace groups single-segment
 
 ## Feature Reality Scorecard & Open Gaps
 
-These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. API families need dispatch and a client request for every literal or prefix. Mixed coverage is partial. Dynamic calls can be missed. Built includes local preferences, external hooks and opt-in features. Legacy includes duplicate controls and aliases that may still serve callers.
+These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. API families need dispatch and a client request for every literal or prefix. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Built includes external hooks and opt-in features. Legacy includes duplicate controls and aliases that may still serve callers.
 
-Found client requests for **103 of 226** cataloged routes and reachable mounts for **7 of 31** desktop panels before applying behavioral overrides.
+Found client requests for **103 of 226** cataloged routes and reachable mounts for **7 of 31** desktop panels before applying behavioral overrides. Static checks determine **173** entries. Manifest overrides determine **93** entries.
 
 | Surface | Live & Wired | Built / Unwired | Partially Wired / Drifted | Dead / Legacy | Total |
 | --- | --- | --- | --- | --- | --- |
@@ -33,13 +33,13 @@ Found client requests for **103 of 226** cataloged routes and reachable mounts f
 | MCP tools | 20 | 26 | 3 | 0 | 49 |
 | CLI commands | 8 | 4 | 0 | 0 | 12 |
 | Web tabs | 2 | 0 | 3 | 0 | 5 |
-| Settings groups | 8 | 26 | 17 | 2 | 53 |
+| Settings groups | 31 | 8 | 12 | 2 | 53 |
 | Desktop views | 2 | 1 | 4 | 0 | 7 |
 | Desktop panels | 2 | 26 | 3 | 0 | 31 |
 | Hook modes | 0 | 10 | 0 | 0 | 10 |
 | Curated loops | 0 | 11 | 3 | 0 | 14 |
 | Mobile shells and screens | 4 | 1 | 1 | 0 | 6 |
-| **Total** | 63 | 131 | 50 | 22 | 266 |
+| **Total** | 86 | 113 | 45 | 22 | 266 |
 
 <details><summary>Per-surface status matrix (API families omit the leading slash)</summary>
 
@@ -56,9 +56,9 @@ Found client requests for **103 of 226** cataloged routes and reachable mounts f
 | CLI commands | Built / Unwired | `compact-output`, `harness`, `update`, `version` |
 | Web tabs | Live & Wired | `constellation`, `project` |
 | Web tabs | Partially Wired / Drifted | `chats`, `fleet`, `monitor` |
-| Settings groups | Live & Wired | `Auto Mode Policy & Routing Matrix`, `Auto Task Delegation`, `Custom Harnesses`, `File Visibility & Access`, `Import & Export`, `Polymath Packs`, `Universal Providers (+ Add Any Provider)`, `User Cores` |
-| Settings groups | Built / Unwired | `App & Connection`, `Backgrounds & Local Wallpaper`, `Built-in SVG Avatars (Zero External URLs)`, `Custom Color Pickers`, `Diagnostics & Reset`, `Drawer Swipes`, `Experience Presets`, `Font Size`, `Guide & Help`, `Interface Style`, `Live Background & Wallpaper`, `Live Subsystem JSON Inspector`, `Main Console`, `Menu Size`, `Model + Effort Routing`, `Orbis Display & Nodes`, `Orbis Ring Order`, `Overview Blocks`, `Phone Settings`, `Quick Jump & Live Commands`, `Reply defaults`, `Reset Layout (Per Page)`, `Saved Themes`, `Theme Presets`, `Theme studio`, `Vibe a Theme` |
-| Settings groups | Partially Wired / Drifted | `Customizability Prompt`, `Default Text-Gen / Local Model`, `Engine Limits & Refill`, `FW Review Process`, `Hook Timers & Custom Scripts`, `Improvement & 24/7 Autopilot Loops`, `Install / Connect Your Own Core`, `License & Build`, `Per-Provider Granularity`, `Pro Operator Envelope`, `Pro Routing Rules`, `Provider & Compute Blocks`, `Quick Connect`, `RAG Engine Type`, `Safety & Hooks`, `Subscription Optimization`, `T3 Code` |
+| Settings groups | Live & Wired | `App & Connection`, `Auto Mode Policy & Routing Matrix`, `Auto Task Delegation`, `Backgrounds & Local Wallpaper`, `Built-in SVG Avatars (Zero External URLs)`, `Custom Color Pickers`, `Custom Harnesses`, `Default Text-Gen / Local Model`, `Diagnostics & Reset`, `Drawer Swipes`, `Experience Presets`, `FW Review Process`, `File Visibility & Access`, `Guide & Help`, `Import & Export`, `Live Background & Wallpaper`, `Main Console`, `Orbis Display & Nodes`, `Orbis Ring Order`, `Overview Blocks`, `Phone Settings`, `Polymath Packs`, `Provider & Compute Blocks`, `Saved Themes`, `Subscription Optimization`, `T3 Code`, `Theme Presets`, `Theme studio`, `Universal Providers (+ Add Any Provider)`, `User Cores`, `Vibe a Theme` |
+| Settings groups | Built / Unwired | `Font Size`, `Interface Style`, `Live Subsystem JSON Inspector`, `Menu Size`, `Model + Effort Routing`, `Quick Jump & Live Commands`, `Reply defaults`, `Reset Layout (Per Page)` |
+| Settings groups | Partially Wired / Drifted | `Customizability Prompt`, `Engine Limits & Refill`, `Hook Timers & Custom Scripts`, `Improvement & 24/7 Autopilot Loops`, `Install / Connect Your Own Core`, `License & Build`, `Per-Provider Granularity`, `Pro Operator Envelope`, `Pro Routing Rules`, `Quick Connect`, `RAG Engine Type`, `Safety & Hooks` |
 | Settings groups | Dead / Legacy | `Experience Level`, `Providers & Models` |
 | Desktop views | Live & Wired | `Flowchart`, `Orbit` |
 | Desktop views | Built / Unwired | `Schedules` |
@@ -77,37 +77,56 @@ Found client requests for **103 of 226** cataloged routes and reachable mounts f
 
 ### Open gaps
 
-The [classifier](../tools/feature_reality.py) checks client requests, command and tool dispatch, control bindings, app mounts and loop defaults. Review the [manifest](feature_reality_manifest.json) when controls change or a behavioral gap closes. Remove the override after verifying the fix.
+The [classifier](../tools/feature_reality.py) checks client requests, command and tool dispatch, control bindings, app mounts and loop defaults. Review the [manifest](feature_reality_manifest.json) when controls change or a behavioral gap closes. Each override requires a registered route or an exact source excerpt. Remove the override after verifying the fix.
 
 | Surface | Affected entries | Evidence and follow-up |
 | --- | --- | --- |
-| API route families | `api/orchestrator`, `v1/delegates`, `v1/harness`, `v1/prs`, `v1/worktrees` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Confirm executor, runner, PR polling and worktree configuration before use. |
-| API route families | `api/hooks` | [guards.rs](../rust/crates/fw-hooks/src/guards.rs) · An overlay write cannot establish hook registration. |
-| API route families | `v1/projects`, `v1/colab`, `v1/updater` | [App.tsx](../desktop/src/App.tsx) · Verify desktop project persistence, native Colab access and rollback parity. |
+| API route families | `api/orchestrator`, `v1/harness` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Confirm the native harness is enabled for prompt execution. |
+| API route families | `v1/delegates` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Confirm a delegate runner is configured. |
+| API route families | `v1/prs` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Confirm PR polling is enabled. |
+| API route families | `v1/worktrees` | [worktrees.rs](../rust/crates/fw-daemon/src/worktrees.rs) · Confirm worktree management is enabled. |
+| API route families | `api/hooks` | [web_host_routes.rs](../rust/crates/fw-daemon/src/web_host_routes.rs) · An overlay write cannot establish hook registration. |
+| API route families | `v1/projects` | [App.tsx](../desktop/src/App.tsx) · Verify desktop projects survive a restart. |
+| API route families | `v1/colab` | [colabControlsApi.ts](../desktop/src/components/colab-controls/colabControlsApi.ts) · Verify native access to the same-origin Colab API. |
+| API route families | `v1/updater` | [UpdatesPanel.tsx](../desktop/src/UpdatesPanel.tsx) · Desktop rollback requires a separate command. |
 | API route families | 20 entries | [http.rs](../rust/crates/fw-daemon/src/http.rs) · Compatibility and duplicate paths. Check consumers before retiring aliases. |
-| API route families | `v1/schedules`, `v1/loops` | [dispatch.rs](../rust/crates/fw-daemon/src/schedules/dispatch.rs) · Distinguish enrollment, recording and actual execution. |
-| API route families | `v1/(root)` | [harness_api.rs](../rust/crates/fw-daemon/src/harness_api.rs) · Verify context policy reaches ordinary prompt execution. |
-| MCP tools | 20 entries | [mod.rs](../rust/crates/fw-mcp/src/tools/mod.rs) · Check channel, queue, lesson and tool configuration before relying on availability. |
-| MCP tools | `delegate_task`, `worktree_create`, `worktree_list`, `worktree_remove`, `schedule_list`, `schedule_delete` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Confirm runner, worktree manager and scheduler enablement. |
+| API route families | `v1/schedules`, `v1/loops` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Distinguish enrollment, recording and actual execution. |
+| MCP tools | `collab_fetch`, `collab_headers`, `collab_post`, `collab_read`, `collab_status`, `roster_status` | [mod.rs](../rust/crates/fw-mcp/src/tools/mod.rs) · Configure a collaboration channel. |
+| MCP tools | 7 entries | [config.rs](../rust/crates/fw-mcp/src/tools/lesson_tools/config.rs) · Check lesson tooling and agent permissions. |
+| MCP tools | `mcp_server_update` | [mod.rs](../rust/crates/fw-mcp/src/tools/mod.rs) · Confirm server management is enabled. |
+| MCP tools | `ci_logs`, `ci_rerun`, `pr_list`, `pr_unwatch`, `pr_watch` | [mod.rs](../rust/crates/fw-mcp/src/tools/mod.rs) · Check PR and CI tool configuration. |
+| MCP tools | `queue_status` | [queue_status.rs](../rust/crates/fw-mcp/src/tools/queue_status.rs) · Configure the queue file. |
+| MCP tools | `delegate_task` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Confirm a delegate runner is configured. |
+| MCP tools | `worktree_create`, `worktree_list`, `worktree_remove` | [worktrees.rs](../rust/crates/fw-daemon/src/worktrees.rs) · Enable worktree management. |
+| MCP tools | `schedule_list`, `schedule_delete` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Enable daemon scheduling. |
 | MCP tools | `thread_launch`, `thread_send`, `schedule_task` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Verify execution with a configured runner after creating records. |
 | CLI commands | `version`, `compact-output`, `update`, `harness` | [lib.rs](../rust/crates/fw-cli/src/lib.rs) · Local utilities and separate release or opt-in harness workflows. |
-| Web tabs | `chats`, `fleet`, `monitor` | [index.html](../web/index.html) · Check delegate fallback, schedule edits and polling while hidden. |
+| Web tabs | `chats` | [index.html](../web/index.html) · Check the error fallback for delegate polling. |
+| Web tabs | `fleet` | [index.html](../web/index.html) · Check schedule edits against registered endpoints. |
+| Web tabs | `monitor` | [index.html](../web/index.html) · Check background polling when the Monitor tab is hidden. |
 | Settings groups | `Providers & Models`, `Experience Level` | [index.html](../web/index.html) · Consolidate duplicate controls after checking both entry points. |
-| Settings groups | `Engine Limits & Refill`, `Pro Routing Rules`, `Subscription Optimization` | [toggles.rs](../rust/crates/fw-daemon/src/toggles.rs) · Verify patch fields and read back limits and routing before reporting success. |
-| Settings groups | `RAG Engine Type` | [modular_choices.rs](../rust/crates/fw-daemon/src/modular_choices.rs) · Align engine IDs and external URL fields, then verify retrieval uses the selection. |
-| Settings groups | `Improvement & 24/7 Autopilot Loops`, `Hook Timers & Custom Scripts` | [service.rs](../rust/crates/fw-daemon/src/schedules/service.rs) · Show enrollment and actual runner state separately from enabled flags. |
-| Settings groups | `T3 Code`, `Quick Connect` | [index.html](../web/index.html) · Check the schedule editor and provider installer against registered endpoints. |
-| Settings groups | `FW Review Process`, `Safety & Hooks` | [guards.rs](../rust/crates/fw-hooks/src/guards.rs) · Verify host registration and enforcement after editing policies. |
+| Settings groups | `Engine Limits & Refill` | [index.html](../web/index.html) · Verify engine fields persist after applying the patch. |
+| Settings groups | `Pro Routing Rules` | [index.html](../web/index.html) · Match the routing field to the daemon patch schema. |
+| Settings groups | `RAG Engine Type` | [index.html](../web/index.html) · Align engine IDs and external URL fields, then verify retrieval uses the selection. |
+| Settings groups | `Improvement & 24/7 Autopilot Loops` | [service.rs](../rust/crates/fw-daemon/src/schedules/service.rs) · Show enrollment and actual runner state separately from enabled flags. |
+| Settings groups | `Hook Timers & Custom Scripts` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Check timer worker enablement separately from script configuration. |
+| Settings groups | `Quick Connect` | [index.html](../web/index.html) · Check the provider installer against registered endpoints. |
+| Settings groups | `Safety & Hooks` | [web_host_routes.rs](../rust/crates/fw-daemon/src/web_host_routes.rs) · Verify host registration and enforcement after editing policies. |
 | Settings groups | `Install / Connect Your Own Core`, `License & Build` | [index.html](../web/index.html) · Distinguish local input checks from remote or license verification. |
-| Settings groups | `Per-Provider Granularity`, `Provider & Compute Blocks`, `Default Text-Gen / Local Model` | [index.html](../web/index.html) · Label browser preferences and verify persistent provider writes separately. |
-| Settings groups | `Pro Operator Envelope`, `Customizability Prompt` | [index.html](../web/index.html) · Surface policy write failures and distinguish locally saved rules. |
-| Desktop views | `Overview`, `Timeline`, `Safety`, `Fleet` | [App.tsx](../desktop/src/App.tsx) · Verify project, provider, license and retrieval edits after restarting the app. |
+| Settings groups | `Per-Provider Granularity` | [index.html](../web/index.html) · Distinguish browser preferences from persistent provider writes. |
+| Settings groups | `Pro Operator Envelope` | [index.html](../web/index.html) · Surface policy write failures. |
+| Settings groups | `Customizability Prompt` | [index.html](../web/index.html) · Distinguish locally saved rules from applied commands. |
+| Desktop views | `Overview` | [App.tsx](../desktop/src/App.tsx) · Check project persistence after a restart. |
+| Desktop views | `Timeline` | [App.tsx](../desktop/src/App.tsx) · Check provider persistence after a restart. |
+| Desktop views | `Safety` | [App.tsx](../desktop/src/App.tsx) · Check license persistence after a restart. |
+| Desktop views | `Fleet` | [DynamicRagSettingsCard.tsx](../desktop/src/components/dynamic-rag/DynamicRagSettingsCard.tsx) · Verify locally saved retrieval settings reach the daemon. |
 | Desktop panels | `ProvidersPacingPanel` | [lib.rs](../desktop/src-tauri/src/lib.rs) · Identify window-only pacing overrides. |
-| Desktop panels | `TimelinePanel`, `UpdatesPanel` | [App.tsx](../desktop/src/App.tsx) · Supply timeline lanes and verify updater action parity. |
-| Desktop views | `Schedules` | [options.rs](../rust/crates/fw-daemon/src/runtime/options.rs) · Requires daemon scheduling to be enabled. |
-| Desktop panels | `ScheduledTasksPanel` | [options.rs](../rust/crates/fw-daemon/src/runtime/options.rs) · Requires daemon scheduling to be enabled. |
+| Desktop panels | `TimelinePanel` | [App.tsx](../desktop/src/App.tsx) · Supply timeline lanes. |
+| Desktop panels | `UpdatesPanel` | [UpdatesPanel.tsx](../desktop/src/UpdatesPanel.tsx) · Verify updater action parity. |
+| Desktop views | `Schedules` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Requires daemon scheduling to be enabled. |
+| Desktop panels | `ScheduledTasksPanel` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Requires daemon scheduling to be enabled. |
 | Desktop panels | `ThemeStudioPanel` | [App.tsx](../desktop/src/App.tsx) · Theme changes are local preferences. |
-| Mobile shells and screens | `cuw.companion` | [AndroidManifest.xml](../android/AndroidManifest.xml) · Standalone link launcher. |
+| Mobile shells and screens | `cuw.companion` | [MainActivity.java](../android/src/cuw/companion/MainActivity.java) · Standalone link launcher. |
 | Mobile shells and screens | `ConsoleScreen` | [daemonClient.ts](../mobile/src/api/daemonClient.ts) · Check prompt execution with the optional executor. |
 
 ## Core Platform & Control Plane

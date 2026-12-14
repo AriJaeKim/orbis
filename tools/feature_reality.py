@@ -177,8 +177,49 @@ def web_tabs(tabs, script, page):
     return {tab: LIVE if bound and aliases.get(tab, tab) in targets else BUILT for tab in tabs}
 
 
+EVENT = r"\s*\??\.\s*(?:addEventListener\s*\(|on(?:click|change|input)\s*=(?!=|>|\s*null\b))"
+LOOKUP = r"""(?:(?:\bgetElementById|(?<![\w$])\$)\s*\(\s*["']|\bquerySelector\s*\(\s*["']#)([\w:-]+)["']\s*\)"""
+CONTROL = r"""<(?:button|input|select|textarea|a)\b[^>]*?\sid\s*=\s*["']([\w:-]+)["']"""
+
+
+def script_controls(script):
+    """Collect listener targets within one script, including local DOM aliases."""
+    bound, scopes = set(), [{}]
+    # Skip quoted examples. Resolve aliases only after declaration and within scope.
+    for match in re.finditer(r"""(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[{}])"""
+                             r"|" + LOOKUP + EVENT + r"|\b(?:const|let|var)\s+([\w$]+)\s*=\s*"
+                             r"(?:(?:[\w$]+\.)?" + LOOKUP + r"(?=\s*[,;)]|\s*$))?"
+                             r"|(?<![\w$.])([\w$]+)" + EVENT, script, re.M):
+        direct, alias, control, target = match.groups()
+        if match[0] == "{":
+            scopes.append({})
+        elif match[0] == "}" and len(scopes) > 1:
+            scopes.pop()
+        elif direct:
+            bound.add(direct)
+        elif alias:
+            scopes[-1][alias] = control
+        elif target:
+            value = next((s[target] for s in reversed(scopes) if target in s), None)
+            if value:
+                bound.add(value)
+    # Follow helpers that bind their first argument, either a control or its ID.
+    for name, param, body in re.findall(r"function\s+(\w+)\s*\(\s*(\w+)\b[^)]*\)\s*\{"
+                                        r"((?:[^{}]|\{[^{}]*\})*)", script):
+        call = rf"\b{name}\s*\(\s*"
+        if re.search(rf"\b{param}" + EVENT, body):
+            bound.update(re.findall(call + r"(?:[\w$]+\.)?" + LOOKUP, script))
+        lookup = rf"(?:\bgetElementById|\$|\bel)\(\s*{param}\s*\)"
+        alias = re.search(r"(\w+)\s*=\s*(?:[\w$]+\.)?" + lookup, body)
+        if re.search(lookup + EVENT, body) or (alias and re.search(rf"\b{alias[1]}" + EVENT, body)):
+            bound.update(re.findall(call + r"""["']([\w:-]+)["']""", script))
+    return bound
+
+
 def settings_status(settings, page, script, endpoints, bindings):
-    """Resolve separately declared controls using explicit event and route anchors."""
+    """Prefer explicit route checks for curated controls. Otherwise look for events."""
+    scripts = [code(script)] if isinstance(script, str) else script
+    bound = set().union(*(script_controls(block) for block in scripts))
     lines = page.splitlines()
     result = {}
     if bindings.keys() - settings.keys():
@@ -187,14 +228,18 @@ def settings_status(settings, page, script, endpoints, bindings):
     for i, label in enumerate(sorted(settings, key=settings.get)):
         start = starts[i] - 1
         end = starts[i + 1] - 1 if i + 1 < len(starts) else len(lines)
-        block = "\n".join(lines[start:end]).split("</script>", 1)[0]
+        block = re.split(r"</?script\b", "\n".join(lines[start:end]), maxsplit=1)[0]
+        block = re.sub(r"<!--.*?-->", "", block, flags=re.S)
         if label in bindings:
             control, event, route = bindings[label]
-            wired = control in block and event in script and route in endpoints
+            wired = control in block and any(event in s for s in scripts) and route in endpoints
         else:
-            # Direct inline event handlers need no curated binding.
-            actions = re.findall(r"""on(?:click|change)=(["'])(.*?)\1""", block.split("<script", 1)[0])
-            wired = any(requests(action) & endpoints for _, action in actions)
+            # Stop at the end of generated markup or a new group/dialog without a catalog label.
+            boundary = r"""['"];\s*\n|\n\s*<div class="(?:setting-group|sheet-backdrop)"|<dialog\b"""
+            block = re.split(boundary, block, maxsplit=1)[0]
+            actions = re.findall(r"""on(?:click|change|input)=(["'])(.*?)\1""", block)
+            wired = bool(bound.intersection(re.findall(CONTROL, block))) or any(
+                requests(action) & endpoints for _, action in actions)
         result[label] = LIVE if wired else BUILT
     return result
 
@@ -284,26 +329,36 @@ def mobile():
 
 
 def apply_gaps(matrix, gaps, registered, bindings=()):
-    seen = set()
-    rows = []
+    changes, evidence, sources = {}, {}, {}
     for gap in gaps:
         surface, status, names = gap["surface"], gap["status"], gap["items"]
         note, path = gap["note"], gap["source"]
         if (status not in (BUILT, PARTIAL, DEAD) or not names or not note.strip()
-                or any(char in note for char in "|\n[]") or Path(path).is_absolute() or ".." in Path(path).parts
+                or any(char in note for char in "|\n\r[]<>`") or Path(path).is_absolute() or ".." in Path(path).parts
                 or not re.fullmatch(r"[\w./-]+", path) or not (ROOT / path).is_file()
                 or not (ROOT / path).resolve().is_relative_to(ROOT)
                 or ("route" in gap and gap["route"] not in registered)):
             raise ValueError(f"Invalid reality gap: {gap}")
+        if path not in sources:
+            sources[path] = atlas.read(ROOT / path)
+        token = gap.get("source_token", gap.get("route"))
+        if not isinstance(token, str) or not token.strip() or token not in sources[path]:
+            raise ValueError(f"Missing or stale reality evidence in {path}: {token!r}")
         for name in names:
-            if name not in matrix.get(surface, {}) or (surface, name) in seen:
+            if name not in matrix.get(surface, {}) or (surface, name) in changes:
                 raise ValueError(f"Stale or duplicate reality override: {surface} / {name}")
-            seen.add((surface, name))
             # Losing a mount or handler must remain visible even for a known gap.
             current = matrix[surface][name]
+            if current == status:
+                raise ValueError(f"No-effect reality override: {surface} / {name}")
             untracked_setting = surface == "Settings groups" and name not in bindings
-            if status == DEAD or current == LIVE or (untracked_setting and current == BUILT):
-                matrix[surface][name] = status
+            applies = status == DEAD or current == LIVE or (untracked_setting and current == BUILT)
+            changes[surface, name] = status if applies else current
+        evidence.setdefault((surface, status, path, note), []).extend(names)
+    for (surface, name), status in changes.items():
+        matrix[surface][name] = status
+    rows = []
+    for (surface, _, path, note), names in evidence.items():
         affected = atlas.codes(n.lstrip("/") for n in names) if len(names) <= 6 else f"{len(names)} entries"
         rows.append([surface, affected, f"[{Path(path).name}](../{path}) · {note}"])
     return rows
@@ -323,7 +378,7 @@ def classify(families, modules, commands, tabs, settings, views, panels):
         if route not in registered:
             raise ValueError(f"Unregistered settings route for {label}: {route}")
     web = set().union(*(web_requests(block) for block in scripts))
-    for _, action in re.findall(r"""on(?:click|change)=(["'])(.*?)\1""", page):
+    for _, action in re.findall(r"""on(?:click|change|input)=(["'])(.*?)\1""", page):
         web.update(requests(action))
     called = web.copy()
     for source in graph.values():
@@ -335,7 +390,7 @@ def classify(families, modules, commands, tabs, settings, views, panels):
         "MCP tools": mcp(modules),
         "CLI commands": cli(commands),
         "Web tabs": web_tabs(tabs, script, page),
-        "Settings groups": settings_status(settings, page, script, registered & web, manifest["bindings"]),
+        "Settings groups": settings_status(settings, page, scripts, registered & web, manifest["bindings"]),
         **desktop(views, panels, graph),
         "Hook modes": hooks(),
         "Curated loops": loops(),
@@ -346,7 +401,13 @@ def classify(families, modules, commands, tabs, settings, views, panels):
     signals = (f"Found client requests for **{len(routes & registered & called)} of {len(routes)}** "
                f"cataloged routes and reachable mounts for **{mounted_count} of {len(panels)}** desktop panels "
                "before applying behavioral overrides.")
+    raw = {surface: items.copy() for surface, items in matrix.items()}
     rows = apply_gaps(matrix, manifest["gaps"], registered, manifest["bindings"])
+    changed = sum(status != raw[surface][name] for surface, items in matrix.items()
+                  for name, status in items.items())
+    total = sum(map(len, matrix.values()))
+    signals += (f" Static checks determine **{total - changed}** entries. "
+                f"Manifest overrides determine **{changed}** entries.")
     return matrix, rows, signals
 
 
@@ -367,7 +428,8 @@ def scorecard(matrix, gaps, signals):
         "These counts describe source wiring. Deployment and runtime behavior require separate checks. "
         "Each surface counts once per inventory. "
         "API families need dispatch and a client request for every literal or prefix. Mixed coverage is partial. "
-        "Dynamic calls can be missed. Built includes local preferences, external hooks and opt-in features. "
+        "A settings group needs a bound control, which can act locally. Dynamic calls can be missed. "
+        "Built includes external hooks and opt-in features. "
         "Legacy includes duplicate controls and aliases that may still serve callers.",
         signals,
         atlas.table(["Surface", *STATUSES, "Total"], counts),
@@ -377,6 +439,7 @@ def scorecard(matrix, gaps, signals):
         "### Open gaps",
         "The [classifier](../tools/feature_reality.py) checks client requests, command and tool dispatch, "
         "control bindings, app mounts and loop defaults. Review the [manifest](feature_reality_manifest.json) "
-        "when controls change or a behavioral gap closes. Remove the override after verifying the fix.",
+        "when controls change or a behavioral gap closes. Each override requires a registered route or "
+        "an exact source excerpt. Remove the override after verifying the fix.",
         atlas.table(["Surface", "Affected entries", "Evidence and follow-up"], gaps),
     ])
