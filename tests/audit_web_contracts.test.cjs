@@ -71,6 +71,7 @@ test("engine Apply only shows Applied after the daemon accepted, and stays dirty
 
 test("Engine blocks invalid disk input and allows a corrected value", async () => {
   const h = engineHarness();
+  await h.hydrate({});
   h.disk.reportValidity = () => Number.isInteger(+h.disk.value) && +h.disk.value >= 5 && +h.disk.value <= 500;
   for (const value of ["3", "25.5", "70000"]) {
     h.disk.edit(value);
@@ -185,7 +186,7 @@ function engineHarness(data = new Map(), reply = jsonRes(200, {ok:true})) {
   return {ap, rs, host, disk, posts, data, state, $, name:() => $("fwxRoutingList").children[0].children[0].children[0],
     render:() => ctx.renderProEnvSettings(),
     poll:() => ctx.renderLiveTailscaleStatus({available:true, self_dns_name:"pc.tail.ts.net."}),
-    hydrate:async toggles => { pending.resolve(jsonRes(200, {toggles})); await flush(); }};
+    hydrate:async (toggles, status = 200) => { pending.resolve(jsonRes(status, {toggles})); await flush(); }};
 }
 
 function serverEngine(disk = 10) {
@@ -193,17 +194,40 @@ function serverEngine(disk = 10) {
     parallel_streams:6, slot_refill:{enabled:true, min_active_streams:3}, limits:{max_open_prs:7}}};
 }
 
-test("a late initial GET cannot roll back a completed disk Apply", async () => {
+test("disk-only Apply waits for saved streams, hosts and phone bridge before posting", async () => {
   const h = engineHarness();
+  const saved = serverEngine();
+  saved.engine_settings.limits = {max_concurrent_agents:8, max_open_prs:7, max_backlog_items:12};
   h.disk.edit("50");
   h.ap.click();
   await flush();
-  assert.equal(h.posts[0].engine_settings.disk_free_gb, 50);
-  await h.hydrate(serverEngine());
+  assert.deepEqual(h.posts, []);
+  assert.equal(h.ap.disabled, true);
+  await h.hydrate(saved);
+  assert.equal(h.ap.disabled, false);
+  h.ap.click();
+  await flush();
+  assert.deepEqual(h.posts, [{engine_settings:{...saved.engine_settings, disk_free_gb:50}}]);
   h.render();
   assert.equal(h.disk.value, "50");
   assert.equal(h.state.proEnv.gates.diskFreeGateGb, 50);
   assert.equal(h.ap.disabled, true);
+});
+
+test("a failed settings load keeps Engine writes blocked and routing-only edits local", async () => {
+  const h = engineHarness();
+  h.disk.edit("50");
+  await h.hydrate(null, 503);
+  assert.equal(h.ap.disabled, true);
+  assert.match(h.$("fwxEngineStatus").textContent, /Could not load/);
+  h.$("fwxEngineApply").dispatchEvent(new Event("click"));
+  await flush();
+  assert.deepEqual(h.posts, []);
+  h.rs.click();
+  h.name().edit("Offline route");
+  h.ap.click();
+  assert.equal(engineHarness(h.data).name().value, "Offline route");
+  assert.deepEqual(h.posts, []);
 });
 
 test("a pending routing edit leaves server hydration intact and Apply local", async () => {
@@ -280,11 +304,11 @@ test("a late GET cannot turn an invalid disk draft into a valid submission", asy
   assert.equal(h.disk.value, "10");
 });
 
-test("a GET during a rejected Apply still supplies the Reset baseline", async () => {
+test("a rejected Apply keeps the hydrated Reset baseline", async () => {
   const reply = Promise.withResolvers(), h = engineHarness(new Map(), reply.promise);
   h.disk.edit("50");
-  h.ap.click();
   await h.hydrate(serverEngine());
+  h.ap.click();
   reply.resolve(jsonRes(400, {error:{code:"invalid_request"}}));
   await flush();
   assert.equal(h.disk.value, "50");
@@ -296,12 +320,12 @@ test("a GET during a rejected Apply still supplies the Reset baseline", async ()
   assert.equal(h.ap.disabled, true);
 });
 
-test("a GET during a successful Apply leaves the submitted revision and newer draft intact", async () => {
+test("a successful Apply after hydration leaves the submitted revision and newer draft intact", async () => {
   const reply = Promise.withResolvers(), h = engineHarness(new Map(), reply.promise);
   h.disk.edit("50");
+  await h.hydrate(serverEngine());
   h.ap.click();
   h.disk.edit("60");
-  await h.hydrate(serverEngine());
   reply.resolve(jsonRes(200, {ok:true}));
   await flush();
   assert.equal(h.disk.value, "60");
@@ -328,6 +352,7 @@ test("a pending finite limit stays paired with its switch through hydration and 
 
 test("Engine rejects oversized UTF-8 host lists without cutting off names", async () => {
   const h = engineHarness();
+  await h.hydrate({});
   const exact = "\u00e9".repeat(120);
   for (const value of [exact + "a", "a".repeat(241)]) {
     h.host.edit(value);
@@ -371,12 +396,12 @@ test("a MagicDNS clear survives blur, polling, Apply and reload, mixed saves nev
   h.poll();
   assert.equal(h.host.value, "");
   h.name().edit("Private route");
+  await h.hydrate({engine_settings:{tailscale_hosts:"old"}});
   h.ap.click();
   await flush();
   assert.equal(h.posts.length, 1);
   assert.equal(h.posts[0].engine_settings.tailscale_hosts, "");
   assert.doesNotMatch(JSON.stringify(h.posts), /Private route|routing_rules/);
-  await h.hydrate({engine_settings:{tailscale_hosts:"old"}});
   h.poll();
   assert.equal(h.host.value, "");
   const reload = engineHarness(h.data);
@@ -412,6 +437,7 @@ test("a rerender preserves a draft, and normalized hosts are clean after Apply",
 test("mixed Apply saves only the submitted revision while newer edits remain pending", async () => {
   const reply = Promise.withResolvers();
   const h = engineHarness(new Map(), reply.promise);
+  await h.hydrate({});
   h.name().edit("At submission");
   h.host.edit("first");
   h.ap.click();
@@ -432,6 +458,7 @@ test("mixed Apply saves only the submitted revision while newer edits remain pen
 test("failed saves keep Safety edits pending", async () => {
   const data = new Map();
   const h = engineHarness(data, jsonRes(400, {error:{code:"invalid_request"}}));
+  await h.hydrate({});
   h.name().edit("Pending");
   h.host.edit("lab");
   h.ap.click();

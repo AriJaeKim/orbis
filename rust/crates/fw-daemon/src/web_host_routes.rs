@@ -11338,12 +11338,18 @@ pub(crate) mod tests {
         assert!(peer_get("/v1/status").starts_with("HTTP/1.1 401"));
         assert!(status(&first).contains(r#""authenticated":true"#));
         assert!(api(&first).starts_with("HTTP/1.1 200"));
-        let logout = send(http_post("/v1/auth/logout", b"", &first));
+        let same = format!("{first}Origin: http://127.0.0.1:7777\r\n");
+        let cross = format!("{first}Origin: http://127.0.0.1:7778\r\n");
+        let mutate = |headers: &str| send(http_post("/api/toggles", br#"{"auto_clear":true}"#, headers));
+        assert!(mutate(&cross).starts_with("HTTP/1.1 403"));
+        assert!(mutate(&same).starts_with("HTTP/1.1 200"));
+        assert!(mutate(&format!("{bearer}{cross}")).starts_with("HTTP/1.1 200"));
+        let logout = send(http_post("/v1/auth/logout", b"", &same));
         assert!(logout.contains(&format!("Set-Cookie: {name}=;")) && logout.contains("Max-Age=0"));
         assert!(api(&first).starts_with("HTTP/1.1 401"));
         let second = login();
         let reset = json!({"recovery_code":codes[0],"new_password":"replacement"}).to_string();
-        let request = || send(http_post("/v1/auth/reset", reset.as_bytes(), "Origin: https://127.0.0.1:7777\r\n"));
+        let request = || send(http_post("/v1/auth/reset", reset.as_bytes(), "X-Forwarded-Proto: https\r\nOrigin: https://127.0.0.1:7777\r\n"));
         let reply = request();
         assert!(reply.contains(&format!("Set-Cookie: {name}=;")) && reply.contains("Max-Age=0"));
         let body: Value = serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
@@ -11403,7 +11409,7 @@ pub(crate) mod tests {
         assert_eq!(cookie_pair, format!("fw_session={token_raw}"));
 
         // 2. Subsequent /api/* requests authenticate with Cookie: fw_session=... (no Authorization header).
-        let cookie_hdr = format!("Cookie: {cookie_pair}\r\n");
+        let cookie_hdr = format!("Cookie: {cookie_pair}\r\nOrigin: http://127.0.0.1:7777\r\n");
         let raw_live = send_loopback_request(&server, &snap, &http_get("/api/live", &cookie_hdr));
         assert!(raw_live.starts_with("HTTP/1.1 200 OK\r\n"), "live={raw_live}");
 

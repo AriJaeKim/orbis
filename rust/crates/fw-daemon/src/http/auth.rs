@@ -98,6 +98,17 @@ struct Recovery {
     new_password: String,
 }
 
+pub(super) fn check_origin(head: &Head<'_>) -> Result<(), Response> {
+    let scheme = if head.secure_cookie { "https" } else { "http" };
+    if let Some((protocol, authority)) = head.origin.and_then(|o| o.split_once("://"))
+        && protocol.eq_ignore_ascii_case(scheme)
+        && head.host.is_some_and(|host| authority.eq_ignore_ascii_case(host))
+    {
+        return Ok(());
+    }
+    Err(error(403, "origin_mismatch"))
+}
+
 pub(super) fn respond(
     raw: &[u8],
     root: Option<&Path>,
@@ -106,15 +117,20 @@ pub(super) fn respond(
     tls: bool,
     environment: RuntimeEnvironment,
 ) -> Response {
-    let head = match parse(raw) {
+    let mut head = match parse(raw) {
         Ok(h) => h,
         Err(e) => return e,
     };
     if let Err(e) = preflight(&head) {
         return e;
     }
-    let mut origin = None;
-    let mut host = None;
+    head.secure_cookie |= tls;
+    if head.method == "POST"
+        && (head.origin.is_some() || credential(head.cookie, environment.session_cookie()).is_some())
+        && let Err(response) = check_origin(&head)
+    {
+        return response;
+    }
     let mut json_type = None;
     for line in raw[..head.body_start].split(|&b| b == b'\n').skip(1) {
         let Ok(line) = std::str::from_utf8(line) else {
@@ -123,15 +139,6 @@ pub(super) fn respond(
         let Some((k, v)) = line.split_once(':') else {
             continue;
         };
-        if k.eq_ignore_ascii_case("host") {
-            host = Some(v.trim());
-        }
-        if head.method == "POST"
-            && k.eq_ignore_ascii_case("origin")
-            && origin.replace(v.trim()).is_some()
-        {
-            return error(403, "origin_mismatch");
-        }
         if k.eq_ignore_ascii_case("content-type")
             && json_type
                 .replace(v.split(';').next().unwrap_or_default().trim())
@@ -140,22 +147,13 @@ pub(super) fn respond(
             return error(400, "duplicate_content_type");
         }
     }
-    if let Some(origin) = origin {
-        let matches = origin.split_once("://").is_some_and(|(scheme, authority)| {
-            (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
-                && host.is_some_and(|h| authority.eq_ignore_ascii_case(h))
-        });
-        if !matches {
-            return error(403, "origin_mismatch");
-        }
-    }
     if head.method == "POST"
         && !(head.path == LOGOUT && head.body.is_empty())
         && !json_type.is_some_and(|v| v.eq_ignore_ascii_case("application/json"))
     {
         return error(400, "expected_json");
     }
-    handle(&head, root, source, now, tls || head.secure_cookie, environment)
+    handle(&head, root, source, now, head.secure_cookie, environment)
         .unwrap_or_else(|_| error(503, "auth_unavailable"))
 }
 fn handle(

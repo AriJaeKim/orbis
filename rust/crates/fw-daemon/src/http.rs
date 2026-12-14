@@ -2678,6 +2678,8 @@ fn loopback_host(host: &str) -> bool {
 pub(crate) struct Head<'a> {
     pub(crate) tls_group: &'static str,
     pub(crate) secure_cookie: bool,
+    pub(crate) host: Option<&'a str>,
+    pub(crate) origin: Option<&'a str>,
     pub(crate) method: &'a str,
     pub(crate) path: &'a str,
     pub(crate) query: Option<&'a str>,
@@ -2728,6 +2730,7 @@ pub(crate) fn parse_head(raw: &[u8]) -> Result<Head<'_>, Response> {
         });
     }
     let mut host = None;
+    let mut origin = None;
     let mut if_none_match = None;
     let mut secure_cookie = false;
     let mut if_modified_since = None;
@@ -2755,6 +2758,9 @@ pub(crate) fn parse_head(raw: &[u8]) -> Result<Head<'_>, Response> {
             if host.replace(value).is_some() {
                 return Err(error(400, "duplicate_host"));
             }
+        } else if name.eq_ignore_ascii_case("origin") {
+            // Repeated Origin fields can never identify a single caller.
+            origin = Some(if origin.is_some() { "" } else { value });
         } else if name.eq_ignore_ascii_case("x-forwarded-proto") {
             secure_cookie |= value.eq_ignore_ascii_case("https");
         } else if name.eq_ignore_ascii_case("if-modified-since") {
@@ -2825,6 +2831,8 @@ pub(crate) fn parse_head(raw: &[u8]) -> Result<Head<'_>, Response> {
     Ok(Head {
         tls_group: "unknown",
         secure_cookie,
+        host,
+        origin,
         method,
         path,
         query,
@@ -3091,6 +3099,14 @@ fn preflight_head<'a>(
             || token.is_some_and(|token| !authorized(head, token, web_host_cookie_auth)))
     {
         return Err(error(401, "unauthorized"));
+    }
+    // Scoped browser bearers also rely on the session cookie. Only the
+    // primary API bearer can authorize a mutation independently of Origin.
+    if web_host_cookie_auth
+        && matches!(head.method, "POST" | "PATCH" | "PUT" | "DELETE")
+        && token.is_some_and(|t| !t.authorizes(head.authorization) && t.authorizes_cookie(head.cookie))
+    {
+        auth::check_origin(head)?;
     }
     if !method_allowed(res, head.method) {
         return Err(error_with_allow(
@@ -6974,7 +6990,10 @@ impl LoopbackServer {
             .or(self.web_host.core_dir.as_deref());
         let source = peer.ip().to_string();
         let seconds = Utc::now().timestamp().max(0) as u64;
-        let parsed = parse_head(&raw);
+        let mut parsed = parse_head(&raw);
+        if let Ok(head) = &mut parsed {
+            head.secure_cookie |= secure;
+        }
         if let Ok(head) = &parsed && auth::is_route(head.path) {
             let length = match auth::preflight(head) {
                 Ok(n) => n,
@@ -8580,6 +8599,83 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_cookie_mutations_require_same_origin() {
+        let root = crate::storage::tests::temp_root("dashboard-origin");
+        let web = WebHostConfig::new().with_web_ui_index_path(root.join("index.html"));
+        let scripts = CustomScriptsStore::new(&root);
+        std::fs::create_dir_all(scripts.default_scripts_dir()).unwrap();
+        let path = scripts.default_scripts_dir().join("inert.py");
+        std::fs::write(&path, "# inert fixture").unwrap();
+        let script = json!({"name":"inert", "path":path, "invocation":"python",
+            "permissions":{"policy":"confirm","enabled":false}})
+        .to_string();
+
+        crate::runtime::coach::tests::fixture(&root, "return {'ran': True}");
+        rusqlite::Connection::open(root.join("lessons.sqlite3")).unwrap()
+            .execute_batch("CREATE TABLE events(id INTEGER PRIMARY KEY, lesson_id, seq, kind, actor, payload, created_at);")
+            .unwrap();
+        let mut live = crate::live_routes::LiveServices::new().with_fw_dir(&root);
+        live.coach = Some(Arc::new(crate::runtime::coach::Runner::new(&root, &root)));
+        let token = bearer();
+        let snap = Snapshot {
+            status: &status(),
+            providers: &providers(),
+        };
+        let send = |raw: Vec<u8>| {
+            route_full(
+                &raw,
+                &snap,
+                RouteServices {
+                    web_host: Some(&web),
+                    custom_scripts: Some(&scripts),
+                    live_services: Some(&live),
+                    ..RouteServices::default()
+                },
+                Some(&token),
+                &T3QuotaConfig::default(),
+                at(NOW),
+            )
+        };
+        let cookie = format!("Cookie: fw_session={TOKEN}\r\n");
+        let same = format!("{cookie}Origin: http://127.0.0.1:7777\r\n");
+        let cross = format!("{cookie}Origin: http://127.0.0.1:7778\r\n");
+        let tick = "/v1/coach/tick";
+        let list = "/v1/custom-scripts";
+        for headers in [
+            &cookie,
+            &cross,
+            &format!("{same}Origin: null\r\n"),
+            &format!("{cookie}Origin: https://127.0.0.1:7777\r\n"),
+        ] {
+            for req in [
+                post(tick, headers, b"{}"),
+                post(list, headers, script.as_bytes()),
+            ] {
+                let denied = send(req);
+                assert_eq!(denied.status, 403);
+                assert_eq!(code(&denied), "origin_mismatch");
+            }
+        }
+        assert!(!root.join("calls").exists());
+        assert_eq!(send(post(tick, &same, b"{}")).status, 200);
+        assert_eq!(send(post(list, &same, script.as_bytes())).status, 201);
+        let item = "/v1/custom-scripts/inert";
+        for req in [
+            post(&format!("{item}/run"), &cross, b"{}"),
+            json_request("PATCH", item, &cross, b"{}"),
+            json_request("PUT", item, &cross, b"{}"),
+            delete_req(item, &cross),
+        ] {
+            let denied = send(req);
+            assert_eq!(denied.status, 403);
+            assert_eq!(code(&denied), "origin_mismatch");
+        }
+        let bearer = auth(&format!("Bearer {TOKEN}"));
+        assert_eq!(send(post(tick, &bearer, b"{}")).status, 200);
+        assert_eq!(send(get(list, &cross)).status, 200);
+    }
+
+    #[test]
     fn dashboard_cookie_authenticates_automation_and_coach_aliases() {
         use crate::hook_timers::{
             HookExecutionResult, HookTimerExecutor, HookTimerRecord, HookTimerService, HookTimerStore,
@@ -8619,7 +8715,7 @@ mod tests {
                 at(NOW),
             )
         };
-        let cookie = format!("Cookie: fw_session={TOKEN}\r\n");
+        let cookie = format!("Cookie: fw_session={TOKEN}\r\nOrigin: http://127.0.0.1:7777\r\n");
         let json = |method, path: &str, payload: Value| {
             send(&json_request(method, path, &cookie, &serde_json::to_vec(&payload).unwrap()))
         };
@@ -12764,7 +12860,9 @@ mod tests {
         assert_ne!(scoped, TOKEN);
         let scoped_header = auth(&format!("Bearer {scoped}"));
         assert!(request("PUT", CONFIG, &scoped_header, &config).starts_with("HTTP/1.1 401"));
-        let browser = format!("{scoped_header}{cookie}");
+        let cross = format!("{scoped_header}{cookie}Origin: http://localhost:7778\r\n");
+        assert!(request("PUT", CONFIG, &cross, &config).starts_with("HTTP/1.1 403"));
+        let browser = format!("{scoped_header}{cookie}Origin: http://localhost\r\n");
         assert!(request("GET", "/api/providers/auth", &browser, b"").starts_with("HTTP/1.1 401"));
         assert!(request("PUT", CONFIG, &browser, &config).starts_with("HTTP/1.1 200"));
         assert!(request("GET", START, &primary, b"").starts_with("HTTP/1.1 405"));
@@ -15977,7 +16075,7 @@ mod tests {
         let index_path = dir.join("index.html");
         std::fs::write(&index_path, "<!doctype html><html><body>OK</body></html>").unwrap();
         let (access, _) = ready_schedules();
-        let cookie_hdr = format!("Cookie: fw_session={TOKEN}\r\n");
+        let cookie_hdr = format!("Cookie: fw_session={TOKEN}\r\nOrigin: http://127.0.0.1:7777\r\n");
 
         // 1. With web_host_cookie_auth enabled, Cookie: fw_session=... works across /api/fw-schedules*.
         let server = LoopbackServer::bind(0, Some(bearer()))
@@ -16049,7 +16147,7 @@ mod tests {
         let design_docs = crate::design_docs::DesignDocStore::new(&dir);
         let feature_requests =
             std::sync::Arc::new(crate::feature_requests::FeatureRequestStore::new(&dir));
-        let cookie_hdr = format!("Cookie: fw_session={TOKEN}\r\n");
+        let cookie_hdr = format!("Cookie: fw_session={TOKEN}\r\nOrigin: http://127.0.0.1:7777\r\n");
 
         let server = LoopbackServer::bind(0, Some(bearer()))
             .unwrap()

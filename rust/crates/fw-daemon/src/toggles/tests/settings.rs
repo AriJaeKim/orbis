@@ -51,6 +51,34 @@ fn dashboard_engine_apply_round_trips_and_rejects_form_data() {
 }
 
 #[test]
+fn engine_numeric_limits_match_dashboard_ceiling() {
+    let mut body = json!({"engine_settings":{
+        "disk_free_gb":null, "tailscale_enabled":true, "tailscale_hosts":"",
+        "phone_https_bridge":false, "parallel_streams":100_000,
+        "slot_refill":{"enabled":true,"min_active_streams":100_000},
+        "limits":{"max_concurrent_agents":100_000,"max_open_prs":100_000,"max_backlog_items":100_000}
+    }});
+    let validate = |body: &Value| {
+        serde_json::from_value::<TogglePatch>(body.clone())
+            .unwrap()
+            .validate()
+    };
+    validate(&body).unwrap();
+    for path in [
+        "/parallel_streams",
+        "/slot_refill/min_active_streams",
+        "/limits/max_concurrent_agents",
+        "/limits/max_open_prs",
+        "/limits/max_backlog_items",
+    ] {
+        let field = format!("/engine_settings{path}");
+        *body.pointer_mut(&field).unwrap() = json!(100_001);
+        assert!(validate(&body).is_err(), "{path}");
+        *body.pointer_mut(&field).unwrap() = json!(100_000);
+    }
+}
+
+#[test]
 fn pace_goal_round_trip_and_bounds() {
     let mut body = json!({"pace_goal":{"selected":0,"profiles":[
         {"name":"Optimal","strategy":"optimal","weight":75,"budget_usd":0}

@@ -142,7 +142,15 @@ pub struct EngineLimits {
 
 impl EngineSettings {
     fn validate(&self) -> Result<(), ToggleError> {
-        if self.disk_free_gb.is_some_and(|gb| !(5..=500).contains(&gb))
+        let counts = [
+            self.parallel_streams,
+            Some(self.slot_refill.min_active_streams),
+            self.limits.max_concurrent_agents,
+            self.limits.max_open_prs,
+            self.limits.max_backlog_items,
+        ];
+        if counts.into_iter().flatten().any(|n| n.get() > 100_000)
+            || self.disk_free_gb.is_some_and(|gb| !(5..=500).contains(&gb))
             || self.tailscale_hosts.len() > 240
             || self.tailscale_hosts.chars().any(char::is_control)
             || self.tailscale_hosts.split(',').any(|host| {

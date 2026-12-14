@@ -46840,7 +46840,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     if (!serverTogglesPromise) {
       serverTogglesPromise = fetch("/api/toggles", { cache: "no-store" })
         .then((res) => (res.ok ? res.json() : null))
-        .then((body) => (body && typeof body === "object" ? (body.toggles && typeof body.toggles === "object" ? body.toggles : body) : null))
+        .then(body => body && typeof body === "object" && "toggles" in body ? body.toggles : body)
+        .then(t => t && typeof t === "object" && !Array.isArray(t) ? t : null)
         .catch(() => null);
     }
     return serverTogglesPromise;
@@ -48491,13 +48492,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     writeRulesHidden();
     renderRules();
     applyEngineState(store.get(CFG.engineKey));
-    serverToggles().then(async t => {
-      const engine = window.fwUx5Engine;
-      if (!t || engine?.saved || (engine?.saving && (await engine.saving).ok)) return;
-      const es = t.engine_settings;
+    window.fwUxW2.engineReady = serverToggles().then(t => {
+      if (!t) return false;
+      const engine = window.fwUx5Engine, es = t.engine_settings;
       if (es && typeof es === "object") window.fwEngineEnv.restore(es, engine?.accept);
       applyEngineState({limits: es?.limits || t.limits, parallel_streams: es?.parallel_streams, slot_refill: es?.slot_refill}, engine?.accept);
-      engine?.hydrated();
+      return true;
     });
   }
 
@@ -49059,12 +49059,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const controls = new Map(Array.from(document.querySelectorAll(SEL), el => ["#" + el.id, el]));
     const snapshot = () => Object.fromEntries(Array.from(controls, ([key, el]) => [key, valueOf(el)]));
     const routeKey = "#fwxRoutingJson", hostKey = "#settingsTailscaleHostsInput";
-    let baseline = snapshot(), applying = false, resetting = false;
+    let baseline = snapshot(), applying = false, resetting = false, hydrated = null;
+    Promise.resolve(window.fwUxW2?.engineReady).catch(() => false).then(ok => { hydrated = !!ok; refresh(); });
     window.fwUx5Engine = {
       prefillHost(value) { baseline[hostKey] = value; },
       hostDirty: () => controls.get(hostKey)?.value !== baseline[hostKey],
-      get saving() { return applying; },
-      hydrated() { refresh(statusEl.dataset.tone === "bad" ? statusEl.textContent : "", "bad"); },
       // Keep drafts, but make Reset target the server value. A limit and its Unlimited switch form one preference.
       accept(values) {
         let clean = true;
@@ -49078,9 +49077,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     };
     const dirtyKeys = () => Array.from(controls.keys()).filter(k => valueOf(controls.get(k)) !== baseline[k]);
     function refresh(note, tone) {
-      const dirty = dirtyKeys();
+      const dirty = dirtyKeys(), waiting = !hydrated && dirty.some(k => k !== routeKey);
       bar.dataset.dirty = dirty.length ? "1" : "0";
-      applyBtn.disabled = resetBtn.disabled = !!applying || !dirty.length;
+      resetBtn.disabled = !!applying || !dirty.length;
+      applyBtn.disabled = resetBtn.disabled || waiting;
+      if (waiting) note = hydrated === false ? "Could not load settings. Reload before applying." : "Loading saved settings...";
       if (note) { statusEl.textContent = note; statusEl.dataset.tone = tone || ""; }
       else { statusEl.dataset.tone = ""; statusEl.textContent = dirty.length ? (dirty.length + " unsaved change" + (dirty.length === 1 ? "" : "s")) : "No pending changes"; }
       try { document.dispatchEvent(new CustomEvent("fw:engine-dirty", { detail: { dirty: dirty.length, text: statusEl.textContent, tone: statusEl.dataset.tone || "" } })); } catch (err) { /* ignore */ }
@@ -49098,7 +49099,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         baseline[routeKey] = controls.get(routeKey).value;
         return refresh("Routing rules saved on this device", "ok");
       }
-      if ($("settingsDiskGateInput")?.reportValidity?.() === false) return;
+      if (!hydrated || $("settingsDiskGateInput")?.reportValidity?.() === false) return;
       const now = snapshot(), w2 = window.fwUxW2.collectEngine();
       const payload = { engine_settings: {
         disk_free_gb: now["#settingsDiskGateInput"] ? Number(now["#settingsDiskGateInput"]) : null,
@@ -49113,7 +49114,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const r = await applying;
       applying = false;
       if (!r.ok) { refresh("✗ Not applied: daemon rejected the change (" + r.error + "). Changes are still unsaved.", "bad"); toast("Engine settings not applied: " + r.error); return; }
-      window.fwUx5Engine.saved = true;
       store.set(KEYS.engine, payload.engine_settings);
       const current = snapshot(), changed = Object.keys(now).filter(k => current[k] !== now[k]);
       const saved = window.fwUxW2.onApplied(r, w2);
@@ -50464,7 +50464,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       bar.style.display = d.dirty ? "" : "none";
       st.textContent = d.text || "No pending changes";
       st.dataset.tone = d.tone || "";
-      rs.disabled = !d.dirty; ap.disabled = !d.dirty;
+      rs.disabled = !d.dirty; ap.disabled = !d.dirty || $("fwxEngineApply").disabled;
       if (!d.dirty && d.tone === "ok") {
         [bar, $("fwxEngineBar")].forEach((b) => { if (b) b.dataset.w4Flash = "1"; });
         clearTimeout(initSafety.t);

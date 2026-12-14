@@ -90,6 +90,8 @@ fn http_rag_policy_route_reads_validates_and_persists_fail_closed() {
     let make_head = |method: &'static str, body: &'static [u8]| Head {
         tls_group: "unknown",
         secure_cookie: false,
+        host: None,
+        origin: None,
         method,
         path: DYNAMIC_RAG_POLICY_PATH,
         query: None,
