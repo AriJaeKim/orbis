@@ -118,6 +118,16 @@ pub trait RagBackend: Send + Sync {
     fn contents(&self, force_refresh: bool) -> RagContentsReport;
     fn probe(&self, terms: &[String]) -> RagProbeReport;
 
+    fn probe_project(&self, terms: &[String], project: &str, include_docs: bool) -> RagProbeReport {
+        let mut report = if include_docs {
+            self.probe(terms)
+        } else {
+            self.probe_symbols_only(terms)
+        };
+        report.hits.retain(|hit| hit.source == project);
+        report
+    }
+
     /// Query indexed text without a stats refresh, provider call, or index write.
     fn search_local(&self, _terms: &[String], _project_id: Option<&str>, _limit: usize)
         -> Option<Vec<RawRagProbeHit>>
@@ -370,7 +380,12 @@ impl LocalRagBackend {
         Some((path, docs_path))
     }
 
-    fn probe_with_docs(&self, terms: &[String], include_docs: bool) -> RagProbeReport {
+    fn probe_with_docs(
+        &self,
+        terms: &[String],
+        include_docs: bool,
+        project: Option<&str>,
+    ) -> RagProbeReport {
         let started = Instant::now();
         let bounded_terms: Vec<String> = terms
             .iter()
@@ -388,9 +403,18 @@ impl LocalRagBackend {
         let Some((path, docs_path)) = self.search_paths(include_docs) else {
             return RagProbeReport::unavailable(terms.to_vec());
         };
-        let Some(raw_hits) =
-            prober.query_terms(path, docs_path.as_deref(), &bounded_terms, RAG_PROBE_TOP_K)
-        else {
+        let raw = match project {
+            Some(id) => crate::rag_sqlite::query_scoped_terms(
+                path,
+                docs_path.as_deref(),
+                &bounded_terms,
+                RAG_PROBE_TOP_K,
+                Some(id),
+                false,
+            ),
+            None => prober.query_terms(path, docs_path.as_deref(), &bounded_terms, RAG_PROBE_TOP_K),
+        };
+        let Some(raw_hits) = raw else {
             return RagProbeReport::unavailable(terms.to_vec());
         };
 
@@ -492,6 +516,10 @@ impl LocalRagBackend {
 }
 
 impl RagBackend for LocalRagBackend {
+    fn probe_project(&self, terms: &[String], project: &str, include_docs: bool) -> RagProbeReport {
+        self.probe_with_docs(terms, include_docs, Some(project))
+    }
+
     fn search_local(&self, terms: &[String], project_id: Option<&str>, limit: usize)
         -> Option<Vec<RawRagProbeHit>>
     {
@@ -570,11 +598,11 @@ impl RagBackend for LocalRagBackend {
     }
 
     fn probe(&self, terms: &[String]) -> RagProbeReport {
-        self.probe_with_docs(terms, true)
+        self.probe_with_docs(terms, true, None)
     }
 
     fn probe_symbols_only(&self, terms: &[String]) -> RagProbeReport {
-        self.probe_with_docs(terms, false)
+        self.probe_with_docs(terms, false, None)
     }
 }
 

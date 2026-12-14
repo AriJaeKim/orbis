@@ -7,7 +7,7 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | Surface | Count |
 | --- | --- |
 | Workspace crates | 6 |
-| API route families | 79 |
+| API route families | 78 |
 | Route literals and prefixes | 227 |
 | MCP tools | 49 |
 | CLI commands | 12 |
@@ -15,7 +15,7 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | Settings groups | 53 |
 | Desktop views | 8 |
 | Desktop panels | 31 |
-| Test suites (files) | 292 |
+| Test suites (files) | 296 |
 
 Workspace · `fw-cli`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
 
@@ -25,30 +25,30 @@ Route families follow the architecture map. Each namespace groups single-segment
 
 These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. API families need dispatch and a client request for every literal or prefix. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Built includes external hooks and opt-in features. Legacy includes duplicate controls and aliases that may still serve callers.
 
-Found client requests for **100 of 227** cataloged routes and reachable mounts for **7 of 31** desktop panels before applying behavioral overrides. Static checks determine **178** entries. Manifest overrides determine **89** entries.
+Found client requests for **102 of 227** cataloged routes and reachable mounts for **7 of 31** desktop panels before applying behavioral overrides. Static checks determine **182** entries. Manifest overrides determine **84** entries.
 
 | Surface | Live & Wired | Built / Unwired | Partially Wired / Drifted | Dead / Legacy | Total |
 | --- | --- | --- | --- | --- | --- |
-| API route families | 17 | 25 | 17 | 20 | 79 |
+| API route families | 18 | 25 | 16 | 19 | 78 |
 | MCP tools | 20 | 26 | 3 | 0 | 49 |
 | CLI commands | 8 | 4 | 0 | 0 | 12 |
 | Web tabs | 3 | 0 | 2 | 0 | 5 |
 | Settings groups | 39 | 0 | 12 | 2 | 53 |
-| Desktop views | 3 | 1 | 4 | 0 | 8 |
-| Desktop panels | 4 | 24 | 3 | 0 | 31 |
+| Desktop views | 5 | 1 | 2 | 0 | 8 |
+| Desktop panels | 5 | 24 | 2 | 0 | 31 |
 | Hook modes | 0 | 10 | 0 | 0 | 10 |
 | Curated loops | 0 | 11 | 3 | 0 | 14 |
 | Mobile shells and screens | 4 | 1 | 1 | 0 | 6 |
-| **Total** | 98 | 102 | 45 | 22 | 267 |
+| **Total** | 102 | 102 | 41 | 21 | 266 |
 
 <details><summary>Per-surface status matrix (API families omit the leading slash)</summary>
 
 | Surface | Status | Entries |
 | --- | --- | --- |
-| API route families | Live & Wired | `api/adhoc`, `api/coach`, `api/export`, `api/fleet`, `api/import`, `api/regression`, `api/tailscale`, `v1/dashboard`, `v1/delegation`, `v1/devices`, `v1/events`, `v1/license`, `v1/mcp`, `v1/packs`, `v1/preview`, `v1/secrets`, `v1/threads` |
-| API route families | Built / Unwired | `api/backlog`, `api/fw-schedules`, `api/orchestrator`, `v1/adhoc`, `v1/auth`, `v1/coach`, `v1/custom-scripts`, `v1/cutover`, `v1/delegates`, `v1/diagnostics`, `v1/dispatch`, `v1/experiments`, `v1/feature-requests`, `v1/file-policy`, `v1/harness`, `v1/hook-timers`, `v1/integrations`, `v1/memory-files`, `v1/models`, `v1/prs`, `v1/reviews`, `v1/standalone`, `v1/telemetry`, `v1/wake`, `v1/worktrees` |
-| API route families | Partially Wired / Drifted | `api/(root)`, `api/auto`, `api/hooks`, `api/local-llm`, `api/prompt`, `api/providers`, `api/rag`, `api/workspace`, `v1/(root)`, `v1/colab`, `v1/loops`, `v1/projects`, `v1/providers`, `v1/rag`, `v1/schedules`, `v1/updater`, `v1/workspace` |
-| API route families | Dead / Legacy | `api/colab`, `api/feature-requests`, `api/file-policy`, `api/loops`, `api/memory-files`, `api/models`, `api/projects`, `api/schedules`, `api/standalone`, `api/threads`, `v1/auto`, `v1/backlog`, `v1/export`, `v1/fleet`, `v1/import`, `v1/prompt`, `v1/regression`, `v1/scripts`, `v1/t3`, `v1/tailscale` |
+| API route families | Live & Wired | `api/adhoc`, `api/coach`, `api/export`, `api/fleet`, `api/import`, `api/regression`, `api/tailscale`, `v1/dashboard`, `v1/delegation`, `v1/devices`, `v1/events`, `v1/license`, `v1/mcp`, `v1/packs`, `v1/preview`, `v1/projects`, `v1/secrets`, `v1/threads` |
+| API route families | Built / Unwired | `api/fw-schedules`, `api/orchestrator`, `v1/adhoc`, `v1/auth`, `v1/backlog`, `v1/coach`, `v1/custom-scripts`, `v1/cutover`, `v1/delegates`, `v1/diagnostics`, `v1/dispatch`, `v1/experiments`, `v1/feature-requests`, `v1/file-policy`, `v1/harness`, `v1/hook-timers`, `v1/integrations`, `v1/memory-files`, `v1/models`, `v1/prs`, `v1/reviews`, `v1/standalone`, `v1/telemetry`, `v1/wake`, `v1/worktrees` |
+| API route families | Partially Wired / Drifted | `api/(root)`, `api/auto`, `api/hooks`, `api/local-llm`, `api/prompt`, `api/providers`, `api/rag`, `api/workspace`, `v1/(root)`, `v1/colab`, `v1/loops`, `v1/providers`, `v1/rag`, `v1/schedules`, `v1/updater`, `v1/workspace` |
+| API route families | Dead / Legacy | `api/colab`, `api/feature-requests`, `api/file-policy`, `api/loops`, `api/memory-files`, `api/models`, `api/projects`, `api/schedules`, `api/standalone`, `api/threads`, `v1/auto`, `v1/export`, `v1/fleet`, `v1/import`, `v1/prompt`, `v1/regression`, `v1/scripts`, `v1/t3`, `v1/tailscale` |
 | MCP tools | Live & Wired | `device_action`, `device_list`, `device_screenshot`, `orchestrator_capabilities`, `pace_status`, `preview_open`, `preview_screenshot`, `preview_status`, `rag_search`, `request_secret`, `task_cancel`, `task_list`, `task_status`, `team_gate`, `thread_interrupt`, `thread_list`, `thread_organize`, `thread_read`, `usage_history`, `usage_status` |
 | MCP tools | Built / Unwired | `ci_logs`, `ci_rerun`, `collab_fetch`, `collab_headers`, `collab_post`, `collab_read`, `collab_status`, `delegate_task`, `lesson_get`, `lesson_list`, `lesson_match`, `lesson_propose`, `lesson_search`, `lesson_status`, `lesson_verify`, `mcp_server_update`, `pr_list`, `pr_unwatch`, `pr_watch`, `queue_status`, `roster_status`, `schedule_delete`, `schedule_list`, `worktree_create`, `worktree_list`, `worktree_remove` |
 | MCP tools | Partially Wired / Drifted | `schedule_task`, `thread_launch`, `thread_send` |
@@ -59,12 +59,12 @@ Found client requests for **100 of 227** cataloged routes and reachable mounts f
 | Settings groups | Live & Wired | `App & Connection`, `Auto Mode Policy & Routing Matrix`, `Auto Task Delegation`, `Backgrounds & Local Wallpaper`, `Built-in SVG Avatars (Zero External URLs)`, `Custom Color Pickers`, `Custom Harnesses`, `Default Text-Gen / Local Model`, `Diagnostics & Reset`, `Drawer Swipes`, `Experience Presets`, `FW Review Process`, `File Visibility & Access`, `Font Size`, `Guide & Help`, `Import & Export`, `Interface Style`, `Live Background & Wallpaper`, `Live Subsystem JSON Inspector`, `Main Console`, `Menu Size`, `Model + Effort Routing`, `Orbis Display & Nodes`, `Orbis Ring Order`, `Overview Blocks`, `Phone Settings`, `Polymath Packs`, `Provider & Compute Blocks`, `Quick Jump & Live Commands`, `Reply defaults`, `Reset Layout (Per Page)`, `Saved Themes`, `Subscription Optimization`, `T3 Code`, `Theme Presets`, `Theme studio`, `Universal Providers (+ Add Any Provider)`, `User Cores`, `Vibe a Theme` |
 | Settings groups | Partially Wired / Drifted | `Customizability Prompt`, `Engine Limits & Refill`, `Hook Timers & Custom Scripts`, `Improvement & 24/7 Autopilot Loops`, `Install / Connect Your Own Core`, `License & Build`, `Per-Provider Granularity`, `Pro Operator Envelope`, `Pro Routing Rules`, `Quick Connect`, `RAG Engine Type`, `Safety & Hooks` |
 | Settings groups | Dead / Legacy | `Experience Level`, `Providers & Models` |
-| Desktop views | Live & Wired | `Flowchart`, `Orbit`, `Panels` |
+| Desktop views | Live & Wired | `Flowchart`, `Orbit`, `Overview`, `Panels`, `Timeline` |
 | Desktop views | Built / Unwired | `Schedules` |
-| Desktop views | Partially Wired / Drifted | `Fleet`, `Overview`, `Safety`, `Timeline` |
-| Desktop panels | Live & Wired | `FleetGraphPanel`, `LicenseDiagnosticsPanel`, `ScheduledTasksPanel`, `ThemeStudioPanel` |
+| Desktop views | Partially Wired / Drifted | `Fleet`, `Safety` |
+| Desktop panels | Live & Wired | `FleetGraphPanel`, `LicenseDiagnosticsPanel`, `ProvidersPacingPanel`, `ScheduledTasksPanel`, `ThemeStudioPanel` |
 | Desktop panels | Built / Unwired | `AgentBrainPanel`, `ApprovalInboxPanel`, `ByokByoSubPanel`, `CommercialOpsPanel`, `ConnectorsPanel`, `ContextWindowPanel`, `HardwareResourceGatesPanel`, `LiveChatComposerPanel`, `OrbitConstellationPanel`, `PreToolSettingsPanel`, `ProPowerPanel`, `ProRoutingPanel`, `ProSafetyHooksPanel`, `ProjectVisualizerPanel`, `ProviderConnectPanel`, `ProviderPacingAndInstallPanel`, `QueueBookmarksPanel`, `RagDirectoryPanel`, `RagVisualizerPanel`, `RefillHookPanel`, `RuleBuilderPanel`, `TeamCloudCollaborationPanel`, `VisualizerPanel`, `XrealGlassesHudPanel` |
-| Desktop panels | Partially Wired / Drifted | `ProvidersPacingPanel`, `TimelinePanel`, `UpdatesPanel` |
+| Desktop panels | Partially Wired / Drifted | `TimelinePanel`, `UpdatesPanel` |
 | Hook modes | Built / Unwired | `auto_refill`, `dispatch_gate_hook`, `guard_commands`, `guard_paths`, `guard_protected_branches`, `handoff_snapshot`, `lesson_prompt_inject`, `rag_inject`, `usage_hook`, `usage_statusline` |
 | Curated loops | Built / Unwired | `competitor_parity`, `design_cohesiveness_auditor`, `docs_links_hygiene`, `model-capability-calibration`, `morning_review_digest`, `online_research`, `oss_privacy_security`, `rag_quality`, `smart_glasses_perf`, `ui_design_guide`, `worktree_cleanup` |
 | Curated loops | Partially Wired / Drifted | `daemon_meter_health`, `disk_grants_guard`, `dispatch_queue_tick` |
@@ -85,9 +85,8 @@ The [classifier](../tools/feature_reality.py) checks client requests, command an
 | API route families | `v1/prs` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Confirm PR polling is enabled. |
 | API route families | `v1/worktrees` | [worktrees.rs](../rust/crates/fw-daemon/src/worktrees.rs) · Confirm worktree management is enabled. |
 | API route families | `api/hooks` | [web_host_routes.rs](../rust/crates/fw-daemon/src/web_host_routes.rs) · An overlay write cannot establish hook registration. |
-| API route families | `v1/projects` | [App.tsx](../desktop/src/App.tsx) · Verify desktop projects survive a restart. |
 | API route families | `v1/updater` | [UpdatesPanel.tsx](../desktop/src/UpdatesPanel.tsx) · Desktop rollback requires a separate command. |
-| API route families | 20 entries | [http.rs](../rust/crates/fw-daemon/src/http.rs) · Compatibility and duplicate paths. Check consumers before retiring aliases. |
+| API route families | 19 entries | [http.rs](../rust/crates/fw-daemon/src/http.rs) · Compatibility and duplicate paths. Check consumers before retiring aliases. |
 | API route families | `v1/schedules`, `v1/loops` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Distinguish enrollment, recording and actual execution. |
 | MCP tools | `collab_fetch`, `collab_headers`, `collab_post`, `collab_read`, `collab_status`, `roster_status` | [mod.rs](../rust/crates/fw-mcp/src/tools/mod.rs) · Configure a collaboration channel. |
 | MCP tools | 7 entries | [config.rs](../rust/crates/fw-mcp/src/tools/lesson_tools/config.rs) · Check lesson tooling and agent permissions. |
@@ -114,11 +113,8 @@ The [classifier](../tools/feature_reality.py) checks client requests, command an
 | Settings groups | `Per-Provider Granularity` | [index.html](../web/index.html) · Distinguish browser preferences from persistent provider writes. |
 | Settings groups | `Pro Operator Envelope` | [index.html](../web/index.html) · Surface policy write failures. |
 | Settings groups | `Customizability Prompt` | [index.html](../web/index.html) · Distinguish locally saved rules from applied commands. |
-| Desktop views | `Overview` | [App.tsx](../desktop/src/App.tsx) · Check project persistence after a restart. |
-| Desktop views | `Timeline` | [App.tsx](../desktop/src/App.tsx) · Check provider persistence after a restart. |
 | Desktop views | `Safety` | [App.tsx](../desktop/src/App.tsx) · Check license persistence after a restart. |
 | Desktop views | `Fleet` | [DynamicRagSettingsCard.tsx](../desktop/src/components/dynamic-rag/DynamicRagSettingsCard.tsx) · Verify locally saved retrieval settings reach the daemon. |
-| Desktop panels | `ProvidersPacingPanel` | [lib.rs](../desktop/src-tauri/src/lib.rs) · Identify window-only pacing overrides. |
 | Desktop panels | `TimelinePanel` | [App.tsx](../desktop/src/App.tsx) · Supply timeline lanes. |
 | Desktop panels | `UpdatesPanel` | [UpdatesPanel.tsx](../desktop/src/UpdatesPanel.tsx) · Verify updater action parity. |
 | Desktop views | `Schedules` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Requires daemon scheduling to be enabled. |
@@ -132,7 +128,7 @@ The [classifier](../tools/feature_reality.py) checks client requests, command an
 | Attachments & transcription | `/api/attachments`, `/api/transcribe`, `/v1/attachments`, `/v1/transcribe` |
 | Authentication & sessions | `/v1/auth/login`, `/v1/auth/logout`, `/v1/auth/reset`, `/v1/auth/status`, `/v1/devices`, `/v1/devices/` |
 | Diagnostics & health | `/api/status`, `/v1/diagnostics/export`, `/v1/health`, `/v1/ready`, `/v1/status`, `/v1/telemetry/resources` |
-| Feature requests & backlog | `/api/backlog`, `/api/backlog/`, `/api/feature-requests`, `/api/feature-requests/`, `/v1/backlog`, `/v1/backlog/`, `/v1/feature-requests`, `/v1/feature-requests/` |
+| Feature requests & backlog | `/api/backlog`, `/api/feature-requests`, `/api/feature-requests/`, `/v1/backlog`, `/v1/backlog/`, `/v1/backlog/status-summary`, `/v1/feature-requests`, `/v1/feature-requests/` |
 | Fleet & dashboard | `/api/fleet/peers`, `/api/live`, `/v1/dashboard`, `/v1/dashboard/snapshot`, `/v1/fleet/peers`, `/v1/live` |
 | Import & export | `/api/export/configs-md`, `/api/export/info`, `/api/import/service`, `/v1/export/configs-md`, `/v1/export/info`, `/v1/import/service` |
 | Licensing | `/v1/license`, `/v1/license/import` |
@@ -230,9 +226,9 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 | Suite | Files | Discovery |
 | --- | --- | --- |
 | Python | 47 | `tests/test_*.py` |
-| Web & shell scripts | 52 | `tests/**/*.test.*` |
+| Web & shell scripts | 54 | `tests/**/*.test.*` |
 | Rust integration | 44 | `rust/crates/*/tests/*.rs` |
-| Desktop | 140 | `desktop/src/**/*.test.*` |
+| Desktop | 142 | `desktop/src/**/*.test.*` |
 | Mobile | 1 | `mobile/tests/*.test.*` |
 | Android Java | 7 | `android/*/test/**/*Test.java` |
 | Android JS | 1 | `android/*/test/*.test.js` |

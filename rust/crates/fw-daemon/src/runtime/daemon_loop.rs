@@ -488,6 +488,27 @@ where
         Some(s) if s.is_object() => s,
         _ => empty_status(),
     };
+    let http = http.map(Arc::new);
+    // Publish immutable snapshots to HTTP workers. Start accepting before
+    // even the first provider poll, which may block on external tools.
+    let mut dispatch = if let Some(server) = &http {
+        let verifier = verify_backend.or_else(|| {
+            worktrees
+                .as_ref()
+                .map(|service| service.clone() as Arc<dyn crate::worktrees::VerifyBackend>)
+        });
+        Some(server.start_dispatch(
+            &Snapshot {
+                status: &status,
+                providers: &options.providers,
+            },
+            sessions.clone(),
+            worktrees,
+            verifier,
+        )?)
+    } else {
+        None
+    };
     let mut poll = start_poll();
     let mut telemetry = crate::telemetry_sqlite::Store::from_env(dir);
     if !options.shared_state && !options.slot_refill {
@@ -530,6 +551,9 @@ where
                     !status["error"].is_null(),
                 );
             }
+            if let Some(dispatch) = &dispatch {
+                dispatch.publish(&status);
+            }
             if let Some(server) = &http {
                 server
                     .event_bus()
@@ -568,27 +592,14 @@ where
             // interval, and only while at least one PR is watched.
             watcher.spawn_tick_if_due(crate::pr_watch::DEFAULT_TICK_INTERVAL);
         }
-        if let Some(server) = &http {
-            let verifier: Option<Arc<dyn crate::worktrees::VerifyBackend>> =
-                verify_backend.clone().or_else(|| {
-                    worktrees
-                        .as_ref()
-                        .map(|service| service.clone() as Arc<dyn crate::worktrees::VerifyBackend>)
-                });
-            server.serve_one_with_verifier(
-                &Snapshot {
-                    status: &status,
-                    providers: &options.providers,
-                },
-                sessions.as_deref(),
-                worktrees.as_deref(),
-                verifier,
-            )?;
+        if let Some(dispatch) = &mut dispatch {
+            dispatch.check()?;
         }
         thread::sleep(
             Duration::from_millis(20).min(next.saturating_duration_since(Instant::now())),
         );
     }
+    drop(dispatch);
     if let Some(worker) = colab_keepwarm.as_mut() {
         worker.shutdown();
     }

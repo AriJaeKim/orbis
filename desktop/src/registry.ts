@@ -131,5 +131,8 @@ export function sanitizeView(v: unknown): ProvidersPacingView {
   if (!isObject(v) || !Array.isArray(v.pacing)) throw SCHEMA_MISMATCH;
   const registry = sanitizeRegistry(v.registry);
   const pacing = registry.ok ? v.pacing.map((row) => pacingRow(row, registry)) : [];
-  return { registry, pacing, overrides_persisted: v.overrides_persisted === true };
+  return {
+    registry, pacing, overrides_persisted: v.overrides_persisted === true,
+    ...(v.effective_verified === false ? { effective_verified: false } : {}),
+  };
 }

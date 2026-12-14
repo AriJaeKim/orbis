@@ -12,6 +12,12 @@ pub trait ScheduleDispatcher: Send + Sync {
     }
     fn dispatch(&self, run: &DueScheduleRun) -> Result<String, String>;
 
+    /// `false` for dispatchers that only record the occurrence and launch nothing.
+    /// Status payloads use this so recording never reads as execution.
+    fn executes(&self) -> bool {
+        true
+    }
+
     fn quota_windows(&self, _now_ms: i64) -> ScheduleQuotaWindows {
         ScheduleQuotaWindows::default()
     }
@@ -23,6 +29,10 @@ impl<T: ScheduleDispatcher + ?Sized> ScheduleDispatcher for Arc<T> {
     }
     fn dispatch(&self, run: &DueScheduleRun) -> Result<String, String> {
         (**self).dispatch(run)
+    }
+
+    fn executes(&self) -> bool {
+        (**self).executes()
     }
 
     fn quota_windows(&self, now_ms: i64) -> ScheduleQuotaWindows {
@@ -39,6 +49,10 @@ pub struct RecordOnlyDispatcher;
 impl ScheduleDispatcher for RecordOnlyDispatcher {
     fn dispatch(&self, _run: &DueScheduleRun) -> Result<String, String> {
         Ok(SCHEDULE_OUTCOME_RECORDED.to_owned())
+    }
+
+    fn executes(&self) -> bool {
+        false
     }
 }
 

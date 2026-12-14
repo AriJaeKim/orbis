@@ -2,7 +2,7 @@
 
 import { api } from "./api";
 import type { LoadState } from "./App";
-import { BURN_LABEL, UNKNOWN, errorText, pct } from "./format";
+import { BURN_LABEL, UNKNOWN, pct, saveErrorText } from "./format";
 import { PACING_MODES } from "./registry";
 import type {
   MeterRow,
@@ -35,10 +35,10 @@ export const PACING_LABEL: Record<PacingMode, string> = {
 };
 
 export const PACING_HINT: Record<PacingMode, string> = {
-  normal: "Preview: follow even pace for the week (not yet applied to dispatch).",
-  catch_up: "Preview: spend faster until usage is back on pace (not yet applied to dispatch).",
-  burn: "Preview: ignore over-pace holds under the hard cap (not yet applied to dispatch).",
-  hold: "Preview: hold new work on this provider (not yet applied to dispatch).",
+  normal: "Follow even pace for the week.",
+  catch_up: "Spend faster until usage is back on pace.",
+  burn: "Ignore over-pace holds under the hard cap.",
+  hold: "Hold new work on this provider.",
 };
 
 export const REGISTRY_AUTH_LABEL: Record<RegistryAuthMode, string> = {
@@ -111,7 +111,7 @@ export async function changePacing(
     const data = await api.setPacingMode(providerId, mode);
     return { state: { data, offline: null, error: null, errorCode: null }, actionError: null };
   } catch (e) {
-    return { state: prev, actionError: errorText(e) };
+    return { state: prev, actionError: saveErrorText(e) };
   }
 }
 

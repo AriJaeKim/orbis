@@ -133,11 +133,8 @@ pub(crate) fn visible_path(path: &Path, policy: &FilePolicy) -> bool {
     evaluate(path, policy).allowed
 }
 
-// Previously indexed results can have relative or redacted paths. Under a
-// restriction these cannot prove membership in an allowed directory.
-pub(crate) fn visible_hit(path: &str, policy: &FilePolicy) -> bool {
-    visible_path(Path::new(path), policy)
-}
+mod disclosure;
+pub(crate) use disclosure::{Disclosure, MAX_REPOS, index_visible};
 
 pub(crate) fn evaluate(path: &Path, p: &FilePolicy) -> FileAccessDecision {
     let deny = |reason, rule: Option<&String>| FileAccessDecision {
@@ -404,7 +401,7 @@ mod tests {
             evaluate(&file, &p).reason,
             "mode:specific (no allowed folders)"
         );
-        assert!(!visible_hit("unknown", &p));
+        assert!(!visible_path(Path::new("unknown"), &p));
         p.allowed_roots.push(file.display().to_string());
         assert!(visible_path(&file, &p));
         assert!(!visible_path(&root, &p));

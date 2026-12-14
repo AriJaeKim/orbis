@@ -1,0 +1,247 @@
+use super::*;
+
+fn is_allowed_colab_profile(profile: &str) -> bool {
+    COLAB_PROFILE_SPECS
+        .iter()
+        .any(|spec| spec.profile_name == profile)
+}
+
+fn is_allowed_python_program(program: &str) -> bool {
+    if program.is_empty()
+        || program
+            .bytes()
+            .any(|b| b == 0 || b == b'\r' || b == b'\n' || b.is_ascii_control())
+    {
+        return false;
+    }
+    let lower = program.to_ascii_lowercase();
+    if lower.ends_with(".cmd") || lower.ends_with(".bat") || lower.ends_with(".ps1") {
+        return false;
+    }
+    let is_python_name = |name: &str| {
+        let n = name.to_ascii_lowercase();
+        let base = n.strip_suffix(".exe").unwrap_or(&n);
+        base == "python"
+            || base == "python3"
+            || base
+                .strip_prefix("python3.")
+                .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let path = Path::new(program);
+    if !program.contains('/') && !program.contains('\\') {
+        return is_python_name(program);
+    }
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return false;
+    }
+    let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    is_python_name(file_name) && verify_file_no_reparse(path).is_ok()
+}
+
+pub(super) fn validate_colab_command_spec(spec: &ColabCommandSpec) -> Result<(), ColabError> {
+    if !is_allowed_python_program(&spec.program) {
+        return Err(ColabError::InvalidRequest(
+            "disallowed colab python executable".into(),
+        ));
+    }
+    if !is_allowed_colab_profile(spec.profile) {
+        return Err(ColabError::InvalidRequest(
+            "disallowed colab profile".into(),
+        ));
+    }
+    if spec.args.len() != 7
+        || spec.args[0] != "-I"
+        || spec.args[1] != "-X"
+        || spec.args[2] != "utf8"
+        || spec.args[4] != spec.action.as_str()
+        || spec.args[5] != "--profile"
+        || spec.args[6] != spec.profile
+    {
+        return Err(ColabError::InvalidRequest(
+            "disallowed colab command arguments".into(),
+        ));
+    }
+    let script_path = Path::new(&spec.args[3]);
+    if spec.args[3].is_empty()
+        || spec.args[3]
+            .bytes()
+            .any(|b| b == 0 || b == b'\r' || b == b'\n')
+        || script_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        || script_path.file_name().and_then(|s| s.to_str()) != Some("qwen4_colab_warm_server.py")
+    {
+        return Err(ColabError::InvalidRequest(
+            "disallowed colab runner script".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Default OS process runner executing `python -I -X utf8 <fw_dir>/tools/qwen4_colab_warm_server.py`
+/// with strict allowlisting, no shell interpolation, bounded output capture, and `CREATE_NO_WINDOW`
+/// on Windows.
+#[derive(Clone, Debug, Default)]
+pub struct StdColabProcessRunner;
+
+fn drain_bounded_pipe<R: Read + Send + 'static>(
+    mut pipe: R,
+    limit: usize,
+) -> thread::JoinHandle<String> {
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = (&mut pipe).take(limit as u64).read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    })
+}
+
+impl ColabProcessRunner for StdColabProcessRunner {
+    fn run(&self, spec: &ColabCommandSpec) -> Result<ColabCommandOutput, ColabError> {
+        validate_colab_command_spec(spec)?;
+        let script_path = Path::new(&spec.args[3]);
+        verify_file_no_reparse(script_path).map_err(|_| {
+            ColabError::Unavailable("colab warm-server script unavailable or redirected".into())
+        })?;
+
+        let mut cmd = Command::new(&spec.program);
+        cmd.args(&spec.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| ColabError::Unavailable(format!("failed to spawn colab runner: {e}")))?;
+        let stdout_handle = child
+            .stdout
+            .take()
+            .map(|p| drain_bounded_pipe(p, COLAB_OUTPUT_CAPTURE_LIMIT));
+        let stderr_handle = child
+            .stderr
+            .take()
+            .map(|p| drain_bounded_pipe(p, COLAB_OUTPUT_CAPTURE_LIMIT));
+
+        let deadline = Instant::now() + COLAB_PROCESS_TIMEOUT;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        if let Some(h) = stdout_handle {
+                            let _ = h.join();
+                        }
+                        if let Some(h) = stderr_handle {
+                            let _ = h.join();
+                        }
+                        return Err(ColabError::Unavailable("colab runner timed out".into()));
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(ColabError::Internal(format!(
+                        "failed to poll colab runner: {e}"
+                    )));
+                }
+            }
+        };
+
+        let stdout = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+
+        if !status.success() {
+            let code = status
+                .code()
+                .map_or_else(|| "signal".to_owned(), |c| c.to_string());
+            return Err(ColabError::Unavailable(runner_failure_message(
+                spec, &code, &stdout, &stderr,
+            )));
+        }
+
+        Ok(ColabCommandOutput {
+            exit_code: status.code(),
+            stdout,
+            stderr,
+        })
+    }
+}
+
+/// Longest runner-reported reason kept in a failure message, so the log hint survives
+/// `MAX_COLAB_ERROR_DETAIL_CHARS` truncation.
+const MAX_COLAB_RUNNER_REASON_CHARS: usize = 120;
+
+/// The runner's own failure reason: the last stdout JSON object's `error`, or its non-ready
+/// `status` and `reason`; else the last stderr line naming an `...Error:`.
+fn runner_failure_reason(stdout: &str, stderr: &str) -> Option<String> {
+    let from_json = |line: &str| -> Option<String> {
+        let value = serde_json::from_str::<Value>(line).ok()?;
+        let obj = value.as_object()?;
+        let text = |key: &str| {
+            obj.get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+        };
+        if let Some(err) = text("error") {
+            return Some(err.to_owned());
+        }
+        let status = text("status").filter(|s| !s.eq_ignore_ascii_case("ready"))?;
+        Some(text("reason").map_or_else(
+            || format!("runtime {status}"),
+            |reason| format!("runtime {status}: {reason}"),
+        ))
+    };
+    let reason = stdout
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|line| line.starts_with('{'))
+        .find_map(from_json)
+        .or_else(|| {
+            stderr
+                .lines()
+                .rev()
+                .map(str::trim)
+                .find(|line| line.contains("Error:"))
+                .map(str::to_owned)
+        })?;
+    let clean = sanitize_colab_error_detail(&reason)?;
+    Some(clean.chars().take(MAX_COLAB_RUNNER_REASON_CHARS).collect())
+}
+
+/// Actionable `last_error` for a non-zero runner exit: action, exit code, the runner's own
+/// reason when it gave one, and the profile log that holds the full trace.
+pub(in crate::colab_routes) fn runner_failure_message(
+    spec: &ColabCommandSpec,
+    code: &str,
+    stdout: &str,
+    stderr: &str,
+) -> String {
+    let action = spec.action.as_str();
+    let dir = COLAB_PROFILE_SPECS
+        .iter()
+        .find(|p| p.profile_name == spec.profile)
+        .map_or("qwen4-*-colab-*-warm", |p| p.dir_name);
+    match runner_failure_reason(stdout, stderr) {
+        Some(reason) => format!(
+            "colab {action} failed (exit {code}): {reason}; see ~/.fleet-watch/{dir}/last-error.txt"
+        ),
+        None => {
+            format!("colab {action} failed (exit {code}); see ~/.fleet-watch/{dir}/last-error.txt")
+        }
+    }
+}

@@ -735,6 +735,13 @@ pub struct LoopCatalogEntry {
     /// `true` only when the user explicitly opted this loop in via `loops-config.json`
     /// (`enabled: true`). Only opted-in loops are dispatched by the native scheduler.
     pub opted_in: bool,
+    /// `true` only when this loop will really be dispatched: enabled, opted in and
+    /// the daemon scheduler executes work. `enabled` alone is a stored preference.
+    pub effective_active: bool,
+    /// Why `effective_active` is `false` (`disabled`, `not_opted_in` or the
+    /// scheduler mode such as `record_only`); `None` when active.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inactive_reason: Option<String>,
     pub cadence: String,
     pub default_cadence: String,
     pub provider: String,
@@ -758,6 +765,33 @@ pub struct ResolvedLoopCatalog {
     pub groups: LoopCatalogGroups,
     pub loops: Vec<LoopCatalogEntry>,
     pub updated_at_ms: i64,
+}
+
+impl LoopCatalogEntry {
+    /// Downgrade `effective_active` when the scheduler cannot launch work.
+    fn apply_scheduler(&mut self, scheduler: &crate::schedules::SchedulerStatus) {
+        if self.effective_active && !scheduler.executes {
+            self.effective_active = false;
+            self.inactive_reason = Some(format!("scheduler_{}", scheduler.mode.as_str()));
+        }
+    }
+}
+
+impl ResolvedLoopCatalog {
+    /// Make every entry report whether this daemon will really run it.
+    pub fn apply_scheduler(&mut self, scheduler: &crate::schedules::SchedulerStatus) {
+        let LoopCatalogGroups {
+            improvement,
+            autopilot,
+        } = &mut self.groups;
+        for entry in improvement
+            .iter_mut()
+            .chain(autopilot.iter_mut())
+            .chain(self.loops.iter_mut())
+        {
+            entry.apply_scheduler(scheduler);
+        }
+    }
 }
 
 /// Request payload accepted by `POST /v1/loops/toggle`.
@@ -1110,6 +1144,12 @@ fn resolve_entry(spec: &LoopCatalogSpec, config: &LoopsConfig) -> LoopCatalogEnt
         enabled,
         default_enabled: spec.default_enabled,
         opted_in,
+        effective_active: enabled && opted_in,
+        inactive_reason: match (enabled, opted_in) {
+            (true, true) => None,
+            (true, false) => Some("not_opted_in".to_owned()),
+            (false, _) => Some("disabled".to_owned()),
+        },
         cadence: cadence.to_owned(),
         default_cadence: spec.default_cadence.to_owned(),
         provider: provider.to_owned(),
@@ -1260,10 +1300,20 @@ pub(crate) fn respond_rag_engine(
     }
 }
 
+fn scheduler_status(
+    schedules: Option<&crate::schedules::ScheduleAccess>,
+) -> crate::schedules::SchedulerStatus {
+    schedules.map_or_else(
+        crate::schedules::SchedulerStatus::unavailable,
+        crate::schedules::ScheduleAccess::scheduler_status,
+    )
+}
+
 /// Handle `GET` / `HEAD /v1/loops/catalog` (and `/api/loops/catalog`) after auth preflight.
 pub(crate) fn respond_loops_catalog(
     head: &Head<'_>,
     store: Option<&ModularChoicesStore>,
+    schedules: Option<&crate::schedules::ScheduleAccess>,
 ) -> Response {
     if !matches!(head.method, "GET" | "HEAD") {
         return error_with_allow(405, "method_not_allowed", Some("GET, HEAD"));
@@ -1276,16 +1326,21 @@ pub(crate) fn respond_loops_catalog(
         return error(503, "endpoint_unavailable");
     };
     match store.resolved_catalog(category) {
-        Ok(resolved) => json_response(
-            200,
-            &json!({
-                "schema_version": SCHEMA_VERSION,
-                "groups": resolved.groups,
-                "calibration": crate::calibration::status(store.state_dir(), Utc::now()),
-                "loops": resolved.loops,
-                "updated_at_ms": resolved.updated_at_ms,
-            }),
-        ),
+        Ok(mut resolved) => {
+            let scheduler = scheduler_status(schedules);
+            resolved.apply_scheduler(&scheduler);
+            json_response(
+                200,
+                &json!({
+                    "schema_version": SCHEMA_VERSION,
+                    "groups": resolved.groups,
+                    "calibration": crate::calibration::status(store.state_dir(), Utc::now()),
+                    "loops": resolved.loops,
+                    "scheduler": scheduler,
+                    "updated_at_ms": resolved.updated_at_ms,
+                }),
+            )
+        }
         Err(err) => map_error(err),
     }
 }
@@ -1294,6 +1349,7 @@ pub(crate) fn respond_loops_catalog(
 pub(crate) fn respond_loops_toggle(
     head: &Head<'_>,
     store: Option<&ModularChoicesStore>,
+    schedules: Option<&crate::schedules::ScheduleAccess>,
     now: DateTime<Utc>,
 ) -> Response {
     if head.method != "POST" {
@@ -1310,16 +1366,22 @@ pub(crate) fn respond_loops_toggle(
         Err(resp) => return resp,
     };
     match store.toggle_loop(&req, now.timestamp_millis()) {
-        Ok((entry, resolved)) => json_response(
-            200,
-            &json!({
-                "schema_version": SCHEMA_VERSION,
-                "ok": true,
-                "loop": entry,
-                "groups": resolved.groups,
-                "updated_at_ms": resolved.updated_at_ms,
-            }),
-        ),
+        Ok((mut entry, mut resolved)) => {
+            let scheduler = scheduler_status(schedules);
+            entry.apply_scheduler(&scheduler);
+            resolved.apply_scheduler(&scheduler);
+            json_response(
+                200,
+                &json!({
+                    "schema_version": SCHEMA_VERSION,
+                    "ok": true,
+                    "loop": entry,
+                    "groups": resolved.groups,
+                    "scheduler": scheduler,
+                    "updated_at_ms": resolved.updated_at_ms,
+                }),
+            )
+        }
         Err(err) => map_error(err),
     }
 }

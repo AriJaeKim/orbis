@@ -158,9 +158,6 @@ pub(crate) fn respond_rag_contents(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let Ok(policy) = crate::file_policy::load(policy_dir) else {
-        return error(403, "file_policy_blocked");
-    };
     let mut report = match live.and_then(|s| s.rag.as_ref()) {
         Some(rag) => rag.contents(refresh),
         None => RagContentsReport::unavailable(),
@@ -168,16 +165,23 @@ pub(crate) fn respond_rag_contents(
     if report.available {
         populate_vector_stats(&mut report, live.and_then(|s| s.fw_dir.as_deref()));
     }
-    if crate::file_policy::active(&policy) {
+    let db = live
+        .and_then(|s| s.rag.as_deref())
+        .and_then(|b| b.symbol_rebuild_path());
+    let Some(policy) = crate::file_policy::Disclosure::current(policy_dir, db) else {
+        return error(403, "file_policy_blocked");
+    };
+    let before = report.files.len();
+    report.files.retain(|file| {
+        file["path"]
+            .as_str()
+            .is_some_and(|path| policy.allows(file["source"].as_str().unwrap_or_default(), path))
+    });
+    if policy.restricted() || before != report.files.len() {
         // Aggregate labels and the index name can contain hidden paths.
         report.index_path = None;
         report.sources.clear();
         report.collections.clear();
-        report.files.retain(|file| {
-            file["path"]
-                .as_str()
-                .is_some_and(|path| crate::file_policy::visible_hit(path, &policy))
-        });
     }
     json_response(200, &json!(report))
 }
@@ -199,17 +203,20 @@ pub(crate) fn respond_rag_probe(
     if terms.is_empty() {
         return json_response(200, &json!(RagProbeReport::unavailable(terms)));
     }
-    let Ok(policy) = crate::file_policy::load(policy_dir) else {
-        return error(403, "file_policy_blocked");
-    };
     let mut report = match live.and_then(|s| s.rag.as_ref()) {
         Some(rag) => rag.probe(&terms),
         None => RagProbeReport::unavailable(terms),
     };
+    let db = live
+        .and_then(|s| s.rag.as_deref())
+        .and_then(|b| b.symbol_rebuild_path());
+    let Some(policy) = crate::file_policy::Disclosure::current(policy_dir, db) else {
+        return error(403, "file_policy_blocked");
+    };
     let count = report.hits.len();
     report
         .hits
-        .retain(|hit| crate::file_policy::visible_hit(&hit.path, &policy));
+        .retain(|hit| policy.allows(&hit.source, &hit.path));
     if count != report.hits.len() {
         report.topk_tokens_est = None;
         report.full_file_tokens_est = None;
