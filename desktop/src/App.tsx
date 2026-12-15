@@ -1298,10 +1298,10 @@ export function App(
                   nowUnixSecs={Math.floor(now / 1000)}
                   onImport={(fields, raw) => {
                     setImportedLicense(importedLicenseSnapshot(fields));
-                    importAndReloadLicense(raw).then((license) => {
-                      setImportedLicense(null);
-                      setLivePanels((prev) => ({ ...prev, license }));
-                    }, () => undefined); // refused or unreachable: keep showing it as unverified
+                    // Settled either way: the pending preview goes, and the card shows a refusal or disconnection.
+                    return importAndReloadLicense(raw)
+                      .then((license) => setLivePanels((prev) => ({ ...prev, license })))
+                      .finally(() => setImportedLicense(null));
                   }}
                 />
                 <Suspense fallback={null}>

@@ -12,7 +12,8 @@ import {
 } from "./browserDaemonTransport";
 import type { DaemonLiveView } from "./daemonApi";
 import {
-  parseExpiry, type LicenseFields, type LicenseSnapshot, type LicenseVerification,
+  LICENSE_CUSTOMER_HIDDEN, parseExpiry, redactLicenseFields, type LicenseFields, type LicenseSnapshot,
+  type LicenseVerification,
 } from "./components/license/licenseModel";
 import type { OrbisDependencyNode, OrbisFlowSnapshot } from "./components/orbis-flowchart/orbisFlowchartState";
 import type { TokenEconomicsCardProps } from "./components/token-economics/TokenEconomicsCard";
@@ -110,7 +111,11 @@ const DAEMON_LICENSE_VERIFICATIONS: ReadonlySet<string> = new Set<LicenseVerific
 /// Schema of the signed license document the daemon verified.
 const DAEMON_LICENSE_SCHEMA = 1;
 /// The daemon never returns the customer name; the card shows this instead.
-export const DAEMON_LICENSE_CUSTOMER_HIDDEN = "Not shown";
+export const DAEMON_LICENSE_CUSTOMER_HIDDEN = LICENSE_CUSTOMER_HIDDEN;
+/// Thrown by `importAndReloadLicense` when the daemon's import reply does not confirm a stored, signed license.
+export const LICENSE_IMPORT_REFUSED: ShellError = {
+  code: "license_import_refused", message: "The daemon did not confirm the license import.",
+};
 /// Keys of the daemon's `/v1/status` object that the Orbis flowchart reads; anything else is dropped.
 const ORBIS_STATUS_KEYS = [
   "generated_at", "backlog", "services", "providers", "open_prs", "gate_queue", "team_gate", "merged_recent", "merged",
@@ -120,12 +125,18 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
 /// Daemon license reply → the card's snapshot. Fail-closed: an unknown status or reply is "no license"
-/// (Perpetual Fallback), and fields are shown only when the signed edition, seats and expiry are all readable.
+/// (Perpetual Fallback). The whole reply must be coherent or it is refused the same way: `valid` is `true`
+/// exactly when `status` is "valid", `perpetual_fallback` is a boolean, a valid or expired license carries a
+/// readable signed edition, seat count and expiry, and an invalid one carries none of them.
 export function licenseFromDaemon(reply: unknown): LicenseSnapshot | null {
   if (!isRecord(reply) || typeof reply.status !== "string" || !DAEMON_LICENSE_VERIFICATIONS.has(reply.status)) return null;
+  if (reply.valid !== (reply.status === "valid") || typeof reply.perpetual_fallback !== "boolean") return null;
   const { edition, seats, expiry } = reply;
   const expiryUnixSecs = typeof expiry === "string" ? parseExpiry(expiry) : null;
-  const readable = typeof edition === "string" && Number.isSafeInteger(seats) && expiryUnixSecs !== null;
+  const readable = typeof edition === "string" && edition.trim() !== "" && Number.isSafeInteger(seats)
+    && (seats as number) >= 1 && expiryUnixSecs !== null;
+  const blank = edition == null && seats == null && expiry == null;
+  if (reply.status === "invalid" ? !blank : !readable) return null;
   return {
     verification: reply.status as LicenseVerification,
     fields: readable
@@ -159,9 +170,9 @@ export interface ReleasePanelsInput extends LiveReleasePanels {
 }
 
 /// A pasted license has passed only the local screen, not the Rust verifier: it stays "unverified",
-/// so the card can never show Commercial Active from an import alone.
+/// so the card can never show Commercial Active from an import alone. Its customer is never kept.
 export function importedLicenseSnapshot(fields: LicenseFields): LicenseSnapshot {
-  return { fields, verification: "unverified" };
+  return { fields: redactLicenseFields(fields), verification: "unverified" };
 }
 
 /// Load the release panels the host left out of `given`. Each call settles on its own, and a failed one reads
@@ -184,8 +195,10 @@ export function keepSamePanels(prev: LiveReleasePanels, next: LiveReleasePanels)
 }
 
 /// Persist a pasted license through the daemon, then re-read what the daemon now holds. Rejects when the
-/// daemon refuses the file or cannot be reached, so the caller keeps showing it as unverified.
+/// daemon refuses the file or cannot be reached, and with `LICENSE_IMPORT_REFUSED` when its reply does not
+/// confirm the import: a stored signed license answers with a coherent "valid" or "expired" license view.
 export async function importAndReloadLicense(licenseJson: string): Promise<LicenseSnapshot | null> {
-  await api.importLicense(licenseJson);
+  const imported = licenseFromDaemon(await api.importLicense(licenseJson));
+  if (imported === null || imported.verification === "invalid") throw LICENSE_IMPORT_REFUSED;
   return licenseFromDaemon(await api.daemonLicense());
 }

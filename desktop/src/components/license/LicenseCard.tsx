@@ -1,10 +1,12 @@
 // Perpetual license & edition status card. Shows the edition state from the Rust verifier and offers an
 // offline `license.json` paste/import screen. No outcome here ever disables a local feature.
-import { useId, useState, type FormEvent } from "react";
+import { useId, useRef, useState, type FormEvent } from "react";
 import "./license.css";
 import {
   deriveLicenseState,
   formatExpiry,
+  importFailureResult,
+  redactLicenseFields,
   screenLicenseText,
   type LicenseFields,
   type LicenseImportResult,
@@ -15,24 +17,36 @@ export interface LicenseCardProps {
   /// The installed license as the Rust verifier reported it; `null` when none is installed.
   snapshot: LicenseSnapshot | null;
   nowUnixSecs: number;
-  /// Receives a screened (still unverified) license; the caller hands it to the Rust verifier.
-  onImport?: (fields: LicenseFields, licenseText: string) => void;
+  /// Receives a screened (still unverified) license, customer already redacted; the caller hands it to the Rust
+  /// verifier. A returned promise settles the import: resolved clears the pending note, rejected shows the failure.
+  onImport?: (fields: LicenseFields, licenseText: string) => void | Promise<unknown>;
 }
 
 export function LicenseCard({ snapshot, nowUnixSecs, onImport }: LicenseCardProps) {
   const titleId = useId();
   const state = deriveLicenseState(snapshot, nowUnixSecs);
   const fields = snapshot?.fields ?? null;
+  const verified = snapshot?.verification === "valid" || snapshot?.verification === "expired";
   const [draft, setDraft] = useState("");
   const [result, setResult] = useState<LicenseImportResult | null>(null);
+  const attempt = useRef(0);
 
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    const screened = screenLicenseText(draft);
+    const checked = screenLicenseText(draft);
+    // The customer (name or e-mail) is dropped before the screened file is kept, shown or handed on.
+    const screened = checked.ok ? { ...checked, fields: redactLicenseFields(checked.fields) } : checked;
+    const id = ++attempt.current;
     setResult(screened);
-    if (screened.ok) {
-      onImport?.(screened.fields, draft);
-      setDraft("");
+    if (!screened.ok) return;
+    const pending = onImport?.(screened.fields, draft);
+    setDraft("");
+    if (pending instanceof Promise) {
+      // Only the latest submit may settle the note; an older import's answer is stale.
+      const settle = (next: LicenseImportResult | null) => {
+        if (attempt.current === id) setResult(next);
+      };
+      pending.then(() => settle(null), (error: unknown) => settle(importFailureResult(error)));
     }
   };
 
@@ -49,7 +63,12 @@ export function LicenseCard({ snapshot, nowUnixSecs, onImport }: LicenseCardProp
         <li>Local features: available</li>
         <li>Updates: {state.updatesIncluded ? "included" : "not included"}</li>
       </ul>
-      {fields && <LicenseFieldList fields={fields} label={snapshot?.verification === "valid" || snapshot?.verification === "expired" ? "Installed license" : "Unverified license"} />}
+      {fields && (
+        <LicenseFieldList
+          fields={verified ? fields : redactLicenseFields(fields)}
+          label={verified ? "Installed license" : "Unverified license"}
+        />
+      )}
       <LicenseImportPanel
         draft={draft}
         result={result}
@@ -120,7 +139,7 @@ export function LicenseImportPanel({ draft, result, onDraftChange, onSubmit }: L
       {result?.ok && (
         <div id={feedbackId} role="status" className="license-screened">
           <p>License file looks well-formed. Signature check pending — shown as Unverified until it passes.</p>
-          <LicenseFieldList fields={result.fields} label="Screened license" />
+          <LicenseFieldList fields={redactLicenseFields(result.fields)} label="Screened license" />
         </div>
       )}
     </form>
