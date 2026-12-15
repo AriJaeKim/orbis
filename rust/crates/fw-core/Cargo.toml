@@ -6,8 +6,16 @@ license.workspace = true
 publish.workspace = true
 
 [[bench]]
+name = "scrub_export"
+harness = false
+test = true # Run Criterion smoke mode during cargo test.
+
+[[bench]]
 name = "redact_home"
 harness = false
+
+[dev-dependencies]
+criterion.workspace = true
 
 [features]
 default = ["signing"]

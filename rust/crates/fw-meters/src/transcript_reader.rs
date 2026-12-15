@@ -39,6 +39,11 @@ use crate::ledger::{
     ReaderSnapshot, line_error, strip_bom,
 };
 
+mod guards;
+use guards::GuardWindows;
+#[cfg(test)]
+use guards::{TAIL_BUFFER_MAX_BYTES, TAIL_HASH_WINDOW_BYTES};
+
 /// On-disk format version. Bump it, and the file name, whenever the layout or
 /// the meaning of cached projection state changes.
 pub const SCAN_CACHE_VERSION: u32 = 1;
@@ -56,17 +61,6 @@ pub const MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_CACHED_FILES: usize = 4096;
 
 const SHA256_HEX_LEN: usize = 64;
-
-/// Newest consumed bytes hashed into the tail guard.
-const TAIL_HASH_WINDOW_BYTES: usize = GUARD_BYTES as usize;
-
-/// Logical tail buffer cap. Short records append until the next one would
-/// pass this cap, then one compaction keeps the newest hash window. That
-/// replaces a window-sized shift per record with one per window of input.
-const TAIL_BUFFER_MAX_BYTES: usize = 2 * TAIL_HASH_WINDOW_BYTES;
-
-// A record shorter than the window must fit after compaction, below the cap.
-const _: () = assert!(TAIL_BUFFER_MAX_BYTES >= 2 * TAIL_HASH_WINDOW_BYTES - 1);
 
 /// Result of one incremental scan.
 #[derive(Debug, PartialEq)]
@@ -396,43 +390,6 @@ impl ScanCache {
 struct CacheDocumentRef<'a> {
     version: u32,
     files: &'a [&'a CachedFile],
-}
-
-/// The guard windows over the bytes consumed so far: the first and the most
-/// recent [`GUARD_BYTES`] bytes. Built only from verified or consumed bytes, so
-/// a concurrent rewrite can never pair new guards with stale state.
-///
-/// `tail` may hold up to [`TAIL_BUFFER_MAX_BYTES`]; only [`Self::tail_window`]
-/// is hashed.
-#[derive(Default)]
-struct GuardWindows {
-    prefix: Vec<u8>,
-    tail: Vec<u8>,
-}
-
-impl GuardWindows {
-    fn push(&mut self, bytes: &[u8]) {
-        let room = TAIL_HASH_WINDOW_BYTES.saturating_sub(self.prefix.len());
-        self.prefix
-            .extend_from_slice(&bytes[..room.min(bytes.len())]);
-        if bytes.len() >= TAIL_HASH_WINDOW_BYTES {
-            // A large record replaces the whole tail with its own last window.
-            self.tail.clear();
-            self.tail
-                .extend_from_slice(&bytes[bytes.len() - TAIL_HASH_WINDOW_BYTES..]);
-            return;
-        }
-        if self.tail.len() + bytes.len() > TAIL_BUFFER_MAX_BYTES {
-            let excess = self.tail.len().saturating_sub(TAIL_HASH_WINDOW_BYTES);
-            self.tail.drain(..excess);
-        }
-        self.tail.extend_from_slice(bytes);
-    }
-
-    /// The newest [`TAIL_HASH_WINDOW_BYTES`] consumed bytes, or all of them.
-    fn tail_window(&self) -> &[u8] {
-        &self.tail[self.tail.len().saturating_sub(TAIL_HASH_WINDOW_BYTES)..]
-    }
 }
 
 /// Returns the restored reader, guard windows, and offset when `cached` can be

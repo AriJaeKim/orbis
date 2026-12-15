@@ -18,7 +18,12 @@ libc.workspace = true
 
 [dev-dependencies]
 serde_json = { workspace = true, features = ["arbitrary_precision"] }
-criterion = { version = "=0.5.1", default-features = false } # Same pin as fw-daemon's hot_paths bench.
+criterion.workspace = true
+
+[[bench]]
+name = "transcript_tail"
+harness = false
+test = true # Run Criterion smoke mode during cargo test.
 
 [[bench]]
 name = "transcript_reader"
