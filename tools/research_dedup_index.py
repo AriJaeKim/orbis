@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections import Counter
 from difflib import SequenceMatcher
+from dataclasses import replace
 from typing import Iterable, Sequence
 
 from .research_dedup_model import (
@@ -14,6 +15,7 @@ from .research_dedup_model import (
     DEFAULT_TOP_K,
     SEQUENCE_DUPLICATE_MIN_JACCARD,
     SEQUENCE_DUPLICATE_RATIO,
+    STATUS_RECHECK,
     Candidate,
     CandidateDecision,
     DedupReport,
@@ -22,6 +24,10 @@ from .research_dedup_model import (
     normalize_text,
     tokenize,
 )
+from .research_dedup_watch import Watchlist
+
+# Verdicts that would stop a candidate from being looked at again as new work.
+SETTLED_STATUSES = frozenset({"duplicate", "ambiguous"})
 
 
 def _jaccard(a: frozenset[str], b: frozenset[str]) -> float:
@@ -41,6 +47,7 @@ class ResearchDedupIndex:
         duplicate_threshold: float = DEFAULT_DUPLICATE_THRESHOLD,
         ambiguous_threshold: float = DEFAULT_AMBIGUOUS_THRESHOLD,
         min_overlap_tokens: int = DEFAULT_MIN_OVERLAP_TOKENS,
+        watchlist: Watchlist | None = None,
     ) -> None:
         if top_k < 1:
             raise ValueError("top_k must be >= 1")
@@ -56,6 +63,8 @@ class ResearchDedupIndex:
         self.duplicate_threshold = duplicate_threshold
         self.ambiguous_threshold = ambiguous_threshold
         self.min_overlap_tokens = min_overlap_tokens
+        # An empty watchlist behaves exactly like no watchlist.
+        self.watchlist = watchlist if watchlist is not None and len(watchlist) else None
 
         self._by_norm_action: dict[str, LogEntry] = {}
         self._by_norm_heading: dict[str, LogEntry] = {}
@@ -105,6 +114,26 @@ class ResearchDedupIndex:
 
     def evaluate(self, candidate: Candidate) -> CandidateDecision:
         """Classify a single candidate deterministically without LLM calls."""
+        decision = self._classify(candidate)
+        if self.watchlist is None:
+            return decision
+        watch = self.watchlist.decide(
+            candidate.heading, candidate.action, observed_release=candidate.release
+        )
+        if watch is None:
+            return decision
+        if watch.recheck and decision.status in SETTLED_STATUSES:
+            # A watched repository that is due is never settled by an earlier entry.
+            return replace(
+                decision,
+                status=STATUS_RECHECK,
+                reason=watch.reason,
+                needs_semantic_check=False,
+                watch=watch,
+            )
+        return replace(decision, watch=watch)
+
+    def _classify(self, candidate: Candidate) -> CandidateDecision:
         norm_h = normalize_text(candidate.heading)
         norm_a = normalize_text(candidate.action)
         h_toks = tokenize(candidate.heading)
@@ -288,6 +317,8 @@ class ResearchDedupIndex:
             needs_semantic_check=semantic,
             reduction_pct=reduction,
             decisions=decisions,
+            watch_entries_count=len(self.watchlist) if self.watchlist is not None else None,
+            watch_rechecks=sum(1 for d in decisions if d.status == STATUS_RECHECK),
         )
 
 
@@ -299,6 +330,7 @@ def prefilter_candidates(
     duplicate_threshold: float = DEFAULT_DUPLICATE_THRESHOLD,
     ambiguous_threshold: float = DEFAULT_AMBIGUOUS_THRESHOLD,
     min_overlap_tokens: int = DEFAULT_MIN_OVERLAP_TOKENS,
+    watchlist: Watchlist | None = None,
 ) -> DedupReport:
     """Convenience wrapper building a ``ResearchDedupIndex`` and filtering candidates."""
     index = ResearchDedupIndex(
@@ -307,5 +339,6 @@ def prefilter_candidates(
         duplicate_threshold=duplicate_threshold,
         ambiguous_threshold=ambiguous_threshold,
         min_overlap_tokens=min_overlap_tokens,
+        watchlist=watchlist,
     )
     return index.prefilter(candidates)

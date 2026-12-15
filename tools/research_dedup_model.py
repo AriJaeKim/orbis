@@ -8,6 +8,7 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
+from .research_dedup_watch import WatchDecision
 
 DEFAULT_LOG_PATH = Path.home() / ".fleet-watch" / "online-research-log.md"
 DEFAULT_TOP_K = 3
@@ -16,6 +17,8 @@ DEFAULT_AMBIGUOUS_THRESHOLD = 0.18
 DEFAULT_MIN_OVERLAP_TOKENS = 5
 SEQUENCE_DUPLICATE_RATIO = 0.86
 SEQUENCE_DUPLICATE_MIN_JACCARD = 0.60
+STATUS_RECHECK = "recheck"
+CANDIDATE_RELEASE_KEYS = ("release", "tag", "version")
 
 RUN_HEADING_RE = re.compile(r"^##\s+(.+?)\s*$")
 ENTRY_ID_RE = re.compile(r"<!--\s*(?:entry-id:\s*)?([a-zA-Z0-9._-]+)\s*-->")
@@ -79,6 +82,7 @@ class Candidate:
     index: int
     heading: str
     action: str
+    release: str = ""  # Release or tag seen upstream now, when the caller knows it.
 
 
 @dataclass(frozen=True)
@@ -114,14 +118,15 @@ class CandidateDecision:
     index: int
     heading: str
     action: str
-    status: str  # "duplicate" | "distinct" | "ambiguous"
+    status: str  # "duplicate" | "distinct" | "ambiguous" | "recheck"
     reason: str
     needs_semantic_check: bool
     matched_entry: PriorMatch | None
     closest_priors: tuple[PriorMatch, ...]
+    watch: WatchDecision | None = None  # Set only when a watched repository is named.
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "index": self.index,
             "heading": self.heading,
             "action": self.action,
@@ -133,6 +138,9 @@ class CandidateDecision:
             else None,
             "closest_priors": [m.to_dict() for m in self.closest_priors],
         }
+        if self.watch is not None:
+            payload["watch"] = self.watch.to_dict()
+        return payload
 
 
 @dataclass(frozen=True)
@@ -144,6 +152,8 @@ class DedupReport:
     needs_semantic_check: int
     reduction_pct: float
     decisions: tuple[CandidateDecision, ...]
+    watch_entries_count: int | None = None  # None when no watched repository is loaded.
+    watch_rechecks: int = 0
 
     def semantic_candidates(self) -> list[dict[str, object]]:
         """Return compact payload containing only ambiguous candidates + top-K priors."""
@@ -172,7 +182,7 @@ class DedupReport:
         return out
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "prior_entries_count": self.prior_entries_count,
             "total_candidates": self.total_candidates,
             "local_duplicates": self.local_duplicates,
@@ -182,6 +192,10 @@ class DedupReport:
             "decisions": [d.to_dict() for d in self.decisions],
             "semantic_candidates": self.semantic_candidates(),
         }
+        if self.watch_entries_count is not None:
+            payload["watch_entries_count"] = self.watch_entries_count
+            payload["watch_rechecks"] = self.watch_rechecks
+        return payload
 
 
 def parse_research_log(text: str) -> list[LogEntry]:
@@ -295,7 +309,8 @@ def parse_candidates(text: str, fmt: str = "auto") -> list[Candidate]:
             elif isinstance(item, dict):
                 heading = str(item.get("heading") or item.get("title") or "").strip()
                 action = str(item.get("action") or "").strip()
-                candidates.append(Candidate(index=idx, heading=heading, action=action))
+                release = next((str(item[k]).strip() for k in CANDIDATE_RELEASE_KEYS if item.get(k)), "")
+                candidates.append(Candidate(index=idx, heading=heading, action=action, release=release))
             else:
                 raise ValueError(f"Unsupported candidate item at index {idx}: {type(item).__name__}")
         return candidates

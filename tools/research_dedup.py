@@ -6,9 +6,16 @@ duplicates (and clearly unrelated distinct candidates) locally with zero LLM
 calls, and emits only ambiguous candidates together with their top-K closest
 prior actions for any downstream semantic reader.
 
+Repositories marked ``[WATCH]`` are never settled for good. Their lines are read
+from the research log and from ``link-triage-log.md`` beside it (or the file
+given with ``--watchlist``). A candidate naming one of them that would be
+dropped as a duplicate is returned with status ``recheck`` when a different
+release is observed, when ``WATCH_RECHECK_INTERVAL_DAYS`` have passed since
+``last_checked``, or when ``last_checked`` is missing or unusable.
+
 Example:
     python tools/research_dedup.py --log ~/.fleet-watch/online-research-log.md \
-        --candidates draft.md --top-k 3
+        --candidates draft.md --top-k 3 --observed-release owner/repo=v1.3.0
 """
 
 from __future__ import annotations
@@ -16,13 +23,26 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from datetime import date
 from pathlib import Path
 from runpy import run_path as _run_path
 from typing import Sequence
 
 # Load the guard by filename so it cannot come from another checkout.
 _sibling_imports = _run_path(str(Path(__file__).resolve().parent / "checkout_imports.py"))["sibling_imports"]
-with _sibling_imports(globals(), "research_dedup_model", "research_dedup_index"):
+with _sibling_imports(globals(), "research_dedup_watch", "research_dedup_model", "research_dedup_index"):
+    from .research_dedup_watch import (
+        WATCH_MARKER,
+        WATCH_RECHECK_INTERVAL_DAYS,
+        WatchDecision,
+        WatchEntry,
+        Watchlist,
+        evaluate_watch,
+        normalize_release,
+        parse_watch_line,
+        parse_watchlist,
+        same_release,
+    )
     from .research_dedup_model import (
         DEFAULT_AMBIGUOUS_THRESHOLD,
         DEFAULT_DUPLICATE_THRESHOLD,
@@ -31,6 +51,7 @@ with _sibling_imports(globals(), "research_dedup_model", "research_dedup_index")
         DEFAULT_TOP_K,
         SEQUENCE_DUPLICATE_MIN_JACCARD,
         SEQUENCE_DUPLICATE_RATIO,
+        STATUS_RECHECK,
         STOPWORDS,
         Candidate,
         CandidateDecision,
@@ -46,21 +67,67 @@ with _sibling_imports(globals(), "research_dedup_model", "research_dedup_index")
     )
     from .research_dedup_index import ResearchDedupIndex, prefilter_candidates
 
+DEFAULT_WATCHLIST_NAME = "link-triage-log.md"
+
+
+def _parse_observed_releases(pairs: Sequence[str]) -> dict[str, str]:
+    observed: dict[str, str] = {}
+    for pair in pairs:
+        repo, sep, release = pair.partition("=")
+        if not sep or not repo.strip() or not release.strip():
+            raise ValueError(f"--observed-release expects REPO=TAG, got {pair!r}")
+        observed[repo.strip()] = release.strip()
+    return observed
+
+
+def _load_watchlist(args: argparse.Namespace) -> Watchlist | None:
+    """Collect ``[WATCH]`` lines from the research log and the watchlist file."""
+    if args.no_watchlist:
+        return None
+    sources = [args.log]
+    if args.watchlist is not None:
+        if not args.watchlist.exists():
+            raise FileNotFoundError(f"watchlist not found: {args.watchlist}")
+        sources.append(args.watchlist)
+    else:
+        sibling = args.log.parent / DEFAULT_WATCHLIST_NAME
+        if sibling.exists():
+            sources.append(sibling)
+    entries: list[WatchEntry] = []
+    for source in sources:
+        entries.extend(parse_watchlist(source.read_text(encoding="utf-8")))
+    observed = _parse_observed_releases(args.observed_release)
+    return Watchlist(entries, today=args.today, observed_releases=observed)
+
+
+def _format_watch_line(watch: WatchDecision) -> str:
+    if watch.days_since_checked is None:
+        checked = "last checked unknown"
+    else:
+        checked = f"last checked {watch.last_checked} ({watch.days_since_checked}d ago)"
+    release = f", release {watch.last_release}" if watch.last_release else ""
+    if watch.observed_release:
+        release += f", observed {watch.observed_release}"
+    return f"      -> watch {watch.repo}: {watch.reason}, {checked}{release}"
+
 
 def _format_text_report(report: DedupReport) -> str:
-    lines = [
-        (
-            f"Prior entries: {report.prior_entries_count} | "
-            f"Candidates: {report.total_candidates} | "
-            f"Local duplicates: {report.local_duplicates} | "
-            f"Local distinct: {report.local_distinct} | "
-            f"Needs semantic check: {report.needs_semantic_check} "
-            f"({report.reduction_pct:.1f}% local reduction)"
-        )
-    ]
+    summary = (
+        f"Prior entries: {report.prior_entries_count} | "
+        f"Candidates: {report.total_candidates} | "
+        f"Local duplicates: {report.local_duplicates} | "
+        f"Local distinct: {report.local_distinct} | "
+        f"Needs semantic check: {report.needs_semantic_check} "
+        f"({report.reduction_pct:.1f}% local reduction)"
+    )
+    if report.watch_entries_count is not None:
+        summary += f" | Watch re-checks: {report.watch_rechecks}"
+    lines = [summary]
     for dec in report.decisions:
         label = dec.heading or dec.action[:72]
         lines.append(f"  [{dec.index}] {dec.status.upper()} ({dec.reason}): {label}")
+        if dec.watch is not None:
+            lines.append(_format_watch_line(dec.watch))
         if dec.matched_entry is not None:
             m = dec.matched_entry
             lines.append(
@@ -131,6 +198,29 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print a compact human-readable summary instead of JSON.",
     )
+    parser.add_argument(
+        "--watchlist",
+        type=Path,
+        help=f"File with [WATCH] repository lines (default: {DEFAULT_WATCHLIST_NAME} beside --log, when present).",
+    )
+    parser.add_argument(
+        "--no-watchlist",
+        action="store_true",
+        help="Ignore [WATCH] lines, so watched repositories are deduplicated like any other entry.",
+    )
+    parser.add_argument(
+        "--observed-release",
+        action="append",
+        default=[],
+        metavar="REPO=TAG",
+        help="Latest release or tag seen for a watched repository (repeatable).",
+    )
+    parser.add_argument(
+        "--today",
+        type=date.fromisoformat,
+        metavar="YYYY-MM-DD",
+        help=f"Date to measure the {WATCH_RECHECK_INTERVAL_DAYS}-day re-check interval from (default: today).",
+    )
     return parser
 
 
@@ -146,6 +236,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     entries = load_research_log(args.log)
+    try:
+        watchlist = _load_watchlist(args)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     candidates: list[Candidate] = []
 
     if args.candidates:
@@ -173,6 +268,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             top_k=args.top_k,
             duplicate_threshold=args.duplicate_threshold,
             ambiguous_threshold=args.ambiguous_threshold,
+            watchlist=watchlist,
         )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
