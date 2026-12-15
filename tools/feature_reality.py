@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 
 from tools import generate_architecture_map as atlas
+from tools.tauri_calls import invocations
 from tools.settings_bindings import has_binding, script_controls
 
 ROOT, CRATES = atlas.ROOT, atlas.CRATES
@@ -132,13 +133,16 @@ def mounted(entry):
                 r"""["'](\.[\w./-]+)["']""", source):
             names, relative = match.groups()
             base = (path.parent / relative).resolve()
-            target = next((file for file in (base.with_suffix(".tsx"), base.with_suffix(".ts"),
-                                             base / "index.ts", base / "index.tsx") if file.is_file()), None)
+            extensions = (".tsx", ".ts", ".jsx", ".js")
+            stem = base.with_suffix("") if base.suffix in extensions else base
+            candidates = (Path(f"{prefix}{ext}") for prefix in (stem, base / "index")
+                          for ext in extensions)
+            target = next((file for file in candidates if file.is_file()), None)
             if not target or not target.is_relative_to(entry.parent) or "__tests__" in target.parts:
                 continue
             if {"test", "spec"} & set(target.stem.split(".")):
                 continue
-            if target.suffix == ".tsx":
+            if target.suffix in (".tsx", ".jsx"):
                 if match[0].startswith("export"):
                     # An index can re-export unused siblings. Require JSX in an importer.
                     if not any(re.search(rf"<{target.stem}(?=[\s/>])", text) for text in seen.values()):
@@ -159,6 +163,22 @@ def mounted(entry):
                     continue
             pending.append(target)
     return seen
+
+
+def tauri_commands(directory, graph):
+    defined, registered = set(), set()
+    for path in directory.rglob("*.rs"):
+        source = rust(path)
+        defined.update(re.findall(
+            r"#\[tauri::command(?:\([^]]*\))?\]\s*(?:#\[[^]]+\]\s*)*"
+            r"(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+(\w+)", source))
+        for block in re.findall(r"\bgenerate_handler!\s*\[([^]]*)\]", source):
+            registered.update(re.findall(r"(\w+)\s*(?=,|$)", block))
+    called = set().union(*(invocations(source) for source in graph.values()))
+    # A definition keeps its inventory slot even if a caller lacks registration.
+    return {name: PARTIAL if name not in defined else
+            LIVE if name in registered and name in called else BUILT
+            for name in sorted(defined | called)}
 
 
 def desktop(views, panels, graph):
@@ -371,6 +391,7 @@ def classify(families, modules, commands, tabs, settings, views, panels):
         "CLI commands": cli(commands),
         "Web tabs": web_tabs(tabs, script, page),
         "Settings groups": settings_status(settings, page, scripts, registered & web, manifest["bindings"]),
+        "Tauri commands": tauri_commands(ROOT / "desktop/src-tauri/src", graph),
         **desktop(views, panels, graph),
         "Hook modes": hooks(),
         "Curated loops": loops(),
@@ -406,7 +427,8 @@ def scorecard(matrix, gaps, signals):
     return "\n\n".join([
         "## Feature Reality Scorecard & Open Gaps",
         "These counts describe source wiring. Deployment and runtime behavior require separate checks. "
-        "Each surface counts once per inventory. "
+        "Each surface counts once per inventory. Tauri commands need registration and a reachable "
+        "literal call (including known bridges). Caller-only names indicate drift. "
         "API families need dispatch and a client request for every literal or prefix. Mixed coverage is partial. "
         "A settings group needs a bound control, which can act locally. Dynamic calls can be missed. "
         "Built includes external hooks and opt-in features. "
