@@ -36,7 +36,7 @@ Line counts include inline tests.
 | Crate | Targets | Module files | Entry points and largest sources (lines) |
 | --- | --- | --- | --- |
 | fw-cli | `lib fw_cli`, `bin fleet-watch` | 22 | `lib.rs (1137)`, `main.rs (15)`, `doctor.rs (2047)`, `providers.rs (1184)`, `path_safety.rs (1003)` |
-| fw-contract | `lib fw_contract` | 3 | `lib.rs (191)`, `work.rs (537)`, `settings.rs (226)`, `payload.rs (178)` |
+| fw-contract | `lib fw_contract` | 3 | `lib.rs (191)`, `work.rs (537)`, `settings.rs (227)`, `payload.rs (178)` |
 | fw-core | `lib fw_core` | 60 | `lib.rs (56)`, `maximize_usage.rs (2906)`, `standalone_cutover.rs (2155)`, `rag_compact.rs (1933)` |
 | fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 573 | `lib.rs (160)`, `main.rs (433)`, `http.rs (13521)`, `web_host_routes.rs (13243)`, `rag_sqlite.rs (2896)` |
 | fw-hooks | `lib fw_hooks`, `bin fw-hook-shim` | 23 | `lib.rs (26)`, `main.rs (240)`, `team_gate.rs (2496)`, `handoff_snapshot.rs (2231)`, `core_compat/storage.rs (1585)` |
