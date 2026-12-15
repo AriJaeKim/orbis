@@ -4,6 +4,14 @@
   if (!anchor || document.getElementById("backlogActions")) return;
   const root = "/v1/backlog";
   const limit = 25;
+  // The status summary route comes from the generated contract. The specifier stays a literal so the
+  // file-size reachability gate can follow it, and it resolves against this script's URL.
+  const COUNTS_PREFIX = "Counts: ";
+  const RECONCILED_PREFIX = "last_reconciled_at: ";
+  const DEGRADED_PREFIX = "**degraded** ";
+  const URGENT_PRIORITY = "P0";
+  const READ_OPTIONS = Object.freeze({method: "GET", credentials: "same-origin", redirect: "error", cache: "no-store"});
+  const summaryRoute = import("./generated/v1-routes.js").then(module => module.V1_ROUTES.getBacklogStatusSummary);
   let offset = 0;
   function element(tag, text = "", className = "") {
     const node = document.createElement(tag);
@@ -38,6 +46,9 @@
   ]);
   const message = element("p");
   message.setAttribute("role", "status");
+  const summary = element("p", "", "backlog-summary");
+  summary.id = "backlogStatusSummary";
+  summary.setAttribute("aria-live", "polite");
   const list = element("div", "", "backlog-list");
   const add = element("details");
   const form = element("form");
@@ -48,8 +59,8 @@
   add.append(element("summary", "+ Add Backlog Item"), form);
   const previous = button("Previous", () => load(offset - limit));
   const next = button("Next", () => load(offset + limit));
-  panel.append(element("h3", "Backlog & Actions"), filter, button("Refresh", () => load(offset)),
-    add, message, list, previous, next);
+  panel.append(element("h3", "Backlog & Actions"), summary, filter,
+    button("Refresh", () => Promise.all([load(offset), loadSummary()])), add, message, list, previous, next);
   anchor.before(panel);
 
   async function request(path, body) {
@@ -59,8 +70,48 @@
       body: body && JSON.stringify(body)
     });
     if (!response.ok) throw new Error(response.status === 409
-      ? "Item changed. Refresh before trying again." : "Request failed (" + response.status + ").");
+      ? "Item changed. Refresh before trying again." : failure(response));
     return response.json();
+  }
+
+  function failure(response) {
+    return "Request failed (" + response.status + ").";
+  }
+
+  // Daemon summary is markdown: "Counts: {json}", "last_reconciled_at: …", optional "**degraded** reason".
+  function parseSummary(text) {
+    const lines = text.split("\n");
+    const pick = prefix => lines.find(line => line.startsWith(prefix))?.slice(prefix.length).trim();
+    const raw = pick(COUNTS_PREFIX);
+    const counts = raw ? JSON.parse(raw) : null;
+    if (!Number.isSafeInteger(counts?.total)) throw new Error("Summary format not recognised.");
+    return {counts, reconciled: pick(RECONCILED_PREFIX), degraded: pick(DEGRADED_PREFIX)};
+  }
+
+  function describe({counts, reconciled, degraded}) {
+    const statuses = Object.entries(counts.by_status || {}).map(([name, count]) => name + " " + count);
+    const urgent = counts.by_priority?.[URGENT_PRIORITY];
+    return "Active: " + counts.total + (statuses.length ? " (" + statuses.join(", ") + ")" : "")
+      + (urgent ? " · " + URGENT_PRIORITY + " " + urgent : "") + " · Reconciled: " + (reconciled || "unknown")
+      + (degraded ? " · Degraded: " + degraded : "");
+  }
+
+  let summaryGen = 0;
+  async function loadSummary() {
+    const gen = ++summaryGen;
+    summary.textContent = "Loading status summary…";
+    try {
+      const response = await fetch(await summaryRoute, READ_OPTIONS);
+      if (!response.ok) throw new Error(failure(response));
+      const parsed = parseSummary(await response.text());
+      if (gen !== summaryGen) return;
+      summary.textContent = describe(parsed);
+      summary.className = parsed.degraded ? "backlog-summary is-degraded" : "backlog-summary";
+    } catch (error) {
+      if (gen !== summaryGen) return;
+      summary.textContent = "Status summary unavailable. " + error.message;
+      summary.className = "backlog-summary is-degraded";
+    }
   }
 
   async function save(path, body, success) {
@@ -68,7 +119,7 @@
     try {
       await request(path, body);
       success?.();
-      await load(0, "Saved. ");
+      await Promise.all([load(0, "Saved. "), loadSummary()]);
     } catch (error) {
       message.textContent = error.message;
     } finally {
@@ -145,4 +196,5 @@
   }
   filter.onchange = () => load(0);
   load(0);
+  loadSummary();
 })();

@@ -167,6 +167,12 @@ test("renders live telemetry, wake, prs, delegates, experiments, reviews, and di
     if (url === "/v1/prs/watch/pr_abc123" && method === "DELETE") {
       return { status: 200, body: { watching: false } };
     }
+    if (url === "/v1/harnesses") {
+      return { status: 200, body: { harnesses: [
+        { harness: { id: "aider", name: "Aider", enabled: true }, installed: true },
+        { harness: { id: "old", name: "Old", enabled: false }, installed: false }
+      ] } };
+    }
     if (url === "/v1/delegates") {
       return { status: 200, body: { delegates: [{ id: "del_1", provider: "codex", state: "running" }] } };
     }
@@ -242,6 +248,7 @@ test("renders live telemetry, wake, prs, delegates, experiments, reviews, and di
   assert.match(allText(findNode(monitor, n => n.id === "fwOpsWake")), /Router: running.*seq 9.*Hold: N/);
   assert.match(allText(findNode(monitor, n => n.id === "fwOpsPrs")), /AriJaeKim\/orbis #77/);
   assert.match(allText(findNode(monitor, n => n.id === "fwOpsDelegates")), /del_1 · codex · running/);
+  assert.match(allText(findNode(monitor, n => n.id === "fwOpsHarnesses")), /1 ready \/ 2.*aider · Aider.*enabled · installed.*old · Old.*disabled · not found/);
   assert.match(allText(findNode(monitor, n => n.id === "fwOpsExperiments")), /thread-rag-ranking.*\$0\.25/);
 
   // Interactive actions
@@ -250,7 +257,7 @@ test("renders live telemetry, wake, prs, delegates, experiments, reviews, and di
   await findNode(monitor, n => n.textContent === "CI logs").click();
   await findNode(monitor, n => n.textContent === "Rerun CI").click();
   await findNode(monitor, n => n.textContent === "Unwatch").click();
-  await findNode(monitor, n => n.textContent === "Inspect" && n.parent?.parent?.parent?.id === "fwOpsDelegatesBody").click();
+  await findNode(monitor, n => n.textContent === "Inspect" && n.parent?.parent?.parent?.id === "fwOpsDelegatesList").click();
   await findNode(monitor, n => n.textContent === "Cancel").click();
   await findNode(monitor, n => n.textContent === "Enable globally").click();
   await api.lookupReview("0123456789abcdef0123456789abcdef");
@@ -297,7 +304,7 @@ test("error and unavailable states never render unknown as 0", async () => {
   assert.ok(telText.includes("\u2014"), "missing telemetry values should render em-dash");
   assert.doesNotMatch(telText, /\b0\.0 MiB\b|\b0%\b/);
 
-  assert.match(allText(findNode(monitor, n => n.id === "fwOpsPrs")), /UNAVAILABLE.*503: pr_watch_unavailable/);
+  assert.match(allText(findNode(monitor, n => n.id === "fwOpsPrs")), /DISABLED.*503: pr_watch_unavailable.*Retry.*"pr_watch": \{"enabled": true\}/);
   assert.match(allText(findNode(monitor, n => n.id === "fwOpsWake")), /UNAVAILABLE.*Auth required \(HTTP 401: unauthorized\)/);
   assert.match(allText(findNode(monitor, n => n.id === "fwOpsDelegates")), /UNAVAILABLE.*503: session_service_unavailable/);
   assert.match(allText(findNode(monitor, n => n.id === "fwOpsExperiments")), /UNAVAILABLE.*503: experiment_store_unavailable/);
@@ -324,4 +331,60 @@ test("refresh preserves drafts and distinguishes missing states from false", asy
   assert.doesNotMatch(allText(monitor), /Cancel/);
   assert.equal(findNode(monitor, n => n.type === "url"), input);
   assert.equal(input.value, "https://github.com/unfinished");
+});
+
+test("availability: setup hints for off/unconfigured services, retry, and last-known rows", async () => {
+  let mode = "ok";
+  const fail = code => ({ status: 503, body: { error: { code } } });
+  const { monitor, api } = mountPanels(url => {
+    if (mode === "empty") return { status: 200, body: { watches: [], delegates: [], harnesses: [] } };
+    if (mode === "off") {
+      if (url === "/v1/prs") return fail("pr_watch_unavailable");
+      if (url === "/v1/delegates") return fail("sessions_unavailable");
+      if (url === "/v1/harnesses") return fail("harness_store_unavailable");
+    }
+    if (mode === "down") return { status: 502, body: { error: { code: "bad_gateway" } } };
+    if (url === "/v1/prs") return { status: 200, body: { watches: [{ id: "pr_1", repository: "org/app", number: 5 }] } };
+    if (url === "/v1/delegates") return { status: 200, body: { delegates: [{ id: "del_9", provider: "claude", state: "running" }] } };
+    if (url === "/v1/harnesses") return { status: 200, body: { harnesses: [{ harness: { id: "h1", name: "H", enabled: true } }] } };
+    return { status: 404, body: { error: { code: "not_found" } } };
+  });
+  const text = id => allText(findNode(monitor, n => n.id === id));
+  const tag = id => findNode(monitor, n => n.id === id + "Tag").textContent;
+
+  mode = "empty";
+  await api.refreshAll();
+  assert.match(text("fwOpsPrs"), /ACTIVE · 0 watched.*No pull requests watched yet\. Paste a GitHub PR URL/);
+  assert.match(text("fwOpsDelegates"), /0 active \/ 0.*No delegates yet\./);
+  assert.match(text("fwOpsHarnesses"), /0 ready \/ 0.*No custom harnesses registered\. Add one in Settings/);
+
+  mode = "off";
+  await api.refreshAll();
+  assert.equal(tag("fwOpsPrs"), "DISABLED");
+  assert.equal(tag("fwOpsDelegates"), "UNCONFIGURED");
+  assert.equal(tag("fwOpsHarnesses"), "STALE");
+  assert.match(text("fwOpsDelegates"), /503: sessions_unavailable.*Retry.*session service/);
+  assert.match(text("fwOpsHarnesses"), /harness_store_unavailable.*state directory/);
+
+  mode = "ok";
+  await api.refreshAll();
+  assert.match(text("fwOpsPrs"), /ACTIVE · 1 watched.*org\/app #5/);
+  assert.match(text("fwOpsHarnesses"), /\? ready \/ 1.*h1 · H.*enabled · Unknown/);
+  assert.equal(findNode(monitor, n => n.id === "fwOpsPrsStatus").children.length, 0);
+
+  mode = "down";
+  await api.refreshAll();
+  for (const id of ["fwOpsPrs", "fwOpsDelegates"]) {
+    assert.equal(tag(id), "STALE");
+    assert.match(text(id), /Unavailable \(HTTP 502: bad_gateway\) · showing last-known data.*Retry/);
+  }
+  assert.match(text("fwOpsPrs"), /org\/app #5/, "last-known PR rows survive a failed refresh");
+  assert.match(text("fwOpsDelegates"), /del_9 · claude · running/, "last-known delegates survive a failed refresh");
+  assert.ok(findNode(monitor, n => n.textContent === "CI logs"), "PR actions stay usable while stale");
+
+  mode = "ok";
+  await findNode(monitor, n => n.id === "fwOpsDelegatesRetry").click();
+  assert.equal(tag("fwOpsDelegates"), "1 active / 1");
+  assert.doesNotMatch(text("fwOpsDelegates"), /Retry|last-known/);
+  assert.equal(tag("fwOpsPrs"), "STALE", "Retry only refreshes its own card");
 });

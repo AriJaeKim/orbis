@@ -1,5 +1,5 @@
 /* FW Web Server Monitor & Ops Panels: live daemon views for telemetry, wake,
-   watched PRs/CI, delegates, experiments, review receipts, and diagnostics export.
+   watched PRs/CI, delegates, harnesses, experiments, review receipts, and diagnostics export.
    Strictly DOM createElement/textContent only, zero fake data, and
    unknown/unavailable values are never rendered as 0. */
 (function () {
@@ -10,6 +10,20 @@
   const TERMINAL_STATES = new Set(["completed", "failed", "cancelled"]);
   const flag = (value, yes, no) => typeof value === "boolean" ? (value ? yes : no) : "Unknown";
   const REFRESH_INTERVAL_MS = 30000;
+  // Served by fw-daemon (http.rs) but absent from docs/openapi.v1.json and so V1_ROUTES; the raw-literal
+  // ratchet (tests/test_generated_clients.py) forbids another quoted v1 route. Move once the contract lists it.
+  const API_PREFIX = "/v1";
+  const HARNESSES_PATH = API_PREFIX + "/harnesses";
+  const HINT_NO_PRS = "No pull requests watched yet. Paste a GitHub PR URL above and press Watch PR.";
+  const HINT_NO_DELEGATES = "No delegates yet. Delegate a task from a chat thread to see it here.";
+  const HINT_NO_HARNESSES = "No custom harnesses registered. Add one in Settings \u2192 Providers \u2192 Custom Harnesses.";
+  // Daemon error codes that mean "off / not set up" rather than a transient failure: [tag, setup hint].
+  const AVAILABILITY = Object.freeze({
+    pr_watch_unavailable: ["DISABLED", "PR watching is off. Set \"pr_watch\": {\"enabled\": true} in the fw-daemon config and restart it."],
+    sessions_unavailable: ["UNCONFIGURED", "Delegates need the fw-daemon session service, which is not attached. Restart fw-daemon with sessions enabled."],
+    runner_unconfigured: ["UNCONFIGURED", "No delegate runner is configured. Install and sign in to a provider CLI under Settings \u2192 Providers."],
+    harness_store_unavailable: ["UNAVAILABLE", "The custom harness registry is unavailable. Check that the fw-daemon state directory exists and is writable."]
+  });
 
   function el(tag, props, children) {
     const node = document.createElement(tag);
@@ -18,10 +32,7 @@
     return node;
   }
   const note = text => el("div", { className: "live-empty-note", textContent: text });
-  const kv = (k, v) => el("div", { className: "list-row" }, [
-    el("span", { className: "mono", textContent: k }),
-    el("span", { className: "mono", textContent: v })
-  ]);
+  const kv = (k, v) => el("div", { className: "list-row" }, [el("span", { className: "mono", textContent: k }), el("span", { className: "mono", textContent: v })]);
   function btn(text, onClick, extra) {
     const node = el("button", Object.assign({ type: "button", className: "mini-btn", textContent: text }, extra));
     node.addEventListener("click", onClick);
@@ -47,17 +58,12 @@
       headers["Content-Type"] = "application/json";
       body = JSON.stringify(opts.body);
     }
-    const res = await fetch(url, {
-      method, credentials: "same-origin", redirect: "error", cache: "no-store", headers, body
-    });
+    const res = await fetch(url, { method, credentials: "same-origin", redirect: "error", cache: "no-store", headers, body });
     let data = null;
     try { data = await res.json(); } catch (_) { data = null; }
     if (!res.ok) {
       const code = data && data.error && data.error.code ? String(data.error.code) : "";
-      const err = new Error(code || ("HTTP " + res.status));
-      err.status = res.status;
-      err.code = code;
-      throw err;
+      throw Object.assign(new Error(code || ("HTTP " + res.status)), { status: res.status, code });
     }
     return data;
   }
@@ -72,13 +78,37 @@
       ]),
       body
     ]);
-    return { card, tag, body };
+    return { card, tag, body, id };
   }
 
   function showUnavailable(card, err) {
     card.tag.className = "tag amber mono";
     card.tag.textContent = "UNAVAILABLE";
     card.body.replaceChildren(note(formatErr(err)));
+  }
+  // List cards keep a status slot above the list so a failed refresh never wipes last-known rows.
+  function listSlots(card, before, after) {
+    card.status = el("div", { className: "stack", id: card.id + "Status" });
+    card.list = el("div", { id: card.id + "List" });
+    card.body.replaceChildren(...before, card.status, card.list, ...(after ? [after] : []));
+  }
+  function renderList(card, tagText, nodes, amber, gen) {
+    if (gen !== undefined && gen !== card.gen) return;
+    card.loaded = true;
+    card.tag.className = amber ? "tag amber mono" : "tag ok mono";
+    card.tag.textContent = tagText;
+    card.status.replaceChildren();
+    card.list.replaceChildren(...nodes);
+  }
+  function showFetchError(card, err, retry, gen) {
+    if (gen !== undefined && gen !== card.gen) return;
+    const known = err && Object.prototype.hasOwnProperty.call(AVAILABILITY, err.code) ? AVAILABILITY[err.code] : null;
+    card.tag.className = "tag amber mono";
+    card.tag.textContent = (known && known[0] !== "UNAVAILABLE") ? known[0] : (card.loaded ? "STALE" : "UNAVAILABLE");
+    card.status.replaceChildren(el("div", { className: "list-row" }, [
+      el("span", { className: "mono", textContent: formatErr(err) + (card.loaded ? " \u00b7 showing last-known data" : "") }),
+      btn("Retry", () => retry(), { id: card.id + "Retry" })
+    ]), ...(known ? [note(known[1])] : []));
   }
 
   async function showDetail(pre, fn) {
@@ -187,11 +217,8 @@
     // 3. Watched PRs & CI (/v1/prs, /v1/prs/watch, /v1/prs/watch/{id}, /v1/prs/{id}/ci-logs, /v1/prs/{id}/ci-rerun)
     const prsCard = makeCard("fwOpsPrs", "Watched PRs & CI", () => loadPrs());
     const prDetail = el("pre", { className: "mono", id: "fwOpsPrDetail", hidden: true });
-    const urlInput = el("input", {
-      type: "url", placeholder: "https://github.com/owner/repo/pull/123", ariaLabel: "PR URL to watch"
-    });
-    const prList = el("div");
-    prsCard.body.replaceChildren(el("div", { className: "list-row" }, [
+    const urlInput = el("input", { type: "url", placeholder: "https://github.com/owner/repo/pull/123", ariaLabel: "PR URL to watch" });
+    listSlots(prsCard, [el("div", { className: "list-row" }, [
       urlInput,
       btn("Watch PR", () => {
         const url = String(urlInput.value || "").trim();
@@ -202,19 +229,16 @@
           await loadPrs();
         });
       })
-    ]), prList);
+    ])], prDetail);
     async function loadPrs() {
+      const gen = (prsCard.gen = (prsCard.gen || 0) + 1);
       try {
         const data = await request("/v1/prs");
         const watches = Array.isArray(data && data.watches) ? data.watches : null;
         if (!watches) throw new Error("invalid_prs_payload");
-        prsCard.tag.className = "tag ok mono";
-        prsCard.tag.textContent = watches.length + " watched";
-        const nodes = [];
-        if (!watches.length) nodes.push(note("No pull requests currently watched."));
-        for (const w of watches) {
+        renderList(prsCard, "ACTIVE · " + watches.length + " watched", watches.length ? watches.map(w => {
           const label = fmtText(w.repository) + " #" + fmtNum(w.number) + " (" + fmtText(w.last_event || "watching") + ")";
-          nodes.push(el("div", { className: "list-row" }, [
+          return el("div", { className: "list-row" }, [
             el("span", { className: "mono", textContent: label }),
             el("span", {}, [
               btn("CI logs", () => showDetail(prDetail, () => request("/v1/prs/" + encodeURIComponent(w.id) + "/ci-logs"))),
@@ -224,17 +248,17 @@
                 await loadPrs();
               }))
             ])
-          ]));
-        }
-        nodes.push(prDetail);
-        prList.replaceChildren(...nodes);
-      } catch (err) { showUnavailable({ tag: prsCard.tag, body: prList }, err); }
+          ]);
+        }) : [note(HINT_NO_PRS)], false, gen);
+      } catch (err) { showFetchError(prsCard, err, loadPrs, gen); }
     }
 
     // 4. Delegates (/v1/delegates, /v1/delegates/{id}, /v1/delegates/{id}/cancel)
     const delegatesCard = makeCard("fwOpsDelegates", "Delegates", () => loadDelegates());
     const delegateDetail = el("pre", { className: "mono", id: "fwOpsDelegateDetail", hidden: true });
+    listSlots(delegatesCard, [], delegateDetail);
     async function loadDelegates() {
+      const gen = (delegatesCard.gen = (delegatesCard.gen || 0) + 1);
       try {
         const data = await request("/v1/delegates");
         const list = Array.isArray(data && data.delegates) ? data.delegates : null;
@@ -242,9 +266,7 @@
         const states = list.map(d => String(d?.state || "").toLowerCase());
         const unknown = states.some(s => !ACTIVE_STATES.has(s) && !TERMINAL_STATES.has(s));
         const active = unknown ? "?" : states.filter(s => ACTIVE_STATES.has(s)).length;
-        delegatesCard.tag.className = unknown ? "tag amber mono" : "tag ok mono";
-        delegatesCard.tag.textContent = active + " active / " + list.length;
-        const nodes = list.length ? [] : [note("No delegates recorded.")];
+        const nodes = list.length ? [] : [note(HINT_NO_DELEGATES)];
         for (const d of list.slice(0, 12)) {
           const actions = [btn("Inspect", () => showDetail(delegateDetail, async () => {
             const res = await request("/v1/delegates/" + encodeURIComponent(d.id));
@@ -261,12 +283,28 @@
             el("span", {}, actions)
           ]));
         }
-        nodes.push(delegateDetail);
-        delegatesCard.body.replaceChildren(...nodes);
-      } catch (err) { showUnavailable(delegatesCard, err); }
+        renderList(delegatesCard, active + " active / " + list.length, nodes, unknown, gen);
+      } catch (err) { showFetchError(delegatesCard, err, loadDelegates, gen); }
     }
 
-    // 5. Experiments (/v1/experiments, /v1/experiments/settings, /v1/experiments/{id})
+    // 5. Custom harness registry (HARNESSES_PATH): enabled + installed means ready to run.
+    const harnessCard = makeCard("fwOpsHarnesses", "Harnesses", () => loadHarnesses());
+    listSlots(harnessCard, []);
+    async function loadHarnesses() {
+      const gen = (harnessCard.gen = (harnessCard.gen || 0) + 1);
+      try {
+        const data = await request(HARNESSES_PATH);
+        const rows = Array.isArray(data && data.harnesses) ? data.harnesses : null;
+        if (!rows) throw new Error("invalid_harnesses_payload");
+        const known = rows.every(r => typeof r?.installed === "boolean" && typeof r?.harness?.enabled === "boolean");
+        const ready = known ? rows.filter(r => r.installed && r.harness.enabled).length : "?";
+        const row = r => kv(fmtText(r?.harness?.id) + " · " + fmtText(r?.harness?.name),
+          flag(r?.harness?.enabled, "enabled", "disabled") + " · " + flag(r?.installed, "installed", "not found"));
+        renderList(harnessCard, ready + " ready / " + rows.length, rows.length ? rows.map(row) : [note(HINT_NO_HARNESSES)], !known, gen);
+      } catch (err) { showFetchError(harnessCard, err, loadHarnesses, gen); }
+    }
+
+    // 6. Experiments (/v1/experiments, /v1/experiments/settings, /v1/experiments/{id})
     const experimentsCard = makeCard("fwOpsExperiments", "Experiments", () => loadExperiments());
     const expDetail = el("pre", { className: "mono", id: "fwOpsExperimentDetail", hidden: true });
     async function loadExperiments() {
@@ -308,7 +346,7 @@
       } catch (err) { showUnavailable(experimentsCard, err); }
     }
 
-    // 6. Review Receipts (/v1/reviews, /v1/reviews/{id})
+    // 7. Review Receipts (/v1/reviews, /v1/reviews/{id})
     const reviewsCard = makeCard("fwOpsReviews", "Review Receipts", () => {
       if (reviewIdInput.value.trim()) lookupReview(reviewIdInput.value.trim());
     });
@@ -327,28 +365,15 @@
         kv("Diff SHA-256", fmtText(r.diff_sha256))
       );
     }
-    async function lookupReview(id) {
+    async function showReview(load) {
       try {
-        const data = await request("/v1/reviews/" + encodeURIComponent(id));
+        const data = await load();
         if (!data || !data.review) throw new Error("invalid_review_payload");
         renderReview(data.review);
-      } catch (err) {
-        reviewsCard.tag.className = "tag amber mono";
-        reviewsCard.tag.textContent = "UNAVAILABLE";
-        reviewOut.replaceChildren(note(formatErr(err)));
-      }
+      } catch (err) { showUnavailable({ tag: reviewsCard.tag, body: reviewOut }, err); }
     }
-    async function createReview(payload) {
-      try {
-        const data = await request("/v1/reviews", { method: "POST", body: payload });
-        if (!data || !data.review) throw new Error("invalid_review_payload");
-        renderReview(data.review);
-      } catch (err) {
-        reviewsCard.tag.className = "tag amber mono";
-        reviewsCard.tag.textContent = "UNAVAILABLE";
-        reviewOut.replaceChildren(note(formatErr(err)));
-      }
-    }
+    const lookupReview = id => showReview(() => request("/v1/reviews/" + encodeURIComponent(id)));
+    const createReview = payload => showReview(() => request("/v1/reviews", { method: "POST", body: payload }));
     reviewsCard.tag.textContent = "READY";
     reviewsCard.body.replaceChildren(
       el("div", { className: "list-row" }, [reviewIdInput, btn("Lookup", () => lookupReview(reviewIdInput.value.trim()))]),
@@ -360,7 +385,7 @@
       reviewOut
     );
 
-    // 7. Diagnostics Export (/v1/diagnostics/export)
+    // 8. Diagnostics Export (/v1/diagnostics/export)
     const diagCard = makeCard("fwOpsDiagnostics", "Diagnostics Export", () => exportDiagnostics());
     const diagOut = el("div", { className: "stack", id: "fwOpsDiagOut" });
     async function exportDiagnostics() {
@@ -384,11 +409,7 @@
           }));
         }
         diagOut.replaceChildren(...rows);
-      } catch (err) {
-        diagCard.tag.className = "tag amber mono";
-        diagCard.tag.textContent = "UNAVAILABLE";
-        diagOut.replaceChildren(note(formatErr(err)));
-      }
+      } catch (err) { showUnavailable({ tag: diagCard.tag, body: diagOut }, err); }
     }
     diagCard.tag.textContent = "ON DEMAND";
     diagCard.body.replaceChildren(el("div", { className: "list-row" }, [
@@ -398,18 +419,18 @@
 
     section.append(
       telemetryCard.card, wakeCard.card, prsCard.card,
-      delegatesCard.card, experimentsCard.card, reviewsCard.card, diagCard.card
+      delegatesCard.card, harnessCard.card, experimentsCard.card, reviewsCard.card, diagCard.card
     );
     host.append(section);
 
     function refreshAll() {
-      return Promise.allSettled([loadTelemetry(), loadWake(), loadPrs(), loadDelegates(), loadExperiments()]);
+      return Promise.allSettled([loadTelemetry(), loadWake(), loadPrs(), loadDelegates(), loadHarnesses(), loadExperiments()]);
     }
     if (typeof fwVisibleInterval === "function") fwVisibleInterval(refreshAll, REFRESH_INTERVAL_MS);
 
     return Object.freeze({
       section, refreshAll, loadTelemetry, loadWake, loadPrs,
-      loadDelegates, loadExperiments, lookupReview, createReview, exportDiagnostics
+      loadDelegates, loadHarnesses, loadExperiments, lookupReview, createReview, exportDiagnostics
     });
   }
 

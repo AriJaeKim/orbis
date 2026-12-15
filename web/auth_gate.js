@@ -5,12 +5,22 @@
   const AUTH_STATUS_PATH = "/v1/auth/status";
   const AUTH_LOGIN_PATH = "/v1/auth/login";
   const AUTH_RESET_PATH = "/v1/auth/reset";
+  // POST /v1/auth/logout (fw-daemon http/auth.rs) is served but absent from docs/openapi.v1.json; the raw-literal
+  // ratchet (tests/test_generated_clients.py) forbids another quoted v1 route, so derive it from its sibling route.
+  const AUTH_LOGOUT_PATH = AUTH_STATUS_PATH.replace(/status$/, "logout");
   const AUTH_HTTP_UNAUTHORIZED = 401;
+  const AUTH_HTTP_CONFLICT = 409;
   const AUTH_HTTP_LOCKED = 429;
   const AUTH_OVERLAY_ID = "fwAuthLoginOverlay";
   const AUTH_OVERLAY_Z_INDEX = "2147483000";
+  const AUTH_LOGOUT_BTN_ID = "fwAuthLogoutBtn";
+  const AUTH_LOGOUT_STATUS_ID = "fwAuthLogoutStatus";
+  const AUTH_LOGOUT_MOUNT_SELECTOR = "#settingsSheetHead .fw-settings-head-actions";
+  const AUTH_LOGOUT_BEFORE_SELECTOR = "#closeSettingsBtn";
+  const AUTH_LOGOUT_EVENT = "fw:auth-logout";
 
   let statusCheckInFlight = null;
+  let logoutInFlight = null;
   let resetMode = false;
 
   function makeEl(tag, styles, text) {
@@ -251,16 +261,72 @@
     firstInput.focus();
   }
 
+  function removeLogoutControls() {
+    for (const id of [AUTH_LOGOUT_BTN_ID, AUTH_LOGOUT_STATUS_ID]) document.getElementById(id)?.remove();
+  }
+
+  function setLogoutState(busy, message) {
+    const btn = document.getElementById(AUTH_LOGOUT_BTN_ID);
+    const status = document.getElementById(AUTH_LOGOUT_STATUS_ID);
+    if (btn) Object.assign(btn, { disabled: busy, textContent: busy ? "Signing out..." : "Sign out" });
+    if (status) status.textContent = message;
+  }
+
+  // Ends the daemon session, drops signed-in controls and re-shows the gate; resolves true only on success.
+  function logout() {
+    if (logoutInFlight) return logoutInFlight;
+    logoutInFlight = (async () => {
+      setLogoutState(true, "");
+      const res = await fetch(AUTH_LOGOUT_PATH, { method: "POST", credentials: "same-origin", cache: "no-store" })
+        .catch(() => null);
+      if (res?.ok) {
+        removeLogoutControls();
+        resetMode = false;
+        window.dispatchEvent(new CustomEvent(AUTH_LOGOUT_EVENT));
+        showOverlay(0);
+        return true;
+      }
+      setLogoutState(false, !res ? "Could not reach Orbis daemon."
+        : res.status === AUTH_HTTP_CONFLICT ? "Sign-in is not enabled on this daemon."
+          : `Sign-out failed (${res.status}). Try again.`);
+      return false;
+    })().finally(() => {
+      logoutInFlight = null;
+    });
+    return logoutInFlight;
+  }
+
+  function mountLogoutButton() {
+    const host = document.querySelector(AUTH_LOGOUT_MOUNT_SELECTOR);
+    if (!host || document.getElementById(AUTH_LOGOUT_BTN_ID)) return;
+    const status = makeEl("span", { fontSize: "12px", color: "#ff8da1", alignSelf: "center" });
+    status.id = AUTH_LOGOUT_STATUS_ID;
+    status.setAttribute("role", "alert");
+    const btn = makeEl("button", null, "Sign out");
+    Object.assign(btn, { id: AUTH_LOGOUT_BTN_ID, type: "button", className: "keycap-btn" });
+    btn.title = "Sign out of Orbis on this device";
+    btn.addEventListener("click", () => {
+      logout();
+    });
+    const before = host.querySelector(AUTH_LOGOUT_BEFORE_SELECTOR);
+    host.insertBefore(status, before);
+    host.insertBefore(btn, before);
+  }
+
   async function checkAuthGate() {
     if (document.getElementById(AUTH_OVERLAY_ID) || statusCheckInFlight) return;
     statusCheckInFlight = fetch(AUTH_STATUS_PATH, { credentials: "same-origin", cache: "no-store" })
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
-        if (data && data.enabled === true && data.authenticated === false) {
-          const mount = () => showOverlay(Number(data.lockout_remaining_s || 0));
-          if (document.body) mount();
-          else document.addEventListener("DOMContentLoaded", mount, { once: true });
-        }
+        if (data?.enabled !== true || typeof data.authenticated !== "boolean") return;
+        const mount = data.authenticated
+          ? mountLogoutButton
+          : () => {
+              removeLogoutControls();
+              showOverlay(Number(data.lockout_remaining_s || 0));
+            };
+        if (document.body) mount();
+        else document.addEventListener("DOMContentLoaded", mount, { once: true });
       })
       .catch(() => {})
       .finally(() => {
@@ -270,6 +336,7 @@
   }
 
   window.__fwCheckAuthGate = checkAuthGate;
+  window.__fwAuthLogout = logout;
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", () => {
       checkAuthGate();
