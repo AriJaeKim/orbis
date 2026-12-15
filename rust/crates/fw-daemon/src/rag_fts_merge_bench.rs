@@ -5,7 +5,7 @@
 //! answer every symbol query with identical rowids and BM25 ranks; latency and index size
 //! are measured and printed. Run with numbers:
 //! `cargo test --release -p fw-daemon rag_fts_merge_bench -- --nocapture`.
-use crate::storage::tests::temp_root;
+use crate::storage::tests::TempDir;
 use rusqlite::{Connection, params};
 use std::{
     path::Path,
@@ -33,6 +33,15 @@ const REPEATS: usize = 3;
 const PARITY_LIMIT: usize = 50;
 /// Times each query is run when measuring query latency.
 const QUERY_LOOPS: usize = 20;
+/// Module directories symbol paths spread over; prime, so they never align with the
+/// verb/noun cycles.
+const PATH_MODULES: usize = 97;
+/// Batch labels in doc summaries; prime for the same reason.
+const DOC_BATCHES: usize = 13;
+/// Which renamed symbol (counted in renames) the parity and stale-name probes use.
+const RENAMED_PROBE: usize = 3;
+/// Which added symbol the parity probe uses.
+const ADDED_PROBE: usize = 7;
 
 const FTS_SCHEMA: &str =
     "CREATE VIRTUAL TABLE symbols_fts USING fts5(name, signature, doc_summary, path);";
@@ -51,9 +60,9 @@ fn row(id: usize, generation: &str) -> Row {
         NOUNS[(id / VERBS.len()) % NOUNS.len()],
     );
     let name = format!("{verb}_{noun}_{generation}{id}");
-    let path = format!("rust/crates/mod{}/src/{noun}.rs", id % 97);
+    let path = format!("rust/crates/mod{}/src/{noun}.rs", id % PATH_MODULES);
     let sig = format!("pub fn {name}(ctx: &Context) -> Result<{noun}>");
-    let doc = format!("{verb} the {noun} for batch {}", id % 13);
+    let doc = format!("{verb} the {noun} for batch {}", id % DOC_BATCHES);
     (id as i64 + 1, name, sig, doc, path)
 }
 
@@ -194,8 +203,8 @@ fn parity_queries() -> Vec<String> {
     let quoted = |r: Row| format!("name:\"{}\"", r.1);
     vec![
         quoted(row(1, "v")),
-        quoted(renamed(RENAME_EVERY * 3)),
-        quoted(added_rows().remove(7)),
+        quoted(renamed(RENAME_EVERY * RENAMED_PROBE)),
+        quoted(added_rows().remove(ADDED_PROBE)),
         "name:dispatch_route*".into(),
         "resolve AND ledger".into(),
         "signature:receipt".into(),
@@ -221,17 +230,18 @@ fn query_latency(conn: &Connection, queries: &[String]) -> Duration {
 
 #[test]
 fn incremental_merge_matches_full_rebuild_hits_and_reports_cost() {
-    let root = temp_root("fts-merge-bench");
+    // Declared first so it drops last: connections close before the ~45 MiB of databases go.
+    let root = TempDir::new("fts-merge-bench");
     let queries = parity_queries();
     let (mut rebuild_t, mut delta_t, mut merge_t, mut steps) = (vec![], vec![], vec![], 0);
     let (mut rebuild_db, mut merged_db, mut unmerged_bytes) = (None, None, 0);
     for rep in 0..REPEATS {
-        let a = build_base(&root.join(format!("rebuild-{rep}.sqlite3")));
+        let a = build_base(&root.path().join(format!("rebuild-{rep}.sqlite3")));
         let started = Instant::now();
         full_rebuild(&a);
         rebuild_t.push(started.elapsed());
 
-        let b = build_base(&root.join(format!("merge-{rep}.sqlite3")));
+        let b = build_base(&root.path().join(format!("merge-{rep}.sqlite3")));
         let started = Instant::now();
         apply_delta(&b);
         delta_t.push(started.elapsed());
@@ -252,7 +262,7 @@ fn incremental_merge_matches_full_rebuild_hits_and_reports_cost() {
         );
     }
     // Renamed symbols are findable under the new name only; stale names are gone.
-    let probe = RENAME_EVERY * 3;
+    let probe = RENAME_EVERY * RENAMED_PROBE;
     assert_eq!(
         search(&b, &format!("name:\"{}\"", renamed(probe).1))[0].0,
         probe as i64 + 1
@@ -269,7 +279,8 @@ fn incremental_merge_matches_full_rebuild_hits_and_reports_cost() {
         "merge must reclaim the delta segments and tombstones"
     );
     let (q_full, q_inc) = (query_latency(&a, &queries), query_latency(&b, &queries));
-    let incremental = median(delta_t.clone()) + median(merge_t.clone());
+    // Median of paired per-run totals, not the sum of two independent medians.
+    let incremental = median(delta_t.iter().zip(&merge_t).map(|(d, m)| *d + *m).collect());
     println!(
         "fts5 merge bench: base={BASE_SYMBOLS} renamed={} added={ADDED_SYMBOLS} repeats={REPEATS}\n\
          full_rebuild_ms={:.2} incremental_ms={:.2} (delta={:.2} merge={:.2}, steps={steps})\n\

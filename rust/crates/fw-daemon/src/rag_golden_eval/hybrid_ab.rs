@@ -3,9 +3,12 @@
 //! and one error/diagnostic query. Reports Recall@k, MRR, NDCG@k and median latency per mode.
 //! Run with numbers: `cargo test --release -p fw-daemon hybrid_ab -- --nocapture`.
 use super::*;
+use crate::storage::tests::TempDir;
 
 /// Topic axis for diagnostics; its shade lands on the last axis of the embedding.
 const DIAGNOSTIC: usize = 10;
+/// Shade of the diagnostic query and its answer chunk on the diagnostic axis.
+const DIAGNOSTIC_SHADE: f32 = 0.4;
 const DOC_TROUBLE: &str = "docs/TROUBLESHOOTING.md";
 const DOC_DYNAMIC: &str = "docs/DYNAMIC_RAG.md";
 /// Timed runs per query per mode; the median is reported.
@@ -45,7 +48,7 @@ fn queries() -> [Query; 3] {
             label: "diagnostic",
             text: "error vector stage timed out",
             topic: DIAGNOSTIC,
-            shade: 0.4,
+            shade: DIAGNOSTIC_SHADE,
             relevant: &[(DOC_TROUBLE, PRIMARY)],
         },
     ]
@@ -58,14 +61,22 @@ fn eval_corpus() -> Vec<Chunk> {
         "Vector stage timeout",
         "error vector stage timed out so retrieval falls back to lexical BM25 results",
         DIAGNOSTIC,
-        0.4,
+        DIAGNOSTIC_SHADE,
         "docs",
     ));
     chunks
 }
 
-fn eval_fixture() -> Fixture {
-    let root = temp_root("hybrid-ab-eval");
+/// The fixture and its temp directory; fields drop in order, so retrievers close their
+/// databases before the directory is removed (also on panic).
+struct EvalFixture {
+    fx: Fixture,
+    _dir: TempDir,
+}
+
+fn eval_fixture() -> EvalFixture {
+    let dir = TempDir::new("hybrid-ab-eval");
+    let root = dir.path();
     let chunks = eval_corpus();
     let symbols_db = root.join("symbols.sqlite3");
     build_symbols(&symbols_db);
@@ -82,14 +93,15 @@ fn eval_fixture() -> Fixture {
     let provider = Arc::new(
         CompactCollectionVectorProvider::for_fw_dir(&root, embedder, Some(&symbols_db)).unwrap(),
     );
-    Fixture {
+    let fx = Fixture {
         lexical: CompositeLocalRagRetriever::new().with_rag_backend(backend.clone()),
         hybrid: CompositeLocalRagRetriever::new()
             .with_rag_backend(backend)
             .with_vectors(provider.clone())
             .with_vector_stage_timeout(GOLDEN_EVAL_VECTOR_TIMEOUT),
         provider,
-    }
+    };
+    EvalFixture { fx, _dir: dir }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -129,6 +141,14 @@ fn grade(q: &Query, path: &str) -> u32 {
         .map_or(0, |(_, g)| *g)
 }
 
+/// The query's single primary answer path.
+fn primary(q: &Query) -> &'static str {
+    let mut answers = q.relevant.iter().filter(|(_, g)| *g == PRIMARY);
+    let (path, _) = answers.next().expect("each query has a primary answer");
+    assert!(answers.next().is_none(), "{}: one primary answer", q.label);
+    path
+}
+
 fn gain(grade: u32, rank: usize) -> f64 {
     f64::from((1u32 << grade) - 1) / ((rank + 2) as f64).log2()
 }
@@ -146,9 +166,11 @@ fn metrics(q: &Query, ranked: &[String]) -> Scores {
         .iter()
         .position(|p| grade(q, p) > 0)
         .map_or(0.0, |i| 1.0 / (i + 1) as f64);
+    // A repeated path earns gain only at its first rank, so NDCG can never exceed 1.
     let dcg: f64 = ranked
         .iter()
         .enumerate()
+        .filter(|(i, p)| !ranked[..*i].contains(p))
         .map(|(i, p)| gain(grade(q, p), i))
         .sum();
     let mut ideal: Vec<u32> = q.relevant.iter().map(|(_, g)| *g).collect();
@@ -176,21 +198,26 @@ fn median_latency(fx: &Fixture, mode: Mode, text: &str) -> Duration {
 
 #[test]
 fn hybrid_ab_rrf_matches_or_beats_each_single_mode_on_three_queries() {
-    let fx = eval_fixture();
+    let eval = eval_fixture();
+    let fx = &eval.fx;
     let qs = queries();
+    let mut lists: Vec<Vec<Vec<String>>> = Vec::new();
     let mut table: Vec<(Mode, [Scores; 3], Duration)> = Vec::new();
     for mode in [Mode::Lexical, Mode::Vector, Mode::Hybrid] {
         let mut per_query = [(0.0, 0.0, 0.0); 3];
         let mut latency = Duration::ZERO;
+        let mut ranked_lists = Vec::new();
         for (i, q) in qs.iter().enumerate() {
-            let ranked = retrieve(&fx, mode, q.text);
+            let ranked = retrieve(fx, mode, q.text);
             per_query[i] = metrics(q, &ranked);
-            latency += median_latency(&fx, mode, q.text);
+            latency += median_latency(fx, mode, q.text);
             println!(
                 "hybrid-ab {mode:?} {}: {:?} top={ranked:?}",
                 q.label, per_query[i]
             );
+            ranked_lists.push(ranked);
         }
+        lists.push(ranked_lists);
         table.push((mode, per_query, latency / qs.len() as u32));
     }
     let mean =
@@ -208,8 +235,13 @@ fn hybrid_ab_rrf_matches_or_beats_each_single_mode_on_three_queries() {
     let [(_, lex, _), (_, vec, _), (_, hyb, _)] = &table[..] else {
         unreachable!()
     };
+    let [lex_top, vec_top, hyb_top] = &lists[..] else {
+        unreachable!()
+    };
+    let first = |ranked: &[String]| ranked.first().cloned().unwrap_or_default();
     // Each single mode has a blind spot the other covers.
     assert_eq!(lex[0].1, 1.0, "lexical must rank the exact symbol first");
+    assert_eq!(first(&lex_top[0]), primary(&qs[0]));
     assert_eq!(
         lex[1].0, 0.0,
         "architecture query must share no vocabulary with the corpus"
@@ -218,13 +250,20 @@ fn hybrid_ab_rrf_matches_or_beats_each_single_mode_on_three_queries() {
         vec[1].1, 1.0,
         "vectors must rank the architecture answer first"
     );
+    assert_eq!(first(&vec_top[1]), primary(&qs[1]));
     assert!(
         vec[0].1 < 1.0,
         "a neutral identifier embedding must not hand vectors the answer"
     );
     // Fusion keeps every answer in the top k and is never worse than the best single mode.
-    for i in 0..qs.len() {
-        assert!(hyb[i].1 > 0.0, "{}: hybrid missed the answer", qs[i].label);
+    // Checked on the primary path itself: a supporting document alone must not satisfy it.
+    for (q, ranked) in qs.iter().zip(hyb_top) {
+        assert!(
+            ranked.iter().any(|p| p == primary(q)),
+            "{}: hybrid missed the primary answer {} in {ranked:?}",
+            q.label,
+            primary(q)
+        );
     }
     let fields: [fn(&Scores) -> f64; 3] = [|x| x.0, |x| x.1, |x| x.2];
     for f in fields {
