@@ -518,10 +518,15 @@ fn oss_harvest_loop_toggles_and_always_dispatches_capped_license_guardrail() {
     let run = dispatcher.runs.lock().unwrap().pop().unwrap();
     assert!(run.prompt.contains(OSS_HARVEST_GUARDRAIL));
     assert!(run.prompt.len() <= OSS_HARVEST_MAX_DISPATCH_BYTES);
-    assert!(run.prompt.ends_with("production deploys without explicit user approval."));
+    assert!(
+        run.prompt
+            .ends_with("production deploys without explicit user approval.")
+    );
 
     toggle(Some(false), None, 180_000);
     service.tick(180_000);
     assert_eq!(service.tick(240_000).succeeded, 0);
     let _ = fs::remove_dir_all(&dir);
 }
+
+mod lifecycle;
