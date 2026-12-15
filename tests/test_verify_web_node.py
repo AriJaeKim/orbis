@@ -40,6 +40,34 @@ class WebNodeSuites(unittest.TestCase):
         self.assertEqual(result["returncode"], 1)
         self.assertEqual(result["failed"], 1)
 
+    def test_ansi_colored_spec_summary_is_parsed(self):
+        result = verify.run(
+            "web_node",
+            summary(
+                "\x1b[34m\u2139 tests 6\x1b[39m",
+                "\x1b[32m\u2139 pass 5\x1b[39m",
+                "\x1b[31m\u2139 fail 0\x1b[39m",
+                "\x1b[33m\u2139 skipped 1\x1b[39m",
+                "\x1b[34m\u2139 todo 0\x1b[39m",
+            ),
+        )
+        self.assertEqual((result["ran"], result["failed"], result["skipped"], result["returncode"]), (6, 0, 1, 0))
+
+    def test_all_skipped_run_fails_closed(self):
+        result = verify.run("web_node", summary("\u2139 tests 3", "\u2139 pass 0", "\u2139 fail 0", "\u2139 skipped 3"))
+        self.assertEqual(result["returncode"], 1)
+        self.assertEqual(result["failed"], 1)
+
+    def test_empty_discovery_fails_closed_without_running_node(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            (root / "tests" / "fake.test.dir").mkdir()
+            self.assertEqual(verify.web_node_tests(root), [])
+            result = verify.run_web_node(root)
+            self.assertEqual((result["returncode"], result["ran"], result["failed"]), (1, 0, 1))
+
 
 if __name__ == "__main__":
     unittest.main()

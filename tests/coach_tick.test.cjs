@@ -64,25 +64,31 @@ const SIDE_READS = ["/v1/coach/lessons", "/v1/prompt/history"];
 
 test("manual tick posts no lesson decision and refreshes without the live cache", async () => {
   const calls = [];
-  const posts = [];
+  const records = [];
   const { elements } = card(async (path, opts) => {
+    const req = opts || {};
     calls.push(path);
+    records.push({ path, method: req.method, credentials: req.credentials, body: req.body });
     if (SIDE_READS.includes(path)) {
-      assert.equal(opts.method, undefined, path + " must stay a read");
-      assert.equal(opts.credentials, "same-origin");
       return { ok: true, json: async () => ({}) };
     }
-    if (opts.method === "POST") {
-      posts.push(path);
-      assert.equal(opts.credentials, "same-origin");
-      assert.equal(opts.body, "{}");
+    if (req.method === "POST") {
       return { ok: true, json: async () => ({ outcome: "success", pending_l2_count: 0 }) };
     }
     return live("manual", "success");
   }, { generated_at: new Date().toISOString(), coach_loop: {} });
   await elements.fwCoachRunTick.click();
   assert.deepEqual(calls, ["/v1/coach/tick", ...SIDE_READS, "/v1/live?refresh=1"]);
-  assert.deepEqual(posts, ["/v1/coach/tick"], "a tick never proposes or verifies a lesson");
+  const posts = records.filter(r => r.method === "POST");
+  assert.deepEqual(posts.map(r => r.path), ["/v1/coach/tick"], "a tick never proposes or verifies a lesson");
+  assert.equal(posts[0].credentials, "same-origin");
+  assert.equal(posts[0].body, "{}");
+  for (const side of SIDE_READS) {
+    const req = records.find(r => r.path === side);
+    assert.ok(req, side + " must be requested");
+    assert.equal(req.method, undefined, side + " must stay a read");
+    assert.equal(req.credentials, "same-origin", side + " must use same-origin credentials");
+  }
   assert.equal(elements.fwCoachRunTick.disabled, false);
   assert.match(elements.fwCoachTickResult.textContent, /Refreshed/);
   assert.equal(elements.fwCoachModeTag.textContent, "MANUAL REFRESH");
