@@ -12,6 +12,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 const LABEL_SCOPE: &str = "local-scope";
+const NOT_APPLICABLE: &str = "not_applicable";
 const BRIEF_FIELDS: [&str; 1] = ["windows"];
 const ALLOWED_GEMINI_REASONS: [&str; 13] = [
     "ok",
@@ -229,7 +230,22 @@ fn quota_rows(
                         _ => true,
                     };
             }
-            let freshness = if current && !expired && !malformed {
+            // An absent window alone is never evidence of a weekly-only plan.
+            let says_not_applicable = provider == "openai"
+                && window == "five_hour"
+                && entry.is_some_and(|e| e.get("five_hour_applicable") == Some(&Value::Bool(false)));
+            let contradictory_not_applicable = says_not_applicable
+                && (!candidates.is_empty()
+                    || entry.is_some_and(|e| !e.get("five_hour").is_none_or(Value::is_null)));
+            let weekly_only = current && says_not_applicable && !contradictory_not_applicable;
+            let (pct, observed, reset) = if contradictory_not_applicable {
+                (None, None, None)
+            } else {
+                (pct, observed, reset)
+            };
+            let freshness = if weekly_only {
+                NOT_APPLICABLE
+            } else if current && !expired && !malformed && !contradictory_not_applicable {
                 "fresh"
             } else {
                 "unknown"
@@ -334,6 +350,7 @@ fn provider_summary(rows: &[Value], provider: &str) -> Value {
                 Some("normal") => "normal",
                 Some("slow") => "slow",
                 Some("hold") => "hold",
+                Some(NOT_APPLICABLE) => NOT_APPLICABLE,
                 _ => "unknown",
             }
         } else {
@@ -509,7 +526,14 @@ pub fn project_saved_status(
             let valid = reading.freshness == "fresh"
                 && reading.usage_state == "known"
                 && reading.usage_percent.is_some_and(|p| (0.0..=100.0).contains(&p));
-            let freshness = if valid { "fresh" } else { "unknown" };
+            let inapplicable = reading.freshness == NOT_APPLICABLE;
+            let freshness = if inapplicable {
+                NOT_APPLICABLE
+            } else if valid {
+                "fresh"
+            } else {
+                "unknown"
+            };
             let usage_pct = if valid { reading.usage_percent } else { None };
             let observed_at = if valid {
                 reading.observed_at.filter(|t| *t >= 0.0)
@@ -543,7 +567,11 @@ pub fn project_saved_status(
             row.insert("usage_percent".to_owned(), json!(usage_pct));
             row.insert("reset_at".to_owned(), json!(reset_at));
             row.insert("observed_at".to_owned(), json!(observed_at));
-            row.insert("pacing".to_owned(), json!(res.level));
+            let pacing = if inapplicable { NOT_APPLICABLE } else { res.level };
+            row.insert("pacing".to_owned(), json!(pacing));
+            if inapplicable {
+                row.insert("five_hour_applicable".to_owned(), Value::Bool(false));
+            }
             row.insert("allowance_pct_per_hour".to_owned(), json!(allowance));
             row.insert("source".to_owned(), json!(map_source_label(raw_source)));
             row.insert("age_s".to_owned(), json!(age_s));
@@ -552,7 +580,7 @@ pub fn project_saved_status(
                 json!({
                     "elapsed_pct": mp.elapsed_pct,
                     "gap_pts": mp.gap_pts,
-                    "level": mp.level
+                    "level": if inapplicable { NOT_APPLICABLE } else { mp.level }
                 }),
             );
             if reading.provider == "anthropic" && reading.window == "weekly" {
@@ -691,6 +719,9 @@ fn fmt_num(v: &Value) -> String {
 fn compact_window_line(row: &Value) -> String {
     let provider = row.get("provider").and_then(Value::as_str).unwrap_or("unknown");
     let window = row.get("window").and_then(Value::as_str).unwrap_or("unknown");
+    if row["pacing"] == NOT_APPLICABLE {
+        return format!("{provider}/{window}: {NOT_APPLICABLE}");
+    }
     let used = match row.get("usage_percent") {
         Some(v) if !v.is_null() => format!("{}%", fmt_num(v)),
         _ => "unknown".to_owned(),
@@ -895,18 +926,18 @@ pub fn handle_call(
                     || row.get("provider").and_then(Value::as_str) == Some(provider_filter)
             });
         }
-        let available = obj
-            .get("windows")
-            .and_then(Value::as_array)
-            .is_some_and(|rows| {
-                rows.iter()
-                    .any(|r| r.get("freshness").and_then(Value::as_str) == Some("fresh"))
-            });
+        let windows = obj.get("windows").and_then(Value::as_array);
+        let available = windows.is_some_and(|rows| rows.iter().any(|r| r["freshness"] == "fresh"));
+        let only_inapplicable = windows.is_some_and(|rows| {
+            !rows.is_empty() && rows.iter().all(|r| r["freshness"] == NOT_APPLICABLE)
+        });
         obj.insert("available".to_owned(), Value::Bool(available));
         obj.insert(
             "reason".to_owned(),
             Value::String(if available {
                 "current".to_owned()
+            } else if only_inapplicable {
+                NOT_APPLICABLE.to_owned()
             } else {
                 "no_current_reading".to_owned()
             }),
