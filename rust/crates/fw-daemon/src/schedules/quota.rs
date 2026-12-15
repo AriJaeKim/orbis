@@ -46,6 +46,10 @@ pub struct ScheduleQuotaWindows {
 
 impl ScheduleQuotaWindows {
     pub(super) fn schedule_reset_ms(&self, record: &ScheduleRecord) -> Option<i64> {
+        // Backlog occurrences start no AI run, so no provider quota can hold them.
+        if record.route == super::RunRoute::Backlog {
+            return None;
+        }
         if record.core_id.is_none() {
             if let Some(context) = record.compute
                 && record.category != ScheduleCategory::ModelCalibration

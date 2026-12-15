@@ -99,6 +99,16 @@ impl ScheduleStore {
                 if item.category == ScheduleCategory::ModelCalibration {
                     item.execution_mode = ExecutionMode::Direct;
                 }
+                // A hand-edited route that writes would reject never fires.
+                if let Some(why) = item.routing_violation()
+                    && item.status == ScheduleStatus::Active
+                {
+                    item.status = ScheduleStatus::Paused;
+                    item.next_run_at_ms = None;
+                    item.last_outcome = Some(format_error_outcome(&ScheduleError::InvalidInput(
+                        format!("invalid_routing: {why}"),
+                    )));
+                }
                 let target = item.target_thread_id.as_deref().unwrap_or_default();
                 if item.route == RunRoute::Thread
                     && ((item.execution_mode != ExecutionMode::Direct && target.is_empty())

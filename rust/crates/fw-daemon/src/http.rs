@@ -4083,6 +4083,14 @@ fn respond_session(
                 Ok(v) => v,
                 Err(r) => return r,
             };
+            // `sched-` IDs belong to daemon-owned scheduled work threads.
+            if input
+                .id
+                .as_deref()
+                .is_some_and(crate::threads::is_reserved_scheduled_id)
+            {
+                return error(400, "reserved_thread_id");
+            }
             match svc.create_thread_with_initial_message(
                 NewThread {
                     id: input.id,
@@ -10900,6 +10908,16 @@ mod tests {
         let r = send_session(Some(&svc), archive_other.as_bytes());
         assert_eq!(r.status, 200);
         assert_eq!(body(&r)["thread"]["archived"], true);
+
+        // `sched-` IDs are reserved for daemon-owned scheduled work threads.
+        for reserved in ["sched-0123456789abcdef", "SCHED-0123456789abcdef"] {
+            let body_bytes = format!(
+                r#"{{"id":"{reserved}","title":"x","provider":"claude","model":"claude-opus-4-6"}}"#
+            );
+            let r = send_session(Some(&svc), &post("/v1/threads", &hdr, body_bytes.as_bytes()));
+            assert_eq!(r.status, 400);
+            assert!(String::from_utf8_lossy(&r.body).contains("reserved_thread_id"));
+        }
 
         // Duplicate thread ID -> 409 Conflict.
         let r = send_session(Some(&svc), &post("/v1/threads", &hdr, create_body));

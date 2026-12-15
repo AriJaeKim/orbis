@@ -250,3 +250,10 @@ test("orchestrator disclosure follows the thread action and toggles only the rep
   toggle.click();
   assert.equal(body.hidden, false);
 });
+
+test("hidden schedule editor fields stay hidden despite the flex layout", () => {
+  const css = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/assets/styles/wave4-layout.css"), "utf8");
+  assert.match(css, /\.fws-field\s*\{[^}]*display:\s*flex/);
+  assert.match(css, /\.fws-field\[hidden\]\s*\{\s*display:\s*none;?\s*\}/);
+  assert.ok(css.indexOf(".fws-field[hidden]") > css.indexOf(".fws-field {"), "hidden rule must follow the flex rule");
+});

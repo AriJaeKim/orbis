@@ -113,6 +113,31 @@ fn quota_hold_preserves_run_budget_and_survives_reopening_store() {
 }
 
 #[test]
+fn backlog_route_fires_even_when_its_provider_quota_is_exhausted() {
+    let store = ScheduleStore::in_memory();
+    let now_ms = 1_800_000_000_000;
+    let cadence = ScheduleCadence::Interval { interval_secs: 600 };
+    let mut request = sample_req(cadence.clone());
+    request.target_thread_id = None;
+    request.provider = Some("auto".into());
+    request.route = RunRoute::Backlog;
+    request.backlog_repo = Some("owner/repo".into());
+    let record = store.create(request, now_ms).unwrap();
+    let due_ms = record.next_run_at_ms.unwrap();
+    let quota = ScheduleQuotaWindows {
+        default_provider: Some("gemini".into()),
+        reset_by_provider_ms: BTreeMap::from([
+            ("gemini".into(), due_ms + 60_000),
+            ("auto".into(), due_ms + 60_000),
+        ]),
+    };
+    let runs = store.tick_due_with_quota(due_ms, || &quota).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].routing.route, RunRoute::Backlog);
+    assert_eq!(runs[0].scheduled_for_ms, due_ms);
+}
+
+#[test]
 fn quota_hold_bypasses_orchestrators_and_unmetered_providers() {
     let store = ScheduleStore::in_memory();
     let now_ms = 1_800_000_000_000;

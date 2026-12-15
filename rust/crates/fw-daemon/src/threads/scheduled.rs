@@ -3,6 +3,12 @@
 //! Each schedule gets one deterministic thread, `sched-<16 hex>`, derived from
 //! its schedule ID. The thread is created on first use and reused after that.
 //! Resolution never falls back to `main-console`.
+//!
+//! The daemon stamps [`SCHEDULED_WORK_ROLE`] on the threads it creates here.
+//! Callers cannot set a thread role, so an existing thread at the derived ID
+//! is reused only when it carries that role, is not archived and belongs to
+//! no project. Anything else fails closed instead of handing scheduled runs
+//! to a thread someone else created.
 
 use super::{
     MAIN_CONSOLE_PROVIDER, MAIN_CONSOLE_THREAD_ID, MAX_TITLE_LEN, NewThread, StoreError,
@@ -12,6 +18,36 @@ use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 
 const TITLE_PREFIX: &str = "[Sched] ";
+
+/// Thread role stamped on daemon-created scheduled work threads.
+pub const SCHEDULED_WORK_ROLE: &str = "scheduled-work";
+
+/// Prefix of every scheduled work thread ID. Callers may not create thread IDs
+/// with this prefix (compared case-insensitively).
+pub const SCHEDULED_WORK_ID_PREFIX: &str = "sched-";
+
+/// Whether a caller-supplied thread ID falls in the reserved scheduled range.
+#[must_use]
+pub fn is_reserved_scheduled_id(id: &str) -> bool {
+    id.get(..SCHEDULED_WORK_ID_PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(SCHEDULED_WORK_ID_PREFIX))
+}
+
+fn owned_by_scheduler(thread: &super::ThreadRecord) -> bool {
+    thread.role.as_deref() == Some(SCHEDULED_WORK_ROLE)
+        && !thread.archived
+        && thread.project_id.is_none()
+}
+
+fn claim(thread: &super::ThreadRecord, id: &str) -> Result<String, StoreError> {
+    if owned_by_scheduler(thread) {
+        Ok(id.to_owned())
+    } else {
+        Err(StoreError::AlreadyExists(format!(
+            "thread {id} is not a scheduled work thread"
+        )))
+    }
+}
 
 /// The work thread ID for a schedule: `sched-` plus the first 16 hex digits of
 /// SHA-256 over the schedule ID.
@@ -76,23 +112,30 @@ pub fn ensure_scheduled_work_thread(
     validate_id(&id)?;
     debug_assert_ne!(id, MAIN_CONSOLE_THREAD_ID);
     match store.get_thread(&id) {
-        Ok(_) => return Ok(id),
+        Ok(thread) => return claim(&thread, &id),
         Err(StoreError::NotFound(_)) => {}
         Err(err) => return Err(err),
     }
     let (provider, model) = seed(provider, model);
-    let created = store.create_thread(
-        NewThread {
-            id: Some(id.clone()),
-            title: title_for(name),
-            provider,
-            model,
-            project_id: None,
-        },
-        now,
-    );
+    let created = {
+        let _guard = store.thread_lock()?;
+        store.create_thread_locked(
+            NewThread {
+                id: Some(id.clone()),
+                title: title_for(name),
+                provider,
+                model,
+                project_id: None,
+            },
+            Some(SCHEDULED_WORK_ROLE.to_owned()),
+            Vec::new(),
+            now,
+        )
+    };
     match created {
-        Ok(_) | Err(StoreError::AlreadyExists(_)) => Ok(id),
+        Ok(_) => Ok(id),
+        // Lost a creation race: re-check ownership of whoever won.
+        Err(StoreError::AlreadyExists(_)) => claim(&store.get_thread(&id)?, &id),
         Err(err) => Err(err),
     }
 }
@@ -139,6 +182,7 @@ mod tests {
         let thread = store.get_thread(&id).unwrap();
         assert_eq!(thread.title, "[Sched] Nightly sweep");
         assert_eq!(thread.provider, "claude");
+        assert_eq!(thread.role.as_deref(), Some(SCHEDULED_WORK_ROLE));
         assert!(thread.project_id.is_none());
         let again =
             ensure_scheduled_work_thread(&store, "sched-aa", "Renamed", None, None, now).unwrap();
@@ -154,6 +198,51 @@ mod tests {
             .map(|t| t.id)
             .collect();
         assert_eq!(ids.iter().filter(|t| **t == id).count(), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn reserved_prefix_is_case_insensitive() {
+        assert!(is_reserved_scheduled_id("sched-0123"));
+        assert!(is_reserved_scheduled_id("SCHED-0123"));
+        assert!(!is_reserved_scheduled_id("sched"));
+        assert!(!is_reserved_scheduled_id("thr_sched-1"));
+    }
+
+    #[test]
+    fn precreated_unowned_thread_cannot_hijack_a_scheduled_work_thread() {
+        let root = crate::storage::tests::temp_root("fw-threads-scheduled-hijack");
+        let store = ThreadStore::open(&root).unwrap();
+        let now = Utc::now();
+        let id = scheduled_work_thread_id("sched-victim");
+        // An unrelated thread precreated at the derived ID carries no scheduler role.
+        store
+            .create_thread(
+                NewThread {
+                    id: Some(id.clone()),
+                    title: "unrelated".into(),
+                    provider: MAIN_CONSOLE_PROVIDER.into(),
+                    model: super::super::MAIN_CONSOLE_MODEL.into(),
+                    project_id: None,
+                },
+                now,
+            )
+            .unwrap();
+        let err = ensure_scheduled_work_thread(&store, "sched-victim", "Nightly", None, None, now)
+            .unwrap_err();
+        assert!(matches!(err, StoreError::AlreadyExists(_)));
+        assert_eq!(store.get_thread(&id).unwrap().title, "unrelated");
+
+        // A scheduler-owned thread that is archived or in a project is not reused.
+        let owned =
+            ensure_scheduled_work_thread(&store, "sched-owned", "Owned", None, None, now).unwrap();
+        let mut thread = store.get_thread(&owned).unwrap();
+        assert!(owned_by_scheduler(&thread));
+        thread.archived = true;
+        assert!(claim(&thread, &owned).is_err());
+        thread.archived = false;
+        thread.project_id = Some("demo".into());
+        assert!(claim(&thread, &owned).is_err());
         let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -187,3 +187,53 @@ fn backlog_occurrences_land_in_the_ledger_without_an_ai_run() {
         Some("backlogged: BL-0001 (refreshed)")
     );
 }
+
+#[test]
+fn hand_edited_invalid_routes_are_paused_on_load_and_refused_at_dispatch() {
+    let dir = temp_test_dir("fw-sched-route-invalid");
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(SCHEDULES_FILE_NAME);
+    let store = ScheduleStore::open(&file).unwrap();
+    let mut work = routed("work", RunRoute::WorkThread);
+    work.execution_mode = ExecutionMode::Console;
+    let work_id = store.create(work, 0).unwrap().id;
+    let mut backlog = routed("backlog", RunRoute::Backlog);
+    backlog.backlog_repo = Some("owner/repo".into());
+    let backlog_id = store.create(backlog, 0).unwrap().id;
+    drop(store);
+
+    // Hand-edit: work_thread + direct, and backlog + core_id.
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    for item in doc["items"].as_array_mut().unwrap() {
+        if item["id"] == work_id.as_str() {
+            item["execution_mode"] = "direct".into();
+        } else if item["id"] == backlog_id.as_str() {
+            item["core_id"] = "review".into();
+        }
+    }
+    fs::write(&file, serde_json::to_string(&doc).unwrap()).unwrap();
+
+    let store = ScheduleStore::open(&file).unwrap();
+    for id in [&work_id, &backlog_id] {
+        let record = store.get(id).unwrap().unwrap();
+        assert_eq!(record.status, ScheduleStatus::Paused, "{id}");
+        assert_eq!(record.next_run_at_ms, None);
+        assert!(record.last_outcome.unwrap().contains("invalid_routing"));
+    }
+    assert!(store.tick_due(i64::MAX / 2).unwrap().is_empty());
+
+    // A manual run of the paused record still never reaches a dispatcher.
+    let loaded = outcome_of_store(&store, &backlog_id);
+    let service = ScheduleService::new(store, Box::new(NoAiDispatcher));
+    service.request_run(&backlog_id, 1_000).unwrap();
+    let report = service.drain_pending(2_000);
+    assert_eq!((report.succeeded, report.failed), (0, 1));
+    let outcome = outcome_of(&service, &backlog_id);
+    assert_ne!(outcome, loaded);
+    assert!(outcome.is_some_and(|o| o.contains("invalid_routing")));
+}
+
+fn outcome_of_store(store: &ScheduleStore, id: &str) -> Option<String> {
+    store.get(id).unwrap().unwrap().last_outcome
+}

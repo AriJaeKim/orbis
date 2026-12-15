@@ -293,6 +293,10 @@ impl ScheduleService {
                 }
             }
             let dispatched = catch_unwind(AssertUnwindSafe(|| {
+                // Fail closed on a route that the store should never have kept.
+                if run.routing_violation().is_some() {
+                    return Err("invalid_routing".into());
+                }
                 if backlog {
                     let dir = self.store.path.as_deref().and_then(Path::parent);
                     return crate::backlog::enqueue_scheduled(dir, run);

@@ -43,7 +43,10 @@ pub use model::{
     StoreError, TAIL_SEEK_CHUNK_BYTES, ThreadClearEvent, ThreadMessage, ThreadPatch, ThreadRecord,
     ThreadTailPage, VALID_MESSAGE_ROLES, is_main_console, is_main_console_id,
 };
-pub use scheduled::{ensure_scheduled_work_thread, scheduled_work_thread_id};
+pub use scheduled::{
+    SCHEDULED_WORK_ROLE, ensure_scheduled_work_thread, is_reserved_scheduled_id,
+    scheduled_work_thread_id,
+};
 pub use store::ThreadStore;
 pub(crate) use validation::generate_id;
 pub use validation::{

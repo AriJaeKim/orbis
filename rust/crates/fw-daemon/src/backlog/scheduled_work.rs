@@ -21,6 +21,41 @@ fn bounded(text: &str, max: usize) -> String {
     text[..end].to_owned()
 }
 
+/// Longest title kept for a schedule's item; the full prompt lives in `notes`.
+const SCHEDULE_TITLE_BYTES: usize = 160;
+
+/// Concise title: `[Sched] <name>: <first non-empty prompt line>`.
+fn schedule_title(name: &str, prompt: &str) -> String {
+    let first = prompt
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or_default();
+    let clean: String = format!("[Sched] {}: {first}", name.trim())
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    bounded(&clean, SCHEDULE_TITLE_BYTES.min(MAX_TITLE_BYTES))
+}
+
+/// `prompt-sha256:<hex>` over the whole trimmed prompt.
+fn prompt_fingerprint(prompt: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!(
+        "prompt-sha256:{}",
+        hex::encode(Sha256::digest(prompt.trim().as_bytes()))
+    )
+}
+
+/// Occurrence metadata, the prompt fingerprint, then the prompt itself, bounded.
+fn schedule_notes(run: &DueScheduleRun, fingerprint: &str) -> String {
+    let head = format!(
+        "Scheduled occurrence {} (run #{}).\n{fingerprint}\n\n",
+        run.occurrence_id, run.run_number
+    );
+    bounded(&format!("{head}{}", run.prompt.trim()), MAX_NOTES_BYTES)
+}
+
 /// Outcome of one backlog-routed occurrence.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Backlogged {
@@ -30,33 +65,30 @@ pub struct Backlogged {
 
 impl Ledger {
     /// Create the schedule's active item, or refresh the one that already exists.
-    /// An active item in the same repo with the same title also counts as a match,
-    /// so two schedules with the same prompt share one item.
+    /// An active item in the same repo with the same title and prompt
+    /// fingerprint also counts as a match, so two schedules with the same name
+    /// and prompt share one item.
     pub fn schedule_item(&mut self, repo: &str, run: &DueScheduleRun) -> Result<Backlogged> {
         let repo = normalize_repo(repo)?;
         let source = schedule_source(&run.schedule_id);
         if source.len() > MAX_SOURCE_BYTES {
             return Err(Error::Invalid);
         }
-        let title = bounded(
-            &format!("[Sched] {}: {}", run.name.trim(), run.prompt.trim()),
-            MAX_TITLE_BYTES,
-        );
-        let notes = bounded(
-            &format!(
-                "Scheduled occurrence {} (run #{}).",
-                run.occurrence_id, run.run_number
-            ),
-            MAX_NOTES_BYTES,
-        );
+        let title = schedule_title(&run.name, &run.prompt);
+        let fingerprint = prompt_fingerprint(&run.prompt);
+        let notes = schedule_notes(run, &fingerprint);
         self.write(|tx| {
             let now = Utc::now().to_rfc3339();
+            // Another schedule's item matches only when the title and the full
+            // prompt fingerprint both agree, so prompts that share a long prefix
+            // never collapse into one item.
             let found: Option<(String, Option<String>)> = tx
                 .query_row(
                     "SELECT id,source FROM backlog_items
-                     WHERE terminal_receipt_json IS NULL AND repo=?1 AND (source=?2 OR title=?3)
+                     WHERE terminal_receipt_json IS NULL AND repo=?1
+                       AND (source=?2 OR (title=?3 AND instr(notes, ?4) > 0))
                      ORDER BY source IS ?2 DESC, seq DESC LIMIT 1",
-                    params![repo, source, title],
+                    params![repo, source, title, fingerprint],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
@@ -210,6 +242,52 @@ mod tests {
         let other = enqueue_scheduled(Some(&dir), &run("sched-2", "Same", "o2")).unwrap();
         assert_eq!(other, "backlogged: BL-0001 (refreshed)");
         assert_eq!(rows(&dir)[0].2, "schedule:sched-1");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn long_prompts_sharing_a_prefix_stay_distinct_and_keep_their_text() {
+        let dir = dir();
+        // Near the 8 KiB prompt cap: the old `[Sched] <name>: <prompt>` title
+        // truncated both prompts to the same text.
+        let prefix = "Review every open PR and summarize risk. ".repeat(199);
+        let a = format!("{prefix}Then post to channel A.");
+        let b = format!("{prefix}Then post to channel B.");
+        assert!(a.len() <= crate::schedules::MAX_PROMPT_BYTES);
+        let old_title = |p: &str| bounded(&format!("[Sched] Weekly audit: {p}"), MAX_TITLE_BYTES);
+        assert_eq!(old_title(&a), old_title(&b));
+        let first = enqueue_scheduled(Some(&dir), &run("sched-1", &a, "o1")).unwrap();
+        let second = enqueue_scheduled(Some(&dir), &run("sched-2", &b, "o2")).unwrap();
+        assert_eq!(first, "backlogged: BL-0001");
+        assert_eq!(second, "backlogged: BL-0002");
+        let ledger = Ledger::open(&dir).unwrap();
+        let mut stmt = ledger
+            .0
+            .prepare("SELECT title,notes FROM backlog_items ORDER BY seq")
+            .unwrap();
+        let items: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        for ((title, notes), prompt) in items.iter().zip([&a, &b]) {
+            assert!(title.len() <= SCHEDULE_TITLE_BYTES && title.starts_with("[Sched] "));
+            assert!(notes.len() <= MAX_NOTES_BYTES);
+            assert!(notes.contains(&prompt_fingerprint(prompt)));
+            let body = notes.split_once("\n\n").unwrap().1;
+            assert!(
+                body.len() > 8_000 && prompt.starts_with(body),
+                "bounded prompt kept"
+            );
+        }
+        // A short prompt fits in notes whole.
+        let short = schedule_notes(&run("sched-3", "Line one\nLine two", "o3"), "fp");
+        assert!(short.ends_with("Line one\nLine two"));
+        assert_eq!(
+            schedule_title("Weekly audit", "\n Line one\nLine two"),
+            "[Sched] Weekly audit: Line one"
+        );
+        assert_eq!(items[0].0, items[1].0, "titles alone would have collided");
         let _ = std::fs::remove_dir_all(dir);
     }
 

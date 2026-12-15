@@ -109,6 +109,64 @@ pub(super) fn validate_core_id(id: Option<&str>) -> Result<(), ScheduleError> {
     Ok(())
 }
 
+/// Why a stored route is inconsistent, or `None` when it is valid. This is the
+/// invariant [`apply_routing`] enforces on writes, rechecked on load and at
+/// dispatch so a hand-edited `schedules.json` fails closed.
+fn routing_violation(
+    route: RunRoute,
+    execution_mode: ExecutionMode,
+    core_id: Option<&str>,
+    category: ScheduleCategory,
+    target: Option<&str>,
+    backlog_repo: Option<&str>,
+) -> Option<&'static str> {
+    match route {
+        RunRoute::Thread => None,
+        _ if core_id.is_some() || category == ScheduleCategory::ModelCalibration => {
+            Some("route is not available for calibration or core schedules")
+        }
+        _ if explicit_target(target) => Some("route cannot carry target_thread_id"),
+        RunRoute::WorkThread if execution_mode == ExecutionMode::Direct => {
+            Some("route work_thread needs execution_mode console or delegate")
+        }
+        RunRoute::WorkThread => None,
+        RunRoute::Backlog => match backlog_repo.map(crate::backlog::normalize_repo) {
+            Some(Ok(_)) => None,
+            _ => Some("route backlog requires a valid backlog_repo"),
+        },
+    }
+}
+
+impl ScheduleRecord {
+    /// See [`routing_violation`].
+    #[must_use]
+    pub fn routing_violation(&self) -> Option<&'static str> {
+        routing_violation(
+            self.route,
+            self.execution_mode,
+            self.core_id.as_deref(),
+            self.category,
+            self.target_thread_id.as_deref(),
+            self.backlog_repo.as_deref(),
+        )
+    }
+}
+
+impl DueScheduleRun {
+    /// See [`routing_violation`].
+    #[must_use]
+    pub fn routing_violation(&self) -> Option<&'static str> {
+        routing_violation(
+            self.routing.route,
+            self.execution_mode,
+            self.core_id.as_deref(),
+            self.category,
+            self.target_thread_id.as_deref(),
+            self.routing.backlog_repo.as_deref(),
+        )
+    }
+}
+
 /// Reject an explicit `target_thread_id` on routes that never use one. A blank
 /// value counts as absent.
 pub(super) fn explicit_target(raw: Option<&str>) -> bool {
