@@ -36101,6 +36101,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         }
       }
       const originThreadId = String(stayTargetId || window.__fwActiveChatThreadId || "");
+      const startClearMarker = String(window.__fwThreadClearEpoch?.get(originThreadId) || "");
       if (originThreadId && !userEntry.recorded) {
         window.__fwRecordLocalThreadMessage?.(originThreadId, "user", promptText);
         userEntry.recorded = true;
@@ -36144,7 +36145,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               rag_context_preview: result.rag_context_preview || ""
             });
           }
-          if (typeof window.__fwRecordLocalThreadMessage === "function" && originThreadId) {
+          const currentClearMarker = String(window.__fwThreadClearEpoch?.get(originThreadId) || "");
+          if (typeof window.__fwRecordLocalThreadMessage === "function" && originThreadId && currentClearMarker === startClearMarker) {
             window.__fwRecordLocalThreadMessage(originThreadId, "assistant", result.reply, label, turnRagTrace);
           }
           const sec = result.latency_ms ? (result.latency_ms / 1000).toFixed(1) + "s" : "ok";
@@ -70906,6 +70908,12 @@ function fwRecentWork(host, work) {
       const cachedMsgs = localThreadsCache.get(String(tid)) || [];
       const msgs = fwPickThreadMessages(serverMsgs, cachedMsgs, thread);
       if (msgs !== cachedMsgs) fwSyncThreadCache(localThreadsCache, tid, msgs);
+      if (Array.isArray(thread.clear_events) && thread.clear_events.length > 0) {
+        const lastClear = thread.clear_events[thread.clear_events.length - 1];
+        const marker = String(lastClear?.handoff_message_id || lastClear?.cleared_at || thread.clear_events.length);
+        (window.__fwThreadClearEpoch = window.__fwThreadClearEpoch || new Map()).set(String(tid), marker);
+        if (!msgs.length && known) { known.snippet = ""; known.preview = ""; }
+      }
       const delegates = Array.isArray(data.delegates) ? data.delegates : [];
       work = { ...(thread.status || thread.state ? thread : work), messages: msgs };
       last = msgs.at(-1);
