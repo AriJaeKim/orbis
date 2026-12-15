@@ -4,6 +4,16 @@
       "bearerAuth": {
         "scheme": "bearer",
         "type": "http"
+      },
+      "sessionCookie": {
+        "in": "cookie",
+        "name": "fw_session",
+        "type": "apiKey"
+      },
+      "stagingSessionCookie": {
+        "in": "cookie",
+        "name": "fw_session_staging",
+        "type": "apiKey"
       }
     }
   },
@@ -13,6 +23,26 @@
   },
   "openapi": "3.0.3",
   "paths": {
+    "/v1/auth/logout": {
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          },
+          {}
+        ],
+        "summary": "Clear the browser session cookie and revoke its session if present",
+        "x-audience": "Ui"
+      }
+    },
     "/v1/backlog": {
       "get": {
         "responses": {
@@ -75,6 +105,38 @@
         "x-audience": "Ui"
       }
     },
+    "/v1/coach/lessons": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List Coach lessons",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/coach/tick": {
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Run a Coach tick",
+        "x-audience": "Operator"
+      }
+    },
     "/v1/colab/pacing": {
       "get": {
         "responses": {
@@ -105,6 +167,52 @@
         ],
         "summary": "Read Colab status",
         "x-audience": "Ui"
+      }
+    },
+    "/v1/custom-scripts": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List registered scripts",
+        "x-audience": "Ui"
+      },
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Register a custom script",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/cutover/readiness": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Check cutover readiness",
+        "x-audience": "Operator"
       }
     },
     "/v1/dashboard/snapshot": {
@@ -153,6 +261,82 @@
         "x-audience": "Internal"
       }
     },
+    "/v1/dispatch/evaluate": {
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Evaluate a dispatch request",
+        "x-audience": "Operator"
+      }
+    },
+    "/v1/feature-requests": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List feature requests",
+        "x-audience": "Ui"
+      },
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Submit a feature request",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/file-policy": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read the file access policy",
+        "x-audience": "Ui"
+      },
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Update the file access policy",
+        "x-audience": "Ui"
+      }
+    },
     "/v1/health": {
       "get": {
         "responses": {
@@ -163,6 +347,52 @@
         "security": [],
         "summary": "Check daemon liveness, version and environment",
         "x-audience": "Operator"
+      }
+    },
+    "/v1/hook-timers": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List hook timers",
+        "x-audience": "Ui"
+      },
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Create a hook timer",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/integrations/t3": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read T3 bridge status",
+        "x-audience": "Ui"
       }
     },
     "/v1/live": {
@@ -194,6 +424,22 @@
           }
         ],
         "summary": "List available automation loops",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/memory-files": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List memory files",
         "x-audience": "Ui"
       }
     },
@@ -309,6 +555,36 @@
         "x-audience": "Operator"
       }
     },
+    "/v1/rag/query": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Search the retrieval index using query parameters",
+        "x-audience": "Ui"
+      },
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Search the retrieval index using a JSON request",
+        "x-audience": "Ui"
+      }
+    },
     "/v1/ready": {
       "get": {
         "responses": {
@@ -353,6 +629,22 @@
         ],
         "summary": "Create a schedule",
         "x-audience": "Ui"
+      }
+    },
+    "/v1/standalone/cutover": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read standalone cutover status",
+        "x-audience": "Operator"
       }
     },
     "/v1/status": {
@@ -491,6 +783,22 @@
         ],
         "summary": "Read wake events",
         "x-audience": "Internal"
+      }
+    },
+    "/v1/worktrees/prune": {
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Prune worktrees",
+        "x-audience": "Operator"
       }
     }
   }

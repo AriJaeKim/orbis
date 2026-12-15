@@ -9,6 +9,9 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 CRATES = ROOT / "rust/crates"
 OUTPUT = ROOT / "docs/ARCHITECTURE_MAP.md"
+ROUTE_LITERAL = r'"(/(?:api|v1)/[a-z0-9_/-]+)"'
+ROUTE_CONSTANT = r'const (\w+):\s*&str\s*=\s*' + ROUTE_LITERAL
+WEBHOOK_PREFIXES = {"API_HOOKS_PREFIX", "V1_HOOKS_PREFIX"}
 
 
 def read(path):
@@ -66,12 +69,15 @@ def route_groups():
     dispatch = "\n".join(production(src / n) for n in ("http.rs", "web_host_routes.rs"))
     dispatch = re.sub(r"(?m)^\s*//.*$", "", dispatch)
     names = set(re.findall(r"\b[A-Z][A-Z_0-9]+\b", dispatch))
-    pattern = r'(/(?:api|v1)/[a-z0-9_/-]+)'
-    paths = set(re.findall('"' + pattern + '"', dispatch))
+    paths = set(re.findall(ROUTE_LITERAL, dispatch))
+    if "cores::suffix(p)" in dispatch:
+        cores = production(src / "cores.rs")
+        suffix = cores.split("fn suffix(", 1)[1].split("\n}", 1)[0]
+        paths.update(re.findall(r"strip_prefix\(" + ROUTE_LITERAL + r"\)", suffix))
     # Resolve imported route constants in their owning modules.
     for file in src.glob("*.rs"):
-        for key, path in re.findall(r'const (\w+):\s*&str\s*=\s*"' + pattern + '"', production(file)):
-            if key in names:
+        for key, path in re.findall(ROUTE_CONSTANT, production(file)):
+            if key in names or (file.name == "webhook_triggers.rs" and key in WEBHOOK_PREFIXES):
                 paths.add(path)
     groups = defaultdict(list)
     for path in sorted(paths):
@@ -209,7 +215,9 @@ Line counts include inline tests.
 
 Start at `fw-daemon/src/http.rs` for dispatch and `web_host_routes.rs` for web handlers.
 The table includes referenced constants and literal paths. Trailing slashes mark prefixes for
-dynamic resources. Check the handler for verbs, suffixes and access rules.
+dynamic resources. Core routes use the suffix parser in `cores.rs`. The webhook prefixes in
+`webhook_triggers.rs` describe URL formats and do not establish HTTP dispatch.
+Check the handler for verbs, suffixes and access rules.
 `GET /v1/events/stream` uses server-sent events (SSE). WebSocket references in the web host
 concern upstream connections.
 
