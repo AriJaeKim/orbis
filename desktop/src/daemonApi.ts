@@ -3,6 +3,7 @@
 // returns the bearer token. When live data is not available it returns the file snapshot plus a fixed reason code.
 // Live values are passed through untouched, so an unknown (null) value is never shown as 0.
 
+import { V1_ROUTES } from "./generated/v1-client";
 import { invoke } from "@tauri-apps/api/core";
 import { isLiveTauri, isOfflineError } from "./api";
 import {
@@ -1210,7 +1211,7 @@ export function startDaemonEventStream(options: DaemonEventStreamOptions): Daemo
 }
 
 // ---------------------------------------------------------------------------
-// Fleet Mesh Sharing (`GET /api/fleet/peers` & `PATCH /api/toggles`)
+// Fleet Mesh Sharing
 // ---------------------------------------------------------------------------
 
 export type FleetCapability = "local_llms" | "rag" | "skills" | "services" | "schedules" | "updates";
@@ -1282,9 +1283,6 @@ export interface FleetPeersResponse {
   peers: FleetPeer[];
   legacy: boolean;
 }
-
-const FLEET_PEERS_ENDPOINT = "/api/fleet/peers";
-const TOGGLES_ENDPOINT = "/api/toggles";
 
 export function createDefaultFleetSharingConfig(localLlmsDefault = true): FleetSharingConfig {
   return {
@@ -1447,7 +1445,7 @@ export async function fetchFleetPeers(): Promise<FleetPeersResponse> {
     return createEmptyFleetPeersResponse();
   }
   try {
-    const res = await fetch(FLEET_PEERS_ENDPOINT, {
+    const res = await fetch(V1_ROUTES.getFleetPeers, {
       credentials: "same-origin",
       headers: { Accept: "application/json" },
     });
@@ -1482,7 +1480,7 @@ export async function patchFleetSharing(patch: FleetSharingPatch): Promise<Fleet
   if (typeof fetch !== "function") {
     throw new Error("Fleet sharing API is unavailable.");
   }
-  const res = await fetch(TOGGLES_ENDPOINT, {
+  const res = await fetch(V1_ROUTES.patchToggles, {
     method: "PATCH",
     credentials: "same-origin",
     headers: { "Content-Type": "application/json", Accept: "application/json" },
@@ -1502,7 +1500,7 @@ export async function patchFleetSharing(patch: FleetSharingPatch): Promise<Fleet
 }
 
 // ---------------------------------------------------------------------------
-// Per-Model Burn Mode Overrides (`GET /api/toggles` & `PATCH /api/toggles`)
+// Per-Model Burn Mode Overrides
 // ---------------------------------------------------------------------------
 
 export type BurnModeModelsMap = Record<string, boolean>;
@@ -1542,7 +1540,7 @@ export async function fetchBurnModeModels(): Promise<BurnModeModelsResponse> {
     return { ok: false, burn_mode_models: {} };
   }
   try {
-    const res = await fetch(TOGGLES_ENDPOINT, {
+    const res = await fetch(V1_ROUTES.getToggles, {
       credentials: "same-origin",
       headers: { Accept: "application/json" },
     });
@@ -1572,7 +1570,7 @@ export async function patchBurnModeModels(patch: BurnModeModelsPatch): Promise<B
   if (typeof fetch !== "function") {
     throw new Error("Toggles API is unavailable.");
   }
-  const res = await fetch(TOGGLES_ENDPOINT, {
+  const res = await fetch(V1_ROUTES.patchToggles, {
     method: "PATCH",
     credentials: "same-origin",
     headers: { "Content-Type": "application/json", Accept: "application/json" },

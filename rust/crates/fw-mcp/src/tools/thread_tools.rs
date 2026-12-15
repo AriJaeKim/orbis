@@ -1,5 +1,6 @@
 use super::daemon_client::{
     boolean, descriptor, id, integer, output, string, tool_error, valid_id, validate, DaemonClient,
+    WEB_PROMPT_PATH,
 };
 use super::{BadArguments, ToolOutput};
 use serde_json::{json, Map, Value};
@@ -149,7 +150,7 @@ fn run_prompt(
         request["effort"] = effort.clone();
     }
     let result = client
-        .request("POST", "/api/prompt", Some(&request))
+        .request("POST", WEB_PROMPT_PATH, Some(&request))
         .and_then(|result| {
             if result["ok"] == true && result["thread_id"] == id && result["reply"].is_string() {
                 Ok(result)

@@ -7,6 +7,8 @@ import {
 } from './contracts';
 
 export const DAEMON_REQUEST_TIMEOUT_MS = 12_000;
+// The daemon does not yet dispatch the canonical prompt route.
+const ORCHESTRATOR_CHAT_PATH = '/api/orchestrator/chat';
 const DAEMON_PROMPT_TIMEOUT_MS = 180_000;
 const THREAD_LIST_LIMIT = 30;
 const BACKLOG_LIST_LIMIT = 20;
@@ -103,7 +105,7 @@ export function createDaemonClient(connection: Connection, transport: DaemonFetc
       const body = useRecord
         ? { prompt, thread_id: threadId, record_in_thread: true, clarify: false }
         : { prompt, thread_id: threadId, log_in_thread: true, clarify: false };
-      const result = await request('/api/orchestrator/chat', parsePrompt, {
+      const result = await request(ORCHESTRATOR_CHAT_PATH, parsePrompt, {
         method: 'POST', body, timeoutMs: DAEMON_PROMPT_TIMEOUT_MS,
       });
       if (!result.ok) throw new DaemonError(promptFailureMessage(result.code), undefined, result.code);

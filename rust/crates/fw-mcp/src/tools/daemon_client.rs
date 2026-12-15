@@ -7,6 +7,9 @@ use serde_json::{json, Map, Value};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+// Keep the prompt timeout and request on the same path until its successor is served.
+pub(super) const WEB_PROMPT_PATH: &str = "/api/prompt";
+
 pub(super) struct DaemonClient(LocalApiEndpoint);
 
 impl DaemonClient {
@@ -20,7 +23,7 @@ impl DaemonClient {
         route: &str,
         body: Option<&Value>,
     ) -> Result<Value, ToolOutput> {
-        let deadline = if route == "/api/prompt" {
+        let deadline = if route == WEB_PROMPT_PATH {
             Duration::from_secs(3600)
         } else {
             Duration::from_secs(30)

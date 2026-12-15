@@ -1,3 +1,4 @@
+import { V1_ROUTES } from "./generated/v1-client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const tauriMocks = vi.hoisted(() => ({
@@ -10,6 +11,7 @@ vi.mock("@tauri-apps/api/core", () => ({
   invoke: tauriMocks.invoke,
 }));
 
+import { autoTaskRoutingClient } from "./components/auto-task-routing/autoTaskRoutingClient";
 import { api, OFFLINE } from "./api";
 import {
   BROWSER_AUTH_REFRESH_MAX_RETRIES,
@@ -92,6 +94,21 @@ describe("browserDaemonTransport", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  it("reads and patches routing rules via the generated toggle routes", async () => {
+    const settings = {
+      schema_version: 1,
+      toggles: { auto_routing_rules: [] },
+      auto_routing_models: { light: [], standard: [], complex: [] },
+    };
+    fetchMock.mockResolvedValueOnce(jsonResponse(settings)).mockResolvedValueOnce(jsonResponse(settings));
+    await autoTaskRoutingClient.load();
+    await autoTaskRoutingClient.save([]);
+    expect(fetchMock.mock.calls.map(([url, init]) => [url, init?.method, init?.body])).toEqual([
+      [V1_ROUTES.getToggles, "GET", undefined],
+      [V1_ROUTES.patchToggles, "PATCH", JSON.stringify(settings.toggles)],
+    ]);
+  });
+
   it("uploads attachments and transcribes audio via same-origin POST routes", async () => {
     fetchMock
       .mockResolvedValueOnce(jsonResponse({ ok: true, upload_id: "20261210T000000Z_abc.png", saved_path: "x", name: "a.png", ext: "png", size: 3 }))
@@ -100,8 +117,8 @@ describe("browserDaemonTransport", () => {
     expect(up.upload_id).toBe("20261210T000000Z_abc.png");
     expect(await browserTranscribeAudio("data:audio/webm;base64,AAAA")).toBe("hello world");
     expect(fetchMock.mock.calls.map(([url, init]) => [url, init?.method])).toEqual([
-      ["/api/attachments", "POST"],
-      ["/api/transcribe", "POST"],
+      [V1_ROUTES.postAttachments, "POST"],
+      [V1_ROUTES.postTranscribe, "POST"],
     ]);
   });
 

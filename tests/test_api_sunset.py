@@ -23,9 +23,23 @@ gates = sys.modules[release.check_release.__module__]
 REGISTRY = json.loads((ROOT / gates.SUNSET_REGISTRY).read_text(encoding="utf-8"))
 SOURCE = ROOT / gates.DAEMON_SOURCE
 VERSION = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+SUNSET_VERSION = "0.5.0"
+SUNSET_DATE = "2027-06-30"
+# Most aliases change only the namespace. Pin the exceptions so an unrelated but
+# reachable v1 path cannot silently become the advertised successor.
+RENAMED_ROUTES = {
+    "/api/fw-schedules": "/v1/schedules",
+    "/api/fw-schedules/": "/v1/schedules/",
+    "/api/fw-schedules/preview": "/v1/schedules/preview",
+    "/api/hooks/toggle": "/v1/hook-modules/toggle",
+    "/api/orchestrator/chat": "/v1/prompt",
+    "/api/t3/outputs": "/v1/integrations/t3/outputs",
+    "/api/t3/threads/": "/v1/integrations/t3/threads/",
+    "/api/thread": "/v1/threads",
+}
 
 
-def entry(path="/api/status", alias="/v1/status", version="0.5.0", day="2027-06-30"):
+def entry(path="/api/status", alias="/v1/status", version=SUNSET_VERSION, day=SUNSET_DATE):
     return {"path": path, "alias_of": alias, "sunset_version": version, "sunset_date": day}
 
 
@@ -60,6 +74,31 @@ class ApiFreezeTests(TempDirTest):
                 self.assertTrue(route["alias_of"].startswith("/v1/"))
                 self.assertRegex(route["sunset_version"], r"^\d+\.\d+\.\d+$")
                 self.assertRegex(route["sunset_date"], r"^\d{4}-\d{2}-\d{2}$")
+
+    def test_successors_and_sunset_schedule(self):
+        for route in REGISTRY["routes"]:
+            path = route["path"]
+            with self.subTest(path):
+                default = gates.CANONICAL_PREFIX + path.removeprefix(gates.LEGACY_PREFIX)
+                self.assertEqual(route["alias_of"], RENAMED_ROUTES.get(path, default))
+                self.assertEqual(route["sunset_version"], SUNSET_VERSION)
+                self.assertEqual(route["sunset_date"], SUNSET_DATE)
+
+    def test_native_clients_do_not_call_aliases_with_live_successors(self):
+        pending = {r["path"] for r in REGISTRY["routes"] if not r.get("successor_live", True)}
+        for crate in ("fw-cli", "fw-mcp"):
+            with self.subTest(crate):
+                paths = gates.legacy_routes(ROOT / "rust/crates" / crate / "src")
+                self.assertEqual(set(paths) - pending, set())
+
+    def test_tools_do_not_call_live_aliases(self):
+        live = {r["path"] for r in REGISTRY["routes"] if r.get("successor_live", True)}
+        for file in (ROOT / "tools").rglob("*"):
+            if file.suffix not in {".py", ".cjs", ".cmd"}:
+                continue
+            paths = re.findall(r"/api/[a-z0-9_/-]+", file.read_text(encoding="utf-8"))
+            with self.subTest(file=file):
+                self.assertEqual(live.intersection(paths), set())
 
     def test_api_namespace_is_frozen_to_the_registry(self):
         served = set(gates.legacy_routes(SOURCE))

@@ -44,9 +44,7 @@
     "/v1/health is unreachable": 1
   },
   "desktop/src/browserDaemonTransport.test.ts": {
-    "/api/attachments": 1,
     "/api/core": 1,
-    "/api/transcribe": 1,
     "/v1/health": 1,
     "/v1/health is unreachable or non-daemon": 1,
     "/v1/providers when browser daemon is active": 1,
@@ -54,9 +52,7 @@
     "/v1/status provider_pacing_modes) wins over config.json": 1
   },
   "desktop/src/browserDaemonTransport.ts": {
-    "/api/attachments": 2,
-    "/api/prompt": 3,
-    "/api/transcribe": 2,
+    "/api/prompt": 1,
     "/v1/dashboard/snapshot": 3,
     "/v1/delegates": 3,
     "/v1/delegates/{id}": 1,
@@ -76,18 +72,8 @@
   "desktop/src/components/CommandPalette.test.tsx": {
     "/api/core": 1
   },
-  "desktop/src/components/FleetMeshSharingCard.test.tsx": {
-    "/api/fleet/peers": 1,
-    "/api/fleet/peers endpoint and normalizes payloads safely": 1,
-    "/api/toggles": 4
-  },
   "desktop/src/components/auto-task-routing/autoTaskRoutingClient.ts": {
-    "/api/core": 1,
-    "/api/toggles": 1
-  },
-  "desktop/src/components/burn-mode-models/burnModeModels.test.tsx": {
-    "/api/toggles": 2,
-    "/api/toggles HTTP fallback cleanly with same-origin credentials": 1
+    "/api/core": 1
   },
   "desktop/src/components/colab-controls/colabControls.test.tsx": {
     "/v1/colab/settings with exact { always_active } body and credentials: same-origin": 1,
@@ -175,9 +161,6 @@
   "desktop/src/components/scheduled-tasks/scheduledTasks.interaction.test.tsx": {
     "/api/core": 1
   },
-  "desktop/src/components/tailscale-qr/TailscalePairingCard.tsx": {
-    "/api/fleet/peers": 1
-  },
   "desktop/src/components/token-economics/TokenEconomicsCard.tsx": {
     "/v1/token-economics": 1
   },
@@ -196,9 +179,7 @@
     "/api/core": 1
   },
   "desktop/src/daemonApi.ts": {
-    "/api/core": 1,
-    "/api/fleet/peers": 2,
-    "/api/toggles": 4
+    "/api/core": 1
   },
   "desktop/src/daemonChatUi.test.tsx": {
     "/api/core": 1
