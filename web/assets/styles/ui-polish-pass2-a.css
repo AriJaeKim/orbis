@@ -85,7 +85,12 @@
   --orb-accent-soft: var(--gem-accent-soft, rgba(138, 180, 248, 0.14));
   --orb-btn-active-bg: var(--gem-accent-soft, rgba(138, 180, 248, 0.16));
   --orb-btn-active-fg: var(--gem-accent, #8ab4f8);
-  --orb-stage-glow: radial-gradient(circle at 50% 48%, color-mix(in srgb, var(--gem-accent, #8ab4f8) 8%, transparent) 0%, color-mix(in srgb, var(--violet, #9a7df0) 4%, transparent) 44%, transparent 74%);
+  --orb-stage-glow: radial-gradient(
+    circle at 50% 48%,
+    color-mix(in srgb, var(--gem-accent, #8ab4f8) 8%, transparent) 0%,
+    color-mix(in srgb, var(--violet, #9a7df0) 4%, transparent) 44%,
+    transparent 74%
+  );
   --orb-label-bg: color-mix(in srgb, var(--gem-surface, #1e1f20) 86%, transparent);
   --orb-label-border: var(--gem-line-strong, rgba(255, 255, 255, 0.14));
 }
