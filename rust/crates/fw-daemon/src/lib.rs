@@ -103,6 +103,7 @@ mod review_process_routes;
 mod reviews;
 pub mod runner;
 pub mod runtime;
+pub mod runtime_capabilities;
 pub mod schedules;
 pub mod secrets_prompt;
 pub mod service;
