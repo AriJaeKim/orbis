@@ -728,3 +728,34 @@ fn rag_search_redacts_source_kind_and_created_at_and_masks_endpoint_debug() {
     assert!(!serialized.contains(leaked_secret), "source_kind leaked secret");
     assert!(!serialized.contains(leaked_path), "created_at leaked path");
 }
+
+#[test]
+fn rag_document_sends_scoped_toc_and_section_to_loopback() {
+    let tmp = TempSkill::new("document");
+    let (port, server) = spawn_mock_daemon(2, |route, auth, request| {
+        assert_eq!(route, "/v1/rag/document");
+        assert_eq!(auth, format!("Bearer {}", synthetic_bearer_token()));
+        let args: Value = serde_json::from_str(request.strip_prefix("POST|").unwrap()).unwrap();
+        assert_eq!(args["project_id"], "demo");
+        assert_eq!(args["path"], "guide.md");
+        if args.get("section").is_none() {
+            (200, json!({"toc":[{"section":0}]}))
+        } else {
+            assert_eq!(args["section"], 0);
+            (200, json!({"text":"# café\r\n"}))
+        }
+    });
+    tmp.write("daemon/local-api.json", &json!({
+        "http_port":port, "token":synthetic_bearer_token()
+    }).to_string());
+    let call = |args: Value| fw_mcp::tools::call_tool(
+        "rag_document", args.as_object().unwrap(), &tmp.path, None, 0.0
+    );
+    assert!(call(json!({"path":"guide.md"})).is_err());
+    let mut args = json!({"project_id":"demo","path":"guide.md"});
+    let toc = call(args.clone()).unwrap();
+    assert!(!toc.is_error);
+    args["section"] = toc.payload["toc"][0]["section"].clone();
+    assert_eq!(call(args).unwrap().payload["text"], "# café\r\n");
+    server.join().unwrap();
+}

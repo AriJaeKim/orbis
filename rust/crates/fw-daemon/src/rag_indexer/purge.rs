@@ -51,6 +51,25 @@ impl<'a> Policy<'a> {
     }
 }
 
+pub(super) fn remove(tx: &Transaction<'_>, repo: &str, file: &str, edges: bool) -> rusqlite::Result<()> {
+    // An older index may lose its last Markdown file before its first native doc sync.
+    if language(Path::new(file)) == Some("markdown") && tx.table_exists(None, "fw_doc_files")? {
+        super::documents::remove(tx, repo, file)?;
+    }
+    for sql in [
+        "DELETE FROM symbols_fts WHERE rowid IN (SELECT id FROM symbols WHERE repo COLLATE BINARY=? AND file COLLATE BINARY=?)",
+        "DELETE FROM symbols WHERE repo COLLATE BINARY=? AND file COLLATE BINARY=?",
+        "DELETE FROM files WHERE repo COLLATE BINARY=? AND file COLLATE BINARY=?",
+    ] {
+        tx.prepare(sql)?.execute([repo, file])?;
+    }
+    if edges {
+        tx.prepare("DELETE FROM edges WHERE repo COLLATE BINARY=? AND caller_file COLLATE BINARY=?")?
+            .execute([repo, file])?;
+    }
+    Ok(())
+}
+
 pub(super) fn unregistered(tx: &Transaction<'_>, edges: bool) -> Result<(usize, BTreeSet<String>)> {
     let files = tx
         .prepare(

@@ -20,6 +20,9 @@ export const V1_ROUTES = Object.freeze({
   getProvidersAuth: "/v1/providers/auth",
   getPrs: "/v1/prs",
   postPrsWatch: "/v1/prs/watch",
+  getRagProbe: "/v1/rag/probe",
+  getRagRebuild: "/v1/rag/rebuild",
+  postRagRebuild: "/v1/rag/rebuild",
   getReady: "/v1/ready",
   getSchedules: "/v1/schedules",
   postSchedules: "/v1/schedules",
@@ -94,6 +97,15 @@ export const V1_CLIENT = Object.freeze({
   },
   async postPrsWatch<T>(request: Request<"POST", typeof V1_ROUTES.postPrsWatch, T>) {
     return request("POST", V1_ROUTES.postPrsWatch);
+  },
+  async getRagProbe<T>(request: Request<"GET", typeof V1_ROUTES.getRagProbe, T>) {
+    return request("GET", V1_ROUTES.getRagProbe);
+  },
+  async getRagRebuild<T>(request: Request<"GET", typeof V1_ROUTES.getRagRebuild, T>) {
+    return request("GET", V1_ROUTES.getRagRebuild);
+  },
+  async postRagRebuild<T>(request: Request<"POST", typeof V1_ROUTES.postRagRebuild, T>) {
+    return request("POST", V1_ROUTES.postRagRebuild);
   },
   async getReady<T>(request: Request<"GET", typeof V1_ROUTES.getReady, T>) {
     return request("GET", V1_ROUTES.getReady);

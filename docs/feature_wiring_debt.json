@@ -33,7 +33,6 @@
       "/v1/(root)",
       "/v1/loops",
       "/v1/providers",
-      "/v1/rag",
       "/v1/schedules",
       "/v1/updater",
       "/v1/workspace",

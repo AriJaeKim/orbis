@@ -282,6 +282,14 @@ class FeatureCatalogTests(unittest.TestCase):
             entry.write_text('import { App } from "./App";')
             self.assertNotIn(panel.resolve(), reality.mounted(entry))
 
+    def test_web_requests_resolve_only_consumed_generated_routes(self):
+        load = 'const { V1_ROUTES } = await import("./assets/generated/v1-routes.js");'
+        call = 'requestRag(V1_ROUTES.postRagRebuild, "POST");'
+        self.assertFalse(reality.web_requests(call))
+        self.assertFalse(reality.web_requests(load + 'label(V1_ROUTES.postRagRebuild);'))
+        self.assertFalse(reality.web_requests(load + 'fetch(V1_ROUTES.unknown);'))
+        self.assertEqual(reality.web_requests(load + call), {"/v1/rag/rebuild"})
+
     def test_composed_web_request_needs_a_consumed_suffix(self):
         client = '''async function request(method, suffix = "") {
             return fetch("/v1/items" + suffix);
