@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { AirGapAndRollbackCard } from "./AirGapAndRollbackCard";
 import {
   buildRollbackDryRun,
@@ -42,6 +42,7 @@ import type {
 import "./pro-power.css";
 
 export interface ProPowerPanelViewProps {
+  airGapControl?: ReactNode;
   preferences: ProPowerPreferences;
   airGapReceipt?: AirGapDispatcherReceipt | null;
   airGapStatus?: AirGapDispatcherStatus;
@@ -153,6 +154,7 @@ export function ProPowerPanelView(props: ProPowerPanelViewProps) {
         />
 
         <AirGapAndRollbackCard
+          airGapControl={props.airGapControl}
           airGapMode={props.preferences.airGapMode}
           airGapReceipt={props.airGapReceipt ?? null}
           airGapStatus={airGapStatus}
@@ -177,6 +179,7 @@ export interface HostSweeperPruneRequest {
 }
 
 export interface ProPowerPanelProps {
+  airGapControl?: ReactNode;
   initialSweeperTelemetry?: StorageSweeperTelemetry;
   initialTokenTelemetry?: TokenEfficiencyTelemetry;
   initialSnapshot?: RollbackSnapshot | null;
@@ -205,6 +208,7 @@ export function ProPowerPanel({
   initialTokenTelemetry = DEMO_TOKEN_TELEMETRY,
   initialSnapshot = DEMO_ROLLBACK_SNAPSHOT,
   initialAirGapReceipt = null,
+  airGapControl,
   onHostSweeperScan,
   onHostSweeperPrune,
   onHostAirGapChange,
@@ -458,10 +462,7 @@ export function ProPowerPanel({
         if (!onHostAirGapChange && !hasConfirmedEnforcement) {
           setAirGapDisableState("idle");
           setAirGapReceipt(null);
-          updatePreferences((prev) => ({
-            ...prev,
-            airGapMode: false,
-          }));
+          updatePreferences((prev) => ({ ...prev, airGapMode: false }));
           return;
         }
         // Retain last confirmed Air-Gap enforcement state until host dispatcher confirms disable.
@@ -489,10 +490,7 @@ export function ProPowerPanel({
       }
 
       setAirGapDisableState("idle");
-      updatePreferences((prev) => ({
-        ...prev,
-        airGapMode: true,
-      }));
+      updatePreferences((prev) => ({ ...prev, airGapMode: true }));
       setAirGapReceipt(null);
       if (onHostAirGapChange) {
         try {
@@ -579,6 +577,7 @@ export function ProPowerPanel({
   return (
     <ProPowerPanelView
       preferences={preferences}
+      airGapControl={airGapControl}
       airGapReceipt={airGapReceipt}
       airGapStatus={resolveAirGapStatus(preferences.airGapMode, airGapReceipt, airGapDisableState)}
       sweeperTelemetry={sweeperTelemetry}

@@ -20,6 +20,7 @@ const CONNECTOR_TEST: &str = "/v1/connectors/{id}/test";
 const PROVIDERS: &[&str] = &["claude", "codex", "codex_api", "gemini", "bonsai", "ollama"];
 const MAX_MEMORY_FILE_BYTES: usize = 32 * 1024;
 const MAX_MEMORY_PUT_BODY_BYTES: usize = 48 * 1024;
+const SKILLS: &str = "/v1/skills";
 const CONNECTORS: &str = "/v1/connectors";
 const PRETOOL_RULES: &str = "/v1/hooks/pretool-rules";
 
@@ -104,6 +105,8 @@ pub const PANEL_ROUTES: &[(&str, &str, bool)] = &[
     ("POST", "/v1/hooks/guard-preview", true),
     ("POST", "/v1/hooks/guard-rules", true),
     ("POST", CONNECTOR_TEST, true),
+    ("GET", SKILLS, true),
+    ("PUT", SKILLS, true),
     ("GET", CONNECTORS, true),
     ("PUT", CONNECTORS, true),
     ("GET", PRETOOL_RULES, true),
@@ -215,6 +218,7 @@ fn valid_safety_change(body: &serde_json::Map<String, Value>) -> bool {
 fn valid_settings_put(route: &str, payload: &Value) -> Option<usize> {
     let body = payload.as_object()?;
     let (key, valid_item, max_items, limit): (_, fn(&Value) -> bool, _, _) = match route {
+        SKILLS => ("skills", settings_put::skill, 128, 256 * 1024),
         CONNECTORS => ("connectors", settings_put::connector, settings_put::MAX_CONNECTORS, 64 * 1024),
         PRETOOL_RULES => ("rules", settings_put::pretool_rule, settings_put::MAX_PRETOOL_RULES, 256 * 1024),
         _ => return None,
@@ -283,7 +287,7 @@ pub fn daemon_request(api: &LocalApi, request: PanelRequest) -> Result<Value, Da
             }
             Some(encoded)
         }
-        ("PUT", Some(ref payload)) if matches!(route, CONNECTORS | PRETOOL_RULES) => {
+        ("PUT", Some(ref payload)) if matches!(route, SKILLS | CONNECTORS | PRETOOL_RULES) => {
             let limit = valid_settings_put(route, payload).ok_or_else(|| DaemonClientError::new(DaemonErrorCode::InvalidInput))?;
             let encoded = encode_json_body(payload)?;
             if encoded.len() > limit {
@@ -532,14 +536,16 @@ mod tests {
     }
 
     #[test]
-    fn reads_and_saves_connector_and_pretool_settings_with_strict_bodies() {
+    fn reads_and_saves_panel_settings_with_strict_bodies() {
         use settings_put::tests::{connector_entry, rule_entry};
-        for route in [CONNECTORS, PRETOOL_RULES] {
+        let skill = json!({"id":"skill-a","name":"a","path":".agents/skills/a/SKILL.md","triggerDescription":"A","enabled":true});
+        for route in [SKILLS, CONNECTORS, PRETOOL_RULES] {
             let (port, handle) = serve_once(ok_reply(r#"{"schema_version":1,"rules":[],"connectors":[]}"#));
             daemon_request(&api(port), request(json!({"method":"GET","route":route}))).unwrap();
             assert!(handle.join().unwrap().starts_with(&format!("GET {route} HTTP/1.1\r\n")));
         }
         for (route, body) in [
+            (SKILLS, json!({"skills":[skill]})),
             (CONNECTORS, json!({"connectors":[connector_entry()]})),
             (CONNECTORS, json!({"connectors":[]})),
             (PRETOOL_RULES, json!({"rules":[rule_entry()]})),
@@ -551,11 +557,15 @@ mod tests {
             assert!(raw.starts_with(&format!("PUT {route} HTTP/1.1\r\n")));
             assert!(raw.ends_with(&serde_json::to_string(&body).unwrap()));
         }
+        let mut unsafe_skill = skill.clone();
+        unsafe_skill["path"] = json!("../SKILL.md");
         let mut no_redact = connector_entry();
         no_redact["redactPayloads"] = json!(false);
         let mut bad_action = rule_entry();
         bad_action["action"] = json!("allow");
         let cases = [
+            (SKILLS, json!({"skills":[unsafe_skill]})),
+            (SKILLS, json!({"skills":[skill,skill]})),
             (CONNECTORS, json!({"connectors":[no_redact]})),
             (CONNECTORS, json!({"connectors":[connector_entry(), connector_entry()]})),
             (CONNECTORS, json!({"connectors":[connector_entry()],"extra":true})),

@@ -8,14 +8,14 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | --- | --- |
 | Workspace crates | 7 |
 | API route families | 57 |
-| Route literals and prefixes | 181 |
+| Route literals and prefixes | 182 |
 | MCP tools | 51 |
 | CLI commands | 14 |
 | Web tabs | 5 |
 | Settings groups | 52 |
 | Desktop views | 8 |
 | Desktop panels | 31 |
-| Test suites (files) | 344 |
+| Test suites (files) | 345 |
 
 Workspace · `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
 
@@ -25,7 +25,7 @@ Route families follow the architecture map. Each namespace groups single-segment
 
 These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. Tauri commands need registration and a reachable literal call (including known bridges). Caller-only names indicate drift. API families need dispatch and a client request for every literal or prefix. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Hook modes need shim dispatch, compatible CLI events, matching config consumption, an authenticated handler, a mounted editor and custom creation. Curated loops need a resolved Rust prompt, persisted opt-in, authenticated editing and custom creation, and a scheduler that collects due work and executes prompts. Record-only dispatch cannot qualify. Legacy includes duplicate controls and aliases that may still serve callers.
 
-Found client requests for **174 of 181** cataloged routes and reachable mounts for **31 of 31** desktop panels before applying behavioral overrides. Static checks determine **280** entries. Manifest overrides determine **12** entries.
+Found client requests for **175 of 182** cataloged routes and reachable mounts for **31 of 31** desktop panels before applying behavioral overrides. Static checks determine **281** entries. Manifest overrides determine **11** entries.
 
 | Surface | Live & Wired | Built / Unwired | Partially Wired / Drifted | Dead / Legacy | Total |
 | --- | --- | --- | --- | --- | --- |
@@ -36,11 +36,11 @@ Found client requests for **174 of 181** cataloged routes and reachable mounts f
 | Settings groups | 49 | 0 | 3 | 0 | 52 |
 | Tauri commands | 40 | 0 | 0 | 0 | 40 |
 | Desktop views | 7 | 1 | 0 | 0 | 8 |
-| Desktop panels | 29 | 0 | 2 | 0 | 31 |
+| Desktop panels | 30 | 0 | 1 | 0 | 31 |
 | Hook modes | 12 | 0 | 0 | 0 | 12 |
 | Curated loops | 16 | 0 | 0 | 0 | 16 |
 | Mobile shells and screens | 5 | 1 | 0 | 0 | 6 |
-| **Total** | 278 | 5 | 9 | 0 | 292 |
+| **Total** | 279 | 5 | 8 | 0 | 292 |
 
 <details><summary>Per-surface status matrix (API families omit the leading slash)</summary>
 
@@ -57,8 +57,8 @@ Found client requests for **174 of 181** cataloged routes and reachable mounts f
 | Tauri commands | Live & Wired | `activate_license_token`, `check_update_manifest`, `daemon_append_thread_message`, `daemon_cancel_delegate`, `daemon_change_thread`, `daemon_create_delegate`, `daemon_create_thread`, `daemon_get_balance`, `daemon_get_delegate`, `daemon_get_fleet_peers`, `daemon_get_thread`, `daemon_get_thread_page`, `daemon_get_toggles`, `daemon_harness_prompt`, `daemon_list_custom_providers`, `daemon_list_delegates`, `daemon_list_projects`, `daemon_list_threads`, `daemon_panel_request`, `daemon_patch_toggles`, `daemon_poll_events`, `daemon_put_balance_policy`, `daemon_save_custom_provider`, `daemon_save_project`, `daemon_schedule`, `export_diagnostics_bundle`, `export_diagnostics_report`, `get_daemon_license_status`, `get_daemon_live_view`, `get_dashboard_snapshot`, `get_license_details`, `get_license_status`, `get_orbis_snapshot`, `get_provider_config`, `get_providers_pacing`, `get_token_economics`, `get_update_status`, `import_license_json`, `set_provider_pacing_mode`, `verify_license_token` |
 | Desktop views | Live & Wired | `Fleet`, `Flowchart`, `Orbit`, `Overview`, `Panels`, `Safety`, `Timeline` |
 | Desktop views | Built / Unwired | `Schedules` |
-| Desktop panels | Live & Wired | `ApprovalInboxPanel`, `ByokByoSubPanel`, `CommercialOpsPanel`, `ConnectorsPanel`, `ContextWindowPanel`, `FleetGraphPanel`, `HardwareResourceGatesPanel`, `LicenseDiagnosticsPanel`, `LiveChatComposerPanel`, `OrbitConstellationPanel`, `PreToolSettingsPanel`, `ProRoutingPanel`, `ProSafetyHooksPanel`, `ProjectVisualizerPanel`, `ProviderConnectPanel`, `ProviderPacingAndInstallPanel`, `ProvidersPacingPanel`, `QueueBookmarksPanel`, `RagDirectoryPanel`, `RagVisualizerPanel`, `RefillHookPanel`, `RuleBuilderPanel`, `ScheduledTasksPanel`, `TeamCloudCollaborationPanel`, `ThemeStudioPanel`, `TimelinePanel`, `UpdatesPanel`, `VisualizerPanel`, `XrealGlassesHudPanel` |
-| Desktop panels | Partially Wired / Drifted | `AgentBrainPanel`, `ProPowerPanel` |
+| Desktop panels | Live & Wired | `AgentBrainPanel`, `ApprovalInboxPanel`, `ByokByoSubPanel`, `CommercialOpsPanel`, `ConnectorsPanel`, `ContextWindowPanel`, `FleetGraphPanel`, `HardwareResourceGatesPanel`, `LicenseDiagnosticsPanel`, `LiveChatComposerPanel`, `OrbitConstellationPanel`, `PreToolSettingsPanel`, `ProRoutingPanel`, `ProSafetyHooksPanel`, `ProjectVisualizerPanel`, `ProviderConnectPanel`, `ProviderPacingAndInstallPanel`, `ProvidersPacingPanel`, `QueueBookmarksPanel`, `RagDirectoryPanel`, `RagVisualizerPanel`, `RefillHookPanel`, `RuleBuilderPanel`, `ScheduledTasksPanel`, `TeamCloudCollaborationPanel`, `ThemeStudioPanel`, `TimelinePanel`, `UpdatesPanel`, `VisualizerPanel`, `XrealGlassesHudPanel` |
+| Desktop panels | Partially Wired / Drifted | `ProPowerPanel` |
 | Hook modes | Live & Wired | `auto_refill`, `dispatch_gate_hook`, `guard_commands`, `guard_paths`, `guard_protected_branches`, `handoff_snapshot`, `lesson_prompt_inject`, `prompt_cache_guard`, `rag_inject`, `surgical_read_guard`, `usage_hook`, `usage_statusline` |
 | Curated loops | Live & Wired | `competitor_parity`, `daemon_meter_health`, `design_cohesiveness_auditor`, `disk_grants_guard`, `dispatch_queue_tick`, `docs_links_hygiene`, `model-capability-calibration`, `morning_review_digest`, `online_research`, `oss_competitor_harvest`, `oss_privacy_security`, `polymath_investigation`, `rag_quality`, `smart_glasses_perf`, `ui_design_guide`, `worktree_cleanup` |
 | Mobile shells and screens | Live & Wired | `ConsoleScreen`, `FleetScreen`, `MonitorScreen`, `SettingsScreen`, `com.fleetwatch.app` |
@@ -81,8 +81,7 @@ The [classifier](../tools/feature_reality.py) checks client requests, command an
 | Settings groups | `Quick Connect` | [index.html](../web/index.html) · Provider installation requires running the displayed script manually. |
 | Desktop views | `Schedules` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Requires daemon scheduling to be enabled. The Schedules view shows whether the daemon scheduler is active or disabled. |
 | Mobile shells and screens | `cuw.companion` | [MainActivity.java](../android/src/cuw/companion/MainActivity.java) · Standalone link launcher. |
-| Desktop panels | `AgentBrainPanel` | [panelRegistry.tsx](../desktop/src/panelWorkbench/panelRegistry.tsx) · MCP server changes are live. File and skill edits remain local drafts. |
-| Desktop panels | `ProPowerPanel` | [panelRegistry.tsx](../desktop/src/panelWorkbench/panelRegistry.tsx) · Worktree scans, pruning and daemon updater status and restore are live. Air-gap and build rollback stay local previews. |
+| Desktop panels | `ProPowerPanel` | [panelRegistry.tsx](../desktop/src/panelWorkbench/panelRegistry.tsx) · Worktree scans, pruning, updater controls and the air-gap preference are live. Dispatcher enforcement is unconfirmed. Build rollback is a preview. |
 
 ## Core Platform & Control Plane
 
@@ -191,7 +190,7 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 | Python | 60 | `tests/test_*.py` |
 | Web & shell scripts | 67 | `tests/**/*.test.*` |
 | Rust integration | 48 | `rust/crates/*/tests/*.rs` |
-| Desktop | 160 | `desktop/src/**/*.test.*` |
+| Desktop | 161 | `desktop/src/**/*.test.*` |
 | Mobile | 1 | `mobile/tests/*.test.*` |
 | Android Java | 7 | `android/*/test/**/*Test.java` |
 | Android JS | 1 | `android/*/test/*.test.js` |
@@ -206,6 +205,7 @@ Counts exclude inline Rust tests and nested integration helpers.
 | cores | `/v1/cores` |
 | glasses | `/v1/glasses/hud` |
 | hook-modules | `/v1/hook-modules/toggle` |
+| skills | `/v1/skills` |
 | team | `/v1/team/invite`, `/v1/team/role`, `/v1/team/roster` |
 
 ## Client Surfaces

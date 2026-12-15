@@ -119,6 +119,19 @@ async function toggles(payload?: Json) {
   return object(reply.toggles);
 }
 
+function airGapSetting(state: Json, requested?: boolean): Setting<boolean> {
+  const value = state.air_gap_mode;
+  if (typeof value !== "boolean" || (requested !== undefined && value !== requested)) {
+    throw new Error("Unconfirmed air-gap preference");
+  }
+  return {
+    value,
+    save: async (next) => airGapSetting(await toggles({ air_gap_mode: next }), next),
+  };
+}
+
+export const loadAirGap = async () => airGapSetting(await toggles());
+
 function engineSettings(state: Json) {
   if (state.engine_settings === undefined) return EMPTY_ENGINE;
   const engine = object(state.engine_settings);

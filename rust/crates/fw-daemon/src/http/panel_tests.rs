@@ -26,6 +26,7 @@ fn panel_routes_auth_and_persisted_round_trips() {
         "/v1/approvals",
         "/v1/approvals/apr-x/decide",
         "/v1/backlog/bookmarks",
+        "/v1/skills",
         "/v1/rag/telemetry",
         "/v1/team/roster",
         "/v1/team/invite",
@@ -81,6 +82,33 @@ fn panel_routes_auth_and_persisted_round_trips() {
     let saved = write("PUT", "/v1/backlog/bookmarks", list.clone());
     assert_eq!(saved["bookmarks"], list["bookmarks"]);
     assert_eq!(read("/v1/backlog/bookmarks"), saved);
+    let skills = "/v1/skills";
+    assert_eq!(read(skills)["configured"], false);
+    let entry = json!({"id":"skill-a","name":"a","path":".agents/skills/a/SKILL.md","triggerDescription":"A","enabled":true});
+    let list = json!({"skills":[entry]});
+    assert_eq!(send(json_request("PUT", skills, "", b"{}")).status, 401);
+    assert_eq!(route_with_auth(&get(skills, ""), &snapshot, None).status, 401);
+    let saved = write("PUT", skills, list.clone());
+    assert_eq!(saved["skills"], list["skills"]);
+    assert_eq!(saved["configured"], true);
+    let mut bad = entry.clone();
+    bad["path"] = json!(".agents/skills/../SKILL.md");
+    for invalid in [
+        json!({"skills":[bad]}),
+        json!({"skills":[entry,entry]}),
+        json!({"skills":[entry],"extra":true}),
+        json!({"skills":vec![entry;129]}),
+    ] {
+        assert_eq!(send(json_request("PUT", skills, &hdr, invalid.to_string().as_bytes())).status, 400);
+    }
+    assert_eq!(read(skills), saved);
+    assert_eq!(write("PUT", skills, json!({"skills":[]}))["skills"], json!([]));
+    assert_eq!(read(skills)["configured"], true);
+    let file = dir.join("skills.json");
+    std::fs::write(&file, b"corrupt").unwrap();
+    assert_eq!(send(get(skills, &hdr)).status, 503);
+    assert_eq!(send(json_request("PUT", skills, &hdr, list.to_string().as_bytes())).status, 503);
+    assert_eq!(std::fs::read(&file).unwrap(), b"corrupt");
     let invite = write(
         "POST",
         "/v1/team/invite",
@@ -92,6 +120,23 @@ fn panel_routes_auth_and_persisted_round_trips() {
     assert_eq!(read("/v1/team/roster")["roster"][0]["role"], "Reviewer");
     assert_eq!(read("/v1/glasses/hud")["providers"][0]["usedPct"], 23.0);
     assert!(read("/v1/rag/telemetry")["query_count"].is_number());
+}
+
+#[test]
+fn skills_reject_redirected_storage_and_excessive_bodies() {
+    let fixture = crate::storage::tests::RedirectFixture::new("skills-redirect");
+    let choices = ModularChoicesStore::new(&fixture.link);
+    let snapshot = Snapshot { status: &status(), providers: &json!({}) };
+    let send = |raw: Vec<u8>| route_full(
+        &raw, &snapshot, RouteServices { modular_choices: Some(&choices), ..Default::default() },
+        Some(&bearer()), &T3QuotaConfig::default(), Utc::now(),
+    );
+    let hdr = auth(&format!("Bearer {TOKEN}"));
+    let put = |body| send(json_request("PUT", "/v1/skills", &hdr, body));
+    assert_eq!(send(get("/v1/skills", &hdr)).status, 503);
+    assert_eq!(put(br#"{"skills":[]}"#).status, 503);
+    assert!(!fixture.target.join("skills.json").exists());
+    assert_eq!(put(&vec![b' '; MAX_BODY_BYTES + 1]).status, 413);
 }
 
 #[test]

@@ -115,21 +115,11 @@
       "surface": "Desktop panels",
       "status": "Partially Wired / Drifted",
       "items": [
-        "AgentBrainPanel"
-      ],
-      "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
-      "source_token": "Skills cannot be applied yet.",
-      "note": "MCP server changes are live. File and skill edits remain local drafts."
-    },
-    {
-      "surface": "Desktop panels",
-      "status": "Partially Wired / Drifted",
-      "items": [
         "ProPowerPanel"
       ],
       "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
       "source_token": "Idle worktrees come from a daemon dry run.",
-      "note": "Worktree scans, pruning and daemon updater status and restore are live. Air-gap and build rollback stay local previews."
+      "note": "Worktree scans, pruning, updater controls and the air-gap preference are live. Dispatcher enforcement is unconfirmed. Build rollback is a preview."
     }
   ]
 }

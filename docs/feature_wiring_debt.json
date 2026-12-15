@@ -52,7 +52,6 @@
   "Desktop panels": {
     "Built / Unwired": [],
     "Partially Wired / Drifted": [
-      "AgentBrainPanel",
       "ProPowerPanel"
     ],
     "Dead / Legacy": []

@@ -1,3 +1,4 @@
+import { applySkills } from "./components/agent-brain/skillSettings";
 import { SAMPLE_MCP_IDS } from "./components/agent-brain/agentBrainState";
 import type { AgentBrainApplyRequest, AgentBrainApplyResult } from "./components/agent-brain/AgentBrainPanel";
 import type { HealthProbeState, SupportBundleArtifact, SupportBundleDisposition, SupportBundleExportFailure, SupportBundleExportResult } from "./components/commercial-ops/types";
@@ -20,8 +21,9 @@ type Read = typeof s4Json;
 // ---- Agent brain: write MCP drafts to the harness configs ----
 
 export async function applyAgentBrainDraft(request: AgentBrainApplyRequest, read: Read = s4Json): Promise<AgentBrainApplyResult> {
-  if (request.section !== "mcp") return { ok: false };
   try {
+    if (request.section === "skills") return await applySkills(request.skills, read);
+    if (request.section !== "mcp") return { ok: false };
     const before = mapMcpInventory(await read("GET", S4_ROUTES.mcp));
     if (!before.complete) return { ok: true, mcpStatuses: {} };
     for (const server of request.servers) {

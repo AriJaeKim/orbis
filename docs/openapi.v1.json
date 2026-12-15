@@ -1159,6 +1159,36 @@
         "x-audience": "Ui"
       }
     },
+    "/v1/skills": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read saved agent skills",
+        "x-audience": "Ui"
+      },
+      "put": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Replace agent skill settings",
+        "x-audience": "Ui"
+      }
+    },
     "/v1/standalone/cutover": {
       "get": {
         "responses": {

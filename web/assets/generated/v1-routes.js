@@ -73,6 +73,8 @@ export const V1_ROUTES = Object.freeze({
   getReady: "/v1/ready",
   getSchedules: "/v1/schedules",
   postSchedules: "/v1/schedules",
+  getSkills: "/v1/skills",
+  putSkills: "/v1/skills",
   getStandaloneCutover: "/v1/standalone/cutover",
   getStatus: "/v1/status",
   getTailscaleStatus: "/v1/tailscale/status",

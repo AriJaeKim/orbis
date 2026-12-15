@@ -1,6 +1,7 @@
 import { useEffect, useId, useReducer, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 
 import "./agent-brain.css";
+import { useSkillSettings, type loadSkills } from "./skillSettings";
 import {
   agentBrainReducer,
   buildPersonalityPreview,
@@ -31,7 +32,7 @@ import {
 
 export type AgentBrainApplyRequest =
   | { section: "agents"; files: AgentFileEntry[] }
-  | { section: "skills"; decisions: Array<{ id: string; status: "approved" | "rejected" }> }
+  | { section: "skills"; skills: AgentBrainState["skills"] }
   | { section: "mcp"; servers: McpServerEntry[] };
 
 export type AgentBrainApplyResult =
@@ -42,6 +43,7 @@ type ApplySection = AgentBrainApplyRequest["section"];
 
 export interface AgentBrainPanelProps {
   initialTab?: AgentBrainTab;
+  loadSkills?: typeof loadSkills;
   initialState?: AgentBrainState;
   storage?: StorageLike | null;
   // An MCP connection status must come from the host handshake for this applied snapshot.
@@ -55,6 +57,7 @@ export interface AgentBrainPanelViewProps {
   dispatch: (action: AgentBrainAction) => void;
   onApplyDraft?: () => void;
   applyMessage?: string;
+  skillNotice?: string;
   applying?: boolean;
   applied?: boolean;
   mcpStatuses?: McpStatusById;
@@ -755,13 +758,11 @@ function SkillsMemorySubView({
   skills,
   memoryNotes,
   coachLessons,
-  decisionsApplied,
   dispatch,
 }: {
-  skills: AgentBrainState["skills"];
+  skills?: AgentBrainState["skills"];
   memoryNotes: AgentBrainState["memoryNotes"];
   coachLessons: AgentBrainState["coachLessons"];
-  decisionsApplied?: boolean;
   dispatch: (action: AgentBrainAction) => void;
 }) {
   const baseId = useId();
@@ -783,8 +784,8 @@ function SkillsMemorySubView({
 
   return (
     <div className="ab-stack" data-subview="skills">
-      <section className="ab-stack" aria-label="Installed SKILL.md skills">
-        <h2 className="ab-section-title">Installed Skills ({skills.filter((s) => s.enabled).length}/{skills.length} enabled)</h2>
+      {skills && <section className="ab-stack" aria-label="Skill settings">
+        <h2 className="ab-section-title">Skills ({skills.filter((s) => s.enabled).length}/{skills.length} enabled)</h2>
         {skills.map((skill) => (
           <article key={skill.id} className={`ab-card${skill.enabled ? "" : " disabled"}`} data-skill-id={skill.id}>
             <div className="ab-card-head">
@@ -801,7 +802,7 @@ function SkillsMemorySubView({
             <p className="ab-card-body">{skill.triggerDescription}</p>
           </article>
         ))}
-      </section>
+      </section>}
 
       <section className="ab-stack" aria-label="Coach Loop Lessons">
         <h2 className="ab-section-title">Coach Loop Lessons ({pendingLessons} pending)</h2>
@@ -822,7 +823,7 @@ function SkillsMemorySubView({
                 }`}
               >
                 {lesson.status === "pending" ? "Pending decision" :
-                  `${decisionsApplied ? "" : "Draft · "}${lesson.status === "approved" ? "Approved" : "Rejected"}`}
+                  `Draft · ${lesson.status === "approved" ? "Approved" : "Rejected"}`}
               </span>
             </div>
             <p className="ab-card-body">{lesson.rationale}</p>
@@ -1141,6 +1142,7 @@ export function AgentBrainPanelView({
   dispatch,
   onApplyDraft,
   applyMessage,
+  skillNotice,
   applying,
   applied,
   mcpStatuses,
@@ -1214,9 +1216,9 @@ export function AgentBrainPanelView({
       >
         {(activeTab === "agents" || activeTab === "skills" || activeTab === "mcp") && (
           <div className="ab-actions">
-            <span className="ab-chip">{applied ? "Host applied" : "Draft / Pending Apply"}</span>
+            <span className="ab-chip">{applied ? activeTab === "skills" ? "Skills saved" : "Host applied" : "Draft / Pending Apply"}</span>
             <button type="button" className="ab-btn ab-btn-primary" disabled={!onApplyDraft || applying || applied} onClick={onApplyDraft}>
-              {activeTab === "agents" ? "Apply agent files" : activeTab === "skills" ? "Apply Coach decisions" : "Apply MCP settings"}
+              {activeTab === "agents" ? "Apply agent files" : activeTab === "skills" ? "Apply skills" : "Apply MCP settings"}
             </button>
             <span role="status">{applyMessage ?? (!onApplyDraft ? "Host backend unavailable." : "")}</span>
           </div>
@@ -1226,10 +1228,9 @@ export function AgentBrainPanelView({
         {activeTab === "agents" && <AgentFilesSubView agentFiles={state.agentFiles} dispatch={dispatch} />}
         {activeTab === "skills" && (
           <SkillsMemorySubView
-            skills={state.skills}
+            skills={skillNotice ? undefined : state.skills}
             memoryNotes={state.memoryNotes}
             coachLessons={state.coachLessons}
-            decisionsApplied={applied}
             dispatch={dispatch}
           />
         )}
@@ -1241,27 +1242,25 @@ export function AgentBrainPanelView({
 
 export function AgentBrainPanel({
   initialTab = "rules",
+  loadSkills,
   initialState,
   storage,
   onApplyDraft,
 }: AgentBrainPanelProps = {}) {
   const [activeTab, setActiveTab] = useState<AgentBrainTab>(initialTab);
-  const [state, dispatch] = useReducer(
-    agentBrainReducer,
-    initialState,
-    (provided) => provided ?? loadAgentBrainState(storage),
-  );
+  const [state, dispatch] = useReducer(agentBrainReducer, initialState, (provided) => provided ?? loadAgentBrainState(storage));
 
   const inFlight = useRef(false);
   const [applying, setApplying] = useState(false);
   const [applyMessage, setApplyMessage] = useState<{ section: ApplySection; text: string }>();
   const [appliedFiles, setAppliedFiles] = useState<AgentFileEntry[]>();
-  const [appliedLessons, setAppliedLessons] = useState<AgentBrainState["coachLessons"]>();
+  const { appliedSkills, setAppliedSkills, skillNotice } = useSkillSettings(loadSkills, dispatch);
   const [appliedMcp, setAppliedMcp] = useState<{ snapshot: McpServerEntry[]; statuses: McpStatusById }>();
 
   const mcpStatuses = appliedMcp?.snapshot === state.mcpServers ? appliedMcp.statuses : undefined;
+  const skillBlocked = activeTab === "skills" && skillNotice;
   const applied = activeTab === "agents" ? appliedFiles === state.agentFiles
-    : activeTab === "skills" ? appliedLessons === state.coachLessons
+    : activeTab === "skills" ? appliedSkills === state.skills
     : activeTab === "mcp" && mcpStatuses !== undefined &&
       safeMcpServers(state.mcpServers).every(({ id }) => Object.prototype.hasOwnProperty.call(mcpStatuses, id));
 
@@ -1270,10 +1269,7 @@ export function AgentBrainPanel({
     const request: AgentBrainApplyRequest = section === "agents"
       ? { section, files: state.agentFiles.map((file) => ({ ...file })) }
       : section === "skills"
-        ? {
-            section,
-            decisions: state.coachLessons.flatMap(({ id, status }) => status === "pending" ? [] : [{ id, status }]),
-          }
+        ? { section, skills: state.skills.map((skill) => ({ ...skill })) }
         : { section, servers: safeMcpServers(state.mcpServers) };
 
     inFlight.current = true;
@@ -1286,7 +1282,7 @@ export function AgentBrainPanel({
         return;
       }
       if (request.section === "agents") setAppliedFiles(state.agentFiles);
-      if (request.section === "skills") setAppliedLessons(state.coachLessons);
+      if (request.section === "skills") setAppliedSkills(state.skills);
       if (request.section === "mcp") {
         const statuses = confirmedMcpStatuses(request.servers, result.mcpStatuses);
         setAppliedMcp({ snapshot: state.mcpServers, statuses });
@@ -1302,6 +1298,7 @@ export function AgentBrainPanel({
     }
   }
 
+  // eslint-disable-next-line no-restricted-syntax -- synchronize local drafts with browser storage.
   useEffect(() => {
     saveAgentBrainState(state, storage);
   }, [state, storage]);
@@ -1309,12 +1306,13 @@ export function AgentBrainPanel({
   return (
     <AgentBrainPanelView
       state={state}
+      skillNotice={skillNotice}
       activeTab={activeTab}
       onSelectTab={setActiveTab}
       dispatch={dispatch}
-      onApplyDraft={onApplyDraft && (activeTab === "agents" || activeTab === "skills" || activeTab === "mcp")
+      onApplyDraft={onApplyDraft && (activeTab === "agents" || (activeTab === "skills" && !skillNotice) || activeTab === "mcp")
         ? () => void applyDraft(activeTab) : undefined}
-      applyMessage={applyMessage?.section === activeTab ? applyMessage.text : undefined}
+      applyMessage={skillBlocked || (applyMessage?.section === activeTab ? applyMessage.text : undefined)}
       applying={applying}
       applied={applied}
       mcpStatuses={mcpStatuses}

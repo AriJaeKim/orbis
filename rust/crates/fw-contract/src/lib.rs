@@ -73,6 +73,8 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("GET", "/v1/providers", Ui, "List configured providers", true),
     route("GET", "/v1/providers/auth", Ui, "Read provider authentication readiness", true),
     route("GET", "/v1/dashboard/snapshot", Ui, "Read the dashboard snapshot", true),
+    route("GET", "/v1/skills", Ui, "Read saved agent skills", true),
+    route("PUT", "/v1/skills", Ui, "Replace agent skill settings", true),
     route("GET", "/v1/toggles", Ui, "Read feature toggles", true),
     route("PATCH", "/v1/toggles", Ui, "Update feature toggles", true),
     route("POST", "/v1/toggles", Ui, "Apply feature toggle changes", true),
