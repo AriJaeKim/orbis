@@ -16,6 +16,8 @@ pub(super) fn read_items<'de, D: serde::Deserializer<'de>>(
     struct Stored {
         #[serde(default, deserialize_with = "present")]
         execution_mode: Option<ExecutionMode>,
+        #[serde(default, deserialize_with = "present")]
+        use_schedule_provider: Option<bool>,
         #[serde(flatten)]
         record: ScheduleRecord,
     }
@@ -24,6 +26,25 @@ pub(super) fn read_items<'de, D: serde::Deserializer<'de>>(
         .map(|mut item| {
             item.record.legacy_target |= item.execution_mode.is_none();
             item.record.execution_mode = item.execution_mode.unwrap_or_default();
+            // Migrated Codex jobs used the shared console as an output destination.
+            // Without a pin, changing its interactive provider also reroutes these jobs.
+            let record = &mut item.record;
+            record.use_schedule_provider = item.use_schedule_provider.unwrap_or_default();
+            if record.legacy_target
+                && record.execution_mode == ExecutionMode::Console
+                && record.route == RunRoute::Thread
+                && record.core_id.is_none()
+                && record.category != ScheduleCategory::ModelCalibration
+                && record.target_thread_id.as_deref().is_none_or(|id| {
+                    id.is_empty() || id == crate::threads::MAIN_CONSOLE_THREAD_ID
+                })
+                && record.provider.as_deref().is_some_and(|p| p.trim().eq_ignore_ascii_case("codex"))
+            {
+                // Main console needs no foreign-target fallback. Finish migration once
+                // so a later opt-out (serialized by omission) survives store reloads.
+                record.legacy_target = false;
+                record.use_schedule_provider = item.use_schedule_provider.unwrap_or(true);
+            }
             item.record
         })
         .collect())

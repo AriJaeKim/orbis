@@ -11,8 +11,9 @@ use crate::colab_routes::{
     ColabController, ColabError, GpuTier, MAX_COLAB_BODY_BYTES, colab_no_controller,
     map_colab_error, reject_query, status_json_response,
 };
+use crate::colab_routes::{read_strict_json_object, warm_dirs};
 use crate::http::{Head, Response, error, error_with_allow};
-use crate::storage::is_reparse_or_symlink;
+use crate::storage::{self, is_reparse_or_symlink};
 use fw_core::json::{Limits, parse_strict};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -98,6 +99,46 @@ fn remove_lock_file(path: &Path) -> Result<(), ColabError> {
     }
 }
 
+fn warm_state_error(_: io::Error) -> ColabError {
+    ColabError::Unavailable("unsafe or unreadable Colab warm state".into())
+}
+
+fn lock_service(dir: &Path) -> Result<storage::FileLock, ColabError> {
+    // The Python server holds byte zero on Windows and flock on Unix throughout serve().
+    storage::lock(&dir.join("service.lock"))
+        .map_err(warm_state_error)?
+        .ok_or_else(|| ColabError::Conflict("a Colab warm server is still running".into()))
+}
+
+fn write_state(path: &Path, doc: &serde_json::Map<String, Value>) -> Result<(), ColabError> {
+    verify_lock_parent_untouched(path)?;
+    storage::verify_file_no_reparse(path).map_err(warm_state_error)?;
+    let bytes = serde_json::to_vec(doc)
+        .map_err(|_| ColabError::Unavailable("cannot serialize Colab warm state".into()))?;
+    storage::atomic(path, &bytes, None).map_err(warm_state_error)
+}
+
+/// The warm runner's daily CU scan accepts only stopped/stopping receipts across all tiers.
+/// Keep the operator-visible cleared receipt until a new start, then consume it under lock.
+pub(crate) fn prepare_cleared_receipts(fw_dir: &Path) -> Result<(), ColabError> {
+    for dir in warm_dirs(fw_dir) {
+        let path = dir.join("last-result.json");
+        let cleared = || -> Result<_, ColabError> {
+            Ok(read_strict_json_object(&path)
+                .map_err(warm_state_error)?
+                .filter(|(doc, _)| doc.get("status").and_then(Value::as_str) == Some("cleared")))
+        };
+        if cleared()?.is_some() {
+            let _guard = lock_service(&dir)?;
+            if let Some((mut doc, _)) = cleared()? {
+                doc.insert("status".into(), Value::from("stopped"));
+                write_state(&path, &doc)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Remove the admission lock and teardown marker unless a live runner still owns them.
 ///
 /// `Conflict` when the admission lock's pid is alive; nothing is removed in that case.
@@ -119,11 +160,49 @@ pub(crate) fn clear_stale_locks(
     }
     let marker = fw_dir.join(TEARDOWN_MARKER);
     let marker = regular_file_present(&marker)?.then_some(marker);
-    if let Some(path) = admission {
+    for path in admission.into_iter().chain(marker.as_deref()) {
+        verify_lock_parent_untouched(path)?;
+    }
+
+    // Preflight every controller profile before changing any ledger. Keep service locks
+    // through the final admission release, including when another daemon owns the runner.
+    let mut guards = Vec::new();
+    let mut updates = Vec::new();
+    let mut errors = Vec::new();
+    for dir in warm_dirs(fw_dir) {
+        storage::verify_dir_no_reparse(&dir).map_err(warm_state_error)?;
+        if !dir.try_exists().map_err(warm_state_error)? {
+            continue;
+        }
+        guards.push(lock_service(&dir)?);
+        let budget = dir.join("budget.json");
+        let result = dir.join("last-result.json");
+        let error = dir.join("last-error.txt");
+        if let Some((mut doc, _)) = read_strict_json_object(&budget).map_err(warm_state_error)?
+            && let Some(active @ Value::Object(_)) = doc.get_mut("active")
+        {
+            *active = Value::Null;
+            updates.push((budget, doc));
+        }
+        if let Some((mut doc, _)) = read_strict_json_object(&result).map_err(warm_state_error)?
+            && doc.get("status").and_then(Value::as_str) == Some("unverified")
+        {
+            doc.insert("status".into(), Value::from("cleared"));
+            updates.push((result, doc));
+        }
+        if regular_file_present(&error)? {
+            verify_lock_parent_untouched(&error)?;
+            errors.push(error);
+        }
+    }
+    for (path, doc) in updates {
+        write_state(&path, &doc)?;
+    }
+    for path in errors.iter().chain(marker.iter()) {
         remove_lock_file(path)?;
     }
-    if let Some(path) = marker {
-        remove_lock_file(&path)?;
+    if let Some(path) = admission {
+        remove_lock_file(path)?;
     }
     Ok(())
 }

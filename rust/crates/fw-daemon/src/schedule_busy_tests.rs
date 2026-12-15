@@ -1,20 +1,59 @@
+    struct RouteReply;
+    impl crate::web_host_routes::PromptExecutor for RouteReply {
+        fn execute(
+            &self,
+            request: &crate::web_host_routes::ResolvedPromptRequest,
+        ) -> Result<crate::web_host_routes::PromptExecutionOutput, crate::web_host_routes::PromptError> {
+            Ok(crate::web_host_routes::PromptExecutionOutput {
+                reply: format!("{}/{}", request.provider, request.model.as_deref().unwrap_or("default")),
+                provider: request.provider.clone(),
+                model: request.model.clone().unwrap_or_default(),
+                latency_ms: None,
+            })
+        }
+    }
+
+    #[test]
+    fn schedule_dispatch_legacy_codex_uses_default_model_until_explicit_opt_out() {
+        let (dir, svc, _) = session_harness();
+        let svc = Arc::new(svc);
+        let thread = svc.get_thread("main-console").unwrap();
+        assert_ne!(thread.provider, "codex");
+        let server = LoopbackServer::bind(0, Some(bearer())).unwrap();
+        let web = WebHostConfig::default().with_prompt_executor(Arc::new(RouteReply));
+        let dispatcher = PromptExecutorScheduleDispatcher::new(Arc::new(RouteReply))
+            .with_cloud_fallback_snapshot(Arc::new(|| Some((json!({}), json!({})))));
+        server.attach_schedule_routes(&dispatcher.routes, svc.clone(), Some(web));
+        let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
+        let service = access.service().unwrap();
+        let mut input: Value = serde_json::from_slice(&hourly_schedule("legacy")).unwrap();
+        input["provider"] = json!("codex");
+        let row = create_schedule(&access, input.to_string().as_bytes());
+        let id = row["id"].as_str().unwrap();
+        let path = dir.join(SCHEDULES_FILE_NAME);
+        let mut data: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let job = &mut data["items"][0];
+        job["legacy_target"] = json!(true);
+        job["target_thread_id"] = json!("main-console");
+        job.as_object_mut().unwrap().remove("use_schedule_provider");
+        std::fs::write(&path, data.to_string()).unwrap();
+
+        service.request_run(id, 1).unwrap();
+        assert_eq!(service.drain_pending(1).succeeded, 1);
+        let first = svc.get_thread("main-console").unwrap();
+        assert_eq!(first.messages[1].content, "codex/default");
+        assert_eq!(first.provider, thread.provider);
+        assert_eq!(patch(&access, id, json!({"use_schedule_provider":false})).status, 200);
+        let reopened = ScheduleStore::open(&path).unwrap();
+        assert!(!reopened.get(id).unwrap().unwrap().use_schedule_provider);
+        service.request_run(id, 2).unwrap();
+        assert_eq!(service.drain_pending(2).succeeded, 1);
+        let second = svc.get_thread("main-console").unwrap();
+        assert_eq!(second.messages[3].content, format!("{}/{}", thread.provider, thread.model));
+    }
+
     #[test]
     fn scheduled_console_can_pin_a_provider_and_keep_the_same_thread() {
-        struct RouteReply;
-        impl crate::web_host_routes::PromptExecutor for RouteReply {
-            fn execute(
-                &self,
-                request: &crate::web_host_routes::ResolvedPromptRequest,
-            ) -> Result<crate::web_host_routes::PromptExecutionOutput, crate::web_host_routes::PromptError> {
-                Ok(crate::web_host_routes::PromptExecutionOutput {
-                    reply: format!("{}/{}", request.provider, request.model.as_deref().unwrap_or("default")),
-                    provider: request.provider.clone(),
-                    model: request.model.clone().unwrap_or_default(),
-                    latency_ms: None,
-                })
-            }
-        }
-
         let (dir, svc, _) = session_harness();
         let svc = Arc::new(svc);
         let executor = Arc::new(RouteReply);
