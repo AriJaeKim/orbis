@@ -46,27 +46,7 @@ pub(super) fn append_workspace_grounding_from(
 
 /// Quota-aware `auto` provider selection skipping capped, held, disabled, and stale
 /// providers. Fails closed when no provider is eligible (never performs blind fallback).
-pub fn select_auto_provider(
-    status: &Value,
-    providers: &Value,
-    now: DateTime<Utc>,
-) -> Result<(String, Option<String>), &'static str> {
-    select_auto_provider_with_risk(status, providers, RiskLevel::Medium, now)
-}
-
-/// Quota-aware `auto` provider selection parameterized by [`RiskLevel`] so high-risk
-/// prompts escalate directly to Flagship cloud models.
-pub fn select_auto_provider_with_risk(
-    status: &Value,
-    providers: &Value,
-    risk_level: RiskLevel,
-    now: DateTime<Utc>,
-) -> Result<(String, Option<String>), &'static str> {
-    select_auto_provider_for_policy(status, providers, risk_level, None, now)
-}
-
-/// Quota-aware `auto` provider selection that also restricts eligible cloud providers
-/// to those permitted by an [`AutoRoutePolicy`] (e.g., single-provider categories).
+/// Risk level controls escalation and policy restricts eligible cloud providers.
 pub(crate) fn select_auto_provider_for_policy(
     status: &Value,
     providers: &Value,

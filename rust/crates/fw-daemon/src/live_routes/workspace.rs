@@ -7,6 +7,8 @@ use crate::storage::{
     verify_parent_no_reparse,
 };
 use fw_core::secrets::redact_string;
+use fw_core::skills_guard::{SkillGuardVerdict, SkillTrustTier, scan_skill};
+use fw_core::skills_validator::{SkillValidationIssue, validate_skill};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -336,111 +338,51 @@ pub(super) fn read_live_collab(
     })
 }
 
-
-fn unquote_yaml_scalar(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    if trimmed.len() >= 2
-        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
-            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
-    {
-        &trimmed[1..trimmed.len() - 1]
+fn installed_skill(bytes: &[u8], folder: &OsStr) -> Option<(String, Value)> {
+    // Installed directories may be aliases. Use the validated name for deduplication.
+    let validation = validate_skill(bytes, None);
+    let report = scan_skill(bytes, SkillTrustTier::TrustedLocal);
+    if !report.is_complete() || report.verdict == SkillGuardVerdict::Block {
+        return None;
+    }
+    let legacy = validation.metadata.is_none();
+    let (name, desc) = if let Some(metadata) = validation.metadata {
+        (metadata.name, metadata.description)
+    } else if validation.issues == [SkillValidationIssue::MissingFrontmatter] {
+        // Preserve heading-only legacy entries, never reinterpret broken YAML as a title.
+        let text = std::str::from_utf8(bytes)
+            .ok()?
+            .trim_start_matches('\u{feff}');
+        let title = text.trim_start().lines().next()?.strip_prefix('#')?;
+        (
+            folder.to_str()?.to_owned(),
+            title.trim_start_matches('#').trim().to_owned(),
+        )
     } else {
-        trimmed
-    }
-}
-
-fn parse_skill_md_frontmatter(text: &str, folder_name: &str) -> Option<(String, String)> {
-    let cleaned = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let lines: Vec<&str> = cleaned.lines().collect();
-
-    let mut fm_name: Option<String> = None;
-    let mut fm_desc: Option<String> = None;
-    let mut body_start = 0usize;
-
-    if lines.first().is_some_and(|l| l.trim() == "---")
-        && let Some(end_rel) = lines[1..]
-            .iter()
-            .position(|l| matches!(l.trim(), "---" | "..."))
-    {
-        let end_idx = 1 + end_rel;
-        body_start = end_idx + 1;
-        let mut collecting_desc = false;
-        let mut desc_parts: Vec<String> = Vec::new();
-        for &line in &lines[1..end_idx] {
-            let trimmed = line.trim();
-            if collecting_desc {
-                if line.starts_with(' ') || line.starts_with('\t') {
-                    if !trimmed.is_empty() {
-                        desc_parts.push(trimmed.to_owned());
-                    }
-                    continue;
-                }
-                collecting_desc = false;
-                if !desc_parts.is_empty() {
-                    fm_desc = Some(desc_parts.join(" "));
-                }
-                desc_parts.clear();
-            }
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            if let Some(rest) = trimmed.strip_prefix("name:") {
-                let val = unquote_yaml_scalar(rest);
-                if !val.is_empty() {
-                    fm_name = Some(val.to_owned());
-                }
-            } else if let Some(rest) = trimmed.strip_prefix("description:") {
-                let val = rest.trim();
-                if val.is_empty() || val == "|" || val == ">" || val == "|-" || val == ">-" {
-                    collecting_desc = true;
-                } else {
-                    let unquoted = unquote_yaml_scalar(val);
-                    if !unquoted.is_empty() {
-                        fm_desc = Some(unquoted.to_owned());
-                    }
-                }
-            }
-        }
-        if collecting_desc && !desc_parts.is_empty() && fm_desc.is_none() {
-            fm_desc = Some(desc_parts.join(" "));
-        }
-    }
-
-    let raw_name = fm_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            let f = folder_name.trim();
-            (!f.is_empty()).then_some(f)
-        })?;
-
-    let body_fallback = lines[body_start..]
-        .iter()
-        .map(|l| l.trim().trim_start_matches('#').trim())
-        .find(|l| !l.is_empty())
-        .unwrap_or_default();
-
-    let raw_desc = fm_desc
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(body_fallback);
-
-    let name = truncate_chars(&redact_string(raw_name), 120);
+        return None;
+    };
+    let name = truncate_chars(&redact_string(name.trim()), 120);
     if name.is_empty() {
         return None;
     }
-    let desc = truncate_chars(&redact_string(raw_desc), 500);
-    Some((name, desc))
+    let desc = truncate_chars(&redact_string(desc.trim()), 500);
+    let mut item = json!({ "name": name, "desc": desc });
+    if legacy {
+        item["validation"] = json!("missing_frontmatter");
+    }
+    if report.verdict == SkillGuardVerdict::Warn {
+        item["guard"] = json!("warn");
+    }
+    Some((name, item))
 }
 
 /// Fail-closed scanner for installed `<dir>/*/SKILL.md` entries across `dirs`:
 /// rejects symlinks/reparse points, caps each `SKILL.md` read at 16 KiB, caps total
-/// results at 100 deduplicated entries sorted by skill `name`, and returns `{ name, desc }`.
+/// results at 100 deduplicated entries sorted by skill `name`, and returns `{ name, desc }`
+/// with optional validation and guard warnings. Invalid or blocked files are omitted.
 #[must_use]
 pub fn scan_installed_skills(dirs: &[PathBuf]) -> Vec<Value> {
-    let mut skills: BTreeMap<String, String> = BTreeMap::new();
+    let mut skills = BTreeMap::new();
     for dir in dirs {
         if dir.as_os_str().is_empty()
             || has_parent_dir(dir)
@@ -481,19 +423,12 @@ pub fn scan_installed_skills(dirs: &[PathBuf]) -> Vec<Value> {
             let Ok(bytes) = storage_read(&skill_md, MAX_SKILL_MD_BYTES) else {
                 continue;
             };
-            let text = String::from_utf8_lossy(&bytes);
-            let folder_name = sub_dir
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default();
-            if let Some((name, desc)) = parse_skill_md_frontmatter(&text, folder_name) {
-                skills.entry(name).or_insert(desc);
+            if let Some(folder) = sub_dir.file_name()
+                && let Some((name, item)) = installed_skill(&bytes, folder)
+            {
+                skills.entry(name).or_insert(item);
             }
         }
     }
-    skills
-        .into_iter()
-        .take(MAX_INSTALLED_SKILLS)
-        .map(|(name, desc)| json!({ "name": name, "desc": desc }))
-        .collect()
+    skills.into_values().take(MAX_INSTALLED_SKILLS).collect()
 }

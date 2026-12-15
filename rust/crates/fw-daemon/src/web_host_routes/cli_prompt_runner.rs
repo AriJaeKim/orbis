@@ -306,7 +306,12 @@ impl CliPromptRunner for StdCliPromptRunner {
             };
             let on_line: Option<&mut LineSink<'_>> =
                 if streaming { Some(&mut send_line) } else { None };
-            let bytes = read_and_stream_stdout(stdout, max_out, stream_json, on_line, started, &out_activity);
+            let report_repetition = || {
+                let _ = out_tx.send(StdoutMsg::Repetition);
+            };
+            let bytes = read_and_stream_stdout(
+                stdout, max_out, stream_json, on_line, report_repetition, started, &out_activity,
+            );
             let _ = out_tx.send(StdoutMsg::Done(bytes));
         });
         let (err_tx, err_rx) = mpsc::channel::<Vec<u8>>();
@@ -323,6 +328,15 @@ impl CliPromptRunner for StdCliPromptRunner {
             if let (Some(pid), Some(store)) = (trace_prompt_id.as_deref(), effective_trace) {
                 emit_stream_line_to_trace(line, pid, store, started, &saw_terminal);
             }
+        };
+        let emit_repetition = || {
+            push_trace(PromptTraceEvent::new(
+                "status",
+                "Possible repetition in CLI output",
+                "cli_output_repetition",
+                "running",
+                elapsed_millis_u64(started),
+            ));
         };
         let idle_timeout = if is_agy_json { self.agy_timeout } else { self.timeout };
         let idle_timeout_ms = u64::try_from(idle_timeout.as_millis()).unwrap_or(u64::MAX);
@@ -345,6 +359,7 @@ impl CliPromptRunner for StdCliPromptRunner {
                 }
                 while let Ok(msg) = out_rx.try_recv() {
                     match msg {
+                        StdoutMsg::Repetition => emit_repetition(),
                         StdoutMsg::Line(l) => emit_line(&l),
                         StdoutMsg::Done(b) => stdout_done = Some(b),
                     }
@@ -403,6 +418,7 @@ impl CliPromptRunner for StdCliPromptRunner {
                         return Err(timeout_err("cli_idle_timeout"));
                     };
                     match out_rx.recv_timeout(wait_dur) {
+                        Ok(StdoutMsg::Repetition) => emit_repetition(),
                         Ok(StdoutMsg::Line(l)) => emit_line(&l),
                         Ok(StdoutMsg::Done(b)) => break b,
                         Err(mpsc::RecvTimeoutError::Timeout) => return Err(timeout_err(timeout_code)),

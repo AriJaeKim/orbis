@@ -38,6 +38,9 @@ struct ToolSignature {
 impl RepetitionGuard {
     /// Inspects the current tail after appending a UTF-8 streaming chunk.
     pub fn push_text(&mut self, chunk: &str) -> Option<Repetition> {
+        if self.tail.capacity() == 0 && !chunk.is_empty() {
+            self.tail.reserve_exact(TEXT_WINDOW_BYTES);
+        }
         if chunk.len() >= TEXT_WINDOW_BYTES {
             let start = chunk.ceil_char_boundary(chunk.len() - TEXT_WINDOW_BYTES);
             self.starts_mid_line = if start == 0 {
@@ -98,9 +101,9 @@ pub fn strip_trailing_repetition(text: &str) -> String {
     let mut start = offset + found.tail_start;
     match found.kind {
         Repetition::LineBlock => {
-            let template: Vec<_> = found.block.split_inclusive('\n').rev().collect();
+            let template = found.block.split_inclusive('\n').rev();
             let mut before = text[..start].split_inclusive('\n').rev();
-            while let Some(bytes) = matching_lines(&template, &mut before) {
+            while let Some(bytes) = matching_lines(template.clone(), &mut before) {
                 start -= bytes;
             }
         }
@@ -188,7 +191,7 @@ fn has_block_content(block: &str) -> bool {
 /// Consumes one block from the reversed lines, allowing whitespace changes.
 /// Returns the original byte extent including line endings for exact slicing.
 fn matching_lines<'a>(
-    template: &[&str],
+    template: impl Iterator<Item = &'a str>,
     previous: &mut impl Iterator<Item = &'a str>,
 ) -> Option<usize> {
     let mut content_bytes = 0;
@@ -203,27 +206,22 @@ fn matching_lines<'a>(
 }
 
 fn repeated_lines(text: &str) -> Option<TextLoop<'_>> {
-    let lines: Vec<_> = text.split_inclusive('\n').rev().collect();
-    for block_lines in 1..=lines.len() / REPEATED_BLOCK_COUNT {
-        let block_bytes = lines[..block_lines]
-            .iter()
-            .map(|line| line.len())
-            .sum::<usize>();
-        let block = &text[text.len() - block_bytes..];
-        if !has_block_content(block) {
-            continue;
+    // Clone iterator cursors, never a line table per streaming chunk.
+    let lines = text.split_inclusive('\n').rev();
+    let max_lines = lines.clone().count() / REPEATED_BLOCK_COUNT;
+    let mut block_bytes = 0;
+    let mut template = lines.clone();
+    for block_lines in 1..=max_lines {
+        block_bytes += template.next()?.len();
+        let mut previous = template.clone();
+        let mut bytes = block_bytes;
+        let mut matching = 1;
+        while let Some(len) = matching_lines(lines.clone().take(block_lines), &mut previous) {
+            matching += 1;
+            bytes += len;
         }
-        let template = &lines[..block_lines];
-        let mut copies = lines.chunks_exact(block_lines);
-        let matching = copies
-            .by_ref()
-            .take_while(|copy| matching_lines(template, &mut copy.iter().copied()).is_some())
-            .count();
-        if matching >= REPEATED_BLOCK_COUNT {
-            let bytes = lines[..matching * block_lines]
-                .iter()
-                .map(|line| line.len())
-                .sum::<usize>();
+        let block = &text[text.len() - block_bytes..];
+        if matching >= REPEATED_BLOCK_COUNT && has_block_content(block) {
             return Some(TextLoop {
                 kind: Repetition::LineBlock,
                 tail_start: text.len() - bytes,
