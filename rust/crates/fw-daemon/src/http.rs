@@ -238,7 +238,7 @@ const MAX_CONCURRENT_TRACE_SSE: usize = 16;
 /// Sized well above the sum of per-feature caps (SSE 64 + trace SSE 16 + prompts 8 + device 4 + preview 2 = 94)
 /// so long-lived streams can never starve request/response traffic, and `/v1/health` / `/healthz` still
 /// bypass this cap with a tight bounded read timeout.
-pub const MAX_ACTIVE_CONNECTIONS: usize = 128;
+pub const MAX_ACTIVE_CONNECTIONS: usize = 160;
 /// Tight read timeout used when checking whether an overflow connection is a health probe.
 const HEALTH_OVERFLOW_READ_DEADLINE: Duration = Duration::from_millis(100);
 /// Upper bound on the number of header fields.

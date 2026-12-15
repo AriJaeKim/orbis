@@ -10,12 +10,36 @@ import { DEMO_SNAPSHOT } from "./demo";
 import {
   PROMPTER_CLOSED, PROMPTER_MODEL_UNKNOWN, closePrompter, formatDaemonError, openPrompter, prompterLive,
   prompterSendHandler, prompterStateFromSnapshot, selectViewClosingPrompter, sendPromptToDaemonThread,
-  threadMessagesToStreamEntries, togglePrompter,
+  createStreamSelector, threadMessagesToStreamEntries, togglePrompter,
   type DaemonClientDeps,
 } from "./prompterShell";
 import type { AppendThreadMessageRequest, DaemonThreadRecord, HarnessPromptResponse } from "./daemonApi";
 
 describe("prompter shell state", () => {
+  it("reuses unchanged stream rows across parent renders and replaces deltas and completed replies", () => {
+    const select = createStreamSelector();
+    const thread: DaemonThreadRecord = {
+      id: "thr-1", title: "Chat", provider: "claude", model: "sonnet",
+      created_at: "2026-12-07T18:00:00Z", updated_at: "2026-12-07T18:01:00Z",
+      messages: [
+        { id: "a", role: "assistant", content: "Done", created_at: "2026-12-07T18:00:00Z", rag_trace: { engine: "local" } },
+        { id: "b", role: "assistant", content: "B", created_at: "2026-12-07T18:01:00Z" },
+      ],
+    };
+    const first = select(thread, [], { b: "Be", c: "Other" });
+    const next = select({ ...thread }, [], { b: "Better", c: "Other" });
+    expect(next[0]).toBe(first[0]);
+    expect(next[1]).not.toBe(first[1]);
+    expect(next[1]).toMatchObject({ text: "Better", streaming: true });
+    expect(next[2]).toBe(first[2]);
+    const completed = { ...thread.messages[1], content: "Better", finish_reason: "stop" };
+    const final = select({ ...thread, messages: [thread.messages[0], completed] }, [], { c: "Other" });
+    expect(final[0]).toBe(first[0]);
+    expect(final[1]).not.toBe(next[1]);
+    expect(final[1]).toMatchObject({ text: "Better", streaming: false, finishReason: "stop" });
+    expect(select({ ...thread, id: "another" }, [])[0]).not.toBe(first[0]);
+  });
+
   it("opens and closes, preserving the underlying view (separate state)", () => {
     const o = openPrompter();
     expect(o.open).toBe(true);
