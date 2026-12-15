@@ -38,6 +38,7 @@ pub(super) fn reserve(
     live: Option<&LiveServices>,
     status: &serde_json::Value,
     provider: &str,
+    is_orchestrator: bool,
     now: DateTime<Utc>,
 ) -> Result<Option<std::sync::MutexGuard<'static, ()>>, Response> {
     use crate::engine_limits_gate::{Denial, admit_agent};
@@ -53,15 +54,23 @@ pub(super) fn reserve(
         &serde_json::Value::Null,
         Some(&state),
     );
-    let key = match provider {
-        "agy" | "antigravity" => "gemini",
-        _ => provider,
+    let aliases: &[&str] = match provider {
+        "claude" | "anthropic" => &["claude", "anthropic"],
+        "codex" | "openai" => &["codex", "openai"],
+        "gemini" | "agy" | "antigravity" => &["gemini", "antigravity", "agy"],
+        _ => &[provider],
     };
-    let pacing = match modes["provider_pacing_modes"][key].as_str() {
-        Some("hold") => ProviderGateDecision::Hold,
-        Some("slow" | "step_down") => ProviderGateDecision::StepDown,
-        _ => ProviderGateDecision::Allow,
-    };
+    let mut pacing = ProviderGateDecision::Allow;
+    for &key in aliases {
+        match modes["provider_pacing_modes"][key].as_str() {
+            Some("hold") => {
+                pacing = ProviderGateDecision::Hold;
+                break;
+            }
+            Some("slow" | "step_down") => pacing = ProviderGateDecision::StepDown,
+            _ => {}
+        }
+    }
     let limits = state.engine_settings.as_ref().map(|s| &s.limits);
     let prs = limits
         .and_then(|l| l.max_open_prs)
@@ -77,7 +86,12 @@ pub(super) fn reserve(
         };
         svc.active_delegate_count()?.checked_add(local)
     });
-    admit_agent(&state, active, prs, CallerRole::Worker, pacing).map_err(
+    let role = if is_orchestrator {
+        CallerRole::Orchestrator
+    } else {
+        CallerRole::Worker
+    };
+    admit_agent(&state, active, prs, role, pacing).map_err(
         |reason| match reason {
             Denial::LimitReached { .. } => error(409, "engine_limit_reached"),
             Denial::CountUnavailable { .. } => error(503, "engine_count_unavailable"),

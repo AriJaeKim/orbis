@@ -193,6 +193,14 @@ pub(super) fn preflight_head<'a>(
                 | Resource::PrUnwatch(_)
                 | Resource::PrCiLogs(_)
                 | Resource::PrCiRerun(_)
+                | Resource::Approvals
+                | Resource::ApprovalDecide(_)
+                | Resource::Bookmarks
+                | Resource::RagTelemetry
+                | Resource::TeamRoster
+                | Resource::TeamInvite
+                | Resource::TeamRole
+                | Resource::GlassesHud
         ) && token.is_none()
             || token.is_some_and(|token| !authorized(head, token, web_host_cookie_auth)))
     {

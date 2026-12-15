@@ -213,7 +213,15 @@ fn place_delegate(
     ) {
         return Err(error(503, "project_provider_unavailable"));
     }
-    let _reservation = delegate_guards::reserve(toggles, svc, live, snap.status, &provider, now)?;
+    let _reservation = delegate_guards::reserve(
+        toggles,
+        svc,
+        live,
+        snap.status,
+        &provider,
+        balance.is_orchestrator,
+        now,
+    )?;
     // A retry must not run locally if the previous peer has gone offline.
     if (prefer || input.target_node.is_some()) && let Some(balancer) = balance.balancer
         && let Some(id) = &input.id

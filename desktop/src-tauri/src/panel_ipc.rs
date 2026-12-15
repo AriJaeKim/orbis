@@ -178,9 +178,18 @@ pub fn daemon_request(api: &LocalApi, request: PanelRequest) -> Result<Value, Da
     };
     let body = match (method, request.body) {
         ("GET", None) => None,
-        ("PUT", Some(ref payload)) if route == "/v1/backlog/bookmarks"
-            && !payload.as_object().is_some_and(|o| o.len() == 1 && payload["bookmarks"].is_array()) =>
-            return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput)),
+        ("PUT", Some(ref payload)) if route == "/v1/backlog/bookmarks" => {
+            if !payload.as_object().is_some_and(|o| o.len() == 1 && payload["bookmarks"].is_array()) {
+                return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
+            }
+            let encoded = serde_json::to_vec(payload)
+                .map_err(|_| DaemonClientError::new(DaemonErrorCode::InvalidInput))?;
+            const MAX_BOOKMARKS_PUT_BODY_BYTES: usize = 1024 * 1024;
+            if encoded.len() > MAX_BOOKMARKS_PUT_BODY_BYTES {
+                return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
+            }
+            Some(encoded)
+        }
         ("PUT", Some(payload @ Value::Object(_))) => Some(encode_json_body(&payload)?),
         ("POST", Some(payload)) if valid_post(route, &payload) => {
             let encoded = encode_json_body(&payload)?;

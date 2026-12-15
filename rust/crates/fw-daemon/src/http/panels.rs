@@ -35,11 +35,16 @@ pub(super) fn respond(
                 .iter()
                 .map(|name| {
                     let key = name.to_ascii_lowercase();
-                    let meter = &snap.providers[&key];
+                    let meter = hud_provider_meter(snap, &key);
+                    let invalid = meter["error"].as_str().is_some_and(|s| !s.is_empty())
+                        || meter["stale"].as_bool() == Some(true)
+                        || meter["demo"].as_bool() == Some(true);
                     hud::ProviderPacing {
                         provider: key,
-                        used_pct: meter["weekly_pct"].as_f64(),
-                        status: meter["level"].as_str().map(str::to_owned),
+                        used_pct: (!invalid).then(|| meter["weekly_pct"].as_f64()).flatten(),
+                        status: (!invalid)
+                            .then(|| meter["level"].as_str().map(str::to_owned))
+                            .flatten(),
                     }
                 })
                 .collect();
@@ -141,4 +146,33 @@ impl LoopbackServer {
             .get_or_insert_with(Default::default)
             .runtime_capabilities = Some(snapshot(options, wiring));
     }
+}
+
+fn hud_provider_meter<'a>(snap: &'a Snapshot<'_>, key: &str) -> &'a Value {
+    let meters = &snap.status["meters"];
+    let live = match key {
+        "gemini" => [
+            &meters["antigravity"],
+            &meters["gemini"],
+            &snap.status["gemini_meter"],
+            &snap.providers["gemini"],
+        ]
+        .into_iter()
+        .find(|v| v.is_object()),
+        "claude" => [
+            &meters["claude"],
+            &meters["anthropic"],
+            &snap.providers["claude"],
+        ]
+        .into_iter()
+        .find(|v| v.is_object())
+        .or_else(|| snap.status["weekly_pct"].is_number().then_some(snap.status)),
+        "codex" => [&meters["codex"], &meters["openai"], &snap.providers["codex"]]
+            .into_iter()
+            .find(|v| v.is_object()),
+        _ => [&meters[key], &snap.providers[key]]
+            .into_iter()
+            .find(|v| v.is_object()),
+    };
+    live.unwrap_or(&Value::Null)
 }

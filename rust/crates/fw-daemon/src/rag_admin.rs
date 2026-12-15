@@ -114,12 +114,15 @@ pub(crate) fn respond_query(
     if project_id.is_some_and(|id| !validate_rag_project_id(id)) {
         return error(400, "invalid_project_id");
     }
-    use crate::rag_backend_select::{RagBackendSelection, load_rag_backend};
-    let backend = match choices.map(load_rag_backend) {
-        Some(RagBackendSelection::Selected { backend, .. }) => backend,
-        Some(RagBackendSelection::Disabled { .. }) => return error(503, "rag_disabled"),
-        Some(RagBackendSelection::Unsupported { .. }) => return error(503, "rag_backend_unsupported"),
-        _ => return error(503, "rag_settings_unavailable"),
+    use crate::rag_backend_select::{RagBackendSelection, RagQueryBackend, load_rag_backend};
+    let backend = match choices.filter(|store| store.rag_engine_path().exists()) {
+        None => RagQueryBackend::Sqlite,
+        Some(store) => match load_rag_backend(store) {
+            RagBackendSelection::Selected { backend, .. } => backend,
+            RagBackendSelection::Disabled { .. } => return error(503, "rag_disabled"),
+            RagBackendSelection::Unsupported { .. } => return error(503, "rag_backend_unsupported"),
+            RagBackendSelection::SettingsUnavailable => return error(503, "rag_settings_unavailable"),
+        },
     };
     let terms = extract_query_terms(query);
     let search = Instant::now();

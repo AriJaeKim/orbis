@@ -4,7 +4,7 @@ import { api, isLiveTauri } from "../api";
 import { browserDaemonFetchJson, shouldUseBrowserDaemonTransport } from "../browserDaemonTransport";
 import type { ContextWindowConfig, AutoClearPolicy } from "../components/operator-controls/contextWindowState";
 import type { RagServerSnapshot } from "../components/rag-visualizer/ragVisualizerTypes";
-import type { SubmitDecisionHandler } from "../components/approval-inbox/approvalInboxModel";
+import type { ReconcileDecisionHandler, SubmitDecisionHandler } from "../components/approval-inbox/approvalInboxModel";
 import {
   defaultTeamCloudState,
   type InviteDraft, type TeamRole, type XrealHudTelemetry,
@@ -406,6 +406,15 @@ export const decideApproval: SubmitDecisionHandler = async (id, decision, { revi
     apiJson(method, path, { decision, revision, attemptId, actor: "desktop" }), id);
   if (result.id !== id || result.ok !== true) throw new Error("Unconfirmed decision");
   return result;
+};
+
+export const reconcileApproval: ReconcileDecisionHandler = async (id, { attemptId, revision }) => {
+  const pending = await loadApprovals();
+  const item = pending.find((entry: Record<string, unknown>) => entry?.id === id);
+  if (item && item.revision === revision) {
+    return { status: "pending", attemptId, revision };
+  }
+  return { status: "rejected", attemptId, revision };
 };
 
 export async function loadQueue() {

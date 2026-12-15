@@ -3,7 +3,8 @@ import { loadHostAgentBrainState } from "../components/agent-brain/agentBrainSta
 import { lazyPanel } from "../lazyPanels";
 import { LiveFeed } from "./LiveFeed";
 import {
-  decideApproval, inviteTeammate, loadApprovals, loadHud, loadQueue, loadRagSnapshot, loadTeam, saveBookmarks, updateRole,
+  decideApproval, inviteTeammate, loadApprovals, loadHud, loadQueue, loadRagSnapshot, loadTeam, reconcileApproval,
+  saveBookmarks, updateRole,
   loadContextPolicy, loadHardware, loadPacing, loadProviderAuth, loadRagFeed,
   loadRefill, loadRouting, type Setting,
 } from "./panelFeeds";
@@ -84,7 +85,8 @@ function BookmarkEditor({ feed, children }: {
       const field = (name: string) => String(data.get(name) ?? "").trim();
       setStatus("saving");
       try {
-        const next = await saveBookmarks([...bookmarks, {
+        const latest = await loadQueue();
+        const next = await saveBookmarks([...latest.bookmarks, {
           id: crypto.randomUUID(), title: field("title"), track: field("track"), url: field("url"),
           summary: "", tags: [], verdict: "bookmark", savedAtEpochS: Math.floor(Date.now() / 1000),
         }]);
@@ -199,7 +201,7 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
     () => import("../components/approval-inbox/ApprovalInboxPanel")
       .then(({ ApprovalInboxPanel }) => ({
         default: () => <LiveFeed source="Approval inbox" load={loadApprovals}
-          render={requests => <ApprovalInboxPanel requests={requests} onDecision={decideApproval} />} />,
+          render={requests => <ApprovalInboxPanel requests={requests} onDecision={decideApproval} reconcileDecision={reconcileApproval} />} />,
       }))),
 
   def("agent-brain", "Agent brain", "agents", "Agent rules, skills and MCP server drafts.",
