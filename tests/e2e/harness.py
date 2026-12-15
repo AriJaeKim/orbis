@@ -1,4 +1,6 @@
 """Isolated native daemon fixture. Set FW_E2E_REQUIRE_BINARY to forbid skips."""
+import ctypes
+from ctypes import wintypes
 import http.client
 import json
 import os
@@ -33,9 +35,42 @@ def daemon_binary():
     raise unittest.SkipTest(message)
 
 
+def _create_win_job():
+    if os.name != "nt":
+        return None
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    job = kernel32.CreateJobObjectW(None, None)
+    if not job:
+        return None
+    class _Basic(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+    class _Io(ctypes.Structure):
+        _fields_ = [(n, ctypes.c_uint64) for n in ("r", "w", "o", "rt", "wt", "ot")]
+    class _Ext(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _Basic), ("IoInfo", _Io),
+            ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+    info = _Ext()
+    info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+        kernel32.CloseHandle(job)
+        return None
+    return job
+
+
 class LiveDaemonCase(unittest.TestCase):
     instance = None
     process = None
+    _job = None
 
     def setUp(self):
         self.binary = daemon_binary()
@@ -88,6 +123,11 @@ class LiveDaemonCase(unittest.TestCase):
                  "--config", str(self.config), "--port", "0"],
                 **kwargs,
             )
+            self._job = _create_win_job()
+            if self._job:
+                ctypes.windll.kernel32.AssignProcessToJobObject(
+                    self._job, wintypes.HANDLE(int(self.process._handle))
+                )
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline and self.process.poll() is None:
             try:
@@ -105,31 +145,44 @@ class LiveDaemonCase(unittest.TestCase):
         self.fail(f"Daemon failed readiness (exit={self.process.poll()}): {tail}")
 
     def stop(self):
-        if self.process and self.process.poll() is None:
-            if os.name == "nt":
+        proc = self.process
+        job = self._job
+        self.process = None
+        self._job = None
+        if os.name == "nt":
+            if job:
+                ctypes.windll.kernel32.CloseHandle(job)
+            if proc is not None:
                 subprocess.run(
-                    ["taskkill", "/PID", str(self.process.pid), "/T", "/F"],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                    check=False,
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False,
                 )
-            else:
-                try:
-                    os.killpg(self.process.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-            try:
-                self.process.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                if os.name != "nt":
+                if proc.poll() is None:
                     try:
-                        os.killpg(self.process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                self.process.kill()
-                self.process.wait(timeout=15)
+                        proc.wait(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=15)
+            return
+        if proc is None:
+            return
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                pass
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=15)
 
     def restart(self):
         self.stop()
