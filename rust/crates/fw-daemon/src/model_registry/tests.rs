@@ -389,3 +389,24 @@ fn astra_discovery_to_bounded_profile() {
         Role::Research
     ]));
 }
+
+#[test]
+fn model_catalog_panel_scopes_tagged_model_edits_by_provider() {
+    let store = store();
+    for provider in ["ollama", "lab"] {
+        let model = json!({"provider_id":provider,"model_id":"qwen4:latest"});
+        request(&store, "POST", ROOT, &model.to_string(), 200);
+    }
+    let updated = request(
+        &store,
+        "PUT",
+        &format!("{ROOT}/qwen4:latest?provider_id=ollama"),
+        r#"{"family":"qwen","capabilities":{"supports_tools":true},"pinned_by_user":true}"#,
+        200,
+    );
+    assert_eq!(updated["provider_id"], "ollama");
+    assert_eq!(updated["capabilities"]["supports_tools"], true);
+    let other = request(&store, "GET", &format!("{ROOT}?provider_id=lab"), "", 200);
+    assert_eq!(other["models"].as_array().unwrap().len(), 1);
+    assert!(other["models"][0]["capabilities"]["supports_tools"].is_null());
+}

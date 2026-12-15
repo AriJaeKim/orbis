@@ -1,11 +1,17 @@
 use super::*;
 
 pub(crate) fn status_json_response(status: ColabStatus) -> Response {
+    status_response(status, false)
+}
+
+fn status_response(status: ColabStatus, probe_runtime: bool) -> Response {
     let status = status.sanitized();
+    let endpoint = status.gpu_tier.map(probe::endpoint);
     let mut payload = json!({
         "schema_version": SCHEMA_VERSION,
         "status": status.status,
         "gpu_tier": status.gpu_tier,
+        "endpoint_url": endpoint,
         "model": status.model,
         "settled_cu": status.settled_cu,
         "daily_settled_cu": status.daily_settled_cu,
@@ -14,6 +20,11 @@ pub(crate) fn status_json_response(status: ColabStatus) -> Response {
         "idle_timeout_s": status.idle_timeout_s,
         "always_active": status.always_active,
     });
+    if probe_runtime {
+        payload["endpoint_health"] = json!(probe::health(
+            &status, &crate::provider_ingest::LoopbackIngestTransport,
+        ));
+    }
     if let Some(last_error) = status.last_error
         && let Some(obj) = payload.as_object_mut()
     {
@@ -121,11 +132,12 @@ pub(crate) fn respond_colab_status(
     if let Err(resp) = reject_query(head) {
         return resp;
     }
+    let probe_runtime = head.path == COLAB_PROBE_PATH && head.method == "GET";
     let Some(controller) = controller else {
-        return status_json_response(ColabStatus::unknown());
+        return status_response(ColabStatus::unknown(), probe_runtime);
     };
     match controller.status() {
-        Ok(status) => status_json_response(status),
+        Ok(status) => status_response(status, probe_runtime),
         Err(err) => map_colab_error(err),
     }
 }

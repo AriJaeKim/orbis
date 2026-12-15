@@ -39,7 +39,7 @@ function setup(storage = new Map()) {
   vm.runInContext([
     'const instanceIds = new Map(), apiProfiles = new Map(), CUSTOMIZE_STORAGE_KEY = "prefs";',
     section("  const BUILTIN_COMPOSER_PROVIDERS =", "  let discovered = {}") + "let discovered = {};",
-    section("  const modelAliases =", '  fetch("/api/models")'),
+    section("  const modelAliases =", '  window.__fwReloadModelCatalog ='),
     section("  function unavailableFallback(", "  function renderProvidersModelsSettings("),
     section("  function saveCustomization()", "  function applySavedProviderCustomization("),
     "loadCustomization(); wireFallbackModels();",
