@@ -5,6 +5,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 const MAX_RULES: usize = 24;
+const MAX_PRO_RULES: usize = 50;
+const MAX_PRO_ID_BYTES: usize = 40;
+const MAX_PRO_NAME_CHARS: usize = 80;
+const MAX_TASK_MATCH_CHARS: usize = 200;
+const MAX_TARGET_BYTES: usize = 60;
+const MAX_FALLBACKS: usize = 8;
+const MAX_PRIORITY: u16 = 1000;
 const MAX_KEYWORDS: usize = 16;
 const MAX_KEYWORD_BYTES: usize = 96;
 const MAX_LABEL_BYTES: usize = 96;
@@ -68,7 +75,7 @@ pub(crate) fn model_choices() -> impl Serialize {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct AutoRoutingRule {
     pub id: String,
     pub label: String,
@@ -77,9 +84,97 @@ pub struct AutoRoutingRule {
     pub model: String,
     pub effort: EffortLevel,
     pub enabled: bool,
+    #[serde(skip)]
+    pro: Option<ProRoutingRule>,
+}
+
+/// The dashboard's model chain and offload policy are saved verbatim. These
+/// rows must never participate in tier matching until dispatch supports them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ProRoutingRule {
+    id: String,
+    enabled: bool,
+    name: String,
+    task_match: String,
+    primary: String,
+    fallbacks: Vec<String>,
+    offload: Option<String>,
+    priority: u16,
+}
+
+impl ProRoutingRule {
+    fn validate(&self) -> Result<(), &'static str> {
+        let valid_target = |s: &str| {
+            s.len() <= MAX_TARGET_BYTES
+                && s.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._:/@+ -".contains(&b))
+                && !fw_core::secrets::looks_like_raw_secret(s, false)
+                && !fw_core::secrets::has_url_credentials(s)
+        };
+        let valid_field = |s: &str, limit| {
+            !s.trim().is_empty()
+                && s.chars().count() <= limit
+                && !s.chars().any(char::is_control)
+                && !fw_core::secrets::looks_like_raw_secret(s, false)
+                && !fw_core::secrets::has_url_credentials(s)
+        };
+        if self.id.len() > MAX_PRO_ID_BYTES
+            || !self.id.starts_with(|c: char| c.is_ascii_alphanumeric())
+            || !self
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            || !valid_field(&self.name, MAX_PRO_NAME_CHARS)
+            || !valid_field(&self.task_match, MAX_TASK_MATCH_CHARS)
+            || !valid_target(&self.primary)
+            || self.fallbacks.len() > MAX_FALLBACKS
+            || !self.fallbacks.iter().all(|s| valid_target(s))
+            || self.offload.as_deref().is_some_and(|s| !valid_target(s))
+            || self.priority > MAX_PRIORITY
+        {
+            return Err("invalid_pro_routing_rule");
+        }
+        Ok(())
+    }
+}
+
+// Use the original strict serde shape for executable rules. A Pro row is a
+// distinct wire format, never a partially populated executable rule.
+impl<'de> Deserialize<'de> for AutoRoutingRule {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum WireRule {
+            Tier(#[serde(with = "AutoRoutingRule")] AutoRoutingRule),
+            Pro(ProRoutingRule),
+        }
+        Ok(match WireRule::deserialize(deserializer)? {
+            WireRule::Tier(rule) => rule,
+            WireRule::Pro(pro) => Self {
+                id: pro.id.clone(),
+                enabled: false,
+                pro: Some(pro),
+                ..default_rule(TaskTier::Standard)
+            },
+        })
+    }
+}
+
+impl Serialize for AutoRoutingRule {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match &self.pro {
+            Some(pro) => pro.serialize(serializer),
+            None => Self::serialize(self, serializer),
+        }
+    }
 }
 
 impl AutoRoutingRule {
+    pub(crate) fn is_pro(&self) -> bool {
+        self.pro.is_some()
+    }
+
     pub(crate) fn pinned_provider(&self) -> Option<ProviderKind> {
         self.tier
             .models()
@@ -179,15 +274,34 @@ fn default_rule(tier: TaskTier) -> AutoRoutingRule {
         model: AUTO_MODEL.into(),
         effort: tier.default_effort(),
         enabled: true,
+        pro: None,
     }
 }
 
 pub(crate) fn validate_rules(rules: &[AutoRoutingRule]) -> Result<(), &'static str> {
-    if rules.len() > MAX_RULES {
-        return Err("too_many_auto_routing_rules");
+    if rules.iter().all(AutoRoutingRule::is_pro) {
+        return Err("missing_builtin_auto_routing_rule");
     }
+    validate_rules_patch(rules)
+}
+
+pub(crate) fn validate_rules_patch(rules: &[AutoRoutingRule]) -> Result<(), &'static str> {
+    let mut pro_ids = BTreeSet::new();
     let mut ids = BTreeSet::new();
     for rule in rules {
+        if let Some(pro) = &rule.pro {
+            pro.validate()?;
+            if !pro_ids.insert(pro.id.as_str()) {
+                return Err("duplicate_auto_routing_id");
+            }
+            if pro_ids.len() > MAX_PRO_RULES {
+                return Err("too_many_auto_routing_rules");
+            }
+            continue;
+        }
+        if ids.len() >= MAX_RULES {
+            return Err("too_many_auto_routing_rules");
+        }
         rule.validate()?;
         if !ids.insert(rule.id.as_str()) {
             return Err("duplicate_auto_routing_id");
@@ -198,6 +312,12 @@ pub(crate) fn validate_rules(rules: &[AutoRoutingRule]) -> Result<(), &'static s
         {
             return Err("invalid_builtin_auto_routing_tier");
         }
+    }
+    if !ids.is_disjoint(&pro_ids) {
+        return Err("duplicate_auto_routing_id");
+    }
+    if ids.is_empty() && !pro_ids.is_empty() {
+        return Ok(());
     }
     if TaskTier::ALL
         .into_iter()
@@ -234,7 +354,7 @@ pub(crate) fn resolve_rule(
         }
         let matched = rules
             .iter()
-            .filter(|rule| rule.enabled && rule.tier == tier)
+            .filter(|rule| !rule.is_pro() && rule.enabled && rule.tier == tier)
             .filter(|rule| {
                 rule.match_keywords.iter().any(|keyword| {
                     let phrase = keyword.to_lowercase();
@@ -253,7 +373,7 @@ pub(crate) fn resolve_rule(
     };
     rules
         .iter()
-        .find(|rule| rule.enabled && rule.id == tier.id())
+        .find(|rule| !rule.is_pro() && rule.enabled && rule.id == tier.id())
         .cloned()
         .unwrap_or_else(|| default_rule(tier))
 }
@@ -261,6 +381,48 @@ pub(crate) fn resolve_rule(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pro_rules_round_trip_without_affecting_tier_selection() {
+        let pro = serde_json::json!({
+            "id": "code_review", "name": "Review code", "enabled": true,
+            "task_match": "review|docs", "primary": "claude-opus-5-5",
+            "fallbacks": ["gpt-6-sol", "claude-sonnet-5-5"], "offload": "bonsai",
+            "priority": MAX_PRIORITY,
+        });
+        let mut rules = default_rules();
+        rules.push(serde_json::from_value(pro.clone()).unwrap());
+        validate_rules(&rules).unwrap();
+        assert_eq!(serde_json::to_value(rules.last().unwrap()).unwrap(), pro);
+        for high_risk in [false, true] {
+            assert_eq!(
+                resolve_rule(&rules, "docs", &[], high_risk),
+                resolve_rule(&default_rules(), "docs", &[], high_risk)
+            );
+        }
+        for (field, value) in [
+            ("primary", serde_json::json!("")),
+            (
+                "task_match",
+                serde_json::json!(" ".repeat(MAX_TASK_MATCH_CHARS)),
+            ),
+            ("priority", serde_json::json!(MAX_PRIORITY + 1)),
+            (
+                "fallbacks",
+                serde_json::json!(vec!["model"; MAX_FALLBACKS + 1]),
+            ),
+            (
+                "offload",
+                serde_json::json!("x".repeat(MAX_TARGET_BYTES + 1)),
+            ),
+            ("id", serde_json::json!("bad/id")),
+        ] {
+            let mut invalid = pro.clone();
+            invalid[field] = value;
+            let row = serde_json::from_value(invalid).unwrap();
+            assert!(validate_rules_patch(&[row]).is_err(), "{field}");
+        }
+    }
 
     #[test]
     fn resolves_light_standard_and_complex_without_upgrading_unmatched_tasks() {
@@ -317,6 +479,7 @@ mod tests {
             model: "gpt-6-luna".into(),
             effort: EffortLevel::Low,
             enabled: true,
+            pro: None,
         });
         assert!(validate_rules(&rules).is_ok());
         assert_eq!(resolve_rule(&rules, "DOCS", &[], false).model, "gpt-6-luna");
