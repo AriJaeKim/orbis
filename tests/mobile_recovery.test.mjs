@@ -49,10 +49,11 @@ test("login overlay suppresses cookie refresh until sign-in clears it", async t 
 test("panel readers share one bounded retry sequence, then release failed reads", async t => {
   let calls = 0;
   const ctx = setup(t, async () => response(++calls <= 3 ? 503 : 200, "ok"));
+  vm.runInContext("Math.random = () => 0.9999", ctx);
   const pending = ctx.fwPanelRead("/api/live");
   assert.equal(ctx.fwPanelRead("/api/live"), pending);
   const failure = assert.rejects(pending, /HTTP 503/);
-  for (const delay of [750, 1500]) {
+  for (const delay of [999, 1749]) {
     await tick();
     const before = calls;
     t.mock.timers.tick(delay - 1);
@@ -75,6 +76,7 @@ test("catalog GET retries 503 and transport errors but returns other HTTP errors
   });
   vm.runInContext(between("  const WAVE_API_TIMEOUT_MS", "  function setStatus(el, msg, tone)") +
     "this.catalog = () => apiJsonLive('/v1/loops/catalog');", ctx);
+  vm.runInContext("Math.random = () => 0", ctx);
   const result = ctx.catalog();
   await tick();
   t.mock.timers.tick(750);
@@ -92,9 +94,52 @@ test("Mika includes the exact 24-hour boundary and unknown dates without mutatin
   const ctx = vm.createContext({ Date: { now: () => now, parse: Date.parse },
     liveData: { open_prs: { items } }, computeCompanionMood: () => ({}) });
   vm.runInContext(between("  const STALE_PR_WINDOW_MS", "  function handleCompanionChat"), ctx);
-  assert.match(ctx.buildCompanionLocalReply("PR count"), /4 recent open/);
-  assert.deepEqual(ctx.recentOpenPrs(items), items.slice(1));
+  assert.match(ctx.buildCompanionLocalReply("PR count"), /4 recent \(24h\)/);
+  assert.deepEqual([...ctx.openPrView(items).recent], items.slice(1));
   assert.equal(items.length, 5);
+});
+
+test("overview and hub label the 24h count and retain every old conflict ahead of capped rows", () => {
+  const old = "2020-01-01T00:00:00Z";
+  const items = [{ number: 1, updatedAt: new Date().toISOString() }, { number: 2, updatedAt: old },
+    ...Array.from({ length: 7 }, (_, i) => ({ number: i + 3, updatedAt: old, mergeable: "conflicting", isDraft: true }))];
+  const data = { open_prs: { ok: true, items } };
+  const rows = [];
+  const elements = { ragStage1Stat: {}, ragStage2Stat: {}, openPrsLed: {}, dfhPendingCountTag: {},
+    ragChunksList: { appendChild: row => rows.push(row.innerHTML) }, dfhReviewsList: {} };
+  const ctx = vm.createContext({ $: id => elements[id], document: { createElement: () => ({}) },
+    escapeHtml: String, safeHttpUrl: () => "#" });
+  vm.runInContext(between("  const STALE_PR_WINDOW_MS", "  function buildCompanionLocalReply") +
+    between("  function renderLiveOverviewStream", "  function applySwimlaneZoom") +
+    between("  const DEFAULT_VISIBLE_DEVICES", "  function syncPlainEnglishLabels"), ctx);
+  ctx.renderLiveOverviewStream(data);
+  ctx.renderDefaultFleetHubLive(data);
+  assert.equal(elements.ragStage1Stat.textContent, "1 recent (24h)");
+  assert.equal(elements.ragStage2Stat.textContent, "7 conflicts");
+  assert.equal(elements.openPrsLed.className, "led danger");
+  assert.equal(elements.dfhPendingCountTag.textContent, "1 recent (24h) · 7 conflicts");
+  assert.equal(rows.length, 7);
+  assert.match(rows.at(-1), /#9 .*CONFLICTING/);
+  assert.match(elements.dfhReviewsList.innerHTML, /#9 .*Needs rebase/);
+  assert.doesNotMatch(elements.dfhReviewsList.innerHTML, /#2 /);
+});
+
+test("forced live refresh bypasses an older shared read and ignores late poll completion", async t => {
+  const reads = [], rendered = [];
+  const ctx = setup(t, url => new Promise(resolve => reads.push({ url, resolve })));
+  Object.assign(ctx, { liveInFlight: false, liveUsingCachedSnapshot: false, $: () => null, isPollResponseStale: () => false,
+    saveLiveSnapshotCache() {}, hydrateFromLive: data => rendered.push(data), showToast() {}, fmtClockShort() {} });
+  vm.runInContext(between("  async function fetchLive(force)", "  function buildAuxFetchInit"), ctx);
+  const poll = ctx.fetchLive(false);
+  const shared = ctx.fwPanelRead("/api/live?refresh=1");
+  const forced = ctx.fetchLive(true);
+  assert.deepEqual(reads.map(r => r.url), ["/api/live", "/api/live?refresh=1", "/api/live?refresh=1"]);
+  reads[2].resolve(response(200, "new"));
+  await forced;
+  reads[0].resolve(response(200, "old"));
+  reads[1].resolve(response(200, "shared"));
+  await Promise.all([poll, shared]);
+  assert.deepEqual(rendered, ["new"]);
 });
 
 test("a rejected login or reset is submitted once without cookie refresh", async t => {

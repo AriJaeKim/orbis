@@ -54,7 +54,7 @@ import {
   promptUpdateMaySelectThread,
   applyAuthoritativeDelegate, applyDaemonLiveEvent, closePrompter, formatDaemonError, triageDaemonError,
   hydrateDaemonDelegatesSnapshot, openPrompter, prompterLive, prompterSendHandler, reconcileThreadsSnapshot,
-  prompterStateFromThread, selectViewClosingPrompter, sendPromptToDaemonThread, threadMessagesToStreamEntries,
+  prompterStateFromThread, selectViewClosingPrompter, sendPromptToDaemonThread, createStreamSelector,
   togglePrompter, upsertDaemonDelegate, type DaemonWorkspaceState,
 } from "./prompterShell";
 import { ThreadsToggleButton } from "./ThreadsToggleButton";
@@ -868,13 +868,10 @@ export function App(
       setSubagentsOpen(true);
     }
   }, [handleSelectThread]);
-  const activeEntries = promptEntries.length > 0
-    ? promptEntries
-    : threadMessagesToStreamEntries(
-        activeThread,
-        delegateList,
-        activeThread ? workspace.streamingMessages[activeThread.id] : undefined,
-      );
+  const [selectStream] = useState(createStreamSelector);
+  const activeEntries = promptEntries.length > 0 ? promptEntries : selectStream(
+    activeThread, delegateList, activeThread ? workspace.streamingMessages[activeThread.id] : undefined,
+  );
   const effectiveSendHandler = prompterSendHandler(
     onSendPrompt ?? (live ? handleDaemonSendPrompt : undefined),
     live,

@@ -21,20 +21,42 @@ export function isTokenLimitFinishReason(finishReason: string | null | undefined
   return normalized === "length" || normalized === "max_tokens";
 }
 
+interface StreamSnapshot {
+  thread: DaemonThreadRecord;
+  deltas?: Record<string, string>;
+  entries: StreamEntry[];
+}
+
+/** Keep only this Prompter's last projection. SSE updates replace deltas, not persisted messages. */
+export function createStreamSelector() {
+  let last: StreamSnapshot | undefined;
+  return (thread: DaemonThreadRecord | null, delegates: readonly DaemonDelegateRun[], deltas?: Record<string, string>) => {
+    const entries = threadMessagesToStreamEntries(thread, delegates, deltas, last);
+    last = thread ? { thread, deltas, entries } : undefined;
+    return entries;
+  };
+}
+
 /** Convert a thread's persisted messages, active SSE deltas, and child delegates into `StreamEntry[]`. */
 export function threadMessagesToStreamEntries(
   thread: DaemonThreadRecord | null,
   delegates: readonly DaemonDelegateRun[] = [],
   streamingDeltas?: Record<string, string>,
+  previous?: StreamSnapshot,
 ): StreamEntry[] {
   if (!thread) return [];
   const entries: StreamEntry[] = [];
-  let seq = 1;
+  const last = previous?.thread.id === thread.id ? previous : undefined;
   const seenMsgIds = new Set<string>();
 
   for (const msg of thread.messages) {
     seenMsgIds.add(msg.id);
+    const seq = entries.length + 1;
     const delta = streamingDeltas?.[msg.id];
+    if (last && last.thread.messages[seq - 1] === msg && last.deltas?.[msg.id] === delta) {
+      entries.push(last.entries[seq - 1]);
+      continue;
+    }
     const text = delta && delta.length > msg.content.length ? delta : msg.content;
     const isPartial = msg.role === "assistant" && (Boolean(msg.partial) || isTokenLimitFinishReason(msg.finish_reason));
     const metaObj = msg.metadata && typeof msg.metadata === "object" ? msg.metadata : null;
@@ -45,7 +67,7 @@ export function threadMessagesToStreamEntries(
         )
       : null;
     entries.push({
-      seq: seq++,
+      seq,
       kind: mapRoleToStreamKind(msg.role),
       ...(msg.role === "assistant" ? {
         replyId: JSON.stringify([thread.id, msg.id]),
@@ -62,10 +84,14 @@ export function threadMessagesToStreamEntries(
   if (streamingDeltas) {
     for (const [msgId, text] of Object.entries(streamingDeltas)) {
       if (seenMsgIds.has(msgId) || text.length === 0) continue;
-      entries.push({
-        seq: seq++,
+      const seq = entries.length + 1;
+      const replyId = JSON.stringify([thread.id, msgId]);
+      const prior = last?.entries[seq - 1];
+      const unchanged = last && seq > last.thread.messages.length && prior?.replyId === replyId && prior.text === text;
+      entries.push(unchanged ? prior : {
+        seq,
         kind: "orchestrator",
-        replyId: JSON.stringify([thread.id, msgId]),
+        replyId,
         streaming: true,
         text,
       });
@@ -74,13 +100,11 @@ export function threadMessagesToStreamEntries(
 
   for (const d of delegates) {
     if (d.parent_thread_id !== thread.id) continue;
-    entries.push({
-      seq: seq++,
-      kind: "delegate",
-      agent: d.id,
-      status: d.state,
-      text: d.summary && d.summary.trim().length > 0 ? d.summary : `${d.provider}/${d.model}`,
-    });
+    const seq = entries.length + 1;
+    const text = d.summary && d.summary.trim().length > 0 ? d.summary : `${d.provider}/${d.model}`;
+    const prior = last?.entries[seq - 1];
+    const unchanged = prior?.agent === d.id && prior.status === d.state && prior.text === text;
+    entries.push(unchanged ? prior : { seq, kind: "delegate", agent: d.id, status: d.state, text });
   }
 
   return entries;

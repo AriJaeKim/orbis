@@ -77,6 +77,30 @@ test("manual tick posts no lesson decision and refreshes without the live cache"
   assert.equal(elements.fwCoachModeTag.textContent, "MANUAL REFRESH");
 });
 
+test("an older live snapshot cannot overwrite MANUAL REFRESH on the next scheduled poll", async () => {
+  const now = Date.now();
+  const snapshot = async (state, offset) => ({
+    ...await live(state, "success").json(), generated_at: new Date(now + offset).toISOString(),
+  });
+  const cached = await snapshot("active", -3000);
+  const manual = await snapshot("manual", -1000);
+  const calls = [];
+  const { elements, poll } = card(async path => {
+    calls.push(path);
+    const data = path === "/api/coach/tick" ? { outcome: "success", pending_l2_count: 0 }
+      : path.endsWith("?refresh=1") ? manual : cached;
+    return { ok: true, json: async () => data };
+  }, cached);
+  await elements.fwCoachRunTick.click();
+  await poll();
+  assert.equal(elements.fwCoachModeTag.textContent, "MANUAL REFRESH");
+  assert.deepEqual(calls, ["/api/coach/tick", "/api/live?refresh=1", "/api/live"]);
+  Object.assign(cached, await snapshot("active", 0));
+  await poll();
+  assert.equal(elements.fwCoachModeTag.textContent, "CLOSED-LOOP · ON");
+  assert.equal(calls.length, 3);
+});
+
 test("tick displays both daemon error envelopes and intake diagnostics", async () => {
   for (const [status, error, reason] of [[409, {code:"coach_busy"}, "coach_busy"],
     [503, "tick.loop.dispatch: queue closed", "queue closed"]]) {

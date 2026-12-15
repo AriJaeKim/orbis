@@ -82,6 +82,7 @@ it("retains verified L3 and L2 totals on disconnect until Coach recovers", async
 it("expands all six devices in one tap and preserves expansion on live updates", () => {
   document.body.append(page.getElementById("dfhDevicesList")!.closest(".dfh-col")!.cloneNode(true));
   const render = new Function("$", "escapeHtml",
+    between("const STALE_PR_WINDOW_MS", "function buildCompanionLocalReply") +
     between("let activeTipTrigger", "function syncPlainEnglishLabels") + "return renderDefaultFleetHubLive;"
   )(byId, String);
   const nodes = Array.from({ length: 6 }, (_, i) => ({ host: "peer-" + i, online: true }));
