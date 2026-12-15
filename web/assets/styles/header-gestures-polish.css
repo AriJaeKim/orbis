@@ -259,3 +259,33 @@ html body #fwChatsBackdrop.is-closing:not(.is-dragging) {
     transition: none !important;
   }
 }
+
+/* (7) Mobile Orbit bubble vs the composer's floating pill row.
+   The bubble sits at the bottom-right edge; reserve its footprint at the end of
+   the pill row so it never covers the Pipeline pill, and let the row scroll
+   sideways instead of clipping when the pills do not fit. */
+:root {
+  --fw-nav-orb-size: 50px;
+  --fw-nav-orb-inset: 14px;
+  --fw-nav-orb-gap: 8px;
+  --fw-nav-orb-clearance: calc(
+    (var(--fw-nav-orb-size) + var(--fw-nav-orb-inset) + var(--fw-nav-orb-gap)) * var(--fw-menu-scale, 1)
+  );
+}
+@media (max-width: 1023px) {
+  html body #orchPage .orch-compose .orch-floating-bar {
+    justify-content: flex-start !important;
+    justify-content: safe center !important;
+    overflow-x: auto !important;
+    overflow-y: hidden !important;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+    touch-action: pan-x !important;
+    padding-inline-end: var(--fw-nav-orb-clearance) !important;
+    scroll-padding-inline-end: var(--fw-nav-orb-clearance);
+  }
+  /* Pills keep their size and the row scrolls, instead of squeezing the Pipeline pill. */
+  html body #orchPage .orch-compose .orch-floating-bar > * {
+    flex-shrink: 0 !important;
+  }
+}

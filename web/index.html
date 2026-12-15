@@ -36101,6 +36101,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         }
       }
       const originThreadId = String(stayTargetId || window.__fwActiveChatThreadId || "");
+      const startClearMarker = String(window.__fwThreadClearEpoch?.get(originThreadId) || "");
       if (originThreadId && !userEntry.recorded) {
         window.__fwRecordLocalThreadMessage?.(originThreadId, "user", promptText);
         userEntry.recorded = true;
@@ -36144,7 +36145,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               rag_context_preview: result.rag_context_preview || ""
             });
           }
-          if (typeof window.__fwRecordLocalThreadMessage === "function" && originThreadId) {
+          const currentClearMarker = String(window.__fwThreadClearEpoch?.get(originThreadId) || "");
+          if (typeof window.__fwRecordLocalThreadMessage === "function" && originThreadId && currentClearMarker === startClearMarker) {
             window.__fwRecordLocalThreadMessage(originThreadId, "assistant", result.reply, label, turnRagTrace);
           }
           const sec = result.latency_ms ? (result.latency_ms / 1000).toFixed(1) + "s" : "ok";
@@ -37257,6 +37259,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           const turns = [];
           for (const el of rows) {
             if (el.querySelector(".orch-send-state button")) continue;
+            // Only real turns go back to the model: system rows (failure/stop notes) never do.
             const k = el.dataset && el.dataset.kind;
             if (k !== "user" && k !== "assistant") continue;
             const raw = (el.dataset && el.dataset.rawMessage) || el.querySelector(".fw-md")?.textContent || "";
@@ -37368,6 +37371,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           })()),
           ...(project?.mainThreadId ? { project: project.ragProjectId || project.id, thread_id: project.mainThreadId,
             record_in_thread: true, rag_auto_inject: true, ad_hoc: false } : {}),
+          // Ordinary chats: the daemon saves the prompt and its reply or error in the thread.
+          ...(submitOpts?.livePrompt && replyThreadId && !project?.mainThreadId && !submitOpts?.sideChat
+            ? { log_in_thread: true } : {}),
           ...(submitOpts?.sideChat ? { ad_hoc: false, save_to_backlog: false } : {}),
           attachments: attachmentsPayload,
         };
@@ -69904,6 +69910,32 @@ function fwRecentWork(host, work) {
     };
 
   const localThreadsCache = new Map();
+  // Daemon notes (role "system", e.g. "Prompt failed: …" or "Prompt stopped.") render as
+  // system rows, so they are never mistaken for replies or sent back to the model as history.
+  function fwThreadMessageKind(role) {
+    const r = String(role || "assistant").toLowerCase();
+    return r === "user" ? "user" : r === "system" ? "system" : "assistant";
+  }
+  // Server state wins. The browser copy is used only when the server holds no turns and the
+  // thread was never cleared, or when it extends the server's turns exactly (a reply the daemon
+  // is still saving). It never brings back turns the server no longer holds.
+  function fwPickThreadMessages(serverMsgs, cachedMsgs, thread) {
+    const server = Array.isArray(serverMsgs) ? serverMsgs : [];
+    const cached = Array.isArray(cachedMsgs) ? cachedMsgs : [];
+    const cleared = Array.isArray(thread?.clear_events) && thread.clear_events.length > 0;
+    if (cleared || cached.length <= server.length) return server;
+    if (!server.length) return cached;
+    const same = (a, b) => String(a?.role || "") === String(b?.role || "")
+      && String(a?.content ?? "").trim() === String(b?.content ?? "").trim();
+    return server.every((m, i) => same(m, cached[i])) ? cached : server;
+  }
+  // When the server's turns win (a clear, or a stale browser copy), the browser
+  // copy is replaced, so a later failed load cannot bring back pre-clear turns.
+  function fwSyncThreadCache(cache, tid, msgs) {
+    const key = String(tid);
+    if (Array.isArray(msgs) && msgs.length) cache.set(key, msgs.slice(-100));
+    else cache.delete(key);
+  }
   window.__fwRecordLocalThreadMessage = function recordLocalThreadMessage(tid, role, content, label, ragTrace) {
     if (!tid || tid === MAIN_CONSOLE_ID || tid === "subs-console") return;
     const key = String(tid);
@@ -69989,6 +70021,9 @@ function fwRecentWork(host, work) {
     const threadModel = String(document.getElementById("composerModel")?.value || "").trim() || DEFAULT_THREAD_MODEL;
     const createBody = { title: autoTitle, provider: threadProvider, model: threadModel };
     if (project_id) createBody.project_id = project_id;
+    // Saved with the thread, so a send that fails next cannot leave it empty.
+    const initialMessage = String(promptText || "").trim();
+    if (initialMessage) createBody.initial_message = initialMessage;
     let createdThread = null;
     const isSlowLink = typeof window.__fwIsSlowConnection === "function" && window.__fwIsSlowConnection();
     const requestThreadCreate = (clientId) => {
@@ -70871,7 +70906,14 @@ function fwRecentWork(host, work) {
       const serverMsgs = Array.isArray(data.messages) ? data.messages : (Array.isArray(thread.messages) ? thread.messages : []);
       window.chatContext?.refresh(thread);
       const cachedMsgs = localThreadsCache.get(String(tid)) || [];
-      const msgs = serverMsgs.length > 0 ? serverMsgs : cachedMsgs;
+      const msgs = fwPickThreadMessages(serverMsgs, cachedMsgs, thread);
+      if (msgs !== cachedMsgs) fwSyncThreadCache(localThreadsCache, tid, msgs);
+      if (Array.isArray(thread.clear_events) && thread.clear_events.length > 0) {
+        const lastClear = thread.clear_events[thread.clear_events.length - 1];
+        const marker = String(lastClear?.handoff_message_id || lastClear?.cleared_at || thread.clear_events.length);
+        (window.__fwThreadClearEpoch = window.__fwThreadClearEpoch || new Map()).set(String(tid), marker);
+        if (!msgs.length && known) { known.snippet = ""; known.preview = ""; }
+      }
       const delegates = Array.isArray(data.delegates) ? data.delegates : [];
       work = { ...(thread.status || thread.state ? thread : work), messages: msgs };
       last = msgs.at(-1);
@@ -70889,12 +70931,12 @@ function fwRecentWork(host, work) {
         if (ts) {
           ts.innerHTML = "";
           localMsgs.forEach((m) => {
-            const kind = m.role === "user" ? "user" : "assistant";
+            const kind = fwThreadMessageKind(m.role);
             const row = document.createElement("article");
             row.className = "orch-entry";
             row.dataset.kind = kind;
             const heading = document.createElement("strong");
-            heading.textContent = kind === "user" ? "You" : (m.model || "Fleet Watch");
+            heading.textContent = kind === "user" ? "You" : kind === "system" ? "Fleet Watch" : (m.model || "Fleet Watch");
             const body = document.createElement("div");
             body.className = "fw-md";
             if (typeof window.fwRenderRichText === "function") window.fwRenderRichText(body, m.content);
@@ -71006,13 +71048,13 @@ function fwRecentWork(host, work) {
         orchStream.innerHTML = "";
         msgs.forEach((m) => {
           const role = String(m.role || "assistant").toLowerCase();
-          const kind = role === "user" ? "user" : "assistant";
+          const kind = fwThreadMessageKind(role);
           const content = String(m.content || m.text || "");
           const row = document.createElement("article");
           row.className = "orch-entry";
           row.dataset.kind = kind;
           const heading = document.createElement("strong");
-          heading.textContent = kind === "user" ? "You" : (m.model || m.provider || "Fleet Watch");
+          heading.textContent = kind === "user" ? "You" : kind === "system" ? "Fleet Watch" : (m.model || m.provider || "Fleet Watch");
           const body = document.createElement("div");
           body.className = "fw-md";
           const wake = isT3 && t3WakeMarkup(content);
@@ -72469,11 +72511,11 @@ details.new-advanced-menu > summary:hover {
     position: fixed !important;
     top: auto !important;
     left: auto !important;
-    right: 14px !important;
+    right: var(--fw-nav-orb-inset, 14px) !important;
     bottom: calc(var(--fw-composer-h, 156px) + 76px) !important;
-    width: 50px !important;
-    height: 50px !important;
-    min-height: 50px !important;
+    width: var(--fw-nav-orb-size, 50px) !important;
+    height: var(--fw-nav-orb-size, 50px) !important;
+    min-height: var(--fw-nav-orb-size, 50px) !important;
     padding: 0 !important;
     border-radius: 999px !important;
     border: 1px solid color-mix(in srgb, var(--gem-accent, #8ab4f8) 46%, var(--gem-line-strong)) !important;

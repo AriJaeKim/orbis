@@ -255,6 +255,34 @@ impl ThreadStore {
         self.create_thread_locked(input, None, Vec::new(), now)
     }
 
+    /// Create a thread whose first user message is part of the same atomic
+    /// creation write, so the thread never exists without it.
+    pub fn create_thread_with_user_message(
+        &self,
+        input: NewThread,
+        content: &str,
+        partial: bool,
+        now: DateTime<Utc>,
+    ) -> Result<ThreadRecord, StoreError> {
+        if content.is_empty() || content.len() > MAX_MESSAGE_CONTENT_BYTES {
+            return Err(StoreError::InvalidInput(
+                "message content must be 1..=131072 bytes".into(),
+            ));
+        }
+        let message = ThreadMessage {
+            id: generate_id("msg")?,
+            role: "user".to_owned(),
+            content: content.to_owned(),
+            created_at: now.to_rfc3339(),
+            finish_reason: None,
+            partial,
+            kind: None,
+            metadata: None,
+        };
+        let _guard = self.thread_lock()?;
+        self.create_thread_locked(input, None, vec![message], now)
+    }
+
     pub(crate) fn import_handoff(
         &self,
         title: String,

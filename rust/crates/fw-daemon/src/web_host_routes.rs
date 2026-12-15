@@ -486,6 +486,9 @@ pub struct PromptRequest {
     /// Dispatch using the stored thread's settings/history and save the turn there.
     #[serde(default)]
     pub record_in_thread: bool,
+    /// Keep the request's own routing but save the prompt and its outcome in the thread.
+    #[serde(default)]
+    pub log_in_thread: bool,
     #[serde(default)]
     pub touched_paths: Vec<String>,
     #[serde(default)]
@@ -4413,10 +4416,12 @@ impl HeldPrompt {
             "delegate_mode": self.delegate_mode,
             "max_agents": self.max_agents,
         });
-        let _ = respond_api_prompt_inner(
+        let mut turn = PromptTurn::default();
+        let response = respond_api_prompt_inner(
             None, body.to_string().as_bytes(), snap, Some(config), None, None, None, None,
-            now, Some(&self),
+            now, Some(&self), &mut turn,
         );
+        turn.finish(&response);
     }
 }
 
@@ -4478,7 +4483,7 @@ struct ThreadPromptState {
 
 struct ActiveThreadPrompt<'a> {
     config: &'a WebHostConfig,
-    id: &'a str,
+    id: String,
     signal: Arc<AtomicU8>,
     previous: Option<Arc<AtomicU8>>,
 }
@@ -4498,10 +4503,10 @@ impl ActiveThreadPrompt<'_> {
         if self.signal.load(Ordering::Acquire) == PROMPT_INTERRUPTED {
             return Ok(false);
         }
-        let state = active.get_mut(self.id).expect("active prompt owns its map entry");
+        let state = active.get_mut(&self.id).expect("active prompt owns its map entry");
         let store = self.config.prompt_threads.as_ref().expect("recording requires a thread store");
         store.lock().map_err(|_| io::Error::other("thread store lock poisoned"))?
-            .begin_recorded_run(self.id, message_id, now)?;
+            .begin_recorded_run(&self.id, message_id, now)?;
         state.recorded = true;
         Ok(true)
     }
@@ -4509,7 +4514,7 @@ impl ActiveThreadPrompt<'_> {
     fn clear_recorded(&self) {
         let mut active = self.config.active_thread_prompts.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(state) = active.get_mut(self.id) {
+        if let Some(state) = active.get_mut(&self.id) {
             state.recorded = false;
         }
     }
@@ -4519,10 +4524,10 @@ impl Drop for ActiveThreadPrompt<'_> {
     fn drop(&mut self) {
         let mut active = self.config.active_thread_prompts.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(state) = active.remove(self.id)
+        if let Some(state) = active.remove(&self.id)
             && state.recorded
             && let Err(error) = self.config.finish_recorded_prompt(
-                self.id, crate::restart_continuation::RunStatus::Failed,
+                &self.id, crate::restart_continuation::RunStatus::Failed,
             )
         {
             eprintln!("warning: failed to settle recorded prompt: {error}");
@@ -4561,11 +4566,11 @@ impl fmt::Debug for WebHostConfig {
 
 impl WebHostConfig {
     #[cfg(test)]
-    pub(crate) fn hold_schedule_test_prompt<'a>(&'a self, id: &'a str) -> impl Drop + 'a {
+    pub(crate) fn hold_schedule_test_prompt<'a>(&'a self, id: &str) -> impl Drop + 'a {
         self.begin_thread_prompt(id).unwrap()
     }
 
-    fn begin_thread_prompt<'a>(&'a self, id: &'a str) -> Option<ActiveThreadPrompt<'a>> {
+    fn begin_thread_prompt(&self, id: &str) -> Option<ActiveThreadPrompt<'_>> {
         use std::collections::btree_map::Entry;
 
         let mut active = self.active_thread_prompts.lock()
@@ -4576,7 +4581,7 @@ impl WebHostConfig {
         let signal = Arc::new(AtomicU8::new(PROMPT_RUNNING));
         entry.insert(ThreadPromptState { signal: Arc::clone(&signal), recorded: false });
         let previous = PROMPT_INTERRUPT.replace(Some(Arc::clone(&signal)));
-        Some(ActiveThreadPrompt { config: self, id, signal, previous })
+        Some(ActiveThreadPrompt { config: self, id: id.to_owned(), signal, previous })
     }
 
     pub(crate) fn with_usage_limit_recovery(mut self) -> Self {
@@ -5845,6 +5850,7 @@ pub fn respond_healthz(query: Option<&str>, environment: RuntimeEnvironment) -> 
 }
 
 mod attachments;
+mod passive_thread_log;
 pub use attachments::*;
 
 fn valid_prompt_meta_field(raw: &str, max_len: usize) -> bool {
@@ -6570,24 +6576,48 @@ pub fn respond_api_prompt_with_all_stores(
     feature_requests: Option<&crate::feature_requests::FeatureRequestStore>,
     now: DateTime<Utc>,
 ) -> Response {
-    respond_api_prompt_inner(
+    let mut turn = PromptTurn::default();
+    let response = respond_api_prompt_inner(
         query, body, snap, config, auto_policy, provider_eval, ad_hoc_store, feature_requests,
-        now, None,
-    )
+        now, None, &mut turn,
+    );
+    turn.finish(&response);
+    response
+}
+
+/// What one `/api/prompt` request holds while it runs: the thread's prompt slot
+/// and, for `log_in_thread` sends, the turn being saved in that thread.
+#[derive(Default)]
+struct PromptTurn<'a> {
+    active: Option<ActiveThreadPrompt<'a>>,
+    log: Option<passive_thread_log::PassiveThreadLog<'a>>,
+}
+
+impl PromptTurn<'_> {
+    /// Saves the logged turn's outcome while the thread's prompt slot is
+    /// still held, then releases the slot.
+    fn finish(self, response: &Response) {
+        let Self { active, log } = self;
+        if let Some(log) = log {
+            log.finish(response);
+        }
+        drop(active);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn respond_api_prompt_inner(
+fn respond_api_prompt_inner<'a>(
     query: Option<&str>,
     body: &[u8],
     snap: &Snapshot<'_>,
-    config: Option<&WebHostConfig>,
+    config: Option<&'a WebHostConfig>,
     auto_policy: Option<&AutoPolicyStore>,
     provider_eval: Option<&ProviderEvalStore>,
     ad_hoc_store: Option<&crate::ad_hoc::AdHocStore>,
     feature_requests: Option<&crate::feature_requests::FeatureRequestStore>,
     now: DateTime<Utc>,
     recovery: Option<&HeldPrompt>,
+    turn: &mut PromptTurn<'a>,
 ) -> Response {
     if query.is_some_and(|q| !q.is_empty()) {
         return error(400, "unknown_query_parameter");
@@ -6772,7 +6802,7 @@ fn respond_api_prompt_inner(
         None => None,
     };
 
-    let active = match thread_id.as_deref().zip(config) {
+    turn.active = match thread_id.as_deref().zip(config) {
         Some((id, config)) => match config.begin_thread_prompt(id) {
             Some(active) => Some(active),
             None => return error(409, "thread_prompt_already_running"),
@@ -6782,6 +6812,7 @@ fn respond_api_prompt_inner(
     // Only the private scheduler supplies a pre-admitted compute target. Keep
     // recording in the requested thread without replacing that target.
     let scheduled_target = config.is_some_and(|cfg| cfg.scheduled_turn) && req.provider.is_some();
+    let log_in_thread = req.log_in_thread && !req.record_in_thread && recovery.is_none();
     let recording = if req.record_in_thread {
         let Some(id) = thread_id.as_deref() else {
             return error(400, "missing_thread_id");
@@ -7342,14 +7373,23 @@ fn respond_api_prompt_inner(
                 return error(500, "thread_user_message_save_failed");
             };
             drop(store);
-            let active = active.as_ref().expect("recording requires an active thread prompt");
+            let active = turn.active.as_ref().expect("recording requires an active thread prompt");
             match active.record_run(message.id.clone(), now) {
                 Ok(true) => Some(message),
                 Ok(false) => return error(409, "prompt_interrupted"),
                 Err(_) => return error(500, "thread_run_save_failed"),
             }
         }
-        None => None,
+        None => {
+            // Only a request that passed validation and owns the thread's
+            // prompt slot reaches here, so rejected sends never touch the thread.
+            if log_in_thread {
+                turn.log = passive_thread_log::PassiveThreadLog::begin(
+                    thread_id.as_deref(), &raw_prompt, config, now,
+                );
+            }
+            None
+        }
     };
     if recovery.is_none() && user_message.is_some()
         && let Some((id, held)) = thread_id.as_ref().zip(config.and_then(|cfg| cfg.held_prompts.as_ref()))
@@ -7436,7 +7476,7 @@ fn respond_api_prompt_inner(
         }
         _ => 0,
     };
-    if active.as_ref().is_some_and(|prompt| !prompt.finish()) {
+    if turn.active.as_ref().is_some_and(|prompt| !prompt.finish()) {
         if let (Some(pid), Some(store)) = (prompt_id.as_deref(), trace_store) {
             store.push_event(pid, PromptTraceEvent::new(
                 "error", "Interrupted", "prompt_interrupted", "error", elapsed_millis_u64(started),
@@ -7471,7 +7511,7 @@ fn respond_api_prompt_inner(
                             id, crate::restart_continuation::RunStatus::Completed,
                         ) {
                             Ok(()) => {
-                                if let Some(active_prompt) = active.as_ref() {
+                                if let Some(active_prompt) = turn.active.as_ref() {
                                     active_prompt.clear_recorded();
                                 }
                             }
