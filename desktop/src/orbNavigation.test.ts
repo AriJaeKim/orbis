@@ -12,7 +12,7 @@ beforeAll(async () => {
   for (const id of ["fwGeminiDesignSystem", "fwUnifiedDesignSystem"]) {
     const links = page.querySelectorAll(`link#${id}, link#${id}B`);
     expect(links).toHaveLength(2);
-    styles.set(id, Array.from(links, link => fs.readFileSync("../web" + link.getAttribute("href"), "utf8")).join(""));
+    styles.set(id, Array.from(links, link => fs.readFileSync("../web/" + link.getAttribute("href"), "utf8")).join(""));
   }
 });
 
