@@ -80,7 +80,7 @@ def requests(source):
                               r"(?:format!\()?" + LITERAL, source)
     arguments.update(re.findall(r'"(?:GET|POST|PATCH|DELETE|PUT) \{(\w+)\} HTTP/', source))
     paths.update(path for key, path in re.findall(r"(\w+):\s*" + LITERAL, source)
-                 if "IE.api." + key in arguments)
+                 if "IE.api." + key in arguments or "CFG.api." + key in arguments)
     # Rust clients also pass route fields and method/path tuples to their transport.
     if re.search(r"\b(?:loopback_request|loopback_exchange|client\.request|daemon_request)\(", source):
         paths.update(re.findall(r'\broute:\s*(?:format!\()?' + LITERAL, source))

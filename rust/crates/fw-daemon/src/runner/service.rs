@@ -366,6 +366,19 @@ impl SessionService {
         Ok(store.get_thread(id)?)
     }
 
+    pub fn get_thread_tail_page(
+        &self,
+        id: &str,
+        max_bytes: usize,
+        before_id: Option<&str>,
+    ) -> Result<crate::threads::ThreadTailPage, ServiceError> {
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
+        Ok(store.get_thread_tail_page(id, max_bytes, before_id)?)
+    }
+
     pub(crate) fn thread_store(&self) -> Arc<Mutex<ThreadStore>> {
         Arc::clone(&self.store)
     }

@@ -57,7 +57,7 @@ pub(super) fn preflight_head<'a>(
         }) {
             return Err(error(401, "unauthorized"));
         }
-    } else if let Resource::LocalLlm(action) = res {
+    } else if let Some(action) = res.local_llm_action() {
         let valid = token.is_some_and(|token| {
             if action == crate::local_llm::Action::Status {
                 return authorized(head, token, web_host_cookie_auth);

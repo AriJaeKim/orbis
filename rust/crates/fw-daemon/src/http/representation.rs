@@ -81,6 +81,7 @@ pub(super) fn representation(
         | Resource::EventsStream
         | Resource::Threads
         | Resource::Thread(_)
+        | Resource::ThreadTail(_)
         | Resource::ThreadMessages(_)
         | Resource::ThreadHandoff(_)
         | Resource::ImportHandoff
@@ -129,7 +130,10 @@ pub(super) fn representation(
         | Resource::ApkManifest
         | Resource::Healthz
         | Resource::WebPrompt
-        | Resource::LocalLlm(_)
+        | Resource::LocalLlmStatus
+        | Resource::LocalLlmStart
+        | Resource::LocalLlmStop
+        | Resource::LocalLlmConfig
         | Resource::Desktop(_)
         | Resource::HooksToggle
         | Resource::HooksConfig

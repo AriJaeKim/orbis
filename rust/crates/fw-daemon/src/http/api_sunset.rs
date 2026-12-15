@@ -281,8 +281,9 @@ mod tests {
         assert_eq!(link("/api/prompt"), None);
         assert_eq!(link("/api/thread?id=abc"), successor("/v1/threads"));
         assert_eq!(link("/api/hooks/task"), successor("/v1/hooks/task"));
-        // A specific entry overrides the prefix, including for a pending successor.
-        assert_eq!(link("/api/hooks/toggle"), None);
+        assert_eq!(link("/api/hooks/toggle"), successor("/v1/hook-modules/toggle"));
+        assert_eq!(link("/api/thread-output"), successor("/v1/thread-output"));
+        assert_eq!(link("/api/local-llm/status"), successor("/v1/local-llm/status"));
         // Bytes that could end the URI reference never reach the header.
         assert_eq!(link("/api/hooks/a>;b"), successor("/v1/hooks/"));
         assert_eq!(link("/api/threads"), None);
@@ -290,12 +291,10 @@ mod tests {
 
     #[test]
     fn sunset_headers_without_a_served_successor_omit_the_link() {
-        for path in ["/api/thread-output", "/api/local-llm/status", "/api/not-a-route"] {
-            let headers = headers_for(path);
-            assert_eq!(header(&headers, HEADER_DEPRECATION), Some(DEPRECATION), "{path}");
-            assert_eq!(header(&headers, HEADER_SUNSET), Some(REGISTRY_SUNSET), "{path}");
-            assert_eq!(header(&headers, HEADER_LINK), None, "{path}");
-        }
+        let headers = headers_for("/api/not-a-route");
+        assert_eq!(header(&headers, HEADER_DEPRECATION), Some(DEPRECATION));
+        assert_eq!(header(&headers, HEADER_SUNSET), Some(REGISTRY_SUNSET));
+        assert_eq!(header(&headers, HEADER_LINK), None);
     }
 
     #[test]

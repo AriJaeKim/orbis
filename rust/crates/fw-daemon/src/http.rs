@@ -175,7 +175,7 @@ use crate::{
     toggles::{MAX_TOGGLES_BODY_BYTES, TOGGLES_PATH, ToggleStore, respond_toggles},
     web_host_routes::{
         API_HOOKS_CONFIG_PATH, API_HOOKS_CUSTOM_PATH, API_HOOKS_TOGGLE_PATH,
-        API_THREAD_OUTPUT_PATH, DesktopRoute,
+        API_THREAD_OUTPUT_PATH, DesktopRoute, V1_HOOK_MODULES_TOGGLE_PATH, V1_THREAD_OUTPUT_PATH,
         APK_DOWNLOAD_PATH, APK_DOWNLOAD_PREFIX, APK_MANIFEST_PATH, HEALTHZ_PATH,
         MAX_HOOKS_EDIT_BODY_BYTES, MAX_HOOKS_TOGGLE_BODY_BYTES,
         MAX_PROMPT_BODY_BYTES, MAX_PROMPT_STEER_BODY_BYTES,
@@ -547,7 +547,10 @@ enum Resource<'a> {
     ApkManifest,
     Healthz,
     WebPrompt,
-    LocalLlm(crate::local_llm::Action),
+    LocalLlmStatus,
+    LocalLlmStart,
+    LocalLlmStop,
+    LocalLlmConfig,
     Attachments,
     Transcribe,
     Desktop(DesktopRoute<'a>),
@@ -624,6 +627,8 @@ enum Resource<'a> {
     PreviewOpen,
     PreviewScreenshot,
     PreviewHtmlValidate,
+    /// `GET /v1/threads/{id}/tail`.
+    ThreadTail(&'a str),
     /// `GET /v1/wake/inbox`: structured wake events (delegate completions, PR updates).
     WakeInbox,
     /// `GET /v1/prs`.
@@ -636,6 +641,18 @@ enum Resource<'a> {
     PrCiLogs(&'a str),
     /// `POST /v1/prs/{id}/ci-rerun`.
     PrCiRerun(&'a str),
+}
+
+impl Resource<'_> {
+    fn local_llm_action(self) -> Option<crate::local_llm::Action> {
+        match self {
+            Self::LocalLlmStatus => Some(crate::local_llm::Action::Status),
+            Self::LocalLlmStart => Some(crate::local_llm::Action::Start),
+            Self::LocalLlmStop => Some(crate::local_llm::Action::Stop),
+            Self::LocalLlmConfig => Some(crate::local_llm::Action::Config),
+            _ => None,
+        }
+    }
 }
 fn resource(path: &str) -> Option<Resource<'_>> {
     if let Some(route) = DesktopRoute::resolve(path) {
@@ -673,11 +690,11 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         APK_MANIFEST_PATH => Some(Resource::ApkManifest),
         HEALTHZ_PATH => Some(Resource::Healthz),
         V1_PROMPT_PATH => Some(Resource::WebPrompt),
-        "/api/local-llm/status" => Some(Resource::LocalLlm(crate::local_llm::Action::Status)),
-        "/api/local-llm/start" => Some(Resource::LocalLlm(crate::local_llm::Action::Start)),
-        "/api/local-llm/stop" => Some(Resource::LocalLlm(crate::local_llm::Action::Stop)),
-        "/api/local-llm/config" => Some(Resource::LocalLlm(crate::local_llm::Action::Config)),
-        API_HOOKS_TOGGLE_PATH => Some(Resource::HooksToggle),
+        "/v1/local-llm/status" | "/api/local-llm/status" => Some(Resource::LocalLlmStatus),
+        "/v1/local-llm/start" | "/api/local-llm/start" => Some(Resource::LocalLlmStart),
+        "/v1/local-llm/stop" | "/api/local-llm/stop" => Some(Resource::LocalLlmStop),
+        "/v1/local-llm/config" | "/api/local-llm/config" => Some(Resource::LocalLlmConfig),
+        V1_HOOK_MODULES_TOGGLE_PATH | API_HOOKS_TOGGLE_PATH => Some(Resource::HooksToggle),
         API_HOOKS_CONFIG_PATH => Some(Resource::HooksConfig),
         API_HOOKS_CUSTOM_PATH => Some(Resource::HooksCustom),
         crate::attachments_routes::V1_ATTACHMENTS_PATH => Some(Resource::Attachments),
@@ -686,7 +703,7 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         V1_PROMPT_HISTORY_PATH => Some(Resource::PromptHistory),
         V1_PROMPT_TRACE_PATH => Some(Resource::PromptTrace),
         V1_PROMPT_STEER_PATH => Some(Resource::PromptSteer),
-        API_THREAD_OUTPUT_PATH => Some(Resource::ThreadOutput),
+        V1_THREAD_OUTPUT_PATH | API_THREAD_OUTPUT_PATH => Some(Resource::ThreadOutput),
         "/v1/file-policy" => Some(Resource::FilePolicy),
         "/v1/file-policy/check" => Some(Resource::FileCheck),
         "/v1/file-policy/session" => Some(Resource::FileSession),
@@ -853,6 +870,10 @@ fn resource(path: &str) -> Option<Resource<'_>> {
                 if let Some(id) = rest.strip_suffix("/interrupt") {
                     return (!id.is_empty() && !id.contains('/'))
                         .then_some(Resource::ThreadInterrupt(id));
+                }
+                if let Some(id) = rest.strip_suffix("/tail") {
+                    return (!id.is_empty() && !id.contains('/'))
+                        .then_some(Resource::ThreadTail(id));
                 }
                 if let Some(id) = rest.strip_suffix("/messages") {
                     if !id.is_empty() && !id.contains('/') {
@@ -1061,6 +1082,8 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::PromptHistory
         | Resource::PromptTrace
         | Resource::ThreadOutput
+        | Resource::ThreadTail(_)
+        | Resource::LocalLlmStatus
         | Resource::WorkspaceTree
         | Resource::WorkspaceFile
         | Resource::WorkspaceGit
@@ -1108,11 +1131,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::ProviderIngest => "POST",
         Resource::PromptSteer => "GET, HEAD, POST",
         Resource::Toggles => "GET, HEAD, POST, PATCH",
-        Resource::LocalLlm(action) => match action {
-            crate::local_llm::Action::Status => ALLOW,
-            crate::local_llm::Action::Start | crate::local_llm::Action::Stop => "POST",
-            crate::local_llm::Action::Config => "PUT",
-        },
+        Resource::LocalLlmConfig => "PUT",
         Resource::McpConfigs => "GET",
         Resource::McpServers => "POST",
         Resource::McpServer(_) => "DELETE",
@@ -1147,6 +1166,8 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::ColabClearLock
         | Resource::WebPrompt
         | Resource::HooksToggle
+        | Resource::LocalLlmStart
+        | Resource::LocalLlmStop
         | Resource::HooksConfig
         | Resource::Clarify
         | Resource::Attachments
@@ -1247,6 +1268,8 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::PromptHistory
         | Resource::PromptTrace
         | Resource::ThreadOutput
+        | Resource::ThreadTail(_)
+        | Resource::LocalLlmStatus
         | Resource::WorkspaceTree
         | Resource::WorkspaceFile
         | Resource::WorkspaceGit
@@ -1295,9 +1318,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::ProviderIngest => method == "POST",
         Resource::PromptSteer => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::Toggles => matches!(method, "GET" | "HEAD" | "POST" | "PATCH"),
-        Resource::LocalLlm(_) => allowed_methods(res)
-            .split(", ")
-            .any(|allowed| method == allowed),
+        Resource::LocalLlmConfig => method == "PUT",
         Resource::McpConfigs => method == "GET",
         Resource::McpServers => method == "POST",
         Resource::McpServer(_) => method == "DELETE",
@@ -1334,6 +1355,8 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::ColabClearLock
         | Resource::WebPrompt
         | Resource::HooksToggle
+        | Resource::LocalLlmStart
+        | Resource::LocalLlmStop
         | Resource::HooksConfig
         | Resource::Clarify
         | Resource::Attachments
@@ -1439,8 +1462,8 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
         Resource::ThreadHandoff(_) => MAX_HANDOFF_EXPORT_BODY_BYTES,
         Resource::ImportHandoff => crate::handoff_budget::HANDOFF_BYTE_CAP as usize,
         Resource::McpServers => crate::mcp_manager::MAX_BODY_BYTES,
-        Resource::LocalLlm(crate::local_llm::Action::Config) => crate::local_llm::MAX_CONFIG_BYTES,
-        Resource::LocalLlm(_) => 0,
+        Resource::LocalLlmConfig => crate::local_llm::MAX_CONFIG_BYTES,
+        Resource::LocalLlmStatus | Resource::LocalLlmStart | Resource::LocalLlmStop => 0,
         Resource::WebPrompt => {
             if web_host_uploads {
                 MAX_PROMPT_WITH_IMAGES_BODY_BYTES
@@ -2062,7 +2085,7 @@ fn respond_preflighted(
             now,
         );
     }
-    if let Resource::LocalLlm(action) = res {
+    if let Some(action) = res.local_llm_action() {
         return respond_local_llm(action, head, web_host, live_services, token);
     }
     if matches!(res, Resource::Attachments | Resource::Transcribe) {
@@ -2134,7 +2157,7 @@ fn respond_preflighted(
         return respond_prompt_steer(head.method, head.query, head.body, web_host, now);
     }
     if res == Resource::ThreadOutput {
-        return respond_thread_output(head.query, web_host);
+        return respond_thread_output(head.query, web_host, sessions);
     }
     if matches!(res, Resource::Verify | Resource::DelegateLogs(_)) {
         return respond_verification(res, head, sessions, worktrees, token);
@@ -2292,6 +2315,7 @@ fn respond_preflighted(
         res,
         Resource::Threads
             | Resource::Thread(_)
+            | Resource::ThreadTail(_)
             | Resource::LegacyThreadDetail
             | Resource::ThreadMessages(_)
             | Resource::ThreadHandoff(_)
@@ -3408,7 +3432,7 @@ impl LoopbackServer {
         {
             head.tls_group = stream.group;
             head.secure_cookie |= secure;
-            if let Resource::LocalLlm(action) = res {
+            if let Some(action) = res.local_llm_action() {
                 let unavailable = |code| {
                     let mut response = error(503, code);
                     if is_head {

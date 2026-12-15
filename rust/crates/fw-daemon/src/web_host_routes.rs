@@ -127,6 +127,8 @@ pub const API_HOOKS_CONFIG_PATH: &str = "/v1/hooks/config";
 pub const API_HOOKS_CUSTOM_PATH: &str = "/v1/hooks/custom";
 /// Bound JSON edits, including the custom hook script field.
 pub(crate) const MAX_HOOKS_EDIT_BODY_BYTES: usize = 64 * 1024;
+/// Canonical v1 route path for Safety tab hook module toggles.
+pub const V1_HOOK_MODULES_TOGGLE_PATH: &str = "/v1/hook-modules/toggle";
 /// Legacy Stage-1 route path for Safety tab hook module toggles.
 pub const API_HOOKS_TOGGLE_PATH: &str = "/api/hooks/toggle";
 /// File name inside `<daemon_dir>` where Safety tab hook toggles are persisted.
@@ -143,7 +145,9 @@ pub const V1_PROMPT_HISTORY_PATH: &str = "/v1/prompt/history";
 pub const V1_PROMPT_TRACE_PATH: &str = "/v1/prompt/trace";
 /// Canonical v1 route path for mid-turn prompt steer queueing and inspection.
 pub const V1_PROMPT_STEER_PATH: &str = "/v1/prompt/steer";
-/// Route path for bounded redacted thread output reads.
+/// Canonical v1 route path for bounded redacted thread output reads.
+pub const V1_THREAD_OUTPUT_PATH: &str = "/v1/thread-output";
+/// Legacy route path for bounded redacted thread output reads.
 pub const API_THREAD_OUTPUT_PATH: &str = "/api/thread-output";
 
 /// Maximum trace events retained per `prompt_id` in the in-memory ring buffer.

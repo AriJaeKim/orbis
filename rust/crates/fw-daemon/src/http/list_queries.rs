@@ -35,6 +35,32 @@ pub(super) fn thread_page_query(query: Option<&str>) -> Result<Option<(usize, Op
     Ok(Some((max_bytes, cursor)))
 }
 
+pub(super) fn thread_tail_query(query: Option<&str>) -> Result<(usize, Option<String>), &'static str> {
+    let Some(query) = query.filter(|q| !q.is_empty()) else {
+        return Ok((THREAD_PAGE_MAX_BYTES, None));
+    };
+    let mut max_bytes = None;
+    let mut before_id = None;
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else { return Err("invalid_query_parameter") };
+        match key {
+            "max_bytes" => {
+                let parsed = value.parse::<usize>().map_err(|_| "invalid_thread_page_limit")?;
+                if !(1..=THREAD_PAGE_MAX_BYTES).contains(&parsed) || max_bytes.replace(parsed).is_some() {
+                    return Err("invalid_thread_page_limit");
+                }
+            }
+            "before_id" => {
+                if validate_id(value).is_err() || before_id.replace(value.to_owned()).is_some() {
+                    return Err("invalid_thread_page_cursor");
+                }
+            }
+            _ => return Err("unknown_query_parameter"),
+        }
+    }
+    Ok((max_bytes.unwrap_or(THREAD_PAGE_MAX_BYTES), before_id))
+}
+
 #[derive(Default)]
 pub(super) struct ThreadsListQuery {
     pub(super) project: Option<String>,
