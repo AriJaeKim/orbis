@@ -69,7 +69,7 @@ impl ScheduleService {
             target_thread_id: None,
             provider: explicit_schedule_provider(&entry.provider).map(str::to_owned),
             model: None,
-            compute: None,
+            compute: entry.compute,
             reasoning_effort: None,
             scheduled_for_ms,
             run_number,

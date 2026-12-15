@@ -117,6 +117,7 @@ pub(crate) fn select_auto_provider_for_policy(
         None,
         now,
         TierSelection {
+            is_orchestrator: false,
             tier: None,
             policy,
         },
@@ -199,9 +200,10 @@ pub(crate) fn select_task_route(
     snap: &Snapshot<'_>,
     rule: &AutoRoutingRule,
     policy: Option<&AutoRoutePolicy>,
+    is_orchestrator: bool,
     now: DateTime<Utc>,
 ) -> Result<TaskRoute, &'static str> {
-    select_task_route_from_providers(snap.status, snap.providers, rule, policy, false, now)
+    select_task_route_from_providers(snap.status, snap.providers, rule, policy, false, is_orchestrator, now)
 }
 
 pub(crate) fn select_task_route_from_providers(
@@ -210,9 +212,9 @@ pub(crate) fn select_task_route_from_providers(
     rule: &AutoRoutingRule,
     policy: Option<&AutoRoutePolicy>,
     allow_unpin_on_fallback: bool,
+    is_orchestrator: bool,
     now: DateTime<Utc>,
 ) -> Result<TaskRoute, &'static str> {
-    let overlay = providers_with_hold_overlay(status, providers);
     let req = DispatchEvalRequest {
         task_kind: TaskKind::Implementation,
         risk_level: match rule.tier {
@@ -232,15 +234,17 @@ pub(crate) fn select_task_route_from_providers(
     let decision = evaluate_for_tier(
         &req,
         status,
-        &overlay,
+        providers,
         None,
         now,
         TierSelection {
+            is_orchestrator,
             tier: Some(rule.tier.model_tier()),
             policy,
         },
         |provider| {
             matches!(provider, ProviderKind::Claude | ProviderKind::Codex)
+                && schedule_runner::admission::available(status, providers, provider.as_str(), is_orchestrator)
                 && pinned.is_none_or(|wanted| wanted == provider)
                 && policy.is_none_or(|p| {
                     provider_aliases(provider)
@@ -267,13 +271,16 @@ pub(crate) fn configured_task_route_with_rule(
     snap: &Snapshot<'_>,
     now: DateTime<Utc>,
 ) -> Result<Option<(TaskRoute, AutoRoutingRule)>, &'static str> {
-    let Some(store) = config.and_then(|config| config.task_routing_toggles.as_ref()) else {
-        return Ok(None);
-    };
+    let orchestrator = config.is_some_and(|c| c.scheduled_turn && c.schedule_orchestrator);
+    let store = config.and_then(|config| config.task_routing_toggles.as_ref());
+    if store.is_none() && !orchestrator { return Ok(None); }
     if policy.matched_rules.iter().any(|rule| rule == "auto_policy_unavailable") {
         return Err("auto_policy_unavailable");
     }
-    let state = store.load().map_err(|_| "auto_routing_unavailable")?;
-    let rule = resolve_rule(&state.auto_routing_rules, prompt, touched_paths, policy.is_high_risk);
-    select_task_route(snap, &rule, Some(policy), now).map(|route| Some((route, rule)))
+    let rules = match store {
+        Some(store) => store.load().map_err(|_| "auto_routing_unavailable")?.auto_routing_rules,
+        None => crate::auto_task_routing::default_rules(),
+    };
+    let rule = resolve_rule(&rules, prompt, touched_paths, policy.is_high_risk);
+    select_task_route(snap, &rule, Some(policy), orchestrator, now).map(|route| Some((route, rule)))
 }

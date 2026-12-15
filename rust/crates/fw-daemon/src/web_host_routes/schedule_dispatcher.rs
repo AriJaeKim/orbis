@@ -155,61 +155,15 @@ impl PromptExecutorScheduleDispatcher {
             .as_ref()
             .and_then(|f| f())
             .ok_or_else(no_provider)?;
-        for kind in [
-            ProviderKind::Claude,
-            ProviderKind::Codex,
-            ProviderKind::Antigravity,
-            ProviderKind::Bonsai,
-        ] {
-            if !SCHEDULE_TOOL_CAPABLE_PROVIDERS.contains(&kind) {
-                disable_provider_in_map(&mut providers, kind.as_str());
-            }
-        }
+        let memory = (self.memory_fn)();
         let mut last = None;
         // Each pass picks the best quota-eligible tool-capable CLI; one whose binary is not
         // installed is excluded and the next eligible CLI is tried.
         for _ in 0..SCHEDULE_TOOL_CAPABLE_PROVIDERS.len() {
             let now = (self.now_fn)();
-            let selection =
-                select_auto_provider_for_policy(&status, &providers, RiskLevel::Medium, None, now)
-                    .ok()
-                    .or_else(|| {
-                        if !is_orchestrator {
-                            return None;
-                        }
-                        // Reuse the normal evaluator's reasons so critical RAM,
-                        // disabled providers, and invalid telemetry still apply.
-                        let request = DispatchEvalRequest {
-                            task_kind: TaskKind::Implementation,
-                            risk_level: RiskLevel::Medium,
-                            scope_size: Some(ScopeSize::Medium),
-                            author_provider: None,
-                            touched_paths: None,
-                        };
-                        evaluate_at(&request, &status, &providers, None, now)
-                            .considered_providers
-                            .into_iter()
-                            .find(|candidate| {
-                                matches!(
-                                    candidate.reason.as_str(),
-                                    "provider_pacing_hold" | "hard_cap" | "session_review_reserve"
-                                )
-                            })
-                            .and_then(|candidate| {
-                                let model =
-                                    candidate.model.filter(|model| !is_forbidden_model(model))?;
-                                Some((candidate.provider.as_str().to_owned(), Some(model)))
-                            })
-                    });
-            let Some((provider, model)) = selection else {
-                break;
-            };
-            if !SCHEDULE_TOOL_CAPABLE_PROVIDERS
-                .iter()
-                .any(|&kind| provider_aliases(kind).contains(&provider.as_str()))
-            {
-                break;
-            }
+            let Some((provider, model)) = schedule_runner::admission::auto_cli(
+                &status, &providers, memory, is_orchestrator, now,
+            ) else { break };
             // Use the selected provider's own model (or its default when none is chosen);
             // a per-schedule model only applies when the schedule pins a provider.
             let cloud_req = ResolvedPromptRequest {

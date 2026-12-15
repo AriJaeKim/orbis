@@ -373,6 +373,8 @@ where
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LoopOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute: Option<fw_core::policy_eval::compute::ComputeContext>,
     #[serde(default, skip_serializing_if = "crate::schedules::ActionsMode::is_off")]
     pub actions_mode: crate::schedules::ActionsMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -441,6 +443,8 @@ impl LoopsConfig {
 /// Resolved view of a single catalog loop with persisted overrides merged in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LoopCatalogEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute: Option<fw_core::policy_eval::compute::ComputeContext>,
     #[serde(default, skip_serializing_if = "crate::schedules::ActionsMode::is_off")]
     pub actions_mode: crate::schedules::ActionsMode,
     pub id: String,
@@ -517,6 +521,8 @@ impl ResolvedLoopCatalog {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LoopToggleRequest {
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub compute: Option<Option<fw_core::policy_eval::compute::ComputeContext>>,
     #[serde(default)]
     pub actions_mode: Option<crate::schedules::ActionsMode>,
     pub id: String,
@@ -558,7 +564,7 @@ impl LoopToggleRequest {
             return Err(ModularChoicesError::InvalidInput("unknown_loop_id"));
         };
         validate_loop_text(self.name.as_deref(), self.prompt.as_deref())?;
-        if self.enabled.is_none()
+        if self.enabled.is_none() && self.compute.is_none()
             && self.cadence.is_none()
             && self.provider.is_none()
             && self.name.is_none()
@@ -617,19 +623,17 @@ pub(crate) fn resolve_entry(spec: &LoopCatalogSpec, config: &LoopsConfig) -> Loo
     let has_override = ov.is_some_and(|o| {
         !o.actions_mode.is_off()
             || o.name.is_some()
+            || o.compute.is_some()
             || o.prompt.is_some()
             || o.category.is_some()
             || o.enabled.is_some_and(|v| v != spec.default_enabled)
-            || o.cadence
-                .as_deref()
-                .is_some_and(|v| v != spec.default_cadence)
-            || o.provider
-                .as_deref()
-                .is_some_and(|v| v != spec.default_provider)
+            || o.cadence.as_deref().is_some_and(|v| v != spec.default_cadence)
+            || o.provider.as_deref().is_some_and(|v| v != spec.default_provider)
     });
     let updated_at_ms = ov.map_or(0, |o| o.updated_at_ms);
 
     LoopCatalogEntry {
+        compute: ov.and_then(|o| o.compute),
         id: spec.id.to_owned(),
         actions_mode: ov.map(|o| o.actions_mode).unwrap_or_default(),
         category: ov.and_then(|o| o.category).unwrap_or(spec.category),

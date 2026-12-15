@@ -253,6 +253,7 @@ impl ScheduleStore {
             }
             let id = generate_schedule_id(staged)?;
             let mut record = ScheduleRecord {
+                stall: None,
                 compute: req.compute,
                 route: req.route,
                 actions_mode: req.actions_mode,
@@ -472,6 +473,7 @@ impl ScheduleStore {
             }
             if let Some(compute) = compute {
                 record.compute = compute;
+                stall::replace(record);
             }
             if let Some(provider) = provider {
                 record.provider = provider;

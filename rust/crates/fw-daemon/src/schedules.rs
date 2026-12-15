@@ -17,6 +17,7 @@ mod quota;
 #[path = "schedule_output.rs"]
 mod schedule_output;
 mod service;
+mod stall;
 mod store;
 #[cfg(test)]
 mod tests;

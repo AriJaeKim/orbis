@@ -287,6 +287,7 @@ pub(crate) fn execute_auto_with_fallback(
                                 rule,
                                 Some(&ctx.policy),
                                 true,
+                                false,
                                 ctx.now,
                             ) {
                                 Ok(route) => {

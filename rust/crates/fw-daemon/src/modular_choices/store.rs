@@ -184,6 +184,9 @@ impl ModularChoicesStore {
             if let Some(enabled) = req.enabled {
                 entry.enabled = Some(enabled);
             }
+            if let Some(compute) = req.compute {
+                entry.compute = compute;
+            }
             if let Some(ref cadence_patch) = req.cadence {
                 entry.cadence = match cadence_patch {
                     None => None,

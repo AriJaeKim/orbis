@@ -364,7 +364,7 @@ fn tier_tiebreak_rank(tier: ModelTier, provider: ProviderKind) -> u8 {
     }
 }
 
-fn is_demo_object(v: &Value) -> bool {
+pub(crate) fn is_demo_object(v: &Value) -> bool {
     v["demo"] == Value::Bool(true)
         || v["mode"]
             .as_str()
@@ -522,7 +522,7 @@ fn is_timestamp_stale(raw: &Value, now: DateTime<Utc>) -> bool {
 /// Uses the caller-supplied live [`MemorySnapshot`] first when available,
 /// falling back to host memory embedded in `status` only when no live sample
 /// was supplied.
-fn resolve_host_memory(
+pub(crate) fn resolve_host_memory(
     status: &Value,
     live_memory: Option<MemorySnapshot>,
 ) -> Option<MemorySnapshot> {
@@ -1058,6 +1058,7 @@ pub fn evaluate_at(
 
 #[derive(Default)]
 pub(crate) struct TierSelection<'a> {
+    pub is_orchestrator: bool,
     pub tier: Option<ModelTier>,
     pub policy: Option<&'a crate::auto_router::AutoRoutePolicy>,
 }
@@ -1121,12 +1122,9 @@ pub(crate) fn evaluate_for_tier(
         } else if !allows_provider(provider) || provider_is_disabled(providers, provider) {
             enabled = false;
             reject_reason = Some("provider_disabled");
-        } else if crate::web_host_routes::endpoint_is_held(
-            status,
-            providers,
-            None,
-            provider.as_str(),
-        ) {
+        } else if !selection.is_orchestrator
+            && crate::web_host_routes::endpoint_is_held(status, providers, None, provider.as_str())
+        {
             within_quota = false;
             reject_reason = Some("provider_pacing_hold");
         } else if provider == ProviderKind::Bonsai {
@@ -1165,13 +1163,13 @@ pub(crate) fn evaluate_for_tier(
                     if provider.has_weekly_quota() && weekly_pct.is_none() {
                         login_valid = false;
                         reject_reason = Some("unknown_telemetry");
-                    } else if limit_reached
+                    } else if !selection.is_orchestrator && (limit_reached
                         || session_pct.is_some_and(|s| s >= hard_session)
-                        || weekly_pct.is_some_and(|w| w >= hard_week)
+                        || weekly_pct.is_some_and(|w| w >= hard_week))
                     {
                         within_quota = false;
                         reject_reason = Some("hard_cap");
-                    } else if !auto_burn
+                    } else if !selection.is_orchestrator && !auto_burn
                         && !req.task_kind.is_review_class()
                         && session_pct.is_some_and(|s| s >= SESSION_REVIEW_RESERVE_PCT)
                     {
