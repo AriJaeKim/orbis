@@ -131,6 +131,21 @@ class GeneratedClients(unittest.TestCase):
         if previous is not None:
             self.assertEqual(additions(baseline, previous), {})
 
+    def test_no_live_alias_allowances_in_app_code(self):
+        registry = json.loads((ROOT / "docs/api_sunset.json").read_bytes())
+        live = {route["path"]: route["alias_of"] for route in registry["routes"]
+                if route.get("successor_live", True)}
+        for file, counts in json.loads(BASELINE.read_bytes()).items():
+            if not file.startswith(("desktop/src/", "mobile/src/")):
+                continue
+            if "/__tests__/" in file or re.search(r"\.(test|spec)\.", file):
+                continue
+            for literal in counts:
+                path = literal.partition("?")[0]
+                for alias, successor in live.items():
+                    if path == alias or (alias.endswith("/") and path.startswith(alias)):
+                        self.fail(f"{file}: replace {literal} with {successor}")
+
     def test_scan_scope_and_prefixed_literals(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

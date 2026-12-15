@@ -1,6 +1,7 @@
 // GENERATED — DO NOT EDIT
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
 export const V1_ROUTES = Object.freeze({
+  postAttachments: "/v1/attachments",
   getBacklog: "/v1/backlog",
   postBacklog: "/v1/backlog",
   getBacklogStatusSummary: "/v1/backlog/status-summary",
@@ -10,6 +11,7 @@ export const V1_ROUTES = Object.freeze({
   getDashboardSnapshot: "/v1/dashboard/snapshot",
   getDelegates: "/v1/delegates",
   postDelegates: "/v1/delegates",
+  getFleetPeers: "/v1/fleet/peers",
   getHealth: "/v1/health",
   getLive: "/v1/live",
   getLoopsCatalog: "/v1/loops/catalog",
@@ -31,6 +33,7 @@ export const V1_ROUTES = Object.freeze({
   patchToggles: "/v1/toggles",
   postToggles: "/v1/toggles",
   getTokenEconomics: "/v1/token-economics",
+  postTranscribe: "/v1/transcribe",
   getWakeInbox: "/v1/wake/inbox",
 });
 

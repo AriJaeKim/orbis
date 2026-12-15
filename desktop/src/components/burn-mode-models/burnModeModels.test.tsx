@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { V1_ROUTES } from "../../generated/v1-client";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "../../App";
@@ -192,10 +193,10 @@ describe("BurnModeModelsCard UI", () => {
     );
   });
 
-  it("loads and patches via /api/toggles HTTP fallback cleanly with same-origin credentials", async () => {
+  it("loads and patches via the toggles HTTP fallback cleanly with same-origin credentials", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
-      if (url === "/api/toggles" && (!init || !init.method)) {
+      if (url === V1_ROUTES.getToggles && (!init || !init.method)) {
         expect(init?.credentials).toBe("same-origin");
         return new Response(
           JSON.stringify({
@@ -206,7 +207,7 @@ describe("BurnModeModelsCard UI", () => {
           { status: 200 },
         );
       }
-      if (url === "/api/toggles" && init?.method === "PATCH") {
+      if (url === V1_ROUTES.patchToggles && init?.method === "PATCH") {
         expect(init?.credentials).toBe("same-origin");
         return new Response(
           JSON.stringify({

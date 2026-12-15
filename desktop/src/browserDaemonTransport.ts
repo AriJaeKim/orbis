@@ -2,6 +2,7 @@
 // Used only when running outside Tauri (!isLiveTauri()) on an http:/https: origin hosted by fw-daemon.
 // Fails closed to unreachable/unauthorized/malformed errors and bounds 401 cookie-refresh retries to 1.
 
+import { V1_ROUTES } from "./generated/v1-client";
 import type {
   AppendThreadMessageRequest,
   AppendThreadMessageResponse,
@@ -33,7 +34,7 @@ import {
 export const BROWSER_FETCH_TIMEOUT_MS = 10_000;
 /** Fast probe timeout for GET /v1/health so unreachable origins fall back to Demo mode promptly. */
 export const BROWSER_HEALTH_TIMEOUT_MS = 2_500;
-/** Extended timeout for prompt execution endpoints (POST /api/prompt, POST /v1/harness/prompt). */
+/** Extended timeout for web and harness prompt execution. */
 export const BROWSER_PROMPT_TIMEOUT_MS = 120_000;
 /** Timeout for the GET / session-cookie refresh call after a 401 response. */
 export const BROWSER_COOKIE_REFRESH_TIMEOUT_MS = 5_000;
@@ -55,8 +56,6 @@ export const ROUTE_PROVIDERS = "/v1/providers";
 export const ROUTE_THREADS = "/v1/threads";
 export const ROUTE_DELEGATES = "/v1/delegates";
 export const ROUTE_WEB_PROMPT = "/api/prompt";
-export const ROUTE_ATTACHMENTS = "/api/attachments";
-export const ROUTE_TRANSCRIBE = "/api/transcribe";
 export const ROUTE_HARNESS_PROMPT = "/v1/harness/prompt";
 export const ROUTE_SCHEDULES = "/v1/schedules";
 export const ROUTE_SCHEDULES_PREVIEW = "/v1/schedules/preview";
@@ -636,7 +635,7 @@ export async function browserCancelDelegate(id: string, reason?: string): Promis
   return obj.delegate as unknown as DaemonDelegateRun;
 }
 
-/** `POST /api/prompt` -> sends a web-host prompt request (defaults `provider` to `"auto"` when omitted). */
+/** Send a web-host prompt request (defaults `provider` to `"auto"` when omitted). */
 export async function browserSendWebPrompt(payload: WebPromptRequest): Promise<JsonObject> {
   const provider =
     typeof payload.provider === "string" && payload.provider.trim().length > 0
@@ -659,11 +658,11 @@ export interface UploadedAttachment {
   size: number;
 }
 
-/** `POST /api/attachments` -> saves a base64 `data_url` and returns an `upload_id` for `/api/prompt`. */
+/** Save a base64 `data_url` and return an `upload_id` for the prompt. */
 export async function browserUploadAttachment(dataUrl: string, name?: string): Promise<UploadedAttachment> {
   const obj = await browserDaemonFetchJson({
     method: "POST",
-    path: ROUTE_ATTACHMENTS,
+    path: V1_ROUTES.postAttachments,
     body: name ? { data_url: dataUrl, name } : { data_url: dataUrl },
     timeoutMs: BROWSER_PROMPT_TIMEOUT_MS,
     requireSchemaVersion: false,
@@ -674,11 +673,11 @@ export async function browserUploadAttachment(dataUrl: string, name?: string): P
   return obj as unknown as UploadedAttachment;
 }
 
-/** `POST /api/transcribe` -> transcript text; rejects with the daemon error when no backend is configured. */
+/** Return transcript text. Rejects with the daemon error when no backend is configured. */
 export async function browserTranscribeAudio(dataUrl: string): Promise<string> {
   const obj = await browserDaemonFetchJson({
     method: "POST",
-    path: ROUTE_TRANSCRIBE,
+    path: V1_ROUTES.postTranscribe,
     body: { data_url: dataUrl },
     timeoutMs: BROWSER_PROMPT_TIMEOUT_MS,
     requireSchemaVersion: false,
