@@ -507,6 +507,32 @@ fn backlog_projection_reads_markdown_fail_closed_and_bounds_size() {
     assert_eq!(bl["todo_items"][1]["title"], "Plain queued item");
     assert_eq!(bl["todo_items"][1]["status"], "Needs Review");
 
+    let mut ledger = crate::backlog::Ledger::open(&daemon_dir).unwrap();
+    // Direct ledger writes bypass the daemon. Request a fresh snapshot each time.
+    let read = || {
+        let resp = route_with_live_services(
+            &http_get("/v1/live?refresh=1", &auth_hdr()),
+            &snap,
+            Some(&services),
+            Some(&token),
+            Utc::now(),
+        );
+        serde_json::from_slice::<Value>(&resp.body).unwrap()["backlog"].clone()
+    };
+    assert_eq!(read()["count"], 2);
+    let id = ledger.upsert(&crate::backlog::Entry {
+        repo: "org/repo".into(), title: "Review queue".into(),
+        status: Some("blocked".into()), priority: Some("P1".into()),
+        source: Some("schedule:test".into()), ..Default::default()
+    }).unwrap();
+    let report = read();
+    assert_eq!(report["count"], 1);
+    assert_eq!(report["queue_items"][0], json!({
+        "id":id,"repo":"org/repo","tag":"org/repo","title":"Review queue",
+        "status":"blocked","priority":"P1","source":"schedule:test"
+    }));
+    drop(ledger);
+
     // Oversized (>128 KiB) work-queue.md fails closed to empty.
     let oversized = format!("# To-Do\n- **Big** · {}\n", "x".repeat(MAX_BACKLOG_FILE_BYTES + 64));
     std::fs::write(skill_dir.join("work-queue.md"), oversized).unwrap();

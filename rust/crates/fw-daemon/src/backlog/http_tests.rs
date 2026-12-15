@@ -80,6 +80,11 @@ fn backlog_http_lifecycle() {
     ] {
         assert_eq!(call("POST", close, invalid).status, 400);
     }
+    let approve = r#"{"id":"BL-0002","action":"approve"}"#;
+    assert_eq!(call("POST", base, approve).status, 200);
+    assert_eq!(call("POST", base, approve).status, 409);
+    let active = body(&call("GET", "/v1/backlog?status=in_progress", ""));
+    assert_eq!(active["items"][0]["id"], "BL-0002");
     let done = r#"{"status":"done","receipt":{"kind":"merged_pr","at":"2026-12-01T00:00:00Z","reference":"org/fw#14","note":"merged"}}"#;
     assert_eq!(call("POST", close, done).status, 200);
     assert_eq!(call("POST", close, done).status, 409);
