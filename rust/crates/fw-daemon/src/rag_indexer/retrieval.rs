@@ -18,6 +18,7 @@ fn query(fx: &AutoFixture, project: Option<&str>) -> RagStageResult {
     stage.execute(
         &RagRouteInput {
             project,
+            rag_auto_inject_override: Some(true),
             ..RagRouteInput::for_prompt(PROMPT)
         },
         PROMPT,

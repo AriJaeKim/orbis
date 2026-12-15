@@ -732,7 +732,15 @@ impl AdHocStore {
             config.and_then(|cfg| cfg.dynamic_rag.clone());
 
         let prompt_preview = bound_redacted(&prompt, MAX_ADHOC_PREVIEW_CHARS);
-        executor.append_project_rules(project.as_deref(), &mut prompt);
+        let frozen = config.and_then(|cfg| cfg.frozen_context.as_ref());
+        let core = crate::frozen_context::Core::load(frozen, project.as_deref())
+            .map_err(AdHocError::InvalidInput)?;
+        let original_len = prompt.len();
+        if frozen.is_some() {
+            core.classify(&mut prompt);
+        } else {
+            executor.append_project_rules(project.as_deref(), &mut prompt);
+        }
         if prompt.len() > MAX_ADHOC_PROMPT_BYTES {
             return Err(AdHocError::InvalidInput("prompt_too_large"));
         }
@@ -906,7 +914,10 @@ impl AdHocStore {
         let touched_paths = req.touched_paths;
         let rag_auto_inject = req.rag_auto_inject;
 
-        let resolved_req = ResolvedPromptRequest {
+        if frozen.is_some() {
+            prompt.truncate(original_len);
+        }
+        let mut resolved_req = ResolvedPromptRequest {
             prompt,
             provider,
             model: resolved_model,
@@ -917,6 +928,7 @@ impl AdHocStore {
             prompt_id: Some(prompt_id),
             permission_mode: None,
         };
+        core.attach(&mut resolved_req, Some(&thread_id), String::new(), false);
         let fallback_ctx = auto_route_policy.clone().map(|policy| AutoFallbackContext {
             status: snap.status.clone(),
             providers: snap.providers.clone(),
@@ -947,14 +959,7 @@ impl AdHocStore {
                         rag_auto_inject_override: rag_auto_inject,
                         has_inline_file_context: !worker_req.attachments.is_empty(),
                     };
-                    let default_stage;
-                    let stage = match dynamic_rag.as_deref() {
-                        Some(s) => s,
-                        None => {
-                            default_stage = DynamicRagStage::default();
-                            &default_stage
-                        }
-                    };
+                    let stage = dynamic_rag.unwrap_or_default();
                     let mut prompt = worker_req.prompt.clone();
                     append_workspace_grounding(&mut prompt, worker_req.project.as_deref());
                     let rag_result = stage.execute(&rag_input, &prompt);

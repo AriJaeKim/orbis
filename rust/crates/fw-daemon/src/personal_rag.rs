@@ -634,6 +634,7 @@ mod tests {
         fs::write(root.join("oversized.md"), oversized).unwrap();
 
         let mut policy = RagPolicyConfig {
+            rag_auto_inject: true,
             pc_roots: [root, &root.join("Windows"), &root.join("private")]
                 .map(|p| p.to_str().unwrap().to_owned())
                 .to_vec(),

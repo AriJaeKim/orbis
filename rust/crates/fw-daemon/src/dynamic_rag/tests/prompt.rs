@@ -62,7 +62,7 @@ fn post_api_prompt_and_adhoc_wire_pre_execution_rag_and_record_prompt_trace() {
         RagPolicyConfig::default(),
         Some(retriever),
     ));
-    let web_host = WebHostConfig::new()
+    let mut web_host = WebHostConfig::new()
         .with_prompt_executor(Arc::new(exec))
         .with_dynamic_rag(stage);
 
@@ -79,6 +79,7 @@ fn post_api_prompt_and_adhoc_wire_pre_execution_rag_and_record_prompt_trace() {
         "provider": "qwen4",
         "model": "qwen4-local",
         "prompt_id": "trace_rag_1",
+        "rag_auto_inject": true,
         "history": [
             {"role": "system", "content": "STATIC_SYSTEM_PROMPT_V1"}
         ]
@@ -155,6 +156,12 @@ fn post_api_prompt_and_adhoc_wire_pre_execution_rag_and_record_prompt_trace() {
     // 3. POST /api/adhoc detached worker also runs pre-execution RAG stage & records trace.
     let adhoc_dir = crate::storage::tests::temp_root("fw-dyn-rag-adhoc");
     let adhoc_store = AdHocStore::new(&adhoc_dir);
+    let row =
+        json!({"id":"fleet-watch","name":"Demo","rules":[{"enabled":true,"text":"Keep scope"}]});
+    std::fs::write(adhoc_dir.join("projects.json"), json!([row]).to_string()).unwrap();
+    web_host.frozen_context = Some(crate::frozen_context::Store::new(
+        crate::project_rules::Source(adhoc_dir.clone(), Default::default()),
+    ));
     let rec = adhoc_store
         .spawn_detached(
             AdHocCreateRequest {
@@ -166,7 +173,7 @@ fn post_api_prompt_and_adhoc_wire_pre_execution_rag_and_record_prompt_trace() {
                 attachments: Vec::new(),
                 touched_paths: vec!["rust/crates/fw-daemon/src/http.rs".to_owned()],
                 prompt_id: Some("trace_adhoc_rag_1".to_owned()),
-                rag_auto_inject: None,
+                rag_auto_inject: Some(true),
                 mode: Some("engineer".to_owned()),
                 device_tier: None,
             },
@@ -203,5 +210,79 @@ fn post_api_prompt_and_adhoc_wire_pre_execution_rag_and_record_prompt_trace() {
                 .starts_with("Refactor the clippy lint in http.rs")
         );
         assert!(calls[2].prompt.contains(RAG_TAIL_MARKER_BEGIN));
+        assert!(!calls[2].prompt.contains("Keep scope"));
+        assert_eq!(calls[2].history[0].role, ChatRole::System);
+        assert!(calls[2].history[0].content.contains("Keep scope"));
+    }
+}
+
+#[test]
+fn frozen_context_default_makes_no_calls_and_explicit_hits_only_change_tail() {
+    let (exec, recorded) = RecordingExecutor::new();
+    let dir = crate::storage::tests::temp_root("fw-frozen-rag");
+    let rows = json!([{"id":"demo","name":"Demo","rules":[{"enabled":true,"text":"Run checks"}]}]);
+    std::fs::write(dir.join("projects.json"), rows.to_string()).unwrap();
+    let mut web = WebHostConfig::new().with_prompt_executor(Arc::new(exec));
+    web.frozen_context = Some(crate::frozen_context::Store::new(
+        crate::project_rules::Source(dir, Default::default()),
+    ));
+    let status = json!({});
+    let providers = json!({});
+    let snap = Snapshot {
+        status: &status,
+        providers: &providers,
+    };
+    for (index, chunk) in ["never retrieved", "first chunk", "second chunk"]
+        .iter()
+        .enumerate()
+    {
+        let retriever = Arc::new(StubRetriever::with_hits(vec![RagHitItem {
+            source: "symbol_index".into(),
+            path_or_id: "src/router.rs".into(),
+            kind: "symbol".into(),
+            score: index as f64,
+            snippet: chunk.to_string(),
+        }]));
+        web.dynamic_rag = Some(Arc::new(DynamicRagStage::with_static_policy(
+            RagPolicyConfig::default(),
+            Some(retriever.clone()),
+        )));
+        let mut body = json!({"provider":"qwen4","model":"qwen4-local","project":"demo",
+            "thread_id":"thr_demo", "prompt_id":format!("prompt_{index}"),
+            "prompt":format!("Fix the rust router in router.rs for case {index}")});
+        if index > 0 {
+            body["rag_auto_inject"] = json!(true);
+        }
+        let response = respond_api_prompt(
+            None,
+            body.to_string().as_bytes(),
+            &snap,
+            Some(&web),
+            Utc::now(),
+        );
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            retriever.seen_engines.lock().unwrap().len(),
+            usize::from(index > 0)
+        );
+        let calls = recorded.lock().unwrap();
+        let turn = &calls[index];
+        assert_eq!(turn.history.len(), 1);
+        assert_eq!(turn.history[0].role, ChatRole::System);
+        let prefix = &turn.history[0].content;
+        assert!(
+            prefix.contains("Run checks")
+                && !prefix.contains("chunk")
+                && !prefix.contains("prompt_")
+        );
+        assert_eq!(prefix.as_bytes(), calls[0].history[0].content.as_bytes());
+        assert!(!turn.prompt.contains("Run checks"));
+        if index == 0 {
+            assert_eq!(turn.prompt, body["prompt"]);
+        } else {
+            let (question, tail) = turn.prompt.split_once(RAG_TAIL_MARKER_BEGIN).unwrap();
+            assert_eq!(question.trim(), body["prompt"].as_str().unwrap());
+            assert!(tail.contains(*chunk) && tail.ends_with(RAG_TAIL_MARKER_END));
+        }
     }
 }
