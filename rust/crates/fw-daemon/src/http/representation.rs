@@ -1,0 +1,207 @@
+//! HTTP representation (extracted from `http.rs`).
+
+use super::*;
+
+pub(super) fn representation(
+    res: Resource<'_>,
+    snap: &Snapshot,
+    environment: RuntimeEnvironment,
+    now: DateTime<Utc>,
+) -> (Value, &'static str) {
+    match res {
+        Resource::Capabilities => (
+            json!({
+                "schema_version": SCHEMA_VERSION,
+                "environment": environment.as_str(),
+                "simd_backend": fw_core::rag_compact::simd_backend(),
+            }),
+            "no-store",
+        ),
+        Resource::Health => (health_value(environment), "no-store"),
+        Resource::Status => (
+            json!({
+                "schema_version": SCHEMA_VERSION,
+                "environment": environment.as_str(),
+                "status": sanitized_status(snap),
+            }),
+            "no-cache",
+        ),
+        Resource::Pacing => (
+            json!({"schema_version":SCHEMA_VERSION,"pacing":derived_pacing(snap, now)}),
+            "no-cache",
+        ),
+        Resource::Providers => (
+            json!({"schema_version":SCHEMA_VERSION,"providers":providers_view(snap)}),
+            "no-cache",
+        ),
+        Resource::DashboardSnapshot
+        | Resource::Ready
+        | Resource::T3Quota
+        | Resource::IntegrationStatus
+        | Resource::T3Threads | Resource::T3Read(_) | Resource::T3Send(_)
+        | Resource::ColabPacing
+        | Resource::RegressionSummary
+        | Resource::ColabStatus
+        | Resource::ColabStart
+        | Resource::ColabStop
+        | Resource::ColabClearLock
+        | Resource::ColabSettings
+        | Resource::TokenEconomics
+        | Resource::TelemetryResources
+        | Resource::DelegationBalance
+        | Resource::DelegationBalancePolicy
+        | Resource::TailscaleStatus
+        | Resource::StandaloneCutover
+        | Resource::CoachLessons
+        | Resource::CoachLessonsPropose
+        | Resource::CoachTick
+        | Resource::CoachLessonsVerify
+        | Resource::ModelCatalog
+        | Resource::License
+        | Resource::LicenseImport
+        | Resource::Toggles
+        | Resource::McpConfigs
+        | Resource::McpServers
+        | Resource::McpServer(_)
+        | Resource::CodexApiSettings
+        | Resource::ProviderPacingMode
+        | Resource::Experiments(_)
+        | Resource::CustomHarnesses
+        | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
+        | Resource::ReviewProcess(_)
+        | Resource::ModelRegistry | Resource::RegistryItem | Resource::RegistryProbe
+
+        | Resource::CustomProviders
+        | Resource::CustomProvider(_)
+        | Resource::ProviderIngest
+        | Resource::CutoverReadiness
+        | Resource::ProviderAuth
+        | Resource::EventsStream
+        | Resource::Threads
+        | Resource::Thread(_)
+        | Resource::ThreadMessages(_)
+        | Resource::ThreadHandoff(_)
+        | Resource::ImportHandoff
+        | Resource::ThreadClear(_)
+        | Resource::ThreadArchive(_)
+        | Resource::ThreadInterrupt(_)
+        | Resource::ContextPolicy
+        | Resource::Delegates
+        | Resource::Delegate(_)
+        | Resource::DelegateCancel(_)
+        | Resource::DelegateLogs(_)
+        | Resource::Verify
+        | Resource::WorktreePrune
+        | Resource::Worktrees
+        | Resource::Worktree(_)
+        | Resource::WorktreeDiff(_)
+        | Resource::Reviews
+        | Resource::Review(_)
+        | Resource::Backlog | Resource::BacklogSummary | Resource::BacklogClose | Resource::FeatureRequests
+        | Resource::FeatureRequest(_)
+        | Resource::ModelRefresh
+        | Resource::DispatchEvaluate
+        | Resource::DispatchLedger
+        | Resource::SafeConsoleCheck
+        | Resource::FleetPeers
+        | Resource::WakeStatus
+        | Resource::WakePoll
+        | Resource::WakeDelivery
+        | Resource::WakeInbox
+        | Resource::PrWatches
+        | Resource::PrWatchCreate
+        | Resource::PrUnwatch(_)
+        | Resource::PrCiLogs(_)
+        | Resource::PrCiRerun(_)
+        | Resource::SchedulePreview
+        | Resource::Schedules
+        | Resource::Schedule(_)
+        | Resource::ScheduleRun(_)
+        | Resource::ScheduleArtifact(..)
+        | Resource::HarnessPrompt
+        | Resource::WebUiIndex
+        | Resource::WebUiSpaFallback
+        | Resource::WebUiAsset(_)
+        | Resource::ApkDownload
+        | Resource::ApkDownloadNamed(_)
+        | Resource::ApkManifest
+        | Resource::Healthz
+        | Resource::WebPrompt
+        | Resource::LocalLlm(_)
+        | Resource::HooksToggle
+        | Resource::Clarify
+        | Resource::Attachments
+        | Resource::Transcribe
+        | Resource::PromptHistory
+        | Resource::PromptTrace
+        | Resource::PromptSteer
+        | Resource::ThreadOutput
+        | Resource::Projects
+        | Resource::Project(_) | Resource::ProjectRules(_)
+        | Resource::ProjectDesignDoc(_)
+        | Resource::MemoryFiles
+        | Resource::MemoryFile(_)
+        | Resource::WorkspaceTree
+        | Resource::WorkspaceFile
+        | Resource::WorkspaceGit
+        | Resource::Live
+        | Resource::ProvidersTest
+        | Resource::ProvidersScript
+        | Resource::RagContents
+        | Resource::RagProbe
+        | Resource::RagQuery
+        | Resource::RagSyncConfig
+        | Resource::RagThreadsSearch
+        | Resource::RagEngine
+        | Resource::RagCollections
+        | Resource::RagRebuild
+        | Resource::RagSync
+        | Resource::FileSession
+        | Resource::FilePolicy
+        | Resource::FileCheck
+        | Resource::RagPolicy
+        | Resource::Cores
+        | Resource::Grants
+        | Resource::LoopsCatalog
+        | Resource::LoopsToggle
+        | Resource::AutoPolicy
+        | Resource::AutoClassify
+        | Resource::AdHocThreads
+        | Resource::AdHocThread(_)
+        | Resource::CustomScripts
+        | Resource::CustomScriptsConfig
+        | Resource::CustomScript(_)
+        | Resource::CustomScriptRun(_)
+        | Resource::ProviderCapabilities
+        | Resource::ProviderEval
+        | Resource::ProviderOutcome
+        | Resource::ModelDrift(_)
+        | Resource::LegacyThreadDetail
+        | Resource::ExportConfigsMd
+        | Resource::ExportInfo
+        | Resource::ImportService
+        | Resource::DiagnosticsExport
+        | Resource::UpdaterStatus
+        | Resource::UpdaterCheck
+        | Resource::UpdaterRemove
+        | Resource::UpdaterRestore
+        | Resource::HookTimers
+        | Resource::HookTimer(_)
+        | Resource::HookTimerRun(_)
+        | Resource::HookTimerLogs(_)
+        | Resource::SecretsRequest
+        | Resource::SecretsPending
+        | Resource::SecretsSubmit(_)
+        | Resource::SecretsCancel(_)
+        | Resource::SecretsConsume(_)
+        | Resource::Devices
+        | Resource::DeviceScreenshot(_)
+        | Resource::DeviceAction(_)
+        | Resource::PreviewStatus
+        | Resource::PreviewOpen
+        | Resource::PreviewScreenshot
+        | Resource::PreviewHtmlValidate => {
+            unreachable!("route handled by dedicated responder")
+        }
+    }
+}
