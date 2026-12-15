@@ -115,7 +115,7 @@ class LiveDaemonCase(unittest.TestCase):
                 "stderr": subprocess.STDOUT,
             }
             if os.name == "nt":
-                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0) | 0x00000004
             else:
                 kwargs["start_new_session"] = True
             self.process = subprocess.Popen(
@@ -123,11 +123,21 @@ class LiveDaemonCase(unittest.TestCase):
                  "--config", str(self.config), "--port", "0"],
                 **kwargs,
             )
-            self._job = _create_win_job()
-            if self._job:
-                ctypes.windll.kernel32.AssignProcessToJobObject(
-                    self._job, wintypes.HANDLE(int(self.process._handle))
-                )
+            if os.name == "nt":
+                job = _create_win_job()
+                proc_h = wintypes.HANDLE(int(self.process._handle))
+                if not job or not ctypes.windll.kernel32.AssignProcessToJobObject(job, proc_h):
+                    if job:
+                        ctypes.windll.kernel32.CloseHandle(job)
+                    self.process.kill()
+                    self.process.wait(timeout=15)
+                    self.process = None
+                    raise OSError("Failed to bind fw-daemon to Windows Job Object")
+                self._job = job
+                status = ctypes.windll.ntdll.NtResumeProcess(proc_h)
+                if status != 0:
+                    self.stop()
+                    raise OSError(f"NtResumeProcess failed with NTSTATUS 0x{status & 0xffffffff:08x}")
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline and self.process.poll() is None:
             try:
