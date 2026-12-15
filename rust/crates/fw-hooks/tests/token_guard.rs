@@ -1,0 +1,177 @@
+use fw_core::compact_log::TAIL_BYTES;
+use fw_core::turn_meter::prompt_cache::LARGE_PROMPT_TOKENS;
+use fw_hooks::guards::{run_with_reader, GuardCli};
+use fw_hooks::surgical_read_guard::SURGICAL_READ_BYTE_THRESHOLD;
+use serde_json::{json, Value};
+use std::{fs, path::PathBuf};
+
+struct Session(PathBuf);
+
+impl Session {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("fw-token-{name}-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        let path = path.canonicalize().unwrap();
+        fs::write(
+            path.join("config.json"),
+            json!({"enabled":true, "modules":{
+                "prompt_cache_guard":{"enabled":true,"strict":true},
+                "surgical_read_guard":{"enabled":true}
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        Self(path)
+    }
+
+    fn invoke(&self, rows: &[Value], mut event: Value) -> Value {
+        let transcript = self.0.join("session.jsonl");
+        let body = rows
+            .iter()
+            .map(|row| format!("{row}\n"))
+            .collect::<String>();
+        fs::write(&transcript, body).unwrap();
+        event["transcript_path"] = json!(transcript);
+        event["session_id"] = json!("current");
+        event["cwd"] = json!(self.0);
+        let module = if event["hook_event_name"] == "UserPromptSubmit" {
+            "prompt_cache_guard"
+        } else {
+            "surgical_read_guard"
+        };
+        let cli = GuardCli {
+            config: self.0.join("config.json"),
+            module: module.into(),
+        };
+        let output = run_with_reader(&cli, event.to_string().as_bytes());
+        assert!(!output.contains("private-test-data"));
+        let result: Value = serde_json::from_str(&output).unwrap();
+        assert!(result["hookSpecificOutput"]
+            .get("permissionDecision")
+            .is_none());
+        assert!(result["hookSpecificOutput"].get("updatedInput").is_none());
+        result
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn reply(id: &str, read: u64) -> Value {
+    json!({"type":"assistant","sessionId":"current","message":{
+        "id":id,"model":"model","content":"private-test-data","usage":{
+            "input_tokens":0, "cache_creation_input_tokens":LARGE_PROMPT_TOKENS-read,
+            "cache_read_input_tokens":read
+        }
+    }})
+}
+
+#[test]
+fn measured_misses_and_possible_invalidation_are_advisory_even_when_strict() {
+    let session = Session::new("misses");
+    let event = json!({"hook_event_name":"UserPromptSubmit"});
+    let cold = reply("last", 0);
+    let check = |rows: &[Value]| session.invoke(rows, event.clone());
+    assert_eq!(check(std::slice::from_ref(&cold)), json!({}));
+    assert_eq!(check(&[cold.clone(), cold.clone()]), json!({}));
+    let misses = check(&[reply("prior", 0), cold.clone(), cold.clone()]);
+    assert!(misses["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap()
+        .contains("consecutive"));
+    let drop = check(&[reply("prior", LARGE_PROMPT_TOKENS), cold.clone()]);
+    assert!(drop["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap()
+        .contains("invalidated"));
+    assert_eq!(
+        check(&[
+            reply("prior", 0),
+            cold,
+            reply("recovery", LARGE_PROMPT_TOKENS)
+        ]),
+        json!({})
+    );
+}
+
+#[test]
+fn evidence_does_not_cross_models_sessions_compaction_missing_counts_or_the_tail_budget() {
+    let session = Session::new("boundaries");
+    let check =
+        |rows: &[Value]| session.invoke(rows, json!({"hook_event_name":"UserPromptSubmit"}));
+    let cold = reply("last", 0);
+    for (field, value) in [("sessionId", json!("other")), ("isSidechain", json!(true))] {
+        let mut other = reply("other", 0);
+        other[field] = value;
+        assert_eq!(check(&[other, cold.clone()]), json!({}));
+    }
+    for separator in [
+        json!({"type":"system","subtype":"compact_boundary","sessionId":"current"}),
+        json!({"padding":"x".repeat(TAIL_BYTES as usize)}),
+    ] {
+        assert_eq!(
+            check(&[reply("first", 0), separator, cold.clone()]),
+            json!({})
+        );
+    }
+    let mut switched = reply("prior", 0);
+    switched["message"]["model"] = json!("other");
+    assert_eq!(check(&[switched, cold]), json!({}));
+    for invalid in [
+        json!(null),
+        json!(-1),
+        json!(false),
+        json!("0"),
+        json!(u64::MAX),
+    ] {
+        let mut bad = reply("latest", 0);
+        bad["message"]["usage"]["cache_read_input_tokens"] = invalid;
+        assert_eq!(
+            check(&[reply("first", 0), reply("second", 0), bad]),
+            json!({})
+        );
+    }
+}
+
+#[test]
+fn redundant_reads_require_a_successful_whole_read_of_this_file_without_a_later_edit() {
+    let session = Session::new("reread");
+    let path = session.0.join("large.rs");
+    fs::write(&path, vec![b'x'; SURGICAL_READ_BYTE_THRESHOLD + 1]).unwrap();
+    let event = json!({"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":"large.rs"}});
+    let prior = json!({"type":"assistant","sessionId":"current","message":{"content":[
+        {"type":"tool_use","name":"Read","id":"tool","input":{"file_path":path}}
+    ]}});
+    let result = json!({"type":"user","sessionId":"current","message":{"content":[
+        {"type":"tool_result","tool_use_id":"tool","content":"private-test-data"}
+    ]}});
+    let check = |rows: &[Value]| session.invoke(rows, event.clone());
+    let first = check(&[]);
+    assert!(first["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap()
+        .contains("outline"));
+    assert_eq!(check(std::slice::from_ref(&prior)), first);
+    let rows = [prior.clone(), result.clone()];
+    assert!(check(&rows)["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap()
+        .contains("already read"));
+    let mut range = event.clone();
+    range["tool_input"]["limit"] = json!(10);
+    assert_eq!(session.invoke(&rows, range), json!({}));
+    let mut failed = result.clone();
+    failed["message"]["content"][0]["is_error"] = json!(true);
+    assert_eq!(check(&[prior.clone(), failed]), first);
+    let mut edit = prior.clone();
+    edit["message"]["content"][0]["name"] = json!("Edit");
+    assert_eq!(check(&[prior.clone(), result.clone(), edit]), first);
+    for (field, value) in [("limit", json!(10)), ("file_path", json!("other.rs"))] {
+        let mut different = prior.clone();
+        different["message"]["content"][0]["input"][field] = value;
+        assert_eq!(check(&[different, result.clone()]), first);
+    }
+}

@@ -1,22 +1,89 @@
 //! Stateless prefix protection. Hosts supply the session and idle measurements.
 #![forbid(unsafe_code)]
 
-use crate::guards::{advisory, envelope, in_workspace, tool_path, windows_prefix, Checked, ALLOW};
+use crate::guards::{
+    advisory, envelope, in_workspace, normalized_tail, tool_path, windows_prefix, Checked, ALLOW,
+};
+use crate::token_guard::History;
+use fw_core::turn_meter::prompt_cache::{CacheIssue, PromptUsage, LARGE_PROMPT_TOKENS};
 use serde_json::Value;
 
 pub const MODULE_NAME: &str = "prompt_cache_guard";
 pub const PROMPT_CACHE_TTL_SECS: u64 = fw_core::cache_warming::FIVE_MINUTE_TTL.as_secs();
-pub const PROMPT_CACHE_WARM_CTX_TOKENS: u64 = 100_000;
+pub const PROMPT_CACHE_WARM_CTX_TOKENS: u64 = LARGE_PROMPT_TOKENS;
 const PREFIX_FILES: &[&str] = &[
     "GEMINI.md",
     "CLAUDE.md",
     "AGENTS.md",
     ".cursorrules",
     "user_global",
+    "SKILL.md",
+    "hooks.json",
+    "mcp_config.json",
+    ".mcp.json",
+    "copilot-instructions.md",
 ];
+const RULE_DIRS: &[&str] = &[".agents", ".gemini", ".claude", ".cursor"];
 const DRIVE_PREFIX_BYTES: usize = "C:".len();
 const EDIT_HINT: &str = "Editing prompt rules mid-session can invalidate the cached prefix. Defer the edit until a session boundary if possible.";
 const IDLE_HINT: &str = "Prompt cache may be cold after this idle gap. Compact the large context before continuing and keep the prompt prefix stable.";
+const MISSES_HINT: &str = "Two consecutive large prompts had zero cache reads. Check for changing instructions or a changing prompt prefix.";
+const INVALIDATION_HINT: &str = "Cache reads dropped from a large prefix to zero. Check for an expired or invalidated prompt prefix.";
+
+fn usage(message: &Value) -> Option<PromptUsage> {
+    let counts = &message["usage"];
+    let cached_tokens = counts["cache_read_input_tokens"].as_u64()?;
+    let input_tokens = counts["input_tokens"]
+        .as_u64()?
+        .checked_add(counts["cache_creation_input_tokens"].as_u64()?)?
+        .checked_add(cached_tokens)?;
+    Some(PromptUsage {
+        input_tokens,
+        cached_tokens,
+    })
+}
+
+fn observed_issue(event: &Value) -> Option<CacheIssue> {
+    let history = History::load(event)?;
+    let mut replies = history.rows().filter(|row| row["type"] == "assistant");
+    let last = replies.next()?;
+    let latest = &last["message"];
+    let id = latest["id"].as_str().filter(|id| !id.is_empty())?;
+    let model = latest["model"].as_str().filter(|s| !s.is_empty())?;
+    for row in replies {
+        let previous = &row["message"];
+        if previous["model"] != model {
+            return None;
+        }
+        // A single streamed response can produce several transcript rows.
+        if previous["id"].as_str().filter(|s| !s.is_empty())? != id {
+            return usage(latest)?.issue_after(usage(previous)?);
+        }
+    }
+    None
+}
+
+fn in_rules_dir(path: &str, cwd: Option<&str>) -> bool {
+    let windows = cwd.is_none_or(windows_prefix);
+    let resolved = crate::guards::candidate(path, cwd, windows).ok().flatten();
+    let path = resolved.unwrap_or_else(|| {
+        if windows {
+            normalized_tail(&path.replace('\\', "/"), true)
+        } else {
+            normalized_tail(path, false)
+        }
+    });
+    let Some((parent, _)) = path.rsplit_once('/') else {
+        return false;
+    };
+    let parts: Vec<_> = parent.split('/').collect();
+    parts.windows(2).any(|pair| {
+        pair[1].eq_ignore_ascii_case("rules")
+            && RULE_DIRS
+                .iter()
+                .any(|dir| pair[0].eq_ignore_ascii_case(dir))
+    })
+}
 
 fn prefix_edit(event: &Value) -> Checked<bool> {
     let tool = event["tool_name"].as_str().unwrap_or_default();
@@ -51,6 +118,7 @@ fn prefix_edit(event: &Value) -> Checked<bool> {
     if !PREFIX_FILES
         .iter()
         .any(|file| leaf.eq_ignore_ascii_case(file))
+        && !in_rules_dir(raw_path, cwd)
     {
         return Ok(false);
     }
@@ -110,6 +178,15 @@ pub(crate) fn evaluate(event: &Value, strict: bool) -> Checked<String> {
     if edit && strict {
         return Ok(envelope(MODULE_NAME, "deny", "prefix_edit", EDIT_HINT));
     }
+    if name == "UserPromptSubmit" {
+        if let Some(issue) = observed_issue(event) {
+            let hint = match issue {
+                CacheIssue::RepeatedMiss => MISSES_HINT,
+                CacheIssue::PossibleInvalidation => INVALIDATION_HINT,
+            };
+            return Ok(advisory(name, hint));
+        }
+    }
     let cold = tokens.is_some_and(|n| n > PROMPT_CACHE_WARM_CTX_TOKENS)
         && event["idle_secs"]
             .as_u64()
@@ -168,6 +245,36 @@ mod tests {
         );
         event["tool_name"] = json!("Read");
         assert_eq!(decision(&event, strict), json!({}));
+    }
+
+    #[test]
+    fn rule_directories_require_complete_components_and_an_active_workspace() {
+        for (cwd, path, matches) in [
+            ("/repo", ".agents/rules/sub/setup.md", true),
+            ("/repo", "/repo/.gemini/rules/code.md", true),
+            ("/repo", ".claude/./rules/use.md", true),
+            ("/repo/.claude/rules", "use.md", true),
+            (r"C:\repo", r".Cursor\Rules\style.mdc", true),
+            ("/repo", ".agents/rules/../notes.md", false),
+            ("/repo", ".agents/rules-old/example.md", false),
+            ("/repo", "not.agents/rules/setup.md", false),
+            ("/repo", "../other/.agents/rules/setup.md", false),
+            ("/repo", "rules/setup.md", false),
+        ] {
+            let mut event = json!({"hook_event_name":"PreToolUse", "cwd":cwd,
+                "tool_name":"write_file", "tool_input":{"Path":path}});
+            assert_eq!(decision(&event, json!({"enabled":true})), json!({}));
+            event["session_id"] = json!("s");
+            let result = decision(&event, json!({"enabled":true}));
+            assert_eq!(
+                result["hookSpecificOutput"]["additionalContext"] == EDIT_HINT,
+                matches,
+                "{path}"
+            );
+            assert!(result["hookSpecificOutput"]
+                .get("permissionDecision")
+                .is_none());
+        }
     }
 
     #[test]
