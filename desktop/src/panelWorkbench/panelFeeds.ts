@@ -1,5 +1,5 @@
-import { V1_CLIENT, V1_ROUTES } from "../generated/v1-client";
 import { invoke } from "@tauri-apps/api/core";
+import { V1_CLIENT, V1_ROUTES } from "../generated/v1-client";
 import { isLiveTauri } from "../api";
 import { browserDaemonFetchJson, shouldUseBrowserDaemonTransport } from "../browserDaemonTransport";
 import type { ContextWindowConfig, AutoClearPolicy } from "../components/operator-controls/contextWindowState";

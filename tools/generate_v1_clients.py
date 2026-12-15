@@ -5,22 +5,27 @@ from pathlib import Path
 import re
 
 ROOT = Path(__file__).resolve().parents[1]
+V1_PREFIX = "/v1/"
 HEADER = """// GENERATED — DO NOT EDIT
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
 """
 
 
+def method_name(verb, path):
+    return verb + "".join(part.capitalize() for part in re.split(r"[/_-]", path.removeprefix(V1_PREFIX)))
+
+
 def operations(spec):
     result = {}
     for path, item in sorted(spec["paths"].items()):
-        if not re.fullmatch(r"/v1/[a-z0-9_/-]+", path):
+        if not re.fullmatch(V1_PREFIX + r"[a-z0-9_/-]+", path):
             raise ValueError(f"Unsupported route (check parameter encoding): {path}")
         for verb in sorted(item):
             if verb in {"parameters", "summary", "description", "servers", "$ref"} or verb.startswith("x-"):
                 continue
             if verb not in {"get", "put", "post", "delete", "options", "head", "patch", "trace"}:
                 raise ValueError(f"Unexpected path item: {verb}")
-            name = verb + "".join(part.capitalize() for part in re.split(r"[/_-]", path[4:]))
+            name = method_name(verb, path)
             if name in result:
                 raise ValueError(f"Duplicate client method: {name}")
             result[name] = (verb.upper(), path)

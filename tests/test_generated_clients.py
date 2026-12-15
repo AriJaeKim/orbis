@@ -1,6 +1,7 @@
 """Offline contract, generated export and raw route regression checks."""
 from collections import Counter
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -12,6 +13,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 try:
+    from tools.generate_v1_clients import method_name
     from tools.wiring_ratchet import base_inventory
 finally:
     sys.path.pop(0)
@@ -19,22 +21,29 @@ finally:
 CLIENTS = ("desktop/src/generated/v1-client.ts", "mobile/src/generated/v1-client.ts")
 WEB = "web/assets/generated/v1-routes.js"
 BASELINE = ROOT / "docs/raw_route_literal_baseline.json"
-INITIAL_SHA256 = "64dca181a82cae51031f62483ceaf48560ccfb7906b1405e6ce833104aefdad4"
+INITIAL_SHA256 = "d97561fed93c53bb41080691b24298f59acbc81f4d9c251ac35aa418de1bc21f"
 # Count duplicates and interpolated templates too. Deliberately conservative in comments.
-LITERAL = re.compile(r"""(?P<quote>['"`])(?P<route>/(?:v1|api)/(?:\\.|(?!(?P=quote))[^\\])*)(?P=quote)""")
+LITERAL = re.compile(
+    r"""(?P<quote>['"]|(?P<template>`))"""
+    r"""(?:\\[\s\S]|(?!(?P=quote))(?(template)[^\\]|[^\\\r\n]))*?"""
+    r"""(?P<route>/(?:v1|api)/(?:\\.|(?!(?P=quote))[^\\\r\n])*)(?P=quote)"""
+)
 
 
-def inventory():
+def inventory(root=ROOT):
     result = {}
-    for folder in ("desktop/src", "mobile/src", "web/assets"):
-        for file in (ROOT / folder).rglob("*"):
-            if file.suffix.lower() not in {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"}:
+    for folder in ("desktop/src", "mobile/src", "web"):
+        for file in (root / folder).rglob("*"):
+            path = file.relative_to(root).as_posix()
+            if path in (*CLIENTS, WEB):
                 continue
-            if "generated" in file.relative_to(ROOT).parts:
+            if path != "web/index.html" and file.suffix.lower() not in {
+                ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts",
+            }:
                 continue
             counts = Counter(m["route"] for m in LITERAL.finditer(file.read_text(encoding="utf-8")))
             if counts:
-                result[file.relative_to(ROOT).as_posix()] = dict(counts)
+                result[path] = dict(counts)
     return result
 
 
@@ -45,7 +54,7 @@ def additions(current, previous):
 
 def expected_routes():
     paths = json.loads((ROOT / "docs/openapi.v1.json").read_bytes())["paths"]
-    return {verb + "".join(word.title() for word in re.findall(r"[a-z0-9]+", path[4:])):
+    return {method_name(verb, path):
             [verb.upper(), path] for path, item in paths.items() for verb in item
             if verb in "get put post delete options head patch trace".split()}
 
@@ -92,6 +101,8 @@ class GeneratedClients(unittest.TestCase):
         if not compiler:
             tsc = shutil.which("tsc")
             if not tsc:
+                if os.environ.get("CI"):
+                    self.fail("TypeScript compiler required in CI")
                 self.skipTest("TypeScript compiler unavailable")
             compiler = [tsc]
         with TemporaryDirectory() as tmp:
@@ -119,6 +130,19 @@ class GeneratedClients(unittest.TestCase):
         previous = base_inventory(BASELINE, baseline, INITIAL_SHA256, require_base=True)
         if previous is not None:
             self.assertEqual(additions(baseline, previous), {})
+
+    def test_scan_scope_and_prefixed_literals(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = ("web/index.html", "web/auth_gate.js", "web/assets/generated/custom.js",
+                     "desktop/src/generated/custom.ts", "mobile/src/generated/custom.ts")
+            for path in (*files, *CLIENTS, WEB):
+                file = root / path
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text('`prefix\n${base}/v1/threads/${id}/clear`; "http://host/api/items"', encoding="utf-8")
+            self.assertEqual(inventory(root), {
+                path: {"/v1/threads/${id}/clear": 1, "/api/items": 1} for path in files
+            })
 
     def test_duplicate_replacement_and_removal(self):
         sample = """'/v1/a' "/v1/a" `/api/items/${id}`"""

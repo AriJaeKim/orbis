@@ -94677,8 +94677,8 @@ html:root[data-mode="vibe"] body #orchFloatingPill .orch-floating-badge { displa
 </script>
 
 <script id="fwParallelLanesScript">
-(function () {
-  "use strict";
+import("/assets/generated/v1-routes.js").then(({ V1_ROUTES }) => {
+
   const panel = document.getElementById("overviewParallelLanesPanel");
   const listEl = document.getElementById("parallelLanesList");
   const summaryEl = document.getElementById("parallelLanesSummary");
@@ -94715,7 +94715,7 @@ html:root[data-mode="vibe"] body #orchFloatingPill .orch-floating-badge { displa
     btn.disabled = true;
     btn.textContent = "Cancelling…";
     try {
-      const r = await fetch("/v1/delegates/" + encodeURIComponent(id) + "/cancel", {
+      const r = await fetch(V1_ROUTES.getDelegates + "/" + encodeURIComponent(id) + "/cancel", {
         method: "POST",
         credentials: "same-origin"
       });
@@ -94730,7 +94730,7 @@ html:root[data-mode="vibe"] body #orchFloatingPill .orch-floating-badge { displa
   async function loadLanes() {
     if (refreshBtn) refreshBtn.disabled = true;
     const [delRes, wtRes, balRes] = await Promise.all([
-      readJson("/v1/delegates"),
+      readJson(V1_ROUTES.getDelegates),
       readJson("/v1/worktrees"),
       readJson("/v1/delegation/balance")
     ]);
@@ -94800,7 +94800,7 @@ html:root[data-mode="vibe"] body #orchFloatingPill .orch-floating-badge { displa
   window.refreshParallelWorkLanes = loadLanes;
   loadLanes();
   fwVisibleInterval(loadLanes, 15000);
-})();
+}).catch(error => console.error("Parallel work lanes unavailable", error));
 </script>
 <script defer src="assets/ops_panels.js"></script>
 <script defer src="assets/safety_hooks_panel.js"></script>
