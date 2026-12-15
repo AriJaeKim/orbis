@@ -57,6 +57,10 @@ pub enum ScheduleStatus {
 #[serde(rename_all = "snake_case")]
 pub enum ScheduleCategory {
     Autopilot,
+    // Dedicated wire values preserve both the editor origin and the loop group
+    // in persisted, full and compact records without inferring either from a name.
+    CustomLoopImprovement,
+    CustomLoopAutopilot,
     ModelCalibration,
     #[default]
     Custom,
@@ -301,14 +305,21 @@ impl ScheduleRecord {
         if self.use_schedule_provider
             && (self.execution_mode != ExecutionMode::Console
                 || self.core_id.is_some()
-                || self.provider.as_deref().and_then(explicit_schedule_provider).is_none())
+                || self
+                    .provider
+                    .as_deref()
+                    .and_then(explicit_schedule_provider)
+                    .is_none())
         {
             return Err(ScheduleError::InvalidInput(
                 "pinning a provider requires Console mode and an explicit provider".into(),
             ));
         }
         if self.use_schedule_provider
-            && self.provider.as_deref().is_some_and(|p| p.trim().eq_ignore_ascii_case("bonsai"))
+            && self
+                .provider
+                .as_deref()
+                .is_some_and(|p| p.trim().eq_ignore_ascii_case("bonsai"))
             && crate::web_host_routes::is_qwen_model(self.model.as_deref())
         {
             return Err(ScheduleError::PinnedBonsaiQwen);
