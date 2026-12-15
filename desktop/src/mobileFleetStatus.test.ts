@@ -3,10 +3,12 @@ import { afterEach, beforeAll, expect, it, vi } from "vitest";
 
 let html: string;
 let page: Document;
+let readWebFile: (relPath: string) => string;
 beforeAll(async () => {
   const moduleName = "node:fs";
   const fs = await import(/* @vite-ignore */ moduleName);
-  html = fs.readFileSync("../web/index.html", "utf8");
+  readWebFile = (relPath: string) => fs.readFileSync(`../web/${relPath.replace(/^\/+/, "")}`, "utf8");
+  html = readWebFile("index.html");
   page = new DOMParser().parseFromString(html, "text/html");
 });
 
@@ -29,9 +31,9 @@ function mountCoach() {
   document.body.append(page.getElementById("fwFleetCoachPanel")!.cloneNode(true));
   const fetch = vi.fn();
   const initial = vi.fn();
-  new Function("fetch", "window", "setTimeout", "setInterval", "fwVisibleInterval", "fwStopInterval",
+  new Function("fwPanelRead", "window", "setTimeout", "setInterval", "fwVisibleInterval", "fwStopInterval",
     between("(function initFleetCoachLoopCard()", "// Project Milestones widget")
-  )(fetch, {}, initial, vi.fn(), vi.fn(), vi.fn());
+  )(async (url: string) => ({ data: await (await fetch(url)).json() }), {}, initial, vi.fn(), vi.fn(), vi.fn());
   const poll = initial.mock.calls[0][0] as () => Promise<void>;
   return { fetch, poll };
 }
@@ -80,6 +82,7 @@ it("retains verified L3 and L2 totals on disconnect until Coach recovers", async
 it("expands all six devices in one tap and preserves expansion on live updates", () => {
   document.body.append(page.getElementById("dfhDevicesList")!.closest(".dfh-col")!.cloneNode(true));
   const render = new Function("$", "escapeHtml",
+    between("const STALE_PR_WINDOW_MS", "function buildCompanionLocalReply") +
     between("let activeTipTrigger", "function syncPlainEnglishLabels") + "return renderDefaultFleetHubLive;"
   )(byId, String);
   const nodes = Array.from({ length: 6 }, (_, i) => ({ host: "peer-" + i, online: true }));
@@ -151,7 +154,14 @@ it("distinguishes unavailable and malformed RAG responses from a successful refr
 });
 
 it("keeps the Agents controls from shrinking into the filter row", () => {
-  document.body.append(page.getElementById("fwThreadInspectorCss")!.cloneNode(true));
+  const cssNode = page.getElementById("fwThreadInspectorCss")!;
+  if (cssNode.tagName === "LINK") {
+    const style = document.createElement("style");
+    style.textContent = readWebFile(cssNode.getAttribute("href")!);
+    document.body.append(style);
+  } else {
+    document.body.append(cssNode.cloneNode(true));
+  }
   document.body.append(page.getElementById("fwThreadInspectorDialog")!.cloneNode(true));
   const header = byId("fwTiRefreshBtn").closest("header")!;
   for (const row of [header, byId("fwTiFilterBar"), byId("fwTiRagBar")]) {

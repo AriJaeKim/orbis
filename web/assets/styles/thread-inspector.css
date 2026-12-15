@@ -1,0 +1,266 @@
+.fw-agent-list {
+  --agent-row-gap: 6px;
+  --agent-row-padding: 12px;
+  --agent-summary-lines: 3;
+  --agent-stop-size: 40px;
+  --agent-pulse-duration: 1.6s;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.fw-agent-row {
+  --agent-status: var(--fw-warn, #f5b84b);
+  display: flex;
+  align-items: center;
+  gap: var(--agent-row-gap);
+  padding-inline: var(--agent-row-padding);
+  border-bottom: var(--fw-border-hairline, 1px solid rgba(255, 255, 255, 0.07));
+}
+
+.fw-agent-row--working { --agent-status: #5aa9ff; }
+.fw-agent-row--completed { --agent-status: #38d39f; }
+.fw-agent-row--failed { --agent-status: var(--fw-bad, #f2686b); }
+
+.fw-agent-row:hover { background: var(--fw-surface-hover, #1e232c); }
+
+.fw-agent-open {
+  display: grid;
+  gap: var(--agent-row-gap);
+  flex: 1;
+  min-width: 0;
+  padding: var(--agent-row-padding) 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.fw-agent-head, .fw-agent-meta {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: var(--agent-row-gap);
+  font-size: 12px;
+}
+
+.fw-agent-title, .fw-agent-metadata {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fw-agent-title { flex: 1; }
+.fw-agent-status { color: var(--agent-status); white-space: nowrap; }
+.fw-agent-time { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.fw-agent-meta, .fw-agent-summary, .fw-agent-time, .fw-agent-chevron {
+  color: var(--fw-text-secondary, #a8b2c3);
+}
+
+.fw-agent-chevron { font-size: 16px; line-height: 1; }
+
+.fw-agent-provider {
+  flex: none;
+  background: var(--fw-surface-2, #171b22);
+  border: var(--fw-border-hairline, 1px solid rgba(255, 255, 255, 0.07));
+  border-radius: 4px;
+  padding: 1px 4px;
+  font: 700 10px/1.4 var(--fw-font-mono, monospace);
+}
+
+.fw-agent-summary {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: var(--agent-summary-lines);
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.fw-agent-stop {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: var(--agent-stop-size);
+  height: var(--agent-stop-size);
+  border: 0;
+  border-radius: 50%;
+  color: #ffd4d7;
+  background: #59242a;
+  cursor: pointer;
+}
+
+.fw-agent-stop:hover { background: #753239; }
+.fw-agent-stop:disabled { opacity: 0.55; cursor: wait; }
+.fw-ti-agent-stop-error { margin: 8px 12px; color: var(--fw-bad, #f2686b); }
+
+@media (prefers-reduced-motion: no-preference) {
+  .fw-agent-row--working .fw-subagent-status-dot {
+    animation: fw-agent-pulse var(--agent-pulse-duration) ease-in-out infinite alternate;
+  }
+}
+
+@keyframes fw-agent-pulse {
+  from { opacity: 1; }
+  to { opacity: 0.45; }
+}
+
+
+.fw-subagent-status-dot {
+  width: 8px;
+  height: 8px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--agent-status);
+}
+#fwThreadInspectorDialog .fw-agent-list { margin: -12px -14px 0; }
+#fwThreadInspectorDialog .fw-ti-close {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  width: 36px;
+  height: 36px;
+  font: inherit;
+  font-size: 22px;
+  cursor: pointer;
+}
+.fw-ti-handle { display: none !important; }
+
+  #fwThreadInspectorDialog {
+    width: min(860px, 100vw);
+    max-width: 100vw;
+    height: min(86dvh, 760px);
+    max-height: 100dvh;
+    margin: auto;
+    padding: 0;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-lg, 18px);
+    background: color-mix(in srgb, var(--bg-shell) 82%, transparent);
+    backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(1.25));
+    -webkit-backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(1.25));
+    color: var(--ink);
+    box-shadow: var(--shadow-lg, 0 24px 64px rgba(0, 0, 0, 0.55)), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    overflow: hidden;
+  }
+  :root[data-fw-surface="clear"] #fwThreadInspectorDialog {
+    background: color-mix(in srgb, var(--bg-shell) 66%, transparent);
+    backdrop-filter: blur(26px) saturate(1.3);
+    -webkit-backdrop-filter: blur(26px) saturate(1.3);
+  }
+  :root[data-fw-surface="ultra_clear"] #fwThreadInspectorDialog {
+    background: color-mix(in srgb, var(--bg-shell) 44%, transparent);
+    backdrop-filter: blur(30px) saturate(1.35);
+    -webkit-backdrop-filter: blur(30px) saturate(1.35);
+  }
+  :root[data-fw-surface="translucent"] #fwThreadInspectorDialog {
+    background: color-mix(in srgb, var(--bg-shell) 90%, transparent);
+  }
+  #fwThreadInspectorDialog::backdrop { background: rgba(0, 0, 0, 0.52); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
+  #fwThreadInspectorDialog[open] { display: flex; flex-direction: column; }
+  #fwThreadInspectorDialog :is(.fw-ti-head, .fw-ti-filters, #fwTiRagBar) {
+    flex-shrink: 0;
+    flex-wrap: wrap;
+  }
+  #fwThreadInspectorDialog .fw-ti-actions { margin-inline-start: auto; }
+  #fwThreadInspectorDialog .fw-ti-body { min-height: 0; }
+  #fwThreadInspectorDialog .fw-agent-list { flex-shrink: 0; }
+  :root[data-theme="light"] .fw-agent-list {
+    color: var(--ink);
+    --fw-text-secondary: var(--ink-2);
+    --fw-surface-2: var(--bg-raised);
+    --fw-surface-hover: var(--bg-raised);
+    --fw-border-hairline: 1px solid var(--line);
+  }
+  :root[data-theme="light"] .fw-agent-status { color: var(--ink-2); }
+  :root[data-theme="light"] #fwTiSearchInput {
+    background: var(--bg-card) !important;
+    border-color: var(--line-strong) !important;
+    color: var(--ink) !important;
+  }
+  :root[data-theme="light"] #fwTiSearchInput::placeholder { color: var(--ink-2); opacity: 1; }
+  .fw-ti-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 12px 14px; border-bottom: 1px solid var(--line);
+    background: color-mix(in srgb, var(--bg-card) 74%, transparent);
+  }
+  .fw-ti-title { font: 700 14px/1.2 var(--font-sans); display: inline-flex; align-items: center; gap: 8px; min-width: 0; color: var(--ink); }
+  .fw-ti-actions { display: inline-flex; align-items: center; gap: 6px; flex: none; }
+  .fw-ti-filters {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    padding: 8px 14px; border-bottom: 1px solid var(--line);
+    background: color-mix(in srgb, var(--bg-shell) 60%, transparent);
+  }
+  .fw-ti-filter-chips { display: inline-flex; gap: 6px; flex-wrap: wrap; }
+  .fw-ti-chip {
+    padding: 5px 11px; border-radius: 999px; border: 1px solid var(--line-strong);
+    background: color-mix(in srgb, var(--bg-raised) 76%, transparent); color: var(--ink-2);
+    font: 600 11.5px/1.2 var(--font-sans); cursor: pointer;
+    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  }
+  .fw-ti-chip:hover { border-color: var(--accent-line, var(--accent)); color: var(--ink); }
+  .fw-ti-chip.is-active { background: var(--accent-soft); border-color: var(--accent); color: var(--ink); }
+  .fw-ti-body { flex: 1 1 auto; overflow-y: auto; padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
+  .fw-ti-node {
+    border: 1px solid var(--line-strong); border-radius: var(--radius-md, 14px);
+    background: color-mix(in srgb, var(--bg-card) 78%, transparent);
+    padding: 10px 12px; display: flex; flex-direction: column; gap: 6px;
+    transition: border-color 0.15s ease, background 0.15s ease;
+  }
+  .fw-ti-node:hover { border-color: var(--accent-line, var(--line-strong)); }
+  .fw-ti-node-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; cursor: pointer;
+  }
+  .fw-ti-node-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 auto; }
+  .fw-ti-node-title { font: 600 13px/1.3 var(--font-sans); color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .fw-ti-node-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font: 500 11px/1.2 var(--font-mono, monospace); color: var(--ink-3); }
+  .fw-ti-sub-list {
+    margin-left: 14px; padding-left: 10px; border-left: 2px solid color-mix(in srgb, var(--accent) 35%, var(--line-strong));
+    display: flex; flex-direction: column; gap: 6px; margin-top: 4px;
+  }
+  .fw-ti-sub-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 7px 10px; border-radius: var(--radius-sm, 10px); border: 1px solid var(--line);
+    background: color-mix(in srgb, var(--bg-raised) 74%, transparent); cursor: pointer; text-align: left; width: 100%; color: var(--ink);
+  }
+  .fw-ti-sub-row:hover { border-color: var(--accent-line, var(--accent)); background: var(--bg-hover); }
+  .fw-ti-detail-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .fw-ti-section-label { font: 700 11px/1.2 var(--font-mono, monospace); text-transform: uppercase; letter-spacing: 0.05em; color: var(--ink-3); margin-top: 4px; }
+  .fw-ti-msg {
+    border: 1px solid var(--line); border-radius: var(--radius-sm, 12px); padding: 10px 12px;
+    background: color-mix(in srgb, var(--bg-card) 74%, transparent);
+    font-size: 13px; line-height: 1.5; color: var(--ink);
+  }
+  .fw-ti-msg-head { display: flex; justify-content: space-between; font: 600 11px/1.2 var(--font-mono, monospace); color: var(--ink-3); margin-bottom: 5px; }
+  .fw-ti-open-full-btn {
+    padding: 5px 11px; border-radius: 999px; border: 1px solid var(--accent);
+    background: var(--accent-soft); color: var(--ink);
+    font: 600 11.5px/1.2 var(--font-sans); cursor: pointer; white-space: nowrap;
+    transition: background 0.14s ease, transform 0.12s ease;
+  }
+  .fw-ti-open-full-btn:hover { background: color-mix(in srgb, var(--accent) 28%, transparent); }
+  @media (max-width: 640px) {
+    #fwThreadInspectorDialog { width: 100vw; height: 94dvh; border-radius: 16px 16px 0 0; margin: auto 0 0; }
+  }
+  #fwProvUsageDialog {
+    width: min(520px, 100vw);
+    max-width: 100vw;
+    max-height: 78dvh;
+    margin: auto;
+    padding: 0;
+    border: 1px solid var(--line-strong);
+    border-radius: 16px;
+    background: var(--bg-shell);
+    color: var(--ink);
+    box-shadow: 0 22px 56px rgba(0, 0, 0, 0.62);
+    overflow: hidden;
+  }
+  #fwProvUsageDialog::backdrop { background: rgba(0, 0, 0, 0.52); -webkit-backdrop-filter: blur(3px); backdrop-filter: blur(3px); }
+  #fwProvUsageDialog[open] { display: flex; flex-direction: column; }
+  .fw-pu-card-hint { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+  @media (max-width: 640px) {
+    #fwProvUsageDialog { width: 100vw; border-radius: 16px 16px 0 0; margin: auto 0 0; }
+  }

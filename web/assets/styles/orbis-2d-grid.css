@@ -1,0 +1,180 @@
+/* === ORBIS NARROW-VIEWPORT CARD BOUNDS & KPI 2x2 WRAP (2026-12-10) === */
+#tab-constellation .orb-app,
+#tab-constellation .orb-workspace,
+#tab-constellation .orb-console,
+#tab-constellation .orb-bezel,
+#tab-constellation .orb-stage-shell,
+#tab-constellation .orb-panel,
+#tab-constellation .orb-kpi-grid,
+#tab-constellation .fw-declutter-details {
+  box-sizing: border-box !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+}
+#tab-constellation .orb-console {
+  container-type: inline-size;
+  container-name: orbConsole;
+  width: 100% !important;
+}
+#tab-constellation .orb-kpi-grid {
+  width: 100% !important;
+  height: auto !important;
+  min-height: 0 !important;
+  align-self: start !important;
+  align-content: start !important;
+}
+#tab-constellation .orb-kpi-cell {
+  min-width: 0 !important;
+  min-height: 0 !important;
+  height: auto !important;
+  padding: 9px 12px !important;
+  gap: 3px !important;
+  justify-content: center;
+}
+#tab-constellation .orb-kpi-label,
+#tab-constellation .orb-kpi-val {
+  min-width: 0 !important;
+  max-width: 100% !important;
+  line-height: 1.25 !important;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@media (max-width: 639px) {
+  #tab-constellation .orb-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    grid-auto-rows: auto !important;
+  }
+  #tab-constellation .orb-kpi-cell {
+    padding: 9px 11px !important;
+    border-right: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08)) !important;
+    border-bottom: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08)) !important;
+  }
+  #tab-constellation .orb-kpi-cell:nth-child(2n) { border-right: 0 !important; }
+  #tab-constellation .orb-kpi-cell:nth-last-child(-n+2) { border-bottom: 0 !important; }
+  #tab-constellation .orb-bezel {
+    padding: 10px 12px !important;
+    gap: 10px !important;
+  }
+  #tab-constellation .orb-bezel-top {
+    flex-wrap: wrap !important;
+    gap: 8px !important;
+  }
+  #tab-constellation .orb-stage-header-bar {
+    flex-wrap: wrap !important;
+    gap: 8px !important;
+    padding: 10px 12px !important;
+  }
+  #tab-constellation .orb-stage-header-actions {
+    flex-wrap: wrap !important;
+    max-width: 100% !important;
+    min-width: 0 !important;
+  }
+  #tab-constellation .orb-stage-hud-bottom {
+    flex-wrap: wrap !important;
+    gap: 6px !important;
+  }
+  #tab-constellation .orb-cam-controls {
+    flex-wrap: wrap !important;
+    max-width: 100% !important;
+  }
+}
+@container orbConsole (max-width: 440px) {
+  #tab-constellation .orb-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    grid-auto-rows: auto !important;
+  }
+  #tab-constellation .orb-kpi-cell {
+    padding: 9px 11px !important;
+    border-right: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08)) !important;
+    border-bottom: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08)) !important;
+  }
+  #tab-constellation .orb-kpi-cell:nth-child(2n) { border-right: 0 !important; }
+  #tab-constellation .orb-kpi-cell:nth-last-child(-n+2) { border-bottom: 0 !important; }
+}
+#tab-constellation .orb-kpi-grid[data-orb-kpi-compact="1"] {
+  grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  grid-auto-rows: auto !important;
+}
+#tab-constellation .orb-kpi-grid[data-orb-kpi-compact="1"] .orb-kpi-cell {
+  padding: 9px 11px !important;
+  border-right: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08)) !important;
+  border-bottom: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08)) !important;
+}
+#tab-constellation .orb-kpi-grid[data-orb-kpi-compact="1"] .orb-kpi-cell:nth-child(2n) { border-right: 0 !important; }
+#tab-constellation .orb-kpi-grid[data-orb-kpi-compact="1"] .orb-kpi-cell:nth-last-child(-n+2) { border-bottom: 0 !important; }
+
+/* Local Host Hub & Orbis Inspector Header: ON toggle + controls strictly inside card bounds */
+#tab-constellation .orb-panel-head {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 8px !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+  box-sizing: border-box !important;
+}
+#tab-constellation .orb-panel-title-wrap {
+  flex: 1 1 115px !important;
+  min-width: 0 !important;
+  max-width: 100% !important;
+}
+#tab-constellation .orb-panel-title {
+  min-width: 0 !important;
+  max-width: 100% !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  white-space: nowrap !important;
+}
+#tab-constellation .orb-panel-head > .fw-head-right {
+  flex: 0 1 auto !important;
+  flex-grow: 0 !important;
+  flex-wrap: nowrap !important;
+  margin-left: auto !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+}
+#tab-constellation .orb-power-toggle {
+  flex-shrink: 0 !important;
+  max-width: 100% !important;
+}
+#tab-constellation .orb-insp-grid,
+#tab-constellation .orb-insp-stat,
+#tab-constellation .orb-insp-stat-val,
+#tab-constellation .orb-chip-row,
+#tab-constellation .orb-neighbor-chip {
+  min-width: 0 !important;
+  max-width: 100% !important;
+  box-sizing: border-box !important;
+}
+#tab-constellation .orb-insp-stat-val {
+  overflow-wrap: anywhere !important;
+  word-break: break-word !important;
+}
+
+/* All Orbis/Monitor/Fleet/Project cards strictly inside viewport & container bounds */
+#tab-quotas #overviewLiveWorkStack.overview-live-work-stack {
+  width: 100% !important;
+  max-width: 100% !important;
+  margin-inline: 0 !important;
+}
+#tab-quotas .panel,
+#tab-quotas .fw-proj-detail-card,
+#tab-quotas .fw-proj-detail-top,
+#tab-quotas .fw-declutter-details,
+#tab-monitor .panel,
+#tab-monitor .kpi-box,
+#tab-monitor .dfh-panel,
+#tab-monitor .dfh-col,
+#tab-monitor .simple-status-card,
+#tab-monitor .fw-declutter-details,
+#tab-monitor .timeline-quota-details,
+#tab-fleet .panel,
+#tab-fleet .simple-rocker-card,
+#tab-fleet .fleet-delegate-strip,
+#tab-fleet .fw-declutter-details,
+#tab-fleet .switch-row {
+  box-sizing: border-box !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+}

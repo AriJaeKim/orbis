@@ -22,10 +22,14 @@
 #![forbid(unsafe_code)]
 
 mod auth;
+mod authority;
 mod dispatch_pool;
 pub(crate) mod projects;
 mod status;
 mod worktree_activity;
+
+pub(crate) use authority::is_strict_loopback_host;
+use authority::loopback_host;
 
 const AUTH_STATUS: &str = "/v1/auth/status";
 const AUTH_LOGIN: &str = "/v1/auth/login";
@@ -234,7 +238,7 @@ const MAX_CONCURRENT_TRACE_SSE: usize = 16;
 /// Sized well above the sum of per-feature caps (SSE 64 + trace SSE 16 + prompts 8 + device 4 + preview 2 = 94)
 /// so long-lived streams can never starve request/response traffic, and `/v1/health` / `/healthz` still
 /// bypass this cap with a tight bounded read timeout.
-pub const MAX_ACTIVE_CONNECTIONS: usize = 128;
+pub const MAX_ACTIVE_CONNECTIONS: usize = 160;
 /// Tight read timeout used when checking whether an overflow connection is a health probe.
 const HEALTH_OVERFLOW_READ_DEADLINE: Duration = Duration::from_millis(100);
 /// Upper bound on the number of header fields.
@@ -860,7 +864,7 @@ enum Resource<'a> {
     T3Quota,
     IntegrationStatus,
     T3Threads,
-    T3Detail(&'a str),
+    T3Read(crate::t3_chat::Target<'a>),
     T3Send(&'a str),
     ColabPacing,
     ColabStatus,
@@ -1046,11 +1050,15 @@ enum Resource<'a> {
 fn resource(path: &str) -> Option<Resource<'_>> {
     if let Some(rest) = path.strip_prefix("/v1/integrations/t3/threads/") {
         return Some(match rest.strip_suffix("/send") {
-            Some(id) => Resource::T3Send(id),
-            None => Resource::T3Detail(rest),
+            Some(id) if !id.is_empty() && !id.contains('/') => Resource::T3Send(id),
+            _ => Resource::T3Read(crate::t3_chat::Target::Thread(rest)),
         });
     }
+    if let Some(rest) = path.strip_prefix("/api/t3/threads/") {
+        return Some(Resource::T3Read(crate::t3_chat::Target::Thread(rest)));
+    }
     match path {
+        "/api/t3/outputs" | "/v1/integrations/t3/outputs" => Some(Resource::T3Read(crate::t3_chat::Target::Outputs)),
         EXPERIMENTS_PATH => Some(Resource::Experiments(ExperimentRoute::Collection)),
         EXPERIMENTS_SETTINGS_PATH => Some(Resource::Experiments(ExperimentRoute::Settings)),
         p if p.starts_with(EXPERIMENTS_ITEM_PREFIX) => {
@@ -1631,7 +1639,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::MemoryFile(_) => MEMORY_SLOT_ALLOW,
         Resource::WakeStatus => "GET, HEAD",
         Resource::WakePoll | Resource::WakeDelivery => "POST",
-        Resource::T3Detail(_) => ALLOW,
+        Resource::T3Read(_) => ALLOW,
         Resource::T3Send(_) => "POST",
         Resource::T3Threads | Resource::Schedules => "GET, HEAD, POST",
         Resource::Schedule(_) => "GET, HEAD, PATCH, DELETE",
@@ -1813,7 +1821,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::MemoryFile(_) => matches!(method, "GET" | "HEAD" | "PUT"),
         Resource::WakeStatus => matches!(method, "GET" | "HEAD"),
         Resource::WakePoll | Resource::WakeDelivery => method == "POST",
-        Resource::T3Detail(_) => matches!(method, "GET" | "HEAD"),
+        Resource::T3Read(_) => matches!(method, "GET" | "HEAD"),
         Resource::T3Send(_) => method == "POST",
         Resource::T3Threads | Resource::Schedules => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::Schedule(_) => matches!(method, "GET" | "HEAD" | "PATCH" | "DELETE"),
@@ -2435,7 +2443,7 @@ fn representation(
         | Resource::Ready
         | Resource::T3Quota
         | Resource::IntegrationStatus
-        | Resource::T3Threads | Resource::T3Detail(_) | Resource::T3Send(_)
+        | Resource::T3Threads | Resource::T3Read(_) | Resource::T3Send(_)
         | Resource::ColabPacing
         | Resource::RegressionSummary
         | Resource::ColabStatus
@@ -2615,100 +2623,6 @@ fn valid_value(s: &str) -> bool {
 fn valid_target(s: &str) -> bool {
     s.starts_with('/') && s.bytes().all(|b| (0x21..0x7f).contains(&b))
 }
-const TAILSCALE_CGNAT_FIRST_OCTET: u8 = 100;
-const TAILSCALE_CGNAT_SECOND_OCTET_MIN: u8 = 64;
-const TAILSCALE_CGNAT_SECOND_OCTET_MAX: u8 = 127;
-const TAILSCALE_ULA_SEGMENT_0: u16 = 0xfd7a;
-const TAILSCALE_ULA_SEGMENT_1: u16 = 0x115c;
-const TAILSCALE_ULA_SEGMENT_2: u16 = 0xa1e0;
-
-/// Accept Tailscale CGNAT IPv4 (`100.64.0.0/10`) and bracketed Tailscale IPv6
-/// ULA (`[fd7a:115c:a1e0::/48]`) hosts so direct Tailscale IP access works when
-/// MagicDNS is unavailable, while rejecting all other non-loopback IPs.
-fn is_tailscale_ip_host(lower: &str) -> bool {
-    if let Some(inner) = lower.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        return inner.parse::<std::net::Ipv6Addr>().is_ok_and(|ip| {
-            let segs = ip.segments();
-            segs[0] == TAILSCALE_ULA_SEGMENT_0
-                && segs[1] == TAILSCALE_ULA_SEGMENT_1
-                && segs[2] == TAILSCALE_ULA_SEGMENT_2
-        });
-    }
-    lower.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| {
-        let octets = ip.octets();
-        octets[0] == TAILSCALE_CGNAT_FIRST_OCTET
-            && (TAILSCALE_CGNAT_SECOND_OCTET_MIN..=TAILSCALE_CGNAT_SECOND_OCTET_MAX)
-                .contains(&octets[1])
-    })
-}
-
-/// Accept Tailscale MagicDNS hostnames served via `tailscale serve --https=8444`
-/// (`*.ts.net`, >=3 valid DNS labels, total length <=253) while still rejecting
-/// arbitrary non-loopback or DNS-rebinding authorities.
-fn is_tailscale_magicdns_host(lower: &str) -> bool {
-    if lower.is_empty() || lower.len() > 253 || !lower.ends_with(".ts.net") {
-        return false;
-    }
-    let mut label_count = 0usize;
-    for label in lower.split('.') {
-        label_count += 1;
-        if !(1..=63).contains(&label.len())
-            || label.starts_with('-')
-            || label.ends_with('-')
-            || !label
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        {
-            return false;
-        }
-    }
-    label_count >= 3
-}
-
-// Accept only loopback, Tailscale MagicDNS, or Tailscale IP authorities so DNS-rebinding pages are refused.
-fn loopback_host(host: &str) -> bool {
-    let split = if host.starts_with('[') {
-        host.find(']').map(|i| i + 1)
-    } else {
-        Some(host.find(':').unwrap_or(host.len()))
-    };
-    let Some(at) = split else {
-        return false;
-    };
-    let (name, port) = host.split_at(at);
-    let port_ok = port.is_empty()
-        || port
-            .strip_prefix(':')
-            .is_some_and(|p| (1..=5).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()));
-    let lower = name.to_ascii_lowercase();
-    port_ok
-        && (matches!(lower.as_str(), "127.0.0.1" | "localhost" | "[::1]")
-            || is_tailscale_magicdns_host(&lower)
-            || is_tailscale_ip_host(&lower))
-}
-
-/// True only for literal loopback Host authorities (`127.0.0.1`, `localhost`, `[::1]`),
-/// excluding Tailscale MagicDNS (`*.ts.net`) and Tailscale IP hosts.
-pub(crate) fn is_strict_loopback_host(host: Option<&str>) -> bool {
-    let Some(host) = host else {
-        return false;
-    };
-    let split = if host.starts_with('[') {
-        host.find(']').map(|i| i + 1)
-    } else {
-        Some(host.find(':').unwrap_or(host.len()))
-    };
-    let Some(at) = split else {
-        return false;
-    };
-    let (name, port) = host.split_at(at);
-    let port_ok = port.is_empty()
-        || port
-            .strip_prefix(':')
-            .is_some_and(|p| (1..=5).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()));
-    port_ok && matches!(name.to_ascii_lowercase().as_str(), "127.0.0.1" | "localhost" | "[::1]")
-}
-
 pub(crate) struct Head<'a> {
     pub(crate) tls_group: &'static str,
     pub(crate) secure_cookie: bool,
@@ -3021,7 +2935,7 @@ fn preflight_head<'a>(
     )
         && (matches!(
             res,
-            Resource::T3Threads | Resource::T3Detail(_) | Resource::T3Send(_) | Resource::IntegrationStatus
+            Resource::T3Threads | Resource::T3Read(_) | Resource::T3Send(_) | Resource::IntegrationStatus
                 | Resource::TokenEconomics
                 | Resource::TelemetryResources
                 | Resource::DelegationBalance
@@ -6125,16 +6039,15 @@ fn respond_preflighted(
     if res == Resource::Ready {
         return ready_response(head.query, snap, now);
     }
-    if matches!(res, Resource::T3Threads | Resource::T3Detail(_) | Resource::T3Send(_)) {
-        let id = match res {
-            Resource::T3Detail(id) | Resource::T3Send(id) => match decode_query_component(id) {
-                Ok(decoded) => Some(decoded),
-                Err(_) => return error(400, "invalid_id"),
-            },
-            _ => None,
+    if matches!(res, Resource::T3Threads | Resource::T3Read(_) | Resource::T3Send(_)) {
+        use crate::t3_chat::Target;
+        let target = match res {
+            Resource::T3Read(target) => target,
+            Resource::T3Send(id) => Target::Thread(id),
+            _ => Target::Threads,
         };
         let uploads = web_host.and_then(|cfg| cfg.uploads_dir.as_deref());
-        return crate::t3_chat::respond(crate::t3_chat::deliver, head, id.as_deref(), live_services, uploads, |source| {
+        return crate::t3_chat::respond(crate::t3_chat::deliver, head, target, live_services, uploads, |source| {
             validate_id(source).map_err(|_| error(400, "invalid_id"))?;
             let svc = sessions.ok_or_else(|| error(503, "sessions_unavailable"))?;
             svc.get_thread(source).and_then(|thread| {
@@ -7793,8 +7706,10 @@ impl Drop for LoopbackServer {
 #[cfg(test)]
 mod tests {
     include!("backlog/http_tests.rs");
+    include!("t3_chat/http_tests.rs");
     use std::net::TcpStream;
     use super::*;
+    use super::authority::{is_tailscale_ip_host, is_tailscale_magicdns_host};
 
     #[test]
     fn file_policy_http_persistence_and_workspace_enforcement() {

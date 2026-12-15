@@ -1,0 +1,455 @@
+/* ============================================================================
+   PASS 3 (FINAL LIVE :8444 UI POLISH)
+   Inline Orbis 3D Trace Orbit + T3-Style Inline Execution Timeline +
+   Offline Pending-Send Queue & Auto-Flush
+   ============================================================================ */
+
+/* Compact inline Orbis 3D Orbit inside Chats (#orchPage) */
+.fw-p3-stage-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 2px;
+  padding-top: 6px;
+  border-top: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08));
+}
+.fw-p3-stage-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--gem-ink-3, var(--ink-3));
+}
+.fw-p3-stage-meta-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fw-p3-view-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  min-height: 26px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--gem-line-strong, rgba(255, 255, 255, 0.14));
+  background: color-mix(in srgb, var(--gem-surface-2, #282a2c) 76%, transparent);
+  color: var(--gem-ink, var(--ink));
+  font: 600 11px/1 var(--font-sans, system-ui, sans-serif);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+}
+.fw-p3-view-toggle:hover {
+  border-color: var(--gem-accent-line, rgba(138, 180, 248, 0.45));
+  background: var(--gem-accent-soft, rgba(138, 180, 248, 0.15));
+  color: var(--gem-ink, var(--ink));
+}
+.fw-p3-view-toggle.is-orbit {
+  border-color: var(--gem-accent-line, rgba(138, 180, 248, 0.42));
+  background: var(--gem-accent-soft, rgba(138, 180, 248, 0.14));
+  color: var(--gem-accent, #8ab4f8);
+}
+.fw-p3-view-toggle svg {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.fw-p3-live-text {
+  margin: 6px 0 4px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--gem-surface-2, #282a2c) 54%, transparent);
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08));
+  color: var(--gem-ink, var(--ink, #f1f3f5));
+  font-size: 13.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 220px;
+  overflow-y: auto;
+  user-select: text;
+}
+.fw-p3-live-text.is-error {
+  border-color: color-mix(in srgb, var(--danger, #e05252) 48%, transparent);
+  background: color-mix(in srgb, var(--danger, #e05252) 12%, var(--gem-surface-2, #282a2c));
+  color: var(--gem-ink, #ffecec);
+}
+.fw-p3-live-text[hidden] {
+  display: none !important;
+}
+.fw-p3-stage-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.fw-p3-collapse-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  min-height: 26px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--gem-line-strong, rgba(255, 255, 255, 0.14));
+  background: color-mix(in srgb, var(--gem-surface-2, #282a2c) 76%, transparent);
+  color: var(--gem-ink-2, var(--ink-2));
+  font: 600 11px/1 var(--font-sans, system-ui, sans-serif);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+}
+.fw-p3-collapse-btn:hover {
+  border-color: var(--gem-accent-line, rgba(138, 180, 248, 0.45));
+  color: var(--gem-ink, var(--ink));
+}
+.fw-p3-collapse-btn svg {
+  width: 12px;
+  height: 12px;
+  flex: none;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: transform 160ms ease;
+}
+.fw-p3-collapse-btn[aria-expanded="false"] svg {
+  transform: rotate(-90deg);
+}
+
+.fw-p3-orbit-host {
+  margin-top: 4px;
+}
+.fw-p3-orbit-host[hidden] {
+  display: none !important;
+}
+.fw-p3-orbit-host .fw-oto-root {
+  --oto-viewport-h: 196px;
+  border-radius: 14px;
+  box-shadow: none;
+}
+.fw-p3-orbit-host .fw-oto-header,
+.fw-p3-orbit-host .fw-oto-hud {
+  display: none !important;
+}
+.fw-p3-orbit-host .fw-oto-stage-rail {
+  padding: 4px 8px;
+}
+@media (max-width: 640px) {
+  .fw-p3-orbit-host .fw-oto-root {
+    --oto-viewport-h: 164px;
+  }
+  #fwOrchWorkingBubble.fw-p3-enhanced > .fw-work-meta {
+    display: none !important;
+  }
+}
+
+/* Hide older duplicate sub-blocks inside #fwOrchWorkingBubble when Pass 3 Timeline is mounted */
+#fwOrchWorkingBubble.fw-p3-enhanced > .fw-trace-feed,
+#fwOrchWorkingBubble.fw-p3-enhanced > .fw-work-section {
+  display: none !important;
+}
+/* Calm Default / Vibe single-trace view: strip pill soup and stage rail */
+:root:not([data-fw-mode="engineer"]):not([data-fw-mode="complex"]) #fwOrchWorkingBubble.fw-p3-enhanced > .fw-work-meta,
+:root:not([data-fw-mode="engineer"]):not([data-fw-mode="complex"]) .fw-p3-orbit-host .fw-oto-stage-rail {
+  display: none !important;
+}
+
+/* T3-Style Inline Execution Timeline */
+.fw-p3-timeline-host {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 4px;
+}
+.fw-p3-timeline-host[hidden] {
+  display: none !important;
+}
+
+.fw-p3-row {
+  border-radius: 12px;
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08));
+  background: color-mix(in srgb, var(--gem-surface-2, #282a2c) 64%, transparent);
+  overflow: hidden;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+.fw-p3-row[open] {
+  border-color: var(--gem-line-strong, rgba(255, 255, 255, 0.14));
+}
+.fw-p3-row.is-error {
+  border-color: color-mix(in srgb, var(--danger, #e05252) 44%, transparent);
+  background: color-mix(in srgb, var(--danger, #e05252) 10%, var(--gem-surface-2, #282a2c));
+}
+.fw-p3-row.is-pending-conn {
+  border-color: color-mix(in srgb, var(--amber, #e89b3c) 48%, transparent);
+  background: color-mix(in srgb, var(--amber, #e89b3c) 11%, var(--gem-surface-2, #282a2c));
+}
+
+.fw-p3-row-sum {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  cursor: pointer;
+  user-select: none;
+  font-size: 12.2px;
+  line-height: 1.35;
+  color: var(--gem-ink, var(--ink));
+}
+.fw-p3-row-sum::-webkit-details-marker {
+  display: none;
+}
+.fw-p3-row-sum:hover {
+  background: color-mix(in srgb, var(--gem-surface-hover, #303236) 52%, transparent);
+}
+.fw-p3-row-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.fw-p3-row-icon {
+  width: 20px;
+  height: 20px;
+  border-radius: 7px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08));
+  background: color-mix(in srgb, var(--gem-surface, #1e1f20) 84%, transparent);
+  color: var(--gem-ink-2, var(--ink-2));
+}
+.fw-p3-row-icon svg {
+  width: 12.5px;
+  height: 12.5px;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.65;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.fw-p3-row.is-thinking .fw-p3-row-icon {
+  color: var(--gem-accent, #8ab4f8);
+  border-color: var(--gem-accent-line, rgba(138, 180, 248, 0.34));
+  background: var(--gem-accent-soft, rgba(138, 180, 248, 0.13));
+}
+.fw-p3-row.is-delegate-done .fw-p3-row-icon {
+  color: var(--ok, #34b37e);
+  border-color: color-mix(in srgb, var(--ok, #34b37e) 38%, transparent);
+  background: color-mix(in srgb, var(--ok, #34b37e) 14%, transparent);
+}
+.fw-p3-row.is-pending-conn .fw-p3-row-icon {
+  color: var(--amber, #e89b3c);
+  border-color: color-mix(in srgb, var(--amber, #e89b3c) 46%, transparent);
+  background: color-mix(in srgb, var(--amber, #e89b3c) 16%, transparent);
+}
+.fw-p3-row.is-error .fw-p3-row-icon {
+  color: var(--danger, #e05252);
+  border-color: color-mix(in srgb, var(--danger, #e05252) 44%, transparent);
+  background: color-mix(in srgb, var(--danger, #e05252) 15%, transparent);
+}
+
+.fw-p3-row-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+  color: var(--gem-ink, var(--ink));
+}
+.fw-p3-row.is-thinking .fw-p3-row-title {
+  color: var(--gem-ink-2, var(--ink-2));
+}
+
+.fw-p3-row-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.fw-p3-row-pill {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08));
+  color: var(--gem-ink-3, var(--ink-3));
+  font-variant-numeric: tabular-nums;
+}
+.fw-p3-row-pill.is-running {
+  color: var(--gem-accent, #8ab4f8);
+  border-color: var(--gem-accent-line, rgba(138, 180, 248, 0.36));
+  background: var(--gem-accent-soft, rgba(138, 180, 248, 0.14));
+}
+.fw-p3-row-pill.is-done {
+  color: var(--ok, #34b37e);
+  border-color: color-mix(in srgb, var(--ok, #34b37e) 36%, transparent);
+  background: color-mix(in srgb, var(--ok, #34b37e) 12%, transparent);
+}
+.fw-p3-row-pill.is-amber {
+  color: var(--amber, #e89b3c);
+  border-color: color-mix(in srgb, var(--amber, #e89b3c) 45%, transparent);
+  background: color-mix(in srgb, var(--amber, #e89b3c) 15%, transparent);
+}
+.fw-p3-row-pill.is-error {
+  color: var(--danger, #e05252);
+  border-color: color-mix(in srgb, var(--danger, #e05252) 44%, transparent);
+  background: color-mix(in srgb, var(--danger, #e05252) 14%, transparent);
+}
+
+.fw-p3-chev {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  color: var(--gem-ink-3, var(--ink-3));
+  transition: transform 140ms ease;
+}
+.fw-p3-chev svg {
+  width: 12px;
+  height: 12px;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.fw-p3-row[open] .fw-p3-chev {
+  transform: rotate(180deg);
+}
+
+.fw-p3-row-detail {
+  padding: 7px 11px 9px;
+  border-top: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08));
+  background: color-mix(in srgb, var(--gem-surface, #1e1f20) 76%, transparent);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 11px;
+  line-height: 1.48;
+  color: var(--gem-ink-2, var(--ink-2));
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+/* Inline active delegate sub-card (T3-style "Working 39s >") */
+.fw-p3-delegate-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 12px;
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.09));
+  background: color-mix(in srgb, var(--gem-surface-2, #282a2c) 70%, transparent);
+  color: var(--gem-ink, var(--ink));
+  font: 500 12px/1.3 var(--font-sans, system-ui, sans-serif);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+.fw-p3-delegate-card:hover {
+  border-color: var(--gem-accent-line, rgba(138, 180, 248, 0.42));
+  background: color-mix(in srgb, var(--gem-accent-soft, rgba(138, 180, 248, 0.14)) 45%, var(--gem-surface-2, #282a2c));
+}
+.fw-p3-delegate-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.fw-p3-delegate-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fw-p3-delegate-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 11px;
+  color: var(--gem-accent, #8ab4f8);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Standalone inline delegate milestone row inside #orchStream */
+.fw-p3-stream-milestone {
+  margin: 4px 0;
+  max-width: 780px;
+}
+
+/* User bubble Pending send · waiting for connection footer */
+.fw-pending-conn-status {
+  margin-top: 6px;
+  padding-top: 5px;
+  border-top: 1px solid color-mix(in srgb, var(--amber, #e89b3c) 28%, transparent);
+  font-size: 11.5px;
+  color: var(--amber, #e89b3c);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.fw-pending-conn-status.is-sent {
+  border-top-color: var(--gem-line, rgba(255, 255, 255, 0.08));
+  color: var(--ok, #34b37e);
+}
+.fw-pending-conn-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+.fw-pending-conn-cancel {
+  margin-left: auto;
+  border: 1px solid color-mix(in srgb, var(--amber, #e89b3c) 40%, transparent);
+  background: transparent;
+  color: var(--amber, #e89b3c);
+  border-radius: 999px;
+  padding: 1px 7px;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.fw-pending-conn-cancel:hover {
+  background: color-mix(in srgb, var(--amber, #e89b3c) 16%, transparent);
+}
+
+/* Offline pending stage bubble inside #orchStream */
+#fwOrchOfflineBubble {
+  border-color: color-mix(in srgb, var(--amber, #e89b3c) 42%, transparent);
+}
+#fwOrchOfflineBubble .fw-gem-dot.is-pending-conn {
+  background: var(--amber, #e89b3c);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--amber, #e89b3c) 22%, transparent);
+  animation: fw-oto-pulse 1.8s ease-in-out infinite;
+}
+
+/* Ultra-clear surface integration */
+:root[data-fw-surface="ultra_clear"] .fw-p3-row,
+:root[data-fw-surface="ultra_clear"] .fw-p3-delegate-card {
+  background: rgba(255, 255, 255, 0.03) !important;
+  backdrop-filter: blur(18px) saturate(135%) !important;
+  -webkit-backdrop-filter: blur(18px) saturate(135%) !important;
+}

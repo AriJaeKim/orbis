@@ -83,6 +83,7 @@ describe("classifySource", () => {
       expect(classifySource(unc, true)).toBe("unc_refused_airgap");
       expect(classifySource(unc, false)).toBe("unc_refused_airgap");
     }
+    expect(REASON_TEXT.unc_refused_airgap).not.toMatch(/airgap/i);
   });
 
   it("always refuses device and verbatim paths", () => {

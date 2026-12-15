@@ -1,0 +1,171 @@
+/* ═══ UX POLISH WAVE: PROMPTER ICON BUTTONS, COMPACT AUTO TOOLTIP, DISMISSIBLE GUIDE & HINT, BOTTOM RESET ═══ */
+.sr-only {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  padding: 0 !important;
+  margin: -1px !important;
+  overflow: hidden !important;
+  clip: rect(0, 0, 0, 0) !important;
+  white-space: nowrap !important;
+  border: 0 !important;
+}
+#promptComposer .composer-actions-left,
+#promptComposer .composer-actions-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+#promptComposer .composer-actions-right {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+[data-mode="default"] #promptComposer .composer-row {
+  width: 100%;
+}
+#composerAttachBtn.fw-icon-btn,
+#composerVoiceBtn.fw-icon-btn {
+  width: 30px;
+  height: 30px;
+  min-width: 30px;
+  padding: 0;
+  justify-content: center;
+  border-radius: 999px;
+}
+.fw-auto-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+#composerAutoPill.fw-auto-compact {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  border: 1px solid var(--line);
+  background: var(--bg-inset);
+  color: var(--ink-2);
+}
+#composerAutoPill.fw-auto-compact:hover,
+#composerAutoPill.fw-auto-compact[aria-expanded="true"] {
+  border-color: var(--accent);
+  color: var(--ink);
+}
+.fw-auto-tip {
+  position: absolute;
+  right: 0;
+  left: auto;
+  bottom: calc(100% + 7px);
+  width: min(260px, 78vw);
+  padding: 8px 10px;
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  background: var(--bg-card);
+  color: var(--ink-2);
+  font-size: 11.5px;
+  line-height: 1.4;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.35);
+  z-index: 60;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(4px);
+  transition: opacity 140ms ease, transform 140ms ease;
+  transition-delay: 0ms;
+}
+:root[data-design-theme="glass"] .fw-auto-tip {
+  background: rgba(15, 20, 34, 0.92);
+  border-color: rgba(255, 255, 255, 0.16);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+}
+.fw-auto-wrap:hover .fw-auto-tip,
+.fw-auto-wrap.is-open .fw-auto-tip {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateY(0);
+}
+.fw-auto-wrap:hover:not(.is-open) .fw-auto-tip {
+  transition-delay: 600ms;
+}
+.fw-guide-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.fw-guide-wrap.is-dismissed {
+  display: none !important;
+}
+.fw-guide-dismiss-x {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--bg-inset);
+  color: var(--ink-2);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0;
+}
+.fw-guide-wrap.is-opened .fw-guide-dismiss-x {
+  display: inline-flex;
+}
+.fw-guide-dismiss-x:hover {
+  color: var(--ink);
+  border-color: var(--accent);
+}
+.fwx-grid-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.fwx-grid-bar.is-dismissed {
+  display: none !important;
+}
+.fwx-grid-hint-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--ink-3);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0;
+}
+.fwx-grid-hint-close:hover {
+  color: var(--ink);
+  border-color: var(--accent);
+}
+/* Reset Layout footer: full width of its section even when the section is a grid (Settings pages), button centered. */
+.fwx-reset-foot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  grid-column: 1 / -1;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 18px 0 8px;
+  margin-top: 12px;
+  border-top: 1px solid var(--line);
+  text-align: center;
+}
+.fwx-reset-foot > [data-fwx-reset] {
+  margin-inline: auto;
+  min-height: 40px;
+}

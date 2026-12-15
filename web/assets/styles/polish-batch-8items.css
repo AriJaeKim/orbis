@@ -1,0 +1,224 @@
+/* === 8-ITEM POLISH PASS (2026-12-10) === */
+
+/* 1. Settings Header Actions & Full-Page Expand/Collapse */
+.fw-settings-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+html body #fwSettingsExpandBtn.fw-settings-expand-btn {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  width: 32px !important;
+  height: 32px !important;
+  min-width: 32px !important;
+  min-height: 32px !important;
+  padding: 0 !important;
+  border-radius: var(--u-r-pill, 999px) !important;
+  border: 1px solid var(--u-line-strong, var(--line-strong)) !important;
+  background: var(--u-recess, var(--bg-inset)) !important;
+  color: var(--u-ink-2, var(--ink-2)) !important;
+  cursor: pointer !important;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease !important;
+}
+html body #fwSettingsExpandBtn.fw-settings-expand-btn:hover,
+html body #fwSettingsExpandBtn.fw-settings-expand-btn[aria-pressed="true"] {
+  background: var(--u-accent-soft, rgba(90, 141, 238, 0.16)) !important;
+  border-color: var(--u-accent, var(--accent)) !important;
+  color: var(--u-ink, var(--ink)) !important;
+}
+html body #fwSettingsExpandBtn.fw-settings-expand-btn:focus-visible {
+  outline: 2px solid var(--u-accent, var(--accent)) !important;
+  outline-offset: 2px !important;
+}
+html body #settingsBackdrop.is-full-page {
+  padding: 0 !important;
+  align-items: stretch !important;
+  justify-content: stretch !important;
+}
+html body #settingsSheet.is-full-page,
+html body #settingsBackdrop.is-full-page #settingsSheet.settings-sheet {
+  width: 100vw !important;
+  max-width: 100vw !important;
+  height: 100dvh !important;
+  max-height: 100dvh !important;
+  border-radius: 0 !important;
+  border: 0 !important;
+  margin: 0 !important;
+  box-shadow: none !important;
+}
+html body #settingsSheet.is-full-page .sheet-drag-handle {
+  display: none !important;
+}
+html body #settingsSheet.is-full-page .sheet-head {
+  padding: 14px 20px !important;
+}
+html body #settingsSheet.is-full-page .settings-page-tabs {
+  padding-inline: 20px !important;
+}
+html body #settingsSheet.is-full-page .sheet-body {
+  flex: 1 1 auto !important;
+  padding: 18px 22px 28px !important;
+}
+
+/* 2. Collapsible Settings Sections with 26px Circular Chevron Pill */
+#settingsSheetBody .setting-group {
+  transition: gap 180ms ease;
+}
+#settingsSheetBody .setting-group.is-collapsed {
+  gap: 0 !important;
+}
+#settingsSheetBody .fw-sg-head {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 10px !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  cursor: pointer;
+  user-select: none;
+  min-height: 28px;
+  border: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+#settingsSheetBody .fw-sg-head > :first-child {
+  flex: 1 1 0;
+  min-width: 0;
+}
+#settingsSheetBody .fw-sg-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+html body #settingsSheetBody .fw-sg-chevron-btn {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  width: 26px !important;
+  height: 26px !important;
+  min-width: 26px !important;
+  min-height: 26px !important;
+  padding: 0 !important;
+  border-radius: 999px !important;
+  border: 1px solid var(--u-line-strong, var(--line-strong)) !important;
+  background: var(--u-recess, var(--bg-inset)) !important;
+  color: var(--u-ink-2, var(--ink-2)) !important;
+  cursor: pointer !important;
+  flex: 0 0 26px !important;
+  box-shadow: none !important;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease !important;
+}
+html body #settingsSheetBody .fw-sg-chevron-btn:hover {
+  background: var(--u-thumb, var(--bg-raised)) !important;
+  border-color: var(--u-accent, var(--accent)) !important;
+  color: var(--u-ink, var(--ink)) !important;
+}
+html body #settingsSheetBody .fw-sg-chevron-btn:focus-visible {
+  outline: 2px solid var(--u-accent, var(--accent)) !important;
+  outline-offset: 2px !important;
+}
+html body #settingsSheetBody .fw-sg-chevron-btn svg {
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  transform: rotate(0deg);
+}
+html body #settingsSheetBody .fw-sg-chevron-btn[aria-expanded="false"] svg {
+  transform: rotate(-90deg);
+}
+#settingsSheetBody .fw-sg-body {
+  display: grid;
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transition: grid-template-rows 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease;
+}
+#settingsSheetBody .setting-group.is-collapsed > .fw-sg-body {
+  grid-template-rows: 0fr;
+  opacity: 0;
+  pointer-events: none;
+}
+#settingsSheetBody .fw-sg-body-inner {
+  overflow: hidden;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+#settingsEngineSafetyGroup > .fw-sg-body .fwx-routing-details > summary {
+  display: none !important;
+}
+#settingsEngineSafetyGroup > .fw-sg-body .fwx-routing-details {
+  border: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  padding: 0 !important;
+}
+#settingsEngineSafetyGroup > .fw-sg-body .fwx-routing-body {
+  padding: 0 !important;
+  border: 0 !important;
+}
+
+/* 4. Compact / Narrow-Window Floating Chats Bubble (#fwOrbChatsBtn) */
+@media (min-width: 1024px) {
+  html body #fwOrbChatsBtn.fw-orb-chats-btn {
+    display: none !important;
+  }
+}
+@media (max-width: 1023px) {
+  html body #fwOrbChatsBtn.fw-orb-chats-btn {
+    position: fixed !important;
+    z-index: 48 !important;
+    height: 42px !important;
+    min-height: 42px !important;
+    padding: 0 13px !important;
+    border-radius: 999px !important;
+    border: 1px solid color-mix(in srgb, var(--gem-accent, #8ab4f8) 40%, var(--u-line-strong, rgba(255, 255, 255, 0.18))) !important;
+    background: color-mix(in srgb, var(--u-surface, var(--gem-surface-2, #161822)) 92%, transparent) !important;
+    backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(160%)) !important;
+    -webkit-backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(160%)) !important;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.36) !important;
+    color: var(--u-ink, var(--ink)) !important;
+    font-family: var(--u-font-ui, inherit) !important;
+    font-size: 12.5px !important;
+    font-weight: 600 !important;
+    line-height: 1 !important;
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    gap: 6px !important;
+    cursor: pointer !important;
+    white-space: nowrap !important;
+    transition: opacity 160ms ease, transform 160ms ease, border-color 140ms ease, background 140ms ease !important;
+  }
+  html body #fwOrbChatsBtn.fw-orb-chats-btn:hover {
+    border-color: var(--u-accent, var(--gem-accent, #8ab4f8)) !important;
+    background: var(--u-thumb, var(--gem-surface-2)) !important;
+  }
+  html body #fwOrbChatsBtn.fw-orb-chats-btn.is-active {
+    border-color: var(--u-accent, var(--gem-accent, #8ab4f8)) !important;
+    color: var(--u-accent, var(--gem-accent, #8ab4f8)) !important;
+  }
+  html body #fwOrbChatsBtn.fw-orb-chats-btn.is-hidden,
+  html body.fw-composer-focused #fwOrbChatsBtn.fw-orb-chats-btn,
+  html body.fw-nav-pill-open #fwOrbChatsBtn.fw-orb-chats-btn,
+  html body.fw-flip-morphing #fwOrbChatsBtn.fw-orb-chats-btn {
+    opacity: 0 !important;
+    pointer-events: none !important;
+    transform: scale(0.86) !important;
+  }
+  html body .bottom-nav.is-pill-open .bottom-tab[data-tab="chats"] {
+    color: var(--u-accent, var(--gem-accent, #8ab4f8)) !important;
+    font-weight: 600 !important;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #settingsSheetBody .fw-sg-body,
+  html body #settingsSheetBody .fw-sg-chevron-btn svg,
+  html body #fwOrbChatsBtn.fw-orb-chats-btn {
+    transition: none !important;
+  }
+}

@@ -1,4 +1,4 @@
-import { Fragment, type ReactNode } from "react";
+import { Fragment, memo, type ReactNode } from "react";
 
 export interface RichTextProps {
   text: string;
@@ -110,7 +110,7 @@ function isBlockStart(line: string): boolean {
  * Supports paragraphs, headings (#..###), **bold**, *italic*, `inline code`,
  * safe https?:// links, bullet lists (- / *), numbered lists (1.), and fenced code blocks.
  */
-export function RichText({ text, className }: RichTextProps) {
+export const RichText = memo(function RichText({ text, className }: RichTextProps) {
   const normalized = text.replace(/\r\n?/g, "\n");
   const lines = normalized.split("\n");
   const blocks: ReactNode[] = [];
@@ -220,4 +220,4 @@ export function RichText({ text, className }: RichTextProps) {
       {blocks}
     </div>
   );
-}
+});

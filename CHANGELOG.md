@@ -2,6 +2,25 @@
 
 All notable changes to Orbis are recorded here. Versions follow the `VERSION` file.
 
+## 0.3.1
+
+Feature, efficiency, security hardening, and modularity release for **Orbis** (6 merged PRs on `dev` since `v0.3.0` / `2cc1ec5b`, bumping workspace manifests to `0.3.1`).
+
+### Added
+
+- **Cursor-Paginated T3 Outputs, History & Traces (`#335`):** Added cursor-based pagination for T3 outputs, history, and traces alongside full-message expansion in the dashboard.
+- **Criterion Benchmark Harness for Export Scrubbing & Transcript Processing (`#342`, `BL-0027`):** Added repeatable, offline Criterion benchmarks (`scrub_export` in `fw-core` and `transcript_tail` in `fw-meters`) with `test = true` correctness assertions.
+- **Watched Repository Re-Check in Research Dedup Pre-Filter (`#341`, `BL-0038`):** Added `[WATCH]` active-repo re-check exception in `tools/research_dedup.py` so actively tracked repositories are re-evaluated instead of permanently skipped.
+
+### Changed & Improved
+
+- **Efficiency Wave 1 — Live Polling Responsiveness & Dialog Focus (`#340`):** Raised daemon HTTP worker/queue/connection headroom (`64` workers, `64` pending, `160` max connections), added stale-while-revalidate probes, added `503` retry and Coach refresh deduplication, and stabilized desktop dialog focus.
+- **Web CSS Modularization (`#326`, `BL-0015`):** Extracted 21 modular stylesheets from `web/index.html` into `web/assets/styles/`, removing over 5,100 lines from the monolith while preserving visual parity.
+
+### Security
+
+- **Security Hardening P2 (`#337`):** Unified authority parsing, parameterized RAG SQL filters, enforced owner-only credential file ACLs, and added sandbox/HTTPS enforcement tests across daemon and desktop.
+
 ## 0.3.0
 
 Major feature, token-economics, RAG hygiene, security, and mobile UX release for **Orbis** (69 merged PRs on `dev` since `5e74740f`, bumping all workspace manifests to `0.3.0`).

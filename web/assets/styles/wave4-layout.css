@@ -1,0 +1,184 @@
+  /* ═══ UX WAVE 4 ═══ */
+  /* 1. Miro flowchart: viewport = mount, stage = grid (transform via CSS vars so W2/renderer inline resets can't fight it) */
+  #orbFlowchartMount.fw4-miro {
+    overflow: hidden !important; padding: 0 !important; cursor: grab; touch-action: none; user-select: none;
+    background-color: #0d1424;
+    background-image: radial-gradient(circle, rgb(148 163 184 / 30%) 1px, transparent 1.2px);
+    background-size: var(--w4gs, 24px) var(--w4gs, 24px);
+    background-position: var(--w4gx, 0px) var(--w4gy, 0px);
+  }
+  #orbFlowchartMount.fw4-miro.is-grabbing { cursor: grabbing; }
+  #orbFlowchartMount.fw4-miro > .orbis-flow { position: relative; height: 100%; min-height: 100%; overflow: hidden; background: transparent !important; }
+  #orbFlowchartMount.fw4-miro .orbis-flow > :not(.orbis-flow__grid):not(.orbis-flow__drawer) {
+    position: relative; z-index: 3; pointer-events: auto;
+    margin: 10px 12px 0; max-width: calc(100% - 24px);
+  }
+  #orbFlowchartMount.fw4-miro .orbis-flow__grid {
+    position: absolute !important; left: 0 !important; top: 0 !important; margin: 0 !important;
+    width: var(--w4w, 1500px) !important; max-width: none !important; height: auto !important;
+    transform-origin: 0 0 !important; will-change: transform;
+    transform: translate3d(var(--w4x, 24px), var(--w4y, 24px), 0) scale(var(--w4s, 1)) !important;
+  }
+  .fw4-miro-hint { display: none; position: absolute; left: 14px; bottom: 16px; z-index: 7; font-size: 11px; color: #a3b3cc; background: rgb(8 12 20 / 72%);
+    border: 1px solid rgb(148 163 184 / 18%); border-radius: 8px; padding: 4px 8px; pointer-events: none; }
+  #orb-stage-wrap.is-flowchart > .fw4-miro-hint { display: block; }
+  #orb-stage-wrap.is-flowchart > :not(#orbFlowchartMount):not(.fwx-flow-zoom):not(.fw4-miro-hint) { display: none !important; }
+  @media (max-width: 560px) { .fw4-miro-hint { display: none !important; } }
+
+  /* 2. Visualizer lock in header */
+  .orb-stage-header-actions > .fw4-viz-lock { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .fw4-viz-lock #orb-lbl-auto { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  .fw4-viz-lock .fw4-viz-lock-text { font-size: 11px; letter-spacing: .02em; }
+
+  /* 3. Settings: wide multi-column desktop layout; tier row removed */
+  .fw4-tier-hidden { display: none !important; }
+  @media (min-width: 1100px) {
+    #settingsSheet, #settingsBackdrop .settings-sheet { max-width: min(1280px, 96vw) !important; width: min(1280px, 96vw) !important; }
+    #settingsSheet .settings-page.is-active { display: grid !important; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px 18px; align-items: start; }
+    #settingsSheet .settings-page.is-active > .fwx-apply-bar,
+    #settingsSheet .settings-page.is-active > #settingsModeCompareCard,
+    #settingsSheet .settings-page.is-active > .fwx-prov-shell,
+    #settingsSheet .settings-page.is-active > #fwxProvShell { grid-column: 1 / -1; }
+  }
+  @media (min-width: 1500px) {
+    #settingsSheet .settings-page.is-active { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  }
+
+  /* 4. Apply bars stay hidden until something is actually changed */
+  .fwx-apply-bar:not([data-dirty="1"]):not([data-w4-flash="1"]) { display: none !important; }
+
+  /* 5. Safety: Rules, Hooks & Routing */
+  .fw4-safety-section { margin-top: 22px; }
+  .fw4-safety-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; align-items: start; }
+  .fw4-safety-cols > .setting-group { margin: 0; }
+  .fw4-ai-create-drop {
+    margin-top: 16px;
+    border: 1px solid rgb(255 255 255 / 10%);
+    border-radius: 14px;
+    background: var(--bg-card);
+    overflow: hidden;
+  }
+  .fw4-ai-create-drop > summary {
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 13px 16px;
+    cursor: pointer;
+    user-select: none;
+  }
+  .fw4-ai-create-drop > summary::-webkit-details-marker { display: none; }
+  .fw4-ai-create-drop > summary:hover { background: rgb(255 255 255 / 3%); }
+  .fw4-ai-create-head { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .fw4-ai-create-title { font-size: 13.5px; font-weight: 600; color: var(--ink); letter-spacing: -0.01em; }
+  .fw4-ai-create-sub { font-size: 11.5px; color: var(--ink-3); }
+  .fw4-ai-create-caret {
+    font-size: 12px;
+    color: var(--ink-3);
+    transition: transform 160ms ease;
+    flex-shrink: 0;
+  }
+  .fw4-ai-create-drop[open] > summary { border-bottom: 1px solid rgb(255 255 255 / 7%); }
+  .fw4-ai-create-drop[open] .fw4-ai-create-caret { transform: rotate(180deg); }
+  .fw4-ai-create-body { padding: 14px 16px; }
+  .fw4-builder-card { border: 1px solid var(--line, rgb(148 163 184 / 22%)); border-radius: 12px; padding: 12px; }
+  .fw4-proxy-bar { position: sticky; bottom: 8px; z-index: 4; }
+  .fw4-chain-field { display: flex; flex-direction: column; gap: 4px; grid-column: 1 / -1; font-size: 12px; }
+  .fw4-chain-field[data-invalid="1"] .fw4-btn { border-color: #f43f5e; }
+
+  /* 6/7. Pacing, install, scheduled tasks */
+  .fw4-h2 { font-size: 1.15rem; }
+  .fw4-pacing-section { margin-top: 14px; }
+  .fw4-install-slot { display: flex; flex-direction: column; gap: 6px; margin: 8px 0; padding-top: 8px; border-top: 1px dashed var(--line, rgb(148 163 184 / 22%)); min-width: 0; }
+  .fw4-install-label { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; opacity: .75; }
+  .fw4-sched-card { margin-bottom: 14px; }
+  /* 7b. FW-native schedules */
+  .fws-section, .fws-t3-section { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+  .fws-t3-section { margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--line-strong, rgb(148 163 184 / 22%)); }
+  .fws-h3 { font-size: 0.95rem; font-weight: 600; margin: 0; color: var(--ink, #EDEFF2); }
+  .fws-head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .fws-btn {
+    min-height: 40px; min-width: 40px; padding: 0 14px;
+    border-radius: var(--radius-sm, 6px); background: var(--bg-raised, #1B1E24);
+    border: 1px solid var(--line-strong, rgba(255,255,255,.13));
+    box-shadow: var(--inset-keycap, none); color: var(--ink-2, #C9CDD3);
+    font: 500 13px/1 var(--font-sans, system-ui); cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    white-space: nowrap; touch-action: manipulation;
+    transition: background var(--t-fast, 130ms), color var(--t-fast, 130ms), border-color var(--t-fast, 130ms);
+  }
+  .fws-btn:hover:not(:disabled) { color: var(--ink, #EDEFF2); background: var(--bg-hover, #21252D); }
+  .fws-btn:focus-visible { outline: 2px solid var(--accent, #5A8DEE); outline-offset: 2px; }
+  .fws-btn:disabled { opacity: .5; cursor: default; }
+  .fws-btn.is-accent { color: var(--accent, #5A8DEE); border-color: var(--accent-line, rgba(90,141,238,.36)); background: var(--accent-soft, rgba(90,141,238,.13)); }
+  .fws-btn.is-danger { color: var(--danger, #E05252); border-color: var(--danger-line, rgba(224,82,82,.34)); }
+  .fws-btn.is-danger:hover:not(:disabled) { background: var(--danger-soft, rgba(224,82,82,.12)); color: var(--danger, #E05252); }
+  .fws-msg { font-size: 12px; min-height: 1em; color: var(--ink-3, #9097A1); }
+  .fws-msg[data-tone="ok"] { color: var(--ok, #34B37E); }
+  .fws-msg[data-tone="bad"] { color: var(--danger, #E05252); }
+  .fws-row { align-items: flex-start; gap: 10px; flex-wrap: wrap; }
+  .fws-compact-row {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; flex-wrap: nowrap; cursor: pointer; padding: 11px 13px;
+    transition: border-color 140ms ease, background 140ms ease;
+  }
+  .fws-compact-row:hover { border-color: var(--accent, #ec4899); }
+  .fws-compact-row .list-row-main { min-width: 0; flex: 1; }
+  .fws-compact-row .list-row-title { font-weight: 600; font-size: 13.5px; display: block; }
+  .fws-compact-row .list-row-sub { font-size: 11.5px; color: var(--ink-3); margin-top: 2px; }
+  .fws-compact-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+  .fws-menu-meta { font-size: 12px; color: var(--ink-2); line-height: 1.5; padding: 10px 12px; border-radius: 10px; background: rgba(255,255,255,0.03); border: 1px solid var(--border); }
+  .fws-menu-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
+  .fws-row .list-row-main { flex: 1 1 260px; min-width: 0; }
+  .fws-row .list-row-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .fws-row .list-row-sub { overflow-wrap: anywhere; }
+  .fws-summary { max-height: 35dvh; overflow-y: auto; flex: none; margin-top: 4px; font-size: 12px; line-height: 1.4; color: var(--ink-3, #9097A1); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .fws-summary[data-tone="bad"] { color: var(--danger, #E05252); }
+  .fws-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; flex: 0 1 auto; }
+  .fws-dialog {
+    width: min(560px, calc(100vw - 32px)); max-height: calc(100dvh - 32px);
+    padding: 0; border-radius: var(--radius-lg, 10px);
+    border: 1px solid var(--line-strong, rgba(255,255,255,.13));
+    background: color-mix(in srgb, var(--bg-card, #14161A) 92%, transparent);
+    color: var(--ink, #EDEFF2);
+    box-shadow: 0 24px 64px rgba(0,0,0,.55), var(--inset-top, none);
+    backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+  }
+  .fws-dialog::backdrop { background: rgba(0, 0, 0, 0.55); -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px); }
+  .fws-form { display: flex; flex-direction: column; gap: 12px; padding: 16px; overflow-y: auto; max-height: calc(100dvh - 34px); box-sizing: border-box; }
+  .fws-dlg-head, .fws-dlg-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .fws-dlg-foot { justify-content: flex-end; padding-top: 4px; }
+  .fws-dlg-title, .fws-menu-meta { overflow-wrap: anywhere; } .fws-dlg-title { font-size: 1.05rem; }
+  .fws-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+  .fws-label { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--ink-3, #9097A1); }
+  .fws-label-inline { font-size: 13px; color: var(--ink-2, #C9CDD3); }
+  .fws-input {
+    min-height: 40px; box-sizing: border-box; width: 100%; padding: 8px 10px;
+    border-radius: var(--radius-sm, 6px);
+    border: 1px solid var(--line-strong, rgba(255,255,255,.13));
+    background: var(--bg-well, #07080A); color: var(--ink, #EDEFF2);
+    font: 14px/1.4 var(--font-sans, system-ui);
+  }
+  .fws-input.mono { font-family: var(--font-mono, monospace); }
+  .fws-input:focus { outline: none; border-color: var(--accent-line, rgba(90,141,238,.36)); box-shadow: 0 0 0 3px var(--accent-soft, rgba(90,141,238,.13)); }
+  .fws-prompt { resize: vertical; min-height: 110px; }
+  .fws-inline { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .fws-inline[hidden] { display: none; }
+  .fws-inline .fws-num { width: 96px; flex: 0 0 auto; }
+  .fws-inline select.fws-input { width: auto; flex: 0 1 auto; }
+  .fws-inline input.mono { flex: 1 1 220px; width: auto; }
+  .fws-seg { display: flex; gap: 6px; flex-wrap: wrap; }
+  .fws-preview {
+    font-size: 12px; line-height: 1.6; padding: 8px 10px;
+    border-radius: var(--radius-sm, 6px); background: var(--bg-raised, #1B1E24);
+    border: 1px solid var(--line, rgba(255,255,255,.07));
+    min-height: 40px; box-sizing: border-box; color: var(--ink-2, #C9CDD3);
+  }
+  .fws-preview[data-tone="bad"], .fws-hint[data-tone="bad"], .fws-err { color: var(--danger, #E05252); }
+  .fws-hint { font-size: 11px; color: var(--ink-3, #9097A1); align-self: flex-end; }
+  .fws-err { font-size: 13px; min-height: 1em; }
+  .fws-check { display: flex; align-items: center; gap: 10px; min-height: 40px; font-size: 14px; cursor: pointer; }
+  .fws-check input { width: 20px; height: 20px; accent-color: var(--accent, #5A8DEE); }
+  @media (max-width: 560px) { .fws-actions { justify-content: flex-start; width: 100%; } .fws-actions .fws-btn { flex: 1 1 calc(50% - 6px); } }
+  @media (max-width: 560px) { .fw4-safety-cols { grid-template-columns: minmax(0, 1fr); } }

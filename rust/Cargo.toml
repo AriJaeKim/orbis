@@ -4,12 +4,13 @@ members = ["crates/fw-core", "crates/fw-hooks", "crates/fw-meters", "crates/fw-c
 default-members = ["crates/fw-core", "crates/fw-hooks", "crates/fw-meters", "crates/fw-cli", "crates/fw-daemon", "crates/fw-mcp"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 license = "MIT"
 publish = false
 
 [workspace.dependencies]
+criterion = { version = "=0.5.1", default-features = false }
 sysinfo = { version = "=0.39.3", default-features = false, features = ["system"] }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"

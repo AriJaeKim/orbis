@@ -207,7 +207,7 @@ impl State {
 
 struct Transaction {
     dir: PathBuf,
-    _lock: fs::File,
+    _lock: AuthLock,
     key: Key,
     state: State,
 }
@@ -218,7 +218,15 @@ pub fn enabled(root: &Path) -> io::Result<bool> {
     storage::verify_dir_no_reparse(&directory(root))?;
     storage::regular_exists_no_follow(&directory(root).join(STORE))
 }
-fn lock(dir: &Path) -> io::Result<fs::File> {
+/// Holds `auth.lock` and releases the OS lock explicitly, so a duplicated
+/// handle (for example one inherited by a child process) cannot keep it held.
+struct AuthLock(fs::File);
+impl Drop for AuthLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+fn lock(dir: &Path) -> io::Result<AuthLock> {
     storage::verify_dir_no_reparse(dir)?;
     #[cfg(unix)]
     {
@@ -236,7 +244,7 @@ fn lock(dir: &Path) -> io::Result<fs::File> {
             .truncate(false),
     )?;
     file.lock()?;
-    Ok(file)
+    Ok(AuthLock(file))
 }
 fn read(dir: &Path, name: &str) -> io::Result<Vec<u8>> {
     let path = dir.join(name);
@@ -286,7 +294,7 @@ impl Transaction {
         let bytes = seal(&self.key, &serde_json::to_vec(&self.state)?)?;
         // Publish first. A crash before advancing the floor is repaired on load.
         // Restoring the entire directory together requires an external trust anchor to detect.
-        storage::atomic(&self.dir.join(STORE), &bytes, None)?;
+        storage::atomic_private(&self.dir.join(STORE), &bytes)?;
         storage::atomic(
             &self.dir.join(FLOOR),
             &self.state.generation.to_be_bytes(),
@@ -334,14 +342,7 @@ pub fn init(root: &Path, username: &str, password: &str) -> io::Result<Vec<Strin
         },
     };
     let codes = tx.state.rotate(password)?;
-    #[cfg(unix)]
-    let permissions = {
-        use std::os::unix::fs::PermissionsExt;
-        Some(fs::Permissions::from_mode(KEY_MODE))
-    };
-    #[cfg(not(unix))]
-    let permissions = None;
-    storage::atomic(&tx.dir.join(KEY), &wrap(&tx.key, true)?, permissions)?;
+    storage::atomic_private(&tx.dir.join(KEY), &wrap(&tx.key, true)?)?;
     storage::atomic(&tx.dir.join(FLOOR), &0u64.to_be_bytes(), None)?;
     tx.save()?;
     Ok(codes)
@@ -482,6 +483,25 @@ mod tests {
     use RuntimeEnvironment::{Production, Staging};
     const USER: &str = "owner";
     const PASS: &str = "first test password";
+    #[test]
+    fn auth_lock_unlocks_on_drop_even_with_duplicated_handle() {
+        let root = crate::storage::tests::temp_root("fw-auth-lock");
+        let dir = directory(&root);
+        fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(DIR_MODE)).unwrap();
+        }
+        let guard = lock(&dir).unwrap();
+        let dup = guard.0.try_clone().unwrap();
+        let probe = fs::OpenOptions::new().read(true).write(true).open(dir.join("auth.lock")).unwrap();
+        assert!(matches!(probe.try_lock(), Err(fs::TryLockError::WouldBlock)));
+        drop(guard);
+        probe.try_lock().expect("dropping the guard must release the lock despite the duplicate");
+        drop(dup);
+        let _ = fs::remove_dir_all(&root);
+    }
     fn fixture() -> (PathBuf, Vec<String>) {
         let root = storage::tests::temp_root("auth-store");
         let codes = init(&root, USER, PASS).unwrap();

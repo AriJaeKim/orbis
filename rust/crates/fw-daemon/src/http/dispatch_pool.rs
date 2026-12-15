@@ -8,7 +8,10 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-const HANDLERS: usize = 8;
+const DEFAULT_HTTP_DISPATCH_POOL_MAX_WORKERS: usize = 64;
+const PENDING_REQUESTS: usize = 64;
+const ACCEPT_MIN_WAIT: Duration = Duration::from_millis(1);
+const ACCEPT_MAX_WAIT: Duration = Duration::from_millis(20);
 const OVERFLOW_READERS: usize = 4;
 
 #[cfg(test)]
@@ -82,10 +85,12 @@ impl LoopbackServer {
         let acceptor = thread::Builder::new()
             .name("fw-http-accept".into())
             .spawn(move || {
-                let (tx, rx) = mpsc::sync_channel::<(Request, Arc<TcpStream>)>(HANDLERS);
+                let (tx, rx) = mpsc::sync_channel::<(Request, Arc<TcpStream>)>(PENDING_REQUESTS);
                 let rx = Mutex::new(rx);
                 thread::scope(|scope| {
-                    for _ in 0..HANDLERS {
+                    let worker_count = DEFAULT_HTTP_DISPATCH_POOL_MAX_WORKERS
+                        .min(server.max_active_connections.max(1));
+                    for _ in 0..worker_count {
                         thread::Builder::new()
                             .name("fw-http-handler".into())
                             .spawn_scoped(scope, || {
@@ -140,6 +145,7 @@ impl LoopbackServer {
         let mut sockets = Vec::<Weak<TcpStream>>::new();
         thread::scope(|scope| {
             let result = (|| {
+                let mut idle_wait = ACCEPT_MIN_WAIT;
                 while !self.shutdown.load(Ordering::Acquire) {
                     let mut accepted = false;
                     for (tls, overflow) in self.listeners().zip(&reserves) {
@@ -170,8 +176,12 @@ impl LoopbackServer {
                             let _ = writeln!(io::stderr(), "HTTP header thread unavailable: {err}");
                         }
                     }
-                    if !accepted {
-                        thread::park_timeout(Duration::from_millis(5));
+                    if accepted {
+                        idle_wait = ACCEPT_MIN_WAIT;
+                    } else {
+                        // Both listeners are nonblocking. Dispatch::drop unparks us on shutdown.
+                        thread::park_timeout(idle_wait);
+                        idle_wait = (idle_wait * 2).min(ACCEPT_MAX_WAIT);
                     }
                 }
                 Ok(())
