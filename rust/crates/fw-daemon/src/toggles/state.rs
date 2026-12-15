@@ -278,9 +278,8 @@ impl ToggleState {
         {
             return Err(ToggleError::InvalidInput("invalid_build_tempo"));
         }
-        let converted_core = self.custom_core.clone().map(CustomCore::from);
         validate_preferences(
-            converted_core.as_ref(),
+            self.custom_core.as_ref(),
             self.provider_granularity
                 .iter()
                 .map(|(key, value)| (key, Some(value))),

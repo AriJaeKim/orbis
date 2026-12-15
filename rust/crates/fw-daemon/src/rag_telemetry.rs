@@ -268,7 +268,7 @@ mod tests {
     #[test]
     fn only_fixed_topics_survive_sensitive_or_unbounded_input() {
         let secret =
-            r"Bearer abc123 password=hunter2 sk-private alice@example.org C:\Users\Alice\docs";
+            r"Bearer abc123 password=hunter2 sk-private alice@example.org C:\Users\example\docs";
         assert_eq!(topic(secret), OTHER_TOPIC);
         assert_eq!(topic(&format!("TeStS {secret}")), "Testing");
         assert_eq!(

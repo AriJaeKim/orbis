@@ -57,13 +57,10 @@ class HookLoopProofTests(unittest.TestCase):
         self.assertNotIn(reality.LIVE, hooks.values())
         self.assertIn("matching config consumer", reasons["guard_commands"])
         self.assertNotIn("compatible CLI event", reasons["guard_commands"])
-        self.assertIn("compatible CLI event", reasons["usage_hook"])
+        self.assertNotIn("compatible CLI event", reasons["usage_hook"])
         loops, reasons = self.classify("Curated loops", [("page", 'id="fwLoopEditForm"', 'id="unmounted"')])
         self.assertNotIn(reality.LIVE, loops.values())
-        self.assertIn("canonical Rust prompt", reasons["rag_quality"])
-        self.assertEqual({key for key in loops if "canonical Rust prompt" not in reasons[key]},
-                         {"design_cohesiveness_auditor", "oss_competitor_harvest",
-                          "model-capability-calibration", "polymath_investigation"})
+        self.assertEqual({key for key in loops if "canonical Rust prompt" in reasons[key]}, set())
         self.assertEqual(loops["dispatch_queue_tick"], reality.PARTIAL)
 
     def hook_fixture(self):
@@ -88,7 +85,6 @@ class HookLoopProofTests(unittest.TestCase):
         ready = [
             ("page", 'id="fwCfgDlgForm"', 'id="fwHookEditForm"></form><form id="fwCfgDlgForm"'),
             ("web", "  async function saveActiveModalEntry()", editor + "  async function saveActiveModalEntry()"),
-            (cli, 'skill.join("hooks.json")', 'skill.join("hooks-config.json")'),
             ("web", 'jsonSubsystem: "hooks",\n      supportsDaemonApi: false',
              'jsonSubsystem: "hooks",\n      supportsDaemonApi: true'),
             ("web", 'if (schema.supportsDaemonApi && activeDomain === "schedules")',
@@ -113,11 +109,11 @@ class HookLoopProofTests(unittest.TestCase):
              "fn respond_hooks_custom(head: &Head) -> Response {\n    store.create(head.body)\n}\n"
              "pub(crate) fn respond_hooks_toggle("),
         ]
-        http = reality.rust(reality.DAEMON / "http.rs")
-        for name in ("method_allowed", "preflight_head"):
-            arm = http[http.index("fn " + name):].split("\n}", 1)[0]
+        for module, name in (("http", "method_allowed"), ("http/preflight", "preflight_head")):
+            source = reality.rust(reality.DAEMON / f"{module}.rs")
+            arm = source[source.index("fn " + name):].split("\n}", 1)[0]
             routes = "Resource::HooksConfig | Resource::HooksCustom | Resource::HooksToggle"
-            ready.append(("http", arm, arm.replace("Resource::HooksToggle", routes)))
+            ready.append((module, arm, arm.replace("Resource::HooksToggle", routes)))
         return ready
 
     def test_non_guard_config_must_match_its_own_arm(self):
@@ -145,12 +141,12 @@ class HookLoopProofTests(unittest.TestCase):
         for file, remove, reason, isolated in (
             (main, "| COMMANDS", "shim", True),
             (main, "guards::run(&cli)", "shim", False),
-            (cli, '"guard_commands"', "CLI event", True),
-            (cli, '("PreToolUse", true)', "CLI event", False),
+            ("fw-hooks/src/registry", "guards::COMMANDS,", "CLI event", True),
+            ("fw-hooks/src/registry", "events: &[PRE_TOOL_USE],", "CLI event", False),
             (guards, "COMMANDS => {", "config consumer", True),
             (guards, "commands::evaluate(", "config consumer", True),
             (guards, "installed_switch(&cli.config, &cli.module)", "config consumer", False),
-            (toggle, '"guard_commands",', "mode handler", True),
+            (toggle, "fw_hooks::guards::COMMANDS,", "mode handler", True),
             (toggle, 'dir.join("hooks-config.json")', "mode handler", False),
             ("http", "return respond_hooks_toggle(", "mode handler", False),
             ("web", 'fetch("/api/hooks/toggle"', "mounted hook editor", False),
@@ -176,13 +172,13 @@ class HookLoopProofTests(unittest.TestCase):
         for item in (name, peer):
             self.assertEqual(result[item], reality.LIVE, reasons)
         for file, remove, reason in (
-            ("modular_choices", "AUDITOR_ID => Some(AUDITOR_PROMPT.to_owned()),", "Rust prompt"),
-            ("modular_choices", "AUDITOR_PROMPT.to_owned()", "Rust prompt"),
-            ("modular_choices", "entry.enabled = Some(enabled);", "opt-in"),
+            ("modular_choices", "default_prompt: AUDITOR_PROMPT,", "Rust prompt"),
+            ("modular_choices", "AUDITOR_PROMPT,", "Rust prompt"),
+            ("modular_choices/store", "entry.enabled = Some(enabled);", "opt-in"),
             ("modular_choices", "let opted_in = ov.and_then(|o| o.enabled) == Some(true);", "opt-in"),
-            ("modular_choices", "store.toggle_loop(&req,", "toggle handler"),
+            ("modular_choices/api", "store.toggle_loop(&edit,", "toggle handler"),
             ("http", "return respond_loops_catalog(", "catalog handler"),
-            ("http", "token.is_some_and(|token| !authorized(head, token, web_host_cookie_auth))", "handler"),
+            ("http/preflight", "token.is_some_and(|token| !authorized(head, token, web_host_cookie_auth))", "handler"),
             ("page", 'id="fwLoopEditForm"', "mounted loop editor"),
             ("web", 'apiJsonLive("/v1/loops/catalog")', "catalog and edit calls"),
             ("web", 'body: JSON.stringify({\n            id: loopId,', "catalog and edit calls"),
@@ -205,8 +201,8 @@ class HookLoopProofTests(unittest.TestCase):
         ):
             with self.subTest(remove=remove):
                 replacement = "RecordOnlyDispatcher" if file == runtime else ""
-                if remove == "AUDITOR_PROMPT.to_owned()":
-                    replacement = "POLYMATH_PROMPT.to_owned()"
+                if remove == "AUDITOR_PROMPT,":
+                    replacement = "POLYMATH_PROMPT,"
                 result, reasons = self.classify("Curated loops", [*ready, (file, remove, replacement)])
                 self.assertNotEqual(result[name], reality.LIVE)
                 self.assertIn(reason, reasons[name])

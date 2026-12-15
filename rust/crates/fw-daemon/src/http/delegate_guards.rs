@@ -81,7 +81,7 @@ pub(super) fn reserve(
         .map(|_| PLACEMENT.lock().unwrap_or_else(|p| p.into_inner()));
     let active = guard.as_ref().and_then(|_| {
         let local = match &svc.loopback_executor {
-            Some(exec) => exec.provider_slot_snapshot()?.local_in_flight as usize,
+            Some(exec) => exec.provider_slot_snapshot()?.local_in_flight,
             None => 0,
         };
         svc.active_delegate_count()?.checked_add(local)

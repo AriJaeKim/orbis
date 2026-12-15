@@ -32,7 +32,7 @@ const STORE_VERSION: u32 = 1;
 const LOCK_WAIT_MS: u64 = 2_000;
 const LOCK_POLL_MS: u64 = 10;
 const ALLOWED_URL_SCHEMES: [&str; 2] = ["https://", "http://"];
-const ID_PUNCTUATION: [u8; 4] = [b'-', b'_', b'.', b':'];
+const ID_PUNCTUATION: [u8; 4] = *b"-_.:";
 const MULTILINE_CONTROLS: [char; 2] = ['\n', '\t'];
 
 /// Orders writers inside this process; the sidecar lock orders processes.

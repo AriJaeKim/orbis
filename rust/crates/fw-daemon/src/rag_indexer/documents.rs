@@ -98,7 +98,10 @@ pub(super) fn index(
         ])?;
         let mut start = span.start;
         while start < span.end {
-            let mut end = text.floor_char_boundary((start + CHUNK_BYTES).min(span.end));
+            let mut end = (start + CHUNK_BYTES).min(span.end);
+            while end > start && !text.is_char_boundary(end) {
+                end -= 1;
+            }
             // Prefer a word boundary without losing whitespace or stalling on a giant word.
             if end < span.end
                 && let Some(pos) = text[start..end].rfind(char::is_whitespace)

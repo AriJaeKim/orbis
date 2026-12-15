@@ -18,6 +18,14 @@ def has(source, *parts):
     return all(part in source for part in parts)
 
 
+def http_bundle(daemon):
+    source = daemon("http")
+    for module in ("preflight", "head", "hook_timer_routes"):
+        if f"mod {module};" in source:
+            source += "\n" + daemon("http/" + module)
+    return source
+
+
 def authenticated(http, key, resource, method, handler):
     """Follow the exact route through method checks, mandatory auth and dispatch."""
     tag = "Resource::" + resource
@@ -79,7 +87,7 @@ def loop_editor(page, scripts, daemon):
                       "category: toDaemonScheduleCategory(opts.category)", "return { payload, parsedCadence }")
               and post(save.partition("else if (isNew) {")[2].partition("} else {")[0],
                        "/v1/schedules", "createSchedulePayload")
-              and authenticated(daemon("http"), "SCHEDULES_PATH", "Schedules", "POST", "respond_schedules")
+              and authenticated(http_bundle(daemon), "SCHEDULES_PATH", "Schedules", "POST", "respond_schedules")
               and 'const SCHEDULES_PATH: &str = "/v1/schedules"' in daemon("http")
               and has(fn(daemon("schedule_dispatch"), "respond_schedules"),
                       '(Resource::Schedules, "POST") =>', 'service.store().create(input, now_ms)'))
@@ -156,7 +164,7 @@ def loops(daemon, page, scripts):
         key, handler = f"LOOPS_{action.upper()}_PATH", "respond_loops_" + action
         checks["authenticated loop " + action + " handler"] = (
             f'const {key}: &str = "/v1/loops/{action}"' in source
-            and authenticated(daemon("http"), key, "Loops" + action.title(), method, handler)
+            and authenticated(http_bundle(daemon), key, "Loops" + action.title(), method, handler)
             and f"store.{call}(" in fn(source, handler))
     checks.update(scheduler(daemon))
     checks["persisted explicit opt-in"] = opt_in
@@ -223,8 +231,8 @@ def registrations(cli, registry, aliases):
     apply = fn(cli, "apply")
     if not (has(fn(cli, "parse"), "registry::find(module.", "m.supports(client)")
             and "write_private(&temp, &bytes)" in fn(cli, "commit")
-            and has(install, "parse(args)?", "req.mode.shim_target(&req.skill)", "quoted_command(req.mode.name, req.mode.shim_arg.flag()",
-                    "apply(&mut doc, &req, &entry)", "commit(&root, &path, exists, &original, &doc, &plan)")
+            and has(install, "parse(args)?", "req.mode.shim_target(&req.skill)", "quoted_command(req.mode.name, flag,",
+                    "apply(&mut doc, &req, &entry, &managed)", "commit(&root, &path, exists, &original, &doc, &plan)")
             and "{SHIM_BINARY} --module {module} {flag}" in fn(cli, "quoted_command")
             and has(registry, 'SHIM_BINARY: &str = "fw-hook-shim"', 'HOOK_MODES.iter().find(|m| m.name == name)')
             and "client.events().contains(e)" in fn(registry, "supported_events")
@@ -246,8 +254,8 @@ def registrations(cli, registry, aliases):
         if key == "usage_statusline":
             ok = "claude_only: true" in entry and "doc[STATUS_LINE] = entry.clone()" in apply
         else:
-            ok = (has(apply, "for event in &events", ".entry(*event)", "register_event(list, &group, req.mode.name)")
-                  and "list.push(group.clone())" in fn(cli, "register_event"))
+            ok = (has(apply, "for event in &events", ".entry(*event)", "register_event(list, &entry, managed, req.mode.name)")
+                  and 'list.push(json!({"hooks":[entry]}))' in fn(cli, "register_event"))
         if ok:
             allowed = re.findall(r'\w+', supported[1])
             result[key] = ({values.get(e) for e in re.findall(r'\w+', events[1]) if e in allowed}, guard)
@@ -314,7 +322,7 @@ def custom_hooks(page, scripts, daemon):
             and 'data-custom-config-add="hooks"' in page and "openCustomConfigModal(domainKey, null)" in script
             and has(schema, 'key: "hooks"', "supportsDaemonApi: true") and api_client(script)
             and post(save, "/api/hooks/custom", "values")
-            and authenticated(daemon("http"), "API_HOOKS_CUSTOM_PATH", "HooksCustom", "POST", "respond_hooks_custom")
+            and authenticated(http_bundle(daemon), "API_HOOKS_CUSTOM_PATH", "HooksCustom", "POST", "respond_hooks_custom")
             and 'API_HOOKS_CUSTOM_PATH: &str = "/api/hooks/custom"' in daemon("web_host_routes")
             and "store.create(" in fn(daemon("web_host_routes/hooks_toggle"), "respond_hooks_custom"))
 
@@ -333,7 +341,7 @@ def config_handler(name, daemon):
     source = daemon("web_host_routes/hooks_toggle")
     handler = fn(source, "respond_hooks_config")
     filename = CONFIG_FILE if name in CONFIG_MODES else HOOKS_CONFIG_FILE
-    return (authenticated(daemon("http"), "API_HOOKS_CONFIG_PATH", "HooksConfig", "POST", "respond_hooks_config")
+    return (authenticated(http_bundle(daemon), "API_HOOKS_CONFIG_PATH", "HooksConfig", "POST", "respond_hooks_config")
             and 'API_HOOKS_CONFIG_PATH: &str = "/api/hooks/config"' in daemon("web_host_routes")
             and re.search(rf'"{re.escape(name)}"[^,;=>]*=> [^,;=>]*?\.join\("{re.escape(filename)}"\)', handler)
             and has(handler, "match req.hook.as_str()", "atomic(&path, &encoded, None)"))
@@ -359,7 +367,7 @@ def hooks(hook, cli, daemon, page, scripts, cli_connected):
     allowed = toggle.partition("const ALLOWED_HOOK_NAMES:")[2].partition("];")[0]
     tokens = re.findall(r'(?:fw_hooks::)?(guards::\w+|\w+::MODULE_NAME|"\w+")', allowed)
     names = {aliases.get(token, token.strip('"')) for token in tokens}
-    api = (authenticated(daemon("http"), "API_HOOKS_TOGGLE_PATH", "HooksToggle", "POST", "respond_hooks_toggle")
+    api = (authenticated(http_bundle(daemon), "API_HOOKS_TOGGLE_PATH", "HooksToggle", "POST", "respond_hooks_toggle")
            and has(daemon("web_host_routes"), 'API_HOOKS_TOGGLE_PATH: &str = "/api/hooks/toggle"',
                    f'HOOKS_TOGGLES_FILE_NAME: &str = "{TOGGLES_FILE}"')
            and "ALLOWED_HOOK_NAMES.contains(&hook)" in fn(toggle, "is_valid_hook_name")
