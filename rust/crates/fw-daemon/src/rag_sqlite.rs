@@ -1976,11 +1976,12 @@ fn probe_one_db(
             let mut chunk_hits_found = false;
 
             if tables.contains("chunks_fts") && has_id {
+                let rank_clause = crate::rag_chunks_rank::chunks_fts_rank_clause(&load_table_columns(&conn, "chunks_fts"));
                 let fts_sql = format!(
                     "SELECT {sel_src}, COALESCE(c.\"{pcol}\", ''), {sel_kind}, {sel_sl}, {sel_el}, \
                      {sel_tok}, {sel_blen}, \"chunks_fts\".rank, {snippet} \
                      FROM \"chunks_fts\" JOIN \"chunks\" c ON c.\"id\" = \"chunks_fts\".rowid \
-                     WHERE \"chunks_fts\" MATCH ? AND {joined_scope} ORDER BY \"chunks_fts\".rank LIMIT ?"
+                     WHERE \"chunks_fts\" MATCH ?{rank_clause} AND {joined_scope} ORDER BY \"chunks_fts\".rank LIMIT ?"
                 );
                 let mut run_chunks_fts = |query_expr: &str| -> Result<usize, rusqlite::Error> {
                     let mut stmt = conn.prepare(&fts_sql)?;
