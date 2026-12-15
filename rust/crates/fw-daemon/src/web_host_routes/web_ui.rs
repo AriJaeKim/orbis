@@ -768,38 +768,20 @@ mod embedded_tests {
             assert_eq!(not_mod.status, 304, "304 ETag check failed for {rel_path}");
             assert!(not_mod.body.is_empty());
         }
-        // Unconfigured host fails closed with 404.
-        assert_eq!(
-            respond_web_ui_asset("styles/projects-overhaul.css", None, Some(&WebHostConfig::new()), None, None).status,
-            404
-        );
-        // Oversized check returns 503.
-        assert_eq!(
-            respond_web_ui_asset(
-                "styles/projects-overhaul.css",
-                None,
-                Some(&single_file.clone().with_max_web_ui_asset_bytes(1)),
-                None,
-                None
-            ).status,
-            503
-        );
-        // Disk ui_dir overrides embedded when present; missing file falls back; traversal fails 403.
+        let css = "styles/projects-overhaul.css";
+        assert_eq!(respond_web_ui_asset(css, None, Some(&WebHostConfig::new()), None, None).status, 404);
+        let tiny = single_file.clone().with_max_web_ui_asset_bytes(1);
+        assert_eq!(respond_web_ui_asset(css, None, Some(&tiny), None, None).status, 503);
         let dir = crate::storage::tests::temp_root("fw-embedded-css");
         let styles = dir.join(WEB_UI_ASSETS_SUBDIR).join("styles");
         fs::create_dir_all(&styles).unwrap();
         fs::write(styles.join("projects-overhaul.css"), b"/* disk override */\n").unwrap();
         let dir_cfg = WebHostConfig::new().with_ui_dir(&dir);
-        let disk_resp = respond_web_ui_asset("styles/projects-overhaul.css", None, Some(&dir_cfg), None, None);
-        assert_eq!(disk_resp.status, 200);
-        assert_eq!(disk_resp.body, b"/* disk override */\n");
-        let fallback_resp = respond_web_ui_asset("styles/thread-inspector.css", None, Some(&dir_cfg), Some("gzip"), None);
-        assert_eq!(fallback_resp.status, 200);
-        assert_eq!(fallback_resp.header("Content-Encoding"), Some("gzip"));
-        assert_eq!(
-            respond_web_ui_asset("../index.html", None, Some(&dir_cfg), None, None).status,
-            403
-        );
+        let disk_resp = respond_web_ui_asset(css, None, Some(&dir_cfg), None, None);
+        assert_eq!((disk_resp.status, disk_resp.body.as_slice()), (200, b"/* disk override */\n".as_slice()));
+        let fb = respond_web_ui_asset("styles/thread-inspector.css", None, Some(&dir_cfg), Some("gzip"), None);
+        assert_eq!((fb.status, fb.header("Content-Encoding")), (200, Some("gzip")));
+        assert_eq!(respond_web_ui_asset("../index.html", None, Some(&dir_cfg), None, None).status, 403);
         let _ = fs::remove_dir_all(&dir);
     }
 }
