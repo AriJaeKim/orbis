@@ -490,16 +490,6 @@
       "note": "Standalone link launcher."
     },
     {
-      "surface": "Mobile shells and screens",
-      "status": "Partially Wired / Drifted",
-      "items": [
-        "ConsoleScreen"
-      ],
-      "source": "mobile/src/api/daemonClient.ts",
-      "route": "/api/orchestrator/chat",
-      "note": "Check prompt execution with the optional executor."
-    },
-    {
       "surface": "Desktop panels",
       "status": "Partially Wired / Drifted",
       "items": [
