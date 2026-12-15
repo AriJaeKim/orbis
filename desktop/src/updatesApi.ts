@@ -146,7 +146,7 @@ export function classifySource(raw: string, airgap: boolean): Reason | null {
   if (s.length === 0 || [...s].length > MAX_SOURCE_CHARS || CONTROL_CHARS.test(s)) return "path_invalid";
   if (hasUrlScheme(s)) return airgap ? "url_refused_airgap" : "url_not_supported";
   if (isDevicePath(s)) return "device_path_refused";
-  if (isUncPath(s) && airgap) return "unc_refused_airgap";
+  if (isUncPath(s)) return "unc_refused_airgap";
   if (!isAbsolutePath(s)) return "path_not_absolute";
   if (!s.toLowerCase().endsWith(MANIFEST_EXTENSION)) return "not_json_file";
   return null;

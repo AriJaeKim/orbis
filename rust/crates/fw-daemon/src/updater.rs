@@ -391,7 +391,7 @@ fn settle(dir: &Path) -> io::Result<()> {
     crate::storage::sync_dir(dir)?;
     Ok(())
 }
-fn update_lock(dir: &Path) -> io::Result<fs::File> {
+fn update_lock(dir: &Path) -> io::Result<crate::storage::FileLock> {
     lock(&dir.join(".update.oslock"))?.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::WouldBlock,
