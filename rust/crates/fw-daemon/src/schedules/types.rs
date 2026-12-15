@@ -7,6 +7,7 @@ use std::io;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScheduleError {
     InvalidInput(String),
+    PinnedBonsaiQwen,
     NotFound(String),
     CapacityExceeded,
     /// The manual-run backlog is full; the scheduler tick has not drained it yet.
@@ -18,6 +19,7 @@ impl std::fmt::Display for ScheduleError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidInput(msg) => write!(f, "invalid schedule input: {msg}"),
+            Self::PinnedBonsaiQwen => write!(f, "Bonsai cannot be pinned to a Qwen model"),
             Self::NotFound(id) => write!(f, "schedule not found: {id}"),
             Self::CapacityExceeded => write!(f, "schedule limit ({MAX_SCHEDULES}) reached"),
             Self::Backlogged => {
@@ -304,6 +306,12 @@ impl ScheduleRecord {
             return Err(ScheduleError::InvalidInput(
                 "pinning a provider requires Console mode and an explicit provider".into(),
             ));
+        }
+        if self.use_schedule_provider
+            && self.provider.as_deref().is_some_and(|p| p.trim().eq_ignore_ascii_case("bonsai"))
+            && crate::web_host_routes::is_qwen_model(self.model.as_deref())
+        {
+            return Err(ScheduleError::PinnedBonsaiQwen);
         }
         if self.execution_mode == ExecutionMode::Delegate
             && self.provider.as_deref().is_some_and(|p| {

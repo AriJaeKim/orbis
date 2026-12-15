@@ -50582,9 +50582,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     modelSel.setAttribute("aria-label", "Schedule model");
     function populateModels(prov, selectedModel) {
       modelSel.replaceChildren();
+      const pinnedBonsai = mode.value === "console" && pinProvider.checked && prov.toLowerCase() === "bonsai";
+      if (pinnedBonsai && /^qwen/i.test(selectedModel.trim())) selectedModel = "";
       const list = Object.prototype.hasOwnProperty.call(FWS_MODEL_PRESETS, prov)
         ? FWS_MODEL_PRESETS[prov] : FWS_MODEL_PRESETS.auto;
       list.forEach(([val, lbl]) => {
+        if (pinnedBonsai && /^qwen/i.test(val)) return;
         const o = el("option", "", lbl);
         o.value = val;
         modelSel.appendChild(o);
@@ -50597,7 +50600,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       modelSel.value = selectedModel || "";
     }
     provider.addEventListener("change", () => populateModels(provider.value, ""));
-    populateModels(provider.value, "");
     const mode = el("select", "fws-input");
     for (const [value, label] of [["console", "Main Console"], ["delegate", "Subagent (Delegate)"], ["direct", "Direct CLI"]]) {
       const option = el("option", "", label);
@@ -50609,19 +50611,20 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const pinWrap = el("label", "fws-check");
     pinWrap.append(pinProvider, el("span", "", "Use the schedule's provider and model"));
     let wasPinned = false;
-    function syncScheduleProviders() {
+    function syncScheduleProviders(selectedModel) {
       pinWrap.style.display = mode.value === "console" ? "" : "none";
       provider.disabled = modelSel.disabled = mode.value === "console" && !pinProvider.checked;
       for (const option of provider.options) {
         option.hidden = option.disabled = mode.value === "delegate" && ["bonsai", "ollama", "freehand"].includes(option.value.trim().toLowerCase());
         if (option.disabled && option.value === provider.value) {
           provider.value = "auto";
-          populateModels("auto", "");
+          selectedModel = "";
         }
       }
+      populateModels(provider.value, selectedModel);
     }
-    mode.addEventListener("change", syncScheduleProviders);
-    pinProvider.addEventListener("change", syncScheduleProviders);
+    mode.addEventListener("change", () => syncScheduleProviders(modelSel.value));
+    pinProvider.addEventListener("change", () => syncScheduleProviders(modelSel.value));
     const targetThread = el("input", "fws-input");
     targetThread.placeholder = "main-console";
     targetThread.maxLength = 64;
@@ -50779,11 +50782,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         o.value = rawProv; o.dataset.customProvider = "1"; provider.appendChild(o);
       }
       provider.value = rawProv || "auto";
-      populateModels(provider.value, s && s.model ? String(s.model) : "");
       mode.value = s?.execution_mode || "console";
       wasPinned = s?.use_schedule_provider === true;
       pinProvider.checked = wasPinned;
-      syncScheduleProviders();
+      syncScheduleProviders(s && s.model ? String(s.model) : "");
       targetThread.value = s?.target_thread_id || "main-console";
       route.value = s ? (s.route || "thread") : "work_thread";
       actions.value = s?.actions_mode || "off";

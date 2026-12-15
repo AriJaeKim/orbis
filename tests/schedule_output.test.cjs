@@ -166,6 +166,19 @@ test("native schedule editor defaults new schedules to a work thread and round-t
   assert.equal(provider.disabled,true);
   await submit();
   assert.equal(calls[3][2].use_schedule_provider,false);
+  const bonsai = {...calls[0][2],id:"daily",provider:"bonsai",model:"Qwen4-custom"};
+  dialog.fwsLoad({...bonsai,use_schedule_provider:true});
+  const models = () => fields.Model.options.map(o=>o.value);
+  assert.deepEqual(models(),["","bonsai-27b"]);
+  assert.equal(fields.Model.value,"");
+  dialog.fwsLoad(bonsai);
+  assert.ok(models().includes("Qwen4-custom"));
+  pin.checked=true; pin.change();
+  assert.deepEqual(models(),["","bonsai-27b"]);
+  provider.value="ollama"; provider.change();
+  assert.ok(models().includes("qwen4-35b"));
+  provider.value="bonsai"; provider.change();
+  assert.deepEqual(models(),["","bonsai-27b"]);
   for (const stale of ["auto","codex"]) {
     dialog.fwsLoad({...calls[0][2],id:"daily",provider:stale,model:"old"});
     await submit();

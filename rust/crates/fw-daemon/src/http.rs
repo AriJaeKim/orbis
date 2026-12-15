@@ -3766,6 +3766,7 @@ fn respond_hook_timers(
 fn map_schedule_error(err: ScheduleError) -> Response {
     match err {
         ScheduleError::InvalidInput(_) => error(400, "invalid_schedule"),
+        ScheduleError::PinnedBonsaiQwen => error(400, "cannot_pin_bonsai_to_qwen_model"),
         ScheduleError::NotFound(_) => error(404, "not_found"),
         ScheduleError::CapacityExceeded => error(409, "schedule_limit_reached"),
         ScheduleError::Backlogged => error(429, "schedule_run_backlog_full"),

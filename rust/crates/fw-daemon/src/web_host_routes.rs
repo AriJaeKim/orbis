@@ -3567,7 +3567,7 @@ impl fmt::Debug for HarnessPromptExecutor {
     }
 }
 
-fn is_qwen_model(model: Option<&str>) -> bool {
+pub(crate) fn is_qwen_model(model: Option<&str>) -> bool {
     model.is_some_and(|m| m.trim().to_ascii_lowercase().starts_with("qwen"))
 }
 
