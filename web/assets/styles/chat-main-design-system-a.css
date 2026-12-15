@@ -1,0 +1,322 @@
+/* ============================================================================
+   MAIN CHAT DESIGN SYSTEM — UNIFIED APP-WIDE BASELINE (THEMES COME LATER)
+   1. Dock Main Chat prompter flush near the bottom on mobile & desktop
+   2. Adopt Main Chat's calm charcoal canvas (#131314), elevated matte cards
+      (#1e1f20 / #282a2c), 1px hairline borders, 22-24px card radii, pill
+      controls, calm Gemini blue accent (#8ab4f8), and #4285f4->#7c6cf6 CTAs
+      across every tab, card, toggle, drawer, and modal.
+   ============================================================================ */
+
+/* ── 1. LOWER PROMPTER IN MAIN CHAT (Mobile + Desktop) ── */
+#tab-overview .fw-chats-shell,
+#tab-overview .fw-chats-main {
+  height: calc(100dvh - 60px) !important;
+  min-height: calc(100dvh - 60px) !important;
+  max-height: calc(100dvh - 60px) !important;
+}
+#orchPage.is-docked-main {
+  height: 100% !important;
+  min-height: 0 !important;
+}
+#orchPage.is-docked-main .orch-floating-bar {
+  padding: 0 18px 4px !important;
+}
+#orchPage.is-docked-main .orch-compose {
+  padding: 2px 16px 8px !important;
+}
+@media (max-width: 1023px) {
+  body.fw-on-chats-tab {
+    overflow: hidden !important;
+    height: 100dvh !important;
+  }
+  body.fw-on-chats-tab .app-main,
+  .app-main:has(#tab-overview.is-active) {
+    padding-top: calc(env(safe-area-inset-top, 0px) + 14px) !important;
+    padding-bottom: 0 !important;
+    margin-top: 0 !important;
+  }
+  #tab-overview .fw-chats-shell,
+  #tab-overview .fw-chats-main {
+    height: calc(100dvh - env(safe-area-inset-top, 0px) - 14px) !important;
+    min-height: calc(100dvh - env(safe-area-inset-top, 0px) - 14px) !important;
+    max-height: calc(100dvh - env(safe-area-inset-top, 0px) - 14px) !important;
+    overflow: hidden !important;
+  }
+  /* Stack Fleet Infrastructure header cleanly on mobile (no 1-word column squeeze) */
+  .fleet-head-row {
+    flex-direction: column !important;
+    align-items: stretch !important;
+    gap: 12px !important;
+  }
+  .fleet-head-copy {
+    width: 100% !important;
+    min-width: 0 !important;
+  }
+  .fleet-head-copy .display-head {
+    font-size: 24px !important;
+    line-height: 1.2 !important;
+  }
+  /* Gemini-matched mobile header (pinned cleanly, never clipped) */
+  #orchPage.is-docked-main .orch-top {
+    position: sticky !important;
+    top: 0 !important;
+    z-index: 12 !important;
+    background: var(--bg, #131314) !important;
+    flex-shrink: 0 !important;
+    min-height: 58px !important;
+    padding: 10px 14px 8px !important;
+  }
+  #orchPage.is-docked-main #orchPageTitle {
+    font-size: 18px !important;
+    font-weight: 600 !important;
+  }
+  #orchPage.is-docked-main .orch-subtitle {
+    font-size: 13px !important;
+  }
+  #orchPage.is-docked-main #orchDockedThreadsBtn,
+  #orchPage.is-docked-main #orchDockedSettingsBtn {
+    width: 42px !important;
+    height: 42px !important;
+    min-width: 42px !important;
+    min-height: 42px !important;
+    font-size: 18px !important;
+  }
+  #orchPage.is-docked-main #orchDockedNewBtn {
+    min-height: 40px !important;
+    padding: 0 16px !important;
+    font-size: 14px !important;
+  }
+  /* Comfortable mobile chat typography */
+  #orchPage.is-docked-main .orch-stream {
+    padding: 14px 16px 10px !important;
+    font-size: 16px !important;
+    line-height: 1.55 !important;
+  }
+  #orchPage.is-docked-main .orch-msg-body,
+  #orchPage.is-docked-main .fw-md {
+    font-size: 16px !important;
+    line-height: 1.55 !important;
+  }
+  #orchPage.is-docked-main .orch-floating-bar {
+    padding: 0 2px 4px !important;
+    gap: 5px !important;
+    justify-content: center !important;
+    flex-wrap: nowrap !important;
+    overflow: hidden !important;
+    touch-action: none !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    box-sizing: border-box !important;
+  }
+  #orchPage.is-docked-main .orch-floating-pill {
+    flex: 0 1 auto !important;
+    min-width: 0 !important;
+    max-width: calc(50% - 3px) !important;
+    min-height: 24px !important;
+    height: 24px !important;
+    padding: 2px 8px !important;
+    gap: 4px !important;
+    font-size: 10.5px !important;
+    line-height: 1 !important;
+    overflow: hidden !important;
+    white-space: nowrap !important;
+  }
+  #orchPage.is-docked-main .orch-floating-pill > span {
+    overflow: hidden !important;
+    text-overflow: ellipsis !important;
+    white-space: nowrap !important;
+    min-width: 0 !important;
+  }
+  #orchPage.is-docked-main .orch-side-chip,
+  .fw-side-chat-pill {
+    min-height: 26px !important;
+    padding: 3px 10px !important;
+    font-size: 11px !important;
+  }
+  /* Prompter flush down at Gemini's bottom position with plush pill scale */
+  #orchPage.is-docked-main .orch-compose {
+    flex-shrink: 0 !important;
+    padding: 4px 12px max(12px, env(safe-area-inset-bottom, 12px)) !important;
+    gap: 8px !important;
+  }
+  #orchPage.is-docked-main .orch-compose-card {
+    min-height: 62px !important;
+    padding: 12px 12px 10px 16px !important;
+    border-radius: 32px !important;
+    gap: 8px !important;
+  }
+  #orchPage.is-docked-main .orch-compose-card #orchDraft {
+    min-height: 56px !important;
+    max-height: 160px !important;
+    padding: 6px 6px !important;
+    font-size: 16px !important;
+    line-height: 1.45 !important;
+    overflow-y: auto !important;
+  }
+  #orchPage.is-docked-main .orch-pill-icon,
+  #orchPage.is-docked-main .orch-tools-pill {
+    min-width: 42px !important;
+    min-height: 42px !important;
+    font-size: 18px !important;
+  }
+  #orchPage.is-docked-main .orch-send-circle {
+    width: 44px !important;
+    height: 44px !important;
+    min-width: 44px !important;
+    min-height: 44px !important;
+    font-size: 18px !important;
+  }
+  #orchPage.is-docked-main #orchTargetBtn {
+    min-height: 38px !important;
+    padding: 0 12px !important;
+    font-size: 14px !important;
+  }
+  /* Larger, thumb-friendly default mobile element scale across tabs */
+  .panel-title,
+  .fw-head-title,
+  .fw-loop-name,
+  .section-head h2,
+  .section-head h3 {
+    font-size: 16px !important;
+  }
+  .fw-loop-desc,
+  .section-sub,
+  .setting-desc {
+    font-size: 14px !important;
+  }
+  .mini-btn,
+  .keycap-btn,
+  .fw-loop-edit-btn,
+  .fw-loop-add-btn,
+  button.btn-primary {
+    min-height: 38px !important;
+    padding: 7px 14px !important;
+    font-size: 13.5px !important;
+  }
+  .tag {
+    font-size: 12.5px !important;
+    padding: 4px 10px !important;
+  }
+}
+
+/* ── 2. UNIFIED CHAT CANVAS & NEUTRALIZED LEGACY AMBIENT GLOWS ── */
+/* Note: no !important on :root[data-theme] tokens so applyThemePaletteVars() inline styles always win */
+:root[data-theme="dark"] {
+  --bg: #131314;
+  --bg-shell: #17181a;
+  --bg-card: #1e1f20;
+  --bg-raised: #282a2c;
+  --bg-inset: #191a1c;
+  --bg-hover: #303236;
+  --line: rgba(255, 255, 255, 0.08);
+  --line-strong: rgba(255, 255, 255, 0.14);
+  --ink: #e8eaed;
+  --ink-2: #c4c7c5;
+  --ink-3: #8e918f;
+  --accent: #8ab4f8;
+  --accent-soft: rgba(138, 180, 248, 0.14);
+  --accent-line: rgba(138, 180, 248, 0.34);
+  --gem-bg: #131314;
+  --gem-surface: #1e1f20;
+  --gem-surface-2: #282a2c;
+  --gem-surface-hover: #303236;
+  --gem-line: rgba(255, 255, 255, 0.08);
+  --gem-line-strong: rgba(255, 255, 255, 0.14);
+  --gem-ink: #e8eaed;
+  --gem-ink-2: #c4c7c5;
+  --gem-ink-3: #8e918f;
+  --gem-accent: #8ab4f8;
+  --gem-accent-soft: rgba(138, 180, 248, 0.14);
+  --gem-accent-line: rgba(138, 180, 248, 0.34);
+}
+
+/* Silence old purple/magenta background haze so every tab shares Main Chat's calm canvas */
+body,
+:root[data-design-theme="glass"] body {
+  background: var(--gem-bg, #131314) !important;
+  background-image: none !important;
+  color: var(--ink, #e8eaed) !important;
+}
+body::before,
+body::after,
+.ambient-bg,
+.glass-ambient {
+  opacity: 0 !important;
+  background: none !important;
+}
+
+/* ── 3. UNIFIED CHAT SURFACE CARDS, CONTAINERS & NESTED ITEMS ── */
+.panel,
+.card,
+.fw-card,
+.fw-section-card,
+.simple-status-card,
+.simple-rocker-card,
+.guidance-strip,
+.setting-group,
+.fleet-delegate-strip,
+.machine-swipe-card,
+.fw-loops-panel,
+.fw-panel {
+  background: var(--gem-surface, #1e1f20) !important;
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.09)) !important;
+  border-radius: 24px !important;
+  box-shadow: var(--gem-shadow, 0 10px 28px rgba(0, 0, 0, 0.24)) !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+.fw-loop-card,
+.fw-loop-mini-row,
+.switch-row,
+.dfh-col,
+.inbox-item,
+.orch-sub-card,
+.fw-sched-card,
+.fw-store-row,
+.fw-service-row {
+  background: var(--gem-surface-2, #282a2c) !important;
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08)) !important;
+  border-radius: 18px !important;
+  box-shadow: none !important;
+  transition: border-color 140ms ease, background 140ms ease !important;
+}
+.fw-loop-card:hover,
+.fw-loop-mini-row:hover,
+.switch-row:hover,
+.inbox-item:hover {
+  border-color: var(--gem-accent-line, rgba(138, 180, 248, 0.32)) !important;
+  background: var(--gem-surface-hover, #303236) !important;
+}
+.fw-loop-card.is-enabled {
+  border-color: var(--gem-accent-line, rgba(138, 180, 248, 0.24)) !important;
+}
+
+/* ── 4. UNIFIED TYPOGRAPHY (Calm sans hierarchy like Main Chat) ── */
+.panel-title,
+.fw-head-title,
+.fw-loops-group-title,
+.fw-loop-name,
+.section-head h2,
+.section-head h3 {
+  font-family: inherit !important;
+  text-transform: none !important;
+  letter-spacing: -0.015em !important;
+  font-weight: 600 !important;
+  color: var(--ink, #e8eaed) !important;
+}
+.fw-loop-desc,
+.section-sub,
+.setting-desc {
+  color: var(--ink-2, #c4c7c5) !important;
+  line-height: 1.5 !important;
+}
+
+/* ── 5. UNIFIED PILLS, TAGS, BUTTONS & TOGGLES (Theme-aware) ── */
+.tag {
+  background: var(--gem-surface-2, rgba(255, 255, 255, 0.06)) !important;
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.10)) !important;
+  color: var(--gem-ink-2, var(--ink-2, #c4c7c5)) !important;
+  border-radius: 999px !important;
+  font-weight: 500 !important;
+}

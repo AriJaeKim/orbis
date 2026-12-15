@@ -255,4 +255,44 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         WEB_UI_CONTENT_TYPE_CSS,
         include_bytes!("../../../../../../web/assets/styles/unified-design-system-b.css"),
     ),
+    (
+        "styles/orch-thinking-pipeline-a.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/orch-thinking-pipeline-a.css"),
+    ),
+    (
+        "styles/orch-thinking-pipeline-b.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/orch-thinking-pipeline-b.css"),
+    ),
+    (
+        "styles/wave-abc-logo-a.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/wave-abc-logo-a.css"),
+    ),
+    (
+        "styles/wave-abc-logo-b.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/wave-abc-logo-b.css"),
+    ),
+    (
+        "styles/chat-main-design-system-a.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/chat-main-design-system-a.css"),
+    ),
+    (
+        "styles/chat-main-design-system-b.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/chat-main-design-system-b.css"),
+    ),
+    (
+        "styles/theme-surface-parity-20261211-a.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/theme-surface-parity-20261211-a.css"),
+    ),
+    (
+        "styles/theme-surface-parity-20261211-b.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/theme-surface-parity-20261211-b.css"),
+    ),
 ];
