@@ -468,7 +468,9 @@ pub(crate) fn session(
             .sessions
             .iter()
             .position(|v| {
-                v.environment == Some(environment) && equal(&v.digest, &hash).is_ok() && s.active(v, now)
+                v.environment == Some(environment)
+                    && equal(&v.digest, &hash).is_ok()
+                    && (logout || s.active(v, now))
             })
         {
             if logout {
@@ -707,6 +709,20 @@ mod tests {
         assert!(tx.state.active(&legacy, legacy.last + IDLE_SECS - 1));
         assert!(!tx.state.active(&legacy, legacy.last + IDLE_SECS));
     }
+    #[test]
+    fn logout_removes_persistent_session_even_during_clock_rollback() {
+        let (root, _) = fixture();
+        let login_at = 1_000;
+        let AuthResult::Granted(id) = login(&root, Production, "a", login_at, USER, PASS, true).unwrap() else {
+            panic!("persistent login failed");
+        };
+        // Simulate clock rollback (now < session.last) so active() is false during logout.
+        let rolled_back_at = login_at - 100;
+        assert!(!session(&root, Production, "a", rolled_back_at, Some(&id), true).unwrap().0);
+        // When the clock moves forward again, the logged-out session must stay revoked.
+        assert!(!session(&root, Production, "a", login_at + 10, Some(&id), false).unwrap().0);
+    }
+
     #[test]
     fn idle_and_absolute_expiry() {
         let (root, _) = fixture();
