@@ -22,7 +22,7 @@ def copy_tools(root):
     folder = root / "tools"
     folder.mkdir(parents=True)
     for pattern in ("checkout_imports.py", "release*.py", "ed25519.py", "gate_receipt.py",
-                    "receipt_*.py", "rust_live_doctor.py", "doctor_*.py"):
+                    "receipt_*.py", "live_lane_receipt.py", "rust_live_doctor.py", "doctor_*.py"):
         for path in TOOLS.glob(pattern):
             shutil.copyfile(path, folder / path.name)
     return folder

@@ -27,6 +27,12 @@ def build_parser(default_out, license_pubkey):
                    help='release although the remaining wiring debt did not shrink, and record why')
     p.add_argument('--allow-bootstrap-debt-baseline', action='store_true',
                    help='let this release set the wiring debt baseline when the previous release tag predates the ledger')
+    p.add_argument('--live-lane-receipt', help='nightly provider/Colab live-lane receipt; when given, the build stops '
+                   'unless it is intact, signed, on --commit and at most 36 hours old (see tools/live_lane_receipt.py)')
+    p.add_argument('--live-lane-pubkey', metavar='PATH', help='hex Ed25519 public key the receipt must be signed by '
+                   '(default: rust/assets/live_lane_key.pub when that file exists)')
+    p.add_argument('--allow-unsigned-live-lane-receipt', action='store_true',
+                   help='accept a receipt without checking a signature; refused when a public key is given or configured')
     p = sub.add_parser('verify', help='check a releases folder with the public key only')
     p.add_argument('--out', help='releases folder (default %s)' % default_out)
     p.add_argument('--profile', choices=PROFILE_ORDER, default=DEFAULT_PROFILE,

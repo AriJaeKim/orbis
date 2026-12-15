@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "release": "0.3.2",
+  "unknown_field": "future_v040_flag",
+  "stores": {
+    "toggles.json": {
+      "base": "toggles.json",
+      "forward": "toggles.forward.json",
+      "loader": "rust",
+      "forward_compat": "rejects_baselined"
+    },
+    "schedules.json": {
+      "base": "schedules.json",
+      "forward": "schedules.forward.json",
+      "loader": "rust",
+      "forward_compat": "accepts"
+    },
+    "config.json": {
+      "base": "config.json",
+      "forward": "config.forward.json",
+      "loader": "rust",
+      "forward_compat": "accepts"
+    },
+    "balance_input.json": {
+      "base": "balance_input.json",
+      "forward": "balance_input.forward.json",
+      "loader": "static",
+      "forward_compat": "accepts"
+    }
+  }
+}
