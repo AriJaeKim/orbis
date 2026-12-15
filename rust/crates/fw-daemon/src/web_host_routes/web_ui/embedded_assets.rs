@@ -6,6 +6,31 @@ use super::{WEB_UI_CONTENT_TYPE_CSS, WEB_UI_CONTENT_TYPE_JS};
 /// Every entry must remain strictly allowlisted and pass [`super::parse_safe_asset_segments`].
 pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
     (
+        "pace_goal.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/pace_goal.js"),
+    ),
+    (
+        "pinned_blocks.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/pinned_blocks.js"),
+    ),
+    (
+        "orbis_ux_fixes.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/orbis_ux_fixes.js"),
+    ),
+    (
+        "header_and_gestures_polish.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/header_and_gestures_polish.js"),
+    ),
+    (
+        "t3_visuals_and_secrets.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/t3_visuals_and_secrets.js"),
+    ),
+    (
         "tools_mic_attach.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/tools_mic_attach.js"),

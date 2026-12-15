@@ -284,6 +284,9 @@ class FeatureCatalogTests(unittest.TestCase):
         self.assertFalse(reality.web_requests(load + 'label(V1_ROUTES.postRagRebuild);'))
         self.assertFalse(reality.web_requests(load + 'fetch(V1_ROUTES.unknown);'))
         self.assertEqual(reality.web_requests(load + call), {"/v1/rag/rebuild"})
+        item = 'fetch(V1_ROUTES.postSecretsIdSubmit.replace("{id}", encodeURIComponent(reqId)), init);'
+        self.assertEqual(reality.web_requests(load + item), {"/v1/secrets/"})
+        self.assertFalse(reality.web_requests(load + item.replace("fetch", "label")))
 
     def test_composed_web_request_needs_a_consumed_suffix(self):
         client = '''async function request(method, suffix = "") {

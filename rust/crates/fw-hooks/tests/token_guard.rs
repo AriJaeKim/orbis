@@ -73,6 +73,104 @@ fn reply(id: &str, read: u64) -> Value {
     }})
 }
 
+fn codex_reply(id: &str, read: u64) -> Value {
+    json!({"type":"token_usage_record","payload":{
+        "thread_id":"current","response_id":id,"model":"model",
+        "usage":{"input_tokens":LARGE_PROMPT_TOKENS,"cached_input_tokens":read},
+        "thread_token_usage":{"input_tokens":LARGE_PROMPT_TOKENS,"cached_input_tokens":0}
+    }})
+}
+
+#[test]
+fn codex_and_claude_warn_on_the_same_distinct_replies_and_clear_on_recovery() {
+    let session = Session::new("providers");
+    let check =
+        |rows: &[Value]| session.invoke(rows, json!({"hook_event_name":"UserPromptSubmit"}));
+    for cached in [0, LARGE_PROMPT_TOKENS] {
+        let prior = codex_reply("a", cached);
+        let last = codex_reply("b", 0);
+        let expected = check(&[reply("a", cached), reply("b", 0)]);
+        assert_ne!(expected, json!({}));
+        assert_eq!(
+            check(&[prior.clone(), last.clone(), prior, last.clone()]),
+            expected
+        );
+        assert_eq!(check(&[last.clone(), last.clone()]), json!({}));
+        let mut recovery = codex_reply("c", LARGE_PROMPT_TOKENS);
+        recovery["payload"]["session_id"] = json!("current");
+        assert_eq!(
+            check(&[codex_reply("a", cached), last, recovery]),
+            json!({})
+        );
+    }
+}
+
+#[test]
+fn codex_legacy_echoes_neither_create_nor_revive_advisories() {
+    let session = Session::new("codex-echo");
+    let check =
+        |rows: &[Value]| session.invoke(rows, json!({"hook_event_name":"UserPromptSubmit"}));
+    let snapshot = |cached| {
+        json!({"type":"event_msg","payload":{"type":"token_count",
+        "info":{"last_token_usage":{"input_tokens":LARGE_PROMPT_TOKENS,"cached_input_tokens":cached}}}})
+    };
+    let mut rows = vec![codex_reply("a", 0), snapshot(0), snapshot(0)];
+    assert_eq!(check(&rows), json!({}));
+    rows.extend([codex_reply("b", 0), snapshot(0)]);
+    assert_ne!(check(&rows), json!({}));
+    rows.push(snapshot(LARGE_PROMPT_TOKENS));
+    assert_eq!(check(&rows), json!({}));
+}
+
+#[test]
+fn codex_requires_verified_session_model_counts_and_uncompacted_bounded_history() {
+    let session = Session::new("codex-history");
+    let check =
+        |rows: &[Value]| session.invoke(rows, json!({"hook_event_name":"UserPromptSubmit"}));
+    let first = codex_reply("a", 0);
+    let last = codex_reply("b", 0);
+    for field in ["response_id", "thread_id", "model", "usage"] {
+        let mut invalid = last.clone();
+        invalid["payload"][field] = Value::Null;
+        assert_eq!(check(&[first.clone(), invalid]), json!({}));
+    }
+    for field in ["session_id", "thread_id", "model"] {
+        let mut different = last.clone();
+        different["payload"][field] = json!("other");
+        assert_eq!(check(&[first.clone(), different]), json!({}));
+    }
+    let mut unknown = codex_reply("unknown", 0);
+    unknown["payload"]["usage"]
+        .as_object_mut()
+        .unwrap()
+        .remove("cached_input_tokens");
+    for boundary in [
+        unknown,
+        json!({"type":"compacted","payload":{}}),
+        json!({"type":"event_msg","payload":{"type":"context_compacted"}}),
+        json!({"type":"session_meta","payload":{"id":"current"}}),
+        json!({"type":"response_item","padding":"x".repeat(TAIL_BYTES as usize)}),
+    ] {
+        assert_eq!(check(&[first.clone(), boundary, last.clone()]), json!({}));
+    }
+    assert_eq!(check(&[reply("a", 0), last.clone()]), json!({}));
+    let mut rows = vec![first.clone()];
+    const HISTORY_ROWS: usize = 128;
+    rows.extend(vec![json!({"type":"response_item"}); HISTORY_ROWS - 1]);
+    rows.push(last.clone());
+    assert_eq!(check(&rows), json!({}));
+    let body = format!("{first}\n{last}\n");
+    let event = json!({"hook_event_name":"UserPromptSubmit"});
+    assert_ne!(
+        session.invoke_jsonl(&format!("{body}{{"), event.clone()),
+        json!({})
+    );
+    assert_eq!(
+        session.invoke_jsonl(&format!("{body}{{\n"), event),
+        json!({})
+    );
+}
+
 #[test]
 fn measured_misses_and_possible_invalidation_are_advisory_even_when_strict() {
     let session = Session::new("misses");
@@ -225,4 +323,35 @@ fn redundant_reads_require_a_successful_unbounded_read_without_a_later_edit() {
         different["message"]["content"][0]["input"][field] = value;
         assert_eq!(check(&[different, result.clone()]), first);
     }
+}
+
+#[test]
+fn codex_null_session_id_untyped_rows_and_streamed_chunks_do_not_suppress_warnings() {
+    let session = Session::new("codex-review-fixes");
+    let event = json!({"hook_event_name":"UserPromptSubmit"});
+    let check = |rows: &[Value]| session.invoke(rows, event.clone());
+
+    let mut null_a = codex_reply("r1", 0);
+    let mut null_b = codex_reply("r2", 0);
+    null_a["payload"]["session_id"] = Value::Null;
+    null_b["payload"]["session_id"] = Value::Null;
+    let warn = check(&[null_a, null_b]);
+    assert!(warn["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .is_some_and(|s| s.contains("zero cache reads")));
+
+    let untyped = json!({"note": "metadata-without-type"});
+    assert_eq!(
+        check(&[untyped, codex_reply("u1", 0), codex_reply("u2", 0)]),
+        warn
+    );
+
+    let mut partial = reply("stream-1", 0);
+    partial["message"]["usage"]["input_tokens"] = json!(10);
+    let final_chunk = reply("stream-1", 0);
+    let second = reply("stream-2", 0);
+    let claude_warn = check(&[partial, final_chunk, second]);
+    assert!(claude_warn["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .is_some_and(|s| s.contains("zero cache reads")));
 }

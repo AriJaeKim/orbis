@@ -37,6 +37,11 @@ mod bodies;
 mod connection;
 mod head;
 mod hook_timer_routes;
+mod interaction_routes;
+mod live_rag_routes;
+mod prompt_routes;
+mod web_delivery;
+mod workspace_routes;
 mod list_queries;
 mod method_policy;
 mod misc_routes;
@@ -413,46 +418,8 @@ fn respond_preflighted(
         };
         return json_response(200, &result);
     }
-    if res == Resource::WebUiIndex {
-        return respond_web_ui_index_with_token(
-            head.query,
-            web_host,
-            token,
-            head.accept_encoding.as_deref(),
-            head.if_none_match,
-            head.secure_cookie,
-        );
-    }
-    if res == Resource::WebUiSpaFallback {
-        return respond_web_ui_spa_fallback_with_token(
-            web_host,
-            token,
-            head.accept_encoding.as_deref(),
-            head.if_none_match,
-            head.secure_cookie,
-        );
-    }
-    if let Resource::WebUiAsset(asset_rel) = res {
-        return respond_web_ui_asset_conditional(
-            asset_rel,
-            head.query,
-            web_host,
-            head.accept_encoding.as_deref(),
-            head.if_none_match,
-            head.if_modified_since,
-        );
-    }
-    if res == Resource::ApkDownload {
-        return respond_apk_download(head.query, web_host);
-    }
-    if let Resource::ApkDownloadNamed(filename) = res {
-        return respond_apk_download_for_filename(Some(filename), head.query, web_host);
-    }
-    if res == Resource::ApkManifest {
-        return respond_apk_manifest(head.query, web_host);
-    }
-    if res == Resource::Healthz {
-        return respond_healthz(head.query, environment);
+    if let Some(response) = web_delivery::respond(res, head, web_host, token, environment) {
+        return response;
     }
     let mut pacing_status;
     let pacing_snapshot;
@@ -485,53 +452,11 @@ fn respond_preflighted(
     } else {
         snap
     };
-    if res == Resource::WebPrompt {
-        let mut web_with_threads = web_host.zip(sessions).map(|(config, sessions)| {
-            config
-                .clone()
-                .with_prompt_threads(sessions.thread_store())
-                .with_prompt_wake_inbox(sessions.wake_inbox())
-        });
-        if token.is_some_and(|t| t.authorizes(head.authorization))
-            && let (Some(config), Some(store)) = (web_host, custom_providers)
-        {
-            web_with_threads.get_or_insert_with(|| config.clone()).harness_dir =
-                Some(store.state_dir().to_owned());
-        }
-        if let Some(config) = web_host {
-            web_with_threads
-                .get_or_insert_with(|| config.clone())
-                .core_dir = rw
-                .map(|r| r.daemon_dir.clone())
-                .or_else(|| live_services.and_then(|s| s.daemon_dir.clone()))
-                .or_else(|| config.core_dir.clone());
-        }
-        return respond_api_prompt_with_all_stores(
-            head.query,
-            head.body,
-            snap,
-            web_with_threads.as_ref().or(web_host),
-            auto_policy,
-            provider_eval,
-            ad_hoc,
-            feature_requests,
-            now,
-        );
-    }
-    if let Resource::ThreadInterrupt(id) = res {
-        if validate_id(id).is_err() {
-            return error(400, "invalid_id");
-        }
-        if head.query.is_some_and(|q| !q.is_empty()) {
-            return error(400, "unknown_query_parameter");
-        }
-        if let Err(response) = require_empty_run_body(head.body) {
-            return response;
-        }
-        return match web_host {
-            Some(config) => config.interrupt_thread_prompt(id),
-            None => error(503, "prompt_executor_unavailable"),
-        };
+    if let Some(response) = prompt_routes::respond(
+        res, head, snap, web_host, sessions, token, custom_providers, rw, live_services,
+        auto_policy, provider_eval, ad_hoc, feature_requests, now,
+    ) {
+        return response;
     }
     let effective_daemon_dir = rw
         .map(|r| r.daemon_dir.as_path())
@@ -574,76 +499,10 @@ fn respond_preflighted(
     if let Some(action) = res.local_llm_action() {
         return respond_local_llm(action, head, web_host, live_services, token);
     }
-    if matches!(res, Resource::Attachments | Resource::Transcribe) {
-        return crate::attachments_routes::respond(
-            res == Resource::Transcribe,
-            head.query,
-            head.body,
-            web_host,
-            now,
-        );
-    }
-    if res == Resource::Devices {
-        return crate::device_routes::respond_list(head.query);
-    }
-    if let Resource::DeviceScreenshot(id) = res {
-        return crate::device_routes::respond_screenshot(
-            id,
-            head.query,
-            head.body,
-            web_host,
-            effective_daemon_dir,
-            now,
-        );
-    }
-    if let Resource::DeviceAction(id) = res {
-        return crate::device_routes::respond_action(id, head.query, head.body);
-    }
-    if res == Resource::PreviewHtmlValidate {
-        return crate::preview_routes::respond_html_validate(head.query, head.body);
-    }
-    if matches!(
-        res,
-        Resource::PreviewStatus | Resource::PreviewOpen | Resource::PreviewScreenshot
+    if let Some(response) = interaction_routes::respond(
+        res, head, web_host, effective_daemon_dir, preview_sessions, clarify_backend, now,
     ) {
-        let ephemeral;
-        let store = match preview_sessions {
-            Some(store) => store,
-            None => {
-                ephemeral = PreviewSessionStore::new();
-                &ephemeral
-            }
-        };
-        return match res {
-            Resource::PreviewStatus => crate::preview_routes::respond_status(head.query, store),
-            Resource::PreviewOpen => {
-                crate::preview_routes::respond_open(head.query, head.body, store, now)
-            }
-            Resource::PreviewScreenshot => crate::preview_routes::respond_screenshot(
-                head.query,
-                head.body,
-                store,
-                web_host,
-                effective_daemon_dir,
-                now,
-            ),
-            _ => unreachable!(),
-        };
-    }
-    if res == Resource::Clarify {
-        return crate::clarify::respond(head, clarify_backend.map(|b| b.as_ref()));
-    }
-    if res == Resource::PromptHistory {
-        return respond_prompt_history(head.query, web_host);
-    }
-    if res == Resource::PromptTrace {
-        return respond_prompt_trace(head.query, web_host);
-    }
-    if res == Resource::PromptSteer {
-        return respond_prompt_steer(head.method, head.query, head.body, web_host, now);
-    }
-    if res == Resource::ThreadOutput {
-        return respond_thread_output(head.query, web_host, sessions);
+        return response;
     }
     if matches!(res, Resource::Verify | Resource::DelegateLogs(_)) {
         return respond_verification(res, head, sessions, worktrees, token);
@@ -916,132 +775,17 @@ fn respond_preflighted(
     if res == Resource::UpdaterRestore {
         return respond_updater(UpdaterRoute::Restore, head, repo_updater, schedules, now);
     }
-    if matches!(res, Resource::Projects | Resource::Project(_) | Resource::ProjectRules(_)) {
-        return projects::respond(
-            res, head, design_docs, sessions, workspace_roots,
-            rag_policy.map(RagPolicyStore::state_dir), now,
-        );
-    }
-    if let Resource::ProjectDesignDoc(project_id) = res {
-        return respond_design_doc(head, project_id, design_docs, now);
-    }
-    if res == Resource::MemoryFiles {
-        let store = design_docs
-            .and_then(|d| d.root().parent())
-            .or_else(|| rag_policy.map(RagPolicyStore::state_dir))
-            .map(MemoryFileStore::new);
-        return respond_memory_list(head, store.as_ref());
-    }
-    if let Resource::MemoryFile(slot_key) = res {
-        let store = design_docs
-            .and_then(|d| d.root().parent())
-            .or_else(|| rag_policy.map(RagPolicyStore::state_dir))
-            .map(MemoryFileStore::new);
-        return respond_memory_slot(head, slot_key, store.as_ref(), now);
-    }
-    if res == Resource::FileSession {
-        return match token {
-            Some(t) => json_response(200, &json!({"bearer":file_session(t)})),
-            None => error(401, "unauthorized"),
-        };
-    }
     let policy_dir = rag_policy.map(RagPolicyStore::state_dir);
-    if matches!(res, Resource::FilePolicy | Resource::FileCheck) {
-        return crate::file_policy::respond(head, policy_dir, res == Resource::FileCheck);
+    if let Some(response) = workspace_routes::respond(
+        res, head, design_docs, sessions, workspace_roots, policy_dir, token, now,
+    ) {
+        return response;
     }
-    if res == Resource::WorkspaceTree {
-        return crate::workspace_routes::respond_tree(head, workspace_roots, policy_dir);
-    }
-    if res == Resource::WorkspaceFile {
-        return crate::workspace_routes::respond_file(head, workspace_roots, policy_dir);
-    }
-    if res == Resource::WorkspaceGit {
-        return crate::workspace_routes::respond_git(head, workspace_roots, policy_dir);
-    }
-    if res == Resource::Live {
-        let effective_skill_dir = rw
-            .map(|r| r.skill_dir.as_path())
-            .or_else(|| live_services.and_then(|s| s.skill_dir.as_deref()));
-        return crate::live_routes::respond_live(
-            head,
-            snap,
-            toggles,
-            live_services,
-            effective_daemon_dir.or_else(|| custom_providers.map(CustomProviderStore::state_dir)),
-            effective_skill_dir,
-            coach_lessons_path,
-            schedules,
-            now,
-        );
-    }
-    if res == Resource::FleetPeers {
-        return crate::live_routes::respond_fleet_peers(head, toggles, live_services);
-    }
-    if matches!(res, Resource::ProvidersTest | Resource::ProvidersScript) {
-        let effective_skill_dir = rw
-            .map(|r| r.skill_dir.as_path())
-            .or_else(|| live_services.and_then(|s| s.skill_dir.as_deref()));
-        return if res == Resource::ProvidersTest {
-            crate::live_routes::respond_provider_test(head, live_services, effective_skill_dir, t3_quota)
-        } else {
-            crate::live_routes::respond_provider_script(
-                head,
-                live_services,
-                effective_skill_dir,
-                t3_quota,
-                now,
-            )
-        };
-    }
-    if res == Resource::RagSync {
-        return crate::rag_indexer::respond(head, live_services, rag_policy);
-    }
-    if res == Resource::RagSyncConfig {
-        return crate::rag_indexer::respond_config(head, live_services);
-    }
-    if res == Resource::RagRebuild {
-        return crate::rag_rebuild::respond(head, live_services);
-    }
-    if res == Resource::RagCollections {
-        return crate::rag_collections::respond(
-            head,
-            live_services.and_then(|s| s.fw_dir.as_deref()),
-            rag_policy,
-        );
-    }
-    if res == Resource::RagContents {
-        return crate::live_routes::respond_rag_contents(head, live_services, policy_dir);
-    }
-    if res == Resource::RagProbe {
-        return crate::live_routes::respond_rag_probe(head, live_services, policy_dir);
-    }
-    if res == Resource::RagThreadsSearch {
-        return crate::thread_rag::respond_thread_rag_search(head, sessions);
-    }
-    if res == Resource::ExportConfigsMd {
-        return crate::export_import_routes::respond_export_configs_md(
-            head,
-            toggles,
-            live_services,
-            now,
-        );
-    }
-    if res == Resource::ExportInfo {
-        return crate::export_import_routes::respond_export_info(head, snap, live_services, now);
-    }
-    if res == Resource::ImportService {
-        return crate::export_import_routes::respond_import_service(head, live_services, now);
-    }
-    if res == Resource::DiagnosticsExport {
-        let effective_skill_dir = rw
-            .map(|r| r.skill_dir.as_path())
-            .or_else(|| live_services.and_then(|s| s.skill_dir.as_deref()));
-        return crate::export_import_routes::respond_diagnostics_export(
-            head,
-            snap,
-            effective_skill_dir,
-            now,
-        );
+    if let Some(response) = live_rag_routes::respond(
+        res, head, snap, rw, sessions, toggles, live_services, effective_daemon_dir,
+        custom_providers, coach_lessons_path, schedules, t3_quota, rag_policy, policy_dir, now,
+    ) {
+        return response;
     }
     if matches!(res, Resource::DelegationBalance | Resource::DelegationBalancePolicy) {
         return crate::workload_balancer::respond(

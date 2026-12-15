@@ -51,20 +51,29 @@ test("BL-0015 wave 3 stylesheets (ui-polish-pass2 deferred: its removal makes th
   }
 });
 
-test("Wave 4 keeps the original IDs, synchronous scripts and embedded dashboard assets", () => {
+test("Waves 4 and 5 keep the original IDs, synchronous scripts and embedded dashboard assets", () => {
   const assets = [
-    ["fwToolsMicAttach20261210Script", "tools_mic_attach.js"],
-    ["fwEightItemPolish20261210Script", "eight_item_polish.js"],
-    ["", "collapsible_bottom_nav.js"],
+    ["paceGoalScript", "pace_goal.js"],
+    ["fwPinnedBlocksScript", "pinned_blocks.js"],
     ["fwClarifyFlowScript", "clarify_flow.js"],
+    ["fwOrbisUxFixesScript", "orbis_ux_fixes.js"],
+    ["", "collapsible_bottom_nav.js"],
     ["fwPass4PhonePolishCss", "styles/pass4-phone-polish.css"],
+    ["fwToolsMicAttach20261210Script", "tools_mic_attach.js"],
+    ["fwHeaderAndGesturesPolish20261210Script", "header_and_gestures_polish.js"],
+    ["fwEightItemPolish20261210Script", "eight_item_polish.js"],
+    ["fwT3VisualsAndSecretsScript", "t3_visuals_and_secrets.js"],
   ];
+  let previous = -1;
   for (const [id, file] of assets) {
     const attr = id ? ` id="${id}"` : "";
     const tag = file.endsWith(".css")
       ? `<link${attr} rel="stylesheet" href="assets/${file}">`
       : `<script${attr} src="assets/${file}"></script>`;
     assert.equal(html.split(tag).length, 2, tag);
+    assert.ok(html.indexOf(tag) > previous, tag);
+    previous = html.indexOf(tag);
+    if (id) assert.equal(html.split(attr).length, 2, id);
     assert.ok(embeddedAssetsRs.includes(`"${file}"`), file);
     const body = readFileSync(join(ROOT, "web", "assets", file), "utf8");
     assert.ok(body.trim() && body.trimEnd().split(/\r?\n/).length <= 400, file);

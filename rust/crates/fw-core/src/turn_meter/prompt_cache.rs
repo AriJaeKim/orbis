@@ -12,7 +12,7 @@ pub enum CacheIssue {
 }
 
 /// Counts for one model response. Input includes cache reads and writes.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PromptUsage {
     pub input_tokens: u64,
     pub cached_tokens: u64,

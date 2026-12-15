@@ -573,6 +573,10 @@ impl PromptTurn<'_> {
     }
 }
 
+mod prompt_thread_admission;
+mod prompt_context;
+mod prompt_recording;
+mod prompt_dispatch;
 mod prompt_request_validation;
 mod prompt_provider_selection;
 mod prompt_preparation;
@@ -620,118 +624,20 @@ fn respond_api_prompt_inner<'a>(
         },
         None => None,
     };
-    // Only the private scheduler supplies an explicit pin or pre-admitted compute target.
-    let orchestrator = config.is_some_and(|cfg| cfg.scheduled_turn && cfg.schedule_orchestrator);
-    let scheduled_target = config.is_some_and(|cfg| cfg.scheduled_turn) && req.provider.is_some();
-    let pinned = scheduled_target && config.is_some_and(|cfg| cfg.scheduled_compute.is_none());
-    let log_in_thread = req.log_in_thread && !req.record_in_thread && recovery.is_none();
-    let recording = if req.record_in_thread {
-        let Some(id) = thread_id.as_deref() else {
-            return error(400, "missing_thread_id");
-        };
-        let Some(store) = config.and_then(|cfg| cfg.prompt_threads.as_deref()) else {
-            return error(503, "threads_unavailable");
-        };
-        let Ok(threads) = store.lock() else {
-            return error(503, "threads_unavailable");
-        };
-        let thread = match threads.get_thread(id) {
-            Ok(thread) => thread,
-            Err(StoreError::NotFound(_)) => return error(404, "thread_not_found"),
-            Err(StoreError::InvalidInput(_)) => return error(400, "invalid_thread_id"),
-            Err(_) => return error(500, "thread_read_failed"),
-        };
-        if thread.archived {
-            return error(409, "thread_archived");
-        }
-        if let Some(recovery) = recovery
-            && !recovery.matches_thread(&thread)
-        {
-            return error(409, "recovery_superseded");
-        }
-        req.history = Some(recent_thread_history(&thread));
-        // Project feeds carry a role and a placeholder model. Use the selected
-        // project target, subject to the normal prompt validation below.
-        let reads_thread_route = thread.role.as_deref() != Some(crate::threads::PROJECT_FEED_ROLE);
-        if reads_thread_route && !scheduled_target {
-            req.provider = Some(thread.provider);
-            req.model = Some(thread.model);
-        }
-        if pinned {
-            let Ok(provider) = crate::threads::project_assignment::canonical(req.provider.as_deref().unwrap_or_default()) else {
-                return error(503, "scheduled_thread_provider_unavailable");
-            };
-            // Interactive Bonsai requests with a Qwen model try Qwen first. A pin cannot switch endpoints.
-            if provider == "bonsai" && is_qwen_model(req.model.as_deref()) {
-                return error(503, "scheduled_thread_provider_unavailable");
-            }
-            req.provider = Some(provider);
-        }
-        if (pinned || (reads_thread_route && !scheduled_target))
-            && config.is_some_and(|cfg| cfg.scheduled_turn)
-            && req.provider.as_deref().is_some_and(|provider| {
-                if (pinned || orchestrator) && provider != "auto" {
-                    schedule_runner::admission::admit_pin(snap, provider, req.model.as_deref(),
-                        Default::default(), orchestrator, is_local_provider(provider).then(crate::host::sample_memory).flatten(), now).is_err()
-                } else {
-                    !schedule_runner::admission::project_available(snap, provider, orchestrator, now)
-                }
-            })
-        {
-            return error(503, "scheduled_thread_provider_unavailable");
-        }
-        req.resolved_model = None;
-        req.project = thread.project_id;
-        normalize_request_project(&mut req.project);
-        Some((store, id))
-    } else {
-        None
+    let admission = match prompt_thread_admission::admit_thread(
+        &mut req, thread_id.as_deref(), snap, services, recovery,
+    ) {
+        Ok(admission) => admission,
+        Err(response) => return response,
     };
-    let assignment = if let Some(store) = config.and_then(|cfg| cfg.prompt_threads.as_deref()) {
-        let Ok(threads) = store.lock() else { return error(503, "threads_unavailable") };
-        match threads.project_assignment(req.project.as_deref()) {
-            Ok(ids) => ids,
-            Err(code) => return error(503, code),
-        }
-    } else { None };
-    let raw_prompt = req.prompt.clone();
-    let mut evidence = false;
-    if let Some(id) = req.core_id.as_deref() {
-        match crate::cores::apply(
-            config.and_then(|c| c.core_dir.as_deref()),
-            id,
-            &mut req.prompt,
-            &mut req.provider,
-            &mut req.model,
-            true,
-        ) {
-            Ok(required) => evidence = required,
-            Err(code) => return error(400, code),
-        }
-        req.resolved_model = None;
-    }
-    let mut core = crate::frozen_context::Core::default();
-    let original_len = req.prompt.len();
-    if let Some(turn) = config.and_then(|cfg| cfg.scheduled_compute.as_deref()) {
-        if turn.project != req.project {
-            return error(409, "schedule_project_changed");
-        }
-        req.prompt.clone_from(&turn.prompt);
-    } else if let Some(store) = config.and_then(|cfg| cfg.frozen_context.as_ref()) {
-        core = match crate::frozen_context::Core::load(Some(store), req.project.as_deref()) {
-            Ok(core) => core,
-            Err(code) => return error(413, code),
-        };
-        core.classify(&mut req.prompt);
-    } else if let Some(exec) = config.and_then(|cfg| cfg.prompt_executor.as_deref()) {
-        exec.append_project_rules(req.project.as_deref(), &mut req.prompt);
-    }
-    if req.prompt.len() > MAX_PROMPT_BODY_BYTES {
-        return error(413, "payload_too_large");
-    }
-    let history_messages = match validate_and_extract_prompt_history(req.history.take()) {
-        Ok(msgs) => msgs,
-        Err((status, code)) => return error(status, code),
+    let prompt_thread_admission::ThreadAdmission {
+        recording, ref assignment, orchestrator, scheduled_target, ..
+    } = admission;
+    let prompt_context::PromptContext {
+        raw_prompt, evidence, core, original_len, history_messages,
+    } = match prompt_context::apply_context(&mut req, config) {
+        Ok(context) => context,
+        Err(response) => return response,
     };
 
     let toggles = config
@@ -741,7 +647,7 @@ fn respond_api_prompt_inner<'a>(
     let toggle_unavailable = toggles.is_err();
     let toggle_state = toggles.ok().flatten();
 
-    if let Some(ids) = &assignment {
+    if let Some(ids) = assignment {
         let provider = match crate::threads::project_assignment::select(ids, req.provider.as_deref(), |id| {
             !toggle_unavailable
                 && (orchestrator || !endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), id))
@@ -863,122 +769,31 @@ fn respond_api_prompt_inner<'a>(
         Err(response) => return response,
     };
 
-    let mut generation = String::new();
-    let user_message = match recording {
-        Some((store, id)) => {
-            let Ok(store) = store.lock() else {
-                return error(503, "threads_unavailable");
-            };
-            let Ok(thread) = store.get_thread(id) else {
-                return error(500, "thread_read_failed");
-            };
-            if let Some(recovery) = recovery
-                && (!recovery.matches_thread(&thread) || !store.allows_limit_recovery(id, now.timestamp_millis()))
-            {
-                return error(409, "recovery_superseded");
-            }
-            match crate::harness_api::recorded_history(&store, &thread, &resolved, core.len(), &mut generation) {
-                Ok(Some(history)) => resolved.history = history,
-                Ok(None) => {}
-                Err(response) => return response,
-            }
-            let Ok(message) = append_thread_prompt_message(&store, id, "user", &raw_prompt, now) else {
-                return error(500, "thread_user_message_save_failed");
-            };
-            drop(store);
-            let active = turn.active.as_ref().expect("recording requires an active thread prompt");
-            match active.record_run(message.id.clone(), now) {
-                Ok(true) => Some(message),
-                Ok(false) => return error(409, "prompt_interrupted"),
-                Err(_) => return error(500, "thread_run_save_failed"),
-            }
-        }
-        None => {
-            // Only a request that passed validation and owns the thread's
-            // prompt slot reaches here, so rejected sends never touch the thread.
-            if log_in_thread {
-                turn.log = passive_thread_log::PassiveThreadLog::begin(
-                    thread_id.as_deref(), &raw_prompt, config, now,
-                );
-            }
-            None
-        }
+    let user_message = match prompt_recording::record_prompt(
+        &admission, thread_id.as_deref(), &raw_prompt, &mut resolved, core,
+        harness.is_some(), config, now, recovery, turn,
+    ) {
+        Ok(message) => message,
+        Err(response) => return response,
     };
-    core.attach(&mut resolved, thread_id.as_deref(), generation, harness.is_some());
-    if recovery.is_none() && user_message.is_some()
-        && let Some((id, held)) = thread_id.as_ref().zip(config.and_then(|cfg| cfg.held_prompts.as_ref()))
-        && let Ok(mut held) = held.lock()
-    {
-        held.remove(id);
-    }
-    let trace_store = config.map(|cfg| cfg.prompt_trace_store.as_ref());
-    let started = Instant::now();
-    turn.dispatched = true;
-    let (exec_result, exec_attempts): (
-        Result<PromptExecutionOutput, PromptError>,
-        Vec<PromptAttemptRecord>,
-    ) = if let Some(ref policy) = auto_route_policy {
-        let fallback_ctx = AutoFallbackContext {
-            status: snap.status.clone(),
-            providers: snap.providers.clone(),
-            policy: policy.clone(),
-            cloud_risk,
-            has_image,
-            local_auto_fallback,
-            requested_model,
-            task_rule: configured_rule,
-            toggles: toggle_state,
-            now,
-        };
-        match execute_auto_with_fallback(executor, &resolved, trace_store, &fallback_ctx) {
-            Ok(success) => (Ok(success.output), success.attempts),
-            Err(failure) => {
-                if failure.no_eligible_cloud_after_loopback && !thread_prompt_interrupted() {
-                    return error(503, "no_eligible_provider");
-                }
-                (Err(failure.error), Vec::new())
-            }
-        }
-    } else if thread_prompt_interrupted() {
-        (Err(PromptError::InvalidInput("prompt_interrupted".into())), Vec::new())
-    } else if let Some((local, fallback)) = config.and_then(|cfg| cfg.scheduled_compute.as_ref())
-        .and_then(|turn| turn.loopback.as_ref())
-    {
-        // Retry within this recorded turn, keeping the same project, history, steers and rules.
-        let result = local.execute_via_loopback_with_policy(&resolved, None, None);
-        let retry = match &result {
-            Ok(out) => out.reply.trim().is_empty(),
-            Err(PromptError::InvalidInput(_) | PromptError::ForbiddenModel(_)) => false,
-            Err(_) => true,
-        };
-        if retry && !thread_prompt_interrupted() && let Some(route) = fallback {
-            let name = route.provider.as_str();
-            if !crate::managed::allows(managed.as_ref(), name) || toggle_unavailable || !orchestrator && endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), name)
-                || assignment.as_ref().is_some_and(|ids| !crate::threads::project_assignment::permits(ids, name))
-            {
-                (Err(PromptError::Unavailable("project_provider_unavailable".into())), Vec::new())
-            } else {
-                resolved.provider = name.into();
-                resolved.model = Some(route.model.clone());
-                resolved.effort = Some(route.effort.as_str().into());
-                (executor.execute_with_trace(&resolved, trace_store), Vec::new())
-            }
-        } else if result.as_ref().is_ok_and(|out| out.reply.trim().is_empty()) {
-            (Err(PromptError::Backend(CLI_EMPTY_OUTPUT.into())), Vec::new())
-        } else {
-            (result, Vec::new())
-        }
-    } else {
-        (executor.execute_with_trace(&resolved, trace_store), Vec::new())
+    let dispatch = prompt_dispatch::Dispatch {
+        executor, snap, managed: managed.as_ref(), assignment: assignment.as_deref(),
+        toggle_state, toggle_unavailable, orchestrator, has_image, local_auto_fallback,
+        requested_model, cloud_risk, configured_rule,
     };
-
+    let outcome = match prompt_dispatch::dispatch(
+        dispatch, &mut resolved, auto_route_policy.as_ref(), services, turn,
+    ) {
+        Ok(outcome) => outcome,
+        Err(response) => return response,
+    };
     let execution = PromptExecution {
-        result: exec_result,
-        attempts: exec_attempts,
+        result: outcome.result,
+        attempts: outcome.attempts,
         resolved,
         augmentation,
         auto_route_policy,
-        started,
+        started: outcome.started,
         evidence,
         has_image,
         user_message,

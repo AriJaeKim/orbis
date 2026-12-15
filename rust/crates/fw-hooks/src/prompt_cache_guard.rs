@@ -5,7 +5,7 @@ use crate::guards::{
     advisory, envelope, in_workspace, normalized_tail, tool_path, windows_prefix, Checked, ALLOW,
 };
 use crate::token_guard::History;
-use fw_core::turn_meter::prompt_cache::{CacheIssue, PromptUsage, LARGE_PROMPT_TOKENS};
+use fw_core::turn_meter::prompt_cache::{CacheIssue, LARGE_PROMPT_TOKENS};
 use serde_json::Value;
 
 pub const MODULE_NAME: &str = "prompt_cache_guard";
@@ -27,39 +27,6 @@ const EDIT_HINT: &str = "Editing prompt rules mid-session can invalidate the cac
 const IDLE_HINT: &str = "Prompt cache may be cold after this idle gap. Compact the large context before continuing and keep the prompt prefix stable.";
 const MISSES_HINT: &str = "Two consecutive large prompts had zero cache reads. Check for changing instructions or a changing prompt prefix.";
 const INVALIDATION_HINT: &str = "Cache reads dropped from a large prefix to zero. Check for an expired or invalidated prompt prefix.";
-
-fn usage(message: &Value) -> Option<PromptUsage> {
-    let counts = &message["usage"];
-    let cached_tokens = counts["cache_read_input_tokens"].as_u64()?;
-    let input_tokens = counts["input_tokens"]
-        .as_u64()?
-        .checked_add(counts["cache_creation_input_tokens"].as_u64()?)?
-        .checked_add(cached_tokens)?;
-    Some(PromptUsage {
-        input_tokens,
-        cached_tokens,
-    })
-}
-
-fn observed_issue(event: &Value) -> Option<CacheIssue> {
-    let history = History::load(event)?;
-    let mut replies = history.rows().filter(|row| row["type"] == "assistant");
-    let last = replies.next()?;
-    let latest = &last["message"];
-    let id = latest["id"].as_str().filter(|id| !id.is_empty())?;
-    let model = latest["model"].as_str().filter(|s| !s.is_empty())?;
-    for row in replies {
-        let previous = &row["message"];
-        if previous["model"] != model {
-            return None;
-        }
-        // A single streamed response can produce several transcript rows.
-        if previous["id"].as_str().filter(|s| !s.is_empty())? != id {
-            return usage(latest)?.issue_after(usage(previous)?);
-        }
-    }
-    None
-}
 
 fn strip_drive_prefix(path: &str) -> &str {
     match path.as_bytes() {
@@ -196,10 +163,12 @@ pub(crate) fn evaluate(event: &Value, strict: bool) -> Checked<String> {
         return Ok(envelope(MODULE_NAME, "deny", "prefix_edit", EDIT_HINT));
     }
     let hint = if name == "UserPromptSubmit" {
-        observed_issue(event).map(|issue| match issue {
-            CacheIssue::RepeatedMiss => MISSES_HINT,
-            CacheIssue::PossibleInvalidation => INVALIDATION_HINT,
-        })
+        History::load(event)
+            .and_then(|history| history.cache_issue())
+            .map(|issue| match issue {
+                CacheIssue::RepeatedMiss => MISSES_HINT,
+                CacheIssue::PossibleInvalidation => INVALIDATION_HINT,
+            })
     } else {
         edit.then_some(EDIT_HINT)
     };

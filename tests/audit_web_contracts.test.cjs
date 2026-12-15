@@ -13,6 +13,11 @@ const httpRs = [
   rust("http/resource_lookup.rs"),
   rust("http/method_policy.rs"),
   rust("http/route_pipeline.rs"),
+  rust("http/interaction_routes.rs"),
+  rust("http/live_rag_routes.rs"),
+  rust("http/prompt_routes.rs"),
+  rust("http/web_delivery.rs"),
+  rust("http/workspace_routes.rs"),
 ].join("\n");
 // modular_choices.rs re-exports its submodules; the RAG enum and API body live in modular_choices/.
 const ragRs = rust("modular_choices/rag.rs");
@@ -32,7 +37,8 @@ test("every dashboard <script> parses", () => {
   let count = 0;
   for (const [, attrs, source] of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
     if (/json|importmap/.test(attrs)) continue;
-    new vm.Script(source);
+    const asset = attrs.match(/\bsrc="\/?(assets\/[\w/-]+\.js)"/);
+    new vm.Script(asset ? fs.readFileSync("web/" + asset[1], "utf8") : source);
     count++;
   }
   assert.ok(count > 5);
