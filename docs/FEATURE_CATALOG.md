@@ -6,7 +6,7 @@ Generated from repository source. Some capabilities depend on build flags, confi
 
 | Surface | Count |
 | --- | --- |
-| Workspace crates | 6 |
+| Workspace crates | 7 |
 | API route families | 80 |
 | Route literals and prefixes | 234 |
 | MCP tools | 50 |
@@ -15,9 +15,9 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | Settings groups | 53 |
 | Desktop views | 8 |
 | Desktop panels | 31 |
-| Test suites (files) | 306 |
+| Test suites (files) | 307 |
 
-Workspace · `fw-cli`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
+Workspace · `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
 
 Route families follow the architecture map. Each namespace groups single-segment paths under `(root)`. Trailing slashes indicate dynamic prefixes. The tables below group paths by task.
 
@@ -224,7 +224,7 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 
 | Suite | Files | Discovery |
 | --- | --- | --- |
-| Python | 50 | `tests/test_*.py` |
+| Python | 51 | `tests/test_*.py` |
 | Web & shell scripts | 57 | `tests/**/*.test.*` |
 | Rust integration | 45 | `rust/crates/*/tests/*.rs` |
 | Desktop | 145 | `desktop/src/**/*.test.*` |
