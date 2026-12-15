@@ -11,6 +11,11 @@ import {
   probeBrowserDaemon,
 } from "./browserDaemonTransport";
 import type { DaemonLiveView } from "./daemonApi";
+import {
+  parseExpiry, type LicenseFields, type LicenseSnapshot, type LicenseVerification,
+} from "./components/license/licenseModel";
+import type { OrbisDependencyNode, OrbisFlowSnapshot } from "./components/orbis-flowchart/orbisFlowchartState";
+import type { TokenEconomicsCardProps } from "./components/token-economics/TokenEconomicsCard";
 import { browserPersistedModes, browserSetPacingMode, withPersistedModes } from "./pacingPersistence";
 import { sanitizeView } from "./registry";
 import type {
@@ -91,4 +96,90 @@ export const api = {
   setPacingMode: (providerId: string, mode: PacingMode): Promise<ProvidersPacingView> => setPacingModeCall(providerId, mode),
   license: () => call<LicenseStatus>("get_license_status"),
   exportDiagnostics: () => call<DiagnosticsExport>("export_diagnostics_bundle"),
+  /// Live license state from the daemon's `/v1/license` (the reply object, unknown values kept as `null`).
+  daemonLicense: () => call<unknown>("get_daemon_license_status"),
+  /// Persist a pasted `license.json` through the daemon, which verifies the signature before keeping it.
+  importLicense: (licenseJson: string) => call<unknown>("import_license_json", { licenseJson }),
+  tokenEconomics: () => call<TokenEconomicsCardProps["payload"]>("get_token_economics"),
+  /// The daemon's redacted `/v1/status` object; map it with `orbisFromStatus` before display.
+  orbisSnapshot: () => call<unknown>("get_orbis_snapshot"),
 };
+
+/// Daemon `/v1/license` statuses the card can show; anything else (e.g. `missing`) means no installed license.
+const DAEMON_LICENSE_VERIFICATIONS: ReadonlySet<string> = new Set<LicenseVerification>(["valid", "expired", "invalid"]);
+/// Schema of the signed license document the daemon verified.
+const DAEMON_LICENSE_SCHEMA = 1;
+/// The daemon never returns the customer name; the card shows this instead.
+export const DAEMON_LICENSE_CUSTOMER_HIDDEN = "Not shown";
+/// Keys of the daemon's `/v1/status` object that the Orbis flowchart reads; anything else is dropped.
+const ORBIS_STATUS_KEYS = [
+  "generated_at", "backlog", "services", "providers", "open_prs", "gate_queue", "team_gate", "merged_recent", "merged",
+] as const satisfies readonly (keyof OrbisFlowSnapshot)[];
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+/// Daemon license reply → the card's snapshot. Fail-closed: an unknown status or reply is "no license"
+/// (Perpetual Fallback), and fields are shown only when the signed edition, seats and expiry are all readable.
+export function licenseFromDaemon(reply: unknown): LicenseSnapshot | null {
+  if (!isRecord(reply) || typeof reply.status !== "string" || !DAEMON_LICENSE_VERIFICATIONS.has(reply.status)) return null;
+  const { edition, seats, expiry } = reply;
+  const expiryUnixSecs = typeof expiry === "string" ? parseExpiry(expiry) : null;
+  const readable = typeof edition === "string" && Number.isSafeInteger(seats) && expiryUnixSecs !== null;
+  return {
+    verification: reply.status as LicenseVerification,
+    fields: readable
+      ? { schema: DAEMON_LICENSE_SCHEMA, customer: DAEMON_LICENSE_CUSTOMER_HIDDEN, edition, seats: seats as number,
+          expiry: expiry as string, expiryUnixSecs }
+      : null,
+  };
+}
+
+/// Daemon `/v1/status` object → the flowchart snapshot (only the sections it reads; unknown values stay `null`).
+export function orbisFromStatus(reply: unknown): OrbisFlowSnapshot | null {
+  if (!isRecord(reply)) return null;
+  return Object.fromEntries(ORBIS_STATUS_KEYS.filter((key) => key in reply).map((key) => [key, reply[key]]));
+}
+
+/// Live token-economics payload as the card accepts it; `null` until a live source feeds one (renders Unknown).
+export type TokenEconomicsPayload = TokenEconomicsCardProps["payload"];
+
+/// Release panels the daemon can feed. A field is `undefined` when it was not asked for or its call failed.
+export interface LiveReleasePanels {
+  tokenEconomics?: TokenEconomicsPayload;
+  license?: LicenseSnapshot | null;
+  orbisSnapshot?: OrbisFlowSnapshot | null;
+}
+
+/// Host-fed data for the release panels. Every field is optional and fails closed when absent:
+/// token economics reads Unknown (never 0), the license reads Perpetual Fallback (never Commercial),
+/// and the flowchart reads "Snapshot unavailable". The shell loads each missing live field from the daemon.
+export interface ReleasePanelsInput extends LiveReleasePanels {
+  orbisDependencies?: readonly OrbisDependencyNode[];
+}
+
+/// A pasted license has passed only the local screen, not the Rust verifier: it stays "unverified",
+/// so the card can never show Commercial Active from an import alone.
+export function importedLicenseSnapshot(fields: LicenseFields): LicenseSnapshot {
+  return { fields, verification: "unverified" };
+}
+
+/// Load the release panels the host left out of `given`. Each call settles on its own, and a failed one reads
+/// `undefined`, so its panel fails closed (Unknown, Perpetual Fallback, "Snapshot unavailable").
+export async function loadReleasePanels(given: ReleasePanelsInput): Promise<LiveReleasePanels> {
+  const settle = async <T>(key: keyof LiveReleasePanels, load: () => Promise<T>) =>
+    given[key] === undefined ? load().catch(() => undefined) : undefined;
+  const [tokenEconomics, license, orbisSnapshot] = await Promise.all([
+    settle("tokenEconomics", () => api.tokenEconomics()),
+    settle("license", async () => licenseFromDaemon(await api.daemonLicense())),
+    settle("orbisSnapshot", async () => orbisFromStatus(await api.orbisSnapshot())),
+  ]);
+  return { tokenEconomics, license, orbisSnapshot };
+}
+
+/// Persist a pasted license through the daemon, then re-read what the daemon now holds. Rejects when the
+/// daemon refuses the file or cannot be reached, so the caller keeps showing it as unverified.
+export async function importAndReloadLicense(licenseJson: string): Promise<LicenseSnapshot | null> {
+  await api.importLicense(licenseJson);
+  return licenseFromDaemon(await api.daemonLicense());
+}

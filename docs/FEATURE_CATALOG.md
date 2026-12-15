@@ -25,7 +25,7 @@ Route families follow the architecture map. Each namespace groups single-segment
 
 These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. Tauri commands need registration and a reachable literal call (including known bridges). Caller-only names indicate drift. API families need dispatch and a client request for every literal or prefix. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Built includes external hooks and opt-in features. Legacy includes duplicate controls and aliases that may still serve callers.
 
-Found client requests for **128 of 237** cataloged routes and reachable mounts for **31 of 31** desktop panels before applying behavioral overrides. Static checks determine **243** entries. Manifest overrides determine **72** entries.
+Found client requests for **128 of 237** cataloged routes and reachable mounts for **31 of 31** desktop panels before applying behavioral overrides. Static checks determine **243** entries. Manifest overrides determine **71** entries.
 
 | Surface | Live & Wired | Built / Unwired | Partially Wired / Drifted | Dead / Legacy | Total |
 | --- | --- | --- | --- | --- | --- |
@@ -34,13 +34,13 @@ Found client requests for **128 of 237** cataloged routes and reachable mounts f
 | CLI commands | 13 | 0 | 0 | 0 | 13 |
 | Web tabs | 3 | 0 | 2 | 0 | 5 |
 | Settings groups | 39 | 0 | 12 | 2 | 53 |
-| Tauri commands | 36 | 5 | 0 | 0 | 41 |
-| Desktop views | 5 | 1 | 2 | 0 | 8 |
+| Tauri commands | 40 | 0 | 0 | 0 | 40 |
+| Desktop views | 6 | 1 | 1 | 0 | 8 |
 | Desktop panels | 6 | 0 | 25 | 0 | 31 |
 | Hook modes | 0 | 12 | 0 | 0 | 12 |
 | Curated loops | 0 | 13 | 3 | 0 | 16 |
 | Mobile shells and screens | 5 | 1 | 0 | 0 | 6 |
-| **Total** | 183 | 52 | 59 | 21 | 315 |
+| **Total** | 188 | 47 | 58 | 21 | 314 |
 
 <details><summary>Per-surface status matrix (API families omit the leading slash)</summary>
 
@@ -57,11 +57,10 @@ Found client requests for **128 of 237** cataloged routes and reachable mounts f
 | Settings groups | Live & Wired | `App & Connection`, `Auto Mode Policy & Routing Matrix`, `Auto Task Delegation`, `Backgrounds & Local Wallpaper`, `Built-in SVG Avatars (Zero External URLs)`, `Custom Color Pickers`, `Custom Harnesses`, `Default Text-Gen / Local Model`, `Diagnostics & Reset`, `Drawer Swipes`, `Experience Presets`, `FW Review Process`, `File Visibility & Access`, `Font Size`, `Guide & Help`, `Import & Export`, `Interface Style`, `Live Background & Wallpaper`, `Live Subsystem JSON Inspector`, `Main Console`, `Menu Size`, `Model + Effort Routing`, `Orbis Display & Nodes`, `Orbis Ring Order`, `Overview Blocks`, `Phone Settings`, `Polymath Packs`, `Provider & Compute Blocks`, `Quick Jump & Live Commands`, `Reply defaults`, `Reset Layout (Per Page)`, `Saved Themes`, `Subscription Optimization`, `T3 Code`, `Theme Presets`, `Theme studio`, `Universal Providers (+ Add Any Provider)`, `User Cores`, `Vibe a Theme` |
 | Settings groups | Partially Wired / Drifted | `Customizability Prompt`, `Engine Limits & Refill`, `Hook Timers & Custom Scripts`, `Improvement & 24/7 Autopilot Loops`, `Install / Connect Your Own Core`, `License & Build`, `Per-Provider Granularity`, `Pro Operator Envelope`, `Pro Routing Rules`, `Quick Connect`, `RAG Engine Type`, `Safety & Hooks` |
 | Settings groups | Dead / Legacy | `Experience Level`, `Providers & Models` |
-| Tauri commands | Live & Wired | `activate_license_token`, `check_update_manifest`, `daemon_append_thread_message`, `daemon_cancel_delegate`, `daemon_change_thread`, `daemon_create_delegate`, `daemon_create_thread`, `daemon_get_balance`, `daemon_get_delegate`, `daemon_get_fleet_peers`, `daemon_get_thread`, `daemon_get_thread_page`, `daemon_get_toggles`, `daemon_harness_prompt`, `daemon_list_custom_providers`, `daemon_list_delegates`, `daemon_list_projects`, `daemon_list_threads`, `daemon_panel_request`, `daemon_patch_toggles`, `daemon_poll_events`, `daemon_put_balance_policy`, `daemon_save_custom_provider`, `daemon_save_project`, `daemon_schedule`, `export_diagnostics_bundle`, `export_diagnostics_report`, `get_daemon_live_view`, `get_dashboard_snapshot`, `get_license_details`, `get_license_status`, `get_provider_config`, `get_providers_pacing`, `get_update_status`, `set_provider_pacing_mode`, `verify_license_token` |
-| Tauri commands | Built / Unwired | `get_daemon_license_status`, `get_orbis_snapshot`, `get_token_economics`, `import_license_json`, `send_harness_prompt` |
-| Desktop views | Live & Wired | `Flowchart`, `Orbit`, `Overview`, `Panels`, `Timeline` |
+| Tauri commands | Live & Wired | `activate_license_token`, `check_update_manifest`, `daemon_append_thread_message`, `daemon_cancel_delegate`, `daemon_change_thread`, `daemon_create_delegate`, `daemon_create_thread`, `daemon_get_balance`, `daemon_get_delegate`, `daemon_get_fleet_peers`, `daemon_get_thread`, `daemon_get_thread_page`, `daemon_get_toggles`, `daemon_harness_prompt`, `daemon_list_custom_providers`, `daemon_list_delegates`, `daemon_list_projects`, `daemon_list_threads`, `daemon_panel_request`, `daemon_patch_toggles`, `daemon_poll_events`, `daemon_put_balance_policy`, `daemon_save_custom_provider`, `daemon_save_project`, `daemon_schedule`, `export_diagnostics_bundle`, `export_diagnostics_report`, `get_daemon_license_status`, `get_daemon_live_view`, `get_dashboard_snapshot`, `get_license_details`, `get_license_status`, `get_orbis_snapshot`, `get_provider_config`, `get_providers_pacing`, `get_token_economics`, `get_update_status`, `import_license_json`, `set_provider_pacing_mode`, `verify_license_token` |
+| Desktop views | Live & Wired | `Flowchart`, `Orbit`, `Overview`, `Panels`, `Safety`, `Timeline` |
 | Desktop views | Built / Unwired | `Schedules` |
-| Desktop views | Partially Wired / Drifted | `Fleet`, `Safety` |
+| Desktop views | Partially Wired / Drifted | `Fleet` |
 | Desktop panels | Live & Wired | `FleetGraphPanel`, `LicenseDiagnosticsPanel`, `ProvidersPacingPanel`, `RagDirectoryPanel`, `ScheduledTasksPanel`, `ThemeStudioPanel` |
 | Desktop panels | Partially Wired / Drifted | `AgentBrainPanel`, `ApprovalInboxPanel`, `ByokByoSubPanel`, `CommercialOpsPanel`, `ConnectorsPanel`, `ContextWindowPanel`, `HardwareResourceGatesPanel`, `LiveChatComposerPanel`, `OrbitConstellationPanel`, `PreToolSettingsPanel`, `ProPowerPanel`, `ProRoutingPanel`, `ProSafetyHooksPanel`, `ProjectVisualizerPanel`, `ProviderConnectPanel`, `ProviderPacingAndInstallPanel`, `QueueBookmarksPanel`, `RagVisualizerPanel`, `RefillHookPanel`, `RuleBuilderPanel`, `TeamCloudCollaborationPanel`, `TimelinePanel`, `UpdatesPanel`, `VisualizerPanel`, `XrealGlassesHudPanel` |
 | Hook modes | Built / Unwired | `auto_refill`, `dispatch_gate_hook`, `guard_commands`, `guard_paths`, `guard_protected_branches`, `handoff_snapshot`, `lesson_prompt_inject`, `prompt_cache_guard`, `rag_inject`, `surgical_read_guard`, `usage_hook`, `usage_statusline` |
@@ -100,7 +99,6 @@ The [classifier](../tools/feature_reality.py) checks client requests, command an
 | Settings groups | `Per-Provider Granularity` | [index.html](../web/index.html) · Distinguish browser preferences from persistent provider writes. |
 | Settings groups | `Pro Operator Envelope` | [index.html](../web/index.html) · Surface policy write failures. |
 | Settings groups | `Customizability Prompt` | [index.html](../web/index.html) · Distinguish locally saved rules from applied commands. |
-| Desktop views | `Safety` | [App.tsx](../desktop/src/App.tsx) · Check license persistence after a restart. |
 | Desktop views | `Fleet` | [DynamicRagSettingsCard.tsx](../desktop/src/components/dynamic-rag/DynamicRagSettingsCard.tsx) · Verify locally saved retrieval settings reach the daemon. |
 | Desktop panels | `TimelinePanel` | [App.tsx](../desktop/src/App.tsx) · Supply timeline lanes. |
 | Desktop panels | `UpdatesPanel` | [UpdatesPanel.tsx](../desktop/src/UpdatesPanel.tsx) · Verify updater action parity. |

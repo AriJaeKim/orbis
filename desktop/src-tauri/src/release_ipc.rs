@@ -1,5 +1,5 @@
-//! Tauri IPC bridge for the release surfaces: license status, license import, token economics, the harness
-//! prompt, and the Orbis topology snapshot. Every call delegates to the local `fw-daemon` HTTP API through
+//! Tauri IPC bridge for the release surfaces: license status, license import, token economics, and the Orbis
+//! topology snapshot. Every call delegates to the local `fw-daemon` HTTP API through
 //! the loopback-only, bearer-authenticated client in `daemon_client`; the window never holds the credential
 //! and never talks to any other host.
 //!
@@ -17,12 +17,10 @@ use crate::{runner, ShellError};
 pub const LICENSE_ROUTE: &str = "/v1/license";
 pub const LICENSE_IMPORT_ROUTE: &str = "/v1/license/import";
 pub const TOKEN_ECONOMICS_ROUTE: &str = "/v1/token-economics";
-pub const HARNESS_PROMPT_ROUTE: &str = "/v1/harness/prompt";
 pub const ORBIS_SNAPSHOT_ROUTE: &str = daemon_client::STATUS_ROUTE.0;
 
-/// Largest accepted license JSON and harness prompt (bytes). Both fit `daemon_client::MAX_REQUEST_BODY_BYTES`.
+/// Largest accepted license JSON (bytes). Fits `daemon_client::MAX_REQUEST_BODY_BYTES`.
 pub const MAX_LICENSE_JSON_BYTES: usize = 32 * 1024;
-pub const MAX_PROMPT_BYTES: usize = 16 * 1024;
 
 /// Fixed error codes. No variant carries text from a request, a reply or the credential.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -117,20 +115,6 @@ pub fn license_body(license_json: &str) -> Result<Vec<u8>, IpcError> {
     }
 }
 
-/// Validate a harness prompt: non-blank, no NUL, within `MAX_PROMPT_BYTES`. Returns the JSON body to send.
-pub fn prompt_body(prompt: &str) -> Result<Vec<u8>, IpcError> {
-    let invalid = IpcError::new(IpcErrorCode::InvalidInput);
-    if prompt.trim().is_empty() || prompt.len() > MAX_PROMPT_BYTES || prompt.contains('\0') {
-        return Err(invalid);
-    }
-    // Check the serialized size: JSON escaping (control characters become `\u00XX`) can grow the body.
-    let body = serde_json::to_vec(&serde_json::json!({ "prompt": prompt })).map_err(|_| IpcError::new(IpcErrorCode::InvalidInput))?;
-    if body.len() > daemon_client::MAX_REQUEST_BODY_BYTES {
-        return Err(invalid);
-    }
-    Ok(body)
-}
-
 pub fn license_status_in(skill: &Path) -> Result<Reply, IpcError> {
     call(&daemon_client::read_local_api(skill)?, "GET", LICENSE_ROUTE, None)
 }
@@ -142,11 +126,6 @@ pub fn import_license_in(skill: &Path, license_json: &str) -> Result<Reply, IpcE
 
 pub fn token_economics_in(skill: &Path) -> Result<Reply, IpcError> {
     call(&daemon_client::read_local_api(skill)?, "GET", TOKEN_ECONOMICS_ROUTE, None)
-}
-
-pub fn send_prompt_in(skill: &Path, prompt: &str) -> Result<Reply, IpcError> {
-    let body = prompt_body(prompt)?;
-    call(&daemon_client::read_local_api(skill)?, "POST", HARNESS_PROMPT_ROUTE, Some(&body))
 }
 
 /// Live redacted daemon/gate-queue topology snapshot from `GET /v1/status` (the `status` object, with
@@ -181,11 +160,6 @@ pub async fn import_license_json(license_json: String) -> Result<Reply, IpcError
 #[tauri::command]
 pub async fn get_token_economics() -> Result<Reply, IpcError> {
     blocking(|| token_economics_in(&skill()?)).await
-}
-
-#[tauri::command]
-pub async fn send_harness_prompt(prompt: String) -> Result<Reply, IpcError> {
-    blocking(move || send_prompt_in(&skill()?, &prompt)).await
 }
 
 /// Live redacted daemon/gate-queue topology snapshot for `OrbisFlowchartView` (`GET /v1/status`).
@@ -238,12 +212,12 @@ mod tests {
 
     #[test]
     fn post_request_carries_length_and_body() {
-        let body = prompt_body("hello").unwrap();
-        let req = String::from_utf8(build_request(&api(4000), "POST", HARNESS_PROMPT_ROUTE, Some(&body))).unwrap();
-        assert!(req.starts_with("POST /v1/harness/prompt HTTP/1.1\r\n"));
+        let body = license_body("{\"k\":1}").unwrap();
+        let req = String::from_utf8(build_request(&api(4000), "POST", LICENSE_IMPORT_ROUTE, Some(&body))).unwrap();
+        assert!(req.starts_with("POST /v1/license/import HTTP/1.1\r\n"));
         assert!(req.contains(&format!("Content-Length: {}\r\n", body.len())));
         assert!(req.contains("Content-Type: application/json\r\n"));
-        assert!(req.ends_with("\r\n\r\n{\"prompt\":\"hello\"}"));
+        assert!(req.ends_with("\r\n\r\n{\"k\":1}"));
     }
 
     #[test]
@@ -261,11 +235,6 @@ mod tests {
         assert_eq!(license_body("not json").unwrap_err().code, IpcErrorCode::InvalidInput);
         assert_eq!(license_body(&format!("{{\"a\":\"{}\"}}", "x".repeat(MAX_LICENSE_JSON_BYTES))).unwrap_err().code, IpcErrorCode::InvalidInput);
         assert!(license_body("{\"a\":1}").is_ok());
-        // 16 KiB of control chars escapes to 6x, past the request cap
-        assert_eq!(prompt_body(&"\u{1}".repeat(MAX_PROMPT_BYTES)).unwrap_err().code, IpcErrorCode::InvalidInput);
-        assert_eq!(prompt_body("  \n").unwrap_err().code, IpcErrorCode::InvalidInput);
-        assert_eq!(prompt_body("a\0b").unwrap_err().code, IpcErrorCode::InvalidInput);
-        assert_eq!(prompt_body(&"x".repeat(MAX_PROMPT_BYTES + 1)).unwrap_err().code, IpcErrorCode::InvalidInput);
     }
 
     #[test]
@@ -274,8 +243,8 @@ mod tests {
         assert_eq!(license_status_in(&none).unwrap_err().code, IpcErrorCode::DaemonAbsent);
         assert_eq!(token_economics_in(&none).unwrap_err().code, IpcErrorCode::DaemonAbsent);
         // invalid input is rejected first, even with no daemon
-        assert_eq!(send_prompt_in(&none, "").unwrap_err().code, IpcErrorCode::InvalidInput);
-        assert_eq!(send_prompt_in(&none, "hi").unwrap_err().code, IpcErrorCode::DaemonAbsent);
+        assert_eq!(import_license_in(&none, "[]").unwrap_err().code, IpcErrorCode::InvalidInput);
+        assert_eq!(import_license_in(&none, "{}").unwrap_err().code, IpcErrorCode::DaemonAbsent);
         let missing = std::env::temp_dir().join("fw-release-ipc-does-not-exist");
         assert_eq!(import_license_in(&missing, "{}").unwrap_err().code, IpcErrorCode::DaemonInvalidEndpoint);
     }
@@ -309,7 +278,7 @@ mod tests {
     #[test]
     fn daemon_errors_map_to_fixed_codes_without_leaking() {
         let (port, h) = serve_once("HTTP/1.1 401 Unauthorized\r\nContent-Length: 6\r\nConnection: close\r\n\r\nSECRET");
-        let err = send_prompt_in(&skill_with_port(Some(port)), "hi").unwrap_err();
+        let err = import_license_in(&skill_with_port(Some(port)), "{}").unwrap_err();
         h.join().unwrap();
         assert_eq!(err.code, IpcErrorCode::DaemonUnauthorized);
         assert!(!format!("{err:?}").contains("SECRET"));

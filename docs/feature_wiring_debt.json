@@ -101,13 +101,7 @@
     ]
   },
   "Tauri commands": {
-    "Built / Unwired": [
-      "get_daemon_license_status",
-      "get_orbis_snapshot",
-      "get_token_economics",
-      "import_license_json",
-      "send_harness_prompt"
-    ],
+    "Built / Unwired": [],
     "Partially Wired / Drifted": [],
     "Dead / Legacy": []
   },
@@ -116,8 +110,7 @@
       "Schedules"
     ],
     "Partially Wired / Drifted": [
-      "Fleet",
-      "Safety"
+      "Fleet"
     ],
     "Dead / Legacy": []
   },
