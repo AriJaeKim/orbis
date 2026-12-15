@@ -56,16 +56,6 @@
     },
     {
       "surface": "API route families",
-      "status": "Partially Wired / Drifted",
-      "items": [
-        "/v1/updater"
-      ],
-      "source": "desktop/src/UpdatesPanel.tsx",
-      "source_token": "This window never rolls back.",
-      "note": "Desktop rollback requires a separate command."
-    },
-    {
-      "surface": "API route families",
       "status": "Dead / Legacy",
       "items": [
         "/api/colab"
@@ -440,16 +430,6 @@
       "note": "Check license persistence after a restart."
     },
     {
-      "surface": "Desktop views",
-      "status": "Partially Wired / Drifted",
-      "items": [
-        "Fleet"
-      ],
-      "source": "desktop/src/components/dynamic-rag/DynamicRagSettingsCard.tsx",
-      "source_token": "saveDynamicRagConfig(config, storage)",
-      "note": "Verify locally saved retrieval settings reach the daemon."
-    },
-    {
       "surface": "Desktop panels",
       "status": "Partially Wired / Drifted",
       "items": [
@@ -458,16 +438,6 @@
       "source": "desktop/src/App.tsx",
       "source_token": "<TimelinePanel snapshot={snap?.data} nowMs={now} />",
       "note": "Supply timeline lanes."
-    },
-    {
-      "surface": "Desktop panels",
-      "status": "Partially Wired / Drifted",
-      "items": [
-        "UpdatesPanel"
-      ],
-      "source": "desktop/src/UpdatesPanel.tsx",
-      "source_token": "This window never rolls back.",
-      "note": "Verify updater action parity."
     },
     {
       "surface": "Desktop views",
@@ -507,15 +477,11 @@
         "ByokByoSubPanel",
         "CommercialOpsPanel",
         "ConnectorsPanel",
-        "HardwareResourceGatesPanel",
         "LiveChatComposerPanel",
         "OrbitConstellationPanel",
         "PreToolSettingsPanel",
-        "ProRoutingPanel",
         "ProSafetyHooksPanel",
         "ProjectVisualizerPanel",
-        "ProviderPacingAndInstallPanel",
-        "RefillHookPanel",
         "RuleBuilderPanel",
         "TeamCloudCollaborationPanel",
         "VisualizerPanel",
@@ -534,16 +500,6 @@
       "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
       "source_token": "Telemetry and rollback snapshot on this panel are simulated sample values, not live host data.",
       "note": "Reachable in the Panels view, but its telemetry and rollback snapshot are labelled sample values until a host feed exists."
-    },
-    {
-      "surface": "Desktop panels",
-      "status": "Partially Wired / Drifted",
-      "items": [
-        "ContextWindowPanel"
-      ],
-      "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
-      "source_token": "Applying edits to the daemon is not wired yet (read-only; edits stay a local draft).",
-      "note": "Reads the daemon's /v1/context-policy effective values, but saving or applying edits back to the daemon is not wired yet (read-only)."
     },
     {
       "surface": "Desktop panels",

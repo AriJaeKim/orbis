@@ -14,7 +14,14 @@ pub const PANEL_ROUTES: &[(&str, &str, bool)] = &[
     ("GET", "/v1/loops/catalog", true),
     ("POST", "/v1/loops/toggle", true),
     ("GET", "/v1/rag/contents", false),
+    ("GET", "/v1/rag/policy", true),
+    ("PUT", "/v1/rag/policy", true),
     ("GET", "/v1/context-policy", true),
+    ("PUT", "/v1/context-policy", true),
+    ("GET", "/v1/tailscale/status", true),
+    ("GET", "/v1/updater/status", true),
+    ("POST", "/v1/updater/remove", true),
+    ("POST", "/v1/updater/restore", true),
     ("GET", "/v1/providers/auth", true),
     ("GET", "/v1/backlog", false),
 ];
@@ -37,7 +44,7 @@ pub fn daemon_request(api: &LocalApi, request: PanelRequest) -> Result<Value, Da
     };
     let body = match (method, request.body) {
         ("GET", None) => None,
-        ("POST", Some(payload @ Value::Object(_))) => Some(encode_json_body(&payload)?),
+        ("POST" | "PUT", Some(payload @ Value::Object(_))) => Some(encode_json_body(&payload)?),
         _ => return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput)),
     };
     request_object_client_with(api, method, route, body.as_deref(), schema).map(Value::Object)
@@ -88,9 +95,30 @@ mod tests {
     }
 
     #[test]
+    fn sends_policy_writes_and_updater_actions_with_json_bodies() {
+        for (method, route) in [
+            ("PUT", "/v1/rag/policy"),
+            ("PUT", "/v1/context-policy"),
+            ("POST", "/v1/updater/remove"),
+            ("POST", "/v1/updater/restore"),
+        ] {
+            let (port, handle) = serve_once(ok_reply(r#"{"schema_version":1,"ok":true}"#));
+            let req = request(json!({"method":method, "route":route, "body":{}}));
+            assert_eq!(daemon_request(&api(port), req).unwrap()["ok"], true);
+            let raw = handle.join().unwrap();
+            assert!(raw.starts_with(&format!("{method} {route} HTTP/1.1\r\n")));
+            assert!(raw.ends_with("{}"));
+        }
+    }
+
+    #[test]
     fn rejects_unlisted_routes_and_body_mismatches_before_connecting() {
         // Nothing listens on the port: every case must fail validation before connecting.
         let cases = [
+            json!({"method":"PUT","route":"/v1/rag/policy"}),
+            json!({"method":"PUT","route":"/v1/context-policy","body":[]}),
+            json!({"method":"PUT","route":"/v1/updater/remove","body":{}}),
+            json!({"method":"GET","route":"/v1/updater/restore"}),
             json!({"method":"GET","route":"/v1/secrets/pending"}),
             json!({"method":"DELETE","route":"/v1/loops/catalog"}),
             json!({"method":"GET","route":"/v1/rag/contents?refresh=1"}),

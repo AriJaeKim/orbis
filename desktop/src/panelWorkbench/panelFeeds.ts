@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { V1_CLIENT, V1_ROUTES } from "../generated/v1-client";
-import { isLiveTauri } from "../api";
+import { api, isLiveTauri } from "../api";
 import { browserDaemonFetchJson, shouldUseBrowserDaemonTransport } from "../browserDaemonTransport";
 import type { ContextWindowConfig, AutoClearPolicy } from "../components/operator-controls/contextWindowState";
 import type { ConnectProviderId, ConnectProviderObservations } from "../components/provider-connect/providerConnectPanelModel";
@@ -9,13 +9,22 @@ import type { RagServerSnapshot } from "../components/rag-visualizer/ragVisualiz
 import type { QueueItemStatus, QueueItemView } from "../queueBookmarksModel";
 import type { TechnicalPriorityCode } from "../releaseUx";
 
+import { createDefaultEngineMap, type DynamicRagConfig, type RagEngineId } from "../components/dynamic-rag/dynamicRagModel";
+import { DEFAULT_REFILL_HOOK_CONFIG, fromSlotRefillConfig } from "../components/refill-hook/refillHookModel";
+import { normalizeHardwareGatesConfig, type HardwareGatesConfig } from "../components/operator-controls/hardwareGatesState";
+import { taskTiers, type RoutingRule } from "../components/auto-task-routing/autoTaskRoutingClient";
+import { DEFAULT_FLEET_LIMITS, sortRulesByPriority, type ProRoutingConfig } from "../components/pro-routing/proRoutingModel";
+import {
+  createDefaultProviderPacing, providerIds, paceModes, type ProviderPacingConfig,
+} from "../components/provider-pacing/providerPacingModel";
+
 /// Daemon feeds for the Panels and Schedules views. Every read is a real `/v1/*` request: the Tauri shell sends
 /// it through the allowlisted `daemon_panel_request` command, and a browser-hosted shell uses the same-origin
 /// cookie transport. Mappers fail closed: a reply that does not match the expected shape throws, so the panel
 /// shows its unavailable state instead of invented values.
 
 type Json = Record<string, unknown>;
-type Method = "GET" | "POST";
+type Method = "GET" | "POST" | "PUT";
 
 /// Replies from these routes do not stamp `schema_version`.
 const UNSTAMPED = new Set(["/v1/rag/contents", V1_ROUTES.getBacklog]);
@@ -106,9 +115,12 @@ export const loadProviderAuth = async () => mapProviderAuth(await V1_CLIENT.getP
 
 // ---- Context policy (/v1/context-policy) ----
 
+const AUTO_WINDOW_K = 200;
+const IDLE_MINUTES = 30;
+const CONTEXT_POLICY = "/v1/context-policy";
 function clearPolicy(trigger: unknown): AutoClearPolicy | null {
   if (trigger === "after_task_handoff" || trigger === "at_95_full" || trigger === "manual_only") return trigger;
-  return object(trigger).after_idle_minutes === 30 ? "after_30m_idle" : null;
+  return object(trigger).after_idle_minutes === IDLE_MINUTES ? "after_30m_idle" : null;
 }
 
 export function mapContextPolicy(reply: unknown): ContextWindowConfig {
@@ -126,11 +138,31 @@ export function mapContextPolicy(reply: unknown): ContextWindowConfig {
     autoClearEnabled: policy.auto_clear_enabled,
     autoClearPolicy,
     contextWindowMode: window === null ? "auto" : "custom",
-    contextWindowK: window === null ? 200 : window as number,
+    contextWindowK: window === null ? AUTO_WINDOW_K : window as number,
   };
 }
 
-export const loadContextPolicy = async () => mapContextPolicy(await apiJson("GET", "/v1/context-policy"));
+export interface Setting<T> {
+  value: T;
+  note?: string;
+  save: (next: T) => Promise<Setting<T>>;
+}
+
+function contextSetting(reply: Json): Setting<ContextWindowConfig> {
+  return {
+    value: mapContextPolicy(reply),
+    save: async (next) => contextSetting(await apiJson("PUT", CONTEXT_POLICY, {
+      ...object(reply.context_policy),
+      auto_compact_enabled: next.autoCompactEnabled,
+      auto_compact_threshold_pct: next.autoCompactThresholdPct,
+      auto_clear_enabled: next.autoClearEnabled,
+      auto_clear_trigger: next.autoClearPolicy === "after_30m_idle"
+        ? { after_idle_minutes: IDLE_MINUTES } : next.autoClearPolicy,
+      context_window_k_tokens: next.contextWindowMode === "auto" ? null : next.contextWindowK,
+    })),
+  };
+}
+export const loadContextPolicy = async () => contextSetting(await apiJson("GET", CONTEXT_POLICY));
 
 // ---- Work queue (/v1/backlog) ----
 
@@ -163,3 +195,300 @@ export function mapBacklog(reply: unknown): QueueItemView[] {
 }
 
 export const loadBacklog = async () => mapBacklog(await V1_CLIENT.getBacklog(apiJson));
+
+// Engine settings are replaced as a whole. Keep sibling settings and refuse stale replacements.
+const TOGGLES = "/v1/toggles";
+const TAILSCALE = "/v1/tailscale/status";
+const RULE_PRIORITY_STEP = 10;
+const EMPTY_ENGINE = {
+  disk_free_gb: null, tailscale_enabled: false, tailscale_hosts: "", phone_https_bridge: false,
+  parallel_streams: null,
+  slot_refill: { enabled: false, min_active_streams: DEFAULT_REFILL_HOOK_CONFIG.minActiveStreams },
+  limits: { max_open_prs: null, max_concurrent_agents: null, max_backlog_items: null },
+};
+
+async function toggles(payload?: Json) {
+  const reply = shouldUseBrowserDaemonTransport(isLiveTauri())
+    ? await browserDaemonFetchJson({
+      method: payload ? "PATCH" : "GET", path: TOGGLES, body: payload, requireSchemaVersion: true,
+    })
+    : payload ? await invoke<Json>("daemon_patch_toggles", { payload }) : await invoke<Json>("daemon_get_toggles");
+  if (!Object.keys(object(reply.toggles)).length || (payload && reply.ok !== true)) {
+    throw new Error("Unconfirmed toggle state");
+  }
+  return object(reply.toggles);
+}
+
+function engineSettings(state: Json) {
+  if (state.engine_settings === undefined) return EMPTY_ENGINE;
+  const engine = object(state.engine_settings);
+  const slot = object(engine.slot_refill);
+  const limits = object(engine.limits);
+  const optional = [engine.disk_free_gb, engine.parallel_streams,
+    limits.max_open_prs, limits.max_concurrent_agents, limits.max_backlog_items];
+  if (typeof engine.tailscale_enabled !== "boolean" || typeof engine.tailscale_hosts !== "string" ||
+      typeof engine.phone_https_bridge !== "boolean" || typeof slot.enabled !== "boolean" ||
+      !count(slot.min_active_streams) || optional.some((v) => v !== null && !count(v))) {
+    throw new Error("Invalid engine settings");
+  }
+  return engine as unknown as Engine;
+}
+
+type Engine = {
+  disk_free_gb: number | null;
+  tailscale_enabled: boolean;
+  tailscale_hosts: string;
+  phone_https_bridge: boolean;
+  parallel_streams: number | null;
+  slot_refill: { enabled: boolean; min_active_streams: number };
+  limits: Record<keyof typeof EMPTY_ENGINE.limits, number | null>;
+};
+
+async function patchEngine(state: Json, next: Engine, rules?: RoutingRule[]) {
+  const current = await toggles();
+  if (JSON.stringify(current.engine_settings) !== JSON.stringify(state.engine_settings) ||
+      (rules && JSON.stringify(current.auto_routing_rules) !== JSON.stringify(state.auto_routing_rules))) {
+    throw new Error("Settings changed");
+  }
+  return toggles({
+    ...(JSON.stringify(next) === JSON.stringify(engineSettings(state)) ? {} : { engine_settings: next }),
+    ...(rules && { auto_routing_rules: rules }),
+  });
+}
+
+type Refill = ReturnType<typeof fromSlotRefillConfig>;
+function refillSetting(state: Json): Setting<Refill> {
+  const engine = engineSettings(state);
+  const value = fromSlotRefillConfig(engine.slot_refill);
+  return {
+    value,
+    async save(next) {
+      if (next.ramCeilingPct !== value.ramCeilingPct || next.maxActiveStreams !== value.maxActiveStreams) {
+        throw new Error("Unsupported refill controls");
+      }
+      return refillSetting(await patchEngine(state, {
+        ...engine, slot_refill: { enabled: next.enabled, min_active_streams: next.minActiveStreams },
+      }));
+    },
+  };
+}
+export const loadRefill = async () => refillSetting(await toggles());
+
+function hardwareSetting(state: Json, tail: Json): Setting<HardwareGatesConfig> {
+  const engine = engineSettings(state);
+  const hosts = engine.tailscale_hosts.split(",").map((hostname) => hostname.trim()).filter(Boolean);
+  const value = normalizeHardwareGatesConfig({
+    storageGateMode: engine.disk_free_gb === null ? "auto" : "limit",
+    storageGateFreeGb: engine.disk_free_gb ?? undefined,
+    parallelRunsMode: engine.parallel_streams === null ? "auto" : "limit",
+    parallelRunsMax: engine.parallel_streams ?? undefined,
+    prQueueCapMode: engine.limits.max_open_prs === null ? "unlimited" : "limit",
+    prQueueCapMax: engine.limits.max_open_prs ?? undefined,
+    tailscaleEnabled: engine.tailscale_enabled,
+    tailscaleHosts: hosts.map((hostname) => ({ hostname, label: hostname, online: false })),
+  });
+  const peerCount = count(tail.online_peers);
+  const health = tail.available === true && typeof tail.connected === "boolean"
+    ? tail.connected ? "connected" : "disconnected" : "unavailable";
+  return {
+    value,
+    note: `Tailscale ${health}. Online peers: ${peerCount ?? "unknown"}. Individual peer status is unavailable.`,
+    async save(next) {
+      const keys = ["ramGatePct", "cpuGateMode", "cpuGatePct", "coreMode", "customCoreEndpoint"] as const;
+      if (keys.some((key) => next[key] !== value[key])) throw new Error("Unsupported hardware controls");
+      const update = { ...engine };
+      if (value.storageGateMode !== next.storageGateMode || value.storageGateFreeGb !== next.storageGateFreeGb) {
+        update.disk_free_gb = next.storageGateMode === "auto" ? null : next.storageGateFreeGb;
+      }
+      if (value.parallelRunsMode !== next.parallelRunsMode || value.parallelRunsMax !== next.parallelRunsMax) {
+        update.parallel_streams = next.parallelRunsMode === "auto" ? null : next.parallelRunsMax;
+      }
+      if (value.prQueueCapMode !== next.prQueueCapMode || value.prQueueCapMax !== next.prQueueCapMax) {
+        update.limits = { ...engine.limits, max_open_prs: next.prQueueCapMode === "unlimited" ? null : next.prQueueCapMax };
+      }
+      update.tailscale_enabled = next.tailscaleEnabled;
+      if (next.tailscaleHosts.map(h => h.hostname).join() !== value.tailscaleHosts.map(h => h.hostname).join()) {
+        if (hosts.length !== value.tailscaleHosts.length) throw new Error("Unrecognized hosts");
+        update.tailscale_hosts = next.tailscaleHosts.map(h => h.hostname).join(",");
+      }
+      return hardwareSetting(await patchEngine(state, update), tail);
+    },
+  };
+}
+export async function loadHardware() {
+  const [state, tail] = await Promise.all([toggles(), apiJson("GET", TAILSCALE).catch(() => ({}))]);
+  return hardwareSetting(state, tail);
+}
+
+function routingSetting(state: Json): Setting<ProRoutingConfig> {
+  const engine = engineSettings(state);
+  if (!Array.isArray(state.auto_routing_rules)) throw new Error("Missing routing rules");
+  const rules: RoutingRule[] = state.auto_routing_rules;
+  if (!rules.every(r => r && text(r.id) && text(r.label) && text(r.model) && typeof r.enabled === "boolean" &&
+    taskTiers.includes(r.tier) && text(r.effort) && Array.isArray(r.match_keywords) && r.match_keywords.every(text))) {
+    throw new Error("Invalid routing rules");
+  }
+  const value: ProRoutingConfig = {
+    rules: rules.map((rule, index) => ({
+      id: rule.id, name: rule.label, enabled: rule.enabled, builtIn: taskTiers.some(t => t === rule.id),
+      priority: (index + 1) * RULE_PRIORITY_STEP, taskMatch: rule.match_keywords.join(", ") || "*",
+      primaryProvider: rule.model, fallbackChain: [], offloadTarget: "auto",
+    })),
+    limits: {
+      ...DEFAULT_FLEET_LIMITS, maxOpenPrs: engine.limits.max_open_prs,
+      maxConcurrentAgents: engine.limits.max_concurrent_agents, maxBacklogItems: engine.limits.max_backlog_items,
+    },
+  };
+  return {
+    value,
+    async save({ rules: edited, limits }) {
+      if (limits.maxQueueDepth !== null || limits.maxHourlyDelegates !== null) throw new Error("Unsupported limits");
+      const updated = sortRulesByPriority(edited).map((rule): RoutingRule => {
+        if (rule.offloadTarget !== "auto" || rule.fallbackChain.length) throw new Error("Unsupported routing options");
+        const old = rules.find(row => row.id === rule.id);
+        const match = rule.taskMatch === "*" ? [] : rule.taskMatch.split(",").map(s => s.trim());
+        return {
+          id: rule.id, label: rule.name, enabled: rule.enabled, model: rule.primaryProvider,
+          tier: old?.tier ?? "standard", effort: old?.effort ?? "medium",
+          match_keywords: old && (old.match_keywords.join(", ") || "*") === rule.taskMatch ? old.match_keywords : match,
+        };
+      });
+      return routingSetting(await patchEngine(state, { ...engine, limits: {
+        max_open_prs: limits.maxOpenPrs, max_concurrent_agents: limits.maxConcurrentAgents,
+        max_backlog_items: limits.maxBacklogItems,
+      } }, updated));
+    },
+  };
+}
+export const loadRouting = async () => routingSetting(await toggles());
+
+export async function loadPacing(): Promise<Setting<ProviderPacingConfig>> {
+  const [state, registry] = await Promise.all([toggles(), api.providersPacing().catch(() => null)]);
+  const pacing = object(state.provider_pacing);
+  if (state.provider_pacing !== pacing) throw new Error("Invalid provider pacing");
+  const value = createDefaultProviderPacing();
+  const ids = new Map<string, string>();
+  for (const id of providerIds) {
+    const row = registry?.pacing.find(p => p.provider_id === id) ??
+      registry?.pacing.find(p => id === "claude" && p.provider_id === "anthropic");
+    const key = row?.provider_id ?? id;
+    ids.set(id, key);
+    const saved = object(pacing[key] ?? pacing[id]);
+    const mode = row?.mode === "hold" ? "hold" : saved.mode ?? row?.mode ?? "auto";
+    if (mode !== "normal" && (typeof mode !== "string" || !Object.prototype.hasOwnProperty.call(paceModes, mode))) {
+      throw new Error("Unsupported provider mode");
+    }
+    const config = value[id];
+    config.mode = mode === "normal" ? "auto" : mode as keyof typeof paceModes;
+    config.reserve5hPct = typeof saved.reserve_5h_pct === "number" ? saved.reserve_5h_pct : config.reserve5hPct;
+    config.hardCapPct = typeof saved.hard_cap_pct === "number" ? saved.hard_cap_pct : config.hardCapPct;
+    config.maxParallelStreams = count(saved.max_streams);
+  }
+  return {
+    value,
+    async save(next) {
+      const changes: Json = {};
+      for (const id of providerIds) {
+        const key = ids.get(id) ?? id;
+        const before = value[id], after = next[id];
+        const patch: Json = {};
+        if (before.reserve5hPct !== after.reserve5hPct) patch.reserve_5h_pct = after.reserve5hPct;
+        if (before.hardCapPct !== after.hardCapPct) patch.hard_cap_pct = after.hardCapPct;
+        if (before.maxParallelStreams !== after.maxParallelStreams) patch.max_streams = after.maxParallelStreams;
+        if (before.mode !== after.mode) {
+          const mode = after.mode === "auto" ? "normal" : after.mode;
+          // The native command and browser client both POST /v1/providers/pacing-mode.
+          await api.setPacingMode(key, mode);
+          patch.mode = mode;
+        }
+        if (Object.keys(patch).length) changes[key] = patch;
+      }
+      await toggles({ provider_pacing: changes });
+      return loadPacing();
+    },
+  };
+}
+
+const RAG_POLICY = "/v1/rag/policy";
+const RAG_ENGINES: Partial<Record<RagEngineId, string>> = {
+  symbol_ast: "symbol_ast", docs_specs: "doc_thread", hybrid_embeddings: "hybrid", federated_peer: "federated",
+};
+type Engines = DynamicRagConfig["engines"];
+
+function engineMap(engine: unknown, custom = false) {
+  const map = createDefaultEngineMap();
+  for (const id of Object.keys(map) as RagEngineId[]) map[id] = RAG_ENGINES[id] === engine && !!engine;
+  map.custom_sources = custom;
+  return map;
+}
+
+function selectedEngine(next: Engines, before: Engines, fallback: unknown) {
+  for (const id of Object.keys(RAG_ENGINES) as RagEngineId[]) {
+    if (next[id] && !before[id]) return RAG_ENGINES[id];
+  }
+  return Object.keys(RAG_ENGINES).some(key => before[key as RagEngineId] && !next[key as RagEngineId]) ? "none" : fallback;
+}
+
+export function mapRagPolicy(reply: Json): Setting<DynamicRagConfig> {
+  const policy = object(reply.policy);
+  const profiles = object(policy.mode_defaults);
+  const profile = object(profiles.default);
+  const projects = object(policy.project_overrides);
+  const bytes = count(policy.max_inject_bytes), timeout = count(policy.stage_timeout_ms);
+  if (!bytes || !timeout || typeof policy.rag_auto_inject !== "boolean" || !Array.isArray(policy.custom_sources) ||
+      typeof profile.auto_select !== "boolean" || typeof profile.default_engine !== "string" ||
+      typeof profile.allow_custom_sources !== "boolean" || policy.project_overrides !== projects) {
+    throw new Error("Invalid RAG policy");
+  }
+  const sources = policy.custom_sources.map(object);
+  if (Object.values(projects).some(p => object(p) !== p)) throw new Error("Invalid project overrides");
+  const active = profile.auto_select ? "auto" : "mix";
+  const value: DynamicRagConfig = {
+    mode: policy.rag_auto_inject ? active : "off", lastActiveMode: active,
+    engines: engineMap(profile.default_engine, profile.allow_custom_sources), maxInjectBytes: bytes, stageTimeoutMs: timeout,
+    customSources: sources.map(s => {
+      if (typeof s.id !== "string" || typeof s.label !== "string" || typeof s.enabled !== "boolean") {
+        throw new Error("Invalid RAG source");
+      }
+      return { id: s.id, name: s.label, enabled: s.enabled, kind: s.endpoint_url ? "endpoint" : "folder",
+        target: text(s.endpoint_url) ?? text(s.collection) ?? "" };
+    }),
+    projectOverrides: Object.entries(projects).map(([id, raw]) => {
+      const p = object(raw);
+      return { id, projectName: id, engines: engineMap(p.forced_engine),
+        mode: p.enabled === false ? "off" : p.forced_engine ? "mix" : p.enabled ? "auto" : "inherit" };
+    }),
+  };
+  return {
+    value,
+    async save(next) {
+      const project_overrides = Object.fromEntries(next.projectOverrides.map(p => {
+        const old = object(projects[p.id]);
+        const previous = value.projectOverrides.find(o => o.id === p.id);
+        if (previous === p) return [p.projectName, old];
+        return [p.projectName, { ...old, enabled: p.mode === "inherit" ? undefined : p.mode !== "off",
+          forced_engine: p.mode === "mix"
+            ? selectedEngine(p.engines, previous?.engines ?? engineMap(null), old.forced_engine ?? profile.default_engine)
+            : undefined }];
+      }));
+      const custom_sources = next.customSources.map(s => {
+        const old = sources.find(o => o.id === s.id);
+        const before = value.customSources.find(o => o.id === s.id);
+        const source = { engine: "hybrid", ...old, id: s.id, label: s.name, enabled: s.enabled };
+        if (s.target === before?.target && s.kind === before.kind) return source;
+        return { ...source, collection: s.kind === "endpoint" ? undefined : s.target,
+          endpoint_url: s.kind === "endpoint" ? s.target : undefined };
+      });
+      // Omit personal search paths and server-owned timestamps on replacement.
+      return mapRagPolicy(await apiJson("PUT", RAG_POLICY, {
+        rag_auto_inject: next.mode !== "off", device_tier: policy.device_tier,
+        federated_peer_available: policy.federated_peer_available, max_inject_bytes: next.maxInjectBytes,
+        stage_timeout_ms: next.stageTimeoutMs, project_overrides, custom_sources,
+        mode_defaults: { ...profiles, default: { ...profile, auto_select: next.lastActiveMode === "auto",
+          allow_custom_sources: next.engines.custom_sources,
+          default_engine: selectedEngine(next.engines, value.engines, profile.default_engine) } },
+      }));
+    },
+  };
+}
+export const loadRagPolicy = async () => mapRagPolicy(await apiJson("GET", RAG_POLICY));

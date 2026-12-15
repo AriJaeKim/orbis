@@ -21,6 +21,7 @@ import { COLAB_CONTROLS_CARD_ID, ColabControlsCard } from "./components/colab-co
 import { FleetMeshSharingCard } from "./components/FleetMeshSharingCard";
 import { TAILSCALE_PAIRING_CARD_ID, TailscalePairingCard } from "./components/tailscale-qr";
 import { CommandPalette, useCommandPaletteShortcut, type CommandPaletteAction } from "./components/CommandPalette";
+import { loadRagPolicy } from "./panelWorkbench/panelFeeds";
 import { DYNAMIC_RAG_CARD_ID, DynamicRagSettingsCard } from "./components/dynamic-rag";
 import {
   applyThemeVarsToElement, loadThemeStudioState, themeTokensToCssVars, type ThemeStudioState,
@@ -1340,8 +1341,7 @@ export function App(
                 />
               </SettingsGroup>
               <SettingsGroup id="routing" title="Routing and knowledge" description="How tasks pick a model and which context they can retrieve.">
-                <DynamicRagSettingsCard
-                  minimized={Boolean(minimized[DYNAMIC_RAG_CARD_ID])}
+                <DynamicRagSettingsCard feed={loadRagPolicy} minimized={Boolean(minimized[DYNAMIC_RAG_CARD_ID])}
                   onToggleMinimize={handleToggleMinimize}
                 />
                 <CollapsibleCard

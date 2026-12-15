@@ -1,14 +1,29 @@
-import type { ComponentType } from "react";
+import { useState, type ComponentType, type ReactNode } from "react";
 import { lazyPanel } from "../lazyPanels";
 import { LiveFeed } from "./LiveFeed";
-import { loadBacklog, loadContextPolicy, loadProviderAuth, loadRagFeed } from "./panelFeeds";
+import {
+  loadBacklog, loadContextPolicy, loadHardware, loadPacing, loadProviderAuth, loadRagFeed,
+  loadRefill, loadRouting, type Setting,
+} from "./panelFeeds";
 
-/// Registry of the feature panels the desktop shell reaches through the Panels view.
-///
-/// Every entry is lazy-loaded, so opening the shell does not pay for panels nobody opens. Entries mount their
-/// panel with NO host callbacks and NO seed data on purpose: each panel then runs in its documented fail-closed
-/// mode (local draft, "Unknown" or "unavailable") instead of pretending a host confirmed something. Panels with a
-/// matching daemon read are wrapped in `LiveFeed`, which loads the real `/v1/*` reply through `panelFeeds`.
+// These panels commit their drafts synchronously. Hide optimistic confirmations until the daemon replies.
+function Editor<T>({ setting, render }: {
+  setting: Setting<T>;
+  render: (value: T, save: (next: T) => void) => ReactNode;
+}) {
+  const [current, setCurrent] = useState(setting);
+  const [state, setState] = useState<"ready" | "saving" | "error">("ready");
+  function save(next: T) {
+    setState("saving");
+    current.save(next).then(
+      confirmed => { setCurrent(confirmed); setState("ready"); },
+      () => setState("error"),
+    );
+  }
+  if (state === "saving") return <p role="status">Saving settings…</p>;
+  if (state === "error") return <p role="alert">Could not confirm all changes. Refresh to check saved settings.</p>;
+  return <>{current.note && <p className="muted">{current.note}</p>}{render(current.value, save)}</>;
+}
 
 export type WorkbenchGroupId = "operator" | "agents" | "providers" | "knowledge" | "visual" | "cloud";
 
@@ -53,14 +68,20 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
     () => import("../components/operator-controls/ContextWindowPanel")
       .then(({ ContextWindowPanel }) => ({
         default: () => <LiveFeed source="Context policy" load={loadContextPolicy}
-          render={(config) => (config === null
-            ? <ContextWindowPanel readOnly />
-            : <ContextWindowPanel key={JSON.stringify(config)} initialConfig={config} effectiveConfig={config} storage={null} readOnly />)} />,
-      })),
-    "Effective settings are read from the daemon context policy. Applying edits to the daemon is not wired yet (read-only; edits stay a local draft)."),
-  def("hardware-gates", "Hardware gates", "operator", "RAM, disk and Tailscale host gates for automated work.",
+          render={setting => setting
+            ? <Editor setting={setting} render={(config, save) =>
+              <ContextWindowPanel initialConfig={config} effectiveConfig={config} storage={null} onChange={save} />} />
+            : <fieldset disabled><ContextWindowPanel storage={null} /></fieldset>} />,
+      }))),
+  def("hardware-gates", "Hardware gates", "operator", "Disk, concurrency, PR and Tailscale settings.",
     () => import("../components/operator-controls/HardwareResourceGatesPanel")
-      .then(({ HardwareResourceGatesPanel }) => ({ default: () => <HardwareResourceGatesPanel /> })), DRAFT_ONLY),
+      .then(({ HardwareResourceGatesPanel }) => ({
+        default: () => <LiveFeed source="Hardware gates" load={loadHardware}
+          render={setting => setting && <Editor setting={setting} render={(config, save) =>
+            <HardwareResourceGatesPanel initialConfig={config} storage={null} onChange={save}
+              effectiveConfig={config.tailscaleHosts.length ? undefined : config} />} />} />,
+      })),
+    "Disk, parallel runs, PR caps and Tailscale save immediately. The daemon cannot save RAM, CPU or core overrides."),
   def("pro-safety-hooks", "Safety hooks", "operator", "Pre-tool safety hooks and the master disable switch.",
     () => import("../components/operator-controls/ProSafetyHooksPanel")
       .then(({ ProSafetyHooksPanel }) => ({ default: () => <ProSafetyHooksPanel /> })), DRAFT_ONLY),
@@ -71,12 +92,22 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
     () => import("../components/rule-builder/RuleBuilderPanel")
       .then(({ RuleBuilderPanel }) => ({ default: () => <RuleBuilderPanel /> })),
     "Guard preview is unavailable until a host evaluator is connected. Nothing is saved from here."),
-  def("refill-hook", "Refill hook", "operator", "Keeps a minimum number of agent streams active within a RAM ceiling.",
+  def("refill-hook", "Refill hook", "operator", "Keep a minimum number of agent streams active.",
     () => import("../components/refill-hook/RefillHookPanel")
-      .then(({ RefillHookPanel }) => ({ default: () => <RefillHookPanel /> })), DRAFT_ONLY),
-  def("pro-routing", "Routing and limits", "operator", "Fleet limits, routing rules and a dry-run of task routing.",
+      .then(({ RefillHookPanel }) => ({
+        default: () => <LiveFeed source="Refill settings" load={loadRefill}
+          render={setting => setting && <Editor setting={setting} render={(config, save) =>
+            <RefillHookPanel initialConfig={config} onApply={save} />} />} />,
+      })),
+    "The daemon accepts the refill switch and minimum streams. Leave the maximum and RAM ceiling unchanged."),
+  def("pro-routing", "Routing and limits", "operator", "Fleet limits, routing rules and a local dry-run.",
     () => import("../components/pro-routing/ProRoutingPanel")
-      .then(({ ProRoutingPanel }) => ({ default: () => <ProRoutingPanel /> })), DRAFT_ONLY),
+      .then(({ ProRoutingPanel }) => ({
+        default: () => <LiveFeed source="Routing rules" load={loadRouting}
+          render={setting => setting ? <Editor setting={setting} render={(config, save) =>
+            <ProRoutingPanel initialConfig={config} onApply={save} />} /> : <ProRoutingPanel />} />,
+      })),
+    "Use comma-separated keywords and a daemon model or auto. Fallback chains, offload, queue depth and hourly limits are unsupported."),
   def("pro-power", "Pro power", "operator", "Storage sweeper, token efficiency, quiet hours, air-gap and rollback.",
     () => import("../components/pro-power/ProPowerPanel")
       .then(({ ProPowerPanel }) => ({ default: () => <ProPowerPanel /> })),
@@ -114,10 +145,13 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
           render={(feed) => <ProviderConnectPanel observations={feed?.observations} nowMs={feed?.checkedAtMs} />} />,
       })),
     "Connection status is read from the daemon provider auth check. Sign-in still runs in each provider CLI."),
-  def("provider-pacing", "Pacing and install", "providers", "Per-provider pacing drafts and install commands.",
+  def("provider-pacing", "Pacing and install", "providers", "Per-provider pacing and install commands.",
     () => import("../components/provider-pacing/ProviderPacingAndInstallPanel")
-      .then(({ ProviderPacingAndInstallPanel }) => ({ default: () => <ProviderPacingAndInstallPanel /> })),
-    "Pacing here is a local draft. Live pacing is set on the Timeline view."),
+      .then(({ ProviderPacingAndInstallPanel }) => ({
+        default: () => <LiveFeed source="Provider pacing" load={loadPacing}
+          render={setting => setting && <Editor setting={setting} render={(config, save) =>
+            <ProviderPacingAndInstallPanel value={config} onApply={save} />} />} />,
+      }))),
   def("commercial-ops", "Commercial ops", "providers", "Layer-3 metering, health probe, support bundle, BYOK and BYO-Sub settings.",
     () => import("../components/commercial-ops/CommercialOpsPanel")
       .then(({ CommercialOpsPanel }) => ({ default: () => <CommercialOpsPanel /> })),

@@ -35,7 +35,6 @@
       "/v1/providers",
       "/v1/rag",
       "/v1/schedules",
-      "/v1/updater",
       "/v1/workspace",
       "/v1/worktrees"
     ],
@@ -116,7 +115,6 @@
       "Schedules"
     ],
     "Partially Wired / Drifted": [
-      "Fleet",
       "Safety"
     ],
     "Dead / Legacy": []
@@ -129,24 +127,18 @@
       "ByokByoSubPanel",
       "CommercialOpsPanel",
       "ConnectorsPanel",
-      "ContextWindowPanel",
-      "HardwareResourceGatesPanel",
       "LiveChatComposerPanel",
       "OrbitConstellationPanel",
       "PreToolSettingsPanel",
       "ProPowerPanel",
-      "ProRoutingPanel",
       "ProSafetyHooksPanel",
       "ProjectVisualizerPanel",
       "ProviderConnectPanel",
-      "ProviderPacingAndInstallPanel",
       "QueueBookmarksPanel",
       "RagVisualizerPanel",
-      "RefillHookPanel",
       "RuleBuilderPanel",
       "TeamCloudCollaborationPanel",
       "TimelinePanel",
-      "UpdatesPanel",
       "VisualizerPanel",
       "XrealGlassesHudPanel"
     ],
