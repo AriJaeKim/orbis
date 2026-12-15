@@ -99,6 +99,9 @@ where
     if interval.is_zero() || interval > Duration::from_secs(300) {
         return Err(invalid("poll interval must be in (0, 300] seconds"));
     }
+    if options.demo_mode {
+        return crate::demo::run(interval, stop, options);
+    }
     if options.harness.enabled && !options.http.enabled {
         return Err(invalid(
             "native_harness.enabled requires daemon_http.enabled",
@@ -136,6 +139,7 @@ where
     let (api, http, phone_pwa) = Api::bind_with_listeners(
         dir,
         descriptor,
+        true,
         options.http.enabled.then_some(options.http.port),
         options
             .phone_pwa

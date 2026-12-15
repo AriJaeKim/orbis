@@ -65,26 +65,7 @@ const SECONDS_PER_MINUTE: u64 = 60;
 const SECONDS_PER_HOUR: u64 = 3600;
 const SECONDS_PER_DAY: u64 = 86_400;
 
-/// Clean grouping of Fleet Watch modular loops.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum LoopCategory {
-    #[serde(rename = "improvement")]
-    Improvement,
-    #[serde(rename = "autopilot")]
-    Autopilot,
-}
-
-impl LoopCategory {
-    /// Parse a query parameter category filter.
-    #[must_use]
-    pub fn from_str_filter(value: &str) -> Option<Self> {
-        match value {
-            "improvement" => Some(Self::Improvement),
-            "autopilot" => Some(Self::Autopilot),
-            _ => None,
-        }
-    }
-}
+pub use fw_contract::work::LoopCategory;
 
 /// Static definition of a curated loop in the catalog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

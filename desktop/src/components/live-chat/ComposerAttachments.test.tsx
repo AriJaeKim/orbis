@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
+import { asset, html as dashboard } from "../../webDashboardFixture";
 import { useReducer } from "react";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, beforeAll, expect, it, vi } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { createInitialLiveChatState, liveChatReducer, LiveChatComposerView } from "./index";
 
 afterEach(() => {
@@ -9,16 +10,9 @@ afterEach(() => {
   document.body.replaceChildren();
 });
 
-let page: Document;
-let html: string;
-beforeAll(async () => {
-  const moduleName = "node:fs";
-  const fs = await import(/* @vite-ignore */ moduleName);
-  html = fs.readFileSync("../web/index.html", "utf8");
-  page = new DOMParser().parseFromString(html, "text/html");
-});
+const page = new DOMParser().parseFromString(dashboard, "text/html");
 
-function between(start: string, end: string) {
+function between(start: string, end: string, html = dashboard) {
   const from = html.indexOf(start);
   const to = html.indexOf(end, from);
   if (from < 0 || to < 0) throw new Error("Missing web script section " + start);
@@ -48,7 +42,7 @@ function setup() {
     between("function formatAttachSize(", "const promptConsoleState ="),
     between("async function ingestAttachedFiles(", "// Composer Ask Clarifying"),
     between("async function submitComposer(", "const onboardingDraft ="),
-    between("const ovComp = ", "// Also mount matching toggle"),
+    between("const ovComp = ", "// Also mount matching toggle", asset("project_overview")),
     page.getElementById("fwSafeAttachMenuScript")!.textContent,
     between("(function installPullToRefresh()", "  })();") + "})();",
     "return { attach: ingestAttachedFiles, send: submitComposer };",

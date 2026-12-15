@@ -1512,6 +1512,7 @@ pub trait ThreadOutputReader: Send + Sync {
 
 #[derive(Debug, Clone)]
 struct CachedWebUiIndex {
+    demo_mode: bool,
     path: PathBuf,
     mtime: SystemTime,
     len: u64,
@@ -1576,6 +1577,7 @@ impl HeldPrompt {
 /// Configuration and injectable backends for the Stage-1 web host routes.
 #[derive(Clone)]
 pub struct WebHostConfig {
+    pub(crate) demo_mode: bool,
     pub web_ui_index_path: Option<PathBuf>,
     pub ui_dir: Option<PathBuf>,
     pub max_web_ui_bytes: usize,
@@ -1836,6 +1838,7 @@ impl WebHostConfig {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            demo_mode: false,
             web_ui_index_path: None,
             ui_dir: None,
             max_web_ui_bytes: DEFAULT_MAX_WEB_UI_BYTES,
@@ -11721,6 +11724,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         let ico_bytes = b"\x00\x00\x01\x00\x01\x00";
 
         let cases: &[(&str, &[u8], &str)] = &[
+            ("model_sheet.js", b"const version = 1;", WEB_UI_CONTENT_TYPE_JS),
             ("index-Ab12Cd34.js", large_js.as_bytes(), WEB_UI_CONTENT_TYPE_JS),
             ("index-Ef56Gh78.css", b"body{color:#fff}", WEB_UI_CONTENT_TYPE_CSS),
             ("logo-1234.svg", b"<svg xmlns='http://www.w3.org/2000/svg'/>", MIME_SVG),
@@ -11755,13 +11759,17 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         }
 
         for (rel, expected_bytes, expected_mime) in cases {
+            let expected_cache = match *rel {
+                "index-Ab12Cd34.js" | "index-Ef56Gh78.css" => WEB_UI_ASSET_CACHE_CONTROL,
+                _ => "no-cache",
+            };
             let path = format!("{WEB_UI_ASSETS_PREFIX}{rel}");
             let resp = route_with_web_host(&http_get(&path, ""), &snap, &cfg, None, fixed_now());
             assert_eq!(resp.status, 200, "asset {rel} should return 200");
             assert_eq!(resp.header("Content-Type"), Some(*expected_mime));
             assert_eq!(
                 resp.header("Cache-Control"),
-                Some(WEB_UI_ASSET_CACHE_CONTROL)
+                Some(expected_cache)
             );
             assert_eq!(resp.header("X-Content-Type-Options"), Some("nosniff"));
             assert_eq!(resp.body, *expected_bytes);
@@ -11794,9 +11802,18 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             assert!(resp_304.body.is_empty());
             assert_eq!(
                 resp_304.header("Cache-Control"),
-                Some(WEB_UI_ASSET_CACHE_CONTROL)
+                Some(expected_cache)
             );
         }
+
+        let js = "/assets/model_sheet.js";
+        let first = route_with_web_host(&http_get(js, ""), &snap, &cfg, None, fixed_now());
+        let headers = format!("If-None-Match: {}\r\n", first.header("ETag").unwrap());
+        fs::write(assets.join("model_sheet.js"), b"const version = 2;").unwrap();
+        let upgraded = route_with_web_host(&http_get(js, &headers), &snap, &cfg, None, fixed_now());
+        assert_eq!(upgraded.status, 200);
+        assert_eq!(upgraded.body, b"const version = 2;");
+        assert_ne!(upgraded.header("ETag"), first.header("ETag"));
 
         // Large text asset (.js) compresses when Accept-Encoding: gzip; binary (.png) stays raw.
         let gz_js = route_with_web_host(

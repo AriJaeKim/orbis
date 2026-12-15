@@ -6,6 +6,11 @@ use super::{WEB_UI_CONTENT_TYPE_CSS, WEB_UI_CONTENT_TYPE_JS};
 /// Every entry must remain strictly allowlisted and pass [`super::parse_safe_asset_segments`].
 pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
     (
+        "oss_onboarding.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/oss_onboarding.js"),
+    ),
+    (
         "backlog_panel.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/backlog_panel.js"),
@@ -19,6 +24,16 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         "customizability_router.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/customizability_router.js"),
+    ),
+    (
+        "fleet_graph.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/fleet_graph.js"),
+    ),
+    (
+        "fleet_visualizer.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/fleet_visualizer.js"),
     ),
     (
         "generated/v1-routes.js",
@@ -36,6 +51,21 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/model_catalog_panel.js"),
     ),
     (
+        "model_sheet.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/model_sheet.js"),
+    ),
+    (
+        "model_sheet_catalog.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/model_sheet_catalog.js"),
+    ),
+    (
+        "model_sheet_gestures.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/model_sheet_gestures.js"),
+    ),
+    (
         "monitor_visibility_gate.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/monitor_visibility_gate.js"),
@@ -44,6 +74,16 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         "ops_panels.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/ops_panels.js"),
+    ),
+    (
+        "project_create.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/project_create.js"),
+    ),
+    (
+        "project_overview.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/project_overview.js"),
     ),
     (
         "review_process_ui.js",

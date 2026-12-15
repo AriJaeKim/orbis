@@ -2,7 +2,12 @@
 //! Run cargo run --manifest-path rust/Cargo.toml -p fw-contract --example openapi
 //! to regenerate docs/openapi.v1.json. Pass -- --stdout for drift checks.
 
-use fw_contract::{AUTH_LOGOUT, CANONICAL_V1_ROUTES};
+use fw_contract::{
+    AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, CANONICAL_V1_ROUTES, Route, payload::*, settings::*,
+    work::*,
+};
+use schemars::{JsonSchema, SchemaGenerator, generate::SchemaSettings};
+use serde_json::json;
 use serde_json::{Value, to_value};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -23,7 +28,65 @@ fn cookie(name: &str) -> Value {
     ])
 }
 
+fn content<T: JsonSchema>(schemas: &mut SchemaGenerator) -> Value {
+    json!({"application/json": {"schema": schemas.subschema_for::<T>()}})
+}
+
+// Generate the operation references and their transitive definitions together.
+fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Option<Value>) {
+    let read = |response| (None, Some(response));
+    let write = |request, response| (Some(request), Some(response));
+    match (route.method, route.path) {
+        ("GET", "/v1/health") => read(content::<HealthResponse>(schemas)),
+        ("GET", "/v1/ready") => read(content::<ReadyResponse>(schemas)),
+        ("GET", "/v1/status") => read(content::<StatusResponse>(schemas)),
+        ("GET", AUTH_STATUS) => read(content::<AuthStatus>(schemas)),
+        ("POST", AUTH_LOGIN) => write(
+            content::<LoginRequest>(schemas),
+            content::<SessionResponse>(schemas),
+        ),
+        ("POST", AUTH_LOGOUT) => read(content::<SessionResponse>(schemas)),
+        ("GET", "/v1/providers") => read(content::<ProvidersResponse>(schemas)),
+        ("GET", "/v1/providers/auth") => read(content::<ProviderAuthResponse>(schemas)),
+        ("GET", "/v1/toggles") => read(content::<TogglesResponse>(schemas)),
+        ("POST" | "PATCH", "/v1/toggles") => write(
+            content::<TogglePatch>(schemas),
+            content::<TogglesResponse>(schemas),
+        ),
+        ("GET", "/v1/schedules") => read(content::<SchedulesResponse>(schemas)),
+        ("POST", "/v1/schedules") => write(
+            content::<CreateScheduleRequest>(schemas),
+            content::<ScheduleResponse>(schemas),
+        ),
+        ("GET", "/v1/loops/catalog") => read(content::<LoopCatalogResponse>(schemas)),
+        ("POST", "/v1/loops/toggle") => write(
+            content::<LoopRequest>(schemas),
+            content::<LoopResponse>(schemas),
+        ),
+        ("GET", "/v1/backlog") => read(content::<BacklogResponse>(schemas)),
+        ("POST", "/v1/backlog") => write(
+            content::<BacklogRequest>(schemas),
+            content::<BacklogMutationResponse>(schemas),
+        ),
+        ("GET", "/v1/delegates") => read(content::<DelegatesResponse>(schemas)),
+        ("POST", "/v1/delegates") => write(
+            content::<DelegateRequest>(schemas),
+            content::<DelegateResponse>(schemas),
+        ),
+        ("GET", "/v1/approvals") => read(content::<ApprovalsResponse>(schemas)),
+        ("POST", "/v1/approvals/{id}/decide") => write(
+            content::<DecisionInput>(schemas),
+            content::<DecisionResponse>(schemas),
+        ),
+        _ => (None, None),
+    }
+}
+
 fn main() {
+    let mut settings = SchemaSettings::draft2020_12();
+    settings.definitions_path = "/components/schemas".into();
+    let mut schemas = settings.into_generator();
+    let error = content::<ErrorEnvelope>(&mut schemas);
     let mut paths = BTreeMap::new();
     for route in CANONICAL_V1_ROUTES {
         let security = if route.path == AUTH_LOGOUT {
@@ -38,20 +101,50 @@ fn main() {
         } else {
             vec![]
         };
-        let response = object([("description", "Successful operation".into())]);
+        let (request, body) = bodies(route, &mut schemas);
+        let mut responses = json!({"2XX": {"description": "Successful operation"}});
+        if route.method == "GET"
+            && matches!(
+                route.path,
+                "/v1/status"
+                    | "/v1/providers"
+                    | "/v1/delegates"
+                    | "/v1/pacing"
+                    | "/v1/capabilities"
+                    | "/v1/live"
+                    | "/v1/threads"
+                    | "/v1/rag/query"
+            )
+        {
+            responses["304"] = json!({"description": "Not Modified"});
+        }
+        if let Some(body) = body {
+            if route.path == "/v1/ready" {
+                responses["503"] =
+                    json!({"description": "Snapshot unavailable or stale", "content": body});
+            }
+            responses["2XX"]["content"] = body;
+            responses["default"] = json!({"description": "Daemon error", "content": error});
+        }
         let mut operation = BTreeMap::from([
             ("summary", route.summary.into()),
             ("x-audience", format!("{:?}", route.audience).into()),
             ("security", Value::Array(security)),
-            ("responses", object([("2XX", response)])),
+            ("responses", responses),
         ]);
+        if let Some(request) = request {
+            operation.insert("requestBody", json!({"required": true, "content": request}));
+        }
         if route.path.contains("{id}") {
-            operation.insert("parameters", Value::Array(vec![object([
-                ("name", "id".into()),
-                ("in", "path".into()),
-                ("required", true.into()),
-                ("schema", object([("type", "string".into())])),
-            ])]));
+            operation.insert(
+                "parameters",
+                Value::Array(vec![object([
+                    ("name", "id".into()),
+                    ("in", "path".into()),
+                    ("required", true.into()),
+                    ("schema", object([("type", "string".into())])),
+                ])]),
+            );
         }
         if let Some(target) = route.alias_of {
             operation.insert("x-alias-of", target.into());
@@ -66,8 +159,8 @@ fn main() {
         (SESSION, cookie("fw_session")),
         (STAGING_SESSION, cookie("fw_session_staging")),
     ]);
-    let doc = object([
-        ("openapi", "3.0.3".into()),
+    let mut doc = object([
+        ("openapi", "3.1.0".into()),
         (
             "info",
             object([
@@ -75,9 +168,16 @@ fn main() {
                 ("version", "1.0.0".into()),
             ]),
         ),
-        ("components", object([("securitySchemes", schemes)])),
+        (
+            "components",
+            object([
+                ("securitySchemes", schemes),
+                ("schemas", Value::Object(schemas.take_definitions(true))),
+            ]),
+        ),
         ("paths", to_value(paths).unwrap()),
     ]);
+    doc.sort_all_objects();
     let output = serde_json::to_string_pretty(&doc).unwrap() + "\n";
     if std::env::args().nth(1).as_deref() == Some("--stdout") {
         print!("{output}");

@@ -1289,25 +1289,11 @@ pub fn run_doctor(inputs: &DoctorInputs) -> DoctorOutcome {
         },
         "checks": checks.iter().map(|c| c.to_json(&observed_at)).collect::<Vec<_>>(),
     });
-    let mut lines = vec![format!("doctor: {outcome}")];
-    for c in &checks {
-        lines.push(format!("  [{}] {}: {}", c.state.as_str(), c.component, c.reason));
-    }
-    lines.push("capabilities:".to_owned());
-    lines.push(format!(
-        "  [{}] saved_status: {}",
-        capabilities.saved_status.state.as_str(),
-        redact::scrub(&capabilities.saved_status.reason, None)
-    ));
-    lines.push(format!(
-        "  [{}] native_mcp: {}",
-        capabilities.native_mcp.state.as_str(),
-        redact::scrub(&capabilities.native_mcp.reason, None)
-    ));
+    let text_output = crate::doctor_format::format_doctor_text(outcome, &checks, &capabilities);
     DoctorOutcome {
         exit_code: if ok { crate::EXIT_OK } else { crate::EXIT_ERROR },
         json_output: doc,
-        text_output: lines.join("\n"),
+        text_output,
     }
 }
 

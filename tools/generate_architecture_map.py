@@ -134,6 +134,10 @@ def commands():
     return table(["Binary", "Under rust/crates", "Commands or options"], rows)
 
 
+def web_assets(page):
+    return re.findall(r'<script\b[^>]*src="/?(assets/(?:[\w-]+/)*[\w.-]+\.js)"', page)
+
+
 def web_inventory():
     page = read(ROOT / "web/index.html")
     lines = page.splitlines()
@@ -146,6 +150,8 @@ def web_inventory():
         if current and "</script>" in line:
             name, first = current
             block = "\n".join(lines[first - 1:number])
+            if assets := web_assets(block):
+                block = read(ROOT / "web" / assets[0])
             exports = sorted(set(re.findall(r"window\.(__fw\w+)\s*=(?!=)", block)))
             scripts.append([name, f"{first}–{number}", codes(exports) or "—"])
             current = None
@@ -159,7 +165,8 @@ def web_inventory():
             value = html.unescape(label[1]).strip()
             if re.fullmatch(r"[\w &+()/,-]{1,80}", value):
                 settings.setdefault(value, number)
-    contracts = sorted(set(re.findall(r"window\.(__fw\w+)\s*=(?!=)", page)))
+    sources = [page, *(read(ROOT / "web" / asset) for asset in web_assets(page))]
+    contracts = sorted(set(re.findall(r"window\.(__fw\w+)\s*=(?!=)", "\n".join(sources))))
     return tabs, settings, scripts, contracts
 
 
@@ -167,6 +174,8 @@ def web():
     tabs, settings, scripts, contracts = web_inventory()
     return "\n\n".join([
         "Main tabs (first button) · " + codes(f"{k} L{v}" for k, v in tabs.items()),
+        "### Dashboard assets in document order",
+        codes(web_assets(read(ROOT / "web/index.html"))),
         "### Named scripts",
         table(["Script ID", "Inclusive lines", "Direct window assignments"], scripts),
         "### Settings groups",
@@ -227,6 +236,21 @@ These formats are listed separately from HTTP dispatch.
 Check the handler for verbs, suffixes and access rules.
 `GET /v1/events/stream` uses server-sent events (SSE). WebSocket references in the web host
 concern upstream connections.
+
+### Typed v1 payloads
+
+The core request and response types live in `rust/crates/fw-contract/src/`. The OpenAPI 3.1
+generator builds component schemas and operation references together with `schemars`.
+Regenerate from the repository root in this order.
+
+```sh
+cargo run --locked --manifest-path rust/Cargo.toml -p fw-contract --example openapi
+python -I -X utf8 tools/generate_v1_clients.py
+```
+
+The second command reads `docs/openapi.v1.json` and writes the web route table and both
+clients’ `src/generated/v1-client.ts` and `src/generated/v1-contract.ts`. Use `V1Requests` and
+`V1Responses` by operation name. Callers still validate incoming data at runtime.
 
 {routes()}
 

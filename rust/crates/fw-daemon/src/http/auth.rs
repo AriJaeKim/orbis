@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 use super::{BearerToken, Head, Response, RuntimeEnvironment, error, json_response, parse};
 use crate::auth_store::{self, AuthResult};
+use fw_contract::payload::{AuthStatus, LoginRequest, SessionResponse};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -55,7 +56,7 @@ pub(super) fn scoped(
     let mut scoped = token.clone();
     scoped.browser = Browser::Denied;
     if !token.authorizes(head.authorization)
-        && let Some(id) = credential(head.cookie, token.environment.session_cookie())
+        && let Some(id) = credential(head.cookie, token.session_cookie())
         && let Ok((true, _)) = auth_store::session(root, token.environment, source, now, Some(id), false)
     {
         scoped.browser = Browser::Session(Sha256::digest(id).into());
@@ -101,14 +102,7 @@ fn cookie(
         format!("{cookie_name}={id}; Path=/; HttpOnly; SameSite=Strict{secure}{expiry}"),
     ))
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Credentials {
-    username: String,
-    password: String,
-    #[serde(default)]
-    stay_logged_in: bool,
-}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Recovery {
@@ -197,7 +191,7 @@ fn handle(
         return Ok(if head.path == STATUS {
             json_response(
                 200,
-                &json!({"enabled":false,"authenticated":false,"lockout_remaining_s":0}),
+                &json!(AuthStatus { enabled: false, authenticated: false, lockout_remaining_s: 0 }),
             )
         } else {
             error(409, "auth_disabled")
@@ -210,11 +204,11 @@ fn handle(
             let (authenticated, remaining) = auth_store::session(root, environment, source, now, id, false)?;
             json_response(
                 200,
-                &json!({"enabled":true,"authenticated":authenticated,"lockout_remaining_s":remaining}),
+                &json!(AuthStatus { enabled: true, authenticated, lockout_remaining_s: remaining }),
             )
         }
         LOGIN => {
-            let Ok(c) = serde_json::from_slice::<Credentials>(head.body) else {
+            let Ok(c) = serde_json::from_slice::<LoginRequest>(head.body) else {
                 return Ok(error(400, "invalid_login"));
             };
             match auth_store::login(
@@ -227,7 +221,7 @@ fn handle(
                 c.stay_logged_in,
             )? {
                 AuthResult::Granted(id) => {
-                    let mut r = json_response(200, &json!({"authenticated":true}));
+                    let mut r = json_response(200, &json!(SessionResponse { authenticated: true }));
                     let max_age = c
                         .stay_logged_in
                         .then_some(auth_store::PERSISTENT_SESSION_TTL_SECS);
@@ -240,7 +234,7 @@ fn handle(
         }
         LOGOUT => {
             auth_store::session(root, environment, source, now, id, true)?;
-            let mut r = json_response(200, &json!({"authenticated":false}));
+            let mut r = json_response(200, &json!(SessionResponse { authenticated: false }));
             cookie(&mut r, cookie_name, "", secure, Some(0));
             r
         }

@@ -29,6 +29,7 @@ use std::{
 pub struct RunOverrides {
     pub staging: bool,
     pub shared_state: bool,
+    pub demo: bool,
     pub port: Option<u16>,
     pub config: Option<PathBuf>,
     pub web_index: Option<PathBuf>,
@@ -43,6 +44,8 @@ pub struct Options {
     pub environment: RuntimeEnvironment,
     /// Secondary staging process sharing the primary data directory.
     pub shared_state: bool,
+    /// Explicit zero-key synthetic Demo mode (`--demo`). Never writes real user stores.
+    pub demo_mode: bool,
     /// Sole state directory allowed to run Coach. Isolated callers can supply their own.
     pub coach_daemon_dir: Option<PathBuf>,
     /// Served sanitized at `/v1/providers` when the HTTP API is enabled.
@@ -116,6 +119,16 @@ impl Options {
                 io::ErrorKind::InvalidInput,
                 "--shared-state requires --staging",
             ));
+        }
+        if args.demo {
+            if args.shared_state || args.config.is_some() {
+                return Err(invalid("--demo cannot use shared state or config"));
+            }
+            let mut options = Self::default();
+            options.apply_runtime_overrides(args.staging, args.port);
+            options.enable_demo_mode();
+            options.web_host.index_html_path = args.web_index.clone();
+            return Ok(options);
         }
         let root = resolve_skill_dir_for_state_dir(dir);
         let skill = root.as_deref().unwrap_or(Path::new("."));
@@ -257,6 +270,7 @@ impl Options {
         let mut options = Self {
             http,
             shared_state: args.shared_state,
+            demo_mode: false,
             coach_daemon_dir: if root.is_some()
                 && args
                     .config
@@ -337,5 +351,17 @@ impl Options {
                 self.http.port = STAGING_DEFAULT_HTTP_PORT;
             }
         }
+    }
+
+    /// Enable explicit zero-key synthetic Demo mode. Disables external workers and
+    /// enables the loopback HTTP API so OSS users can preview without API keys.
+    pub fn enable_demo_mode(&mut self) {
+        *self = Self {
+            demo_mode: true,
+            http: HttpConfig { enabled: true, port: self.http.port },
+            environment: self.environment,
+            providers: crate::demo::synthetic_providers(),
+            ..Self::default()
+        };
     }
 }

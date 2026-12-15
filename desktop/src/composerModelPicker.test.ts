@@ -1,12 +1,7 @@
 // @vitest-environment jsdom
-import { afterEach, beforeAll, expect, it, vi } from "vitest";
+import { html, modelSheetScript } from "./webDashboardFixture";
+import { afterEach, expect, it, vi } from "vitest";
 
-let html: string;
-beforeAll(async () => {
-  const mod = "node:fs";
-  const fs = await import(/* @vite-ignore */ mod);
-  html = fs.readFileSync("../web/index.html", "utf8");
-});
 
 function between(start: string, end: string) {
   const a = html.indexOf(start);
@@ -24,10 +19,9 @@ afterEach(() => {
 function mount(storage: Pick<Storage, "getItem" | "setItem"> = localStorage, discovery?: object) {
   const frame = document.body.appendChild(document.createElement("iframe"));
   const doc = frame.contentDocument!;
-  doc.body.innerHTML = between('<dialog id="fwModelSheet"', '<script id="fwModelSheetScript">') +
+  doc.body.innerHTML = between('<dialog id="fwModelSheet"', '</dialog>') + '</dialog>' +
     ["composerFamily", "composerModel", "composerEffort", "orbitFamily", "orbitModel", "orbitEffort"]
       .map(id => `<select id="${id}"><option>Auto</option></select>`).join("");
-  const scriptTag = '<script id="fwModelSheetScript">';
   const script = [
     "const state = { composer: {} }, saveLivePrefs = () => {}, renderProvidersModelsSettings = () => {};",
     between("const BUILTIN_COMPOSER_PROVIDERS =", 'window.__fwReloadModelCatalog ='),
@@ -36,7 +30,7 @@ function mount(storage: Pick<Storage, "getItem" | "setItem"> = localStorage, dis
     between("const autoDefaults = window.FW_COMPOSER_DEFAULTS", "function resolveComposerSelection()"),
     between("// Cascaded Computer -> Provider", 'if ($("composerEnv"))'),
     between("// (7) Orbit Prompt Composer", 'if ($("orbitEnv"))'),
-    between(scriptTag, "</script>").slice(scriptTag.length),
+    modelSheetScript(),
     'window.fwSetCodexApiProfiles([{ id: "codex_api", display_name: "Codex API Key", enabled: true,',
     ' installed: true, auth_ready: true, models: ["gpt-6.2-astra"] }]);',
     discovery ? "mergeModelCatalog(...window.discovery);" : "",

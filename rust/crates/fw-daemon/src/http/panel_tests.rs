@@ -69,13 +69,14 @@ fn panel_routes_auth_and_persisted_round_trips() {
             now.timestamp_millis(),
         )
         .unwrap();
-    assert_eq!(read("/v1/approvals")["pending"][0]["id"], pending.id);
+    let inbox: fw_contract::payload::ApprovalsResponse =
+        serde_json::from_value(read("/v1/approvals")).unwrap();
+    assert_eq!(inbox.pending[0].id, pending.id);
     let path = format!("/v1/approvals/{}/decide", pending.id);
     let decision = json!({"revision":pending.revision, "attemptId":"attempt", "actor":"desktop", "decision":"reject"});
-    assert_eq!(
-        write("POST", &path, decision.clone())["status"],
-        "confirmed"
-    );
+    let confirmed: fw_contract::payload::DecisionResponse =
+        serde_json::from_value(write("POST", &path, decision.clone())).unwrap();
+    assert_eq!(confirmed.status, "confirmed");
     assert_eq!(write("POST", &path, decision)["attemptId"], "attempt");
     assert_eq!(read("/v1/approvals")["count"], 0);
     let list = json!({"bookmarks":[{"id":"b","title":"docs","url":"https://example.org","track":"docs","verdict":"bookmark","summary":"","tags":[]}]});
@@ -205,7 +206,10 @@ fn panel_engine_limits_block_growth_and_allow_updates() {
     };
     assert_eq!(code(&start("del_a", None)), "engine_count_unavailable");
     assert_eq!(code(&start("del_a", Some(1))), "engine_limit_reached");
-    assert_eq!(start("del_a", Some(0)).status, 201);
+    let started = start("del_a", Some(0));
+    assert_eq!(started.status, 201);
+    let run: fw_contract::work::DelegateResponse = serde_json::from_slice(&started.body).unwrap();
+    assert_eq!(run.delegate.id, "del_a");
     assert_eq!(code(&start("del_b", Some(0))), "engine_limit_reached");
     stub.finish_success("del_a", "done").unwrap();
     assert_eq!(start("del_b", Some(0)).status, 201);
@@ -240,4 +244,68 @@ fn panel_capabilities_reflect_the_attached_runner() {
     assert_eq!(body(&reply)["runtime"]["harness"]["status"], "disabled");
     assert_eq!(body(&reply)["runtime"]["slot_refill"]["status"], "unavailable");
     assert_eq!(body(&reply)["runtime"]["schedules"]["status"], "disabled");
+}
+
+#[test]
+fn v1_contract_decodes_daemon_payloads() {
+    use fw_contract::{payload::*, settings::*, work::*};
+    use serde::de::DeserializeOwned;
+
+    fn decode<T: DeserializeOwned>(response: Response) -> T {
+        serde_json::from_slice(&response.body).unwrap_or_else(|e| {
+            panic!("HTTP {} did not match {}: {e}", response.status, std::any::type_name::<T>())
+        })
+    }
+
+    let (dir, sessions, _runner) = session_harness();
+    let (schedules, _service) = ready_schedules();
+    let choices = ModularChoicesStore::new(&dir);
+    let requests = FeatureRequestStore::new(&dir);
+    let toggles = ToggleStore::new(&dir);
+    let hdr = schedule_auth();
+    let send = |raw: Vec<u8>| route_full(
+        &raw, &Snapshot { status: &status(), providers: &providers() },
+        RouteServices {
+            sessions: Some(&sessions),
+            schedules: Some(&schedules),
+            modular_choices: Some(&choices),
+            feature_requests: Some(&requests),
+            toggles: Some(&toggles),
+            ..Default::default()
+        },
+        Some(&bearer()), &T3QuotaConfig::default(), at(NOW),
+    );
+    let read = |path| send(get(path, &hdr));
+    let write = |path, data: &[u8]| send(post(path, &hdr, data));
+    assert!(decode::<HealthResponse>(read("/v1/health")).ok);
+    let ready = read("/v1/ready");
+    let expected = ready.status == 200;
+    assert_eq!(decode::<ReadyResponse>(ready).ready, expected);
+    assert!(decode::<StatusResponse>(read("/v1/status")).status.is_some());
+    assert_eq!(decode::<ProvidersResponse>(read("/v1/providers")).providers.anthropic.unwrap().enabled, Some(true));
+    assert!(!decode::<AuthStatus>(read("/v1/auth/status")).authenticated);
+    assert_eq!(decode::<ErrorEnvelope>(send(get("/v1/status", ""))).error.code, "unauthorized");
+    assert!(decode::<DelegatesResponse>(read("/v1/delegates")).delegates.is_empty());
+
+    let patch: TogglePatch = serde_json::from_value(json!({"auto_clear": true})).unwrap();
+    let saved = write("/v1/toggles", &serde_json::to_vec(&patch).unwrap());
+    assert!(decode::<TogglesResponse>(saved).toggles.auto_clear);
+    assert!(decode::<TogglesResponse>(read("/v1/toggles")).toggles.auto_clear);
+
+    let input: CreateScheduleRequest = serde_json::from_slice(&hourly_schedule("example")).unwrap();
+    let saved = write(SCHEDULES_PATH, &serde_json::to_vec(&input).unwrap());
+    let schedule = decode::<ScheduleResponse>(saved).schedule;
+    for path in [SCHEDULES_PATH, "/v1/schedules?compact=1"] {
+        let page = decode::<SchedulesResponse>(read(path));
+        assert_eq!(page.schedules[0].id, schedule.id);
+    }
+
+    let edit = write("/v1/loops/toggle", br#"{"id":"rag_quality","enabled":true}"#);
+    assert!(matches!(decode::<LoopResponse>(edit), LoopResponse::Updated { ok: true, .. }));
+    let catalog = decode::<LoopCatalogResponse>(read("/v1/loops/catalog"));
+    assert!(catalog.loops.iter().any(|row| row.id == "rag_quality" && row.enabled));
+
+    let added = write("/v1/backlog", br#"{"repo":"org/fw","title":"check"}"#);
+    let id = decode::<BacklogMutationResponse>(added).id;
+    assert_eq!(decode::<BacklogResponse>(read("/v1/backlog")).items[0].id, id);
 }

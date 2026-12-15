@@ -1,0 +1,5 @@
+{
+  "name": "@orbis/dashboard",
+  "private": true,
+  "description": "Static dashboard served from this directory as the daemon's web root."
+}

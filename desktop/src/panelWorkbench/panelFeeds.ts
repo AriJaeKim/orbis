@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { V1_CLIENT, V1_ROUTES } from "../generated/v1-client";
+import { V1_CLIENT, V1_ROUTES, type V1Requests } from "../generated/v1-client";
 import { api, isLiveTauri } from "../api";
 import { browserDaemonFetchJson, shouldUseBrowserDaemonTransport } from "../browserDaemonTransport";
 import type { ContextWindowConfig, AutoClearPolicy } from "../components/operator-controls/contextWindowState";
@@ -417,8 +417,8 @@ export async function loadApprovals() {
 
 export const decideApproval: SubmitDecisionHandler = async (id, decision, { revision, attemptId }) => {
   if (!/^apr-[a-zA-Z0-9_.-]{1,60}$/.test(id) || !revision) throw new Error("Invalid approval");
-  const result = await V1_CLIENT.postApprovalsIdDecide((method, path) =>
-    apiJson(method, path, { decision, revision, attemptId, actor: "desktop" }), id);
+  const body = { decision, revision, attemptId, actor: "desktop" } satisfies V1Requests["postApprovalsIdDecide"];
+  const result = await V1_CLIENT.postApprovalsIdDecide((method, path) => apiJson(method, path, body), id);
   if (result.id !== id || result.ok !== true) throw new Error("Unconfirmed decision");
   return result;
 };

@@ -85,7 +85,7 @@ pub fn run_configured(
     args: RunOverrides,
 ) -> io::Result<RunOutcome> {
     let options = Options::for_run(dir, &args)?;
-    let runner = if options.http.enabled {
+    let runner = if options.http.enabled && !options.demo_mode {
         options.delegate_runner.build_runner()?
     } else {
         None
@@ -135,7 +135,7 @@ pub fn run_with_options(
     poll: impl FnMut() -> io::Result<Value>,
     options: &Options,
 ) -> io::Result<RunOutcome> {
-    let runner = if options.http.enabled {
+    let runner = if options.http.enabled && !options.demo_mode {
         options.delegate_runner.build_runner()?
     } else {
         None

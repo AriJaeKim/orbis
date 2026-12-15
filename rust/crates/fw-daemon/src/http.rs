@@ -1680,6 +1680,9 @@ fn route_full(
         Ok(h) => h,
         Err(r) => return r,
     };
+    if crate::demo::is_demo_snapshot(snap.status) && !demo_read(&head) {
+        return error(403, "demo_read_only");
+    }
     let root = services.rag_policy.map(RagPolicyStore::state_dir)
         .or_else(|| services.web_host?.core_dir.as_deref());
     let seconds = now.timestamp().max(0) as u64;
@@ -1876,7 +1879,8 @@ fn respond_preflighted(
     // profiles here so an explicit billing choice is never added to Auto routing.
     let catalog;
     let refreshed;
-    let snap = if matches!(res, Resource::Providers | Resource::DashboardSnapshot)
+    let demo = crate::demo::is_demo_snapshot(snap.status) || crate::demo::is_demo_query(head.query);
+    let snap = if !demo && matches!(res, Resource::Providers | Resource::DashboardSnapshot)
         && let Some(rw) = rw
     {
         let mut entries = snap.providers.as_object().cloned().unwrap_or_default();
@@ -1986,7 +1990,8 @@ fn respond_preflighted(
         res,
         Resource::Pacing | Resource::DashboardSnapshot | Resource::DispatchEvaluate
     ) || (res == Resource::Delegates && head.method == "POST");
-    let snap = if needs_pacing && let Some(store) = toggles {
+    let preview_pacing = demo && matches!(res, Resource::Pacing | Resource::DashboardSnapshot);
+    let snap = if needs_pacing && !preview_pacing && let Some(store) = toggles {
         let state = match store.load() {
             Ok(state) => state,
             Err(_) => return error(503, "pacing_settings_unavailable"),
@@ -2610,16 +2615,16 @@ fn respond_preflighted(
         );
     }
     if res == Resource::DashboardSnapshot {
-        return dashboard_snapshot_response(snap, now, environment);
+        return dashboard_snapshot_response_for(head.query, snap, now, environment);
     }
     if res == Resource::EventsStream {
         return crate::sse::sse_handshake_response();
     }
-    let (mut value, cache) = representation(res, snap, environment, now);
+    let (mut value, cache) = representation_for(res, head.query, snap, environment, now);
     if res == Resource::Capabilities {
         value["runtime"] = json!(live_services.and_then(|s| s.runtime_capabilities));
     }
-    if res == Resource::Status {
+    if !demo && res == Resource::Status {
         value["tls_group"] = json!(head.tls_group);
         if let Some(store) = toggles && let Ok(state) = store.load() {
             value["toggles"] = json!({
@@ -2627,7 +2632,7 @@ fn respond_preflighted(
             });
         }
     }
-    if res == Resource::Status
+    if !demo && res == Resource::Status
         && let Some(slots) = web_host
             .and_then(|cfg| cfg.prompt_executor.as_deref())
             .and_then(PromptExecutor::provider_slot_snapshot)
@@ -3126,6 +3131,13 @@ impl LoopbackServer {
         self.web_host = web_host;
         self
     }
+    pub(crate) fn enable_demo_mode(&mut self) {
+        self.web_host.demo_mode = true;
+        if let Some(token) = &mut self.token {
+            token.demo_mode = true;
+        }
+    }
+
     /// Set the single-file web UI `index.html` path served by `GET /`.
     pub fn with_web_ui_index_path(mut self, path: PathBuf) -> Self {
         self.web_host.web_ui_index_path = Some(path);
@@ -3279,6 +3291,10 @@ impl LoopbackServer {
         if let Ok(head) = &mut parsed {
             head.secure_cookie |= secure;
             stream.response_headers = api_sunset::headers_for(head.path);
+        }
+        if let Ok(head) = &parsed && self.web_host.demo_mode && !demo_read(head) {
+            reject_from_head(&mut stream, &error(403, "demo_read_only"));
+            return;
         }
         if let Ok(head) = &parsed && auth::is_route(head.path) {
             let length = match auth::preflight(head) {
@@ -10314,7 +10330,8 @@ mod tests {
         assert!(text.starts_with("HTTP/1.1 200"));
         let body: Value = serde_json::from_str(text.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(body["ok"], true);
-        assert_eq!(body["providers"]["claude"]["auth_method"], "cli_oauth");
+        let auth: fw_contract::payload::ProviderAuthResponse = serde_json::from_value(body.clone()).unwrap();
+        assert_eq!(auth.providers["claude"].auth_method.as_deref(), Some("cli_oauth"));
         assert!(matches!(
             body["claude"]["status"].as_str(),
             Some("connected" | "not_installed")

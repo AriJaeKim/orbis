@@ -2,6 +2,20 @@
 //! Core operations of the authenticated daemon API. Audience describes the
 //! intended consumer, not an access control decision.
 
+pub mod payload;
+pub mod settings;
+pub mod work;
+
+/// Missing fields use serde's default. A supplied field must decode as T,
+/// including explicit reset values when T is itself Option<U>.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Audience {
     Ui,
@@ -23,6 +37,8 @@ use Audience::*;
 
 const GET: &str = "GET";
 const POST: &str = "POST";
+pub const AUTH_STATUS: &str = "/v1/auth/status";
+pub const AUTH_LOGIN: &str = "/v1/auth/login";
 pub const AUTH_LOGOUT: &str = "/v1/auth/logout";
 const RAG_QUERY: &str = "/v1/rag/query";
 const CUSTOM_SCRIPTS: &str = "/v1/custom-scripts";
@@ -79,6 +95,8 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("GET", "/v1/toggles", Ui, "Read feature toggles", true),
     route("PATCH", "/v1/toggles", Ui, "Update feature toggles", true),
     route("POST", "/v1/toggles", Ui, "Apply feature toggle changes", true),
+    route(GET, AUTH_STATUS, Ui, "Check browser session and lockout status", false),
+    route(POST, AUTH_LOGIN, Ui, "Start a browser session", false),
     route(POST, AUTH_LOGOUT, Ui, "Clear the browser session cookie and revoke its session if present", false),
     route(GET, RAG_QUERY, Ui, "Search the retrieval index using query parameters", true),
     route(POST, RAG_QUERY, Ui, "Search the retrieval index using a JSON request", true),
@@ -164,7 +182,7 @@ fn canonical_operations_are_unique_and_auth_is_explicit() {
         assert!(!route.summary.trim().is_empty());
         let optional = matches!(
             (route.method, route.path),
-            (GET, "/v1/health") | (POST, AUTH_LOGOUT)
+            (GET, "/v1/health" | AUTH_STATUS) | (POST, AUTH_LOGIN | AUTH_LOGOUT)
         );
         assert_eq!(route.requires_auth, !optional);
     }

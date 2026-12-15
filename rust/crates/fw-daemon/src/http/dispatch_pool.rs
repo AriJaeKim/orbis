@@ -297,7 +297,7 @@ impl LoopbackServer {
             let mut response = if res == Resource::Healthz {
                 respond_healthz(head.query, self.environment)
             } else {
-                json_response(200, &health_value(self.environment))
+                json_response(200, &health_value(self.environment, self.web_host.demo_mode))
             };
             encode_api_json(&head, &mut response);
             if head.method == "HEAD" {

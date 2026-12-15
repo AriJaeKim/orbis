@@ -70,5 +70,12 @@ class ArchitectureMapTests(unittest.TestCase):
             self.assertIn(f'id="{name}"', lines[int(start) - 1])
             self.assertIn("</script>", lines[int(end) - 1])
 
+    def test_dashboard_assets(self):
+        page = (ROOT / "web/index.html").read_text(encoding="utf-8")
+        doc = MAP.read_text(encoding="utf-8").split("### Dashboard assets in document order")[1]
+        linked = re.findall(r'<script[^>]+src="/?(assets/[^"]+)"', page)
+        self.assertEqual(re.findall(r'`(assets/[^`]+)`', doc.split("### Named scripts")[0]), linked)
+        self.assertIn("__fwRefreshModelSheet", doc)
+
     def test_privacy(self):
         self.assertEqual(list(findings(MAP.read_bytes(), b"docs/ARCHITECTURE_MAP.md")), [])
