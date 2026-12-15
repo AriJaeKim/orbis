@@ -12,7 +12,7 @@ import { deriveLicenseState, LICENSE_CUSTOMER_HIDDEN, type LicenseFields } from 
 
 const FUTURE = "2099-01-01T00:00:00Z";
 const NOW_SECS = Date.UTC(2026, 11, 15) / 1000;
-/// The daemon's `/v1/license` and `/v1/license/import` view, as release_ipc passes it on (no `schema_version`).
+/// The daemon's v1/license and v1/license/import view, as release_ipc passes it on (no `schema_version`).
 const view = (overrides: Record<string, unknown> = {}) => ({
   status: "valid", valid: true, edition: "pro", seats: 3, expiry: FUTURE, perpetual_fallback: true, ...overrides,
 });

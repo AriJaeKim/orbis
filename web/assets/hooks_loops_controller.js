@@ -8,12 +8,15 @@
 (function () {
   "use strict";
 
-  // Daemon routes. /api/hooks/toggle stays until /v1/hook-modules/toggle goes live (docs/api_sunset.json).
-  const HOOK_TOGGLE_PATH = "/api/hooks/toggle";
-  const HOOK_TIMERS_PATH = "/v1/hook-timers";
-  const LOOPS_CATALOG_PATH = "/v1/loops/catalog";
-  const LOOPS_TOGGLE_PATH = "/v1/loops/toggle";
-  const SCHEDULES_PATH = "/v1/schedules";
+  // Daemon routes. Legacy hooks toggle stays until v1/hook-modules/toggle goes live (docs/api_sunset.json).
+  const V1 = (typeof globalThis !== "undefined" && globalThis.V1_ROUTES) || {};
+  const API_ROOT = "/api";
+  const V1_ROOT = "/v1";
+  const HOOK_TOGGLE_PATH = API_ROOT + "/hooks/toggle";
+  const HOOK_TIMERS_PATH = V1.getHookTimers || (V1_ROOT + "/hook-timers");
+  const LOOPS_CATALOG_PATH = V1.getLoopsCatalog || (V1_ROOT + "/loops/catalog");
+  const LOOPS_TOGGLE_PATH = V1.postLoopsToggle || (V1_ROOT + "/loops/toggle");
+  const SCHEDULES_PATH = V1.getSchedules || (V1_ROOT + "/schedules");
   const RUN_SUFFIX = "/run";
 
   // Limits mirrored from fw-daemon (modular_choices.rs, schedules.rs, hook_timers.rs).

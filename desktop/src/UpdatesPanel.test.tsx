@@ -1,5 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { V1_ROUTES } from "./generated/v1-client";
 import type { ShellError } from "./types";
 
 const tauriMocks = vi.hoisted(() => ({
@@ -206,9 +207,12 @@ describe("Daemon auto-updater", () => {
     expect(await daemonUpdater()).toMatchObject({ removed: false, rollbackSha: "abc123", binarySha: "digest" });
     expect(await daemonUpdater("remove")).toMatchObject({ removed: true, cleared: 2 });
     expect(await daemonUpdater("restore")).toMatchObject({ removed: false });
-    for (const action of ["remove", "restore"]) {
+    for (const [action, route] of [
+      ["remove", V1_ROUTES.postUpdaterRemove],
+      ["restore", V1_ROUTES.postUpdaterRestore],
+    ] as const) {
       expect(tauriMocks.invoke).toHaveBeenCalledWith("daemon_panel_request", {
-        request: { method: "POST", route: "/v1/updater/" + action, body: {} },
+        request: { method: "POST", route, body: {} },
       });
     }
     tauriMocks.invoke.mockResolvedValueOnce({ ...state, ok: true });

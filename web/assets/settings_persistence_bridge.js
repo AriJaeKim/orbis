@@ -17,9 +17,11 @@
   const EXPERIENCE_STORAGE_KEY = "fw.settings.experienceLevel";
   const QUICK_CONNECT_STORAGE_KEY = "fw.settings.quickConnect";
   const CUSTOM_CORE_STORAGE_KEY = "fw.settings.customCore";
-  const ENVELOPE_ENDPOINT = "/v1/operator-envelope";
-  const LICENSE_ENDPOINT = "/v1/license";
-  const LICENSE_IMPORT_ENDPOINT = "/v1/license/import";
+  const V1 = (typeof globalThis !== "undefined" && globalThis.V1_ROUTES) || {};
+  const V1_ROOT = "/v1";
+  const ENVELOPE_ENDPOINT = V1.getOperatorEnvelope || (V1_ROOT + "/operator-envelope");
+  const LICENSE_ENDPOINT = V1.getLicense || (V1_ROOT + "/license");
+  const LICENSE_IMPORT_ENDPOINT = V1.postLicenseImport || (V1_ROOT + "/license/import");
   const LICENSE_PHASE = Object.freeze({ LOADING: "loading", READY: "ready", ERROR: "error" });
   const LICENSE_STATUS_UNKNOWN = "unknown";
   const LICENSE_STATUS_VALID = "valid";

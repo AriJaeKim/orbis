@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 
 from tools import catalog_wiring
+from tools import feature_reality_callers
 from tools import generate_architecture_map as atlas
 from tools.tauri_calls import invocations
 from tools.settings_bindings import has_binding, script_controls
@@ -404,8 +405,9 @@ def classify(families, modules, commands, tabs, settings, views, panels):
     for label, (_, _, route) in manifest["bindings"].items():
         if route not in registered:
             raise ValueError(f"Unregistered settings route for {label}: {route}")
-    web = web_calls(page, scripts)
+    web = web_calls(page, scripts) | feature_reality_callers.web_callers(page, scripts)
     called = web.copy()
+    called.update(feature_reality_callers.desktop_callers(graph))
     for source in graph.values():
         called.update(requests(source))
     for source in native_callers():

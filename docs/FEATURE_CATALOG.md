@@ -7,15 +7,15 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | Surface | Count |
 | --- | --- |
 | Workspace crates | 7 |
-| API route families | 80 |
-| Route literals and prefixes | 237 |
-| MCP tools | 50 |
+| API route families | 81 |
+| Route literals and prefixes | 242 |
+| MCP tools | 51 |
 | CLI commands | 13 |
 | Web tabs | 5 |
 | Settings groups | 53 |
 | Desktop views | 8 |
 | Desktop panels | 31 |
-| Test suites (files) | 326 |
+| Test suites (files) | 333 |
 
 Workspace · `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
 
@@ -23,34 +23,34 @@ Route families follow the architecture map. Each namespace groups single-segment
 
 ## Feature Reality Scorecard & Open Gaps
 
-These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. Tauri commands need registration and a reachable literal call (including known bridges). Caller-only names indicate drift. API families need dispatch and a client request for every literal or prefix. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Built includes external hooks and opt-in features. Legacy includes duplicate controls and aliases that may still serve callers.
+These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. Tauri commands need registration and a reachable literal call (including known bridges). Caller-only names indicate drift. API families need dispatch and a client request for every literal or prefix. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Hook modes need shim dispatch, compatible CLI events, matching config consumption, an authenticated handler, a mounted editor and custom creation. Curated loops need a resolved Rust prompt, persisted opt-in, authenticated editing and custom creation, and a scheduler that collects due work and executes prompts. Record-only dispatch cannot qualify. Legacy includes duplicate controls and aliases that may still serve callers.
 
-Found client requests for **128 of 237** cataloged routes and reachable mounts for **31 of 31** desktop panels before applying behavioral overrides. Static checks determine **243** entries. Manifest overrides determine **71** entries.
+Found client requests for **147 of 242** cataloged routes and reachable mounts for **31 of 31** desktop panels before applying behavioral overrides. Static checks determine **254** entries. Manifest overrides determine **62** entries.
 
 | Surface | Live & Wired | Built / Unwired | Partially Wired / Drifted | Dead / Legacy | Total |
 | --- | --- | --- | --- | --- | --- |
-| API route families | 26 | 20 | 15 | 19 | 80 |
-| MCP tools | 50 | 0 | 0 | 0 | 50 |
+| API route families | 31 | 13 | 17 | 20 | 81 |
+| MCP tools | 51 | 0 | 0 | 0 | 51 |
 | CLI commands | 13 | 0 | 0 | 0 | 13 |
 | Web tabs | 3 | 0 | 2 | 0 | 5 |
 | Settings groups | 39 | 0 | 12 | 2 | 53 |
 | Tauri commands | 40 | 0 | 0 | 0 | 40 |
-| Desktop views | 6 | 1 | 1 | 0 | 8 |
-| Desktop panels | 6 | 0 | 25 | 0 | 31 |
+| Desktop views | 7 | 1 | 0 | 0 | 8 |
+| Desktop panels | 12 | 0 | 19 | 0 | 31 |
 | Hook modes | 0 | 12 | 0 | 0 | 12 |
 | Curated loops | 0 | 13 | 3 | 0 | 16 |
 | Mobile shells and screens | 5 | 1 | 0 | 0 | 6 |
-| **Total** | 188 | 47 | 58 | 21 | 314 |
+| **Total** | 201 | 40 | 53 | 22 | 316 |
 
 <details><summary>Per-surface status matrix (API families omit the leading slash)</summary>
 
 | Surface | Status | Entries |
 | --- | --- | --- |
-| API route families | Live & Wired | `api/adhoc`, `api/coach`, `api/export`, `api/fleet`, `api/import`, `api/local-llm`, `api/regression`, `api/tailscale`, `v1/colab`, `v1/dashboard`, `v1/delegation`, `v1/devices`, `v1/diagnostics`, `v1/events`, `v1/experiments`, `v1/license`, `v1/mcp`, `v1/models`, `v1/packs`, `v1/preview`, `v1/projects`, `v1/reviews`, `v1/secrets`, `v1/telemetry`, `v1/threads`, `v1/wake` |
-| API route families | Built / Unwired | `api/custom-scripts`, `api/fw-schedules`, `api/orchestrator`, `api/t3`, `v1/adhoc`, `v1/auth`, `v1/backlog`, `v1/coach`, `v1/custom-scripts`, `v1/cutover`, `v1/delegates`, `v1/dispatch`, `v1/feature-requests`, `v1/file-policy`, `v1/harness`, `v1/hook-timers`, `v1/integrations`, `v1/memory-files`, `v1/prs`, `v1/standalone` |
-| API route families | Partially Wired / Drifted | `api/(root)`, `api/auto`, `api/hooks`, `api/prompt`, `api/providers`, `api/rag`, `api/workspace`, `v1/(root)`, `v1/loops`, `v1/providers`, `v1/rag`, `v1/schedules`, `v1/updater`, `v1/workspace`, `v1/worktrees` |
-| API route families | Dead / Legacy | `api/colab`, `api/feature-requests`, `api/file-policy`, `api/loops`, `api/memory-files`, `api/models`, `api/projects`, `api/schedules`, `api/standalone`, `api/threads`, `v1/auto`, `v1/export`, `v1/fleet`, `v1/import`, `v1/prompt`, `v1/regression`, `v1/scripts`, `v1/t3`, `v1/tailscale` |
-| MCP tools | Live & Wired | `ci_logs`, `ci_rerun`, `collab_fetch`, `collab_headers`, `collab_post`, `collab_read`, `collab_status`, `delegate_task`, `device_action`, `device_list`, `device_screenshot`, `lesson_get`, `lesson_list`, `lesson_match`, `lesson_propose`, `lesson_search`, `lesson_status`, `lesson_verify`, `mcp_server_update`, `orchestrator_capabilities`, `pace_status`, `pr_list`, `pr_unwatch`, `pr_watch`, `preview_open`, `preview_screenshot`, `preview_status`, `project_rules`, `queue_status`, `rag_search`, `request_secret`, `roster_status`, `schedule_delete`, `schedule_list`, `schedule_task`, `task_cancel`, `task_list`, `task_status`, `team_gate`, `thread_interrupt`, `thread_launch`, `thread_list`, `thread_organize`, `thread_read`, `thread_send`, `usage_history`, `usage_status`, `worktree_create`, `worktree_list`, `worktree_remove` |
+| API route families | Live & Wired | `api/adhoc`, `api/coach`, `api/export`, `api/fleet`, `api/import`, `api/local-llm`, `api/regression`, `api/tailscale`, `v1/colab`, `v1/dashboard`, `v1/delegation`, `v1/devices`, `v1/diagnostics`, `v1/events`, `v1/experiments`, `v1/feature-requests`, `v1/file-policy`, `v1/hook-timers`, `v1/license`, `v1/mcp`, `v1/memory-files`, `v1/models`, `v1/packs`, `v1/preview`, `v1/projects`, `v1/reviews`, `v1/secrets`, `v1/telemetry`, `v1/threads`, `v1/updater`, `v1/wake` |
+| API route families | Built / Unwired | `api/custom-scripts`, `api/fw-schedules`, `api/orchestrator`, `api/t3`, `v1/adhoc`, `v1/coach`, `v1/cutover`, `v1/delegates`, `v1/dispatch`, `v1/harness`, `v1/integrations`, `v1/prs`, `v1/standalone` |
+| API route families | Partially Wired / Drifted | `api/(root)`, `api/auto`, `api/hooks`, `api/prompt`, `api/providers`, `api/rag`, `api/workspace`, `v1/(root)`, `v1/auth`, `v1/backlog`, `v1/custom-scripts`, `v1/loops`, `v1/providers`, `v1/rag`, `v1/schedules`, `v1/workspace`, `v1/worktrees` |
+| API route families | Dead / Legacy | `api/colab`, `api/feature-requests`, `api/file-policy`, `api/loops`, `api/memory-files`, `api/models`, `api/projects`, `api/schedules`, `api/standalone`, `api/threads`, `v1/auto`, `v1/export`, `v1/fleet`, `v1/hooks`, `v1/import`, `v1/prompt`, `v1/regression`, `v1/scripts`, `v1/t3`, `v1/tailscale` |
+| MCP tools | Live & Wired | `ci_logs`, `ci_rerun`, `collab_fetch`, `collab_headers`, `collab_post`, `collab_read`, `collab_status`, `delegate_task`, `device_action`, `device_list`, `device_screenshot`, `lesson_get`, `lesson_list`, `lesson_match`, `lesson_propose`, `lesson_search`, `lesson_status`, `lesson_verify`, `mcp_server_update`, `orchestrator_capabilities`, `pace_status`, `pr_list`, `pr_unwatch`, `pr_watch`, `preview_open`, `preview_screenshot`, `preview_status`, `project_rules`, `queue_status`, `rag_document`, `rag_search`, `request_secret`, `roster_status`, `schedule_delete`, `schedule_list`, `schedule_task`, `task_cancel`, `task_list`, `task_status`, `team_gate`, `thread_interrupt`, `thread_launch`, `thread_list`, `thread_organize`, `thread_read`, `thread_send`, `usage_history`, `usage_status`, `worktree_create`, `worktree_list`, `worktree_remove` |
 | CLI commands | Live & Wired | `auth`, `compact-output`, `diagnostics`, `doctor`, `harness`, `hooks`, `license`, `pace`, `providers`, `status`, `update`, `version`, `watch` |
 | Web tabs | Live & Wired | `constellation`, `fleet`, `project` |
 | Web tabs | Partially Wired / Drifted | `chats`, `monitor` |
@@ -58,11 +58,10 @@ Found client requests for **128 of 237** cataloged routes and reachable mounts f
 | Settings groups | Partially Wired / Drifted | `Customizability Prompt`, `Engine Limits & Refill`, `Hook Timers & Custom Scripts`, `Improvement & 24/7 Autopilot Loops`, `Install / Connect Your Own Core`, `License & Build`, `Per-Provider Granularity`, `Pro Operator Envelope`, `Pro Routing Rules`, `Quick Connect`, `RAG Engine Type`, `Safety & Hooks` |
 | Settings groups | Dead / Legacy | `Experience Level`, `Providers & Models` |
 | Tauri commands | Live & Wired | `activate_license_token`, `check_update_manifest`, `daemon_append_thread_message`, `daemon_cancel_delegate`, `daemon_change_thread`, `daemon_create_delegate`, `daemon_create_thread`, `daemon_get_balance`, `daemon_get_delegate`, `daemon_get_fleet_peers`, `daemon_get_thread`, `daemon_get_thread_page`, `daemon_get_toggles`, `daemon_harness_prompt`, `daemon_list_custom_providers`, `daemon_list_delegates`, `daemon_list_projects`, `daemon_list_threads`, `daemon_panel_request`, `daemon_patch_toggles`, `daemon_poll_events`, `daemon_put_balance_policy`, `daemon_save_custom_provider`, `daemon_save_project`, `daemon_schedule`, `export_diagnostics_bundle`, `export_diagnostics_report`, `get_daemon_license_status`, `get_daemon_live_view`, `get_dashboard_snapshot`, `get_license_details`, `get_license_status`, `get_orbis_snapshot`, `get_provider_config`, `get_providers_pacing`, `get_token_economics`, `get_update_status`, `import_license_json`, `set_provider_pacing_mode`, `verify_license_token` |
-| Desktop views | Live & Wired | `Flowchart`, `Orbit`, `Overview`, `Panels`, `Safety`, `Timeline` |
+| Desktop views | Live & Wired | `Fleet`, `Flowchart`, `Orbit`, `Overview`, `Panels`, `Safety`, `Timeline` |
 | Desktop views | Built / Unwired | `Schedules` |
-| Desktop views | Partially Wired / Drifted | `Fleet` |
-| Desktop panels | Live & Wired | `FleetGraphPanel`, `LicenseDiagnosticsPanel`, `ProvidersPacingPanel`, `RagDirectoryPanel`, `ScheduledTasksPanel`, `ThemeStudioPanel` |
-| Desktop panels | Partially Wired / Drifted | `AgentBrainPanel`, `ApprovalInboxPanel`, `ByokByoSubPanel`, `CommercialOpsPanel`, `ConnectorsPanel`, `ContextWindowPanel`, `HardwareResourceGatesPanel`, `LiveChatComposerPanel`, `OrbitConstellationPanel`, `PreToolSettingsPanel`, `ProPowerPanel`, `ProRoutingPanel`, `ProSafetyHooksPanel`, `ProjectVisualizerPanel`, `ProviderConnectPanel`, `ProviderPacingAndInstallPanel`, `QueueBookmarksPanel`, `RagVisualizerPanel`, `RefillHookPanel`, `RuleBuilderPanel`, `TeamCloudCollaborationPanel`, `TimelinePanel`, `UpdatesPanel`, `VisualizerPanel`, `XrealGlassesHudPanel` |
+| Desktop panels | Live & Wired | `ContextWindowPanel`, `FleetGraphPanel`, `HardwareResourceGatesPanel`, `LicenseDiagnosticsPanel`, `ProRoutingPanel`, `ProviderPacingAndInstallPanel`, `ProvidersPacingPanel`, `RagDirectoryPanel`, `RefillHookPanel`, `ScheduledTasksPanel`, `ThemeStudioPanel`, `UpdatesPanel` |
+| Desktop panels | Partially Wired / Drifted | `AgentBrainPanel`, `ApprovalInboxPanel`, `ByokByoSubPanel`, `CommercialOpsPanel`, `ConnectorsPanel`, `LiveChatComposerPanel`, `OrbitConstellationPanel`, `PreToolSettingsPanel`, `ProPowerPanel`, `ProSafetyHooksPanel`, `ProjectVisualizerPanel`, `ProviderConnectPanel`, `QueueBookmarksPanel`, `RagVisualizerPanel`, `RuleBuilderPanel`, `TeamCloudCollaborationPanel`, `TimelinePanel`, `VisualizerPanel`, `XrealGlassesHudPanel` |
 | Hook modes | Built / Unwired | `auto_refill`, `dispatch_gate_hook`, `guard_commands`, `guard_paths`, `guard_protected_branches`, `handoff_snapshot`, `lesson_prompt_inject`, `prompt_cache_guard`, `rag_inject`, `surgical_read_guard`, `usage_hook`, `usage_statusline` |
 | Curated loops | Built / Unwired | `competitor_parity`, `design_cohesiveness_auditor`, `docs_links_hygiene`, `model-capability-calibration`, `morning_review_digest`, `online_research`, `oss_competitor_harvest`, `oss_privacy_security`, `polymath_investigation`, `rag_quality`, `smart_glasses_perf`, `ui_design_guide`, `worktree_cleanup` |
 | Curated loops | Partially Wired / Drifted | `daemon_meter_health`, `disk_grants_guard`, `dispatch_queue_tick` |
@@ -73,15 +72,13 @@ Found client requests for **128 of 237** cataloged routes and reachable mounts f
 
 ### Open gaps
 
-The [classifier](../tools/feature_reality.py) checks client requests, command and tool dispatch, control bindings, app mounts and loop defaults. Review the [manifest](feature_reality_manifest.json) when controls change or a behavioral gap closes. Each override requires a registered route or an exact source excerpt. Remove the override after verifying the fix.
+The [classifier](../tools/feature_reality.py) checks client requests, command and tool dispatch, control bindings and app mounts. [Hook and loop checks](../tools/catalog_wiring.py) report missing links per item. Review the [manifest](feature_reality_manifest.json) when controls change or a behavioral gap closes. Each override requires a registered route or an exact source excerpt. Remove the override after verifying the fix.
 
 | Surface | Affected entries | Evidence and follow-up |
 | --- | --- | --- |
 | API route families | `api/orchestrator`, `v1/harness` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Confirm the native harness is enabled for prompt execution. |
 | API route families | `v1/delegates` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Confirm a delegate runner is configured. |
 | API route families | `v1/prs` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Confirm PR polling is enabled. |
-| API route families | `api/hooks` | [web_host_routes.rs](../rust/crates/fw-daemon/src/web_host_routes.rs) · An overlay write cannot establish hook registration. |
-| API route families | `v1/updater` | [UpdatesPanel.tsx](../desktop/src/UpdatesPanel.tsx) · Desktop rollback requires a separate command. |
 | API route families | 19 entries | [http.rs](../rust/crates/fw-daemon/src/http.rs) · Compatibility and duplicate paths. Check consumers before retiring aliases. |
 | API route families | `v1/schedules`, `v1/loops` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Distinguish enrollment, recording and actual execution. |
 | Web tabs | `chats` | [index.html](../web/index.html) · Check the error fallback for delegate polling. |
@@ -99,18 +96,18 @@ The [classifier](../tools/feature_reality.py) checks client requests, command an
 | Settings groups | `Per-Provider Granularity` | [index.html](../web/index.html) · Distinguish browser preferences from persistent provider writes. |
 | Settings groups | `Pro Operator Envelope` | [index.html](../web/index.html) · Surface policy write failures. |
 | Settings groups | `Customizability Prompt` | [index.html](../web/index.html) · Distinguish locally saved rules from applied commands. |
-| Desktop views | `Fleet` | [DynamicRagSettingsCard.tsx](../desktop/src/components/dynamic-rag/DynamicRagSettingsCard.tsx) · Verify locally saved retrieval settings reach the daemon. |
 | Desktop panels | `TimelinePanel` | [App.tsx](../desktop/src/App.tsx) · Supply timeline lanes. |
-| Desktop panels | `UpdatesPanel` | [UpdatesPanel.tsx](../desktop/src/UpdatesPanel.tsx) · Verify updater action parity. |
 | Desktop views | `Schedules` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Requires daemon scheduling to be enabled. |
 | Mobile shells and screens | `cuw.companion` | [MainActivity.java](../android/src/cuw/companion/MainActivity.java) · Standalone link launcher. |
 | Desktop panels | `ApprovalInboxPanel` | [panelRegistry.tsx](../desktop/src/panelWorkbench/panelRegistry.tsx) · Reachable in the Panels view, but the daemon has no approval queue endpoint yet, so the inbox reports unavailable. |
-| Desktop panels | 17 entries | [panelRegistry.tsx](../desktop/src/panelWorkbench/panelRegistry.tsx) · Reachable in the Panels view as local drafts with no daemon feed or apply path yet. |
+| Desktop panels | 13 entries | [panelRegistry.tsx](../desktop/src/panelWorkbench/panelRegistry.tsx) · Reachable in the Panels view as local drafts with no daemon feed or apply path yet. |
 | Desktop panels | `ProPowerPanel` | [panelRegistry.tsx](../desktop/src/panelWorkbench/panelRegistry.tsx) · Reachable in the Panels view, but its telemetry and rollback snapshot are labelled sample values until a host feed exists. |
-| Desktop panels | `ContextWindowPanel` | [panelRegistry.tsx](../desktop/src/panelWorkbench/panelRegistry.tsx) · Reads the daemon's /v1/context-policy effective values, but saving or applying edits back to the daemon is not wired yet (read-only). |
 | Desktop panels | `ProviderConnectPanel` | [panelRegistry.tsx](../desktop/src/panelWorkbench/panelRegistry.tsx) · Reads /v1/providers/auth connection status, but in-app sign-in, Codex API key setup, and local provider probes are not wired in the workbench. |
 | Desktop panels | `QueueBookmarksPanel` | [panelRegistry.tsx](../desktop/src/panelWorkbench/panelRegistry.tsx) · The queue reads the daemon backlog, but no bookmark endpoint exists yet. |
 | Desktop panels | `RagVisualizerPanel` | [panelRegistry.tsx](../desktop/src/panelWorkbench/panelRegistry.tsx) · Reads index size and backend from /v1/rag/contents, but query latency, hit rate, and recent retrieval traces are not reported by the daemon. |
+| Hook modes | `auto_refill`, `dispatch_gate_hook`, `guard_commands`, `guard_paths`, `guard_protected_branches`, `handoff_snapshot`, `lesson_prompt_inject`, `prompt_cache_guard`, `rag_inject`, `surgical_read_guard`, `usage_hook`, `usage_statusline` | Missing or inconsistent evidence for compatible CLI event registration, matching config consumer, authenticated mode handler, mounted hook editor, custom hook creation. |
+| Curated loops | `competitor_parity`, `design_cohesiveness_auditor`, `docs_links_hygiene`, `model-capability-calibration`, `morning_review_digest`, `online_research`, `oss_competitor_harvest`, `oss_privacy_security`, `polymath_investigation`, `rag_quality`, `smart_glasses_perf`, `ui_design_guide`, `worktree_cleanup` | Missing or inconsistent evidence for mounted loop editor, custom loop creation, authenticated loop catalog handler, authenticated loop toggle handler. |
+| Curated loops | `daemon_meter_health`, `disk_grants_guard`, `dispatch_queue_tick` | Missing or inconsistent evidence for mounted loop editor, custom loop creation, authenticated loop catalog handler, authenticated loop toggle handler, editor reflects the template default before enrollment. |
 
 ## Core Platform & Control Plane
 
@@ -187,7 +184,7 @@ Web Settings includes **Subscription Optimization**.
 | Incremental sync | `/api/rag/sync`, `/api/rag/sync/config`, `/v1/rag/sync`, `/v1/rag/sync/config` |
 | Memory files | `/api/memory-files`, `/api/memory-files/`, `/v1/memory-files`, `/v1/memory-files/` |
 | Projects | `/api/projects`, `/api/projects/`, `/v1/projects`, `/v1/projects/` |
-| Retrieval & collections | `/api/rag/collections`, `/api/rag/contents`, `/api/rag/engine`, `/api/rag/policy`, `/api/rag/probe`, `/api/rag/rebuild`, `/v1/rag/collections`, `/v1/rag/contents`, `/v1/rag/engine`, `/v1/rag/policy`, `/v1/rag/probe`, `/v1/rag/query`, `/v1/rag/rebuild` |
+| Retrieval & collections | `/api/rag/collections`, `/api/rag/contents`, `/api/rag/engine`, `/api/rag/policy`, `/api/rag/probe`, `/api/rag/rebuild`, `/v1/rag/collections`, `/v1/rag/contents`, `/v1/rag/document`, `/v1/rag/engine`, `/v1/rag/policy`, `/v1/rag/probe`, `/v1/rag/query`, `/v1/rag/rebuild` |
 | Thread search | `/api/rag/threads/search`, `/v1/rag/threads/search` |
 
 Source · [rag_indexer](../rust/crates/fw-daemon/src/rag_indexer.rs), [rag_sqlite](../rust/crates/fw-daemon/src/rag_sqlite.rs), [rag_vector_provider](../rust/crates/fw-daemon/src/rag_vector_provider.rs), [dynamic_rag](../rust/crates/fw-daemon/src/dynamic_rag.rs), [thread_rag](../rust/crates/fw-daemon/src/thread_rag.rs)
@@ -204,7 +201,7 @@ The project page exposes **Project Rules**.
 | --- | --- |
 | File visibility policy | `/api/file-policy`, `/api/file-policy/check`, `/v1/file-policy`, `/v1/file-policy/check`, `/v1/file-policy/session` |
 | Grants | `/v1/grants` |
-| Hooks, timers & scripts | `/api/custom-scripts`, `/api/custom-scripts/`, `/api/custom-scripts/config`, `/api/hooks/toggle`, `/v1/custom-scripts`, `/v1/custom-scripts/`, `/v1/custom-scripts/config`, `/v1/hook-timers`, `/v1/hook-timers/`, `/v1/scripts`, `/v1/scripts/`, `/v1/scripts/config` |
+| Hooks, timers & scripts | `/api/custom-scripts`, `/api/custom-scripts/`, `/api/custom-scripts/config`, `/api/hooks/`, `/api/hooks/toggle`, `/v1/custom-scripts`, `/v1/custom-scripts/`, `/v1/custom-scripts/config`, `/v1/hook-timers`, `/v1/hook-timers/`, `/v1/hooks/`, `/v1/scripts`, `/v1/scripts/`, `/v1/scripts/config` |
 | Review process | `/v1/review-process`, `/v1/reviews`, `/v1/reviews/` |
 | Verification gates & regression | `/api/regression/summary`, `/v1/regression/summary`, `/v1/verify` |
 
@@ -216,8 +213,8 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 
 | Suite | Files | Discovery |
 | --- | --- | --- |
-| Python | 58 | `tests/test_*.py` |
-| Web & shell scripts | 61 | `tests/**/*.test.*` |
+| Python | 60 | `tests/test_*.py` |
+| Web & shell scripts | 66 | `tests/**/*.test.*` |
 | Rust integration | 48 | `rust/crates/*/tests/*.rs` |
 | Desktop | 150 | `desktop/src/**/*.test.*` |
 | Mobile | 1 | `mobile/tests/*.test.*` |
@@ -225,6 +222,12 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 | Android JS | 1 | `android/*/test/*.test.js` |
 
 Counts exclude inline Rust tests and nested integration helpers.
+
+## Other API surfaces
+
+| Capability | API entry points |
+| --- | --- |
+| cores | `/api/cores`, `/v1/cores` |
 
 ## Client Surfaces
 
@@ -318,6 +321,7 @@ Panels are components whose names end in `Panel`. Paths are relative to `desktop
 | Pr | `ci_logs`, `ci_rerun`, `pr_list`, `pr_unwatch`, `pr_watch` |
 | Preview | `preview_open`, `preview_screenshot`, `preview_status` |
 | Queue Status | `queue_status` |
+| Rag Document | `rag_document` |
 | Rag Search | `rag_search` |
 | Schedule | `schedule_delete`, `schedule_list`, `schedule_task` |
 | Secret | `request_secret` |

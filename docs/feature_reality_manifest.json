@@ -45,17 +45,6 @@
     },
     {
       "surface": "API route families",
-      "status": "Partially Wired / Drifted",
-      "items": [
-        "/api/hooks"
-      ],
-      "source": "rust/crates/fw-daemon/src/web_host_routes.rs",
-      "route": "/api/hooks/toggle",
-      "source_token": "HOOKS_TOGGLES_FILE_NAME: &str = \"hooks_toggles.json\"",
-      "note": "An overlay write cannot establish hook registration."
-    },
-    {
-      "surface": "API route families",
       "status": "Dead / Legacy",
       "items": [
         "/api/colab"

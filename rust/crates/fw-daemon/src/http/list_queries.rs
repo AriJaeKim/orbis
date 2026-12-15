@@ -98,6 +98,8 @@ pub(super) fn schedules_list_query(query: Option<&str>) -> Result<SchedulesListQ
                     "autopilot" => ScheduleCategory::Autopilot,
                     "model_calibration" => ScheduleCategory::ModelCalibration,
                     "custom" => ScheduleCategory::Custom,
+                    "custom_loop_improvement" => ScheduleCategory::CustomLoopImprovement,
+                    "custom_loop_autopilot" => ScheduleCategory::CustomLoopAutopilot,
                     _ => return Err("invalid_category"),
                 };
                 if category.replace(parsed).is_some() {

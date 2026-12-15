@@ -1,5 +1,6 @@
 // Local, signed manifest checks and independent daemon auto-updater controls.
 import { apiJson } from "./panelWorkbench/panelFeeds";
+import { V1_ROUTES } from "./generated/v1-client";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { isOfflineError, OFFLINE } from "./api";
 import { errorCode, errorText } from "./format";
@@ -284,8 +285,8 @@ export async function runUpdateCheck(path: string, channel: string, airgap: bool
   }
 }
 
-const UPDATER_STATUS = "/v1/updater/status";
-const UPDATER_ACTIONS = { remove: "/v1/updater/remove", restore: "/v1/updater/restore" } as const;
+const UPDATER_STATUS = V1_ROUTES.getUpdaterStatus;
+const UPDATER_ACTIONS = { remove: V1_ROUTES.postUpdaterRemove, restore: V1_ROUTES.postUpdaterRestore } as const;
 export type UpdaterAction = keyof typeof UPDATER_ACTIONS;
 
 export async function daemonUpdater(action?: UpdaterAction) {

@@ -1,6 +1,7 @@
 // GENERATED — DO NOT EDIT
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
 export const V1_ROUTES = Object.freeze({
+  postAttachments: "/v1/attachments",
   postAuthLogout: "/v1/auth/logout",
   getBacklog: "/v1/backlog",
   postBacklog: "/v1/backlog",
@@ -16,32 +17,54 @@ export const V1_ROUTES = Object.freeze({
   getDashboardSnapshot: "/v1/dashboard/snapshot",
   getDelegates: "/v1/delegates",
   postDelegates: "/v1/delegates",
+  postDiagnosticsExport: "/v1/diagnostics/export",
   postDispatchEvaluate: "/v1/dispatch/evaluate",
   getFeatureRequests: "/v1/feature-requests",
   postFeatureRequests: "/v1/feature-requests",
   getFilePolicy: "/v1/file-policy",
   postFilePolicy: "/v1/file-policy",
+  getFleetPeers: "/v1/fleet/peers",
+  getGrants: "/v1/grants",
+  getHarnesses: "/v1/harnesses",
+  postHarnesses: "/v1/harnesses",
   getHealth: "/v1/health",
   getHookTimers: "/v1/hook-timers",
   postHookTimers: "/v1/hook-timers",
   getIntegrationsT3: "/v1/integrations/t3",
+  getLicense: "/v1/license",
+  postLicenseImport: "/v1/license/import",
   getLive: "/v1/live",
   getLoopsCatalog: "/v1/loops/catalog",
+  postLoopsToggle: "/v1/loops/toggle",
+  getMcp: "/v1/mcp",
+  postMcpServers: "/v1/mcp/servers",
   getMemoryFiles: "/v1/memory-files",
   getModelsCatalog: "/v1/models/catalog",
   getModelsRegistry: "/v1/models/registry",
+  getOperatorEnvelope: "/v1/operator-envelope",
+  putOperatorEnvelope: "/v1/operator-envelope",
   getPacing: "/v1/pacing",
+  getProjects: "/v1/projects",
   getProviders: "/v1/providers",
   getProvidersAuth: "/v1/providers/auth",
+  postProvidersTest: "/v1/providers/test",
   getPrs: "/v1/prs",
   postPrsWatch: "/v1/prs/watch",
+  postRagDocument: "/v1/rag/document",
+  getRagPolicy: "/v1/rag/policy",
+  postRagPolicy: "/v1/rag/policy",
+  putRagPolicy: "/v1/rag/policy",
+  getRagProbe: "/v1/rag/probe",
   getRagQuery: "/v1/rag/query",
   postRagQuery: "/v1/rag/query",
+  getRagRebuild: "/v1/rag/rebuild",
+  postRagRebuild: "/v1/rag/rebuild",
   getReady: "/v1/ready",
   getSchedules: "/v1/schedules",
   postSchedules: "/v1/schedules",
   getStandaloneCutover: "/v1/standalone/cutover",
   getStatus: "/v1/status",
+  getTailscaleStatus: "/v1/tailscale/status",
   getTelemetryResources: "/v1/telemetry/resources",
   getThreads: "/v1/threads",
   postThreads: "/v1/threads",
@@ -49,6 +72,10 @@ export const V1_ROUTES = Object.freeze({
   patchToggles: "/v1/toggles",
   postToggles: "/v1/toggles",
   getTokenEconomics: "/v1/token-economics",
+  postTranscribe: "/v1/transcribe",
+  postUpdaterRemove: "/v1/updater/remove",
+  postUpdaterRestore: "/v1/updater/restore",
+  getUpdaterStatus: "/v1/updater/status",
   getWakeInbox: "/v1/wake/inbox",
   postWorktreesPrune: "/v1/worktrees/prune",
 } as const);
@@ -57,6 +84,9 @@ export const V1_ROUTES = Object.freeze({
 type Request<M, P, T> = (method: M, path: P) => Promise<T>;
 
 export const V1_CLIENT = Object.freeze({
+  async postAttachments<T>(request: Request<"POST", typeof V1_ROUTES.postAttachments, T>) {
+    return request("POST", V1_ROUTES.postAttachments);
+  },
   async postAuthLogout<T>(request: Request<"POST", typeof V1_ROUTES.postAuthLogout, T>) {
     return request("POST", V1_ROUTES.postAuthLogout);
   },
@@ -102,6 +132,9 @@ export const V1_CLIENT = Object.freeze({
   async postDelegates<T>(request: Request<"POST", typeof V1_ROUTES.postDelegates, T>) {
     return request("POST", V1_ROUTES.postDelegates);
   },
+  async postDiagnosticsExport<T>(request: Request<"POST", typeof V1_ROUTES.postDiagnosticsExport, T>) {
+    return request("POST", V1_ROUTES.postDiagnosticsExport);
+  },
   async postDispatchEvaluate<T>(request: Request<"POST", typeof V1_ROUTES.postDispatchEvaluate, T>) {
     return request("POST", V1_ROUTES.postDispatchEvaluate);
   },
@@ -117,6 +150,18 @@ export const V1_CLIENT = Object.freeze({
   async postFilePolicy<T>(request: Request<"POST", typeof V1_ROUTES.postFilePolicy, T>) {
     return request("POST", V1_ROUTES.postFilePolicy);
   },
+  async getFleetPeers<T>(request: Request<"GET", typeof V1_ROUTES.getFleetPeers, T>) {
+    return request("GET", V1_ROUTES.getFleetPeers);
+  },
+  async getGrants<T>(request: Request<"GET", typeof V1_ROUTES.getGrants, T>) {
+    return request("GET", V1_ROUTES.getGrants);
+  },
+  async getHarnesses<T>(request: Request<"GET", typeof V1_ROUTES.getHarnesses, T>) {
+    return request("GET", V1_ROUTES.getHarnesses);
+  },
+  async postHarnesses<T>(request: Request<"POST", typeof V1_ROUTES.postHarnesses, T>) {
+    return request("POST", V1_ROUTES.postHarnesses);
+  },
   async getHealth<T>(request: Request<"GET", typeof V1_ROUTES.getHealth, T>) {
     return request("GET", V1_ROUTES.getHealth);
   },
@@ -129,11 +174,26 @@ export const V1_CLIENT = Object.freeze({
   async getIntegrationsT3<T>(request: Request<"GET", typeof V1_ROUTES.getIntegrationsT3, T>) {
     return request("GET", V1_ROUTES.getIntegrationsT3);
   },
+  async getLicense<T>(request: Request<"GET", typeof V1_ROUTES.getLicense, T>) {
+    return request("GET", V1_ROUTES.getLicense);
+  },
+  async postLicenseImport<T>(request: Request<"POST", typeof V1_ROUTES.postLicenseImport, T>) {
+    return request("POST", V1_ROUTES.postLicenseImport);
+  },
   async getLive<T>(request: Request<"GET", typeof V1_ROUTES.getLive, T>) {
     return request("GET", V1_ROUTES.getLive);
   },
   async getLoopsCatalog<T>(request: Request<"GET", typeof V1_ROUTES.getLoopsCatalog, T>) {
     return request("GET", V1_ROUTES.getLoopsCatalog);
+  },
+  async postLoopsToggle<T>(request: Request<"POST", typeof V1_ROUTES.postLoopsToggle, T>) {
+    return request("POST", V1_ROUTES.postLoopsToggle);
+  },
+  async getMcp<T>(request: Request<"GET", typeof V1_ROUTES.getMcp, T>) {
+    return request("GET", V1_ROUTES.getMcp);
+  },
+  async postMcpServers<T>(request: Request<"POST", typeof V1_ROUTES.postMcpServers, T>) {
+    return request("POST", V1_ROUTES.postMcpServers);
   },
   async getMemoryFiles<T>(request: Request<"GET", typeof V1_ROUTES.getMemoryFiles, T>) {
     return request("GET", V1_ROUTES.getMemoryFiles);
@@ -144,8 +204,17 @@ export const V1_CLIENT = Object.freeze({
   async getModelsRegistry<T>(request: Request<"GET", typeof V1_ROUTES.getModelsRegistry, T>) {
     return request("GET", V1_ROUTES.getModelsRegistry);
   },
+  async getOperatorEnvelope<T>(request: Request<"GET", typeof V1_ROUTES.getOperatorEnvelope, T>) {
+    return request("GET", V1_ROUTES.getOperatorEnvelope);
+  },
+  async putOperatorEnvelope<T>(request: Request<"PUT", typeof V1_ROUTES.putOperatorEnvelope, T>) {
+    return request("PUT", V1_ROUTES.putOperatorEnvelope);
+  },
   async getPacing<T>(request: Request<"GET", typeof V1_ROUTES.getPacing, T>) {
     return request("GET", V1_ROUTES.getPacing);
+  },
+  async getProjects<T>(request: Request<"GET", typeof V1_ROUTES.getProjects, T>) {
+    return request("GET", V1_ROUTES.getProjects);
   },
   async getProviders<T>(request: Request<"GET", typeof V1_ROUTES.getProviders, T>) {
     return request("GET", V1_ROUTES.getProviders);
@@ -153,17 +222,41 @@ export const V1_CLIENT = Object.freeze({
   async getProvidersAuth<T>(request: Request<"GET", typeof V1_ROUTES.getProvidersAuth, T>) {
     return request("GET", V1_ROUTES.getProvidersAuth);
   },
+  async postProvidersTest<T>(request: Request<"POST", typeof V1_ROUTES.postProvidersTest, T>) {
+    return request("POST", V1_ROUTES.postProvidersTest);
+  },
   async getPrs<T>(request: Request<"GET", typeof V1_ROUTES.getPrs, T>) {
     return request("GET", V1_ROUTES.getPrs);
   },
   async postPrsWatch<T>(request: Request<"POST", typeof V1_ROUTES.postPrsWatch, T>) {
     return request("POST", V1_ROUTES.postPrsWatch);
   },
+  async postRagDocument<T>(request: Request<"POST", typeof V1_ROUTES.postRagDocument, T>) {
+    return request("POST", V1_ROUTES.postRagDocument);
+  },
+  async getRagPolicy<T>(request: Request<"GET", typeof V1_ROUTES.getRagPolicy, T>) {
+    return request("GET", V1_ROUTES.getRagPolicy);
+  },
+  async postRagPolicy<T>(request: Request<"POST", typeof V1_ROUTES.postRagPolicy, T>) {
+    return request("POST", V1_ROUTES.postRagPolicy);
+  },
+  async putRagPolicy<T>(request: Request<"PUT", typeof V1_ROUTES.putRagPolicy, T>) {
+    return request("PUT", V1_ROUTES.putRagPolicy);
+  },
+  async getRagProbe<T>(request: Request<"GET", typeof V1_ROUTES.getRagProbe, T>) {
+    return request("GET", V1_ROUTES.getRagProbe);
+  },
   async getRagQuery<T>(request: Request<"GET", typeof V1_ROUTES.getRagQuery, T>) {
     return request("GET", V1_ROUTES.getRagQuery);
   },
   async postRagQuery<T>(request: Request<"POST", typeof V1_ROUTES.postRagQuery, T>) {
     return request("POST", V1_ROUTES.postRagQuery);
+  },
+  async getRagRebuild<T>(request: Request<"GET", typeof V1_ROUTES.getRagRebuild, T>) {
+    return request("GET", V1_ROUTES.getRagRebuild);
+  },
+  async postRagRebuild<T>(request: Request<"POST", typeof V1_ROUTES.postRagRebuild, T>) {
+    return request("POST", V1_ROUTES.postRagRebuild);
   },
   async getReady<T>(request: Request<"GET", typeof V1_ROUTES.getReady, T>) {
     return request("GET", V1_ROUTES.getReady);
@@ -179,6 +272,9 @@ export const V1_CLIENT = Object.freeze({
   },
   async getStatus<T>(request: Request<"GET", typeof V1_ROUTES.getStatus, T>) {
     return request("GET", V1_ROUTES.getStatus);
+  },
+  async getTailscaleStatus<T>(request: Request<"GET", typeof V1_ROUTES.getTailscaleStatus, T>) {
+    return request("GET", V1_ROUTES.getTailscaleStatus);
   },
   async getTelemetryResources<T>(request: Request<"GET", typeof V1_ROUTES.getTelemetryResources, T>) {
     return request("GET", V1_ROUTES.getTelemetryResources);
@@ -200,6 +296,18 @@ export const V1_CLIENT = Object.freeze({
   },
   async getTokenEconomics<T>(request: Request<"GET", typeof V1_ROUTES.getTokenEconomics, T>) {
     return request("GET", V1_ROUTES.getTokenEconomics);
+  },
+  async postTranscribe<T>(request: Request<"POST", typeof V1_ROUTES.postTranscribe, T>) {
+    return request("POST", V1_ROUTES.postTranscribe);
+  },
+  async postUpdaterRemove<T>(request: Request<"POST", typeof V1_ROUTES.postUpdaterRemove, T>) {
+    return request("POST", V1_ROUTES.postUpdaterRemove);
+  },
+  async postUpdaterRestore<T>(request: Request<"POST", typeof V1_ROUTES.postUpdaterRestore, T>) {
+    return request("POST", V1_ROUTES.postUpdaterRestore);
+  },
+  async getUpdaterStatus<T>(request: Request<"GET", typeof V1_ROUTES.getUpdaterStatus, T>) {
+    return request("GET", V1_ROUTES.getUpdaterStatus);
   },
   async getWakeInbox<T>(request: Request<"GET", typeof V1_ROUTES.getWakeInbox, T>) {
     return request("GET", V1_ROUTES.getWakeInbox);

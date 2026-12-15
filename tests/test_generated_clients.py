@@ -21,12 +21,12 @@ finally:
 CLIENTS = ("desktop/src/generated/v1-client.ts", "mobile/src/generated/v1-client.ts")
 WEB = "web/assets/generated/v1-routes.js"
 BASELINE = ROOT / "docs/raw_route_literal_baseline.json"
-INITIAL_SHA256 = "54a0cb7b617fbc81b1e71ca2a4bcb457c58fd8dc21b93ba081e754c06d4327a9"
+INITIAL_SHA256 = "fc07a1117bb4867251ebd5876f345c85b10655eba3866dad6101f0a9accdffdb"
 # Count duplicates and interpolated templates too. Deliberately conservative in comments.
 LITERAL = re.compile(
     r"""(?P<quote>['"]|(?P<template>`))"""
     r"""(?:\\[\s\S]|(?!(?P=quote))(?(template)[^\\]|[^\\\r\n]))*?"""
-    r"""(?P<route>/(?:v1|api)/(?:\\.|(?!(?P=quote))[^\\\r\n])*)(?P=quote)"""
+    r"""(?<!@tauri-apps)(?P<route>/(?:v1|api)/(?:\\.|(?!(?P=quote))[^\\\r\n])*)(?P=quote)"""
 )
 
 

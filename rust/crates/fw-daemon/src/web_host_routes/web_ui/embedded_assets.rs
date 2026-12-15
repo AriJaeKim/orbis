@@ -11,14 +11,34 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/backlog_panel.js"),
     ),
     (
+        "chats_delegate_recovery.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/chats_delegate_recovery.js"),
+    ),
+    (
+        "customizability_router.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/customizability_router.js"),
+    ),
+    (
         "generated/v1-routes.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/generated/v1-routes.js"),
     ),
     (
+        "hooks_loops_controller.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/hooks_loops_controller.js"),
+    ),
+    (
         "model_catalog_panel.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/model_catalog_panel.js"),
+    ),
+    (
+        "monitor_visibility_gate.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/monitor_visibility_gate.js"),
     ),
     (
         "ops_panels.js",
@@ -34,6 +54,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         "safety_hooks_panel.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/safety_hooks_panel.js"),
+    ),
+    (
+        "settings_persistence_bridge.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/settings_persistence_bridge.js"),
     ),
     (
         "styles/projects-overhaul.css",

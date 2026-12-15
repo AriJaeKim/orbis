@@ -23,6 +23,22 @@
   },
   "openapi": "3.0.3",
   "paths": {
+    "/v1/attachments": {
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Upload a prompt attachment",
+        "x-audience": "Ui"
+      }
+    },
     "/v1/auth/logout": {
       "post": {
         "responses": {
@@ -261,6 +277,22 @@
         "x-audience": "Internal"
       }
     },
+    "/v1/diagnostics/export": {
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Export a redacted diagnostics archive",
+        "x-audience": "Operator"
+      }
+    },
     "/v1/dispatch/evaluate": {
       "post": {
         "responses": {
@@ -337,6 +369,68 @@
         "x-audience": "Ui"
       }
     },
+    "/v1/fleet/peers": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read fleet peers",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/grants": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read standing grants verification status",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/harnesses": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List registered custom harnesses",
+        "x-audience": "Ui"
+      },
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Register a custom harness",
+        "x-audience": "Operator"
+      }
+    },
     "/v1/health": {
       "get": {
         "responses": {
@@ -395,6 +489,38 @@
         "x-audience": "Ui"
       }
     },
+    "/v1/license": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read daemon license status",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/license/import": {
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Import a signed license file",
+        "x-audience": "Operator"
+      }
+    },
     "/v1/live": {
       "get": {
         "responses": {
@@ -425,6 +551,54 @@
         ],
         "summary": "List available automation loops",
         "x-audience": "Ui"
+      }
+    },
+    "/v1/loops/toggle": {
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Toggle or edit a curated automation loop",
+        "x-audience": "Operator"
+      }
+    },
+    "/v1/mcp": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read MCP server inventory",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/mcp/servers": {
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Upsert an MCP server entry",
+        "x-audience": "Operator"
       }
     },
     "/v1/memory-files": {
@@ -475,6 +649,36 @@
         "x-audience": "Operator"
       }
     },
+    "/v1/operator-envelope": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read pro operator envelope settings",
+        "x-audience": "Ui"
+      },
+      "put": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Update pro operator envelope settings",
+        "x-audience": "Operator"
+      }
+    },
     "/v1/pacing": {
       "get": {
         "responses": {
@@ -488,6 +692,22 @@
           }
         ],
         "summary": "Read usage pacing",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/projects": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List registered projects",
         "x-audience": "Ui"
       }
     },
@@ -523,6 +743,22 @@
         "x-audience": "Ui"
       }
     },
+    "/v1/providers/test": {
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Run a provider readiness probe",
+        "x-audience": "Operator"
+      }
+    },
     "/v1/prs": {
       "get": {
         "responses": {
@@ -555,6 +791,82 @@
         "x-audience": "Operator"
       }
     },
+    "/v1/rag/document": {
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read a versioned RAG document slice",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/rag/policy": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read RAG policy configuration",
+        "x-audience": "Ui"
+      },
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Update a RAG source entry",
+        "x-audience": "Operator"
+      },
+      "put": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Replace RAG policy configuration",
+        "x-audience": "Operator"
+      }
+    },
+    "/v1/rag/probe": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Probe indexed sources",
+        "x-audience": "Ui"
+      }
+    },
     "/v1/rag/query": {
       "get": {
         "responses": {
@@ -582,6 +894,36 @@
           }
         ],
         "summary": "Search the retrieval index using a JSON request",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/rag/rebuild": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read search rebuild status",
+        "x-audience": "Ui"
+      },
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Rebuild search from stored symbols",
         "x-audience": "Ui"
       }
     },
@@ -660,6 +1002,22 @@
           }
         ],
         "summary": "Read daemon status",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/tailscale/status": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read Tailscale mesh status",
         "x-audience": "Ui"
       }
     },
@@ -767,6 +1125,70 @@
         ],
         "summary": "Read token economics",
         "x-audience": "Operator"
+      }
+    },
+    "/v1/transcribe": {
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Transcribe prompt audio",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/updater/remove": {
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Disable and remove auto-updater",
+        "x-audience": "Operator"
+      }
+    },
+    "/v1/updater/restore": {
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Restore auto-updater",
+        "x-audience": "Operator"
+      }
+    },
+    "/v1/updater/status": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read updater status",
+        "x-audience": "Ui"
       }
     },
     "/v1/wake/inbox": {

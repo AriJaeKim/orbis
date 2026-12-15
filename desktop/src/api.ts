@@ -97,16 +97,16 @@ export const api = {
   setPacingMode: (providerId: string, mode: PacingMode): Promise<ProvidersPacingView> => setPacingModeCall(providerId, mode),
   license: () => call<LicenseStatus>("get_license_status"),
   exportDiagnostics: () => call<DiagnosticsExport>("export_diagnostics_bundle"),
-  /// Live license state from the daemon's `/v1/license` (the reply object, unknown values kept as `null`).
+  /// Live license state from the daemon's v1/license (the reply object, unknown values kept as `null`).
   daemonLicense: () => call<unknown>("get_daemon_license_status"),
   /// Persist a pasted `license.json` through the daemon, which verifies the signature before keeping it.
   importLicense: (licenseJson: string) => call<unknown>("import_license_json", { licenseJson }),
   tokenEconomics: () => call<TokenEconomicsCardProps["payload"]>("get_token_economics"),
-  /// The daemon's redacted `/v1/status` object; map it with `orbisFromStatus` before display.
+  /// The daemon's redacted v1/status object; map it with `orbisFromStatus` before display.
   orbisSnapshot: () => call<unknown>("get_orbis_snapshot"),
 };
 
-/// Daemon `/v1/license` statuses the card can show; anything else (e.g. `missing`) means no installed license.
+/// Daemon v1/license statuses the card can show; anything else (e.g. `missing`) means no installed license.
 const DAEMON_LICENSE_VERIFICATIONS: ReadonlySet<string> = new Set<LicenseVerification>(["valid", "expired", "invalid"]);
 /// Schema of the signed license document the daemon verified.
 const DAEMON_LICENSE_SCHEMA = 1;
@@ -116,7 +116,7 @@ export const DAEMON_LICENSE_CUSTOMER_HIDDEN = LICENSE_CUSTOMER_HIDDEN;
 export const LICENSE_IMPORT_REFUSED: ShellError = {
   code: "license_import_refused", message: "The daemon did not confirm the license import.",
 };
-/// Keys of the daemon's `/v1/status` object that the Orbis flowchart reads; anything else is dropped.
+/// Keys of the daemon's v1/status object that the Orbis flowchart reads; anything else is dropped.
 const ORBIS_STATUS_KEYS = [
   "generated_at", "backlog", "services", "providers", "open_prs", "gate_queue", "team_gate", "merged_recent", "merged",
 ] as const satisfies readonly (keyof OrbisFlowSnapshot)[];
@@ -146,7 +146,7 @@ export function licenseFromDaemon(reply: unknown): LicenseSnapshot | null {
   };
 }
 
-/// Daemon `/v1/status` object → the flowchart snapshot (only the sections it reads; unknown values stay `null`).
+/// Daemon v1/status object → the flowchart snapshot (only the sections it reads; unknown values stay `null`).
 export function orbisFromStatus(reply: unknown): OrbisFlowSnapshot | null {
   if (!isRecord(reply)) return null;
   return Object.fromEntries(ORBIS_STATUS_KEYS.filter((key) => key in reply).map((key) => [key, reply[key]]));

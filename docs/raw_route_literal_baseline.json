@@ -1,13 +1,4 @@
 {
-  "desktop/src/App.test.tsx": {
-    "/api/core": 1
-  },
-  "desktop/src/FleetGraphPanel.test.tsx": {
-    "/api/core": 1
-  },
-  "desktop/src/LicenseDiagnosticsPanel.test.tsx": {
-    "/api/core": 1
-  },
   "desktop/src/ProjectCreation.test.ts": {
     "/api/prompt": 2,
     "/v1/threads/": 1
@@ -15,23 +6,11 @@
   "desktop/src/ProviderConfigEditor.test.tsx": {
     "/api/v1": 1
   },
-  "desktop/src/ProvidersPacingPanel.test.tsx": {
-    "/api/core": 1
-  },
-  "desktop/src/UpdatesPanel.test.tsx": {
-    "/api/core": 1
-  },
   "desktop/src/__tests__/PaceGoal.test.ts": {
     "/api/toggles": 2
   },
   "desktop/src/__tests__/ThreadsWorkspace.test.tsx": {
     "/v1/threads messages[] and preserves null when count is unknown": 1
-  },
-  "desktop/src/a11y.test.tsx": {
-    "/api/core": 1
-  },
-  "desktop/src/api.ts": {
-    "/api/core": 1
   },
   "desktop/src/authLoginGate.test.ts": {
     "/v1/auth/login": 3,
@@ -39,12 +18,10 @@
     "/v1/auth/status": 3
   },
   "desktop/src/browserDaemonTransport.app.test.tsx": {
-    "/api/core": 1,
     "/v1/health and /v1/dashboard/snapshot succeed": 1,
     "/v1/health is unreachable": 1
   },
   "desktop/src/browserDaemonTransport.test.ts": {
-    "/api/core": 1,
     "/v1/health": 1,
     "/v1/health is unreachable or non-daemon": 1,
     "/v1/providers when browser daemon is active": 1,
@@ -68,12 +45,6 @@
     "/v1/threads/{id}": 1,
     "/v1/threads/{id}/messages": 1,
     "/v1/threads/{id}?max_bytes=...(&cursor=...)": 1
-  },
-  "desktop/src/components/CommandPalette.test.tsx": {
-    "/api/core": 1
-  },
-  "desktop/src/components/auto-task-routing/autoTaskRoutingClient.ts": {
-    "/api/core": 1
   },
   "desktop/src/components/colab-controls/colabControls.test.tsx": {
     "/v1/colab/settings with exact { always_active } body and credentials: same-origin": 1,
@@ -108,12 +79,6 @@
     "/api/3": 1,
     "/api/v3 (optional)": 1,
     "/api/webhooks/...": 1
-  },
-  "desktop/src/components/dynamic-rag/dynamicRag.test.tsx": {
-    "/api/core": 1
-  },
-  "desktop/src/components/license/licenseModel.ts": {
-    "/api/core": 1
   },
   "desktop/src/components/live-chat/ComposerAttachments.test.tsx": {
     "/api/attachments": 1,
@@ -152,40 +117,18 @@
     "/v1/loops/catalog": 1,
     "/v1/loops/toggle": 1
   },
-  "desktop/src/components/scheduled-tasks/scheduleClient.test.ts": {
-    "/api/core": 2
-  },
-  "desktop/src/components/scheduled-tasks/scheduleClient.ts": {
-    "/api/core": 1
-  },
-  "desktop/src/components/scheduled-tasks/scheduledTasks.interaction.test.tsx": {
-    "/api/core": 1
-  },
   "desktop/src/components/token-economics/TokenEconomicsCard.tsx": {
     "/v1/token-economics": 1
   },
   "desktop/src/components/token-economics/tokenEconomicsModel.ts": {
     "/v1/token-economics": 3
   },
-  "desktop/src/connectionRuntime.test.ts": {
-    "/api/core": 1
-  },
   "desktop/src/customCores.test.ts": {
     "/api/prompt": 2,
     "/v1/cores": 2,
     "/v1/cores/template": 1
   },
-  "desktop/src/daemonApi.test.ts": {
-    "/api/core": 1
-  },
-  "desktop/src/daemonApi.ts": {
-    "/api/core": 1
-  },
-  "desktop/src/daemonChatUi.test.tsx": {
-    "/api/core": 1
-  },
   "desktop/src/daemonPersistence.test.ts": {
-    "/api/core": 1,
     "/v1/delegation/balance/policy": 1,
     "/v1/projects": 2,
     "/v1/projects body with a numeric priority": 1,
@@ -197,17 +140,10 @@
     "/v1/status": 1
   },
   "desktop/src/daemonPersistence.ts": {
-    "/api/core": 1,
     "/v1/delegation/balance": 2,
     "/v1/delegation/balance/policy": 2,
     "/v1/projects": 2,
     "/v1/providers/custom": 2
-  },
-  "desktop/src/delegateDetailCoalescer.test.ts": {
-    "/api/core": 1
-  },
-  "desktop/src/demoParityShell.test.tsx": {
-    "/api/core": 1
   },
   "desktop/src/fileVisibility.test.ts": {
     "/v1/file-policy/check": 1
@@ -216,33 +152,14 @@
     "/api/prompt": 1,
     "/v1/threads": 3
   },
-  "desktop/src/lazyPanels.test.tsx": {
-    "/api/core": 1
-  },
-  "desktop/src/licenseDiagApi.ts": {
-    "/api/core": 1
-  },
-  "desktop/src/liveSource.test.tsx": {
-    "/api/core": 1
-  },
   "desktop/src/pacingPersistence.ts": {
     "/v1/providers/pacing-mode": 1,
     "/v1/status": 1
   },
   "desktop/src/panelWorkbench/panelFeeds.ts": {
-    "/api/core": 1,
     "/v1/*": 1,
     "/v1/context-policy": 1,
     "/v1/rag/contents": 2
-  },
-  "desktop/src/panelWorkbench/panelRegistry.tsx": {
-    "/v1/*": 1
-  },
-  "desktop/src/panelWorkbench/panelWorkbench.test.tsx": {
-    "/api/core": 1
-  },
-  "desktop/src/persistedSaves.test.tsx": {
-    "/api/core": 1
   },
   "desktop/src/pqTls.test.ts": {
     "/api/toggles": 1
@@ -250,26 +167,8 @@
   "desktop/src/previewSandbox.test.ts": {
     "/v1/preview/html/validate": 1
   },
-  "desktop/src/prompterShell.test.tsx": {
-    "/api/core": 1
-  },
   "desktop/src/providerConfig.test.ts": {
     "/api/v1": 2
-  },
-  "desktop/src/providersPacing.test.ts": {
-    "/api/core": 1
-  },
-  "desktop/src/releaseOrbisUxFixes.test.tsx": {
-    "/api/core": 1
-  },
-  "desktop/src/releasePanelsShell.test.tsx": {
-    "/api/core": 1
-  },
-  "desktop/src/settingsLayout.test.tsx": {
-    "/api/core": 1
-  },
-  "desktop/src/subagentDrawerShell.test.tsx": {
-    "/api/core": 1
   },
   "desktop/src/t3Monitor.test.ts": {
     "/v1/integrations/t3": 1,
@@ -277,12 +176,6 @@
   },
   "desktop/src/threadsWorkspaceModel.ts": {
     "/v1/threads": 4
-  },
-  "desktop/src/uiPolishWave.test.tsx": {
-    "/api/core": 1
-  },
-  "desktop/src/updatesApi.ts": {
-    "/api/core": 1
   },
   "desktop/src/webTokenEconomics.test.ts": {
     "/api/toggles": 1,

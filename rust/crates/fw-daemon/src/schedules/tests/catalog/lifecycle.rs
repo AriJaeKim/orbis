@@ -63,6 +63,7 @@ fn every_template_round_trips_edits_dispatch_disable_reset_and_one_shot() {
             provider: Some(Some("claude".into())),
             enabled: Some(true),
             cadence: Some(Some(format!("{OUTCOME_TEST_INTERVAL_SECS}s"))),
+            compute: None,
             actions_mode: Some(ActionsMode::Review),
             category: Some(match spec.category {
                 LoopCategory::Improvement => LoopCategory::Autopilot,

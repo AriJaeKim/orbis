@@ -197,8 +197,8 @@ export function mapBacklog(reply: unknown): QueueItemView[] {
 export const loadBacklog = async () => mapBacklog(await V1_CLIENT.getBacklog(apiJson));
 
 // Engine settings are replaced as a whole. Keep sibling settings and refuse stale replacements.
-const TOGGLES = "/v1/toggles";
-const TAILSCALE = "/v1/tailscale/status";
+const TOGGLES = V1_ROUTES.getToggles;
+const TAILSCALE = V1_ROUTES.getTailscaleStatus;
 const RULE_PRIORITY_STEP = 10;
 const EMPTY_ENGINE = {
   disk_free_gb: null, tailscale_enabled: false, tailscale_hosts: "", phone_https_bridge: false,
@@ -409,7 +409,7 @@ export async function loadPacing(): Promise<Setting<ProviderPacingConfig>> {
   };
 }
 
-const RAG_POLICY = "/v1/rag/policy";
+const RAG_POLICY = V1_ROUTES.getRagPolicy;
 const RAG_ENGINES: Partial<Record<RagEngineId, string>> = {
   symbol_ast: "symbol_ast", docs_specs: "doc_thread", hybrid_embeddings: "hybrid", federated_peer: "federated",
 };
