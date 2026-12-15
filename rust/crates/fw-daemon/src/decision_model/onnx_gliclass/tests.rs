@@ -187,16 +187,31 @@ fn auto_classify_dispatches_to_gliclass_and_abstains_on_low_confidence() {
         .unwrap();
     let classify = |label: &str| {
         let mut policy = AutoPolicy::default();
-        policy.categories.truncate(2);
+        const FIXTURE_LABELS: usize = 2;
+        policy.categories.truncate(FIXTURE_LABELS);
         policy.categories[0].id = "low".into();
+        policy.categories[0].allowed_providers = vec!["codex".into()];
         policy.categories[1].id = label.into();
+        policy.categories[1].allowed_providers = vec!["cloud".into(), "colab".into()];
         fs::write(store.policy_path(), serde_json::to_vec(&policy).unwrap()).unwrap();
         let raw =
             b"POST /v1/auto/classify HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n{\"prompt\":\"notes\"}";
         let head = crate::http::parse_head(raw).unwrap();
         let response = respond_auto_classify(&head, Some(&store));
         assert_eq!(response.status, 200);
-        serde_json::from_slice::<serde_json::Value>(&response.body).unwrap()
+        let result: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        let expected = result["suggested_category"].as_str().unwrap();
+        let route = crate::auto_router::AutoRoutePolicy::from_stores(
+            Some(&store),
+            None,
+            "notes",
+            &[],
+            chrono::Utc::now(),
+        );
+        assert_eq!(route.category, expected);
+        assert_eq!(route.allowed_providers, ["codex"]);
+        assert_auto_web_and_detached_category(&store, expected);
+        result
     };
     let result = classify("high");
     if std::env::var_os("ORT_DYLIB_PATH").is_some() {
@@ -204,6 +219,95 @@ fn auto_classify_dispatches_to_gliclass_and_abstains_on_low_confidence() {
         assert_eq!(result["suggested_category"], "high");
     } else {
         assert_eq!(result["backend"], "deterministic_heuristic");
+        assert_eq!(result["suggested_category"], "low");
     }
-    assert_eq!(classify("mid")["backend"], "deterministic_heuristic");
+    let abstained = classify("mid");
+    assert_eq!(abstained["backend"], "deterministic_heuristic");
+    assert_eq!(abstained["suggested_category"], "low");
+}
+
+fn assert_auto_web_and_detached_category(
+    store: &crate::auto_policy::AutoPolicyStore,
+    expected: &str,
+) {
+    use crate::{
+        ad_hoc::{AdHocStatus, AdHocStore},
+        http::Snapshot,
+        web_host_routes::{
+            PromptError, PromptExecutionOutput, PromptExecutor, ResolvedPromptRequest,
+            WebHostConfig, respond_api_prompt_with_stores,
+        },
+    };
+    use serde_json::json;
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    struct Echo;
+    impl PromptExecutor for Echo {
+        fn execute(
+            &self,
+            request: &ResolvedPromptRequest,
+        ) -> Result<PromptExecutionOutput, PromptError> {
+            Ok(PromptExecutionOutput {
+                provider: request.provider.clone(),
+                model: "test".into(),
+                reply: "ok".into(),
+                latency_ms: None,
+            })
+        }
+    }
+
+    let now = chrono::Utc::now();
+    const USED_PCT: f64 = 10.0;
+    const WEEK_MINUTES: i64 = chrono::Duration::weeks(1).num_minutes();
+    let reset = now + chrono::Duration::hours(1);
+    let status = json!({
+        "snapshot_at": now,
+        "meters": {"codex": {
+            "ok": true, "as_of": now,
+            "five_hour": {"pct": USED_PCT, "resets_at": reset},
+            "weekly": {"pct": USED_PCT, "resets_at": reset, "window_min": WEEK_MINUTES}
+        }}
+    });
+    let providers = json!({"codex": {"enabled": true}});
+    let snap = Snapshot {
+        status: &status,
+        providers: &providers,
+    };
+    let config = WebHostConfig::new().with_prompt_executor(Arc::new(Echo));
+    let payload = br#"{"prompt":"notes","provider":"auto"}"#;
+    let web =
+        respond_api_prompt_with_stores(None, payload, &snap, Some(&config), Some(store), None, now);
+    let body: serde_json::Value = serde_json::from_slice(&web.body).unwrap();
+    assert_eq!(web.status, 200, "{body}");
+    assert_eq!(body["auto_classification"]["category"], expected);
+    assert_eq!(body["provider"], "codex");
+
+    let detached = AdHocStore::new(store.state_dir());
+    let mut record = detached
+        .spawn_detached(
+            serde_json::from_slice(payload).unwrap(),
+            &snap,
+            Some(&config),
+            Some(store),
+            None,
+            now,
+        )
+        .unwrap();
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    const POLL: Duration = Duration::from_millis(10);
+    let deadline = Instant::now() + TIMEOUT;
+    while !record.status.is_terminal() {
+        assert!(
+            Instant::now() < deadline,
+            "detached prompt did not complete"
+        );
+        std::thread::sleep(POLL);
+        record = detached.get(&record.id).unwrap();
+    }
+    assert_eq!(record.status, AdHocStatus::Completed);
+    assert_eq!(record.category.as_deref(), Some(expected));
+    assert_eq!(record.provider, "codex");
 }

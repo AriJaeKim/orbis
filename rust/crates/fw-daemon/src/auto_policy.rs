@@ -654,7 +654,7 @@ impl ClassifyPromptRequest {
     }
 }
 
-/// Response payload from deterministic prompt classification.
+/// Prompt classification with deterministic risk and an advisory category.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClassifyPromptResponse {
     pub risk_level: RiskLevel,
@@ -863,35 +863,62 @@ impl AutoPolicyStore {
     ) -> Result<(ClassifyPromptResponse, DecisionBackendKind), AutoPolicyError> {
         req.validate()?;
         let policy = self.load()?;
-        let result = policy.classify_prompt(&req.prompt, &req.touched_paths);
-        // Category predictions are advisory. A model cannot relax risk rules,
-        // touched-path checks or action confirmation.
+        let classified = policy.classify_for_auto(Some(self), &req.prompt, &req.touched_paths);
+        Ok((classified.response, classified.backend))
+    }
+}
+
+pub(crate) struct AutoClassification {
+    pub response: ClassifyPromptResponse,
+    pub backend: DecisionBackendKind,
+    /// A prediction must also respect the original category's provider restrictions.
+    pub original_category: Option<String>,
+}
+
+impl AutoPolicy {
+    /// Classify against this snapshot, reusing the store's lazily loaded model.
+    pub(crate) fn classify_for_auto(
+        &self,
+        _store: Option<&AutoPolicyStore>,
+        prompt: &str,
+        touched_paths: &[String],
+    ) -> AutoClassification {
+        let result = self.classify_prompt(prompt, touched_paths);
+        // Only normal-risk categories are advisory. DecisionPolicy enforces the
+        // GLiClass confidence floor and abstains on unavailable predictions.
         #[cfg(feature = "onnx-decision")]
-        if result.risk_level == RiskLevel::Normal {
+        if result.risk_level == RiskLevel::Normal
+            && let Some(store) = _store
+        {
             use crate::decision_model::{
                 DecisionClassifier, DecisionPolicy, OnnxGliClassClassifier, Question,
             };
-            let model = self.model.get_or_init(OnnxGliClassClassifier::configured);
+            let model = store.model.get_or_init(OnnxGliClassClassifier::configured);
             let question = Question {
                 question_id: "auto_category".into(),
-                prompt: req.prompt.clone(),
-                allowed_labels: policy.categories.iter().map(|c| c.id.clone()).collect(),
+                prompt: prompt.to_owned(),
+                allowed_labels: self.categories.iter().map(|c| c.id.clone()).collect(),
                 escalate_label: CATEGORY_HIGH_RISK_SENSITIVE.into(),
             };
             if let Ok(mut decisions) = model.classify(&[question], &DecisionPolicy::default())
                 && let Some(decision) = decisions.pop()
                 && !decision.escalated
             {
-                return Ok((
-                    ClassifyPromptResponse {
+                return AutoClassification {
+                    original_category: Some(result.suggested_category),
+                    response: ClassifyPromptResponse {
                         suggested_category: decision.label,
                         ..result
                     },
-                    decision.provenance,
-                ));
+                    backend: decision.provenance,
+                };
             }
         }
-        Ok((result, DecisionBackendKind::Deterministic))
+        AutoClassification {
+            response: result,
+            backend: DecisionBackendKind::Deterministic,
+            original_category: None,
+        }
     }
 }
 
@@ -1894,6 +1921,44 @@ mod tests {
         let result = body_json(&response);
         assert_eq!(result["backend"], "deterministic_heuristic");
         assert_eq!(result["suggested_category"], CATEGORY_CODING_REFACTORING);
+        let request: ClassifyPromptRequest = serde_json::from_slice(payload).unwrap();
+        let route = AutoRoutePolicy::from_stores(
+            Some(&store),
+            None,
+            &request.prompt,
+            &request.touched_paths,
+            Utc::now(),
+        );
+        assert_eq!(result["suggested_category"], route.category);
+        assert!(!route.is_high_risk);
+    }
+
+    #[test]
+    fn auto_classify_and_routing_keep_touched_path_confirmation_authoritative() {
+        let dir = temp_root("classify-risk");
+        let store = AutoPolicyStore::new(&dir);
+        let request = ClassifyPromptRequest {
+            prompt: "notes".into(),
+            touched_paths: vec!["src/auth.rs".into()],
+        };
+        let (result, backend) = store.classify_with_backend(&request).unwrap();
+        let route = AutoRoutePolicy::from_stores(
+            Some(&store),
+            None,
+            &request.prompt,
+            &request.touched_paths,
+            Utc::now(),
+        );
+        assert_eq!(backend, DecisionBackendKind::Deterministic);
+        assert_eq!(result.suggested_category, CATEGORY_HIGH_RISK_SENSITIVE);
+        assert_eq!(result.suggested_category, route.category);
+        assert_eq!(result.matched_rules, ["coder_auth"]);
+        assert_eq!(result.matched_rules, route.matched_rules);
+        assert!(result.requires_action_confirmation && route.requires_action_confirmation);
+        assert!(route.is_high_risk);
+        assert_eq!(route.allowed_providers, ["cloud"]);
+        #[cfg(feature = "onnx-decision")]
+        assert!(store.model.get().is_none(), "high risk must bypass inference");
     }
 
     #[test]

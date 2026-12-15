@@ -15,7 +15,7 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | Settings groups | 52 |
 | Desktop views | 8 |
 | Desktop panels | 31 |
-| Test suites (files) | 349 |
+| Test suites (files) | 350 |
 
 Workspace · `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
 
@@ -190,7 +190,7 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 | Suite | Files | Discovery |
 | --- | --- | --- |
 | Python | 61 | `tests/test_*.py` |
-| Web & shell scripts | 69 | `tests/**/*.test.*` |
+| Web & shell scripts | 70 | `tests/**/*.test.*` |
 | Rust integration | 49 | `rust/crates/*/tests/*.rs` |
 | Desktop | 161 | `desktop/src/**/*.test.*` |
 | Mobile | 1 | `mobile/tests/*.test.*` |

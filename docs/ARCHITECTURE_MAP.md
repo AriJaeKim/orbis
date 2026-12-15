@@ -220,31 +220,31 @@ Main tabs (first button) · `chats L15059`, `project L15060`, `constellation L15
 | fwWaveDEControlsScript | 71449–71945 | — |
 | fwWaveABCLogoScript | 72027–75277 | `__fwRefreshVectorCatalog` |
 | fwCustomConfigScript | 75317–76206 | `__fwOpenCustomConfigModal`, `__fwRenderCustomConfigs` |
-| fwAutoModePr4UiScript | 76288–76735 | `__fwAutoModePr4Wired` |
-| fwUiPolishPass2Script | 77770–77847 | `__fwUiPolishPass2Wired` |
-| fwOrbisTraceOrbitScript | 77850–81356 | — |
-| fwPass3OrbitTimelineScript | 81359–82660 | `__fwFlushOfflinePrompts`, `__fwIsConnectionOffline`, `__fwPass3OrbitTimelineWired`, `__fwPendingOfflinePrompts`, `__fwQueueOfflinePrompt`, `__fwTailscaleOffline` |
-| fwPass4PhonePolishScript | 82925–83033 | — |
-| fwFinalBootRevealScript | 83034–83058 | — |
-| fwToolsMicAttach20261210Script | 83202–83577 | `__fwSaveBacklogOn` |
-| fwMessageBubbles | 83737–83871 | `__fwMessageBubblePoll` |
-| pqTlsSettings | 83872–83912 | — |
-| fwPhoneSettings20261210 | 83913–84030 | — |
-| fwDesktopDrawersResizerScript | 84089–84258 | `__fwResetDrawerWidths` |
-| fwPolishBatch10Items20261210Script | 84261–84327 | `__fwSyncScrollBottomBtn` |
-| fwHeaderAndGesturesPolish20261210Script | 84330–84546 | — |
-| fwFourItemMicropass20261210Script | 84655–84721 | — |
-| fwOrbisKpiCompactObserver20261210 | 84724–84744 | — |
-| fwEightItemPolish20261210Script | 84747–85118 | `__fwSyncCompactChatsBubble` |
-| studioWallpaperControls | 85350–85374 | — |
-| fwLiveWallpaper20261210Script | 85375–86120 | — |
-| fwAutoReloadWatcher | 86121–86192 | — |
-| fwT3VisualsAndSecretsScript | 86193–86443 | `__fwPollPendingSecrets` |
-| orchReplyDisclosure | 86487–86600 | — |
-| userCoreEditor | 86601–86726 | — |
-| environmentProfiles | 86955–87074 | — |
-| fwSettingsSearchScript | 87076–87106 | — |
-| fwParallelLanesScript | 87108–87233 | — |
+| fwAutoModePr4UiScript | 76288–76738 | `__fwAutoModePr4Wired` |
+| fwUiPolishPass2Script | 77773–77850 | `__fwUiPolishPass2Wired` |
+| fwOrbisTraceOrbitScript | 77853–81359 | — |
+| fwPass3OrbitTimelineScript | 81362–82663 | `__fwFlushOfflinePrompts`, `__fwIsConnectionOffline`, `__fwPass3OrbitTimelineWired`, `__fwPendingOfflinePrompts`, `__fwQueueOfflinePrompt`, `__fwTailscaleOffline` |
+| fwPass4PhonePolishScript | 82928–83036 | — |
+| fwFinalBootRevealScript | 83037–83061 | — |
+| fwToolsMicAttach20261210Script | 83205–83580 | `__fwSaveBacklogOn` |
+| fwMessageBubbles | 83740–83874 | `__fwMessageBubblePoll` |
+| pqTlsSettings | 83875–83915 | — |
+| fwPhoneSettings20261210 | 83916–84033 | — |
+| fwDesktopDrawersResizerScript | 84092–84261 | `__fwResetDrawerWidths` |
+| fwPolishBatch10Items20261210Script | 84264–84330 | `__fwSyncScrollBottomBtn` |
+| fwHeaderAndGesturesPolish20261210Script | 84333–84549 | — |
+| fwFourItemMicropass20261210Script | 84658–84724 | — |
+| fwOrbisKpiCompactObserver20261210 | 84727–84747 | — |
+| fwEightItemPolish20261210Script | 84750–85121 | `__fwSyncCompactChatsBubble` |
+| studioWallpaperControls | 85353–85377 | — |
+| fwLiveWallpaper20261210Script | 85378–86123 | — |
+| fwAutoReloadWatcher | 86124–86195 | — |
+| fwT3VisualsAndSecretsScript | 86196–86446 | `__fwPollPendingSecrets` |
+| orchReplyDisclosure | 86490–86603 | — |
+| userCoreEditor | 86604–86729 | — |
+| environmentProfiles | 86958–87077 | — |
+| fwSettingsSearchScript | 87079–87109 | — |
+| fwParallelLanesScript | 87111–87236 | — |
 
 ### Settings groups
 
@@ -301,7 +301,7 @@ Main tabs (first button) · `chats L15059`, `project L15060`, `constellation L15
 | Import & Export | 59838 |
 | Reset Layout (Per Page) | 69868 |
 | Drawer Swipes | 70007 |
-| Auto Mode Policy & Routing Matrix | 76411 |
+| Auto Mode Policy & Routing Matrix | 76414 |
 
 ### Global contracts
 
@@ -371,7 +371,7 @@ Direct assignments across all scripts, including anonymous blocks. Prefix each w
 | Scope | Discovery or command |
 | --- | --- |
 | Rust workspace | `cargo test --manifest-path rust/Cargo.toml --workspace --locked` |
-| Web | 68 files matching `tests/*.test.cjs` and `tests/*.test.mjs` |
+| Web | 69 files matching `tests/*.test.cjs` and `tests/*.test.mjs` |
 | Live daemon E2E | `tests/test_live_daemon_regression.py` starts a built `fw-daemon` on a loopback port with a temporary state directory and checks the HTTP and dashboard contract |
 | Desktop | 161 files matching `desktop/src/**/*.test.*` |
 | OSS metadata and privacy | 2 files matching `tests/test_oss_*.py` |

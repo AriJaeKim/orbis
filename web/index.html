@@ -76401,7 +76401,10 @@ function openServerOrigin(raw) {
         });
         const data = await res.json().catch(() => null);
         if (typeof showToast === "function") {
-          showToast(res.ok ? ("Classified: " + (data?.category || data?.provider || "ok")) : ("Classify failed (HTTP " + res.status + ")"));
+          const category = data?.suggested_category;
+          const backend = data?.backend;
+          const summary = category && backend ? category + " (" + backend + ")" : category || backend || "ok";
+          showToast(res.ok ? ("Classified: " + summary) : ("Classify failed (HTTP " + res.status + ")"));
         }
       } catch (_) {
         if (typeof showToast === "function") showToast("Classify failed (daemon offline)");
