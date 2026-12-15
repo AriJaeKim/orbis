@@ -19,8 +19,14 @@ def build_parser(default_out, license_pubkey):
     p.add_argument('--out', help='releases folder (default %s)' % default_out)
     p.add_argument('--min-supported', help='oldest installed version the channel still updates (default: unchanged)')
     p.add_argument('--artifacts', required=True, help='directory holding the native executables for the selected profile')
-    p.add_argument('--commit', required=True, help='expected 40-char git commit SHA embedded in golden binaries')
+    p.add_argument('--commit', required=True, help='expected 40-char git commit SHA embedded in golden binaries; the package checkout must be at this commit')
     p.add_argument('--profile', choices=PROFILE_ORDER, default=DEFAULT_PROFILE, help='release profile to package (default: %s)' % DEFAULT_PROFILE)
+    p.add_argument('--debt-baseline', metavar='FILE',
+                   help='docs/feature_wiring_debt.json of the previous release (default: read it from the newest older vX.Y.Z tag)')
+    p.add_argument('--allow-unchanged-debt-reason', metavar='TEXT',
+                   help='release although the remaining wiring debt did not shrink, and record why')
+    p.add_argument('--allow-bootstrap-debt-baseline', action='store_true',
+                   help='let this release set the wiring debt baseline when the previous release tag predates the ledger')
     p = sub.add_parser('verify', help='check a releases folder with the public key only')
     p.add_argument('--out', help='releases folder (default %s)' % default_out)
     p.add_argument('--profile', choices=PROFILE_ORDER, default=DEFAULT_PROFILE,
