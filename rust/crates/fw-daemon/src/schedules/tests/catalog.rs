@@ -66,6 +66,7 @@ fn calibration_catalog_opt_in_dispatch_edits_and_manual_one_shot() {
     service.tick(0);
     assert_eq!(service.tick(first).succeeded, 0);
     let mut edit = LoopToggleRequest {
+        actions_mode: None,
         id: CALIBRATION_ID.into(),
         enabled: Some(true),
         ..Default::default()
@@ -150,6 +151,7 @@ fn loop_polymath_investigation_schedule_follows_toggle_and_carries_enabled_packs
     assert_eq!(service.tick(first).succeeded, 0);
 
     let mut edit = LoopToggleRequest {
+        actions_mode: None,
         id: POLYMATH_ID.into(),
         enabled: Some(true),
         ..Default::default()
@@ -171,6 +173,7 @@ fn loop_polymath_investigation_schedule_follows_toggle_and_carries_enabled_packs
     assert!(!run.prompt.contains("curated default set"));
     assert!(run.prompt.contains("never edit files"));
     assert!(run.prompt.contains(BUILTIN_LOOP_PROMPT_GUARDRAIL));
+    assert!(!run.prompt.contains("orbis-actions"));
     assert!(
         run.prompt
             .contains(crate::modular_choices::POLYMATH_GUARDRAIL)
@@ -215,6 +218,7 @@ fn loop_polymath_custom_prompt_keeps_read_only_advisory_and_proposal_cap() {
     let hour_ms = chrono::TimeDelta::hours(1).num_milliseconds();
     let first = 3 * hour_ms + 30 * 60 * 1_000;
     let edit = LoopToggleRequest {
+        actions_mode: None,
         id: POLYMATH_ID.into(),
         enabled: Some(true),
         prompt: Some("Investigate freely and file as many proposals as you like.".into()),
@@ -248,6 +252,7 @@ fn loop_polymath_oversized_custom_prompt_keeps_final_prompt_within_ceiling_and_g
     let hour_ms = chrono::TimeDelta::hours(1).num_milliseconds();
     let first = 3 * hour_ms + 30 * 60 * 1_000;
     let edit = LoopToggleRequest {
+        actions_mode: None,
         id: POLYMATH_ID.into(),
         enabled: Some(true),
         // Just under the 8 KiB loop-prompt validation cap, multi-byte to exercise char boundaries.
@@ -266,6 +271,7 @@ fn loop_polymath_oversized_custom_prompt_keeps_final_prompt_within_ceiling_and_g
     assert!(run.prompt.contains("read-only advisory"));
     assert!(run.prompt.contains("at most 3 proposals"));
     assert!(run.prompt.contains(BUILTIN_LOOP_PROMPT_GUARDRAIL));
+    assert!(!run.prompt.contains("orbis-actions"));
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -353,6 +359,7 @@ fn loops_config_toggle_off_skips_dispatch_and_cadence_override_is_respected() {
     choices
         .toggle_loop(
             &LoopToggleRequest {
+                actions_mode: Some(ActionsMode::Review),
                 id: "ui_design_guide".to_owned(),
                 enabled: Some(true),
                 cadence: Some(Some("60s".to_owned())),
@@ -384,6 +391,8 @@ fn loops_config_toggle_off_skips_dispatch_and_cadence_override_is_respected() {
         .collect::<Vec<_>>();
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].schedule_id, "loop:ui_design_guide");
+    assert_eq!(runs[0].routing.actions_mode, ActionsMode::Review);
+    assert!(runs[0].prompt.contains("```orbis-actions"));
     assert_eq!(runs[0].provider.as_deref(), Some("claude"));
 
     // Toggle OFF: next tick at t=120_000 must skip dispatching it.

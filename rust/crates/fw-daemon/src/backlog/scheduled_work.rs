@@ -160,17 +160,18 @@ pub fn enqueue_scheduled(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::schedules::{ExecutionMode, RunRoute, ScheduleCategory, ScheduleRouting};
 
-    fn run(schedule_id: &str, prompt: &str, occurrence: &str) -> DueScheduleRun {
+    pub(in crate::backlog) fn run(schedule_id: &str, prompt: &str, occurrence: &str) -> DueScheduleRun {
         DueScheduleRun {
             compute: None,
             legacy_target: false,
             execution_mode: ExecutionMode::Console,
             routing: ScheduleRouting {
                 route: RunRoute::Backlog,
+                actions_mode: Default::default(),
                 backlog_repo: Some("Owner/Repo.git".into()),
             },
             core_id: None,

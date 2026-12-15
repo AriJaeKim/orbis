@@ -255,6 +255,7 @@ impl ScheduleStore {
             let mut record = ScheduleRecord {
                 compute: req.compute,
                 route: req.route,
+                actions_mode: req.actions_mode,
                 backlog_repo: None,
                 core_id: req.core_id,
                 id: id.clone(),
@@ -363,6 +364,7 @@ impl ScheduleStore {
             compute,
             execution_mode,
             route,
+            actions_mode,
             backlog_repo,
             target_thread_id,
             model,
@@ -384,6 +386,7 @@ impl ScheduleStore {
         let target = target_thread_id.map(schedule_output::target).transpose()?;
         if compute.is_none()
             && route.is_none()
+            && actions_mode.is_none()
             && backlog_repo.is_none()
             && core_id.is_none()
             && execution_mode.is_none()
@@ -475,6 +478,9 @@ impl ScheduleStore {
             }
             if record.category == ScheduleCategory::ModelCalibration {
                 record.execution_mode = ExecutionMode::Direct;
+            }
+            if let Some(mode) = actions_mode {
+                record.actions_mode = mode;
             }
             apply_routing(record, route, backlog_repo, target_given)?;
             record.validate_delegate_provider()?;

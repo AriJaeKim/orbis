@@ -185,7 +185,7 @@ impl PromptExecutorScheduleDispatcher {
             };
             match result {
                 Ok(out) if !out.reply.trim().is_empty() => {
-                    return Ok(format!("[{}/{}] {}", out.provider, out.model, out.reply));
+                    return Ok(run.routing.provider_reply(&out.provider, &out.model, &out.reply));
                 }
                 Err(PromptError::Unavailable(ref msg))
                     if decision == ComputeDecision::FastCloud && msg == "cli_not_found" =>

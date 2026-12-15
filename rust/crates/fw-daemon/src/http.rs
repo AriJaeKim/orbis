@@ -16318,6 +16318,7 @@ mod tests {
             .create(
                 CreateScheduleRequest {
                     route: Default::default(),
+                    actions_mode: Default::default(),
                     backlog_repo: None,
                     core_id: None,
                     name: "nightly-check".into(),

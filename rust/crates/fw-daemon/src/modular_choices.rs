@@ -670,6 +670,8 @@ where
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LoopOverride {
+    #[serde(default, skip_serializing_if = "crate::schedules::ActionsMode::is_off")]
+    pub actions_mode: crate::schedules::ActionsMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -736,6 +738,8 @@ impl LoopsConfig {
 /// Resolved view of a single catalog loop with persisted overrides merged in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LoopCatalogEntry {
+    #[serde(default, skip_serializing_if = "crate::schedules::ActionsMode::is_off")]
+    pub actions_mode: crate::schedules::ActionsMode,
     pub id: String,
     pub category: LoopCategory,
     pub name: String,
@@ -808,6 +812,8 @@ impl ResolvedLoopCatalog {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LoopToggleRequest {
+    #[serde(default)]
+    pub actions_mode: Option<crate::schedules::ActionsMode>,
     pub id: String,
     #[serde(default)]
     pub enabled: Option<bool>,
@@ -852,6 +858,7 @@ impl LoopToggleRequest {
             && self.provider.is_none()
             && self.name.is_none()
             && self.prompt.is_none()
+            && self.actions_mode.is_none()
             && self.category.is_none()
         {
             return Err(ModularChoicesError::InvalidInput("empty_loop_update"));
@@ -1091,6 +1098,9 @@ impl ModularChoicesStore {
         if let Some(prompt) = &req.prompt {
             entry.prompt = Some(prompt.clone());
         }
+        if let Some(mode) = req.actions_mode {
+            entry.actions_mode = mode;
+        }
         if let Some(category) = req.category {
             entry.category = Some(category);
         }
@@ -1145,6 +1155,7 @@ fn resolve_entry(spec: &LoopCatalogSpec, config: &LoopsConfig) -> LoopCatalogEnt
 
     LoopCatalogEntry {
         id: spec.id.to_owned(),
+        actions_mode: ov.map(|o| o.actions_mode).unwrap_or_default(),
         category: ov.and_then(|o| o.category).unwrap_or(spec.category),
         name: ov
             .and_then(|o| o.name.as_deref())

@@ -237,3 +237,106 @@ fn hand_edited_invalid_routes_are_paused_on_load_and_refused_at_dispatch() {
 fn outcome_of_store(store: &ScheduleStore, id: &str) -> Option<String> {
     store.get(id).unwrap().unwrap().last_outcome
 }
+
+#[test]
+fn scheduled_actions_reach_sqlite_and_run_receipt() {
+    let dir = temp_test_dir("fw-sched-action");
+    fs::create_dir_all(&dir).unwrap();
+    let store = ScheduleStore::open(dir.join(SCHEDULES_FILE_NAME)).unwrap();
+    let mut req = routed("actions", RunRoute::WorkThread);
+    req.execution_mode = ExecutionMode::Console;
+    req.actions_mode = ActionsMode::Review;
+    req.backlog_repo = Some("Owner/Repo".into());
+    let id = store.create(req, 0).unwrap().id;
+    store
+        .update(
+            &id,
+            UpdateScheduleRequest {
+                actions_mode: Some(ActionsMode::Backlog),
+                ..Default::default()
+            },
+            1,
+        )
+        .unwrap();
+    let service = ScheduleService::new(store, Box::new(ActionReply));
+    assert_eq!(
+        service.tick(MIN_INTERVAL_SECS as i64 * 1000 + 1).succeeded,
+        1
+    );
+    assert!(
+        outcome_of(&service, &id)
+            .unwrap()
+            .ends_with("actions: +1 todo, +0 approval")
+    );
+    let db = rusqlite::Connection::open(dir.join("backlog.sqlite3")).unwrap();
+    let notes: String = db.query_row("SELECT notes FROM backlog_items JOIN backlog_events ON item_id=backlog_items.id
+         WHERE status='todo' AND repo='owner/repo' AND source=?1 AND event_kind='schedule_action_created'",[format!("schedule_action:{id}")],|r|r.get(0)).unwrap();
+    assert!(notes.starts_with("action-sha256:") && notes.contains("Scheduled occurrence "));
+}
+
+struct ActionReply;
+impl ScheduleDispatcher for ActionReply {
+    fn dispatch(&self, _: &DueScheduleRun) -> Result<String, String> {
+        Ok("```orbis-actions\n{\"version\":1,\"actions\":[{\"kind\":\"backlog_todo\",\"title\":\"Inspect docs\"}]}\n```".into())
+    }
+}
+
+#[test]
+fn scheduled_actions_recheck_queued_permissions() {
+    for mode in [ActionsMode::Off, ActionsMode::Review] {
+        let dir = temp_test_dir(&format!("queued-{mode:?}"));
+        fs::create_dir_all(&dir).unwrap();
+        let store = ScheduleStore::open(dir.join(SCHEDULES_FILE_NAME)).unwrap();
+        let mut req = routed("queued", RunRoute::WorkThread);
+        req.execution_mode = ExecutionMode::Console;
+        req.actions_mode = ActionsMode::Backlog;
+        req.backlog_repo = Some("owner/repo".into());
+        let id = store.create(req, 0).unwrap().id;
+        let (_, run) = store.run_now(&id, 1).unwrap();
+        assert!(run.prompt.contains("orbis-actions"));
+        store
+            .update(
+                &id,
+                UpdateScheduleRequest {
+                    actions_mode: Some(mode),
+                    ..Default::default()
+                },
+                2,
+            )
+            .unwrap();
+        let service = ScheduleService::new(store, Box::new(ActionReply));
+        let report =
+            service.dispatch_runs(vec![run], 3, std::time::Instant::now(), Default::default());
+        assert_eq!(report.succeeded, 1);
+        let outcome = outcome_of(&service, &id).unwrap();
+        if mode.is_off() {
+            assert!(!outcome.contains("actions: +"));
+            assert!(!dir.join("backlog.sqlite3").exists());
+        } else {
+            assert!(outcome.ends_with("actions: +0 todo, +1 approval"));
+        }
+    }
+}
+
+#[test]
+fn scheduled_actions_reject_invalid_repos() {
+    for repo in [
+        "owner/../repo",
+        ".",
+        "..",
+        "owner/.",
+        "owner/..",
+        "a/b\n",
+        "-a/b",
+        "a/b c",
+        "a//b",
+    ] {
+        let mut req = routed("bad repo", RunRoute::Thread);
+        req.actions_mode = ActionsMode::Review;
+        req.backlog_repo = Some(repo.into());
+        assert!(
+            ScheduleStore::in_memory().create(req, 0).is_err(),
+            "{repo:?}"
+        );
+    }
+}

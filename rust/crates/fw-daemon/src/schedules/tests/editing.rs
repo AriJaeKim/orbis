@@ -320,6 +320,7 @@ fn compact_schedule_projection_omits_prompt_and_bounds_preview_utf8() {
         .create(
             CreateScheduleRequest {
                 route: Default::default(),
+                actions_mode: Default::default(),
                 backlog_repo: None,
                 core_id: None,
                 name: "Short prompt".into(),
@@ -358,6 +359,7 @@ fn compact_schedule_projection_omits_prompt_and_bounds_preview_utf8() {
         .create(
             CreateScheduleRequest {
                 route: Default::default(),
+                actions_mode: Default::default(),
                 backlog_repo: None,
                 core_id: None,
                 name: "Long unicode prompt".into(),
