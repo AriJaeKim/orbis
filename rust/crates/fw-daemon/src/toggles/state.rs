@@ -1,5 +1,9 @@
 use super::*;
 
+#[path = "preferences.rs"]
+mod preferences;
+use preferences::{CustomCore, ExperienceLevel, ProviderGranularity, validate_preferences};
+
 /// Individual Maximize Token Mode levers as named by the web controls.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -188,6 +192,22 @@ pub struct ToggleState {
     pub auto_delegation: Option<AutoDelegationSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_tempo: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub experience_level: Option<ExperienceLevel>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub custom_core: Option<CustomCore>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider_granularity: BTreeMap<String, ProviderGranularity>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub quick_connect: BTreeMap<String, bool>,
     #[serde(default)]
     pub pq_tls: crate::tls::Mode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -229,6 +249,10 @@ impl Default for ToggleState {
             pace_goal: None,
             auto_delegation: None,
             build_tempo: None,
+            experience_level: None,
+            custom_core: None,
+            provider_granularity: BTreeMap::new(),
+            quick_connect: BTreeMap::new(),
             pq_tls: Default::default(),
             engine_settings: None,
             provider_pacing: BTreeMap::new(),
@@ -262,6 +286,13 @@ impl ToggleState {
         {
             return Err(ToggleError::InvalidInput("invalid_build_tempo"));
         }
+        validate_preferences(
+            self.custom_core.as_ref(),
+            self.provider_granularity
+                .iter()
+                .map(|(key, value)| (key, Some(value))),
+            self.quick_connect.keys(),
+        )?;
         if self.schema_version != TOGGLES_SCHEMA_VERSION {
             return Err(ToggleError::StoreUnavailable);
         }
@@ -383,6 +414,30 @@ pub struct TogglePatch {
     pub auto_delegation: Option<AutoDelegationSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_tempo: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub experience_level: Option<ExperienceLevel>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub custom_core: Option<CustomCore>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub provider_granularity: Option<BTreeMap<String, Option<ProviderGranularity>>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub quick_connect: Option<BTreeMap<String, bool>>,
     #[serde(default)]
     pub provider_pacing: Option<BTreeMap<String, Option<ProviderPacingPatch>>>,
     #[serde(default)]
@@ -393,7 +448,7 @@ pub struct TogglePatch {
     pub maximize_usage: Option<MaximizeUsageSettings>,
     #[serde(
         default,
-        deserialize_with = "deserialize_routing_rules_patch",
+        deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
     pub auto_routing_rules: Option<Vec<AutoRoutingRule>>,
@@ -407,13 +462,11 @@ pub struct TogglePatch {
     pub multi_family_approval: Option<MultiFamilyApprovalPatch>,
 }
 
-fn deserialize_routing_rules_patch<'de, D>(
-    deserializer: D,
-) -> Result<Option<Vec<AutoRoutingRule>>, D::Error>
+fn present<'de, D, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    Vec::deserialize(deserializer).map(Some)
+    T::deserialize(deserializer).map(Some)
 }
 
 impl TogglePatch {
@@ -433,8 +486,21 @@ impl TogglePatch {
         {
             return Err(ToggleError::InvalidInput("invalid_build_tempo"));
         }
+        validate_preferences(
+            self.custom_core.as_ref(),
+            self.provider_granularity
+                .as_ref()
+                .unwrap_or(&BTreeMap::new())
+                .iter()
+                .map(|(key, value)| (key, value.as_ref())),
+            self.quick_connect
+                .as_ref()
+                .unwrap_or(&BTreeMap::new())
+                .keys(),
+        )?;
         if let Some(rules) = &self.auto_routing_rules {
-            validate_rules(rules).map_err(ToggleError::InvalidInput)?;
+            crate::auto_task_routing::validate_rules_patch(rules)
+                .map_err(ToggleError::InvalidInput)?;
         }
         if let Some(legacy_v) = self.share_tailscale_local_llms
             && let Some(ref fs_patch) = self.fleet_sharing
