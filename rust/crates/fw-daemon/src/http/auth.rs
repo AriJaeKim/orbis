@@ -62,7 +62,7 @@ pub(super) fn scoped(
     }
     Some(scoped)
 }
-const GATE_JS: &str = "/v1/auth/gate.js";
+const GATE_JS: &str = "/auth_gate.js";
 pub(super) fn is_route(path: &str) -> bool {
     matches!(path, STATUS | LOGIN | LOGOUT | RESET | GATE_JS)
 }
