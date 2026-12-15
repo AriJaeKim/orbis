@@ -61,6 +61,7 @@ for (const width of [390, 1440]) {
       const list = document.getElementById("chatsThreadList");
       const banner = document.getElementById("chatsThreadError");
       assert.match(list.textContent, /Loading threads/);
+      assert.ok(document.querySelector('#fwChatsSidebar [data-chat-tid="main-console"]'));
       assert.ok(document.getElementById("chatsScheduledSortBar"));
       // Execute whole classic scripts in their shared global scope and original declaration order.
       for (const script of scripts) script.runInContext(dom.getInternalVMContext());
@@ -160,6 +161,7 @@ async function navigation(t, { delegates = [], adhoc = [] } = {}) {
     if (pathname === "/v1/schedules") return response(200, { items: [schedule] });
     if (pathname === "/v1/adhoc") return response(200, { ok: true, threads: adhoc });
     if (pathname.startsWith("/v1/adhoc/")) return response(200, { ok: true, thread: adhoc[0] });
+    if (pathname === "/v1/rag/threads/search") return response(200, { hits: [] });
     if (pathname === "/v1/integrations/t3/threads") return response(200, { threads: [thread] });
     if (pathname.endsWith("/run")) return response(200, { queued: true });
     if (/\/(threads|schedules)\//.test(pathname)) return new Promise(resolve => pending.set(pathname, resolve));
@@ -177,6 +179,56 @@ async function navigation(t, { delegates = [], adhoc = [] } = {}) {
 
 const findCard = (w, selector, text) =>
   [...w.document.querySelectorAll(selector)].find(row => row.textContent.includes(text));
+
+test("Main Console stays in the drawer while changing categories, searching and opening threads", async t => {
+  const { w, get, tabs, pending } = await navigation(t);
+  const mainSelector = '[data-chat-tid="main-console"]';
+  const main = get(mainSelector);
+  const list = get("#chatsThreadList");
+  assert.ok(main);
+  assert.equal(main.getAttribute("aria-current"), "page");
+
+  for (const filter of ["t3", "running", "completed", "scheduled", "archived", "all"]) {
+    get(`[data-chat-filter="${filter}"]`).click();
+    await tick();
+    assert.equal(get(mainSelector), main, filter);
+    assert.equal(w.document.querySelectorAll(mainSelector).length, 1, filter);
+    assert.equal(list.contains(main), false, filter);
+  }
+
+  const search = get("#chatsRagSearchInput");
+  search.value = "no matches";
+  search.dispatchEvent(new w.Event("input"));
+  t.mock.timers.tick(180);
+  await tick();
+  assert.match(list.textContent, /No matching threads/);
+  assert.equal(get(mainSelector), main);
+
+  get('[data-chat-filter="scheduled"]').click();
+  get('#chatsThreadList [data-run-schedule="night/1"]').click();
+  assert.equal(w.__fwActiveChatThreadId, "schedule:night/1");
+  assert.equal(main.hasAttribute("aria-current"), false);
+  pending.get("/v1/schedules/night%2F1")(response(200, {}));
+  await tick();
+
+  get('[data-sb-tab="workers"]').click();
+  assert.equal(list.hidden, true);
+  assert.equal(main.closest("[hidden]"), null);
+  const menu = get(".fw-thread-actions-dialog");
+  menu.showModal = () => menu.setAttribute("open", "");
+  main.dispatchEvent(new w.KeyboardEvent("keydown", { key: "ContextMenu", bubbles: true }));
+  assert.equal(menu.open, true);
+  assert.equal(menu.querySelector("h3").textContent, "Main Console");
+  assert.match(menu.textContent, /Notifications & Bubbles/);
+  assert.doesNotMatch(menu.textContent, /Archive|Delete/);
+  menu.removeAttribute("open");
+  main.click();
+  assert.equal(w.__fwActiveChatThreadId, "main-console");
+  assert.equal(main.getAttribute("aria-current"), "page");
+  assert.equal(tabs.at(-1), "chats");
+  assert.equal(get("#fwChatsSidebar").classList.contains("is-open"), false);
+  await tick();
+});
 
 test("schedule moves from a ticking running row to its own outcome and opens its history", async t => {
   const { w, get, schedule, pending } = await navigation(t);

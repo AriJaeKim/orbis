@@ -265,14 +265,21 @@ test("floating pill shows a compact 'N running' badge only while agents run", ()
   const pipeline = readFileSync(path.join(web, "assets/orch_thinking_pipeline.js"), "utf8");
   const source = section("function syncFloatingAgentPill(", "function renderPipelineTracker", pipeline);
   const sync = vm.runInContext(source + "syncFloatingAgentPill", ctx);
-  sync({ floatAgentsText: "Agents 2 run · 2 recent", floatQueueText: "CORE idle", agentSummary: null });
+  sync({ floatAgentsText: "Agents 2 run · 2 recent", floatQueueText: "CORE 1 run · 2 q", agentSummary: null });
   assert.equal(els.orchFloatingBadge.textContent, "2 running");
   assert.equal(els.orchFloatingPill.dataset.active, "1");
   assert.equal(els.orchFloatingAgents.textContent, "Agents 2 run · 2 recent", "full text kept for engineer/complex");
-  sync({ floatAgentsText: "Agents idle", floatQueueText: "CORE idle", agentSummary: null });
+  assert.equal(els.orchFloatingQueue.hidden, false);
+  assert.equal(els.orchFloatingQueueSep.hidden, false);
+  assert.equal(els.orchFloatingPill.title, "Agents 2 run · 2 recent · CORE 1 run · 2 q");
+  sync({ floatAgentsText: "Agents idle", floatQueueText: "", agentSummary: null });
   assert.equal(els.orchFloatingBadge.textContent, "");
   assert.equal(els.orchFloatingPill.dataset.active, "0");
-  sync({ floatAgentsText: "Agents 3 recent", floatQueueText: "CORE idle", agentSummary: null });
+  assert.equal(els.orchFloatingQueue.textContent, "");
+  assert.equal(els.orchFloatingQueue.hidden, true);
+  assert.equal(els.orchFloatingQueueSep.hidden, true);
+  assert.equal(els.orchFloatingPill.title, "Agents idle");
+  sync({ floatAgentsText: "Agents 3 recent", floatQueueText: "", agentSummary: null });
   assert.equal(els.orchFloatingPill.dataset.active, "0", "recent-only is not active work");
   // The badge is only displayed in default/vibe.
   assert.match(html, /\.orch-floating-badge \{ display: none; \}/);

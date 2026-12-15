@@ -306,15 +306,13 @@
       else if (gqPassed != null) pillParts.push(gqPassed + " passed");
       else pillParts.push("Idle");
     }
-    let floatQueueText = "CORE —";
+    let floatQueueText = "";
     if (gqRunCount > 0 && gqQCount > 0) {
       floatQueueText = "CORE " + gqRunCount + " run · " + gqQCount + " q";
     } else if (gqRunCount > 0) {
       floatQueueText = "CORE " + gqRunCount + " run";
     } else if (gqQCount > 0) {
       floatQueueText = "CORE " + gqQCount + " q";
-    } else if (gqInfo.known) {
-      floatQueueText = "CORE idle";
     }
     const recentDone = (subSnap && typeof subSnap.recentFinishedCount === "number")
       ? subSnap.recentFinishedCount
@@ -352,11 +350,16 @@
     if (badgeEl) badgeEl.textContent = runMatch ? (runMatch[1] + " running") : "";
     const badgePill = document.getElementById("orchFloatingPill");
     if (badgePill) badgePill.dataset.active = runMatch ? "1" : "0";
-    if (floatQueueEl) floatQueueEl.textContent = info.floatQueueText;
-    if (floatPillEl && info.agentSummary && info.agentSummary.allActiveNamesTitle) {
-      floatPillEl.title = "Active: " + info.agentSummary.allActiveNamesTitle + " · " + info.floatQueueText;
-    } else if (floatPillEl) {
-      floatPillEl.title = info.floatAgentsText + " · " + info.floatQueueText;
+    if (floatQueueEl) {
+      floatQueueEl.textContent = info.floatQueueText;
+      floatQueueEl.hidden = !info.floatQueueText;
+    }
+    const floatQueueSep = document.getElementById("orchFloatingQueueSep");
+    if (floatQueueSep) floatQueueSep.hidden = !info.floatQueueText;
+    if (floatPillEl) {
+      const activeNames = info.agentSummary?.allActiveNamesTitle;
+      const agentsTitle = activeNames ? "Active: " + activeNames : info.floatAgentsText;
+      floatPillEl.title = info.floatQueueText ? agentsTitle + " · " + info.floatQueueText : agentsTitle;
     }
   }
 

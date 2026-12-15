@@ -14465,6 +14465,11 @@ window.__fwCreatePressHold = fwCreatePressHold;
   flex-direction: column;
   gap: 2px;
 }
+.fw-chats-main-console {
+  flex-shrink: 0;
+  padding: 4px 8px;
+}
+.fw-chats-main-console .tag[hidden] { display: none; }
 .fw-chats-thread-item {
   width: 100%;
   text-align: left;
@@ -15166,6 +15171,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <button class="mini-btn is-accent" id="chatsNewThreadBtn" type="button" title="Start a new chat">+ New</button>
               <button class="mini-btn fw-chats-sb-close" id="chatsCloseSidebarBtn" type="button" aria-label="Close threads drawer" style="display:inline-flex;align-items:center;justify-content:center;border:1px solid var(--line-strong, rgba(255,255,255,0.18));"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5"/><path d="m12 19-7-7 7-7"/></svg></button>
             </div>
+          </div>
+          <div class="fw-chats-main-console">
+            <button class="fw-chats-thread-item" type="button" id="chatsMainConsoleBtn" data-chat-tid="main-console" aria-haspopup="dialog">
+              <span class="fw-chats-thread-row1">
+                <span class="fw-chats-thread-title">Main Console</span>
+                <span class="tag" hidden>Starred</span>
+              </span>
+            </button>
           </div>
           <div class="fw-chats-sb-tabs" id="fwSidebarMainTabs" role="tablist" aria-label="Sidebar views">
             <button class="fw-chats-sb-tab is-active" type="button" role="tab" aria-selected="true" data-sb-tab="threads">Threads</button>
@@ -20086,8 +20099,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
           <span id="orchFloatingAgents">Subagents</span>
           <span id="orchFloatingBadge" class="orch-floating-badge"></span>
-          <span class="orch-floating-sep" style="opacity:.35;">|</span>
-          <span id="orchFloatingQueue">CORE idle</span>
+          <span class="orch-floating-sep" id="orchFloatingQueueSep" style="opacity:.35;" hidden aria-hidden="true">|</span>
+          <span id="orchFloatingQueue" hidden></span>
         </button>
         <button class="orch-floating-pill orch-pipeline-pill" id="orchPipelineTogglePill" type="button" aria-expanded="false" aria-controls="orchPipelineCard" title="Toggle 5-stage live pipeline tracker">
           <span class="fw-gem-dot is-idle" id="orchPipelinePillDot" aria-hidden="true"></span>
@@ -57602,7 +57615,9 @@ function subsCardPreview(item) {
           const qN = Array.isArray(gq.queued) ? gq.queued.length : Number(gq.queued || (gq.counts && gq.counts.queued) || 0);
           orchFloatQueue.textContent = runN > 0
             ? ("CORE " + runN + " run" + (qN > 0 ? (" · " + qN + " q") : ""))
-            : (qN > 0 ? ("CORE " + qN + " q") : "CORE idle");
+            : (qN > 0 ? ("CORE " + qN + " q") : "");
+          orchFloatQueue.hidden = !(runN > 0 || qN > 0);
+          document.getElementById("orchFloatingQueueSep").hidden = orchFloatQueue.hidden;
         }
       }
       const featured = running.concat(allSubs.filter((s) => s.status !== "running")).slice(0, 3);
@@ -63762,6 +63777,8 @@ function fwRecentWork(host, work) {
   const schedSortBar = document.getElementById("chatsScheduledSortBar");
   const schedSortSelect = document.getElementById("chatsScheduledSortSelect");
   const listEl = document.getElementById("chatsThreadList");
+  const mainConsoleBtn = document.getElementById("chatsMainConsoleBtn");
+  const mainConsoleStar = mainConsoleBtn.querySelector(".tag");
   const streamEl = document.getElementById("chatsMessageStream");
   const titleEl = document.getElementById("chatsActiveTitle");
   const srcTagEl = document.getElementById("chatsActiveSourceTag");
@@ -63782,11 +63799,21 @@ function fwRecentWork(host, work) {
   const MAIN_CONSOLE_ID = "main-console";
   const MAIN_CONSOLE_TITLE = "Main Console";
   let mainConsoleDefaultApplied = false;
+  function setActiveChatThread(tid) {
+    activeThreadId = window.__fwActiveChatThreadId = tid;
+    const isMain = tid === MAIN_CONSOLE_ID;
+    mainConsoleBtn.classList.toggle("is-active", isMain);
+    if (isMain) mainConsoleBtn.setAttribute("aria-current", "page");
+    else mainConsoleBtn.removeAttribute("aria-current");
+  }
+
+  mainConsoleBtn.addEventListener("click", () => loadThread(MAIN_CONSOLE_ID));
+
   function isMainConsoleThread(t) {
     if (!t) return false;
     return String(t.thread_id || t.id || "") === MAIN_CONSOLE_ID || t.role === "main" || t.is_main === true;
   }
-  // The Main Console is permanent: always present in the list and always first.
+  // Keep the permanent Main Console record available even before it has messages.
   function withMainConsole(list) {
     const rest = (Array.isArray(list) ? list : []).filter((t) => !isMainConsoleThread(t));
     const found = (Array.isArray(list) ? list : []).find((t) => isMainConsoleThread(t));
@@ -63795,6 +63822,7 @@ function fwRecentWork(host, work) {
       found || {},
       { title: MAIN_CONSOLE_TITLE }
     );
+    mainConsoleStar.hidden = !main.starred;
     return [main].concat(rest);
   }
 
@@ -63840,7 +63868,14 @@ function fwRecentWork(host, work) {
   }
 
   function openThreadActions(row, coords) {
-    const item = renderedThreads.get(row.dataset.chatTid);
+    let item = renderedThreads.get(row.dataset.chatTid);
+    if (row === mainConsoleBtn) {
+      const thread = allThreads.find(isMainConsoleThread);
+      item = {
+        id: MAIN_CONSOLE_ID, title: MAIN_CONSOLE_TITLE, thread,
+        persisted: Boolean(thread), pinned: thread?.pinned, starred: thread?.starred
+      };
+    }
     if (!item || !row.isConnected || threadActionDialog.open) return;
     actionAnchor = row;
     showThreadActionStep(item, "actions");
@@ -64006,6 +64041,7 @@ function fwRecentWork(host, work) {
     if (!deleting && existing) {
       const updated = Object.assign({}, existing, result.thread);
       (updated.archived ? archivedThreads : allThreads).unshift(updated);
+      if (id === MAIN_CONSOLE_ID) mainConsoleStar.hidden = !updated.starred;
     }
     window.__fwAllThreads = allThreads;
     if (activeThreadId === id) {
@@ -64046,7 +64082,7 @@ function fwRecentWork(host, work) {
   const pendingThreadPress = window.__fwCreatePressHold({
     holdMs: LONG_PRESS_MS, slopPx: LONG_PRESS_MOVE_THRESHOLD_PX, findKey: () => null,
     find(target, event) {
-      const row = target.closest?.("#chatsThreadList [data-chat-tid], #fwW4Sched [data-run-schedule]");
+      const row = target.closest?.("#chatsMainConsoleBtn, #chatsThreadList [data-chat-tid], #fwW4Sched [data-run-schedule]");
       if (!row || (!row.matches("button") && target.closest("button"))) return null;
       return row.dataset.runSchedule || ["touch", "pen"].includes(event.pointerType) ? row : null;
     },
@@ -64056,13 +64092,13 @@ function fwRecentWork(host, work) {
       openThreadActions(row, { x: event.clientX, y: event.clientY });
     }
   });
-  listEl.addEventListener("contextmenu", event => {
+  sidebar.addEventListener("contextmenu", event => {
     const row = threadActionRow(event);
     if (!row) return;
     event.preventDefault();
     if (event.button === 2 && !["touch", "pen"].includes(event.pointerType)) openThreadActions(row, { x: event.clientX, y: event.clientY });
   });
-  listEl.addEventListener("keydown", event => {
+  sidebar.addEventListener("keydown", event => {
     if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
     const row = threadActionRow(event);
     if (row) { event.preventDefault(); openThreadActions(row); }
@@ -64255,8 +64291,7 @@ function fwRecentWork(host, work) {
       tBtn.addEventListener("click", () => setDrawerOpen(true));
       topLeft.insertBefore(tBtn, topLeft.firstChild);
     }
-    activeThreadId = null;
-    window.__fwActiveChatThreadId = null;
+    setActiveChatThread(null);
     window.__fwSyncComposerButtons?.();
     window.chatContext?.select();
     if (titleEl) titleEl.textContent = "New Chat";
@@ -64270,8 +64305,7 @@ function fwRecentWork(host, work) {
   }
 
   function resetToNewChat() {
-    activeThreadId = null;
-    window.__fwActiveChatThreadId = null;
+    setActiveChatThread(null);
     window.__fwSyncComposerButtons?.();
     window.chatContext?.select();
     window.__fwSavedMainConsoleHtml = "";
@@ -64986,9 +65020,7 @@ function fwRecentWork(host, work) {
     if (activeFilter !== "all" || !t3Page.length) return;
     const recent = t3Page.slice(0, T3_RECENT_ROWS).map(t3Row);
     recent.forEach(row => { row.dataset.t3Recent = "true"; });
-    const main = listEl.querySelector("[data-chat-tid]");
-    if (main) main.after(...recent);
-    else listEl.prepend(...recent);
+    listEl.prepend(...recent);
   }
   function t3Render() {
     if (activeFilter !== "t3") return;
@@ -65109,6 +65141,7 @@ function fwRecentWork(host, work) {
     filtered = filtered.filter((item) => {
       if (!item) return false;
       const persisted = persistedById.get(String(item.thread_id || item.id || ""));
+      if (!isSearch && (isMainConsoleThread(item) || isMainConsoleThread(persisted))) return false;
       return Boolean(persisted ? persisted.archived : item.archived) === viewingArchive;
     });
     if (!isSearch && !viewingArchive && activeFilter !== "scheduled") {
@@ -65130,7 +65163,7 @@ function fwRecentWork(host, work) {
     filtered.sort((a, b) => {
       const pinned = (item) => Boolean((persistedById.get(String(item.thread_id || item.id || "")) || item).pinned);
       const isSubs = (item) => String(item.thread_id || item.id || "") === "subs-console";
-      const rank = (item) => (isMainConsoleThread(item) ? 3 : isSubs(item) ? 2 : Number(pinned(item)));
+      const rank = (item) => (isSubs(item) ? 2 : Number(pinned(item)));
       const rankDiff = rank(b) - rank(a);
       if (rankDiff !== 0) return rankDiff;
       if (useScheduledSort && typeof compareScheduledItems === "function") return compareScheduledItems(a, b, scheduledSortMode);
@@ -65146,8 +65179,7 @@ function fwRecentWork(host, work) {
       filtered.forEach((item) => {
         const tid = String(item.thread_id || item.id || "");
         const rec = persistedById.get(tid) || item;
-        const isSticky = isMainConsoleThread(item)
-          || tid === "subs-console"
+        const isSticky = tid === "subs-console"
           || (tid && tid === activeThreadId)
           || Boolean(rec.pinned)
           || Boolean(rec.starred)
@@ -65267,7 +65299,7 @@ function fwRecentWork(host, work) {
   }
   function openScheduleAsThread(schedId, seed) {
     const sched = seed || allSchedules.find(s => s && String(s.id || s.schedule_id || s.name) === schedId);
-    activeThreadId = window.__fwActiveChatThreadId = "schedule:" + schedId;
+    setActiveChatThread("schedule:" + schedId);
     const sName = (sched && (sched.name || sched.title)) || schedId;
     for (const header of [titleEl, orchTitleEl]) if (header) {
       const heading = Object.assign(document.createElement("span"), { className: "fw-schedule-heading", textContent: sName });
@@ -65748,8 +65780,7 @@ function fwRecentWork(host, work) {
       window.showToast?.('Sent to "' + autoTitle + '"' + STAY_NOTE);
       return { threadId: newId, title: autoTitle, created: true, stayedInConsole: true };
     }
-    activeThreadId = newId;
-    window.__fwActiveChatThreadId = newId;
+    setActiveChatThread(newId);
     window.__fwSyncComposerButtons?.();
     window.chatContext?.select();
     window.__fwSavedMainConsoleHtml = "";
@@ -66500,8 +66531,7 @@ function fwRecentWork(host, work) {
       saveMainConsoleSnapshot();
     }
     nativeT3 = null;
-    activeThreadId = tid;
-    window.__fwActiveChatThreadId = tid;
+    setActiveChatThread(tid);
     window.__fwSyncComposerButtons?.();
     window.chatContext?.select(known);
     if (tid === "subs-console") {
