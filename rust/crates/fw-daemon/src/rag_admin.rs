@@ -188,3 +188,46 @@ pub(crate) fn respond_source_update(
         Err(RagPolicyError::StoreUnavailable) => error(503, "rag_policy_unavailable"),
     }
 }
+
+/// POST /v1/rag/document lists headings first. A section ordinal selects one direct span.
+pub(crate) fn respond_document(
+    head: &Head<'_>,
+    services: Option<&LiveServices>,
+    policy_dir: Option<&Path>,
+) -> Response {
+    use crate::rag_sqlite::documents;
+    let input: documents::Request = match request(head, MAX_QUERY_BODY_BYTES) {
+        Ok(input) => input,
+        Err(response) => return response,
+    };
+    if !validate_rag_project_id(&input.project_id)
+        || input.path.contains(['\\', '\0', ':'])
+        || input
+            .path
+            .split('/')
+            .any(|part| matches!(part, "" | "." | ".."))
+        || input
+            .section
+            .is_some_and(|s| s >= crate::rag_indexer::documents::MAX_SECTIONS)
+        || input.offset > crate::rag_indexer::MAX_FILE
+    {
+        return error(400, "invalid_request");
+    }
+    let Some(db) = services
+        .and_then(|s| s.rag.as_deref())
+        .and_then(|b| b.symbol_rebuild_path())
+    else {
+        return error(503, "rag_query_unavailable");
+    };
+    let Some(policy) = crate::file_policy::Disclosure::current(policy_dir, Some(db)) else {
+        return error(503, "rag_query_unavailable");
+    };
+    if !policy.allows(&input.project_id, &input.path) {
+        return error(404, "document_not_found");
+    }
+    match documents::read(db, &input) {
+        Ok(Some(result)) => json_response(200, &result),
+        Ok(None) => error(404, "document_not_found"),
+        Err(_) => error(503, "rag_query_unavailable"),
+    }
+}

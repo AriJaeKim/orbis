@@ -21,7 +21,7 @@ finally:
 CLIENTS = ("desktop/src/generated/v1-client.ts", "mobile/src/generated/v1-client.ts")
 WEB = "web/assets/generated/v1-routes.js"
 BASELINE = ROOT / "docs/raw_route_literal_baseline.json"
-INITIAL_SHA256 = "d97561fed93c53bb41080691b24298f59acbc81f4d9c251ac35aa418de1bc21f"
+INITIAL_SHA256 = "54a0cb7b617fbc81b1e71ca2a4bcb457c58fd8dc21b93ba081e754c06d4327a9"
 # Count duplicates and interpolated templates too. Deliberately conservative in comments.
 LITERAL = re.compile(
     r"""(?P<quote>['"]|(?P<template>`))"""

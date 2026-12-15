@@ -43,7 +43,7 @@ const AUTO_SYNC_THREAD_NAME: &str = "rag-auto-sync";
 pub(crate) const MAX_CONFIG_BODY_BYTES: usize = 256;
 /// `config.json` file name inside the skill directory (the daemon's persistent configuration).
 const CONFIG_FILE: &str = "config.json";
-const MAX_FILE: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_FILE: usize = 4 * 1024 * 1024;
 const MAX_BYTES: usize = 512 * 1024 * 1024;
 const MAX_ENTRIES: usize = 100_000;
 const MAX_SYMBOLS: usize = 500_000;
@@ -587,17 +587,11 @@ fn extract(text: &str, lang: &str, limit: usize) -> rusqlite::Result<Vec<Symbol>
     let mut stack: Vec<(usize, usize)> = Vec::new();
     let mut depth = 0usize;
     let mut lexer = Lexer::default();
-    let mut fence = None;
     let mut last = 0;
     for (i, raw) in text.lines().enumerate() {
         last = i + 1;
-        let md = lang == "markdown";
         let py = lang == "python";
-        let code = if md {
-            raw.to_owned()
-        } else {
-            lexer.code(raw, lang)
-        };
+        let code = lexer.code(raw, lang);
         let line = code.trim();
         if line.len() > 8192 {
             continue;
@@ -606,29 +600,9 @@ fn extract(text: &str, lang: &str, limit: usize) -> rusqlite::Result<Vec<Symbol>
             continue;
         }
         let indent = code.len() - code.trim_start().len();
-        let (level, decl) = if md {
-            if line.starts_with("```") || line.starts_with("~~~") {
-                if fence == Some(line.as_bytes()[0]) {
-                    fence = None;
-                } else if fence.is_none() {
-                    fence = Some(line.as_bytes()[0]);
-                }
-                continue;
-            }
-            if fence.is_some() {
-                continue;
-            }
-            let Some((hash, title)) = line.split_once(char::is_whitespace) else {
-                continue;
-            };
-            if !matches!(hash, "#" | "##" | "###") {
-                continue;
-            }
-            (hash.len(), Some(("heading", title.trim())))
-        } else {
-            (indent, declaration(line, lang))
-        };
-        if md || py {
+        let level = indent;
+        let decl = declaration(line, lang);
+        if py {
             while stack.last().is_some_and(|&(n, _)| level <= n) {
                 let (_, id) = stack.pop().unwrap();
                 out[id].end = i;
@@ -640,12 +614,8 @@ fn extract(text: &str, lang: &str, limit: usize) -> rusqlite::Result<Vec<Symbol>
             if out.len() >= limit {
                 return Err(rusqlite::Error::InvalidQuery);
             }
-            let signature = if md {
-                line
-            } else {
-                line.split(['{', ';', '=']).next().unwrap_or(line)
-            };
-            if md || py {
+            let signature = line.split(['{', ';', '=']).next().unwrap_or(line);
+            if py {
                 stack.push((level, out.len()));
             } else if line.contains('{')
                 || (!line.contains([';', '=']) && !matches!(kind, "const" | "type"))
@@ -660,7 +630,7 @@ fn extract(text: &str, lang: &str, limit: usize) -> rusqlite::Result<Vec<Symbol>
                 end: last,
             });
         }
-        if !md && !py {
+        if !py {
             for c in line.chars() {
                 if c == '{' {
                     depth += 1;
@@ -675,7 +645,7 @@ fn extract(text: &str, lang: &str, limit: usize) -> rusqlite::Result<Vec<Symbol>
             }
         }
     }
-    if matches!(lang, "python" | "markdown") {
+    if lang == "python" {
         for (_, id) in stack {
             out[id].end = last;
         }
@@ -683,7 +653,12 @@ fn extract(text: &str, lang: &str, limit: usize) -> rusqlite::Result<Vec<Symbol>
     Ok(out)
 }
 
+pub(crate) mod documents;
+mod markdown;
+#[cfg(test)]
+mod document_tests;
 mod purge;
+use purge::remove;
 
 fn sync(
     path: &Path,
@@ -714,6 +689,7 @@ fn sync(
         if edges {
             tx.execute_batch("CREATE INDEX IF NOT EXISTS edges_source ON edges(repo,caller_file)")?;
         }
+        let mut document_schema_ready = false;
         let vectors = purge::capture(tx, "symbols", "repo")?;
         let mut insert_file = tx.prepare(
             "INSERT INTO files(repo,file,language,sha,mtime_ns,size,is_test) VALUES(?,?,?,?,?,?,?)",
@@ -787,7 +763,13 @@ fn sync(
                     progress.languages.insert(lang);
                     state.0.lock().unwrap_or_else(|e| e.into_inner()).progress = progress.clone();
                     let hash = format!("blake3:{}", blake3::hash(&data).to_hex());
-                    if old.get(&file) == Some(&hash) {
+                    if lang == "markdown" && !document_schema_ready {
+                        documents::ensure_schema(tx)?;
+                        document_schema_ready = true;
+                    }
+                    if old.get(&file) == Some(&hash)
+                        && (lang != "markdown" || documents::current(tx, repo, &file, &hash)?)
+                    {
                         old.remove(&file);
                         progress.files_skipped_unchanged += 1;
                         continue;
@@ -801,7 +783,12 @@ fn sync(
                     if old.remove(&file).is_some() {
                         remove(tx, repo, &file, edges)?;
                     }
-                    let symbols = extract(text, lang, MAX_SYMBOLS - progress.symbols_indexed)?;
+                    let remaining = MAX_SYMBOLS - progress.symbols_indexed;
+                    let symbols = if lang == "markdown" {
+                        documents::index(tx, repo, &file, &hash, text, remaining)?
+                    } else {
+                        extract(text, lang, remaining)?
+                    };
                     let test = file.split('/').any(|part| {
                         matches!(part, "test" | "tests")
                             || part.starts_with("test_")
@@ -886,21 +873,6 @@ fn io_error(err: std::io::Error) -> rusqlite::Error {
     rusqlite::Error::ToSqlConversionFailure(Box::new(err))
 }
 
-fn remove(tx: &Transaction<'_>, repo: &str, file: &str, edges: bool) -> rusqlite::Result<()> {
-    for sql in [
-        "DELETE FROM symbols_fts WHERE rowid IN (SELECT id FROM symbols WHERE repo COLLATE BINARY=? AND file COLLATE BINARY=?)",
-        "DELETE FROM symbols WHERE repo COLLATE BINARY=? AND file COLLATE BINARY=?",
-        "DELETE FROM files WHERE repo COLLATE BINARY=? AND file COLLATE BINARY=?",
-    ] {
-        tx.prepare(sql)?.execute([repo, file])?;
-    }
-    if edges {
-        tx.prepare("DELETE FROM edges WHERE repo COLLATE BINARY=? AND caller_file COLLATE BINARY=?")?
-            .execute([repo, file])?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 pub(crate) struct Fixture(pub std::path::PathBuf);
 
@@ -972,11 +944,6 @@ mod tests {
                 "class Box:\n    async def read(self):\n        pass\ndef start(): pass",
                 "Box read start",
             ),
-            (
-                "md",
-                "# Title\n## First step\n### Part\n```md\n# example\n```\n#### deeper",
-                "Title First step Part",
-            ),
         ] {
             let lang = language(Path::new(&format!("source.{ext}"))).unwrap();
             let found = extract(src, lang, 100).unwrap();
@@ -993,7 +960,6 @@ mod tests {
             match ext {
                 "rs" => assert_eq!((found[0].start, found[0].end, found[0].kind), (4, 6, "fn")),
                 "py" => assert_eq!((found[0].end, found[1].end), (3, 3)),
-                "md" => assert_eq!(found[1].end, 7),
                 _ => {}
             }
         }

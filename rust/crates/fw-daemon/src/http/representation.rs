@@ -150,7 +150,7 @@ pub(super) fn representation(
         | Resource::RagContents
         | Resource::RagProbe
         | Resource::RagQuery
-        | Resource::RagSyncConfig
+        | Resource::RagSyncConfig | Resource::RagDocument
         | Resource::RagThreadsSearch
         | Resource::RagEngine
         | Resource::RagCollections

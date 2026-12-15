@@ -2,7 +2,11 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const html = require("node:fs").readFileSync(require.resolve("../web/index.html"), "utf8");
-const [, script] = html.match(/<script id="fwRagVisualScript">([\s\S]*?)<\/script>/);
+const [, source] = html.match(/<script id="fwRagVisualScript">([\s\S]*?)<\/script>/);
+
+const generated = require("node:fs").readFileSync(require.resolve("../web/assets/generated/v1-routes.js"), "utf8");
+const routes = vm.runInNewContext(generated.replaceAll("export ", "") + "\nV1_ROUTES");
+const script = source.replaceAll('import("./assets/generated/v1-routes.js")', "Promise.resolve({ V1_ROUTES: routes })");
 
 function setup(result, status = () => result, sizes = {}, saveConfig = body => ({ body })) {
   const requests = [];
@@ -38,7 +42,7 @@ function setup(result, status = () => result, sizes = {}, saveConfig = body => (
     };
     return { ok: true, json: async () => url.includes("contents") ? contents : job };
   };
-  vm.runInNewContext(script, { window, document, fetch, AbortController, clearTimeout,
+  vm.runInNewContext(script, { routes, window, document, fetch, AbortController, clearTimeout,
     setTimeout(fn, ms) { if (ms === 1000) queueMicrotask(fn); } });
   const card = window.FW_RAG_VISUAL.mountFleet(createElement());
   const byText = text => nodes.find(n => n.textContent === text);
@@ -83,7 +87,7 @@ test("Refresh only reads status, rebuild polls then loads the committed timestam
   assert.equal(button.disabled, true);
   await pending;
   assert.deepEqual(requests.slice(3), [
-    ["POST", "/api/rag/rebuild"], ["GET", "/api/rag/rebuild"], ["GET", "/api/rag/contents?refresh=1"]
+    ["POST", "/v1/rag/rebuild"], ["GET", "/v1/rag/rebuild"], ["GET", "/api/rag/contents?refresh=1"]
   ]);
   assert.equal(badge.textContent, "Healthy");
   assert.ok(byText("Search index rebuilt - 42 stored symbols"));

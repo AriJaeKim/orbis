@@ -99,6 +99,14 @@ def requests(source):
 
 def web_requests(script):
     paths = requests(script)
+    # Trace actual request arguments through the web client's generated route map.
+    # Neither importing the module nor mentioning a route in a label is a call.
+    if re.search(r'const\s*{\s*V1_ROUTES\s*}\s*=\s*await import\("\./assets/generated/v1-routes\.js"\)', script):
+        exports = atlas.read(ROOT / "web/assets/generated/v1-routes.js")
+        routes = dict(re.findall(r'^  (\w+): "(' + ROUTE + ')",$', exports, re.M))
+        for key in re.findall(CALL + r"V1_ROUTES\.(\w+)(?=\s*[,)+])", script):
+            if key in routes:
+                paths.add(routes[key])
     # Resolve the page's local request helpers within their own script. A
     # suffix argument is evidence only when the helper passes it to fetch.
     for match in re.finditer(r"function request\(([^)]*)\)\s*\{", script):

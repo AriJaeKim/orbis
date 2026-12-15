@@ -51531,9 +51531,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
 </style>
 <script id="fwRagVisualScript">
-/* RAG Visual + Fleet "Rag Server" card (window.FW_RAG_VISUAL).
-   Visualizer = retrieval-flow graphic (no content dump). Fleet = real index contents from /api/rag/contents.
-   Safe DOM only: createElement / createElementNS / textContent. Unknown is shown as Unknown, never 0. */
+/* RAG Visual + Fleet. Render with safe DOM methods and keep unknown values distinct from zero. */
 (() => {
   "use strict";
   const SVGNS = "http://www.w3.org/2000/svg";
@@ -51541,13 +51539,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   const CFG = Object.freeze({
     contentsUrl: "/api/rag/contents",
     syncUrl: "/api/rag/sync",
-    syncConfigUrl: "/v1/rag/sync/config",
     autoSyncChoices: Object.freeze([[0, "Auto-sync: Off"], [60, "Every 1m"], [300, "Every 5m"], [900, "Every 15m"], [3600, "Every 1h"]]),
-    rebuildUrl: "/api/rag/rebuild",
     msPerSecond: 1000,
     rebuildPollMs: 1000,
     rebuildWaitMs: 75000,
-    probeUrl: "/api/rag/probe?q=",
     contentsTtlMs: 30000,
     contentsTimeoutMs: 10000,
     maxQueryChars: 80,
@@ -51665,10 +51660,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       .then(() => contents.data);
     return contents.promise;
   }
-  function probe(query) {
-    return fetch(CFG.probeUrl + encodeURIComponent(String(query).slice(0, CFG.maxQueryChars)), { cache: "no-store" })
-      .then((r) => (r.ok ? r.json() : null))
-      .catch(() => null);
+  async function probe(query) {
+    try {
+      const { V1_ROUTES } = await import("./assets/generated/v1-routes.js");
+      const q = encodeURIComponent(String(query).slice(0, CFG.maxQueryChars));
+      const response = await fetch(V1_ROUTES.getRagProbe + "?q=" + q, { cache: "no-store" });
+      return response.ok ? await response.json() : null;
+    } catch { return null; }
   }
 
   function ensureStyles() {
@@ -52455,14 +52453,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       cadencePick.disabled = true;
       progress.textContent = "Saving auto-sync...";
       try {
-        renderAutoSync(await requestRag(CFG.syncConfigUrl, "POST", seconds > 0 ? { enabled: true, interval_secs: seconds } : { enabled: false }));
+        renderAutoSync(await requestRag("/v1/rag/sync/config", "POST", seconds > 0 ? { enabled: true, interval_secs: seconds } : { enabled: false }));
         progress.textContent = seconds > 0 ? "Auto-sync set to every " + cadenceLabel(seconds) : "Auto-sync turned off";
       } catch (error) {
         cadencePick.value = String(shownSeconds);
         progress.textContent = "Auto-sync not changed - " + error.message;
-      } finally {
-        cadencePick.disabled = cadenceLocked;
-      }
+      } finally { cadencePick.disabled = cadenceLocked; }
     });
 
     const progress = el("div", "frc-status");
@@ -52641,29 +52637,31 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           options.headers = { "Content-Type": "application/json" };
           options.body = JSON.stringify(body);
         }
-        const response = await fetch(url, options);
-        const payload = await response.json();
+        const response = await fetch(url, options), payload = await response.json();
         if (!response.ok) throw new Error(payload.error?.code || payload.error || "HTTP " + response.status);
         return payload;
       } finally { clearTimeout(timeout); }
     }
     async function runJob(syncing) {
-      const url = syncing ? CFG.syncUrl : CFG.rebuildUrl;
+      const run = async method => {
+        if (syncing) return requestRag(CFG.syncUrl, method);
+        const { V1_ROUTES } = await import("./assets/generated/v1-routes.js");
+        return method === "POST" ? requestRag(V1_ROUTES.postRagRebuild, "POST") : requestRag(V1_ROUTES.getRagRebuild, "GET");
+      };
       const label = syncing ? "Sync" : "Rebuild";
-      sync.disabled = true;
-      rebuild.disabled = true;
+      sync.disabled = rebuild.disabled = true;
       status.textContent = "";
       progress.textContent = syncing ? "Scanning source files..." : "Starting search index rebuild...";
       const started = Date.now();
       try {
-        let job = await requestRag(url, "POST");
+        let job = await run("POST");
         const id = job.id;
         while (job.state === "running") {
           const elapsed = Date.now() - started;
           if (elapsed >= CFG.rebuildWaitMs) throw new Error("Timed out waiting for status");
           progress.textContent = syncing ? fmtInt(job.files_scanned || 0) + " files scanned" : "Rebuilding search from stored symbols... " + Math.floor(elapsed / CFG.msPerSecond) + " s";
           await new Promise(resolve => setTimeout(resolve, CFG.rebuildPollMs));
-          job = await requestRag(url, "GET");
+          job = await run("GET");
           if (job.id !== id) throw new Error(label + " status changed");
         }
         if (job.state === "failed") {

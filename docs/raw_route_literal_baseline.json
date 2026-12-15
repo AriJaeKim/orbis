@@ -437,8 +437,6 @@
     "/api/rag/contents": 2,
     "/api/rag/contents. Values are Unknown, not 0.": 1,
     "/api/rag/contents: ": 1,
-    "/api/rag/probe?q=": 1,
-    "/api/rag/rebuild": 1,
     "/api/rag/sync": 1,
     "/api/regression/summary": 1,
     "/api/status": 2,
