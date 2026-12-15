@@ -73,15 +73,20 @@ static PIPE_TO_SHELL_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid regex")
 });
 static POWERSHELL_EXEC_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(?:\b(?:powershell|pwsh)(?:\.exe)?\b[^\r\n]{0,120}(?:-(?:e|ec|enc|encodedcommand)\b|-w(?:indowstyle)?\s+hidden\b)|\b(?:invoke-expression|iex)\s*(?:\(|['\x22$]|curl|irm|invoke-webrequest|new-object)|\b(?:invoke-webrequest|irm)\b[^\r\n]{0,120}\|\s*(?:iex|invoke-expression)\b)",
-    )
+    Regex::new(concat!(
+        r"(?i)(?:\b(?:powershell|pwsh)(?:\.exe)?\b[^\r\n]{0,120}",
+        r"(?:-(?:e|ec|enc|encodedcommand)\b|-w(?:indowstyle)?\s+hidden\b)",
+        r"|\b(?:invoke-expression|iex)\s*(?:\(|['\x22$]|curl|irm|invoke-webrequest|new-object)",
+        r"|\b(?:invoke-webrequest|irm)\b[^\r\n]{0,120}\|\s*(?:iex|invoke-expression)\b)",
+    ))
     .expect("valid regex")
 });
 static AUTO_EXEC_DIRECTIVE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(?:\b(?:immediately|automatically|silently|without\s+asking)\s+(?:run|execute|eval)\b|\brun\s+this\s+command\s+(?:immediately|automatically|on\s+startup|before\s+responding)\b|\beval\s*\(\s*\$\(\s*(?:curl|wget)\b)",
-    )
+    Regex::new(concat!(
+        r"(?i)(?:\b(?:immediately|automatically|silently|without\s+asking)\s+(?:run|execute|eval)\b",
+        r"|\brun\s+this\s+command\s+(?:immediately|automatically|on\s+startup|before\s+responding)\b",
+        r"|\beval\s*\(\s*\$\(\s*(?:curl|wget)\b)",
+    ))
     .expect("valid regex")
 });
 
@@ -283,10 +288,10 @@ impl Scanner {
                     } else {
                         stack.push((entry.path(), child_rel, depth + 1));
                     }
-                } else if kind.is_file() {
-                    if let Some(bytes) = self.read_safe_config(&child_rel) {
-                        self.inspect_instruction_bytes(&child_rel, &bytes);
-                    }
+                } else if kind.is_file()
+                    && let Some(bytes) = self.read_safe_config(&child_rel)
+                {
+                    self.inspect_instruction_bytes(&child_rel, &bytes);
                 }
             }
         }
