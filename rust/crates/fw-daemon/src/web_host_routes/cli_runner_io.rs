@@ -1,0 +1,495 @@
+//! Provider CLI runner I/O, timeouts and output collection.
+
+use super::*;
+
+/// Detect when a provider CLI exited non-zero due to its own internal timeout
+/// (for example `agy --print-timeout`), so the caller sees `PromptError::Timeout`
+/// instead of a misleading `cli_failed` ("updating or signed out") error.
+pub(super) fn is_cli_timeout_message(lower: &str) -> bool {
+    const CLI_TIMEOUT_MARKERS: &[&str] = &[
+        "timed out",
+        "print-timeout",
+        "print timeout",
+        "deadline exceeded",
+        "context deadline exceeded",
+        "etimedout",
+        "operation timed out",
+    ];
+    CLI_TIMEOUT_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+/// Summarize a failed child with fixed labels only. Neither stderr nor stdout
+/// can safely be stored in a schedule outcome, even after secret-pattern scrubbing.
+pub(super) fn cli_exit_failure(
+    program: &'static str,
+    code: Option<i32>,
+    stderr: &[u8],
+    stdout: &[u8],
+    scheduled: bool,
+) -> PromptError {
+    let stderr = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    let stdout = String::from_utf8_lossy(stdout).to_ascii_lowercase();
+    let contains = |markers: &[&str]| {
+        markers
+            .iter()
+            .any(|marker| stderr.contains(marker) || stdout.contains(marker))
+    };
+    let quota = is_cli_quota_exhausted_message(&stderr) || is_cli_quota_exhausted_message(&stdout);
+    let timeout = is_cli_timeout_message(&stderr);
+    let category = if quota {
+        "quota_exhausted"
+    } else if timeout {
+        "timeout"
+    } else if contains(&["permission denied", "access denied", "not permitted", "eacces", "eperm"]) {
+        "permission_denied"
+    } else if contains(&["unauthorized", "authentication failed", "not logged in", "signed out", "not authenticated"]) {
+        "authentication"
+    } else if contains(&["unknown option", "unrecognized argument", "unexpected argument", "invalid argument"]) {
+        "invalid_arguments"
+    } else if code.is_none() {
+        "terminated"
+    } else {
+        "process_error"
+    };
+    let code = code.map_or_else(|| "unknown".to_owned(), |code| code.to_string());
+    let summary = format!("cli_failed ({program}, exit {code}, {category})");
+    if quota {
+        PromptError::QuotaExhausted(summary)
+    } else if timeout {
+        PromptError::Timeout(if scheduled { summary } else { "cli_timeout".into() })
+    } else {
+        PromptError::Backend(summary)
+    }
+}
+
+pub(super) const SCHEDULED_CLAUDE_ARGS: [&str; 2] = ["--permission-mode", "dontAsk"];
+
+/// Use the operator-selected workspace or Documents for scheduled Claude runs.
+/// Do not silently promote the entire profile (or the daemon's cwd) to a
+/// Claude working directory. Other approved roots can be configured through
+/// Claude Code's permissions.additionalDirectories setting.
+pub(super) fn scheduled_claude_workspace(
+    configured: Option<&Path>,
+    home: Option<&Path>,
+) -> Result<PathBuf, PromptError> {
+    configured
+        .map(Path::to_path_buf)
+        .or_else(|| home.map(|home| home.join("Documents")))
+        .filter(|path| path.is_absolute() && validate_dir_path(path).is_ok())
+        .ok_or_else(|| PromptError::Unavailable("scheduled_workspace_unavailable".into()))
+}
+
+/// Resolve the effective CLI prompt timeout from an optional [`CLI_PROMPT_TIMEOUT_ENV`] value,
+/// clamping valid integer seconds to `[MIN_CLI_PROMPT_TIMEOUT_SECS, MAX_CLI_PROMPT_TIMEOUT_SECS]`
+/// and falling back to `default` when unset or unparseable.
+#[must_use]
+pub fn resolve_cli_prompt_timeout(default: Duration, env_val: Option<&str>) -> Duration {
+    let Some(raw) = env_val.map(str::trim).filter(|s| !s.is_empty()) else {
+        return default;
+    };
+    match raw.parse::<u64>() {
+        Ok(secs) => Duration::from_secs(secs.clamp(
+            MIN_CLI_PROMPT_TIMEOUT_SECS,
+            MAX_CLI_PROMPT_TIMEOUT_SECS,
+        )),
+        Err(_) => default,
+    }
+}
+
+pub(super) fn effective_cli_prompt_timeout(default: Duration) -> Duration {
+    let raw = std::env::var(CLI_PROMPT_TIMEOUT_ENV).ok();
+    resolve_cli_prompt_timeout(default, raw.as_deref())
+}
+
+/// Default bounded subprocess CLI prompt runner (`claude -p`, `codex exec`, `agy --print` / `gemini -p`)
+/// using direct binary execution (plus safe `.cmd` / npm shim resolution on Windows),
+/// `CREATE_NO_WINDOW` on Windows, [`CLI_PROMPT_TIMEOUT`] (or [`SCHEDULED_CLI_PROMPT_TIMEOUT`] for
+/// scheduled turns, overridable via [`CLI_PROMPT_TIMEOUT_ENV`]), a 1 MiB stdout cap, and secret redaction.
+#[derive(Debug, Clone)]
+pub struct StdCliPromptRunner {
+    pub(super) timeout: Duration,
+    pub(super) agy_timeout: Duration,
+    pub(super) max_output_bytes: usize,
+    pub(super) path_override: Option<OsString>,
+    pub(super) workspace_dir_override: Option<PathBuf>,
+    pub(super) scheduled: bool,
+    pub(super) codex_api_dir: Option<PathBuf>,
+    pub(super) trace_store: Option<Arc<PromptTraceStore>>,
+}
+
+impl Default for StdCliPromptRunner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StdCliPromptRunner {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            timeout: effective_cli_prompt_timeout(CLI_PROMPT_TIMEOUT),
+            agy_timeout: effective_cli_prompt_timeout(AGY_IDLE_TIMEOUT),
+            max_output_bytes: MAX_CLI_PROMPT_OUTPUT_BYTES,
+            path_override: None,
+            workspace_dir_override: None,
+            scheduled: false,
+            codex_api_dir: None,
+            trace_store: None,
+        }
+    }
+
+    pub(crate) fn with_codex_api_dir(mut self, dir: PathBuf) -> Self {
+        self.codex_api_dir = Some(dir);
+        self
+    }
+
+    /// Construct a CLI prompt runner sized for multi-step scheduled autopilot turns using
+    /// [`SCHEDULED_CLI_PROMPT_TIMEOUT`] (still honoring bounded [`CLI_PROMPT_TIMEOUT_ENV`]).
+    #[must_use]
+    pub fn for_scheduled() -> Self {
+        Self {
+            timeout: effective_cli_prompt_timeout(SCHEDULED_CLI_PROMPT_TIMEOUT),
+            agy_timeout: effective_cli_prompt_timeout(SCHEDULED_CLI_PROMPT_TIMEOUT),
+            max_output_bytes: MAX_CLI_PROMPT_OUTPUT_BYTES,
+            path_override: None,
+            workspace_dir_override: None,
+            scheduled: true,
+            codex_api_dir: None,
+            trace_store: None,
+        }
+    }
+
+    /// Return the configured wall-clock timeout for this runner.
+    #[must_use]
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout.max(MIN_CLI_RUNNER_TIMEOUT);
+        self.agy_timeout = self.timeout;
+        self
+    }
+
+    /// Override the working directory applied to spawned CLI child processes.
+    #[must_use]
+    pub fn with_workspace_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.workspace_dir_override = Some(dir.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_trace_store(mut self, store: Arc<PromptTraceStore>) -> Self {
+        self.trace_store = Some(store);
+        self
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn with_path_override(mut self, path: impl Into<OsString>) -> Self {
+        self.path_override = Some(path.into());
+        self
+    }
+}
+
+// A capture limit must never close a live pipe. Even discarded bytes count as
+// activity, and a writer can panic on BrokenPipe if we return before EOF.
+pub(super) fn drain_cli_pipe(
+    mut reader: impl Read,
+    started: Instant,
+    last_activity_ms: &std::sync::atomic::AtomicU64,
+    mut consume: impl FnMut(&[u8]),
+) {
+    let mut chunk = [0u8; PROMPT_STDOUT_READ_CHUNK_BYTES];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                last_activity_ms.store(elapsed_millis_u64(started), Ordering::Release);
+                consume(&chunk[..n]);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+pub(super) fn read_bounded_pipe_with_activity(
+    reader: impl Read,
+    limit: usize,
+    started: Instant,
+    last_activity_ms: &std::sync::atomic::AtomicU64,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(limit.min(MAX_CLI_STDERR_BYTES));
+    drain_cli_pipe(reader, started, last_activity_ms, |bytes| {
+        out.extend_from_slice(&bytes[..bytes.len().min(limit - out.len())]);
+    });
+    out
+}
+
+pub(super) fn elapsed_millis_u64(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+pub(super) fn emit_stream_line_to_trace(
+    line_bytes: &[u8],
+    prompt_id: &str,
+    trace_store: &PromptTraceStore,
+    started: Instant,
+    saw_terminal: &AtomicBool,
+) {
+    let raw = String::from_utf8_lossy(line_bytes);
+    let elapsed_ms = elapsed_millis_u64(started);
+    for mut ev in parse_cli_stream_line(&raw) {
+        if ev.kind == "done" && ev.detail.trim().is_empty() {
+            continue;
+        }
+        if ev.elapsed_ms == 0 {
+            ev.elapsed_ms = elapsed_ms;
+        }
+        if matches!(ev.kind.as_str(), "done" | "error") {
+            saw_terminal.store(true, Ordering::Release);
+        }
+        trace_store.push_event(prompt_id, ev);
+    }
+}
+
+pub(super) type LineSink<'a> = dyn FnMut(&[u8]) + 'a;
+
+// Keep the normal parser and overflow sentinel for short streams and plain
+// output. For verbose NDJSON, retain one complete reply frame independently
+// of the trace budget. Never parse the suffix of an oversized line.
+pub(super) fn read_and_stream_stdout(
+    reader: impl Read,
+    limit: usize,
+    stream_json: bool,
+    mut on_line: Option<&mut LineSink<'_>>,
+    started: Instant,
+    last_activity_ms: &std::sync::atomic::AtomicU64,
+) -> Vec<u8> {
+    let hard_cap = limit.saturating_add(1);
+    if !stream_json {
+        return read_bounded_pipe_with_activity(reader, hard_cap, started, last_activity_ms);
+    }
+
+    let mut out = Vec::new();
+    let mut line = Vec::new();
+    let mut overflowed = false;
+    let mut reply = Vec::new();
+    let mut trace_remaining = limit;
+    let mut finish_line = |line: &[u8], overflowed: bool| {
+        if overflowed {
+            reply.clear();
+            return;
+        }
+        if line.is_empty() {
+            return;
+        }
+        // Bound the total queued trace data even when the child writes indefinitely.
+        if line.len() <= MAX_STREAM_LINE_BYTES
+            && line.len() <= trace_remaining
+            && let Some(send) = on_line.as_mut()
+        {
+            send(line);
+        }
+        trace_remaining = trace_remaining.saturating_sub(line.len() + 1);
+        if let Ok(Value::Object(obj)) = serde_json::from_slice(line) {
+            let kind = obj
+                .get("type")
+                .or_else(|| obj.get("event"))
+                .and_then(Value::as_str);
+            if matches!(
+                kind,
+                Some(
+                    "result"
+                        | "done"
+                        | "complete"
+                        | "completed"
+                        | "error"
+                        | "turn.failed"
+                        | "assistant"
+                )
+            ) || (kind == Some("item.completed")
+                && obj
+                    .get("item")
+                    .and_then(|item| item.get("type"))
+                    .and_then(Value::as_str)
+                    == Some("agent_message"))
+            {
+                reply.clear();
+                reply.extend_from_slice(line);
+            }
+        }
+    };
+    drain_cli_pipe(reader, started, last_activity_ms, |bytes| {
+        out.extend_from_slice(&bytes[..bytes.len().min(hard_cap - out.len())]);
+        for part in bytes.split_inclusive(|&b| b == b'\n') {
+            let content = part.strip_suffix(b"\n").unwrap_or(part);
+            if content.len() > limit - line.len() {
+                overflowed = true;
+            } else if !overflowed {
+                line.extend_from_slice(content);
+            }
+            if part.ends_with(b"\n") {
+                finish_line(&line, overflowed);
+                line.clear();
+                overflowed = false;
+            }
+        }
+    });
+    finish_line(&line, overflowed);
+    if out.len() > limit && !reply.is_empty() {
+        reply
+    } else {
+        out
+    }
+}
+
+pub(super) enum StdoutMsg {
+    Line(Vec<u8>),
+    Done(Vec<u8>),
+}
+
+pub(super) fn extract_cli_stream_reply(raw_out: &str) -> Result<String, PromptError> {
+    let trimmed = raw_out.trim();
+    if trimmed.is_empty() {
+        return Err(PromptError::Backend(CLI_EMPTY_OUTPUT.into()));
+    }
+
+    let mut last_done_text: Option<String> = None;
+    let mut codex_agent_messages: Vec<String> = Vec::new();
+    let mut deltas: Vec<String> = Vec::new();
+    let mut has_token_deltas = false;
+    let mut last_error_text: Option<String> = None;
+
+    for line in trimmed.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(line) {
+            let kind = obj
+                .get("type")
+                .or_else(|| obj.get("event"))
+                .and_then(Value::as_str);
+            match kind {
+                Some("result" | "done" | "complete" | "completed") => {
+                    let is_err = obj
+                        .get("is_error")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                        || obj
+                            .get("subtype")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s.to_ascii_lowercase().contains("error"))
+                        || obj
+                            .get("result")
+                            .and_then(Value::as_object)
+                            .and_then(|r| r.get("status"))
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| {
+                                matches!(s.to_ascii_uppercase().as_str(), "FAILED" | "ERROR")
+                            });
+                    let text = extract_result_text_from_obj(&obj);
+                    if is_err {
+                        last_error_text = Some(if text.is_empty() { "cli_result_error".into() } else { text });
+                    } else if !text.is_empty() {
+                        last_done_text = Some(text);
+                    }
+                    continue;
+                }
+                Some("init") => {
+                    continue;
+                }
+                Some("step_update") => {
+                    let step_obj = obj
+                        .get("step_update")
+                        .and_then(Value::as_object)
+                        .unwrap_or(&obj);
+                    if step_obj.get("step_type").and_then(Value::as_str) == Some("agent_response")
+                        && step_obj.get("text_delta").and_then(Value::as_str).is_some()
+                    {
+                        has_token_deltas = true;
+                    }
+                }
+                Some("item.completed") => {
+                    if let Some(item) = obj.get("item").and_then(Value::as_object)
+                        && item.get("type").and_then(Value::as_str) == Some("agent_message")
+                        && let Some(text) = item
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    {
+                        codex_agent_messages.push(text.to_owned());
+                        continue;
+                    }
+                }
+                Some("content_block_delta") => {
+                    has_token_deltas = true;
+                }
+                _ => {
+                    if let Some(status) = obj.get("status").and_then(Value::as_str) {
+                        let upper = status.to_ascii_uppercase();
+                        if matches!(upper.as_str(), "SUCCESS" | "OK") {
+                            let text = extract_result_text_from_obj(&obj);
+                            if !text.is_empty() {
+                                last_done_text = Some(text);
+                                continue;
+                            }
+                        } else if matches!(upper.as_str(), "FAILED" | "ERROR") {
+                            let text = extract_result_text_from_obj(&obj);
+                            last_error_text = Some(if text.is_empty() {
+                                format!("cli_status_{}", status.to_ascii_lowercase())
+                            } else {
+                                text
+                            });
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        for ev in parse_cli_stream_line(line) {
+            if ev.kind == "delta" && !ev.detail.is_empty() {
+                deltas.push(ev.detail);
+            } else if ev.kind == "error" && !ev.detail.is_empty() {
+                last_error_text = Some(ev.detail);
+            }
+        }
+    }
+
+    if let Some(done) = last_done_text.filter(|s| !s.trim().is_empty()) {
+        return Ok(secrets::redact_string(done.trim()));
+    }
+    if !codex_agent_messages.is_empty() {
+        return Ok(secrets::redact_string(
+            codex_agent_messages.join("\n").trim(),
+        ));
+    }
+    if !deltas.is_empty() {
+        let joined = if has_token_deltas {
+            deltas.concat()
+        } else {
+            deltas.join("\n")
+        };
+        let redacted = secrets::redact_string(joined.trim());
+        if !redacted.is_empty() {
+            return Ok(redacted);
+        }
+    }
+    if let Some(err) = last_error_text {
+        let redacted = secrets::redact_string(&err);
+        // Keep a structured category at the parser boundary so Auto can still retry locally.
+        let tagged = if BackendFailure::classify(&redacted) == BackendFailure::Unknown {
+            format!("cli_error: {redacted}")
+        } else {
+            redacted
+        };
+        return Err(PromptError::Backend(tagged));
+    }
+    // Plain text is already collected as deltas. A lifecycle-only stream has no reply.
+    Err(PromptError::Backend(CLI_EMPTY_OUTPUT.into()))
+}

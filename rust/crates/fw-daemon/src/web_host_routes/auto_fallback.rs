@@ -1,0 +1,425 @@
+//! Auto provider fallback across loopback and cloud providers.
+
+use super::*;
+
+pub(crate) struct AutoFallbackContext {
+    pub(crate) status: Value,
+    pub(crate) providers: Value,
+    pub(crate) policy: AutoRoutePolicy,
+    pub(crate) cloud_risk: RiskLevel,
+    pub(crate) has_image: bool,
+    pub(crate) local_auto_fallback: bool,
+    pub(crate) requested_model: Option<String>,
+    pub(crate) task_rule: Option<AutoRoutingRule>,
+    pub(crate) toggles: Option<ToggleState>,
+    pub(crate) now: DateTime<Utc>,
+}
+
+pub(crate) struct AutoFallbackSuccess {
+    pub(crate) output: PromptExecutionOutput,
+    pub(crate) attempts: Vec<PromptAttemptRecord>,
+}
+
+pub(crate) struct AutoFallbackFailure {
+    pub(crate) error: PromptError,
+    pub(crate) no_eligible_cloud_after_loopback: bool,
+}
+
+pub(super) fn format_candidate_label(provider: &str, model: Option<&str>) -> String {
+    match model.map(str::trim).filter(|m| !m.is_empty()) {
+        Some(m) => format!("{provider}/{m}"),
+        None => provider.to_owned(),
+    }
+}
+
+pub(super) fn loopback_model_override(requested_model: &Option<String>) -> Option<String> {
+    requested_model.clone().filter(|m| {
+        infer_provider_from_model(m).is_none_or(|p| is_local_provider(p) || p == "colab")
+    })
+}
+
+pub(super) fn model_for_fallback_provider(
+    selected_provider: &str,
+    selected_model: Option<String>,
+    requested_model: Option<&str>,
+) -> Option<String> {
+    match requested_model.and_then(infer_provider_from_model) {
+        Some(inferred) if inferred != selected_provider => selected_model,
+        Some(_) => requested_model.map(str::to_owned).or(selected_model),
+        None => selected_model.or_else(|| requested_model.map(str::to_owned)),
+    }
+}
+
+pub(crate) fn execute_auto_with_fallback(
+    executor: &dyn PromptExecutor,
+    initial_request: &ResolvedPromptRequest,
+    trace_store: Option<&PromptTraceStore>,
+    ctx: &AutoFallbackContext,
+) -> Result<AutoFallbackSuccess, AutoFallbackFailure> {
+    let trace_pid = initial_request
+        .prompt_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| is_valid_thread_output_id(id));
+    if let (Some(store), Some(pid)) = (trace_store, trace_pid) {
+        store.defer_terminal(pid, true);
+    }
+
+    let total_started = Instant::now();
+    let mut attempts: Vec<PromptAttemptRecord> = Vec::new();
+    let mut remaining_providers =
+        providers_with_effective_holds(&ctx.status, &ctx.providers, ctx.toggles.as_ref());
+    if ctx.has_image {
+        disable_provider_in_map(&mut remaining_providers, "bonsai");
+    }
+
+    let mut tried_loopback = initial_request.provider == "auto";
+    let mut task_fallback_exhausted = ctx.task_rule.is_none();
+    let mut current_req = initial_request.clone();
+    let mut last_err: Option<PromptError> = None;
+    let mut no_eligible_cloud_after_loopback = false;
+
+    for attempt_num in 1..=MAX_AUTO_FALLBACK_CANDIDATES {
+        let attempt_started = Instant::now();
+        let is_cloud_candidate = current_req.provider != "auto"
+            && AutoRouteTier::from_provider(&current_req.provider) == AutoRouteTier::Cloud;
+        let raw_res = if thread_prompt_interrupted() {
+            Err(PromptError::InvalidInput("prompt_interrupted".into()))
+        } else {
+            executor.execute_auto_with_context(&current_req, trace_store, &ctx.policy)
+        };
+        let exec_res = if is_cloud_candidate {
+            raw_res.and_then(|out| {
+                if out.reply.trim().is_empty() {
+                    Err(PromptError::Backend(CLI_EMPTY_OUTPUT.into()))
+                } else {
+                    Ok(out)
+                }
+            })
+        } else {
+            raw_res
+        };
+        let attempt_elapsed_ms = elapsed_millis_u64(attempt_started);
+
+        match exec_res {
+            Ok(out) => {
+                if is_forbidden_model(&out.model) {
+                    let rec = PromptAttemptRecord {
+                        attempt: attempt_num,
+                        provider: out.provider,
+                        model: Some(out.model),
+                        status: "failed",
+                        failure_reason: Some("forbidden_model".to_owned()),
+                        elapsed_ms: attempt_elapsed_ms,
+                    };
+                    if let (Some(store), Some(pid)) = (trace_store, trace_pid) {
+                        store.record_attempt(pid, rec.clone());
+                        store.defer_terminal(pid, false);
+                        store.push_event(
+                            pid,
+                            PromptTraceEvent::new(
+                                "error",
+                                "Error",
+                                "forbidden_model",
+                                "error",
+                                elapsed_millis_u64(total_started),
+                            ),
+                        );
+                    }
+                    attempts.push(rec);
+                    return Err(AutoFallbackFailure {
+                        error: PromptError::ForbiddenModel("forbidden model".into()),
+                        no_eligible_cloud_after_loopback: false,
+                    });
+                }
+                let rec = PromptAttemptRecord {
+                    attempt: attempt_num,
+                    provider: out.provider.clone(),
+                    model: Some(out.model.clone()),
+                    status: "ok",
+                    failure_reason: None,
+                    elapsed_ms: attempt_elapsed_ms,
+                };
+                if let (Some(store), Some(pid)) = (trace_store, trace_pid) {
+                    store.record_attempt(pid, rec.clone());
+                    if attempt_num > 1 {
+                        store.push_event(
+                            pid,
+                            PromptTraceEvent::new(
+                                "status",
+                                &format!("Fallback succeeded ({})", out.provider),
+                                &format!(
+                                    "attempt {} succeeded with {}/{}",
+                                    attempt_num, out.provider, out.model
+                                ),
+                                "ok",
+                                elapsed_millis_u64(total_started),
+                            ),
+                        );
+                    }
+                    store.defer_terminal(pid, false);
+                    store.push_event(
+                        pid,
+                        PromptTraceEvent::new(
+                            "done",
+                            "Done",
+                            &out.reply,
+                            "ok",
+                            elapsed_millis_u64(total_started),
+                        ),
+                    );
+                }
+                attempts.push(rec);
+                return Ok(AutoFallbackSuccess {
+                    output: out,
+                    attempts,
+                });
+            }
+            Err(err @ (PromptError::InvalidInput(_) | PromptError::ForbiddenModel(_))) => {
+                let reason = retry_trace_detail(&err);
+                let rec = PromptAttemptRecord {
+                    attempt: attempt_num,
+                    provider: current_req.provider.clone(),
+                    model: current_req.model.clone(),
+                    status: "failed",
+                    failure_reason: Some(reason.clone()),
+                    elapsed_ms: attempt_elapsed_ms,
+                };
+                if let (Some(store), Some(pid)) = (trace_store, trace_pid) {
+                    store.record_attempt(pid, rec.clone());
+                    store.defer_terminal(pid, false);
+                    store.push_event(
+                        pid,
+                        PromptTraceEvent::new(
+                            "error",
+                            "Error",
+                            &reason,
+                            "error",
+                            elapsed_millis_u64(total_started),
+                        ),
+                    );
+                }
+                attempts.push(rec);
+                return Err(AutoFallbackFailure {
+                    error: err,
+                    no_eligible_cloud_after_loopback: false,
+                });
+            }
+            Err(err) => {
+                let scrubbed_reason = retry_trace_detail(&err);
+                let rec = PromptAttemptRecord {
+                    attempt: attempt_num,
+                    provider: current_req.provider.clone(),
+                    model: current_req.model.clone(),
+                    status: "failed",
+                    failure_reason: Some(scrubbed_reason.clone()),
+                    elapsed_ms: attempt_elapsed_ms,
+                };
+                if let (Some(store), Some(pid)) = (trace_store, trace_pid) {
+                    store.record_attempt(pid, rec.clone());
+                }
+                attempts.push(rec);
+                last_err = Some(err.clone());
+
+                if current_req.provider == "auto" {
+                    tried_loopback = true;
+                    disable_provider_in_map(&mut remaining_providers, "bonsai");
+                } else {
+                    disable_provider_in_map(&mut remaining_providers, &current_req.provider);
+                }
+
+                if attempt_num >= MAX_AUTO_FALLBACK_CANDIDATES {
+                    break;
+                }
+
+                let current_is_cloud =
+                    AutoRouteTier::from_provider(&current_req.provider) == AutoRouteTier::Cloud;
+                let should_try_loopback_now = !tried_loopback
+                    && !ctx.has_image
+                    && ctx.local_auto_fallback
+                    && !ctx.policy.is_high_risk
+                    && ctx.task_rule.is_none()
+                    && (ctx.policy.allows_tier(AutoRouteTier::Local)
+                        || ctx.policy.allows_tier(AutoRouteTier::Colab))
+                    && err.permits_loopback_retry(current_is_cloud, true);
+
+                let next_candidate: Option<(String, Option<String>, Option<String>, bool)> =
+                    if should_try_loopback_now {
+                        tried_loopback = true;
+                        Some((
+                            "auto".to_owned(),
+                            loopback_model_override(&ctx.requested_model),
+                            current_req.effort.clone(),
+                            true,
+                        ))
+                    } else if ctx.has_image {
+                        match select_vision_candidate_from_map(
+                            &ctx.status,
+                            &remaining_providers,
+                            Some(executor),
+                            ctx.cloud_risk,
+                            ctx.toggles.as_ref(),
+                            ctx.now,
+                        ) {
+                            Ok((p, m)) => {
+                                let model = model_for_fallback_provider(
+                                    &p,
+                                    m,
+                                    ctx.requested_model.as_deref(),
+                                );
+                                Some((p, model, current_req.effort.clone(), false))
+                            }
+                            Err(PromptError::ForbiddenModel(msg)) => {
+                                last_err = Some(PromptError::ForbiddenModel(msg));
+                                None
+                            }
+                            Err(_) => None,
+                        }
+                    } else {
+                        let mut picked: Option<(String, Option<String>, Option<String>, bool)> =
+                            None;
+                        if !task_fallback_exhausted
+                            && let Some(ref rule) = ctx.task_rule
+                        {
+                            match select_task_route_from_providers(
+                                &ctx.status,
+                                &remaining_providers,
+                                rule,
+                                Some(&ctx.policy),
+                                true,
+                                ctx.now,
+                            ) {
+                                Ok(route) => {
+                                    picked = Some((
+                                        route.provider,
+                                        Some(route.model),
+                                        Some(route.effort.as_str().to_owned()),
+                                        false,
+                                    ));
+                                }
+                                Err(_) => {
+                                    task_fallback_exhausted = true;
+                                }
+                            }
+                        }
+                        if picked.is_none() && ctx.policy.allows_tier(AutoRouteTier::Cloud) {
+                            match select_cloud_candidate(
+                                &ctx.status,
+                                &remaining_providers,
+                                ctx.cloud_risk,
+                                Some(&ctx.policy),
+                                ctx.toggles.as_ref(),
+                                tried_loopback,
+                                ctx.now,
+                            ) {
+                                Ok((p, m)) => {
+                                    let model = model_for_fallback_provider(
+                                        &p,
+                                        m,
+                                        ctx.requested_model.as_deref(),
+                                    );
+                                    picked = Some((p, model, current_req.effort.clone(), false));
+                                }
+                                Err("forbidden_model") => {
+                                    last_err = Some(PromptError::ForbiddenModel(
+                                        "forbidden model".into(),
+                                    ));
+                                }
+                                Err(_) => {
+                                    if attempt_num == 1 && current_req.provider == "auto" {
+                                        no_eligible_cloud_after_loopback = true;
+                                    }
+                                }
+                            }
+                        } else if picked.is_none()
+                            && attempt_num == 1
+                            && current_req.provider == "auto"
+                        {
+                            no_eligible_cloud_after_loopback = true;
+                        }
+                        if picked.is_none()
+                            && !no_eligible_cloud_after_loopback
+                            && !tried_loopback
+                            && ctx.local_auto_fallback
+                            && !ctx.policy.is_high_risk
+                            && (ctx.policy.allows_tier(AutoRouteTier::Local)
+                                || ctx.policy.allows_tier(AutoRouteTier::Colab))
+                        {
+                            tried_loopback = true;
+                            picked = Some((
+                                "auto".to_owned(),
+                                loopback_model_override(&ctx.requested_model),
+                                current_req.effort.clone(),
+                                true,
+                            ));
+                        }
+                        picked
+                    };
+
+                if let Some((next_provider, next_model, next_effort, via_loopback)) = next_candidate
+                {
+                    if let (Some(store), Some(pid)) = (trace_store, trace_pid) {
+                        let title = if via_loopback {
+                            "Retrying via loopback".to_owned()
+                        } else {
+                            format!("Fallback to {next_provider}")
+                        };
+                        let detail = format!(
+                            "attempt {} ({}) failed: {}; trying {}",
+                            attempt_num,
+                            format_candidate_label(
+                                &current_req.provider,
+                                current_req.model.as_deref()
+                            ),
+                            scrubbed_reason,
+                            format_candidate_label(&next_provider, next_model.as_deref()),
+                        );
+                        store.push_event(
+                            pid,
+                            PromptTraceEvent::new(
+                                "status",
+                                &title,
+                                &detail,
+                                "running",
+                                elapsed_millis_u64(total_started),
+                            ),
+                        );
+                    }
+                    current_req = ResolvedPromptRequest {
+                        provider: next_provider,
+                        model: next_model,
+                        effort: next_effort,
+                        ..initial_request.clone()
+                    };
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    let final_err = if matches!(last_err, Some(PromptError::ForbiddenModel(_))) {
+        last_err.expect("forbidden model checked")
+    } else if ctx.has_image {
+        vision_unavailable()
+    } else {
+        last_err.unwrap_or_else(|| PromptError::Unavailable("no eligible provider".into()))
+    };
+    if let (Some(store), Some(pid)) = (trace_store, trace_pid) {
+        store.defer_terminal(pid, false);
+        store.push_event(
+            pid,
+            PromptTraceEvent::new(
+                "error",
+                "Error",
+                &retry_trace_detail(&final_err),
+                "error",
+                elapsed_millis_u64(total_started),
+            ),
+        );
+    }
+    Err(AutoFallbackFailure {
+        error: final_err,
+        no_eligible_cloud_after_loopback,
+    })
+}

@@ -1,0 +1,456 @@
+//! Prompt trace, steer and thread output route handlers.
+
+use super::*;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PromptTraceQuery<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) after: Option<usize>,
+    pub(crate) stream: bool,
+}
+
+pub(crate) fn parse_prompt_trace_query(
+    query: Option<&str>,
+) -> Result<PromptTraceQuery<'_>, &'static str> {
+    let query = query.unwrap_or_default();
+    if query.is_empty() {
+        return Err("missing_prompt_id");
+    }
+    let mut id: Option<&str> = None;
+    let mut after: Option<usize> = None;
+    let mut stream: Option<bool> = None;
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            return Err("invalid_query");
+        };
+        match key {
+            "id" | "prompt_id" => {
+                if id.replace(value).is_some() {
+                    return Err("duplicate_query_parameter");
+                }
+            }
+            "after" => {
+                let parsed = value.parse::<usize>().map_err(|_| "invalid_after")?;
+                if after.replace(parsed).is_some() {
+                    return Err("duplicate_query_parameter");
+                }
+            }
+            "stream" => {
+                let flag = match value {
+                    "1" | "true" => true,
+                    "0" | "false" => false,
+                    _ => return Err("invalid_stream"),
+                };
+                if stream.replace(flag).is_some() {
+                    return Err("duplicate_query_parameter");
+                }
+            }
+            "format" => {
+                let flag = match value {
+                    "sse" => true,
+                    "json" => false,
+                    _ => return Err("invalid_format"),
+                };
+                if stream.replace(flag).is_some() {
+                    return Err("duplicate_query_parameter");
+                }
+            }
+            _ => return Err("unknown_query_parameter"),
+        }
+    }
+    let Some(prompt_id) = id else {
+        return Err("missing_prompt_id");
+    };
+    if !is_valid_thread_output_id(prompt_id) {
+        return Err("invalid_prompt_id");
+    }
+    Ok(PromptTraceQuery {
+        id: prompt_id,
+        after,
+        stream: stream.unwrap_or(false),
+    })
+}
+
+/// Handle `GET` or `HEAD` `/api/prompt/trace?id=<prompt_id>` (polling snapshot).
+pub fn respond_prompt_trace(query: Option<&str>, config: Option<&WebHostConfig>) -> Response {
+    let parsed = match parse_prompt_trace_query(query) {
+        Ok(q) => q,
+        Err(code) => return error(400, code),
+    };
+    let snap = match config {
+        Some(cfg) => cfg.prompt_trace_store.snapshot(parsed.id, parsed.after),
+        None => PromptTraceSnapshot {
+            prompt_id: parsed.id.to_owned(),
+            found: false,
+            done: false,
+            events: Vec::new(),
+            next_index: 0,
+            rag: None,
+            rag_trace: None,
+            attempts: Vec::new(),
+        },
+    };
+    let mut payload = json!({
+        "ok": true,
+        "schema_version": SCHEMA_VERSION,
+        "prompt_id": snap.prompt_id,
+        "found": snap.found,
+        "done": snap.done,
+        "events": snap.events,
+        "next_index": snap.next_index,
+    });
+    if !snap.attempts.is_empty()
+        && let Some(obj) = payload.as_object_mut()
+        && let Ok(attempts_val) = serde_json::to_value(&snap.attempts)
+    {
+        obj.insert("attempts".to_owned(), attempts_val);
+    }
+    if let Some(ref rag) = snap.rag
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("rag_engine".to_owned(), json!(rag.rag_engine));
+        obj.insert("rag_hits".to_owned(), json!(rag.rag_hits));
+        obj.insert("rag_latency_ms".to_owned(), json!(rag.rag_latency_ms));
+        obj.insert("rag_status".to_owned(), json!(rag.rag_status));
+        if let Ok(rag_val) = serde_json::to_value(rag) {
+            obj.insert("rag".to_owned(), rag_val);
+        }
+    }
+    if let Some(ref rag_trace) = snap.rag_trace
+        && let Some(obj) = payload.as_object_mut()
+    {
+        if let Ok(rag_trace_val) = serde_json::to_value(rag_trace) {
+            obj.insert("rag_trace".to_owned(), rag_trace_val);
+        }
+        if let Some(ref preview) = rag_trace.retrieved_context {
+            obj.insert(
+                "rag_context_preview".to_owned(),
+                Value::String(preview.clone()),
+            );
+        }
+    }
+    json_response(200, &payload)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PromptSteerRequest {
+    #[serde(default)]
+    pub(super) id: Option<String>,
+    #[serde(default)]
+    pub(super) prompt_id: Option<String>,
+    #[serde(default)]
+    pub(super) thread_id: Option<String>,
+    #[serde(default)]
+    pub(super) message: Option<String>,
+    #[serde(default)]
+    pub(super) prompt: Option<String>,
+    #[serde(default)]
+    pub(super) text: Option<String>,
+    #[serde(rename = "requestId")]
+    pub(super) request_id: Option<String>,
+    #[serde(default, rename = "whenIdle")]
+    pub(super) when_idle: IdleDispatchMode,
+}
+
+pub(super) fn pick_single_non_empty_field<'a>(
+    candidates: [Option<&'a str>; 3],
+    missing_code: &'static str,
+    conflict_code: &'static str,
+) -> Result<&'a str, (u16, &'static str)> {
+    let mut chosen: Option<&str> = None;
+    for raw in candidates.into_iter().flatten() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(prev) = chosen {
+            if prev != trimmed {
+                return Err((400, conflict_code));
+            }
+        } else {
+            chosen = Some(trimmed);
+        }
+    }
+    chosen.ok_or((400, missing_code))
+}
+
+pub(super) fn parse_prompt_steer_query(query: Option<&str>) -> Result<(&str, bool), &'static str> {
+    let query = query.unwrap_or_default();
+    if query.is_empty() {
+        return Err("missing_id");
+    }
+    let mut id: Option<&str> = None;
+    let mut drain: Option<bool> = None;
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            return Err("invalid_query");
+        };
+        match key {
+            "id" | "prompt_id" | "thread_id" => {
+                if id.replace(value).is_some() {
+                    return Err("duplicate_query_parameter");
+                }
+            }
+            "drain" => {
+                let flag = match value {
+                    "1" | "true" => true,
+                    "0" | "false" => false,
+                    _ => return Err("invalid_drain"),
+                };
+                if drain.replace(flag).is_some() {
+                    return Err("duplicate_query_parameter");
+                }
+            }
+            _ => return Err("unknown_query_parameter"),
+        }
+    }
+    let Some(target_id) = id else {
+        return Err("missing_id");
+    };
+    if !is_valid_thread_output_id(target_id) {
+        return Err("invalid_id");
+    }
+    Ok((target_id, drain.unwrap_or(false)))
+}
+
+/// Handle `GET` / `HEAD` / `POST` `/api/prompt/steer`.
+/// POST accepts `requestId` for retry deduplication and `whenIdle: "reject"` for thread targets.
+pub fn respond_prompt_steer(
+    method: &str,
+    query: Option<&str>,
+    body: &[u8],
+    config: Option<&WebHostConfig>,
+    now: DateTime<Utc>,
+) -> Response {
+    let Some(cfg) = config else {
+        return error(503, "steer_queue_unavailable");
+    };
+    match method {
+        "GET" | "HEAD" => {
+            let (target_id, drain) = match parse_prompt_steer_query(query) {
+                Ok(parsed) => parsed,
+                Err(code) => return error(400, code),
+            };
+            let steers = if drain {
+                cfg.prompt_steer_queue.drain(target_id)
+            } else {
+                cfg.prompt_steer_queue.list(target_id)
+            };
+            json_response(
+                200,
+                &json!({
+                    "ok": true,
+                    "schema_version": SCHEMA_VERSION,
+                    "id": target_id,
+                    "drained": drain,
+                    "queued_count": steers.len(),
+                    "steers": steers,
+                }),
+            )
+        }
+        "POST" => {
+            if query.is_some_and(|q| !q.is_empty()) {
+                return error(400, "unknown_query_parameter");
+            }
+            if body.is_empty() {
+                return error(400, "empty_body");
+            }
+            if body.len() > MAX_PROMPT_STEER_BODY_BYTES {
+                return error(413, "payload_too_large");
+            }
+            let limits = Limits {
+                max_bytes: MAX_PROMPT_STEER_BODY_BYTES,
+                ..Limits::default()
+            };
+            let parsed_value = match parse_strict(body, limits) {
+                Ok(v) => v,
+                Err(_) => return error(400, "invalid_json"),
+            };
+            let req: PromptSteerRequest = match serde_json::from_value(parsed_value) {
+                Ok(v) => v,
+                Err(_) => return error(400, "invalid_request"),
+            };
+            let target_id = match pick_single_non_empty_field(
+                [
+                    req.id.as_deref(),
+                    req.prompt_id.as_deref(),
+                    req.thread_id.as_deref(),
+                ],
+                "missing_id",
+                "conflicting_id",
+            ) {
+                Ok(id) => id,
+                Err((status, code)) => return error(status, code),
+            };
+            let raw_message = match pick_single_non_empty_field(
+                [
+                    req.message.as_deref(),
+                    req.prompt.as_deref(),
+                    req.text.as_deref(),
+                ],
+                "empty_steer",
+                "conflicting_steer",
+            ) {
+                Ok(msg) => msg,
+                Err((status, code)) => return error(status, code),
+            };
+            let reject_when_idle = req.when_idle == IdleDispatchMode::RejectWhenIdle;
+            if reject_when_idle
+                && req
+                    .thread_id
+                    .as_deref()
+                    .is_none_or(|id| id.trim().is_empty())
+            {
+                return error(400, "thread_id_required_for_when_idle");
+            }
+            let enqueue = |target_active| {
+                cfg.prompt_steer_queue.enqueue_submission(
+                    target_id,
+                    raw_message,
+                    now,
+                    req.request_id.as_deref(),
+                    req.when_idle,
+                    target_active,
+                )
+            };
+            let submit = if reject_when_idle {
+                // Keep the running-state check and queue insertion atomic with respect
+                // to thread start, interrupt and finish.
+                let active = cfg
+                    .active_thread_prompts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let running = active
+                    .get(target_id)
+                    .is_some_and(|state| state.signal.load(Ordering::Acquire) == PROMPT_RUNNING);
+                enqueue(running)
+            } else {
+                enqueue(false)
+            };
+            let (item, queued_count) = match submit {
+                Ok(res) => res,
+                Err((status, code)) => return error(status, code),
+            };
+            // `after: usize::MAX` checks the trace's state without cloning its events.
+            let trace = cfg.prompt_trace_store.snapshot(target_id, Some(usize::MAX));
+            let target_active = reject_when_idle
+                || cfg.is_thread_prompt_active(target_id)
+                || (trace.found && !trace.done);
+            let delivery = if target_active {
+                STEER_DELIVERY_ACTIVE_TURN
+            } else {
+                STEER_DELIVERY_NEXT_TURN
+            };
+            if trace.found {
+                cfg.prompt_trace_store.push_event(
+                    target_id,
+                    PromptTraceEvent::new(
+                        "status",
+                        "Steer · waiting to be read",
+                        &item.message,
+                        "running",
+                        0,
+                    ),
+                );
+            }
+            json_response(
+                200,
+                &json!({
+                    "ok": true,
+                    "schema_version": SCHEMA_VERSION,
+                    "steer": item,
+                    "queued_count": queued_count,
+                    "target_active": target_active,
+                    "delivery": delivery,
+                }),
+            )
+        }
+        _ => error(405, "method_not_allowed"),
+    }
+}
+
+pub(super) fn parse_thread_output_query(query: Option<&str>) -> Result<&str, &'static str> {
+    let query = query.unwrap_or_default();
+    if query.is_empty() {
+        return Err("missing_thread_id");
+    }
+    let mut thread_id = None;
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            return Err("invalid_query");
+        };
+        if key != "id" {
+            return Err("unknown_query_parameter");
+        }
+        if thread_id.replace(value).is_some() {
+            return Err("duplicate_query_parameter");
+        }
+    }
+    let Some(id) = thread_id else {
+        return Err("missing_thread_id");
+    };
+    if !is_valid_thread_output_id(id) {
+        return Err("invalid_thread_id");
+    }
+    Ok(id)
+}
+
+pub(super) fn redact_and_bound_messages(
+    messages: Vec<ThreadOutputMessage>,
+) -> Vec<ThreadOutputMessage> {
+    let mut kept = Vec::new();
+    let mut used_bytes = 0usize;
+    for msg in messages.into_iter().rev() {
+        if kept.len() >= MAX_THREAD_OUTPUT_MESSAGES {
+            break;
+        }
+        let redacted = ThreadOutputMessage {
+            role: secrets::redact_string(&msg.role),
+            content: secrets::redact_string(&msg.content),
+            timestamp: msg.timestamp.map(|ts| secrets::redact_string(&ts)),
+        };
+        let msg_bytes = redacted.role.len()
+            + redacted.content.len()
+            + redacted.timestamp.as_ref().map_or(0, String::len);
+        if used_bytes.saturating_add(msg_bytes) > MAX_THREAD_OUTPUT_BYTES {
+            break;
+        }
+        used_bytes += msg_bytes;
+        kept.push(redacted);
+    }
+    kept.reverse();
+    kept
+}
+
+/// Handle `GET /api/thread-output?id=<thread_id>` (or `HEAD`).
+pub fn respond_thread_output(query: Option<&str>, config: Option<&WebHostConfig>) -> Response {
+    let thread_id = match parse_thread_output_query(query) {
+        Ok(id) => id,
+        Err(code) => return error(400, code),
+    };
+    let Some(reader) = config.and_then(|cfg| cfg.thread_output_reader.as_deref()) else {
+        return error(503, "thread_output_unavailable");
+    };
+    match reader.read_thread_output(
+        thread_id,
+        MAX_THREAD_OUTPUT_MESSAGES,
+        MAX_THREAD_OUTPUT_BYTES,
+    ) {
+        Ok(messages) => {
+            let bounded = redact_and_bound_messages(messages);
+            json_response(
+                200,
+                &json!({
+                    "ok": true,
+                    "thread_id": thread_id,
+                    "messages": bounded,
+                }),
+            )
+        }
+        Err(ThreadOutputError::NotFound) => error(404, "not_found"),
+        Err(ThreadOutputError::InvalidInput(_)) => error(400, "invalid_thread_id"),
+        Err(ThreadOutputError::Unavailable(_)) => error(503, "thread_output_unavailable"),
+        Err(ThreadOutputError::Internal(_)) => error(500, "internal_error"),
+    }
+}

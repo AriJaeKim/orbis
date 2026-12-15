@@ -1,0 +1,765 @@
+//! Structured stream-json object parsing for provider CLIs.
+
+use super::*;
+
+pub(super) fn parse_stream_json_object(
+    obj: &Map<String, Value>,
+    depth: u8,
+) -> Vec<PromptTraceEvent> {
+    let elapsed_ms = obj
+        .get("duration_ms")
+        .or_else(|| obj.get("elapsed_ms"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
+    if let Some(ty) = obj.get("type").and_then(Value::as_str) {
+        match ty {
+            // Claude CLI `--output-format stream-json --verbose`
+            "system" => {
+                let subtype = obj.get("subtype").and_then(Value::as_str).unwrap_or("system");
+                let model = obj.get("model").and_then(Value::as_str).unwrap_or_default();
+                let title = if model.is_empty() {
+                    format!("System · {subtype}")
+                } else {
+                    format!("Session · {model}")
+                };
+                return vec![PromptTraceEvent::new(
+                    "status",
+                    &title,
+                    model,
+                    "running",
+                    elapsed_ms,
+                )];
+            }
+            // Claude CLI quota telemetry: never raw output. Only a non-"allowed" status is
+            // surfaced, as one concise status line.
+            "rate_limit_event" => return rate_limit_event_trace(obj, elapsed_ms),
+            "assistant" => {
+                let blocks = obj
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .or_else(|| obj.get("content"))
+                    .and_then(Value::as_array);
+                if let Some(blocks) = blocks {
+                    let mut out = Vec::new();
+                    for block in blocks {
+                        let btype = block.get("type").and_then(Value::as_str).unwrap_or("");
+                        match btype {
+                            "thinking" => {
+                                let detail = block
+                                    .get("thinking")
+                                    .or_else(|| block.get("text"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default();
+                                if !detail.is_empty() {
+                                    out.push(PromptTraceEvent::new(
+                                        "thinking",
+                                        "Thinking",
+                                        detail,
+                                        "running",
+                                        elapsed_ms,
+                                    ));
+                                }
+                            }
+                            "tool_use" => {
+                                let name = block
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("tool");
+                                out.push(format_tool_call_event(
+                                    name,
+                                    block.get("input"),
+                                    elapsed_ms,
+                                ));
+                            }
+                            "text" => {
+                                let text = block
+                                    .get("text")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default();
+                                if !text.is_empty() {
+                                    out.push(PromptTraceEvent::new(
+                                        "delta",
+                                        "Response",
+                                        text,
+                                        "running",
+                                        elapsed_ms,
+                                    ));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    return out;
+                }
+            }
+            "user" => {
+                let blocks = obj
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .or_else(|| obj.get("content"))
+                    .and_then(Value::as_array);
+                if let Some(blocks) = blocks {
+                    let mut out = Vec::new();
+                    for block in blocks {
+                        if block.get("type").and_then(Value::as_str) == Some("tool_result") {
+                            let is_error = block
+                                .get("is_error")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let detail = extract_tool_result_detail(block.get("content"));
+                            out.push(PromptTraceEvent::new(
+                                "tool_result",
+                                if is_error { "Tool error" } else { "Tool result" },
+                                &detail,
+                                if is_error { "error" } else { "ok" },
+                                elapsed_ms,
+                            ));
+                        }
+                    }
+                    return out;
+                }
+            }
+            "stream_event" if depth < 2 => {
+                if let Some(inner) = obj.get("event").and_then(Value::as_object) {
+                    return parse_stream_json_object(inner, depth + 1);
+                }
+            }
+            "content_block_start" => {
+                if let Some(block) = obj.get("content_block").and_then(Value::as_object) {
+                    return match block.get("type").and_then(Value::as_str) {
+                        Some("thinking") => {
+                            let text = block
+                                .get("thinking")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            vec![PromptTraceEvent::new(
+                                "thinking",
+                                "Thinking",
+                                text,
+                                "running",
+                                elapsed_ms,
+                            )]
+                        }
+                        Some("tool_use") => {
+                            let name = block
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("tool");
+                            vec![format_tool_call_event(
+                                name,
+                                block.get("input"),
+                                elapsed_ms,
+                            )]
+                        }
+                        Some("text") => {
+                            let text = block
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            if text.is_empty() {
+                                Vec::new()
+                            } else {
+                                vec![PromptTraceEvent::new(
+                                    "delta",
+                                    "Response",
+                                    text,
+                                    "running",
+                                    elapsed_ms,
+                                )]
+                            }
+                        }
+                        _ => Vec::new(),
+                    };
+                }
+            }
+            "content_block_delta" => {
+                if let Some(delta) = obj.get("delta").and_then(Value::as_object) {
+                    return match delta.get("type").and_then(Value::as_str) {
+                        Some("thinking_delta") => {
+                            let text = delta
+                                .get("thinking")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            if text.is_empty() {
+                                Vec::new()
+                            } else {
+                                vec![PromptTraceEvent::new(
+                                    "thinking",
+                                    "Thinking",
+                                    text,
+                                    "running",
+                                    elapsed_ms,
+                                )]
+                            }
+                        }
+                        Some("text_delta") => {
+                            let text = delta
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            if text.is_empty() {
+                                Vec::new()
+                            } else {
+                                vec![PromptTraceEvent::new(
+                                    "delta",
+                                    "Response",
+                                    text,
+                                    "running",
+                                    elapsed_ms,
+                                )]
+                            }
+                        }
+                        _ => Vec::new(),
+                    };
+                }
+            }
+            "result" => {
+                let is_error = obj
+                    .get("is_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || obj
+                        .get("subtype")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.to_ascii_lowercase().contains("error"));
+                let detail = extract_result_text_from_obj(obj);
+                return vec![PromptTraceEvent::new(
+                    if is_error { "error" } else { "done" },
+                    if is_error { "Error" } else { "Done" },
+                    &detail,
+                    if is_error { "error" } else { "ok" },
+                    elapsed_ms,
+                )];
+            }
+            // Codex CLI `codex exec --json`
+            "thread.started" => {
+                let thread_id = obj
+                    .get("thread_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                return vec![PromptTraceEvent::new(
+                    "status",
+                    "Thread started",
+                    thread_id,
+                    "running",
+                    elapsed_ms,
+                )];
+            }
+            "turn.started" => {
+                return vec![PromptTraceEvent::new(
+                    "status",
+                    "Turn started",
+                    "",
+                    "running",
+                    elapsed_ms,
+                )];
+            }
+            "turn.completed" => {
+                let usage = obj
+                    .get("usage")
+                    .map(compact_json_or_str)
+                    .unwrap_or_default();
+                return vec![PromptTraceEvent::new(
+                    "done",
+                    "Done",
+                    &usage,
+                    "ok",
+                    elapsed_ms,
+                )];
+            }
+            "turn.failed" => {
+                let msg = obj
+                    .get("error")
+                    .and_then(|e| e.get("message").or(Some(e)))
+                    .map(compact_json_or_str)
+                    .unwrap_or_else(|| "Turn failed".to_owned());
+                return vec![PromptTraceEvent::new(
+                    "error",
+                    "Error",
+                    &msg,
+                    "error",
+                    elapsed_ms,
+                )];
+            }
+            "item.started" | "item.updated" | "item.completed" => {
+                let is_completed = ty == "item.completed";
+                if let Some(item) = obj.get("item").and_then(Value::as_object) {
+                    let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+                    match item_type {
+                        "reasoning" => {
+                            let text = item
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            return vec![PromptTraceEvent::new(
+                                "thinking",
+                                "Thinking",
+                                text,
+                                if is_completed { "ok" } else { "running" },
+                                elapsed_ms,
+                            )];
+                        }
+                        "command_execution" => {
+                            let cmd = item
+                                .get("command")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            if !is_completed {
+                                return vec![PromptTraceEvent::new(
+                                    "tool_call",
+                                    &format!(">_ {}", first_line_preview(cmd)),
+                                    cmd,
+                                    "running",
+                                    elapsed_ms,
+                                )];
+                            }
+                            let exit_code = item.get("exit_code").and_then(Value::as_i64);
+                            let failed = exit_code.is_some_and(|c| c != 0)
+                                || item.get("status").and_then(Value::as_str) == Some("failed");
+                            let title = if let Some(code) = exit_code.filter(|c| *c != 0) {
+                                format!(">_ {} (exit {code})", first_line_preview(cmd))
+                            } else {
+                                format!(">_ {}", first_line_preview(cmd))
+                            };
+                            let output = item
+                                .get("aggregated_output")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            let detail = if output.is_empty() { cmd } else { output };
+                            return vec![PromptTraceEvent::new(
+                                "tool_result",
+                                &title,
+                                detail,
+                                if failed { "error" } else { "ok" },
+                                elapsed_ms,
+                            )];
+                        }
+                        "file_change" => {
+                            let changes = item
+                                .get("changes")
+                                .map(compact_json_or_str)
+                                .unwrap_or_default();
+                            return vec![PromptTraceEvent::new(
+                                if is_completed {
+                                    "tool_result"
+                                } else {
+                                    "tool_call"
+                                },
+                                "File change",
+                                &changes,
+                                if is_completed { "ok" } else { "running" },
+                                elapsed_ms,
+                            )];
+                        }
+                        "mcp_tool_call" | "web_search" | "tool_call" => {
+                            let tool = item
+                                .get("tool")
+                                .or_else(|| item.get("name"))
+                                .or_else(|| item.get("query"))
+                                .and_then(Value::as_str)
+                                .unwrap_or(item_type);
+                            if !is_completed {
+                                let args = item
+                                    .get("arguments")
+                                    .or_else(|| item.get("input"))
+                                    .map(compact_json_or_str)
+                                    .unwrap_or_default();
+                                return vec![PromptTraceEvent::new(
+                                    "tool_call",
+                                    tool,
+                                    &args,
+                                    "running",
+                                    elapsed_ms,
+                                )];
+                            }
+                            let err_val = item.get("error").filter(|v| !v.is_null());
+                            let failed = err_val.is_some()
+                                || item.get("status").and_then(Value::as_str) == Some("failed");
+                            let detail = err_val
+                                .or_else(|| item.get("result"))
+                                .map(compact_json_or_str)
+                                .unwrap_or_default();
+                            return vec![PromptTraceEvent::new(
+                                "tool_result",
+                                if failed { "Tool error" } else { tool },
+                                &detail,
+                                if failed { "error" } else { "ok" },
+                                elapsed_ms,
+                            )];
+                        }
+                        "agent_message" => {
+                            let text = item
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            return vec![PromptTraceEvent::new(
+                                "delta",
+                                "Response",
+                                text,
+                                if is_completed { "ok" } else { "running" },
+                                elapsed_ms,
+                            )];
+                        }
+                        "error" => {
+                            let msg = item
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("error");
+                            return vec![PromptTraceEvent::new(
+                                "error",
+                                "Error",
+                                msg,
+                                "error",
+                                elapsed_ms,
+                            )];
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            // Agy `--output-format stream-json` & generic stream-json events
+            "thinking" | "thought" => {
+                let text = obj
+                    .get("thinking")
+                    .or_else(|| obj.get("text"))
+                    .or_else(|| obj.get("content"))
+                    .or_else(|| obj.get("delta"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                return vec![PromptTraceEvent::new(
+                    "thinking",
+                    "Thinking",
+                    text,
+                    "running",
+                    elapsed_ms,
+                )];
+            }
+            "tool_call" | "tool_use" => {
+                let name = obj
+                    .get("name")
+                    .or_else(|| obj.get("tool"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool");
+                let input = obj
+                    .get("input")
+                    .or_else(|| obj.get("arguments"))
+                    .or_else(|| obj.get("args"));
+                return vec![format_tool_call_event(name, input, elapsed_ms)];
+            }
+            "tool_result" => {
+                let err_val = obj.get("error").filter(|v| !v.is_null());
+                let is_err = obj
+                    .get("is_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || err_val.is_some();
+                let name = obj
+                    .get("name")
+                    .or_else(|| obj.get("tool"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Tool result");
+                let detail = err_val
+                    .or_else(|| obj.get("output"))
+                    .or_else(|| obj.get("result"))
+                    .or_else(|| obj.get("content"))
+                    .map(compact_json_or_str)
+                    .unwrap_or_default();
+                return vec![PromptTraceEvent::new(
+                    "tool_result",
+                    if is_err { "Tool error" } else { name },
+                    &detail,
+                    if is_err { "error" } else { "ok" },
+                    elapsed_ms,
+                )];
+            }
+            "delta" | "text" | "message" => {
+                let text = extract_result_text_from_obj(obj);
+                return vec![PromptTraceEvent::new(
+                    "delta",
+                    "Response",
+                    &text,
+                    "running",
+                    elapsed_ms,
+                )];
+            }
+            "status" => {
+                let msg = obj
+                    .get("message")
+                    .or_else(|| obj.get("detail"))
+                    .or_else(|| obj.get("status"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                return vec![PromptTraceEvent::new(
+                    "status",
+                    "Status",
+                    msg,
+                    "running",
+                    elapsed_ms,
+                )];
+            }
+            "done" | "complete" | "completed" => {
+                let text = extract_result_text_from_obj(obj);
+                return vec![PromptTraceEvent::new(
+                    "done",
+                    "Done",
+                    &text,
+                    "ok",
+                    elapsed_ms,
+                )];
+            }
+            "error" => {
+                let msg = obj
+                    .get("error")
+                    .and_then(|e| e.get("message").or(Some(e)))
+                    .or_else(|| obj.get("message"))
+                    .map(compact_json_or_str)
+                    .unwrap_or_else(|| "error".to_owned());
+                return vec![PromptTraceEvent::new(
+                    "error",
+                    "Error",
+                    &msg,
+                    "error",
+                    elapsed_ms,
+                )];
+            }
+            _ => {}
+        }
+    }
+
+    // Antigravity (`agy --output-format stream-json`) emits `"event"`-discriminated NDJSON:
+    // `init`, `step_update` (`step_type` + `text_delta`), `result` (`result: { status, response }`), `error`.
+    if let Some(ev_name) = obj.get("event").and_then(Value::as_str) {
+        match ev_name {
+            "init" => {
+                let init_obj = obj
+                    .get("init")
+                    .and_then(Value::as_object)
+                    .unwrap_or(obj);
+                let model = init_obj
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let title = if model.is_empty() {
+                    "Session · agy".to_owned()
+                } else {
+                    format!("Session · {model}")
+                };
+                return vec![PromptTraceEvent::new(
+                    "status",
+                    &title,
+                    model,
+                    "running",
+                    elapsed_ms,
+                )];
+            }
+            "step_update" => {
+                let step_obj = obj
+                    .get("step_update")
+                    .and_then(Value::as_object)
+                    .unwrap_or(obj);
+                let step_type = step_obj
+                    .get("step_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let step_state = step_obj
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                match step_type {
+                    "agent_response" => {
+                        if let Some(delta) = step_obj
+                            .get("text_delta")
+                            .or_else(|| step_obj.get("delta"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            return vec![PromptTraceEvent::new(
+                                "delta",
+                                "Response",
+                                delta,
+                                "running",
+                                elapsed_ms,
+                            )];
+                        }
+                        if step_state.eq_ignore_ascii_case("DONE") {
+                            return vec![PromptTraceEvent::new(
+                                "thinking",
+                                "Thinking",
+                                "Planning next step",
+                                "running",
+                                elapsed_ms,
+                            )];
+                        }
+                        return Vec::new();
+                    }
+                    "thinking" | "thought" | "planner_thought" => {
+                        let text = step_obj
+                            .get("text_delta")
+                            .or_else(|| step_obj.get("thinking_delta"))
+                            .or_else(|| step_obj.get("thought_delta"))
+                            .or_else(|| step_obj.get("thinking"))
+                            .or_else(|| step_obj.get("text"))
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        if !text.is_empty() {
+                            return vec![PromptTraceEvent::new(
+                                "thinking",
+                                "Thinking",
+                                text,
+                                "running",
+                                elapsed_ms,
+                            )];
+                        }
+                        return Vec::new();
+                    }
+                    "tool" | "tool_call" | "tool_use" | "run_command" => {
+                        let tool_info = step_obj.get("tool_info").and_then(Value::as_object);
+                        let name = step_obj
+                            .get("tool_name")
+                            .or_else(|| tool_info.and_then(|t| t.get("name")))
+                            .or_else(|| step_obj.get("name"))
+                            .or_else(|| step_obj.get("tool"))
+                            .and_then(Value::as_str)
+                            .unwrap_or(step_type);
+                        if step_type == "tool"
+                            && matches!(
+                                step_state.to_ascii_uppercase().as_str(),
+                                "DONE" | "FAILED" | "ERROR"
+                            )
+                        {
+                            let is_err = matches!(
+                                step_state.to_ascii_uppercase().as_str(),
+                                "FAILED" | "ERROR"
+                            );
+                            let dur_detail = step_obj
+                                .get("duration_seconds")
+                                .and_then(Value::as_f64)
+                                .filter(|s| s.is_finite() && *s >= 0.0)
+                                .map(|s| format!("{s:.2}s"))
+                                .unwrap_or_default();
+                            return vec![PromptTraceEvent::new(
+                                "tool_result",
+                                if is_err { "Tool error" } else { name },
+                                &dur_detail,
+                                if is_err { "error" } else { "ok" },
+                                elapsed_ms,
+                            )];
+                        }
+                        let input = tool_info
+                            .and_then(|t| t.get("parameters"))
+                            .or_else(|| step_obj.get("input"))
+                            .or_else(|| step_obj.get("arguments"))
+                            .or_else(|| step_obj.get("args"));
+                        return vec![format_tool_call_event(name, input, elapsed_ms)];
+                    }
+                    "tool_result" => {
+                        let err_val = step_obj.get("error").filter(|v| !v.is_null());
+                        let is_err = err_val.is_some()
+                            || matches!(
+                                step_state.to_ascii_uppercase().as_str(),
+                                "FAILED" | "ERROR"
+                            );
+                        let name = step_obj
+                            .get("tool_name")
+                            .or_else(|| step_obj.get("name"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("Tool result");
+                        let detail = err_val
+                            .or_else(|| step_obj.get("output"))
+                            .or_else(|| step_obj.get("result"))
+                            .map(compact_json_or_str)
+                            .unwrap_or_default();
+                        return vec![PromptTraceEvent::new(
+                            "tool_result",
+                            if is_err { "Tool error" } else { name },
+                            &detail,
+                            if is_err { "error" } else { "ok" },
+                            elapsed_ms,
+                        )];
+                    }
+                    _ => return Vec::new(),
+                }
+            }
+            "result" => {
+                let inner = obj.get("result").and_then(Value::as_object);
+                let result_ms = if elapsed_ms > 0 {
+                    elapsed_ms
+                } else {
+                    inner
+                        .and_then(|r| r.get("duration_seconds"))
+                        .and_then(Value::as_f64)
+                        .filter(|s| s.is_finite() && *s >= 0.0)
+                        .map(|s| (s * 1000.0) as u64)
+                        .unwrap_or(0)
+                };
+                let is_err = inner
+                    .and_then(|r| r.get("status"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| matches!(s.to_ascii_uppercase().as_str(), "FAILED" | "ERROR"));
+                let text = extract_result_text_from_obj(obj);
+                return vec![PromptTraceEvent::new(
+                    if is_err { "error" } else { "done" },
+                    if is_err { "Error" } else { "Done" },
+                    &text,
+                    if is_err { "error" } else { "ok" },
+                    result_ms,
+                )];
+            }
+            "error" => {
+                let msg = obj
+                    .get("error")
+                    .and_then(|e| e.get("message").or(Some(e)))
+                    .or_else(|| obj.get("message"))
+                    .map(compact_json_or_str)
+                    .unwrap_or_else(|| "error".to_owned());
+                return vec![PromptTraceEvent::new(
+                    "error",
+                    "Error",
+                    &msg,
+                    "error",
+                    elapsed_ms,
+                )];
+            }
+            _ => return Vec::new(),
+        }
+    }
+
+    if let Some(status) = obj.get("status").and_then(Value::as_str) {
+        let upper = status.to_ascii_uppercase();
+        if matches!(upper.as_str(), "FAILED" | "ERROR") {
+            let detail = extract_result_text_from_obj(obj);
+            return vec![PromptTraceEvent::new(
+                "error",
+                "Error",
+                if detail.is_empty() { status } else { &detail },
+                "error",
+                elapsed_ms,
+            )];
+        }
+        if matches!(upper.as_str(), "SUCCESS" | "OK") {
+            let detail = extract_result_text_from_obj(obj);
+            return vec![PromptTraceEvent::new(
+                "done",
+                "Done",
+                &detail,
+                "ok",
+                elapsed_ms,
+            )];
+        }
+    }
+
+    let extracted = extract_result_text_from_obj(obj);
+    let fallback = if extracted.is_empty() {
+        serde_json::to_string(obj).unwrap_or_default()
+    } else {
+        extracted
+    };
+    vec![PromptTraceEvent::new(
+        "delta",
+        "Output",
+        &fallback,
+        "running",
+        elapsed_ms,
+    )]
+}
