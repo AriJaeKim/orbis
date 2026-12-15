@@ -91,7 +91,7 @@ fn eval_fixture() -> EvalFixture {
     let embedder = Arc::new(SyntheticEmbedder(table.into_iter().collect()));
     let backend = Arc::new(LocalRagBackend::new(&symbols_db));
     let provider = Arc::new(
-        CompactCollectionVectorProvider::for_fw_dir(&root, embedder, Some(&symbols_db)).unwrap(),
+        CompactCollectionVectorProvider::for_fw_dir(root, embedder, Some(&symbols_db)).unwrap(),
     );
     let fx = Fixture {
         lexical: CompositeLocalRagRetriever::new().with_rag_backend(backend.clone()),
