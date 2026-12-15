@@ -1184,7 +1184,7 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         }
         "/v1/harnesses" | "/api/harnesses" => Some(Resource::CustomHarnesses),
         "/v1/models/registry" => Some(Resource::ModelRegistry),
-        "/v1/models/registry/probe" => Some(Resource::RegistryProbe),
+        "/v1/models/probe" | "/v1/models/registry/probe" => Some(Resource::RegistryProbe),
         p if p.starts_with("/v1/models/registry/") => Some(Resource::RegistryItem),
         CUSTOM_PROVIDERS_PATH => Some(Resource::CustomProviders),
         PROVIDER_INGEST_PATH => Some(Resource::ProviderIngest),
@@ -1195,7 +1195,7 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         "/v1/colab/pacing" | "/api/colab/pacing" => Some(Resource::ColabPacing),
         crate::regression::REGRESSION_SUMMARY_PATH
         | crate::regression::LEGACY_REGRESSION_SUMMARY_PATH => Some(Resource::RegressionSummary),
-        COLAB_STATUS_PATH => Some(Resource::ColabStatus),
+        COLAB_STATUS_PATH | crate::colab_routes::COLAB_PROBE_PATH => Some(Resource::ColabStatus),
         COLAB_START_PATH => Some(Resource::ColabStart),
         COLAB_STOP_PATH => Some(Resource::ColabStop),
         COLAB_CLEAR_LOCK_PATH => Some(Resource::ColabClearLock),

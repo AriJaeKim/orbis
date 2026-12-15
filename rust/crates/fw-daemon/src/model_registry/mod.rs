@@ -184,9 +184,10 @@ pub struct ModelRegistry {
 }
 impl ModelRegistry {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
+        let dir = dir.into();
         Self {
-            dir: dir.into(),
-            runner: None,
+            runner: Some(Arc::new(crate::provider_ingest::runtime::CatalogProbe(dir.clone()))),
+            dir,
         }
     }
     pub fn with_runner(mut self, runner: Arc<dyn ModelProbeRunner>) -> Self {

@@ -33,6 +33,7 @@ use std::{
 };
 
 pub const COLAB_STATUS_PATH: &str = "/v1/colab/status";
+pub const COLAB_PROBE_PATH: &str = "/v1/colab/probe";
 pub const COLAB_START_PATH: &str = "/v1/colab/start";
 pub const COLAB_STOP_PATH: &str = "/v1/colab/stop";
 pub const COLAB_SETTINGS_PATH: &str = "/v1/colab/settings";
@@ -59,6 +60,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 mod controller;
 mod handlers;
 mod model;
+mod probe;
 
 #[cfg(test)]
 use controller::runner_failure_message;

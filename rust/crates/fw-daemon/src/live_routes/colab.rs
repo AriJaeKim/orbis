@@ -174,7 +174,7 @@ pub(super) fn build_live_colab_pacing(
     let mut val = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
     if let Some(obj) = val.as_object_mut() {
         obj.insert("ok".into(), json!(true));
-        obj.insert("total_cu".into(), json!(report.remaining_cu));
+        obj.insert("total_cu".into(), Value::Null);
         obj.insert("day_elapsed_pct".into(), json!(day_elapsed_pct));
         obj.insert("daily_used_cu".into(), json!(daily_used_cu));
         obj.insert("daily_used_pct".into(), json!(daily_used_pct));

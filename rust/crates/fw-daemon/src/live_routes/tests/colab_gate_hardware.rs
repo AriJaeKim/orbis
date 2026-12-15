@@ -384,7 +384,8 @@ fn live_route_includes_colab_pacing_under_providers_and_top_level() {
         assert_eq!(p_colab["provider"], "colab");
         assert_eq!(p_colab["used_cu"], 24.5);
         assert_eq!(p_colab["active_runtimes"], 1);
-        assert_eq!(p_colab["total_cu"], p_colab["remaining_cu"]);
+        assert!(p_colab["total_cu"].is_null());
+        assert!(p_colab["remaining_cu"].as_f64().is_some());
         assert!(p_colab["used_pct"].as_f64().is_some());
         assert!(p_colab["daily_target_cu"].as_f64().is_some());
         assert!(p_colab["day_elapsed_pct"].as_f64().is_some());
@@ -440,7 +441,7 @@ fn live_colab_pacing_prefers_verified_colab_balance_json_over_stale_budgets() {
     let body: Value = serde_json::from_slice(&resp.body).unwrap();
     let p_colab = &body["providers"]["colab"];
     assert_eq!(p_colab["ok"], true);
-    assert_eq!(p_colab["total_cu"], 2895.99);
+    assert!(p_colab["total_cu"].is_null());
     assert_eq!(p_colab["remaining_cu"], 2895.99);
     assert_eq!(p_colab["verified_provider_balance_cu"], 2895.99);
     assert_eq!(p_colab["balance_source"], "colab_balance_json");

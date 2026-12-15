@@ -18438,7 +18438,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 </div>
                 <div class="customize-field">
                   <label for="fwWaProvId">Provider ID (optional)</label>
-                  <input class="settings-input mono" id="fwWaProvId" type="text" maxlength="48" placeholder="auto-generated slug">
+                  <input class="settings-input mono" id="fwWaProvId" type="text" maxlength="64" placeholder="auto-generated slug">
                 </div>
                 <div class="customize-field">
                   <label for="fwWaProvPreset">Preset</label>
@@ -18460,7 +18460,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                   <input class="settings-input mono" id="fwWaProvModel" type="text" maxlength="128" placeholder="e.g. gpt-4.1, llama3.3:70b, deepseek-r1">
                 </div>
                 <div class="customize-field is-full">
-                  <label id="fwWaProvEndpointLabel" for="fwWaProvEndpoint">Base URL / CLI Command</label>
+                  <label id="fwWaProvEndpointLabel" for="fwWaProvEndpoint">Base URL</label>
                   <input class="settings-input mono" id="fwWaProvEndpoint" type="text" maxlength="256" placeholder="https://api.openai.com/v1">
                 </div>
                 <div class="customize-field is-full">
@@ -18790,7 +18790,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             </div>
           </div>
 
-          <!-- Default Text-Gen / Local Model -->
+          <div class="setting-group" id="modelCatalogPanel"></div>
           <div class="setting-group">
             <div class="setting-group-label">Default Text-Gen / Local Model</div>
             <div class="setting-row">
@@ -21595,7 +21595,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     .fw-route-row { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1.4fr) minmax(0, 0.6fr); }
   }
 </style>
-<script src="assets/backlog_panel.js" defer></script><script id="fwReviewProcessScript" src="assets/review_process_ui.js"></script>
+<script src="assets/backlog_panel.js" defer></script>
+<script src="assets/model_catalog_panel.js"></script>
+<script id="fwReviewProcessScript" src="assets/review_process_ui.js"></script>
 <script>
 (function () {
   "use strict";
@@ -21710,7 +21712,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   const modelAliases = new Map(Object.entries({
       claudeAgent: "Claude", claude: "Claude", codex: "Codex", antigravity: "Antigravity",
       gemini: "Antigravity", Gemini: "Antigravity", bonsai: "Bonsai (Local)",
-      qwen4: "Local", ollama: "Ollama", codex_api: "Codex API Key"
+      colab: "Colab", freehand: "Freehand", qwen4: "Local", ollama: "Ollama", codex_api: "Codex API Key"
   }));
 
   function collectModelRows(data, registry, capabilities, custom, instanceIds, includeUnavailable = false) {
@@ -21785,14 +21787,20 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       profile.models = [...new Set([...profile.models, ...MODEL_CATALOG.Codex, ...(rows.get("Codex API Key")?.keys() || [])])];
     }
   }
-  fetch("/api/models").then(r => r.ok ? r.json() : {}).catch(() => ({})).then(async data => {
-    const [registry, capabilities, custom] = await Promise.all(["/v1/providers", "/v1/providers/capabilities", "/v1/providers/custom"]
-      .map(path => fetch(path).then(r => r.ok ? r.json() : {}).catch(() => ({}))));
-    mergeModelCatalog(data, registry, capabilities, custom);
+  window.__fwReloadModelCatalog = window.FWModelPanel?.mount(document.getElementById("modelCatalogPanel"), snapshot => {
+    const {data, providers, capabilities, custom, registry} = snapshot;
+    if (!data) return;
+    const catalog = Array.isArray(data.catalog) ? data.catalog.slice() : [];
+    for (const m of registry?.models || []) {
+      if (m.source === "user_custom" && providers?.providers?.[m.provider_id]?.enabled !== false)
+        catalog.push({provider: m.provider_id, id: m.model_id});
+    }
+    mergeModelCatalog({...data, catalog}, providers || {}, capabilities || {}, custom || {});
     syncComposerModelCascade(state.composer.provider, state.composer.model, state.composer.effort, {skipSave:true});
     window.FW_AI_ROUTING?.notify?.();
     if (typeof window.__fwRefreshModelSheet === "function") window.__fwRefreshModelSheet();
-  }).catch(() => {});
+  });
+  window.__fwReloadModelCatalog?.();
 
   function createDefaultEnabledProviders() {
     const map = {};
@@ -41007,8 +41015,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const cm = m.claude || {};
       const xm = m.codex || {};
       const gm = m.gemini || {};
-      const topColab = (data.colab && typeof data.colab === "object" && (data.colab.ok || data.colab.remaining_cu != null || data.colab.banked_cu != null))
-        ? Object.assign({ ok: true, total_cu: data.colab.total_cu != null ? data.colab.total_cu : (data.colab.banked_cu != null ? data.colab.banked_cu : data.colab.remaining_cu) }, data.colab)
+      const topColab = (data.colab && typeof data.colab === "object" && (data.colab.ok || data.colab.total_cu != null || data.colab.remaining_cu != null || data.colab.banked_cu != null))
+        ? Object.assign({ ok: true }, data.colab)
         : null;
       data.providers = Object.assign({}, existingProvs, {
         status_available: true,
@@ -41070,19 +41078,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     if (!window.__fwColabPacingFetching && (!window.__fwColabPacingCache || (Date.now() - (window.__fwColabPacingAt || 0)) > 25000)) {
         window.__fwColabPacingFetching = true;
         fetch("/v1/colab/pacing").then((r) => (r.ok ? r.json() : null)).then((j) => {
-          if (j && typeof j === "object") {
-            const c = j.colab || j;
-            if (c && (c.ok || c.remaining_cu != null || c.total_cu != null)) {
-              const nowD = new Date();
-              const dayElap = ((nowD.getHours() * 3600 + nowD.getMinutes() * 60 + nowD.getSeconds()) / 86400) * 100;
-              const dailyTarget = Number(c.daily_target_cu || 100);
-              const dailyUsed = Number(c.daily_used_cu != null ? c.daily_used_cu : 0);
-              window.__fwColabPacingCache = Object.assign({
-                ok: true,
-                total_cu: c.total_cu != null ? c.total_cu : c.remaining_cu,
-                day_elapsed_pct: c.day_elapsed_pct != null ? c.day_elapsed_pct : Number(dayElap.toFixed(1)),
-                daily_used_pct: c.daily_used_pct != null ? c.daily_used_pct : (dailyTarget > 0 ? Number(((dailyUsed / dailyTarget) * 100).toFixed(1)) : 0)
-              }, c);
+          window.__fwColabPacingCache = window.FWModelPanel.pacing(j?.colab || j);
+          if (window.__fwColabPacingCache) {
               window.__fwColabPacingAt = Date.now();
               if (window.liveData && typeof buildLiveProviders === "function") {
                 try {
@@ -41092,13 +41089,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                   if (typeof renderCustomizeProviders === "function") renderCustomizeProviders();
                 } catch (_) {}
               }
-            }
           }
-        }).catch(() => {}).finally(() => { window.__fwColabPacingFetching = false; });
+        }).catch(() => { window.__fwColabPacingCache = null; }).finally(() => { window.__fwColabPacingFetching = false; });
       }
       /* fw-colab-controls:begin */
       if (!window.__fwColabControlsInit) {
-        window.__fwColabControlsInit = true; window.__fwColabRuntime = window.__fwColabRuntime || { status: "unknown", gpu_tier: "t4", busy: false };
+        window.__fwColabControlsInit = true; window.__fwColabRuntime = window.__fwColabRuntime || { status: "unknown", gpu_tier: null, busy: false };
         window.__fwColabSelectedTier = window.__fwColabSelectedTier || "t4";
         // Start returns "starting" at once; poll /v1/colab/status until running, last_error, or the warm-up limit.
         window.__fwColabWatchEveryMs = window.__fwColabWatchEveryMs || 3000; window.__fwColabWatchMaxMs = window.__fwColabWatchMaxMs || 360000;
@@ -41166,7 +41162,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             });
           }; window.__fwColabWatchTimer = window.setTimeout(tick, window.__fwColabWatchEveryMs);
         }; window.__fwRenderColabControlsHtml = function() {
-          const rt = window.__fwColabRuntime || { status: "unknown", gpu_tier: "t4", busy: false }, st = colabStatusOf(rt);
+          const rt = window.__fwColabRuntime || { status: "unknown", gpu_tier: null, busy: false }, st = colabStatusOf(rt);
           const activeTier = rt.gpu_tier ? String(rt.gpu_tier).toLowerCase() : null, selTier = window.__fwColabSelectedTier || activeTier || "t4";
           const isRunning = st === "running", isStopping = rt.busy === "stopping" || st === "stopping", isStarting = st === "starting" || rt.busy === "starting";
           // last_error is fw-daemon's reason; action_error a request this page could not complete; both survive refreshes.
@@ -41177,7 +41173,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           const idleText = st === "stopped" ? "Stopped" : (st === "unknown" ? "Status unknown" : "Idle");
           const badgeText = isStopping ? "Stopping…" : (isStarting ? "Starting " + shownTier + "…"
             : (isRunning ? "Running · " + shownTier : (isFailed ? "Start failed" : idleText)));
-          const tierOpts = ["t4", "l4", "a100"].map((t) => '<option value="' + t + '"' + (selTier === t ? ' selected' : '') + '>' + t.toUpperCase() + '</option>').join("");
+          const tierOpts = ["t4", "l4", "a100", "g4", "h100"].map((t) =>
+            '<option value="' + t + '"' + (selTier === t ? ' selected' : '') + '>' + t.toUpperCase() + '</option>').join("");
           const startLabel = isStarting ? "Starting…" : (isRunning && activeTier && activeTier !== selTier
             ? ("▶ Start " + selTier.toUpperCase()) : (isFailed ? "▶ Retry Colab" : "▶ Start Colab"));
           const showStart = !isRunning || (activeTier && activeTier !== selTier), alwaysActive = Boolean(rt.always_active);
@@ -41207,7 +41204,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           );
         };
         // Sends one Colab request: { res, data } (data null for a non-JSON body) or { res: null } when fw-daemon is unreachable.
-        const colabPost = function(path, body, method) {
+        const request = function(path, body, method) {
           const init = { method: method || "POST", credentials: "same-origin" };
           if (body) Object.assign(init, { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }); return fetch(path, init)
             .then(async (res) => ({ res: res, data: await res.json().catch(() => null) }), () => ({ res: null, data: null }));
@@ -41222,7 +41219,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           const restored = Object.assign({}, prev, { busy: false }, colabStatusOf(prev) === "starting" ? { status: "unknown" } : {});
           const pending = Object.assign({}, prev, { status: "starting", busy: "starting", gpu_tier: tier, status_error: null, action_error: null });
           delete pending.last_error; colabSetRuntime(pending); colabToast("Starting Colab (" + tier.toUpperCase() + ")…");
-          let watch = false; const { res, data } = await colabPost("/v1/colab/start", { tier: tier });
+          let watch = false; const { res, data } = await request("/v1/colab/start", { tier: tier });
           window.__fwColabActionBusy = false; // a status poll started below re-takes the lock until it ends
           if (!colabFail("Start", "start Colab", "/v1/colab/start", restored, res, data) && !colabHasStatus(data)) {
             const why = "Colab start returned no status (HTTP " + res.status + "); checking /v1/colab/status";
@@ -41237,7 +41234,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           else await window.__fwRefreshColabStatus(true); return true;
         }; window.__fwColabStopAction = async function() {
           if (window.__fwColabActionBusy) return false; window.__fwColabActionBusy = "stop"; window.__fwStopColabWatch(); const prev = Object.assign({}, window.__fwColabRuntime || {});
-          colabSetRuntime(Object.assign({}, prev, { busy: "stopping", action_error: null })); colabToast("Stopping Colab…"); const { res, data } = await colabPost("/v1/colab/stop");
+          colabSetRuntime(Object.assign({}, prev, { busy: "stopping", action_error: null })); colabToast("Stopping Colab…"); const { res, data } = await request("/v1/colab/stop");
           window.__fwColabActionBusy = false; const after = Object.assign({}, prev, { busy: false });
           if (!colabFail("Stop", "stop Colab", "/v1/colab/stop", after, res, data) && !colabHasStatus(data)) {
             const why = "Colab stop returned no status (HTTP " + res.status + "); checking /v1/colab/status"; colabSetRuntime(Object.assign(after, { status: "unknown", status_error: why }));
@@ -41255,7 +41252,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         };
         window.__fwColabClearLockAction = async function() {
           if (window.__fwColabActionBusy) return false; window.__fwColabActionBusy = "clear-lock"; const prev = Object.assign({}, window.__fwColabRuntime || {});
-          const { res, data } = await colabPost("/v1/colab/clear-lock", {}); window.__fwColabActionBusy = false;
+          const { res, data } = await request("/v1/colab/clear-lock", {}); window.__fwColabActionBusy = false;
           if (!colabFail("Clear lock", "clear the Colab lock", "/v1/colab/clear-lock", Object.assign({}, prev, { busy: false }), res, data)) {
             window.__fwColabStatusAt = Date.now(); colabSetRuntime(colabMerge(prev, data, { busy: false, status_error: null, action_error: null })); colabToast("Colab lock cleared");
           }
@@ -41265,9 +41262,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             cb.addEventListener("click", (e) => e.stopPropagation()); cb.addEventListener("change", async (e) => {
               e.stopPropagation(); const nextVal = Boolean(cb.checked), prevVal = Boolean((window.__fwColabRuntime || {}).always_active);
               cb.disabled = true; window.__fwColabRuntime = Object.assign({}, window.__fwColabRuntime, { always_active: nextVal });
-              const { res, data } = await colabPost("/v1/colab/settings", { always_active: nextVal }, "PATCH"); const body = data || {}; if (res && res.ok) {
-                const on = typeof body.always_active === "boolean" ? body.always_active : nextVal;
-                window.__fwColabRuntime = Object.assign({}, window.__fwColabRuntime, body, { always_active: on }); window.__fwColabStatusAt = Date.now();
+              const { res, data } = await request("/v1/colab/settings", { always_active: nextVal }, "PATCH");
+              const body = data || {};
+              if (res && res.ok && body.always_active === nextVal) {
+                window.__fwColabRuntime = Object.assign({}, window.__fwColabRuntime, body);
+                window.__fwColabStatusAt = Date.now();
                 colabToast("Colab 24/7 " + (nextVal ? "enabled" : "disabled"));
               } else {
                 window.__fwColabRuntime = Object.assign({}, window.__fwColabRuntime, { always_active: prevVal }); cb.checked = prevVal;
@@ -41450,8 +41449,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         const clbColor = !clbOk ? "amber"
           : (clbLevel === "at_cap" ? "danger"
           : (clbLevel === "over_pace" ? "amber" : "ok"));
-        const clbTotal = clbOk
-          ? ("Total CUs: " + Math.round(Number(clb.total_cu != null ? clb.total_cu : (clb.remaining_cu || 0))).toLocaleString() + " / " + Math.round(Number(clb.banked_cu || 0)).toLocaleString())
+        const clbTotal = clb.ok && clb.coverage_complete !== false
+          ? ("Remaining CUs: " + (clb.remaining_cu ?? clb.banked_cu ?? "?") + " / Total CUs: " + (clb.total_cu ?? "?"))
           : "Total CUs: unknown";
         const clbDaily = clbOk
           ? ("~" + Math.round(Number(clb.daily_target_cu || 0)) + " CU/day · " + Math.round(Number(clb.days_remaining || 0)) + "d left")
@@ -43118,11 +43117,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         if (!bearer) throw new Error("Local LLM authorization is unavailable. Retry when status reconnects.");
         const headers = { Authorization: "Bearer " + bearer };
         if (config) headers["Content-Type"] = "application/json";
-        snapshot = await request(action, {
-          method: config ? "PUT" : "POST",
-          headers,
-          body: config ? JSON.stringify(config) : undefined
-        });
+        const options = {method: "POST", headers};
+        if (config) snapshot = await request("config", {method: "PUT", headers, body: JSON.stringify(config)});
+        else if (action === "start") snapshot = await request("start", options);
+        else if (action === "stop") snapshot = await request("stop", options);
+        else throw new Error("Unknown Local LLM action.");
         if (config) {
           dirty = false;
           feedback.textContent = "Configuration saved.";
@@ -43138,7 +43137,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
     }
 
-    toggle.addEventListener("click", () => change(toggle.textContent.toLowerCase()));
+    toggle.addEventListener("click", () => change(snapshot?.managed_pid != null ? "stop" : "start"));
     form.closest("details").addEventListener("toggle", render);
     form.addEventListener("input", () => { dirty = true; });
     form.addEventListener("submit", event => {
@@ -59382,7 +59381,7 @@ function subsCardPreview(item) {
         const clbCard = document.createElement("div");
         clbCard.className = "fw-ti-node";
         clbCard.style.cssText = "display:flex;flex-direction:column;gap:8px;";
-        const savedCapCu = Number((togData && togData.provider_pacing && togData.provider_pacing.colab && togData.provider_pacing.colab.daily_cu_cap) || localStorage.getItem("fw_colab_daily_cu_cap_v1") || 200);
+        const savedCapCu = window.__fwColabRuntime?.daily_cu_cap;
         [["a100", "NVIDIA A100 (40/80 GB)"], ["h100", "NVIDIA H100 (80 GB)"], ["g4", "NVIDIA G4 (RTX PRO)"], ["l4", "NVIDIA L4 (24 GB)"], ["t4", "NVIDIA T4 (16 GB)"]].forEach(([pk, pname]) => {
           const abl = profs[pk + "-abliterated"];
           const base = profs[pk];
@@ -59390,9 +59389,14 @@ function subsCardPreview(item) {
           const info = isLive(abl) ? abl : (isLive(base) ? base : (abl || base || {}));
           const row = document.createElement("div");
           row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border-radius:10px;background:var(--bg-shell);border:1px solid var(--line-subtle);";
-          const st = String(info.status || "stopped");
-          const effCap = Number.isFinite(savedCapCu) && savedCapCu > 0 ? savedCapCu : (info.cap_cu || 200);
-          const detail = [info.model, info.gen_tok_s ? (info.gen_tok_s + " tok/s") : null, info.settled_cu != null ? (info.settled_cu + "/" + effCap + " CU") : null, info.reason].filter(Boolean).join(" · ") || "Idle";
+          const st = String(info.status || "unknown");
+          const effCap = Number.isFinite(savedCapCu) && savedCapCu > 0 ? savedCapCu : "unknown";
+          const detail = [
+            info.model,
+            info.gen_tok_s != null ? (info.gen_tok_s + " tok/s") : null,
+            info.settled_cu != null ? (info.settled_cu + "/" + effCap + " CU") : null,
+            info.reason
+          ].filter(Boolean).join(" · ") || "No telemetry";
           const left = document.createElement("div");
           left.style.cssText = "min-width:0;flex:1;";
           const titleEl = document.createElement("div");
@@ -59472,12 +59476,14 @@ function subsCardPreview(item) {
         puBody.appendChild(optCard);
       }
 
-      // 1c. Adjustable Colab CU / day cap (persisted to /api/toggles + localStorage + Rust /v1/colab/settings)
+      // Show the daily cap confirmed by the daemon.
       if (pid === "colab" || pid === "colab-t4") {
-        const cuKey = "fw_colab_daily_cu_cap_v1";
-        const serverCu = togData && togData.provider_pacing && togData.provider_pacing.colab && togData.provider_pacing.colab.daily_cu_cap;
-        let curCu = Number(serverCu ?? localStorage.getItem(cuKey) ?? 200);
-        if (!Number.isFinite(curCu) || curCu <= 0) curCu = 200;
+        const serverCu = window.__fwColabRuntime?.daily_cu_cap;
+        let curCu = Number.isFinite(serverCu) ? serverCu : "";
+        window.__fwRefreshColabStatus?.(true).then(status => {
+          if (Number.isFinite(status?.daily_cu_cap) && cuInput.value === String(curCu))
+            cuInput.value = String(curCu = status.daily_cu_cap);
+        });
         const cuCard = document.createElement("div");
         cuCard.className = "fw-ti-node";
         cuCard.style.cssText = "display:flex;flex-direction:column;gap:8px;";
@@ -59495,6 +59501,7 @@ function subsCardPreview(item) {
         cuInputWrap.style.cssText = "display:flex;align-items:center;gap:6px;flex:none;";
         const cuInput = document.createElement("input");
         cuInput.type = "number";
+        cuInput.placeholder = "?";
         cuInput.inputMode = "numeric";
         cuInput.autocomplete = "off";
         cuInput.min = "1";
@@ -59523,23 +59530,22 @@ function subsCardPreview(item) {
           cuInput.value = String(curCu);
           cuSaveBtn.disabled = true;
           cuSaveBtn.textContent = "Saving…";
-          try { localStorage.setItem(cuKey, String(curCu)); } catch (_) {}
-          presetsRow.querySelectorAll("button").forEach((b) => {
-            b.classList.toggle("is-active", Number(b.dataset.cuVal) === curCu);
-          });
+
           let savedOk = false;
           let errMsg = "";
           try {
-            const r = await fetch("/api/toggles", {
-              method: "POST",
+            const r = await fetch("/v1/colab/settings", {
+              method: "PATCH",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ provider_pacing: { colab: { daily_cu_cap: curCu } } })
+              body: JSON.stringify({ daily_cu_cap: curCu })
             });
             const j = await r.json().catch(() => ({}));
-            if (r.ok && j.ok) {
+            if (r.ok && j.daily_cu_cap === curCu) {
               savedOk = true;
+              window.__fwColabRuntime = {...window.__fwColabRuntime, ...j};
+              presetsRow.querySelectorAll("button").forEach(b => b.classList.toggle("is-active", Number(b.dataset.cuVal) === curCu));
             } else {
-              errMsg = String(j.error || r.status);
+              errMsg = window.__fwFormatColabErr?.(j, r.status) || String(r.status);
             }
           } catch (e) {
             errMsg = String(e && e.message || "network");
@@ -76918,9 +76924,9 @@ function openServerOrigin(raw) {
     return String(raw || "")
       .trim()
       .toLowerCase()
-      .replace(/[^a-z0-9._-]+/g, "-")
+      .replace(/[^a-z0-9_-]+/g, "-")
       .replace(/^-+|-+$/g, "")
-      .slice(0, 48);
+      .slice(0, 64);
   }
 
   // ═══════════════════════════════════════════════════════════════
@@ -76936,7 +76942,7 @@ function openServerOrigin(raw) {
     "groq": { label: "Base URL", placeholder: "https://api.groq.com/openai/v1", env: "GROQ_API_KEY", model: "llama-3.3-70b-versatile" },
     "deepseek": { label: "Base URL", placeholder: "https://api.deepseek.com/v1", env: "DEEPSEEK_API_KEY", model: "deepseek-reasoner" },
     "custom-http": { label: "Base URL", placeholder: "https://llm.example.com/v1", env: "CUSTOM_LLM_API_KEY", model: "default" },
-    "custom-cli": { label: "CLI Command", placeholder: "my-agent-cli --model {model} --prompt -", env: "", model: "default" }
+    "custom-cli": { label: "Optional base URL. Configure commands in Custom Harnesses", placeholder: "", env: "", model: "default" }
   };
 
   const RAW_SECRET_RE = /^(sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{12,}|gho_[A-Za-z0-9]{12,}|AIza[0-9A-Za-z_-]{16,}|xoxb-[A-Za-z0-9-]{12,}|Bearer\s+\S+)/i;
@@ -77033,13 +77039,14 @@ function openServerOrigin(raw) {
 
   function renderIngestionResult(raw, fallbackModel) {
     if (!waIngestCard) return;
-    const d = (raw && (raw.result || raw.ingestion || raw.capabilities_probe || raw)) || {};
+    const report = raw?.result || raw?.ingestion || raw?.capabilities_probe || raw || {};
+    const d = report.ingested_models?.find(m => m.id === fallbackModel) || report.ingested_models?.[0] || report;
     waIngestCard.hidden = false;
     if (waIngestTitle) waIngestTitle.textContent = "Model Capability Ingestion";
-    if (waIngestModelTag) waIngestModelTag.textContent = String(d.model || fallbackModel || "—");
+    if (waIngestModelTag) waIngestModelTag.textContent = String(d.id || d.model || fallbackModel || "—");
 
     const ttft = d.ttft_ms != null ? d.ttft_ms : d.ttft;
-    const speed = d.tok_per_sec != null ? d.tok_per_sec : (d.speed_tps != null ? d.speed_tps : d.tokens_per_second);
+    const speed = d.tok_per_sec != null ? d.tok_per_sec : (d.speed_tps != null ? d.speed_tps : d.tokens_per_sec ?? d.tokens_per_second);
     const ctx = d.context_length != null ? d.context_length : (d.context_window != null ? d.context_window : (d.capabilities && d.capabilities.context_length));
 
     if (waIngestTtft) waIngestTtft.textContent = (typeof ttft === "number" && isFinite(ttft)) ? (Math.round(ttft) + " ms") : "—";
@@ -77058,7 +77065,7 @@ function openServerOrigin(raw) {
       d.capabilities.forEach((c) => capLabels.push(String(c)));
     } else {
       [["tools", "tools"], ["json", "json"], ["json_mode", "json"], ["vision", "vision"], ["thinking", "thinking"], ["reasoning", "reasoning"]].forEach(([k, lbl]) => {
-        if (capsObj && capsObj[k] === true && capLabels.indexOf(lbl) === -1) capLabels.push(lbl);
+        if (capsObj && (capsObj[k] === true || capsObj["supports_" + k] === true) && capLabels.indexOf(lbl) === -1) capLabels.push(lbl);
       });
     }
     renderChipList(waIngestCaps, capLabels, "ok");
@@ -77071,7 +77078,7 @@ function openServerOrigin(raw) {
   function buildProviderPayload() {
     const name = (waName && waName.value || "").trim();
     const preset = (waPreset && waPreset.value) || "openai-compatible";
-    const id = slugify((waId && waId.value) || name);
+    const id = waId?.value.trim() || slugify(name);
     const endpoint = (waEndpoint && waEndpoint.value || "").trim();
     const apiKeyEnv = (waApiKeyEnv && waApiKeyEnv.value || "").trim();
     const defaultModel = (waModel && waModel.value || "").trim();
@@ -77079,25 +77086,14 @@ function openServerOrigin(raw) {
     if (apiKeyEnv && RAW_SECRET_RE.test(apiKeyEnv)) {
       return { error: "Refused raw secret in Env Var field — enter an environment variable NAME (e.g. OPENROUTER_API_KEY), never a raw API key." };
     }
-    if (apiKeyEnv && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(apiKeyEnv)) {
-      return { error: "API Key Env Var must be a valid variable name (letters, digits, underscores — e.g. GROQ_API_KEY)." };
+    if (apiKeyEnv && !/^[A-Z][A-Z0-9_]{1,127}$/.test(apiKeyEnv)) {
+      return { error: "Use an uppercase environment variable name (letters, digits, underscores — e.g. GROQ_API_KEY)." };
     }
     if (!name) {
       return { error: "Provider Name is required." };
     }
-    const isCli = preset === "custom-cli";
-    return {
-      payload: {
-        id: id || ("custom-" + Date.now()),
-        name,
-        preset,
-        base_url: isCli ? "" : endpoint,
-        cli_command: isCli ? endpoint : "",
-        api_key_env: apiKeyEnv,
-        default_model: defaultModel,
-        run_ingestion: Boolean(waRunIngest && waRunIngest.checked)
-      }
-    };
+    if (!/^[a-z0-9][a-z0-9_-]*$/.test(id)) return {error: "Use lowercase letters, numbers, underscores or hyphens for the provider ID."};
+    return {payload: window.FWModelPanel.providerPayload({id, name, preset, endpoint, apiKeyEnv, defaultModel})};
   }
 
   async function runModelIngestion(opts) {
@@ -77107,10 +77103,12 @@ function openServerOrigin(raw) {
       const res = await apiJson("/v1/providers/ingest", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(opts)
+        body: JSON.stringify({provider_id: opts.provider_id})
       });
       if (res.ok && res.data) {
-        renderIngestionResult(res.data, opts.model || opts.default_model);
+        await loadCustomProviders();
+        if (!waSaveBtn?.disabled) window.__fwReloadModelCatalog?.();
+        renderIngestionResult(res.data, opts.model);
         setStatus(waStatus, "Model capability ingestion complete.", "is-ok");
         toast("Model capability ingestion complete");
       } else if (res.status === 404 || res.status === 405 || res.status === 501) {
@@ -77143,10 +77141,10 @@ function openServerOrigin(raw) {
       const title = document.createElement("div");
       title.className = "fw-wa-prov-title";
       const nameSpan = document.createElement("span");
-      nameSpan.textContent = String(p.name || p.id || "Custom Provider");
+      nameSpan.textContent = String(p.display_name || p.id || "Custom Provider");
       const presetTag = document.createElement("span");
       presetTag.className = "tag mono";
-      presetTag.textContent = String(p.preset || "custom");
+      presetTag.textContent = String(p.kind || "custom");
       title.append(nameSpan, presetTag);
       if (p.default_model) {
         const modTag = document.createElement("span");
@@ -77168,15 +77166,24 @@ function openServerOrigin(raw) {
       ingestBtn.type = "button";
       ingestBtn.className = "mini-btn";
       ingestBtn.textContent = "Ingest";
-      ingestBtn.addEventListener("click", () => runModelIngestion({
-        provider_id: p.id || p.name,
-        preset: p.preset,
-        base_url: p.base_url || "",
-        cli_command: p.cli_command || "",
-        api_key_env: p.api_key_env || "",
-        model: p.default_model || ""
-      }));
-      acts.appendChild(ingestBtn);
+      ingestBtn.addEventListener("click", () => runModelIngestion({provider_id: p.id, model: p.default_model}));
+      const edit = document.createElement("button");
+      edit.type = "button";
+      edit.className = "mini-btn";
+      edit.textContent = "Edit";
+      edit.onclick = () => {
+        waForm.hidden = false;
+        waToggleBtn.setAttribute("aria-expanded", "true");
+        waName.value = p.display_name;
+        waId.value = p.id;
+        waPreset.value = window.FWModelPanel.presetFor(p.kind);
+        waEndpoint.value = p.base_url || "";
+        waApiKeyEnv.value = p.api_key_env || "";
+        waModel.value = p.default_model || "";
+        syncPresetPlaceholders();
+        waName.focus();
+      };
+      acts.append(edit, ingestBtn);
 
       if (p.id) {
         const delBtn = document.createElement("button");
@@ -77241,21 +77248,11 @@ function openServerOrigin(raw) {
           body: JSON.stringify(built.payload)
         });
         if (res.ok) {
-          setStatus(waStatus, "Saved provider \"" + built.payload.name + "\" via /v1/providers/custom.", "is-ok");
-          toast("Saved provider: " + built.payload.name);
-          if (res.data && (res.data.ingestion || res.data.capabilities_probe)) {
-            renderIngestionResult(res.data, built.payload.default_model);
-          } else if (built.payload.run_ingestion) {
-            await runModelIngestion({
-              provider_id: built.payload.id,
-              preset: built.payload.preset,
-              base_url: built.payload.base_url,
-              cli_command: built.payload.cli_command,
-              api_key_env: built.payload.api_key_env,
-              model: built.payload.default_model
-            });
-          }
+          setStatus(waStatus, "Saved provider \"" + built.payload.display_name + "\" via /v1/providers/custom.", "is-ok");
+          toast("Saved provider: " + built.payload.display_name);
           await loadCustomProviders();
+          if (waRunIngest?.checked) await runModelIngestion({provider_id: built.payload.id, model: built.payload.default_model});
+          window.__fwReloadModelCatalog?.();
         } else if (res.status === 404 || res.status === 405 || res.status === 501) {
           setStatus(waStatus, "Daemon not yet upgraded to Wave A (POST /v1/providers/custom → HTTP " + res.status + "). Zero secrets written to localStorage.", "is-warn");
         } else {
@@ -77275,14 +77272,7 @@ function openServerOrigin(raw) {
         setStatus(waStatus, built.error, "is-err");
         return;
       }
-      runModelIngestion({
-        provider_id: built.payload.id,
-        preset: built.payload.preset,
-        base_url: built.payload.base_url,
-        cli_command: built.payload.cli_command,
-        api_key_env: built.payload.api_key_env,
-        model: built.payload.default_model
-      });
+      runModelIngestion({provider_id: built.payload.id, model: built.payload.default_model});
     });
   }
 

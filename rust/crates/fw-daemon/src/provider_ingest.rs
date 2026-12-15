@@ -26,6 +26,7 @@ use std::time::Duration;
 mod discovery;
 mod ingest;
 mod routes;
+pub(crate) mod runtime;
 mod store;
 mod transport;
 mod types;
