@@ -172,4 +172,45 @@ describe("review fixes: stale live source, local-only routing, mobile nav column
     expect(declarations.length).toBeGreaterThanOrEqual(2);
     for (const line of declarations) expect(line).toMatch(new RegExp(`repeat\\(${tabs},`));
   });
+
+  it("shows an unavailable state instead of zero counts when the work queue feed fails or is loading", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValueOnce(new Error("daemon offline"));
+    try {
+      render(<PanelWorkbench sourceKind="live" live initialPanelId="queue-bookmarks" />);
+      const stage = await readyStage();
+      await waitFor(() => expect(within(stage).getByTestId("live-feed-error")).toBeTruthy());
+      expect(within(stage).getByTestId("queue-feed-unavailable")).toBeTruthy();
+      expect(stage.textContent).not.toContain("Queue (0)");
+      expect(stage.querySelector("[data-summary-status]")).toBeNull();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("displays daemon effective values in ContextWindowPanel and marks apply read-only", async () => {
+    const payload = {
+      schema_version: 1,
+      context_policy: {
+        auto_compact_enabled: true,
+        auto_compact_threshold_pct: 68,
+        auto_clear_enabled: false,
+        auto_clear_trigger: "manual_only",
+        context_window_k_tokens: 512,
+      },
+    };
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(JSON.stringify(payload), { status: 200, headers: { "Content-Type": "application/json" } }),
+    );
+    try {
+      render(<PanelWorkbench sourceKind="live" live initialPanelId="context-window" />);
+      const stage = await readyStage();
+      await waitFor(() => expect(within(stage).getByTestId("context-window-summary").textContent).toContain("512K window"));
+      expect(stage.textContent).toContain("Host confirmed · Read-only");
+      const applyBtn = within(stage).getByTestId("context-window-apply-btn") as HTMLButtonElement;
+      expect(applyBtn.disabled).toBe(true);
+      expect(applyBtn.textContent).toMatch(/unavailable.*read-only/i);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });

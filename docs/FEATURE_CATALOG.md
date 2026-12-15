@@ -25,7 +25,7 @@ Route families follow the architecture map. Each namespace groups single-segment
 
 These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. API families need dispatch and a client request for every literal or prefix. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Built includes external hooks and opt-in features. Legacy includes duplicate controls and aliases that may still serve callers.
 
-Found client requests for **103 of 234** cataloged routes and reachable mounts for **31 of 31** desktop panels before applying behavioral overrides. Static checks determine **170** entries. Manifest overrides determine **103** entries.
+Found client requests for **103 of 234** cataloged routes and reachable mounts for **31 of 31** desktop panels before applying behavioral overrides. Static checks determine **167** entries. Manifest overrides determine **106** entries.
 
 | Surface | Live & Wired | Built / Unwired | Partially Wired / Drifted | Dead / Legacy | Total |
 | --- | --- | --- | --- | --- | --- |
@@ -35,11 +35,11 @@ Found client requests for **103 of 234** cataloged routes and reachable mounts f
 | Web tabs | 3 | 0 | 2 | 0 | 5 |
 | Settings groups | 39 | 0 | 12 | 2 | 53 |
 | Desktop views | 5 | 1 | 2 | 0 | 8 |
-| Desktop panels | 9 | 0 | 22 | 0 | 31 |
+| Desktop panels | 6 | 0 | 25 | 0 | 31 |
 | Hook modes | 0 | 12 | 0 | 0 | 12 |
 | Curated loops | 0 | 13 | 3 | 0 | 16 |
 | Mobile shells and screens | 4 | 1 | 1 | 0 | 6 |
-| **Total** | 107 | 83 | 62 | 21 | 273 |
+| **Total** | 104 | 83 | 65 | 21 | 273 |
 
 <details><summary>Per-surface status matrix (API families omit the leading slash)</summary>
 
@@ -62,8 +62,8 @@ Found client requests for **103 of 234** cataloged routes and reachable mounts f
 | Desktop views | Live & Wired | `Flowchart`, `Orbit`, `Overview`, `Panels`, `Timeline` |
 | Desktop views | Built / Unwired | `Schedules` |
 | Desktop views | Partially Wired / Drifted | `Fleet`, `Safety` |
-| Desktop panels | Live & Wired | `ContextWindowPanel`, `FleetGraphPanel`, `LicenseDiagnosticsPanel`, `ProviderConnectPanel`, `ProvidersPacingPanel`, `RagDirectoryPanel`, `RagVisualizerPanel`, `ScheduledTasksPanel`, `ThemeStudioPanel` |
-| Desktop panels | Partially Wired / Drifted | `AgentBrainPanel`, `ApprovalInboxPanel`, `ByokByoSubPanel`, `CommercialOpsPanel`, `ConnectorsPanel`, `HardwareResourceGatesPanel`, `LiveChatComposerPanel`, `OrbitConstellationPanel`, `PreToolSettingsPanel`, `ProPowerPanel`, `ProRoutingPanel`, `ProSafetyHooksPanel`, `ProjectVisualizerPanel`, `ProviderPacingAndInstallPanel`, `QueueBookmarksPanel`, `RefillHookPanel`, `RuleBuilderPanel`, `TeamCloudCollaborationPanel`, `TimelinePanel`, `UpdatesPanel`, `VisualizerPanel`, `XrealGlassesHudPanel` |
+| Desktop panels | Live & Wired | `FleetGraphPanel`, `LicenseDiagnosticsPanel`, `ProvidersPacingPanel`, `RagDirectoryPanel`, `ScheduledTasksPanel`, `ThemeStudioPanel` |
+| Desktop panels | Partially Wired / Drifted | `AgentBrainPanel`, `ApprovalInboxPanel`, `ByokByoSubPanel`, `CommercialOpsPanel`, `ConnectorsPanel`, `ContextWindowPanel`, `HardwareResourceGatesPanel`, `LiveChatComposerPanel`, `OrbitConstellationPanel`, `PreToolSettingsPanel`, `ProPowerPanel`, `ProRoutingPanel`, `ProSafetyHooksPanel`, `ProjectVisualizerPanel`, `ProviderConnectPanel`, `ProviderPacingAndInstallPanel`, `QueueBookmarksPanel`, `RagVisualizerPanel`, `RefillHookPanel`, `RuleBuilderPanel`, `TeamCloudCollaborationPanel`, `TimelinePanel`, `UpdatesPanel`, `VisualizerPanel`, `XrealGlassesHudPanel` |
 | Hook modes | Built / Unwired | `auto_refill`, `dispatch_gate_hook`, `guard_commands`, `guard_paths`, `guard_protected_branches`, `handoff_snapshot`, `lesson_prompt_inject`, `prompt_cache_guard`, `rag_inject`, `surgical_read_guard`, `usage_hook`, `usage_statusline` |
 | Curated loops | Built / Unwired | `competitor_parity`, `design_cohesiveness_auditor`, `docs_links_hygiene`, `model-capability-calibration`, `morning_review_digest`, `online_research`, `oss_competitor_harvest`, `oss_privacy_security`, `polymath_investigation`, `rag_quality`, `smart_glasses_perf`, `ui_design_guide`, `worktree_cleanup` |
 | Curated loops | Partially Wired / Drifted | `daemon_meter_health`, `disk_grants_guard`, `dispatch_queue_tick` |
@@ -121,7 +121,10 @@ The [classifier](../tools/feature_reality.py) checks client requests, command an
 | Desktop panels | `ApprovalInboxPanel` | [panelRegistry.tsx](../desktop/src/panelWorkbench/panelRegistry.tsx) · Reachable in the Panels view, but the daemon has no approval queue endpoint yet, so the inbox reports unavailable. |
 | Desktop panels | 17 entries | [panelRegistry.tsx](../desktop/src/panelWorkbench/panelRegistry.tsx) · Reachable in the Panels view as local drafts with no daemon feed or apply path yet. |
 | Desktop panels | `ProPowerPanel` | [panelRegistry.tsx](../desktop/src/panelWorkbench/panelRegistry.tsx) · Reachable in the Panels view, but its telemetry and rollback snapshot are labelled sample values until a host feed exists. |
+| Desktop panels | `ContextWindowPanel` | [panelRegistry.tsx](../desktop/src/panelWorkbench/panelRegistry.tsx) · Reads the daemon's /v1/context-policy effective values, but saving or applying edits back to the daemon is not wired yet (read-only). |
+| Desktop panels | `ProviderConnectPanel` | [panelRegistry.tsx](../desktop/src/panelWorkbench/panelRegistry.tsx) · Reads /v1/providers/auth connection status, but in-app sign-in, Codex API key setup, and local provider probes are not wired in the workbench. |
 | Desktop panels | `QueueBookmarksPanel` | [panelRegistry.tsx](../desktop/src/panelWorkbench/panelRegistry.tsx) · The queue reads the daemon backlog, but no bookmark endpoint exists yet. |
+| Desktop panels | `RagVisualizerPanel` | [panelRegistry.tsx](../desktop/src/panelWorkbench/panelRegistry.tsx) · Reads index size and backend from /v1/rag/contents, but query latency, hit rate, and recent retrieval traces are not reported by the daemon. |
 
 ## Core Platform & Control Plane
 

@@ -88,12 +88,14 @@ const AUTH_IDS: readonly ConnectProviderId[] = ["claude", "codex", "codex_api", 
 export interface ProviderAuthFeed { observations: ConnectProviderObservations; checkedAtMs: number }
 
 export function mapProviderAuth(reply: unknown, checkedAtMs: number): ProviderAuthFeed {
-  const providers = object(object(reply).providers);
+  const root = object(reply);
+  const providers = object(root.providers);
   if (!Object.keys(providers).length) throw new Error("Invalid provider auth reply");
   const checkedAt = new Date(checkedAtMs).toISOString();
   const observations: ConnectProviderObservations = {};
   for (const id of AUTH_IDS) {
-    const status = AUTH_STATUS[String(object(providers[id]).status)];
+    const entry = providers[id] ?? (id === "gemini" ? root.gemini : undefined);
+    const status = AUTH_STATUS[String(object(entry).status)];
     if (status) observations[id] = { status, checkedAt };
   }
   return { observations, checkedAtMs };
@@ -131,11 +133,11 @@ export const loadContextPolicy = async () => mapContextPolicy(await apiJson("GET
 
 // ---- Work queue (/v1/backlog) ----
 
-function queueStatus(status: unknown): QueueItemStatus {
-  if (status === "todo" || status === "in_progress" || status === "blocked") return status;
+function queueStatus(status: unknown): QueueItemStatus | null {
+  if (status === "todo" || status === "in_progress" || status === "blocked" || status === "done") return status;
   if (status === "in_review") return "needs_review";
   if (status === "orphan_no_pr" || status === "pr_closed_unmerged" || status === "worktree_missing") return "blocked";
-  return "done";
+  return null;
 }
 
 export function mapBacklog(reply: unknown): QueueItemView[] {
@@ -146,12 +148,13 @@ export function mapBacklog(reply: unknown): QueueItemView[] {
     const id = item.id === undefined || item.id === null ? null : String(item.id);
     const title = text(item.title);
     const priority = /^P[0-3]$/.test(String(item.priority)) ? String(item.priority).toLowerCase() as TechnicalPriorityCode : null;
-    if (!id || !title || !priority) return [];
+    const status = queueStatus(item.status);
+    if (!id || !title || !priority || !status) return [];
     const updated = Date.parse(String(item.updated_at));
     return [{
       id, title, priority,
       track: text(item.repo) ?? "unassigned",
-      status: queueStatus(item.status),
+      status,
       prNumber: count(item.pr_number),
       updatedAtEpochS: Number.isFinite(updated) ? Math.floor(updated / 1000) : null,
     }];

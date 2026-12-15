@@ -708,11 +708,41 @@
       "surface": "Desktop panels",
       "status": "Partially Wired / Drifted",
       "items": [
+        "ContextWindowPanel"
+      ],
+      "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
+      "source_token": "Applying edits to the daemon is not wired yet (read-only; edits stay a local draft).",
+      "note": "Reads the daemon's /v1/context-policy effective values, but saving or applying edits back to the daemon is not wired yet (read-only)."
+    },
+    {
+      "surface": "Desktop panels",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "ProviderConnectPanel"
+      ],
+      "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
+      "source_token": "Connection status is read from the daemon provider auth check. Sign-in still runs in each provider CLI.",
+      "note": "Reads /v1/providers/auth connection status, but in-app sign-in, Codex API key setup, and local provider probes are not wired in the workbench."
+    },
+    {
+      "surface": "Desktop panels",
+      "status": "Partially Wired / Drifted",
+      "items": [
         "QueueBookmarksPanel"
       ],
       "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
       "source_token": "No bookmark feed exists yet, so bookmarks stay empty.",
       "note": "The queue reads the daemon backlog, but no bookmark endpoint exists yet."
+    },
+    {
+      "surface": "Desktop panels",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "RagVisualizerPanel"
+      ],
+      "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
+      "source_token": "Query latency and hit rate are not reported, so they read Unknown.",
+      "note": "Reads index size and backend from /v1/rag/contents, but query latency, hit rate, and recent retrieval traces are not reported by the daemon."
     }
   ]
 }

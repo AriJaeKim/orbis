@@ -45,6 +45,42 @@ describe("loop catalog", () => {
     expect(await screen.findByText("Loops could not be read from the daemon.")).toBeTruthy();
     expect(screen.queryByRole("checkbox")).toBeNull();
   });
+
+  it("disables Refresh while loading and ignores a slow refresh that resolves after a newer update", async () => {
+    const loop = parseLoopCatalog({ loops: [rawLoop] }).loops[0];
+    const enabled: LoopEntry = { ...loop, enabled: true, effectiveActive: true, inactiveReason: null };
+    let resolveSlowRefresh!: (value: { loops: LoopEntry[]; scheduler: null }) => void;
+    const slowRefresh = new Promise<{ loops: LoopEntry[]; scheduler: null }>((resolve) => {
+      resolveSlowRefresh = resolve;
+    });
+    const list = vi.fn()
+      .mockResolvedValueOnce({ loops: [loop], scheduler: null })
+      .mockReturnValueOnce(slowRefresh);
+    const update = vi.fn().mockResolvedValue(enabled);
+    const client: LoopsClient = { list, update };
+
+    render(<ImprovementLoops client={client} />);
+    const checkbox = await screen.findByRole("checkbox", { name: "Enabled" }) as HTMLInputElement;
+    const refreshBtn = screen.getByRole("button", { name: "Refresh" }) as HTMLButtonElement;
+    expect(refreshBtn.disabled).toBe(false);
+
+    // Start a slow refresh; Refresh must be disabled while it is in flight.
+    fireEvent.click(refreshBtn);
+    expect(refreshBtn.disabled).toBe(true);
+
+    // Perform an update while the slow refresh is still pending.
+    fireEvent.click(checkbox);
+    await waitFor(() => expect(update).toHaveBeenCalledWith("nightly-review", { enabled: true }));
+    expect(await screen.findByText("Nightly review updated.")).toBeTruthy();
+    expect(screen.getByText("Active")).toBeTruthy();
+
+    // Now resolve the stale slow refresh with old disabled state; it must NOT overwrite the newer update.
+    resolveSlowRefresh({ loops: [loop], scheduler: null });
+    await Promise.resolve();
+    await waitFor(() => expect(screen.getByText("Active")).toBeTruthy());
+    expect((screen.getByRole("checkbox", { name: "Enabled" }) as HTMLInputElement).checked).toBe(true);
+    expect(refreshBtn.disabled).toBe(false);
+  });
 });
 
 describe("schedule route, provider and model", () => {

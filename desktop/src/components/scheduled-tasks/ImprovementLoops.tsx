@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { loopsClient as defaultClient, type LoopCatalog, type LoopChange, type LoopEntry, type LoopsClient } from "./loopsClient";
 
 /// The daemon's 24/7 loops, shown under the Schedules view. Every row and the scheduler line come from
@@ -51,32 +51,48 @@ function LoopRow({ loop, busy, onChange }: { loop: LoopEntry; busy: boolean; onC
 export function ImprovementLoops({ client = defaultClient }: ImprovementLoopsProps) {
   const [catalog, setCatalog] = useState<LoopCatalog | null>(null);
   const [failed, setFailed] = useState(false);
+  const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+  const requestSeq = useRef(0);
 
   const load = useCallback(async () => {
+    const seq = ++requestSeq.current;
+    setLoading(true);
     setFailed(false);
     try {
-      setCatalog(await client.list());
+      const next = await client.list();
+      if (seq !== requestSeq.current) return;
+      setCatalog(next);
     } catch {
+      if (seq !== requestSeq.current) return;
       setCatalog(null);
       setFailed(true);
+    } finally {
+      if (seq === requestSeq.current) setLoading(false);
     }
   }, [client]);
   // eslint-disable-next-line no-restricted-syntax -- external sync: read the loop catalog from the daemon on mount.
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    void load();
+    return () => { requestSeq.current += 1; };
+  }, [load]);
 
   async function update(id: string, change: LoopChange) {
+    const seq = ++requestSeq.current;
     setBusy(id);
+    setLoading(false);
     setMessage(null);
     try {
       const loop = await client.update(id, change);
+      if (seq !== requestSeq.current) return;
       setCatalog((current) => current && { ...current, loops: current.loops.map((l) => (l.id === id ? loop : l)) });
       setMessage(`${loop.name} updated.`);
     } catch {
+      if (seq !== requestSeq.current) return;
       setMessage("The daemon did not confirm the loop change. Nothing was changed here.");
     } finally {
-      setBusy(null);
+      if (seq === requestSeq.current) setBusy(null);
     }
   }
 
@@ -84,7 +100,7 @@ export function ImprovementLoops({ client = defaultClient }: ImprovementLoopsPro
     <section className="scheduled-tasks" aria-labelledby="loops-heading" data-testid="improvement-loops">
       <div className="scheduled-tasks__heading">
         <h2 id="loops-heading">24/7 loops</h2>
-        <button type="button" onClick={() => void load()} disabled={busy !== null}>Refresh</button>
+        <button type="button" onClick={() => void load()} disabled={loading || busy !== null}>Refresh</button>
       </div>
       {failed && <p className="scheduled-tasks__notice" role="alert">Loops could not be read from the daemon.</p>}
       {!failed && !catalog && <p className="muted" role="status">Loading loops…</p>}

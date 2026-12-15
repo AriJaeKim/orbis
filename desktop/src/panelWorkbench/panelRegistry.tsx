@@ -53,9 +53,11 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
     () => import("../components/operator-controls/ContextWindowPanel")
       .then(({ ContextWindowPanel }) => ({
         default: () => <LiveFeed source="Context policy" load={loadContextPolicy}
-          render={(config) => <ContextWindowPanel effectiveConfig={config ?? undefined} />} />,
+          render={(config) => (config === null
+            ? <ContextWindowPanel readOnly />
+            : <ContextWindowPanel key={JSON.stringify(config)} initialConfig={config} effectiveConfig={config} storage={null} readOnly />)} />,
       })),
-    "Effective settings are read from the daemon context policy. Edits stay a local draft until they match it."),
+    "Effective settings are read from the daemon context policy. Applying edits to the daemon is not wired yet (read-only; edits stay a local draft)."),
   def("hardware-gates", "Hardware gates", "operator", "RAM, disk and Tailscale host gates for automated work.",
     () => import("../components/operator-controls/HardwareResourceGatesPanel")
       .then(({ HardwareResourceGatesPanel }) => ({ default: () => <HardwareResourceGatesPanel /> })), DRAFT_ONLY),
@@ -96,7 +98,9 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
     () => import("../QueueBookmarksPanel")
       .then(({ QueueBookmarksPanel }) => ({
         default: () => <LiveFeed source="Work queue" load={loadBacklog}
-          render={(items) => <QueueBookmarksPanel queueItems={items ?? NO_ITEMS} bookmarks={NO_ITEMS} />} />,
+          render={(items) => (items === null
+            ? <p className="muted" role="status" data-testid="queue-feed-unavailable">Work queue unavailable until the daemon backlog responds.</p>
+            : <QueueBookmarksPanel queueItems={items} bookmarks={NO_ITEMS} />)} />,
       })),
     "The queue is read from the daemon backlog. No bookmark feed exists yet, so bookmarks stay empty."),
   def("connectors", "Connectors", "agents", "Outbound connector configuration with secret-free apply.",
