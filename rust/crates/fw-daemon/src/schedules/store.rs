@@ -1,8 +1,8 @@
 //! Schedule persistence, atomic mutations and record management.
 
 use super::validation::{
-    validate_core_id, validate_display_timezone, validate_optional_id, validate_prompt,
-    validate_requested_status,
+    apply_routing, explicit_target, validate_core_id, validate_display_timezone,
+    validate_optional_id, validate_prompt, validate_requested_status,
 };
 use super::*;
 #[cfg(test)]
@@ -100,8 +100,9 @@ impl ScheduleStore {
                     item.execution_mode = ExecutionMode::Direct;
                 }
                 let target = item.target_thread_id.as_deref().unwrap_or_default();
-                if (item.execution_mode != ExecutionMode::Direct && target.is_empty())
-                    || (item.legacy_target && crate::threads::validate_id(target).is_err())
+                if item.route == RunRoute::Thread
+                    && ((item.execution_mode != ExecutionMode::Direct && target.is_empty())
+                        || (item.legacy_target && crate::threads::validate_id(target).is_err()))
                 {
                     item.target_thread_id = Some(crate::threads::MAIN_CONSOLE_THREAD_ID.into());
                 }
@@ -223,9 +224,14 @@ impl ScheduleStore {
                 "max_iterations must be >= 1 when set".into(),
             ));
         }
-        let target_thread_id = Some(schedule_output::target(
-            req.target_thread_id.unwrap_or_default(),
-        )?);
+        let target_given = explicit_target(req.target_thread_id.as_deref());
+        let target_thread_id = if req.route == RunRoute::Thread {
+            Some(schedule_output::target(
+                req.target_thread_id.unwrap_or_default(),
+            )?)
+        } else {
+            None
+        };
         let provider = validate_optional_id(req.provider, "provider")?;
         let model = validate_optional_id(req.model, "model")?;
         let reasoning_effort = validate_reasoning_effort(req.reasoning_effort)?;
@@ -236,8 +242,10 @@ impl ScheduleStore {
                 return Err(ScheduleError::CapacityExceeded);
             }
             let id = generate_schedule_id(staged)?;
-            let record = ScheduleRecord {
+            let mut record = ScheduleRecord {
                 compute: req.compute,
+                route: req.route,
+                backlog_repo: None,
                 core_id: req.core_id,
                 id: id.clone(),
                 name,
@@ -264,6 +272,7 @@ impl ScheduleStore {
                 last_outcome: None,
                 run_history: Vec::new(),
             };
+            apply_routing(&mut record, None, req.backlog_repo, target_given)?;
             record.validate_delegate_provider()?;
             staged.insert(id, record.clone());
             Ok((true, record))
@@ -343,6 +352,8 @@ impl ScheduleStore {
         let UpdateScheduleRequest {
             compute,
             execution_mode,
+            route,
+            backlog_repo,
             target_thread_id,
             model,
             core_id,
@@ -359,8 +370,11 @@ impl ScheduleStore {
         let model = model
             .map(|raw| validate_optional_id(Some(raw), "model"))
             .transpose()?;
+        let target_given = explicit_target(target_thread_id.as_deref());
         let target = target_thread_id.map(schedule_output::target).transpose()?;
         if compute.is_none()
+            && route.is_none()
+            && backlog_repo.is_none()
             && core_id.is_none()
             && execution_mode.is_none()
             && target.is_none()
@@ -452,6 +466,7 @@ impl ScheduleStore {
             if record.category == ScheduleCategory::ModelCalibration {
                 record.execution_mode = ExecutionMode::Direct;
             }
+            apply_routing(record, route, backlog_repo, target_given)?;
             record.validate_delegate_provider()?;
             let resumed =
                 status == Some(ScheduleStatus::Active) && record.status == ScheduleStatus::Paused;

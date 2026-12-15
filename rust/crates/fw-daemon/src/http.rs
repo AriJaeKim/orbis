@@ -16299,6 +16299,8 @@ mod tests {
             .store()
             .create(
                 CreateScheduleRequest {
+                    route: Default::default(),
+                    backlog_repo: None,
                     core_id: None,
                     name: "nightly-check".into(),
                     prompt: "check fleet health".into(),

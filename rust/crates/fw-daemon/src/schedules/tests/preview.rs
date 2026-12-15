@@ -396,6 +396,8 @@ fn preview_saved_reports_halt_reason_when_cadence_would_pause_the_schedule() {
     let persisted = PersistedSchedules {
         version: SCHEDULES_FILE_VERSION,
         items: vec![ScheduleRecord {
+            route: Default::default(),
+            backlog_repo: None,
             core_id: None,
             id: "sched-00000000000000aa".into(),
             name: "corrupt-cron".into(),

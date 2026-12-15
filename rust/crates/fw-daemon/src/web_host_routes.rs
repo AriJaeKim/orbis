@@ -12788,6 +12788,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         let stub = Arc::new(StubPromptExecutor::new("done"));
         let dispatcher = PromptExecutorScheduleDispatcher::new(Arc::clone(&stub) as Arc<dyn PromptExecutor>);
         let run = DueScheduleRun {
+            routing: Default::default(),
             core_id: None,
             category: crate::schedules::ScheduleCategory::Custom,
             schedule_id: "sched-1".into(),
@@ -12941,6 +12942,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 .with_toggle_store(store.clone());
 
         let make_run = |provider: Option<&str>, model: Option<&str>| DueScheduleRun {
+            routing: Default::default(),
             core_id: None,
             category: crate::schedules::ScheduleCategory::Custom,
             schedule_id: "sched-1".into(),
@@ -14764,6 +14766,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
 
     fn schedule_run_for_fallback_test() -> crate::schedules::DueScheduleRun {
         crate::schedules::DueScheduleRun {
+            routing: Default::default(),
             core_id: None,
             category: crate::schedules::ScheduleCategory::Custom,
             schedule_id: "sched-fb".into(),
@@ -16774,6 +16777,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         };
 
         let due_run = DueScheduleRun {
+            routing: Default::default(),
             core_id: None,
             category: crate::schedules::ScheduleCategory::Custom,
             schedule_id: "sched-local-slot".into(),

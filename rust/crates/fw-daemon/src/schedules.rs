@@ -41,9 +41,9 @@ pub use quota::ScheduleQuotaWindows;
 pub use service::{ScheduleAccess, ScheduleService, SchedulerWorker};
 pub use store::ScheduleStore;
 pub use types::{
-    CompactScheduleRecord, CreateScheduleRequest, DueScheduleRun, ExecutionMode, ScheduleCadence,
-    ScheduleCategory, ScheduleError, ScheduleRecord, ScheduleStatus, UpdateScheduleRequest,
-    compact_prompt_preview,
+    CompactScheduleRecord, CreateScheduleRequest, DueScheduleRun, ExecutionMode, RunRoute,
+    ScheduleCadence, ScheduleCategory, ScheduleError, ScheduleRecord, ScheduleRouting,
+    ScheduleStatus, UpdateScheduleRequest, compact_prompt_preview,
 };
 pub use validation::validate_reasoning_effort;
 

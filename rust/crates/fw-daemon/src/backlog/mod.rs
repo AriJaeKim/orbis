@@ -1,10 +1,12 @@
 //! Local queue authority. Reconciliation accepts observations, never infers completion from absence.
 mod routes;
+mod scheduled_work;
 mod schema;
 mod snapshot;
 #[cfg(test)]
 mod tests;
 pub(crate) use routes::{respond, save_prompt};
+pub use scheduled_work::{Backlogged, enqueue_scheduled, schedule_source};
 pub use snapshot::{Document, backlog_documents};
 
 use chrono::{DateTime, Utc};
@@ -95,7 +97,7 @@ const MAX_RECEIPT_REFERENCE_BYTES: usize = 1024;
 const MAX_ACTIVE_BACKLOG_ITEMS: i64 = 10_000;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn normalize_repo(repo: &str) -> Result<String> {
+pub(crate) fn normalize_repo(repo: &str) -> Result<String> {
     if repo.len() > MAX_REPO_BYTES {
         return Err(Error::Invalid);
     }

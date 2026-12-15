@@ -21,9 +21,12 @@ mod persistence;
 mod preview;
 mod quota;
 mod resource_limits;
+mod routing;
 
 fn sample_req(cadence: ScheduleCadence) -> CreateScheduleRequest {
     CreateScheduleRequest {
+        route: Default::default(),
+        backlog_repo: None,
         core_id: None,
         name: "15-min FW tick".into(),
         prompt: "Drain CORE and refill freed slots.".into(),

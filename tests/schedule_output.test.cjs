@@ -10,7 +10,7 @@ function el(tag, className, textContent) {
   return { tag, className, textContent, dataset:{}, children:[], style:{}, classList:{toggle(){}},
     append(...items){ this.children.push(...items); }, appendChild(item){ this.append(item); },
     replaceChildren(...items){ this.children=items; }, get options(){ return this.children; },
-    addEventListener(name,fn){ this[name]=fn; }, setAttribute(){}, close(){} };
+    addEventListener(name,fn){ this[name]=fn; }, setAttribute(){}, close(){}, focus(){} };
 }
 const document = { createElement:el, body:el("body") };
 test("schedule detail renders complete replies and preserves collapse data and legacy fallback",async()=>{
@@ -91,8 +91,10 @@ test("console and delegate labels default to the main thread",()=>{
   const label=vm.runInNewContext(slice("function fwsOutputLabel(", "function openScheduleActionMenu(")+";fwsOutputLabel");
   assert.equal(label({execution_mode:"console"}),"main-console");
   assert.equal(label({execution_mode:"delegate",target_thread_id:""}),"Delegate \u00b7 main-console");
+  assert.equal(label({route:"work_thread",execution_mode:"console"}),"Dedicated Work Thread");
+  assert.equal(label({route:"backlog",backlog_repo:"owner/repo"}),"Backlog \u00b7 owner/repo");
 });
-test("native schedule editor sends console defaults and round-trips all modes",async()=>{
+test("native schedule editor defaults new schedules to a work thread and round-trips all modes",async()=>{
   const fields={}, calls=[];
   const ctx={document,el,$:()=>null,TextEncoder,clearTimeout(){},setTimeout(){},fwsBtn:()=>el("button"),
     fwsField:(label,input)=>fields[label]=input,fwsToast(){},fwsRefresh(){},fwsEnabled:s=>s.status==="active",
@@ -106,9 +108,26 @@ test("native schedule editor sends console defaults and round-trips all modes",a
   await submit();
   assert.equal(calls[0][0],"POST");
   assert.equal(calls[0][2].execution_mode,"console");
-  assert.equal(calls[0][2].target_thread_id,"main-console");
+  assert.equal(calls[0][2].route,"work_thread");
+  assert.equal("target_thread_id" in calls[0][2],false);
   assert.equal(calls[0][2].cadence.interval_secs,3600);
-  dialog.fwsLoad({...calls[0][2],id:"daily",execution_mode:"delegate",target_thread_id:"team"});
+  const route=fields.Route;
+  mode.value="direct";
+  await submit();
+  assert.equal(calls.length,1); // A work thread needs Console or Delegate.
+  route.value="backlog"; route.change();
+  await submit();
+  assert.equal(calls.length,1); // Backlog needs a repo.
+  fields["Backlog Repo"].value=" owner/repo ";
+  await submit();
+  assert.equal(calls[1][2].route,"backlog");
+  assert.equal(calls[1][2].backlog_repo,"owner/repo");
+  assert.equal("target_thread_id" in calls[1][2],false);
+  calls.length=1;
+  // Schedules saved before routes existed load as the legacy thread route.
+  const {route:_omit,...legacy}=calls[0][2];
+  dialog.fwsLoad({...legacy,id:"daily",execution_mode:"delegate",target_thread_id:"team"});
+  assert.equal(route.value,"thread");
   assert.equal(mode.value,"delegate");
   const provider=fields.Provider;
   const choices=()=>provider.options.filter(o=>!o.hidden && !o.disabled).map(o=>o.value);
@@ -125,6 +144,7 @@ test("native schedule editor sends console defaults and round-trips all modes",a
   assert.equal(calls[1][0],"PATCH");
   assert.equal(calls[1][1],"/daily");
   assert.equal(calls[1][2].execution_mode,"direct");
+  assert.equal(calls[1][2].route,"thread");
   assert.equal(calls[1][2].target_thread_id,"another");
 });
 

@@ -238,7 +238,8 @@ impl ScheduleService {
         let mut outputs = Vec::new();
         let mut outcomes = Vec::with_capacity(runs.len());
         for run in &runs {
-            let effective_mode = if run.core_id.is_some() {
+            let backlog = run.routing.route == crate::schedules::RunRoute::Backlog;
+            let effective_mode = if run.core_id.is_some() || backlog {
                 ExecutionMode::Direct
             } else {
                 run.execution_mode
@@ -292,6 +293,10 @@ impl ScheduleService {
                 }
             }
             let dispatched = catch_unwind(AssertUnwindSafe(|| {
+                if backlog {
+                    let dir = self.store.path.as_deref().and_then(Path::parent);
+                    return crate::backlog::enqueue_scheduled(dir, run);
+                }
                 if let Some(id) = run.core_id.as_deref() {
                     let mut task = run.clone();
                     task.execution_mode = ExecutionMode::Direct;
