@@ -2265,7 +2265,12 @@ mod tests {
 
     #[test]
     fn fleet_peers_get_round_trip_and_fail_closed_validation() {
-        const BODY: &[u8] = br#"{"schema_version":1,"ok":true,"share_tailscale_local_llms":true,"fleet_sharing":{"local_llms":true,"rag":true,"skills":true,"services":true,"schedules":true,"updates":true,"peers":{}},"nodes":[{"host":"alpha-node","hostname":"alpha-node","os":"linux","online":true,"tailscale_ips":["100.64.0.10"],"is_self":true,"local_llms":[]}],"peers":[{"host":"alpha-node","hostname":"alpha-node","os":"linux","online":true,"tailscale_ips":["100.64.0.10"],"is_self":true,"local_llms":[]}]}"#;
+        const BODY: &[u8] = concat!(
+            r#"{"schema_version":1,"ok":true,"share_tailscale_local_llms":true,"#,
+            r#""fleet_sharing":{"local_llms":true,"rag":true,"skills":true,"services":true,"schedules":true,"updates":true,"peers":{}},"#,
+            r#""nodes":[{"host":"alpha-node","hostname":"alpha-node","os":"linux","online":true,"tailscale_ips":["100.64.0.10"],"is_self":true,"local_llms":[]}],"#,
+            r#""peers":[{"host":"alpha-node","hostname":"alpha-node","os":"linux","online":true,"tailscale_ips":["100.64.0.10"],"is_self":true,"local_llms":[]}]}"#,
+        ).as_bytes();
         let (port_ok, heads_ok) = serve(1, |_| http("200 OK", BODY));
         let got = get_fleet_peers(&api(port_ok)).unwrap();
         let req = heads_ok.recv().unwrap();
