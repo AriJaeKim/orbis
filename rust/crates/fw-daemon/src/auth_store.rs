@@ -239,6 +239,22 @@ pub fn enabled(root: &Path) -> io::Result<bool> {
     storage::verify_dir_no_reparse(&directory(root))?;
     storage::regular_exists_no_follow(&directory(root).join(STORE))
 }
+
+/// Best-effort startup migration for Windows files previously created with
+/// `Owner Rights` (`OW`) under Session 0 so non-elevated processes of the same
+/// user account can read `auth.enc` and `auth.key`.
+pub(crate) fn repair_acl_if_present(root: &Path) {
+    let dir = directory(root);
+    if storage::verify_dir_no_reparse(&dir).is_err() {
+        return;
+    }
+    for name in [STORE, KEY] {
+        let path = dir.join(name);
+        if storage::regular_exists_no_follow(&path).unwrap_or(false) {
+            let _ = storage::repair_private_acl(&path);
+        }
+    }
+}
 /// Holds `auth.lock` and releases the OS lock explicitly, so a duplicated
 /// handle (for example one inherited by a child process) cannot keep it held.
 struct AuthLock(fs::File);

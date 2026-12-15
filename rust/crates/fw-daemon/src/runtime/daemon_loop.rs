@@ -104,6 +104,7 @@ where
             "native_harness.enabled requires daemon_http.enabled",
         ));
     }
+    crate::auth_store::repair_acl_if_present(dir);
     ensure_dir_no_reparse(dir)?;
     let stopped = dir.join("stopped.json");
     if regular_exists_no_follow(&stopped)? {

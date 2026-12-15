@@ -375,6 +375,12 @@ pub(crate) fn atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     replace_with(path, policy.permissions(), Some(&policy), |f| f.write_all(bytes))
 }
 
+/// Re-applies the user-only DACL to an existing private regular file on Windows.
+pub(crate) fn repair_private_acl(path: &Path) -> io::Result<()> {
+    verify_file_no_reparse(path)?;
+    private_file::OwnerOnly::new()?.repair_existing(path)
+}
+
 fn replace_with<T>(
     path: &Path,
     perms: Option<Permissions>,
