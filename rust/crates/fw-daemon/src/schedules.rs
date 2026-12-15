@@ -99,7 +99,12 @@ pub const BUILTIN_LOOP_SCHEDULE_PREFIX: &str = "loop:";
 /// Maximum built-in catalog loops dispatched in a single scheduler tick so loops
 /// cannot starve due user schedules.
 pub const MAX_BUILTIN_LOOPS_PER_TICK: usize = 2;
-const BUILTIN_LOOP_PROMPT_GUARDRAIL: &str = "Optionally propose follow-ups in a fenced ```orbis-actions JSON block with version 1 and an actions array of objects containing kind (backlog_todo), repo (owner/repo), title and optional notes. Report findings and proposed actions only; do not perform destructive deletes, force-pushes, or production deploys without explicit user approval.";
+const BUILTIN_LOOP_PROMPT_GUARDRAIL: &str = concat!(
+    "Optionally propose follow-ups in a fenced ```orbis-actions JSON block with version 1 ",
+    "and an actions array of objects containing kind (backlog_todo), repo (owner/repo), ",
+    "title and optional notes. Report findings and proposed actions only; do not perform ",
+    "destructive deletes, force-pushes, or production deploys without explicit user approval."
+);
 const LOOP_PROVIDER_AUTO: &str = "auto";
 const MAX_TIMEZONE_LEN: usize = 128;
 const SCHEDULES_FILE_VERSION: u32 = 1;
