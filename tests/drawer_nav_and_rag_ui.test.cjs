@@ -61,7 +61,11 @@ test("already on Chats does not re-switch, and silent background loads never hij
 });
 
 test("Vector collections become stacked mobile cards without horizontal clipping", () => {
-  const css = section("/* Vector collections: table on desktop", ".fw-wave-status.is-ok");
+  const waveCss = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/assets/styles/wave-abc-logo-a.css"), "utf8").replace(/\r\n/g, "\n");
+  const start = waveCss.indexOf("/* Vector collections: table on desktop");
+  const end = waveCss.indexOf(".fw-wave-status.is-ok", start);
+  assert.ok(start >= 0 && end > start, "vector collections CSS");
+  const css = waveCss.slice(start, end);
   assert.match(css, /@media \(max-width: 720px\)/);
   const mobile = css.slice(css.indexOf("@media"));
   assert.match(mobile, /\.fw-vc-table thead \{ display: none; \}/);

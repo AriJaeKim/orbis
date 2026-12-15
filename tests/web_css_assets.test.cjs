@@ -13,7 +13,7 @@ const embeddedAssetsRs = readFileSync(
 test("every linked web/assets/styles/*.css exists, respects 600-line cap, and is embedded in web_ui/embedded_assets.rs", () => {
   const links = [...html.matchAll(/<link\b[^>]*rel="stylesheet"[^>]*href="assets\/(styles\/[^"]+)"[^>]*>/g)]
     .map((m) => m[1]);
-  assert.ok(links.length >= 26, `expected >= 26 extracted CSS links, got ${links.length}`);
+  assert.ok(links.length >= 34, `expected >= 34 extracted CSS links, got ${links.length}`);
   const unique = new Set(links);
   assert.equal(unique.size, links.length, "duplicate extracted stylesheet links in web/index.html");
   for (const rel of links) {
@@ -26,5 +26,27 @@ test("every linked web/assets/styles/*.css exists, respects 600-line cap, and is
       embeddedAssetsRs.includes(`"${rel}"`),
       `${rel} must be registered in EMBEDDED_WEB_UI_ASSETS in web_ui/embedded_assets.rs for single-file installs`,
     );
+  }
+});
+
+test("BL-0015 wave 3 stylesheets (ui-polish-pass2 deferred: its removal makes the base diff exceed the file-size gate) are linked from web/index.html, non-empty, and keep their original ids", () => {
+  const expected = [
+    ["fwWaveABCLogoStyle", "wave-abc-logo-a.css"],
+    ["fwWaveABCLogoStyleB", "wave-abc-logo-b.css"],
+    ["fwOrchThinkingPipelineCss", "orch-thinking-pipeline-a.css"],
+    ["fwOrchThinkingPipelineCssB", "orch-thinking-pipeline-b.css"],
+    ["fwChatMainDesignSystemCss", "chat-main-design-system-a.css"],
+    ["fwChatMainDesignSystemCssB", "chat-main-design-system-b.css"],
+    ["fwThemeAndSurfaceParity20261211Css", "theme-surface-parity-20261211-a.css"],
+    ["fwThemeAndSurfaceParity20261211CssB", "theme-surface-parity-20261211-b.css"],
+  ];
+  for (const [id, file] of expected) {
+    assert.ok(
+      html.includes(`<link id="${id}" rel="stylesheet" href="assets/styles/${file}">`),
+      `${id} must link assets/styles/${file}`,
+    );
+    assert.ok(!html.includes(`<style id="${id}">`), `${id} must no longer be an inline <style>`);
+    const body = readFileSync(join(ROOT, "web", "assets", "styles", file), "utf8");
+    assert.ok(body.trim().length > 0, `${file} must be non-empty`);
   }
 });

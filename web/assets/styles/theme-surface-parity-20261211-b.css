@@ -1,0 +1,282 @@
+@layer ultra-overlays {
+  :root[data-fw-surface="ultra_clear"] body :is(
+    #sideToggle, #sideChat, #sidebar, #fwChatsSidebar, #fwRightDrawer,
+    .orch-t3-drawer, .orbis-flow__drawer, #settingsSheet, .fws-dialog, dialog[open]:not(#orchPageOverlay),
+    .fw-sheet, .customize-sheet, .fw-mode-picker-sheet, .fw-thread-actions-sheet,
+    .orch-delegate-sheet, #fwModelSheet .fw-ms-panel
+  ) {
+    background: var(--u-overlay) !important;
+    backdrop-filter: var(--u-surface-blur) !important;
+    -webkit-backdrop-filter: var(--u-surface-blur) !important;
+  }
+  :root[data-fw-surface="ultra_clear"] body #sideToggle {
+    border: 1px solid color-mix(in srgb, var(--ink) 40%, transparent) !important;
+  }
+}
+@layer appearance-dialogs {
+  .fw-mode-picker-sheet {
+    max-height: calc(100dvh - 32px);
+    overflow-y: auto;
+    box-sizing: border-box;
+  }
+  :is(.fw-mode-picker-backdrop, #settingsBackdrop) {
+    background: color-mix(in srgb, var(--bg) 56%, transparent) !important;
+  }
+  :is(.fw-mode-picker-sheet, #settingsSheet) {
+    background: var(--bg) !important;
+    color: var(--ink) !important;
+    border: 1px solid var(--line) !important;
+  }
+  .fw-mode-picker-sheet :is(.fw-mode-picker-title, .fw-mode-picker-opt-name, .fw-mode-picker-close) {
+    color: var(--ink) !important;
+  }
+  .fw-mode-picker-opt-desc {
+    color: color-mix(in srgb, var(--ink) 86%, var(--bg)) !important;
+  }
+  .fw-mode-picker-opt.is-active .fw-mode-picker-check {
+    background: var(--bg) !important;
+    border-color: var(--accent) !important;
+    color: var(--ink) !important;
+  }
+  :is(.fw-mode-picker-opt, #settingsSheet :is(.settings-page-tabs, .settings-page-tab,
+      .setting-group, .settings-card, textarea, input:not([type]), input:is([type=text],
+      [type=number], [type=password], [type=url], [type=search], [type=email]))) {
+    background: var(--bg-card, var(--bg)) !important;
+    color: var(--ink) !important;
+    border: 1px solid var(--line) !important;
+    :root:is([data-fw-surface="ultra_clear"], [data-fw-surface="transparent"]) & {
+      background: var(--u-card) !important;
+      border-color: var(--u-line) !important;
+      backdrop-filter: var(--u-surface-blur) !important;
+      -webkit-backdrop-filter: var(--u-surface-blur) !important;
+    }
+  }
+  :root:is([data-fw-surface="ultra_clear"], [data-fw-surface="transparent"]) {
+    & :is(.fw-mode-picker-backdrop, #settingsBackdrop, .fw-mode-picker-sheet, #settingsSheet, #settingsSheet select) {
+      backdrop-filter: var(--u-surface-blur) !important;
+      -webkit-backdrop-filter: var(--u-surface-blur) !important;
+    }
+    & :is(.fw-mode-picker-sheet, #settingsSheet) {
+      background: var(--u-surface) !important;
+      border-color: var(--u-line) !important;
+    }
+  }
+  :root body :is(.fw-mode-picker-opt, #settingsSheet .settings-page-tab):is(:hover, :focus-visible, .is-active) {
+    border-color: var(--accent) !important;
+    background: color-mix(in srgb, var(--accent) 16%, var(--u-card, var(--bg))) !important;
+  }
+}
+
+@layer menu-surfaces {
+  :root {
+    --menu-paper: #20232b;
+    --menu-text: #f5f7fb;
+    --menu-ring: #93c5fd;
+    --menu-selected: #28476d;
+    --menu-fill: var(--menu-paper);
+    --menu-field: var(--menu-paper);
+    --menu-blur: none;
+    --menu-shadow: 0 12px 32px rgb(0 0 0 / 32%);
+  }
+  :root[data-theme="light"] {
+    --menu-paper: #ffffff;
+    --menu-text: #172033;
+    --menu-ring: #185abc;
+    --menu-selected: #daeaff;
+    --menu-shadow: 0 12px 32px rgb(15 23 42 / 16%);
+  }
+  :root:is([data-fw-surface="transparent"], [data-fw-surface="ultra_clear"]) {
+    --menu-fill: color-mix(in srgb, var(--menu-paper) 94%, transparent);
+    --menu-field: color-mix(in srgb, var(--menu-paper) 76%, transparent);
+    --menu-blur: var(--u-surface-blur, blur(18px));
+  }
+  select {
+    color-scheme: dark !important;
+    color: var(--menu-text) !important;
+    background-color: var(--menu-field) !important;
+    border: 1px solid color-mix(in srgb, var(--menu-text) 26%, transparent) !important;
+    border-radius: 8px !important;
+    padding: 6px 8px;
+    max-width: 100%;
+    box-sizing: border-box;
+  }
+  :root[data-theme="light"] select { color-scheme: light !important; }
+  /* Background shorthands in glass themes erase the old SVG arrow. */
+  select.tool-select {
+    -webkit-appearance: auto !important;
+    appearance: auto !important;
+    background-image: none !important;
+    padding-inline-end: 4px !important;
+  }
+  :is(.mode-menu-item-sub, .mode-menu-head, .fw-mode-picker-opt-desc, .fw-menu-hint) {
+    color: color-mix(in srgb, var(--menu-text) 85%, var(--menu-paper)) !important;
+  }
+  .fw-proj-prio.is-high { border-color: #d97706 !important; }
+  .fw-proj-prio.is-urgent { border-color: var(--menu-ring) !important; box-shadow: inset 3px 0 var(--menu-ring); }
+  select:hover:not(:disabled) { border-color: var(--menu-ring) !important; }
+  /* OS-hosted lists cannot sample the page backdrop. */
+  select :is(option, optgroup) {
+    background: var(--menu-paper) !important;
+    color: var(--menu-text) !important;
+  }
+  select option:is(:checked, :hover) {
+    background: var(--menu-selected) !important;
+  }
+  :is(.fw-menu, .fws-menu, .mobile-menu, .mode-menu, .mode-switcher-menu,
+      .delegate-menu, .composer-target-menu, .new-advanced-menu, .fw4-dd-panel,
+      .fw-tip-popover, .fw-attach-popover, .dropdown, #orchToolsMenu, #composerToolsMenu,
+      [role=menu]:not(.fw-mode-picker-list), [role=listbox]:not(.fw-cmd-list),
+      .fw-ms-panel, .fw-mode-picker-sheet, .fw-thread-actions-sheet, .orch-delegate-sheet, .fw-cmd-modal) {
+    background: var(--menu-fill) !important;
+    color: var(--menu-text) !important;
+    border: 1px solid color-mix(in srgb, var(--menu-text) 20%, transparent) !important;
+    box-shadow: var(--menu-shadow) !important;
+    backdrop-filter: var(--menu-blur) !important;
+    -webkit-backdrop-filter: var(--menu-blur) !important;
+    border-radius: 12px;
+    padding: 6px;
+  }
+  :is(.fw4-dd, .fw4-card, .fw-routing-rule-card):has(.fw4-dd-panel:not([hidden])) {
+    position: relative;
+    overflow: visible !important;
+    z-index: 51;
+  }
+  :is(.fw-menu-item, .mode-menu-item, .fw-mode-picker-opt, .fw-attach-opt,
+      .fw-ms-row, .delegation-mode-btn, [role^=menuitem], [role=option], #composerToolsMenu button, #orchToolsMenu button) {
+    &:is(:hover, :focus-visible, .is-active, .is-selected, [aria-checked=true], [aria-selected=true], [aria-pressed=true]) {
+      background: var(--menu-selected) !important;
+      color: var(--menu-text) !important;
+    }
+    &:focus-visible { outline: 2px solid var(--menu-ring) !important; outline-offset: -2px; }
+  }
+  select:focus-visible { outline: 2px solid var(--menu-ring) !important; outline-offset: 2px; }
+}
+
+/* Important declarations in a named layer take precedence over the older
+   unlayered theme and layout overrides, including ID-specific drawer fills.
+   Keep the scrims outside the glass so live backgrounds remain visible. */
+@layer mobile-cards {
+  /* Disable backdrop blur on touch devices. Reuse measured heights after
+     first paint to stabilize the scroll range as rows leave the viewport. */
+  @media (pointer: coarse) {
+    :root { --fw-touch-filter: none; }
+    .fw-chats-thread-item { --estimated-row-height: 5rem; }
+    .fw-subs-card { --estimated-row-height: 12rem; }
+    .fw-proj-card { --estimated-row-height: 18rem; }
+    :root body :is(.fw-chats-thread-item, .fw-subs-card, .fw-proj-card) {
+      contain: layout style;
+      content-visibility: auto;
+      contain-intrinsic-block-size: auto var(--estimated-row-height);
+      -webkit-backdrop-filter: none !important;
+      backdrop-filter: none !important;
+    }
+  }
+}
+@layer ultra-clear {
+  :root[data-fw-surface="ultra_clear"] body :where(
+    .panel, .card, .fw-card, .fwm-card,
+    .fw-section-card, .fw-proj-card, .fw-proj-detail-card, .fw-proj-detail-top,
+    .fw-wave-card, .fw-ov-pin-card, .overview-prov-card, .prov-card,
+    .provider-card, .quota-card, .prov-block, .tok-kpi,
+    .kpi-box, .simple-status-card, .simple-rocker-card, .guidance-strip,
+    .setting-group, .settings-group, .settings-card, .fleet-delegate-strip,
+    .machine-swipe-card, .fw-loops-panel, .fw-panel, .fw-declutter-details,
+    .timeline-quota-details, details, .fw-gem-activity-card, .orch-pipeline-card,
+    .fw-subs-card, .orch-compose-card, #orchPage .orch-compose-card, #orchPage.is-docked-main .orch-compose-card,
+    #orchPage.is-docked-main .orch-entry, #orchPageDialog .orch-compose-card, #orchPageDialog .orch-page-head, #orchPageDialog .orch-msg,
+    #orchPageDialog .orch-floating-pill, #orchPageDialog .fw-working-bubble, .orch-floating-pill, .fw-chats-floating-pill,
+    #sideChat, .orch-side-chat-pill, .fw-ov-pill-bar, .fw-gemini-chip, .fw-p3-row,
+    .list-row, .switch-row, .fw-loop-card, .fw-loop-mini-row,
+    .fw-sched-card, .inbox-item, .inbox-card, .orch-sub-card,
+    .fw-ti-node, .theme-card, .ob-mode-card, .fw-rag-opt,
+    .companion-avatar-opt, .fw-sb-guide, #tab-constellation .orb-bezel, #tab-constellation .orb-stage-shell,
+    #tab-constellation .orb-stage-bar, #tab-constellation .orb-kpi-grid, #tab-constellation .orb-panel, #tab-constellation .orbit-prompter,
+    #tab-constellation .fw5-tile, #tab-constellation .orb-calm-summary-pill,
+    #tab-constellation .orb-hud-alert, #tab-constellation .orb-stage-hint, #tab-constellation .orb-cam-controls, #tab-constellation .orb-node-label,
+    .proj-card, .fw-p3-delegate-card, .fw-ms-card, .fw-pu-card,
+    .fw-subagents-card, .fw-chat-subagent-card, .orch-subagent-card, .orch-t3-card,
+    .fw-clarify-card, .fw-detached-card, .fw-routing-rule-card, .fw-rag-trace-card,
+    .fw-work-card, .fw4-card, .fw4-builder-card, .fw4-sched-card,
+    .fwx-adv-card, .fwx-chart-card, .fwx-prov-card, .fwx-rule-card,
+    .fws-card, .fwt-card, .kpi-card, .live-pool-card,
+    .timeline-card, .swimlane-card, .guidance-card, .companion-card,
+    .glossary-card, .skill-card, .step-card, .simple-card,
+    .tok-list-card, .prio-slider-card, .prio-svg-card, .prio-list-box,
+    .prio-metric-box, .tok-cost-box, .orbit-metric-box, .diff-box,
+    .log-box, .receipt-box, .fw-ov-trace-box, .fw-vp-rag-box,
+    .fw-vp-card, .fw-visual-card, #fwMainConsoleLiveFeed, #fwOrchOutputs,
+    .orch-feed-output, .orch-entry, .orch-msg, #promptComposer,
+    .composer-card, #composerChips:not(:empty), #orchAttachChips:not(:empty), .attach-chip,
+    .fw-sb-workers-pane, .fw-sb-workers-row, .fw-sb-workers-bar, .fw-sb-workers-filters,
+    .fw-chats-chip, .inbox-filter-btn, .pc-filter-chip, .orch-pipeline-stage,
+    .sub-tabs, .fwx-subtabs, .sub-tab, .subtab,
+    .filter-pill, .inbox-filter, .pc-filter, .fw-ms-filter,
+    .fw-ti-filter, textarea, select, input:not([type]),
+    input[type=text], input[type=search], input[type=url], input[type=email],
+    input[type=password], input[type=number],
+    #fwChatsSidebar, .fw-chats-sidebar, #fwRightDrawer, .inbox-drawer,
+    .settings-sheet, .fws-dialog, dialog[open], #fwThreadInspectorDialog,
+    #fwJsonInspectorDialog, #fwCustomConfigDialog, #fwLoopEditDialog, #fwProvUsageDialog,
+    #fwModelSheet .fw-ms-panel, .glossary-modal, .orb-guide-modal, .onboarding-modal,
+    .orch-t3-drawer, .orbis-flow__drawer, .fw-cmd-modal, .app-header,
+    .bottom-nav, #orchPage.is-docked-main .orch-topbar, .mode-switcher-menu, .orch-delegate-sheet,
+    .fw-attach-popover, #fwNavMorphGhost.fw-nav-morph-ghost, #fwOrbChatsBtn.fw-orb-chats-btn,
+    .fw-sheet, .customize-sheet, .fw-mode-picker-sheet, .fw-thread-actions-sheet,
+    .fw-secret-modal, .fw4-modal, .fw-menu, .fws-menu,
+    .mobile-menu, .mode-menu, .delegate-menu, .composer-target-menu,
+    .new-advanced-menu, .fw-tip-popover, .dropdown, [role=menu],
+    [role=listbox], #orchToolsMenu, #composerToolsMenu, #fwNavOrbToggle,
+    .bottom-nav.is-pill-open, .fw-nav-pill, .bottom-orb
+  ) {
+    background: var(--u-card) !important;
+    border: 1px solid var(--u-line) !important;
+    backdrop-filter: var(--u-surface-blur) !important;
+    -webkit-backdrop-filter: var(--u-surface-blur) !important;
+    color: var(--ink) !important;
+    --ink-3: var(--ink-2);
+  }
+
+  /* Keep layout-only ancestors clear so adjacent cards have independent edges. */
+  :root:is([data-fw-surface="transparent"], [data-fw-surface="ultra_clear"]) body :where(
+    .app-main, #tab-overview, .fw-chats-shell, #orchPageOverlay, #orchPage, #orchStream,
+    #tab-constellation, #tab-constellation :is(.orb-app, .orb-workspace, .orb-console,
+      .orb-stage-canvas-wrap canvas, .orb-flowchart-mount, .orbis-flow,
+      .fw-declutter-body, #orbDirectoryPanel)
+  ) {
+    background: transparent !important;
+  }
+
+  :root:is([data-fw-surface="transparent"], [data-fw-surface="ultra_clear"]) body :where(
+    #orchPage .orch-top, .orch-topbar, .fw-chats-header, .fw-chats-main,
+    #tab-constellation :is(
+      .orb-bezel, .orb-stage-shell, .orb-stage-header-bar, .orb-stage-canvas-wrap,
+      .orb-stage-footer, .orb-legend-badge, .orb-hud-tag, .orb-fallback-banner,
+      .orb-mode-bar, .orb-mode-btn, .orb-bar-btn, .orb-bar-select, .orb-cam-btn,
+      .orb-hw-btn, .orb-density-pill, .orb-scenario-pill, .orb-sim-group,
+      .orb-guide-btn, .orb-guide-item, .orb-guide-key, .orb-guide-tabs, .orb-guide-tab,
+      .orb-live-feed-stream, .orb-kpi-grid, #orbInspectorPanel, #fwOrbDirectoryDetails,
+      #fwOrbPrompterDetails, .orb-insp-grid, .orb-neighbor-chip, .orb-power-toggle,
+      .orb-shell-tabs, .orb-shell-tab, .orb-node-row, .orbit-prompter-input,
+      .orbit-prompter-receipt, .orbis-flow__stage, .orbis-flow__heading,
+      .orbis-flow__card, .orbis-flow__badge, .orbis-flow__drawer
+    )
+  ) {
+    background: var(--u-card) !important;
+    border: 1px solid var(--u-line) !important;
+    backdrop-filter: var(--u-surface-blur) !important;
+    -webkit-backdrop-filter: var(--u-surface-blur) !important;
+    color: var(--ink) !important;
+  }
+
+  :root:is([data-fw-surface="transparent"], [data-fw-surface="ultra_clear"])
+    #tab-constellation :is(.orb-mode-btn, .orb-shell-tab, .orb-node-row, .orb-guide-tab):is(.is-active, [aria-selected="true"]) {
+    border-color: var(--accent) !important;
+    background: color-mix(in srgb, var(--accent) 18%, var(--u-card)) !important;
+  }
+
+  :root[data-fw-surface="ultra_clear"] body :is(.sub-tab, .subtab, .filter-pill, .fw-chats-chip,
+    .inbox-filter-btn, .pc-filter-chip, .fw-ms-filter):is(.active, .is-active, [aria-selected=true], [aria-pressed=true]) {
+    background: var(--u-thumb) !important;
+    border-color: var(--ink-2) !important;
+  }
+}

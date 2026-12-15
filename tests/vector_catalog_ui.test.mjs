@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 
 const html = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
+const waveCss = readFileSync(new URL("../web/assets/styles/wave-abc-logo-a.css", import.meta.url), "utf8");
 const helpers = html.slice(html.indexOf("  const BYTES_PER_UNIT"), html.indexOf("  function bindVectorCatalog("));
 const { formatBytes, formatUpdated, vectorCatalogCells } = runInNewContext(
   helpers + "({ formatBytes, formatUpdated, vectorCatalogCells })");
@@ -33,7 +34,8 @@ test("updated time keeps AM/PM glued to the time so it cannot wrap alone", () =>
   assert.doesNotMatch(when.time, / (AM|PM)/);
   assert.match(when.time, /[\u00a0\u202f](AM|PM)$/);
   assert.ok(when.date.length > 0);
-  assert.match(html, /\.fw-vc-time \{ white-space: nowrap;/);
+  assert.match(html, /href="assets\/styles\/wave-abc-logo-a\.css"/);
+  assert.match(waveCss, /\.fw-vc-time \{ white-space: nowrap;/);
 });
 
 test("a name equal to its domain is marked so mobile cards print it once", () => {
@@ -44,7 +46,7 @@ test("a name equal to its domain is marked so mobile cards print it once", () =>
   const named = vectorCatalogCells({ name: "Design", domain: "docs", id: "adr", enabled: true }, true, "en-US");
   assert.equal(cell(named, "Domain").duplicate, false);
   assert.equal(cell(named, "Name").text, "Design (adr)");
-  assert.match(html, /td\.fw-vc-domain\.is-duplicate \{ display: none; \}/);
+  assert.match(waveCss, /td\.fw-vc-domain\.is-duplicate \{ display: none; \}/);
 });
 
 test("docs index stats show real chunk counts without inventing vectors", () => {
