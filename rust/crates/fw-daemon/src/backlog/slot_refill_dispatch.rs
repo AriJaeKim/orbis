@@ -1,0 +1,151 @@
+use super::*;
+use crate::runner::{ServiceError, SessionService, StartDelegateRequest};
+use crate::threads::NewThread;
+
+impl SessionService {
+    // The shared store includes local runs too. Keep the runner count as a
+    // floor for reservations and fail closed on incomplete observations.
+    pub(crate) fn refill_delegate_count(&self, item: Option<&str>) -> Option<usize> {
+        let local = self.active_delegate_count()?;
+        let key = item.map(|id| format!("refill-{id}"));
+        let mut active = 0;
+        let complete = self
+            .thread_store()
+            .lock()
+            .ok()?
+            .all_delegates(
+                || true,
+                |run| {
+                    if !run.state.is_terminal() {
+                        active += 1;
+                        if let Some(key) = &key
+                            && let Some(suffix) = run.id.strip_prefix(key)
+                            && (suffix.is_empty() || suffix.starts_with('-'))
+                        {
+                            return false;
+                        }
+                    }
+                    true
+                },
+            )
+            .ok()?;
+        complete.then_some(active.max(local))
+    }
+}
+
+impl Ledger {
+    pub(crate) fn refill(
+        &mut self,
+        id: &str,
+        cap: usize,
+        svc: &SessionService,
+        provider: &str,
+        model: &str,
+    ) -> Result<&'static str> {
+        let now = Utc::now();
+        let stamp = now.to_rfc3339();
+        let claim = self.write(|tx| {
+            // The primary runs ticks serially. Recheck runner capacity here because
+            // completed delegates may still have backlog work awaiting review.
+            if !svc.refill_delegate_count(Some(id)).is_some_and(|n| n < cap) {
+                return Ok(None);
+            }
+            let path: Option<String> = tx.query_row(
+                "SELECT worktree FROM backlog_items WHERE id=?", [id], |row| row.get(0)
+            )?;
+            if let Some(path) = path {
+                use crate::workspace_lease::workspace_key;
+                let key = workspace_key(Path::new(&path));
+                let mut active = tx.prepare(
+                    "SELECT worktree FROM backlog_items WHERE status='in_progress' AND worktree IS NOT NULL"
+                )?;
+                for row in active.query_map([], |r| r.get::<_, String>(0))? {
+                    let other = workspace_key(Path::new(&row?));
+                    if key.starts_with(&other) || other.starts_with(&key) {
+                        return Ok(None);
+                    }
+                }
+            }
+            let changed = tx.execute(
+                "UPDATE backlog_items AS q SET status='in_progress', updated_at=?
+                 WHERE id=? AND status='todo' AND terminal_receipt_json IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM backlog_items a
+                     WHERE a.status='in_progress' AND a.repo=q.repo COLLATE NOCASE)",
+                params![stamp, id],
+            )?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            let task = tx.query_row(
+                "SELECT repo,title,coalesce(notes,''),worktree,coalesce(branch,'')
+                 FROM backlog_items WHERE id=?",
+                [id],
+                |r| {
+                    let repo: String = r.get(0)?;
+                    let title: String = r.get(1)?;
+                    let notes: String = r.get(2)?;
+                    let branch: String = r.get(4)?;
+                    let prompt = format!("Work on backlog item {id} in repository {repo} (branch {branch}): {title}\n{notes}");
+                    Ok((prompt, r.get::<_, Option<String>>(3)?))
+                },
+            )?;
+            event(tx, id, &stamp, "auto_refill_claimed")?;
+            Ok(Some(task))
+        })?;
+        let Some((prompt, worktree)) = claim else {
+            return Ok("conflict");
+        };
+        let run_id = format!("refill-{id}-{}", now.timestamp_micros());
+        let result = svc
+            .create_thread(
+                NewThread {
+                    id: None,
+                    title: format!("Backlog {id}"),
+                    provider: provider.into(),
+                    model: model.into(),
+                    project_id: None,
+                },
+                now,
+            )
+            .and_then(|parent| {
+                svc.create_delegate(
+                    StartDelegateRequest {
+                        id: Some(run_id.clone()),
+                        parent_thread_id: parent.id,
+                        provider: provider.into(),
+                        model: model.into(),
+                        prompt,
+                        worktree,
+                        ..Default::default()
+                    },
+                    now,
+                )
+            });
+        if result.is_ok() {
+            return Ok("launched");
+        }
+        // A post-start store failure must never make a possibly running job retryable.
+        let uncertain = matches!(result, Err(ServiceError::Internal(_)))
+            || svc
+                .get_delegate(&run_id)
+                .is_ok_and(|run| !run.state.is_terminal());
+        let status = if uncertain {
+            "launch_uncertain"
+        } else if matches!(
+            result,
+            Err(ServiceError::RunnerUnconfigured | ServiceError::Unavailable(_))
+        ) {
+            "executor_unavailable"
+        } else {
+            "launch_failed"
+        };
+        self.write(|tx|{
+            let at=Utc::now().to_rfc3339();
+            if !uncertain {
+                tx.execute("UPDATE backlog_items SET status='todo',updated_at=? WHERE id=? AND status='in_progress' AND updated_at=?",params![at,id,stamp])?;
+            }
+            event(tx,id,&at,if uncertain {"auto_refill_uncertain"}else{"auto_refill_failed"})
+        })?;
+        Ok(status)
+    }
+}

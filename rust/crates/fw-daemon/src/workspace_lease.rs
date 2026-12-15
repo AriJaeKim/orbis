@@ -302,7 +302,7 @@ pub fn with_turn_start_reservation<R>(cwd: impl AsRef<Path>, f: impl FnOnce() ->
     GLOBAL_COORDINATOR.with_turn_start(cwd, f)
 }
 
-fn workspace_key(cwd: &Path) -> Vec<OsString> {
+pub(crate) fn workspace_key(cwd: &Path) -> Vec<OsString> {
     canonicalize_nearest_ancestor(cwd)
         .map(|canonical| workspace_path_components(&canonical))
         .unwrap_or_default()

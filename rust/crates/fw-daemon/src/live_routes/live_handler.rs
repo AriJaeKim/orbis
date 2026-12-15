@@ -343,6 +343,12 @@ pub(crate) fn respond_live(
     payload.insert("status".into(), snap.status.clone());
     payload.insert("providers".into(), providers_val);
     payload.insert("colab".into(), colab_pacing);
+    if let Some(dir) = effective_daemon_dir {
+        payload.insert(
+            "slot_refill".into(),
+            crate::slot_refill_publisher::live::summary(dir),
+        );
+    }
     payload.insert("toggles".into(), toggles_val);
     payload.insert(
         "pre_reset_burn".into(),

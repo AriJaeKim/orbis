@@ -38,12 +38,22 @@ pub fn advisory(skill_dir: &Path) -> Option<Value> {
 }
 
 fn advisory_at(skill_dir: &Path, now: u64) -> Option<Value> {
-    let mut config = read_json(skill_dir, &skill_dir.join(CONFIG_FILE))?;
-    let settings = config.as_object_mut()?.remove("slot_refill")?;
-    if settings.get("enabled")?.as_bool() != Some(true) {
+    let path = skill_dir.join(DAEMON_DIR).join("toggles.json");
+    let toggles = if path.try_exists().ok()? {
+        read_json(skill_dir, &path)?
+    } else {
+        Value::Null
+    };
+    let config = read_json(skill_dir, &skill_dir.join(CONFIG_FILE)).unwrap_or_default();
+    let mut policy = serde_json::from_value::<SlotRefillPolicy>(config["slot_refill"].clone())
+        .unwrap_or_default();
+    if let Some(ui) = toggles.pointer("/engine_settings/slot_refill") {
+        policy.enabled = ui["enabled"].as_bool()?;
+        policy.target_slots_per_pool = ui["min_active_streams"].as_u64()?.try_into().ok()?;
+    }
+    if !policy.enabled {
         return None;
     }
-    let policy = serde_json::from_value::<SlotRefillPolicy>(settings).ok()?;
     let observation = read_json(skill_dir, &skill_dir.join(DAEMON_DIR).join(STATE_FILE))?;
     let observation = serde_json::from_value::<Observation>(observation).ok()?;
     if now.checked_sub(observation.observed_at)? > MAX_AGE_SECS {

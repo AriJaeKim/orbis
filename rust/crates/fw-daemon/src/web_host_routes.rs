@@ -4617,6 +4617,10 @@ impl WebHostConfig {
         }
     }
 
+    pub(crate) fn active_prompt_count(&self) -> Option<usize> {
+        self.active_thread_prompts.lock().ok().map(|active| active.len())
+    }
+
     fn is_thread_prompt_active(&self, id: &str) -> bool {
         self.active_thread_prompts.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

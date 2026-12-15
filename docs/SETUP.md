@@ -223,9 +223,12 @@ has no host registration or invocation evidence.
   evidence of client registration.
 * Handoff snapshots, lesson and RAG injection have independent opt-ins.
   Usage advice, status lines and dispatch gates need their own client commands.
-  Auto-refill is advisory. With `slot_refill.enabled`, an external producer must
-  supply fresh timestamped snapshots and candidates in
-  `daemon/slot_refill_input.json`. Missing or stale input yields no advice.
+  Enabling Refill Hook in Engine lets the primary daemon start queued backlog
+  delegates up to Min Active Streams and the configured concurrency cap.
+  It counts web prompts and shared delegate runs. Missing web occupancy,
+  unknown RAM or RAM usage at or above 90% blocks automatic launches.
+  Engine settings take precedence over legacy `slot_refill` configuration.
+  Only advisory mode accepts a fresh `daemon/slot_refill_input.json` override.
 * Review profiles preview scope selection only. Saving a profile never starts
   reviewers or gates a run. Authenticated worktree review receipts are separate.
 
