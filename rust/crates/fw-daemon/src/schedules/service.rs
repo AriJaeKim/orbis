@@ -498,6 +498,7 @@ impl ScheduleService {
                         legacy_target: false,
                         execution_mode: ExecutionMode::Direct,
                         routing: ScheduleRouting { actions_mode: entry.actions_mode, ..Default::default() },
+                        use_schedule_provider: false,
                         target_thread_id: None,
                         provider,
                         model: None,

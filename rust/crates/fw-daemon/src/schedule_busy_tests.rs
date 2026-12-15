@@ -1,4 +1,56 @@
     #[test]
+    fn scheduled_console_can_pin_a_provider_and_keep_the_same_thread() {
+        struct RouteReply;
+        impl crate::web_host_routes::PromptExecutor for RouteReply {
+            fn execute(
+                &self,
+                request: &crate::web_host_routes::ResolvedPromptRequest,
+            ) -> Result<crate::web_host_routes::PromptExecutionOutput, crate::web_host_routes::PromptError> {
+                Ok(crate::web_host_routes::PromptExecutionOutput {
+                    reply: format!("{}/{}", request.provider, request.model.as_deref().unwrap_or("default")),
+                    provider: request.provider.clone(),
+                    model: request.model.clone().unwrap_or_default(),
+                    latency_ms: None,
+                })
+            }
+        }
+
+        let (dir, svc, _) = session_harness();
+        let svc = Arc::new(svc);
+        let executor = Arc::new(RouteReply);
+        let server = LoopbackServer::bind(0, Some(bearer())).unwrap();
+        let web = WebHostConfig::default().with_prompt_executor(executor.clone());
+        let dispatcher = PromptExecutorScheduleDispatcher::new(executor)
+            .with_cloud_fallback_snapshot(Arc::new(|| Some((json!({}), json!({})))));
+        server.attach_schedule_routes(&dispatcher.routes, svc.clone(), Some(web.clone()));
+        let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
+        let service = access.service().unwrap();
+        let mut input: Value = serde_json::from_slice(&hourly_schedule("pinned")).unwrap();
+        input["cadence"] = json!({"kind":"cron","expression":"17 * * * *"});
+        input["use_schedule_provider"] = json!(true);
+        input["provider"] = json!("codex");
+        input["model"] = json!("gpt-5.4");
+        let row = create_schedule(&access, input.to_string().as_bytes());
+        let id = row["id"].as_str().unwrap();
+        assert_eq!(patch(&access, id, json!({"provider": "auto"})).status, 400);
+        let due = service.store().get(id).unwrap().unwrap().next_run_at_ms.unwrap();
+        let guard = web.hold_schedule_test_prompt("main-console");
+        assert_eq!(service.tick(due).deferred_busy, 1);
+        assert!(svc.get_thread("main-console").unwrap().messages.is_empty());
+        drop(guard);
+        assert_eq!(service.tick(due + 1).succeeded, 1);
+        assert_eq!(service.tick(due + 2).succeeded, 0);
+        let thread = svc.get_thread("main-console").unwrap();
+        assert_ne!(thread.provider, "codex");
+        assert_eq!(thread.messages.len(), 2);
+        assert_eq!(thread.messages[1].content, "codex/gpt-5.4");
+        let reopened = ScheduleStore::open(dir.join(SCHEDULES_FILE_NAME)).unwrap();
+        let saved = reopened.get(id).unwrap().unwrap();
+        assert!(saved.use_schedule_provider);
+        assert_eq!(saved.run_count, 1);
+    }
+
+    #[test]
     fn schedule_busy_console_releases_claim_then_posts_once_with_private_executor() {
         let (dir, svc, _) = session_harness();
         let svc = Arc::new(svc);

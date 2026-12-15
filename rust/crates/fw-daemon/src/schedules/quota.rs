@@ -72,7 +72,7 @@ impl ScheduleQuotaWindows {
                 };
                 return self.reset_by_provider_ms.get(provider).copied();
             }
-            if record.execution_mode == ExecutionMode::Console {
+            if record.execution_mode == ExecutionMode::Console && !record.use_schedule_provider {
                 return None;
             }
         }

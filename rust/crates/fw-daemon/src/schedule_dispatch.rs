@@ -180,11 +180,23 @@ impl CompletionSink for Completions {
 
 fn failure(response: Response) -> String {
     let body = serde_json::from_slice::<Value>(&response.body).unwrap_or_default();
-    format!(
-        "schedule dispatch HTTP {}: {}",
-        response.status,
-        body["error"]["code"].as_str().unwrap_or("request failed")
-    )
+    let error = &body["error"];
+    let code = error["code"].as_str().unwrap_or("request failed");
+    let mut summary = format!("schedule dispatch HTTP {}: {code}", response.status);
+    if response.status == 502
+        && code == "prompt_backend_error"
+        && let Some(reason) = error["reason"].as_str()
+            .filter(|reason| crate::web_host_routes::is_backend_failure_reason(reason))
+    {
+        summary.push_str(&format!(" ({reason})"));
+        if reason == "cli_failed"
+            && let Some(detail) = error["detail"].as_str()
+                .filter(|detail| crate::web_host_routes::is_cli_failure_detail(detail))
+        {
+            summary.push_str(&format!(" ({detail})"));
+        }
+    }
+    summary
 }
 
 impl LoopbackServer {
@@ -340,6 +352,13 @@ impl ScheduleRoutes {
                         loopback,
                     }));
                     &configured
+                } else if run.use_schedule_provider {
+                    let provider = run.provider.as_deref()
+                        .and_then(crate::schedules::explicit_schedule_provider)
+                        .ok_or("schedule_provider_required")?;
+                    body["provider"] = json!(provider);
+                    body["model"] = json!(run.model);
+                    &self.web
                 } else {
                     &self.web
                 };
@@ -481,6 +500,23 @@ impl ScheduleRoutes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schedule_failure_keeps_only_allowlisted_backend_diagnostics() {
+        let response = |detail| json_response(502, &json!({"error": {
+            "code": "prompt_backend_error", "reason": "cli_failed", "detail": detail,
+            "message": "SENSITIVE_PROVIDER_STDERR"
+        }}));
+        assert_eq!(
+            failure(response("authentication")),
+            "schedule dispatch HTTP 502: prompt_backend_error (cli_failed) (authentication)"
+        );
+        assert_eq!(
+            failure(response("SENSITIVE_PROVIDER_STDERR")),
+            "schedule dispatch HTTP 502: prompt_backend_error (cli_failed)"
+        );
+    }
+
     #[test]
     fn schedule_delegate_routes_captured_reply_beyond_event_summary() {
         let subscriptions = Completions::default();

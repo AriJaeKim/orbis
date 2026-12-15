@@ -410,6 +410,7 @@ fn preview_saved_reports_halt_reason_when_cadence_would_pause_the_schedule() {
             category: ScheduleCategory::Custom,
             legacy_target: false,
             execution_mode: ExecutionMode::Direct,
+            use_schedule_provider: false,
             target_thread_id: None,
             provider: None,
             model: None,

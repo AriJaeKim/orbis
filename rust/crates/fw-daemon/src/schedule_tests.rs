@@ -33,6 +33,31 @@ mod schedule_routes {
     }
 
     #[test]
+    fn schedule_rejects_pinned_bonsai_qwen_on_create_and_partial_patch() {
+        let dir = crate::storage::tests::temp_root("bonsai-pin");
+        let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(RecordOnlyDispatcher));
+        let mut input: Value = serde_json::from_slice(&hourly_schedule("bonsai")).unwrap();
+        input["provider"] = json!("Bonsai");
+        input["model"] = json!("Qwen4-35b");
+        input["use_schedule_provider"] = json!(true);
+        let rejected = |r: Response| {
+            assert_eq!(r.status, 400, "{}", body(&r));
+            assert_eq!(body(&r)["error"]["code"], "cannot_pin_bonsai_to_qwen_model");
+        };
+        rejected(send_schedules(
+            &access,
+            &post(SCHEDULES_PATH, &schedule_auth(), input.to_string().as_bytes()),
+        ));
+        input["use_schedule_provider"] = json!(false);
+        let row = create_schedule(&access, input.to_string().as_bytes());
+        let id = row["id"].as_str().unwrap();
+        rejected(patch(&access, id, json!({"use_schedule_provider": true})));
+        let valid = patch(&access, id, json!({"use_schedule_provider": true, "model": "bonsai-27b"}));
+        assert_eq!(valid.status, 200);
+        rejected(patch(&access, id, json!({"model": "qwen4-35b"})));
+    }
+
+    #[test]
     fn schedule_legacy_persistence_defaults_and_explicit_modes() {
         let dir = crate::storage::tests::temp_root("legacy-mode");
         let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(RecordOnlyDispatcher));

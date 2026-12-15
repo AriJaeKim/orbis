@@ -3766,6 +3766,7 @@ fn respond_hook_timers(
 fn map_schedule_error(err: ScheduleError) -> Response {
     match err {
         ScheduleError::InvalidInput(_) => error(400, "invalid_schedule"),
+        ScheduleError::PinnedBonsaiQwen => error(400, "cannot_pin_bonsai_to_qwen_model"),
         ScheduleError::NotFound(_) => error(404, "not_found"),
         ScheduleError::CapacityExceeded => error(409, "schedule_limit_reached"),
         ScheduleError::Backlogged => error(429, "schedule_run_backlog_full"),
@@ -16325,7 +16326,9 @@ mod tests {
                     prompt: "check fleet health".into(),
                     cadence: crate::schedules::ScheduleCadence::Interval { interval_secs: 3600 },
                     category: None,
-                    execution_mode: crate::schedules::ExecutionMode::Direct, target_thread_id: None,
+                    execution_mode: crate::schedules::ExecutionMode::Direct,
+                    use_schedule_provider: false,
+                    target_thread_id: None,
                     provider: None,
                     model: None,
                     compute: None,
