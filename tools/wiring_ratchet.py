@@ -38,12 +38,28 @@ def check_base_debt(baseline):
 
     if not base:
         ref = f"refs/remotes/origin/{branch}"
-        if not os.environ.get("GITHUB_BASE_REF") and (
-            not (ROOT / ".git").exists()
-            or subprocess.run(["git", "show-ref", "--verify", "--quiet", ref], cwd=ROOT).returncode == 1
-        ):
+        has_ref = (
+            (ROOT / ".git").exists()
+            and subprocess.run(
+                ["git", "show-ref", "--verify", "--quiet", ref], cwd=ROOT
+            ).returncode == 0
+        )
+        if not has_ref:
+            if not os.environ.get("GITHUB_BASE_REF"):
+                return
+            digest = hashlib.sha256(json.dumps(baseline, sort_keys=True).encode()).hexdigest()
+            if digest != INITIAL_DEBT_SHA256:
+                raise ValueError(
+                    "Shallow CI checkout without WIRING_BASE_SHA or fetched base ref "
+                    f"({ref}) and unexpected wiring debt baseline"
+                )
             return
-        base = git("merge-base", "HEAD", ref)
+        try:
+            base = git("merge-base", "HEAD", ref)
+        except subprocess.CalledProcessError as exc:
+            raise ValueError(
+                f"Unable to compute merge-base against {ref}; set WIRING_BASE_SHA or fetch base ref"
+            ) from exc
 
     path = DEBT_BASELINE.relative_to(ROOT).as_posix()
     if not git("ls-tree", base, "--", path):

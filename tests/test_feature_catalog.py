@@ -70,6 +70,26 @@ class FeatureCatalogTests(unittest.TestCase):
             reality.check_wiring(matrix, baseline)
         reality.check_wiring(matrix, reality.wiring_debt(matrix))
 
+    def test_unsorted_or_duplicate_baseline_rejected(self):
+        matrix = {"CLI commands": {"a": reality.BUILT, "b": reality.BUILT}}
+        for bad in (["b", "a"], ["a", "a", "b"]):
+            baseline = {"CLI commands": {reality.BUILT: bad, reality.PARTIAL: [], reality.DEAD: []}}
+            with self.assertRaisesRegex(ValueError, "sorted and unique"):
+                reality.check_wiring(matrix, baseline)
+
+    def test_check_base_debt_shallow_and_initial_sha_guard(self):
+        from unittest import mock
+        baseline = json.loads(reality.DEBT_BASELINE.read_text(encoding="utf-8"))
+        tampered = {**baseline, "CLI commands": {**baseline["CLI commands"], reality.BUILT: ["fake"]}}
+        env = {"GITHUB_BASE_REF": "nonexistent-branch-for-test"}
+        with mock.patch.dict("os.environ", env, clear=False):
+            reality.check_base_debt(baseline)
+            with self.assertRaisesRegex(ValueError, "unexpected wiring debt baseline"):
+                reality.check_base_debt(tampered)
+        with mock.patch.dict("os.environ", {"WIRING_BASE_SHA": "HEAD"}, clear=False):
+            with self.assertRaisesRegex(ValueError, "Remove additions.*fake"):
+                reality.check_base_debt(tampered)
+
     def test_checked_in(self):
         result = generate("--check")
         self.assertEqual(result.returncode, 0, result.stderr)

@@ -1,14 +1,18 @@
 """Static wiring evidence for the feature catalog. No host state or network access."""
 from collections import Counter
-import hashlib
 import json
-import os
-import subprocess
 from pathlib import Path
 import re
 
 from tools import generate_architecture_map as atlas
 from tools.settings_bindings import has_binding, script_controls
+from tools.wiring_ratchet import (
+    DEBT_BASELINE,
+    check_base_debt,
+    check_shrink_only,
+    check_wiring,
+    wiring_debt,
+)
 
 ROOT, CRATES = atlas.ROOT, atlas.CRATES
 DAEMON = CRATES / "fw-daemon/src"
@@ -392,15 +396,6 @@ def classify(families, modules, commands, tabs, settings, views, panels):
     signals += (f" Static checks determine **{total - changed}** entries. "
                 f"Manifest overrides determine **{changed}** entries.")
     return matrix, rows, signals
-
-
-from tools.wiring_ratchet import (
-    DEBT_BASELINE,
-    check_base_debt,
-    check_shrink_only,
-    check_wiring,
-    wiring_debt,
-)
 
 
 def scorecard(matrix, gaps, signals):
