@@ -81,6 +81,7 @@ mod cores;
 mod custom_harnesses;
 mod packs;
 pub mod provider_ingest;
+pub mod rag_backend_select;
 mod rag_collections;
 mod rag_chunks_rank;
 mod rag_indexer;
