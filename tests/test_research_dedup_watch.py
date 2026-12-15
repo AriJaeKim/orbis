@@ -245,7 +245,7 @@ class WatchRecheckRuleTest(unittest.TestCase):
             "Read https://github.com/acme/mono/tree/main/google/ax.",
             "Vendored under third_party/google/ax/ in acme/mono.",
             "Mirror at https://gitlab.com/google/ax.",
-            "Clone git@gitlab.com:google/ax.git.",
+            "Clone git@forge.example.com:google/ax.git.",
             "See https://evil.example/github.com/google/ax.",
             "See https://notgithub.com/google/ax.",
             "See https://github.com.evil.example/google/ax.",
