@@ -36,8 +36,13 @@ macro_rules! store {
 // Also consumed by tests/test_store_registry.py against the daemon seam inventory.
 #[rustfmt::skip]
 pub const STORES: &[StoreSpec] = &[
+    store!("execution_journal", "execution-journal.json", CanonicalJson, "execution_journal", None),
+    store!("execution_lock", "execution-journal.lock", LockOrLog, "execution_journal", None),
+    store!("completion_lock", "completion-outbox.lock", LockOrLog, "wake_inbox::durable", None),
+    store!("completion_outbox", "completion-outbox.json", CanonicalJson, "wake_inbox::durable", None),
     store!("backlog", "backlog.sqlite3", CanonicalSqlite, "backlog", None),
     store!("toggles", "toggles.json", CanonicalJson, "toggles::store", None),
+    store!("schedule_submit", "schedule-submit.lock", LockOrLog, "schedules::store", None),
     store!("schedules", "schedules.json", CanonicalJson, "schedules::store", None),
     store!("approval_inbox", "approval_inbox.json", CanonicalJson, "approval_inbox", None),
     store!("balance_input", "balance_input.json", ProjectionReadOnly, "balance_input", None),

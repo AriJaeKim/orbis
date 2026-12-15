@@ -39,6 +39,9 @@ pub struct OutputChunk {
 pub trait CompletionSink: Send + Sync {
     fn emit(&self, event: CompletionEvent);
 
+    /// Persist child ownership before feeding it the prompt.
+    fn worker_started(&self, _id:&str, _pid:u32) -> std::io::Result<()> { Ok(()) }
+
     /// A captured result may exceed the persisted delegate summary. Standard
     /// wakeups and listeners continue to receive only the bounded event.
     fn emit_with_reply(&self, event: CompletionEvent, _reply: Option<&str>) {

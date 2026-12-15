@@ -102,20 +102,21 @@ pub(crate) enum BatchAdmissionError<E> {
     Persist(E),
 }
 
-#[derive(Debug)]
+#[derive(Debug,Clone,Serialize,Deserialize)]
 struct BatchMember {
     id: String,
     completion: Option<Value>,
 }
 
-#[derive(Debug)]
+#[derive(Debug,Clone,Serialize,Deserialize)]
 struct BatchGroup {
     size: usize,
     members: Vec<BatchMember>,
+    #[serde(skip)]
     deadline: Option<Instant>,
 }
 
-#[derive(Debug)]
+#[derive(Debug,Clone,Serialize,Deserialize)]
 struct RetainedEvent {
     event: InboxEvent,
     applied_to_prompt: bool,
@@ -219,8 +220,12 @@ impl InboxState {
 /// Thread-safe bounded wake inbox shared by the session service and the PR watcher.
 #[derive(Debug, Default)]
 pub struct WakeInbox {
+    disk: Option<durable::Disk>,
+    unavailable: bool,
     state: Mutex<InboxState>,
 }
+
+mod durable;
 
 impl WakeInbox {
     pub fn new() -> Self {
@@ -234,7 +239,11 @@ impl WakeInbox {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = state.sequence;
         state.flush_expired(Instant::now());
+        if before != state.sequence && let Err(e) = self.persist(&state) {
+            eprintln!("completion batch persistence failed: {e}");
+        }
         state
     }
 
@@ -323,10 +332,10 @@ impl WakeInbox {
         run_id: &str,
         payload: Value,
         emitted_at: String,
-    ) {
+    ) -> std::io::Result<()> {
         let mut state = self.ready_state();
         if state.completed_batch_runs.contains(run_id) {
-            return;
+            return self.persist(&state);
         }
         let Some((key, group, index)) = state.batches.iter_mut().find_map(|(key, group)| {
             if key.0 != thread_id {
@@ -340,17 +349,18 @@ impl WakeInbox {
         }) else {
             // Ungrouped children and children that finish after their group's
             // timeout both deliver immediately.
+            state.completed_batch_runs.insert(run_id.to_owned());
             state.push(
                 thread_id,
                 KIND_DELEGATE_COMPLETION,
                 payload,
                 emitted_at,
-                Vec::new(),
+                vec![run_id.to_owned()],
             );
-            return;
+            return self.persist(&state);
         };
         if group.members[index].completion.is_some() {
-            return;
+            return self.persist(&state);
         }
         group.members[index].completion = Some(payload);
         if group.members.len() == group.size
@@ -370,6 +380,7 @@ impl WakeInbox {
                 Instant::now() + Duration::from_secs(BATCH_WAIT_TIMEOUT_SECS)
             });
         }
+        self.persist(&state)
     }
 
     /// Return up to `limit` events with `sequence > since`, optionally for one thread.
@@ -411,6 +422,9 @@ impl WakeInbox {
             if sequences.contains(&record.event.sequence) {
                 record.applied_to_prompt = true;
             }
+        }
+        if !sequences.is_empty() && let Err(e) = self.persist(&state) {
+            eprintln!("completion acknowledgement persistence failed: {e}");
         }
     }
 
@@ -492,7 +506,7 @@ mod tests {
     }
 
     fn complete(inbox: &WakeInbox, thread: &str, run: &str) {
-        inbox.complete_delegate(thread, run, json!({"run_id": run}), "now".into());
+        inbox.complete_delegate(thread, run, json!({"run_id": run}), "now".into()).unwrap();
     }
 
     #[test]

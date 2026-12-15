@@ -136,7 +136,7 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
             project: None,
             attachments: Vec::new(),
             history: Vec::new(),
-            prompt_id: None,
+            prompt_id: Some(crate::execution_journal::schedule_root(&run.occurrence_id)),
             permission_mode: None,
         };
         let is_auto = req.provider == "auto";

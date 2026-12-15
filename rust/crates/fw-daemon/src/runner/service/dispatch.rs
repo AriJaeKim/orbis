@@ -90,6 +90,9 @@ impl SessionService {
             .store
             .lock()
             .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
+        if !self.inbox.available() {
+            return Err(ServiceError::Unavailable("completion_outbox_unavailable"));
+        }
         let Some(batch) = batch else {
             return Ok(store.create_delegate(input, now)?);
         };

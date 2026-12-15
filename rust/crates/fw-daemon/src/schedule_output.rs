@@ -268,9 +268,9 @@ impl ScheduleService {
                 run.execution_mode
             };
             // A provider can acknowledge a direct run before the batch commits.
-            let must_claim = self.dispatcher.durable_claim()
-                && !run.schedule_id.starts_with(BUILTIN_LOOP_SCHEDULE_PREFIX);
-            if must_claim && self.store.path.is_some() {
+            let must_claim = self.dispatcher.durable_claim();
+            let durable = must_claim && self.store.path.is_some();
+            if durable && !run.schedule_id.starts_with(BUILTIN_LOOP_SCHEDULE_PREFIX) {
                 match self.store.claim(run, now_ms) {
                     Ok(Some(lock)) => claims.push(lock),
                     Ok(None) => {
@@ -315,6 +315,18 @@ impl ScheduleService {
                     }
                 }
             }
+            let ticket = if durable {
+                match self.store.reserve_execution(run) {
+                    Ok(Some(ticket)) => Some(ticket),
+                    Ok(None) => continue,
+                    Err(e) => {
+                        report.failed += 1;
+                        report.store_error = Some(format_error_outcome(&e));
+                        self.lock_retries().recover_orphans = true;
+                        continue;
+                    }
+                }
+            } else { None };
             let dispatched = catch_unwind(AssertUnwindSafe(|| {
                 // Fail closed on a route that the store should never have kept.
                 if run.routing_violation().is_some() {
@@ -355,6 +367,11 @@ impl ScheduleService {
                 }
                 self.dispatcher.dispatch(run)
             }));
+            if let Some(ticket) = ticket
+                && let Err(e) = receipts::settle(ticket, &dispatched, effective_mode)
+            {
+                report.store_error = Some(format_error_outcome(&ScheduleError::from(e)));
+            }
             let (status, outcome) = match dispatched {
                 Ok(Ok(detail)) => {
                     report.succeeded += 1;

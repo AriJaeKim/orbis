@@ -1,0 +1,329 @@
+//! Bounded, redacted write-ahead receipts. No prompts, replies or raw client keys.
+//! Only a positive death/reuse probe permits orphan recovery. A slow provider
+//! can outlive any heartbeat interval, so time alone cannot authorize a replay.
+use crate::{
+    storage,
+    threads::{MAX_TRACKED_REQUEST_IDS, REQUEST_ID_DEDUP_TTL_SECS},
+};
+use chrono::Utc;
+use fw_core::storage::{
+    LOCK_WAIT, lock_sidecar, own_start_time_s, process_start_time_s, start_time_mismatch,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+#[cfg(test)]
+mod tests;
+
+const JOURNAL: &str = "execution-journal.json";
+const LOCK: &str = "execution-journal.lock";
+const VERSION: u8 = 1;
+const MAX_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const POLL: Duration = Duration::from_millis(10);
+const TTL_MS: i64 = Duration::from_secs(REQUEST_ID_DEDUP_TTL_SECS).as_millis() as i64;
+
+pub(crate) fn digest(value: &impl Serialize) -> io::Result<String> {
+    Ok(blake3::hash(&serde_json::to_vec(value)?)
+        .to_hex()
+        .to_string())
+}
+
+pub(crate) fn schedule_root(occurrence: &str) -> String {
+    use sha2::{Digest, Sha256};
+    const ROOT_BYTES: usize = 24;
+    format!(
+        "sched-{}",
+        hex::encode(&Sha256::digest(occurrence.as_bytes())[..ROOT_BYTES])
+    )
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct Owner {
+    pub pid: u32,
+    pub start_s: Option<u64>,
+    pub epoch: String,
+    pub heartbeat_ms: i64,
+}
+
+impl Owner {
+    pub fn new() -> io::Result<Self> {
+        Ok(Self {
+            pid: std::process::id(),
+            start_s: own_start_time_s(),
+            epoch: storage::nonce()?,
+            heartbeat_ms: Utc::now().timestamp_millis(),
+        })
+    }
+
+    pub fn gone(&self) -> bool {
+        fw_core::storage::process_dead(self.pid)
+            || start_time_mismatch(self.start_s, process_start_time_s(self.pid))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Phase {
+    Prepared,
+    Submitted,
+    Confirmed,
+    OutcomeUnknown,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct Receipt {
+    key: String,
+    fingerprint: String,
+    pub root: String,
+    pub phase: Phase,
+    pub status: Option<u16>,
+    owner: Owner,
+    prepared_ms: i64,
+    submitted_ms: Option<i64>,
+    finished_ms: Option<i64>,
+    loop_key: Option<String>,
+}
+
+impl Receipt {
+    fn valid(&self) -> bool {
+        let digest_ok = |s: &str| blake3::Hash::from_hex(s).is_ok_and(|h| h.to_hex().as_str() == s);
+        digest_ok(&self.key)
+            && digest_ok(&self.fingerprint)
+            && self.loop_key.as_deref().is_none_or(digest_ok)
+            && crate::threads::validate_id(&self.root).is_ok()
+            && self.owner.pid != 0
+            && !self.owner.epoch.is_empty()
+            && self.prepared_ms > 0
+            && self.owner.heartbeat_ms >= self.prepared_ms
+            && self.submitted_ms.is_none_or(|t| t >= self.prepared_ms)
+            && self
+                .finished_ms
+                .is_none_or(|t| t >= self.submitted_ms.unwrap_or(self.prepared_ms))
+            && match self.phase {
+                Phase::Prepared => {
+                    self.submitted_ms.is_none()
+                        && self.finished_ms.is_none()
+                        && self.status.is_none()
+                }
+                Phase::Submitted => {
+                    self.submitted_ms.is_some()
+                        && self.finished_ms.is_none()
+                        && self.status.is_none()
+                }
+                Phase::Confirmed => {
+                    self.submitted_ms.is_some()
+                        && self.finished_ms.is_some()
+                        && self.status.is_some_and(|s| (100..600).contains(&s))
+                }
+                Phase::OutcomeUnknown => {
+                    self.submitted_ms.is_some()
+                        && self.finished_ms.is_some()
+                        && self.status.is_none()
+                }
+            }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct Journal {
+    version: u8,
+    entries: Vec<Receipt>,
+}
+
+fn mutate<T>(
+    dir: &Path,
+    f: impl FnOnce(&mut Vec<Receipt>, i64) -> io::Result<(T, bool)>,
+) -> io::Result<T> {
+    storage::ensure_dir_no_reparse(dir)?;
+    let _lock = lock_sidecar(&dir.join(LOCK), LOCK_WAIT, POLL)?;
+    let path = dir.join(JOURNAL);
+    let mut journal: Journal = match storage::read(&path, MAX_BYTES) {
+        Ok(bytes) => {
+            let value = fw_core::json::parse_strict(
+                &bytes,
+                fw_core::json::Limits {
+                    max_bytes: MAX_BYTES,
+                    ..Default::default()
+                },
+            )
+            .map_err(|_| storage::invalid("invalid execution journal"))?;
+            serde_json::from_value(value)?
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Journal {
+            version: VERSION,
+            entries: vec![],
+        },
+        Err(e) => return Err(e),
+    };
+    let rows = &mut journal.entries;
+    let mut keys = std::collections::HashSet::new();
+    if journal.version != VERSION
+        || rows.len() > MAX_TRACKED_REQUEST_IDS
+        || rows.iter().any(|r| !r.valid() || !keys.insert(&r.key))
+    {
+        return Err(storage::invalid("invalid execution receipt"));
+    }
+    let now = Utc::now().timestamp_millis();
+    let (result, changed) = f(rows, now)?;
+    if changed {
+        let bytes = serde_json::to_vec(&journal)?;
+        if bytes.len() > MAX_BYTES {
+            return Err(storage::invalid("execution journal full"));
+        }
+        storage::atomic(&path, &bytes, None)?;
+    }
+    Ok(result)
+}
+
+pub(crate) fn reconcile(dir: &Path) -> io::Result<()> {
+    if !storage::regular_exists_no_follow(&dir.join(JOURNAL))? {
+        return Ok(());
+    }
+    mutate(dir, |rows, now| {
+        let mut changed = false;
+        rows.retain_mut(|r| {
+            if r.finished_ms.is_some() {
+                return true;
+            }
+            if r.owner.gone() {
+                changed = true;
+                if r.phase == Phase::Prepared {
+                    return false;
+                }
+                r.phase = Phase::OutcomeUnknown;
+                r.finished_ms = Some(now.max(r.owner.heartbeat_ms));
+            } else if r.owner.pid == std::process::id() && now > r.owner.heartbeat_ms {
+                r.owner.heartbeat_ms = now;
+                changed = true;
+            }
+            true
+        });
+        Ok(((), changed))
+    })
+}
+
+#[derive(Debug)]
+pub(crate) enum Admission {
+    New(Ticket),
+    Replay(Receipt),
+    Conflict,
+    Busy,
+}
+
+#[derive(Debug)]
+pub(crate) struct Ticket {
+    dir: PathBuf,
+    key: String,
+    epoch: String,
+}
+
+impl Ticket {
+    /// Lock covers both comparison and reservation across daemon instances.
+    /// Never evict an active claim or an unexpired idempotency guarantee.
+    pub fn begin(
+        dir: &Path,
+        scope: &str,
+        id: &str,
+        payload: &impl Serialize,
+        root: &str,
+        loop_id: Option<&str>,
+    ) -> io::Result<Admission> {
+        crate::threads::validate_id(root)
+            .map_err(|_| storage::invalid("invalid execution root"))?;
+        let key = digest(&(scope, id))?;
+        let fingerprint = digest(payload)?;
+        let loop_key = loop_id.map(|id| digest(&id)).transpose()?;
+        let mut owner = Owner::new()?;
+        mutate(dir, |rows, now| {
+            rows.retain(|r| {
+                r.finished_ms
+                    .is_none_or(|time| now.saturating_sub(time) < TTL_MS)
+            });
+            if let Some(r) = rows.iter().find(|r| r.key == key) {
+                return Ok((
+                    if r.fingerprint == fingerprint {
+                        Admission::Replay(r.clone())
+                    } else {
+                        Admission::Conflict
+                    },
+                    false,
+                ));
+            }
+            if rows.len() >= MAX_TRACKED_REQUEST_IDS
+                || loop_key.is_some()
+                    && rows
+                        .iter()
+                        .any(|r| r.loop_key == loop_key && r.finished_ms.is_none())
+            {
+                return Ok((Admission::Busy, false));
+            }
+            let ticket = Ticket {
+                dir: dir.into(),
+                key: key.clone(),
+                epoch: owner.epoch.clone(),
+            };
+            owner.heartbeat_ms = now;
+            rows.push(Receipt {
+                key,
+                fingerprint,
+                root: root.into(),
+                phase: Phase::Prepared,
+                status: None,
+                owner,
+                prepared_ms: now,
+                submitted_ms: None,
+                finished_ms: None,
+                loop_key,
+            });
+            Ok((Admission::New(ticket), true))
+        })
+    }
+
+    fn update(&self, next: Option<Phase>, status: Option<u16>) -> io::Result<()> {
+        mutate(&self.dir, |rows, now| {
+            let i = rows
+                .iter()
+                .position(|r| {
+                    r.key == self.key && r.owner.epoch == self.epoch && r.finished_ms.is_none()
+                })
+                .ok_or_else(|| storage::invalid("execution claim lost"))?;
+            let Some(next) = next else {
+                rows.remove(i);
+                return Ok(((), true));
+            };
+            let r = &mut rows[i];
+            let time = now.max(r.owner.heartbeat_ms);
+            match (r.phase, next) {
+                (Phase::Prepared, Phase::Submitted) => r.submitted_ms = Some(time),
+                (Phase::Submitted, Phase::Confirmed | Phase::OutcomeUnknown) => {
+                    r.finished_ms = Some(time)
+                }
+                _ => return Err(storage::invalid("invalid execution transition")),
+            }
+            r.phase = next;
+            r.status = status;
+            r.owner.heartbeat_ms = time;
+            if !r.valid() {
+                return Err(storage::invalid("invalid execution receipt"));
+            }
+            Ok(((), true))
+        })
+    }
+    pub fn submit(&self) -> io::Result<()> {
+        self.update(Some(Phase::Submitted), None)
+    }
+    pub fn confirm(self, status: u16) -> io::Result<()> {
+        self.update(Some(Phase::Confirmed), Some(status))
+    }
+    pub fn unknown(self) -> io::Result<()> {
+        self.update(Some(Phase::OutcomeUnknown), None)
+    }
+    // Only when admission proves no effect was submitted.
+    pub fn release(self) -> io::Result<()> {
+        self.update(None, None)
+    }
+}

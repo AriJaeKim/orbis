@@ -442,6 +442,8 @@ pub const MAX_THREAD_OUTPUT_BYTES: usize = 256 * 1024;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PromptRequest {
+    #[serde(default, deserialize_with = "crate::http::client_request_id")]
+    pub client_request_id: Option<String>,
     #[serde(default)]
     pub core_id: Option<String>,
     pub prompt: String,
@@ -2476,13 +2478,24 @@ pub fn respond_api_prompt_with_all_stores(
 struct PromptTurn<'a> {
     active: Option<ActiveThreadPrompt<'a>>,
     log: Option<passive_thread_log::PassiveThreadLog<'a>>,
+    receipt: Option<crate::execution_journal::Ticket>,
 }
 
 impl PromptTurn<'_> {
     /// Saves the logged turn's outcome while the thread's prompt slot is
     /// still held, then releases the slot.
     fn finish(self, response: &Response) {
-        let Self { active, log } = self;
+        let Self { active, log, receipt } = self;
+        if let Some(ticket) = receipt {
+            let saved = match response.status {
+                400..=499 => ticket.release(),
+                500.. => ticket.unknown(),
+                status => ticket.confirm(status),
+            };
+            if let Err(e) = saved {
+                eprintln!("prompt receipt persistence failed: {e}");
+            }
+        }
         if let Some(log) = log {
             log.finish(response);
         }
@@ -2527,6 +2540,8 @@ fn respond_api_prompt_inner<'a>(
         Ok(v) => v,
         Err(_) => return error(400, "invalid_json"),
     };
+    let fingerprint = parsed_value.get("client_request_id")
+        .map(|_| crate::execution_journal::digest(&parsed_value));
     let mut req: PromptRequest = match serde_json::from_value(parsed_value) {
         Ok(v) => v,
         Err(_) => return error(400, "invalid_request"),
@@ -2540,6 +2555,29 @@ fn respond_api_prompt_inner<'a>(
     }
     if req.core_id.is_some() && (req.ad_hoc == Some(true) || req.save_to_backlog == Some(true)) {
         return error(400, "core_requires_direct_dispatch");
+    }
+    if recovery.is_none() && let Some(key) = req.client_request_id.as_deref() {
+        use crate::execution_journal::{Admission, Ticket};
+        let dir = config.and_then(|c| c.prompt_threads.as_ref())
+            .and_then(|threads| threads.lock().ok().map(|store| store.state_dir().to_owned()))
+            .or_else(|| config.and_then(|c| c.core_dir.clone()));
+        let (Some(dir), Some(Ok(hash)), Ok(root)) = (dir, fingerprint, crate::threads::generate_id("prompt")) else {
+            return error(503, "execution_journal_unavailable");
+        };
+        let scope = format!("prompt/{}", req.thread_id.as_deref().unwrap_or_default());
+        match Ticket::begin(&dir, &scope, key, &hash, &root, None) {
+            Ok(Admission::New(t)) => {
+                if t.submit().is_err() {return error(503, "execution_journal_unavailable")}
+                req.prompt_id.get_or_insert(root);
+                turn.receipt = Some(t);
+            }
+            Ok(Admission::Replay(r)) => return json_response(r.status.unwrap_or(202), &json!({
+                "schema_version": SCHEMA_VERSION, "prompt_id": req.prompt_id.unwrap_or(r.root),
+                "phase":r.phase, "replayed": true
+            })),
+            Ok(Admission::Conflict) => return error(409, "client_request_id_conflict"),
+            _ => return error(503, "execution_journal_unavailable"),
+        }
     }
     let wants_adhoc = req.ad_hoc == Some(true);
     let wants_backlog = req.save_to_backlog == Some(true);

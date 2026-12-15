@@ -51,8 +51,13 @@ impl Ledger {
         }
         let now = Utc::now();
         let stamp = now.to_rfc3339();
+        let owner = crate::execution_journal::Owner::new().map_err(|_| Error::Unavailable)?;
+        let run_id = format!("refill-{id}-{}", owner.epoch);
         let mut denied = "conflict";
         let claim = self.write(|tx| {
+            if tx.query_row("SELECT EXISTS(SELECT 1 FROM refill_claims WHERE item_id=?)", [id], |r| r.get::<_,bool>(0))? {
+                return Ok(None);
+            }
             let path: Option<String> = tx.query_row(
                 "SELECT worktree FROM backlog_items WHERE id=?", [id], |row| row.get(0)
             )?;
@@ -101,13 +106,14 @@ impl Ledger {
                     Ok((prompt, r.get::<_, Option<String>>(3)?))
                 },
             )?;
+            tx.execute("INSERT INTO refill_claims(item_id,run_id,claimed_at,owner_pid,owner_start,epoch,heartbeat_ms)
+                VALUES (?,?,?,?,?,?,?)", params![id,run_id,stamp,owner.pid,owner.start_s.map(i64::try_from).transpose().map_err(|_|Error::Invalid)?,owner.epoch,owner.heartbeat_ms])?;
             event(tx, id, &stamp, "auto_refill_claimed")?;
             Ok(Some(task))
         })?;
         let Some((prompt, worktree)) = claim else {
             return Ok(denied);
         };
-        let run_id = format!("refill-{id}-{}", now.timestamp_micros());
         let result = svc
             .create_thread(
                 NewThread {
@@ -154,6 +160,7 @@ impl Ledger {
         self.write(|tx|{
             let at=Utc::now().to_rfc3339();
             if !uncertain {
+                tx.execute("DELETE FROM refill_claims WHERE run_id=?", [&run_id])?;
                 tx.execute("UPDATE backlog_items SET status='todo',updated_at=? WHERE id=? AND status='in_progress' AND updated_at=?",params![at,id,stamp])?;
             }
             event(tx,id,&at,if uncertain {"auto_refill_uncertain"}else{"auto_refill_failed"})

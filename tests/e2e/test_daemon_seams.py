@@ -11,9 +11,10 @@ else:
 
 # Exact paths, including the built-in console and SQLite's transient sidecars.
 STORES = {
+    "execution-journal.json", "execution-journal.lock", "completion-outbox.json", "completion-outbox.lock",
     "backlog.sqlite3", "backlog.sqlite3-wal", "backlog.sqlite3-shm", "backlog.sqlite3-journal",
     "approval_inbox.json", "balance_input.json", "daemon.lock", "daemon.log", "local-api.json",
-    "schedules.json", "schedules.json.lock", "schedules.worker.lock",
+    "schedules.json", "schedule-submit.lock", "schedules.json.lock", "schedules.worker.lock",
     "status.json", "team_collab.json", "toggles.json",
     "rag-engine.json", "loops-config.json", "custom-hooks.json", "hooks_toggles.json",
     "sessions/permission-ceilings/main-console.json",

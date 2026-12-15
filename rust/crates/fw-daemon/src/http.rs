@@ -4043,6 +4043,7 @@ impl Drop for LoopbackServer {
 
 #[cfg(test)]
 mod tests {
+    include!("http/durable_tests.rs");
     include!("backlog/http_tests.rs");
     include!("t3_chat/http_tests.rs");
     use std::net::TcpStream;

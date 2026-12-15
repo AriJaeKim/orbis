@@ -119,6 +119,7 @@ pub mod sse;
 pub mod standalone_cutover_route;
 pub mod settings_handle;
 mod storage;
+mod execution_journal;
 pub mod store_registry;
 pub mod subprocess_runner;
 mod t3_integration;

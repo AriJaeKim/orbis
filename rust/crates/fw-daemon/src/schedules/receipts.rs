@@ -1,0 +1,47 @@
+use super::*;
+use crate::execution_journal::{Admission, Ticket, schedule_root};
+
+impl ScheduleStore {
+    pub(super) fn reserve_execution(
+        &self,
+        run: &DueScheduleRun,
+    ) -> Result<Option<Ticket>, ScheduleError> {
+        let dir = self
+            .path
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .ok_or_else(|| ScheduleError::Io("missing schedule directory".into()))?;
+        let builtin = run.schedule_id.starts_with(BUILTIN_LOOP_SCHEDULE_PREFIX);
+        let root = schedule_root(&run.occurrence_id);
+        match Ticket::begin(
+            dir,
+            "occurrence",
+            &run.occurrence_id,
+            run,
+            &root,
+            builtin.then_some(&run.schedule_id),
+        )? {
+            Admission::New(t) => {
+                t.submit()?;
+                Ok(Some(t))
+            }
+            Admission::Replay(_) => Ok(None),
+            Admission::Busy => Err(ScheduleError::Backlogged),
+            Admission::Conflict => Err(ScheduleError::RequestConflict),
+        }
+    }
+}
+
+pub(super) fn settle(
+    ticket: Ticket,
+    result: &std::thread::Result<Result<String, String>>,
+    mode: ExecutionMode,
+) -> std::io::Result<()> {
+    match result {
+        Ok(Ok(_)) => ticket.confirm(200),
+        Ok(Err(reason)) if mode == ExecutionMode::Console && reason == CONSOLE_BUSY => {
+            ticket.release()
+        }
+        _ => ticket.unknown(),
+    }
+}

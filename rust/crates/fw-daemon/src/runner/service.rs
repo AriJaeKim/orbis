@@ -10,7 +10,7 @@ use crate::threads::{
 use crate::wake_inbox::WakeInbox;
 use chrono::{DateTime, Utc};
 use fw_core::managed_policy::{PolicyPlatform, managed_policy_path};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
 mod dispatch;
+mod delivery;
 
 /// Per-subscriber bounded queue capacity for live [`OutputChunk`] fan-out.
 /// Slow or permanently blocking subscribers drop excess chunks rather than
@@ -68,77 +69,38 @@ pub(super) struct CoordinatedSink {
     store: Arc<Mutex<ThreadStore>>,
     wakeups: Arc<Mutex<Vec<CompletionEvent>>>,
     subscribers: Arc<Mutex<Vec<SubscriberSlot>>>,
-    emitted_runs: Arc<Mutex<HashSet<String>>>,
     cancel_reasons: Arc<Mutex<HashMap<String, String>>>,
     inbox: Arc<WakeInbox>,
 }
 
 impl CompletionSink for CoordinatedSink {
+    fn worker_started(&self, id: &str, pid: u32) -> std::io::Result<()> {
+        if id.starts_with("refill-BL-") {
+            let dir = self.store.lock().map_err(|_| std::io::Error::other("store poisoned"))?
+                .state_dir().to_owned();
+            crate::backlog::record_refill_worker(&dir, id, pid)?;
+        }
+        Ok(())
+    }
+
     fn emit(&self, event: CompletionEvent) {
         self.emit_with_reply(event, None);
     }
 
     fn emit_with_reply(&self, mut event: CompletionEvent, reply: Option<&str>) {
-        let should_emit = self
-            .emitted_runs
-            .lock()
-            .map(|mut set| set.insert(event.run_id.clone()))
-            .unwrap_or(false);
-        if !should_emit {
-            return;
-        }
         if event.state == DelegateState::Cancelled
             && let Ok(mut reasons) = self.cancel_reasons.lock()
             && let Some(reason) = reasons.remove(&event.run_id)
         {
             event.summary = Some(reason);
         }
-        let at = DateTime::parse_from_rfc3339(&event.emitted_at)
-            .map(|dt| dt.with_timezone(&Utc))
-            .unwrap_or_else(|_| Utc::now());
-        let mut worktree = None;
-        let mut message_id = None;
-        if let Ok(store) = self.store.lock() {
-            if let Ok(current) = store.get_delegate(&event.run_id) {
-                worktree = current.worktree.clone();
-                if current.state.can_transition_to(event.state) {
-                    let _ = store.transition_delegate(
-                        &event.run_id,
-                        event.state,
-                        event.summary.clone(),
-                        at,
-                    );
-                }
+        match self.deliver(&mut event) {
+            Ok(true) => self.remember(event.clone()),
+            Ok(false) => return,
+            Err(e) => {
+                eprintln!("delegate completion delivery failed: {e}");
+                return;
             }
-            // Structured completion message on the parent thread so the orchestrator sees the
-            // child's outcome in its own history. Best-effort: a deleted parent never blocks
-            // completion delivery.
-            if event.state.is_terminal()
-                && let Ok((message, _)) = store.append_message(
-                    &event.parent_thread_id,
-                    NewMessage {
-                        id: None,
-                        role: "delegate".into(),
-                        content: completion_message(&event, worktree.as_deref()),
-                        finish_reason: Some(format!("delegate_{}", event.state)),
-                        partial: false,
-                    },
-                    at,
-                )
-            {
-                message_id = Some(message.id);
-            }
-        }
-        if let Ok(mut queue) = self.wakeups.lock() {
-            queue.push(event.clone());
-        }
-        if event.state.is_terminal() {
-            self.inbox.complete_delegate(
-                &event.parent_thread_id,
-                &event.run_id,
-                completion_payload(&event, worktree.as_deref(), message_id.as_deref()),
-                event.emitted_at.clone(),
-            );
         }
         let slots = self
             .subscribers
@@ -174,7 +136,6 @@ pub struct SessionService {
     pub(super) managed_policy_path: PathBuf,
     wakeups: Arc<Mutex<Vec<CompletionEvent>>>,
     subscribers: Arc<Mutex<Vec<SubscriberSlot>>>,
-    emitted_runs: Arc<Mutex<HashSet<String>>>,
     cancel_reasons: Arc<Mutex<HashMap<String, String>>>,
     inbox: Arc<WakeInbox>,
     worktrees: Option<Arc<dyn DelegateWorktrees>>,
@@ -196,7 +157,11 @@ impl SessionService {
 
     /// Create a [`SessionService`] with an optional [`AgentRunner`].
     pub fn with_optional_runner(store: ThreadStore, runner: Option<Arc<dyn AgentRunner>>) -> Self {
-        Self {
+        let inbox = WakeInbox::open(store.state_dir()).unwrap_or_else(|e| {
+            eprintln!("completion outbox unavailable: {e}");
+            WakeInbox::unavailable()
+        });
+        let service = Self {
             store: Arc::new(Mutex::new(store)),
             project_rules: None,
             loopback_executor: None,
@@ -206,12 +171,15 @@ impl SessionService {
             managed_policy_path: managed_policy_path(PolicyPlatform::current()),
             wakeups: Arc::new(Mutex::new(Vec::new())),
             subscribers: Arc::new(Mutex::new(Vec::new())),
-            emitted_runs: Arc::new(Mutex::new(HashSet::new())),
             cancel_reasons: Arc::new(Mutex::new(HashMap::new())),
-            inbox: Arc::new(WakeInbox::new()),
+            inbox: Arc::new(inbox),
             worktrees: None,
             pr_watcher: None,
+        };
+        if let Err(e) = service.recover_completions() {
+            eprintln!("completion recovery failed: {e}");
         }
+        service
     }
 
     /// Shared wake inbox receiving delegate completions and PR watch transitions.
@@ -294,7 +262,6 @@ impl SessionService {
             store: self.store.clone(),
             wakeups: self.wakeups.clone(),
             subscribers: self.subscribers.clone(),
-            emitted_runs: self.emitted_runs.clone(),
             cancel_reasons: self.cancel_reasons.clone(),
             inbox: self.inbox.clone(),
         })

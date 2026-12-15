@@ -192,6 +192,7 @@ pub(super) fn respond_hook_timers(
 /// Fixed error codes only: store paths and validation text never reach the client.
 pub(super) fn map_schedule_error(err: ScheduleError) -> Response {
     match err {
+        ScheduleError::RequestConflict => error(409, "client_request_id_conflict"),
         ScheduleError::InvalidInput(_) => error(400, "invalid_schedule"),
         ScheduleError::PinnedBonsaiQwen => error(400, "cannot_pin_bonsai_to_qwen_model"),
         ScheduleError::NotFound(_) => error(404, "not_found"),
