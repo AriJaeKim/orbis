@@ -300,15 +300,7 @@ pub(crate) fn save(dir: &Path, body: &[u8]) -> Response {
     let Ok(bytes) = dpapi(&bytes, true) else {
         return unavailable();
     };
-    #[cfg(unix)]
-    let perms = {
-        use std::os::unix::fs::PermissionsExt;
-        const OWNER_READ_WRITE: u32 = 0o600;
-        Some(std::fs::Permissions::from_mode(OWNER_READ_WRITE))
-    };
-    #[cfg(not(unix))]
-    let perms = None;
-    if bytes.len() > MAX_STORE_BYTES || storage::atomic(&dir.join(STORE), &bytes, perms).is_err() {
+    if bytes.len() > MAX_STORE_BYTES || storage::atomic_private(&dir.join(STORE), &bytes).is_err() {
         return unavailable();
     }
     json_response(200, &json!({"ok":true}))

@@ -106,7 +106,7 @@ export const REASON_TEXT: Record<Reason, string> = {
   unsupported_reinstall: "The installed version is below the release's minimum supported version. A fresh install is needed.",
   url_refused_airgap: "Airgap mode is on: URLs are refused. Choose a local manifest file.",
   url_not_supported: "This window never fetches over the network. Download the manifest yourself and choose the local file.",
-  unc_refused_airgap: "Airgap mode is on: network shares are refused. Copy the manifest to a local drive.",
+  unc_refused_airgap: "Network share paths are refused in every mode. Copy the manifest to a local drive.",
   device_path_refused: "Device and verbatim paths are not accepted.",
   path_invalid: "Enter a manifest path.",
   path_not_absolute: "Enter the full path to the manifest file.",
@@ -146,7 +146,7 @@ export function classifySource(raw: string, airgap: boolean): Reason | null {
   if (s.length === 0 || [...s].length > MAX_SOURCE_CHARS || CONTROL_CHARS.test(s)) return "path_invalid";
   if (hasUrlScheme(s)) return airgap ? "url_refused_airgap" : "url_not_supported";
   if (isDevicePath(s)) return "device_path_refused";
-  if (isUncPath(s)) return "unc_refused_airgap";
+  if (isUncPath(s)) return "unc_refused_airgap"; // refused in every mode; the key name is the wire contract
   if (!isAbsolutePath(s)) return "path_not_absolute";
   if (!s.toLowerCase().endsWith(MANIFEST_EXTENSION)) return "not_json_file";
   return null;
