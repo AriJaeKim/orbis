@@ -793,3 +793,5 @@ fn trace_timings_keep_legacy_fields_and_add_mode_and_total() {
     let legacy: RagStageTimings = serde_json::from_value(json!({"lexical_ms": 4})).unwrap();
     assert_eq!(legacy.vector_mode, None);
 }
+
+mod hybrid_ab;
