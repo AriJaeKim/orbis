@@ -3,11 +3,19 @@
     #sideToggle, #sideChat, #sidebar, #fwChatsSidebar, #fwRightDrawer,
     .orch-t3-drawer, .orbis-flow__drawer, #settingsSheet, .fws-dialog, dialog[open]:not(#orchPageOverlay),
     .fw-sheet, .customize-sheet, .fw-mode-picker-sheet, .fw-thread-actions-sheet,
-    .orch-delegate-sheet, #fwModelSheet .fw-ms-panel
+    .orch-delegate-sheet, #fwModelSheet .fw-ms-panel, .bottom-nav.is-pill-open, .fw-nav-pill
   ) {
     background: var(--u-overlay) !important;
     backdrop-filter: var(--u-surface-blur) !important;
     -webkit-backdrop-filter: var(--u-surface-blur) !important;
+  }
+  :root[data-fw-surface="transparent"] body :is(.bottom-nav.is-pill-open, .fw-nav-pill) {
+    background: color-mix(in srgb, var(--bg-shell, var(--gem-surface, #18191b)) 92%, transparent) !important;
+    backdrop-filter: var(--u-surface-blur) !important;
+    -webkit-backdrop-filter: var(--u-surface-blur) !important;
+  }
+  :root[data-fw-surface="transparent"][data-theme="light"] body :is(.bottom-nav.is-pill-open, .fw-nav-pill) {
+    background: color-mix(in srgb, var(--bg-shell, #f8fafd) 92%, transparent) !important;
   }
   :root[data-fw-surface="ultra_clear"] body #sideToggle {
     border: 1px solid color-mix(in srgb, var(--ink) 40%, transparent) !important;
