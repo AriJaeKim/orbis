@@ -58717,12 +58717,11 @@ function subsCardPreview(item) {
         result.textContent = "Couldn’t confirm refresh: " + (controller.signal.aborted ? "request timed out" : err.message);
       } finally {
         clearTimeout(timer);
-        run.disabled = false;
-        await pollCoach(true);
+        try { await pollCoach(true); } finally { run.disabled = false; }
       }
     });
     async function pollCoach(refresh = false) {
-      if (run && run.disabled) return;
+      if (!refresh && run && run.disabled) return;
       const request = ++generation;
       try {
         const cached = window.liveData, generated = Date.parse(cached?.generated_at);
