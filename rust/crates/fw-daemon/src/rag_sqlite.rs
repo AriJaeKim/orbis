@@ -2601,7 +2601,7 @@ pub(crate) mod tests {
         let backend = Arc::new(LocalRagBackend::new(&db));
         let retriever = CompositeLocalRagRetriever::new().with_rag_backend(backend.clone());
         let policy = RagPolicyConfig {
-            pc_indexing_enabled: true,
+            rag_auto_inject: true, pc_indexing_enabled: true,
             pc_roots: vec![dir.to_string_lossy().into_owned()],
             ..Default::default()
         };
@@ -2723,7 +2723,7 @@ pub(crate) mod tests {
         let rag_backend_dyn: Arc<dyn RagBackend> = backend.clone();
         let retriever =
             Arc::new(CompositeLocalRagRetriever::new().with_rag_backend(rag_backend_dyn));
-        let stage = DynamicRagStage::with_static_policy(RagPolicyConfig::default(), Some(retriever));
+        let stage = DynamicRagStage::with_static_policy(RagPolicyConfig { rag_auto_inject: true, ..Default::default() }, Some(retriever));
         let prompt = "Refactor enforce_token_budget callers in crates/core/src/context_budget_guard.rs";
         let stage_started = Instant::now();
         let stage_res = stage.execute(&RagRouteInput::for_prompt(prompt), prompt);

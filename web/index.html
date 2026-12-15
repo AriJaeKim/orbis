@@ -37331,7 +37331,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               const r = window.__fwPromptRouting;
               const pm = (r && typeof r.projectMode === "string")
                 ? r.projectMode
-                : (localStorage.getItem("fw_orch_project_mode_v1") || "auto_rag");
+                : (localStorage.getItem("fw_orch_project_mode_v1"));
               const existingProj = (r && typeof r.existingProject === "string")
                 ? r.existingProject
                 : (localStorage.getItem("fw_orch_existing_project_v1") || "");
@@ -37356,7 +37356,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               if (pm === "existing" && existingProj.trim()) {
                 extra.project = existingProj.trim();
                 routedProject = extra.project;
-                extra.rag_auto_inject = true;
               } else if (pm === "auto_rag") {
                 extra.rag_auto_inject = true;
               } else if (pm === "create" || pm === "none") {
@@ -37378,7 +37377,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             } catch (_) { return {}; }
           })()),
           ...(project?.mainThreadId ? { project: project.ragProjectId || project.id, thread_id: project.mainThreadId,
-            record_in_thread: true, rag_auto_inject: true, ad_hoc: false } : {}),
+            record_in_thread: true, ad_hoc: false } : {}),
           // Ordinary chats: the daemon saves the prompt and its reply or error in the thread.
           ...(submitOpts?.livePrompt && replyThreadId && !project?.mainThreadId && !submitOpts?.sideChat
             ? { log_in_thread: true } : {}),
@@ -64729,7 +64728,7 @@ function subsCardPreview(item) {
       const pmKey = "fw_orch_project_mode_v1";
       const ahKey = "fw_orch_adhoc_mode_v1";
       const epKey = "fw_orch_existing_project_v1";
-      let projMode = localStorage.getItem(pmKey) || "auto_rag";
+      let projMode = localStorage.getItem(pmKey);
       if (projectCreateOn !== (projMode === "create")) setProjectCreate(projMode === "create");
       let adhocMode = localStorage.getItem(ahKey) || "auto";
       let existingProj = localStorage.getItem(epKey) || "fleet-watch";

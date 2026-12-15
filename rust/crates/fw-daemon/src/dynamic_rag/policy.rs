@@ -348,7 +348,7 @@ pub fn default_mode_defaults() -> BTreeMap<String, ModeRagDefaults> {
 #[serde(deny_unknown_fields)]
 pub struct RagPolicyConfig {
     pub schema_version: u8,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub rag_auto_inject: bool,
     #[serde(default)]
     pub device_tier: DeviceTier,
@@ -381,7 +381,7 @@ impl Default for RagPolicyConfig {
     fn default() -> Self {
         Self {
             schema_version: DYNAMIC_RAG_POLICY_SCHEMA_VERSION,
-            rag_auto_inject: true,
+            rag_auto_inject: false,
             device_tier: DeviceTier::Desktop,
             max_inject_bytes: MAX_RAG_INJECT_BYTES,
             stage_timeout_ms: RAG_STAGE_TIMEOUT_MS,
@@ -473,8 +473,8 @@ impl RagPolicyConfig {
 pub struct RagPolicyUpdate {
     #[serde(default)]
     pub schema_version: Option<u8>,
-    #[serde(default = "default_true")]
-    pub rag_auto_inject: bool,
+    #[serde(default)]
+    pub rag_auto_inject: Option<bool>,
     #[serde(default)]
     pub device_tier: DeviceTier,
     #[serde(default = "default_max_inject_bytes")]

@@ -109,7 +109,8 @@ it("migrates a legacy queue and docs, creates manually and resumes the selected 
   const result = await second.send("Continue");
   expect(result.ok, result.error).toBe(true);
   expect(turns[0]).toMatchObject({ project: p.id, provider: "codex", model: "example-model", effort: "High",
-    thread_id: p.mainThreadId, record_in_thread: true, rag_auto_inject: true });
+    thread_id: p.mainThreadId, record_in_thread: true });
+  expect(turns[0]).not.toHaveProperty("rag_auto_inject");
 });
 
 it("creates once from Tools, saves Clarify answers and continues in the same thread", async () => {

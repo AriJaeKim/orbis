@@ -55,16 +55,18 @@ pub(super) fn format_cli_history_turn(msg: &ChatMessage) -> Option<String> {
 /// (`claude -p`, `codex exec`, `gemini -p`, `agy --print=...`). Returns `prompt` unchanged
 /// when `history` has no valid non-empty turns or when no turn fits within the argv budget.
 pub(crate) fn format_cli_prompt_with_history(prompt: &str, history: &[ChatMessage]) -> String {
+    let (prefix, history) = crate::frozen_context::split_cli(history);
+    let plain = || format!("{prefix}{prompt}");
     if history.is_empty() {
-        return prompt.to_owned();
+        return plain();
     }
     const HEADER: &str = "Conversation history (oldest to newest):\n";
     const CURRENT: &str = "\n\nCurrent user message:\n";
     let budget_bytes = MAX_CLI_HISTORY_BYTES.min(
-        MAX_CLI_ARGV_PROMPT_BYTES.saturating_sub(prompt.len() + HEADER.len() + CURRENT.len()),
+        MAX_CLI_ARGV_PROMPT_BYTES.saturating_sub(prefix.len() + prompt.len() + HEADER.len() + CURRENT.len()),
     );
     if budget_bytes == 0 {
-        return prompt.to_owned();
+        return plain();
     }
 
     let mut selected_rev = Vec::new();
@@ -84,11 +86,11 @@ pub(crate) fn format_cli_prompt_with_history(prompt: &str, history: &[ChatMessag
     }
 
     if selected_rev.is_empty() {
-        return prompt.to_owned();
+        return plain();
     }
     selected_rev.reverse();
 
-    let mut out = String::from(HEADER);
+    let mut out = format!("{prefix}{HEADER}");
     for (idx, turn) in selected_rev.iter().enumerate() {
         if idx > 0 {
             out.push('\n');

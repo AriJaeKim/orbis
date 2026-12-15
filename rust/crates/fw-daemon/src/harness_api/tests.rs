@@ -1649,3 +1649,62 @@ fn main_console_history_only_loads_when_named_and_default_target_accepts_it() {
         .any(|m| m["content"] == "PRIVATE_MAIN_CONSOLE_TURN"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn frozen_context_reserved_before_native_thread_history() {
+    let dir = temp_sessions_dir("frozen-budget");
+    let store = crate::threads::ThreadStore::open(&dir).unwrap();
+    let now = chrono::Utc::now();
+    let project = json!({"id":"demo","name":"Demo","rules":[{"enabled":true,"text":"Run checks"}]});
+    std::fs::write(dir.join("projects.json"), json!([project]).to_string()).unwrap();
+    store
+        .create_thread(
+            crate::threads::NewThread {
+                id: Some("thr_frozen".into()),
+                title: "Frozen".into(),
+                provider: "bonsai".into(),
+                model: DEFAULT_BONSAI_MODEL.into(),
+                project_id: Some("demo".into()),
+            },
+            now,
+        )
+        .unwrap();
+    store
+        .append_message(
+            "thr_frozen",
+            crate::threads::NewMessage {
+                id: Some("previous".into()),
+                role: "user".into(),
+                content: "previous turn".into(),
+                finish_reason: None,
+                partial: false,
+            },
+            now,
+        )
+        .unwrap();
+    let sessions = crate::runner::SessionService::without_runner(store);
+    let frozen =
+        crate::frozen_context::Store::new(crate::project_rules::Source(dir, Default::default()));
+    let service = HarnessService::from_config(config_for("http://127.0.0.1:1234", IO_TIMEOUT))
+        .with_frozen_context(frozen);
+    let prepare = |budget| {
+        let body = json!({"target":"bonsai","model":DEFAULT_BONSAI_MODEL,"prompt":"question",
+            "system":"caller","thread_id":"thr_frozen","max_context_bytes":budget});
+        service.prepare_with_sessions(body.to_string().as_bytes(), Some(&sessions))
+    };
+    let full = prepare(DEFAULT_THREAD_CONTEXT_BYTES)
+        .ok()
+        .unwrap()
+        .request
+        .messages;
+    assert_eq!(full[0].role, ChatRole::System);
+    assert!(full[0].content.contains("Run checks") && full[0].content.ends_with("caller"));
+    assert_eq!(full[1], ChatMessage::user("previous turn"));
+    let minimum = full[0].content.len() + "question".len();
+    let bounded = prepare(minimum).ok().unwrap().request.messages;
+    assert_eq!(
+        bounded,
+        vec![full[0].clone(), ChatMessage::user("question")]
+    );
+    assert_eq!(prepare(minimum - 1).err().unwrap().status, 400);
+}

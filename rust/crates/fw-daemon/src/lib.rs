@@ -35,6 +35,7 @@ pub mod dispatch_mode_limit;
 pub mod due_hint;
 pub mod dynamic_rag;
 pub mod engine_limits_gate;
+mod frozen_context;
 mod grants;
 pub mod export_import_routes;
 pub mod feature_requests;

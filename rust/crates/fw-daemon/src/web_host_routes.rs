@@ -1600,6 +1600,7 @@ pub struct WebHostConfig {
     prompt_threads: Option<Arc<Mutex<ThreadStore>>>,
     prompt_wake_inbox: Arc<WakeInbox>,
     pub dynamic_rag: Option<Arc<DynamicRagStage>>,
+    pub(crate) frozen_context: Option<Arc<crate::frozen_context::Store>>,
     pub(crate) t3_quota: crate::t3_quota::T3QuotaConfig,
     pub(crate) task_routing_toggles: Option<ToggleStore>,
     pub(crate) local_llm: Arc<crate::local_llm::LocalLlm>,
@@ -1856,6 +1857,7 @@ impl WebHostConfig {
             prompt_threads: None,
             prompt_wake_inbox: Arc::new(WakeInbox::new()),
             dynamic_rag: None,
+            frozen_context: None,
             t3_quota: Default::default(),
             task_routing_toggles: None,
             local_llm: Arc::default(),
@@ -2249,6 +2251,7 @@ fn validate_and_extract_prompt_history(
         let role = match role_str.trim().to_ascii_lowercase().as_str() {
             "user" => ChatRole::User,
             "assistant" => ChatRole::Assistant,
+            "system" if crate::frozen_context::reserved(content) => return Err((400, "invalid_history")),
             "system" => ChatRole::System,
             _ => continue,
         };
@@ -2774,18 +2777,24 @@ fn respond_api_prompt_inner<'a>(
         }
         req.resolved_model = None;
     }
-    if let Some(exec) = config.and_then(|cfg| cfg.prompt_executor.as_deref()) {
-        if let Some(turn) = config.and_then(|cfg| cfg.scheduled_compute.as_deref()) {
-            if turn.project != req.project {
-                return error(409, "schedule_project_changed");
-            }
-            req.prompt.clone_from(&turn.prompt);
-        } else {
-            exec.append_project_rules(req.project.as_deref(), &mut req.prompt);
+    let mut core = crate::frozen_context::Core::default();
+    let original_len = req.prompt.len();
+    if let Some(turn) = config.and_then(|cfg| cfg.scheduled_compute.as_deref()) {
+        if turn.project != req.project {
+            return error(409, "schedule_project_changed");
         }
-        if req.prompt.len() > MAX_PROMPT_BODY_BYTES {
-            return error(413, "payload_too_large");
-        }
+        req.prompt.clone_from(&turn.prompt);
+    } else if let Some(store) = config.and_then(|cfg| cfg.frozen_context.as_ref()) {
+        core = match crate::frozen_context::Core::load(Some(store), req.project.as_deref()) {
+            Ok(core) => core,
+            Err(code) => return error(413, code),
+        };
+        core.classify(&mut req.prompt);
+    } else if let Some(exec) = config.and_then(|cfg| cfg.prompt_executor.as_deref()) {
+        exec.append_project_rules(req.project.as_deref(), &mut req.prompt);
+    }
+    if req.prompt.len() > MAX_PROMPT_BODY_BYTES {
+        return error(413, "payload_too_large");
     }
     let history_messages = match validate_and_extract_prompt_history(req.history) {
         Ok(msgs) => msgs,
@@ -3141,6 +3150,7 @@ fn respond_api_prompt_inner<'a>(
         };
 
     let mut prompt_text = req.prompt;
+    if core.len() > 0 { prompt_text.truncate(original_len); }
     prepend_orbis_delegation_context(&mut prompt_text, delegate_mode, max_agents.as_deref());
     if !saved_paths.is_empty() {
         prompt_text.push_str("\n\nAttached files:\n");
@@ -3187,12 +3197,7 @@ fn respond_api_prompt_inner<'a>(
         }
     }
 
-    let resolved_project = req
-        .project
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let resolved_project = req.project;
 
     // Pre-execution Dynamic RAG stage: runs right after AutoPolicy classification and before
     // provider dispatch. KV-cache safe: never mutates static system prompts in `history_messages`,
@@ -3216,14 +3221,7 @@ fn respond_api_prompt_inner<'a>(
         rag_auto_inject_override: req.rag_auto_inject,
         has_inline_file_context,
     };
-    let default_rag_stage;
-    let rag_stage = match config.and_then(|cfg| cfg.dynamic_rag.as_deref()) {
-        Some(stage) => stage,
-        None => {
-            default_rag_stage = DynamicRagStage::default();
-            &default_rag_stage
-        }
-    };
+    let rag_stage = config.and_then(|cfg| cfg.dynamic_rag.clone()).unwrap_or_default();
     append_workspace_grounding(&mut prompt_text, resolved_project.as_deref());
     let pre_rag_prompt_len = prompt_text.len();
     let rag_result = rag_stage.execute(&rag_input, &prompt_text);
@@ -3250,6 +3248,7 @@ fn respond_api_prompt_inner<'a>(
         permission_mode,
     };
 
+    let mut generation = String::new();
     let user_message = match recording {
         Some((store, id)) => {
             let Ok(store) = store.lock() else {
@@ -3263,7 +3262,7 @@ fn respond_api_prompt_inner<'a>(
             {
                 return error(409, "recovery_superseded");
             }
-            match crate::harness_api::recorded_history(&store, &thread, &resolved) {
+            match crate::harness_api::recorded_history(&store, &thread, &resolved, core.len(), &mut generation) {
                 Ok(Some(history)) => resolved.history = history,
                 Ok(None) => {}
                 Err(response) => return response,
@@ -3290,6 +3289,7 @@ fn respond_api_prompt_inner<'a>(
             None
         }
     };
+    core.attach(&mut resolved, thread_id.as_deref(), generation, harness.is_some());
     if recovery.is_none() && user_message.is_some()
         && let Some((id, held)) = thread_id.as_ref().zip(config.and_then(|cfg| cfg.held_prompts.as_ref()))
         && let Ok(mut held) = held.lock()
@@ -12909,7 +12909,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             ],
         });
         let rag_stage = Arc::new(DynamicRagStage::with_static_policy(
-            RagPolicyConfig::default(),
+            RagPolicyConfig { rag_auto_inject: true, ..Default::default() },
             Some(retriever),
         ));
         let cfg = WebHostConfig::new()

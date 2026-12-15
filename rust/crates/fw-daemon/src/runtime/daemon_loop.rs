@@ -147,10 +147,13 @@ where
     }
     let skill_dir = resolve_skill_dir_for_state_dir(dir).unwrap_or_else(|| PathBuf::from("."));
     let fw_dir = default_runtime_fw_dir().unwrap_or_else(|| skill_dir.clone());
+    let rules = crate::project_rules::Source(dir.to_path_buf(), options.workspace_roots.clone());
+    let frozen = crate::frozen_context::Store::new(rules.clone());
     let harness_service = http.as_ref().and_then(|server| {
         if options.harness.enabled {
             Some(Arc::new(
                 HarnessService::from_config(options.harness.clone())
+                    .with_frozen_context(Arc::clone(&frozen))
                     .with_events(server.event_bus().clone()),
             ))
         } else {
@@ -158,7 +161,6 @@ where
         }
     });
     let shared_local_concurrency = Arc::new(crate::auto_router::LocalConcurrencyTracker::default());
-    let rules = crate::project_rules::Source(dir.to_path_buf(), options.workspace_roots.clone());
     let shared_harness = harness_service.as_ref().map(|service| {
         let mut executor = HarnessPromptExecutor::from_service(Arc::clone(service))
                 .with_cli_runner(Arc::new(
@@ -328,6 +330,7 @@ where
             Some(Arc::new(composite_rag)),
         ));
         let configure = |mut web_host: WebHostConfig| {
+            web_host.frozen_context = Some(Arc::clone(&frozen));
             web_host.task_routing_toggles = Some(ToggleStore::new(dir));
             let web_host = if let Some(ref executor) = shared_prompt_executor {
                 web_host.with_prompt_executor(Arc::clone(executor))
