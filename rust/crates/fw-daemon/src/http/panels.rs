@@ -120,15 +120,14 @@ pub(super) fn respond(
 }
 
 impl LoopbackServer {
+    /// Fills in harness and gh observations; the caller reports its own workers.
     pub(crate) fn capture_runtime(
         &mut self,
         options: &crate::runtime::Options,
-        runner_attached: bool,
-        pr_watcher_attached: bool,
-        hook_timer_worker_running: bool,
+        workers: crate::runtime_capabilities::RuntimeWiring,
     ) {
         use crate::runtime_capabilities::{RuntimeWiring, snapshot};
-        let gh_available = pr_watcher_attached
+        let gh_available = workers.pr_watcher_attached
             && std::env::var_os("PATH").is_some_and(|paths| {
                 std::env::split_paths(&paths).any(|dir| {
                     dir.join(if cfg!(windows) { "gh.exe" } else { "gh" })
@@ -137,10 +136,8 @@ impl LoopbackServer {
             });
         let wiring = RuntimeWiring {
             harness_attached: self.harness.is_some(),
-            runner_attached,
-            pr_watcher_attached,
             gh_available,
-            hook_timer_worker_running,
+            ..workers
         };
         self.live_services
             .get_or_insert_with(Default::default)
@@ -167,9 +164,13 @@ fn hud_provider_meter<'a>(snap: &'a Snapshot<'_>, key: &str) -> &'a Value {
         .into_iter()
         .find(|v| v.is_object())
         .or_else(|| snap.status["weekly_pct"].is_number().then_some(snap.status)),
-        "codex" => [&meters["codex"], &meters["openai"], &snap.providers["codex"]]
-            .into_iter()
-            .find(|v| v.is_object()),
+        "codex" => [
+            &meters["codex"],
+            &meters["openai"],
+            &snap.providers["codex"],
+        ]
+        .into_iter()
+        .find(|v| v.is_object()),
         _ => [&meters[key], &snap.providers[key]]
             .into_iter()
             .find(|v| v.is_object()),

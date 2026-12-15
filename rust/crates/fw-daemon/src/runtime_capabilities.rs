@@ -17,6 +17,12 @@ const CHECK_GH: &str = "Install gh on the daemon PATH and verify access with gh 
 const ENABLE_TIMERS: &str = "Set daemon_hook_timers.enabled to true and restart the daemon.";
 const CHECK_TIMERS: &str = "Check access to hook-timers.json and timer worker startup errors.";
 const USE_PRIMARY: &str = "Use the primary daemon. Shared-state instances skip background ticks.";
+const ENABLE_SCHEDULES: &str = "Set daemon_schedules.enabled to true and restart the daemon.";
+const SCHEDULES_RECORD_ONLY: &str =
+    "Schedules are recorded but not run. Enable native_harness and restart the daemon.";
+const CHECK_SCHEDULER: &str = "Check access to schedules.json and scheduler startup errors.";
+const REFILL_NEEDS_RUNNER: &str =
+    "Slot refill only records targets. Enable delegate_runner and restart the daemon.";
 
 /// Observations from startup or existing health checks. Unknown defaults to
 /// absent. Do not infer these from enabled flags or counts of in-flight work.
@@ -30,6 +36,9 @@ pub struct RuntimeWiring {
     pub gh_available: bool,
     /// Requires both a ready hook timer store and a successfully started worker.
     pub hook_timer_worker_running: bool,
+    /// Schedules run through the native harness instead of only being recorded.
+    pub schedule_executor_attached: bool,
+    pub scheduler_running: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -47,6 +56,9 @@ pub struct RuntimeCapabilities {
     pub delegates: Capability,
     pub prs: Capability,
     pub hook_timers: Capability,
+    pub schedules: Capability,
+    /// The refill loop is wired; engine_settings.slot_refill.enabled decides if it acts.
+    pub slot_refill: Capability,
 }
 
 /// Use the effective options after run overrides. No file reads, process
@@ -60,6 +72,8 @@ pub fn snapshot(options: &Options, wiring: RuntimeWiring) -> RuntimeCapabilities
             delegates: Disabled(ENABLE_HTTP),
             prs: Disabled(ENABLE_HTTP),
             hook_timers: Disabled(ENABLE_HTTP),
+            schedules: Disabled(ENABLE_HTTP),
+            slot_refill: Disabled(ENABLE_HTTP),
         };
     }
 
@@ -100,6 +114,24 @@ pub fn snapshot(options: &Options, wiring: RuntimeWiring) -> RuntimeCapabilities
         } else {
             Active
         },
+        schedules: if !options.schedules.enabled {
+            Disabled(ENABLE_SCHEDULES)
+        } else if options.shared_state {
+            Unavailable(USE_PRIMARY)
+        } else if !wiring.schedule_executor_attached {
+            Unconfigured(SCHEDULES_RECORD_ONLY)
+        } else if !wiring.scheduler_running {
+            Unavailable(CHECK_SCHEDULER)
+        } else {
+            Active
+        },
+        slot_refill: if options.shared_state {
+            Unavailable(USE_PRIMARY)
+        } else if !wiring.runner_attached {
+            Unconfigured(REFILL_NEEDS_RUNNER)
+        } else {
+            Active
+        },
     }
 }
 
@@ -114,6 +146,8 @@ mod tests {
         pr_watcher_attached: true,
         gh_available: true,
         hook_timer_worker_running: true,
+        schedule_executor_attached: true,
+        scheduler_running: true,
     };
 
     fn enabled() -> Options {
@@ -123,6 +157,7 @@ mod tests {
         options.delegate_runner.enabled = true;
         options.pr_watch_enabled = true;
         options.hook_timers.enabled = true;
+        options.schedules.enabled = true;
         options
     }
 
@@ -131,7 +166,15 @@ mod tests {
         let mut options = enabled();
         options.http.enabled = false;
         let caps = snapshot(&options, READY);
-        for cap in [caps.harness, caps.delegates, caps.prs, caps.hook_timers] {
+        let all = [
+            caps.harness,
+            caps.delegates,
+            caps.prs,
+            caps.hook_timers,
+            caps.schedules,
+            caps.slot_refill,
+        ];
+        for cap in all {
             assert_eq!(cap, Disabled(ENABLE_HTTP));
         }
     }
@@ -146,6 +189,8 @@ mod tests {
         assert_eq!(caps.delegates, Unconfigured(CONFIGURE_RUNNER));
         assert_eq!(caps.prs, Disabled(ENABLE_PRS));
         assert_eq!(caps.hook_timers, Disabled(ENABLE_TIMERS));
+        assert_eq!(caps.schedules, Disabled(ENABLE_SCHEDULES));
+        assert_eq!(caps.slot_refill, Unconfigured(REFILL_NEEDS_RUNNER));
     }
 
     #[test]
@@ -155,6 +200,15 @@ mod tests {
         assert_eq!(caps.delegates, Unavailable(CHECK_RUNNER));
         assert_eq!(caps.prs, Unavailable(CHECK_WATCHER));
         assert_eq!(caps.hook_timers, Unavailable(CHECK_TIMERS));
+        assert_eq!(caps.schedules, Unconfigured(SCHEDULES_RECORD_ONLY));
+        let recorder = RuntimeWiring {
+            schedule_executor_attached: true,
+            ..RuntimeWiring::default()
+        };
+        assert_eq!(
+            snapshot(&enabled(), recorder).schedules,
+            Unavailable(CHECK_SCHEDULER)
+        );
     }
 
     #[test]
@@ -166,6 +220,8 @@ mod tests {
         assert_eq!(caps.delegates, Active);
         assert_eq!(caps.prs, Unavailable(USE_PRIMARY));
         assert_eq!(caps.hook_timers, Unavailable(USE_PRIMARY));
+        assert_eq!(caps.schedules, Unavailable(USE_PRIMARY));
+        assert_eq!(caps.slot_refill, Unavailable(USE_PRIMARY));
     }
 
     #[test]
@@ -173,7 +229,15 @@ mod tests {
         let mut options = enabled();
         options.delegate_runner.enabled = false;
         let caps = snapshot(&options, READY);
-        for cap in [caps.harness, caps.delegates, caps.prs, caps.hook_timers] {
+        let all = [
+            caps.harness,
+            caps.delegates,
+            caps.prs,
+            caps.hook_timers,
+            caps.schedules,
+            caps.slot_refill,
+        ];
+        for cap in all {
             assert_eq!(cap, Active);
         }
     }
@@ -183,6 +247,7 @@ mod tests {
         let mut options = enabled();
         options.harness.targets.clear();
         options.hook_timers.enabled = false;
+        options.schedules.enabled = false;
         let wiring = RuntimeWiring {
             gh_available: false,
             ..READY
@@ -193,7 +258,9 @@ mod tests {
                 "harness": {"status": "unconfigured", "setup_hint": CONFIGURE_TARGET},
                 "delegates": {"status": "active"},
                 "prs": {"status": "unavailable", "setup_hint": CHECK_GH},
-                "hook_timers": {"status": "disabled", "setup_hint": ENABLE_TIMERS}
+                "hook_timers": {"status": "disabled", "setup_hint": ENABLE_TIMERS},
+                "schedules": {"status": "disabled", "setup_hint": ENABLE_SCHEDULES},
+                "slot_refill": {"status": "active"}
             })
         );
     }

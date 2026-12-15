@@ -167,12 +167,12 @@ where
     let shared_local_concurrency = Arc::new(crate::auto_router::LocalConcurrencyTracker::default());
     let shared_harness = harness_service.as_ref().map(|service| {
         let mut executor = HarnessPromptExecutor::from_service(Arc::clone(service))
-                .with_cli_runner(Arc::new(
-                    crate::web_host_routes::StdCliPromptRunner::new()
-                        .with_codex_api_dir(skill_dir.clone()),
-                ))
-                .with_fw_dir(&fw_dir)
-                .with_local_concurrency(Arc::clone(&shared_local_concurrency));
+            .with_cli_runner(Arc::new(
+                crate::web_host_routes::StdCliPromptRunner::new()
+                    .with_codex_api_dir(skill_dir.clone()),
+            ))
+            .with_fw_dir(&fw_dir)
+            .with_local_concurrency(Arc::clone(&shared_local_concurrency));
         executor.project_rules = Some(rules.clone());
         Arc::new(executor)
     });
@@ -212,6 +212,7 @@ where
     } else {
         ScheduleAccess::Disabled
     };
+    let schedules_execute = harness_service.is_some();
     let hook_timer_access = if options.hook_timers.enabled && http.is_some() {
         HookTimerAccess::open(dir)
     } else {
@@ -520,7 +521,15 @@ where
     // is already known, even though the cached readings have no fresh evidence.
     status["environment"] = json!(options.environment.as_str());
     if let Some(server) = &mut http {
-        server.capture_runtime(options, has_runner, pr_watcher.is_some(), hook_timer_worker.is_some());
+        let workers = crate::runtime_capabilities::RuntimeWiring {
+            runner_attached: has_runner,
+            pr_watcher_attached: pr_watcher.is_some(),
+            hook_timer_worker_running: hook_timer_worker.is_some(),
+            schedule_executor_attached: schedules_execute,
+            scheduler_running: scheduler.is_some(),
+            ..Default::default()
+        };
+        server.capture_runtime(options, workers);
     }
     let http = http.map(Arc::new);
     // Publish immutable snapshots to HTTP workers. Start accepting before
