@@ -273,7 +273,7 @@ pub(crate) fn clear(dir: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 fn tick(dir: &Path) -> io::Result<Outcome> {
-    live::tick(dir, &Value::Null, Some(0), || None)
+    live::tick(dir, &Value::Null, None, None, || None)
 }
 
 #[cfg(test)]

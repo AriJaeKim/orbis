@@ -31,11 +31,11 @@ pub(crate) fn occupancy(
     sessions: Option<&crate::runner::SessionService>,
     has_runner: bool,
 ) -> Option<usize> {
-    let threads = web.map_or(Some(0), |w| w.active_prompt_count())?;
+    let threads = web?.active_prompt_count()?;
     let delegates = if has_runner {
         sessions?.active_delegate_count()?
     } else {
-        0
+        return None;
     };
     threads.checked_add(delegates)
 }
@@ -63,7 +63,15 @@ fn backlog(dir: &Path, provider: &str, input: &mut Input) -> Option<()> {
         .ok()?
         .collect::<rusqlite::Result<_>>()
         .ok()?;
-    let mut rows = tx.prepare("SELECT id,priority,worktree FROM backlog_items WHERE status='todo' ORDER BY priority,seq LIMIT ?").ok()?;
+    let mut rows = tx
+        .prepare(
+            "SELECT id,priority,worktree FROM backlog_items q
+        WHERE status='todo' AND terminal_receipt_json IS NULL
+        AND NOT EXISTS (SELECT 1 FROM backlog_items a
+            WHERE a.status='in_progress' AND a.repo=q.repo COLLATE NOCASE)
+        ORDER BY priority,seq LIMIT ?",
+        )
+        .ok()?;
     input.candidates = rows
         .query_map([MAX_CANDIDATES as i64], |row| {
             Ok(RefillCandidate {
@@ -135,6 +143,7 @@ pub(crate) fn tick(
     dir: &Path,
     status: &Value,
     active: Option<usize>,
+    sessions: Option<&crate::runner::SessionService>,
     ram: impl FnOnce() -> Option<f64>,
 ) -> io::Result<Outcome> {
     let now = epoch_now();
@@ -142,11 +151,18 @@ pub(crate) fn tick(
         clear(dir)?;
         return Ok(Outcome::Cleared);
     };
-    let sample = fresh_input(dir, now)
+    let ram = ram();
+    let automatic = t
+        .engine_settings
+        .as_ref()
+        .is_some_and(|e| e.slot_refill.enabled);
+    let sample = (!automatic)
+        .then(|| fresh_input(dir, now))
+        .flatten()
         .and_then(|(raw, at)| Some((sanitize(raw)?, at, "external_input")))
         .or_else(|| {
             Some((
-                sanitize(local(dir, &t, &config, status, active, ram())?)?,
+                sanitize(local(dir, &t, &config, status, active, ram)?)?,
                 now,
                 "daemon_live",
             ))
@@ -159,11 +175,68 @@ pub(crate) fn tick(
     let active =
         (!counts.is_empty()).then(|| counts.values().copied().fold(0usize, usize::saturating_add));
     let target = policy.target_slots_per_pool;
-    let planned = plan_refills(&policy, &snapshot, &candidates)
-        .assignments
-        .len();
-    let summary = json!({"enabled":true,"min_active_streams":target,"active_slots":active,
-        "open_slots":active.map(|n|target.saturating_sub(n)),"planned_refills":planned,"source":source});
+    let assignments = plan_refills(&policy, &snapshot, &candidates).assignments;
+
+    let cap = t
+        .engine_settings
+        .as_ref()
+        .and_then(|e| e.limits.max_concurrent_agents)
+        .map_or(target, |n| target.min(n.get() as usize));
+    let planned = active.map_or(0, |n| assignments.len().min(cap.saturating_sub(n)));
+    let mut launched = 0;
+    let dispatch_status = match (automatic, sessions, active) {
+        (false, _, _) => "advisory",
+        (_, None, _) => "executor_unavailable",
+        (_, _, None) => "occupancy_unknown",
+        _ if !ram.is_some_and(|r| (0.0..90.0).contains(&r)) => "ram_guard",
+        (_, Some(svc), Some(n)) if n < cap && planned > 0 => {
+            let mut outcome = "idle";
+            if let Ok(mut db) = crate::backlog::Ledger::open(dir) {
+                for assignment in assignments {
+                    if launched >= cap - n {
+                        break;
+                    }
+                    let Some(candidate) =
+                        candidates.iter().find(|c| c.task_id == assignment.task_id)
+                    else {
+                        continue;
+                    };
+                    outcome = db
+                        .refill(
+                            &candidate.task_id,
+                            cap,
+                            svc,
+                            &candidate.provider,
+                            t.default_schedule_model.as_deref().unwrap_or(
+                                match candidate.provider.as_str() {
+                                    "claude" => "sonnet",
+                                    "gemini" => "gemini-2.5-pro",
+                                    _ => "gpt-5.3-codex",
+                                },
+                            ),
+                        )
+                        .unwrap_or("ledger_error");
+                    if outcome == "launched" {
+                        launched += 1
+                    } else if outcome != "conflict" {
+                        break;
+                    }
+                }
+                if launched > 0 && outcome == "conflict" {
+                    "launched"
+                } else {
+                    outcome
+                }
+            } else {
+                "ledger_error"
+            }
+        }
+        _ => "idle",
+    };
+    let active = active.map(|n| n.saturating_add(launched));
+    let candidates = if launched > 0 { vec![] } else { candidates };
+    let summary = json!({"dispatch_status":dispatch_status,"launched":launched,"enabled":true,"min_active_streams":target,"active_slots":active,
+        "open_slots":active.map(|n|cap.saturating_sub(n)),"planned_refills":planned,"source":source});
     let doc = json!({"observed_at":at.floor() as u64,"snapshot":snapshot,"candidates":candidates,"summary":summary});
     atomic(&dir.join(OUTPUT_FILE), &serde_json::to_vec(&doc)?, None)?;
     Ok(Outcome::Published)
@@ -182,6 +255,7 @@ pub(crate) fn summary(dir: &Path) -> Value {
         let s = &doc["summary"];
         return json!({
             "enabled": true, "min_active_streams": target,
+            "dispatch_status":s["dispatch_status"],"launched":s["launched"].as_u64(),
             "active_slots": s["active_slots"].as_u64(),
             "open_slots": s["open_slots"].as_u64(),
             "planned_refills": s["planned_refills"].as_u64(),
@@ -219,10 +293,11 @@ mod tests {
             ToggleStore::new(&dir).apply_patch(&patch, 123).unwrap();
         };
         set(true);
-        let run = |n, ram| tick(&dir, &json!({}), Some(n), || ram).unwrap();
+        let run = |n, ram| tick(&dir, &json!({}), Some(n), None, || ram).unwrap();
         assert_eq!(run(1, Some(40.)), Outcome::Published);
         let s = summary(&dir);
         assert_eq!(s["source"], "daemon_live");
+        assert_eq!(s["dispatch_status"], "executor_unavailable");
         assert_eq!(s["active_slots"], 1);
         assert_eq!(s["open_slots"], 1);
         assert_eq!(s["planned_refills"], 1);
@@ -234,7 +309,7 @@ mod tests {
         );
         for mode in ["hold", "slow"] {
             let status = json!({"provider_pacing_modes":{"codex":mode}});
-            tick(&dir, &status, Some(1), || Some(40.)).unwrap();
+            tick(&dir, &status, Some(1), None, || Some(40.)).unwrap();
             assert_eq!(summary(&dir)["planned_refills"], 0);
         }
         for (n, ram) in [(2, Some(40.)), (1, None), (1, Some(95.))] {
@@ -250,5 +325,104 @@ mod tests {
         assert_eq!(run(1, None), Outcome::Cleared);
         assert!(!dir.join(OUTPUT_FILE).exists());
         assert_eq!(summary(&dir)["source"], "disabled");
+    }
+
+    #[test]
+    fn slot_refill_idle_daemon_claims_once_and_recovers_failed_start() {
+        use crate::runner::{SessionService, StubAgentRunner, StubBehavior};
+        use crate::threads::{DelegateState, ThreadStore};
+        use std::sync::Arc;
+        let root = crate::storage::tests::temp_root("refill-idle");
+        let dir = root.join("daemon");
+        let mut ledger = crate::backlog::Ledger::open(&dir).unwrap();
+        let id = ledger
+            .upsert(&crate::backlog::Entry {
+                repo: "repo".into(),
+                title: "task".into(),
+                branch: Some("queue".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let set = |enabled| {
+            let patch = serde_json::from_value(json!({"engine_settings":{
+                "disk_free_gb":50,"tailscale_enabled":false,"tailscale_hosts":"",
+                "phone_https_bridge":false,"parallel_streams":null,
+                "slot_refill":{"enabled":enabled,"min_active_streams":2},
+                "limits":{"max_concurrent_agents":null,"max_open_prs":5,"max_backlog_items":null}
+            }}))
+            .unwrap();
+            ToggleStore::new(&dir).apply_patch(&patch, 123).unwrap();
+        };
+        set(true);
+
+        let runner = Arc::new(StubAgentRunner::new());
+        let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
+        let run = |n, ram| tick(&dir, &Value::Null, n, Some(&svc), || Some(ram)).unwrap();
+        let db = Connection::open(dir.join("backlog.sqlite3")).unwrap();
+        let status = || {
+            db.query_row("SELECT status FROM backlog_items WHERE id=?", [&id], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap()
+        };
+        let events = |kind: &str| {
+            db.query_row(
+                "SELECT count(*) FROM backlog_events WHERE item_id=? AND event_kind=?",
+                [&id, kind],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        run(occupancy(None, Some(&svc), true), 40.);
+        assert!(summary(&dir)["active_slots"].is_null());
+        assert_eq!(summary(&dir)["dispatch_status"], "occupancy_unknown");
+        run(Some(0), 90.);
+        assert_eq!(events("auto_refill_claimed"), 0);
+        assert!(runner.recorded_runs().is_empty());
+        run(Some(0), 40.);
+        assert_eq!(summary(&dir)["dispatch_status"], "launched");
+        assert_eq!(status(), "in_progress");
+        assert_eq!(events("auto_refill_claimed"), 1);
+        let runs = runner.recorded_runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].state, DelegateState::Working);
+        assert_eq!(
+            svc.get_thread(&runs[0].parent_thread_id).unwrap().title,
+            format!("Backlog {id}")
+        );
+        ledger
+            .upsert(&crate::backlog::Entry {
+                repo: "repo".into(),
+                title: "conflict".into(),
+                branch: Some("other".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        run(svc.active_delegate_count(), 40.);
+        assert_eq!(runner.recorded_runs().len(), 1);
+        assert_eq!(events("auto_refill_claimed"), 1);
+        runner.set_behavior(StubBehavior::FailStart {
+            message: "offline".into(),
+        });
+        let other = ledger
+            .upsert(&crate::backlog::Entry {
+                repo: "second".into(),
+                title: "failure".into(),
+                branch: Some("other".into()),
+                priority: Some("P0".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        run(svc.active_delegate_count(), 40.);
+        assert_eq!(summary(&dir)["dispatch_status"], "launch_failed");
+        assert_eq!(
+            db.query_row(
+                "SELECT status FROM backlog_items WHERE id=?",
+                [other],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "todo"
+        );
     }
 }

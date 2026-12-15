@@ -601,7 +601,7 @@ where
                 }
                 server.refresh_token_economics();
             }
-            // Advisory data only: a publish failure must not stop the daemon.
+            // Only the primary dispatches and publishes shared refill state.
             // Run every tick regardless of the startup flag: `tick` re-reads the
             // config, so enabling publishes and disabling clears, both live.
             if !options.shared_state {
@@ -611,6 +611,7 @@ where
                     slot_refill_publisher::live::occupancy(
                         refill_web.as_ref(), sessions.as_deref(), has_runner,
                     ),
+                    sessions.as_deref().filter(|_| has_runner),
                     || crate::host::sample_memory().map(|m| m.used_percent),
                 );
             }
