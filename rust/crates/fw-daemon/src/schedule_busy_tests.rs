@@ -20,8 +20,7 @@
         let executor = Arc::new(RouteReply);
         let server = LoopbackServer::bind(0, Some(bearer())).unwrap();
         let web = WebHostConfig::default().with_prompt_executor(executor.clone());
-        let dispatcher = PromptExecutorScheduleDispatcher::new(executor)
-            .with_cloud_fallback_snapshot(Arc::new(|| Some((json!({}), json!({})))));
+        let dispatcher = schedule_fixture(executor);
         server.attach_schedule_routes(&dispatcher.routes, svc.clone(), Some(web.clone()));
         let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
         let service = access.service().unwrap();
@@ -109,8 +108,7 @@
         let reply = Arc::new(Reply("done".into()));
         let server = LoopbackServer::bind(0, Some(bearer())).unwrap();
         let web = WebHostConfig::default().with_prompt_executor(reply.clone());
-        let dispatcher = PromptExecutorScheduleDispatcher::new(reply)
-            .with_cloud_fallback_snapshot(Arc::new(|| Some((json!({}), json!({})))));
+        let dispatcher = schedule_fixture(reply);
         server.attach_schedule_routes(&dispatcher.routes, svc.clone(), Some(web.clone()));
         let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
         let service = access.service().unwrap();
@@ -141,8 +139,7 @@
         let reply = Arc::new(Reply("done".into()));
         let server = LoopbackServer::bind(0, Some(bearer())).unwrap();
         let web = WebHostConfig::default().with_prompt_executor(reply.clone());
-        let dispatcher = PromptExecutorScheduleDispatcher::new(reply)
-            .with_cloud_fallback_snapshot(Arc::new(|| Some((json!({}), json!({})))));
+        let dispatcher = schedule_fixture(reply);
         server.attach_schedule_routes(&dispatcher.routes, Arc::new(svc), Some(web.clone()));
         let access = ScheduleAccess::open_with_limits(
             &dir,
@@ -206,4 +203,52 @@
         let report = service.tick(due);
         assert_eq!((report.deferred_busy, report.succeeded, report.deferred_cap), (1, 1, 0), "{report:?}");
         assert_eq!(service.tick(due + 1).succeeded, 0);
+    }
+
+    #[test]
+    fn schedule_orchestrator_pins_and_compute_cross_console_delegate_and_direct_holds() {
+        let (dir, svc, stub) = session_harness();
+        let svc = Arc::new(svc);
+        stub.set_behavior(crate::runner::StubBehavior::CompleteImmediately {
+            summary: "done".into(),
+        });
+        let reply = Arc::new(Reply("done".into()));
+        let server = LoopbackServer::bind(0, Some(bearer())).unwrap()
+            .with_prompt_executor(reply.clone())
+            .with_live_services(delegate_guards::healthy())
+            .with_auto_policy(AutoPolicyStore::new(&dir));
+        let dispatcher = schedule_fixture(reply).with_cloud_fallback_snapshot(Arc::new(|| {
+            let (mut status, providers) = delegate_snapshot()?;
+            status["provider_pacing_modes"] = json!({"codex":"hold"});
+            Some((status, providers))
+        }));
+        server.attach_schedule_routes(&dispatcher.routes, svc.clone(), None);
+        let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
+        let service = access.service().unwrap();
+        for mode in ["console", "delegate", "direct"] {
+            for provider in ["auto", "codex"] {
+                for (name, allowed) in [("ordinary", false), ("Neon", true)] {
+                    let mut input: Value = serde_json::from_slice(&hourly_schedule(name)).unwrap();
+                    input["execution_mode"] = json!(mode);
+                    input["provider"] = json!(provider);
+                    input["compute"] = json!({"phase":"build"});
+                    input["use_schedule_provider"] = json!(mode == "console" && provider == "codex");
+                    let item = create_schedule(&access, input.to_string().as_bytes());
+                    let id = item["id"].as_str().unwrap();
+                    let messages = || svc.get_thread("main-console").unwrap().messages.len();
+                    let before = messages();
+                    service.request_run(id, 1).unwrap();
+                    let report = service.drain_pending(1);
+                    // Delegates also record completion summaries on their parent.
+                    if mode == "console" {
+                        const MESSAGES_PER_TURN: usize = 2;
+                        assert_eq!(messages() - before, MESSAGES_PER_TURN * usize::from(allowed));
+                    }
+                    let outcome = service.store().get(id).unwrap().unwrap().last_outcome;
+                    assert_eq!(report.succeeded, usize::from(allowed),
+                        "{mode}/{provider}/{name}: {outcome:?}");
+                }
+            }
+        }
+        assert_eq!(stub.recorded_runs().len(), 2);
     }

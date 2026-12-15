@@ -87,10 +87,12 @@ impl ScheduleStore {
                             output,
                         ));
                     }
-                    record.last_outcome = Some(cleaned);
                     run.status = status;
                     run.finished_at_ms = Some(finished_at_ms);
                     run.summary = summary;
+                    let number = run.run_number;
+                    stall::terminal(record, number, status, &cleaned);
+                    record.last_outcome = Some(cleaned);
                     changed = true;
                 }
             }

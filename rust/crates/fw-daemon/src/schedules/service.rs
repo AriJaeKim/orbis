@@ -426,7 +426,7 @@ impl ScheduleService {
                         &state.cadence,
                         scheduled_for_ms,
                         now_ms,
-                        quota_windows().reset_at_ms(Some(&entry.provider)),
+                        quota_windows().compute_reset_ms(Some(&entry.provider), entry.compute),
                         is_orchestrator(&entry.name, Some(&entry.id)),
                     ) {
                         state.next_run_at_ms = recovery_ms;
@@ -502,7 +502,7 @@ impl ScheduleService {
                         target_thread_id: None,
                         provider,
                         model: None,
-                        compute: None,
+                        compute: entry.compute,
                         reasoning_effort: None,
                         scheduled_for_ms,
                         run_number: state.run_count,

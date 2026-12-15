@@ -120,8 +120,7 @@ mod schedule_routes {
             .with_prompt_executor(Arc::new(Echo))
             .with_live_services(delegate_guards::healthy())
             .with_auto_policy(AutoPolicyStore::new(&dir));
-        let dispatcher = PromptExecutorScheduleDispatcher::new(Arc::new(Echo))
-            .with_cloud_fallback_snapshot(Arc::new(delegate_snapshot));
+        let dispatcher = schedule_fixture(Arc::new(Echo));
         server.attach_schedule_routes(&dispatcher.routes, svc.clone(), None);
         let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
         let service = access.service().unwrap();
@@ -322,8 +321,7 @@ mod schedule_routes {
         let server = LoopbackServer::bind(0, Some(bearer()))
             .unwrap()
             .with_prompt_executor(reply.clone());
-        let dispatcher = PromptExecutorScheduleDispatcher::new(reply)
-            .with_cloud_fallback_snapshot(Arc::new(|| Some((json!({}), json!({})))));
+        let dispatcher = schedule_fixture(reply);
         server.attach_schedule_routes(&dispatcher.routes, svc.clone(), None);
         let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
         let service = access.service().unwrap();
@@ -355,6 +353,12 @@ mod schedule_routes {
         assert_eq!(svc.get_thread("main-console").unwrap().messages.len(), 6);
     }
 
+    fn schedule_fixture(exec: Arc<dyn PromptExecutor>) -> PromptExecutorScheduleDispatcher {
+        PromptExecutorScheduleDispatcher::new(exec)
+            .with_schedule_test_memory()
+            .with_cloud_fallback_snapshot(Arc::new(delegate_snapshot))
+    }
+
     fn delegate_snapshot() -> Option<(Value, Value)> {
         let mut status = dispatch_status(15.0, 20.0, 10.0);
         let now = json!(Utc::now().to_rfc3339());
@@ -366,7 +370,7 @@ mod schedule_routes {
     }
 
     #[test]
-    fn schedule_delegate_guards_preserve_auto_intent_and_orchestrator_exemption() {
+    fn schedule_delegate_resource_guards_apply_to_orchestrators_and_inherited_auto() {
         struct Stale;
         impl crate::live_routes::PrSnapshotBackend for Stale {
             fn pr_snapshot(&self, _: Option<&std::path::Path>, now: DateTime<Utc>, _: bool)
@@ -390,13 +394,14 @@ mod schedule_routes {
             let server = LoopbackServer::bind(0, Some(bearer())).unwrap()
                 .with_live_services(delegate_guards::healthy().with_pr_snapshot(Arc::new(Stale)))
                 .with_auto_policy(AutoPolicyStore::new(&dir));
-            let dispatcher = PromptExecutorScheduleDispatcher::new(Arc::new(Reply("unused".into())))
-                .with_toggle_store(toggles)
-                .with_cloud_fallback_snapshot(Arc::new(delegate_snapshot));
+            let dispatcher = schedule_fixture(Arc::new(Reply("unused".into())))
+                .with_toggle_store(toggles);
             server.attach_schedule_routes(&dispatcher.routes, Arc::new(svc), None);
             let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
             let service = access.service().unwrap();
-            for (name, provider, allowed) in [("ordinary", "auto", false), ("Neon", "auto", true), ("explicit", "codex", true)] {
+            for (name, provider, allowed) in [
+                ("ordinary", "auto", false), ("Neon", "auto", false), ("explicit", "codex", true),
+            ] {
                 let mut create: Value = serde_json::from_slice(&hourly_schedule(name)).unwrap();
                 create["execution_mode"] = json!("delegate");
                 create["provider"] = json!(provider);
@@ -437,9 +442,8 @@ mod schedule_routes {
             .unwrap()
             .with_live_services(delegate_guards::healthy())
             .with_auto_policy(AutoPolicyStore::new(&dir));
-        let dispatcher = PromptExecutorScheduleDispatcher::new(reply)
-            .with_toggle_store(toggles)
-            .with_cloud_fallback_snapshot(Arc::new(delegate_snapshot));
+        let dispatcher = schedule_fixture(reply)
+            .with_toggle_store(toggles);
         server.attach_schedule_routes(&dispatcher.routes, Arc::new(svc), None);
         let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
         let service = access.service().unwrap();
@@ -477,7 +481,7 @@ mod schedule_routes {
     fn schedule_calibration_forces_direct_and_retains_report() {
         let dir = crate::storage::tests::temp_root("schedule-calibration");
         let report = json!({"stall_count":0, "models":[{"provider":"codex","model":"gpt-6.2-sol","tier":"standard","samples":10,"passed":8,"tool_calling":true}]}).to_string();
-        let dispatcher = PromptExecutorScheduleDispatcher::new(Arc::new(Reply(report.clone())))
+        let dispatcher = schedule_fixture(Arc::new(Reply(report.clone())))
             .with_toggle_store(ToggleStore::new(&dir));
         let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
         let mut create: Value = serde_json::from_slice(&hourly_schedule("calibration")).unwrap();
@@ -513,7 +517,7 @@ mod schedule_routes {
         }
         let dir = crate::storage::tests::temp_root("schedule-direct-retry");
         let dispatcher =
-            PromptExecutorScheduleDispatcher::new(Arc::new(Transient(AtomicUsize::new(0))));
+            schedule_fixture(Arc::new(Transient(AtomicUsize::new(0))));
         let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
         let row = create_schedule(&access, &hourly_schedule("retry"));
         let id = row["id"].as_str().unwrap();
@@ -597,7 +601,7 @@ mod schedule_routes {
     #[test]
     fn schedule_output_limit_survives_disk_and_http_detail() {
         let dir = crate::storage::tests::temp_root("schedule-output-cap");
-        let dispatcher = PromptExecutorScheduleDispatcher::new(Arc::new(Reply("🪐".repeat(20000))));
+        let dispatcher = schedule_fixture(Arc::new(Reply("🪐".repeat(20000))));
         let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
         let mut create: Value = serde_json::from_slice(&hourly_schedule("limit")).unwrap();
         create["execution_mode"] = json!("direct");
@@ -705,8 +709,7 @@ mod schedule_routes {
             .unwrap()
             .with_prompt_executor(reply.clone());
         let open = || {
-            let dispatcher = PromptExecutorScheduleDispatcher::new(reply.clone())
-                .with_cloud_fallback_snapshot(Arc::new(|| Some((json!({}), json!({})))));
+            let dispatcher = schedule_fixture(reply.clone());
             server.attach_schedule_routes(&dispatcher.routes, svc.clone(), None);
             ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher))
         };

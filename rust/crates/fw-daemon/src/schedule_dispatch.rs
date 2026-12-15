@@ -341,32 +341,28 @@ impl ScheduleRoutes {
                 };
                 let mut body = json!({"thread_id":thread,"prompt":raw,"record_in_thread":true,
                     "prompt_id":id,"rag_auto_inject":true,"ad_hoc":false,"effort":req.effort});
-                let mut configured;
-                let web = if computed {
+                let mut configured = self.web.clone();
+                configured.schedule_orchestrator = is_orchestrator;
+                if computed {
                     body["provider"] = json!(req.provider);
                     body["model"] = json!(req.model);
-                    configured = self.web.clone();
                     configured.scheduled_compute = Some(Arc::new(ScheduledConsole {
                         project: req.project.clone(),
                         prompt,
                         loopback,
                     }));
-                    &configured
                 } else if run.use_schedule_provider {
                     let provider = run.provider.as_deref()
                         .and_then(crate::schedules::explicit_schedule_provider)
                         .ok_or("schedule_provider_required")?;
                     body["provider"] = json!(provider);
                     body["model"] = json!(run.model);
-                    &self.web
-                } else {
-                    &self.web
-                };
+                }
                 let response = crate::web_host_routes::respond_api_prompt_with_stores(
                     None,
                     body.to_string().as_bytes(),
                     snap,
-                    Some(web),
+                    Some(&configured),
                     self.policy.as_ref(),
                     self.eval.as_ref(),
                     Utc::now(),
@@ -432,6 +428,9 @@ impl ScheduleRoutes {
                         Some(route.effort),
                         None,
                     )?;
+                }
+                if event.state == crate::threads::DelegateState::Cancelled {
+                    return Err("delegate_cancelled".into());
                 }
                 let text = event.summary.unwrap_or_else(|| {
                     format!("delegate {}: {}", event.run_id, event.state.as_str())

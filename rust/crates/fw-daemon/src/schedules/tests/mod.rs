@@ -22,6 +22,7 @@ mod preview;
 mod quota;
 mod resource_limits;
 mod routing;
+mod stall;
 
 fn sample_req(cadence: ScheduleCadence) -> CreateScheduleRequest {
     CreateScheduleRequest {

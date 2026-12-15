@@ -7,7 +7,35 @@ export type Cadence = { kind: "interval"; interval_secs: number } | { kind: "cro
 /// How a run is delivered: posted to a console thread, handed to a delegate agent, or sent straight to a provider.
 export type ScheduleRoute = "console" | "delegate" | "direct";
 export const SCHEDULE_ROUTES: readonly ScheduleRoute[] = ["console", "delegate", "direct"];
+export const COMPUTE_PHASES = ["observe", "dedup", "audit", "triage", "build"] as const;
+export const AUTHOR_PROVIDERS = ["claude", "codex", "antigravity", "bonsai"] as const;
+export const MAX_STALL_COUNT = 0xffffffff;
+export interface ComputeContext {
+  phase: typeof COMPUTE_PHASES[number];
+  stall_count: number;
+  conflict: boolean;
+  high_risk: boolean;
+  blind_review: boolean;
+  author_provider?: typeof AUTHOR_PROVIDERS[number];
+}
+
+export function readCompute(value: unknown): ComputeContext | undefined {
+  if (value == null) return;
+  const raw = object(value);
+  const phase = COMPUTE_PHASES.find(p => p === (raw.phase ?? "triage"));
+  const author = AUTHOR_PROVIDERS.find(p => p === raw.author_provider);
+  const count = raw.stall_count ?? 0;
+  if (!phase || typeof count !== "number" || !Number.isInteger(count) || count < 0 || count > MAX_STALL_COUNT ||
+      (raw.author_provider != null && !author) || typeof value !== "object" || Array.isArray(value) ||
+      ["conflict", "high_risk", "blind_review"].some(k => k in raw && typeof raw[k] !== "boolean")) {
+    throw new Error("Invalid schedule compute context");
+  }
+  return { phase, stall_count: count, conflict: raw.conflict === true, high_risk: raw.high_risk === true,
+    blind_review: raw.blind_review === true, ...(author && { author_provider: author }) };
+}
+
 export interface ScheduleInput {
+  compute?: ComputeContext | null;
   name: string;
   prompt: string;
   cadence: Cadence;
@@ -63,6 +91,7 @@ export function parseScheduleList(response: unknown) {
     if (row.execution_mode === "console" || row.execution_mode === "delegate" || row.execution_mode === "direct") {
       editor.route = row.execution_mode;
     }
+    if (row.compute != null) editor.compute = readCompute(row.compute);
     editors.set(id, editor);
     return { id, title: name, enabled: status === "active", completed: status === "completed",
       nextRun: status === "active" ? row.next_run_at_ms : null,
@@ -98,6 +127,7 @@ export function createPayload({ route, provider, model, ...rest }: ScheduleInput
 /// daemon stores as "use the default".
 export function schedulePatch(before: ScheduleInput, after: ScheduleInput): SchedulePatch {
   const patch: SchedulePatch = {};
+  if (JSON.stringify(before.compute ?? null) !== JSON.stringify(after.compute ?? null)) patch.compute = after.compute ?? null;
   if (after.name !== before.name) patch.name = after.name;
   if (after.prompt !== before.prompt) patch.prompt = after.prompt;
   if (JSON.stringify(after.cadence) !== JSON.stringify(before.cadence)) patch.cadence = after.cadence;

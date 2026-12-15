@@ -83,11 +83,9 @@ fn place_delegate(
                 Ok(())
             })
             .map_err(|(status, code)| error(status, code))?;
-        if !balance.is_orchestrator {
-            guarded = delegate_guards::admit(&admitted, &input.prompt, svc, live, now)?;
-            live = Some(&guarded);
-            local_limit = Some(route_policy.max_concurrent_local_requests);
-        }
+        guarded = delegate_guards::admit(&admitted, &input.prompt, svc, live, now)?;
+        live = Some(&guarded);
+        local_limit = Some(route_policy.max_concurrent_local_requests);
         Some(route_policy)
     } else {
         None
@@ -145,7 +143,7 @@ fn place_delegate(
         );
         // Cloud admission supplies the provider capability for peer placement. A
         // missing cloud route must not prevent an eligible text-only delegate.
-        let cloud = crate::web_host_routes::select_task_route(snap, &rule, Some(&route_policy), now);
+        let cloud = crate::web_host_routes::select_task_route(snap, &rule, Some(&route_policy), balance.is_orchestrator, now);
         if prefer && balance.authenticated && batch.is_none()
             && input.worktree.is_none() && input.repo_path.is_none()
             && matches!(input.target_node.as_deref(), None | Some("auto"))
@@ -172,7 +170,10 @@ fn place_delegate(
             };
             if let Some((provider, executor, model)) = exec.preferred_text_delegate(&route_policy, |name| {
                 let capability = format!("provider:{name}");
-                permitted(name) && local.as_ref().is_none_or(|caps| caps.contains(&capability))
+                permitted(name)
+                    && crate::web_host_routes::schedule_runner::admission::available(
+                        snap.status, snap.providers, name, balance.is_orchestrator)
+                    && local.as_ref().is_none_or(|caps| caps.contains(&capability))
                     && input.required_capabilities.iter()
                         .all(|cap| !cap.starts_with("provider:") || cap == &capability)
             }) {
@@ -195,10 +196,9 @@ fn place_delegate(
     if !permitted(&provider) {
         return Err(error(403, "project_provider_not_assigned"));
     }
-    if !assigned.is_empty() && (crate::web_host_routes::provider_name_aliases(&provider)
-            .iter().copied().chain([provider.as_str()])
-            .any(|key| snap.providers[key]["enabled"] == false || snap.providers[key]["available"] == false)
-        || crate::web_host_routes::schedule_runner::check_provider(snap.status, snap.providers, &provider, now).is_err()) {
+    if !assigned.is_empty() && !crate::web_host_routes::schedule_runner::admission::project_available(
+        snap, &provider, balance.is_orchestrator, now,
+    ) {
         return Err(error(503, "project_provider_unavailable"));
     }
     // A retry must not run locally if the previous peer has gone offline.

@@ -21596,6 +21596,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
 </style>
 <script src="assets/backlog_panel.js" defer></script>
+<script src="assets/schedule-compute.js"></script>
 <script src="assets/model_catalog_panel.js"></script>
 <script id="fwReviewProcessScript" src="assets/review_process_ui.js"></script>
 <script>
@@ -50662,6 +50663,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     save.type = "submit";
     foot.append(cancel, save);
 
+    const compute = globalThis.ScheduleCompute?.editor(document);
     form.append(head,
       fwsField("Title", name),
       fwsField("Cadence", cadWrap),
@@ -50673,7 +50675,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       fwsField("Route", route),
       fwsField("Actions", actions),
       fwsField("Execution Mode", mode, el("span", "fws-hint", "Console follows the target thread's route by default.")), pinWrap, targetField, repoField,
-      enWrap, err, foot);
+      ...(compute ? [compute.element] : []), enWrap, err, foot);
     dlg.appendChild(form);
     document.body.appendChild(dlg);
     dlg.addEventListener("click", (ev) => { if (ev.target === dlg) dlg.close(); });
@@ -50738,6 +50740,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         provider.focus();
         return;
       }
+      if (compute && !compute.valid()) return;
+      compute?.apply(payload, !!FWS.editing);
       if (pinned || wasPinned) payload.use_schedule_provider = pinned;
       if (FWS.editing && mode.value === "console" && !pinned && !wasPinned) {
         // Another editor may have pinned this schedule since it was opened.
@@ -50782,6 +50786,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
       provider.value = rawProv || "auto";
       mode.value = s?.execution_mode || "console";
+      compute?.load(s?.compute);
       wasPinned = s?.use_schedule_provider === true;
       pinProvider.checked = wasPinned;
       syncScheduleProviders(s && s.model ? String(s.model) : "");
@@ -78500,6 +78505,8 @@ function openServerOrigin(raw) {
   const loopEditCadencePreset = document.getElementById("fwLoopEditCadencePreset");
   const loopEditCadence = document.getElementById("fwLoopEditCadence");
   const loopEditProvider = document.getElementById("fwLoopEditProvider");
+  const loopCompute = globalThis.ScheduleCompute?.editor(document);
+  if (loopCompute) loopEditProvider?.parentElement?.after(loopCompute.element);
   const loopEditPrompt = document.getElementById("fwLoopEditPrompt");
   const loopEditPromptMeta = document.getElementById("fwLoopEditPromptMeta");
   const loopEditStatusToggle = document.getElementById("fwLoopEditStatusToggle");
@@ -78857,6 +78864,7 @@ function openServerOrigin(raw) {
       const item = {
         id,
         schedule_id: effectiveSchedId,
+        compute: (ov?.pending_sync ? ov : custom?.pending_sync ? custom : nativeSched || live || ov || custom)?.compute,
         category,
         name,
         desc,
@@ -78895,6 +78903,7 @@ function openServerOrigin(raw) {
         ? "Custom Loop"
         : (isScheduleBackedId(item.schedule_id) ? item.schedule_id : (item.isCustom ? "Custom" : "Catalog"));
     }
+    loopCompute?.load(item?.compute);
     if (loopEditName) loopEditName.value = isNew ? "" : String(item.name || "");
     if (loopEditCategory) loopEditCategory.value = isNew ? LOOP_CAT_IMPROVEMENT : normalizeLoopCategory(item.category, LOOP_CAT_IMPROVEMENT);
 
@@ -79060,18 +79069,10 @@ function openServerOrigin(raw) {
   }
 
   function buildDaemonPatchSchedulePayload(opts) {
-    const parsedCadence = parseCadencePayload(opts.cadenceRaw);
-    return {
-      payload: {
-        name: opts.name,
-        prompt: opts.prompt,
-        cadence: parsedCadence.cadenceObj,
-        category: toDaemonScheduleCategory(opts.category),
-        provider: opts.provider,
-        status: opts.enabled ? "active" : "paused"
-      },
-      parsedCadence
-    };
+    const result = buildDaemonCreateSchedulePayload(opts);
+    result.payload.provider = opts.provider;
+    loopCompute?.apply(result.payload, true);
+    return result;
   }
 
   function extractScheduleIdFromResponse(data) {
@@ -79117,22 +79118,11 @@ function openServerOrigin(raw) {
     const baseSlug = slugify(name).slice(0, LOOP_ID_SLUG_MAX_LEN) || "custom-loop";
     const loopId = isNew ? ("custom-" + baseSlug + "-" + Date.now().toString(36)) : activeEditingLoop.id;
     let scheduleId = (!isNew && activeEditingLoop.schedule_id) ? String(activeEditingLoop.schedule_id) : "";
-    const { payload: createSchedulePayload, parsedCadence } = buildDaemonCreateSchedulePayload({
-      name,
-      category,
-      cadenceRaw,
-      provider,
-      prompt,
-      enabled
-    });
-    const { payload: patchSchedulePayload } = buildDaemonPatchSchedulePayload({
-      name,
-      category,
-      cadenceRaw,
-      provider,
-      prompt,
-      enabled
-    });
+    if (loopCompute && !loopCompute.valid()) return;
+    const opts = { name, category, cadenceRaw, provider, prompt, enabled };
+    const { payload: createSchedulePayload, parsedCadence } = buildDaemonCreateSchedulePayload(opts);
+    const { payload: patchSchedulePayload } = buildDaemonPatchSchedulePayload(opts);
+    loopCompute?.apply(createSchedulePayload, false);
     const desc = deriveShortDesc(prompt, !isNew && activeEditingLoop.desc && prompt === activeEditingLoop.prompt ? activeEditingLoop.desc : "");
 
     if (loopEditSaveBtn) loopEditSaveBtn.disabled = true;
@@ -79165,7 +79155,7 @@ function openServerOrigin(raw) {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            id: loopId,
+            id: loopId, compute: patchSchedulePayload.compute,
             cadence: parsedCadence.invalid ? parsedCadence.label : (parsedCadence.cron || (parsedCadence.every_secs + "s")),
             provider,
             enabled,
@@ -79195,7 +79185,7 @@ function openServerOrigin(raw) {
         loopsBackendAvailable = true;
         const savedLive = Object.assign({}, loopsLiveMap[loopId] || {}, {
           id: loopId,
-          schedule_id: scheduleId,
+          schedule_id: scheduleId, compute: loopCompute?.read(),
           name,
           category,
           cadence: parsedCadence.label,
@@ -79213,7 +79203,7 @@ function openServerOrigin(raw) {
           }
         });
         if (isScheduleBackedId(scheduleId)) {
-          nativeSchedulesById[scheduleId] = Object.assign({}, nativeSchedulesById[scheduleId] || {}, createSchedulePayload, { id: scheduleId });
+          nativeSchedulesById[scheduleId] = Object.assign({}, nativeSchedulesById[scheduleId] || {}, createSchedulePayload, { id: scheduleId, compute: loopCompute?.read() });
         }
       } else if (isWaveBUnavailableStatus(res.status) || res.status === 0 || res.status === LOOP_HTTP_UNAUTHORIZED || res.status === LOOP_HTTP_FORBIDDEN) {
         daemonUnavailable = true;
@@ -79225,7 +79215,7 @@ function openServerOrigin(raw) {
       const store = readLoopOverrides();
       const record = {
         id: loopId,
-        schedule_id: scheduleId,
+        schedule_id: scheduleId, compute: loopCompute?.read(),
         name,
         category,
         cadence: parsedCadence.label,
@@ -79294,14 +79284,11 @@ function openServerOrigin(raw) {
           return;
         }
         setStatus(loopEditStatusBanner, "Registering \"" + label + "\" in daemon via POST /v1/schedules…", "");
+        if (loopCompute && !loopCompute.valid()) return;
         const { payload: createSchedulePayload, parsedCadence } = buildDaemonCreateSchedulePayload({
-          name,
-          category,
-          cadenceRaw,
-          provider,
-          prompt,
-          enabled
+          name, category, cadenceRaw, provider, prompt, enabled
         });
+        loopCompute?.apply(createSchedulePayload, false);
         // Recurrence stays in the catalog. Run Now must not create a second recurring job.
         const manualOnly = loopId === DESIGN_AUDITOR_LOOP_ID || loopId === CALIBRATION_LOOP_ID;
         if (loopId === CALIBRATION_LOOP_ID) createSchedulePayload.category = "model_calibration";
@@ -79332,7 +79319,7 @@ function openServerOrigin(raw) {
           const desc = deriveShortDesc(prompt, activeEditingLoop.desc || "");
           const savedLive = Object.assign({}, loopsLiveMap[loopId] || {}, {
             id: loopId,
-            schedule_id: schedId,
+            schedule_id: schedId, compute: loopCompute?.read(),
             name,
             category,
             cadence: parsedCadence.label,
@@ -79353,7 +79340,7 @@ function openServerOrigin(raw) {
           const store = readLoopOverrides();
           const record = {
             id: loopId,
-            schedule_id: schedId,
+            schedule_id: schedId, compute: loopCompute?.read(),
             name,
             category,
             cadence: parsedCadence.label,
@@ -80564,6 +80551,8 @@ function openServerOrigin(raw) {
     });
     if (domainKey === "schedules") {
       const { execution_mode: mode, provider } = activeFieldControls;
+      const compute = activeFieldControls.compute = globalThis.ScheduleCompute?.editor(document);
+      if (compute) { compute.load(entry?.compute); dlgFields.appendChild(compute.element); }
       function syncProviders() {
         for (const option of provider.options) {
           option.hidden = option.disabled = mode.value === "delegate" && ["bonsai", "ollama", "freehand"].includes(option.value.trim().toLowerCase());
@@ -80678,6 +80667,9 @@ function openServerOrigin(raw) {
       : ("custom-" + activeDomain + "-" + (slugify(values.name || values.label || activeDomain) || "entry").slice(0, 24) + "-" + Date.now().toString(36));
     if (activeDomain === "schedules") values.core_id = document.querySelector('[data-user-core="schedule"]')?.value || "";
 
+    const compute = activeDomain === "schedules" && activeFieldControls.compute;
+    if (compute && !compute.valid()) return;
+    if (compute) values.compute = compute.read();
     const nextEntry = Object.assign({}, existing || {}, values, {
       id,
       domain: activeDomain,
@@ -80706,6 +80698,7 @@ function openServerOrigin(raw) {
           cadence: cadenceObj, category: "custom", status: enabled ? "active" : "paused",
           execution_mode: values.execution_mode, route: values.route || "thread"
         };
+        if (compute) compute.apply(body, hasDaemonId);
         if (body.route === "thread") body.target_thread_id = values.target_thread_id || "main-console";
         body.actions_mode = body.route === "backlog" ? "off" : (values.actions_mode || "off");
         if (body.route === "backlog" || body.actions_mode !== "off") body.backlog_repo = values.backlog_repo || "";

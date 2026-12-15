@@ -32,7 +32,7 @@ use crate::{
     },
     dispatch_eval::{
         DispatchEvalRequest, EffortLevel, FORBIDDEN_MODELS, ProviderKind, RiskLevel, ScopeSize, TaskKind,
-        TierSelection, evaluate_at, evaluate_for_tier,
+        TierSelection, evaluate_for_tier,
     },
     dynamic_rag::{
         DeviceTier, DynamicRagStage, RAG_TAIL_MARKER_BEGIN, RAG_TAIL_MARKER_END,
@@ -4456,6 +4456,7 @@ pub struct WebHostConfig {
     pub prompt_steer_queue: Arc<PromptSteerQueue>,
     active_thread_prompts: Arc<Mutex<BTreeMap<String, ThreadPromptState>>>,
     scheduled_turn: bool,
+    pub(crate) schedule_orchestrator: bool,
     pub(crate) scheduled_compute: Option<Arc<crate::http::schedule_dispatch::ScheduledConsole>>,
     held_prompts: Option<Arc<Mutex<BTreeMap<String, HeldPrompt>>>>,
     prompt_threads: Option<Arc<Mutex<ThreadStore>>>,
@@ -4712,6 +4713,7 @@ impl WebHostConfig {
             prompt_steer_queue: Arc::new(PromptSteerQueue::new()),
             active_thread_prompts: Arc::default(),
             scheduled_turn: false,
+            schedule_orchestrator: false,
             scheduled_compute: None,
             held_prompts: None,
             prompt_threads: None,
@@ -5116,61 +5118,15 @@ impl PromptExecutorScheduleDispatcher {
             .as_ref()
             .and_then(|f| f())
             .ok_or_else(no_provider)?;
-        for kind in [
-            ProviderKind::Claude,
-            ProviderKind::Codex,
-            ProviderKind::Antigravity,
-            ProviderKind::Bonsai,
-        ] {
-            if !SCHEDULE_TOOL_CAPABLE_PROVIDERS.contains(&kind) {
-                disable_provider_in_map(&mut providers, kind.as_str());
-            }
-        }
+        let memory = (self.memory_fn)();
         let mut last = None;
         // Each pass picks the best quota-eligible tool-capable CLI; one whose binary is not
         // installed is excluded and the next eligible CLI is tried.
         for _ in 0..SCHEDULE_TOOL_CAPABLE_PROVIDERS.len() {
             let now = (self.now_fn)();
-            let selection =
-                select_auto_provider_for_policy(&status, &providers, RiskLevel::Medium, None, now)
-                    .ok()
-                    .or_else(|| {
-                        if !is_orchestrator {
-                            return None;
-                        }
-                        // Reuse the normal evaluator's reasons so critical RAM,
-                        // disabled providers, and invalid telemetry still apply.
-                        let request = DispatchEvalRequest {
-                            task_kind: TaskKind::Implementation,
-                            risk_level: RiskLevel::Medium,
-                            scope_size: Some(ScopeSize::Medium),
-                            author_provider: None,
-                            touched_paths: None,
-                        };
-                        evaluate_at(&request, &status, &providers, None, now)
-                            .considered_providers
-                            .into_iter()
-                            .find(|candidate| {
-                                matches!(
-                                    candidate.reason.as_str(),
-                                    "provider_pacing_hold" | "hard_cap" | "session_review_reserve"
-                                )
-                            })
-                            .and_then(|candidate| {
-                                let model =
-                                    candidate.model.filter(|model| !is_forbidden_model(model))?;
-                                Some((candidate.provider.as_str().to_owned(), Some(model)))
-                            })
-                    });
-            let Some((provider, model)) = selection else {
-                break;
-            };
-            if !SCHEDULE_TOOL_CAPABLE_PROVIDERS
-                .iter()
-                .any(|&kind| provider_aliases(kind).contains(&provider.as_str()))
-            {
-                break;
-            }
+            let Some((provider, model)) = schedule_runner::admission::auto_cli(
+                &status, &providers, memory, is_orchestrator, now,
+            ) else { break };
             // Use the selected provider's own model (or its default when none is chosen);
             // a per-schedule model only applies when the schedule pins a provider.
             let cloud_req = ResolvedPromptRequest {
@@ -5676,6 +5632,7 @@ pub(crate) fn select_auto_provider_for_policy(
         None,
         now,
         TierSelection {
+            is_orchestrator: false,
             tier: None,
             policy,
         },
@@ -5758,9 +5715,10 @@ pub(crate) fn select_task_route(
     snap: &Snapshot<'_>,
     rule: &AutoRoutingRule,
     policy: Option<&AutoRoutePolicy>,
+    is_orchestrator: bool,
     now: DateTime<Utc>,
 ) -> Result<TaskRoute, &'static str> {
-    select_task_route_from_providers(snap.status, snap.providers, rule, policy, false, now)
+    select_task_route_from_providers(snap.status, snap.providers, rule, policy, false, is_orchestrator, now)
 }
 
 pub(crate) fn select_task_route_from_providers(
@@ -5769,9 +5727,9 @@ pub(crate) fn select_task_route_from_providers(
     rule: &AutoRoutingRule,
     policy: Option<&AutoRoutePolicy>,
     allow_unpin_on_fallback: bool,
+    is_orchestrator: bool,
     now: DateTime<Utc>,
 ) -> Result<TaskRoute, &'static str> {
-    let overlay = providers_with_hold_overlay(status, providers);
     let req = DispatchEvalRequest {
         task_kind: TaskKind::Implementation,
         risk_level: match rule.tier {
@@ -5791,15 +5749,17 @@ pub(crate) fn select_task_route_from_providers(
     let decision = evaluate_for_tier(
         &req,
         status,
-        &overlay,
+        providers,
         None,
         now,
         TierSelection {
+            is_orchestrator,
             tier: Some(rule.tier.model_tier()),
             policy,
         },
         |provider| {
             matches!(provider, ProviderKind::Claude | ProviderKind::Codex)
+                && schedule_runner::admission::available(status, providers, provider.as_str(), is_orchestrator)
                 && pinned.is_none_or(|wanted| wanted == provider)
                 && policy.is_none_or(|p| {
                     provider_aliases(provider)
@@ -5826,15 +5786,18 @@ pub(crate) fn configured_task_route_with_rule(
     snap: &Snapshot<'_>,
     now: DateTime<Utc>,
 ) -> Result<Option<(TaskRoute, AutoRoutingRule)>, &'static str> {
-    let Some(store) = config.and_then(|config| config.task_routing_toggles.as_ref()) else {
-        return Ok(None);
-    };
+    let orchestrator = config.is_some_and(|c| c.scheduled_turn && c.schedule_orchestrator);
+    let store = config.and_then(|config| config.task_routing_toggles.as_ref());
+    if store.is_none() && !orchestrator { return Ok(None); }
     if policy.matched_rules.iter().any(|rule| rule == "auto_policy_unavailable") {
         return Err("auto_policy_unavailable");
     }
-    let state = store.load().map_err(|_| "auto_routing_unavailable")?;
-    let rule = resolve_rule(&state.auto_routing_rules, prompt, touched_paths, policy.is_high_risk);
-    select_task_route(snap, &rule, Some(policy), now).map(|route| Some((route, rule)))
+    let rules = match store {
+        Some(store) => store.load().map_err(|_| "auto_routing_unavailable")?.auto_routing_rules,
+        None => crate::auto_task_routing::default_rules(),
+    };
+    let rule = resolve_rule(&rules, prompt, touched_paths, policy.is_high_risk);
+    select_task_route(snap, &rule, Some(policy), orchestrator, now).map(|route| Some((route, rule)))
 }
 
 mod compression;
@@ -6388,6 +6351,7 @@ pub(crate) fn execute_auto_with_fallback(
                                 rule,
                                 Some(&ctx.policy),
                                 true,
+                                false,
                                 ctx.now,
                             ) {
                                 Ok(route) => {
@@ -6824,6 +6788,7 @@ fn respond_api_prompt_inner<'a>(
         None => None,
     };
     // Only the private scheduler supplies an explicit pin or pre-admitted compute target.
+    let orchestrator = config.is_some_and(|cfg| cfg.scheduled_turn && cfg.schedule_orchestrator);
     let scheduled_target = config.is_some_and(|cfg| cfg.scheduled_turn) && req.provider.is_some();
     let pinned = scheduled_target && config.is_some_and(|cfg| cfg.scheduled_compute.is_none());
     let log_in_thread = req.log_in_thread && !req.record_in_thread && recovery.is_none();
@@ -6872,7 +6837,12 @@ fn respond_api_prompt_inner<'a>(
         if (pinned || (reads_thread_route && !scheduled_target))
             && config.is_some_and(|cfg| cfg.scheduled_turn)
             && req.provider.as_deref().is_some_and(|provider| {
-                schedule_runner::check_provider(snap.status, snap.providers, provider, now).is_err()
+                if (pinned || orchestrator) && provider != "auto" {
+                    schedule_runner::admission::admit_pin(snap, provider, req.model.as_deref(),
+                        Default::default(), orchestrator, is_local_provider(provider).then(crate::host::sample_memory).flatten(), now).is_err()
+                } else {
+                    !schedule_runner::admission::project_available(snap, provider, orchestrator, now)
+                }
             })
         {
             return error(503, "scheduled_thread_provider_unavailable");
@@ -6935,11 +6905,8 @@ fn respond_api_prompt_inner<'a>(
     if let Some(ids) = &assignment {
         let provider = match crate::threads::project_assignment::select(ids, req.provider.as_deref(), |id| {
             !toggle_unavailable
-                && !endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), id)
-                && schedule_runner::check_provider(snap.status, snap.providers, id, now).is_ok()
-                && !provider_name_aliases(id).iter().copied().chain([id]).any(|key| {
-                    snap.providers[key]["enabled"] == false || snap.providers[key]["available"] == false
-                })
+                && (orchestrator || !endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), id))
+                && schedule_runner::admission::project_available(snap, id, orchestrator, now)
         }) {
             Ok(id) => id,
             Err(code) => return error(503, code),
@@ -7066,7 +7033,7 @@ fn respond_api_prompt_inner<'a>(
         snap
     };
 
-    if assignment.is_some() && !is_auto && (toggle_unavailable ||
+    if (assignment.is_some() || scheduled_target) && !is_auto && (toggle_unavailable || !orchestrator &&
         endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), raw_provider.as_deref().unwrap_or_default())) {
         return error(503, "project_provider_unavailable");
     }
@@ -7078,12 +7045,9 @@ fn respond_api_prompt_inner<'a>(
             &req.touched_paths,
             now,
         );
-        apply_pacing_holds_to_policy(
-            &mut policy,
-            snap.status,
-            snap.providers,
-            toggle_state.as_ref(),
-        );
+        if !orchestrator {
+            apply_pacing_holds_to_policy(&mut policy, snap.status, snap.providers, toggle_state.as_ref());
+        }
         Some(policy)
     } else {
         None
@@ -7470,7 +7434,7 @@ fn respond_api_prompt_inner<'a>(
         };
         if retry && !thread_prompt_interrupted() && let Some(route) = fallback {
             let name = route.provider.as_str();
-            if toggle_unavailable || endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), name)
+            if toggle_unavailable || !orchestrator && endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), name)
                 || assignment.as_ref().is_some_and(|ids| !crate::threads::project_assignment::permits(ids, name))
             {
                 (Err(PromptError::Unavailable("project_provider_unavailable".into())), Vec::new())
@@ -12842,6 +12806,8 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         assert!(stub.recorded.lock().unwrap().is_empty());
         let mut pinned = run.clone();
         pinned.provider = Some("claude".into());
+        assert_eq!(dispatcher.dispatch(&pinned).unwrap_err(), "schedule_snapshot_unavailable");
+        let dispatcher = dispatcher.with_schedule_test_memory().with_cloud_fallback_snapshot(cloud_snapshot_for_test()).with_now_fn(fixed_now);
         let outcome = dispatcher.dispatch(&pinned).unwrap();
         assert!(outcome.contains("done"));
         let recorded = stub.recorded.lock().unwrap();
@@ -13012,22 +12978,24 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             )
             .unwrap();
 
+        let configured = PromptExecutorScheduleDispatcher::new(stub.clone())
+            .with_toggle_store(store.clone()).with_schedule_test_memory().with_cloud_fallback_snapshot(cloud_snapshot_for_test()).with_now_fn(fixed_now);
         // 2a. Empty/None schedule fields fall back to Settings defaults.
-        dispatcher.dispatch(&make_run(None, None)).unwrap();
+        configured.dispatch(&make_run(None, None)).unwrap();
         // 2b. Explicit "auto" provider and empty model fall back to Settings defaults.
-        dispatcher
+        configured
             .dispatch(&make_run(Some("auto"), Some("")))
             .unwrap();
         // 2c. Per-schedule explicit provider + model ALWAYS take precedence over Settings defaults.
-        dispatcher
+        configured
             .dispatch(&make_run(Some("codex"), Some("gpt-6-luna")))
             .unwrap();
         // 2d. Per-schedule explicit provider wins while None model falls back to Settings default.
-        dispatcher
+        configured
             .dispatch(&make_run(Some("codex"), None))
             .unwrap();
         // 2e. "auto" provider falls back to Settings default while per-schedule model wins.
-        dispatcher
+        configured
             .dispatch(&make_run(Some("auto"), Some("gemini-4-neon")))
             .unwrap();
 
@@ -14799,6 +14767,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
     }
 
     include!("schedule_compute_tests.rs");
+    include!("schedule_admission_tests.rs");
 
     fn schedule_run_for_fallback_test() -> crate::schedules::DueScheduleRun {
         crate::schedules::DueScheduleRun {
@@ -14873,7 +14842,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             json!({"claude":"hold"}),
         );
         let dispatcher = PromptExecutorScheduleDispatcher::new(Arc::clone(&exec) as Arc<dyn PromptExecutor>)
-            .with_cloud_fallback_snapshot(Arc::new(move || Some((status.clone(), json!({
+            .with_schedule_test_memory().with_cloud_fallback_snapshot(Arc::new(move || Some((status.clone(), json!({
                 "claude":{"enabled":true}, "codex":{"enabled":false}, "antigravity":{"enabled":false},
             })))))
             .with_now_fn(fixed_now);
@@ -14899,7 +14868,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             recorded: Mutex::new(Vec::new()),
         });
         let dispatcher = PromptExecutorScheduleDispatcher::new(Arc::clone(&exec) as Arc<dyn PromptExecutor>)
-            .with_cloud_fallback_snapshot(cloud_snapshot_for_test())
+            .with_schedule_test_memory().with_cloud_fallback_snapshot(cloud_snapshot_for_test())
             .with_now_fn(fixed_now);
         let out = dispatcher.dispatch(&schedule_run_for_fallback_test()).unwrap();
         assert!(out.contains("cloud ran on"), "{out}");
@@ -14939,7 +14908,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         let mixed: Arc<ScheduleCloudSnapshot> =
             Arc::new(move || Some((snapshot_status.clone(), all_enabled.clone())));
         let dispatcher = PromptExecutorScheduleDispatcher::new(Arc::clone(&exec) as Arc<dyn PromptExecutor>)
-            .with_cloud_fallback_snapshot(mixed)
+            .with_schedule_test_memory().with_cloud_fallback_snapshot(mixed)
             .with_now_fn(fixed_now);
         dispatcher.dispatch(&schedule_run_for_fallback_test()).unwrap();
         {
@@ -15000,7 +14969,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 recorded: Mutex::new(Vec::new()),
             });
             let dispatcher = PromptExecutorScheduleDispatcher::new(Arc::clone(&exec) as Arc<dyn PromptExecutor>)
-                .with_cloud_fallback_snapshot(cloud_snapshot_for_test())
+                .with_schedule_test_memory().with_cloud_fallback_snapshot(cloud_snapshot_for_test())
                 .with_now_fn(fixed_now);
             let mut run = schedule_run_for_fallback_test();
             run.provider = Some(pin.into());
@@ -15101,11 +15070,12 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             assert_eq!(parse_json_body(&result)["error"]["code"], "scheduled_thread_provider_unavailable");
         }
         std::fs::write(root.join("projects.json"), br#"[{"id":"demo","providers":["gemini"]}]"#).unwrap();
-        let denied = run("codex", "", json!({}));
+        let healthy = quota_status_with_meters(1., 1., 1., 1., 1., 1., json!({}));
+        let denied = run("codex", "", healthy.clone());
         assert_eq!(denied.status, 503);
         assert_eq!(parse_json_body(&denied)["error"]["code"], "project_provider_unavailable");
         assert!(exec.calls.lock().unwrap().is_empty());
-        let allowed = run("AGY", "", json!({}));
+        let allowed = run("AGY", "", healthy);
         assert_eq!(allowed.status, 200, "{:?}", parse_json_body(&allowed));
         assert_eq!(exec.calls.lock().unwrap()[0].0, "gemini");
     }
@@ -15201,7 +15171,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             missing: vec!["claude"],
         });
         let dispatcher = PromptExecutorScheduleDispatcher::new(Arc::clone(&exec) as Arc<dyn PromptExecutor>)
-            .with_cloud_fallback_snapshot(cloud_snapshot_for_test())
+            .with_schedule_test_memory().with_cloud_fallback_snapshot(cloud_snapshot_for_test())
             .with_now_fn(fixed_now);
         let mut run = schedule_run_for_fallback_test();
         run.model = Some("qwen3-coder-30b".into());
@@ -15583,7 +15553,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             let status = quota_status_with_meters(
                 usage, usage, 20.0, 20.0, 80.0, 80.0, json!({}),
             );
-            select_task_route_from_providers(&status, &providers, rule, Some(policy), false, now)
+            select_task_route_from_providers(&status, &providers, rule, Some(policy), false, false, now)
                 .unwrap()
                 .provider
         };
@@ -15630,7 +15600,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 80.0,
                 json!({}),
             );
-            select_task_route_from_providers(&status, &providers, rule, Some(&policy()), false, now)
+            select_task_route_from_providers(&status, &providers, rule, Some(&policy()), false, false, now)
                 .unwrap()
                 .provider
         };
@@ -16823,6 +16793,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             std::env::temp_dir(),
         )
         .with_local_concurrency(Arc::clone(&shared_tracker))
+        .with_schedule_test_memory().with_cloud_fallback_snapshot(cloud_snapshot_for_test())
         .with_loopback_endpoints(endpoints);
 
         let cfg = WebHostConfig::new().with_prompt_executor(shared_exec);

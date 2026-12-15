@@ -167,6 +167,8 @@ pub struct UpdateScheduleRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ScheduleRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) stall: Option<super::stall::StallState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compute: Option<ComputeContext>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub legacy_target: bool,

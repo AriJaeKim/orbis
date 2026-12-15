@@ -337,6 +337,27 @@ fn thread_interrupt_and_organize_preserve_daemon_contract() {
 }
 
 #[test]
+fn schedule_compute_creation_replacement_and_clear() {
+    let context = json!({"phase":"audit","author_provider":"claude","blind_review":true});
+    let route = "PATCH /v1/schedules/sch-1";
+    let response = json!({"schedule":{"id":"sch-1"}});
+    let (skill, worker) = spawn_daemon(vec![
+        exchange("POST /v1/schedules", json!({"name":"Tick","prompt":"Check","compute":context,
+            "cadence":{"kind":"cron","expression":"0 * * * *"}}), 201, response.clone()),
+        exchange(route, json!({"compute":{"phase":"build"}}), 200, response.clone()),
+        exchange(route, json!({"compute":null}), 200, response),
+    ]);
+    for args in [
+        json!({"name":"Tick","prompt":"Check","cron":"0 * * * *","compute":context}),
+        json!({"schedule_id":"sch-1","compute":{"phase":"build"}}),
+        json!({"schedule_id":"sch-1","reset_compute":true}),
+    ] {
+        assert_eq!(assert_ok(skill.call("schedule_task", args))["schedule"]["id"], "sch-1");
+    }
+    worker.join().unwrap();
+}
+
+#[test]
 fn schedules_support_once_recurring_listing_and_deletion() {
     let (skill, worker) = spawn_daemon(vec![
         exchange(

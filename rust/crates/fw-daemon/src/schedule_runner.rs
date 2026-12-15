@@ -1,5 +1,7 @@
 use super::*;
 
+#[path = "schedule_admission.rs"]
+pub(crate) mod admission;
 #[path = "schedule_compute.rs"]
 mod compute;
 
@@ -55,7 +57,7 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
     fn dispatch(&self, run: &crate::schedules::DueScheduleRun) -> Result<String, String> {
         let calibration = run.category == crate::schedules::ScheduleCategory::ModelCalibration;
         if calibration {
-            crate::calibration::check_memory(crate::host::sample_memory())?;
+            crate::calibration::check_memory((self.memory_fn)())?;
         }
         let explicit_provider = run
             .provider
@@ -99,16 +101,18 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
             if provider == "auto" {
                 None
             } else {
-                explicit_model.filter(|m| !m.eq_ignore_ascii_case("auto")).or_else(|| {
-                    let kind = SCHEDULE_TOOL_CAPABLE_PROVIDERS
-                        .into_iter()
-                        .find(|&kind| provider_aliases(kind).contains(&provider.as_str()))?;
-                    crate::dispatch_eval::model_for(
-                        kind,
-                        crate::dispatch_eval::ModelTier::MidWeight,
-                    )
-                    .map(|(model, _)| model.to_owned())
-                })
+                explicit_model
+                    .filter(|m| !m.eq_ignore_ascii_case("auto"))
+                    .or_else(|| {
+                        let kind = SCHEDULE_TOOL_CAPABLE_PROVIDERS
+                            .into_iter()
+                            .find(|&kind| provider_aliases(kind).contains(&provider.as_str()))?;
+                        crate::dispatch_eval::model_for(
+                            kind,
+                            crate::dispatch_eval::ModelTier::MidWeight,
+                        )
+                        .map(|(model, _)| model.to_owned())
+                    })
             }
         } else {
             explicit_model.or_else(|| {
@@ -157,16 +161,25 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
         } else {
             None
         };
-        if (force_direct || run.execution_mode != crate::schedules::ExecutionMode::Console)
-            && !is_auto
-            && !is_orchestrator
-            && let Some((status, providers)) = snapshot.as_ref()
-        {
-            check_provider(status, providers, &req.provider, (self.now_fn)())?;
+        let pin = !is_auto
+            && (force_direct
+                || run.use_schedule_provider
+                || run.execution_mode != crate::schedules::ExecutionMode::Console);
+        if pin {
+            let (status, providers) = snapshot.as_ref().ok_or("schedule_snapshot_unavailable")?;
+            admission::admit_pin(
+                &Snapshot { status, providers },
+                &req.provider,
+                req.model.as_deref(),
+                run.compute.unwrap_or_default(),
+                is_orchestrator,
+                (self.memory_fn)(),
+                (self.now_fn)(),
+            )?;
         }
         if !force_direct && run.execution_mode != crate::schedules::ExecutionMode::Direct {
-            let route = self.routes.get().ok_or("schedule_routes_unavailable")?;
             let (status, providers) = snapshot.ok_or("schedule_snapshot_unavailable")?;
+            let route = self.routes.get().ok_or("schedule_routes_unavailable")?;
             return route.dispatch(
                 run,
                 &req,
@@ -193,31 +206,10 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
                 crate::calibration::record(store.state_dir(), &out.reply, (self.now_fn)())?;
                 Ok(out.reply)
             }
-            Ok(out) => Ok(run.routing.provider_reply(&out.provider, &out.model, &out.reply)),
+            Ok(out) => Ok(run
+                .routing
+                .provider_reply(&out.provider, &out.model, &out.reply)),
             Err(err) => Err(err.to_string()),
         }
     }
-}
-
-pub(crate) fn check_provider(
-    status: &Value,
-    providers: &Value,
-    provider: &str,
-    now: DateTime<Utc>,
-) -> Result<(), String> {
-    if endpoint_is_held(status, providers, None, provider) {
-        return Err(format!("provider '{}' is on pacing hold", provider));
-    }
-    if let Some(kind) = [
-        ProviderKind::Claude,
-        ProviderKind::Codex,
-        ProviderKind::Antigravity,
-    ]
-    .into_iter()
-    .find(|&kind| provider_aliases(kind).contains(&provider))
-        && crate::dispatch_eval::known_quota_exhausted(status, kind, now)
-    {
-        return Err(format!("provider '{}' has used all of its quota", provider));
-    }
-    Ok(())
 }

@@ -55,6 +55,7 @@ impl PromptExecutorScheduleDispatcher {
             .max_concurrent_local_requests
             .min(MAX_CONCURRENT_LOCAL_REQUESTS);
         let memory = (self.memory_fn)();
+        let memory = admission::safe_memory(&status, &providers, memory)?;
         let ram_used_pct = memory.map(|m| m.used_percent.floor() as u8);
         let mut skip_qwen = ram_used_pct.is_none_or(|p| p >= LOCAL_RAM_CEILING_PCT);
         let mut skip_colab = false;
@@ -62,10 +63,7 @@ impl PromptExecutorScheduleDispatcher {
         loop {
             let enabled = |name: &str| {
                 crate::threads::project_assignment::permits(&assigned, name)
-                    && !endpoint_is_held(&status, &providers, None, name)
-                    && provider_name_aliases(name).iter().all(|key| {
-                        providers[*key]["enabled"] != false && providers[*key]["available"] != false
-                    })
+                    && admission::available(&status, &providers, name, is_orchestrator)
             };
             let local = match &self.executor {
                 SchedulePromptExecutor::Harness(exec)
@@ -86,22 +84,13 @@ impl PromptExecutorScheduleDispatcher {
             // Use the same fresh meters, hold, host, cap and reserve checks as
             // other CLI dispatches. Astra needs Codex itself to be eligible.
             let cloud = evaluate_for_tier(
-                &DispatchEvalRequest {
-                    task_kind: if context.blind_review {
-                        TaskKind::BlindReview
-                    } else {
-                        TaskKind::Implementation
-                    },
-                    risk_level: RiskLevel::Medium,
-                    scope_size: Some(ScopeSize::Medium),
-                    author_provider: context.author_provider,
-                    touched_paths: None,
-                },
+                &admission::request(context),
                 &status,
                 &providers,
                 memory,
                 now,
                 TierSelection {
+                    is_orchestrator,
                     tier: Some(ModelTier::MidWeight),
                     policy: Some(&policy),
                 },
