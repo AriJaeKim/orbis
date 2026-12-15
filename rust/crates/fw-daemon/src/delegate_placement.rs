@@ -22,7 +22,13 @@ fn place_delegate(
     use crate::execution_journal::{Admission, Ticket};
     let mut input: CreateDelegateBody = parse_json_body(body)?;
     let mut ticket = None;
-    if let Some(key) = input.client_request_id.as_deref() {
+    let is_keyed = input.client_request_id.is_some();
+    if input.client_request_id.is_some() || input.id.is_some() {
+        let key_owned = match input.client_request_id.clone() {
+            Some(k) => k,
+            None => crate::threads::generate_id("unkeyed").map_err(|e| map_service_error(e.into()))?,
+        };
+        let key = key_owned.as_str();
         let root = match input.id.clone() {
             Some(id) => id,
             None => crate::threads::generate_id("del").map_err(|e| map_service_error(e.into()))?,
@@ -34,7 +40,10 @@ fn place_delegate(
         let scope = format!("delegate/{}", input.parent_thread_id);
         let unavailable = |_| error(503, "execution_journal_unavailable");
         match Ticket::begin_submitted(&dir, &scope, key, &input, &root, None).map_err(unavailable)? {
-            Admission::Conflict => return Err(error(409, "client_request_id_conflict")),
+            Admission::Conflict => {
+                let code = if is_keyed { "client_request_id_conflict" } else { "delegate_id_already_exists" };
+                return Err(error(409, code));
+            }
             Admission::Busy => return Err(error(503, "execution_journal_full")),
             Admission::Replay(receipt) => {
                 let response = match svc.get_delegate(&receipt.root) {
@@ -64,6 +73,7 @@ fn place_delegate(
     let mut result = place_admitted_delegate(input, svc, snap, toggles, auto_policy, balance, now);
     if let Some((t, root)) = ticket {
         let write = match &mut result {
+            Ok(DelegatePlacement::Local(_)) if !is_keyed => t.release(),
             Ok(DelegatePlacement::Local(response)) => t.confirm(response.status),
             Ok(DelegatePlacement::Remote { pending, .. }) => {
                 pending.0 = Some(t);
