@@ -8,7 +8,7 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | --- | --- |
 | Workspace crates | 6 |
 | API route families | 80 |
-| Route literals and prefixes | 234 |
+| Route literals and prefixes | 235 |
 | MCP tools | 50 |
 | CLI commands | 12 |
 | Web tabs | 5 |
@@ -25,7 +25,7 @@ Route families follow the architecture map. Each namespace groups single-segment
 
 These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. API families need dispatch and a client request for every literal or prefix. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Built includes external hooks and opt-in features. Legacy includes duplicate controls and aliases that may still serve callers.
 
-Found client requests for **102 of 234** cataloged routes and reachable mounts for **7 of 31** desktop panels before applying behavioral overrides. Static checks determine **190** entries. Manifest overrides determine **83** entries.
+Found client requests for **102 of 235** cataloged routes and reachable mounts for **7 of 31** desktop panels before applying behavioral overrides. Static checks determine **190** entries. Manifest overrides determine **83** entries.
 
 | Surface | Live & Wired | Built / Unwired | Partially Wired / Drifted | Dead / Legacy | Total |
 | --- | --- | --- | --- | --- | --- |
@@ -157,7 +157,7 @@ Source · [auth_store](../rust/crates/fw-daemon/src/auth_store.rs), [tailscale](
 | Dispatch evaluation & ledger | `/v1/dispatch/evaluate`, `/v1/dispatch/ledger` |
 | Experiments | `/v1/experiments`, `/v1/experiments/`, `/v1/experiments/settings` |
 | MCP servers | `/v1/mcp`, `/v1/mcp/servers`, `/v1/mcp/servers/` |
-| Multi-provider adapters & models | `/api/local-llm/config`, `/api/local-llm/start`, `/api/local-llm/status`, `/api/local-llm/stop`, `/api/models`, `/api/models/refresh`, `/api/providers/auth`, `/api/providers/capabilities`, `/api/providers/codex-api`, `/api/providers/eval`, `/api/providers/outcome`, `/api/providers/script`, `/api/providers/test`, `/v1/models/catalog`, `/v1/models/refresh`, `/v1/models/registry`, `/v1/models/registry/`, `/v1/models/registry/probe`, `/v1/providers`, `/v1/providers/auth`, `/v1/providers/capabilities`, `/v1/providers/codex-api`, `/v1/providers/custom`, `/v1/providers/custom/`, `/v1/providers/eval`, `/v1/providers/ingest`, `/v1/providers/outcome`, `/v1/providers/script`, `/v1/providers/test` |
+| Multi-provider adapters & models | `/api/local-llm/config`, `/api/local-llm/start`, `/api/local-llm/status`, `/api/local-llm/stop`, `/api/models`, `/api/models/refresh`, `/api/providers/auth`, `/api/providers/capabilities`, `/api/providers/codex-api`, `/api/providers/eval`, `/api/providers/outcome`, `/api/providers/script`, `/api/providers/test`, `/v1/models`, `/v1/models/catalog`, `/v1/models/refresh`, `/v1/models/registry`, `/v1/models/registry/`, `/v1/models/registry/probe`, `/v1/providers`, `/v1/providers/auth`, `/v1/providers/capabilities`, `/v1/providers/codex-api`, `/v1/providers/custom`, `/v1/providers/custom/`, `/v1/providers/eval`, `/v1/providers/ingest`, `/v1/providers/outcome`, `/v1/providers/script`, `/v1/providers/test` |
 | Polymath Packs | `/v1/packs`, `/v1/packs/` |
 | Prompt router, steering & queue | `/api/adhoc`, `/api/adhoc/`, `/api/clarify`, `/api/orchestrator/chat`, `/api/prompt`, `/api/prompt/history`, `/api/prompt/steer`, `/api/prompt/trace`, `/v1/adhoc`, `/v1/adhoc/`, `/v1/clarify`, `/v1/prompt/history`, `/v1/prompt/steer`, `/v1/prompt/trace` |
 | Schedules | `/api/fw-schedules`, `/api/fw-schedules/`, `/api/fw-schedules/preview`, `/api/schedules`, `/api/schedules/`, `/api/schedules/preview`, `/v1/schedules`, `/v1/schedules/`, `/v1/schedules/preview` |

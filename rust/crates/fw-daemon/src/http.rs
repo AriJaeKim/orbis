@@ -1221,7 +1221,7 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         COACH_LESSONS_VERIFY_PATH => Some(Resource::CoachLessonsVerify),
         "/v1/license" => Some(Resource::License),
         LICENSE_IMPORT_PATH => Some(Resource::LicenseImport),
-        crate::model_catalog_routes::MODEL_CATALOG_PATH | "/api/models" => {
+        crate::model_catalog_routes::MODEL_CATALOG_PATH | "/api/models" | "/v1/models" => {
             Some(Resource::ModelCatalog)
         }
         crate::model_catalog_routes::MODEL_REFRESH_PATH | "/api/models/refresh" => {
