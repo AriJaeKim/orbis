@@ -59,14 +59,13 @@ impl SettingsHandle {
     }
 
     /// Evaluate the dispatch gate once per tick, before attempting to claim work.
-    pub fn evaluate_dispatch(&self, now_ms: i64) -> SubsystemRuntimeState {
-        let snapshot = self.reload().ok();
-        let requested = snapshot
-            .as_ref()
-            .map(OrbisSettings::auto_dispatch_feature_requests);
-        SubsystemRuntimeState {
+    pub fn evaluate_dispatch(&self, now_ms: i64) -> (SubsystemRuntimeState, Option<ToggleError>) {
+        let result = self.reload();
+        let snapshot = result.as_ref().ok();
+        let requested = snapshot.map(OrbisSettings::auto_dispatch_feature_requests);
+        let runtime = SubsystemRuntimeState {
             requested,
-            persisted_revision: snapshot.as_ref().map(OrbisSettings::persisted_revision),
+            persisted_revision: snapshot.map(OrbisSettings::persisted_revision),
             effective: requested == Some(true),
             last_evaluation_at: now_ms,
             last_action: match requested {
@@ -80,7 +79,8 @@ impl SettingsHandle {
             } else {
                 BlockingReason::BlockedMissingInput
             },
-        }
+        };
+        (runtime, result.err())
     }
 }
 
@@ -102,7 +102,8 @@ mod tests {
             let saved = handle.apply_patch(&patch, 100).unwrap();
             let reader = SettingsHandle::new(ToggleStore::new(dir.path()));
             assert_eq!(reader.reload().unwrap(), saved);
-            let runtime = reader.evaluate_dispatch(101);
+            let (runtime, error) = reader.evaluate_dispatch(101);
+            assert_eq!(error, None);
             assert_eq!(runtime.persisted_revision, Some(i as u64 + 1));
             assert_eq!(runtime.requested, Some(enabled));
             assert_eq!(runtime.effective, enabled);
@@ -156,7 +157,8 @@ mod tests {
         let store = ToggleStore::new(dir.path());
         std::fs::create_dir(store.path()).unwrap();
         let handle = SettingsHandle::new(store);
-        let state = handle.evaluate_dispatch(17);
+        let (state, error) = handle.evaluate_dispatch(17);
+        assert_eq!(error, Some(ToggleError::StoreUnavailable));
         assert_eq!(state.requested, None);
         assert_eq!(state.persisted_revision, None);
         assert!(!state.effective);

@@ -29,6 +29,7 @@ pub struct ToggleStore {
     state_dir: PathBuf,
 }
 
+// Assume one daemon process per state directory. This mutex is process-local.
 // Independently constructed route and worker stores must serialize read-modify-write.
 // Atomic replacement already gives readers a complete old or new snapshot.
 static WRITE_LOCK: Mutex<()> = Mutex::new(());

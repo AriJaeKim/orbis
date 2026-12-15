@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 
 use crate::{
-    settings_handle::{BlockingReason, SettingsHandle, SubsystemRuntimeState},
+    settings_handle::{SettingsHandle, SubsystemRuntimeState},
     storage::{
         atomic, ensure_dir_no_reparse, nonce, read, regular_exists_no_follow, verify_dir_no_reparse,
     },
@@ -933,22 +933,21 @@ impl FeatureRequestDispatcher {
         st.last_error = Some(msg.into());
     }
 
-    /// Execute one bounded dispatch tick at `now_ms`.
-    ///
+    /// Run one bounded dispatch tick at `now_ms`.
     /// Picks at most one highest-priority `queued` item whose `depends_on` are all `done`
     /// and whose retry backoff has elapsed, transitions it atomically `queued -> dispatched`,
     /// invokes [`DispatchSink::dispatch`], and on transient error rolls it back to `queued`
     /// with bounded exponential retry backoff.
     pub fn tick(&self, now_ms: i64) -> Option<FeatureRequestRecord> {
         if let Some(settings) = &self.settings {
-            let runtime = settings.evaluate_dispatch(now_ms);
+            let (runtime, error) = settings.evaluate_dispatch(now_ms);
             let mut st = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let enabled = runtime.effective;
-            if runtime.blocking_reason == BlockingReason::BlockedMissingInput {
-                st.last_error = Some("toggle store unavailable".into());
+            if let Some(err) = error {
+                st.last_error = Some(format!("toggle store unavailable: {err}"));
             }
             st.runtime = Some(runtime);
             if !enabled {
@@ -1156,6 +1155,7 @@ impl Drop for FeatureRequestDispatcherWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings_handle::BlockingReason;
     use crate::storage::tests::{RedirectFixture, temp_root};
     use std::fs;
 

@@ -15,8 +15,19 @@ ROOT = Path(__file__).resolve().parents[1]
 RUST = ROOT / "rust"
 DAEMON = RUST / "crates/fw-daemon/src"
 POLICY = RUST / "store-policy"
-METHODS = {"std::fs::write", "std::fs::File::create", "rusqlite::Connection::open"}
-RAW = re.compile(r"\b(?:fs\s*::\s*write|File\s*::\s*create|Connection\s*::\s*open)\b")
+LEGACY = POLICY / "legacy.json"
+INITIAL_SHA256 = "58de8c2da3c581e2d0708e4d28079abf178b7a2aa37fd79b1334760c3511fa06"
+METHODS = {
+    "std::fs::write", "std::fs::copy", "std::fs::rename",
+    "std::fs::File::create", "std::fs::File::create_new", "std::fs::OpenOptions::open",
+    "rusqlite::Connection::open", "rusqlite::Connection::open_with_flags",
+    "fw_daemon::storage::atomic",
+}
+RAW = re.compile(
+    r"\b(?:fs\s*::\s*(?:write|copy|rename)|File\s*::\s*create(?:_new)?"
+    r"|Connection\s*::\s*open(?:_with_flags)?|OpenOptions\s*::\s*open"
+    r"|(?<=\.)open(?=\s*\()|(?<!fn )(?:storage\s*::\s*)?atomic(?=\s*\())\b"
+)
 SPEC = re.compile(r'^\s*store!\("([^"]+)", "([^"]+)", (\w+), "([^"]+)", None\),$', re.M)
 
 
@@ -61,6 +72,34 @@ def inventory():
     return result
 
 
+def base_inventory():
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=ROOT, encoding="utf-8").strip()
+
+    base = os.environ.get("WIRING_BASE_SHA")
+    if not base:
+        ref = "refs/remotes/origin/" + (os.environ.get("GITHUB_BASE_REF") or "dev")
+        if not (ROOT / ".git").exists() or not git("for-each-ref", "--format=%(refname)", ref):
+            return None
+        base = git("merge-base", "HEAD", ref)
+    path = LEGACY.relative_to(ROOT).as_posix()
+    if git("ls-tree", base, "--", path):
+        return json.loads(git("show", f"{base}:{path}"))
+    return None
+
+
+def check_shrink_only(current, previous):
+    if previous is None:
+        digest = hashlib.sha256(json.dumps(current, sort_keys=True).encode()).hexdigest()
+        if digest != INITIAL_SHA256:
+            raise AssertionError("Unexpected initial store inventory. Fetch the base for reductions.")
+        return
+    for name, keys in current.items():
+        added = Counter(keys) - Counter(previous.get(name, []))
+        if added or name not in previous:
+            raise AssertionError(f"New legacy store entries in {name}: {added}")
+
+
 class StoreRegistry(unittest.TestCase):
     def test_seam_inventory(self):
         tree = ast.parse((ROOT / "tests/e2e/test_daemon_seams.py").read_text(encoding="utf-8"))
@@ -78,7 +117,8 @@ class StoreRegistry(unittest.TestCase):
         self.assertEqual(paths, expected)
 
     def test_legacy_sites_only_shrink(self):
-        baseline = json.loads((POLICY / "legacy.json").read_text(encoding="utf-8"))
+        baseline = json.loads(LEGACY.read_text(encoding="utf-8"))
+        check_shrink_only(baseline, base_inventory())
         actual = inventory()
         changes = []
         for name in sorted(set(actual) | set(baseline)):
@@ -119,14 +159,30 @@ class StoreRegistry(unittest.TestCase):
             if name in exempt:
                 continue
             line = span["text"][0]
-            expr = line["text"][line["highlight_start"] - 1:line["highlight_end"] - 1]
-            match = RAW.search(expr)
+            # Method spans highlight just "open". Keep the receiver and call
+            # parentheses for matching, but require the site inside this span.
+            match = RAW.search(line["text"], line["highlight_start"] - 1)
             location = f"unregistered access at {name}:{span['line_start']}"
             self.assertIsNotNone(match, location)
-            key = (name, span["line_start"], line["highlight_start"] + match.start())
+            self.assertLess(match.start() + 1, line["highlight_end"], location)
+            key = (name, span["line_start"], match.start() + 1)
             self.assertTrue(key in known, location)
         if known:
             self.assertTrue(seen, "Clippy policy did not run on legacy calls")
+
+    def test_baseline_rejects_additions_duplicates_and_moves(self):
+        previous = {"a.rs": ["old", "old"]}
+        check_shrink_only({"a.rs": ["old"]}, previous)
+        for changed in ({"a.rs": ["new"]}, {"a.rs": ["old"] * 3}, {"b.rs": ["old"]}):
+            with self.subTest(changed=changed), self.assertRaises(AssertionError):
+                check_shrink_only(changed, previous)
+        with self.assertRaises(AssertionError):
+            check_shrink_only(previous, None)
+
+    def test_raw_paths_and_method_syntax(self):
+        for method in sorted(METHODS | {"options.open", "atomic"}):
+            with self.subTest(method=method):
+                self.assertEqual(len(list(sites(f"{method}(path);"))), 1)
 
     def test_site_identity_ignores_line_shifts_but_counts_duplicates(self):
         call = '    fs::write(path, payload)?;'
