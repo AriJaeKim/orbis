@@ -27,8 +27,12 @@ impl std::error::Error for ToggleError {}
 #[derive(Debug, Clone)]
 pub struct ToggleStore {
     state_dir: PathBuf,
-    lock: Arc<Mutex<()>>,
 }
+
+// Assume one daemon process per state directory. This mutex is process-local.
+// Independently constructed route and worker stores must serialize read-modify-write.
+// Atomic replacement already gives readers a complete old or new snapshot.
+static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 impl ToggleStore {
     /// Construct a store rooted at `state_dir`.
@@ -36,7 +40,6 @@ impl ToggleStore {
     pub fn new(state_dir: impl Into<PathBuf>) -> Self {
         Self {
             state_dir: state_dir.into(),
-            lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -52,7 +55,9 @@ impl ToggleStore {
         &self.state_dir
     }
 
-    fn load_unlocked(&self) -> Result<ToggleState, ToggleError> {
+    /// Load persisted toggles, or defaults when `toggles.json` does not yet exist.
+    /// Fails closed on corrupt or redirected stores without overwriting anything.
+    pub fn load(&self) -> Result<ToggleState, ToggleError> {
         verify_dir_no_reparse(&self.state_dir).map_err(|_| ToggleError::StoreUnavailable)?;
         let path = self.path();
         if !regular_exists_no_follow(&path).map_err(|_| ToggleError::StoreUnavailable)? {
@@ -77,16 +82,6 @@ impl ToggleStore {
         Ok(state)
     }
 
-    /// Load persisted toggles, or defaults when `toggles.json` does not yet exist.
-    /// Fails closed on corrupt or redirected stores without overwriting anything.
-    pub fn load(&self) -> Result<ToggleState, ToggleError> {
-        let _guard = self
-            .lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.load_unlocked()
-    }
-
     /// Validate and merge `patch` into the persisted [`ToggleState`], writing atomically.
     /// Never overwrites a corrupt or redirected store.
     pub fn apply_patch(
@@ -95,11 +90,10 @@ impl ToggleStore {
         now_ms: i64,
     ) -> Result<ToggleState, ToggleError> {
         patch.validate()?;
-        let _guard = self
-            .lock
+        let _guard = WRITE_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut next = self.load_unlocked()?;
+        let mut next = self.load()?;
         if let Some(settings) = &patch.maximize_usage {
             next.maximize_usage = Some(settings.clone());
         }
@@ -309,6 +303,10 @@ impl ToggleStore {
             return Err(ToggleError::TooManyProviders);
         }
         next.schema_version = TOGGLES_SCHEMA_VERSION;
+        next.persisted_revision = next
+            .persisted_revision
+            .checked_add(1)
+            .ok_or(ToggleError::StoreUnavailable)?;
         next.updated_at_ms = now_ms;
         next.validate()?;
 
@@ -316,6 +314,9 @@ impl ToggleStore {
         let path = self.path();
         let _ = regular_exists_no_follow(&path).map_err(|_| ToggleError::StoreUnavailable)?;
         let bytes = serde_json::to_vec_pretty(&next).map_err(|_| ToggleError::StoreUnavailable)?;
+        if bytes.len() > MAX_TOGGLES_FILE_BYTES {
+            return Err(ToggleError::StoreUnavailable);
+        }
         atomic(&path, &bytes, None).map_err(|_| ToggleError::StoreUnavailable)?;
         Ok(next)
     }
