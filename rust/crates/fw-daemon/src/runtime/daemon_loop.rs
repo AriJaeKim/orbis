@@ -465,6 +465,7 @@ where
         None
     };
     let mut pr_watcher: Option<Arc<crate::pr_watch::PrWatcher>> = None;
+    crate::execution_journal::reconcile(dir)?;
     let sessions = if http.is_some() {
         let store = ThreadStore::open(dir).map_err(|e| invalid(e.to_string()))?;
         // A second process starting does not imply that the primary's runs ended.
@@ -646,14 +647,16 @@ where
         }
         // Only the primary dispatches. Re-read settings even when disabled at startup.
         if !options.shared_state && Instant::now() >= next_refill {
-            let _ = slot_refill_publisher::live::tick(
+            if let Err(e) = slot_refill_publisher::live::tick(
                 dir,
                 &status,
                 status_observed_at,
                 || slot_refill_publisher::live::prompt_count(refill_web.as_ref()),
                 sessions.as_deref().filter(|_| has_runner),
                 || crate::host::sample_memory().map(|m| m.used_percent),
-            );
+            ) {
+                eprintln!("refill tick failed: {e}");
+            }
             next_refill = Instant::now() + SLOT_REFILL_INTERVAL;
         }
         api.serve_one(&status)?;

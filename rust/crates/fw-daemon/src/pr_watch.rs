@@ -1060,7 +1060,7 @@ impl PrWatcher {
         };
         let stamp = now.to_rfc3339();
         let mut watches = lock(&self.watches);
-        for (id, result) in results {
+        'watch: for (id, result) in results {
             let Some(index) = watches.iter().position(|w| w.id == id) else {
                 continue; // unwatched while polling
             };
@@ -1080,12 +1080,15 @@ impl PrWatcher {
             for transition in &transitions {
                 watch.last_event = Some(*transition);
                 if let Some(thread) = watch.thread_id.as_deref() {
-                    self.inbox.push(
+                    if self.inbox.push(
                         thread,
                         KIND_PR_UPDATE,
                         wake_payload(watch, &snapshot, *transition, ends),
                         stamp.clone(),
-                    );
+                    ) == 0 {
+                        report.errors += 1;
+                        continue 'watch;
+                    }
                     report.wakes += 1;
                 }
             }

@@ -1,0 +1,191 @@
+use super::*;
+use crate::runner::{SessionService, StubAgentRunner};
+use crate::threads::{MAIN_CONSOLE_THREAD_ID, NewDelegate};
+
+struct Fixture {
+    store: ThreadStore,
+    ledger: Ledger,
+    item: String,
+    run: String,
+}
+
+impl Fixture {
+    fn claim() -> Self {
+        let dir = crate::storage::tests::temp_root("durable-refill");
+        let store = ThreadStore::open(&dir).unwrap();
+        let mut ledger = Ledger::open(&dir).unwrap();
+        let item = ledger
+            .upsert(&Entry {
+                repo: "repo".into(),
+                title: "task".into(),
+                branch: Some("branch".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut owner = Owner::new().unwrap();
+        owner.start_s = Some(1); // Same PID, different epoch: an exited owner.
+        let run = format!("refill-{item}-{}", owner.epoch);
+        let stamp = Utc::now().to_rfc3339();
+        ledger.write(|tx| {
+            tx.execute("UPDATE backlog_items SET status='in_progress', updated_at=? WHERE id=?",params![stamp,item])?;
+            tx.execute("INSERT INTO refill_claims(item_id,run_id,claimed_at,owner_pid,owner_start,epoch,heartbeat_ms)
+                VALUES (?,?,?,?,?,?,?)",params![item,run,stamp,owner.pid,1,owner.epoch,owner.heartbeat_ms])?;
+            Ok(())
+        }).unwrap();
+        Self {
+            store,
+            ledger,
+            item,
+            run,
+        }
+    }
+
+    fn status(&self) -> String {
+        self.ledger
+            .0
+            .query_row(
+                "SELECT status FROM backlog_items WHERE id=?",
+                [&self.item],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+    fn delegate(&self) {
+        self.store
+            .create_delegate(
+                NewDelegate {
+                    id: Some(self.run.clone()),
+                    parent_thread_id: MAIN_CONSOLE_THREAD_ID.into(),
+                    provider: "codex".into(),
+                    model: "gpt-5.3-codex".into(),
+                    worktree: None,
+                },
+                Utc::now(),
+            )
+            .unwrap();
+    }
+}
+
+#[test]
+fn durable_refill_boundary_kill_before_spawn_releases_only_owned_revision() {
+    let mut f = Fixture::claim();
+    f.store.reconcile_interrupted_runs(Utc::now()).unwrap();
+    assert_eq!(f.status(), "todo");
+    let stub = Arc::new(StubAgentRunner::new());
+    let svc = SessionService::new(f.store.clone(), stub.clone());
+    for _ in 0..2 {
+        f.ledger
+            .refill(&f.item, |_| Ok(()), &svc, "codex", "gpt-5.3-codex")
+            .unwrap();
+        reconcile_refills(&f.store).unwrap();
+    }
+    assert_eq!(stub.recorded_runs().len(), 1);
+    let edited = Fixture::claim();
+    edited
+        .ledger
+        .0
+        .execute(
+            "UPDATE backlog_items SET updated_at=? WHERE id=?",
+            params!["operator", edited.item],
+        )
+        .unwrap();
+    reconcile_refills(&edited.store).unwrap();
+    assert_eq!(edited.status(), "in_progress");
+}
+
+#[test]
+fn durable_refill_live_child_survives_owner_death_then_releases_once() {
+    let f = Fixture::claim();
+    f.delegate();
+    record_refill_worker(f.store.state_dir(), &f.run, std::process::id()).unwrap();
+    f.store.reconcile_interrupted_runs(Utc::now()).unwrap();
+    assert_eq!(f.status(), "in_progress");
+    assert_eq!(
+        f.store.get_delegate(&f.run).unwrap().state,
+        DelegateState::Starting
+    );
+    f.ledger
+        .0
+        .execute("UPDATE refill_claims SET worker_start=1", [])
+        .unwrap();
+    for _ in 0..2 {
+        reconcile_refills(&f.store).unwrap();
+    }
+    assert_eq!(f.status(), "todo");
+    assert_eq!(
+        f.store.get_delegate(&f.run).unwrap().state,
+        DelegateState::Failed
+    );
+    let count: i64 = f
+        .ledger
+        .0
+        .query_row(
+            "SELECT COUNT(*) FROM backlog_events WHERE event_kind='auto_refill_recovered'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn durable_refill_terminal_receipt_never_requeues_success() {
+    let f = Fixture::claim();
+    f.delegate();
+    f.store
+        .transition_delegate(&f.run, DelegateState::Completed, None, Utc::now())
+        .unwrap();
+    reconcile_refills(&f.store).unwrap();
+    assert_eq!(f.status(), "in_progress");
+    let count: i64 = f
+        .ledger
+        .0
+        .query_row("SELECT COUNT(*) FROM refill_claims", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn durable_refill_argv_launch_gap_never_requeues_after_owner_death() {
+    let f = Fixture::claim();
+    f.delegate();
+    begin_refill_launch(f.store.state_dir(), &f.run).unwrap();
+    assert!(begin_refill_launch(f.store.state_dir(), &f.run).is_err());
+    reconcile_refills(&f.store).unwrap();
+    assert_eq!(f.status(), "blocked");
+    assert_eq!(
+        f.store.get_delegate(&f.run).unwrap().state,
+        DelegateState::Failed
+    );
+    assert!(record_refill_worker(f.store.state_dir(), &f.run, std::process::id()).is_err());
+}
+
+#[test]
+fn durable_refill_live_owner_cannot_renew_missing_worker() {
+    let mut f = Fixture::claim();
+    f.delegate();
+    let now = Utc::now();
+    f.ledger
+        .0
+        .execute(
+            "UPDATE refill_claims SET owner_start=NULL,heartbeat_ms=?",
+            [now.timestamp_millis()],
+        )
+        .unwrap();
+    for elapsed in [
+        1,
+        UNSTARTED_CLAIM_TIMEOUT_MS - 1,
+        UNSTARTED_CLAIM_TIMEOUT_MS,
+    ] {
+        let recovered = f
+            .ledger
+            .write(|tx| reconcile(tx, &f.store, now + chrono::Duration::milliseconds(elapsed)))
+            .unwrap();
+        assert_eq!(
+            recovered.live.contains(&f.run),
+            elapsed < UNSTARTED_CLAIM_TIMEOUT_MS
+        );
+    }
+    assert_eq!(f.status(), "todo");
+    assert!(begin_refill_launch(f.store.state_dir(), &f.run).is_err());
+}

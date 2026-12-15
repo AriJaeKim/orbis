@@ -42,6 +42,10 @@ pub struct ThreadStore {
 }
 
 impl ThreadStore {
+    pub(crate) fn state_dir(&self) -> &Path {
+        self.threads_dir.parent().unwrap().parent().unwrap()
+    }
+
     /// Open (and initialize if needed) the store under `<state_dir>/sessions`.
     /// Fails closed if any directory in the path is a symlink or NTFS reparse point.
     pub fn open(state_dir: &Path) -> Result<Self, StoreError> {

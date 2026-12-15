@@ -442,6 +442,8 @@ pub const MAX_THREAD_OUTPUT_BYTES: usize = 256 * 1024;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PromptRequest {
+    #[serde(default, deserialize_with = "crate::http::client_request_id")]
+    pub client_request_id: Option<String>,
     #[serde(default)]
     pub core_id: Option<String>,
     pub prompt: String,
@@ -2476,13 +2478,25 @@ pub fn respond_api_prompt_with_all_stores(
 struct PromptTurn<'a> {
     active: Option<ActiveThreadPrompt<'a>>,
     log: Option<passive_thread_log::PassiveThreadLog<'a>>,
+    receipt: Option<crate::execution_journal::Ticket>,
+    dispatched: bool,
 }
 
 impl PromptTurn<'_> {
     /// Saves the logged turn's outcome while the thread's prompt slot is
     /// still held, then releases the slot.
     fn finish(self, response: &Response) {
-        let Self { active, log } = self;
+        let Self { active, log, receipt, dispatched } = self;
+        if let Some(ticket) = receipt {
+            let saved = match response.status {
+                400..=499 if !dispatched => ticket.release(),
+                500.. => ticket.unknown(),
+                status => ticket.confirm(status),
+            };
+            if let Err(e) = saved {
+                eprintln!("prompt receipt persistence failed: {e}");
+            }
+        }
         if let Some(log) = log {
             log.finish(response);
         }
@@ -2523,10 +2537,15 @@ fn respond_api_prompt_inner<'a>(
         max_bytes: max_body_bytes,
         ..Limits::default()
     };
-    let parsed_value = match parse_strict(body, limits) {
+    let mut parsed_value = match parse_strict(body, limits) {
         Ok(v) => v,
         Err(_) => return error(400, "invalid_json"),
     };
+    if let Some(Value::String(id)) = parsed_value.get_mut("thread_id") {
+        *id = id.trim().to_owned();
+    }
+    let fingerprint = parsed_value.get("client_request_id")
+        .map(|_| crate::execution_journal::digest(&parsed_value));
     let mut req: PromptRequest = match serde_json::from_value(parsed_value) {
         Ok(v) => v,
         Err(_) => return error(400, "invalid_request"),
@@ -2540,6 +2559,28 @@ fn respond_api_prompt_inner<'a>(
     }
     if req.core_id.is_some() && (req.ad_hoc == Some(true) || req.save_to_backlog == Some(true)) {
         return error(400, "core_requires_direct_dispatch");
+    }
+    if recovery.is_none() && let Some(key) = req.client_request_id.as_deref() {
+        use crate::execution_journal::{Admission, Ticket};
+        let dir = config.and_then(|c| c.prompt_threads.as_ref())
+            .and_then(|threads| threads.lock().ok().map(|store| store.state_dir().to_owned()))
+            .or_else(|| config.and_then(|c| c.core_dir.clone()));
+        let (Some(dir), Some(Ok(hash)), Ok(root)) = (dir, fingerprint, crate::threads::generate_id("prompt")) else {
+            return error(503, "execution_journal_unavailable");
+        };
+        let scope = format!("prompt/{}", req.thread_id.as_deref().unwrap_or_default());
+        match Ticket::begin_submitted(&dir, &scope, key, &hash, &root, None) {
+            Ok(Admission::New(t)) => {
+                req.prompt_id.get_or_insert(root);
+                turn.receipt = Some(t);
+            }
+            Ok(Admission::Replay(r)) => return json_response(r.status.unwrap_or(202), &json!({
+                "schema_version": SCHEMA_VERSION, "prompt_id": req.prompt_id.unwrap_or(r.root),
+                "phase":r.phase, "replayed": true
+            })),
+            Ok(Admission::Conflict) => return error(409, "client_request_id_conflict"),
+            _ => return error(503, "execution_journal_unavailable"),
+        }
     }
     let wants_adhoc = req.ad_hoc == Some(true);
     let wants_backlog = req.save_to_backlog == Some(true);
@@ -2572,6 +2613,7 @@ fn respond_api_prompt_inner<'a>(
             .filter(|s| !s.is_empty())
             .unwrap_or("default")
             .to_owned();
+        turn.dispatched = true;
         return crate::backlog::save_prompt(fr_store, project_id, req.prompt, req.thread_id);
     }
     if wants_adhoc {
@@ -2588,6 +2630,7 @@ fn respond_api_prompt_inner<'a>(
             mode: req.mode,
             device_tier: req.device_tier,
         };
+        turn.dispatched = true;
         return crate::ad_hoc::spawn_adhoc_from_prompt(
             ad_hoc_store,
             adhoc_req,
@@ -3305,6 +3348,7 @@ fn respond_api_prompt_inner<'a>(
     }
     let trace_store = config.map(|cfg| cfg.prompt_trace_store.as_ref());
     let started = Instant::now();
+    turn.dispatched = true;
     let (exec_result, exec_attempts): (
         Result<PromptExecutionOutput, PromptError>,
         Vec<PromptAttemptRecord>,
@@ -3891,8 +3935,11 @@ pub(crate) mod tests {
             br#"{"prompt":"ping","thread_id":"thread-1","record_in_thread":true}"#,
             &auth);
 
+        let keyed = http_post("/v1/prompt",
+            br#"{"prompt":"ping","thread_id":" thread-1 ","record_in_thread":true,"client_request_id":"interrupt"}"#,
+            &auth);
         thread::scope(|scope| {
-            let worker = scope.spawn(|| run(&prompt));
+            let worker = scope.spawn(|| run(&keyed));
             ready.recv_timeout(Duration::from_secs(5)).unwrap();
             assert_eq!(run(&prompt).status, 409);
             assert_eq!(run(&http_post("/v1/threads/thread-1/interrupt", b"", "")).status, 401);
@@ -3907,6 +3954,11 @@ pub(crate) mod tests {
                 "prompt_interrupted"
             );
             assert_eq!(run(&interrupt).status, 409);
+            let retry = run(&http_post("/v1/prompt",
+                br#"{"prompt":"ping","thread_id":"thread-1","record_in_thread":true,"client_request_id":"interrupt"}"#,
+                &auth));
+            assert_eq!(retry.status, 409);
+            assert_eq!(serde_json::from_slice::<Value>(&retry.body).unwrap()["replayed"], true);
         });
         let thread = store.lock().unwrap().get_thread("thread-1").unwrap();
         assert_eq!(thread.messages.len(), 2);
@@ -4705,6 +4757,21 @@ pub(crate) mod tests {
         assert_eq!(requests[0].model.as_deref(), Some("gpt-example"));
         assert!(requests[0].prompt.contains("Explain the invariant."));
         assert!(requests[0].prompt.contains("Review this"));
+        drop(requests);
+
+        core["verification"] = json!("evidence");
+        std::fs::write(cfg.core_dir.as_ref().unwrap().join("custom-cores.json"), json!([core]).to_string()).unwrap();
+        let mut keyed = payload;
+        keyed["client_request_id"] = json!("evidence");
+        let request = http_post("/v1/prompt", keyed.to_string().as_bytes(), "");
+        let send = || route_with_web_host(&request, &snap, &cfg, None, fixed_now());
+        let first = send();
+        assert_eq!(first.status, 422);
+        assert_eq!(parse_json_body(&first)["error"]["code"], "core_evidence_missing");
+        let retry = send();
+        assert_eq!(retry.status, 422);
+        assert_eq!(parse_json_body(&retry)["replayed"], true);
+        assert_eq!(executor.recorded.lock().unwrap().len(), 2);
     }
 
     #[test]

@@ -31,6 +31,15 @@ CREATE INDEX IF NOT EXISTS idx_backlog_active_repo_status_priority
 CREATE INDEX IF NOT EXISTS idx_backlog_active_source
  ON backlog_items(repo,source)
  WHERE terminal_receipt_json IS NULL;
+CREATE TABLE IF NOT EXISTS refill_claims (
+ item_id TEXT PRIMARY KEY REFERENCES backlog_items(id), run_id TEXT UNIQUE NOT NULL,
+ claimed_at TEXT NOT NULL, owner_pid INTEGER NOT NULL CHECK(owner_pid>0),
+ owner_start INTEGER, epoch TEXT NOT NULL UNIQUE, heartbeat_ms INTEGER NOT NULL,
+ worker_pid INTEGER CHECK(worker_pid>0), worker_start INTEGER, dead_since_ms INTEGER
+);
+CREATE TABLE IF NOT EXISTS refill_launching (
+ run_id TEXT PRIMARY KEY REFERENCES refill_claims(run_id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS backlog_events (
  event_id INTEGER PRIMARY KEY AUTOINCREMENT, item_id TEXT NOT NULL REFERENCES backlog_items(id),
  at TEXT NOT NULL, event_kind TEXT NOT NULL, detail_json TEXT NOT NULL CHECK(json_valid(detail_json))

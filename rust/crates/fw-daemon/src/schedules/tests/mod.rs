@@ -14,6 +14,7 @@ use std::{
 mod cadence;
 mod catalog;
 mod dispatch;
+mod durable;
 mod editing;
 mod execution;
 mod occurrences;

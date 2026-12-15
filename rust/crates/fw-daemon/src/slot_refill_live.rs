@@ -181,6 +181,13 @@ pub(crate) fn tick(
     sessions: Option<&crate::runner::SessionService>,
     mut sample_ram: impl FnMut() -> Option<f64>,
 ) -> io::Result<Outcome> {
+    crate::execution_journal::reconcile(dir)?;
+    if let Some(svc) = sessions {
+        let store = svc.thread_store().lock().map_err(|_| io::Error::other("store poisoned"))?.clone();
+        if crate::backlog::reconcile_refills(&store)?.interrupted {
+            svc.recover_completions().map_err(io::Error::other)?;
+        }
+    }
     let now = epoch_now();
     let Some((t, policy, config)) = settings(dir).filter(|(_, p, _)| p.enabled) else {
         clear(dir)?;
