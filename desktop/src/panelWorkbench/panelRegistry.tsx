@@ -1,11 +1,12 @@
 import { useState, type ComponentType, type ReactNode } from "react";
+import { loadSkills } from "../components/agent-brain/skillSettings";
 import { loadHostAgentBrainState } from "../components/agent-brain/agentBrainState";
 import { lazyPanel } from "../lazyPanels";
 import { LiveFeed } from "./LiveFeed";
 import {
   decideApproval, inviteTeammate, loadApprovals, loadHud, loadQueue, loadRagSnapshot, loadTeam, reconcileApproval,
   saveBookmarks, updateRole,
-  loadContextPolicy, loadHardware, loadPacing, loadProviderAuth, loadRagFeed,
+  loadAirGap, loadContextPolicy, loadHardware, loadPacing, loadProviderAuth, loadRagFeed,
   loadRefill, loadRouting, type Setting,
 } from "./panelFeeds";
 import { HostSummary } from "./HostSummary";
@@ -88,6 +89,18 @@ export interface WorkbenchPanelDef {
   notice?: string;
   Component: ComponentType;
   preload: () => void;
+}
+
+function AirGapPreference() {
+  return <LiveFeed source="Air-gap preference" load={loadAirGap} render={(setting) =>
+    setting ? <Editor setting={setting} render={(enabled, save) =>
+      <label className="pp-switch-label">
+        <input id="pp-airgap-toggle" type="checkbox" checked={enabled}
+          onChange={(event) => save(event.target.checked)} />
+        <span className="strong">Offline Air-Gap Mode</span>
+      </label>
+    } /> : <p>Air-gap preference unavailable.</p>
+  } />;
 }
 
 function BookmarkEditor({ feed, children }: {
@@ -227,6 +240,7 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
           <DaemonUpdaterCard />
           <LiveFeed source="Idle worktrees" load={loadSweeperTelemetry}
             render={(telemetry) => <ProPowerPanel key={telemetry?.asOfIso ?? "unknown"} storage={null}
+              airGapControl={<AirGapPreference />}
               initialSweeperTelemetry={telemetry ?? UNKNOWN_SWEEPER} initialTokenTelemetry={UNKNOWN_TOKEN_TELEMETRY} initialSnapshot={null}
               onHostSweeperScan={(candidates) => scanIdleWorktrees(candidates)}
               onHostSweeperPrune={(request) => pruneApprovedWorktrees(request)} />} />
@@ -235,7 +249,8 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
     "Idle worktrees come from a daemon dry run. Prune removes only the approved worktrees, "
       + "after a fresh scan matches the preview. Disk space and savings are unknown. "
       + "The updater card reads the daemon's auto-updater and last-known-good SHA, and restore re-enables a removed "
-      + "auto-updater. The daemon has no air-gap or build rollback control, so those stay local previews."),
+      + "auto-updater. The daemon saves the air-gap preference. Dispatcher enforcement is unconfirmed. "
+      + "Build rollback remains a local preview."),
   def("approval-inbox", "Approval inbox", "operator", "Pending tool and merge approvals awaiting a human decision.",
     () => import("../components/approval-inbox/ApprovalInboxPanel")
       .then(({ ApprovalInboxPanel }) => ({
@@ -247,13 +262,14 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
     () => import("../components/agent-brain/AgentBrainPanel")
       .then(({ AgentBrainPanel }) => ({
         default: () => <AgentBrainPanel
-          initialState={loadHostAgentBrainState()}
+          initialState={loadHostAgentBrainState()} loadSkills={loadSkills}
           onApplyDraft={(request) => request.section === "agents"
             ? applyAgentFiles(request.files)
             : applyAgentBrainDraft(request)} />,
       })),
     "Add a server or enable a saved draft before applying. Apply adds selected stdio servers to the Claude "
-      + "and Codex configs and saves enabled agent files to daemon agent memory. Skills cannot be applied yet. The daemon has no skills route."),
+      + "and Codex configs and saves enabled agent files to daemon agent memory. "
+      + "The daemon stores skill settings. Coach decisions and memory notes stay local."),
   def("live-chat", "Chat composer", "agents", "Draft a prompt with attachments, voice and context controls.",
     () => import("../components/live-chat/LiveChatComposerPanel")
       .then(({ LiveChatComposerPanel }) => ({

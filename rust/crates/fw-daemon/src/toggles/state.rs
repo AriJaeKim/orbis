@@ -179,6 +179,9 @@ pub struct ToggleState {
     pub auto_clear: bool,
     pub auto_restore: bool,
     pub ad_hoc_mode: bool,
+    /// Requested local-only mode. This preference is not a dispatcher receipt.
+    #[serde(default)]
+    pub air_gap_mode: bool,
     pub gate_queue_enabled: bool,
     #[serde(default)]
     pub token_cache_economics_enabled: bool,
@@ -238,6 +241,7 @@ impl Default for ToggleState {
             auto_clear: false,
             auto_restore: false,
             ad_hoc_mode: false,
+            air_gap_mode: false,
             gate_queue_enabled: false,
             token_cache_economics_enabled: false,
             auto_dispatch_feature_requests: true,
@@ -405,6 +409,8 @@ pub struct TogglePatch {
     pub auto_restore: Option<bool>,
     #[serde(default)]
     pub ad_hoc_mode: Option<bool>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub air_gap_mode: Option<bool>,
     #[serde(default)]
     pub gate_queue_enabled: Option<bool>,
     #[serde(default)]

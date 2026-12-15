@@ -1,5 +1,5 @@
-//! Body checks for the two settings `PUT`s a desktop panel may send: connector metadata (`PUT /v1/connectors`)
-//! and pre-tool rules (`PUT /v1/hooks/pretool-rules`). Each item must carry exactly the panel's fields with the
+//! Body checks for settings `PUT`s a desktop panel may send: connector metadata (`PUT /v1/connectors`)
+//! skills and pre-tool rules (`PUT /v1/hooks/pretool-rules`). Each item must carry exactly the panel's fields with the
 //! panel's own limits, so nothing else (a raw secret field, a remote URL with credentials, an unknown flag)
 //! reaches the daemon.
 
@@ -9,6 +9,17 @@ pub const MAX_CONNECTORS: usize = 32;
 pub const MAX_PRETOOL_RULES: usize = 64;
 const MAX_LIST_ITEMS: usize = 50;
 const MAX_PATTERN_CHARS: usize = 200;
+
+pub(super) fn skill(value: &Value) -> bool {
+    let Some(item) = value.as_object() else { return false };
+    let Some(name) = value["name"].as_str() else { return false };
+    exact_keys(item, &["id", "name", "path", "triggerDescription", "enabled"])
+        && value["id"].as_str().is_some_and(super::item_id)
+        && super::item_id(name)
+        && value["path"] == format!(".agents/skills/{name}/SKILL.md")
+        && text(&value["triggerDescription"], 1024, false)
+        && value["enabled"].is_boolean()
+}
 
 const PROVIDERS: &[(&str, &str)] = &[
     ("slack", "notification_sink"),

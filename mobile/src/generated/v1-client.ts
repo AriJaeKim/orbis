@@ -73,6 +73,8 @@ export const V1_ROUTES = Object.freeze({
   getReady: "/v1/ready",
   getSchedules: "/v1/schedules",
   postSchedules: "/v1/schedules",
+  getSkills: "/v1/skills",
+  putSkills: "/v1/skills",
   getStandaloneCutover: "/v1/standalone/cutover",
   getStatus: "/v1/status",
   getTailscaleStatus: "/v1/tailscale/status",
@@ -315,6 +317,12 @@ export const V1_CLIENT = Object.freeze({
   },
   async postSchedules<T>(request: Request<"POST", typeof V1_ROUTES.postSchedules, T>) {
     return request("POST", V1_ROUTES.postSchedules);
+  },
+  async getSkills<T>(request: Request<"GET", typeof V1_ROUTES.getSkills, T>) {
+    return request("GET", V1_ROUTES.getSkills);
+  },
+  async putSkills<T>(request: Request<"PUT", typeof V1_ROUTES.putSkills, T>) {
+    return request("PUT", V1_ROUTES.putSkills);
   },
   async getStandaloneCutover<T>(request: Request<"GET", typeof V1_ROUTES.getStandaloneCutover, T>) {
     return request("GET", V1_ROUTES.getStandaloneCutover);

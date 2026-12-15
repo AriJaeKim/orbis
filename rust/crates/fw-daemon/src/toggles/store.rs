@@ -153,6 +153,9 @@ impl ToggleStore {
         if let Some(v) = patch.auto_restore {
             next.auto_restore = v;
         }
+        if let Some(v) = patch.air_gap_mode {
+            next.air_gap_mode = v;
+        }
         if let Some(v) = patch.ad_hoc_mode {
             next.ad_hoc_mode = v;
         }
@@ -526,6 +529,25 @@ mod tests {
         );
         assert_eq!(std::fs::read(store.path()).unwrap(), before);
         assert!(apply(&store, json!({"auto_clear":true})).is_ok());
+    }
+
+    #[test]
+    fn air_gap_mode_honors_managed_policy() {
+        let root = temp_root("managed-air-gap");
+        let mut store = ToggleStore::new(&root);
+        store.policy_path = root.join("policy.json");
+        std::fs::write(
+            &store.policy_path,
+            r#"{"schema_version":1,"organization":"Org",
+                "settings":{"toggles.air_gap_mode":{"locked":true,"value":true}}}"#,
+        )
+        .unwrap();
+        assert!(store.load().unwrap().air_gap_mode);
+        assert_eq!(
+            apply(&store, json!({"air_gap_mode":false})),
+            Err(ToggleError::ManagedSettingLocked)
+        );
+        assert!(!store.path().exists());
     }
 
     fn pro_rule() -> Value {

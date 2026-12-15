@@ -1,6 +1,6 @@
 import type { LoopScheduler } from "./loopsClient";
 
-/// The daemon scheduler's live state, as `GET /v1/schedules` or `GET /v1/loops/catalog` report it under `scheduler`.
+/// Both the schedules and loop catalog responses report the daemon's live state under `scheduler`.
 /// Only `executes: true` is shown as active; any other or missing state says that nothing is launched.
 
 export interface SchedulerSummary {

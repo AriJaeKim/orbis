@@ -1,5 +1,6 @@
 //! Panel resources enter here only after HTTP authentication and body preflight.
 use super::*;
+mod skills;
 use crate::{
     approval_inbox as approvals, backlog_bookmarks as bookmarks, glasses_hud as hud,
     team_collab as team,
@@ -99,6 +100,7 @@ pub(super) fn respond(
             dir.map(approvals::ApprovalInboxStore::new).as_ref(),
             now.timestamp_millis(),
         ),
+        Resource::Skills => skills::respond(dir, head),
         Resource::Bookmarks => match dir {
             None => error(503, "endpoint_unavailable"),
             Some(dir) if head.method == "PUT" => bookmarks::respond_bookmarks_put(dir, head.body),

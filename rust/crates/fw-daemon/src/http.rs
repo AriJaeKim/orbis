@@ -432,6 +432,7 @@ enum Resource<'a> {
     Approvals,
     ApprovalDecide(&'a str),
     Bookmarks,
+    Skills,
     RagTelemetry,
     TeamRoster,
     TeamInvite,
@@ -672,6 +673,7 @@ fn resource(path: &str) -> Option<Resource<'_>> {
     }
     match path {
         crate::approval_inbox::APPROVAL_INBOX_PATH => Some(Resource::Approvals),
+        "/v1/skills" => Some(Resource::Skills),
         "/v1/backlog/bookmarks" => Some(Resource::Bookmarks),
         "/v1/rag/telemetry" => Some(Resource::RagTelemetry),
         "/v1/team/roster" => Some(Resource::TeamRoster),
@@ -1043,7 +1045,7 @@ fn resource(path: &str) -> Option<Resource<'_>> {
 fn allowed_methods(res: Resource<'_>) -> &'static str {
     match res {
         Resource::ApprovalDecide(_) | Resource::TeamInvite | Resource::TeamRole => "POST",
-        Resource::Bookmarks => "GET, HEAD, PUT",
+        Resource::Bookmarks | Resource::Skills => "GET, HEAD, PUT",
         Resource::Approvals | Resource::RagTelemetry | Resource::TeamRoster | Resource::GlassesHud => ALLOW,
         Resource::DelegationBalancePolicy => "PUT",
         Resource::Health
@@ -1229,7 +1231,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
 fn method_allowed(res: Resource<'_>, method: &str) -> bool {
     match res {
         Resource::ApprovalDecide(_) | Resource::TeamInvite | Resource::TeamRole => method == "POST",
-        Resource::Bookmarks => matches!(method, "GET" | "HEAD" | "PUT"),
+        Resource::Bookmarks | Resource::Skills => matches!(method, "GET" | "HEAD" | "PUT"),
         Resource::Approvals | Resource::RagTelemetry | Resource::TeamRoster | Resource::GlassesHud => matches!(method, "GET" | "HEAD"),
         Resource::DelegationBalancePolicy => method == "PUT",
         Resource::Health
@@ -2052,11 +2054,11 @@ fn respond_preflighted(
     let effective_daemon_dir = rw
         .map(|r| r.daemon_dir.as_path())
         .or_else(|| live_services.and_then(|s| s.daemon_dir.as_deref()));
-    if matches!(res, Resource::Approvals | Resource::ApprovalDecide(_) | Resource::Bookmarks | Resource::RagTelemetry
-        | Resource::TeamRoster | Resource::TeamInvite | Resource::TeamRole | Resource::GlassesHud) {
-        let dir = effective_daemon_dir.or_else(|| modular_choices.map(|s| s.state_dir()))
-            .or_else(|| rag_policy.map(RagPolicyStore::state_dir));
-        return panels::respond(res, head, dir, now, snap, sessions, live_services, resource_telemetry);
+    let panel_dir = || effective_daemon_dir.or_else(|| modular_choices.map(|s| s.state_dir()))
+        .or_else(|| rag_policy.map(RagPolicyStore::state_dir));
+    if matches!(res, Resource::Approvals | Resource::ApprovalDecide(_) | Resource::Bookmarks | Resource::Skills
+        | Resource::RagTelemetry | Resource::TeamRoster | Resource::TeamInvite | Resource::TeamRole | Resource::GlassesHud) {
+        return panels::respond(res, head, panel_dir(), now, snap, sessions, live_services, resource_telemetry);
     }
     if res == Resource::Cores {
         return crate::cores::respond(head, effective_daemon_dir);
@@ -2065,9 +2067,7 @@ fn respond_preflighted(
         return crate::grants::respond(head, effective_daemon_dir);
     }
     if let Resource::Desktop(route) = res {
-        let dir = effective_daemon_dir.or_else(|| modular_choices.map(|s| s.state_dir()))
-            .or_else(|| rag_policy.map(RagPolicyStore::state_dir));
-        return route.respond(head, dir);
+        return route.respond(head, panel_dir());
     }
     if res == Resource::HooksConfig {
         return respond_hooks_config(

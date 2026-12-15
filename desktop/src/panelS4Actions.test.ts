@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { V1_ROUTES } from "./generated/v1-client";
 import { createDefaultAgentBrainState, loadHostAgentBrainState, type McpServerEntry } from "./components/agent-brain/agentBrainState";
 import { isValidHostSweeperPreview } from "./components/pro-power/proPowerState";
 import type { ByokProviderConfig } from "./components/commercial-ops/types";
@@ -74,8 +75,9 @@ describe("applyAgentBrainDraft", () => {
     expect(await applyAgentBrainDraft({ section: "mcp", servers: [server("new")] }, bad.read)).toEqual({ ok: false });
     const down = fakeDaemon({});
     expect(await applyAgentBrainDraft({ section: "mcp", servers: [] }, down.read)).toEqual({ ok: false });
-    expect(await applyAgentBrainDraft({ section: "skills", decisions: [] }, down.read)).toEqual({ ok: false });
-    expect(down.read).toHaveBeenCalledTimes(1);
+    expect(await applyAgentBrainDraft({ section: "skills", skills: [] }, down.read)).toEqual({ ok: false });
+    expect(down.read).toHaveBeenLastCalledWith("PUT", V1_ROUTES.putSkills, { skills: [] });
+    expect(down.read).toHaveBeenCalledTimes(2);
   });
 });
 

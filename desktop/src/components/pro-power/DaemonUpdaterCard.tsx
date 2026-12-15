@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { daemonUpdater } from "../../updatesApi";
 
-/// Live daemon updater state for Pro power: `GET /v1/updater/status` and `POST /v1/updater/restore`.
+/// Pro power reads and restores updater state through daemonUpdater.
 /// It fails closed: until the daemon confirms a status, the rollback SHA is unknown and restore is off.
 /// Restore only re-enables a removed auto-updater. The daemon has no route that rolls a build back.
 
@@ -34,6 +34,7 @@ export function DaemonUpdaterCard({ load = daemonUpdater }: { load?: DaemonUpdat
     }
   }, [load]);
 
+  // eslint-disable-next-line no-restricted-syntax -- read live updater status when the daemon client is attached.
   useEffect(() => { void request(); }, [request]);
 
   return (
