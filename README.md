@@ -119,34 +119,18 @@ Orbis reads provider usage and reset times from configured sources. A missing re
 
 ## Full feature list
 
-Orbis ships as a single local-first Rust workspace (**7 crates**, **58 API route families / 183 routes**, **51 MCP tools**, **15 CLI commands**, **5 Web tabs**, **52 Settings groups**, **40 Tauri IPC commands**, **8 Desktop views**, **31 Desktop panels**, **12 Hook modes**, **16 Curated 24/7 Loops**, and **350+ automated test suites**). See [`docs/FEATURE_CATALOG.md`](docs/FEATURE_CATALOG.md) for the auto-generated source-verified matrix and wiring status.
+Every capability below maps directly to [`docs/FEATURE_CATALOG.md`](docs/FEATURE_CATALOG.md) (**7 Rust crates**, **58 API families / 183 routes**, **51 MCP tools**, **15 CLI commands**, **5 Web tabs**, **52 Settings groups**, **40 Tauri commands**, **8 Desktop views**, **31 Desktop panels**, **12 Hook modes**, **16 Curated loops**, **350+ test suites**).
 
-### Core Platform & Control Plane
-- **Local-first Rust daemon (`fw-daemon`)**: Canonical single-source-of-truth store, authenticated loopback HTTP API, real-time SSE event stream (`/v1/events/stream`), device auth & lockouts, Tailscale Serve proxy status, HTML preview validation/rendering, secrets request flow, and offline-verified signed updater with rollback.
-- **Zero-key Demo & Dry-run**: Deterministic `DEMO MODE` (`fleet-watch demo` / `?demo=1`) and non-destructive `fleet-watch doctor --dry-run`.
-- **Workspace & Git Operations**: Workspace tree/file/git APIs, isolated git worktree creation/listing/pruning, PR watch with CI log inspection and reruns, backlog & feature-request tracking with bookmarks, and config import/export.
-
-### Multi-Agent Orchestration, Routing & Schedules
-- **Multi-Provider & Harness Support**: Built-in adapters for `ClaudeCode`, `CodexCli`, `GeminiCli`, `Antigravity`, `Freehand`, `OpenCode`, and `Pi`, plus universal custom providers, user cores, and local LLM offload (`Bonsai`, `Qwen4`) and Colab GPU offload.
-- **Auto & Pro Routing**: GLiClass task classification (`/v1/auto/classify`), editable Auto/Pro routing matrices, quota-aware fallback chains, prompt steering, and queued run ordering.
-- **Delegates, Threads & T3 Bridge**: Async delegate dispatch, thread launch/send/tail/interrupt, wake delivery inbox, and low-latency T3 Code HTTP/WebSocket bridge.
-- **Schedules, 24/7 Loops & Coach Loop**: Cron/interval scheduler, **16 editable & custom-creatable 24/7 curated loops**, Polymath starter packs (`music`, `math`, `science`, `racing`, `video_games`), custom scripts, and Coach Loop L2 lesson proposal/verification.
-
-### Token Economics, Meters & Pacing
-- **Provider Usage Ledgers (`fw-meters`)**: Live usage meters, cache-miss tracking, reset windows, token economics, and honest `unknown` reporting when readings are unavailable.
-- **Pacing Modes & Delegation Balance**: `auto`, `normal`, `catch_up`, `slow`, `burn`, and `hold` pacing modes, Colab pacing, and Subscription Optimization.
-
-### RAG, Knowledge & Memory
-- **Hybrid Local SQLite RAG**: SQLite FTS5 lexical search + compact int8 vector Hybrid RRF search, incremental file sync with configurable auto-sync cadence, Live Query Playground, Editable Source Manager, thread search, project rules, and memory file management.
-
-### Governance, Safety & Review
-- **12 Hook Modes (`fw-hook-shim`)**: `auto_refill`, `dispatch_gate_hook`, `guard_commands`, `guard_paths`, `guard_protected_branches`, `handoff_snapshot`, `lesson_prompt_inject`, `prompt_cache_guard`, `rag_inject`, `surgical_read_guard`, `usage_hook`, `usage_statusline`.
-- **Policy, Skills & Gates**: File visibility policy, hash-verified standing grants, skill frontmatter/link validation + local guard verdicts, CLI repetition guard, review process tracking, and `tools/verify.py` CORE/regression gates.
-
-### Client Surfaces
-- **Web & Mobile Webview (5 tabs, 52 settings groups)**: `Chats` (Main Console + Side Chats), `Project`, `Constellation` (3D Orbit topology), `Monitor`, and `Fleet`, with Theme Studio, Obsidian/Alabaster/Transparent/Ultra-Clear surfaces, and mobile Tailscale access.
-- **Tauri Desktop App (8 views, 31 panels, 40 IPC commands)**: `Overview`, `Timeline`, `Orbit`, `Flowchart`, `Safety`, `Fleet`, `Schedules`, and `Panels`, including Agent Brain, Approval Inbox, Context Window, Hardware Resource Gates, Live Chat Composer, Pre-Tool Settings, Pro Power, RAG Directory/Visualizer, Rule Builder, Scheduled Tasks, Theme Studio, Updates, and XREAL Glasses HUD.
-- **Android & iOS Companions**: Native Android APK (`com.fleetwatch.app`) with Bubbles API support and Expo Mobile screens (`ConsoleScreen`, `FleetScreen`, `MonitorScreen`, `SettingsScreen`).
+| Area | What Orbis includes |
+| --- | --- |
+| **Control plane** | Single-source `fw-daemon` store, authenticated loopback HTTP API, SSE event stream (`/v1/events/stream`), device auth & lockouts, Tailscale Serve status, secrets prompt flow, HTML preview, and offline-verified signed updater with rollback. |
+| **Zero-key trial** | Deterministic `DEMO MODE` (`fleet-watch demo` / `?demo=1`) and non-destructive `fleet-watch doctor --dry-run`. |
+| **Orchestration & routing** | Adapters for `ClaudeCode`, `CodexCli`, `GeminiCli`, `Antigravity`, `Freehand`, `OpenCode`, and `Pi`; universal custom providers & user cores; GLiClass task classification (`/v1/auto/classify`), Auto/Pro routing matrices, quota-aware fallback, prompt steering, isolated git worktrees, PR watch/CI logs, and the T3 Code HTTP/WS bridge. |
+| **Schedules & loops** | Cron/interval scheduler, 16 editable & custom-creatable 24/7 loops, Polymath starter packs (`music`, `math`, `science`, `racing`, `video_games`), custom scripts, and Coach Loop L2 lesson verification. |
+| **Meters & pacing** | Per-provider usage ledgers, cache-miss tracking, reset windows, token economics, delegation balance, Colab pacing, and six pacing modes (`auto`, `normal`, `catch_up`, `slow`, `burn`, `hold`). Missing readings stay `unknown`. |
+| **RAG & memory** | Local SQLite FTS5 lexical + compact int8 vector Hybrid RRF search, incremental file sync with configurable cadence, Live Query Playground, Editable Source Manager, thread search, project rules, and memory files. |
+| **Safety & hooks** | 12 `fw-hook-shim` modes (`auto_refill`, `dispatch_gate_hook`, `guard_commands`, `guard_paths`, `guard_protected_branches`, `handoff_snapshot`, `lesson_prompt_inject`, `prompt_cache_guard`, `rag_inject`, `surgical_read_guard`, `usage_hook`, `usage_statusline`), file visibility policy, hash-verified grants, skill frontmatter/link validator + local guard, and CLI repetition guard. |
+| **Clients** | **Web & Mobile Webview** (5 tabs: `Chats`, `Project`, `Constellation` 3D Orbit, `Monitor`, `Fleet`; 52 settings groups; Theme Studio); **Tauri Desktop** (8 views, 31 panels, 40 IPC commands, including XREAL HUD); **Android APK** (`com.fleetwatch.app`, Bubbles API) & **Expo Mobile** shells. |
 
 <details>
 <summary>Complete itemized inventory (CLI commands, 51 MCP tools, 16 curated loops, 31 desktop panels)</summary>
