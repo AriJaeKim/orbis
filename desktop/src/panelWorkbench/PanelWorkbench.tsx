@@ -1,6 +1,6 @@
 import { Component, Suspense, useState, type ErrorInfo, type ReactNode } from "react";
 import type { DataSourceKind } from "../daemonApi";
-import { findWorkbenchPanel, WORKBENCH_CONSOLIDATED, WORKBENCH_GROUPS, WORKBENCH_PANELS } from "./panelRegistry";
+import { findWorkbenchPanel, WorkbenchPanelHost, WORKBENCH_CONSOLIDATED, WORKBENCH_GROUPS, WORKBENCH_PANELS } from "./panelRegistry";
 import "./panelWorkbench.css";
 
 export interface PanelWorkbenchProps {
@@ -41,7 +41,6 @@ export function PanelWorkbench({ sourceKind, live = true, initialPanelId }: Pane
     () => (initialPanelId && findWorkbenchPanel(initialPanelId) ? initialPanelId : WORKBENCH_PANELS[0].id),
   );
   const selected = findWorkbenchPanel(selectedId) ?? WORKBENCH_PANELS[0];
-  const Selected = selected.Component;
   return (
     <div className="workbench" data-testid="panel-workbench">
       <header className="workbench-head">
@@ -83,7 +82,7 @@ export function PanelWorkbench({ sourceKind, live = true, initialPanelId }: Pane
           {selected.notice && <p className="banner" role="note" data-testid="workbench-notice">{selected.notice}</p>}
           <PanelBoundary key={selected.id} label={selected.label}>
             <Suspense fallback={<p className="muted" role="status">Loading {selected.label}…</p>}>
-              <Selected />
+              <WorkbenchPanelHost panel={selected} />
             </Suspense>
           </PanelBoundary>
         </section>

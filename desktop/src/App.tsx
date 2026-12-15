@@ -82,6 +82,7 @@ import {
   TimelinePanel, preloadTimeline,
   FleetGraphPanel, preloadGraph,
   ScheduledTasksPanel, preloadSchedules,
+  ImprovementLoops, preloadLoops,
   OrbisFlowchartView, preloadFlowchart,
   LicenseDiagnosticsPanel, preloadDiagnostics,
   UpdatesPanel, preloadUpdates,
@@ -101,7 +102,7 @@ const viewPreloaders: Partial<Record<View, () => void>> = {
   flowchart: preloadFlowchart,
   diagnostics: preloadDiagnostics,
   updates: () => { preloadUpdates(); preloadThemeStudio(); },
-  schedules: preloadSchedules,
+  schedules: () => { preloadSchedules(); preloadLoops(); },
   panels: preloadWorkbench,
 };
 
@@ -1283,6 +1284,7 @@ export function App(
           {view === "schedules" && (
             <Suspense fallback={null}>
               <ScheduledTasksPanel client={scheduleClient} />
+              <ImprovementLoops />
             </Suspense>
           )}
           {view === "panels" && <Suspense fallback={null}><PanelWorkbench sourceKind={source?.kind ?? null} live={connStatus?.live === true} /></Suspense>}

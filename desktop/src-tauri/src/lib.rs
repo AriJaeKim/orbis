@@ -4,6 +4,7 @@ pub mod contract;
 pub mod daemon_client;
 pub mod daemon_state;
 pub mod license_diag;
+pub mod panel_ipc;
 pub mod providers;
 pub mod release_ipc;
 pub mod runner;
@@ -465,6 +466,11 @@ async fn daemon_schedule(request: daemon_client::ScheduleRequest) -> Result<serd
 }
 
 #[tauri::command]
+async fn daemon_panel_request(request: panel_ipc::PanelRequest) -> Result<serde_json::Value, daemon_client::DaemonClientError> {
+    blocking_daemon(move |api| panel_ipc::daemon_request(api, request)).await
+}
+
+#[tauri::command]
 async fn daemon_list_threads() -> Result<serde_json::Value, daemon_client::DaemonClientError> {
     blocking_daemon(daemon_client::list_threads).await
 }
@@ -631,6 +637,7 @@ pub fn run() {
             get_dashboard_snapshot,
             get_daemon_live_view,
             daemon_schedule,
+            daemon_panel_request,
             daemon_list_threads,
             daemon_create_thread,
             daemon_get_thread,

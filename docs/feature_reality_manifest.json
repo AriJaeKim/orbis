@@ -657,6 +657,62 @@
       "source": "mobile/src/api/daemonClient.ts",
       "route": "/api/orchestrator/chat",
       "note": "Check prompt execution with the optional executor."
+    },
+    {
+      "surface": "Desktop panels",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "ApprovalInboxPanel"
+      ],
+      "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
+      "source_token": "No approval feed is connected, so the inbox reports unavailable and offers no actions.",
+      "note": "Reachable in the Panels view, but the daemon has no approval queue endpoint yet, so the inbox reports unavailable."
+    },
+    {
+      "surface": "Desktop panels",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "AgentBrainPanel",
+        "ByokByoSubPanel",
+        "CommercialOpsPanel",
+        "ConnectorsPanel",
+        "HardwareResourceGatesPanel",
+        "LiveChatComposerPanel",
+        "OrbitConstellationPanel",
+        "PreToolSettingsPanel",
+        "ProRoutingPanel",
+        "ProSafetyHooksPanel",
+        "ProjectVisualizerPanel",
+        "ProviderPacingAndInstallPanel",
+        "RefillHookPanel",
+        "RuleBuilderPanel",
+        "TeamCloudCollaborationPanel",
+        "VisualizerPanel",
+        "XrealGlassesHudPanel"
+      ],
+      "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
+      "source_token": "No host is connected to this panel, so changes stay as a local draft until a host confirms them.",
+      "note": "Reachable in the Panels view as local drafts with no daemon feed or apply path yet."
+    },
+    {
+      "surface": "Desktop panels",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "ProPowerPanel"
+      ],
+      "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
+      "source_token": "Telemetry and rollback snapshot on this panel are simulated sample values, not live host data.",
+      "note": "Reachable in the Panels view, but its telemetry and rollback snapshot are labelled sample values until a host feed exists."
+    },
+    {
+      "surface": "Desktop panels",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "QueueBookmarksPanel"
+      ],
+      "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
+      "source_token": "No bookmark feed exists yet, so bookmarks stay empty.",
+      "note": "The queue reads the daemon backlog, but no bookmark endpoint exists yet."
     }
   ]
 }

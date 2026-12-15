@@ -46,7 +46,7 @@ describe("registry coverage of audit Gap #5", () => {
     const registrySource = fs.readFileSync("src/panelWorkbench/panelRegistry.tsx", "utf8") as string;
     const consolidated = new Set(WORKBENCH_CONSOLIDATED.map((c) => c.component));
     for (const name of AUDIT_UNMOUNTED) {
-      const mounted = registrySource.includes(`m.${name} `) || registrySource.includes(`m.${name}\n`);
+      const mounted = registrySource.includes(`<${name} `) || registrySource.includes(`<${name}\n`);
       expect(mounted || consolidated.has(name), name).toBe(true);
     }
     expect(WORKBENCH_PANELS.length + WORKBENCH_CONSOLIDATED.length).toBe(AUDIT_UNMOUNTED.length);
