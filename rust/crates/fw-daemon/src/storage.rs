@@ -328,13 +328,16 @@ pub(crate) fn read_with_permissions(
     limit: usize,
 ) -> io::Result<(Vec<u8>, Permissions)> {
     let (file, meta) = regular(path, OpenOptions::new().read(true))?;
-    let perms = meta.permissions();
+    Ok((read_bounded(file, limit)?, meta.permissions()))
+}
+
+pub(crate) fn read_bounded(file: File, limit: usize) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > limit {
         return Err(invalid("file exceeds size limit"));
     }
-    Ok((bytes, perms))
+    Ok(bytes)
 }
 
 pub(crate) fn read(path: &Path, limit: usize) -> io::Result<Vec<u8>> {

@@ -7,7 +7,7 @@ use chrono::DateTime;
 use memchr::memmem::Finder;
 use serde::Deserialize;
 use serde_json::Value;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
@@ -289,7 +289,7 @@ fn sample_matches(file: &mut File, at: u64, sample: &[u8]) -> io::Result<bool> {
     Ok(file.read_exact(&mut buf).is_ok() && buf == sample)
 }
 
-fn scan_file(path: &Path, cached: Option<FileState>) -> io::Result<FileState> {
+fn scan_file(path: &Path, cached: Option<FileState>, changed: &mut bool) -> io::Result<FileState> {
     let (mut file, meta) = crate::storage::regular(path, fs::OpenOptions::new().read(true))?;
     let size = meta.len();
     let modified = meta.modified()?;
@@ -309,6 +309,7 @@ fn scan_file(path: &Path, cached: Option<FileState>) -> io::Result<FileState> {
         }
         (_, other) => other,
     };
+    *changed = true;
     // A transcript only grows: reuse the parsed rows when the handle identity and
     // bytes already read are still in place, else read it again from the start.
     let resumed = match (identity, cached) {
@@ -429,30 +430,35 @@ fn scan_file(path: &Path, cached: Option<FileState>) -> io::Result<FileState> {
     Ok(state)
 }
 
-fn walk(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) -> io::Result<()> {
+fn walk(dir: &Path, since: SystemTime, out: &mut Vec<PathBuf>, depth: usize) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        let path = entry.path();
-        let meta = fs::symlink_metadata(&path)?;
+        let meta = entry.metadata()?;
         if crate::storage::is_reparse_or_symlink(&meta) {
             continue;
         }
         if meta.is_dir() {
             if depth < 32 {
-                walk(&path, out, depth + 1)?;
+                walk(&entry.path(), since, out, depth + 1)?;
             }
-        } else if meta.is_file() && path.extension().is_some_and(|e| e == "jsonl") {
-            out.push(path);
+        } else if meta.is_file()
+            && Path::new(&entry.file_name()).extension().is_some_and(|e| e == "jsonl")
+            && meta.modified()? >= since
+        {
+            out.push(entry.path());
         }
     }
     Ok(())
 }
+
+pub(crate) type Events = Arc<[(f64, f64)]>;
 
 /// Incremental reader of every transcript under one projects folder.
 #[derive(Debug)]
 pub(crate) struct Scanner {
     root: PathBuf,
     files: HashMap<PathBuf, FileState>,
+    events: Option<(f64, Events)>,
 }
 
 impl Scanner {
@@ -460,44 +466,44 @@ impl Scanner {
         Self {
             root,
             files: HashMap::new(),
+            events: None,
         }
     }
 
     /// `(unix seconds, weighted tokens)` of every counted message at or after
     /// `cutoff`, oldest first, from transcripts modified since then. Only bytes
     /// appended since the last call are parsed again.
-    pub(crate) fn load(&mut self, cutoff: f64) -> Result<Vec<(f64, f64)>, String> {
+    pub(crate) fn load(&mut self, cutoff: f64) -> Result<Events, String> {
         let since = UNIX_EPOCH
             .checked_add(Duration::try_from_secs_f64(cutoff.max(0.0)).map_err(|e| e.to_string())?)
             .ok_or("transcript cutoff out of range")?;
         let mut paths = Vec::new();
         crate::storage::verify_dir_no_reparse(&self.root)
-            .and_then(|()| walk(&self.root, &mut paths, 0))
+            .and_then(|()| walk(&self.root, since, &mut paths, 0))
             .map_err(|e| format!("transcripts unavailable: {e}"))?;
-        paths.sort();
+        // Never reuse an aggregate after a partial scan, even if the next
+        // directory walk happens to match the partially updated file set.
+        let prior = self.events.take();
+        let mut changed = false;
         let mut previous = std::mem::take(&mut self.files);
-        let mut seen: HashSet<Option<NonZeroU128>> = HashSet::new();
-        let mut events = Vec::new();
-        let mut failure = None;
         for path in paths {
-            let meta =
-                fs::symlink_metadata(&path).map_err(|e| format!("transcript unreadable: {e}"))?;
-            if crate::storage::is_reparse_or_symlink(&meta) || !meta.is_file() {
-                continue;
-            }
-            let modified = meta
-                .modified()
-                .map_err(|e| format!("transcript unreadable: {e}"))?;
-            if modified < since {
-                continue;
-            }
             let cached = previous
                 .remove(&path)
                 .filter(|state| state.pruned_before.is_none_or(|p| cutoff >= p));
-            let state = scan_file(&path, cached)
+            let state = scan_file(&path, cached, &mut changed)
                 .map_err(|e| format!("transcript unreadable: {e}"))?;
             self.files.insert(path, state);
         }
+        if !changed && previous.is_empty()
+            && let Some((since, events)) = prior
+            && since == cutoff
+        {
+            self.events = Some((since, Arc::clone(&events)));
+            return Ok(events);
+        }
+        let mut seen: HashSet<Option<NonZeroU128>> = HashSet::new();
+        let mut events = Vec::new();
+        let mut failure = None;
         let mut order: Vec<&PathBuf> = self.files.keys().collect();
         order.sort();
         for path in order {
@@ -538,6 +544,8 @@ impl Scanner {
             return Err(reason.to_owned());
         }
         events.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let events = Events::from(events);
+        self.events = Some((cutoff, Arc::clone(&events)));
         Ok(events)
     }
 }
@@ -703,11 +711,11 @@ mod tests {
         .unwrap();
         fs::write(root.join("proj-a").join("notes.txt"), "ignored").unwrap();
         assert_eq!(
-            scan.load(T0).unwrap(),
+            scan.load(T0).unwrap().as_ref(),
             [(T0 + 1.0, 100.0), (T0 + 10.0, 20.0)]
         );
         // A later cutoff drops the earlier message; an earlier one admits the old row.
-        assert_eq!(scan.load(T0 + 5.0).unwrap(), [(T0 + 10.0, 20.0)]);
+        assert_eq!(scan.load(T0 + 5.0).unwrap().as_ref(), [(T0 + 10.0, 20.0)]);
         assert_eq!(scan.load(T0 - 60.0).unwrap().len(), 3);
         let _ = fs::remove_dir_all(&root);
     }
@@ -726,7 +734,7 @@ mod tests {
             ),
         )
         .unwrap();
-        assert_eq!(scan.load(T0).unwrap(), [(T0 + 1.0, 10.0)]);
+        assert_eq!(scan.load(T0).unwrap().as_ref(), [(T0 + 1.0, 10.0)]);
         // A row still being written (no newline yet) counts now and is not doubled later.
         let partial = row(
             "m2",
@@ -737,7 +745,7 @@ mod tests {
         let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
         file.write_all(partial.trim_end().as_bytes()).unwrap();
         file.flush().unwrap();
-        assert_eq!(scan.load(T0).unwrap(), [(T0 + 1.0, 10.0), (T0 + 2.0, 20.0)]);
+        assert_eq!(scan.load(T0).unwrap().as_ref(), [(T0 + 1.0, 10.0), (T0 + 2.0, 20.0)]);
         file.write_all(b"\n").unwrap();
         file.write_all(
             row(
@@ -751,7 +759,7 @@ mod tests {
         .unwrap();
         drop(file);
         assert_eq!(
-            scan.load(T0).unwrap(),
+            scan.load(T0).unwrap().as_ref(),
             [(T0 + 1.0, 10.0), (T0 + 2.0, 20.0), (T0 + 3.0, 30.0)]
         );
         // Rewritten with other content: nothing of the old file survives.
@@ -771,7 +779,7 @@ mod tests {
                 + "\n",
         )
         .unwrap();
-        assert_eq!(scan.load(T0).unwrap(), [(T0 + 8.0, 80.0), (T0 + 9.0, 90.0)]);
+        assert_eq!(scan.load(T0).unwrap().as_ref(), [(T0 + 8.0, 80.0), (T0 + 9.0, 90.0)]);
         // Deleted: gone from the totals.
         fs::remove_file(&path).unwrap();
         assert!(scan.load(T0).unwrap().is_empty());
@@ -884,7 +892,7 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, projects.join("redirect.jsonl")).unwrap();
 
-        assert_eq!(Scanner::new(projects).load(T0).unwrap(), [(T0 + 1.0, 10.0)]);
+        assert_eq!(Scanner::new(projects).load(T0).unwrap().as_ref(), [(T0 + 1.0, 10.0)]);
         assert!(Scanner::new(fixture.link.clone()).load(T0).is_err());
         assert!(Scanner::new(fixture.link.join("nested")).load(T0).is_err());
     }
@@ -939,7 +947,7 @@ mod tests {
         assert_eq!(first.len(), second.len());
 
         fs::write(&path, &first).unwrap();
-        assert_eq!(scan.load(T0).unwrap(), [(T0 + 1.0, 10.0)]);
+        assert_eq!(scan.load(T0).unwrap().as_ref(), [(T0 + 1.0, 10.0)]);
         let old_meta = fs::metadata(&path).unwrap();
         let old_mtime = old_meta.modified().unwrap();
         let old_id = scan.files[&path].identity.unwrap();
@@ -963,7 +971,7 @@ mod tests {
         assert_eq!(scan.files[&path].last_start_offset, 0);
         let cold = Scanner::new(root.clone()).load(T0).unwrap();
         assert_eq!(incremental, cold);
-        assert_eq!(incremental, [(T0 + 1.0, 99.0)]);
+        assert_eq!(incremental.as_ref(), [(T0 + 1.0, 99.0)]);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -995,7 +1003,7 @@ mod tests {
         let first = format!("{header}{middle_old}{footer}");
         fs::write(&path, &first).unwrap();
         assert_eq!(
-            scan.load(T0).unwrap(),
+            scan.load(T0).unwrap().as_ref(),
             [(T0 + 1.0, 10.0), (T0 + 2.0, 20.0), (T0 + 3.0, 30.0)]
         );
         let old_id = scan.files[&path].identity.unwrap();
@@ -1027,7 +1035,7 @@ mod tests {
         let cold = Scanner::new(root.clone()).load(T0).unwrap();
         assert_eq!(incremental, cold);
         assert_eq!(
-            incremental,
+            incremental.as_ref(),
             [
                 (T0 + 1.0, 10.0),
                 (T0 + 2.0, 99.0),
@@ -1058,14 +1066,17 @@ mod tests {
         ]
         .concat();
         fs::write(&path, &initial).unwrap();
-        assert_eq!(scan.load(T0).unwrap(), [(T0 + 1.0, 10.0), (T0 + 2.0, 20.0)]);
+        assert_eq!(scan.load(T0).unwrap().as_ref(), [(T0 + 1.0, 10.0), (T0 + 2.0, 20.0)]);
         let first_id = scan.files[&path].identity.unwrap();
         let first_offset = scan.files[&path].offset;
         assert_eq!(scan.files[&path].last_start_offset, 0);
         assert_eq!(scan.files[&path].last_lines_parsed, 2);
 
-        // Unchanged poll reuses cached state without parsing any lines.
-        assert_eq!(scan.load(T0).unwrap(), [(T0 + 1.0, 10.0), (T0 + 2.0, 20.0)]);
+        // Unchanged poll reuses the sorted aggregate as well as the parsed rows.
+        let original = Arc::clone(&scan.events.as_ref().unwrap().1);
+        let hit = scan.load(T0).unwrap();
+        assert!(Arc::ptr_eq(&original, &hit));
+        assert_eq!(hit.as_ref(), [(T0 + 1.0, 10.0), (T0 + 2.0, 20.0)]);
         assert_eq!(scan.files[&path].last_lines_parsed, 0);
 
         let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
@@ -1087,7 +1098,7 @@ mod tests {
         assert_eq!(scan.files[&path].last_lines_parsed, 1);
         assert_eq!(incremental, Scanner::new(root.clone()).load(T0).unwrap());
         assert_eq!(
-            incremental,
+            incremental.as_ref(),
             [(T0 + 1.0, 10.0), (T0 + 2.0, 20.0), (T0 + 3.0, 30.0)]
         );
         let _ = fs::remove_dir_all(&root);
@@ -1107,11 +1118,11 @@ mod tests {
             ),
         )
         .unwrap();
-        assert_eq!(scan.load(T0).unwrap(), [(T0 + 1.0, 10.0)]);
+        assert_eq!(scan.load(T0).unwrap().as_ref(), [(T0 + 1.0, 10.0)]);
 
         // Absent cached identity must not use the unchanged fast path.
         scan.files.get_mut(&path).unwrap().identity = None;
-        assert_eq!(scan.load(T0).unwrap(), [(T0 + 1.0, 10.0)]);
+        assert_eq!(scan.load(T0).unwrap().as_ref(), [(T0 + 1.0, 10.0)]);
         assert_eq!(scan.files[&path].last_start_offset, 0);
         assert_eq!(scan.files[&path].last_lines_parsed, 1);
         assert!(scan.files[&path].identity.is_some());
@@ -1131,7 +1142,7 @@ mod tests {
         .unwrap();
         drop(file);
 
-        assert_eq!(scan.load(T0).unwrap(), [(T0 + 1.0, 10.0), (T0 + 2.0, 20.0)]);
+        assert_eq!(scan.load(T0).unwrap().as_ref(), [(T0 + 1.0, 10.0), (T0 + 2.0, 20.0)]);
         assert_eq!(scan.files[&path].last_start_offset, 0);
         assert_eq!(scan.files[&path].last_lines_parsed, 2);
         let _ = fs::remove_dir_all(&root);
@@ -1211,7 +1222,7 @@ mod tests {
             row("m1", "2026-12-04T22:00:01Z", "claude-opus-5-5", usage(10, 0, 0, 0)),
         )
         .unwrap();
-        assert_eq!(scan.load(T0).unwrap(), vec![(T0 + 1.0, 10.0)]);
+        assert_eq!(scan.load(T0).unwrap().as_ref(), vec![(T0 + 1.0, 10.0)]);
         // Append a duplicate of m1 and a new m2; dedup must still reject m1 even though no HashSet is retained.
         let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
         f.write_all(
@@ -1223,7 +1234,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            scan.load(T0).unwrap(),
+            scan.load(T0).unwrap().as_ref(),
             vec![(T0 + 1.0, 10.0), (T0 + 3.0, 20.0)]
         );
         let _ = fs::remove_dir_all(&root);
@@ -1242,7 +1253,7 @@ mod tests {
             + "\n";
         let first = row("m1", "2026-12-04T22:00:01Z", "claude-opus-5-5", usage(10, 0, 0, 0));
         fs::write(&path, format!("{big_user}{first}")).unwrap();
-        assert_eq!(scan.load(T0).unwrap(), vec![(T0 + 1.0, 10.0)]);
+        assert_eq!(scan.load(T0).unwrap().as_ref(), vec![(T0 + 1.0, 10.0)]);
         let state = scan.files.get(&path).expect("scanned file state");
         assert_eq!(state.tail.len(), SAMPLE_BYTES);
         assert!(
@@ -1258,7 +1269,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            scan.load(T0).unwrap(),
+            scan.load(T0).unwrap().as_ref(),
             vec![(T0 + 1.0, 10.0), (T0 + 2.0, 20.0)]
         );
         let state = scan.files.get(&path).expect("resumed file state");
@@ -1323,7 +1334,7 @@ mod tests {
         let second = scan.load(cutoff).unwrap();
         assert_eq!(second, Scanner::new(root.clone()).load(cutoff).unwrap());
         assert_eq!(
-            second,
+            second.as_ref(),
             vec![(T0 + 100.0, 40.0), (T0 + 120.0, 50.0), (T0 + 140.0, 60.0)]
         );
         assert_eq!(scan.files.get(&s1).unwrap().records.len(), 2);
