@@ -22,6 +22,7 @@
   <a href="#quick-setup-5-minutes">Quick setup</a> ·
   <a href="#what-leaves-your-computer">Privacy</a> ·
   <a href="#core-concepts">Core concepts</a> ·
+  <a href="#full-feature-list">Full feature list</a> ·
   <a href="#how-the-pieces-fit">Architecture</a> ·
   <a href="#package-footprints-and-ram">Footprints &amp; RAM</a> ·
   <a href="#collaborator-testing-guide">Testing guide</a> ·
@@ -116,15 +117,61 @@ Orbis is local-first with **zero hidden telemetry**: no analytics, no crash-repo
 
 Orbis reads provider usage and reset times from configured sources. A missing reading stays unknown. Its local daemon serves the desktop and mobile clients. Hooks and MCP connect supported agent clients to the installation.
 
+## Full feature list
+
+Orbis ships as a single local-first Rust workspace (**7 crates**, **58 API route families / 183 routes**, **51 MCP tools**, **15 CLI commands**, **5 Web tabs**, **52 Settings groups**, **40 Tauri IPC commands**, **8 Desktop views**, **31 Desktop panels**, **12 Hook modes**, **16 Curated 24/7 Loops**, and **350+ automated test suites**). See [`docs/FEATURE_CATALOG.md`](docs/FEATURE_CATALOG.md) for the auto-generated source-verified matrix and wiring status.
+
+### Core Platform & Control Plane
+- **Local-first Rust daemon (`fw-daemon`)**: Canonical single-source-of-truth store, authenticated loopback HTTP API, real-time SSE event stream (`/v1/events/stream`), device auth & lockouts, Tailscale Serve proxy status, HTML preview validation/rendering, secrets request flow, and offline-verified signed updater with rollback.
+- **Zero-key Demo & Dry-run**: Deterministic `DEMO MODE` (`fleet-watch demo` / `?demo=1`) and non-destructive `fleet-watch doctor --dry-run`.
+- **Workspace & Git Operations**: Workspace tree/file/git APIs, isolated git worktree creation/listing/pruning, PR watch with CI log inspection and reruns, backlog & feature-request tracking with bookmarks, and config import/export.
+
+### Multi-Agent Orchestration, Routing & Schedules
+- **Multi-Provider & Harness Support**: Built-in adapters for `ClaudeCode`, `CodexCli`, `GeminiCli`, `Antigravity`, `Freehand`, `OpenCode`, and `Pi`, plus universal custom providers, user cores, and local LLM offload (`Bonsai`, `Qwen4`) and Colab GPU offload.
+- **Auto & Pro Routing**: GLiClass task classification (`/v1/auto/classify`), editable Auto/Pro routing matrices, quota-aware fallback chains, prompt steering, and queued run ordering.
+- **Delegates, Threads & T3 Bridge**: Async delegate dispatch, thread launch/send/tail/interrupt, wake delivery inbox, and low-latency T3 Code HTTP/WebSocket bridge.
+- **Schedules, 24/7 Loops & Coach Loop**: Cron/interval scheduler, **16 editable & custom-creatable 24/7 curated loops**, Polymath starter packs (`music`, `math`, `science`, `racing`, `video_games`), custom scripts, and Coach Loop L2 lesson proposal/verification.
+
+### Token Economics, Meters & Pacing
+- **Provider Usage Ledgers (`fw-meters`)**: Live usage meters, cache-miss tracking, reset windows, token economics, and honest `unknown` reporting when readings are unavailable.
+- **Pacing Modes & Delegation Balance**: `auto`, `normal`, `catch_up`, `slow`, `burn`, and `hold` pacing modes, Colab pacing, and Subscription Optimization.
+
+### RAG, Knowledge & Memory
+- **Hybrid Local SQLite RAG**: SQLite FTS5 lexical search + compact int8 vector Hybrid RRF search, incremental file sync with configurable auto-sync cadence, Live Query Playground, Editable Source Manager, thread search, project rules, and memory file management.
+
+### Governance, Safety & Review
+- **12 Hook Modes (`fw-hook-shim`)**: `auto_refill`, `dispatch_gate_hook`, `guard_commands`, `guard_paths`, `guard_protected_branches`, `handoff_snapshot`, `lesson_prompt_inject`, `prompt_cache_guard`, `rag_inject`, `surgical_read_guard`, `usage_hook`, `usage_statusline`.
+- **Policy, Skills & Gates**: File visibility policy, hash-verified standing grants, skill frontmatter/link validation + local guard verdicts, CLI repetition guard, review process tracking, and `tools/verify.py` CORE/regression gates.
+
+### Client Surfaces
+- **Web & Mobile Webview (5 tabs, 52 settings groups)**: `Chats` (Main Console + Side Chats), `Project`, `Constellation` (3D Orbit topology), `Monitor`, and `Fleet`, with Theme Studio, Obsidian/Alabaster/Transparent/Ultra-Clear surfaces, and mobile Tailscale access.
+- **Tauri Desktop App (8 views, 31 panels, 40 IPC commands)**: `Overview`, `Timeline`, `Orbit`, `Flowchart`, `Safety`, `Fleet`, `Schedules`, and `Panels`, including Agent Brain, Approval Inbox, Context Window, Hardware Resource Gates, Live Chat Composer, Pre-Tool Settings, Pro Power, RAG Directory/Visualizer, Rule Builder, Scheduled Tasks, Theme Studio, Updates, and XREAL Glasses HUD.
+- **Android & iOS Companions**: Native Android APK (`com.fleetwatch.app`) with Bubbles API support and Expo Mobile screens (`ConsoleScreen`, `FleetScreen`, `MonitorScreen`, `SettingsScreen`).
+
+<details>
+<summary>Complete itemized inventory (CLI commands, 51 MCP tools, 16 curated loops, 31 desktop panels)</summary>
+
+- **CLI commands (15):** `auth`, `compact-output`, `demo`, `diagnostics`, `doctor`, `harness`, `hooks`, `license`, `ops`, `pace`, `providers`, `status`, `update`, `version`, `watch`
+- **MCP tools (51):** `ci_logs`, `ci_rerun`, `collab_fetch`, `collab_headers`, `collab_post`, `collab_read`, `collab_status`, `delegate_task`, `device_action`, `device_list`, `device_screenshot`, `lesson_get`, `lesson_list`, `lesson_match`, `lesson_propose`, `lesson_search`, `lesson_status`, `lesson_verify`, `mcp_server_update`, `orchestrator_capabilities`, `pace_status`, `pr_list`, `pr_unwatch`, `pr_watch`, `preview_open`, `preview_screenshot`, `preview_status`, `project_rules`, `queue_status`, `rag_document`, `rag_search`, `request_secret`, `roster_status`, `schedule_delete`, `schedule_list`, `schedule_task`, `task_cancel`, `task_list`, `task_status`, `team_gate`, `thread_interrupt`, `thread_launch`, `thread_list`, `thread_organize`, `thread_read`, `thread_send`, `usage_history`, `usage_status`, `worktree_create`, `worktree_list`, `worktree_remove`
+- **Curated 24/7 loops (16):** `competitor_parity`, `daemon_meter_health`, `design_cohesiveness_auditor`, `disk_grants_guard`, `dispatch_queue_tick`, `docs_links_hygiene`, `model-capability-calibration`, `morning_review_digest`, `online_research`, `oss_competitor_harvest`, `oss_privacy_security`, `polymath_investigation`, `rag_quality`, `smart_glasses_perf`, `ui_design_guide`, `worktree_cleanup`
+- **Desktop panels (31):** `AgentBrainPanel`, `ApprovalInboxPanel`, `ByokByoSubPanel`, `CommercialOpsPanel`, `ConnectorsPanel`, `ContextWindowPanel`, `FleetGraphPanel`, `HardwareResourceGatesPanel`, `LicenseDiagnosticsPanel`, `LiveChatComposerPanel`, `OrbitConstellationPanel`, `PreToolSettingsPanel`, `ProPowerPanel`, `ProRoutingPanel`, `ProSafetyHooksPanel`, `ProjectVisualizerPanel`, `ProviderConnectPanel`, `ProviderPacingAndInstallPanel`, `ProvidersPacingPanel`, `QueueBookmarksPanel`, `RagDirectoryPanel`, `RagVisualizerPanel`, `RefillHookPanel`, `RuleBuilderPanel`, `ScheduledTasksPanel`, `TeamCloudCollaborationPanel`, `ThemeStudioPanel`, `TimelinePanel`, `UpdatesPanel`, `VisualizerPanel`, `XrealGlassesHudPanel`
+
+</details>
+
 ## How the pieces fit
+
+![Orbis Application Architecture Map showing client surfaces, fw-daemon control plane subsystems, external/local providers, and the 7 native Rust crates](docs/media/orbis-architecture-map.png)
+
+*Full source-generated topology, crate breakdown, and OpenAPI v1 route tables: [`docs/ARCHITECTURE_MAP.md`](docs/ARCHITECTURE_MAP.md) · [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).*
 
 | Component | Role |
 | --- | --- |
-| `fw-daemon` | Collects state and serves the local API |
-| `fleet-watch` | Inspects health, usage, licenses and diagnostics from the terminal |
-| `fw-hook-shim` | Handles configured agent hooks |
-| `fw-mcp` | Exposes Orbis tools over MCP |
-| Tauri desktop | Presents dashboards, license details, diagnostics and update status |
+| `fw-daemon` | Collects state, runs routing/RAG/schedules, and serves the canonical local `/v1/*` API & Web UI |
+| `fleet-watch` | Inspects health, usage, licenses, ops, and diagnostics from the terminal (15 commands) |
+| `fw-hook-shim` | Handles 12 configured agent guard, pacing, RAG, and handoff hook modes |
+| `fw-mcp` | Exposes 51 Orbis orchestration, RAG, PR, and collab tools over stdio MCP |
+| `fw-core` / `fw-contract` / `fw-meters` | Shared pacing, int8 RAG, skills/safety validators, typed OpenAPI v1 schemas, and usage ledgers |
+| Tauri desktop & Mobile | Presents dashboards, 3D Orbit, Theme Studio, diagnostics, and private Tailscale mobile console |
 
 ## Package footprints and RAM
 
