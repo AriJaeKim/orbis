@@ -3,7 +3,10 @@
    honest: a command is reported "saved" only when its handler returns saved === true.
    Unrecognized commands, and recognized commands that have no persistent handler, are
    rejected explicitly with saved: false so the UI never claims a save that did not happen.
-   bridgeHandlers() wires the grammar to FWSettingsPersistence bridge objects. */
+   bridgeHandlers() wires the grammar to FWSettingsPersistence bridge objects.
+   Raw command text never leaves routeOne: results and feedback carry only a structured
+   action label built from grammar-validated arguments, because typed text can hold
+   tokens (?token=...), credentials or other secrets. */
 (function (host) {
   "use strict";
   const COMMAND_SEPARATOR = /\s*(?:\+|;|\band then\b)\s*/i;
@@ -21,6 +24,10 @@
     QUICK_CONNECT: "quickConnect.toggle", ENVELOPE: "envelope.set"
   });
   const ON_WORDS = Object.freeze(["on", "enable", "enabled", "connect", "allow"]);
+  const ERROR_CODE_PATTERN = /^[a-z][a-z0-9_]{0,47}$/;
+  const LABELS = Object.freeze({
+    UNKNOWN: "Unrecognized command", TOO_LONG: "Command too long", CUSTOM_CORE: "Core: custom"
+  });
 
   /* Grammar: each entry maps a regex to a command id and an argument extractor. */
   const COMMANDS = Object.freeze([
@@ -57,8 +64,29 @@
     return null;
   }
 
-  function reject(text, reason, extra) {
-    return Object.assign({ ok: false, saved: false, status: STATUS.REJECTED, reason, command: text }, extra || {});
+  function onOff(v) { return v ? "on" : "off"; }
+  /* Only host[:port] of a custom core is shown: no credentials, path, query or fragment. */
+  function safeHost(raw) {
+    try { return new URL(raw).host || null; } catch (_) { return null; }
+  }
+  /* Structured, sanitized action label from grammar-validated args (never raw text). */
+  function actionLabel(id, a) {
+    switch (id) {
+      case COMMAND_IDS.EXPERIENCE: return "Experience level: " + a.level;
+      case COMMAND_IDS.CORE_BUNDLED: return "Core: bundled";
+      case COMMAND_IDS.CORE_CUSTOM: { const h = safeHost(a.endpoint); return h ? LABELS.CUSTOM_CORE + " (" + h + ")" : LABELS.CUSTOM_CORE; }
+      case COMMAND_IDS.QUICK_CONNECT: return "Quick Connect: " + a.provider + " " + onOff(a.enabled);
+      case COMMAND_IDS.ENVELOPE: return "Envelope: " + a.key + " " + onOff(a.enabled);
+      default: return LABELS.UNKNOWN;
+    }
+  }
+  /* Handler errors are surfaced only as machine codes; free text (which may echo input) is dropped. */
+  function errorCode(v, fallback) {
+    return typeof v === "string" && ERROR_CODE_PATTERN.test(v) ? v : fallback;
+  }
+
+  function reject(label, reason, extra) {
+    return Object.assign({ ok: false, saved: false, status: STATUS.REJECTED, reason, label }, extra || {});
   }
 
   function createCustomizabilityRouter(opts) {
@@ -66,22 +94,23 @@
 
     async function routeOne(raw) {
       const text = normalize(raw);
-      if (text.length > MAX_COMMAND_LENGTH) return reject(text, REASON.TOO_LONG);
+      if (text.length > MAX_COMMAND_LENGTH) return reject(LABELS.TOO_LONG, REASON.TOO_LONG);
       const hit = recognize(text);
-      if (!hit) return reject(text, REASON.UNKNOWN);
+      if (!hit) return reject(LABELS.UNKNOWN, REASON.UNKNOWN);
+      const label = actionLabel(hit.id, hit.args);
       const handler = handlers[hit.id];
-      if (typeof handler !== "function") return reject(text, REASON.NO_HANDLER, { id: hit.id });
+      if (typeof handler !== "function") return reject(label, REASON.NO_HANDLER, { id: hit.id });
       let result;
       try { result = await handler(hit.args); }
       catch (e) {
         return { ok: false, saved: false, status: STATUS.FAILED, reason: REASON.THREW, id: hit.id,
-          command: text, detail: (e && e.message) || String(e) };
+          label, detail: errorCode(e && e.code, REASON.THREW) };
       }
       if (!result || result.saved !== true) {
         return { ok: false, saved: false, status: STATUS.FAILED, reason: REASON.NOT_SAVED, id: hit.id,
-          command: text, detail: result && result.error ? result.error : null };
+          label, detail: result && result.error ? errorCode(result.error, REASON.NOT_SAVED) : null };
       }
-      return { ok: true, saved: true, status: STATUS.SAVED, id: hit.id, command: text, args: hit.args, result };
+      return { ok: true, saved: true, status: STATUS.SAVED, id: hit.id, label };
     }
 
     async function route(input) {
@@ -137,16 +166,17 @@
     if (result.status === STATUS.EMPTY) return "Type a command to apply.";
     if (result.reason === REASON.TOO_MANY) return "Too many commands at once — nothing was saved.";
     return result.results.map(r => {
-      if (r.saved) return "Saved: " + r.command;
-      if (r.reason === REASON.UNKNOWN) return "Not recognized (nothing saved): " + r.command;
-      if (r.reason === REASON.NO_HANDLER) return "Not available yet (nothing saved): " + r.command;
-      return "Not saved: " + r.command + (r.detail ? " (" + r.detail + ")" : "");
+      if (r.saved) return "Saved: " + r.label;
+      if (r.reason === REASON.UNKNOWN) return "Not recognized (nothing saved)";
+      if (r.reason === REASON.TOO_LONG) return "Command too long (nothing saved)";
+      if (r.reason === REASON.NO_HANDLER) return "Not available yet (nothing saved): " + r.label;
+      return "Not saved: " + r.label + (r.detail ? " (" + r.detail + ")" : "");
     }).join(" · ");
   }
 
   const api = Object.freeze({
     STATUS, REASON, COMMAND_IDS, COMMANDS,
-    normalize, recognize, createCustomizabilityRouter, bridgeHandlers, describe
+    normalize, recognize, actionLabel, createCustomizabilityRouter, bridgeHandlers, describe
   });
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   if (host.document) host.FWCustomizabilityRouter = api;

@@ -43,7 +43,7 @@ test("experience level bridge persists, normalizes aliases and notifies presets"
   assert.equal(store.storage.getItem(B.EXPERIENCE_STORAGE_KEY), JSON.stringify({ level: "complex" }));
   const reloaded = B.createExperienceLevelBridge({ store });
   assert.equal(reloaded.get(), "default");
-  assert.deepEqual(await reloaded.load(), { ok: true, level: "complex", persisted: true });
+  assert.deepEqual(await reloaded.load(), { ok: true, state: "ready", level: "complex", persisted: true });
 });
 
 test("experience level bridge rejects unknown levels and keeps state on write failure", async () => {
@@ -110,7 +110,7 @@ test("envelope queue falls back to last confirmed state when the server is unrea
   let up = true;
   const fetch = async (url, init) => {
     if (!up) throw new Error("offline");
-    return response(200, { hooks: { x: true } });
+    return response(200, init.method === "PUT" ? JSON.parse(init.body) : { hooks: { x: true } });
   };
   const q = B.createEnvelopeQueue({ fetch });
   await q.hydrate();
@@ -185,7 +185,7 @@ test("quick connect persists toggles and refuses secret-bearing fields", async (
   const qc = B.createQuickConnectStore({ store });
   assert.equal((await qc.setProvider("claude", { enabled: false })).saved, true);
   assert.equal((await qc.setProvider("codex", { authMode: "api_key_env", envVar: "OPENAI_API_KEY" })).saved, true);
-  assert.deepEqual(await qc.load(), { claude: { enabled: false }, codex: { authMode: "api_key_env", envVar: "OPENAI_API_KEY" } });
+  assert.deepEqual((await qc.load()).value, { claude: { enabled: false }, codex: { authMode: "api_key_env", envVar: "OPENAI_API_KEY" } });
   assert.equal((await qc.setProvider("codex", { apiKey: "sk-123" })).saved, false);
   assert.equal((await qc.setProvider("codex", { envVar: "sk-live-abc" })).saved, false);
   assert.equal((await qc.setProvider("Bad Id!", { enabled: true })).saved, false);
@@ -195,15 +195,15 @@ test("quick connect persists toggles and refuses secret-bearing fields", async (
 test("custom core store validates and verifies persistence", async () => {
   const store = memStore(B.CUSTOM_CORE_STORAGE_KEY);
   const core = B.createCustomCoreStore({ store });
-  assert.deepEqual(await core.load(), { mode: "bundled" });
+  assert.deepEqual((await core.load()).value, { mode: "bundled" });
   const res = await core.save({ mode: "custom", endpoint: "http://127.0.0.1:7777/" });
   assert.equal(res.saved, true);
-  assert.deepEqual(await core.load(), { mode: "custom", endpoint: "http://127.0.0.1:7777" });
+  assert.deepEqual((await core.load()).value, { mode: "custom", endpoint: "http://127.0.0.1:7777" });
   for (const bad of [{ mode: "custom" }, { mode: "custom", endpoint: "file:///etc/passwd" },
     { mode: "custom", endpoint: "http://user:pw@host" }, { mode: "remote" }]) {
     assert.equal((await core.save(bad)).saved, false, JSON.stringify(bad));
   }
-  assert.deepEqual(await core.load(), { mode: "custom", endpoint: "http://127.0.0.1:7777" }, "rejected saves leave state");
+  assert.deepEqual((await core.load()).value, { mode: "custom", endpoint: "http://127.0.0.1:7777" }, "rejected saves leave state");
 });
 
 test("http store sends GET/PUT JSON and surfaces HTTP errors", async () => {
@@ -231,8 +231,8 @@ test("router persists recognized commands through bridges", async () => {
   assert.equal(res.status, R.STATUS.SAVED);
   assert.equal(res.savedCount, 3);
   assert.equal(experience.get(), "engineer");
-  assert.deepEqual(await core.load(), { mode: "custom", endpoint: "http://127.0.0.1:9000/Api" });
-  assert.deepEqual(await quickConnect.load(), { gemini: { enabled: false } });
+  assert.deepEqual((await core.load()).value, { mode: "custom", endpoint: "http://127.0.0.1:9000/Api" });
+  assert.deepEqual((await quickConnect.load()).value, { gemini: { enabled: false } });
 });
 
 test("router explicitly rejects unknown commands and never claims saved", async () => {
@@ -267,7 +267,7 @@ test("router reports failure when a handler does not actually save or throws", a
   assert.equal(a.results[0].reason, R.REASON.NOT_SAVED);
   const b = await router.route("use bundled core");
   assert.equal(b.status, R.STATUS.FAILED);
-  assert.equal(b.results[0].detail, "disk full");
+  assert.equal(b.results[0].detail, R.REASON.THREW, "free-text error messages are not echoed");
 });
 
 test("router envelope handler goes through the serialized queue and needs hydration", async () => {
@@ -292,4 +292,89 @@ test("router enforces command limits", async () => {
   assert.equal((await router.route(many)).reason, R.REASON.TOO_MANY);
   const long = await router.route("use custom core at http://h/" + "a".repeat(300));
   assert.equal(long.results[0].reason, R.REASON.TOO_LONG);
+});
+
+test("envelope PUT rejects HTTP 200 {error} or unconfirmed bodies and rolls back", async () => {
+  const bodies = [{ error: "denied" }, { hooks: { guard: true }, error: { code: "x" } }, { ok: true },
+    { hooks: { guard: true } }, { hooks: { guard: "no" } }, null, []];
+  for (const putBody of bodies) {
+    const fetch = async (url, init) => response(200, init.method === "PUT" ? putBody : { hooks: { guard: true } });
+    const q = B.createEnvelopeQueue({ fetch });
+    assert.equal((await q.hydrate()).ok, true);
+    const res = await q.put({ hooks: { guard: false } });
+    assert.equal(res.saved, false, JSON.stringify(putBody));
+    assert.deepEqual(q.state(), { hooks: { guard: true } }, "view rolls back");
+  }
+  const errHydrate = B.createEnvelopeQueue({ fetch: async () => response(200, { error: "nope" }) });
+  assert.equal((await errHydrate.hydrate()).ok, false, "GET {error} is not authoritative state");
+  assert.equal(B.isValidEnvelope({ hooks: { a: true } }), true);
+});
+
+test("router feedback never echoes raw command text, query tokens or credentials", async () => {
+  const secret = "s3cr3t-tok";
+  const core = { save: async () => ({ ok: true, saved: true }) };
+  const router = R.createCustomizabilityRouter({ handlers: Object.assign(R.bridgeHandlers({ core }), {
+    [R.COMMAND_IDS.EXPERIENCE]: async () => { throw new Error("bad level token=" + secret); },
+    [R.COMMAND_IDS.QUICK_CONNECT]: async () => ({ saved: false, error: "key " + secret })
+  }) });
+  const inputs = ["use custom core at https://user:" + secret + "@core.local:8443/p/" + secret + "?token=" + secret,
+    "please set my token=" + secret, "experience vibe", "enable claude", "custom core at http://h/?k=" + secret + "a".repeat(300)];
+  const res = await router.route(inputs.join(" + "));
+  const text = R.describe(res) + JSON.stringify(res);
+  assert.ok(!text.includes(secret), text);
+  assert.ok(!text.includes("token="), text);
+  assert.equal(res.results[0].label, "Core: custom (core.local:8443)");
+  assert.equal(res.results[1].reason, R.REASON.UNKNOWN);
+  assert.equal(res.results[2].detail, R.REASON.THREW);
+  assert.equal(res.results[3].detail, R.REASON.NOT_SAVED);
+  assert.equal(res.results[4].reason, R.REASON.TOO_LONG);
+  assert.match(R.describe(res), /Saved: Core: custom \(core\.local:8443\)/);
+});
+
+test("quick connect fails closed on read failure and never overwrites providers", async () => {
+  const writes = [];
+  const broken = { load: async () => { throw new Error("EIO"); }, save: async v => writes.push(v) };
+  const qc = B.createQuickConnectStore({ store: broken });
+  const res = await qc.setProvider("claude", { enabled: true });
+  assert.equal(res.saved, false);
+  assert.equal(res.error, B.ERR.READ);
+  assert.deepEqual(writes, [], "nothing written when existing state is unreadable");
+  const ld = await qc.load();
+  assert.equal(ld.ok, false);
+  assert.equal(ld.state, B.READ_STATE.UNKNOWN);
+  const corrupt = B.createQuickConnectStore({ store: { load: async () => "garbage", save: async v => writes.push(v) } });
+  assert.equal((await corrupt.setProvider("claude", { enabled: true })).error, B.ERR.CORRUPT);
+  assert.deepEqual(writes, []);
+});
+
+test("quick connect strips legacy secret-like fields from existing entries on merge", async () => {
+  const storage = memoryStorage();
+  storage.setItem("qc", JSON.stringify({ codex: { enabled: true, apiKey: "sk-legacy", envVar: "sk-bad" },
+    gemini: { token: "ya29.x", authMode: "cli_oauth" }, "Bad Id": { enabled: true } }));
+  const qc = B.createQuickConnectStore({ store: memStore("qc", storage) });
+  assert.equal((await qc.setProvider("claude", { enabled: false })).saved, true);
+  const raw = storage.getItem("qc");
+  assert.ok(!/sk-|ya29|apiKey|token|Bad Id/.test(raw), raw);
+  assert.deepEqual(JSON.parse(raw), { codex: { enabled: true }, gemini: { authMode: "cli_oauth" }, claude: { enabled: false } });
+});
+
+test("read failures surface unknown state instead of successful defaults", async () => {
+  const throwing = { load: async () => { throw new Error("EACCES"); }, save: async () => {} };
+  const exp = B.createExperienceLevelBridge({ store: throwing });
+  const e = await exp.load();
+  assert.equal(e.ok, false);
+  assert.equal(e.state, B.READ_STATE.UNKNOWN);
+  assert.equal(e.error, B.ERR.READ);
+  assert.equal(exp.readState(), B.READ_STATE.UNKNOWN);
+  assert.equal(exp.isLoaded(), false);
+  const corruptExp = await B.createExperienceLevelBridge({ store: { load: async () => ({ level: "wizard" }) } }).load();
+  assert.equal(corruptExp.state, B.READ_STATE.UNKNOWN);
+  const c = await B.createCustomCoreStore({ store: throwing }).load();
+  assert.equal(c.ok, false);
+  assert.equal(c.state, B.READ_STATE.UNKNOWN);
+  assert.equal(c.value, undefined, "no bundled default on read failure");
+  const badCore = await B.createCustomCoreStore({ store: { load: async () => ({ mode: "remote" }) } }).load();
+  assert.equal(badCore.error, B.ERR.CORRUPT);
+  const fresh = await B.createCustomCoreStore({ store: memStore() }).load();
+  assert.deepEqual(fresh, { ok: true, state: "ready", persisted: false, value: { mode: "bundled" } });
 });

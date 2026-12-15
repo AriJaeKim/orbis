@@ -38,14 +38,30 @@
   const AUTH_MODES = Object.freeze(["cli_oauth", "api_key_env", "none"]);
   const ERR = Object.freeze({
     INVALID: "invalid_value", WRITE: "write_failed", VERIFY: "verification_failed",
-    HTTP: "http_error", UNREACHABLE: "daemon_unreachable", NOT_VERIFIED: "not_verified"
+    HTTP: "http_error", UNREACHABLE: "daemon_unreachable", NOT_VERIFIED: "not_verified",
+    READ: "read_failed", CORRUPT: "stored_value_invalid", ENVELOPE: "invalid_envelope"
   });
+  /* Read outcome: "ready" only when durable state was actually read; never a silent default. */
+  const READ_STATE = Object.freeze({ READY: "ready", UNKNOWN: "unknown" });
   const JSON_HEADERS = Object.freeze({ "Content-Type": "application/json" });
 
   function same(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
   function clone(v) { return v === undefined ? undefined : JSON.parse(JSON.stringify(v)); }
   function fail(error, extra) { return Object.assign({ ok: false, saved: false, error }, extra || {}); }
   function message(e) { return (e && e.message) || String(e); }
+  function isPlainObject(v) { return !!v && typeof v === "object" && !Array.isArray(v); }
+  function unknown(error, extra) { return Object.assign({ ok: false, state: READ_STATE.UNKNOWN, error }, extra || {}); }
+
+  /* A daemon envelope is valid only as a plain object with no error field and a hooks map of
+     booleans. An HTTP 200 carrying {error: ...} or a malformed body is never a success. */
+  function isValidEnvelope(data) {
+    if (!isPlainObject(data) || "error" in data || !isPlainObject(data.hooks)) return false;
+    return Object.values(data.hooks).every(v => typeof v === "boolean");
+  }
+  /* A PUT is confirmed only when the server echoes back every field that was sent. */
+  function confirmsEnvelope(data, sent) {
+    return isValidEnvelope(data) && Object.keys(sent).every(k => same(data[k], sent[k]));
+  }
 
   /* Durable key/value store backed by a Storage-like object (localStorage). */
   function createLocalStore(opts) {
@@ -91,18 +107,26 @@
   function createExperienceLevelBridge(opts) {
     const store = opts.store;
     const listeners = new Set();
-    let level = DEFAULT_EXPERIENCE_LEVEL, loaded = false;
+    let level = DEFAULT_EXPERIENCE_LEVEL, loaded = false, readState = null;
     function emit(source) { for (const fn of listeners) fn(level, source); }
     return {
       get: () => level,
       isLoaded: () => loaded,
+      readState: () => readState,
       async load() {
-        let stored = null;
-        try { stored = await store.load(); } catch (_) { stored = null; }
-        const v = normalizeExperienceLevel(stored && stored.level);
+        let stored;
+        try { stored = await store.load(); } catch (e) {
+          readState = READ_STATE.UNKNOWN;
+          return unknown(ERR.READ, { level, persisted: false, detail: message(e) });
+        }
         loaded = true;
-        if (v) { level = v; emit("load"); }
-        return { ok: true, level, persisted: !!v };
+        if (stored == null) { readState = READ_STATE.READY; return { ok: true, state: readState, level, persisted: false }; }
+        const v = normalizeExperienceLevel(isPlainObject(stored) ? stored.level : null);
+        if (!v) { readState = READ_STATE.UNKNOWN; return unknown(ERR.CORRUPT, { level, persisted: false }); }
+        level = v;
+        readState = READ_STATE.READY;
+        emit("load");
+        return { ok: true, state: readState, level, persisted: true };
       },
       async set(raw, source) {
         const v = normalizeExperienceLevel(raw);
@@ -128,7 +152,9 @@
       if (body !== undefined) init.body = JSON.stringify(body);
       const res = await fetchFn(url, init);
       const data = await res.json().catch(() => null);
-      if (!res.ok || !data || typeof data !== "object") throw Object.assign(new Error(ERR.HTTP + " " + res.status), { status: res.status });
+      if (!res.ok) throw Object.assign(new Error(ERR.HTTP + " " + res.status), { status: res.status });
+      if (!isValidEnvelope(data)) throw new Error(ERR.ENVELOPE);
+      if (method === "PUT" && !confirmsEnvelope(data, body)) throw new Error(ERR.VERIFY);
       return data;
     }
     async function hydrate() {
@@ -237,10 +263,31 @@
     return out;
   }
 
+  /* Lenient scrub for already-stored entries: keep only allowed, valid fields so a legacy
+     secret-bearing entry is cleaned on the next write instead of being carried forward. */
+  function scrubQuickConnect(entry) {
+    const out = {};
+    if (!isPlainObject(entry)) return out;
+    for (const k of QUICK_CONNECT_FIELDS) {
+      if (k in entry) { const one = sanitizeQuickConnect({ [k]: entry[k] }); if (one) Object.assign(out, one); }
+    }
+    return out;
+  }
+  function scrubQuickConnectMap(all) {
+    const out = {};
+    for (const id of Object.keys(all)) if (PROVIDER_ID_PATTERN.test(id)) out[id] = scrubQuickConnect(all[id]);
+    return out;
+  }
+
   function createQuickConnectStore(opts) {
     const store = opts.store;
+    /* Fails closed: a read error or corrupt value is reported, never turned into {}. */
     async function load() {
-      try { const v = await store.load(); return v && typeof v === "object" ? v : {}; } catch (_) { return {}; }
+      let v;
+      try { v = await store.load(); } catch (e) { return unknown(ERR.READ, { detail: message(e) }); }
+      if (v == null) return { ok: true, state: READ_STATE.READY, value: {} };
+      if (!isPlainObject(v)) return unknown(ERR.CORRUPT);
+      return { ok: true, state: READ_STATE.READY, value: scrubQuickConnectMap(v) };
     }
     return {
       load,
@@ -248,7 +295,9 @@
         if (!PROVIDER_ID_PATTERN.test(String(id))) return fail(ERR.INVALID, { detail: "provider id" });
         const clean = sanitizeQuickConnect(entry);
         if (!clean) return fail(ERR.INVALID, { detail: "fields" });
-        const all = await load();
+        const read = await load();
+        if (!read.ok) return fail(read.error, { state: READ_STATE.UNKNOWN, detail: "existing providers unreadable; nothing written" });
+        const all = read.value;
         const next = Object.assign({}, all, { [id]: Object.assign({}, all[id], clean) });
         const res = await persistVerified(store, next);
         return res.ok ? { ok: true, saved: true, provider: id, value: next[id] } : res;
@@ -282,8 +331,12 @@
     const store = opts.store;
     return {
       async load() {
-        try { return sanitizeCore(await store.load()) || { mode: DEFAULT_CORE_MODE }; }
-        catch (_) { return { mode: DEFAULT_CORE_MODE }; }
+        let v;
+        try { v = await store.load(); } catch (e) { return unknown(ERR.READ, { detail: message(e) }); }
+        if (v == null) return { ok: true, state: READ_STATE.READY, persisted: false, value: { mode: DEFAULT_CORE_MODE } };
+        const clean = sanitizeCore(v);
+        if (!clean) return unknown(ERR.CORRUPT);
+        return { ok: true, state: READ_STATE.READY, persisted: true, value: clean };
       },
       async save(input) {
         const clean = sanitizeCore(input);
@@ -295,12 +348,12 @@
 
   const api = Object.freeze({
     EXPERIENCE_LEVELS, EXPERIENCE_STORAGE_KEY, QUICK_CONNECT_STORAGE_KEY, CUSTOM_CORE_STORAGE_KEY,
-    ENVELOPE_ENDPOINT, LICENSE_ENDPOINT, LICENSE_IMPORT_ENDPOINT, LICENSE_PHASE, CORE_MODES, ERR,
-    createLocalStore, createHttpStore, persistVerified,
+    ENVELOPE_ENDPOINT, LICENSE_ENDPOINT, LICENSE_IMPORT_ENDPOINT, LICENSE_PHASE, CORE_MODES, ERR, READ_STATE,
+    createLocalStore, createHttpStore, persistVerified, isValidEnvelope,
     normalizeExperienceLevel, createExperienceLevelBridge,
     createEnvelopeQueue,
     classifyLicense, createLicenseBridge,
-    sanitizeQuickConnect, createQuickConnectStore,
+    sanitizeQuickConnect, scrubQuickConnect, createQuickConnectStore,
     sanitizeCore, createCustomCoreStore
   });
   if (typeof module !== "undefined" && module.exports) module.exports = api;
