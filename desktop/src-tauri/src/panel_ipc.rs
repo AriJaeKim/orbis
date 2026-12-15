@@ -17,6 +17,18 @@ pub const PANEL_ROUTES: &[(&str, &str, bool)] = &[
     ("GET", "/v1/context-policy", true),
     ("GET", "/v1/providers/auth", true),
     ("GET", "/v1/backlog", false),
+    // Desktop Wiring Slice S4: agents, commercial ops, Pro power and safety reads. No PUT is allowed.
+    ("GET", "/v1/mcp", true),
+    ("POST", "/v1/mcp/servers", true),
+    ("POST", "/v1/providers/test", false),
+    ("GET", "/v1/health", true),
+    ("POST", "/v1/diagnostics/export", true),
+    ("GET", "/v1/token-economics", true),
+    ("POST", "/v1/worktrees/prune", false),
+    ("GET", "/v1/file-policy", false),
+    ("GET", "/v1/grants", true),
+    ("GET", "/v1/hook-timers", true),
+    ("GET", "/v1/custom-scripts", true),
 ];
 
 #[derive(Debug, serde::Deserialize)]
@@ -97,6 +109,9 @@ mod tests {
             json!({"method":"GET","route":"/v1/loops/catalog","body":{}}),
             json!({"method":"POST","route":"/v1/loops/toggle"}),
             json!({"method":"POST","route":"/v1/loops/toggle","body":[1]}),
+            json!({"method":"PUT","route":"/v1/grants","body":{"content":"x"}}),
+            json!({"method":"POST","route":"/v1/updater/restore","body":{}}),
+            json!({"method":"POST","route":"/v1/worktrees/prune"}),
         ];
         for case in cases {
             let err = daemon_request(&api(unused_port()), request(case)).unwrap_err();

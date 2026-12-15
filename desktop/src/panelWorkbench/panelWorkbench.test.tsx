@@ -117,10 +117,10 @@ describe("fail-closed behaviour of the mounted panels", () => {
     expect(stage.textContent).toMatch(/unavailable/i);
   });
 
-  it("keeps chat sending unavailable without a host", async () => {
+  it("routes chat sending through the daemon harness instead of reporting it unavailable", async () => {
     render(<PanelWorkbench sourceKind="live" initialPanelId="live-chat" />);
     const stage = await readyStage();
-    expect(stage.textContent).toContain("Live sending is unavailable");
+    expect(stage.textContent).not.toContain("Live sending is unavailable");
   });
 
   it("does not leak secrets or credential-shaped values in any panel", async () => {

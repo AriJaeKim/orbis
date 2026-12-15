@@ -58,6 +58,7 @@ import {
   togglePrompter, upsertDaemonDelegate, type DaemonWorkspaceState,
 } from "./prompterShell";
 import { ThreadsToggleButton } from "./ThreadsToggleButton";
+import { buildDelegateSwimlanes } from "./timeline/swimlanes";
 import {
   compareThreadsDesc,
   fromDaemonThreads,
@@ -1242,9 +1243,7 @@ export function App(
                   + New Project
                 </button>
               </div>
-              <Suspense fallback={null}>
-                <TimelinePanel snapshot={snap?.data} nowMs={now} />
-              </Suspense>
+              <Suspense fallback={null}><TimelinePanel snapshot={snap?.data} nowMs={now} swimlanes={{ lanes: buildDelegateSwimlanes(delegateList, now) }} /></Suspense>
               <ProvidersPacing loaded={pacing} meters={snap?.data?.meters ?? null} busy={busy} pendingId={pendingId}
                                actionError={pacingError} onSetMode={setPacingMode} onRefresh={refresh} />
               <BurnModeModelsCard

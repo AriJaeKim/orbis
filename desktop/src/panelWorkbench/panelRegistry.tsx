@@ -2,13 +2,25 @@ import type { ComponentType } from "react";
 import { lazyPanel } from "../lazyPanels";
 import { LiveFeed } from "./LiveFeed";
 import { loadBacklog, loadContextPolicy, loadProviderAuth, loadRagFeed } from "./panelFeeds";
+import { HostSummary } from "./HostSummary";
+import {
+  createOrbitPollBridge, loadFilePolicyFeed, loadSafetyHostFeed, loadSweeperTelemetry, loadTokenEconomics, orbitGraph,
+  UNKNOWN_TOKEN_TELEMETRY, visualizerSeed, visualizerTelemetry,
+} from "../panelS4Feeds";
+import {
+  applyAgentBrainDraft, DIAGNOSTICS_ARTIFACTS, exportDiagnosticsBundle, loadFleetGraph, loadProjectVisualizer,
+  pruneIdleWorktrees, runHealthProbe, scanIdleWorktrees, sendLiveChatTurn, testByokConnection,
+} from "../panelS4Actions";
+import type { HealthProbeAndSupportCardProps } from "../components/commercial-ops/HealthProbeAndSupportCard";
+import type { ByokByoSubPanelProps } from "../components/commercial-ops/ByokByoSubPanel";
+import type { StorageSweeperTelemetry } from "../components/pro-power/types";
 
 /// Registry of the feature panels the desktop shell reaches through the Panels view.
 ///
-/// Every entry is lazy-loaded, so opening the shell does not pay for panels nobody opens. Entries mount their
-/// panel with NO host callbacks and NO seed data on purpose: each panel then runs in its documented fail-closed
-/// mode (local draft, "Unknown" or "unavailable") instead of pretending a host confirmed something. Panels with a
-/// matching daemon read are wrapped in `LiveFeed`, which loads the real `/v1/*` reply through `panelFeeds`.
+/// Every entry is lazy-loaded, so opening the shell does not pay for panels nobody opens. A panel gets only the
+/// host callbacks and data the daemon can actually back; everything else runs in the panel's documented
+/// fail-closed mode (local draft, "Unknown" or "unavailable"). Panels with a matching daemon read are wrapped in
+/// `LiveFeed`, which loads the real `/v1/*` reply through `panelFeeds` or `panelS4Feeds`.
 
 export type WorkbenchGroupId = "operator" | "agents" | "providers" | "knowledge" | "visual" | "cloud";
 
@@ -35,6 +47,19 @@ export interface WorkbenchPanelDef {
 
 const NO_ITEMS: readonly never[] = [];
 const DRAFT_ONLY = "No host is connected to this panel, so changes stay as a local draft until a host confirms them.";
+
+/// Stable host handlers and props for the S4 panels. Each wrapper passes only the panel's own argument, so a
+/// handler's injectable transport parameter is never filled by accident.
+const HEALTH_SUPPORT: HealthProbeAndSupportCardProps = {
+  initialArtifacts: [...DIAGNOSTICS_ARTIFACTS],
+  onRunHealthProbe: () => runHealthProbe(),
+  onExportSupportBundle: (artifacts) => exportDiagnosticsBundle(artifacts),
+};
+const BYOK: ByokByoSubPanelProps = { onTestConnection: (provider) => testByokConnection(provider) };
+const UNKNOWN_SWEEPER: StorageSweeperTelemetry = {
+  diskFreeGb: null, staleMergedWorktreesCount: null, idleBuildCacheGb: null, candidates: [], asOfIso: null,
+};
+const orbitSubscribe = createOrbitPollBridge(loadFleetGraph);
 
 function def(
   id: string,
@@ -63,14 +88,22 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
       .then(({ HardwareResourceGatesPanel }) => ({ default: () => <HardwareResourceGatesPanel /> })), DRAFT_ONLY),
   def("pro-safety-hooks", "Safety hooks", "operator", "Pre-tool safety hooks and the master disable switch.",
     () => import("../components/operator-controls/ProSafetyHooksPanel")
-      .then(({ ProSafetyHooksPanel }) => ({ default: () => <ProSafetyHooksPanel /> })), DRAFT_ONLY),
+      .then(({ ProSafetyHooksPanel }) => ({
+        default: () => <LiveFeed source="Hook timers, custom scripts and grants" load={loadSafetyHostFeed}
+          render={(rows) => <><HostSummary label="Daemon safety state" rows={rows} /><ProSafetyHooksPanel /></>} />,
+      })),
+    "Hook timers, custom scripts and grant status are read from the daemon. The daemon has no master hooks switch, so the toggles here stay a local draft."),
   def("pretool-settings", "Pre-tool rules", "operator", "Rules evaluated before an agent tool call runs.",
     () => import("../components/pretool-settings/PreToolSettingsPanel")
-      .then(({ PreToolSettingsPanel }) => ({ default: () => <PreToolSettingsPanel /> })), DRAFT_ONLY),
+      .then(({ PreToolSettingsPanel }) => ({
+        default: () => <LiveFeed source="File policy" load={loadFilePolicyFeed}
+          render={(rows) => <><HostSummary label="Daemon file policy" rows={rows} /><PreToolSettingsPanel /></>} />,
+      })),
+    "The file-access policy is read from the daemon. Rules drafted here are not sent to it and stay a local draft."),
   def("rule-builder", "Rule builder", "operator", "Draft safety rules, hooks and skills with a read-only guard preview.",
     () => import("../components/rule-builder/RuleBuilderPanel")
       .then(({ RuleBuilderPanel }) => ({ default: () => <RuleBuilderPanel /> })),
-    "Guard preview is unavailable until a host evaluator is connected. Nothing is saved from here."),
+    "The daemon has no guard evaluator, so the guard preview is unavailable. Nothing is saved from here."),
   def("refill-hook", "Refill hook", "operator", "Keeps a minimum number of agent streams active within a RAM ceiling.",
     () => import("../components/refill-hook/RefillHookPanel")
       .then(({ RefillHookPanel }) => ({ default: () => <RefillHookPanel /> })), DRAFT_ONLY),
@@ -79,8 +112,13 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
       .then(({ ProRoutingPanel }) => ({ default: () => <ProRoutingPanel /> })), DRAFT_ONLY),
   def("pro-power", "Pro power", "operator", "Storage sweeper, token efficiency, quiet hours, air-gap and rollback.",
     () => import("../components/pro-power/ProPowerPanel")
-      .then(({ ProPowerPanel }) => ({ default: () => <ProPowerPanel /> })),
-    "Telemetry and rollback snapshot on this panel are simulated sample values, not live host data. Host actions are unavailable."),
+      .then(({ ProPowerPanel }) => ({
+        default: () => <LiveFeed source="Idle worktrees" load={loadSweeperTelemetry}
+          render={(telemetry) => <ProPowerPanel key={telemetry?.asOfIso ?? "unknown"} storage={null}
+            initialSweeperTelemetry={telemetry ?? UNKNOWN_SWEEPER} initialTokenTelemetry={UNKNOWN_TOKEN_TELEMETRY} initialSnapshot={null}
+            onHostSweeperScan={(candidates) => scanIdleWorktrees(candidates)} onHostSweeperPrune={(request) => pruneIdleWorktrees(request)} />} />,
+      })),
+    "Idle worktrees come from a daemon dry-run prune. Disk space, cache sizes and token savings are not reported, so they read Unknown. Air-gap and rollback stay a labelled local preview."),
   def("approval-inbox", "Approval inbox", "operator", "Pending tool and merge approvals awaiting a human decision.",
     () => import("../components/approval-inbox/ApprovalInboxPanel")
       .then(({ ApprovalInboxPanel }) => ({ default: () => <ApprovalInboxPanel requests={null} /> })),
@@ -88,12 +126,14 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
 
   def("agent-brain", "Agent brain", "agents", "Agent rules, skills and MCP server drafts.",
     () => import("../components/agent-brain/AgentBrainPanel")
-      .then(({ AgentBrainPanel }) => ({ default: () => <AgentBrainPanel /> })),
-    "Applying is disabled until a host apply handler is connected."),
+      .then(({ AgentBrainPanel }) => ({ default: () => <AgentBrainPanel onApplyDraft={(request) => applyAgentBrainDraft(request)} /> })),
+    "Applying MCP drafts adds enabled stdio servers to the Claude and Codex configs through the daemon. Agent files and skills cannot be applied yet."),
   def("live-chat", "Chat composer", "agents", "Draft a prompt with attachments, voice and context controls.",
     () => import("../components/live-chat/LiveChatComposerPanel")
-      .then(({ LiveChatComposerPanel }) => ({ default: () => <LiveChatComposerPanel threadId="workbench-draft" /> })),
-    "Sending is unavailable here. Use the Prompter to send to an agent."),
+      .then(({ LiveChatComposerPanel }) => ({
+        default: () => <LiveChatComposerPanel threadId="workbench-draft" onSend={(request) => sendLiveChatTurn(request)} />,
+      })),
+    "Messages go to the daemon's native harness. A provider works only when it is configured as a harness target; others are rejected."),
   def("queue-bookmarks", "Queue and bookmarks", "agents", "Queued work and bookmarked verdicts by track.",
     () => import("../QueueBookmarksPanel")
       .then(({ QueueBookmarksPanel }) => ({
@@ -105,7 +145,8 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
     "The queue is read from the daemon backlog. No bookmark feed exists yet, so bookmarks stay empty."),
   def("connectors", "Connectors", "agents", "Outbound connector configuration with secret-free apply.",
     () => import("../components/connectors/ConnectorsPanel")
-      .then(({ ConnectorsPanel }) => ({ default: () => <ConnectorsPanel /> })), DRAFT_ONLY),
+      .then(({ ConnectorsPanel }) => ({ default: () => <ConnectorsPanel /> })),
+    "The daemon has no outbound connector API yet, so connector changes and tests stay a local draft."),
 
   def("provider-connect", "Connect providers", "providers", "Quick connect and per-provider granularity for CLI sign-in.",
     () => import("../components/provider-connect/ProviderConnectPanel")
@@ -119,9 +160,16 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
       .then(({ ProviderPacingAndInstallPanel }) => ({ default: () => <ProviderPacingAndInstallPanel /> })),
     "Pacing here is a local draft. Live pacing is set on the Timeline view."),
   def("commercial-ops", "Commercial ops", "providers", "Layer-3 metering, health probe, support bundle, BYOK and BYO-Sub settings.",
-    () => import("../components/commercial-ops/CommercialOpsPanel")
-      .then(({ CommercialOpsPanel }) => ({ default: () => <CommercialOpsPanel /> })),
-    "Keys are never shown or stored here. Keychain, connection tests and apply need a host."),
+    () => Promise.all([import("../components/commercial-ops/CommercialOpsPanel"), import("../components/token-economics")])
+      .then(([{ CommercialOpsPanel }, { TokenEconomicsCard }]) => ({
+        default: () => <>
+          <LiveFeed source="Token economics" load={loadTokenEconomics}
+            render={(payload) => payload && <TokenEconomicsCard payload={payload} nowMs={Date.now()} />} />
+          <CommercialOpsPanel healthSupportProps={HEALTH_SUPPORT} byokByoSubProps={BYOK} />
+        </>,
+      })),
+    "Token economics, the health probe and the diagnostics bundle come from the daemon. Keys are never shown or stored here; " +
+      "only the OpenAI entry can test, against the daemon's saved Codex API profile."),
 
   def("rag-directory", "RAG directory", "knowledge", "Indexed documents grouped by folder.",
     () => import("../components/rag-directory/RagDirectoryPanel")
@@ -140,16 +188,28 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
 
   def("visualizer", "Visualizer", "visual", "Interactive graph of the fleet with a live spectrum.",
     () => import("../components/visualizer/VisualizerPanel")
-      .then(({ VisualizerPanel }) => ({ default: () => <VisualizerPanel /> })),
-    "No fleet seed or telemetry is connected, so the graph is empty."),
+      .then(({ VisualizerPanel }) => ({
+        default: () => <LiveFeed source="Fleet peers and delegates" load={loadFleetGraph}
+          render={(feed) => <VisualizerPanel seed={feed && visualizerSeed(feed)} telemetry={feed && visualizerTelemetry(feed)} />} />,
+      })),
+    "Machines come from fleet peers and providers from delegate runs. Only the running-agent count is reported; other telemetry reads Unknown."),
   def("project-visualizer", "Project orbit", "visual", "3D orbit of one project's threads and queue.",
     () => import("../components/project-visualizer/ProjectVisualizerPanel")
-      .then(({ ProjectVisualizerPanel }) => ({ default: () => <ProjectVisualizerPanel project={null} /> })),
-    "No project is selected, so only the orchestrator core is drawn."),
+      .then(({ ProjectVisualizerPanel }) => ({
+        default: () => <LiveFeed source="Projects and threads" load={loadProjectVisualizer}
+          render={(project) => <ProjectVisualizerPanel project={project} />} />,
+      })),
+    "Shows the newest daemon project. Threads are not linked to projects yet, so every open thread is drawn and the queue stays empty."),
   def("orbit-constellation", "Constellation", "visual", "Routes between orchestrators and providers. The Orbit view shows the live fleet graph.",
     () => import("../components/orbit/OrbitConstellationPanel")
-      .then(({ OrbitConstellationPanel }) => ({ default: () => <OrbitConstellationPanel /> })),
-    "No nodes or routes are connected, so the constellation is empty."),
+      .then(({ OrbitConstellationPanel }) => ({
+        default: () => <LiveFeed source="Fleet peers and delegates" load={loadFleetGraph}
+          render={(feed) => {
+            const graph = feed && orbitGraph(feed);
+            return <OrbitConstellationPanel nodes={graph?.nodes} routes={graph?.routes} subscribeEvents={orbitSubscribe} />;
+          }} />,
+      })),
+    "Machines come from fleet peers and providers from delegate runs, refreshed by polling. Utilization is not reported, so it reads Unknown."),
 
   def("team-cloud", "Team cloud", "cloud", "Teammates, approval roles and pooled provider quotas.",
     () => import("../components/cloud-hud/TeamCloudCollaborationPanel")
