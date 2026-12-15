@@ -15,7 +15,7 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | Settings groups | 53 |
 | Desktop views | 8 |
 | Desktop panels | 31 |
-| Test suites (files) | 323 |
+| Test suites (files) | 324 |
 
 Workspace · `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
 
@@ -23,7 +23,7 @@ Route families follow the architecture map. Each namespace groups single-segment
 
 ## Feature Reality Scorecard & Open Gaps
 
-These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. Tauri commands need registration and a reachable literal call (including known bridges). Caller-only names indicate drift. API families need dispatch and a client request for every literal or prefix. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Built includes external hooks and opt-in features. Legacy includes duplicate controls and aliases that may still serve callers.
+These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. Tauri commands need registration and a reachable literal call (including known bridges). Caller-only names indicate drift. API families need dispatch and a client request for every literal or prefix. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Hook modes need shim dispatch, compatible CLI events, matching config consumption, an authenticated handler, a mounted editor and custom creation. Curated loops need a resolved Rust prompt, persisted opt-in, authenticated editing and custom creation, and a scheduler that collects due work and executes prompts. Record-only dispatch cannot qualify. Legacy includes duplicate controls and aliases that may still serve callers.
 
 Found client requests for **128 of 237** cataloged routes and reachable mounts for **31 of 31** desktop panels before applying behavioral overrides. Static checks determine **243** entries. Manifest overrides determine **72** entries.
 
@@ -74,7 +74,7 @@ Found client requests for **128 of 237** cataloged routes and reachable mounts f
 
 ### Open gaps
 
-The [classifier](../tools/feature_reality.py) checks client requests, command and tool dispatch, control bindings, app mounts and loop defaults. Review the [manifest](feature_reality_manifest.json) when controls change or a behavioral gap closes. Each override requires a registered route or an exact source excerpt. Remove the override after verifying the fix.
+The [classifier](../tools/feature_reality.py) checks client requests, command and tool dispatch, control bindings and app mounts. [Hook and loop checks](../tools/catalog_wiring.py) report missing links per item. Review the [manifest](feature_reality_manifest.json) when controls change or a behavioral gap closes. Each override requires a registered route or an exact source excerpt. Remove the override after verifying the fix.
 
 | Surface | Affected entries | Evidence and follow-up |
 | --- | --- | --- |
@@ -113,6 +113,13 @@ The [classifier](../tools/feature_reality.py) checks client requests, command an
 | Desktop panels | `ProviderConnectPanel` | [panelRegistry.tsx](../desktop/src/panelWorkbench/panelRegistry.tsx) · Reads /v1/providers/auth connection status, but in-app sign-in, Codex API key setup, and local provider probes are not wired in the workbench. |
 | Desktop panels | `QueueBookmarksPanel` | [panelRegistry.tsx](../desktop/src/panelWorkbench/panelRegistry.tsx) · The queue reads the daemon backlog, but no bookmark endpoint exists yet. |
 | Desktop panels | `RagVisualizerPanel` | [panelRegistry.tsx](../desktop/src/panelWorkbench/panelRegistry.tsx) · Reads index size and backend from /v1/rag/contents, but query latency, hit rate, and recent retrieval traces are not reported by the daemon. |
+| Hook modes | `auto_refill`, `dispatch_gate_hook`, `lesson_prompt_inject`, `rag_inject`, `usage_statusline` | Missing or inconsistent evidence for authenticated mode handler, mounted hook editor, custom hook creation. |
+| Hook modes | `guard_commands`, `guard_paths`, `guard_protected_branches`, `surgical_read_guard` | Missing or inconsistent evidence for matching config consumer, authenticated mode handler, mounted hook editor, custom hook creation. |
+| Hook modes | `handoff_snapshot`, `usage_hook` | Missing or inconsistent evidence for compatible CLI event registration, authenticated mode handler, mounted hook editor, custom hook creation. |
+| Hook modes | `prompt_cache_guard` | Missing or inconsistent evidence for compatible CLI event registration, matching config consumer, authenticated mode handler, mounted hook editor, custom hook creation. |
+| Curated loops | `design_cohesiveness_auditor`, `model-capability-calibration`, `oss_competitor_harvest`, `polymath_investigation` | Missing or inconsistent evidence for mounted loop editor. |
+| Curated loops | `competitor_parity`, `docs_links_hygiene`, `morning_review_digest`, `online_research`, `oss_privacy_security`, `rag_quality`, `smart_glasses_perf`, `ui_design_guide`, `worktree_cleanup` | Missing or inconsistent evidence for mounted loop editor, resolved canonical Rust prompt. |
+| Curated loops | `daemon_meter_health`, `disk_grants_guard`, `dispatch_queue_tick` | Missing or inconsistent evidence for mounted loop editor, resolved canonical Rust prompt, editor reflects the template default before enrollment. |
 
 ## Core Platform & Control Plane
 
@@ -218,7 +225,7 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 
 | Suite | Files | Discovery |
 | --- | --- | --- |
-| Python | 58 | `tests/test_*.py` |
+| Python | 59 | `tests/test_*.py` |
 | Web & shell scripts | 61 | `tests/**/*.test.*` |
 | Rust integration | 48 | `rust/crates/*/tests/*.rs` |
 | Desktop | 147 | `desktop/src/**/*.test.*` |

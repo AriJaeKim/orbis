@@ -3,7 +3,10 @@ from functools import lru_cache
 import re
 
 
-@lru_cache(maxsize=96)
+FUNCTION_CACHE_SIZE = 96
+
+
+@lru_cache(maxsize=FUNCTION_CACHE_SIZE)
 def fn(source, name):
     """Restrict evidence to a named production function, ending at its own indentation."""
     m = re.search(rf"(?ms)^([ \t]*)(?:pub(?:\(\w+\))? )?(?:(?:async|const) )?(?:fn|function) {name}"
@@ -183,6 +186,17 @@ def loops(daemon, page, scripts):
 
 
 # Independent expectations prevent an incorrect registration from certifying itself.
+OPTIONAL_CONFIG_MODES = ("lesson_prompt_inject", "rag_inject", "handoff_snapshot")
+CONFIG_MODES = frozenset({"usage_hook", "usage_statusline", "auto_refill", "dispatch_gate_hook"})
+CONFIG_FILE = "config.json"
+HOOKS_CONFIG_FILE = "hooks-config.json"
+TOGGLES_FILE = "hooks_toggles.json"
+HOOK_METHODS = {"auto_refill": "advisory", "usage_hook": "run_with", "usage_statusline": "run_with"}
+GUARD_EVALUATORS = {
+    "guard_paths": "paths(&cfg.opts,",
+    "guard_commands": "commands::evaluate(",
+    "guard_protected_branches": "protected_branches::evaluate(",
+}
 EVENTS = {
     "guard_paths": "PreToolUse", "guard_commands": "PreToolUse", "guard_protected_branches": "PreToolUse",
     "prompt_cache_guard": "PreToolUse UserPromptSubmit", "surgical_read_guard": "PreToolUse",
@@ -245,13 +259,13 @@ def consumer(name, guard, cli, registry, hook):
         guards = hook("guards")
         switch = fn(guards, "installed_switch")
         if registry:
-            path = (has(registry, 'CANONICAL_CONFIG_FILE: &str = "hooks-config.json"', 'ShimArg::Config => "--config"',
+            path = (has(registry, f'CANONICAL_CONFIG_FILE: &str = "{HOOKS_CONFIG_FILE}"', 'ShimArg::Config => "--config"',
                         "ShimArg::Config => canonical_config_path(skill_dir)", "skill_dir.join(CANONICAL_CONFIG_FILE)",
-                        "OVERLAY_CONFIG_FILES: [&str; 2] = [CANONICAL_CONFIG_FILE", 'TOGGLES_FILE_NAME: &str = "hooks_toggles.json"')
+                        "OVERLAY_CONFIG_FILES: [&str; 2] = [CANONICAL_CONFIG_FILE", f'TOGGLES_FILE_NAME: &str = "{TOGGLES_FILE}"')
                     and has(switch, "registry::is_overlay_config(path)", "bounded_read(registry::TOGGLES_FILE_NAME,"))
         else:
-            path = ('("--config", skill.join("hooks-config.json"))' in fn(cli, "install")
-                    and has(switch, '"hooks-config.json"', 'bounded_read("hooks_toggles.json",'))
+            path = (f'("--config", skill.join("{HOOKS_CONFIG_FILE}"))' in fn(cli, "install")
+                    and has(switch, f'"{HOOKS_CONFIG_FILE}"', f'bounded_read("{TOGGLES_FILE}",'))
         return (path and '.get(module)' in switch
                 and has(fn(guards, "run_with_reader"), "installed_switch(&cli.config, &cli.module)",
                         "config_with_switch(&doc, &cli.module, enabled)", "evaluate(&cli.module, &cfg, &event)")
@@ -261,19 +275,19 @@ def consumer(name, guard, cli, registry, hook):
     if not path:
         return False
     module = hook(name)
-    if name in ("lesson_prompt_inject", "rag_inject", "handoff_snapshot"):
+    if name in OPTIONAL_CONFIG_MODES:
         body = fn(module, "run" if name == "handoff_snapshot" else "load_config")
-        return ('HOOKS_CONFIG_FILE: &str = "hooks-config.json"' in module and ".join(HOOKS_CONFIG_FILE)" in body
+        return (f'HOOKS_CONFIG_FILE: &str = "{HOOKS_CONFIG_FILE}"' in module and ".join(HOOKS_CONFIG_FILE)" in body
                 and ("if let Some(path) = cfg_file" in body if name == "handoff_snapshot"
                      else "load_config(config_path, skill_dir)" in fn(module, "run_io")))
     if name == "usage_hook":
         return ("InjectConfig::load(&abspath(skill)" in fn(module, "run_with")
-                and 'CONFIG_FILE: &str = "config.json"' in hook("inject")
+                and f'CONFIG_FILE: &str = "{CONFIG_FILE}"' in hook("inject")
                 and "File::open(skill.join(CONFIG_FILE))" in fn(hook("inject"), "read_config"))
     if name == "usage_statusline":
-        return 'load_object(&skill.join("config.json"))' in module
+        return f'load_object(&skill.join("{CONFIG_FILE}"))' in module
     return ((name != "auto_refill" or "advisory_at(skill_dir, now)" in fn(module, "advisory"))
-            and 'CONFIG_FILE: &str = "config.json"' in hook("team_gate")
+            and f'CONFIG_FILE: &str = "{CONFIG_FILE}"' in hook("team_gate")
             and ".join(CONFIG_FILE)" in fn(module, "advisory_at" if name == "auto_refill" else "load_config"))
 
 
@@ -318,11 +332,10 @@ def config_handler(name, daemon):
     """Require a per-mode config write. A guard switch only establishes the overlay."""
     source = daemon("web_host_routes/hooks_toggle")
     handler = fn(source, "respond_hooks_config")
-    filename = ("config.json" if name in {"usage_hook", "usage_statusline", "auto_refill", "dispatch_gate_hook"}
-                else "hooks-config.json")
+    filename = CONFIG_FILE if name in CONFIG_MODES else HOOKS_CONFIG_FILE
     return (authenticated(daemon("http"), "API_HOOKS_CONFIG_PATH", "HooksConfig", "POST", "respond_hooks_config")
             and 'API_HOOKS_CONFIG_PATH: &str = "/api/hooks/config"' in daemon("web_host_routes")
-            and re.search(rf'"{name}"[^=;]*=> [^;]*?\.join\("{re.escape(filename)}"\)', handler)
+            and re.search(rf'"{re.escape(name)}"[^,;=>]*=> [^,;=>]*?\.join\("{re.escape(filename)}"\)', handler)
             and has(handler, "match req.hook.as_str()", "atomic(&path, &encoded, None)"))
 
 
@@ -348,7 +361,7 @@ def hooks(hook, cli, daemon, page, scripts, cli_connected):
     names = {aliases.get(token, token.strip('"')) for token in tokens}
     api = (authenticated(daemon("http"), "API_HOOKS_TOGGLE_PATH", "HooksToggle", "POST", "respond_hooks_toggle")
            and has(daemon("web_host_routes"), 'API_HOOKS_TOGGLE_PATH: &str = "/api/hooks/toggle"',
-                   'HOOKS_TOGGLES_FILE_NAME: &str = "hooks_toggles.json"')
+                   f'HOOKS_TOGGLES_FILE_NAME: &str = "{TOGGLES_FILE}"')
            and "ALLOWED_HOOK_NAMES.contains(&hook)" in fn(toggle, "is_valid_hook_name")
            and has(fn(toggle, "respond_hooks_toggle"), "is_valid_hook_name(&req.hook)", "dir.join(HOOKS_TOGGLES_FILE_NAME)",
                    "state.hooks.insert(req.hook.clone(), req.enabled)", "atomic(&store_path, &encoded, None)"))
@@ -359,18 +372,16 @@ def hooks(hook, cli, daemon, page, scripts, cli_connected):
         mode = modes.get(name)
         guard = name.startswith("guard_") or name.endswith("_guard")
         module = "guards" if guard else name
-        method = {"auto_refill": "advisory", "usage_hook": "run_with", "usage_statusline": "run_with"}.get(name, "run")
+        method = HOOK_METHODS.get(name, "run")
         arm = run.partition(f"Some(Mode::{mode}")[2].partition("Some(Mode::")[0]
         events, config = registered.get(name, (set(), None))
         config_link = config == guard and consumer(name, guard, cli, registry, hook)
         if guard:
             alias = next((key for key, value in aliases.items() if value == name), None)
             config_link = config_link and f"{alias} =>" in fn(guards, "config_with_switch")
-            evaluation = {"guard_paths": "paths(&cfg.opts,", "guard_commands": "commands::evaluate(",
-                          "guard_protected_branches": "protected_branches::evaluate("}
-            config_link = config_link and evaluation.get(name, name + "::evaluate(") in fn(guards, "evaluate")
+            config_link = config_link and GUARD_EVALUATORS.get(name, name + "::evaluate(") in fn(guards, "evaluate")
         expected_arg = "&cli" if guard else "&skill_dir"
-        if name in {"rag_inject", "lesson_prompt_inject", "handoff_snapshot"}:
+        if name in OPTIONAL_CONFIG_MODES:
             expected_arg = "config.as_deref(), skill_dir.as_deref()"
         checks = {
             "shim parse and dispatch": (mode and has(parse, '"--module"', '"--config"' if guard else '"--skill-dir"')

@@ -22,6 +22,8 @@ DAEMON = CRATES / "fw-daemon/src"
 MANIFEST = ROOT / "docs/feature_reality_manifest.json"
 LIVE, BUILT, PARTIAL, DEAD = STATUSES = (
     "Live & Wired", "Built / Unwired", "Partially Wired / Drifted", "Dead / Legacy")
+HOOK_SURFACE = "Hook modes"
+LOOP_SURFACE = "Curated loops"
 ROUTE = r"/(?:api|v1)/[a-z0-9_/-]+"
 
 
@@ -303,7 +305,7 @@ def _proof(surface, page, scripts, rows, read):
     def daemon(module):
         return read(DAEMON / f"{module}.rs")
 
-    if surface == "Hook modes":
+    if surface == HOOK_SURFACE:
         @cache
         def hook(module):
             path = CRATES / f"fw-hooks/src/{module}.rs"
@@ -323,11 +325,11 @@ def _proof(surface, page, scripts, rows, read):
 
 
 def hooks():
-    return _proof("Hook modes", None, None, [], rust)
+    return _proof(HOOK_SURFACE, None, None, [], rust)
 
 
 def loops():
-    return _proof("Curated loops", None, None, [], rust)
+    return _proof(LOOP_SURFACE, None, None, [], rust)
 
 
 def mobile():
@@ -409,8 +411,8 @@ def classify(families, modules, commands, tabs, settings, views, panels):
         "Settings groups": settings_status(settings, page, scripts, registered & web, manifest["bindings"]),
         "Tauri commands": tauri_commands(ROOT / "desktop/src-tauri/src", graph),
         **desktop(views, panels, graph),
-        "Hook modes": _proof("Hook modes", page, scripts, proof_rows, rust),
-        "Curated loops": _proof("Curated loops", page, scripts, proof_rows, rust),
+        HOOK_SURFACE: _proof(HOOK_SURFACE, page, scripts, proof_rows, rust),
+        LOOP_SURFACE: _proof(LOOP_SURFACE, page, scripts, proof_rows, rust),
         "Mobile shells and screens": mobile(),
     }
     mounted_count = sum(s == LIVE for s in matrix["Desktop panels"].values())
