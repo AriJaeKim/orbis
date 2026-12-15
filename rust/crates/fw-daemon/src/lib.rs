@@ -36,6 +36,7 @@ mod grants;
 pub mod export_import_routes;
 pub mod feature_requests;
 mod gemini;
+pub mod glasses_hud;
 pub mod harness_api;
 pub mod handoff_budget;
 mod portable_handoff;
