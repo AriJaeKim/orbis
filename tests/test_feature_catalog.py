@@ -81,7 +81,7 @@ class FeatureCatalogTests(unittest.TestCase):
         from unittest import mock
         baseline = json.loads(reality.DEBT_BASELINE.read_text(encoding="utf-8"))
         tampered = {**baseline, "CLI commands": {**baseline["CLI commands"], reality.BUILT: ["fake"]}}
-        env = {"GITHUB_BASE_REF": "nonexistent-branch-for-test"}
+        env = {"GITHUB_BASE_REF": "nonexistent-branch-for-test", "WIRING_BASE_SHA": ""}
         with mock.patch.dict("os.environ", env, clear=False):
             reality.check_base_debt(baseline)
             with self.assertRaisesRegex(ValueError, "unexpected wiring debt baseline"):
