@@ -5,6 +5,7 @@ import {
   createDaemonDelegate,
   createDaemonThread,
   fetchBurnModeModels,
+  fetchFleetPeers,
   getDaemonDelegate,
   getDaemonThread,
   getDaemonThreadPage,
@@ -379,6 +380,75 @@ describe("daemonApi", () => {
         });
         expect(patched).toEqual({ "gemini-4-neon": false });
       } finally {
+        isTauriMock.mockReturnValue(false);
+      }
+    });
+
+    it("invokes daemon_get_fleet_peers in Tauri mode and handles unavailable state honestly", async () => {
+      isTauriMock.mockReturnValue(true);
+      const fetchSpy = vi.fn();
+      vi.stubGlobal("fetch", fetchSpy);
+      try {
+        invokeMock.mockReset();
+        invokeMock.mockResolvedValueOnce({
+          schema_version: 1,
+          ok: true,
+          share_tailscale_local_llms: true,
+          fleet_sharing: {
+            local_llms: true,
+            rag: false,
+            skills: true,
+            services: true,
+            schedules: true,
+            updates: true,
+            peers: {},
+          },
+          nodes: [
+            {
+              host: "alpha-node",
+              hostname: "alpha-node",
+              os: "linux",
+              online: true,
+              tailscale_ips: ["100.64.0.10"],
+              is_self: true,
+              local_llms: [],
+            },
+          ],
+          peers: [
+            {
+              host: "alpha-node",
+              hostname: "alpha-node",
+              os: "linux",
+              online: true,
+              tailscale_ips: ["100.64.0.10"],
+              is_self: true,
+              local_llms: [],
+            },
+          ],
+        });
+
+        const livePeers = await fetchFleetPeers();
+        expect(invokeMock).toHaveBeenLastCalledWith("daemon_get_fleet_peers");
+        expect(fetchSpy).not.toHaveBeenCalled();
+        expect(livePeers.ok).toBe(true);
+        expect(livePeers.legacy).toBe(false);
+        expect(livePeers.fleet_sharing.rag).toBe(false);
+        expect(livePeers.peers).toHaveLength(1);
+        expect(livePeers.peers[0]?.host).toBe("alpha-node");
+
+        // DaemonClientError (e.g. unreachable) returns honest unavailable state without falling back to browser fetch.
+        invokeMock.mockRejectedValueOnce({
+          code: "unreachable",
+          next_action: "check_status",
+          message: "Could not reach the local daemon.",
+        });
+        const unavailable = await fetchFleetPeers();
+        expect(invokeMock).toHaveBeenLastCalledWith("daemon_get_fleet_peers");
+        expect(fetchSpy).not.toHaveBeenCalled();
+        expect(unavailable.ok).toBe(false);
+        expect(unavailable.peers).toEqual([]);
+      } finally {
+        vi.unstubAllGlobals();
         isTauriMock.mockReturnValue(false);
       }
     });

@@ -560,6 +560,11 @@ async fn daemon_patch_toggles(
 }
 
 #[tauri::command]
+async fn daemon_get_fleet_peers() -> Result<serde_json::Value, daemon_client::DaemonClientError> {
+    blocking_daemon(daemon_client::get_fleet_peers).await
+}
+
+#[tauri::command]
 async fn get_provider_config() -> Result<ProviderConfig, ShellError> {
     blocking(provider_config).await
 }
@@ -645,6 +650,7 @@ pub fn run() {
             daemon_poll_events,
             daemon_get_toggles,
             daemon_patch_toggles,
+            daemon_get_fleet_peers,
             get_provider_config,
             get_providers_pacing,
             set_provider_pacing_mode,

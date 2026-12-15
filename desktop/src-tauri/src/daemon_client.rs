@@ -66,6 +66,7 @@ pub const DELEGATES_ROUTE: &str = "/v1/delegates";
 pub const HARNESS_PROMPT_ROUTE: &str = "/v1/harness/prompt";
 pub const EVENTS_STREAM_ROUTE: &str = "/v1/events/stream";
 pub const TOGGLES_ROUTE: &str = "/v1/toggles";
+pub const FLEET_PEERS_ROUTE: &str = "/v1/fleet/peers";
 /// Matches `fw_daemon::toggles::MAX_TOGGLES_BODY_BYTES` (64 KiB).
 pub const MAX_TOGGLES_BODY_BYTES: usize = 64 * 1024;
 
@@ -1091,6 +1092,20 @@ pub fn patch_toggles(api: &LocalApi, payload: &Value) -> Result<Value, DaemonCli
     }
     let reply = request_object_client(api, "PATCH", TOGGLES_ROUTE, Some(&body))?;
     if !reply.get("toggles").is_some_and(Value::is_object) {
+        return Err(DaemonClientError::new(DaemonErrorCode::MalformedResponse));
+    }
+    Ok(Value::Object(reply))
+}
+
+/// `GET /v1/fleet/peers` -> returns the full daemon fleet peers reply object
+/// (`{ schema_version, ok, share_tailscale_local_llms, fleet_sharing, nodes, peers }`).
+pub fn get_fleet_peers(api: &LocalApi) -> Result<Value, DaemonClientError> {
+    let reply = request_object_client(api, "GET", FLEET_PEERS_ROUTE, None)?;
+    let has_peers = reply.get("peers").is_some_and(Value::is_array)
+        || reply.get("nodes").is_some_and(Value::is_array);
+    let ok_valid = reply.get("ok").is_none_or(Value::is_boolean);
+    let sharing_valid = reply.get("fleet_sharing").is_none_or(Value::is_object);
+    if !has_peers || !ok_valid || !sharing_valid {
         return Err(DaemonClientError::new(DaemonErrorCode::MalformedResponse));
     }
     Ok(Value::Object(reply))
@@ -2246,5 +2261,41 @@ mod tests {
         // Missing `toggles` object in reply fails closed with MalformedResponse.
         let (port_bad, _) = serve(1, |_| http("200 OK", br#"{"schema_version":1,"ok":true}"#));
         assert_eq!(get_toggles(&api(port_bad)).unwrap_err().code, DaemonErrorCode::MalformedResponse);
+    }
+
+    #[test]
+    fn fleet_peers_get_round_trip_and_fail_closed_validation() {
+        const BODY: &[u8] = br#"{"schema_version":1,"ok":true,"share_tailscale_local_llms":true,"fleet_sharing":{"local_llms":true,"rag":true,"skills":true,"services":true,"schedules":true,"updates":true,"peers":{}},"nodes":[{"host":"alpha-node","hostname":"alpha-node","os":"linux","online":true,"tailscale_ips":["100.64.0.10"],"is_self":true,"local_llms":[]}],"peers":[{"host":"alpha-node","hostname":"alpha-node","os":"linux","online":true,"tailscale_ips":["100.64.0.10"],"is_self":true,"local_llms":[]}]}"#;
+        let (port_ok, heads_ok) = serve(1, |_| http("200 OK", BODY));
+        let got = get_fleet_peers(&api(port_ok)).unwrap();
+        let req = heads_ok.recv().unwrap();
+        assert!(req.starts_with("GET /v1/fleet/peers HTTP/1.1\r\n"));
+        assert!(req.contains(&format!("Authorization: Bearer {TOKEN}\r\n")));
+        assert_eq!(got["ok"], Value::Bool(true));
+        assert_eq!(got["peers"][0]["host"], Value::String("alpha-node".into()));
+
+        // Honest unavailable / empty peer list passes through with ok: false.
+        const EMPTY_BODY: &[u8] = br#"{"schema_version":1,"ok":false,"share_tailscale_local_llms":false,"fleet_sharing":{"local_llms":false,"rag":true,"skills":true,"services":true,"schedules":true,"updates":true,"peers":{}},"nodes":[],"peers":[]}"#;
+        let (port_empty, _) = serve(1, |_| http("200 OK", EMPTY_BODY));
+        let empty = get_fleet_peers(&api(port_empty)).unwrap();
+        assert_eq!(empty["ok"], Value::Bool(false));
+        assert_eq!(empty["peers"], serde_json::json!([]));
+
+        // 401 fails closed with Unauthorized and never leaks the bearer token.
+        let (port_unauth, _) = serve(1, |_| http("401 Unauthorized", br#"{"error":"unauthorized"}"#));
+        let unauth_err = get_fleet_peers(&api(port_unauth)).unwrap_err();
+        assert_eq!(unauth_err.code, DaemonErrorCode::Unauthorized);
+        assert!(!format!("{unauth_err:?}").contains(TOKEN));
+
+        // Missing peers/nodes array or bad fleet_sharing type fails closed with MalformedResponse.
+        let (port_bad_peers, _) = serve(1, |_| http("200 OK", br#"{"schema_version":1,"ok":true}"#));
+        assert_eq!(get_fleet_peers(&api(port_bad_peers)).unwrap_err().code, DaemonErrorCode::MalformedResponse);
+        let (port_bad_sharing, _) =
+            serve(1, |_| http("200 OK", br#"{"schema_version":1,"ok":true,"peers":[],"fleet_sharing":"bad"}"#));
+        assert_eq!(get_fleet_peers(&api(port_bad_sharing)).unwrap_err().code, DaemonErrorCode::MalformedResponse);
+
+        // Wrong schema_version fails closed with SchemaMismatch.
+        let (port_schema, _) = serve(1, |_| http("200 OK", br#"{"schema_version":99,"ok":false,"peers":[]}"#));
+        assert_eq!(get_fleet_peers(&api(port_schema)).unwrap_err().code, DaemonErrorCode::SchemaMismatch);
     }
 }
