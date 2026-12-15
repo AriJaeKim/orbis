@@ -24,7 +24,7 @@ def route_constants(root, http):
     token_re = re.compile(
         r'\bconst\s+(\w+):\s*&str\s*=\s*"(' + ROUTE + r')"'
         r'|\bmod\s+(\w+)\s*\{'
-        r'|r(#*)"[\s\S]*?"\1'
+        r'|r(?P<raw_hashes>#*)"[\s\S]*?"(?P=raw_hashes)'
         r'|"(?:\\.|[^"\\])*"'
         r"|'(?:\\.|[^'\\])'"
         r'|(\{)|(\})'
@@ -210,7 +210,7 @@ fn method_allowed(res: Resource, method: &str) {
             root = Path(folder)
             (root / "routes.rs").write_text(
                 'pub const PATH: &str = "/v1/other";\n'
-                "mod nested { const B: char = '}'; pub const PATH: &str = \"/v1/ready\"; }\n",
+                "mod nested { const B: char = '}'; const R: &str = r#\"a \" } \" b\"#; pub const PATH: &str = \"/v1/ready\"; }\n",
                 encoding="utf-8",
             )
             self.assertEqual(dispatched_operations(http, route_constants(root, http)), {("GET", "/v1/other")})
