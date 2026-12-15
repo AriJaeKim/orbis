@@ -296,7 +296,7 @@
           model: (!rawClarifyMod || /^auto$/i.test(rawClarifyMod)) ? "" : rawClarifyMod,
           effort: "low"
         };
-        const { V1_ROUTES } = await import("./assets/generated/v1-routes.js");
+        const { V1_ROUTES } = await import("./generated/v1-routes.js");
         const r = await fetch(V1_ROUTES.postClarify, {
           method: "POST",
           headers: { "Content-Type": "application/json" },

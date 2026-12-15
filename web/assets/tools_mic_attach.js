@@ -255,7 +255,7 @@
     setVisual("transcribing");
     try {
       var dataUrl = await blobToDataUrl(blob);
-      var v1Routes = (await import("./assets/generated/v1-routes.js")).V1_ROUTES;
+      var v1Routes = (await import("./generated/v1-routes.js")).V1_ROUTES;
       var resp = await fetch(v1Routes.postTranscribe, {
         method: "POST", credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
