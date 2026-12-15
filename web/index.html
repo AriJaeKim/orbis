@@ -13285,6 +13285,8 @@ window.__fwCreatePressHold = fwCreatePressHold;
   .orch-floating-pill svg { width: 11px; height: 11px; flex: 0 0 auto; }
   .orch-floating-pill[hidden] { display: none !important; }
   .orch-floating-pill:hover { border-color: var(--accent-line); color: var(--ink); }
+  #orchFloatingQueue:empty { display: none; }
+  #orchFloatingQueue::before { content: "|" / ""; opacity: .35; margin-inline-end: 5px; }
   .orch-threads-pill { display: none !important; }
 
   /* Remove mobile blue tap flash on buttons, headers, toggles, pills & collapsible triggers; keep :focus-visible */
@@ -20086,8 +20088,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
           <span id="orchFloatingAgents">Subagents</span>
           <span id="orchFloatingBadge" class="orch-floating-badge"></span>
-          <span class="orch-floating-sep" style="opacity:.35;">|</span>
-          <span id="orchFloatingQueue">CORE idle</span>
+          <span id="orchFloatingQueue"></span>
         </button>
         <button class="orch-floating-pill orch-pipeline-pill" id="orchPipelineTogglePill" type="button" aria-expanded="false" aria-controls="orchPipelineCard" title="Toggle 5-stage live pipeline tracker">
           <span class="fw-gem-dot is-idle" id="orchPipelinePillDot" aria-hidden="true"></span>
@@ -57596,13 +57597,13 @@ function subsCardPreview(item) {
         try { window.__fwSyncFloatingAgentPill(); } catch (_) {}
       } else {
         if (orchFloatAgents) orchFloatAgents.textContent = "Subagents " + running.length + "/" + Math.max(Number((data && data.subagent_count) || 0), allSubs.length);
-        if (orchFloatQueue && window.liveData && window.liveData.gate_queue) {
-          const gq = window.liveData.gate_queue;
+        if (orchFloatQueue) {
+          const gq = (window.liveData && window.liveData.gate_queue) || {};
           const runN = Array.isArray(gq.running) ? gq.running.length : Number(gq.running || (gq.counts && gq.counts.running) || 0);
           const qN = Array.isArray(gq.queued) ? gq.queued.length : Number(gq.queued || (gq.counts && gq.counts.queued) || 0);
           orchFloatQueue.textContent = runN > 0
             ? ("CORE " + runN + " run" + (qN > 0 ? (" · " + qN + " q") : ""))
-            : (qN > 0 ? ("CORE " + qN + " q") : "CORE idle");
+            : (qN > 0 ? ("CORE " + qN + " q") : "");
         }
       }
       const featured = running.concat(allSubs.filter((s) => s.status !== "running")).slice(0, 3);
@@ -82570,8 +82571,6 @@ html:root[data-mode="default"] body #orchFloatingQueue,
 html:root[data-mode="vibe"] body #orchFloatingQueue,
 html:root[data-mode="default"] body #orchFloatingAgents,
 html:root[data-mode="vibe"] body #orchFloatingAgents,
-html:root[data-mode="default"] body .orch-floating-sep,
-html:root[data-mode="vibe"] body .orch-floating-sep,
 html:root[data-mode="default"] body #sideToggle {
   display: none !important;
 }

@@ -265,17 +265,49 @@ test("floating pill shows a compact 'N running' badge only while agents run", ()
   const pipeline = readFileSync(path.join(web, "assets/orch_thinking_pipeline.js"), "utf8");
   const source = section("function syncFloatingAgentPill(", "function renderPipelineTracker", pipeline);
   const sync = vm.runInContext(source + "syncFloatingAgentPill", ctx);
-  sync({ floatAgentsText: "Agents 2 run · 2 recent", floatQueueText: "CORE idle", agentSummary: null });
+  sync({ floatAgentsText: "Agents 2 run · 2 recent", floatQueueText: "", agentSummary: null });
   assert.equal(els.orchFloatingBadge.textContent, "2 running");
   assert.equal(els.orchFloatingPill.dataset.active, "1");
   assert.equal(els.orchFloatingAgents.textContent, "Agents 2 run · 2 recent", "full text kept for engineer/complex");
-  sync({ floatAgentsText: "Agents idle", floatQueueText: "CORE idle", agentSummary: null });
+  sync({ floatAgentsText: "Agents idle", floatQueueText: "", agentSummary: null });
   assert.equal(els.orchFloatingBadge.textContent, "");
   assert.equal(els.orchFloatingPill.dataset.active, "0");
-  sync({ floatAgentsText: "Agents 3 recent", floatQueueText: "CORE idle", agentSummary: null });
+  sync({ floatAgentsText: "Agents 3 recent", floatQueueText: "", agentSummary: null });
   assert.equal(els.orchFloatingPill.dataset.active, "0", "recent-only is not active work");
   // The badge is only displayed in default/vibe.
   assert.match(html, /\.orch-floating-badge \{ display: none; \}/);
   assert.ok(hiddenIn("default", "#orchFloatingPill[data-active=\"0\"]"));
   assert.equal(hiddenIn("engineer", "#orchFloatingPill"), false);
+});
+
+test("the subagents pill displays CORE counts only while the queue has work", () => {
+  assert.match(html, /<span id="orchFloatingQueue"><\/span>/);
+  assert.match(css, /#orchFloatingQueue:empty\s*\{\s*display:\s*none/);
+  const elements = new Map();
+  const getElementById = id => {
+    if (!elements.has(id)) {
+      elements.set(id, { addEventListener() {}, classList: { toggle() {} }, dataset: {}, hidden: true });
+    }
+    return elements.get(id);
+  };
+  const window = {};
+  const document = { getElementById, addEventListener() {} };
+  const pipeline = readFileSync(path.join(web, "assets/orch_thinking_pipeline.js"), "utf8");
+  vm.runInNewContext(pipeline, { window, document });
+  const queue = elements.get("orchFloatingQueue");
+  const pill = elements.get("orchFloatingPill");
+
+  assert.equal(queue.textContent, "");
+  assert.equal(pill.title, "Agents idle");
+  for (const [gateQueue, text] of [
+    [{ queued: [{ pr: 42 }] }, "CORE 1 q"],
+    [{ running: [{ pr: 42 }], queued: [{ pr: 43 }] }, "CORE 1 run · 1 q"],
+    [{ counts: { running: 1 } }, "CORE 1 run"],
+    [{ running: [], queued: [], counts: { passed: 8 } }, ""],
+  ]) {
+    window.liveData = { gate_queue: gateQueue };
+    window.__fwSyncFloatingAgentPill();
+    assert.equal(queue.textContent, text);
+    assert.equal(pill.title, text ? "Agents idle · " + text : "Agents idle");
+  }
 });
