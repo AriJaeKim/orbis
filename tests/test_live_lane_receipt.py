@@ -364,7 +364,8 @@ class ReleaseGate(ReceiptCase):
     def build(self, *extra):
         stdout, stderr = io.StringIO(), io.StringIO()
         marker = release.Stop("reached the signing key")
-        with patch.object(release, "read_seed", side_effect=marker), \
+        with patch.object(release, "check_release"), \
+                patch.object(release, "read_seed", side_effect=marker), \
                 contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             code = release.main(["build", "--version", "1.0.0", "--key", "unused.seed", "--artifacts",
                                  self.tmp.name, "--commit", HEAD, "--out", self.tmp.name, *extra])

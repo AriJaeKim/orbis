@@ -6,7 +6,7 @@ import vm from "node:vm";
 const html = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
 const script = html.match(/<script id="fwParallelLanesScript">([\s\S]*?)<\/script>/)[1];
 const [loader, routesPath] = script.match(/import\("([^"]+)"\)/);
-const routes = await import(new URL("../web" + routesPath, import.meta.url));
+const routes = await import(new URL(routesPath.replace(/^\//, ""), new URL("../web/", import.meta.url)));
 
 test("panel markup exposes the elements the lanes script binds to", () => {
   for (const id of ["overviewParallelLanesPanel", "parallelLanesList", "parallelLanesSummary", "parallelLanesWtTag", "parallelLanesHeadroom", "parallelLanesRefreshBtn", "parallelLanesLed"]) {

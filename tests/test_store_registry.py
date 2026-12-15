@@ -16,7 +16,7 @@ RUST = ROOT / "rust"
 DAEMON = RUST / "crates/fw-daemon/src"
 POLICY = RUST / "store-policy"
 LEGACY = POLICY / "legacy.json"
-INITIAL_SHA256 = "58de8c2da3c581e2d0708e4d28079abf178b7a2aa37fd79b1334760c3511fa06"
+INITIAL_SHA256 = "fe27c8ff1f621d66a23f70f405537e2ee021b2feb5945da092a64d868fb80723"
 METHODS = {
     "std::fs::write", "std::fs::copy", "std::fs::rename",
     "std::fs::File::create", "std::fs::File::create_new", "std::fs::OpenOptions::open",
