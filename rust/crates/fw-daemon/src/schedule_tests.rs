@@ -746,24 +746,11 @@ mod schedule_routes {
         assert_eq!(first["run_history"][0]["output"], text);
         assert!(first["last_outcome"].as_str().unwrap().len() <= 256);
         assert_eq!(first["last_outcome"], first["run_history"][0]["summary"]);
-        assert!(
-            !body(&send_schedules(
-                &access,
-                &get(SCHEDULES_PATH, &schedule_auth())
-            ))["schedules"][0]["run_history"][0]
-                .as_object()
-                .unwrap()
-                .contains_key("output")
-        );
-        assert!(
-            !std::fs::read_to_string(dir.join("schedules.json"))
-                .unwrap()
-                .contains("output\":")
-        );
-        assert_eq!(
-            patch(&access, id, json!({"target_thread_id":"second"})).status,
-            200
-        );
+        let first_run = &body(&send_schedules(&access, &get(SCHEDULES_PATH, &schedule_auth())))
+            ["schedules"][0]["run_history"][0];
+        assert!(!first_run.as_object().unwrap().contains_key("output"));
+        assert!(!std::fs::read_to_string(dir.join("schedules.json")).unwrap().contains("output\":"));
+        assert_eq!(patch(&access, id, json!({"target_thread_id":"second"})).status, 200);
         run();
         for thread in ["main-console", "second"] {
             let messages = svc.get_thread(thread).unwrap().messages;
@@ -772,36 +759,20 @@ mod schedule_routes {
             assert!(messages[0].content.contains("sweep the queue"));
             assert_eq!(messages[1].content, text);
         }
-        assert!(
-            svc.get_thread("main-console").unwrap().messages[0]
-                .content
-                .contains(&queued.run_history[0].occurrence_id)
-        );
+        let first_msg = &svc.get_thread("main-console").unwrap().messages[0].content;
+        assert!(first_msg.contains(&queued.run_history[0].occurrence_id));
         stub.set_behavior(crate::runner::StubBehavior::CompleteImmediately {
             summary: "delegate\nreply".into(),
         });
-        assert_eq!(
-            patch(
-                &access,
-                id,
-                json!({"execution_mode":"delegate","provider":"codex","model":"gpt-6.2-sol"})
-            )
-            .status,
-            200
-        );
+        let del_patch = json!({"execution_mode":"delegate","provider":"codex","model":"gpt-6.2-sol"});
+        assert_eq!(patch(&access, id, del_patch).status, 200);
         run();
         assert_eq!(stub.recorded_runs().len(), 1);
         assert_eq!(stub.recorded_runs()[0].parent_thread_id, "second");
         assert_eq!(detail()["run_history"][2]["output"], "delegate\nreply");
-        assert_eq!(
-            patch(&access, id, json!({"execution_mode":"direct"})).status,
-            200
-        );
+        assert_eq!(patch(&access, id, json!({"execution_mode":"direct"})).status, 200);
         run();
-        assert_eq!(
-            detail()["run_history"][3]["output"],
-            format!("[codex/fake] {text}")
-        );
+        assert_eq!(detail()["run_history"][3]["output"], format!("[codex/fake] {text}"));
         let messages = svc.get_thread("second").unwrap().messages;
         assert_eq!(messages.len(), 3);
         assert_eq!(messages[2].role, "delegate");
