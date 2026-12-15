@@ -22,10 +22,14 @@
 #![forbid(unsafe_code)]
 
 mod auth;
+mod authority;
 mod dispatch_pool;
 pub(crate) mod projects;
 mod status;
 mod worktree_activity;
+
+pub(crate) use authority::is_strict_loopback_host;
+use authority::loopback_host;
 
 const AUTH_STATUS: &str = "/v1/auth/status";
 const AUTH_LOGIN: &str = "/v1/auth/login";
@@ -2615,100 +2619,6 @@ fn valid_value(s: &str) -> bool {
 fn valid_target(s: &str) -> bool {
     s.starts_with('/') && s.bytes().all(|b| (0x21..0x7f).contains(&b))
 }
-const TAILSCALE_CGNAT_FIRST_OCTET: u8 = 100;
-const TAILSCALE_CGNAT_SECOND_OCTET_MIN: u8 = 64;
-const TAILSCALE_CGNAT_SECOND_OCTET_MAX: u8 = 127;
-const TAILSCALE_ULA_SEGMENT_0: u16 = 0xfd7a;
-const TAILSCALE_ULA_SEGMENT_1: u16 = 0x115c;
-const TAILSCALE_ULA_SEGMENT_2: u16 = 0xa1e0;
-
-/// Accept Tailscale CGNAT IPv4 (`100.64.0.0/10`) and bracketed Tailscale IPv6
-/// ULA (`[fd7a:115c:a1e0::/48]`) hosts so direct Tailscale IP access works when
-/// MagicDNS is unavailable, while rejecting all other non-loopback IPs.
-fn is_tailscale_ip_host(lower: &str) -> bool {
-    if let Some(inner) = lower.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        return inner.parse::<std::net::Ipv6Addr>().is_ok_and(|ip| {
-            let segs = ip.segments();
-            segs[0] == TAILSCALE_ULA_SEGMENT_0
-                && segs[1] == TAILSCALE_ULA_SEGMENT_1
-                && segs[2] == TAILSCALE_ULA_SEGMENT_2
-        });
-    }
-    lower.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| {
-        let octets = ip.octets();
-        octets[0] == TAILSCALE_CGNAT_FIRST_OCTET
-            && (TAILSCALE_CGNAT_SECOND_OCTET_MIN..=TAILSCALE_CGNAT_SECOND_OCTET_MAX)
-                .contains(&octets[1])
-    })
-}
-
-/// Accept Tailscale MagicDNS hostnames served via `tailscale serve --https=8444`
-/// (`*.ts.net`, >=3 valid DNS labels, total length <=253) while still rejecting
-/// arbitrary non-loopback or DNS-rebinding authorities.
-fn is_tailscale_magicdns_host(lower: &str) -> bool {
-    if lower.is_empty() || lower.len() > 253 || !lower.ends_with(".ts.net") {
-        return false;
-    }
-    let mut label_count = 0usize;
-    for label in lower.split('.') {
-        label_count += 1;
-        if !(1..=63).contains(&label.len())
-            || label.starts_with('-')
-            || label.ends_with('-')
-            || !label
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        {
-            return false;
-        }
-    }
-    label_count >= 3
-}
-
-// Accept only loopback, Tailscale MagicDNS, or Tailscale IP authorities so DNS-rebinding pages are refused.
-fn loopback_host(host: &str) -> bool {
-    let split = if host.starts_with('[') {
-        host.find(']').map(|i| i + 1)
-    } else {
-        Some(host.find(':').unwrap_or(host.len()))
-    };
-    let Some(at) = split else {
-        return false;
-    };
-    let (name, port) = host.split_at(at);
-    let port_ok = port.is_empty()
-        || port
-            .strip_prefix(':')
-            .is_some_and(|p| (1..=5).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()));
-    let lower = name.to_ascii_lowercase();
-    port_ok
-        && (matches!(lower.as_str(), "127.0.0.1" | "localhost" | "[::1]")
-            || is_tailscale_magicdns_host(&lower)
-            || is_tailscale_ip_host(&lower))
-}
-
-/// True only for literal loopback Host authorities (`127.0.0.1`, `localhost`, `[::1]`),
-/// excluding Tailscale MagicDNS (`*.ts.net`) and Tailscale IP hosts.
-pub(crate) fn is_strict_loopback_host(host: Option<&str>) -> bool {
-    let Some(host) = host else {
-        return false;
-    };
-    let split = if host.starts_with('[') {
-        host.find(']').map(|i| i + 1)
-    } else {
-        Some(host.find(':').unwrap_or(host.len()))
-    };
-    let Some(at) = split else {
-        return false;
-    };
-    let (name, port) = host.split_at(at);
-    let port_ok = port.is_empty()
-        || port
-            .strip_prefix(':')
-            .is_some_and(|p| (1..=5).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()));
-    port_ok && matches!(name.to_ascii_lowercase().as_str(), "127.0.0.1" | "localhost" | "[::1]")
-}
-
 pub(crate) struct Head<'a> {
     pub(crate) tls_group: &'static str,
     pub(crate) secure_cookie: bool,
@@ -7795,6 +7705,7 @@ mod tests {
     include!("backlog/http_tests.rs");
     use std::net::TcpStream;
     use super::*;
+    use super::authority::{is_tailscale_ip_host, is_tailscale_magicdns_host};
 
     #[test]
     fn file_policy_http_persistence_and_workspace_enforcement() {

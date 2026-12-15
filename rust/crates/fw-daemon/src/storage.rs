@@ -26,6 +26,8 @@ const DEFAULT_NEW_FILE_MODE: u32 = 0o600;
 #[cfg(unix)]
 const UNIX_PERM_MASK: u32 = 0o777;
 
+mod private_file;
+
 pub(crate) fn invalid(s: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s.into())
 }
@@ -360,6 +362,22 @@ pub(crate) fn atomic_with<T>(
     perms: Option<Permissions>,
     write_fn: impl FnOnce(&mut File) -> io::Result<T>,
 ) -> io::Result<T> {
+    replace_with(path, perms, None, write_fn)
+}
+
+/// Atomically writes a token or credential file that only its owner can open,
+/// whatever the access of any earlier copy (see [`private_file`]).
+pub(crate) fn atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let policy = private_file::OwnerOnly::new()?;
+    replace_with(path, policy.permissions(), Some(&policy), |f| f.write_all(bytes))
+}
+
+fn replace_with<T>(
+    path: &Path,
+    perms: Option<Permissions>,
+    owner_only: Option<&private_file::OwnerOnly>,
+    write_fn: impl FnOnce(&mut File) -> io::Result<T>,
+) -> io::Result<T> {
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         Some(_) => Path::new("."),
@@ -374,7 +392,10 @@ pub(crate) fn atomic_with<T>(
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(DEFAULT_NEW_FILE_MODE);
     }
-    let mut f = options.open(&name)?;
+    let mut f = match owner_only {
+        Some(policy) => policy.create_new(&mut options, &name)?,
+        None => options.open(&name)?,
+    };
     let temp = Temp(name);
     let out = write_fn(&mut f)?;
     if let Some(mode) = perms {

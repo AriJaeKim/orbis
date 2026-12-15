@@ -2,7 +2,7 @@ use crate::{
     http::{BearerToken, LoopbackServer},
     phone_pwa::PhonePwaServer,
     runtime::PhonePwaRuntimeConfig,
-    storage::{atomic, invalid, nonce, read, verify_dir_no_reparse},
+    storage::{atomic_private, invalid, nonce, read, verify_dir_no_reparse},
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -132,11 +132,7 @@ impl Api {
                 .transpose()?
                 .map(|a| a.port()),
         };
-        atomic(
-            &dir.join(descriptor),
-            &serde_json::to_vec(&endpoint)?,
-            None,
-        )?;
+        atomic_private(&dir.join(descriptor), &serde_json::to_vec(&endpoint)?)?;
         Ok((Self { listener, endpoint }, http, phone_pwa))
     }
     pub(crate) fn serve_one(&self, status: &Value) -> io::Result<()> {
