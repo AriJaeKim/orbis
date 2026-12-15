@@ -5,6 +5,7 @@ pub mod ad_hoc;
 pub mod auto_policy;
 pub mod auto_router;
 pub mod backlog;
+pub mod backlog_bookmarks;
 mod balance_input;
 mod calibration;
 pub mod attachments_routes;
