@@ -140,7 +140,10 @@ fn rag(c: &mut Criterion) {
             })
         });
         let mrl_funnel = MrlPrefixFunnel::from_index(&index, DEFAULT_MRL_PREFIX_DIMS).unwrap();
-        group.throughput(Throughput::Bytes(mrl_funnel.byte_size()));
+        let rerank_rows = DEFAULT_MRL_OVERSAMPLE_FACTOR.min(rows);
+        group.throughput(Throughput::Bytes(
+            mrl_funnel.byte_size() + (rerank_rows * DIM) as u64,
+        ));
         group.bench_function(BenchmarkId::new("mrl_prefix64_top1", rows), |b| {
             b.iter(|| {
                 black_box(&mrl_funnel)
