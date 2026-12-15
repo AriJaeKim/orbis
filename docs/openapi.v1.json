@@ -952,6 +952,7 @@
       },
       "LoopEdit": {
         "additionalProperties": false,
+        "minProperties": 2,
         "properties": {
           "actions_mode": {
             "$ref": "#/components/schemas/ActionsMode"
@@ -1075,6 +1076,8 @@
                 "type": "string"
               },
               "run_now": {
+                "const": true,
+                "description": "Command flags are literal true, unlike editable boolean settings.",
                 "type": "boolean"
               }
             },
@@ -1091,6 +1094,8 @@
                 "type": "string"
               },
               "reset": {
+                "const": true,
+                "description": "Command flags are literal true, unlike editable boolean settings.",
                 "type": "boolean"
               }
             },
@@ -2512,6 +2517,9 @@
         "responses": {
           "2XX": {
             "description": "Successful operation"
+          },
+          "304": {
+            "description": "Not Modified"
           }
         },
         "security": [
@@ -3056,6 +3064,9 @@
         "responses": {
           "2XX": {
             "description": "Successful operation"
+          },
+          "304": {
+            "description": "Not Modified"
           }
         },
         "security": [
@@ -3292,6 +3303,9 @@
         "responses": {
           "2XX": {
             "description": "Successful operation"
+          },
+          "304": {
+            "description": "Not Modified"
           }
         },
         "security": [
@@ -3533,6 +3547,9 @@
         "responses": {
           "2XX": {
             "description": "Successful operation"
+          },
+          "304": {
+            "description": "Not Modified"
           }
         },
         "security": [
@@ -3904,6 +3921,9 @@
         "responses": {
           "2XX": {
             "description": "Successful operation"
+          },
+          "304": {
+            "description": "Not Modified"
           }
         },
         "security": [

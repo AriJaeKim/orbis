@@ -150,6 +150,16 @@ class GeneratedClients(unittest.TestCase):
                 examples.write_text(f'import type * as API from "{module}";\n' + """
                     const patch: API.TogglePatch = {providers: {codex: {daily_cu_cap: null}}};
                     const loop: API.LoopEdit = {id: "test", provider: null, compute: null, cadence: null};
+                    const run: API.LoopRequest = {id: "test", run_now: true};
+                    const reset: API.LoopRequest = {id: "test", reset: true};
+                    const disable: API.LoopRequest = {id: "test", enabled: false};
+                    const clear: API.LoopEdit = {id: "test", provider: null};
+                    // @ts-expect-error an edit must include a change
+                    const empty: API.LoopRequest = {id: "test"};
+                    // @ts-expect-error only true triggers a run
+                    const noRun: API.LoopRequest = {id: "test", run_now: false};
+                    // @ts-expect-error only true triggers a reset
+                    const noReset: API.LoopRequest = {id: "test", reset: false};
                     const schedule: API.CreateScheduleRequest = {
                         name: "test", prompt: "go", cadence: {kind: "interval", interval_secs: 60}
                     };

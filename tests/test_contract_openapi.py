@@ -265,11 +265,20 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(len(union), len(expected) + 1)
         self.assertCountEqual([set(item["properties"]) for item in union if "properties" in item], expected)
 
+        self.assertEqual(self.schemas["LoopEdit"]["minProperties"], 2)
+        for item in union:
+            for key, field in item.get("properties", {}).items():
+                if key in ("run_now", "reset"):
+                    self.assertIs(field["const"], True)
+
     def test_conditional_reads_have_bodyless_not_modified_responses(self):
-        for resource in ("status", "providers", "delegates"):
+        for resource in ("status", "providers", "delegates", "pacing", "capabilities",
+                         "live", "threads", "rag/query"):
             responses = self.paths["/v1/" + resource]["get"]["responses"]
             self.assertNotIn("content", responses["304"])
-            self.assertIn("content", responses["default"])
+            if resource in ("status", "providers", "delegates"):
+                self.assertIn("content", responses["default"])
+        self.assertNotIn("304", self.paths["/v1/threads"]["post"]["responses"])
 
     def test_operations_are_dispatched(self):
         http = rust(DAEMON / "http.rs")

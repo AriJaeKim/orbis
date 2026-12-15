@@ -40,6 +40,7 @@ pub struct BearerToken {
     pub(super) secret: String,
     pub(super) browser: auth::Browser,
     pub(crate) environment: RuntimeEnvironment,
+    pub(crate) demo_mode: bool,
 }
 impl BearerToken {
     /// Accept a token68 secret of [`MIN_TOKEN_LEN`]..=[`MAX_TOKEN_LEN`] characters.
@@ -56,6 +57,7 @@ impl BearerToken {
             secret: token.to_owned(),
             browser: auth::Browser::Legacy,
             environment: RuntimeEnvironment::Production,
+            demo_mode: false,
         })
     }
     /// Raw token string for internal domain-separated credential derivation.
@@ -86,10 +88,17 @@ impl BearerToken {
             && is_token68(credential)
             && self.matches(credential)
     }
+    pub(crate) fn session_cookie(&self) -> &'static str {
+        if self.demo_mode {
+            "fw_demo_session"
+        } else {
+            self.environment.session_cookie()
+        }
+    }
     /// Check a `Cookie` header value for this environment's session cookie.
     /// Missing, malformed, or duplicate session entries never match.
     pub fn authorizes_cookie(&self, header: Option<&str>) -> bool {
-        let Some(credential) = auth::credential(header, self.environment.session_cookie()) else {
+        let Some(credential) = auth::credential(header, self.session_cookie()) else {
             return false;
         };
         credential.len() <= MAX_TOKEN_LEN

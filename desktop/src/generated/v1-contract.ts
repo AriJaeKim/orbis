@@ -201,7 +201,16 @@ export type LoopEdit = {
   name?: string;
   prompt?: string;
   provider?: string | null;
-};
+} & (
+  { "actions_mode": ActionsMode }
+  | { "cadence": string | null }
+  | { "category": LoopCategory }
+  | { "compute": Record<string, unknown> | null }
+  | { "enabled": boolean }
+  | { "name": string }
+  | { "prompt": string }
+  | { "provider": string | null }
+);
 export type LoopEntry = {
   cadence: string;
   category: string;
@@ -221,10 +230,10 @@ export type LoopGroups = {
 };
 export type LoopRequest = {
   id: string;
-  run_now: boolean;
+  run_now: true;
 } | {
   id: string;
-  reset: boolean;
+  reset: true;
 } | LoopEdit;
 export type LoopResponse = {
   id: string;

@@ -101,6 +101,7 @@ struct CliArgs {
     bundle: Option<PathBuf>,
     detached: bool,
     staging: bool,
+    demo: bool,
     port: Option<u16>,
     shared_state: bool,
     config: Option<PathBuf>,
@@ -117,6 +118,7 @@ where
     let mut bundle = None;
     let mut detached = false;
     let mut staging = false;
+    let mut demo = false;
     let mut port = None;
     let mut shared_state = false;
     let mut config = None;
@@ -125,7 +127,9 @@ where
     while let Some(arg) = args.next() {
         let flag = arg.to_str().ok_or_else(|| error("invalid option"))?;
         let next = |args: &mut I::IntoIter| -> io::Result<OsString> {
-            args.next().ok_or_else(|| error("missing option value"))
+            args.next()
+                .filter(|v| !v.is_empty() && !v.to_string_lossy().starts_with("--"))
+                .ok_or_else(|| error("missing option value"))
         };
         match flag {
             #[cfg(windows)]
@@ -150,6 +154,7 @@ where
             }
             "--no-task" => detached = true,
             "--staging" if !staging => staging = true,
+            "--demo" if !demo => demo = true,
             "--shared-state" if !shared_state => shared_state = true,
             "--config" if config.is_none() => config = Some(next(&mut args)?.into()),
             "--web-index" if web_index.is_none() => web_index = Some(next(&mut args)?.into()),
@@ -169,6 +174,9 @@ where
             _ => return Err(error("unknown or duplicate option")),
         }
     }
+    if demo && (dir.is_some() || shared_state || config.is_some()) {
+        return Err(error("--demo uses isolated state and cannot use a state directory, shared state or config"));
+    }
     if shared_state && !staging {
         return Err(error("--shared-state requires --staging"));
     }
@@ -181,7 +189,7 @@ where
         || bundle.is_some() && action != "--apply-update"
         || install.is_some() && !update_action
         || staging && update_action
-        || (port.is_some() || shared_state || config.is_some() || web_index.is_some())
+        || (port.is_some() || shared_state || demo || config.is_some() || web_index.is_some())
             && action != "--run"
     {
         return Err(error("option does not apply to this action"));
@@ -193,6 +201,7 @@ where
         bundle,
         detached,
         staging,
+        demo,
         port,
         shared_state,
         config,
@@ -236,12 +245,17 @@ fn execute() -> io::Result<Value> {
         let b = cli.bundle.ok_or_else(|| error("missing --bundle"))?;
         return Ok(json!({"ok":true,"applied":updater::apply(&root,&b,health)?}));
     }
-    let dir = resolve_state_dir_with(cli.dir, cli.staging && !cli.shared_state, default_dir)?;
+    let dir = if cli.demo {
+        // The demo loop owns its temporary root. Never resolve a user directory.
+        PathBuf::new()
+    } else {
+        resolve_state_dir_with(cli.dir, cli.staging && !cli.shared_state, default_dir)?
+    };
     let wait = Duration::from_secs(DEFAULT_SERVICE_WAIT_SECS);
     match cli.action.as_str() {
         "--run" => {
             // Only a person at a terminal resumes after `--stop`; supervisors keep the marker.
-            if service::gate_run_after_stop(&dir, io::stdin().is_terminal())?
+            if !cli.demo && service::gate_run_after_stop(&dir, io::stdin().is_terminal())?
                 == service::RunGate::BlockedByStopMarker
             {
                 return Ok(json!({
@@ -252,15 +266,18 @@ fn execute() -> io::Result<Value> {
                     "hint": "daemon was stopped with --stop; run fw-daemon --start, or --run from a terminal, to resume",
                 }));
             }
-            shell_env::hydrate_login_shell_env();
+            if !cli.demo {
+                shell_env::hydrate_login_shell_env();
+            }
             runtime::install_signals()?;
-            let _launcher_watch = launcher_watch::start_from_env();
+            let _launcher_watch = (!cli.demo).then(launcher_watch::start_from_env);
             if runtime::run_configured(
                 &dir,
                 Duration::from_secs(DEFAULT_POLL_INTERVAL_SECS),
                 runtime::RunOverrides {
                     staging: cli.staging,
                     shared_state: cli.shared_state,
+                    demo: cli.demo,
                     port: cli.port,
                     config: cli.config,
                     web_index: cli.web_index,
@@ -398,5 +415,19 @@ mod tests {
         assert!(parse_args(os_args(&["--apply-update", "--staging", "--install-dir", "x", "--bundle", "y"])).is_err());
         assert!(parse_args(os_args(&["--status", "--port", "39280"])).is_err());
         assert!(parse_args(os_args(&["--run", "--port", "not-a-port"])).is_err());
+    }
+
+    #[test]
+    fn demo_flag_requires_run_and_rejects_duplicates() {
+        let cli = parse_args(os_args(&["--run", "--demo"])).unwrap();
+        assert!(cli.demo);
+        for flag in ["--state-dir", "--dir", "--skill-dir", "--config"] {
+            assert!(parse_args(os_args(&["--run", flag, "real", "--demo"])).is_err());
+            assert!(parse_args(os_args(&["--run", flag, "--demo"])).is_err());
+        }
+        assert!(parse_args(os_args(&["--run", "--staging", "--shared-state", "--demo"])).is_err());
+        assert_eq!(cli.action, "--run");
+        assert!(parse_args(os_args(&["--run", "--demo", "--demo"])).is_err());
+        assert!(parse_args(os_args(&["--status", "--demo"])).is_err());
     }
 }

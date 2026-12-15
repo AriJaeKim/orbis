@@ -67,7 +67,15 @@ def ts_type(schema):
             return f"Record<string, {ts_type(extra)}>"
         if extra is not False:
             fields.append(f"  [key: string]: {ts_type(extra)};\n")
-        return "{\n" + "".join(fields) + "}"
+        result = "{\n" + "".join(fields) + "}"
+        minimum = schema.get("minProperties", 0)
+        if minimum > len(required):
+            if minimum != len(required) + 1 or extra is not False:
+                raise ValueError(f"Unsupported property count: {schema}")
+            choices = [f"{{ {json.dumps(key)}: {ts_type(field)} }}"
+                       for key, field in sorted(schema["properties"].items()) if key not in required]
+            result += " & (\n  " + "\n  | ".join(choices) + "\n)"
+        return result
     if kind in ("integer", "number"):
         return "number"
     if kind in ("null", "string", "boolean"):

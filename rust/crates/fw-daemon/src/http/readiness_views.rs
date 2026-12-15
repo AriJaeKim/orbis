@@ -107,14 +107,17 @@ pub(super) fn ready_response(query: Option<&str>, snap: &Snapshot, now: DateTime
         Err(code) => return error(400, code),
     };
     let (ready, reason, age) = readiness(snap.status, now, max_age);
-    let body = serde_json::to_vec(&json!(fw_contract::payload::ReadyResponse {
+    let mut value = json!(fw_contract::payload::ReadyResponse {
         schema_version: SCHEMA_VERSION,
         ready,
         ready_reason: reason.into(),
         snapshot_age_s: age,
         max_snapshot_age_s: max_age,
-    }))
-    .expect("finite JSON numbers");
+    });
+    if crate::demo::is_demo_snapshot(snap.status) {
+        crate::demo::label(&mut value);
+    }
+    let body = serde_json::to_vec(&value).expect("finite JSON numbers");
     let mut headers = base_headers("no-store");
     headers.push(("Content-Type", "application/json".into()));
     headers.push(("Content-Length", body.len().to_string()));
@@ -190,11 +193,37 @@ pub(super) fn providers_view(snap: &Snapshot) -> Value {
 /// `/v1/dashboard/snapshot`: single atomic capture of sanitized `status`, `pacing`,
 /// and `providers` from one [`Snapshot`] generation, avoiding torn reads across
 /// separate `/v1/status`, `/v1/pacing`, and `/v1/providers` requests.
-pub(super) fn dashboard_snapshot_response(
+/// When `?demo=1` is requested or the daemon runs with `--demo`, returns clearly
+/// badged synthetic demo telemetry without touching real state.
+pub(super) fn dashboard_snapshot_response_for(
+    query: Option<&str>,
     snap: &Snapshot,
     now: DateTime<Utc>,
     environment: RuntimeEnvironment,
 ) -> Response {
+    let demo = crate::demo::is_demo_query(query) || crate::demo::is_demo_snapshot(snap.status);
+    if demo {
+        let status = crate::demo::synthetic_status(now);
+        let providers = crate::demo::synthetic_providers();
+        let demo_snap = Snapshot {
+            status: &status,
+            providers: &providers,
+        };
+        return json_response(
+            200,
+            &json!({
+                "schema_version": SCHEMA_VERSION,
+                "captured_at": now.to_rfc3339(),
+                "environment": environment.as_str(),
+                "demo_mode": true,
+                "synthetic": true,
+                "demo_banner": crate::demo::DEMO_BANNER,
+                "status": status,
+                "pacing": derived_pacing(&demo_snap, now),
+                "providers": providers,
+            }),
+        );
+    }
     json_response(
         200,
         &json!({
@@ -208,12 +237,20 @@ pub(super) fn dashboard_snapshot_response(
     )
 }
 
-pub(super) fn health_value(environment: RuntimeEnvironment) -> Value {
-    json!(fw_contract::payload::HealthResponse {
+pub(super) fn health_value(environment: RuntimeEnvironment, demo: bool) -> Value {
+    let mut value = json!(fw_contract::payload::HealthResponse {
         schema_version: SCHEMA_VERSION,
         ok: true,
         service: "fw-daemon".into(),
         version: env!("CARGO_PKG_VERSION").into(),
         environment: environment.as_str().into(),
-    })
+    });
+    if demo {
+        crate::demo::label(&mut value);
+    }
+    value
+}
+
+pub(super) fn health_value_for(snap: &Snapshot, environment: RuntimeEnvironment) -> Value {
+    health_value(environment, crate::demo::is_demo_snapshot(snap.status))
 }

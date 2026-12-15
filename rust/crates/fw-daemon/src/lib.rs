@@ -27,6 +27,7 @@ pub mod custom_scripts;
 pub mod cutover_routes;
 pub mod db_maintenance;
 pub mod decision_model;
+pub mod demo;
 pub mod design_docs;
 pub mod device_routes;
 mod managed;

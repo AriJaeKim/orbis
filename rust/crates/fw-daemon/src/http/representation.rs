@@ -2,12 +2,14 @@
 
 use super::*;
 
-pub(super) fn representation(
+pub(super) fn representation_for(
     res: Resource<'_>,
+    query: Option<&str>,
     snap: &Snapshot,
     environment: RuntimeEnvironment,
     now: DateTime<Utc>,
 ) -> (Value, &'static str) {
+    let demo = crate::demo::is_demo_query(query) || crate::demo::is_demo_snapshot(snap.status);
     match res {
         Resource::Capabilities => (
             json!({
@@ -17,23 +19,75 @@ pub(super) fn representation(
             }),
             "no-store",
         ),
-        Resource::Health => (health_value(environment), "no-store"),
-        Resource::Status => (
-            json!({
-                "schema_version": SCHEMA_VERSION,
-                "environment": environment.as_str(),
-                "status": sanitized_status(snap),
-            }),
-            "no-cache",
-        ),
-        Resource::Pacing => (
-            json!({"schema_version":SCHEMA_VERSION,"pacing":derived_pacing(snap, now)}),
-            "no-cache",
-        ),
-        Resource::Providers => (
-            json!({"schema_version":SCHEMA_VERSION,"providers":providers_view(snap)}),
-            "no-cache",
-        ),
+        Resource::Health => (health_value_for(snap, environment), "no-store"),
+        Resource::Status => {
+            if demo {
+                (
+                    json!({
+                        "schema_version": SCHEMA_VERSION,
+                        "environment": environment.as_str(),
+                        "demo_mode": true,
+                        "synthetic": true,
+                        "demo_banner": crate::demo::DEMO_BANNER,
+                        "status": crate::demo::synthetic_status(now),
+                    }),
+                    "no-store",
+                )
+            } else {
+                (
+                    json!({
+                        "schema_version": SCHEMA_VERSION,
+                        "environment": environment.as_str(),
+                        "status": sanitized_status(snap),
+                    }),
+                    "no-cache",
+                )
+            }
+        }
+        Resource::Pacing => {
+            if demo {
+                let status = crate::demo::synthetic_status(now);
+                let providers = crate::demo::synthetic_providers();
+                let demo_snap = Snapshot {
+                    status: &status,
+                    providers: &providers,
+                };
+                (
+                    json!({
+                        "schema_version": SCHEMA_VERSION,
+                        "demo_mode": true,
+                        "synthetic": true,
+                        "demo_banner": crate::demo::DEMO_BANNER,
+                        "pacing": derived_pacing(&demo_snap, now),
+                    }),
+                    "no-store",
+                )
+            } else {
+                (
+                    json!({"schema_version":SCHEMA_VERSION,"pacing":derived_pacing(snap, now)}),
+                    "no-cache",
+                )
+            }
+        }
+        Resource::Providers => {
+            if demo {
+                (
+                    json!({
+                        "schema_version": SCHEMA_VERSION,
+                        "demo_mode": true,
+                        "synthetic": true,
+                        "demo_banner": crate::demo::DEMO_BANNER,
+                        "providers": crate::demo::synthetic_providers(),
+                    }),
+                    "no-store",
+                )
+            } else {
+                (
+                    json!({"schema_version":SCHEMA_VERSION,"providers":providers_view(snap)}),
+                    "no-cache",
+                )
+            }
+        }
         Resource::Approvals | Resource::ApprovalDecide(_) | Resource::Bookmarks | Resource::Skills | Resource::RagTelemetry
         | Resource::TeamRoster | Resource::TeamInvite | Resource::TeamRole | Resource::GlassesHud
         | Resource::DashboardSnapshot

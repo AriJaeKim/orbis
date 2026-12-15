@@ -75,6 +75,23 @@ pub(crate) fn respond_live(
     schedules: Option<&ScheduleAccess>,
     now: DateTime<Utc>,
 ) -> Response {
+    if crate::demo::is_demo_snapshot(snap.status) || crate::demo::is_demo_query(head.query) {
+        for pair in head.query.unwrap_or_default().split('&') {
+            if !crate::demo::is_demo_query(Some(pair))
+                && let Err(response) = parse_refresh_query(Some(pair))
+            {
+                return response;
+            }
+        }
+        let mut value = json!({
+            "schema_version": SCHEMA_VERSION,
+            "generated_at": now.to_rfc3339(),
+            "status": crate::demo::synthetic_status(now),
+            "providers": crate::demo::synthetic_providers(),
+        });
+        crate::demo::label(&mut value);
+        return json_response(200, &value);
+    }
     // The snapshot cache is shared across connections. Attach the group only
     // to the outgoing JSON object, including on cache hits.
     let respond = |mut body: Vec<u8>| {

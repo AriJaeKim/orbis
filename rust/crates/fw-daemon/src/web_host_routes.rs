@@ -1512,6 +1512,7 @@ pub trait ThreadOutputReader: Send + Sync {
 
 #[derive(Debug, Clone)]
 struct CachedWebUiIndex {
+    demo_mode: bool,
     path: PathBuf,
     mtime: SystemTime,
     len: u64,
@@ -1576,6 +1577,7 @@ impl HeldPrompt {
 /// Configuration and injectable backends for the Stage-1 web host routes.
 #[derive(Clone)]
 pub struct WebHostConfig {
+    pub(crate) demo_mode: bool,
     pub web_ui_index_path: Option<PathBuf>,
     pub ui_dir: Option<PathBuf>,
     pub max_web_ui_bytes: usize,
@@ -1836,6 +1838,7 @@ impl WebHostConfig {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            demo_mode: false,
             web_ui_index_path: None,
             ui_dir: None,
             max_web_ui_bytes: DEFAULT_MAX_WEB_UI_BYTES,

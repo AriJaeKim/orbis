@@ -284,3 +284,16 @@ pub(super) fn harness_preflight<'h>(
     let prepared = service.prepare_with_sessions(head.body, sessions)?;
     Ok((service, prepared))
 }
+
+/// Keep demo traffic away from all real-store handlers, including auth and SSE.
+pub(super) fn demo_read(head: &Head<'_>) -> bool {
+    matches!(head.method, "GET" | "HEAD")
+        && matches!(
+            resource(head.path),
+            Some(
+                Resource::WebUiIndex | Resource::WebUiAsset(_) | Resource::Health
+                | Resource::Healthz | Resource::Ready | Resource::Live | Resource::Status
+                | Resource::Pacing | Resource::Providers | Resource::DashboardSnapshot
+            )
+        )
+}

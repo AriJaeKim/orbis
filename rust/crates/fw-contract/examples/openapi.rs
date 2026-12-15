@@ -103,12 +103,22 @@ fn main() {
         };
         let (request, body) = bodies(route, &mut schemas);
         let mut responses = json!({"2XX": {"description": "Successful operation"}});
+        if route.method == "GET"
+            && matches!(
+                route.path,
+                "/v1/status"
+                    | "/v1/providers"
+                    | "/v1/delegates"
+                    | "/v1/pacing"
+                    | "/v1/capabilities"
+                    | "/v1/live"
+                    | "/v1/threads"
+                    | "/v1/rag/query"
+            )
+        {
+            responses["304"] = json!({"description": "Not Modified"});
+        }
         if let Some(body) = body {
-            if route.method == "GET"
-                && matches!(route.path, "/v1/status" | "/v1/providers" | "/v1/delegates")
-            {
-                responses["304"] = json!({"description": "Not Modified"});
-            }
             if route.path == "/v1/ready" {
                 responses["503"] =
                     json!({"description": "Snapshot unavailable or stale", "content": body});

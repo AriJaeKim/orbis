@@ -15,6 +15,19 @@ fn loop_edits_preserve_explicit_resets_and_reject_mixed_commands() {
     let clear = json!({"id": "test", "provider": null, "enabled": false});
     let edit: LoopRequest = serde_json::from_value(clear.clone()).unwrap();
     assert_eq!(serde_json::to_value(edit).unwrap(), clear);
+    for key in ["run_now", "reset"] {
+        let command = json!({"id":"test", key:true});
+        let parsed: LoopRequest = serde_json::from_value(command.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), command);
+        assert!(serde_json::from_value::<LoopRequest>(json!({"id":"test", key:false})).is_err());
+    }
+    assert!(serde_json::from_value::<LoopRequest>(json!({"id":"test"})).is_err());
+    assert!(serde_json::from_value::<LoopEdit>(json!({"id":"test"})).is_err());
+    for change in [json!({"enabled":false}), json!({"provider":null})] {
+        let mut body = change;
+        body["id"] = json!("test");
+        assert!(serde_json::from_value::<LoopRequest>(body).is_ok());
+    }
     let mixed = json!({"id": "test", "enabled": true, "reset": true});
     assert!(serde_json::from_value::<LoopRequest>(mixed).is_err());
 }

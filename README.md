@@ -20,6 +20,7 @@
   <a href="#set-up-orbis-with-any-ai-assistant-copy--paste-prompt">AI setup prompt</a> ·
   <a href="#launch-the-local-gui">Local GUI</a> ·
   <a href="#quick-setup-5-minutes">Quick setup</a> ·
+  <a href="#what-leaves-your-computer">Privacy</a> ·
   <a href="#core-concepts">Core concepts</a> ·
   <a href="#how-the-pieces-fit">Architecture</a> ·
   <a href="#package-footprints-and-ram">Footprints &amp; RAM</a> ·
@@ -95,7 +96,21 @@ Or build the binaries from the repository root:
 cargo build --release --locked --manifest-path rust/Cargo.toml --workspace
 ```
 
-Run `fw-daemon --run` in one terminal. In another, run `fw-daemon --status --json` and `fleet-watch doctor --json`. [Setup and service options](docs/SETUP.md)
+Run `fw-daemon --run` in one terminal. In another, run `fw-daemon --status --json` and `fleet-watch doctor` (also referred to as `orbis doctor`; add `--json` for machine-readable output). [Setup and service options](docs/SETUP.md)
+
+Want to try Orbis with **zero API keys** or preview what it touches before changing anything?
+- **Zero-key Demo mode:** run `fleet-watch demo` or `fw-daemon --run --demo` (or open the Web UI with `?demo=1` / **Try Demo Mode**). Demo mode serves deterministic synthetic telemetry unmistakably badged `DEMO MODE — Synthetic Data` and never writes to your real user stores.
+- **Non-destructive dry-run preview:** run `fleet-watch doctor --dry-run` (optionally with `--select watcher,advisory_hooks,mcp`) to preview key paths, HTTP settings and optional hooks without writing to disk. The HTTP API is disabled by default. When enabled, it binds to 127.0.0.1 and records the chosen ephemeral port in `local-api.json` unless you set `daemon_http.port`.
+
+## What leaves your computer
+
+Orbis is local-first with **zero hidden telemetry**: no analytics, no crash-report phone-home, and no tracking SDKs.
+
+- Orbis stores configuration, threads, the RAG index, logs and daemon snapshots locally by default.
+- Requests to configured providers such as Claude, Codex, Gemini, OpenRouter, Groq, DeepSeek, Vertex, OpenAI-compatible endpoints and Colab can include prompts, conversation history, workspace context and retrieved RAG excerpts. The daemon checks configured provider meters on its polling interval.
+- Optional Slack and Discord webhooks receive notifications. Tailscale can provide private remote access and dispatch tasks to peers.
+- GitHub actions and optional PR monitoring can contact GitHub.
+- **fleet-watch update** verifies the manifest and signature offline. Optional daemon update checks contact GitHub Releases when **repo_updater** is enabled or you trigger **POST /v1/updater/check**.
 
 ## Core concepts
 

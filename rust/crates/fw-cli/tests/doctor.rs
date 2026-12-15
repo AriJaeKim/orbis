@@ -884,3 +884,31 @@ fn default_skill_dir_honors_both_environment_overrides() {
         assert_eq!(check(&doc, "state_dir")["state"], "ok", "{var}: {doc}");
     }
 }
+
+#[test]
+fn dry_run_uses_daemon_directory_even_with_cwd_config() {
+    let fixture = Fixture::empty();
+    let root = &fixture.root;
+    let canonical = root.join("skills/usage-ledger");
+    let override_dir = root.join("skill");
+    for (dir, port) in [(root, 8001), (&canonical, 8002), (&override_dir, 8003)] {
+        fs::create_dir_all(dir).unwrap();
+        let cfg = json!({"daemon_http": {"enabled": true, "port": port}});
+        fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+    }
+    let mut cmd = Command::new(BIN);
+    cmd.current_dir(root)
+        .env_remove("FW_SKILL_DIR")
+        .env_remove("FLEET_WATCH_SKILL_DIR")
+        .env("CLAUDE_CONFIG_DIR", root)
+        .args(["doctor", "--dry-run", "--json"]);
+    let check = |cmd: &mut Command, port| {
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let data: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(data["ports"][0]["bind"], format!("127.0.0.1:{port}"));
+    };
+    check(&mut cmd, 8002);
+    check(cmd.env("FW_SKILL_DIR", &override_dir), 8003);
+    check(cmd.arg("--skill-dir").arg(root), 8001);
+}

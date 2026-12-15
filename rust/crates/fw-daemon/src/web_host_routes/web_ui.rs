@@ -50,6 +50,7 @@ pub(super) fn load_or_cache_web_ui_index(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(entry) = guard.entry.as_ref()
+            && entry.demo_mode == cfg.demo_mode
             && entry.path == path
             && entry.mtime == mtime
             && entry.len == disk_len
@@ -87,6 +88,17 @@ pub(super) fn load_or_cache_web_ui_index(
     }
 
     let actual_len = raw.len() as u64;
+    // Mark the document before hashing/compression and before any startup script runs.
+    if cfg.demo_mode {
+        let Some(start) = raw.windows(5).position(|w| w.eq_ignore_ascii_case(b"<html")) else {
+            return Err(error(500, "web_ui_missing_html"));
+        };
+        let marker = br#" data-fw-demo-mode="true" data-fw-demo-daemon="true""#;
+        if raw.len().saturating_add(marker.len()) > max_bytes {
+            return Err(error(503, "web_ui_too_large"));
+        }
+        raw.splice(start + 5..start + 5, marker.iter().copied());
+    }
     // Only legacy dashboards need the fallback controls in General.
     if cfg.ui_dir.is_none()
         && let Ok(html) = std::str::from_utf8(&raw)
@@ -107,6 +119,7 @@ pub(super) fn load_or_cache_web_ui_index(
     let raw_bytes: Arc<[u8]> = Arc::from(raw);
     let cache_mtime = file_meta.modified().ok().or(disk_mtime);
     let entry = Arc::new(CachedWebUiIndex {
+        demo_mode: cfg.demo_mode,
         path: path.to_path_buf(),
         mtime: cache_mtime.unwrap_or(SystemTime::UNIX_EPOCH),
         len: actual_len,
@@ -218,7 +231,7 @@ pub(super) fn serve_web_ui_index_response(
         let secure = if secure_cookie { "; Secure" } else { "" };
         ("Set-Cookie", format!(
             "{}={}; HttpOnly; SameSite=Strict; Path=/{secure}",
-            tok.environment.session_cookie(), tok.legacy_browser_cookie()
+            tok.session_cookie(), tok.legacy_browser_cookie()
         ))
     });
     if if_none_match.is_some_and(|h| none_match(h, tag)) {
@@ -290,7 +303,9 @@ pub(crate) fn respond_web_ui_index_with_token(
     if_none_match: Option<&str>,
     secure_cookie: bool,
 ) -> Response {
-    if query.is_some_and(|q| !q.is_empty()) {
+    if query.is_some_and(|q| {
+        !q.is_empty() && !q.split('&').all(|p| crate::demo::is_demo_query(Some(p)))
+    }) {
         return error(400, "unknown_query_parameter");
     }
     let Some(cfg) = config else {
@@ -646,6 +661,7 @@ mod embedded_tests {
             assert_eq!(not_mod.status, 304, "304 ETag check failed for {rel_path}");
             assert!(not_mod.body.is_empty());
         }
+        assert!(seen.contains("oss_onboarding.js"));
         let css = "styles/projects-overhaul.css";
         assert_eq!(respond_web_ui_asset(css, None, Some(&WebHostConfig::new()), None, None).status, 404);
         let tiny = single_file.clone().with_max_web_ui_asset_bytes(1);

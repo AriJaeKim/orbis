@@ -56,7 +56,7 @@ pub(super) fn scoped(
     let mut scoped = token.clone();
     scoped.browser = Browser::Denied;
     if !token.authorizes(head.authorization)
-        && let Some(id) = credential(head.cookie, token.environment.session_cookie())
+        && let Some(id) = credential(head.cookie, token.session_cookie())
         && let Ok((true, _)) = auth_store::session(root, token.environment, source, now, Some(id), false)
     {
         scoped.browser = Browser::Session(Sha256::digest(id).into());

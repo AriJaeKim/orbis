@@ -271,14 +271,58 @@ pub struct LoopCatalogResponse {
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum LoopRequest {
-    Run { id: String, run_now: bool },
-    Reset { id: String, reset: bool },
+    Run { id: String, run_now: True },
+    Reset { id: String, reset: True },
     Edit(Box<LoopEdit>),
+}
+
+/// Command flags are literal true, unlike editable boolean settings.
+#[derive(Clone, Copy, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "bool", into = "bool")]
+#[schemars(inline, extend("const" = true))]
+pub struct True;
+
+impl TryFrom<bool> for True {
+    type Error = &'static str;
+
+    fn try_from(value: bool) -> Result<Self, Self::Error> {
+        value.then_some(Self).ok_or("expected true")
+    }
+}
+
+impl From<True> for bool {
+    fn from(_: True) -> Self {
+        true
+    }
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "LoopEditFields")]
+pub struct LoopEdit(LoopEditFields);
+
+impl TryFrom<LoopEditFields> for LoopEdit {
+    type Error = &'static str;
+
+    fn try_from(fields: LoopEditFields) -> Result<Self, Self::Error> {
+        if fields.enabled.is_none()
+            && fields.cadence.is_none()
+            && fields.provider.is_none()
+            && fields.compute.is_none()
+            && fields.actions_mode.is_none()
+            && fields.name.is_none()
+            && fields.prompt.is_none()
+            && fields.category.is_none()
+        {
+            return Err("empty_loop_update");
+        }
+        Ok(Self(fields))
+    }
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct LoopEdit {
+#[schemars(inline, extend("minProperties" = 2))]
+struct LoopEditFields {
     pub id: String,
     #[serde(
         default,
