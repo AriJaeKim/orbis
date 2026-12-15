@@ -1,0 +1,7 @@
+# Loaded by the store registry test via CLIPPY_CONF_DIR. The test ratchets
+# individual legacy diagnostics without suppressing new calls in the same module.
+disallowed-methods = [
+    "std::fs::write",
+    "std::fs::File::create",
+    "rusqlite::Connection::open",
+]

@@ -1,0 +1,81 @@
+//! Operational paths relative to the daemon state directory, except bootstrap
+//! config which lives at the installation root. Session globs match one leaf.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Authority {
+    CanonicalSqlite,
+    CanonicalJson,
+    BootstrapOnly,
+    LockOrLog,
+    ProjectionReadOnly,
+}
+
+#[derive(Debug)]
+pub struct StoreSpec {
+    pub id: &'static str,
+    pub rel_path: &'static str,
+    pub authority: Authority,
+    pub owner_module: &'static str,
+    /// Removal rationale. Tombstones reserve names but grant no access.
+    pub tombstone: Option<&'static str>,
+}
+
+macro_rules! store {
+    ($id:literal, $path:literal, $authority:ident, $owner:literal, $removed:expr) => {
+        StoreSpec {
+            id: $id,
+            rel_path: $path,
+            authority: Authority::$authority,
+            owner_module: $owner,
+            tombstone: $removed,
+        }
+    };
+}
+
+// Also consumed by tests/test_store_registry.py against the daemon seam inventory.
+#[rustfmt::skip]
+pub const STORES: &[StoreSpec] = &[
+    store!("backlog", "backlog.sqlite3", CanonicalSqlite, "backlog", None),
+    store!("toggles", "toggles.json", CanonicalJson, "toggles::store", None),
+    store!("schedules", "schedules.json", CanonicalJson, "schedules::store", None),
+    store!("balance_input", "balance_input.json", ProjectionReadOnly, "balance_input", None),
+    store!("local_api", "local-api.json", ProjectionReadOnly, "api", None),
+    store!("status", "status.json", ProjectionReadOnly, "runtime::daemon_loop", None),
+    store!("daemon_lock", "daemon.lock", LockOrLog, "runtime::daemon_loop", None),
+    store!("daemon_log", "daemon.log", LockOrLog, "runtime::daemon_loop", None),
+    store!("threads", "sessions/threads/*", CanonicalJson, "threads::store", None),
+    store!("ceilings", "sessions/permission-ceilings/*", CanonicalJson, "threads::store", None),
+    store!("config", "config.json", BootstrapOnly, "runtime::config", None),
+];
+
+pub fn active_stores() -> impl Iterator<Item = &'static StoreSpec> {
+    STORES.iter().filter(|s| s.tombstone.is_none())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn paths_and_ids_are_unique_even_after_removal() {
+        let mut paths = HashSet::new();
+        let mut ids = HashSet::new();
+        for spec in STORES {
+            assert!(paths.insert(spec.rel_path));
+            assert!(ids.insert(spec.id));
+            assert!(!spec.owner_module.is_empty());
+        }
+    }
+
+    #[test]
+    fn canonical_settings_and_bootstrap_are_distinct() {
+        let toggles = active_stores().find(|s| s.id == "toggles").unwrap();
+        assert_eq!(toggles.rel_path, crate::toggles::TOGGLES_FILE_NAME);
+        assert_eq!(toggles.authority, Authority::CanonicalJson);
+        let bootstrap: Vec<_> = active_stores()
+            .filter(|s| s.authority == Authority::BootstrapOnly)
+            .map(|s| s.rel_path)
+            .collect();
+        assert_eq!(bootstrap, ["config.json"]);
+    }
+}

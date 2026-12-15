@@ -208,6 +208,8 @@ pub struct ToggleState {
     pub default_schedule_model: Option<String>,
     #[serde(default)]
     pub multi_family_approval: MultiFamilyApprovalConfig,
+    #[serde(default)]
+    pub persisted_revision: u64,
     pub updated_at_ms: i64,
 }
 
@@ -237,6 +239,7 @@ impl Default for ToggleState {
             default_schedule_provider: None,
             default_schedule_model: None,
             multi_family_approval: MultiFamilyApprovalConfig::default(),
+            persisted_revision: 0,
             updated_at_ms: 0,
         }
     }

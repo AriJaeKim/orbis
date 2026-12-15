@@ -672,7 +672,6 @@ fn remove_regular_file(
     use windows_sys::Win32::Storage::FileSystem::{
         DELETE, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ, FILE_WRITE_ATTRIBUTES,
     };
-    // regular sets FILE_FLAG_OPEN_REPARSE_POINT and validates the open handle.
     let mut options = fs::File::options();
     options
         .access_mode(DELETE | FILE_READ_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
@@ -681,6 +680,7 @@ fn remove_regular_file(
     verify_entry(contents, relative, &file, false)?;
     let mut perms = meta.permissions();
     if perms.readonly() {
+        #[expect(clippy::permissions_set_readonly_false, reason = "Windows attributes only")]
         perms.set_readonly(false);
         file.set_permissions(perms)?;
     }
