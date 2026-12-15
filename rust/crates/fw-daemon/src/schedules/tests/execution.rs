@@ -153,6 +153,7 @@ fn opted_in_loop_dispatches_only_when_catalog_reports_it_effective() {
 
     let hour_ms = chrono::TimeDelta::hours(1).num_milliseconds();
     let enroll = LoopToggleRequest {
+        actions_mode: None,
         id: CALIBRATION_ID.into(),
         enabled: Some(true),
         ..Default::default()
@@ -178,6 +179,7 @@ fn opted_in_loop_is_inactive_when_the_scheduler_only_records() {
     choices
         .toggle_loop(
             &LoopToggleRequest {
+                actions_mode: None,
                 id: CALIBRATION_ID.into(),
                 enabled: Some(true),
                 ..Default::default()

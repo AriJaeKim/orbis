@@ -50624,15 +50624,21 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       option.value = value;
       route.appendChild(option);
     }
+    const actions = el("select", "fws-input");
+    for (const [value, label] of [["off", "Off"], ["backlog", "Materialize to Backlog"], ["review", "Queue for Review"]]) {
+      actions.add(new Option(label, value));
+    }
     const backlogRepo = el("input", "fws-input");
     backlogRepo.placeholder = "owner/repo";
     backlogRepo.maxLength = 256;
     const targetField = fwsField("Target Thread", targetThread);
-    const repoField = fwsField("Backlog Repo", backlogRepo, el("span", "fws-hint", "Each run files or refreshes one todo in this repo's backlog."));
+    const repoField = fwsField("Backlog Repo", backlogRepo, el("span", "fws-hint", "Required for the Backlog route. For actions, leave blank to use each proposed repo or specify one to restrict the destination."));
     function syncRoute() {
       targetField.hidden = route.value !== "thread";
-      repoField.hidden = route.value !== "backlog";
+      actions.disabled = route.value === "backlog";
+      repoField.hidden = !actions.disabled && actions.value === "off";
     }
+    actions.addEventListener("change", syncRoute);
     route.addEventListener("change", syncRoute);
     const enabled = el("input");
     enabled.type = "checkbox"; enabled.checked = true;
@@ -50655,6 +50661,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       fwsField("Provider", provider),
       fwsField("Model", modelSel),
       fwsField("Route", route),
+      fwsField("Actions", actions),
       fwsField("Execution Mode", mode, el("span", "fws-hint", "Console uses the target thread's provider and model.")), targetField, repoField,
       enWrap, err, foot);
     dlg.appendChild(form);
@@ -50711,7 +50718,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         execution_mode: mode.value, route: route.value,
         status: enabled.checked ? "active" : "paused", cadence: cadencePayload() };
       if (route.value === "thread") payload.target_thread_id = targetThread.value.trim() || "main-console";
-      if (route.value === "backlog") payload.backlog_repo = backlogRepo.value.trim();
+      payload.actions_mode = actions.disabled ? "off" : actions.value;
+      if (!repoField.hidden) payload.backlog_repo = backlogRepo.value.trim();
       if (route.value === "backlog" && !payload.backlog_repo) { err.textContent = "Backlog repo is required."; backlogRepo.focus(); return; }
       if (route.value === "work_thread" && mode.value === "direct") { err.textContent = "A Dedicated Work Thread needs Main Console or Delegate mode."; mode.focus(); return; }
       if (!payload.name) { err.textContent = "Title is required."; name.focus(); return; }
@@ -50756,6 +50764,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       syncDelegateProviders();
       targetThread.value = s?.target_thread_id || "main-console";
       route.value = s ? (s.route || "thread") : "work_thread";
+      actions.value = s?.actions_mode || "off";
       backlogRepo.value = s?.backlog_repo || "";
       syncRoute();
       enabled.checked = s ? fwsEnabled(s) : true;
@@ -80264,7 +80273,8 @@ function openServerOrigin(raw) {
         { key: "route", label: "Route", type: "select", half: true, defaultVal: "work_thread", options: ["work_thread", "backlog", "thread"],
           labels: { work_thread: "Dedicated Work Thread", backlog: "Backlog (No AI run)", thread: "Specific Thread (Legacy)" } },
         { key: "target_thread_id", label: "Target Thread (Specific Thread route)", type: "text", half: true, defaultVal: "main-console" },
-        { key: "backlog_repo", label: "Backlog Repo (Backlog route)", type: "text", half: true, placeholder: "owner/repo" },
+        { key: "actions_mode", label: "Actions", type: "select", half: true, defaultVal: "off", options: ["off", "backlog", "review"], labels: { off: "Off", backlog: "Materialize to Backlog", review: "Queue for Review" } },
+        { key: "backlog_repo", label: "Backlog Repo (route or actions)", type: "text", half: true, placeholder: "owner/repo" },
         { key: "prompt", label: "Prompt", type: "textarea", required: true, mono: true, placeholder: "Exact prompt executed on each scheduled run…" }
       ],
       titleOf: (e) => e.name || "Untitled Schedule",
@@ -80682,7 +80692,8 @@ function openServerOrigin(raw) {
           execution_mode: values.execution_mode, route: values.route || "thread"
         };
         if (body.route === "thread") body.target_thread_id = values.target_thread_id || "main-console";
-        if (body.route === "backlog") body.backlog_repo = values.backlog_repo || "";
+        body.actions_mode = body.route === "backlog" ? "off" : (values.actions_mode || "off");
+        if (body.route === "backlog" || body.actions_mode !== "off") body.backlog_repo = values.backlog_repo || "";
 
         if (values.core_id || hasDaemonId) body.core_id = values.core_id;
         const res = hasDaemonId

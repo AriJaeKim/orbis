@@ -140,6 +140,7 @@
         );
         let service = access.service().unwrap();
         ModularChoicesStore::new(&dir).toggle_loop(&LoopToggleRequest {
+            actions_mode: None,
             id: CALIBRATION_ID.into(),
             enabled: Some(true),
             ..Default::default()

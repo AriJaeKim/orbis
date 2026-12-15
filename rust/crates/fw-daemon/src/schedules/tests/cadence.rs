@@ -159,6 +159,7 @@ fn tick_due_isolates_leap_day_and_invalid_schedule_errors() {
     let invalid_id = "sched-0000000000000000".to_owned();
     persisted.items.push(ScheduleRecord {
         route: Default::default(),
+        actions_mode: Default::default(),
         backlog_repo: None,
         core_id: None,
         id: invalid_id.clone(),
@@ -244,6 +245,7 @@ fn tick_due_skips_idle_scans_via_due_hint_and_invalidates_on_write() {
         .create(
             CreateScheduleRequest {
                 route: Default::default(),
+                actions_mode: Default::default(),
                 backlog_repo: None,
                 core_id: None,
                 name: "hint-check".into(),

@@ -193,9 +193,20 @@ pub(super) fn apply_routing(
     if let Some(repo) = backlog_repo {
         record.backlog_repo = (!repo.trim().is_empty()).then_some(repo);
     }
+    if record.route != RunRoute::Backlog {
+        record.backlog_repo = if record.actions_mode.is_off() {
+            None
+        } else {
+            record
+                .backlog_repo
+                .as_deref()
+                .map(crate::backlog::normalize_repo)
+                .transpose()
+                .map_err(|_| ScheduleError::InvalidInput("invalid backlog_repo".into()))?
+        };
+    }
     let label = match record.route {
         RunRoute::Thread => {
-            record.backlog_repo = None;
             if record.execution_mode != ExecutionMode::Direct && record.target_thread_id.is_none() {
                 record.target_thread_id = Some(crate::threads::MAIN_CONSOLE_THREAD_ID.into());
             }
@@ -222,7 +233,6 @@ pub(super) fn apply_routing(
                 "route work_thread needs execution_mode console or delegate".into(),
             ));
         }
-        record.backlog_repo = None;
         return Ok(());
     }
     let repo = record

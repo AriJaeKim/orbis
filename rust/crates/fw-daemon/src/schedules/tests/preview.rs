@@ -397,6 +397,7 @@ fn preview_saved_reports_halt_reason_when_cadence_would_pause_the_schedule() {
         version: SCHEDULES_FILE_VERSION,
         items: vec![ScheduleRecord {
             route: Default::default(),
+            actions_mode: Default::default(),
             backlog_repo: None,
             core_id: None,
             id: "sched-00000000000000aa".into(),

@@ -70,6 +70,8 @@ pub struct CreateScheduleRequest {
     /// Where each occurrence goes; see [`RunRoute`]. Absent means `thread`.
     #[serde(default, skip_serializing_if = "RunRoute::is_default")]
     pub route: RunRoute,
+    #[serde(default, skip_serializing_if = "ActionsMode::is_off")]
+    pub actions_mode: ActionsMode,
     /// Backlog repo for `route: backlog`, normalized like `/v1/backlog`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backlog_repo: Option<String>,
@@ -105,7 +107,11 @@ pub struct CreateScheduleRequest {
 #[serde(deny_unknown_fields)]
 pub struct UpdateScheduleRequest {
     /// Replace the complete context, or clear it with JSON null.
-    #[serde(default, deserialize_with = "schedule_output::present", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "schedule_output::present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub compute: Option<Option<ComputeContext>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -117,6 +123,8 @@ pub struct UpdateScheduleRequest {
     pub execution_mode: Option<ExecutionMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route: Option<RunRoute>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actions_mode: Option<ActionsMode>,
     /// Backlog repo for `route: backlog`; an empty string clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backlog_repo: Option<String>,
@@ -159,6 +167,8 @@ pub struct ScheduleRecord {
     pub execution_mode: ExecutionMode,
     #[serde(default, skip_serializing_if = "RunRoute::is_default")]
     pub route: RunRoute,
+    #[serde(default, skip_serializing_if = "ActionsMode::is_off")]
+    pub actions_mode: ActionsMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backlog_repo: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -207,6 +217,8 @@ pub struct CompactScheduleRecord {
     pub execution_mode: ExecutionMode,
     #[serde(default, skip_serializing_if = "RunRoute::is_default")]
     pub route: RunRoute,
+    #[serde(default, skip_serializing_if = "ActionsMode::is_off")]
+    pub actions_mode: ActionsMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backlog_repo: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -317,6 +329,7 @@ impl ScheduleRecord {
             category: self.category,
             execution_mode: self.execution_mode,
             route: self.route,
+            actions_mode: self.actions_mode,
             backlog_repo: self.backlog_repo.clone(),
             target_thread_id: self.target_thread_id.clone(),
             provider: self.provider.clone(),
@@ -392,26 +405,54 @@ impl RunRoute {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionsMode {
+    #[default]
+    Off,
+    Backlog,
+    Review,
+}
+
+impl ActionsMode {
+    pub(crate) fn is_off(&self) -> bool {
+        *self == Self::Off
+    }
+}
+
 /// Routing carried from a [`ScheduleRecord`] onto each [`DueScheduleRun`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct ScheduleRouting {
     #[serde(skip_serializing_if = "RunRoute::is_default")]
     pub route: RunRoute,
+    #[serde(default, skip_serializing_if = "ActionsMode::is_off")]
+    pub actions_mode: ActionsMode,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backlog_repo: Option<String>,
 }
 
 impl ScheduleRouting {
+    // Keep the opening fence at the start of a line for the core parser.
+    pub(crate) fn provider_reply(&self, provider: &str, model: &str, reply: &str) -> String {
+        let separator = if self.actions_mode.is_off() {
+            " "
+        } else {
+            "\n"
+        };
+        format!("[{provider}/{model}]{separator}{reply}")
+    }
+
     #[must_use]
     pub fn of(record: &ScheduleRecord) -> Self {
         Self {
             route: record.route,
+            actions_mode: record.actions_mode,
             backlog_repo: record.backlog_repo.clone(),
         }
     }
 
     #[must_use]
     pub fn is_default(&self) -> bool {
-        self.route.is_default() && self.backlog_repo.is_none()
+        self.actions_mode.is_off() && self.route.is_default() && self.backlog_repo.is_none()
     }
 }

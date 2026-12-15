@@ -146,6 +146,7 @@ fn open_rejects_more_than_max_schedules_without_truncating() {
         let items = (0..count)
             .map(|i| ScheduleRecord {
                 route: Default::default(),
+                actions_mode: Default::default(),
                 backlog_repo: None,
                 core_id: None,
                 id: format!("sched-{i:016x}"),

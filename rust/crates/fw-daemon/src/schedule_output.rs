@@ -336,13 +336,15 @@ impl ScheduleService {
                 Ok(Ok(detail)) => {
                     report.succeeded += 1;
                     outputs.push(Output::new(&detail));
+                    let receipt = crate::backlog::scheduled_actions::materialize_reply_actions(
+                        self.store.path.as_deref().and_then(Path::parent), run, &detail);
                     let detail = sanitize_outcome(&crate::harness_api::redact_text(&detail));
                     let text = if detail.is_empty() {
                         SCHEDULE_OUTCOME_OK.to_owned()
                     } else {
                         detail
                     };
-                    (OccurrenceStatus::Succeeded, text)
+                    (OccurrenceStatus::Succeeded, receipt.append_to(text))
                 }
                 Ok(Err(reason)) => {
                     if effective_mode == ExecutionMode::Console && reason == CONSOLE_BUSY {

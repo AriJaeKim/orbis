@@ -193,7 +193,7 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
                 crate::calibration::record(store.state_dir(), &out.reply, (self.now_fn)())?;
                 Ok(out.reply)
             }
-            Ok(out) => Ok(format!("[{}/{}] {}", out.provider, out.model, out.reply)),
+            Ok(out) => Ok(run.routing.provider_reply(&out.provider, &out.model, &out.reply)),
             Err(err) => Err(err.to_string()),
         }
     }

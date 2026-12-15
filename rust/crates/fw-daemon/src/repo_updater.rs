@@ -1245,6 +1245,7 @@ mod tests {
                 .create(
                     CreateScheduleRequest {
                         route: Default::default(),
+                        actions_mode: Default::default(),
                         backlog_repo: None,
                         core_id: None,
                         name: name.into(),
@@ -1447,6 +1448,7 @@ mod tests {
             .create(
                 CreateScheduleRequest {
                     route: Default::default(),
+                    actions_mode: Default::default(),
                     backlog_repo: None,
                     core_id: None,
                     name: "Morning pacing digest".into(),
@@ -1595,6 +1597,7 @@ mod tests {
             .create(
                 CreateScheduleRequest {
                     route: Default::default(),
+                    actions_mode: Default::default(),
                     backlog_repo: None,
                     core_id: None,
                     name: "Backup".into(),

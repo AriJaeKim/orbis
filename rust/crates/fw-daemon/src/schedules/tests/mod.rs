@@ -26,6 +26,7 @@ mod routing;
 fn sample_req(cadence: ScheduleCadence) -> CreateScheduleRequest {
     CreateScheduleRequest {
         route: Default::default(),
+        actions_mode: Default::default(),
         backlog_repo: None,
         core_id: None,
         name: "15-min FW tick".into(),

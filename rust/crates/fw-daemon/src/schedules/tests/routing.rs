@@ -237,3 +237,45 @@ fn hand_edited_invalid_routes_are_paused_on_load_and_refused_at_dispatch() {
 fn outcome_of_store(store: &ScheduleStore, id: &str) -> Option<String> {
     store.get(id).unwrap().unwrap().last_outcome
 }
+
+#[test]
+fn scheduled_actions_reach_sqlite_and_run_receipt() {
+    struct Reply;
+    impl ScheduleDispatcher for Reply {
+        fn dispatch(&self, _: &DueScheduleRun) -> Result<String, String> {
+            Ok("```orbis-actions\n{\"version\":1,\"actions\":[{\"kind\":\"backlog_todo\",\"title\":\"Inspect docs\"}]}\n```".into())
+        }
+    }
+    let dir = temp_test_dir("fw-sched-action");
+    fs::create_dir_all(&dir).unwrap();
+    let store = ScheduleStore::open(dir.join(SCHEDULES_FILE_NAME)).unwrap();
+    let mut req = routed("actions", RunRoute::WorkThread);
+    req.execution_mode = ExecutionMode::Console;
+    req.actions_mode = ActionsMode::Review;
+    req.backlog_repo = Some("Owner/Repo".into());
+    let id = store.create(req, 0).unwrap().id;
+    store
+        .update(
+            &id,
+            UpdateScheduleRequest {
+                actions_mode: Some(ActionsMode::Backlog),
+                ..Default::default()
+            },
+            1,
+        )
+        .unwrap();
+    let service = ScheduleService::new(store, Box::new(Reply));
+    assert_eq!(
+        service.tick(MIN_INTERVAL_SECS as i64 * 1000 + 1).succeeded,
+        1
+    );
+    assert!(
+        outcome_of(&service, &id)
+            .unwrap()
+            .ends_with("actions: +1 todo, +0 approval")
+    );
+    let db = rusqlite::Connection::open(dir.join("backlog.sqlite3")).unwrap();
+    let notes: String = db.query_row("SELECT notes FROM backlog_items JOIN backlog_events ON item_id=backlog_items.id
+         WHERE status='todo' AND repo='owner/repo' AND source=?1 AND event_kind='schedule_action_created'",[format!("schedule_action:{id}")],|r|r.get(0)).unwrap();
+    assert!(notes.starts_with("action-sha256:") && notes.contains("Scheduled occurrence "));
+}
