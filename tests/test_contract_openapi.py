@@ -10,7 +10,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 try:
-    from tools.feature_reality import DAEMON, ROUTE, rust
+    from tools.feature_reality import DAEMON, ROUTE, routing_source, rust
     from tools.generate_architecture_map import route_groups, webhook_formats
 finally:
     sys.path.pop(0)
@@ -281,7 +281,7 @@ class ContractTests(unittest.TestCase):
         self.assertNotIn("304", self.paths["/v1/threads"]["post"]["responses"])
 
     def test_operations_are_dispatched(self):
-        http = rust(DAEMON / "http.rs")
+        http = routing_source()
         constants = route_constants(DAEMON, http)
         actual = dispatched_operations(http, constants)
         actual.update(auth_operations(http, rust(DAEMON / "http/auth.rs"), constants))
@@ -294,7 +294,7 @@ class ContractTests(unittest.TestCase):
             self.assertEqual(self.schemes[name], {"type": "apiKey", "in": "cookie", "name": cookie})
 
     def test_auth_dispatch_requires_all_three_stages(self):
-        http = rust(DAEMON / "http.rs")
+        http = routing_source()
         auth = rust(DAEMON / "http/auth.rs")
         constants = {"crate::http::AUTH_LOGOUT": LOGOUT}
         self.assertEqual(auth_operations(http, auth, constants), {("POST", LOGOUT)})

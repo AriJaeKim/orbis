@@ -100,6 +100,7 @@ mod schedule_routes {
     }
 
     include!("schedule_busy_tests.rs");
+    include!("schedule_starter_tests.rs");
 
     #[test]
     fn schedule_compute_survives_storage_and_controls_console_delegate_and_direct() {

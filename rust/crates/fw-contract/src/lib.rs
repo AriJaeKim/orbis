@@ -81,6 +81,7 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("GET", "/v1/fleet/peers", Ui, "Read fleet peers", true),
     route("POST", "/v1/attachments", Ui, "Upload a prompt attachment", true),
     route("POST", "/v1/transcribe", Ui, "Transcribe prompt audio", true),
+    route("POST", "/v1/clarify", Ui, "Generate clarifying questions for a prompt", true),
     route("GET", "/v1/capabilities", Ui, "Discover daemon capabilities", true),
     route("POST", "/v1/cores/verify", Ui, "Verify a local core endpoint without executing it", true),
     route("GET", "/v1/rag/probe", Ui, "Probe indexed sources", true),

@@ -12,9 +12,9 @@
 
 use crate::{
     auto_policy::{
-        AutoDelegateMode, AutoPolicy, CATEGORY_GENERAL_CHAT, CATEGORY_HIGH_RISK_SENSITIVE,
-        CATEGORY_TESTING_VERIFICATION, ClassifyPromptResponse, PeerRole,
-        RiskLevel as PolicyRiskLevel, validate_peer_id,
+        AutoClassification, AutoDelegateMode, AutoPolicy, CATEGORY_GENERAL_CHAT,
+        CATEGORY_HIGH_RISK_SENSITIVE, CATEGORY_TESTING_VERIFICATION, ClassifyPromptResponse,
+        PeerRole, RiskLevel as PolicyRiskLevel, validate_peer_id,
     },
     model_drift::routing::{LiveSnapshot, effective_capability_score},
     provider_eval::{BASELINE_OUTCOME_SCORE, ProviderCapabilitiesFile},
@@ -508,6 +508,36 @@ impl Default for AutoRoutePolicy {
     }
 }
 
+fn provider_allowed(allowed: &[String], provider: &str) -> bool {
+    if is_local_provider(provider) {
+        allowed
+            .iter()
+            .any(|p| p == LOCAL_PROVIDER_GENERIC || p == provider)
+    } else if provider == COLAB_PROVIDER {
+        allowed.iter().any(|p| p == COLAB_PROVIDER)
+    } else {
+        allowed.iter().any(|p| {
+            p == "cloud"
+                || p == provider
+                || (provider == "antigravity" && p == "gemini")
+                || (provider == "gemini" && p == "antigravity")
+        })
+    }
+}
+
+fn intersect_providers(base: &[String], selected: &[String]) -> Vec<String> {
+    let mut common = Vec::new();
+    for provider in selected.iter().chain(base) {
+        if provider_allowed(base, provider)
+            && provider_allowed(selected, provider)
+            && !common.contains(provider)
+        {
+            common.push(provider.clone());
+        }
+    }
+    common
+}
+
 impl AutoRoutePolicy {
     /// Both web and ad hoc Auto Mode use the same policy and snapshot at request time.
     pub(crate) fn from_stores(
@@ -522,8 +552,8 @@ impl AutoRoutePolicy {
         };
         let policy = policy.unwrap_or_default();
         let profiles = eval_store.and_then(|s| s.load_profiles().ok());
-        let mut route =
-            Self::from_policy_and_prompt(&policy, prompt, touched_paths, profiles.as_ref());
+        let classified = policy.classify_for_auto(policy_store, prompt, touched_paths);
+        let mut route = Self::from_classification(&policy, classified, profiles.as_ref());
         if policy.auto_adjust_capabilities
             && let Some(store) = eval_store
         {
@@ -557,17 +587,38 @@ impl AutoRoutePolicy {
         touched_paths: &[String],
         capabilities: Option<&ProviderCapabilitiesFile>,
     ) -> Self {
-        let classification = policy.classify_prompt(prompt, touched_paths);
+        let classified = policy.classify_for_auto(None, prompt, touched_paths);
+        Self::from_classification(policy, classified, capabilities)
+    }
+
+    fn from_classification(
+        policy: &AutoPolicy,
+        classified: AutoClassification,
+        capabilities: Option<&ProviderCapabilitiesFile>,
+    ) -> Self {
+        let classification = classified.response;
         let is_high_risk = classification.risk_level == PolicyRiskLevel::High;
-        let allowed_providers = if is_high_risk {
-            vec!["cloud".to_owned()]
-        } else {
+        let providers = |id: &str| {
             policy
                 .categories
                 .iter()
-                .find(|c| c.id == classification.suggested_category)
-                .map(|c| c.allowed_providers.clone())
-                .unwrap_or_else(|| vec!["cloud".to_owned()])
+                .find(|c| c.id == id)
+                .map(|c| &c.allowed_providers)
+        };
+        let allowed_providers = match providers(&classification.suggested_category) {
+            Some(selected) if !is_high_risk => {
+                if let Some(original) = classified.original_category.as_deref()
+                    && original != classification.suggested_category
+                {
+                    // Intersect endpoints, including tier wildcards and provider aliases.
+                    providers(original)
+                        .map(|base| intersect_providers(base, selected))
+                        .unwrap_or_default()
+                } else {
+                    selected.clone()
+                }
+            }
+            _ => vec!["cloud".to_owned()],
         };
         let capability_scores = capabilities
             .map(|file| {
@@ -638,20 +689,7 @@ impl AutoRoutePolicy {
         if self.is_high_risk {
             return !is_local_provider(provider) && provider != COLAB_PROVIDER;
         }
-        if is_local_provider(provider) {
-            self.allowed_providers
-                .iter()
-                .any(|p| p == LOCAL_PROVIDER_GENERIC || p == provider)
-        } else if provider == COLAB_PROVIDER {
-            self.allowed_providers.iter().any(|p| p == COLAB_PROVIDER)
-        } else {
-            self.allowed_providers.iter().any(|p| {
-                p == "cloud"
-                    || p == provider
-                    || (provider == "antigravity" && p == "gemini")
-                    || (provider == "gemini" && p == "antigravity")
-            })
-        }
+        provider_allowed(&self.allowed_providers, provider)
     }
 
     /// Lookup evaluated `overall_score` for `(provider, model)` if recorded.
@@ -1012,6 +1050,16 @@ pub fn evaluate_auto_delegate(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn auto_category_predictions_cannot_expand_provider_access() {
+        let base = ["codex".into(), "local".into()];
+        let selected = ["cloud".into(), "qwen4".into(), "colab".into()];
+        assert_eq!(intersect_providers(&base, &selected), ["qwen4", "codex"]);
+        assert_eq!(intersect_providers(&selected, &base), ["codex", "qwen4"]);
+        assert!(intersect_providers(&base, &["claude".into()]).is_empty());
+        assert!(!intersect_providers(&["gemini".into()], &["antigravity".into()]).is_empty());
+    }
 
     struct MockProbe {
         healthy_urls: Vec<String>,

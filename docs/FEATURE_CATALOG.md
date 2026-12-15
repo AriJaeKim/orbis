@@ -15,7 +15,7 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | Settings groups | 52 |
 | Desktop views | 8 |
 | Desktop panels | 31 |
-| Test suites (files) | 349 |
+| Test suites (files) | 350 |
 
 Workspace · `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
 
@@ -128,6 +128,8 @@ Source · [auth_store](../rust/crates/fw-daemon/src/auth_store.rs), [tailscale](
 | Threads & output | `/api/thread`, `/api/thread-output`, `/v1/thread-output`, `/v1/threads`, `/v1/threads/` |
 | Wake delivery | `/v1/wake/delivery`, `/v1/wake/inbox`, `/v1/wake/poll`, `/v1/wake/status` |
 
+The [research pre-filter](../tools/research_dedup.py) rechecks `[WATCH]` duplicates on a changed tag (`--observed-tag` or `--observed-release`), an unusable date or seven elapsed days. The [Tier-0 starter](../examples/starter-config/schedules.example.json) is a paused daily Colab check on synthetic cases. See [setup and activation](../examples/starter-config/README.md) for `POST /v1/schedules` and the required native harness.
+
 Built-in harness adapters · `ClaudeCode`, `CodexCli`, `GeminiCli`, `Antigravity`, `Freehand`, `OpenCode`, `Pi`
 
 Starter packs · `music`, `math`, `science`, `racing`, `video_games`
@@ -188,7 +190,7 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 | Suite | Files | Discovery |
 | --- | --- | --- |
 | Python | 61 | `tests/test_*.py` |
-| Web & shell scripts | 69 | `tests/**/*.test.*` |
+| Web & shell scripts | 70 | `tests/**/*.test.*` |
 | Rust integration | 49 | `rust/crates/*/tests/*.rs` |
 | Desktop | 161 | `desktop/src/**/*.test.*` |
 | Mobile | 1 | `mobile/tests/*.test.*` |

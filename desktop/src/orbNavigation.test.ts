@@ -3,12 +3,15 @@ import { afterEach, beforeAll, expect, it, vi } from "vitest";
 
 let page: Document;
 let html: string;
+let bottomNav: string;
 const styles = new Map<string, string>();
 beforeAll(async () => {
   const moduleName = "node:fs";
   const fs = await import(/* @vite-ignore */ moduleName);
   html = fs.readFileSync("../web/index.html", "utf8");
   page = new DOMParser().parseFromString(html, "text/html");
+  const nav = page.querySelector('script[src="assets/collapsible_bottom_nav.js"]')!;
+  bottomNav = fs.readFileSync("../web/" + nav.getAttribute("src"), "utf8");
   for (const id of ["fwGeminiDesignSystem", "fwUnifiedDesignSystem"]) {
     const links = page.querySelectorAll(`link#${id}, link#${id}B`);
     expect(links).toHaveLength(2);
@@ -47,6 +50,7 @@ function setupNavigation(inChats = true, width = 390) {
   const script = [
     "const state = {}, closeTransientMenus = () => {}, closeSettings = () => {};",
     "const renderCustomizeModal = () => {}, renderCoreConnect = () => {}, renderCompanionWidget = () => {};",
+    between("function fwAfterPaint(", "function fwOnReconnect("),
     between("let activeDrawer;", "// Native accordion groups"),
     between("let settingsSwipeCloseTimer", "let orbitSettingsHighlightTimer"),
     between('$("openSettingsBtn").addEventListener', "window.fwOpenSettings"),
@@ -57,7 +61,7 @@ function setupNavigation(inChats = true, width = 390) {
     between("function resetToNewChat()", "if (clearBtn) clearBtn.addEventListener"),
     between("(function initMobileChromeAndSwipeThreads()", "// 2. Top-right Settings") + "})();",
     page.getElementById("fwPass4PhonePolishScript")!.textContent,
-    between("(function initCollapsibleBottomNav()", "</script>"),
+    bottomNav,
     "return window.__fwOpenLeftDrawer;",
   ].join("\n");
   const openDrawer = new Function("document", "window", "$", "switchTab", script)(doc, frame.contentWindow, byId, switchTab);

@@ -64,9 +64,18 @@ def production(path):
     return re.split(r"(?m)^(?:pub\(crate\) )?mod tests\s*\{", read(path), maxsplit=1)[0]
 
 
+def routing_source(daemon):
+    source = daemon("http")
+    for module in ("resource_lookup", "method_policy", "route_pipeline"):
+        if f"mod {module};" in source:
+            source += "\n" + daemon("http/" + module)
+    return source
+
+
 def route_groups():
     src = CRATES / "fw-daemon/src"
-    dispatch = "\n".join(production(src / n) for n in ("http.rs", "web_host_routes.rs"))
+    dispatch = routing_source(lambda name: production(src / f"{name}.rs"))
+    dispatch += "\n" + production(src / "web_host_routes.rs")
     dispatch = re.sub(r"(?m)^\s*//.*$", "", dispatch)
     names = set(re.findall(r"\b[A-Z][A-Z_0-9]+\b", dispatch))
     paths = set(re.findall(ROUTE_LITERAL, dispatch))

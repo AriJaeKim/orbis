@@ -2531,6 +2531,22 @@
         "x-audience": "Ui"
       }
     },
+    "/v1/clarify": {
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Generate clarifying questions for a prompt",
+        "x-audience": "Ui"
+      }
+    },
     "/v1/coach/lessons": {
       "get": {
         "responses": {

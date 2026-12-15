@@ -2,7 +2,13 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const path = require("node:path");
-const html = require("node:fs").readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
+const { readFileSync } = require("node:fs");
+const web = path.join(__dirname, "../web");
+const html = readFileSync(path.join(web, "index.html"), "utf8");
+const styles = /<style\b[^>]*>([\s\S]*?)<\/style>|<link\b[^>]*rel="stylesheet"[^>]*href="(assets\/styles\/[^"]+)"[^>]*>/g;
+const css = [...html.matchAll(styles)]
+  .map(([, inline, href]) => href ? readFileSync(path.join(web, href), "utf8") : inline)
+  .join("\n");
 
 function section(start, end) {
   const from = html.indexOf(start);
@@ -15,7 +21,6 @@ function section(start, end) {
 function hidingSelectors() {
   const out = [];
   const re = /([^{}]+)\{([^{}]*)\}/g;
-  const css = [...html.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/g)].map(m => m[1]).join("\n");
   let m;
   while ((m = re.exec(css))) {
     if (!/display:\s*none\s*!important/.test(m[2])) continue;
@@ -28,7 +33,6 @@ function hiddenIn(mode, token) {
 }
 function shownIn(mode, token) {
   // A later rule that force-shows the element in this mode would defeat the hide rule.
-  const css = [...html.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/g)].map(m => m[1]).join("\n");
   const re = /([^{}]+)\{([^{}]*)\}/g;
   let m;
   while ((m = re.exec(css))) {

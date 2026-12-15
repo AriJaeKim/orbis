@@ -13,6 +13,7 @@ export const V1_ROUTES = Object.freeze({
   putBacklogBookmarks: "/v1/backlog/bookmarks",
   getBacklogStatusSummary: "/v1/backlog/status-summary",
   getCapabilities: "/v1/capabilities",
+  postClarify: "/v1/clarify",
   getCoachLessons: "/v1/coach/lessons",
   postCoachTick: "/v1/coach/tick",
   getColabPacing: "/v1/colab/pacing",

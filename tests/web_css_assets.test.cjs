@@ -50,3 +50,23 @@ test("BL-0015 wave 3 stylesheets (ui-polish-pass2 deferred: its removal makes th
     assert.ok(body.trim().length > 0, `${file} must be non-empty`);
   }
 });
+
+test("Wave 4 keeps the original IDs, synchronous scripts and embedded dashboard assets", () => {
+  const assets = [
+    ["fwToolsMicAttach20261210Script", "tools_mic_attach.js"],
+    ["fwEightItemPolish20261210Script", "eight_item_polish.js"],
+    ["", "collapsible_bottom_nav.js"],
+    ["fwClarifyFlowScript", "clarify_flow.js"],
+    ["fwPass4PhonePolishCss", "styles/pass4-phone-polish.css"],
+  ];
+  for (const [id, file] of assets) {
+    const attr = id ? ` id="${id}"` : "";
+    const tag = file.endsWith(".css")
+      ? `<link${attr} rel="stylesheet" href="assets/${file}">`
+      : `<script${attr} src="assets/${file}"></script>`;
+    assert.equal(html.split(tag).length, 2, tag);
+    assert.ok(embeddedAssetsRs.includes(`"${file}"`), file);
+    const body = readFileSync(join(ROOT, "web", "assets", file), "utf8");
+    assert.ok(body.trim() && body.trimEnd().split(/\r?\n/).length <= 400, file);
+  }
+});
