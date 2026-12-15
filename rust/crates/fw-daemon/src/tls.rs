@@ -149,6 +149,7 @@ impl Listener {
             socket,
             tls: Some(Arc::new(Mutex::new(tls))),
             group,
+            response_headers: Vec::new(),
         })
     }
 }
@@ -160,6 +161,8 @@ pub struct HttpStream {
     socket: TcpStream,
     tls: Option<Arc<Mutex<Session>>>,
     pub(crate) group: &'static str,
+    /// Headers the request path adds to every response written on this connection.
+    pub(crate) response_headers: Vec<(&'static str, String)>,
 }
 impl From<TcpStream> for HttpStream {
     fn from(socket: TcpStream) -> Self {
@@ -167,6 +170,7 @@ impl From<TcpStream> for HttpStream {
             socket,
             tls: None,
             group: "unknown",
+            response_headers: Vec::new(),
         }
     }
 }
@@ -176,6 +180,7 @@ impl HttpStream {
             socket: self.socket.try_clone()?,
             tls: self.tls.clone(),
             group: self.group,
+            response_headers: self.response_headers.clone(),
         })
     }
     pub(crate) fn peek(&mut self, out: &mut [u8]) -> io::Result<usize> {

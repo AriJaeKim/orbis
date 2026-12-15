@@ -36,6 +36,10 @@ class ReleaseAtomicTests(unittest.TestCase):
             (self.package / binary).write_bytes(binary.encode() + release.UU.FRAME_START + identity + release.UU.FRAME_END)
         for doc in release.RELEASE_DOCS:
             (self.package / doc).write_bytes((ROOT / doc).read_bytes())
+        docs = self.package / "docs"
+        docs.mkdir()
+        (docs / "api_sunset.json").write_text('{"schema": 1, "routes": []}\n', encoding="utf-8")
+        (docs / "feature_wiring_debt.json").write_text("{}\n", encoding="utf-8")
         package_paths = patch.multiple(
             release,
             PKG=str(self.package),

@@ -21,6 +21,7 @@
 //! on a worker thread so the poll loop remains responsive.
 #![forbid(unsafe_code)]
 
+mod api_sunset;
 mod auth;
 mod authority;
 mod dispatch_pool;
@@ -5484,6 +5485,7 @@ fn route_full(
         Err(r) => r,
     };
     encode_api_json(&head, &mut response);
+    api_sunset::annotate(&mut response, head.path);
     // HEAD never carries a body, errors included; Content-Length still describes GET.
     if head.method == "HEAD" {
         response.body.clear();
@@ -6956,6 +6958,7 @@ impl LoopbackServer {
         let mut parsed = parse_head(&raw);
         if let Ok(head) = &mut parsed {
             head.secure_cookie |= secure;
+            stream.response_headers = api_sunset::headers_for(head.path);
         }
         if let Ok(head) = &parsed && auth::is_route(head.path) {
             let length = match auth::preflight(head) {
@@ -7664,7 +7667,7 @@ impl LoopbackServer {
 /// could hide the response from clients that sent a body with the headers.
 fn reject_from_head(stream: &mut crate::tls::HttpStream, response: &Response) {
     if stream.set_write_timeout(Some(IO_DEADLINE)).is_err()
-        || stream.write_all(&response.to_bytes()).is_err()
+        || stream.write_all(&api_sunset::wire_bytes(response, &stream.response_headers)).is_err()
     {
         return;
     }
@@ -7700,7 +7703,7 @@ fn write_response(stream: &mut crate::tls::HttpStream, response: Response) {
         .set_write_timeout(Some(RESPONSE_WRITE_DEADLINE))
         .is_ok()
     {
-        let _ = stream.write_all(&response.to_bytes());
+        let _ = stream.write_all(&api_sunset::wire_bytes(&response, &stream.response_headers));
         let _ = stream.flush();
     }
     let _ = stream.shutdown(Shutdown::Write);
