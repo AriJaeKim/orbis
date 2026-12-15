@@ -574,6 +574,17 @@ where
             // evidence from a failed poll or from the previous on-disk status.
             status_observed_at = (valid && status["error"].is_null()).then_some(observed_at);
             let poll_duration = started.elapsed();
+            if let Some(snapshot) = status.as_object_mut() {
+                snapshot.remove("cache_warming");
+                if !options.shared_state && status_observed_at.is_some()
+                    && let Some(web) = &refill_web
+                    && let Some(advice) = web.cache_monitor.tick(Instant::now(), || {
+                        web.task_routing_toggles.as_ref()?.load().ok()
+                    })
+                {
+                    snapshot.insert("cache_warming".into(), advice);
+                }
+            }
             status["pid"] = json!(std::process::id());
             status["start_time_s"] = json!(start_time_s);
             status["interval_s"] = json!(interval.as_secs_f64());

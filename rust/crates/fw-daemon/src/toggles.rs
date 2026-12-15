@@ -40,7 +40,7 @@ pub use approval::{
 pub use providers::{
     ProviderPacingPatch, ProviderPacingSettings, ProviderTogglePatch, ProviderToggleSettings,
 };
-pub(crate) use routes::respond_toggles;
+pub(crate) use routes::{pace_models, respond_toggles};
 pub use sharing::{
     FleetCapability, FleetSharingConfig, FleetSharingPatch, PeerSharingOverrides,
     PeerSharingOverridesPatch,

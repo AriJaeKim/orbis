@@ -483,6 +483,7 @@ pub struct AutoRoutePolicy {
     pub(crate) drift: BTreeMap<(String, String), LiveSnapshot>,
     pub(crate) calibration: crate::calibration::Rankings,
     pub(crate) task_routing_applied: bool,
+    pub(crate) managed: Option<fw_core::managed_policy::ManagedPolicy>,
 }
 
 impl Default for AutoRoutePolicy {
@@ -502,6 +503,7 @@ impl Default for AutoRoutePolicy {
             drift: BTreeMap::new(),
             calibration: Default::default(),
             task_routing_applied: false,
+            managed: None,
         }
     }
 }
@@ -587,6 +589,7 @@ impl AutoRoutePolicy {
             drift: BTreeMap::new(),
             calibration: Default::default(),
             task_routing_applied: false,
+            managed: None,
         }
     }
 
@@ -604,6 +607,7 @@ impl AutoRoutePolicy {
             drift: BTreeMap::new(),
             calibration: Default::default(),
             task_routing_applied: false,
+            managed: None,
         }
     }
 
@@ -628,6 +632,9 @@ impl AutoRoutePolicy {
     /// Returns `true` when a specific loopback/cloud provider ID is permitted by this policy.
     #[must_use]
     pub fn allows_endpoint(&self, provider: &str) -> bool {
+        if !crate::managed::allows(self.managed.as_ref(), provider) {
+            return false;
+        }
         if self.is_high_risk {
             return !is_local_provider(provider) && provider != COLAB_PROVIDER;
         }

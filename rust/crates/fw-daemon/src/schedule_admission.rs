@@ -6,7 +6,8 @@ use crate::host::{MemoryPressure, MemorySnapshot};
 use fw_core::policy_eval::compute::{ComputeContext, LOCAL_RAM_CEILING_PCT};
 
 pub(crate) fn available(status: &Value, providers: &Value, name: &str, orchestrator: bool) -> bool {
-    (orchestrator || !endpoint_is_held(status, providers, None, name))
+    crate::managed::check(name).is_ok()
+        && (orchestrator || !endpoint_is_held(status, providers, None, name))
         && provider_name_aliases(name)
             .iter()
             .copied()

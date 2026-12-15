@@ -105,7 +105,7 @@ use crate::{
         DEVICE_ACTION_SUFFIX, DEVICE_SCREENSHOT_SUFFIX, DEVICES_ITEM_PREFIX, DEVICES_PATH,
         MAX_CONCURRENT_DEVICE_OPS, MAX_DEVICE_BODY_BYTES,
     },
-    dispatch_eval::{DispatchEvalRequest, MAX_DISPATCH_EVAL_BODY_BYTES, evaluate_at},
+    dispatch_eval::{DispatchEvalRequest, MAX_DISPATCH_EVAL_BODY_BYTES},
     dispatch_ledger::{
         DISPATCH_LEDGER_ALLOW, DISPATCH_LEDGER_PATH, DispatchLedgerStore,
         MAX_DISPATCH_LEDGER_BODY_BYTES, respond_dispatch_ledger,
@@ -1573,6 +1573,7 @@ fn map_service_error(err: ServiceError) -> Response {
         ServiceError::NotFound(_) => error(404, "not_found"),
         ServiceError::Conflict(_) => error(409, "conflict"),
         ServiceError::RunnerUnconfigured => error(501, "runner_unconfigured"),
+        ServiceError::ManagedProviderDenied => error(403, crate::managed::DENIED),
         ServiceError::RuntimeModeCeiling => error(403, "runtime_mode_ceiling_exceeded"),
         ServiceError::Runner(crate::runner::RunnerError::AtCapacity { .. }) => {
             error(503, "runner_at_capacity")
@@ -1966,6 +1967,9 @@ fn respond_preflighted(
             &Value::Null,
             Some(&state),
         );
+        if matches!(res, Resource::Pacing | Resource::DashboardSnapshot) {
+            crate::dispatch_eval::usage::overlay(&mut pacing_status, snap.providers, &state, now);
+        }
         pacing_snapshot = Snapshot {
             status: &pacing_status,
             providers: snap.providers,

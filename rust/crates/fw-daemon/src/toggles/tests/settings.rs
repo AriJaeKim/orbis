@@ -164,3 +164,51 @@ fn mcp_manager_wave_maximize_usage_round_trips_through_toggles() {
     );
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn maximize_usage_pacing_routes_compute_glide_and_preserve_unknown() {
+    let root = temp_root("maximize-routes");
+    let store = ToggleStore::new(&root);
+    let now = at_now();
+    let obs = now.timestamp();
+    let mut status = json!({"meters":{"codex":{"ok":true,"as_of":obs,
+        "primary":{"pct":20,"window_min":300,"resets_at_epoch":obs+3600},
+        "secondary":{"pct":25,"window_min":10080,"resets_at_epoch":obs+302400}
+    }}});
+    let read = |path: &str, status: &Value| {
+        let providers = json!({});
+        let snap = Snapshot {
+            status,
+            providers: &providers,
+        };
+        let request = req_bytes("GET", path, &auth_hdr(), b"");
+        let response = route_with_toggles(&request, &snap, Some(&store), Some(&bearer()), now);
+        assert_eq!(response.status, 200);
+        parsed_body(&response)["pacing"].clone()
+    };
+    assert!(read("/v1/pacing", &status).get("maximize_usage").is_none());
+    let patch = serde_json::from_value(json!({
+        "maximize_usage":{"enabled":true,"modules":{
+            "kickoff":false,"glidePath":true,"endBurn":false,"cacheBatch":false,"spillover":false}},
+        "burn_mode":{"codex":true},"burn_mode_models":{"gpt-6.2-sol":false}
+    }))
+    .unwrap();
+    store.apply_patch(&patch, now.timestamp_millis()).unwrap();
+    for path in ["/v1/pacing", "/v1/dashboard/snapshot"] {
+        let view = read(path, &status);
+        let plan = &view["maximize_usage"]["codex"];
+        assert_eq!(
+            plan["levers"][1]["action"]["weekly_glide_path"]["gap_pct"], -25.0,
+            "{plan}"
+        );
+        let rows = view["pace_models"].as_array().unwrap();
+        let burn = |id: &str| rows.iter().find(|r| r["model"] == id).unwrap()["burn_mode"].clone();
+        assert_eq!(burn("gpt-6.2-sol"), false);
+        assert_eq!(burn("gpt-6-luna"), true);
+    }
+    status["meters"]["codex"]["stale"] = json!(true);
+    assert_eq!(
+        read("/v1/pacing", &status)["maximize_usage"]["codex"]["status"],
+        "unknown"
+    );
+}

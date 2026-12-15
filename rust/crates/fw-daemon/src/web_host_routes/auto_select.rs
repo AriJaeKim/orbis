@@ -157,6 +157,7 @@ pub(crate) fn select_cloud_candidate(
     if exclude_bonsai {
         disable_provider_in_map(&mut base_providers, "bonsai");
     }
+    let tier = crate::dispatch_eval::select_tier(TaskKind::Implementation, risk_level, ScopeSize::Medium);
     let burn_candidates: Vec<ProviderKind> = [
         ProviderKind::Claude,
         ProviderKind::Codex,
@@ -165,7 +166,15 @@ pub(crate) fn select_cloud_candidate(
     ]
     .into_iter()
     .filter(|&kind| !(exclude_bonsai && kind == ProviderKind::Bonsai))
-    .filter(|&kind| provider_is_burn_mode(status, &base_providers, toggles, kind))
+    .filter(|&kind| {
+        if let Some(state) = toggles
+            && let Some((model, _)) = crate::dispatch_eval::model_for(kind, tier)
+            && state.burn_mode_models.keys().any(|id| id.eq_ignore_ascii_case(model))
+        {
+            return state.is_model_burn_enabled(kind.as_str(), model);
+        }
+        provider_is_burn_mode(status, &base_providers, toggles, kind)
+    })
     .collect();
     if !burn_candidates.is_empty() {
         let mut burn_only = base_providers.clone();

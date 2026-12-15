@@ -173,6 +173,11 @@ pub(super) fn sanitized_status(snap: &Snapshot) -> Value {
 
 pub(super) fn derived_pacing(snap: &Snapshot, now: DateTime<Utc>) -> Value {
     let mut view = pacing_view(snap.status);
+    for key in ["maximize_usage", "pace_models", "cache_warming"] {
+        if let Some(value) = snap.status.get(key) {
+            view[key] = value.clone();
+        }
+    }
     view["pre_reset_burn"] =
         crate::dispatch_eval::pre_reset_burn_status(snap.status, snap.providers, now);
     sanitize(&view)

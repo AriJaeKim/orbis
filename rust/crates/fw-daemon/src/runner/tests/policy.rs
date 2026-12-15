@@ -57,6 +57,21 @@ fn live_delegate_dispatch_checks_managed_and_parent_modes_before_starting() {
     let (_, planned) = svc.create_delegate(request, now).unwrap();
     assert_eq!(planned.env["FW_PERMISSION_MODE"], "read_only");
 
+    fs::write(
+        &svc.managed_policy_path,
+        r#"{"schema_version":1,"organization":"Org","limits":{"allowed_providers":["colab"]}}"#,
+    )
+    .unwrap();
+    let request = delegate_request("denied-provider", parent);
+    assert!(matches!(
+        svc.create_delegate(request, now),
+        Err(ServiceError::ManagedProviderDenied)
+    ));
+    assert!(matches!(
+        svc.get_delegate("denied-provider"),
+        Err(ServiceError::NotFound(_))
+    ));
+
     fs::write(&svc.managed_policy_path, "{bad policy").unwrap();
     let request = delegate_request("child-malformed-policy", parent);
     assert!(matches!(

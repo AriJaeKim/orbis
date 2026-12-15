@@ -373,7 +373,13 @@ impl HarnessPromptExecutor {
         });
         let mut last_err: Option<PromptError> = None;
         let mut busy_err: Option<PromptError> = None;
+        let managed = fw_core::managed_policy::read_system_managed_policy()
+            .map_err(|_| PromptError::Unavailable(crate::managed::UNAVAILABLE.into()))?;
         for endpoint in candidates {
+            if !crate::managed::allows(managed.as_ref(), &endpoint.provider) {
+                last_err = Some(PromptError::Unavailable(crate::managed::DENIED.into()));
+                continue;
+            }
             if !is_strict_ipv4_loopback_http_url(&endpoint.base_url) {
                 last_err = Some(PromptError::Unavailable(
                     "loopback endpoint must use http://127.0.0.1:<port>".into(),

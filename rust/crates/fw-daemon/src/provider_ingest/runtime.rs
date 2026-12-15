@@ -129,24 +129,34 @@ impl ModelProbeRunner for CatalogProbe {
     }
 }
 
-impl PromptExecutor for CustomProviderRecord {
+pub(crate) struct CustomPrompt<'a> {
+    pub record: CustomProviderRecord,
+    pub quote: Option<crate::cache_advice::Quote>,
+    pub monitor: Option<&'a crate::cache_advice::Monitor>,
+}
+
+impl PromptExecutor for CustomPrompt<'_> {
     fn execute(&self, r: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
         let failed = || PromptError::Unavailable("custom_provider_failed".into());
         let model = r
             .model
             .as_ref()
-            .or(self.default_model.as_ref())
+            .or(self.record.default_model.as_ref())
             .ok_or_else(failed)?;
-        if r.provider != self.id || !r.attachments.is_empty() || validate_model_id(model).is_err() {
+        if r.provider != self.record.id
+            || !r.attachments.is_empty()
+            || validate_model_id(model).is_err()
+        {
             return Err(failed());
         }
         let mut messages: Vec<Value> = r.history.iter().map(|m| json!(m)).collect();
         messages.push(json!({"role":"user","content":r.prompt}));
         let body = json!({"model":model,"messages":messages,"max_tokens":2048,"stream":false});
+        let started = std::time::Instant::now();
         let resp = send(
-            self.kind,
-            &self.base_url,
-            self.api_key_env.as_deref(),
+            self.record.kind,
+            &self.record.base_url,
+            self.record.api_key_env.as_deref(),
             Some(body),
             Duration::from_secs(30),
         )
@@ -158,10 +168,17 @@ impl PromptExecutor for CustomProviderRecord {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .ok_or_else(failed)?;
+        if let (Some(monitor), Some(quote)) = (self.monitor, self.quote.as_ref())
+            && self.record.kind == CustomProviderKind::OpenaiCompatible
+            && self.record.id == quote.provider
+            && model == &quote.model
+        {
+            monitor.observe(started, quote, &v);
+        }
         Ok(PromptExecutionOutput {
             reply: reply.into(),
             model: model.clone(),
-            provider: self.id.clone(),
+            provider: self.record.id.clone(),
             latency_ms: None,
         })
     }
