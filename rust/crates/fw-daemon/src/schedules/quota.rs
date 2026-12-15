@@ -45,6 +45,36 @@ pub struct ScheduleQuotaWindows {
 }
 
 impl ScheduleQuotaWindows {
+    pub(super) fn schedule_reset_ms(&self, record: &ScheduleRecord) -> Option<i64> {
+        if record.core_id.is_none() {
+            if let Some(context) = record.compute
+                && record.category != ScheduleCategory::ModelCalibration
+                && record
+                    .provider
+                    .as_deref()
+                    .is_none_or(|p| p.eq_ignore_ascii_case("auto"))
+            {
+                // A capped cloud cannot defer a text-only local opportunity or a
+                // replan. Hard work, however, must wait specifically for Codex.
+                if context.permits_loopback()
+                    || context.stall_count >= fw_core::policy_eval::compute::REPLAN_STALL_COUNT
+                {
+                    return None;
+                }
+                let provider = if context.trigger().is_some() {
+                    "codex"
+                } else {
+                    LOOP_PROVIDER_AUTO
+                };
+                return self.reset_by_provider_ms.get(provider).copied();
+            }
+            if record.execution_mode == ExecutionMode::Console {
+                return None;
+            }
+        }
+        self.reset_at_ms(record.provider.as_deref())
+    }
+
     pub(super) fn reset_at_ms(&self, provider: Option<&str>) -> Option<i64> {
         let provider = provider
             .map(str::trim)

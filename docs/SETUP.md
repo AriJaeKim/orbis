@@ -58,6 +58,32 @@ This grants dev write access to the primary's data. Changes persist after dev ex
 
 The secondary uses `daemon.staging.lock`, `daemon.staging.log` and its own bearer in `local-api.staging.json`. Its default port is 39280 even if the shared config sets a production port. Use `--config <file>` to select a daemon startup config. Relative paths inside it resolve from the skill directory. For shared staging, `--web-index` takes precedence over `FW_WEB_INDEX_HTML`, then the configured index and normal bundle discovery. Omit `--shared-state` and use the default staging directory for isolated testing.
 
+## Schedule compute routing
+
+For an automatic schedule, include `"provider":"auto"` and a `compute` object in
+`POST /v1/schedules`. For example, a self-contained summary can use this request.
+
+```json
+{
+  "name": "Audit snapshot",
+  "provider": "auto",
+  "execution_mode": "direct",
+  "cadence": {"kind": "interval", "interval_secs": 3600},
+  "prompt": "Summarize the supplied snapshot. Jobs completed 12, pending 3.",
+  "compute": {"phase": "observe", "stall_count": 0}
+}
+```
+
+- Use `observe`, `dedup` or `audit` only for text that needs no tools. The scheduler tries healthy local Qwen4 below 85% RAM with a free slot, then active Colab within budget, then a quota-eligible cloud CLI.
+- Use `triage` (the default phase) for tool work. It starts on a midweight cloud model.
+- Use `build`, `high_risk: true`, `conflict: true` (also `merge_conflict`), or `blind_review: true` for high-effort Astra. One stall selects low-effort Astra for diagnosis. Missing or held Codex quota blocks escalation. Two or more stalls return `replan_required` before dispatch.
+
+The loop controller supplies the current signals. They persist across ticks.
+Replace the entire object with `PATCH /v1/schedules/{id}` when the phase or stall
+count changes. Clear it with `{"compute":null}` to restore ordinary scheduling.
+The compute policy takes precedence over a shared default provider for auto runs.
+Explicit providers, calibration and core schedules keep their existing routing.
+
 ## File visibility
 
 Open **Settings > General > File Visibility & Access**. Save changes before using Test Path. The tester reports the saved mode and the matching rule or reason. It does not open the file.

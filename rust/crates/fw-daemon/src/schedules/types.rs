@@ -1,6 +1,7 @@
 //! Schedule requests, records, compact projections and execution modes.
 
 use super::*;
+use fw_core::policy_eval::compute::ComputeContext;
 use std::io;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,6 +63,8 @@ pub enum ScheduleCategory {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateScheduleRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute: Option<ComputeContext>,
     #[serde(default)]
     pub execution_mode: ExecutionMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -95,6 +98,9 @@ pub struct CreateScheduleRequest {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateScheduleRequest {
+    /// Replace the complete context, or clear it with JSON null.
+    #[serde(default, deserialize_with = "schedule_output::present", skip_serializing_if = "Option::is_none")]
+    pub compute: Option<Option<ComputeContext>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(
@@ -134,6 +140,8 @@ pub struct UpdateScheduleRequest {
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ScheduleRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute: Option<ComputeContext>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub legacy_target: bool,
     #[serde(default)]
@@ -178,6 +186,8 @@ pub struct ScheduleRecord {
 /// exposes `prompt_len` (UTF-8 byte length) plus a bounded single-line `prompt_preview`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct CompactScheduleRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute: Option<ComputeContext>,
     #[serde(default)]
     pub execution_mode: ExecutionMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -290,6 +300,7 @@ impl ScheduleRecord {
             target_thread_id: self.target_thread_id.clone(),
             provider: self.provider.clone(),
             model: self.model.clone(),
+            compute: self.compute,
             reasoning_effort: self.reasoning_effort.clone(),
             max_iterations: self.max_iterations,
             timezone: self.timezone.clone(),
@@ -305,6 +316,8 @@ impl ScheduleRecord {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DueScheduleRun {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute: Option<ComputeContext>,
     #[serde(skip)]
     pub legacy_target: bool,
     #[serde(default)]

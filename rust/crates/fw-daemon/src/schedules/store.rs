@@ -237,6 +237,7 @@ impl ScheduleStore {
             }
             let id = generate_schedule_id(staged)?;
             let record = ScheduleRecord {
+                compute: req.compute,
                 core_id: req.core_id,
                 id: id.clone(),
                 name,
@@ -340,6 +341,7 @@ impl ScheduleStore {
         now_ms: i64,
     ) -> Result<ScheduleRecord, ScheduleError> {
         let UpdateScheduleRequest {
+            compute,
             execution_mode,
             target_thread_id,
             model,
@@ -358,7 +360,8 @@ impl ScheduleStore {
             .map(|raw| validate_optional_id(Some(raw), "model"))
             .transpose()?;
         let target = target_thread_id.map(schedule_output::target).transpose()?;
-        if core_id.is_none()
+        if compute.is_none()
+            && core_id.is_none()
             && execution_mode.is_none()
             && target.is_none()
             && model.is_none()
@@ -433,6 +436,9 @@ impl ScheduleStore {
             }
             if let Some(timezone) = timezone {
                 record.timezone = timezone;
+            }
+            if let Some(compute) = compute {
+                record.compute = compute;
             }
             if let Some(provider) = provider {
                 record.provider = provider;

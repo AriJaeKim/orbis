@@ -3912,6 +3912,9 @@ fn legacy_thread_id_query(query: Option<&str>) -> Result<String, &'static str> {
 struct BalanceContext<'a> {
     // Trusted scheduler metadata only. HTTP input cannot opt out of admission.
     inherited_auto: bool,
+    prepared_project: Option<Option<&'a str>>,
+    schedule_loopback: Option<crate::web_host_routes::HarnessPromptExecutor>,
+    schedule_effort: Option<crate::dispatch_eval::EffortLevel>,
     is_orchestrator: bool,
     balancer: Option<&'a crate::workload_balancer::WorkloadBalancer>,
     live: Option<&'a crate::live_routes::LiveServices>,
@@ -16288,6 +16291,7 @@ mod tests {
                     execution_mode: crate::schedules::ExecutionMode::Direct, target_thread_id: None,
                     provider: None,
                     model: None,
+                    compute: None,
                     reasoning_effort: None,
                     max_iterations: None,
                     status: None,

@@ -17,6 +17,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod compute;
+
 /// Schema version for config and every [`DecisionTrace`].
 pub const POLICY_EVAL_SCHEMA_VERSION: u32 = 1;
 /// Highest valid host percentage or threshold. Quota usage may exceed it.
