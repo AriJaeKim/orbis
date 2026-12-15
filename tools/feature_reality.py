@@ -1,6 +1,9 @@
 """Static wiring evidence for the feature catalog. No host state or network access."""
 from collections import Counter
+import hashlib
 import json
+import os
+import subprocess
 from pathlib import Path
 import re
 
@@ -409,10 +412,48 @@ def wiring_debt(matrix):
     return debt
 
 
+def check_base_debt(baseline):
+    """Use the PR base commit in CI and the local fork point otherwise."""
+    base = os.environ.get("WIRING_BASE_SHA")
+    branch = os.environ.get("GITHUB_BASE_REF") or "dev"
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=ROOT, encoding="utf-8").strip()
+
+    if not base:
+        ref = f"refs/remotes/origin/{branch}"
+        if not os.environ.get("GITHUB_BASE_REF") and (
+            not (ROOT / ".git").exists() or
+            subprocess.run(["git", "show-ref", "--verify", "--quiet", ref], cwd=ROOT).returncode == 1
+        ):
+            return
+        base = git("merge-base", "HEAD", ref)
+
+    path = DEBT_BASELINE.relative_to(ROOT).as_posix()
+    if not git("ls-tree", base, "--", path):
+        # First rollout only. Pin the inventory generated from dev at 893caf16.
+        digest = hashlib.sha256(json.dumps(baseline, sort_keys=True).encode()).hexdigest()
+        if digest != "c7448c5441f591fed4f0725f4288e3f2a25816ddc39508ff59dcd4ee7360080e":
+            raise ValueError("Missing base wiring debt file and unexpected initial inventory")
+        return
+    previous = json.loads(git("show", f"{base}:{path}"))
+    check_shrink_only(baseline, previous)
+
+
+def check_shrink_only(baseline, previous):
+    for surface, groups in baseline.items():
+        for status, names in groups.items():
+            added = set(names) - set(previous.get(surface, {}).get(status, []))
+            if added:
+                raise ValueError(f"Remove additions to docs/feature_wiring_debt.json: "
+                                 f"{surface} / {status} / {sorted(added)}")
+
+
 def check_wiring(matrix, baseline):
-    """Allow removals, but never trade a cleared item for another gap."""
+    """Require the exact current inventory, including removals."""
     errors = []
-    for surface, groups in wiring_debt(matrix).items():
+    current = wiring_debt(matrix)
+    for surface, groups in current.items():
         for status, names in groups.items():
             allowed = baseline.get(surface, {}).get(status, [])
             if not isinstance(allowed, list) or not all(isinstance(n, str) for n in allowed):
@@ -422,6 +463,13 @@ def check_wiring(matrix, baseline):
     if errors:
         raise ValueError("New wiring debt. Wire these entries end to end or remove them:\n"
                          + "\n".join(errors))
+    if current != baseline:
+        cleared = [f"{surface} / {name} ({status})"
+                   for surface, groups in baseline.items()
+                   for status, names in groups.items()
+                   for name in sorted(set(names) - set(current.get(surface, {}).get(status, [])))]
+        raise ValueError("Remove cleared entries from docs/feature_wiring_debt.json "
+                         "and keep lists sorted and unique:\n" + "\n".join(cleared))
 
 
 def scorecard(matrix, gaps, signals):

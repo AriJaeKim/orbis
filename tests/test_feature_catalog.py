@@ -37,13 +37,16 @@ class FeatureCatalogTests(unittest.TestCase):
                                         atlas.cli_commands(), tabs, settings, views, panels)
         baseline = json.loads(reality.DEBT_BASELINE.read_text(encoding="utf-8"))
         reality.check_wiring(matrix, baseline)
-        current = reality.wiring_debt(matrix)
-        for surface, groups in baseline.items():
-            for status, names in groups.items():
-                cleared = set(names) - set(current.get(surface, {}).get(status, []))
-                if cleared:
-                    print(f"Remove cleared entries from {reality.DEBT_BASELINE.name}: "
-                          f"{surface} / {status} / {sorted(cleared)}")
+        reality.check_base_debt(baseline)
+
+    def test_cannot_self_grant_wiring_debt(self):
+        previous = reality.wiring_debt({"CLI commands": {}})
+        matrix = {"CLI commands": {"sync": reality.BUILT}}
+        candidate = reality.wiring_debt(matrix)
+        reality.check_wiring(matrix, candidate)
+        with self.assertRaisesRegex(ValueError, "Remove additions.*sync"):
+            reality.check_shrink_only(candidate, previous)
+        reality.check_shrink_only(previous, candidate)
 
     def test_new_wiring_debt_fails_even_at_equal_counts(self):
         for status in (reality.BUILT, reality.PARTIAL, reality.DEAD):
@@ -60,9 +63,12 @@ class FeatureCatalogTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, f"{surface} / sync"):
                 reality.check_wiring({surface: {"sync": status}}, baseline)
 
-    def test_clearing_wiring_debt_passes(self):
+    def test_cleared_debt_requires_baseline_removal(self):
         baseline = reality.wiring_debt({"CLI commands": {"sync": reality.BUILT}})
-        reality.check_wiring({"CLI commands": {"sync": reality.LIVE}}, baseline)
+        matrix = {"CLI commands": {"sync": reality.LIVE}}
+        with self.assertRaisesRegex(ValueError, "Remove cleared entries.*feature_wiring_debt"):
+            reality.check_wiring(matrix, baseline)
+        reality.check_wiring(matrix, reality.wiring_debt(matrix))
 
     def test_checked_in(self):
         result = generate("--check")
