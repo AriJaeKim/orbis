@@ -26,6 +26,7 @@ pub mod providers;
 pub mod pulse_spectrum;
 pub mod rag_compact;
 pub mod rag_directory;
+pub mod rag_mrl_funnel;
 pub mod redact;
 pub mod remote_refill;
 pub mod repetition_guard;
