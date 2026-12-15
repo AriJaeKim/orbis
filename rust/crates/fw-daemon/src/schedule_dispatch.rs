@@ -69,12 +69,12 @@ pub(super) fn respond_schedules(
             }
         }
         (Resource::Schedules, "POST") => {
-            let input: CreateScheduleRequest =
+            let input: crate::schedules::CreateScheduleBody =
                 match parse_json_body_with_limit(head.body, MAX_SCHEDULE_WRITE_BODY_BYTES) {
                     Ok(v) => v,
                     Err(r) => return r,
                 };
-            match service.store().create(input, now_ms) {
+            match service.store().create(input.schedule, now_ms) {
                 Ok(schedule) => schedule_response(201, "schedule", &schedule),
                 Err(err) => map_schedule_error(err),
             }
@@ -180,11 +180,23 @@ impl CompletionSink for Completions {
 
 fn failure(response: Response) -> String {
     let body = serde_json::from_slice::<Value>(&response.body).unwrap_or_default();
-    format!(
-        "schedule dispatch HTTP {}: {}",
-        response.status,
-        body["error"]["code"].as_str().unwrap_or("request failed")
-    )
+    let error = &body["error"];
+    let code = error["code"].as_str().unwrap_or("request failed");
+    let mut summary = format!("schedule dispatch HTTP {}: {code}", response.status);
+    if response.status == 502
+        && code == "prompt_backend_error"
+        && let Some(reason) = error["reason"].as_str()
+            .filter(|reason| crate::web_host_routes::is_backend_failure_reason(reason))
+    {
+        summary.push_str(&format!(" ({reason})"));
+        if reason == "cli_failed"
+            && let Some(detail) = error["detail"].as_str()
+                .filter(|detail| crate::web_host_routes::is_cli_failure_detail(detail))
+        {
+            summary.push_str(&format!(" ({detail})"));
+        }
+    }
+    summary
 }
 
 impl LoopbackServer {
@@ -329,25 +341,28 @@ impl ScheduleRoutes {
                 };
                 let mut body = json!({"thread_id":thread,"prompt":raw,"record_in_thread":true,
                     "prompt_id":id,"rag_auto_inject":true,"ad_hoc":false,"effort":req.effort});
-                let mut configured;
-                let web = if computed {
+                let mut configured = self.web.clone();
+                configured.schedule_orchestrator = is_orchestrator;
+                if computed {
                     body["provider"] = json!(req.provider);
                     body["model"] = json!(req.model);
-                    configured = self.web.clone();
                     configured.scheduled_compute = Some(Arc::new(ScheduledConsole {
                         project: req.project.clone(),
                         prompt,
                         loopback,
                     }));
-                    &configured
-                } else {
-                    &self.web
-                };
+                } else if run.use_schedule_provider {
+                    let provider = run.provider.as_deref()
+                        .and_then(crate::schedules::explicit_schedule_provider)
+                        .ok_or("schedule_provider_required")?;
+                    body["provider"] = json!(provider);
+                    body["model"] = json!(run.model);
+                }
                 let response = crate::web_host_routes::respond_api_prompt_with_stores(
                     None,
                     body.to_string().as_bytes(),
                     snap,
-                    Some(web),
+                    Some(&configured),
                     self.policy.as_ref(),
                     self.eval.as_ref(),
                     Utc::now(),
@@ -413,6 +428,9 @@ impl ScheduleRoutes {
                         Some(route.effort),
                         None,
                     )?;
+                }
+                if event.state == crate::threads::DelegateState::Cancelled {
+                    return Err("delegate_cancelled".into());
                 }
                 let text = event.summary.unwrap_or_else(|| {
                     format!("delegate {}: {}", event.run_id, event.state.as_str())
@@ -481,6 +499,23 @@ impl ScheduleRoutes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schedule_failure_keeps_only_allowlisted_backend_diagnostics() {
+        let response = |detail| json_response(502, &json!({"error": {
+            "code": "prompt_backend_error", "reason": "cli_failed", "detail": detail,
+            "message": "SENSITIVE_PROVIDER_STDERR"
+        }}));
+        assert_eq!(
+            failure(response("authentication")),
+            "schedule dispatch HTTP 502: prompt_backend_error (cli_failed) (authentication)"
+        );
+        assert_eq!(
+            failure(response("SENSITIVE_PROVIDER_STDERR")),
+            "schedule dispatch HTTP 502: prompt_backend_error (cli_failed)"
+        );
+    }
+
     #[test]
     fn schedule_delegate_routes_captured_reply_beyond_event_summary() {
         let subscriptions = Completions::default();

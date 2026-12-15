@@ -244,7 +244,7 @@ return {'ran': True}"#,
             now,
         )
     };
-    let path = "/api/coach/tick";
+    let path = "/v1/coach/tick";
     let file = root.join("coach_manual_tick.json");
     assert_eq!(send(http_post(path, b"{}", "")).status, 401);
     assert_eq!(send(http_get(path, &auth_hdr())).status, 405);
@@ -472,7 +472,7 @@ fn rag_rebuild_authenticates_and_replaces_only_search_rows() {
         400
     );
     let status = || {
-        let resp = route(http_get("/api/rag/rebuild", &auth_hdr()));
+        let resp = route(http_get("/v1/rag/rebuild", &auth_hdr()));
         assert_eq!(resp.status, 200);
         serde_json::from_slice::<Value>(&resp.body).unwrap()
     };
@@ -525,7 +525,7 @@ fn rag_collections_authenticates_and_persists_project_settings() {
     let body = br#"{"action":"configure","collection":{"key":{"domain":"docs","project_id":"demo","id":"adr"},"name":"Design","enabled":true}}"#;
     assert_eq!(route(http_post(path, body, "")).status, 401);
     assert_eq!(route(http_post(path, body, &auth_hdr())).status, 200);
-    let response = route(http_get("/api/rag/collections", &auth_hdr()));
+    let response = route(http_get("/v1/rag/collections", &auth_hdr()));
     assert_eq!(response.status, 200);
     let data: Value = serde_json::from_slice(&response.body).unwrap();
     assert!(data["collections"].as_array().unwrap().iter().any(|row| {
@@ -611,7 +611,7 @@ INSERT INTO vectors VALUES ('s', '1', X'00'), ('s', '2', X'01'), ('s', '3', X'02
         assert_eq!(cols[1]["vectors"], 3);
 
         let refresh = crate::http::route_with_toggles_and_live(
-            &http_get("/api/rag/contents?refresh=1", &auth_hdr()),
+            &http_get("/v1/rag/contents?refresh=1", &auth_hdr()),
             &snap,
             None,
             Some(&services),

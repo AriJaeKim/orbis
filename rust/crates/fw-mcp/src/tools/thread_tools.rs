@@ -1,5 +1,6 @@
 use super::daemon_client::{
     boolean, descriptor, id, integer, output, string, tool_error, valid_id, validate, DaemonClient,
+    WEB_PROMPT_PATH,
 };
 use super::{BadArguments, ToolOutput};
 use serde_json::{json, Map, Value};
@@ -23,11 +24,11 @@ pub(super) fn tool(name: &str) -> Value {
             json!({"project":string(64),"limit":integer(1,1000),"archived":boolean()}), &[], true, false),
         "thread_read" => descriptor(name, "Read the newest page of a thread. Pass older_cursor from the result to read earlier messages.",
             json!({"id":id(),"max_bytes":integer(1,MAX_PAGE_BYTES),"cursor":string(4096)}), &["id"], true, false),
-        "thread_launch" => descriptor(name, "Create a thread and optionally run an initial prompt. Returns the created thread even if dispatch fails.",
+        "thread_launch" => descriptor(name, "Create a thread. Optional prompts need an enabled harness. Dispatch errors retain the thread ID.",
             json!({"id":id(),"title":string(256),"provider":string(128),"model":string(128),
                 "project_id":string(64),"prompt":string(8192),"effort":string(64)}),
             &["title","provider","model"], false, false),
-        "thread_send" => descriptor(name, "Run a prompt in an existing thread with recent history. Waits for the reply.",
+        "thread_send" => descriptor(name, "Run a prompt in an existing thread with recent history. Wait for the enabled harness to reply.",
             json!({"id":id(),"prompt":string(8192),"effort":string(64)}), &["id","prompt"], false, false),
         "thread_interrupt" => descriptor(name, "Request interruption of the active prompt for a thread.",
             json!({"id":id()}), &["id"], false, true),
@@ -149,7 +150,7 @@ fn run_prompt(
         request["effort"] = effort.clone();
     }
     let result = client
-        .request("POST", "/api/prompt", Some(&request))
+        .request("POST", WEB_PROMPT_PATH, Some(&request))
         .and_then(|result| {
             if result["ok"] == true && result["thread_id"] == id && result["reply"].is_string() {
                 Ok(result)

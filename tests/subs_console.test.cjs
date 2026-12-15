@@ -64,9 +64,9 @@ test("Subs refresh renders real Ad-Hoc cards, dispatches and clears stale failed
   const stream = { querySelector() {}, replaceChildren(toggle) { this.firstElementChild = toggle; } };
   let opened, failed = false;
   const fetch = async url => ({
-    ok: !failed || url !== "/api/adhoc", status: 503,
+    ok: !failed || url !== "/v1/adhoc", status: 503,
     json: async () => url.includes("delegates") ? { delegates: [] } :
-      { threads: url === "/api/adhoc" ? [{ id: "adhoc_7", updated_at_ms: Date.now(), status: "completed", reply: "OK" }] : [] }
+      { threads: url === "/v1/adhoc" ? [{ id: "adhoc_7", updated_at_ms: Date.now(), status: "completed", reply: "OK" }] : [] }
   });
   new Function("window", "document", "fetch", "loadThread", "streamEl", [
     'let orchThreadsLastActive, orchThreadsLastCount; const activeThreadId = "subs-console", isDockedOrch = false, allDelegates = [];',

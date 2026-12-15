@@ -158,8 +158,8 @@ async function navigation(t, { delegates = [], adhoc = [] } = {}) {
     calls.push({ pathname, ...init });
     if (pathname === "/v1/threads") return response(200, { threads: [{ id: "a", status: "streaming" }] });
     if (pathname === "/v1/schedules") return response(200, { items: [schedule] });
-    if (pathname === "/api/adhoc") return response(200, { ok: true, threads: adhoc });
-    if (pathname.startsWith("/api/adhoc/")) return response(200, { ok: true, thread: adhoc[0] });
+    if (pathname === "/v1/adhoc") return response(200, { ok: true, threads: adhoc });
+    if (pathname.startsWith("/v1/adhoc/")) return response(200, { ok: true, thread: adhoc[0] });
     if (pathname === "/v1/integrations/t3/threads") return response(200, { threads: [thread] });
     if (pathname.endsWith("/run")) return response(200, { queued: true });
     if (/\/(threads|schedules)\//.test(pathname)) return new Promise(resolve => pending.set(pathname, resolve));

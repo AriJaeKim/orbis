@@ -93,7 +93,7 @@ it("keeps edits for this session when storage throws and ignores invalid saved d
 function chat(saved: string) {
   const page = mount(saved);
   const { app, document, run } = page;
-  const notifyMessageBubble = vi.fn(() => true);
+  const notifyMessageBubble = vi.fn((_payload: string) => true);
   Object.assign(app, {
     __fwActiveChatThreadId: "other",
     __fwAllThreads: [{ id: "t", title: "Thread", project_id: "p" }],
@@ -254,7 +254,7 @@ it("consolidates automatic replies into the single main-console bubble while kee
     expect(payload.title).toBe("Main Console");
   }
   document.getElementById("orchMessageBubble")!.click();
-  const manualPayload = JSON.parse(notifyMessageBubble.mock.calls.at(-1)![0]);
+  const manualPayload = JSON.parse(notifyMessageBubble.mock.calls[notifyMessageBubble.mock.calls.length - 1][0]);
   expect(manualPayload.manual).toBe(true);
   expect(manualPayload.threadId).toBe("other");
 });

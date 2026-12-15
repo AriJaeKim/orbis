@@ -1,0 +1,9 @@
+{
+  "daemon_http": {
+    "enabled": true,
+    "port": 48213
+  },
+  "token_economics": {
+    "enabled": false
+  }
+}

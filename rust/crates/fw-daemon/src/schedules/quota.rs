@@ -11,6 +11,9 @@ const ORCHESTRATOR_LABELS: &[&str] = &[
     "main orchestrator",
     "main_orchestrator",
     "neon",
+    "co1",
+    "co2",
+    "co3",
     "tc",
     "n",
     "c",
@@ -47,36 +50,45 @@ pub struct ScheduleQuotaWindows {
 impl ScheduleQuotaWindows {
     pub(super) fn schedule_reset_ms(&self, record: &ScheduleRecord) -> Option<i64> {
         // Backlog occurrences start no AI run, so no provider quota can hold them.
-        if record.route == super::RunRoute::Backlog {
+        if record.route == super::RunRoute::Backlog
+            || (record.category != ScheduleCategory::ModelCalibration
+                && is_orchestrator(&record.name, record.target_thread_id.as_deref()))
+        {
             return None;
         }
         if record.core_id.is_none() {
-            if let Some(context) = record.compute
-                && record.category != ScheduleCategory::ModelCalibration
-                && record
-                    .provider
-                    .as_deref()
-                    .is_none_or(|p| p.eq_ignore_ascii_case("auto"))
-            {
-                // A capped cloud cannot defer a text-only local opportunity or a
-                // replan. Hard work, however, must wait specifically for Codex.
-                if context.permits_loopback()
-                    || context.stall_count >= fw_core::policy_eval::compute::REPLAN_STALL_COUNT
-                {
-                    return None;
-                }
-                let provider = if context.trigger().is_some() {
-                    "codex"
-                } else {
-                    LOOP_PROVIDER_AUTO
-                };
-                return self.reset_by_provider_ms.get(provider).copied();
+            if record.compute.is_some() && record.category != ScheduleCategory::ModelCalibration {
+                return self.compute_reset_ms(record.provider.as_deref(), record.compute);
             }
-            if record.execution_mode == ExecutionMode::Console {
+            if record.execution_mode == ExecutionMode::Console && !record.use_schedule_provider {
                 return None;
             }
         }
         self.reset_at_ms(record.provider.as_deref())
+    }
+
+    pub(super) fn compute_reset_ms(
+        &self,
+        provider: Option<&str>,
+        compute: Option<fw_core::policy_eval::compute::ComputeContext>,
+    ) -> Option<i64> {
+        if let Some(context) = compute
+            && provider.is_none_or(|p| p.eq_ignore_ascii_case(LOOP_PROVIDER_AUTO))
+        {
+            // A cloud hold cannot defer a local opportunity or a replan.
+            if context.permits_loopback()
+                || context.stall_count >= fw_core::policy_eval::compute::REPLAN_STALL_COUNT
+            {
+                return None;
+            }
+            let target = if context.trigger().is_some() {
+                "codex"
+            } else {
+                LOOP_PROVIDER_AUTO
+            };
+            return self.reset_by_provider_ms.get(target).copied();
+        }
+        self.reset_at_ms(provider)
     }
 
     pub(super) fn reset_at_ms(&self, provider: Option<&str>) -> Option<i64> {

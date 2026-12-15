@@ -14,7 +14,7 @@ export const MAX_ACTIVE_STREAMS_MAX = 100_000;
 export const DEFAULT_MAX_ACTIVE_STREAMS: number | null = null;
 export const UNLIMITED_LABEL = "∞ Unlimited";
 
-export const RAM_CEILING_MIN = 60;
+export const RAM_CEILING_MIN = 10;
 export const RAM_CEILING_MAX = 95;
 export const DEFAULT_RAM_CEILING_PCT = 90;
 
@@ -25,7 +25,7 @@ export interface RefillHookConfig {
   minActiveStreams: number;
   /** Maximum active streams cap (`null` = ∞ Unlimited, default `null`). */
   maxActiveStreams: number | null;
-  /** RAM ceiling percentage (60..95, default 90). Refill pauses at/above this %. */
+  /** RAM ceiling percentage (10..95, default 90). Refill pauses at/above this %. */
   ramCeilingPct: number;
 }
 
@@ -34,7 +34,7 @@ export interface SlotRefillWireConfig {
   enabled: boolean;
   min_active_streams: number;
   max_active_streams: number | null;
-  ram_ceiling_pct: number;
+  max_ram_pct: number;
 }
 
 export const DEFAULT_REFILL_HOOK_CONFIG: Readonly<RefillHookConfig> = Object.freeze({
@@ -120,7 +120,7 @@ export function toSlotRefillConfig(config: RefillHookConfig): SlotRefillWireConf
     enabled: Boolean(config.enabled),
     min_active_streams: config.minActiveStreams,
     max_active_streams: config.maxActiveStreams,
-    ram_ceiling_pct: config.ramCeilingPct,
+    max_ram_pct: config.ramCeilingPct,
   };
 }
 
@@ -138,8 +138,8 @@ export function fromSlotRefillConfig(
         ? wire.max_active_streams
         : DEFAULT_REFILL_HOOK_CONFIG.maxActiveStreams,
     ramCeilingPct:
-      typeof wire?.ram_ceiling_pct === "number"
-        ? wire.ram_ceiling_pct
+      typeof wire?.max_ram_pct === "number"
+        ? wire.max_ram_pct
         : DEFAULT_REFILL_HOOK_CONFIG.ramCeilingPct,
   };
 }

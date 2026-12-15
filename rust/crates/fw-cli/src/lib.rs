@@ -13,6 +13,8 @@ pub mod diagnostics;
 mod auth;
 pub mod doctor;
 mod harness;
+mod hooks;
+mod ops;
 pub mod json_strict;
 pub mod license;
 pub mod pace;
@@ -151,7 +153,10 @@ fn global_help() -> String {
            diagnostics  Inspect or export a read-only, redacted diagnostics bundle\n\
            auth         Manage local browser login and recovery codes\n\
            doctor       Check setup readiness (config, providers, daemon, binaries); --plan previews setup\n\
+           hooks        Install or preview client hook registrations\n\
+           update       Inspect update state or verify an update\n\
            harness      Check native harness status or submit a prompt\n\
+           ops          Query or trigger daemon operational routes (cutover, dispatch, t3, local-llm, thread-output)\n\
            compact-output  Wrap a command or filter output with deterministic compaction\n\
            version     Print Fleet Watch version and runtime metadata\n\
          \n\
@@ -736,7 +741,7 @@ fn run_doctor_cmd(args: &[String]) -> CliOutput {
 pub fn run_args(args: &[String]) -> CliOutput {
     if args.is_empty() {
         return invalid_args(
-            "missing subcommand (expected: status, pace, watch, providers, license, update, diagnostics, auth, doctor, harness, compact-output, version)",
+            "missing subcommand (expected: status, pace, watch, providers, license, update, diagnostics, auth, doctor, hooks, harness, compact-output, version)",
             false,
         );
     }
@@ -763,10 +768,12 @@ pub fn run_args(args: &[String]) -> CliOutput {
         #[cfg(feature = "host-auth")]
         "auth" => auth::run(&args[1..]),
         "doctor" => run_doctor_cmd(&args[1..]),
+        "hooks" => hooks::run(&args[1..]),
         "harness" => harness::run(&args[1..]),
+        "ops" => ops::run(&args[1..]),
         "compact-output" => compact_output::run(&args[1..]),
         other => invalid_args(
-            &format!("unknown subcommand '{other}' (expected: status, pace, watch, providers, license, update, diagnostics, auth, doctor, harness, compact-output, version)"),
+            &format!("unknown subcommand '{other}' (expected: status, pace, watch, providers, license, update, diagnostics, auth, doctor, hooks, harness, ops, compact-output, version)"),
             has_json_flag(args),
         ),
     }

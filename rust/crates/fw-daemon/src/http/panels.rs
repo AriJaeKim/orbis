@@ -1,0 +1,181 @@
+//! Panel resources enter here only after HTTP authentication and body preflight.
+use super::*;
+mod skills;
+use crate::{
+    approval_inbox as approvals, backlog_bookmarks as bookmarks, glasses_hud as hud,
+    team_collab as team,
+};
+use std::path::Path;
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn respond(
+    route: Resource<'_>,
+    head: &Head,
+    dir: Option<&Path>,
+    now: DateTime<Utc>,
+    snap: &Snapshot,
+    sessions: Option<&SessionService>,
+    live: Option<&crate::live_routes::LiveServices>,
+    telemetry: Option<&crate::resource_telemetry::ResourceTelemetry>,
+) -> Response {
+    if head.query.is_some_and(|q| !q.is_empty()) {
+        return error(400, "unknown_query_parameter");
+    }
+    match route {
+        Resource::RagTelemetry => {
+            let mut value = crate::rag_telemetry::snapshot_json();
+            value["schema_version"] = json!(SCHEMA_VERSION);
+            json_response(200, &value)
+        }
+        Resource::GlassesHud => {
+            let hw = live
+                .and_then(|l| l.hardware_prober.as_ref())
+                .map(|h| h.probe_hardware());
+            let ms = u64::try_from(now.timestamp_millis()).ok();
+            let providers = hud::HUD_PROVIDERS
+                .iter()
+                .map(|name| {
+                    let key = name.to_ascii_lowercase();
+                    let meter = hud_provider_meter(snap, &key);
+                    let invalid = meter["error"].as_str().is_some_and(|s| !s.is_empty())
+                        || meter["stale"].as_bool() == Some(true)
+                        || meter["demo"].as_bool() == Some(true);
+                    hud::ProviderPacing {
+                        provider: key,
+                        used_pct: (!invalid).then(|| meter["weekly_pct"].as_f64()).flatten(),
+                        status: (!invalid)
+                            .then(|| meter["level"].as_str().map(str::to_owned))
+                            .flatten(),
+                    }
+                })
+                .collect();
+            let gate_queue = dir.and_then(|dir| {
+                let gate = crate::live_routes::read_gate_queue_summary(dir, now);
+                if !gate.available {
+                    return None;
+                }
+                let pending = approvals::ApprovalInboxStore::new(dir)
+                    .list_pending()
+                    .ok()?;
+                Some(hud::GateQueue {
+                    queued: gate.counts.queued.try_into().ok()?,
+                    running: gate.counts.running.try_into().ok()?,
+                    next_approval: pending
+                        .first()
+                        .map(|_| format!("{} pending approvals", pending.len())),
+                })
+            });
+            hud::respond_glasses_hud(
+                head.query,
+                &hud::HudInputs {
+                    sampled_at_ms: ms,
+                    gate_queue,
+                    providers,
+                    daemon_rss_bytes: telemetry
+                        .and_then(|t| hud::latest_rss_from_history(&t.snapshot(), ms?)),
+                    host_ram_used_pct: telemetry
+                        .and_then(|t| t.host_load().0)
+                        .or_else(|| hw.as_ref()?.ram.used_pct),
+                    disk_free_bytes: hw
+                        .and_then(|h| h.disk_c.free_gb)
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .map(|v| (v * 1_073_741_824.0) as u64),
+                    active_agents: sessions
+                        .and_then(SessionService::active_delegate_count)
+                        .and_then(|n| n.try_into().ok()),
+                    ..Default::default()
+                },
+            )
+        }
+        Resource::Approvals => approvals::respond_approval_list(
+            head.method,
+            head.query,
+            dir.map(approvals::ApprovalInboxStore::new).as_ref(),
+        ),
+        Resource::ApprovalDecide(id) => approvals::respond_approval_decide(
+            head.method,
+            head.query,
+            id,
+            head.body,
+            dir.map(approvals::ApprovalInboxStore::new).as_ref(),
+            now.timestamp_millis(),
+        ),
+        Resource::Skills => skills::respond(dir, head),
+        Resource::Bookmarks => match dir {
+            None => error(503, "endpoint_unavailable"),
+            Some(dir) if head.method == "PUT" => bookmarks::respond_bookmarks_put(dir, head.body),
+            Some(dir) => bookmarks::respond_bookmarks_get(dir),
+        },
+        Resource::TeamRoster | Resource::TeamInvite | Resource::TeamRole => {
+            // Serialize load through atomic replacement, including concurrent HTTP workers.
+            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let store = dir.and_then(|dir| team::TeamCollabStore::load(dir).ok());
+            match route {
+                Resource::TeamRoster => team::respond_team_roster(head, store.as_ref(), now),
+                Resource::TeamInvite => team::respond_team_invite(head, None, store.as_ref(), now),
+                _ => team::respond_team_role_update(head, "", store.as_ref(), now),
+            }
+        }
+        _ => unreachable!("non-panel resource"),
+    }
+}
+
+impl LoopbackServer {
+    /// Fills in harness and gh observations; the caller reports its own workers.
+    pub(crate) fn capture_runtime(
+        &mut self,
+        options: &crate::runtime::Options,
+        workers: crate::runtime_capabilities::RuntimeWiring,
+    ) {
+        use crate::runtime_capabilities::{RuntimeWiring, snapshot};
+        let gh_available = workers.pr_watcher_attached
+            && std::env::var_os("PATH").is_some_and(|paths| {
+                std::env::split_paths(&paths).any(|dir| {
+                    dir.join(if cfg!(windows) { "gh.exe" } else { "gh" })
+                        .is_file()
+                })
+            });
+        let wiring = RuntimeWiring {
+            harness_attached: self.harness.is_some(),
+            gh_available,
+            ..workers
+        };
+        self.live_services
+            .get_or_insert_with(Default::default)
+            .runtime_capabilities = Some(snapshot(options, wiring));
+    }
+}
+
+fn hud_provider_meter<'a>(snap: &'a Snapshot<'_>, key: &str) -> &'a Value {
+    let meters = &snap.status["meters"];
+    let live = match key {
+        "gemini" => [
+            &meters["antigravity"],
+            &meters["gemini"],
+            &snap.status["gemini_meter"],
+            &snap.providers["gemini"],
+        ]
+        .into_iter()
+        .find(|v| v.is_object()),
+        "claude" => [
+            &meters["claude"],
+            &meters["anthropic"],
+            &snap.providers["claude"],
+        ]
+        .into_iter()
+        .find(|v| v.is_object())
+        .or_else(|| snap.status["weekly_pct"].is_number().then_some(snap.status)),
+        "codex" => [
+            &meters["codex"],
+            &meters["openai"],
+            &snap.providers["codex"],
+        ]
+        .into_iter()
+        .find(|v| v.is_object()),
+        _ => [&meters[key], &snap.providers[key]]
+            .into_iter()
+            .find(|v| v.is_object()),
+    };
+    live.unwrap_or(&Value::Null)
+}

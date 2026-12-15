@@ -164,15 +164,15 @@ const GENERIC_QUERY_TERMS: &[&str] = &[
     "value",
 ];
 
-/// Fast, in-process read-only `rusqlite` probe runner for `symbols.sqlite3` and `docs.sqlite3`.
-///
-/// Zero subprocess overhead, read-only open flags (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`),
-/// `PRAGMA query_only = ON`, wall-clock progress-handler deadlines, indexed exact/prefix lookups,
-/// FTS5 `MATCH ... ORDER BY rank`, and bounded fallback scans.
+/// Read-only SQLite probe runner for the symbol and document indexes.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NativeSqliteRagProber;
 
 impl RagSqliteProbeRunner for NativeSqliteRagProber {
+    fn query_symbols(&self, path: &Path, terms: &[String], limit: usize) -> Option<Vec<RawRagProbeHit>> {
+        query(path, None, terms, limit, None, false, false)
+    }
+
     fn probe_sqlite(&self, db_path: &Path) -> Option<RagSqliteStats> {
         probe_sqlite_stats_native(db_path)
     }
@@ -188,6 +188,7 @@ impl RagSqliteProbeRunner for NativeSqliteRagProber {
     }
 }
 
+pub(crate) mod documents;
 pub(crate) mod memory_profile;
 mod project_scope;
 pub(crate) mod read_cache;
@@ -801,17 +802,6 @@ fn round_score(val: f64) -> f64 {
     if rounded == 0.0 { 0.0 } else { rounded }
 }
 
-fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_owned()
-}
-
 fn like_escape(term: &str) -> String {
     let lower = term.to_lowercase();
     let mut out = String::with_capacity(lower.len() + 4);
@@ -1125,37 +1115,36 @@ pub(crate) fn query_scoped_terms(
     project_id: Option<&str>,
     excerpts: bool,
 ) -> Option<Vec<RawRagProbeHit>> {
+    query(db_path, docs_path, terms, top_k, project_id, excerpts, true)
+}
+
+pub(crate) fn query(
+    db_path: &Path, docs_path: Option<&Path>, terms: &[String], top_k: usize,
+    project_id: Option<&str>, excerpts: bool, include_docs: bool,
+) -> Option<Vec<RawRagProbeHit>> {
     let bounded_top_k = top_k.clamp(MIN_QUERY_TOP_K, MAX_QUERY_TOP_K);
     let clean_terms: Vec<String> = terms
         .iter()
         .map(|t| t.trim())
         .filter(|t| !t.is_empty())
         .take(MAX_PROBE_TERMS)
-        .map(|t| truncate_utf8_bytes(t, MAX_PROBE_TERM_BYTES))
+        .map(|t| crate::dynamic_rag::truncate_utf8_bytes(t, MAX_PROBE_TERM_BYTES).to_owned())
         .collect();
     if clean_terms.is_empty() {
         return Some(Vec::new());
     }
 
     let mut all_hits = probe_one_db(
-        db_path,
-        &clean_terms,
-        bounded_top_k,
-        DEFAULT_SYMBOLS_SOURCE,
-        DEFAULT_SYMBOLS_KIND,
-        project_id,
-        excerpts,
+        db_path, &clean_terms, bounded_top_k,
+        (DEFAULT_SYMBOLS_SOURCE, DEFAULT_SYMBOLS_KIND),
+        project_id, excerpts, include_docs,
     )?;
 
     if let Some(dp) = docs_path
         && let Some(doc_hits) = probe_one_db(
-            dp,
-            &clean_terms,
-            bounded_top_k,
-            DEFAULT_DOCS_SOURCE,
-            DEFAULT_DOCS_KIND,
-            project_id,
-            excerpts,
+            dp, &clean_terms, bounded_top_k,
+            (DEFAULT_DOCS_SOURCE, DEFAULT_DOCS_KIND),
+            project_id, excerpts, true,
         )
     {
         all_hits.extend(doc_hits);
@@ -1189,10 +1178,10 @@ fn probe_one_db(
     db_path: &Path,
     terms: &[String],
     top_k: usize,
-    default_source: &str,
-    default_kind: &str,
+    (default_source, default_kind): (&str, &str),
     project_id: Option<&str>,
     excerpts: bool,
+    include_docs: bool,
 ) -> Option<Vec<RawRagProbeHit>> {
     let deadline = Instant::now() + Duration::from_millis(SQLITE_QUERY_DEADLINE_MS);
     let conn = open_readonly_sqlite(db_path, deadline)?;
@@ -1201,7 +1190,7 @@ fn probe_one_db(
     // columns for repo scoping but avoid the size SELECT for each candidate.
     let has_files = tables.contains("files");
     let load_file_sizes = !excerpts && has_files;
-    let fcols = if tables.contains("files") {
+    let fcols = if has_files {
         load_table_columns(&conn, "files")
     } else {
         Vec::new()
@@ -1914,6 +1903,13 @@ fn probe_one_db(
         }
     }
 
+    if include_docs && tables.contains("fw_doc_fts")
+        && let Some(query) = full_fts_q.as_deref()
+        && let Ok(rows) = documents::search(&conn, query, project_id, top_k, excerpts)
+    {
+        hits.extend(rows);
+    }
+
     // 2. Chunks table (`docs.sqlite3`): FTS5 MATCH with `ORDER BY rank` (bounded fallback only if no FTS5).
     if tables.contains("chunks") {
         let ccols = load_table_columns(&conn, "chunks");
@@ -2605,7 +2601,7 @@ pub(crate) mod tests {
         let backend = Arc::new(LocalRagBackend::new(&db));
         let retriever = CompositeLocalRagRetriever::new().with_rag_backend(backend.clone());
         let policy = RagPolicyConfig {
-            pc_indexing_enabled: true,
+            rag_auto_inject: true, pc_indexing_enabled: true,
             pc_roots: vec![dir.to_string_lossy().into_owned()],
             ..Default::default()
         };
@@ -2727,7 +2723,7 @@ pub(crate) mod tests {
         let rag_backend_dyn: Arc<dyn RagBackend> = backend.clone();
         let retriever =
             Arc::new(CompositeLocalRagRetriever::new().with_rag_backend(rag_backend_dyn));
-        let stage = DynamicRagStage::with_static_policy(RagPolicyConfig::default(), Some(retriever));
+        let stage = DynamicRagStage::with_static_policy(RagPolicyConfig { rag_auto_inject: true, ..Default::default() }, Some(retriever));
         let prompt = "Refactor enforce_token_budget callers in crates/core/src/context_budget_guard.rs";
         let stage_started = Instant::now();
         let stage_res = stage.execute(&RagRouteInput::for_prompt(prompt), prompt);

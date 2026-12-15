@@ -1,3 +1,15 @@
+fn delegate_requirements(required: &[String], provider: &str) -> Result<Vec<String>, Response> {
+    let mut requirements = required.to_vec();
+    let capability = format!("provider:{provider}");
+    if !requirements.contains(&capability) {
+        requirements.push(capability);
+    }
+    if !crate::workload_balancer::valid_capabilities(&requirements) {
+        return Err(error(400, "invalid_delegate_placement"));
+    }
+    Ok(requirements)
+}
+
 fn place_delegate(
     body: &[u8],
     svc: &SessionService,
@@ -66,10 +78,10 @@ fn place_delegate(
             // Resolve the parent through its persisted grant before admitting its
             // identity to the breaker. The runner rechecks before dispatch.
             input.permission_mode = svc
-                .authorized_delegate_mode(&input.parent_thread_id, Some(input.permission_mode))
+                .authorized_delegate_mode(&input.parent_thread_id, Some(input.permission_mode), None)
                 .map_err(map_service_error)?;
         }
-        let (route_policy, admitted) = policy
+        let (mut route_policy, admitted) = policy
             .authorize_auto_delegate(&input.parent_thread_id, &input.prompt, || {
                 let parent = svc
                     .get_thread(&input.parent_thread_id)
@@ -83,11 +95,11 @@ fn place_delegate(
                 Ok(())
             })
             .map_err(|(status, code)| error(status, code))?;
-        if !balance.is_orchestrator {
-            guarded = delegate_guards::admit(&admitted, &input.prompt, svc, live, now)?;
-            live = Some(&guarded);
-            local_limit = Some(route_policy.max_concurrent_local_requests);
-        }
+        route_policy.managed = fw_core::managed_policy::read_system_managed_policy()
+            .map_err(|_| error(503, crate::managed::UNAVAILABLE))?;
+        guarded = delegate_guards::admit(&admitted, &input.prompt, svc, live, now)?;
+        live = Some(&guarded);
+        local_limit = Some(route_policy.max_concurrent_local_requests);
         Some(route_policy)
     } else {
         None
@@ -145,7 +157,7 @@ fn place_delegate(
         );
         // Cloud admission supplies the provider capability for peer placement. A
         // missing cloud route must not prevent an eligible text-only delegate.
-        let cloud = crate::web_host_routes::select_task_route(snap, &rule, Some(&route_policy), now);
+        let cloud = crate::web_host_routes::select_task_route(snap, &rule, Some(&route_policy), balance.is_orchestrator, now);
         if prefer && balance.authenticated && batch.is_none()
             && input.worktree.is_none() && input.repo_path.is_none()
             && matches!(input.target_node.as_deref(), None | Some("auto"))
@@ -172,7 +184,10 @@ fn place_delegate(
             };
             if let Some((provider, executor, model)) = exec.preferred_text_delegate(&route_policy, |name| {
                 let capability = format!("provider:{name}");
-                permitted(name) && local.as_ref().is_none_or(|caps| caps.contains(&capability))
+                permitted(name)
+                    && crate::web_host_routes::schedule_runner::admission::available(
+                        snap.status, snap.providers, name, balance.is_orchestrator)
+                    && local.as_ref().is_none_or(|caps| caps.contains(&capability))
                     && input.required_capabilities.iter()
                         .all(|cap| !cap.starts_with("provider:") || cap == &capability)
             }) {
@@ -195,12 +210,20 @@ fn place_delegate(
     if !permitted(&provider) {
         return Err(error(403, "project_provider_not_assigned"));
     }
-    if !assigned.is_empty() && (crate::web_host_routes::provider_name_aliases(&provider)
-            .iter().copied().chain([provider.as_str()])
-            .any(|key| snap.providers[key]["enabled"] == false || snap.providers[key]["available"] == false)
-        || crate::web_host_routes::schedule_runner::check_provider(snap.status, snap.providers, &provider, now).is_err()) {
+    if !assigned.is_empty() && !crate::web_host_routes::schedule_runner::admission::project_available(
+        snap, &provider, balance.is_orchestrator, now,
+    ) {
         return Err(error(503, "project_provider_unavailable"));
     }
+    let _reservation = delegate_guards::reserve(
+        toggles,
+        svc,
+        live,
+        snap.status,
+        &provider,
+        balance.is_orchestrator,
+        now,
+    )?;
     // A retry must not run locally if the previous peer has gone offline.
     if (prefer || input.target_node.is_some()) && let Some(balancer) = balance.balancer
         && let Some(id) = &input.id
@@ -240,7 +263,7 @@ fn place_delegate(
                 };
                 crate::runner::validate_delegate_fields(&provider, &model, &input.prompt)
                     .map_err(map_service_error)?;
-                match svc.authorized_delegate_mode(&input.parent_thread_id, Some(input.permission_mode)) {
+                match svc.authorized_delegate_mode(&input.parent_thread_id, Some(input.permission_mode), Some(&provider)) {
                     Ok(mode) => input.permission_mode = mode,
                     Err(err) => return Err(map_service_error(err)),
                 }

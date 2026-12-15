@@ -58,6 +58,8 @@ describe("web/index.html auth login gate", () => {
 
   it("handles 401 non-replay, 429 lockout countdown, headers, and 200 login", async () => {
     const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const lockoutThreshold = 6;
+    let failures = 0;
     let statusCalls = 0;
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
@@ -77,9 +79,10 @@ describe("web/index.html auth login gate", () => {
       if (url === "/v1/auth/login") {
         const parsed = JSON.parse(String(init?.body ?? "{}"));
         if (parsed.password === "wrong") {
-          return { ok: false, status: 401, json: async () => ({ error: "unauthorized" }) };
-        }
-        if (parsed.password === "locked") {
+          failures += 1;
+          if (failures < lockoutThreshold) {
+            return { ok: false, status: 401, json: async () => ({ error: "unauthorized" }) };
+          }
           return { ok: false, status: 429, json: async () => ({ error: "locked" }) };
         }
         return { ok: true, status: 200, json: async () => ({ authenticated: true }) };
@@ -122,8 +125,15 @@ describe("web/index.html auth login gate", () => {
     expect(loginCalls[0].init?.credentials).toBe("same-origin");
     expect((loginCalls[0].init?.headers as Record<string, string>)["Content-Type"]).toBe("application/json");
 
-    // 429: locked out -> fetches /v1/auth/status and shows countdown
-    inputs[1].value = "locked";
+    for (let attempt = 2; attempt < lockoutThreshold; attempt++) {
+      inputs[1].value = "wrong";
+      form.dispatchEvent(new Event("submit", { cancelable: true }));
+      await flushMicrotasks();
+      expect(overlay.textContent).toContain("Invalid username or password.");
+      expect(statusCalls).toBe(1);
+    }
+    // The sixth failure fetches the countdown immediately.
+    inputs[1].value = "wrong";
     form.dispatchEvent(new Event("submit", { cancelable: true }));
     await flushMicrotasks();
 
@@ -140,8 +150,8 @@ describe("web/index.html auth login gate", () => {
     expect(document.getElementById(OVERLAY_ID)).toBeNull();
     expect(reload).toHaveBeenCalledTimes(1);
     const logins = calls.filter((c) => c.url === "/v1/auth/login");
-    expect(logins).toHaveLength(3);
-    expect(JSON.parse(String(logins[2].init?.body)).stay_logged_in).toBe(true);
+    expect(logins).toHaveLength(lockoutThreshold + 1);
+    expect(JSON.parse(String(logins[lockoutThreshold].init?.body)).stay_logged_in).toBe(true);
   });
 
   it("disables mode toggle during pending reset so rotated recovery codes are never lost, and never replays reset 401", async () => {

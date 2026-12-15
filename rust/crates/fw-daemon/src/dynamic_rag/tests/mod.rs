@@ -11,6 +11,13 @@ mod prompt;
 mod routing;
 mod stage;
 
+fn automatic_policy() -> RagPolicyConfig {
+    RagPolicyConfig {
+        rag_auto_inject: true,
+        ..Default::default()
+    }
+}
+
 struct StubRetriever {
     outcome: RagRetrievalOutcome,
     delay: Option<Duration>,

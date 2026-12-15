@@ -169,6 +169,7 @@ pub(super) mod tests {
             compute: None,
             legacy_target: false,
             execution_mode: ExecutionMode::Console,
+            use_schedule_provider: false,
             routing: ScheduleRouting {
                 route: RunRoute::Backlog,
                 actions_mode: Default::default(),

@@ -3,14 +3,14 @@
 #![forbid(unsafe_code)]
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use fw_meters::{GUARD_BYTES, LedgerFormat, read_ledger};
+use fw_meters::{LedgerFormat, read_ledger};
 use std::hint::black_box;
 
 // Compile the reader's private buffer directly without exposing a benchmark API.
 #[path = "../src/transcript_reader/guards.rs"]
 mod guards;
 mod support;
-use guards::GuardWindows;
+use guards::{GUARD_BYTES, GuardWindows};
 use support::{RECORD_BYTES, USAGE_ROW_EVERY, transcript};
 
 fn accumulate(records: &[&[u8]]) -> GuardWindows {

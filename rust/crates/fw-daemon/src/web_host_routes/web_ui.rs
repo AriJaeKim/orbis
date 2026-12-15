@@ -413,120 +413,8 @@ pub fn respond_web_ui_asset(
     respond_web_ui_asset_conditional(rel_path, query, config, accept_encoding, if_none_match, None)
 }
 
-/// Bundled dashboard assets embedded for single-file installs without a separate `ui_dir/assets/`.
-/// Every entry must remain strictly allowlisted and pass [`parse_safe_asset_segments`].
-pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
-    (
-        "review_process_ui.js",
-        WEB_UI_CONTENT_TYPE_JS,
-        include_bytes!("../../../../../web/assets/review_process_ui.js"),
-    ),
-    (
-        "styles/projects-overhaul.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/projects-overhaul.css"),
-    ),
-    (
-        "styles/ux-polish-wave.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/ux-polish-wave.css"),
-    ),
-    (
-        "styles/wave4-layout.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/wave4-layout.css"),
-    ),
-    (
-        "styles/thread-inspector.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/thread-inspector.css"),
-    ),
-    (
-        "styles/desktop-resize-universal.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/desktop-resize-universal.css"),
-    ),
-    (
-        "styles/viz-guide-pm-flow.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/viz-guide-pm-flow.css"),
-    ),
-    (
-        "styles/pinned-blocks.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/pinned-blocks.css"),
-    ),
-    (
-        "styles/main-chat-t3-drawers.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/main-chat-t3-drawers.css"),
-    ),
-    (
-        "styles/clarify-flow.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/clarify-flow.css"),
-    ),
-    (
-        "styles/t3-markdown-subagents.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/t3-markdown-subagents.css"),
-    ),
-    (
-        "styles/fleet-mesh.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/fleet-mesh.css"),
-    ),
-    (
-        "styles/webview-quick-wins.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/webview-quick-wins.css"),
-    ),
-    (
-        "styles/wave-de-controls.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/wave-de-controls.css"),
-    ),
-    (
-        "styles/custom-config.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/custom-config.css"),
-    ),
-    (
-        "styles/visual-consistency-sweep.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/visual-consistency-sweep.css"),
-    ),
-    (
-        "styles/header-bubble-polish.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/header-bubble-polish.css"),
-    ),
-    (
-        "styles/orbit-timeline-pass3.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/orbit-timeline-pass3.css"),
-    ),
-    (
-        "styles/polish-batch-10items.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/polish-batch-10items.css"),
-    ),
-    (
-        "styles/header-gestures-polish.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/header-gestures-polish.css"),
-    ),
-    (
-        "styles/orbis-2d-grid.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/orbis-2d-grid.css"),
-    ),
-    (
-        "styles/polish-batch-8items.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/polish-batch-8items.css"),
-    ),
-];
+mod embedded_assets;
+use embedded_assets::EMBEDDED_WEB_UI_ASSETS;
 
 fn respond_embedded_web_ui_asset(
     rel_path: &str,
@@ -743,38 +631,20 @@ mod embedded_tests {
             assert_eq!(not_mod.status, 304, "304 ETag check failed for {rel_path}");
             assert!(not_mod.body.is_empty());
         }
-        // Unconfigured host fails closed with 404.
-        assert_eq!(
-            respond_web_ui_asset("styles/projects-overhaul.css", None, Some(&WebHostConfig::new()), None, None).status,
-            404
-        );
-        // Oversized check returns 503.
-        assert_eq!(
-            respond_web_ui_asset(
-                "styles/projects-overhaul.css",
-                None,
-                Some(&single_file.clone().with_max_web_ui_asset_bytes(1)),
-                None,
-                None
-            ).status,
-            503
-        );
-        // Disk ui_dir overrides embedded when present; missing file falls back; traversal fails 403.
+        let css = "styles/projects-overhaul.css";
+        assert_eq!(respond_web_ui_asset(css, None, Some(&WebHostConfig::new()), None, None).status, 404);
+        let tiny = single_file.clone().with_max_web_ui_asset_bytes(1);
+        assert_eq!(respond_web_ui_asset(css, None, Some(&tiny), None, None).status, 503);
         let dir = crate::storage::tests::temp_root("fw-embedded-css");
         let styles = dir.join(WEB_UI_ASSETS_SUBDIR).join("styles");
         fs::create_dir_all(&styles).unwrap();
         fs::write(styles.join("projects-overhaul.css"), b"/* disk override */\n").unwrap();
         let dir_cfg = WebHostConfig::new().with_ui_dir(&dir);
-        let disk_resp = respond_web_ui_asset("styles/projects-overhaul.css", None, Some(&dir_cfg), None, None);
-        assert_eq!(disk_resp.status, 200);
-        assert_eq!(disk_resp.body, b"/* disk override */\n");
-        let fallback_resp = respond_web_ui_asset("styles/thread-inspector.css", None, Some(&dir_cfg), Some("gzip"), None);
-        assert_eq!(fallback_resp.status, 200);
-        assert_eq!(fallback_resp.header("Content-Encoding"), Some("gzip"));
-        assert_eq!(
-            respond_web_ui_asset("../index.html", None, Some(&dir_cfg), None, None).status,
-            403
-        );
+        let disk_resp = respond_web_ui_asset(css, None, Some(&dir_cfg), None, None);
+        assert_eq!((disk_resp.status, disk_resp.body.as_slice()), (200, b"/* disk override */\n".as_slice()));
+        let fb = respond_web_ui_asset("styles/thread-inspector.css", None, Some(&dir_cfg), Some("gzip"), None);
+        assert_eq!((fb.status, fb.header("Content-Encoding")), (200, Some("gzip")));
+        assert_eq!(respond_web_ui_asset("../index.html", None, Some(&dir_cfg), None, None).status, 403);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,5 +1,5 @@
 use super::daemon_client::{
-    boolean, descriptor, id, integer, output, string, validate, DaemonClient,
+    boolean, client_request_id, descriptor, id, integer, output, string, validate, DaemonClient,
 };
 use super::{BadArguments, ToolOutput};
 use serde_json::{json, Map, Value};
@@ -9,22 +9,55 @@ pub(super) const NAMES: &[&str] = &["schedule_task", "schedule_list", "schedule_
 
 pub(super) fn tool(name: &str) -> Value {
     match name {
-        "schedule_task" => descriptor(name,
-            "Schedule a prompt on a five-field UTC cron expression. Set once to run only at the next occurrence.",
+        "schedule_task" => {
+            let mut descriptor = descriptor(name,
+            "Save a five-field UTC cron schedule. Set once for one occurrence. To edit only compute, send schedule_id and compute, or schedule_id and reset_compute=true.",
             json!({
+                "schedule_id": id(), "reset_compute": boolean(),
                 "name": string(96), "prompt": string(8192), "cron": string(256), "once": boolean(),
                 "target_thread_id": id(), "provider": string(128), "model": string(128),
                 "reasoning_effort": {"type":"string","enum":["low","medium","high","xhigh","max"]},
+                "execution_mode": {"type":"string","enum":["console","delegate","direct"]},
+                "use_schedule_provider": boolean(),
+                "compute": {
+                    "type":"object", "additionalProperties":false,
+                    "description":"Auto compute context. Blind review requires an independent author provider.",
+                    "properties":{
+                        "phase":{"type":"string","enum":["observe","dedup","audit","triage","build"]},
+                        "stall_count": integer(0, u64::from(u32::MAX)),
+                        "conflict":boolean(), "high_risk":boolean(), "blind_review":boolean(),
+                        "author_provider":{"type":"string","enum":["claude","codex","antigravity","bonsai"]}
+                    }
+                },
                 "max_iterations": integer(1, u64::MAX),
                 "status": {"type":"string","enum":["active","paused"]},
-                "timezone": {"type":"string","minLength":1,"maxLength":64,"description":"Display timezone for previews"}
+                "timezone": {"type":"string","minLength":1,"maxLength":64,"description":"Display timezone for previews"},
+                "client_request_id": client_request_id()
             }),
-            &["name", "prompt", "cron"], false, false),
-        "schedule_list" => descriptor(name, "List saved schedules and their status.",
+            &[], false, false);
+            descriptor["inputSchema"]["oneOf"] = json!([
+                {"required":["name","prompt","cron"],"not":{"anyOf":[{"required":["schedule_id"]},{"required":["reset_compute"]}]}},
+                {"required":["schedule_id","compute"],"maxProperties":2},
+                {"required":["schedule_id","reset_compute"],"properties":{"reset_compute":{"const":true}},"maxProperties":2}
+            ]);
+            descriptor
+        }
+        "schedule_list" => descriptor(
+            name,
+            "List saved schedules and their status.",
             json!({"category":{"type":"string","enum":["custom","autopilot"]},"compact":boolean()}),
-            &[], true, false),
-        "schedule_delete" => descriptor(name, "Delete a saved schedule by ID.",
-            json!({"id":id()}), &["id"], false, true),
+            &[],
+            true,
+            false,
+        ),
+        "schedule_delete" => descriptor(
+            name,
+            "Delete a saved schedule by ID.",
+            json!({"id":id()}),
+            &["id"],
+            false,
+            true,
+        ),
         _ => unreachable!("unknown schedule tool"),
     }
 }
@@ -34,7 +67,55 @@ pub(super) fn handle_call(
     args: &Map<String, Value>,
     skill_dir: &Path,
 ) -> Result<ToolOutput, BadArguments> {
-    validate(&tool(name), args)?;
+    let schema = tool(name);
+    // The shared validator handles scalar properties. Reuse it for the
+    // nested object before connecting to the daemon.
+    let mut scalar = args.clone();
+    if let ("schedule_task", Some(value)) = (name, scalar.get("compute")) {
+        let context = value
+            .as_object()
+            .ok_or_else(|| BadArguments("invalid compute".into()))?;
+        let fields = &schema["inputSchema"]["properties"]["compute"]["properties"];
+        validate(
+            &json!({"inputSchema": {"properties":fields, "required":[]}}),
+            context,
+        )?;
+        if value["blind_review"] == true && value.get("author_provider").is_none() {
+            return Err(BadArguments("blind review requires author_provider".into()));
+        }
+        scalar.remove("compute");
+    }
+    validate(&schema, &scalar)?;
+    if name == "schedule_task" {
+        if let Some(id) = args.get("schedule_id") {
+            let compute = match (args.get("compute"), args.get("reset_compute")) {
+                (Some(value), None) => value.clone(),
+                (None, Some(Value::Bool(true))) => Value::Null,
+                _ => return Err(BadArguments("supply compute or reset_compute=true".into())),
+            };
+            if scalar
+                .keys()
+                .any(|k| !matches!(k.as_str(), "schedule_id" | "reset_compute"))
+            {
+                return Err(BadArguments(
+                    "compute edits cannot change other fields".into(),
+                ));
+            }
+            let route = format!("/v1/schedules/{}", id.as_str().expect("validated ID"));
+            return Ok(output(DaemonClient::connect(skill_dir).and_then(
+                |client| client.request("PATCH", &route, Some(&json!({"compute":compute}))),
+            )));
+        }
+        if args.contains_key("reset_compute")
+            || ["name", "prompt", "cron"]
+                .iter()
+                .any(|k| !args.contains_key(*k))
+        {
+            return Err(BadArguments(
+                "creation requires name, prompt and cron".into(),
+            ));
+        }
+    }
     let once = args.get("once") == Some(&Value::Bool(true));
     if once && args.get("max_iterations").is_some_and(|n| n != &json!(1)) {
         return Err(BadArguments(
@@ -74,4 +155,73 @@ pub(super) fn handle_call(
             _ => unreachable!("unknown schedule tool"),
         }
     })()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schedule_rejects_invalid_compute_before_connecting() {
+        for compute in [
+            json!(null),
+            json!({"phase":"other"}),
+            json!({"stall_count":-1}),
+            json!({"blind_review":true}),
+            json!({"astra_ready":true}),
+        ] {
+            let args = json!({"name":"tick","prompt":"check","cron":"0 * * * *","compute":compute});
+            assert!(
+                handle_call("schedule_task", args.as_object().unwrap(), Path::new(".")).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn schedule_rejects_invalid_client_request_id_before_connecting() {
+        let too_long = "s".repeat(super::super::delegate_tools::MAX_ID_BYTES + 1);
+        for bad in [
+            json!(""),
+            json!("   "),
+            json!("."),
+            json!("a..b"),
+            json!("../sched"),
+            json!("sched/1"),
+            json!("sched 1"),
+            json!("sched\n1"),
+            json!(too_long),
+            json!(123),
+            json!(null),
+        ] {
+            let args = json!({
+                "name": "tick",
+                "prompt": "check",
+                "cron": "0 * * * *",
+                "client_request_id": bad
+            });
+            assert!(
+                handle_call("schedule_task", args.as_object().unwrap(), Path::new(".")).is_err(),
+                "{bad}"
+            );
+        }
+        let edit_with_id = json!({
+            "schedule_id": "sch-1",
+            "reset_compute": true,
+            "client_request_id": "req-1"
+        });
+        assert!(handle_call(
+            "schedule_task",
+            edit_with_id.as_object().unwrap(),
+            Path::new(".")
+        )
+        .is_err());
+        let max_id = "s".repeat(super::super::delegate_tools::MAX_ID_BYTES);
+        let valid = json!({
+            "name": "tick",
+            "prompt": "check",
+            "cron": "0 * * * *",
+            "client_request_id": max_id
+        });
+        assert!(validate(&tool("schedule_task"), valid.as_object().unwrap()).is_ok());
+    }
 }

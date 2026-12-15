@@ -1,0 +1,173 @@
+#![forbid(unsafe_code)]
+//! Core operations of the authenticated daemon API. Audience describes the
+//! intended consumer, not an access control decision.
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Audience {
+    Ui,
+    Operator,
+    Internal,
+}
+
+#[derive(Debug)]
+pub struct Route {
+    pub method: &'static str,
+    pub path: &'static str,
+    pub audience: Audience,
+    pub summary: &'static str,
+    pub requires_auth: bool,
+    pub alias_of: Option<&'static str>,
+}
+
+use Audience::*;
+
+const GET: &str = "GET";
+const POST: &str = "POST";
+pub const AUTH_LOGOUT: &str = "/v1/auth/logout";
+const RAG_QUERY: &str = "/v1/rag/query";
+const CUSTOM_SCRIPTS: &str = "/v1/custom-scripts";
+const HOOK_TIMERS: &str = "/v1/hook-timers";
+const T3_STATUS: &str = "/v1/integrations/t3";
+const FILE_POLICY: &str = "/v1/file-policy";
+const MEMORY_FILES: &str = "/v1/memory-files";
+const FEATURE_REQUESTS: &str = "/v1/feature-requests";
+const WORKTREES_PRUNE: &str = "/v1/worktrees/prune";
+const COACH_TICK: &str = "/v1/coach/tick";
+const COACH_LESSONS: &str = "/v1/coach/lessons";
+const DISPATCH_EVALUATE: &str = "/v1/dispatch/evaluate";
+const CUTOVER_READINESS: &str = "/v1/cutover/readiness";
+const STANDALONE_CUTOVER: &str = "/v1/standalone/cutover";
+
+const fn route(
+    method: &'static str,
+    path: &'static str,
+    audience: Audience,
+    summary: &'static str,
+    requires_auth: bool,
+) -> Route {
+    Route {
+        method,
+        path,
+        audience,
+        summary,
+        requires_auth,
+        alias_of: None,
+    }
+}
+
+/// Canonical static paths only. Legacy web aliases and implicit HEAD are omitted.
+#[rustfmt::skip]
+pub const CANONICAL_V1_ROUTES: &[Route] = &[
+    route("GET", "/v1/health", Operator, "Check daemon liveness, version and environment", false),
+    route("GET", "/v1/ready", Operator, "Check snapshot readiness", true),
+    route("GET", "/v1/status", Ui, "Read daemon status", true),
+    route("GET", "/v1/live", Ui, "Read live fleet state", true),
+    route("GET", "/v1/fleet/peers", Ui, "Read fleet peers", true),
+    route("POST", "/v1/attachments", Ui, "Upload a prompt attachment", true),
+    route("POST", "/v1/transcribe", Ui, "Transcribe prompt audio", true),
+    route("GET", "/v1/capabilities", Ui, "Discover daemon capabilities", true),
+    route("POST", "/v1/cores/verify", Ui, "Verify a local core endpoint without executing it", true),
+    route("GET", "/v1/rag/probe", Ui, "Probe indexed sources", true),
+    route("GET", "/v1/rag/rebuild", Ui, "Read search rebuild status", true),
+    route("POST", "/v1/rag/rebuild", Ui, "Rebuild search from stored symbols", true),
+    route("GET", "/v1/pacing", Ui, "Read usage pacing", true),
+    route("GET", "/v1/providers", Ui, "List configured providers", true),
+    route("GET", "/v1/providers/auth", Ui, "Read provider authentication readiness", true),
+    route("GET", "/v1/dashboard/snapshot", Ui, "Read the dashboard snapshot", true),
+    route("GET", "/v1/skills", Ui, "Read saved agent skills", true),
+    route("PUT", "/v1/skills", Ui, "Replace agent skill settings", true),
+    route("GET", "/v1/toggles", Ui, "Read feature toggles", true),
+    route("PATCH", "/v1/toggles", Ui, "Update feature toggles", true),
+    route("POST", "/v1/toggles", Ui, "Apply feature toggle changes", true),
+    route(POST, AUTH_LOGOUT, Ui, "Clear the browser session cookie and revoke its session if present", false),
+    route(GET, RAG_QUERY, Ui, "Search the retrieval index using query parameters", true),
+    route(POST, RAG_QUERY, Ui, "Search the retrieval index using a JSON request", true),
+    route(GET, CUSTOM_SCRIPTS, Ui, "List registered scripts", true),
+    route(POST, CUSTOM_SCRIPTS, Ui, "Register a custom script", true),
+    route(GET, HOOK_TIMERS, Ui, "List hook timers", true),
+    route(POST, HOOK_TIMERS, Ui, "Create a hook timer", true),
+    route(GET, T3_STATUS, Ui, "Read T3 bridge status", true),
+    route(GET, FILE_POLICY, Ui, "Read the file access policy", true),
+    route(POST, FILE_POLICY, Ui, "Update the file access policy", true),
+    route(GET, MEMORY_FILES, Ui, "List memory files", true),
+    route(GET, FEATURE_REQUESTS, Ui, "List feature requests", true),
+    route(POST, FEATURE_REQUESTS, Ui, "Submit a feature request", true),
+    route(POST, WORKTREES_PRUNE, Operator, "Prune worktrees", true),
+    route(POST, COACH_TICK, Operator, "Run a Coach tick", true),
+    route(GET, COACH_LESSONS, Ui, "List Coach lessons", true),
+    route(POST, DISPATCH_EVALUATE, Operator, "Evaluate a dispatch request", true),
+    route(GET, CUTOVER_READINESS, Operator, "Check cutover readiness", true),
+    route(GET, STANDALONE_CUTOVER, Operator, "Read standalone cutover status", true),
+    route("GET", "/v1/custom-scripts/config", Operator, "Read custom script directory policy", true),
+    route("GET", "/v1/rag/contents", Ui, "Read RAG index metadata and files", true),
+    route("GET", "/v1/approvals", Ui, "List pending approvals", true),
+    route("POST", "/v1/approvals/{id}/decide", Operator, "Decide a pending approval", true),
+    route("GET", "/v1/backlog/bookmarks", Ui, "Read saved bookmarks", true),
+    route("PUT", "/v1/backlog/bookmarks", Operator, "Replace saved bookmarks", true),
+    route("GET", "/v1/rag/telemetry", Ui, "Read recent local retrieval statistics", true),
+    route("GET", "/v1/team/roster", Ui, "Read the team roster", true),
+    route("POST", "/v1/team/invite", Operator, "Create a team invitation", true),
+    route("POST", "/v1/team/role", Operator, "Change a teammate role", true),
+    route("GET", "/v1/glasses/hud", Ui, "Read glasses HUD telemetry", true),
+    route("GET", "/v1/backlog", Ui, "List backlog items", true),
+    route("POST", "/v1/backlog", Ui, "Submit a backlog item", true),
+    route("GET", "/v1/backlog/status-summary", Ui, "Summarize backlog items by status", true),
+    route("GET", "/v1/schedules", Ui, "List stored schedules", true),
+    route("POST", "/v1/schedules", Ui, "Create a schedule", true),
+    route("GET", "/v1/loops/catalog", Ui, "List available automation loops", true),
+    route("GET", "/v1/models/catalog", Ui, "List available models", true),
+    route("GET", "/v1/models/registry", Operator, "Read the model registry", true),
+    route("GET", "/v1/colab/status", Ui, "Read Colab status", true),
+    route("GET", "/v1/colab/pacing", Operator, "Read Colab usage pacing", true),
+    route("GET", "/v1/threads", Ui, "List threads", true),
+    route("POST", "/v1/threads", Ui, "Create a thread", true),
+    route("GET", "/v1/delegates", Internal, "List delegated tasks", true),
+    route("POST", "/v1/delegates", Internal, "Start a delegated task", true),
+    route("GET", "/v1/wake/inbox", Internal, "Read wake events", true),
+    route("GET", "/v1/telemetry/resources", Operator, "Read resource telemetry", true),
+    route("GET", "/v1/token-economics", Operator, "Read token economics", true),
+    route("GET", "/v1/prs", Operator, "List watched pull requests", true),
+    route("POST", "/v1/prs/watch", Operator, "Watch a pull request", true),
+    route("GET", "/v1/license", Ui, "Read daemon license status", true),
+    route("POST", "/v1/license/import", Operator, "Import a signed license file", true),
+    route("GET", "/v1/updater/status", Ui, "Read updater status", true),
+    route("POST", "/v1/updater/remove", Operator, "Disable and remove auto-updater", true),
+    route("POST", "/v1/updater/restore", Operator, "Restore auto-updater", true),
+    route("GET", "/v1/tailscale/status", Ui, "Read Tailscale mesh status", true),
+    route("GET", "/v1/rag/policy", Ui, "Read RAG policy configuration", true),
+    route("PUT", "/v1/rag/policy", Operator, "Replace RAG policy configuration", true),
+    route("POST", "/v1/rag/policy", Operator, "Update a RAG source entry", true),
+    route("POST", "/v1/rag/document", Ui, "Read a versioned RAG document slice", true),
+    route("POST", "/v1/loops/toggle", Operator, "Toggle or edit a curated automation loop", true),
+    route("GET", "/v1/harnesses", Ui, "List registered custom harnesses", true),
+    route("POST", "/v1/harnesses", Operator, "Register a custom harness", true),
+    route("GET", "/v1/mcp", Ui, "Read MCP server inventory", true),
+    route("POST", "/v1/mcp/servers", Operator, "Upsert an MCP server entry", true),
+    route("GET", "/v1/grants", Ui, "Read standing grants verification status", true),
+    route("GET", "/v1/projects", Ui, "List registered projects", true),
+    route("POST", "/v1/providers/test", Operator, "Run a provider readiness probe", true),
+    route("POST", "/v1/diagnostics/export", Operator, "Export a redacted diagnostics archive", true),
+    route("POST", "/v1/hook-modules/toggle", Operator, "Toggle a hook guard module", true),
+    route("GET", "/v1/local-llm/status", Ui, "Read local LLM runtime status", true),
+    route("POST", "/v1/local-llm/start", Operator, "Start the local LLM runtime", true),
+    route("POST", "/v1/local-llm/stop", Operator, "Stop the local LLM runtime", true),
+    route("PUT", "/v1/local-llm/config", Operator, "Update local LLM runtime configuration", true),
+    route("GET", "/v1/thread-output", Ui, "Read bounded redacted thread output", true),
+];
+
+#[test]
+fn canonical_operations_are_unique_and_auth_is_explicit() {
+    let mut seen = std::collections::BTreeSet::new();
+    for route in CANONICAL_V1_ROUTES {
+        assert!(seen.insert((route.method, route.path)), "{route:?}");
+        assert!(route.path.starts_with("/v1/") && route.alias_of.is_none());
+        assert!(!route.summary.trim().is_empty());
+        let optional = matches!(
+            (route.method, route.path),
+            (GET, "/v1/health") | (POST, AUTH_LOGOUT)
+        );
+        assert_eq!(route.requires_auth, !optional);
+    }
+    assert!(seen.contains(&(GET, "/v1/health")));
+    assert!(seen.contains(&(POST, AUTH_LOGOUT)));
+}

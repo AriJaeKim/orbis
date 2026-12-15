@@ -1,0 +1,244 @@
+//! HTTP head (extracted from `http.rs`).
+
+use super::*;
+
+pub(super) fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+pub(super) fn is_token(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(is_tchar)
+}
+pub(super) fn valid_value(s: &str) -> bool {
+    s.bytes().all(|b| b == b'\t' || (0x20..0x7f).contains(&b))
+}
+pub(super) fn valid_target(s: &str) -> bool {
+    s.starts_with('/') && s.bytes().all(|b| (0x21..0x7f).contains(&b))
+}
+pub(crate) struct Head<'a> {
+    pub(crate) tls_group: &'static str,
+    pub(crate) secure_cookie: bool,
+    pub(crate) host: Option<&'a str>,
+    pub(crate) origin: Option<&'a str>,
+    pub(crate) method: &'a str,
+    pub(crate) path: &'a str,
+    pub(crate) query: Option<&'a str>,
+    pub(crate) if_none_match: Option<&'a str>,
+    pub(crate) if_modified_since: Option<&'a str>,
+    pub(crate) authorization: Option<&'a str>,
+    pub(crate) cookie: Option<&'a str>,
+    pub(crate) accept: Option<Cow<'a, str>>,
+    pub(crate) accept_encoding: Option<Cow<'a, str>>,
+    pub(crate) last_event_id: Option<&'a str>,
+    pub(crate) content_length: Option<u64>,
+    pub(crate) body_start: usize,
+    pub(crate) body: &'a [u8],
+}
+
+/// Parses the request line and headers without requiring the POST body to have
+/// been read yet. Body-length enforcement happens in [`preflight_head`] after
+/// route lookup, Bearer authentication, and method checks.
+pub(crate) fn parse_head(raw: &[u8]) -> Result<Head<'_>, Response> {
+    let end = raw.windows(HEAD_END.len()).position(|w| w == HEAD_END);
+    let end = match end {
+        Some(e) if e + HEAD_END.len() > MAX_REQUEST_BYTES => {
+            return Err(error(431, "request_header_too_large"));
+        }
+        None if raw.len() > MAX_REQUEST_BYTES => {
+            return Err(error(431, "request_header_too_large"));
+        }
+        None => return Err(error(400, "malformed_request")),
+        Some(e) => e,
+    };
+    let head = std::str::from_utf8(&raw[..end]).map_err(|_| error(400, "malformed_request"))?;
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().unwrap_or_default();
+    let mut parts = request_line.split(' ');
+    let (Some(method), Some(target), Some(version), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(error(400, "malformed_request_line"));
+    };
+    if !is_token(method) || !valid_target(target) {
+        return Err(error(400, "malformed_request_line"));
+    }
+    if !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
+        return Err(if version.starts_with("HTTP/") {
+            error(505, "http_version_not_supported")
+        } else {
+            error(400, "malformed_request_line")
+        });
+    }
+    let mut host = None;
+    let mut origin = None;
+    let mut if_none_match = None;
+    let mut secure_cookie = false;
+    let mut if_modified_since = None;
+    let mut authorization = None;
+    let mut cookie = None;
+    let mut accept: Option<Cow<'_, str>> = None;
+    let mut accept_encoding: Option<Cow<'_, str>> = None;
+    let mut last_event_id = None;
+    let mut content_length = None;
+    let mut count = 0;
+    for line in lines {
+        count += 1;
+        if count > MAX_HEADERS {
+            return Err(error(431, "too_many_headers"));
+        }
+        // Rejects obs-fold continuation lines and bare LF framing.
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(error(400, "malformed_header"));
+        };
+        if !is_token(name) || !valid_value(value) {
+            return Err(error(400, "malformed_header"));
+        }
+        let value = value.trim_matches([' ', '\t']);
+        if name.eq_ignore_ascii_case("host") {
+            if host.replace(value).is_some() {
+                return Err(error(400, "duplicate_host"));
+            }
+        } else if name.eq_ignore_ascii_case("origin") {
+            // Repeated Origin fields can never identify a single caller.
+            origin = Some(if origin.is_some() { "" } else { value });
+        } else if name.eq_ignore_ascii_case("x-forwarded-proto") {
+            secure_cookie |= value.eq_ignore_ascii_case("https");
+        } else if name.eq_ignore_ascii_case("if-modified-since") {
+            // Repeated dates are invalid. Keep an unparseable sentinel for all repeats.
+            if_modified_since = Some(if if_modified_since.is_some() { "" } else { value });
+        } else if name.eq_ignore_ascii_case("if-none-match") {
+            if if_none_match.replace(value).is_some() {
+                return Err(error(400, "duplicate_if_none_match"));
+            }
+        } else if name.eq_ignore_ascii_case("authorization") {
+            if authorization.replace(value).is_some() {
+                return Err(error(400, "duplicate_authorization"));
+            }
+        } else if name.eq_ignore_ascii_case("cookie") {
+            if cookie.replace(value).is_some() {
+                return Err(error(400, "duplicate_cookie"));
+            }
+        } else if name.eq_ignore_ascii_case("accept") {
+            match &mut accept {
+                None => accept = Some(Cow::Borrowed(value)),
+                Some(existing) => {
+                    let mut combined = String::with_capacity(existing.len() + 2 + value.len());
+                    combined.push_str(existing);
+                    combined.push_str(", ");
+                    combined.push_str(value);
+                    *existing = Cow::Owned(combined);
+                }
+            }
+        } else if name.eq_ignore_ascii_case("accept-encoding") {
+            match &mut accept_encoding {
+                None => accept_encoding = Some(Cow::Borrowed(value)),
+                Some(existing) => {
+                    let mut combined = String::with_capacity(existing.len() + 2 + value.len());
+                    combined.push_str(existing);
+                    combined.push_str(", ");
+                    combined.push_str(value);
+                    *existing = Cow::Owned(combined);
+                }
+            }
+        } else if name.eq_ignore_ascii_case("last-event-id") {
+            if last_event_id.replace(value).is_some() {
+                return Err(error(400, "duplicate_last_event_id"));
+            }
+        } else if name.eq_ignore_ascii_case("content-length") {
+            let n: u64 = value
+                .parse()
+                .ok()
+                .filter(|_| value.bytes().all(|b| b.is_ascii_digit()))
+                .ok_or_else(|| error(400, "malformed_header"))?;
+            if content_length.replace(n).is_some() {
+                return Err(error(400, "duplicate_content_length"));
+            }
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(error(400, "transfer_encoding_not_allowed"));
+        }
+    }
+    match host {
+        Some(h) if loopback_host(h) => {}
+        None if version == "HTTP/1.0" => {}
+        _ => return Err(error(400, "invalid_host")),
+    }
+    let body_start = end + HEAD_END.len();
+    let body = &raw[body_start..];
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (target, None),
+    };
+    Ok(Head {
+        tls_group: "unknown",
+        secure_cookie,
+        host,
+        origin,
+        method,
+        path,
+        query,
+        if_none_match,
+        if_modified_since,
+        authorization,
+        cookie,
+        accept,
+        accept_encoding,
+        last_event_id,
+        content_length,
+        body_start,
+        body,
+    })
+}
+
+/// Parses a complete request (used by `sse::authorize_stream_request`).
+pub(crate) fn parse(raw: &[u8]) -> Result<Head<'_>, Response> {
+    let head = parse_head(raw)?;
+    if matches!(head.method, "POST" | "PUT" | "PATCH") {
+        if let Some(n) = head.content_length {
+            if n > if head.path == LICENSE_IMPORT_PATH {
+                MAX_LICENSE_BYTES
+            } else {
+                MAX_BODY_BYTES
+            } as u64
+            {
+                return Err(error(413, "payload_too_large"));
+            }
+            if head.body.len() as u64 != n {
+                return Err(error(400, "malformed_request"));
+            }
+        } else if !head.body.is_empty() {
+            return Err(error(400, "missing_content_length"));
+        }
+    } else if head.content_length.is_some_and(|n| n > 0) || !head.body.is_empty() {
+        return Err(error(413, "request_body_not_allowed"));
+    }
+    Ok(head)
+}
+
+/// Authenticate a request head against the configured [`BearerToken`].
+///
+/// When `Authorization` is present, only Bearer auth is checked (never falling back to
+/// cookies). When `Authorization` is absent and `cookie_auth_enabled` is true (i.e.
+/// `web_host.web_ui_index_path` is configured), accepts the environment-specific session cookie.
+pub(super) fn authorized(head: &Head<'_>, token: &BearerToken, cookie_auth_enabled: bool) -> bool {
+    if head.authorization.is_some() {
+        return token.authorizes(head.authorization);
+    }
+    cookie_auth_enabled && token.authorizes_cookie(head.cookie)
+}
+
+pub(super) const LOCAL_LLM_BEARER_HEADER: &str = "X-Orbis-Local-LLM-Bearer";
+
+pub(super) fn file_session(token: &BearerToken) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"orbis.file-policy.browser.v1\0");
+    digest.update(token.raw_token().as_bytes());
+    hex::encode(digest.finalize())
+}
+
+pub(super) fn local_llm_browser_bearer(token: &BearerToken) -> String {
+    // Domain-separated, with the daemon secret last. The derived credential
+    // is valid only for these mutations and only with the existing web session.
+    let mut digest = Sha256::new();
+    digest.update(b"orbis.local-llm.browser.v1\0");
+    digest.update(token.raw_token().as_bytes());
+    hex::encode(digest.finalize())
+}

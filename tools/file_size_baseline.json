@@ -576,12 +576,6 @@
       "lineage_id": "rust/crates/fw-daemon/src/meters.rs",
       "mode": "advisory"
     },
-    "rust/crates/fw-daemon/src/modular_choices.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 2203,
-      "lineage_id": "rust/crates/fw-daemon/src/modular_choices.rs",
-      "mode": "advisory"
-    },
     "rust/crates/fw-daemon/src/pace.rs": {
       "advisory_until": "2027-03-31",
       "initial_lines": 2260,
@@ -847,6 +841,7 @@
     "rust/crates/fw-daemon/src/dynamic_rag.rs": "rust/crates/fw-daemon/src/dynamic_rag.rs",
     "rust/crates/fw-daemon/src/live_routes.rs": "rust/crates/fw-daemon/src/live_routes.rs",
     "rust/crates/fw-daemon/src/model_catalog_routes.rs": "rust/crates/fw-daemon/src/model_catalog_routes.rs",
+    "rust/crates/fw-daemon/src/modular_choices.rs": "rust/crates/fw-daemon/src/modular_choices.rs",
     "rust/crates/fw-daemon/src/native_harness.rs": "rust/crates/fw-daemon/src/native_harness.rs",
     "rust/crates/fw-daemon/src/provider_ingest.rs": "rust/crates/fw-daemon/src/provider_ingest.rs",
     "rust/crates/fw-daemon/src/runner.rs": "rust/crates/fw-daemon/src/runner.rs",

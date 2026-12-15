@@ -3,6 +3,55 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
+
+pub const MAX_ENGINE_COUNT: u32 = 100_000;
+const REFILL_RAM_PCT: std::ops::RangeInclusive<u8> = 10..=95;
+const DEFAULT_MAX_RAM_PCT: f64 = 90.0;
+const FULL_RAM_PCT: f64 = 100.0;
+
+/// Shared wire format for the engine toggle store and the standalone hook.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SlotRefill {
+    pub enabled: bool,
+    pub min_active_streams: NonZeroU32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_active_streams: Option<NonZeroU32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_ram_pct: Option<u8>,
+}
+
+impl Default for SlotRefill {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_active_streams: NonZeroU32::MIN,
+            max_active_streams: None,
+            max_ram_pct: None,
+        }
+    }
+}
+
+impl SlotRefill {
+    pub fn valid(&self) -> bool {
+        self.min_active_streams.get() <= MAX_ENGINE_COUNT
+            && self
+                .max_active_streams
+                .is_none_or(|max| max >= self.min_active_streams && max.get() <= MAX_ENGINE_COUNT)
+            && self
+                .max_ram_pct
+                .is_none_or(|pct| REFILL_RAM_PCT.contains(&pct))
+    }
+
+    pub fn apply_to(&self, policy: &mut SlotRefillPolicy) {
+        policy.enabled = self.enabled && self.valid();
+        policy.target_slots_per_pool = self.min_active_streams.get() as usize;
+        policy.max_active_streams = self.max_active_streams.map(|n| n.get() as usize);
+        if let Some(pct) = self.max_ram_pct {
+            policy.max_ram_pct = pct.into();
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -12,6 +61,8 @@ pub struct SlotRefillPolicy {
     pub target_slots_per_pool: usize,
     /// Minimum target for pools whose provider is in burn mode.
     pub burn_mode_floor: usize,
+    /// Aggregate ceiling across all pools, including burn-mode starts.
+    pub max_active_streams: Option<usize>,
     pub max_ram_pct: f64,
     pub max_heavy_local: usize,
     /// Total worker slots by eligible offload host.
@@ -24,7 +75,8 @@ impl Default for SlotRefillPolicy {
             enabled: false,
             target_slots_per_pool: 1,
             burn_mode_floor: 1,
-            max_ram_pct: 90.0,
+            max_active_streams: None,
+            max_ram_pct: DEFAULT_MAX_RAM_PCT,
             max_heavy_local: 2,
             remote_hosts: BTreeMap::new(),
         }
@@ -89,6 +141,13 @@ pub struct RefillPlan {
     pub assignments: Vec<RefillAssignment>,
 }
 
+impl SlotRefillPolicy {
+    pub fn allows_ram(&self, current_pct: Option<f64>) -> bool {
+        (0.0..=FULL_RAM_PCT).contains(&self.max_ram_pct)
+            && current_pct.is_some_and(|pct| (0.0..self.max_ram_pct).contains(&pct))
+    }
+}
+
 /// Plan queued starts by descending priority, then ascending task ID.
 /// Tied duplicate entries are considered in input order. Remote hosts are
 /// considered by ascending ID when a heavy job cannot fit locally.
@@ -102,15 +161,17 @@ pub fn plan_refills(
     candidates: &[RefillCandidate],
 ) -> RefillPlan {
     let mut plan = RefillPlan::default();
-    if !policy.enabled
-        || !(0.0..=100.0).contains(&policy.max_ram_pct)
-        || !snapshot
-            .current_ram_pct
-            .is_some_and(|pct| (0.0..=policy.max_ram_pct).contains(&pct))
-    {
+    if !policy.enabled || !policy.allows_ram(snapshot.current_ram_pct) {
         return plan;
     }
 
+    let remaining = policy.max_active_streams.map_or(usize::MAX, |cap| {
+        snapshot
+            .active_slots_per_pool
+            .values()
+            .copied()
+            .fold(cap, usize::saturating_sub)
+    });
     let mut queued: Vec<_> = candidates.iter().collect();
     queued.sort_by_key(|candidate| (std::cmp::Reverse(candidate.priority), &candidate.task_id));
     let mut pools = snapshot.active_slots_per_pool.clone();
@@ -124,6 +185,9 @@ pub fn plan_refills(
     let mut heavy_local = snapshot.active_heavy_local;
 
     for candidate in queued {
+        if plan.assignments.len() >= remaining {
+            break;
+        }
         if candidate.task_id.is_empty()
             || selected.contains(candidate.task_id.as_str())
             || snapshot.provider_gates.get(&candidate.provider)
@@ -285,6 +349,30 @@ mod tests {
     }
 
     #[test]
+    fn global_ceiling_reserves_across_pools_even_in_burn_mode() {
+        let mut policy = policy();
+        policy.max_active_streams = Some(3);
+        policy.burn_mode_floor = 5;
+        let mut snapshot = snapshot();
+        snapshot.active_slots_per_pool.insert("writers".into(), 2);
+        let first = candidate("first", 2);
+        snapshot.burn_mode_providers.insert(first.provider.clone());
+        let mut second = candidate("second", 1);
+        second.required_pool = "reviewers".into();
+        let queue = [second, first];
+        assert_eq!(
+            task_ids(&plan_refills(&policy, &snapshot, &queue)),
+            ["first"]
+        );
+        snapshot.active_slots_per_pool.insert("reviewers".into(), 1);
+        assert!(
+            plan_refills(&policy, &snapshot, &queue)
+                .assignments
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn ram_gate_fails_closed_for_all_placements() {
         let mut policy = policy();
         policy.remote_hosts.insert("offload".into(), 1);
@@ -300,6 +388,7 @@ mod tests {
             Some(f64::NAN),
             Some(f64::INFINITY),
             Some(-1.0),
+            Some(policy.max_ram_pct),
             Some(90.1),
         ] {
             snapshot.current_ram_pct = ram;
@@ -309,7 +398,7 @@ mod tests {
                     .is_empty()
             );
         }
-        snapshot.current_ram_pct = Some(90.0);
+        snapshot.current_ram_pct = Some(89.9);
         assert_eq!(
             task_ids(&plan_refills(&policy, &snapshot, &queue)),
             ["heavy"]

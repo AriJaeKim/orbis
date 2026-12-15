@@ -334,6 +334,28 @@ fn local_colab_controller_scans_profiles_and_persists_toggles_atomically() {
 
     let saved: Value =
         serde_json::from_slice(&fs::read(&toggles_path).unwrap()).expect("valid toggles JSON");
+    let store = ToggleStore::new(toggles_path.parent().unwrap());
+    let state = store.load().unwrap();
+    assert_eq!(state.persisted_revision, 1);
+    assert!(state.provider_pacing["colab"].always_active);
+    let patch = serde_json::from_value(json!({
+        "provider_pacing":{"colab":{"always_active":false}}
+    }))
+    .unwrap();
+    store.apply_patch(&patch, state.updated_at_ms).unwrap();
+    assert!(!ctrl.status().unwrap().always_active);
+    assert_eq!(ctrl.status().unwrap().daily_cu_cap, Some(325.5));
+    let legacy = serde_json::from_value(json!({
+        "providers": {"colab": {"always_active": true, "daily_cu_cap": 125.0}}
+    }))
+    .unwrap();
+    let updated = store.apply_patch(&legacy, state.updated_at_ms).unwrap();
+    assert_eq!(updated.provider_pacing["colab"].daily_cu_cap, Some(125.0));
+    assert!(ctrl.status().unwrap().always_active);
+    let clear = serde_json::from_value(json!({"provider_pacing": {"colab": null}})).unwrap();
+    let cleared = store.apply_patch(&clear, state.updated_at_ms).unwrap();
+    assert!(!cleared.providers["colab"].always_active);
+    assert!(!ctrl.status().unwrap().always_active);
     assert_eq!(saved["grid_layout"], json!(["ov-composer"]));
     assert_eq!(saved["provider_pacing"]["claude"]["mode"], "auto");
     assert_eq!(saved["provider_pacing"]["colab"]["mode"], "burn");

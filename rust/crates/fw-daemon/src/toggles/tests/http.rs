@@ -1,6 +1,31 @@
 use super::*;
 
 #[test]
+fn air_gap_mode_round_trips_and_rejects_invalid_values() {
+    let root = temp_root("fw-air-gap");
+    let store = ToggleStore::new(&root);
+    let (status, providers) = snap_values();
+    let snap = Snapshot { status: &status, providers: &providers };
+    let call = |method, payload: &[u8]| {
+        let headers = format!("{}Content-Length: {}\r\n", auth_hdr(), payload.len());
+        let raw = req_bytes(method, TOGGLES_PATH, &headers, payload);
+        route_with_toggles(&raw, &snap, Some(&store), Some(&bearer()), at_now())
+    };
+    let mut legacy = serde_json::to_value(ToggleState::default()).unwrap();
+    legacy.as_object_mut().unwrap().remove("air_gap_mode");
+    fs::write(store.path(), legacy.to_string()).unwrap();
+    assert_eq!(parsed_body(&call("GET", b""))["toggles"]["air_gap_mode"], false);
+    let enabled = call("PATCH", br#"{"air_gap_mode":true}"#);
+    assert_eq!(parsed_body(&enabled)["toggles"]["air_gap_mode"], true);
+    assert_eq!(call("PATCH", br#"{"air_gap_mode":null}"#).status, 400);
+    assert_eq!(call("PATCH", br#"{"air_gap_mode":"false"}"#).status, 400);
+    assert_eq!(call("PATCH", br#"{"auto_clear":true}"#).status, 200);
+    assert!(ToggleStore::new(&root).load().unwrap().air_gap_mode);
+    assert_eq!(call("PATCH", br#"{"air_gap_mode":false}"#).status, 200);
+    assert_eq!(parsed_body(&call("GET", b""))["toggles"]["air_gap_mode"], false);
+}
+
+#[test]
 fn http_route_enforces_auth_first_bounds_and_validation() {
     let root = temp_root("fw-toggles-route");
     let store = ToggleStore::new(&root);

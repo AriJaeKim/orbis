@@ -9,6 +9,7 @@ pub mod inject;
 pub mod lesson_prompt_inject;
 pub mod prompt_cache_guard;
 pub mod rag_inject;
+pub mod registry;
 pub mod saved_view;
 pub mod surgical_read_guard;
 pub mod team_gate;

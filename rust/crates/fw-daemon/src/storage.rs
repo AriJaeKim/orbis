@@ -328,13 +328,16 @@ pub(crate) fn read_with_permissions(
     limit: usize,
 ) -> io::Result<(Vec<u8>, Permissions)> {
     let (file, meta) = regular(path, OpenOptions::new().read(true))?;
-    let perms = meta.permissions();
+    Ok((read_bounded(file, limit)?, meta.permissions()))
+}
+
+pub(crate) fn read_bounded(file: File, limit: usize) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > limit {
         return Err(invalid("file exceeds size limit"));
     }
-    Ok((bytes, perms))
+    Ok(bytes)
 }
 
 pub(crate) fn read(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
@@ -370,6 +373,12 @@ pub(crate) fn atomic_with<T>(
 pub(crate) fn atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let policy = private_file::OwnerOnly::new()?;
     replace_with(path, policy.permissions(), Some(&policy), |f| f.write_all(bytes))
+}
+
+/// Re-applies the user-only DACL to an existing private regular file on Windows.
+pub(crate) fn repair_private_acl(path: &Path) -> io::Result<()> {
+    verify_file_no_reparse(path)?;
+    private_file::OwnerOnly::new()?.repair_existing(path)
 }
 
 fn replace_with<T>(

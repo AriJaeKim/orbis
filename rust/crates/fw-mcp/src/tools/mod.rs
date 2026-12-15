@@ -11,6 +11,7 @@ pub mod pace_status;
 pub mod pr_tools;
 pub mod preview_tools;
 pub mod queue_status;
+mod rag_document;
 pub mod rag_search;
 mod schedule_tools;
 pub mod secret_tools;
@@ -176,6 +177,7 @@ pub fn list_tools(skill_dir: &Path) -> Vec<Value> {
         usage_history::descriptor(),
         pace_status::descriptor(),
         rag_search::descriptor(),
+        rag_document::descriptor(),
         secret_tools::descriptor(),
     ];
     if mcp_manager_tools::mcp_tool_enabled(skill_dir) {
@@ -210,6 +212,7 @@ pub fn call_tool(
         "pace_status" => pace_status::handle_call(skill_dir, args, now),
         "queue_status" => queue_status::handle_call(queue_file, args, now),
         "usage_history" => usage_history::handle_call(skill_dir, args, now),
+        "rag_document" => rag_document::handle_call(skill_dir, args),
         "rag_search" => rag_search::handle_call(skill_dir, args),
         "request_secret" => secret_tools::handle_call(skill_dir, args),
         "mcp_server_update" if mcp_manager_tools::mcp_tool_enabled(skill_dir) => {

@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 
+mod catalog;
 mod worker;
 pub use worker::{ScheduleAccess, SchedulerWorker};
 
@@ -19,7 +20,6 @@ struct LoopScheduleState {
     cadence_str: String,
     cadence: ScheduleCadence,
     next_run_at_ms: i64,
-    run_count: u64,
 }
 
 /// A [`ScheduleStore`] plus its dispatcher and the backlog of manual runs. HTTP
@@ -33,6 +33,7 @@ pub struct ScheduleService {
     last_tick: Mutex<Option<ScheduleTickReport>>,
     modular_choices: Option<crate::modular_choices::ModularChoicesStore>,
     loop_states: Mutex<BTreeMap<String, LoopScheduleState>>,
+    loop_counts: Mutex<BTreeMap<String, u64>>,
     pub(super) keep_awake: Option<Arc<crate::keep_awake::KeepAwake>>,
     limits: ScheduleResourceLimits,
     ram_probe: Option<RamProbe>,
@@ -75,11 +76,6 @@ pub(super) fn is_transient_cli_failure(reason: &str) -> bool {
         .any(|marker| reason.contains(marker))
 }
 
-/// Fixed prefix of every built-in loop prompt (includes the trailing space).
-fn loop_prompt_header(name: &str, id: &str) -> String {
-    format!("[Fleet Watch Loop: {name} ({id})] ")
-}
-
 impl ScheduleService {
     pub fn new(store: ScheduleStore, dispatcher: Box<dyn ScheduleDispatcher>) -> Self {
         Self {
@@ -91,6 +87,7 @@ impl ScheduleService {
             last_tick: Mutex::new(None),
             modular_choices: None,
             loop_states: Mutex::new(BTreeMap::new()),
+            loop_counts: Mutex::new(BTreeMap::new()),
             keep_awake: None,
             limits: ScheduleResourceLimits::default(),
             ram_probe: None,
@@ -165,47 +162,105 @@ impl ScheduleService {
         true
     }
 
-    /// Retries whose backoff has elapsed, earliest first, at most `budget`. They
-    /// stay queued while RAM is above the ceiling or the budget is spent.
-    fn take_ready_retries(
+    /// Ordinary manual schedules retain their RAM exemption. Catalog requests
+    /// share the bounded queue and admission checks with deferred occurrences.
+    fn take_queued<'a>(
         &self,
         now_ms: i64,
-        budget: Option<usize>,
         report: &mut ScheduleTickReport,
         ram_blocked: &dyn Fn() -> bool,
+        quota_windows: impl Fn() -> &'a ScheduleQuotaWindows,
     ) -> Vec<DueScheduleRun> {
+        let mut pending = self.lock_pending();
         let mut state = self.lock_retries();
-        let mut ready: Vec<usize> = (0..state.waiting.len())
-            .filter(|&i| state.waiting[i].ready_at_ms <= now_ms)
-            .collect();
-        if ready.is_empty() {
-            return Vec::new();
-        }
-        if ram_blocked() {
-            report.deferred_ram += ready.len();
-            return Vec::new();
-        }
-        ready.sort_by_key(|&i| state.waiting[i].ready_at_ms);
-        if let Some(budget) = budget {
-            ready.truncate(budget);
-        }
-        ready.sort_unstable_by(|a, b| b.cmp(a));
-        let mut taken: Vec<RetryEntry> =
-            ready.into_iter().map(|i| state.waiting.remove(i)).collect();
-        taken.reverse();
-        taken.sort_by_key(|entry| entry.ready_at_ms);
-        let mut runs = Vec::with_capacity(taken.len());
-        for entry in taken {
-            let gone = !entry
-                .run
-                .schedule_id
-                .starts_with(BUILTIN_LOOP_SCHEDULE_PREFIX)
-                && matches!(self.store.get(&entry.run.schedule_id), Ok(None));
-            if gone {
-                state.attempted.remove(&entry.run.occurrence_id);
+        let mut runs = Vec::new();
+        for run in pending.drain(..) {
+            if run.schedule_id.starts_with(BUILTIN_LOOP_SCHEDULE_PREFIX) {
+                state.waiting.push(RetryEntry {
+                    run,
+                    ready_at_ms: now_ms,
+                });
             } else {
-                runs.push(entry.run);
+                runs.push(run);
             }
+        }
+        drop(pending);
+        if !state.waiting.iter().any(|e| e.ready_at_ms <= now_ms) {
+            return runs;
+        }
+        let mut catalog_slots = MAX_BUILTIN_LOOPS_PER_TICK;
+        let config = OnceCell::new();
+        state.waiting.sort_by_key(|entry| entry.ready_at_ms);
+        for mut entry in std::mem::take(&mut state.waiting) {
+            if entry.ready_at_ms > now_ms {
+                state.waiting.push(entry);
+                continue;
+            }
+            let run = &entry.run;
+            let catalog_id = run.schedule_id.strip_prefix(BUILTIN_LOOP_SCHEDULE_PREFIX);
+            let mut recovery = None;
+            if let Some(id) = catalog_id {
+                let config = config.get_or_init(|| {
+                    self.modular_choices
+                        .as_ref()?
+                        .load_loops_config()
+                        .map_err(|err| {
+                            report.loops_error =
+                                Some(format!("failed to load loops-config.json: {err}"));
+                        })
+                        .ok()
+                });
+                // Only the initial explicit one-shot can fire without enrollment.
+                // A missing, disabled or unreadable override revokes retry rights.
+                let retry = state.attempted.contains(&run.occurrence_id)
+                    || state.busy_since.contains_key(&run.occurrence_id);
+                let Some(item) = config
+                    .as_ref()
+                    .and_then(|config| {
+                        let spec = crate::modular_choices::find_catalog_loop(id)?;
+                        Some(crate::modular_choices::resolve_entry(spec, config))
+                    })
+                    .filter(|item| !retry || (item.enabled && item.opted_in))
+                else {
+                    state.attempted.remove(&run.occurrence_id);
+                    state.busy_since.remove(&run.occurrence_id);
+                    continue;
+                };
+                // Use the queued provider, even if routing has changed since submission.
+                if let Some(reset) = quota_windows().reset_at_ms(run.provider.as_deref())
+                    && let Ok(cadence) = crate::modular_choices::parse_loop_cadence(&item.cadence)
+                {
+                    recovery = quota_recovery_fire_ms(
+                        &cadence,
+                        entry.ready_at_ms,
+                        now_ms,
+                        Some(reset),
+                        is_orchestrator(&run.name, Some(id)),
+                    );
+                }
+            } else if matches!(self.store.get(&run.schedule_id), Ok(None)) {
+                state.attempted.remove(&run.occurrence_id);
+                continue;
+            }
+            if ram_blocked() {
+                report.deferred_ram += 1;
+            } else if self
+                .limits
+                .max_dispatches_per_tick
+                .is_some_and(|cap| runs.len() >= cap)
+                || (catalog_id.is_some() && catalog_slots == 0)
+            {
+                report.deferred_cap += 1;
+            } else if let Some(recovery) = recovery {
+                entry.ready_at_ms = recovery;
+            } else {
+                if catalog_id.is_some() {
+                    catalog_slots -= 1;
+                }
+                runs.push(entry.run);
+                continue;
+            }
+            state.waiting.push(entry);
         }
         runs
     }
@@ -263,12 +318,17 @@ impl ScheduleService {
             return Off;
         }
         let live = if let Some(id) = run.schedule_id.strip_prefix(BUILTIN_LOOP_SCHEDULE_PREFIX) {
-            self.modular_choices.as_ref()
+            self.modular_choices
+                .as_ref()
                 .and_then(|store| store.resolved_catalog(None).ok())
                 .and_then(|catalog| catalog.loops.into_iter().find(|entry| entry.id == id))
                 .map(|entry| entry.actions_mode)
         } else {
-            self.store.get(&run.schedule_id).ok().flatten().map(|record| record.actions_mode)
+            self.store
+                .get(&run.schedule_id)
+                .ok()
+                .flatten()
+                .map(|record| record.actions_mode)
         };
         // A queued run can lose permission, never gain it.
         match (queued, live) {
@@ -311,12 +371,8 @@ impl ScheduleService {
         Ok(())
     }
 
-    /// Record a manual run and queue it for the next tick. Never dispatches on
-    /// the caller's thread. Fails with [`ScheduleError::Backlogged`] when the
-    /// backlog is full, before anything is recorded.
-    pub fn request_run(&self, id: &str, now_ms: i64) -> Result<ScheduleRecord, ScheduleError> {
-        self.ensure_worker()?;
-        let mut pending = self.lock_pending();
+    fn reserve_pending(&self) -> Result<MutexGuard<'_, VecDeque<DueScheduleRun>>, ScheduleError> {
+        let pending = self.lock_pending();
         if pending
             .len()
             .saturating_add(self.lock_retries().waiting.len())
@@ -324,6 +380,15 @@ impl ScheduleService {
         {
             return Err(ScheduleError::Backlogged);
         }
+        Ok(pending)
+    }
+
+    /// Record a manual run and queue it for the next tick. Never dispatches on
+    /// the caller's thread. Fails with [`ScheduleError::Backlogged`] when the
+    /// backlog is full, before anything is recorded.
+    pub fn request_run(&self, id: &str, now_ms: i64) -> Result<ScheduleRecord, ScheduleError> {
+        self.ensure_worker()?;
+        let mut pending = self.reserve_pending()?;
         let (record, run) = self.store.run_now(id, now_ms)?;
         pending.push_back(run);
         self.wake.notify_all();
@@ -335,7 +400,7 @@ impl ScheduleService {
         modular_choices: &crate::modular_choices::ModularChoicesStore,
         now_ms: i64,
         quota_windows: impl Fn() -> &'a ScheduleQuotaWindows,
-        budget: Option<usize>,
+        budget: usize,
         ram_blocked: &dyn Fn() -> bool,
         report: &mut ScheduleTickReport,
     ) -> Result<Vec<DueScheduleRun>, String> {
@@ -376,7 +441,6 @@ impl ScheduleService {
                                 cadence_str: entry.cadence,
                                 cadence,
                                 next_run_at_ms,
-                                run_count: 0,
                             },
                         );
                     }
@@ -407,11 +471,7 @@ impl ScheduleService {
                     if state.next_run_at_ms > now_ms {
                         continue;
                     }
-                    if due.len()
-                        >= budget.map_or(MAX_BUILTIN_LOOPS_PER_TICK, |b| {
-                            b.min(MAX_BUILTIN_LOOPS_PER_TICK)
-                        })
-                    {
+                    if due.len() >= budget {
                         // Leave `next_run_at_ms` unchanged so remaining due loops
                         // run on the next tick without starving user schedules.
                         continue;
@@ -443,70 +503,8 @@ impl ScheduleService {
                             continue;
                         }
                     };
-                    state.run_count = state.run_count.saturating_add(1);
                     state.next_run_at_ms = next_run_at_ms;
-                    let schedule_id = format!("{BUILTIN_LOOP_SCHEDULE_PREFIX}{}", entry.id);
-                    let occurrence_id =
-                        occurrence_id_for(&schedule_id, state.run_count, scheduled_for_ms);
-                    let mut loop_prompt = entry
-                        .prompt
-                        .clone()
-                        .unwrap_or_else(|| entry.description.clone());
-                    if entry.id == crate::modular_choices::POLYMATH_ID {
-                        // Reserve the exact bytes of all fixed text (loop header, both guardrails,
-                        // separators) first, so the final prompt never exceeds the ceiling and the
-                        // guardrails are never truncated; only variable content is cut.
-                        let fixed = loop_prompt_header(&entry.name, &entry.id).len()
-                            + crate::modular_choices::POLYMATH_GUARDRAIL.len()
-                            + loop_guardrail(entry.actions_mode).len()
-                            + 2;
-                        loop_prompt = crate::packs::polymath_investigation_prompt(
-                            modular_choices.state_dir(),
-                            &loop_prompt,
-                            crate::packs::POLYMATH_MAX_PROMPT_BYTES.saturating_sub(fixed),
-                        );
-                        loop_prompt = format!(
-                            "{} {loop_prompt}",
-                            crate::modular_choices::POLYMATH_GUARDRAIL
-                        );
-                    }
-                    let provider =
-                        if entry.provider.is_empty() || entry.provider == LOOP_PROVIDER_AUTO {
-                            None
-                        } else {
-                            Some(entry.provider.clone())
-                        };
-                    due.push(DueScheduleRun {
-                        core_id: None,
-                        category: if entry.id == crate::modular_choices::CALIBRATION_ID {
-                            ScheduleCategory::ModelCalibration
-                        } else {
-                            ScheduleCategory::Autopilot
-                        },
-                        schedule_id,
-                        name: entry.name.clone(),
-                        prompt: if entry.id == crate::oss_harvest::OSS_HARVEST_ID {
-                            loop_dispatch_prompt(&entry)
-                        } else {
-                            format!(
-                                "{}{} {}",
-                                loop_prompt_header(&entry.name, &entry.id),
-                                loop_prompt,
-                                loop_guardrail(entry.actions_mode)
-                            )
-                        },
-                        legacy_target: false,
-                        execution_mode: ExecutionMode::Direct,
-                        routing: ScheduleRouting { actions_mode: entry.actions_mode, ..Default::default() },
-                        target_thread_id: None,
-                        provider,
-                        model: None,
-                        compute: None,
-                        reasoning_effort: None,
-                        scheduled_for_ms,
-                        run_number: state.run_count,
-                        occurrence_id,
-                    });
+                    due.push(self.catalog_run(modular_choices, &entry, scheduled_for_ms));
                 }
             }
         }
@@ -582,23 +580,22 @@ impl ScheduleService {
         }
         self.flush_pending_commits(&mut report);
         self.reconcile_pending(now_ms, &mut report);
-        // Manual runs go first and bypass the RAM guard, but spend the tick's budget.
-        let mut runs: Vec<DueScheduleRun> = self.lock_pending().drain(..).collect();
-        let mut budget = self
-            .limits
-            .max_dispatches_per_tick
-            .map(|cap| cap.saturating_sub(runs.len()));
         let windows = OnceCell::new();
         let quota_windows = || windows.get_or_init(|| self.dispatcher.quota_windows(now_ms));
         // Sampled at most once per tick, and only when cadence work is waiting.
         let ram = OnceCell::new();
         let ram_blocked = || *ram.get_or_init(|| self.ram_above_ceiling());
 
-        let retries = self.take_ready_retries(now_ms, budget, &mut report, &ram_blocked);
-        if let Some(b) = budget.as_mut() {
-            *b = b.saturating_sub(retries.len());
-        }
-        runs.extend(retries);
+        let mut runs = self.take_queued(now_ms, &mut report, &ram_blocked, quota_windows);
+        let catalog_slots = MAX_BUILTIN_LOOPS_PER_TICK.saturating_sub(
+            runs.iter()
+                .filter(|run| run.schedule_id.starts_with(BUILTIN_LOOP_SCHEDULE_PREFIX))
+                .count(),
+        );
+        let mut budget = self
+            .limits
+            .max_dispatches_per_tick
+            .map(|cap| cap.saturating_sub(runs.len()));
 
         let waiting = self.store.count_due(now_ms);
         if waiting > 0 && ram_blocked() {
@@ -642,7 +639,7 @@ impl ScheduleService {
                 }
             }
             if waiting > 0 && budget.is_some() {
-                report.deferred_cap = self.store.count_due(now_ms);
+                report.deferred_cap += self.store.count_due(now_ms);
             }
         }
         if let Some(ref modular_choices) = self.modular_choices {
@@ -650,7 +647,7 @@ impl ScheduleService {
                 modular_choices,
                 now_ms,
                 quota_windows,
-                budget,
+                budget.unwrap_or(catalog_slots).min(catalog_slots),
                 &ram_blocked,
                 &mut report,
             ) {
@@ -681,15 +678,14 @@ impl ScheduleService {
         }
         self.flush_pending_commits(&mut report);
         self.reconcile_pending(now_ms, &mut report);
-        let mut runs: Vec<DueScheduleRun> = self.lock_pending().drain(..).collect();
-        let ram_blocked = || self.ram_above_ceiling();
-        let retry_budget = self
-            .limits
-            .max_dispatches_per_tick
-            .map(|cap| cap.saturating_sub(runs.len()));
-        if retry_budget != Some(0) {
-            runs.extend(self.take_ready_retries(now_ms, retry_budget, &mut report, &ram_blocked));
-        }
+        let windows = OnceCell::new();
+        let ram = OnceCell::new();
+        let runs = self.take_queued(
+            now_ms,
+            &mut report,
+            &|| *ram.get_or_init(|| self.ram_above_ceiling()),
+            || windows.get_or_init(|| self.dispatcher.quota_windows(now_ms)),
+        );
         self.dispatch_runs(runs, now_ms, started, report)
     }
 
@@ -715,21 +711,4 @@ impl Drop for ScheduleService {
             ka.shutdown();
         }
     }
-}
-
-/// Prompt dispatched for an enabled built-in catalog loop. The OSS harvest loop
-/// gets its non-overridable license guardrail prepended and a hard size cap.
-fn loop_dispatch_prompt(entry: &crate::modular_choices::LoopCatalogEntry) -> String {
-    let body = entry.prompt.as_deref().unwrap_or(&entry.description);
-    if entry.id == crate::oss_harvest::OSS_HARVEST_ID {
-        return crate::oss_harvest::dispatch_prompt(
-            &entry.name,
-            body,
-            &loop_guardrail(entry.actions_mode),
-        );
-    }
-    format!(
-        "[Fleet Watch Loop: {} ({})] {} {}",
-        entry.name, entry.id, body, loop_guardrail(entry.actions_mode)
-    )
 }

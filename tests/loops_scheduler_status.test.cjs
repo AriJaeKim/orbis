@@ -76,7 +76,7 @@ function renderSchedules(state) {
       return n;
     },
     fwsIsoFrom: () => null, fwsCadenceLabel: () => "", fwsOutputLabel: () => "", when: () => "",
-    fwsAction() {}, openScheduleActionMenu() {},
+    fwsAction() {}, openScheduleActionMenu() {}, wireScheduleRow() {},
   };
   vm.runInNewContext(src + "\nrenderFws(" + JSON.stringify(state) + ", true);", ctx);
   return {tag: card.tagNode, rows: texts(card.list)};

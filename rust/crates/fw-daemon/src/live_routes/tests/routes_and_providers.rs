@@ -44,7 +44,7 @@ fn live_gzip_revalidates_only_after_authentication() {
     let now = Utc::now();
     let poll = |headers: &str| {
         route_with_live_services(
-            &http_get(LEGACY_LIVE_PATH, headers), &snap, Some(&services), Some(&token), now,
+            &http_get(LIVE_PATH, headers), &snap, Some(&services), Some(&token), now,
         )
     };
     let gzip = format!("{}Accept-Encoding: gzip\r\n", auth_hdr());
@@ -74,7 +74,7 @@ fn live_gzip_revalidates_only_after_authentication() {
 }
 
 #[test]
-fn live_route_serves_v1_and_legacy_alias_and_validates_refresh_query() {
+fn live_route_validates_refresh_query() {
     let status = json!({"ok": true});
     let providers = json!({"claude": {"weekly_pct": 50}});
     let snap = Snapshot {
@@ -94,8 +94,8 @@ fn live_route_serves_v1_and_legacy_alias_and_validates_refresh_query() {
     );
     assert_eq!(unauth.status, 401);
 
-    // Canonical + legacy alias
-    for path in ["/v1/live", "/api/live?refresh=1"] {
+    // Default and explicit refresh
+    for path in ["/v1/live", "/v1/live?refresh=1"] {
         let resp = route_with_live_services(
             &http_get(path, &auth_hdr()),
             &snap,
@@ -132,8 +132,9 @@ fn providers_test_enforces_allowlist_and_body_bounds() {
     let token = BearerToken::new(TOKEN).unwrap();
     let services = LiveServices::new().with_provider_tester(Arc::new(StubTester));
 
-    // Allowed provider on both canonical and legacy paths
-    for path in [PROVIDERS_TEST_PATH, LEGACY_PROVIDERS_TEST_PATH] {
+    // Allowed provider on the test route
+    {
+        let path = PROVIDERS_TEST_PATH;
         let resp = route_with_live_services(
             &http_post(path, br#"{"provider":"claude"}"#, &auth_hdr()),
             &snap,
@@ -237,7 +238,7 @@ fn rag_contents_and_probe_routes_bound_queries_and_fail_closed() {
 
     // Contents
     let contents = route_with_live_services(
-        &http_get(LEGACY_RAG_CONTENTS_PATH, &auth_hdr()),
+        &http_get(RAG_CONTENTS_PATH, &auth_hdr()),
         &snap,
         Some(&services),
         Some(&token),
@@ -250,7 +251,7 @@ fn rag_contents_and_probe_routes_bound_queries_and_fail_closed() {
 
     // Probe with percent-encoded query
     let probe = route_with_live_services(
-        &http_get("/api/rag/probe?q=http+routing%20fw_daemon", &auth_hdr()),
+        &http_get("/v1/rag/probe?q=http+routing%20fw_daemon", &auth_hdr()),
         &snap,
         Some(&services),
         Some(&token),
@@ -341,10 +342,10 @@ fn provider_script_route_returns_steps_and_validates_provider() {
         ..LiveServices::default()
     };
 
-    // Connected provider via /api/providers/script -> next is null.
+    // Connected provider via /v1/providers/script -> next is null.
     let ok_resp = route_with_live_services(
         &http_post(
-            LEGACY_PROVIDERS_SCRIPT_PATH,
+            PROVIDERS_SCRIPT_PATH,
             br#"{"provider":"claude"}"#,
             &auth_hdr(),
         ),
@@ -419,7 +420,9 @@ fn api_live_returns_injected_service_probes_for_up_and_down_states() {
     let token = BearerToken::new(TOKEN).unwrap();
     let services = LiveServices::new().with_service_prober(Arc::new(StubServiceProber));
 
-    for path in [LEGACY_LIVE_PATH, LIVE_PATH] {
+    {
+
+        let path = LIVE_PATH;
         let resp = route_with_live_services(
             &http_get(path, &auth_hdr()),
             &snap,

@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CATALOG = ROOT / "docs/FEATURE_CATALOG.md"
 sys.path.insert(0, str(ROOT))
 try:
-    from tools import feature_reality as reality
+    from tools import feature_reality as reality, generate_feature_catalog as catalog
 finally:
     sys.path.pop(0)
 
@@ -28,6 +28,89 @@ def generate(*args):
 
 
 class FeatureCatalogTests(unittest.TestCase):
+    def test_tauri_commands_require_registration_and_reachable_calls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "lib.rs").write_text("""
+                #[tauri::command] fn unregistered() {}
+                #[tauri::command] fn unused() {}
+                tauri::generate_handler![unused, nested::ready]
+            """)
+            nested = root / "nested"
+            nested.mkdir()
+            (nested / "mod.rs").write_text("#[tauri::command] pub async fn ready() {}")
+            entry = root / "main.tsx"
+            entry.write_text('import { run } from "./bridge.js"; run();')
+            (root / "bridge.js").write_text("""
+                export function run() { invoke("unregistered"); invoke("missing_cmd"); invoke("ready"); }
+            """)
+            (root / "orphan.ts").write_text('invoke("unused")')
+            self.assertEqual(reality.tauri_commands(root, reality.mounted(entry)), {
+                "unregistered": reality.BUILT, "unused": reality.BUILT,
+                "missing_cmd": reality.PARTIAL, "ready": reality.LIVE,
+            })
+
+    def test_wiring_ratchet(self):
+        atlas = catalog.atlas
+        tabs, settings, _, _ = atlas.web_inventory()
+        views, components = catalog.desktop()
+        panels = [n for group in components.values() for n in group if n.endswith("Panel")]
+        matrix, _, _ = reality.classify(atlas.route_groups(), atlas.tool_groups(),
+                                        atlas.cli_commands(), tabs, settings, views, panels)
+        baseline = json.loads(reality.DEBT_BASELINE.read_text(encoding="utf-8"))
+        reality.check_wiring(matrix, baseline)
+        reality.check_base_debt(baseline)
+
+    def test_cannot_self_grant_wiring_debt(self):
+        previous = reality.wiring_debt({"CLI commands": {}})
+        matrix = {"CLI commands": {"sync": reality.BUILT}}
+        candidate = reality.wiring_debt(matrix)
+        reality.check_wiring(matrix, candidate)
+        with self.assertRaisesRegex(ValueError, "Remove additions.*sync"):
+            reality.check_shrink_only(candidate, previous)
+        reality.check_shrink_only(previous, candidate)
+
+    def test_new_wiring_debt_fails_even_at_equal_counts(self):
+        for status in (reality.BUILT, reality.PARTIAL, reality.DEAD):
+            with self.subTest(status=status):
+                baseline = reality.wiring_debt({"API route families": {"old": status}})
+                matrix = {"API route families": {"old": reality.LIVE, "new": status}}
+                with self.assertRaisesRegex(ValueError, "API route families / new") as error:
+                    reality.check_wiring(matrix, baseline)
+                self.assertIn(status, str(error.exception))
+
+    def test_wiring_allowance_is_specific_to_surface_and_status(self):
+        baseline = reality.wiring_debt({"CLI commands": {"sync": reality.BUILT}})
+        for surface, status in (("MCP tools", reality.BUILT), ("CLI commands", reality.DEAD)):
+            with self.assertRaisesRegex(ValueError, f"{surface} / sync"):
+                reality.check_wiring({surface: {"sync": status}}, baseline)
+
+    def test_cleared_debt_requires_baseline_removal(self):
+        baseline = reality.wiring_debt({"CLI commands": {"sync": reality.BUILT}})
+        matrix = {"CLI commands": {"sync": reality.LIVE}}
+        with self.assertRaisesRegex(ValueError, "Remove cleared entries.*feature_wiring_debt"):
+            reality.check_wiring(matrix, baseline)
+        reality.check_wiring(matrix, reality.wiring_debt(matrix))
+
+    def test_unsorted_or_duplicate_baseline_rejected(self):
+        matrix = {"CLI commands": {"a": reality.BUILT, "b": reality.BUILT}}
+        for bad in (["b", "a"], ["a", "a", "b"]):
+            baseline = {"CLI commands": {reality.BUILT: bad, reality.PARTIAL: [], reality.DEAD: []}}
+            with self.assertRaisesRegex(ValueError, "sorted and unique"):
+                reality.check_wiring(matrix, baseline)
+
+    def test_check_base_debt_shallow_and_initial_sha_guard(self):
+        from unittest import mock
+        baseline = json.loads(reality.DEBT_BASELINE.read_text(encoding="utf-8"))
+        tampered = {**baseline, "CLI commands": {**baseline["CLI commands"], reality.BUILT: ["fake"]}}
+        env = {"GITHUB_BASE_REF": "nonexistent-branch-for-test", "WIRING_BASE_SHA": ""}
+        with mock.patch.dict("os.environ", env, clear=False):
+            with self.assertRaisesRegex(ValueError, "unexpected wiring debt baseline"):
+                reality.check_base_debt(tampered)
+        with mock.patch.dict("os.environ", {"WIRING_BASE_SHA": "HEAD"}, clear=False):
+            with self.assertRaisesRegex(ValueError, "Remove additions.*fake"):
+                reality.check_base_debt(tampered)
+
     def test_checked_in(self):
         result = generate("--check")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -56,7 +139,7 @@ class FeatureCatalogTests(unittest.TestCase):
             "Executive Feature Summary": ("Workspace crates", "API route families"),
             "Feature Reality Scorecard & Open Gaps": (*reality.STATUSES, "### Open gaps", "feature_reality_manifest.json"),
             "Core Platform & Control Plane": ("/v1/auth/login", "/v1/updater/restore", "/v1/events/stream"),
-            "Multi-Agent Orchestration & Routing": ("/api/prompt/steer", "delegate_guards", "ClaudeCode"),
+            "Multi-Agent Orchestration & Routing": ("/v1/prompt/steer", "delegate_guards", "ClaudeCode"),
             "Token Economics, Meters & Pacing": ("Subscription Optimization", "/v1/colab/pacing", "catch_up"),
             "RAG, Knowledge & Memory": ("FTS5", "int8", "Hybrid RRF", "/v1/rag/sync", "Project Rules"),
             "Governance, Safety & Review": ("/v1/file-policy", "/v1/review-process", "test_oss_privacy_guard"),
@@ -193,6 +276,14 @@ class FeatureCatalogTests(unittest.TestCase):
             self.assertIn(panel.resolve(), reality.mounted(entry))
             entry.write_text('import { App } from "./App";')
             self.assertNotIn(panel.resolve(), reality.mounted(entry))
+
+    def test_web_requests_resolve_only_consumed_generated_routes(self):
+        load = 'const { V1_ROUTES } = await import("./assets/generated/v1-routes.js");'
+        call = 'requestRag(V1_ROUTES.postRagRebuild, "POST");'
+        self.assertFalse(reality.web_requests(call))
+        self.assertFalse(reality.web_requests(load + 'label(V1_ROUTES.postRagRebuild);'))
+        self.assertFalse(reality.web_requests(load + 'fetch(V1_ROUTES.unknown);'))
+        self.assertEqual(reality.web_requests(load + call), {"/v1/rag/rebuild"})
 
     def test_composed_web_request_needs_a_consumed_suffix(self):
         client = '''async function request(method, suffix = "") {
@@ -410,9 +501,7 @@ class FeatureCatalogTests(unittest.TestCase):
                        {"items": ["chats", "chats"]}, {"note": ""}, {"status": reality.LIVE}):
             with self.subTest(update=update), self.assertRaises(ValueError):
                 reality.apply_gaps(matrix, [dict(gap, **update)], registered)
-        matrix["Web tabs"]["chats"] = reality.LIVE
-        reality.apply_gaps(matrix, [gap], registered)
-        self.assertEqual(matrix["Web tabs"]["chats"], reality.PARTIAL)
-        matrix["Web tabs"]["chats"] = reality.BUILT
-        reality.apply_gaps(matrix, [gap], registered)
-        self.assertEqual(matrix["Web tabs"]["chats"], reality.BUILT)
+        for status, expected in ((reality.LIVE, reality.PARTIAL), (reality.BUILT, reality.BUILT)):
+            matrix["Web tabs"]["chats"] = status
+            reality.apply_gaps(matrix, [gap], registered)
+            self.assertEqual(matrix["Web tabs"]["chats"], expected)

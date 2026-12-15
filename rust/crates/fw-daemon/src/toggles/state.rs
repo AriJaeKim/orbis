@@ -1,7 +1,12 @@
 use super::*;
+use fw_core::slot_refill::{MAX_ENGINE_COUNT, SlotRefill};
+
+#[path = "preferences.rs"]
+mod preferences;
+use preferences::{CustomCore, ExperienceLevel, ProviderGranularity, validate_preferences};
 
 /// Individual Maximize Token Mode levers as named by the web controls.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MaximizeUsageModules {
     pub kickoff: bool,
@@ -12,11 +17,14 @@ pub struct MaximizeUsageModules {
 }
 
 /// Saved Maximize Token Mode master switch and its armed levers.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MaximizeUsageSettings {
     pub enabled: bool,
     pub modules: MaximizeUsageModules,
+    /// Explicit estimate for one five-minute OpenAI-compatible cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_quote: Option<crate::cache_advice::Quote>,
 }
 
 const MAX_GOAL_PROFILES: usize = 32;
@@ -113,7 +121,7 @@ impl PaceGoal {
 
 /// Dashboard preferences only. Never persist a raw form snapshot (scripts,
 /// provider credentials, and other independent controls share the Engine tab).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EngineSettings {
     pub disk_free_gb: Option<u16>,
@@ -125,14 +133,7 @@ pub struct EngineSettings {
     pub limits: EngineLimits,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SlotRefill {
-    pub enabled: bool,
-    pub min_active_streams: std::num::NonZeroU32,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EngineLimits {
     pub max_concurrent_agents: Option<std::num::NonZeroU32>,
@@ -144,12 +145,15 @@ impl EngineSettings {
     fn validate(&self) -> Result<(), ToggleError> {
         let counts = [
             self.parallel_streams,
-            Some(self.slot_refill.min_active_streams),
             self.limits.max_concurrent_agents,
             self.limits.max_open_prs,
             self.limits.max_backlog_items,
         ];
-        if counts.into_iter().flatten().any(|n| n.get() > 100_000)
+        if !self.slot_refill.valid()
+            || counts
+                .into_iter()
+                .flatten()
+                .any(|n| n.get() > MAX_ENGINE_COUNT)
             || self.disk_free_gb.is_some_and(|gb| !(5..=500).contains(&gb))
             || self.tailscale_hosts.len() > 240
             || self.tailscale_hosts.chars().any(char::is_control)
@@ -172,6 +176,9 @@ pub struct ToggleState {
     pub auto_clear: bool,
     pub auto_restore: bool,
     pub ad_hoc_mode: bool,
+    /// Requested local-only mode. This preference is not a dispatcher receipt.
+    #[serde(default)]
+    pub air_gap_mode: bool,
     pub gate_queue_enabled: bool,
     #[serde(default)]
     pub token_cache_economics_enabled: bool,
@@ -188,12 +195,23 @@ pub struct ToggleState {
     pub auto_delegation: Option<AutoDelegationSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_tempo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experience_level: Option<ExperienceLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_core: Option<CustomCore>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider_granularity: BTreeMap<String, ProviderGranularity>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub quick_connect: BTreeMap<String, bool>,
     #[serde(default)]
     pub pq_tls: crate::tls::Mode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_settings: Option<EngineSettings>,
     #[serde(default)]
     pub provider_pacing: BTreeMap<String, ProviderPacingSettings>,
+    /// Preserve legacy dashboard layout across typed settings updates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_layout: Option<Vec<String>>,
     #[serde(default)]
     pub burn_mode_models: BTreeMap<String, bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -208,6 +226,8 @@ pub struct ToggleState {
     pub default_schedule_model: Option<String>,
     #[serde(default)]
     pub multi_family_approval: MultiFamilyApprovalConfig,
+    #[serde(default)]
+    pub persisted_revision: u64,
     pub updated_at_ms: i64,
 }
 
@@ -218,6 +238,7 @@ impl Default for ToggleState {
             auto_clear: false,
             auto_restore: false,
             ad_hoc_mode: false,
+            air_gap_mode: false,
             gate_queue_enabled: false,
             token_cache_economics_enabled: false,
             auto_dispatch_feature_requests: true,
@@ -227,9 +248,14 @@ impl Default for ToggleState {
             pace_goal: None,
             auto_delegation: None,
             build_tempo: None,
+            experience_level: None,
+            custom_core: None,
+            provider_granularity: BTreeMap::new(),
+            quick_connect: BTreeMap::new(),
             pq_tls: Default::default(),
             engine_settings: None,
             provider_pacing: BTreeMap::new(),
+            grid_layout: None,
             burn_mode_models: BTreeMap::new(),
             maximize_usage: None,
             prefer_local_colab_mesh_delegates: false,
@@ -237,6 +263,7 @@ impl Default for ToggleState {
             default_schedule_provider: None,
             default_schedule_model: None,
             multi_family_approval: MultiFamilyApprovalConfig::default(),
+            persisted_revision: 0,
             updated_at_ms: 0,
         }
     }
@@ -245,6 +272,16 @@ impl Default for ToggleState {
 impl ToggleState {
     /// Validate schema version, provider count/keys, and per-provider settings.
     pub fn validate(&self) -> Result<(), ToggleError> {
+        if let Some(quote) = self.maximize_usage.as_ref().and_then(|m| m.cache_quote.as_ref()) {
+            quote.validate()?;
+        }
+        if self
+            .grid_layout
+            .as_ref()
+            .is_some_and(|ids| ids.iter().any(|id| !validate_provider_key(id)))
+        {
+            return Err(ToggleError::InvalidInput("invalid_grid_layout"));
+        }
         if let Some(settings) = &self.engine_settings {
             settings.validate()?;
         }
@@ -259,6 +296,13 @@ impl ToggleState {
         {
             return Err(ToggleError::InvalidInput("invalid_build_tempo"));
         }
+        validate_preferences(
+            self.custom_core.as_ref(),
+            self.provider_granularity
+                .iter()
+                .map(|(key, value)| (key, Some(value))),
+            self.quick_connect.keys(),
+        )?;
         if self.schema_version != TOGGLES_SCHEMA_VERSION {
             return Err(ToggleError::StoreUnavailable);
         }
@@ -362,6 +406,8 @@ pub struct TogglePatch {
     pub auto_restore: Option<bool>,
     #[serde(default)]
     pub ad_hoc_mode: Option<bool>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub air_gap_mode: Option<bool>,
     #[serde(default)]
     pub gate_queue_enabled: Option<bool>,
     #[serde(default)]
@@ -380,6 +426,30 @@ pub struct TogglePatch {
     pub auto_delegation: Option<AutoDelegationSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_tempo: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub experience_level: Option<ExperienceLevel>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub custom_core: Option<preferences::CustomCorePatch>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub provider_granularity: Option<BTreeMap<String, Option<preferences::ProviderGranularityPatch>>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub quick_connect: Option<BTreeMap<String, bool>>,
     #[serde(default)]
     pub provider_pacing: Option<BTreeMap<String, Option<ProviderPacingPatch>>>,
     #[serde(default)]
@@ -390,7 +460,7 @@ pub struct TogglePatch {
     pub maximize_usage: Option<MaximizeUsageSettings>,
     #[serde(
         default,
-        deserialize_with = "deserialize_routing_rules_patch",
+        deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
     pub auto_routing_rules: Option<Vec<AutoRoutingRule>>,
@@ -404,18 +474,19 @@ pub struct TogglePatch {
     pub multi_family_approval: Option<MultiFamilyApprovalPatch>,
 }
 
-fn deserialize_routing_rules_patch<'de, D>(
-    deserializer: D,
-) -> Result<Option<Vec<AutoRoutingRule>>, D::Error>
+fn present<'de, D, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    Vec::deserialize(deserializer).map(Some)
+    T::deserialize(deserializer).map(Some)
 }
 
 impl TogglePatch {
     /// Validate provider keys, provider patch count, fleet sharing keys, and numeric CU cap bounds.
     pub fn validate(&self) -> Result<(), ToggleError> {
+        if let Some(quote) = self.maximize_usage.as_ref().and_then(|m| m.cache_quote.as_ref()) {
+            quote.validate()?;
+        }
         if let Some(settings) = &self.engine_settings {
             settings.validate()?;
         }
@@ -430,8 +501,29 @@ impl TogglePatch {
         {
             return Err(ToggleError::InvalidInput("invalid_build_tempo"));
         }
+        let converted_granularity: BTreeMap<String, Option<ProviderGranularity>> = self
+            .provider_granularity
+            .as_ref()
+            .map(|map| {
+                map.iter()
+                    .map(|(k, v)| (k.clone(), v.clone().map(ProviderGranularity::from)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let converted_core = self.custom_core.clone().map(CustomCore::from);
+        validate_preferences(
+            converted_core.as_ref(),
+            converted_granularity
+                .iter()
+                .map(|(key, value)| (key, value.as_ref())),
+            self.quick_connect
+                .as_ref()
+                .unwrap_or(&BTreeMap::new())
+                .keys(),
+        )?;
         if let Some(rules) = &self.auto_routing_rules {
-            validate_rules(rules).map_err(ToggleError::InvalidInput)?;
+            crate::auto_task_routing::validate_rules_patch(rules)
+                .map_err(ToggleError::InvalidInput)?;
         }
         if let Some(legacy_v) = self.share_tailscale_local_llms
             && let Some(ref fs_patch) = self.fleet_sharing

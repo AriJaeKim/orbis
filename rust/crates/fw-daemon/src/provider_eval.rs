@@ -4,9 +4,9 @@
 //! using [`crate::storage`] no-reparse / no-follow guards.
 //!
 //! Routes:
-//! - `GET` / `HEAD /v1/providers/capabilities` (and `/api/providers/capabilities`)
-//! - `POST /v1/providers/eval` (and `/api/providers/eval`)
-//! - `POST /v1/providers/outcome` (and `/api/providers/outcome`)
+//! - `GET` / `HEAD /v1/providers/capabilities`
+//! - `POST /v1/providers/eval`
+//! - `POST /v1/providers/outcome`
 //!
 //! Corrupt or redirected stores fail closed with [`ProviderEvalError::StoreUnavailable`]
 //! (HTTP `503`) and are never overwritten.
@@ -36,16 +36,10 @@ use std::{
 
 /// Route path for reading stored provider capability profiles.
 pub const PROVIDER_CAPABILITIES_PATH: &str = "/v1/providers/capabilities";
-/// Legacy web-UI alias for [`PROVIDER_CAPABILITIES_PATH`].
-pub const LEGACY_PROVIDER_CAPABILITIES_PATH: &str = "/api/providers/capabilities";
 /// Route path for running the 3-probe smoke evaluation on a provider/model.
 pub const PROVIDER_EVAL_PATH: &str = "/v1/providers/eval";
-/// Legacy web-UI alias for [`PROVIDER_EVAL_PATH`].
-pub const LEGACY_PROVIDER_EVAL_PATH: &str = "/api/providers/eval";
 /// Route path for recording real task outcomes to auto-adjust capability scores.
 pub const PROVIDER_OUTCOME_PATH: &str = "/v1/providers/outcome";
-/// Legacy web-UI alias for [`PROVIDER_OUTCOME_PATH`].
-pub const LEGACY_PROVIDER_OUTCOME_PATH: &str = "/api/providers/outcome";
 
 /// Filename inside `<state_dir>` where capability profiles are persisted.
 pub const PROVIDER_CAPABILITIES_FILE_NAME: &str = "provider-capabilities.json";
@@ -891,7 +885,7 @@ fn parse_capabilities_query(
     Ok((provider, model))
 }
 
-/// Handle `GET` / `HEAD /v1/providers/capabilities` (and `/api/providers/capabilities`).
+/// Handle `GET` / `HEAD /v1/providers/capabilities`.
 pub(crate) fn respond_provider_capabilities(
     head: &Head<'_>,
     store: Option<&ProviderEvalStore>,
@@ -918,7 +912,7 @@ pub(crate) fn respond_provider_capabilities(
     }
 }
 
-/// Handle `POST /v1/providers/eval` (and `/api/providers/eval`).
+/// Handle `POST /v1/providers/eval`.
 pub(crate) fn respond_provider_eval(
     head: &Head<'_>,
     store: Option<&ProviderEvalStore>,
@@ -950,7 +944,7 @@ pub(crate) fn respond_provider_eval(
     }
 }
 
-/// Handle `POST /v1/providers/outcome` (and `/api/providers/outcome`).
+/// Handle `POST /v1/providers/outcome`.
 pub(crate) fn respond_provider_outcome(
     head: &Head<'_>,
     store: Option<&ProviderEvalStore>,
@@ -1366,11 +1360,11 @@ mod tests {
         let eval_resp = route_with_provider_eval(&raw_eval, &snap, Some(&store), Some(&token), now);
         assert_eq!(eval_resp.status, 200);
 
-        // POST /api/providers/outcome -> 200
+        // POST /v1/providers/outcome -> 200
         let outcome_body =
             br#"{"provider":"anthropic","model":"claude-sonnet-4","category":"coding","outcome":"pass","latency_ms":100}"#;
         let outcome_req = format!(
-            "POST /api/providers/outcome HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            "POST /v1/providers/outcome HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
             outcome_body.len()
         );
         let mut raw_outcome = outcome_req.into_bytes();
@@ -1393,7 +1387,7 @@ mod tests {
         assert_eq!(parsed["profiles"][0]["pass_count"], 1);
 
         let head_resp = route_with_provider_eval(
-            b"HEAD /api/providers/capabilities HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\n\r\n",
+            b"HEAD /v1/providers/capabilities HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\n\r\n",
             &snap,
             Some(&store),
             Some(&token),

@@ -6,7 +6,7 @@
 //!   unconfigured).
 //! - `GET /healthz` — lightweight liveness probe returning `pid`, engine name, and
 //!   package version.
-//! - `POST /api/prompt` — bounded (64 KiB, max 8 attachments) prompt dispatch with
+//! - `POST /v1/prompt` — bounded (64 KiB, max 8 attachments) prompt dispatch with
 //!   model denylist enforcement (never `gemini-4-carbon`), quota-aware `auto`
 //!   provider selection skipping capped/held providers (no blind fallback), and an
 //!   injectable [`PromptExecutor`] trait.
@@ -32,7 +32,7 @@ use crate::{
     },
     dispatch_eval::{
         DispatchEvalRequest, EffortLevel, FORBIDDEN_MODELS, ProviderKind, RiskLevel, ScopeSize, TaskKind,
-        TierSelection, evaluate_at, evaluate_for_tier,
+        TierSelection, evaluate_for_tier,
     },
     dynamic_rag::{
         DeviceTier, DynamicRagStage, RAG_TAIL_MARKER_BEGIN, RAG_TAIL_MARKER_END,
@@ -73,7 +73,7 @@ use crate::{
 use chrono::{DateTime, Utc};
 use fw_core::{
     json::{Limits, parse_strict},
-    managed_policy::{PolicyPlatform, RuntimeMode, managed_policy_path, read_managed_policy_file},
+    managed_policy::{PolicyPlatform, RuntimeMode, managed_policy_path},
     redact::scrub_for_export,
     secrets,
 };
@@ -119,10 +119,16 @@ pub const APK_MANIFEST_PATH: &str = "/download/fleet-watch.json";
 pub const APK_MANIFEST_FILENAME: &str = "fleet-watch.json";
 /// Route path for the Stage-1 liveness probe.
 pub const HEALTHZ_PATH: &str = "/healthz";
-/// Route path for web prompt execution.
-pub const API_PROMPT_PATH: &str = "/api/prompt";
-/// Legacy Stage-1 alias route path for orchestrator prompt execution.
-pub const API_ORCHESTRATOR_CHAT_PATH: &str = "/api/orchestrator/chat";
+/// Canonical prompt execution route.
+pub const V1_PROMPT_PATH: &str = "/v1/prompt";
+/// Per-mode configuration in the skill directory.
+pub const API_HOOKS_CONFIG_PATH: &str = "/v1/hooks/config";
+/// Persistent, user-defined hook declarations.
+pub const API_HOOKS_CUSTOM_PATH: &str = "/v1/hooks/custom";
+/// Bound JSON edits, including the custom hook script field.
+pub(crate) const MAX_HOOKS_EDIT_BODY_BYTES: usize = 64 * 1024;
+/// Canonical v1 route path for Safety tab hook module toggles.
+pub const V1_HOOK_MODULES_TOGGLE_PATH: &str = "/v1/hook-modules/toggle";
 /// Legacy Stage-1 route path for Safety tab hook module toggles.
 pub const API_HOOKS_TOGGLE_PATH: &str = "/api/hooks/toggle";
 /// File name inside `<daemon_dir>` where Safety tab hook toggles are persisted.
@@ -135,17 +141,13 @@ pub const MAX_HOOKS_TOGGLES_FILE_BYTES: usize = 64 * 1024;
 const MAX_HOOKS_CONFIG_FILE_BYTES: usize = 256 * 1024;
 /// Canonical v1 route path for bounded redacted prompt history reads.
 pub const V1_PROMPT_HISTORY_PATH: &str = "/v1/prompt/history";
-/// Legacy Stage-1 alias route path for bounded redacted prompt history reads.
-pub const API_PROMPT_HISTORY_PATH: &str = "/api/prompt/history";
 /// Canonical v1 route path for live prompt trace polling and SSE streaming.
 pub const V1_PROMPT_TRACE_PATH: &str = "/v1/prompt/trace";
-/// Stage-1 route path for live prompt trace polling and SSE streaming (`?id=<prompt_id>`).
-pub const API_PROMPT_TRACE_PATH: &str = "/api/prompt/trace";
 /// Canonical v1 route path for mid-turn prompt steer queueing and inspection.
 pub const V1_PROMPT_STEER_PATH: &str = "/v1/prompt/steer";
-/// Stage-1 route path for mid-turn prompt steer queueing and inspection.
-pub const API_PROMPT_STEER_PATH: &str = "/api/prompt/steer";
-/// Route path for bounded redacted thread output reads.
+/// Canonical v1 route path for bounded redacted thread output reads.
+pub const V1_THREAD_OUTPUT_PATH: &str = "/v1/thread-output";
+/// Legacy route path for bounded redacted thread output reads.
 pub const API_THREAD_OUTPUT_PATH: &str = "/api/thread-output";
 
 /// Maximum trace events retained per `prompt_id` in the in-memory ring buffer.
@@ -209,7 +211,7 @@ fn format_delegate_batch_wake_notice(payload: &serde_json::Value) -> Option<Stri
 pub const MAX_QUEUED_STEERS: usize = 16;
 /// Maximum byte length of a single mid-turn steer message (4 KiB).
 pub const MAX_STEER_MESSAGE_BYTES: usize = 4 * 1024;
-/// Upper bound on `POST /api/prompt/steer` JSON request bodies (8 KiB).
+/// Upper bound on `POST /v1/prompt/steer` JSON request bodies (8 KiB).
 pub const MAX_PROMPT_STEER_BODY_BYTES: usize = 8 * 1024;
 const MAX_STEER_QUEUES: usize = 64;
 /// `delivery` value for a steer posted while its target turn is still running.
@@ -260,15 +262,15 @@ pub const DEFAULT_MAX_APK_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_APK_MANIFEST_BYTES: usize = 64 * 1024;
 /// Default filename sent in `Content-Disposition` for `/download/fleet-watch.apk`.
 pub const DEFAULT_APK_DOWNLOAD_FILENAME: &str = "fleet-watch.apk";
-/// Upper bound on `POST /api/prompt` request bodies without image uploads (64 KiB).
+/// Upper bound on `POST /v1/prompt` request bodies without image uploads (64 KiB).
 pub const MAX_PROMPT_BODY_BYTES: usize = 64 * 1024;
-/// Upper bound on `POST /api/prompt` request bodies when `uploads_dir` is configured (24 MiB).
+/// Upper bound on `POST /v1/prompt` request bodies when `uploads_dir` is configured (24 MiB).
 pub const MAX_PROMPT_WITH_IMAGES_BODY_BYTES: usize = 24 * 1024 * 1024;
 /// Upper bound on each decoded base64 attachment (12 MiB).
 pub const MAX_PROMPT_ATTACHMENT_BYTES: usize = 12 * 1024 * 1024;
 /// Upper bound on each decoded base64 image attachment (6 MiB) for legacy image-only helpers.
 pub const MAX_PROMPT_IMAGE_BYTES: usize = 6 * 1024 * 1024;
-/// Maximum number of attachments accepted by `POST /api/prompt`.
+/// Maximum number of attachments accepted by `POST /v1/prompt`.
 pub const MAX_PROMPT_ATTACHMENTS: usize = 8;
 /// Maximum byte length of optional prompt metadata strings (`env`, `resolved_model`, `mode`).
 pub const MAX_PROMPT_META_FIELD_LEN: usize = 128;
@@ -322,7 +324,7 @@ const MAX_CLI_STDERR_BYTES: usize = 64 * 1024;
 /// Environment variable overriding the default working directory for spawned CLI prompt runners.
 pub const CLI_WORKSPACE_DIR_ENV: &str = "FW_WORKSPACE_DIR";
 /// Optional daemon-wide default for native `claude -p` turns served by synchronous
-/// `/api/prompt` (`FW_CLAUDE_PERMISSION_MODE`). It does not apply to ad-hoc, backlog or
+/// `/v1/prompt` (`FW_CLAUDE_PERMISSION_MODE`). It does not apply to ad-hoc, backlog or
 /// delegated runs, which never receive a `--permission-mode` flag from this path.
 /// Unset or not an exact allow-list value means no `--permission-mode` flag (fail closed), and a
 /// default above the managed policy's `limits.max_runtime_mode` is dropped (also no flag).
@@ -393,24 +395,14 @@ enum ClaudeModeCeiling {
     Allowed(Option<ClaudePermissionMode>),
     /// An explicit request mode above the ceiling.
     Refused,
-    /// The managed policy cannot be read (fail closed).
-    PolicyUnavailable,
 }
 
-/// Apply the administrator's `limits.max_runtime_mode` ceiling to the resolved mode. A mode from
-/// the daemon-wide env default is dropped to `None` (no flag); an explicit request is refused.
+/// Clamp environment defaults but refuse explicit requests over the managed ceiling.
 fn enforce_claude_mode_ceiling(
     mode: Option<ClaudePermissionMode>,
     explicit: bool,
-    policy_path: &Path,
+    ceiling: Option<RuntimeMode>,
 ) -> ClaudeModeCeiling {
-    if mode.is_none() {
-        return ClaudeModeCeiling::Allowed(None);
-    }
-    let ceiling = match read_managed_policy_file(policy_path) {
-        Ok(policy) => policy.and_then(|p| p.limits.max_runtime_mode),
-        Err(_) => return ClaudeModeCeiling::PolicyUnavailable,
-    };
     if !claude_permission_runtime_mode(mode).is_above(ceiling) {
         ClaudeModeCeiling::Allowed(mode)
     } else if explicit {
@@ -446,7 +438,7 @@ pub const MAX_THREAD_OUTPUT_MESSAGES: usize = 200;
 /// Maximum total serialized message content bytes returned by `GET /api/thread-output`.
 pub const MAX_THREAD_OUTPUT_BYTES: usize = 256 * 1024;
 
-/// Raw JSON payload accepted by `POST /api/prompt`.
+/// Raw JSON payload accepted by `POST /v1/prompt`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PromptRequest {
@@ -692,20 +684,29 @@ impl BackendFailure {
 /// 502 body for a [`PromptError::Backend`]: fixed `code`, plus a sanitized `reason` and `message`.
 fn prompt_backend_error_response(raw: &str) -> Response {
     let failure = BackendFailure::classify(raw);
-    json_response(
-        502,
-        &json!({
-            "schema_version": SCHEMA_VERSION,
-            "error": {
-                "code": "prompt_backend_error",
-                "reason": failure.reason(),
-                "message": failure.message(),
-            },
-        }),
-    )
+    let mut error = json!({
+        "code": "prompt_backend_error", "reason": failure.reason(), "message": failure.message(),
+    });
+    if matches!(failure, BackendFailure::CliFailed)
+        && let Some((_, detail)) = raw.strip_suffix(')').and_then(|s| s.rsplit_once(", "))
+        && is_cli_failure_detail(detail)
+    {
+        error["detail"] = json!(detail);
+    }
+    json_response(502, &json!({"schema_version": SCHEMA_VERSION, "error": error}))
 }
 
-/// Injectable backend that executes validated prompts for `POST /api/prompt`.
+pub(crate) fn is_backend_failure_reason(reason: &str) -> bool {
+    use BackendFailure::*;
+    [EmptyReply, CliFailed, CliIo, CliError, OutputTooLarge, AgyError, LocalModel, HarnessResponse, Unknown]
+        .into_iter().any(|failure| failure.reason() == reason)
+}
+
+pub(crate) fn is_cli_failure_detail(detail: &str) -> bool {
+    matches!(detail, "permission_denied" | "authentication" | "invalid_arguments" | "terminated" | "process_error")
+}
+
+/// Injectable backend that executes validated prompts for `POST /v1/prompt`.
 pub trait PromptExecutor: Send + Sync {
     /// Apply once before policy evaluation so retries use the same rule snapshot.
     fn append_project_rules(&self, _project: Option<&str>, _prompt: &mut String) {}
@@ -925,315 +926,8 @@ pub trait CliPromptRunner: Send + Sync {
     }
 }
 
-/// Bounded, secret-redacted streaming execution trace event emitted during a prompt turn.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PromptTraceEvent {
-    pub kind: String,
-    pub title: String,
-    pub detail: String,
-    pub status: String,
-    pub elapsed_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rag_engine: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rag_hits: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rag_latency_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rag_status: Option<String>,
-}
-
-impl PromptTraceEvent {
-    /// Construct a bounded, secret-redacted trace event with allowlisted `kind` and `status`.
-    #[must_use]
-    pub fn new(kind: &str, title: &str, detail: &str, status: &str, elapsed_ms: u64) -> Self {
-        let norm_kind = match kind {
-            "thinking" | "tool_call" | "tool_result" | "delta" | "status" | "rag" | "done"
-            | "error" => kind,
-            _ => "status",
-        };
-        let norm_status = match status {
-            "running" | "ok" | "error" => status,
-            _ => "running",
-        };
-        let clean_title: String = title
-            .chars()
-            .map(|c| if matches!(c, '\r' | '\n' | '\t') { ' ' } else { c })
-            .collect();
-        Self {
-            kind: norm_kind.to_owned(),
-            title: bound_redacted_text(clean_title.trim(), MAX_TRACE_TITLE_CHARS),
-            detail: bound_redacted_text(detail, MAX_TRACE_DETAIL_CHARS),
-            status: norm_status.to_owned(),
-            elapsed_ms,
-            rag_engine: None,
-            rag_hits: None,
-            rag_latency_ms: None,
-            rag_status: None,
-        }
-    }
-
-    /// Construct a structured pre-execution RAG trace event for UI Console and Orbis 3D Trace Orbit.
-    #[must_use]
-    pub fn from_rag_trace(record: &RagTraceRecord) -> Self {
-        let title = format!(
-            "RAG: {} ({} hits, {}ms)",
-            record.rag_engine, record.rag_hits, record.rag_latency_ms
-        );
-        let detail = format!(
-            "status={} engine={} hits={} latency_ms={} bytes={}",
-            record.rag_status,
-            record.rag_engine,
-            record.rag_hits,
-            record.rag_latency_ms,
-            record.injected_bytes
-        );
-        let mut ev = Self::new(
-            RAG_TRACE_EVENT_KIND,
-            &title,
-            &detail,
-            "ok",
-            record.rag_latency_ms,
-        );
-        ev.rag_engine = Some(bound_redacted_text(&record.rag_engine, MAX_TRACE_TITLE_CHARS));
-        ev.rag_hits = Some(record.rag_hits);
-        ev.rag_latency_ms = Some(record.rag_latency_ms);
-        ev.rag_status = Some(bound_redacted_text(&record.rag_status, MAX_TRACE_TITLE_CHARS));
-        ev
-    }
-
-    fn normalized(self) -> Self {
-        let mut base = Self::new(
-            &self.kind,
-            &self.title,
-            &self.detail,
-            &self.status,
-            self.elapsed_ms,
-        );
-        base.rag_engine = self
-            .rag_engine
-            .map(|v| bound_redacted_text(&v, MAX_TRACE_TITLE_CHARS));
-        base.rag_hits = self.rag_hits;
-        base.rag_latency_ms = self.rag_latency_ms;
-        base.rag_status = self
-            .rag_status
-            .map(|v| bound_redacted_text(&v, MAX_TRACE_TITLE_CHARS));
-        base
-    }
-}
-
-/// Redacted, bounded record of one provider/model execution attempt in a prompt trace.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct PromptAttemptRecord {
-    pub attempt: usize,
-    pub provider: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    pub status: &'static str,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub failure_reason: Option<String>,
-    pub elapsed_ms: u64,
-}
-
-/// One bounded, secret-redacted retrieved context item exposed in `rag_trace.items`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RagTraceItem {
-    pub source: String,
-    pub kind: String,
-    pub path_or_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub score: Option<f64>,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub snippet: String,
-}
-
-/// Full redacted, bounded RAG retrieval trace attached to chat turn responses and turn metadata.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RagTracePayload {
-    #[serde(default)]
-    pub retrieval_receipt: crate::dynamic_rag::RetrievalReceipt,
-    pub engine: String,
-    pub status: String,
-    pub hits: usize,
-    #[serde(default, skip_serializing_if = "RagStageTimings::is_empty")]
-    pub stage_timings: RagStageTimings,
-    pub latency_ms: u64,
-    pub injected_bytes: usize,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub sources: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub items: Vec<RagTraceItem>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retrieved_context: Option<String>,
-}
-
-fn scrub_and_bound_chars(raw: &str, max_chars: usize) -> String {
-    let scrubbed = scrub_for_export(raw, None);
-    bound_redacted_text(scrubbed.trim(), max_chars)
-}
-
-fn extract_redacted_rag_context_preview(
-    pre_rag_len: usize,
-    post_rag_prompt: &str,
-) -> Option<String> {
-    if post_rag_prompt.len() <= pre_rag_len || !post_rag_prompt.is_char_boundary(pre_rag_len) {
-        return None;
-    }
-    let suffix = &post_rag_prompt[pre_rag_len..];
-    let after_begin = suffix
-        .strip_prefix(RAG_TAIL_MARKER_BEGIN)
-        .or_else(|| {
-            suffix
-                .find(RAG_TAIL_MARKER_BEGIN)
-                .map(|idx| &suffix[idx + RAG_TAIL_MARKER_BEGIN.len()..])
-        })
-        .unwrap_or(suffix);
-    let body = after_begin
-        .strip_suffix(RAG_TAIL_MARKER_END)
-        .or_else(|| {
-            after_begin
-                .rfind(RAG_TAIL_MARKER_END)
-                .map(|idx| &after_begin[..idx])
-        })
-        .unwrap_or(after_begin);
-    let trimmed = body.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let scrubbed = scrub_for_export(trimmed, None);
-    let redacted = secrets::redact_string(&scrubbed);
-    let bounded = truncate_utf8_bytes(redacted.trim(), MAX_TRACE_CONTEXT_PREVIEW_BYTES).trim();
-    if bounded.is_empty() {
-        None
-    } else {
-        Some(bounded.to_owned())
-    }
-}
-
-fn parse_rag_trace_item_line(line: &str) -> Option<RagTraceItem> {
-    let rest = line.trim().strip_prefix("- [")?;
-    let bracket_end = rest.find("] ")?;
-    let header = &rest[..bracket_end];
-    let (raw_source, raw_kind) = match header.split_once('/') {
-        Some((src, kind)) => (src, kind),
-        None => (header, "item"),
-    };
-    let after_bracket = &rest[bracket_end + 2..];
-    let (raw_loc, score, raw_snippet) = if let Some(score_start) = after_bracket.find(" (score=") {
-        let loc = &after_bracket[..score_start];
-        let after_score_tag = &after_bracket[score_start + " (score=".len()..];
-        if let Some(score_end) = after_score_tag.find(')') {
-            let parsed_score = after_score_tag[..score_end]
-                .trim()
-                .parse::<f64>()
-                .ok()
-                .filter(|v| v.is_finite());
-            let tail = &after_score_tag[score_end + 1..];
-            let snippet = tail.strip_prefix(": ").unwrap_or("").trim();
-            (loc, parsed_score, snippet)
-        } else {
-            (after_bracket, None, "")
-        }
-    } else if let Some((loc, snippet)) = after_bracket.split_once(": ") {
-        (loc, None, snippet.trim())
-    } else {
-        (after_bracket, None, "")
-    };
-
-    let source = scrub_and_bound_chars(raw_source, MAX_TRACE_ITEM_META_CHARS);
-    let kind = scrub_and_bound_chars(raw_kind, MAX_TRACE_ITEM_META_CHARS);
-    let path_or_id = scrub_and_bound_chars(raw_loc, MAX_TRACE_ITEM_META_CHARS);
-    if source.is_empty() && path_or_id.is_empty() {
-        return None;
-    }
-    let snippet = if raw_snippet.is_empty() {
-        String::new()
-    } else {
-        scrub_and_bound_chars(raw_snippet, MAX_TRACE_ITEM_SNIPPET_CHARS)
-    };
-    Some(RagTraceItem {
-        source,
-        kind,
-        path_or_id,
-        score,
-        snippet,
-    })
-}
-
-fn sanitize_rag_trace_payload(payload: RagTracePayload) -> RagTracePayload {
-    let retrieved_context = payload.retrieved_context.and_then(|raw| {
-        let scrubbed = scrub_for_export(&raw, None);
-        let redacted = secrets::redact_string(&scrubbed);
-        let bounded = truncate_utf8_bytes(redacted.trim(), MAX_TRACE_CONTEXT_PREVIEW_BYTES).trim();
-        if bounded.is_empty() {
-            None
-        } else {
-            Some(bounded.to_owned())
-        }
-    });
-    let items = payload
-        .items
-        .into_iter()
-        .take(MAX_TRACE_RAG_ITEMS)
-        .map(|item| RagTraceItem {
-            source: scrub_and_bound_chars(&item.source, MAX_TRACE_ITEM_META_CHARS),
-            kind: scrub_and_bound_chars(&item.kind, MAX_TRACE_ITEM_META_CHARS),
-            path_or_id: scrub_and_bound_chars(&item.path_or_id, MAX_TRACE_ITEM_META_CHARS),
-            score: item.score.filter(|v| v.is_finite()),
-            snippet: if item.snippet.is_empty() {
-                String::new()
-            } else {
-                scrub_and_bound_chars(&item.snippet, MAX_TRACE_ITEM_SNIPPET_CHARS)
-            },
-        })
-        .collect();
-    RagTracePayload {
-        engine: bound_redacted_text(&payload.engine, MAX_TRACE_TITLE_CHARS),
-        status: bound_redacted_text(&payload.status, MAX_TRACE_TITLE_CHARS),
-        hits: payload.hits,
-        latency_ms: payload.latency_ms,
-        retrieval_receipt: payload.retrieval_receipt,
-        stage_timings: payload.stage_timings,
-        injected_bytes: payload.injected_bytes,
-        sources: payload
-            .sources
-            .into_iter()
-            .take(MAX_TRACE_RAG_ITEMS)
-            .map(|s| scrub_and_bound_chars(&s, MAX_TRACE_ITEM_META_CHARS))
-            .collect(),
-        items,
-        retrieved_context,
-    }
-}
-
-fn build_rag_trace_payload(
-    record: &RagTraceRecord,
-    pre_rag_len: usize,
-    post_rag_prompt: &str,
-) -> RagTracePayload {
-    let retrieved_context = extract_redacted_rag_context_preview(pre_rag_len, post_rag_prompt);
-    let items: Vec<RagTraceItem> = retrieved_context
-        .as_deref()
-        .map(|ctx| {
-            ctx.lines()
-                .filter_map(parse_rag_trace_item_line)
-                .take(MAX_TRACE_RAG_ITEMS)
-                .collect()
-        })
-        .unwrap_or_default();
-    sanitize_rag_trace_payload(RagTracePayload {
-        engine: record.rag_engine.clone(),
-        status: record.rag_status.clone(),
-        hits: record.rag_hits,
-        latency_ms: record.rag_latency_ms,
-        retrieval_receipt: record.retrieval_receipt,
-        stage_timings: record.stage_timings,
-        injected_bytes: record.injected_bytes,
-        sources: record.rag_sources.clone(),
-        items,
-        retrieved_context,
-    })
-}
+mod prompt_trace_events;
+pub use prompt_trace_events::*;
 
 mod prompt_trace_store;
 pub use prompt_trace_store::*;
@@ -1241,1735 +935,19 @@ pub use prompt_trace_store::*;
 mod steer_queue;
 pub use steer_queue::*;
 
-fn first_line_preview(raw: &str) -> &str {
-    raw.lines().next().map(str::trim).unwrap_or_default()
-}
+mod stream_json;
+pub use stream_json::*;
+mod stream_json_object;
+use stream_json_object::*;
 
-fn compact_json_or_str(val: &Value) -> String {
-    match val {
-        Value::String(s) => s.clone(),
-        Value::Null => String::new(),
-        other => serde_json::to_string(other).unwrap_or_default(),
-    }
-}
-
-fn format_tool_call_event(name: &str, input: Option<&Value>, elapsed_ms: u64) -> PromptTraceEvent {
-    let lower = name.to_ascii_lowercase();
-    if let Some(map) = input.and_then(Value::as_object) {
-        if matches!(lower.as_str(), "bash" | "shell" | "run_command" | "execute")
-            && let Some(cmd) = map
-                .get("command")
-                .or_else(|| map.get("cmd"))
-                .or_else(|| map.get("CommandLine"))
-                .and_then(Value::as_str)
-        {
-            return PromptTraceEvent::new(
-                "tool_call",
-                &format!(">_ {}", first_line_preview(cmd)),
-                cmd,
-                "running",
-                elapsed_ms,
-            );
-        }
-        if let Some(path) = map
-            .get("file_path")
-            .or_else(|| map.get("path"))
-            .or_else(|| map.get("Path"))
-            .or_else(|| map.get("TargetFile"))
-            .or_else(|| map.get("DirectoryPath"))
-            .or_else(|| map.get("SearchPath"))
-            .and_then(Value::as_str)
-        {
-            let verb = match lower.as_str() {
-                "read" | "read_file" => "Read file",
-                "edit" | "edit_file" => "Edit file",
-                "write" | "write_file" => "Write file",
-                _ => name,
-            };
-            let detail = input.map(compact_json_or_str).unwrap_or_default();
-            return PromptTraceEvent::new(
-                "tool_call",
-                &format!("{verb} {}", first_line_preview(path)),
-                &detail,
-                "running",
-                elapsed_ms,
-            );
-        }
-        if let Some(query) = map
-            .get("pattern")
-            .or_else(|| map.get("query"))
-            .or_else(|| map.get("Query"))
-            .or_else(|| map.get("Pattern"))
-            .and_then(Value::as_str)
-        {
-            let detail = input.map(compact_json_or_str).unwrap_or_default();
-            return PromptTraceEvent::new(
-                "tool_call",
-                &format!("{name} {}", first_line_preview(query)),
-                &detail,
-                "running",
-                elapsed_ms,
-            );
-        }
-    }
-    let detail = input.map(compact_json_or_str).unwrap_or_default();
-    PromptTraceEvent::new("tool_call", name, &detail, "running", elapsed_ms)
-}
-
-fn extract_tool_result_detail(val: Option<&Value>) -> String {
-    let Some(val) = val else {
-        return String::new();
-    };
-    match val {
-        Value::String(s) => s.clone(),
-        Value::Array(items) => items
-            .iter()
-            .filter_map(|item| {
-                item.as_str()
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        item.get("text")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                    })
-                    .or_else(|| Some(compact_json_or_str(item)))
-            })
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n"),
-        other => compact_json_or_str(other),
-    }
-}
-
-fn extract_result_text_from_obj(obj: &Map<String, Value>) -> String {
-    ["result", "response", "text", "output", "content", "delta", "text_delta"]
-        .iter()
-        .find_map(|key| {
-            obj.get(*key)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        })
-        .or_else(|| {
-            obj.get("result")
-                .and_then(Value::as_object)
-                .and_then(|inner| {
-                    ["response", "text", "output", "content", "result", "delta"]
-                        .iter()
-                        .find_map(|key| {
-                            inner
-                                .get(*key)
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_owned)
-                        })
-                        .or_else(|| {
-                            inner
-                                .get("error")
-                                .and_then(|e| e.get("message").or(Some(e)))
-                                .map(compact_json_or_str)
-                                .filter(|s| !s.trim().is_empty())
-                        })
-                })
-        })
-        .or_else(|| {
-            obj.get("message")
-                .and_then(Value::as_object)
-                .and_then(|m| m.get("content"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        })
-        .or_else(|| {
-            obj.get("error")
-                .and_then(|e| e.get("message").or(Some(e)))
-                .map(compact_json_or_str)
-                .filter(|s| !s.trim().is_empty())
-        })
-        .unwrap_or_default()
-}
-
-/// Allow-listed trace text for a Claude `rate_limit_event`; `status == "allowed"` (or any
-/// missing/unusable status) is silently absorbed so the raw JSON never reaches `Output`.
-fn rate_limit_event_trace(obj: &Map<String, Value>, elapsed_ms: u64) -> Vec<PromptTraceEvent> {
-    const MAX_RATE_LIMIT_FIELD_CHARS: usize = 40;
-    let clean = |value: Option<&Value>| -> Option<String> {
-        let text: String = value?
-            .as_str()?
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-            .take(MAX_RATE_LIMIT_FIELD_CHARS)
-            .collect();
-        (!text.is_empty()).then_some(text)
-    };
-    let Some(info) = obj.get("rate_limit_info").and_then(Value::as_object) else {
-        return Vec::new();
-    };
-    let Some(status) = clean(info.get("status")).filter(|s| s != "allowed") else {
-        return Vec::new();
-    };
-    let detail = match clean(info.get("rateLimitType").or_else(|| info.get("rate_limit_type"))) {
-        Some(kind) => format!("{kind} limit status: {status}"),
-        None => format!("Rate limit status: {status}"),
-    };
-    vec![PromptTraceEvent::new(
-        "status",
-        "Rate limit",
-        &detail,
-        "running",
-        elapsed_ms,
-    )]
-}
-
-fn parse_stream_json_object(obj: &Map<String, Value>, depth: u8) -> Vec<PromptTraceEvent> {
-    let elapsed_ms = obj
-        .get("duration_ms")
-        .or_else(|| obj.get("elapsed_ms"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-
-    if let Some(ty) = obj.get("type").and_then(Value::as_str) {
-        match ty {
-            // Claude CLI `--output-format stream-json --verbose`
-            "system" => {
-                let subtype = obj.get("subtype").and_then(Value::as_str).unwrap_or("system");
-                let model = obj.get("model").and_then(Value::as_str).unwrap_or_default();
-                let title = if model.is_empty() {
-                    format!("System · {subtype}")
-                } else {
-                    format!("Session · {model}")
-                };
-                return vec![PromptTraceEvent::new(
-                    "status",
-                    &title,
-                    model,
-                    "running",
-                    elapsed_ms,
-                )];
-            }
-            // Claude CLI quota telemetry: never raw output. Only a non-"allowed" status is
-            // surfaced, as one concise status line.
-            "rate_limit_event" => return rate_limit_event_trace(obj, elapsed_ms),
-            "assistant" => {
-                let blocks = obj
-                    .get("message")
-                    .and_then(|m| m.get("content"))
-                    .or_else(|| obj.get("content"))
-                    .and_then(Value::as_array);
-                if let Some(blocks) = blocks {
-                    let mut out = Vec::new();
-                    for block in blocks {
-                        let btype = block.get("type").and_then(Value::as_str).unwrap_or("");
-                        match btype {
-                            "thinking" => {
-                                let detail = block
-                                    .get("thinking")
-                                    .or_else(|| block.get("text"))
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default();
-                                if !detail.is_empty() {
-                                    out.push(PromptTraceEvent::new(
-                                        "thinking",
-                                        "Thinking",
-                                        detail,
-                                        "running",
-                                        elapsed_ms,
-                                    ));
-                                }
-                            }
-                            "tool_use" => {
-                                let name = block
-                                    .get("name")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("tool");
-                                out.push(format_tool_call_event(
-                                    name,
-                                    block.get("input"),
-                                    elapsed_ms,
-                                ));
-                            }
-                            "text" => {
-                                let text = block
-                                    .get("text")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default();
-                                if !text.is_empty() {
-                                    out.push(PromptTraceEvent::new(
-                                        "delta",
-                                        "Response",
-                                        text,
-                                        "running",
-                                        elapsed_ms,
-                                    ));
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    return out;
-                }
-            }
-            "user" => {
-                let blocks = obj
-                    .get("message")
-                    .and_then(|m| m.get("content"))
-                    .or_else(|| obj.get("content"))
-                    .and_then(Value::as_array);
-                if let Some(blocks) = blocks {
-                    let mut out = Vec::new();
-                    for block in blocks {
-                        if block.get("type").and_then(Value::as_str) == Some("tool_result") {
-                            let is_error = block
-                                .get("is_error")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false);
-                            let detail = extract_tool_result_detail(block.get("content"));
-                            out.push(PromptTraceEvent::new(
-                                "tool_result",
-                                if is_error { "Tool error" } else { "Tool result" },
-                                &detail,
-                                if is_error { "error" } else { "ok" },
-                                elapsed_ms,
-                            ));
-                        }
-                    }
-                    return out;
-                }
-            }
-            "stream_event" if depth < 2 => {
-                if let Some(inner) = obj.get("event").and_then(Value::as_object) {
-                    return parse_stream_json_object(inner, depth + 1);
-                }
-            }
-            "content_block_start" => {
-                if let Some(block) = obj.get("content_block").and_then(Value::as_object) {
-                    return match block.get("type").and_then(Value::as_str) {
-                        Some("thinking") => {
-                            let text = block
-                                .get("thinking")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default();
-                            vec![PromptTraceEvent::new(
-                                "thinking",
-                                "Thinking",
-                                text,
-                                "running",
-                                elapsed_ms,
-                            )]
-                        }
-                        Some("tool_use") => {
-                            let name = block
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or("tool");
-                            vec![format_tool_call_event(
-                                name,
-                                block.get("input"),
-                                elapsed_ms,
-                            )]
-                        }
-                        Some("text") => {
-                            let text = block
-                                .get("text")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default();
-                            if text.is_empty() {
-                                Vec::new()
-                            } else {
-                                vec![PromptTraceEvent::new(
-                                    "delta",
-                                    "Response",
-                                    text,
-                                    "running",
-                                    elapsed_ms,
-                                )]
-                            }
-                        }
-                        _ => Vec::new(),
-                    };
-                }
-            }
-            "content_block_delta" => {
-                if let Some(delta) = obj.get("delta").and_then(Value::as_object) {
-                    return match delta.get("type").and_then(Value::as_str) {
-                        Some("thinking_delta") => {
-                            let text = delta
-                                .get("thinking")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default();
-                            if text.is_empty() {
-                                Vec::new()
-                            } else {
-                                vec![PromptTraceEvent::new(
-                                    "thinking",
-                                    "Thinking",
-                                    text,
-                                    "running",
-                                    elapsed_ms,
-                                )]
-                            }
-                        }
-                        Some("text_delta") => {
-                            let text = delta
-                                .get("text")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default();
-                            if text.is_empty() {
-                                Vec::new()
-                            } else {
-                                vec![PromptTraceEvent::new(
-                                    "delta",
-                                    "Response",
-                                    text,
-                                    "running",
-                                    elapsed_ms,
-                                )]
-                            }
-                        }
-                        _ => Vec::new(),
-                    };
-                }
-            }
-            "result" => {
-                let is_error = obj
-                    .get("is_error")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                    || obj
-                        .get("subtype")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| s.to_ascii_lowercase().contains("error"));
-                let detail = extract_result_text_from_obj(obj);
-                return vec![PromptTraceEvent::new(
-                    if is_error { "error" } else { "done" },
-                    if is_error { "Error" } else { "Done" },
-                    &detail,
-                    if is_error { "error" } else { "ok" },
-                    elapsed_ms,
-                )];
-            }
-            // Codex CLI `codex exec --json`
-            "thread.started" => {
-                let thread_id = obj
-                    .get("thread_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                return vec![PromptTraceEvent::new(
-                    "status",
-                    "Thread started",
-                    thread_id,
-                    "running",
-                    elapsed_ms,
-                )];
-            }
-            "turn.started" => {
-                return vec![PromptTraceEvent::new(
-                    "status",
-                    "Turn started",
-                    "",
-                    "running",
-                    elapsed_ms,
-                )];
-            }
-            "turn.completed" => {
-                let usage = obj
-                    .get("usage")
-                    .map(compact_json_or_str)
-                    .unwrap_or_default();
-                return vec![PromptTraceEvent::new(
-                    "done",
-                    "Done",
-                    &usage,
-                    "ok",
-                    elapsed_ms,
-                )];
-            }
-            "turn.failed" => {
-                let msg = obj
-                    .get("error")
-                    .and_then(|e| e.get("message").or(Some(e)))
-                    .map(compact_json_or_str)
-                    .unwrap_or_else(|| "Turn failed".to_owned());
-                return vec![PromptTraceEvent::new(
-                    "error",
-                    "Error",
-                    &msg,
-                    "error",
-                    elapsed_ms,
-                )];
-            }
-            "item.started" | "item.updated" | "item.completed" => {
-                let is_completed = ty == "item.completed";
-                if let Some(item) = obj.get("item").and_then(Value::as_object) {
-                    let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
-                    match item_type {
-                        "reasoning" => {
-                            let text = item
-                                .get("text")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default();
-                            return vec![PromptTraceEvent::new(
-                                "thinking",
-                                "Thinking",
-                                text,
-                                if is_completed { "ok" } else { "running" },
-                                elapsed_ms,
-                            )];
-                        }
-                        "command_execution" => {
-                            let cmd = item
-                                .get("command")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default();
-                            if !is_completed {
-                                return vec![PromptTraceEvent::new(
-                                    "tool_call",
-                                    &format!(">_ {}", first_line_preview(cmd)),
-                                    cmd,
-                                    "running",
-                                    elapsed_ms,
-                                )];
-                            }
-                            let exit_code = item.get("exit_code").and_then(Value::as_i64);
-                            let failed = exit_code.is_some_and(|c| c != 0)
-                                || item.get("status").and_then(Value::as_str) == Some("failed");
-                            let title = if let Some(code) = exit_code.filter(|c| *c != 0) {
-                                format!(">_ {} (exit {code})", first_line_preview(cmd))
-                            } else {
-                                format!(">_ {}", first_line_preview(cmd))
-                            };
-                            let output = item
-                                .get("aggregated_output")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default();
-                            let detail = if output.is_empty() { cmd } else { output };
-                            return vec![PromptTraceEvent::new(
-                                "tool_result",
-                                &title,
-                                detail,
-                                if failed { "error" } else { "ok" },
-                                elapsed_ms,
-                            )];
-                        }
-                        "file_change" => {
-                            let changes = item
-                                .get("changes")
-                                .map(compact_json_or_str)
-                                .unwrap_or_default();
-                            return vec![PromptTraceEvent::new(
-                                if is_completed {
-                                    "tool_result"
-                                } else {
-                                    "tool_call"
-                                },
-                                "File change",
-                                &changes,
-                                if is_completed { "ok" } else { "running" },
-                                elapsed_ms,
-                            )];
-                        }
-                        "mcp_tool_call" | "web_search" | "tool_call" => {
-                            let tool = item
-                                .get("tool")
-                                .or_else(|| item.get("name"))
-                                .or_else(|| item.get("query"))
-                                .and_then(Value::as_str)
-                                .unwrap_or(item_type);
-                            if !is_completed {
-                                let args = item
-                                    .get("arguments")
-                                    .or_else(|| item.get("input"))
-                                    .map(compact_json_or_str)
-                                    .unwrap_or_default();
-                                return vec![PromptTraceEvent::new(
-                                    "tool_call",
-                                    tool,
-                                    &args,
-                                    "running",
-                                    elapsed_ms,
-                                )];
-                            }
-                            let err_val = item.get("error").filter(|v| !v.is_null());
-                            let failed = err_val.is_some()
-                                || item.get("status").and_then(Value::as_str) == Some("failed");
-                            let detail = err_val
-                                .or_else(|| item.get("result"))
-                                .map(compact_json_or_str)
-                                .unwrap_or_default();
-                            return vec![PromptTraceEvent::new(
-                                "tool_result",
-                                if failed { "Tool error" } else { tool },
-                                &detail,
-                                if failed { "error" } else { "ok" },
-                                elapsed_ms,
-                            )];
-                        }
-                        "agent_message" => {
-                            let text = item
-                                .get("text")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default();
-                            return vec![PromptTraceEvent::new(
-                                "delta",
-                                "Response",
-                                text,
-                                if is_completed { "ok" } else { "running" },
-                                elapsed_ms,
-                            )];
-                        }
-                        "error" => {
-                            let msg = item
-                                .get("message")
-                                .and_then(Value::as_str)
-                                .unwrap_or("error");
-                            return vec![PromptTraceEvent::new(
-                                "error",
-                                "Error",
-                                msg,
-                                "error",
-                                elapsed_ms,
-                            )];
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            // Agy `--output-format stream-json` & generic stream-json events
-            "thinking" | "thought" => {
-                let text = obj
-                    .get("thinking")
-                    .or_else(|| obj.get("text"))
-                    .or_else(|| obj.get("content"))
-                    .or_else(|| obj.get("delta"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                return vec![PromptTraceEvent::new(
-                    "thinking",
-                    "Thinking",
-                    text,
-                    "running",
-                    elapsed_ms,
-                )];
-            }
-            "tool_call" | "tool_use" => {
-                let name = obj
-                    .get("name")
-                    .or_else(|| obj.get("tool"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool");
-                let input = obj
-                    .get("input")
-                    .or_else(|| obj.get("arguments"))
-                    .or_else(|| obj.get("args"));
-                return vec![format_tool_call_event(name, input, elapsed_ms)];
-            }
-            "tool_result" => {
-                let err_val = obj.get("error").filter(|v| !v.is_null());
-                let is_err = obj
-                    .get("is_error")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                    || err_val.is_some();
-                let name = obj
-                    .get("name")
-                    .or_else(|| obj.get("tool"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("Tool result");
-                let detail = err_val
-                    .or_else(|| obj.get("output"))
-                    .or_else(|| obj.get("result"))
-                    .or_else(|| obj.get("content"))
-                    .map(compact_json_or_str)
-                    .unwrap_or_default();
-                return vec![PromptTraceEvent::new(
-                    "tool_result",
-                    if is_err { "Tool error" } else { name },
-                    &detail,
-                    if is_err { "error" } else { "ok" },
-                    elapsed_ms,
-                )];
-            }
-            "delta" | "text" | "message" => {
-                let text = extract_result_text_from_obj(obj);
-                return vec![PromptTraceEvent::new(
-                    "delta",
-                    "Response",
-                    &text,
-                    "running",
-                    elapsed_ms,
-                )];
-            }
-            "status" => {
-                let msg = obj
-                    .get("message")
-                    .or_else(|| obj.get("detail"))
-                    .or_else(|| obj.get("status"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                return vec![PromptTraceEvent::new(
-                    "status",
-                    "Status",
-                    msg,
-                    "running",
-                    elapsed_ms,
-                )];
-            }
-            "done" | "complete" | "completed" => {
-                let text = extract_result_text_from_obj(obj);
-                return vec![PromptTraceEvent::new(
-                    "done",
-                    "Done",
-                    &text,
-                    "ok",
-                    elapsed_ms,
-                )];
-            }
-            "error" => {
-                let msg = obj
-                    .get("error")
-                    .and_then(|e| e.get("message").or(Some(e)))
-                    .or_else(|| obj.get("message"))
-                    .map(compact_json_or_str)
-                    .unwrap_or_else(|| "error".to_owned());
-                return vec![PromptTraceEvent::new(
-                    "error",
-                    "Error",
-                    &msg,
-                    "error",
-                    elapsed_ms,
-                )];
-            }
-            _ => {}
-        }
-    }
-
-    // Antigravity (`agy --output-format stream-json`) emits `"event"`-discriminated NDJSON:
-    // `init`, `step_update` (`step_type` + `text_delta`), `result` (`result: { status, response }`), `error`.
-    if let Some(ev_name) = obj.get("event").and_then(Value::as_str) {
-        match ev_name {
-            "init" => {
-                let init_obj = obj
-                    .get("init")
-                    .and_then(Value::as_object)
-                    .unwrap_or(obj);
-                let model = init_obj
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let title = if model.is_empty() {
-                    "Session · agy".to_owned()
-                } else {
-                    format!("Session · {model}")
-                };
-                return vec![PromptTraceEvent::new(
-                    "status",
-                    &title,
-                    model,
-                    "running",
-                    elapsed_ms,
-                )];
-            }
-            "step_update" => {
-                let step_obj = obj
-                    .get("step_update")
-                    .and_then(Value::as_object)
-                    .unwrap_or(obj);
-                let step_type = step_obj
-                    .get("step_type")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let step_state = step_obj
-                    .get("state")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                match step_type {
-                    "agent_response" => {
-                        if let Some(delta) = step_obj
-                            .get("text_delta")
-                            .or_else(|| step_obj.get("delta"))
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                        {
-                            return vec![PromptTraceEvent::new(
-                                "delta",
-                                "Response",
-                                delta,
-                                "running",
-                                elapsed_ms,
-                            )];
-                        }
-                        if step_state.eq_ignore_ascii_case("DONE") {
-                            return vec![PromptTraceEvent::new(
-                                "thinking",
-                                "Thinking",
-                                "Planning next step",
-                                "running",
-                                elapsed_ms,
-                            )];
-                        }
-                        return Vec::new();
-                    }
-                    "thinking" | "thought" | "planner_thought" => {
-                        let text = step_obj
-                            .get("text_delta")
-                            .or_else(|| step_obj.get("thinking_delta"))
-                            .or_else(|| step_obj.get("thought_delta"))
-                            .or_else(|| step_obj.get("thinking"))
-                            .or_else(|| step_obj.get("text"))
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
-                        if !text.is_empty() {
-                            return vec![PromptTraceEvent::new(
-                                "thinking",
-                                "Thinking",
-                                text,
-                                "running",
-                                elapsed_ms,
-                            )];
-                        }
-                        return Vec::new();
-                    }
-                    "tool" | "tool_call" | "tool_use" | "run_command" => {
-                        let tool_info = step_obj.get("tool_info").and_then(Value::as_object);
-                        let name = step_obj
-                            .get("tool_name")
-                            .or_else(|| tool_info.and_then(|t| t.get("name")))
-                            .or_else(|| step_obj.get("name"))
-                            .or_else(|| step_obj.get("tool"))
-                            .and_then(Value::as_str)
-                            .unwrap_or(step_type);
-                        if step_type == "tool"
-                            && matches!(
-                                step_state.to_ascii_uppercase().as_str(),
-                                "DONE" | "FAILED" | "ERROR"
-                            )
-                        {
-                            let is_err = matches!(
-                                step_state.to_ascii_uppercase().as_str(),
-                                "FAILED" | "ERROR"
-                            );
-                            let dur_detail = step_obj
-                                .get("duration_seconds")
-                                .and_then(Value::as_f64)
-                                .filter(|s| s.is_finite() && *s >= 0.0)
-                                .map(|s| format!("{s:.2}s"))
-                                .unwrap_or_default();
-                            return vec![PromptTraceEvent::new(
-                                "tool_result",
-                                if is_err { "Tool error" } else { name },
-                                &dur_detail,
-                                if is_err { "error" } else { "ok" },
-                                elapsed_ms,
-                            )];
-                        }
-                        let input = tool_info
-                            .and_then(|t| t.get("parameters"))
-                            .or_else(|| step_obj.get("input"))
-                            .or_else(|| step_obj.get("arguments"))
-                            .or_else(|| step_obj.get("args"));
-                        return vec![format_tool_call_event(name, input, elapsed_ms)];
-                    }
-                    "tool_result" => {
-                        let err_val = step_obj.get("error").filter(|v| !v.is_null());
-                        let is_err = err_val.is_some()
-                            || matches!(
-                                step_state.to_ascii_uppercase().as_str(),
-                                "FAILED" | "ERROR"
-                            );
-                        let name = step_obj
-                            .get("tool_name")
-                            .or_else(|| step_obj.get("name"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("Tool result");
-                        let detail = err_val
-                            .or_else(|| step_obj.get("output"))
-                            .or_else(|| step_obj.get("result"))
-                            .map(compact_json_or_str)
-                            .unwrap_or_default();
-                        return vec![PromptTraceEvent::new(
-                            "tool_result",
-                            if is_err { "Tool error" } else { name },
-                            &detail,
-                            if is_err { "error" } else { "ok" },
-                            elapsed_ms,
-                        )];
-                    }
-                    _ => return Vec::new(),
-                }
-            }
-            "result" => {
-                let inner = obj.get("result").and_then(Value::as_object);
-                let result_ms = if elapsed_ms > 0 {
-                    elapsed_ms
-                } else {
-                    inner
-                        .and_then(|r| r.get("duration_seconds"))
-                        .and_then(Value::as_f64)
-                        .filter(|s| s.is_finite() && *s >= 0.0)
-                        .map(|s| (s * 1000.0) as u64)
-                        .unwrap_or(0)
-                };
-                let is_err = inner
-                    .and_then(|r| r.get("status"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| matches!(s.to_ascii_uppercase().as_str(), "FAILED" | "ERROR"));
-                let text = extract_result_text_from_obj(obj);
-                return vec![PromptTraceEvent::new(
-                    if is_err { "error" } else { "done" },
-                    if is_err { "Error" } else { "Done" },
-                    &text,
-                    if is_err { "error" } else { "ok" },
-                    result_ms,
-                )];
-            }
-            "error" => {
-                let msg = obj
-                    .get("error")
-                    .and_then(|e| e.get("message").or(Some(e)))
-                    .or_else(|| obj.get("message"))
-                    .map(compact_json_or_str)
-                    .unwrap_or_else(|| "error".to_owned());
-                return vec![PromptTraceEvent::new(
-                    "error",
-                    "Error",
-                    &msg,
-                    "error",
-                    elapsed_ms,
-                )];
-            }
-            _ => return Vec::new(),
-        }
-    }
-
-    if let Some(status) = obj.get("status").and_then(Value::as_str) {
-        let upper = status.to_ascii_uppercase();
-        if matches!(upper.as_str(), "FAILED" | "ERROR") {
-            let detail = extract_result_text_from_obj(obj);
-            return vec![PromptTraceEvent::new(
-                "error",
-                "Error",
-                if detail.is_empty() { status } else { &detail },
-                "error",
-                elapsed_ms,
-            )];
-        }
-        if matches!(upper.as_str(), "SUCCESS" | "OK") {
-            let detail = extract_result_text_from_obj(obj);
-            return vec![PromptTraceEvent::new(
-                "done",
-                "Done",
-                &detail,
-                "ok",
-                elapsed_ms,
-            )];
-        }
-    }
-
-    let extracted = extract_result_text_from_obj(obj);
-    let fallback = if extracted.is_empty() {
-        serde_json::to_string(obj).unwrap_or_default()
-    } else {
-        extracted
-    };
-    vec![PromptTraceEvent::new(
-        "delta",
-        "Output",
-        &fallback,
-        "running",
-        elapsed_ms,
-    )]
-}
-
-/// Pure NDJSON / plain-text parser for live CLI stdout streaming (`claude -p --output-format
-/// stream-json --verbose`, `codex exec --json`, `agy --output-format stream-json`, or plain
-/// JSON/text fallback).
-#[must_use]
-pub fn parse_cli_stream_line(line: &str) -> Vec<PromptTraceEvent> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
-    }
-    match serde_json::from_str::<Value>(trimmed) {
-        Ok(Value::Object(obj)) => parse_stream_json_object(&obj, 0),
-        _ => vec![PromptTraceEvent::new(
-            "delta",
-            "Output",
-            trimmed,
-            "running",
-            0,
-        )],
-    }
-}
-
-fn validate_cli_prompt_and_model(
-    request: &ResolvedPromptRequest,
-) -> Result<Option<String>, PromptError> {
-    if request.prompt.trim().is_empty() {
-        return Err(PromptError::InvalidInput("empty prompt".into()));
-    }
-    if request.prompt.bytes().any(|b| b == 0) {
-        return Err(PromptError::InvalidInput(
-            "prompt must not contain NUL bytes".into(),
-        ));
-    }
-    match request.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(model) => {
-            if is_forbidden_model(model) {
-                return Err(PromptError::ForbiddenModel("forbidden model".into()));
-            }
-            if validate_model(model).is_err() {
-                return Err(PromptError::InvalidInput("invalid model".into()));
-            }
-            Ok(Some(model.to_owned()))
-        }
-        None => Ok(None),
-    }
-}
-
-fn format_cli_history_turn(msg: &ChatMessage) -> Option<String> {
-    if msg.content.bytes().any(|b| b == 0) {
-        return None;
-    }
-    let trimmed = msg.content.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let role = match msg.role {
-        ChatRole::System => "System",
-        ChatRole::User => "User",
-        ChatRole::Assistant => "Assistant",
-    };
-    let mut body = String::new();
-    let mut chars = trimmed.chars();
-    for ch in chars.by_ref().take(MAX_CLI_HISTORY_MESSAGE_CHARS) {
-        body.push(ch);
-    }
-    if chars.next().is_some() {
-        body.push_str("...");
-    }
-    Some(format!("[{role}]: {body}"))
-}
-
-/// Format bounded recent conversation turns ahead of `prompt` for single-shot CLI runners
-/// (`claude -p`, `codex exec`, `gemini -p`, `agy --print=...`). Returns `prompt` unchanged
-/// when `history` has no valid non-empty turns or when no turn fits within the argv budget.
-pub(crate) fn format_cli_prompt_with_history(prompt: &str, history: &[ChatMessage]) -> String {
-    if history.is_empty() {
-        return prompt.to_owned();
-    }
-    const HEADER: &str = "Conversation history (oldest to newest):\n";
-    const CURRENT: &str = "\n\nCurrent user message:\n";
-    let budget_bytes = MAX_CLI_HISTORY_BYTES.min(
-        MAX_CLI_ARGV_PROMPT_BYTES.saturating_sub(prompt.len() + HEADER.len() + CURRENT.len()),
-    );
-    if budget_bytes == 0 {
-        return prompt.to_owned();
-    }
-
-    let mut selected_rev = Vec::new();
-    let mut used_bytes = 0usize;
-    for turn in history
-        .iter()
-        .rev()
-        .filter_map(format_cli_history_turn)
-        .take(MAX_CLI_HISTORY_TURNS)
-    {
-        let extra = usize::from(!selected_rev.is_empty()) + turn.len();
-        if used_bytes.saturating_add(extra) > budget_bytes {
-            break;
-        }
-        used_bytes += extra;
-        selected_rev.push(turn);
-    }
-
-    if selected_rev.is_empty() {
-        return prompt.to_owned();
-    }
-    selected_rev.reverse();
-
-    let mut out = String::from(HEADER);
-    for (idx, turn) in selected_rev.iter().enumerate() {
-        if idx > 0 {
-            out.push('\n');
-        }
-        out.push_str(turn);
-    }
-    out.push_str(CURRENT);
-    out.push_str(prompt);
-    out
-}
-
-/// Build the allowlisted `(program, args)` invocation for a cloud CLI prompt without
-/// any shell interpolation. Validates non-empty NUL-free prompts and optional models,
-/// and injects bounded recent conversation history into the effective prompt.
-#[cfg(test)]
-pub(crate) fn build_cli_command_spec(
-    request: &ResolvedPromptRequest,
-) -> Result<(&'static str, Vec<String>), PromptError> {
-    build_cli_command_spec_for_mode(request, false)
-}
-
-fn cli_image_paths(request: &ResolvedPromptRequest) -> Result<Vec<&str>, PromptError> {
-    request
-        .attachments
-        .iter()
-        .filter(|attachment| is_image_attachment(attachment))
-        .map(|attachment| {
-            attachment["saved_path"].as_str().ok_or_else(|| {
-                PromptError::InvalidInput("image attachment requires an uploaded file".into())
-            })
-        })
-        .collect()
-}
-
-fn cli_prompt_with_image_names(request: &ResolvedPromptRequest) -> Result<String, PromptError> {
-    let mut prompt = format_cli_prompt_with_history(&request.prompt, &request.history);
-    for path in cli_image_paths(request)? {
-        let filename = path.rsplit(['/', '\\']).next().unwrap_or_default();
-        if filename.is_empty() || filename == "." || filename == ".."
-            || !filename.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-        {
-            return Err(PromptError::InvalidInput("invalid image upload filename".into()));
-        }
-        prompt.push_str("\nOpen and inspect this image before answering: ");
-        prompt.push_str(&Value::String(format!("./{filename}")).to_string());
-    }
-    Ok(prompt)
-}
-
-pub(crate) fn build_cli_command_spec_for_mode(
-    request: &ResolvedPromptRequest,
-    stream_json: bool,
-) -> Result<(&'static str, Vec<String>), PromptError> {
-    let validated_model = validate_cli_prompt_and_model(request)?;
-    let effective_prompt = if request.provider == "codex" {
-        format_cli_prompt_with_history(&request.prompt, &request.history)
-    } else {
-        cli_prompt_with_image_names(request)?
-    };
-    let effort = request.effort.as_deref().and_then(EffortLevel::parse);
-
-    match request.provider.as_str() {
-        "claude" => {
-            let mut args = vec!["-p".to_owned(), effective_prompt];
-            if stream_json {
-                args.push("--output-format".to_owned());
-                args.push("stream-json".to_owned());
-                args.push("--verbose".to_owned());
-            }
-            if let Some(model) = validated_model {
-                args.push("--model".to_owned());
-                args.push(model);
-            }
-            if let Some(effort) = effort {
-                effort.append_cli_args("claude", &mut args);
-            }
-            push_claude_permission_mode(request, &mut args);
-            Ok(("claude", args))
-        }
-        "codex" => {
-            let mut args = vec!["exec".to_owned(), "--skip-git-repo-check".to_owned()];
-            if stream_json {
-                args.push("--json".to_owned());
-            }
-            if let Some(model) = validated_model {
-                args.push("--model".to_owned());
-                args.push(model);
-            }
-            if let Some(effort) = effort {
-                effort.append_cli_args("codex", &mut args);
-            }
-            for path in cli_image_paths(request)? {
-                args.extend(["--image".to_owned(), path.to_owned()]);
-            }
-            args.push("--".to_owned());
-            args.push(effective_prompt);
-            Ok(("codex", args))
-        }
-        "gemini" | "antigravity" | "agy" => {
-            let mut args = vec!["-p".to_owned(), effective_prompt];
-            if let Some(model) = validated_model {
-                args.push("--model".to_owned());
-                args.push(model);
-            }
-            Ok(("gemini", args))
-        }
-        _ => Err(PromptError::Unavailable(format!(
-            "no cli fallback for provider {}",
-            request.provider
-        ))),
-    }
-}
-
-/// Build a prompt-free `(program, args, stdin_prompt)` invocation for `.cmd` wrappers
-/// so user prompt text is never placed on a `cmd.exe` command line.
-#[cfg(test)]
-pub(crate) fn build_cli_stdin_command_spec(
-    request: &ResolvedPromptRequest,
-) -> Result<(&'static str, Vec<String>, String), PromptError> {
-    build_cli_stdin_command_spec_for_mode(request, false)
-}
-
-pub(crate) fn build_cli_stdin_command_spec_for_mode(
-    request: &ResolvedPromptRequest,
-    stream_json: bool,
-) -> Result<(&'static str, Vec<String>, String), PromptError> {
-    let validated_model = validate_cli_prompt_and_model(request)?;
-    let stdin_prompt = if request.provider == "codex" {
-        format_cli_prompt_with_history(&request.prompt, &request.history)
-    } else {
-        cli_prompt_with_image_names(request)?
-    };
-    let effort = request.effort.as_deref().and_then(EffortLevel::parse);
-
-    match request.provider.as_str() {
-        "claude" => {
-            let mut args = vec!["-p".to_owned()];
-            if stream_json {
-                args.push("--output-format".to_owned());
-                args.push("stream-json".to_owned());
-                args.push("--verbose".to_owned());
-            }
-            if let Some(model) = validated_model {
-                args.push("--model".to_owned());
-                args.push(model);
-            }
-            if let Some(effort) = effort {
-                effort.append_cli_args("claude", &mut args);
-            }
-            push_claude_permission_mode(request, &mut args);
-            Ok(("claude", args, stdin_prompt))
-        }
-        "codex" => {
-            let mut args = vec!["exec".to_owned(), "--skip-git-repo-check".to_owned()];
-            if stream_json {
-                args.push("--json".to_owned());
-            }
-            if let Some(model) = validated_model {
-                args.push("--model".to_owned());
-                args.push(model);
-            }
-            if let Some(effort) = effort {
-                effort.append_cli_args("codex", &mut args);
-            }
-            for path in cli_image_paths(request)? {
-                args.extend(["--image".to_owned(), path.to_owned()]);
-            }
-            args.push("-".to_owned());
-            Ok(("codex", args, stdin_prompt))
-        }
-        "gemini" | "antigravity" | "agy" => {
-            let mut args = vec!["-p".to_owned(), String::new()];
-            if let Some(model) = validated_model {
-                args.push("--model".to_owned());
-                args.push(model);
-            }
-            Ok(("gemini", args, stdin_prompt))
-        }
-        _ => Err(PromptError::Unavailable(format!(
-            "no cli fallback for provider {}",
-            request.provider
-        ))),
-    }
-}
+mod cli_command_spec;
+pub(crate) use cli_command_spec::*;
 
 mod cli_resolve;
 pub(crate) use cli_resolve::*;
 
-/// Detect when a provider CLI exited non-zero due to its own internal timeout
-/// (for example `agy --print-timeout`), so the caller sees `PromptError::Timeout`
-/// instead of a misleading `cli_failed` ("updating or signed out") error.
-fn is_cli_timeout_message(lower: &str) -> bool {
-    const CLI_TIMEOUT_MARKERS: &[&str] = &[
-        "timed out",
-        "print-timeout",
-        "print timeout",
-        "deadline exceeded",
-        "context deadline exceeded",
-        "etimedout",
-        "operation timed out",
-    ];
-    CLI_TIMEOUT_MARKERS.iter().any(|m| lower.contains(m))
-}
-
-/// Summarize a failed child with fixed labels only. Neither stderr nor stdout
-/// can safely be stored in a schedule outcome, even after secret-pattern scrubbing.
-fn cli_exit_failure(
-    program: &'static str,
-    code: Option<i32>,
-    stderr: &[u8],
-    stdout: &[u8],
-    scheduled: bool,
-) -> PromptError {
-    let stderr = String::from_utf8_lossy(stderr).to_ascii_lowercase();
-    let stdout = String::from_utf8_lossy(stdout).to_ascii_lowercase();
-    let contains = |markers: &[&str]| {
-        markers
-            .iter()
-            .any(|marker| stderr.contains(marker) || stdout.contains(marker))
-    };
-    let quota = is_cli_quota_exhausted_message(&stderr) || is_cli_quota_exhausted_message(&stdout);
-    let timeout = is_cli_timeout_message(&stderr);
-    let category = if quota {
-        "quota_exhausted"
-    } else if timeout {
-        "timeout"
-    } else if contains(&["permission denied", "access denied", "not permitted", "eacces", "eperm"]) {
-        "permission_denied"
-    } else if contains(&["unauthorized", "authentication failed", "not logged in", "signed out", "not authenticated"]) {
-        "authentication"
-    } else if contains(&["unknown option", "unrecognized argument", "unexpected argument", "invalid argument"]) {
-        "invalid_arguments"
-    } else if code.is_none() {
-        "terminated"
-    } else {
-        "process_error"
-    };
-    let code = code.map_or_else(|| "unknown".to_owned(), |code| code.to_string());
-    let summary = format!("cli_failed ({program}, exit {code}, {category})");
-    if quota {
-        PromptError::QuotaExhausted(summary)
-    } else if timeout {
-        PromptError::Timeout(if scheduled { summary } else { "cli_timeout".into() })
-    } else {
-        PromptError::Backend(summary)
-    }
-}
-
-const SCHEDULED_CLAUDE_ARGS: [&str; 2] = ["--permission-mode", "dontAsk"];
-
-/// Use the operator-selected workspace or Documents for scheduled Claude runs.
-/// Do not silently promote the entire profile (or the daemon's cwd) to a
-/// Claude working directory. Other approved roots can be configured through
-/// Claude Code's permissions.additionalDirectories setting.
-fn scheduled_claude_workspace(
-    configured: Option<&Path>,
-    home: Option<&Path>,
-) -> Result<PathBuf, PromptError> {
-    configured
-        .map(Path::to_path_buf)
-        .or_else(|| home.map(|home| home.join("Documents")))
-        .filter(|path| path.is_absolute() && validate_dir_path(path).is_ok())
-        .ok_or_else(|| PromptError::Unavailable("scheduled_workspace_unavailable".into()))
-}
-
-/// Resolve the effective CLI prompt timeout from an optional [`CLI_PROMPT_TIMEOUT_ENV`] value,
-/// clamping valid integer seconds to `[MIN_CLI_PROMPT_TIMEOUT_SECS, MAX_CLI_PROMPT_TIMEOUT_SECS]`
-/// and falling back to `default` when unset or unparseable.
-#[must_use]
-pub fn resolve_cli_prompt_timeout(default: Duration, env_val: Option<&str>) -> Duration {
-    let Some(raw) = env_val.map(str::trim).filter(|s| !s.is_empty()) else {
-        return default;
-    };
-    match raw.parse::<u64>() {
-        Ok(secs) => Duration::from_secs(secs.clamp(
-            MIN_CLI_PROMPT_TIMEOUT_SECS,
-            MAX_CLI_PROMPT_TIMEOUT_SECS,
-        )),
-        Err(_) => default,
-    }
-}
-
-fn effective_cli_prompt_timeout(default: Duration) -> Duration {
-    let raw = std::env::var(CLI_PROMPT_TIMEOUT_ENV).ok();
-    resolve_cli_prompt_timeout(default, raw.as_deref())
-}
-
-/// Default bounded subprocess CLI prompt runner (`claude -p`, `codex exec`, `agy --print` / `gemini -p`)
-/// using direct binary execution (plus safe `.cmd` / npm shim resolution on Windows),
-/// `CREATE_NO_WINDOW` on Windows, [`CLI_PROMPT_TIMEOUT`] (or [`SCHEDULED_CLI_PROMPT_TIMEOUT`] for
-/// scheduled turns, overridable via [`CLI_PROMPT_TIMEOUT_ENV`]), a 1 MiB stdout cap, and secret redaction.
-#[derive(Debug, Clone)]
-pub struct StdCliPromptRunner {
-    timeout: Duration,
-    agy_timeout: Duration,
-    max_output_bytes: usize,
-    path_override: Option<OsString>,
-    workspace_dir_override: Option<PathBuf>,
-    scheduled: bool,
-    codex_api_dir: Option<PathBuf>,
-    trace_store: Option<Arc<PromptTraceStore>>,
-}
-
-impl Default for StdCliPromptRunner {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl StdCliPromptRunner {
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            timeout: effective_cli_prompt_timeout(CLI_PROMPT_TIMEOUT),
-            agy_timeout: effective_cli_prompt_timeout(AGY_IDLE_TIMEOUT),
-            max_output_bytes: MAX_CLI_PROMPT_OUTPUT_BYTES,
-            path_override: None,
-            workspace_dir_override: None,
-            scheduled: false,
-            codex_api_dir: None,
-            trace_store: None,
-        }
-    }
-
-    pub(crate) fn with_codex_api_dir(mut self, dir: PathBuf) -> Self {
-        self.codex_api_dir = Some(dir);
-        self
-    }
-
-    /// Construct a CLI prompt runner sized for multi-step scheduled autopilot turns using
-    /// [`SCHEDULED_CLI_PROMPT_TIMEOUT`] (still honoring bounded [`CLI_PROMPT_TIMEOUT_ENV`]).
-    #[must_use]
-    pub fn for_scheduled() -> Self {
-        Self {
-            timeout: effective_cli_prompt_timeout(SCHEDULED_CLI_PROMPT_TIMEOUT),
-            agy_timeout: effective_cli_prompt_timeout(SCHEDULED_CLI_PROMPT_TIMEOUT),
-            max_output_bytes: MAX_CLI_PROMPT_OUTPUT_BYTES,
-            path_override: None,
-            workspace_dir_override: None,
-            scheduled: true,
-            codex_api_dir: None,
-            trace_store: None,
-        }
-    }
-
-    /// Return the configured wall-clock timeout for this runner.
-    #[must_use]
-    pub fn timeout(&self) -> Duration {
-        self.timeout
-    }
-
-    #[must_use]
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout.max(MIN_CLI_RUNNER_TIMEOUT);
-        self.agy_timeout = self.timeout;
-        self
-    }
-
-    /// Override the working directory applied to spawned CLI child processes.
-    #[must_use]
-    pub fn with_workspace_dir(mut self, dir: impl Into<PathBuf>) -> Self {
-        self.workspace_dir_override = Some(dir.into());
-        self
-    }
-
-    #[must_use]
-    pub fn with_trace_store(mut self, store: Arc<PromptTraceStore>) -> Self {
-        self.trace_store = Some(store);
-        self
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn with_path_override(mut self, path: impl Into<OsString>) -> Self {
-        self.path_override = Some(path.into());
-        self
-    }
-}
-
-// A capture limit must never close a live pipe. Even discarded bytes count as
-// activity, and a writer can panic on BrokenPipe if we return before EOF.
-fn drain_cli_pipe(
-    mut reader: impl Read,
-    started: Instant,
-    last_activity_ms: &std::sync::atomic::AtomicU64,
-    mut consume: impl FnMut(&[u8]),
-) {
-    let mut chunk = [0u8; PROMPT_STDOUT_READ_CHUNK_BYTES];
-    loop {
-        match reader.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                last_activity_ms.store(elapsed_millis_u64(started), Ordering::Release);
-                consume(&chunk[..n]);
-            }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
-}
-
-fn read_bounded_pipe_with_activity(
-    reader: impl Read,
-    limit: usize,
-    started: Instant,
-    last_activity_ms: &std::sync::atomic::AtomicU64,
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(limit.min(MAX_CLI_STDERR_BYTES));
-    drain_cli_pipe(reader, started, last_activity_ms, |bytes| {
-        out.extend_from_slice(&bytes[..bytes.len().min(limit - out.len())]);
-    });
-    out
-}
-
-fn elapsed_millis_u64(started: Instant) -> u64 {
-    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
-}
-
-fn emit_stream_line_to_trace(
-    line_bytes: &[u8],
-    prompt_id: &str,
-    trace_store: &PromptTraceStore,
-    started: Instant,
-    saw_terminal: &AtomicBool,
-) {
-    let raw = String::from_utf8_lossy(line_bytes);
-    let elapsed_ms = elapsed_millis_u64(started);
-    for mut ev in parse_cli_stream_line(&raw) {
-        if ev.kind == "done" && ev.detail.trim().is_empty() {
-            continue;
-        }
-        if ev.elapsed_ms == 0 {
-            ev.elapsed_ms = elapsed_ms;
-        }
-        if matches!(ev.kind.as_str(), "done" | "error") {
-            saw_terminal.store(true, Ordering::Release);
-        }
-        trace_store.push_event(prompt_id, ev);
-    }
-}
-
-type LineSink<'a> = dyn FnMut(&[u8]) + 'a;
-
-// Keep the normal parser and overflow sentinel for short streams and plain
-// output. For verbose NDJSON, retain one complete reply frame independently
-// of the trace budget. Never parse the suffix of an oversized line.
-fn read_and_stream_stdout(
-    reader: impl Read,
-    limit: usize,
-    stream_json: bool,
-    mut on_line: Option<&mut LineSink<'_>>,
-    started: Instant,
-    last_activity_ms: &std::sync::atomic::AtomicU64,
-) -> Vec<u8> {
-    let hard_cap = limit.saturating_add(1);
-    if !stream_json {
-        return read_bounded_pipe_with_activity(reader, hard_cap, started, last_activity_ms);
-    }
-
-    let mut out = Vec::new();
-    let mut line = Vec::new();
-    let mut overflowed = false;
-    let mut reply = Vec::new();
-    let mut trace_remaining = limit;
-    let mut finish_line = |line: &[u8], overflowed: bool| {
-        if overflowed {
-            reply.clear();
-            return;
-        }
-        if line.is_empty() {
-            return;
-        }
-        // Bound the total queued trace data even when the child writes indefinitely.
-        if line.len() <= MAX_STREAM_LINE_BYTES
-            && line.len() <= trace_remaining
-            && let Some(send) = on_line.as_mut()
-        {
-            send(line);
-        }
-        trace_remaining = trace_remaining.saturating_sub(line.len() + 1);
-        if let Ok(Value::Object(obj)) = serde_json::from_slice(line) {
-            let kind = obj
-                .get("type")
-                .or_else(|| obj.get("event"))
-                .and_then(Value::as_str);
-            if matches!(
-                kind,
-                Some(
-                    "result"
-                        | "done"
-                        | "complete"
-                        | "completed"
-                        | "error"
-                        | "turn.failed"
-                        | "assistant"
-                )
-            ) || (kind == Some("item.completed")
-                && obj
-                    .get("item")
-                    .and_then(|item| item.get("type"))
-                    .and_then(Value::as_str)
-                    == Some("agent_message"))
-            {
-                reply.clear();
-                reply.extend_from_slice(line);
-            }
-        }
-    };
-    drain_cli_pipe(reader, started, last_activity_ms, |bytes| {
-        out.extend_from_slice(&bytes[..bytes.len().min(hard_cap - out.len())]);
-        for part in bytes.split_inclusive(|&b| b == b'\n') {
-            let content = part.strip_suffix(b"\n").unwrap_or(part);
-            if content.len() > limit - line.len() {
-                overflowed = true;
-            } else if !overflowed {
-                line.extend_from_slice(content);
-            }
-            if part.ends_with(b"\n") {
-                finish_line(&line, overflowed);
-                line.clear();
-                overflowed = false;
-            }
-        }
-    });
-    finish_line(&line, overflowed);
-    if out.len() > limit && !reply.is_empty() {
-        reply
-    } else {
-        out
-    }
-}
-
-enum StdoutMsg {
-    Line(Vec<u8>),
-    Done(Vec<u8>),
-}
-
-fn extract_cli_stream_reply(raw_out: &str) -> Result<String, PromptError> {
-    let trimmed = raw_out.trim();
-    if trimmed.is_empty() {
-        return Err(PromptError::Backend(CLI_EMPTY_OUTPUT.into()));
-    }
-
-    let mut last_done_text: Option<String> = None;
-    let mut codex_agent_messages: Vec<String> = Vec::new();
-    let mut deltas: Vec<String> = Vec::new();
-    let mut has_token_deltas = false;
-    let mut last_error_text: Option<String> = None;
-
-    for line in trimmed.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(line) {
-            let kind = obj
-                .get("type")
-                .or_else(|| obj.get("event"))
-                .and_then(Value::as_str);
-            match kind {
-                Some("result" | "done" | "complete" | "completed") => {
-                    let is_err = obj
-                        .get("is_error")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
-                        || obj
-                            .get("subtype")
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| s.to_ascii_lowercase().contains("error"))
-                        || obj
-                            .get("result")
-                            .and_then(Value::as_object)
-                            .and_then(|r| r.get("status"))
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| {
-                                matches!(s.to_ascii_uppercase().as_str(), "FAILED" | "ERROR")
-                            });
-                    let text = extract_result_text_from_obj(&obj);
-                    if is_err {
-                        last_error_text = Some(if text.is_empty() { "cli_result_error".into() } else { text });
-                    } else if !text.is_empty() {
-                        last_done_text = Some(text);
-                    }
-                    continue;
-                }
-                Some("init") => {
-                    continue;
-                }
-                Some("step_update") => {
-                    let step_obj = obj
-                        .get("step_update")
-                        .and_then(Value::as_object)
-                        .unwrap_or(&obj);
-                    if step_obj.get("step_type").and_then(Value::as_str) == Some("agent_response")
-                        && step_obj.get("text_delta").and_then(Value::as_str).is_some()
-                    {
-                        has_token_deltas = true;
-                    }
-                }
-                Some("item.completed") => {
-                    if let Some(item) = obj.get("item").and_then(Value::as_object)
-                        && item.get("type").and_then(Value::as_str) == Some("agent_message")
-                        && let Some(text) = item
-                            .get("text")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                    {
-                        codex_agent_messages.push(text.to_owned());
-                        continue;
-                    }
-                }
-                Some("content_block_delta") => {
-                    has_token_deltas = true;
-                }
-                _ => {
-                    if let Some(status) = obj.get("status").and_then(Value::as_str) {
-                        let upper = status.to_ascii_uppercase();
-                        if matches!(upper.as_str(), "SUCCESS" | "OK") {
-                            let text = extract_result_text_from_obj(&obj);
-                            if !text.is_empty() {
-                                last_done_text = Some(text);
-                                continue;
-                            }
-                        } else if matches!(upper.as_str(), "FAILED" | "ERROR") {
-                            let text = extract_result_text_from_obj(&obj);
-                            last_error_text = Some(if text.is_empty() {
-                                format!("cli_status_{}", status.to_ascii_lowercase())
-                            } else {
-                                text
-                            });
-                            continue;
-                        }
-                    }
-                }
-            }
-        }
-
-        for ev in parse_cli_stream_line(line) {
-            if ev.kind == "delta" && !ev.detail.is_empty() {
-                deltas.push(ev.detail);
-            } else if ev.kind == "error" && !ev.detail.is_empty() {
-                last_error_text = Some(ev.detail);
-            }
-        }
-    }
-
-    if let Some(done) = last_done_text.filter(|s| !s.trim().is_empty()) {
-        return Ok(secrets::redact_string(done.trim()));
-    }
-    if !codex_agent_messages.is_empty() {
-        return Ok(secrets::redact_string(
-            codex_agent_messages.join("\n").trim(),
-        ));
-    }
-    if !deltas.is_empty() {
-        let joined = if has_token_deltas {
-            deltas.concat()
-        } else {
-            deltas.join("\n")
-        };
-        let redacted = secrets::redact_string(joined.trim());
-        if !redacted.is_empty() {
-            return Ok(redacted);
-        }
-    }
-    if let Some(err) = last_error_text {
-        let redacted = secrets::redact_string(&err);
-        // Keep a structured category at the parser boundary so Auto can still retry locally.
-        let tagged = if BackendFailure::classify(&redacted) == BackendFailure::Unknown {
-            format!("cli_error: {redacted}")
-        } else {
-            redacted
-        };
-        return Err(PromptError::Backend(tagged));
-    }
-    // Plain text is already collected as deltas. A lifecycle-only stream has no reply.
-    Err(PromptError::Backend(CLI_EMPTY_OUTPUT.into()))
-}
+mod cli_runner_io;
+pub use cli_runner_io::*;
 
 impl CliPromptRunner for StdCliPromptRunner {
     fn vision_provider_available(&self, provider: &str) -> bool {
@@ -3126,6 +1104,11 @@ impl CliPromptRunner for StdCliPromptRunner {
             program = provider_program;
             let scheduled_claude = self.scheduled && program == "claude";
             if scheduled_claude {
+                // Check once before selecting direct, Node, or Windows stdin shim arguments.
+                let policy = fw_core::managed_policy::read_managed_policy_file(&self.managed_policy_path)
+                    .map_err(|_| PromptError::Unavailable(crate::managed::UNAVAILABLE.into()))?;
+                schedule_runner::admission::check_scheduled_mode(program, policy.as_ref())
+                    .map_err(|code| PromptError::Unavailable(code.into()))?;
                 direct_args.splice(..0, SCHEDULED_CLAUDE_ARGS.map(str::to_owned));
             }
             let Some(target) = resolve_cli_target(program, path_var.as_deref()) else {
@@ -3479,847 +1462,10 @@ impl CliPromptRunner for StdCliPromptRunner {
     }
 }
 
-fn default_loopback_prompt_runner(timeout: Duration) -> NativeHarnessRunner {
-    let bounded_read = timeout.clamp(Duration::from_secs(1), LOOPBACK_PROMPT_READ_TIMEOUT);
-    let transport = LoopbackHttpTransport::new(LoopbackHttpConfig {
-        connect_timeout: LOOPBACK_PROMPT_CONNECT_TIMEOUT,
-        write_timeout: LOOPBACK_PROMPT_WRITE_TIMEOUT,
-        read_timeout: bounded_read,
-        max_response_bytes: MAX_RESPONSE_BYTES,
-    });
-    let total_timeout = LOOPBACK_PROMPT_CONNECT_TIMEOUT
-        .saturating_add(LOOPBACK_PROMPT_WRITE_TIMEOUT)
-        .saturating_add(bounded_read);
-    NativeHarnessRunner::new(Arc::new(transport), Arc::new(MapSecretProvider::new()))
-        .with_request_timeout(total_timeout)
-}
+mod harness_executor;
+pub use harness_executor::*;
 
-struct FsColabAvailabilityChecker {
-    fw_dir: PathBuf,
-    toggles_path: PathBuf,
-}
-
-impl FsColabAvailabilityChecker {
-    fn for_fw_dir(fw_dir: PathBuf) -> Self {
-        let personal_live_toggles = fw_dir.join("personal-live").join("toggles.json");
-        let toggles_path = if personal_live_toggles.exists() {
-            personal_live_toggles
-        } else {
-            fw_dir.join("toggles.json")
-        };
-        Self {
-            fw_dir,
-            toggles_path,
-        }
-    }
-}
-
-impl ColabAvailabilityChecker for FsColabAvailabilityChecker {
-    fn is_colab_available(&self) -> bool {
-        let ctrl = LocalColabController::new(
-            &self.fw_dir,
-            &self.toggles_path,
-            Arc::new(StdColabProcessRunner),
-        );
-        let Ok(status) = ctrl.status() else {
-            return false;
-        };
-        status.status == ColabRuntimeState::Running && check_cu_cap(&status).is_ok()
-    }
-}
-
-/// Concrete [`PromptExecutor`] forwarding validated prompts to an attached
-/// [`HarnessService`], falling back to [`CliPromptRunner`] for cloud CLI providers
-/// (`claude`, `codex`, `gemini`) when no API-key target is configured, and falling
-/// back to loopback-only (`127.0.0.1`) OpenAI-compatible servers (`qwen4`, `colab`,
-/// `bonsai`, `local`, `auto`). Fails closed when missing or disabled.
-#[derive(Clone)]
-pub struct HarnessPromptExecutor {
-    pub(crate) project_rules: Option<crate::project_rules::Source>,
-    harness: Option<Arc<HarnessService>>,
-    loopback_runner: Option<Arc<NativeHarnessRunner>>,
-    loopback_endpoints: Vec<LoopbackPromptEndpoint>,
-    cli_runner: Option<Arc<dyn CliPromptRunner>>,
-    fw_dir: Option<PathBuf>,
-    local_concurrency: Arc<LocalConcurrencyTracker>,
-    health_probe: Option<Arc<CachedLoopbackHealthProbe>>,
-    colab_checker: Option<Arc<dyn ColabAvailabilityChecker>>,
-}
-
-impl fmt::Debug for HarnessPromptExecutor {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("HarnessPromptExecutor")
-            .field("has_harness", &self.harness.is_some())
-            .field("has_loopback_runner", &self.loopback_runner.is_some())
-            .field("loopback_endpoints_count", &self.loopback_endpoints.len())
-            .field("has_cli_runner", &self.cli_runner.is_some())
-            .field("has_fw_dir", &self.fw_dir.is_some())
-            .finish()
-    }
-}
-
-impl HarnessPromptExecutor {
-    /// Wrap an optional [`HarnessService`]. `None` fails closed with [`PromptError::Unavailable`].
-    #[must_use]
-    pub fn new(harness: Option<Arc<HarnessService>>) -> Self {
-        match harness {
-            Some(service) => Self::from_service(service),
-            None => Self::unavailable(),
-        }
-    }
-
-    /// Construct an executor bound to a live [`HarnessService`] with default loopback
-    /// OpenAI-compatible fallback endpoints (`127.0.0.1:8096`, `8099`, `8098`, `8089`)
-    /// and default [`StdCliPromptRunner`] cloud CLI fallback.
-    #[must_use]
-    pub fn from_service(harness: Arc<HarnessService>) -> Self {
-        let timeout = harness.config().request_timeout;
-        let fw_dir = default_fw_dir();
-        let colab_checker = fw_dir
-            .clone()
-            .map(|dir| Arc::new(FsColabAvailabilityChecker::for_fw_dir(dir)) as Arc<dyn ColabAvailabilityChecker>);
-        Self {
-            harness: Some(harness),
-            loopback_runner: Some(Arc::new(default_loopback_prompt_runner(timeout))),
-            loopback_endpoints: default_loopback_prompt_endpoints(),
-            cli_runner: Some(Arc::new(StdCliPromptRunner::default())),
-            fw_dir,
-            project_rules: None,
-            local_concurrency: Arc::new(LocalConcurrencyTracker::default()),
-            health_probe: Some(Arc::new(CachedLoopbackHealthProbe::with_defaults(Arc::new(
-                TcpLoopbackHealthProbe,
-            )))),
-            colab_checker,
-        }
-    }
-
-    /// Construct an explicitly unconfigured executor that always fails closed.
-    #[must_use]
-    pub fn unavailable() -> Self {
-        Self {
-            harness: None,
-            loopback_runner: None,
-            loopback_endpoints: Vec::new(),
-            cli_runner: None,
-            fw_dir: None,
-            project_rules: None,
-            local_concurrency: Arc::new(LocalConcurrencyTracker::default()),
-            health_probe: None,
-            colab_checker: None,
-        }
-    }
-
-    /// Construct a standalone loopback-only executor with explicit endpoints and runner
-    /// (ideal for deterministic tests and direct loopback dispatch).
-    #[must_use]
-    pub fn loopback_only(
-        endpoints: Vec<LoopbackPromptEndpoint>,
-        runner: Arc<NativeHarnessRunner>,
-    ) -> Self {
-        Self {
-            harness: None,
-            loopback_runner: Some(runner),
-            loopback_endpoints: endpoints,
-            cli_runner: None,
-            fw_dir: None,
-            project_rules: None,
-            local_concurrency: Arc::new(LocalConcurrencyTracker::default()),
-            health_probe: None,
-            colab_checker: None,
-        }
-    }
-
-    /// Override the loopback fallback endpoints (primarily for deterministic tests).
-    #[must_use]
-    pub fn with_loopback_endpoints(mut self, endpoints: Vec<LoopbackPromptEndpoint>) -> Self {
-        self.loopback_endpoints = endpoints;
-        if self.loopback_runner.is_none() {
-            self.loopback_runner = Some(Arc::new(default_loopback_prompt_runner(
-                LOOPBACK_PROMPT_READ_TIMEOUT,
-            )));
-        }
-        self
-    }
-
-    /// Override the [`NativeHarnessRunner`] used for loopback fallback calls.
-    #[must_use]
-    pub fn with_loopback_runner(mut self, runner: Arc<NativeHarnessRunner>) -> Self {
-        self.loopback_runner = Some(runner);
-        self
-    }
-
-    /// Override the [`CliPromptRunner`] used when a cloud CLI provider has no API target.
-    #[must_use]
-    pub fn with_cli_runner(mut self, runner: Arc<dyn CliPromptRunner>) -> Self {
-        self.cli_runner = Some(runner);
-        self
-    }
-
-    /// Override the `.fleet-watch` directory used to locate Colab warm-server Bearer keys.
-    #[must_use]
-    pub fn with_fw_dir(mut self, fw_dir: impl Into<PathBuf>) -> Self {
-        let dir = fw_dir.into();
-        self.colab_checker = Some(Arc::new(FsColabAvailabilityChecker::for_fw_dir(dir.clone())));
-        self.fw_dir = Some(dir);
-        self
-    }
-
-    /// Override the cached loopback health probe used by `"auto"` routing.
-    #[must_use]
-    pub fn with_health_probe(mut self, probe: Arc<CachedLoopbackHealthProbe>) -> Self {
-        self.health_probe = Some(probe);
-        self
-    }
-
-    /// Override the Colab availability checker used by `"auto"` routing.
-    #[must_use]
-    pub fn with_colab_checker(mut self, checker: Arc<dyn ColabAvailabilityChecker>) -> Self {
-        self.colab_checker = Some(checker);
-        self
-    }
-
-    /// Override the per-server local concurrency tracker.
-    #[must_use]
-    pub fn with_local_concurrency(mut self, tracker: Arc<LocalConcurrencyTracker>) -> Self {
-        self.local_concurrency = tracker;
-        self
-    }
-
-    fn loopback_candidates(
-        &self,
-        provider: &str,
-        model: Option<&str>,
-    ) -> Vec<&LoopbackPromptEndpoint> {
-        let model_is_qwen = model
-            .map(str::trim)
-            .is_some_and(|m| m.to_ascii_lowercase().starts_with("qwen"));
-        match provider {
-            "auto" => {
-                let mut ordered: Vec<&LoopbackPromptEndpoint> = self
-                    .loopback_endpoints
-                    .iter()
-                    .filter(|ep| is_local_provider(&ep.provider))
-                    .collect();
-                ordered.extend(
-                    self.loopback_endpoints
-                        .iter()
-                        .filter(|ep| !is_local_provider(&ep.provider)),
-                );
-                ordered
-            }
-            "local" => self
-                .loopback_endpoints
-                .iter()
-                .filter(|ep| matches!(ep.provider.as_str(), "local" | "qwen4" | "bonsai"))
-                .collect(),
-            "bonsai" if model_is_qwen => {
-                let mut ordered: Vec<&LoopbackPromptEndpoint> = self
-                    .loopback_endpoints
-                    .iter()
-                    .filter(|ep| ep.provider == "qwen4")
-                    .collect();
-                ordered.extend(
-                    self.loopback_endpoints
-                        .iter()
-                        .filter(|ep| ep.provider == "bonsai"),
-                );
-                ordered
-            }
-            "qwen4" | "colab" | "bonsai" => self
-                .loopback_endpoints
-                .iter()
-                .filter(|ep| ep.provider == provider)
-                .collect(),
-            _ => Vec::new(),
-        }
-    }
-
-    fn ordered_loopback_candidates(
-        &self,
-        provider: &str,
-        model: Option<&str>,
-        auto_policy: Option<&AutoRoutePolicy>,
-    ) -> Vec<&LoopbackPromptEndpoint> {
-        if provider == "auto"
-            && let Some(policy) = auto_policy
-        {
-            let mut ordered = Vec::new();
-            if policy.allows_tier(AutoRouteTier::Local) {
-                ordered.extend(policy.order_tier_candidates(
-                    self.loopback_endpoints
-                        .iter()
-                        .filter(|ep| is_local_provider(&ep.provider)),
-                    |ep| ep.provider.as_str(),
-                    |ep| ep.model.as_str(),
-                    model,
-                ));
-            }
-            if policy.allows_tier(AutoRouteTier::Colab) {
-                ordered.extend(policy.order_tier_candidates(
-                    self.loopback_endpoints
-                        .iter()
-                        .filter(|ep| ep.provider == "colab"),
-                    |ep| ep.provider.as_str(),
-                    |ep| ep.model.as_str(),
-                    model,
-                ));
-            }
-            return ordered;
-        }
-        self.loopback_candidates(provider, model)
-    }
-
-    /// Apply Auto policy before pinning a single healthy text endpoint.
-    pub(crate) fn preferred_text_delegate(
-        &self,
-        policy: &AutoRoutePolicy,
-        eligible: impl Fn(&str) -> bool,
-    ) -> Option<(&'static str, Self, String)> {
-        self.ordered_loopback_candidates("auto", None, Some(policy))
-            .into_iter()
-            .filter(|ep| eligible(&ep.provider))
-            .find_map(|ep| {
-                let provider = match ep.provider.as_str() {
-                    "qwen4" if self.local_concurrency.is_available_with_limit(
-                        &ep.base_url, policy.max_concurrent_local_requests,
-                    ) => "qwen4",
-                    "colab" if self.local_concurrency.is_colab_available() => "colab",
-                    _ => return None,
-                };
-                let (executor, model) = self.pin_delegate_endpoint(ep)?;
-                Some((provider, executor, model))
-            })
-    }
-
-    pub(crate) fn delegate_endpoint(&self, provider: &str) -> Option<(Self, String)> {
-        self.loopback_endpoints.iter()
-            .filter(|ep| ep.provider == provider)
-            .find_map(|ep| self.pin_delegate_endpoint(ep))
-    }
-
-    fn pin_delegate_endpoint(&self, endpoint: &LoopbackPromptEndpoint) -> Option<(Self, String)> {
-        self.loopback_runner.as_ref()?;
-        if endpoint.provider == COLAB_PROVIDER
-            && self.colab_checker.as_ref().is_some_and(|checker| !checker.is_colab_available())
-        {
-            return None;
-        }
-        if !is_strict_ipv4_loopback_http_url(&endpoint.base_url)
-            || !self.health_probe.as_ref()?.is_healthy(&endpoint.base_url)
-        {
-            return None;
-        }
-        Some((self.clone().with_loopback_endpoints(vec![endpoint.clone()]), endpoint.model.clone()))
-    }
-
-    pub(crate) fn reserve_pinned_local(&self, limit: usize) -> Option<LocalConcurrencyPermit> {
-        let [endpoint] = self.loopback_endpoints.as_slice() else { return None };
-        self.local_concurrency.reserve_local_delegate(&endpoint.base_url, limit)
-    }
-
-    pub(crate) fn execute_via_loopback_with_policy(
-        &self,
-        request: &ResolvedPromptRequest,
-        auto_policy: Option<&AutoRoutePolicy>,
-        mut reserved: Option<LocalConcurrencyPermit>,
-    ) -> Result<PromptExecutionOutput, PromptError> {
-        let Some(runner) = self.loopback_runner.as_ref() else {
-            return Err(PromptError::Unavailable(format!(
-                "no harness target configured for provider {}",
-                request.provider
-            )));
-        };
-        let candidates = self.ordered_loopback_candidates(
-            &request.provider,
-            request.model.as_deref(),
-            auto_policy,
-        );
-        if candidates.is_empty() {
-            return Err(PromptError::Unavailable(format!(
-                "no harness target configured for provider {}",
-                request.provider
-            )));
-        }
-
-        let local_limit = auto_policy.map_or(self.local_concurrency.max_concurrent(), |p| {
-            p.max_concurrent_local_requests
-        });
-        let mut last_err: Option<PromptError> = None;
-        let mut busy_err: Option<PromptError> = None;
-        for endpoint in candidates {
-            if !is_strict_ipv4_loopback_http_url(&endpoint.base_url) {
-                last_err = Some(PromptError::Unavailable(
-                    "loopback endpoint must use http://127.0.0.1:<port>".into(),
-                ));
-                continue;
-            }
-            if request.provider == "auto" {
-                if is_local_provider(&endpoint.provider)
-                    && !self
-                        .local_concurrency
-                        .is_available_with_limit(&endpoint.base_url, local_limit)
-                {
-                    busy_err = Some(PromptError::Busy(LOCAL_PROVIDER_BUSY_MESSAGE.to_owned()));
-                    continue;
-                }
-                if endpoint.provider == COLAB_PROVIDER
-                    && !self.local_concurrency.is_colab_available()
-                {
-                    busy_err = Some(PromptError::Busy(COLAB_PROVIDER_BUSY_MESSAGE.to_owned()));
-                    continue;
-                }
-                if endpoint.provider == COLAB_PROVIDER
-                    && let Some(checker) = self.colab_checker.as_ref()
-                    && !checker.is_colab_available()
-                {
-                    if last_err.is_none() {
-                        last_err = Some(PromptError::Unavailable("colab_unavailable_or_capped".into()));
-                    }
-                    continue;
-                }
-                if let Some(probe) = self.health_probe.as_ref()
-                    && !probe.is_healthy(&endpoint.base_url)
-                {
-                    if last_err.is_none() {
-                        last_err = Some(PromptError::Unavailable("loopback_probe_unhealthy".into()));
-                    }
-                    continue;
-                }
-            }
-            let _slot_permit: Option<LocalConcurrencyPermit> =
-                if is_local_provider(&endpoint.provider) {
-                    match reserved.take().or_else(|| self.local_concurrency
-                        .try_acquire_with_limit(&endpoint.base_url, local_limit))
-                    {
-                        Some(permit) => Some(permit),
-                        None => {
-                            busy_err = Some(PromptError::Busy(LOCAL_PROVIDER_BUSY_MESSAGE.to_owned()));
-                            continue;
-                        }
-                    }
-                } else if endpoint.provider == COLAB_PROVIDER {
-                    match self.local_concurrency.try_acquire_colab() {
-                        Some(permit) => Some(permit),
-                        None => {
-                            busy_err = Some(PromptError::Busy(COLAB_PROVIDER_BUSY_MESSAGE.to_owned()));
-                            continue;
-                        }
-                    }
-                } else {
-                    None
-                };
-            let model = request
-                .model
-                .clone()
-                .unwrap_or_else(|| endpoint.model.clone());
-            if is_forbidden_model(&model) {
-                return Err(PromptError::ForbiddenModel("forbidden model".into()));
-            }
-            let target = if endpoint.provider == "bonsai" {
-                NativeProviderTarget::BonsaiLocal {
-                    base_url: endpoint.base_url.clone(),
-                    model: model.clone(),
-                }
-            } else {
-                NativeProviderTarget::Qwen4AbliteratedLocal {
-                    base_url: endpoint.base_url.clone(),
-                    model: model.clone(),
-                }
-            };
-            let mut messages = request.history.clone();
-            messages.push(ChatMessage::user(request.prompt.clone()));
-            let mut chat_req = NativeChatRequest::new(target, messages);
-            if endpoint.provider == "qwen4" {
-                let wants_deep_thinking = request.effort.as_deref().is_some_and(|e| {
-                    matches!(e.trim().to_ascii_lowercase().as_str(), "high" | "xhigh" | "max")
-                });
-                if !wants_deep_thinking {
-                    chat_req = chat_req.with_enable_thinking(false);
-                }
-            }
-            if let (Some(tiers), Some(fw_dir)) =
-                (colab_tiers_for_endpoint(endpoint), self.fw_dir.as_deref())
-            {
-                match read_colab_warm_bearer_key(fw_dir, tiers) {
-                    Ok(Some(token)) => {
-                        chat_req = chat_req.with_bearer_token(token);
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        last_err = Some(err);
-                        continue;
-                    }
-                }
-            }
-            let started = Instant::now();
-            match runner.complete(&chat_req) {
-                Ok(resp) => {
-                    if is_forbidden_model(&resp.model) {
-                        return Err(PromptError::ForbiddenModel("forbidden model".into()));
-                    }
-                    let latency_ms =
-                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    return Ok(PromptExecutionOutput {
-                        reply: secrets::redact_string(&resp.content),
-                        provider: endpoint.provider.clone(),
-                        model: resp.model,
-                        latency_ms: Some(latency_ms),
-                    });
-                }
-                Err(NativeHarnessError::ForbiddenModel(msg)) => {
-                    return Err(PromptError::ForbiddenModel(msg));
-                }
-                Err(NativeHarnessError::InvalidConfig(msg)) => {
-                    return Err(PromptError::InvalidInput(msg));
-                }
-                Err(NativeHarnessError::TransportIo(msg)) => {
-                    let lower = msg.to_ascii_lowercase();
-                    if lower.contains("deadline") || lower.contains("timed out") {
-                        last_err = Some(PromptError::Timeout("loopback_timeout".into()));
-                    } else {
-                        last_err = Some(PromptError::Unavailable("loopback_unreachable".into()));
-                    }
-                }
-                Err(NativeHarnessError::HttpStatus { status, .. }) => {
-                    last_err = Some(match status {
-                        400 | 413 => PromptError::InvalidInput("loopback_invalid_request".into()),
-                        403 => PromptError::ForbiddenModel("loopback_forbidden".into()),
-                        429 | 503 => PromptError::Unavailable("loopback_unavailable".into()),
-                        504 => PromptError::Timeout("loopback_timeout".into()),
-                        _ => PromptError::Backend("loopback_backend_error".into()),
-                    });
-                }
-                Err(_) => {
-                    last_err = Some(PromptError::Backend("loopback_backend_error".into()));
-                }
-            }
-        }
-
-        if let Some(err) = busy_err {
-            return Err(err);
-        }
-        Err(last_err.unwrap_or_else(|| {
-            PromptError::Unavailable("no loopback inference server reachable".into())
-        }))
-    }
-}
-
-impl PromptExecutor for HarnessPromptExecutor {
-    fn append_project_rules(&self, project: Option<&str>, prompt: &mut String) {
-        if let Some(source) = &self.project_rules {
-            source.append(project, None, prompt);
-        }
-    }
-
-    fn supports_local_auto_fallback(&self) -> bool {
-        if let Some(service) = self.harness.as_ref()
-            && !service.config().enabled
-        {
-            return false;
-        }
-        self.loopback_runner.is_some() && !self.loopback_endpoints.is_empty()
-    }
-
-    fn vision_provider_available(&self, provider: &str) -> bool {
-        self.harness.as_ref().is_none_or(|service| service.config().enabled)
-            && self.cli_runner.as_ref().is_some_and(|runner| runner.vision_provider_available(provider))
-    }
-
-    fn provider_slot_snapshot(&self) -> Option<ProviderSlotSnapshot> {
-        Some(self.local_concurrency.snapshot())
-    }
-
-    fn execute(&self, request: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
-        self.execute_with_trace(request, None)
-    }
-
-    fn execute_with_trace(
-        &self,
-        request: &ResolvedPromptRequest,
-        trace_store: Option<&PromptTraceStore>,
-    ) -> Result<PromptExecutionOutput, PromptError> {
-        self.execute_with_trace_and_policy(request, trace_store, None)
-    }
-
-    fn execute_auto_with_context(
-        &self,
-        request: &ResolvedPromptRequest,
-        trace_store: Option<&PromptTraceStore>,
-        auto_policy: &AutoRoutePolicy,
-    ) -> Result<PromptExecutionOutput, PromptError> {
-        self.execute_with_trace_and_policy(request, trace_store, Some(auto_policy))
-    }
-}
-
-impl HarnessPromptExecutor {
-    fn execute_with_trace_and_policy(
-        &self,
-        request: &ResolvedPromptRequest,
-        trace_store: Option<&PromptTraceStore>,
-        auto_policy: Option<&AutoRoutePolicy>,
-    ) -> Result<PromptExecutionOutput, PromptError> {
-        if request.prompt.trim().is_empty() {
-            return Err(PromptError::InvalidInput("empty prompt".into()));
-        }
-        if let Some(ref model) = request.model
-            && is_forbidden_model(model)
-        {
-            return Err(PromptError::ForbiddenModel("forbidden model".into()));
-        }
-
-        if request.prompt.len() > MAX_PROMPT_BODY_BYTES {
-            return Err(PromptError::InvalidInput("prompt_too_large".into()));
-        }
-
-        // An explicit API profile must never fall through to an OAuth or
-        // similarly named native-harness target, even if no key is available.
-        if fw_core::providers::codex_api_id(&request.provider).is_some() {
-            let runner = self.cli_runner.as_ref()
-                .filter(|_| self.harness.as_ref().is_none_or(|s| s.config().enabled))
-                .ok_or_else(|| PromptError::Unavailable("codex_api_unavailable".into()))?;
-            return runner.run_prompt_with_trace(request, trace_store);
-        }
-
-        if request.attachments.iter().any(is_image_attachment) {
-            let runner = self.cli_runner.as_ref().filter(|_| {
-                is_vision_provider(&request.provider)
-                    && self.harness.as_ref().is_none_or(|service| service.config().enabled)
-            }).ok_or_else(vision_unavailable)?;
-            return runner.run_prompt_with_trace(request, trace_store).map_err(|err| match err {
-                PromptError::Unavailable(_) => vision_unavailable(),
-                other => other,
-            });
-        }
-
-        let trace_prompt_id = request
-            .prompt_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|id| is_valid_thread_output_id(id));
-        let started = Instant::now();
-
-        if let Some(service) = self.harness.as_ref() {
-            let config = service.config();
-            if !config.enabled {
-                return Err(PromptError::Unavailable(
-                    "native harness is disabled".into(),
-                ));
-            }
-            let prefer_qwen_loopback = request.provider == "bonsai"
-                && request
-                    .model
-                    .as_deref()
-                    .map(str::trim)
-                    .is_some_and(|m| m.to_ascii_lowercase().starts_with("qwen"));
-            // Named loopback targets do not accept the effort selected by a task rule.
-            if !prefer_qwen_loopback
-                && !auto_policy.is_some_and(|policy| policy.task_routing_applied)
-                && let Some(target) = config.targets.get(&request.provider)
-            {
-                let Some(model) = request
-                    .model
-                    .clone()
-                    .or_else(|| target.canonical_model().map(str::to_owned))
-                else {
-                    return Err(PromptError::InvalidInput(
-                        "model is required for configured harness target".into(),
-                    ));
-                };
-                if is_forbidden_model(&model) {
-                    return Err(PromptError::ForbiddenModel("forbidden model".into()));
-                }
-
-                let _slot_permit: Option<LocalConcurrencyPermit> =
-                    if is_local_provider(&request.provider) {
-                        let limit = auto_policy.map_or(
-                            self.local_concurrency.max_concurrent(),
-                            |p| p.max_concurrent_local_requests,
-                        );
-                        match self
-                            .local_concurrency
-                            .try_acquire_with_limit(&target.base_url, limit)
-                        {
-                            Some(permit) => Some(permit),
-                            None => {
-                                if let (Some(pid), Some(store)) = (trace_prompt_id, trace_store) {
-                                    store.push_event(
-                                        pid,
-                                        PromptTraceEvent::new(
-                                            "error",
-                                            "Error",
-                                            PROVIDER_BUSY_ERROR_CODE,
-                                            "error",
-                                            elapsed_millis_u64(started),
-                                        ),
-                                    );
-                                }
-                                return Err(PromptError::Busy(
-                                    LOCAL_PROVIDER_BUSY_MESSAGE.to_owned(),
-                                ));
-                            }
-                        }
-                    } else if request.provider == COLAB_PROVIDER {
-                        match self.local_concurrency.try_acquire_colab() {
-                            Some(permit) => Some(permit),
-                            None => {
-                                if let (Some(pid), Some(store)) = (trace_prompt_id, trace_store) {
-                                    store.push_event(
-                                        pid,
-                                        PromptTraceEvent::new(
-                                            "error",
-                                            "Error",
-                                            PROVIDER_BUSY_ERROR_CODE,
-                                            "error",
-                                            elapsed_millis_u64(started),
-                                        ),
-                                    );
-                                }
-                                return Err(PromptError::Busy(
-                                    COLAB_PROVIDER_BUSY_MESSAGE.to_owned(),
-                                ));
-                            }
-                        }
-                    } else {
-                        None
-                    };
-
-                let payload = serde_json::to_vec(&json!({
-                    "target": request.provider,
-                    "model": model,
-                    "prompt": request.prompt,
-                }))
-                .map_err(|e| PromptError::InvalidInput(e.to_string()))?;
-
-                if let (Some(pid), Some(store)) = (trace_prompt_id, trace_store) {
-                    store.push_event(
-                        pid,
-                        PromptTraceEvent::new(
-                            "status",
-                            &format!("Dispatching to {}", request.provider),
-                            &model,
-                            "running",
-                            0,
-                        ),
-                    );
-                }
-
-                let resp = service.handle_with_history(&payload, &request.history);
-                let parsed: Value = serde_json::from_slice(&resp.body)
-                    .map_err(|e| PromptError::Backend(format!("invalid harness response: {e}")))?;
-
-                if resp.status == 200 {
-                    let reply = parsed
-                        .get("content")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| {
-                            PromptError::Backend("missing content in harness response".into())
-                        })?
-                        .to_owned();
-                    let served_model = parsed
-                        .get("model")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&model)
-                        .to_owned();
-                    let latency_ms = parsed.get("elapsed_ms").and_then(Value::as_u64);
-                    if let (Some(pid), Some(store)) = (trace_prompt_id, trace_store) {
-                        store.push_event(
-                            pid,
-                            PromptTraceEvent::new(
-                                "done",
-                                "Done",
-                                &reply,
-                                "ok",
-                                latency_ms.unwrap_or_else(|| elapsed_millis_u64(started)),
-                            ),
-                        );
-                    }
-                    return Ok(PromptExecutionOutput {
-                        reply,
-                        provider: request.provider.clone(),
-                        model: served_model,
-                        latency_ms,
-                    });
-                }
-
-                let code = parsed
-                    .get("error")
-                    .and_then(|e| e.get("code"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("harness_error");
-                if let (Some(pid), Some(store)) = (trace_prompt_id, trace_store) {
-                    store.push_event(
-                        pid,
-                        PromptTraceEvent::new(
-                            "error",
-                            "Error",
-                            code,
-                            "error",
-                            elapsed_millis_u64(started),
-                        ),
-                    );
-                }
-                return match resp.status {
-                    400 | 413 => Err(PromptError::InvalidInput(code.to_owned())),
-                    403 => Err(PromptError::ForbiddenModel(code.to_owned())),
-                    429 | 503 => Err(PromptError::Unavailable(code.to_owned())),
-                    504 => Err(PromptError::Timeout(code.to_owned())),
-                    _ => Err(PromptError::Backend(code.to_owned())),
-                };
-            }
-        } else if self.loopback_runner.is_none() && self.cli_runner.is_none() {
-            return Err(PromptError::Unavailable(
-                "harness service unavailable".into(),
-            ));
-        }
-
-        if matches!(
-            request.provider.as_str(),
-            "claude" | "codex" | "gemini" | "antigravity" | "agy"
-        ) && let Some(cli_runner) = self.cli_runner.as_ref()
-        {
-            return cli_runner.run_prompt_with_trace(request, trace_store);
-        }
-
-        if let (Some(pid), Some(store)) = (trace_prompt_id, trace_store) {
-            store.push_event(
-                pid,
-                PromptTraceEvent::new(
-                    "status",
-                    &format!("Dispatching to {}", request.provider),
-                    "",
-                    "running",
-                    0,
-                ),
-            );
-        }
-        let result = self.execute_via_loopback_with_policy(request, auto_policy, None);
-        if let (Some(pid), Some(store)) = (trace_prompt_id, trace_store) {
-            match &result {
-                Ok(out) => store.push_event(
-                    pid,
-                    PromptTraceEvent::new(
-                        "done",
-                        "Done",
-                        &out.reply,
-                        "ok",
-                        out.latency_ms.unwrap_or_else(|| elapsed_millis_u64(started)),
-                    ),
-                ),
-                Err(err) => store.push_event(
-                    pid,
-                    PromptTraceEvent::new(
-                        "error",
-                        "Error",
-                        &err.to_string(),
-                        "error",
-                        elapsed_millis_u64(started),
-                    ),
-                ),
-            }
-        }
-        result
-    }
-}
+mod harness_executor_run;
 
 /// One redacted message entry returned by `GET /api/thread-output`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -4446,18 +1592,21 @@ pub struct WebHostConfig {
     pub prompt_steer_queue: Arc<PromptSteerQueue>,
     active_thread_prompts: Arc<Mutex<BTreeMap<String, ThreadPromptState>>>,
     scheduled_turn: bool,
+    pub(crate) schedule_orchestrator: bool,
     pub(crate) scheduled_compute: Option<Arc<crate::http::schedule_dispatch::ScheduledConsole>>,
     held_prompts: Option<Arc<Mutex<BTreeMap<String, HeldPrompt>>>>,
     prompt_threads: Option<Arc<Mutex<ThreadStore>>>,
     prompt_wake_inbox: Arc<WakeInbox>,
     pub dynamic_rag: Option<Arc<DynamicRagStage>>,
+    pub(crate) frozen_context: Option<Arc<crate::frozen_context::Store>>,
     pub(crate) t3_quota: crate::t3_quota::T3QuotaConfig,
     pub(crate) task_routing_toggles: Option<ToggleStore>,
+    pub(crate) cache_monitor: Arc<crate::cache_advice::Monitor>,
     pub(crate) local_llm: Arc<crate::local_llm::LocalLlm>,
     index_cache: Arc<Mutex<WebUiIndexCacheState>>,
     /// Managed policy file read for the `limits.max_runtime_mode` ceiling on Claude permission
     /// modes; injectable for tests.
-    managed_policy_path: PathBuf,
+    pub(crate) managed_policy_path: PathBuf,
 }
 
 const PROMPT_RUNNING: u8 = 0;
@@ -4702,13 +1851,16 @@ impl WebHostConfig {
             prompt_steer_queue: Arc::new(PromptSteerQueue::new()),
             active_thread_prompts: Arc::default(),
             scheduled_turn: false,
+            schedule_orchestrator: false,
             scheduled_compute: None,
             held_prompts: None,
             prompt_threads: None,
             prompt_wake_inbox: Arc::new(WakeInbox::new()),
             dynamic_rag: None,
+            frozen_context: None,
             t3_quota: Default::default(),
             task_routing_toggles: None,
+            cache_monitor: Arc::default(),
             local_llm: Arc::default(),
             index_cache: Arc::new(Mutex::new(WebUiIndexCacheState::default())),
             managed_policy_path: managed_policy_path(PolicyPlatform::current()),
@@ -4959,873 +2111,20 @@ fn is_cli_quota_exhausted_message(lower: &str) -> bool {
         || lower.contains("hit your limit")
 }
 
-/// [`crate::schedules::ScheduleDispatcher`] backed by a [`PromptExecutor`] (such as
-/// [`HarnessPromptExecutor`]). Routes due schedules through the configured provider,
-/// defaulting to `"auto"` when no provider is pinned. Direct auto runs require a tool-capable
-/// CLI unless the compute phase declares text-only work. Explicit pins are honored.
-enum SchedulePromptExecutor {
-    Custom(Arc<dyn PromptExecutor>),
-    Harness(HarnessPromptExecutor),
-}
-
-impl SchedulePromptExecutor {
-    fn execute(&self, request: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
-        match self {
-            Self::Custom(executor) => executor.execute(request),
-            Self::Harness(executor) => executor.execute(request),
-        }
-    }
-}
-
-/// Supplies the live `(status, providers)` JSON used to pick the quota-aware tool-capable
-/// CLI provider for a scheduled `"auto"` run.
-pub type ScheduleCloudSnapshot = dyn Fn() -> Option<(Value, Value)> + Send + Sync;
-
-pub struct PromptExecutorScheduleDispatcher {
-    pub(crate) routes: crate::http::schedule_dispatch::Routes,
-    executor: SchedulePromptExecutor,
-    cli_timeout: Option<Duration>,
-    toggles: Option<crate::toggles::ToggleStore>,
-    cloud_snapshot: Option<Arc<ScheduleCloudSnapshot>>,
-    now_fn: fn() -> DateTime<Utc>,
-    memory_fn: fn() -> Option<crate::host::MemorySnapshot>,
-}
-
-/// Agent CLIs that can run shell, filesystem, git and `gh` tools. Unclassified schedules are
-/// autonomous loops that need those tools, so they route only to these providers and never to
-/// a toolless loopback chat endpoint (`qwen4`, `local`, `bonsai`, `colab`), which would reply
-/// with invented command output instead of doing the work.
-const SCHEDULE_TOOL_CAPABLE_PROVIDERS: [ProviderKind; 3] = [
-    ProviderKind::Claude,
-    ProviderKind::Codex,
-    ProviderKind::Antigravity,
-];
-
-/// Error recorded when a scheduled `"auto"` run finds no eligible tool-capable CLI (all held,
-/// over pace, disabled, not installed, or no live status snapshot).
-pub(crate) const NO_TOOL_CAPABLE_PROVIDER: &str = "no_tool_capable_provider";
-
-impl PromptExecutorScheduleDispatcher {
-    #[must_use]
-    pub fn new(executor: Arc<dyn PromptExecutor>) -> Self {
-        Self {
-            executor: SchedulePromptExecutor::Custom(executor),
-            cli_timeout: None,
-            toggles: None,
-            routes: Default::default(),
-            cloud_snapshot: None,
-            now_fn: Utc::now,
-            memory_fn: crate::host::sample_memory,
-        }
-    }
-
-    /// Attach a [`crate::toggles::ToggleStore`] so due schedules without an explicit
-    /// provider/model fall back to persisted `default_schedule_provider` and
-    /// `default_schedule_model` settings before `"auto"`.
-    #[must_use]
-    pub fn with_toggle_store(mut self, toggles: crate::toggles::ToggleStore) -> Self {
-        self.toggles = Some(toggles);
-        self
-    }
-
-    #[cfg(test)]
-    fn with_now_fn(mut self, now_fn: fn() -> DateTime<Utc>) -> Self {
-        self.now_fn = now_fn;
-        self
-    }
-
-    /// Attach a live status/providers source so scheduled `"auto"` runs pick a quota-aware
-    /// tool-capable CLI provider. Without it, `"auto"` runs fail with
-    /// [`NO_TOOL_CAPABLE_PROVIDER`].
-    #[must_use]
-    pub fn with_cloud_fallback_snapshot(mut self, snapshot: Arc<ScheduleCloudSnapshot>) -> Self {
-        self.cloud_snapshot = Some(snapshot);
-        self
-    }
-
-    /// Share a [`LocalConcurrencyTracker`] with the daemon's prompt executor so
-    /// scheduled autopilot runs on local/Colab share the exact same 1-task work
-    /// slot and `/v1/status` `provider_slots` counter as `/api/prompt` and `/api/adhoc`.
-    #[must_use]
-    pub fn with_local_concurrency(mut self, tracker: Arc<LocalConcurrencyTracker>) -> Self {
-        if let SchedulePromptExecutor::Harness(exec) = self.executor {
-            self.executor = SchedulePromptExecutor::Harness(exec.with_local_concurrency(tracker));
-        }
-        self
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    fn with_loopback_endpoints(mut self, endpoints: Vec<LoopbackPromptEndpoint>) -> Self {
-        if let SchedulePromptExecutor::Harness(exec) = self.executor {
-            self.executor = SchedulePromptExecutor::Harness(exec.with_loopback_endpoints(endpoints));
-        }
-        self
-    }
-
-    /// Construct a schedule dispatcher backed by [`HarnessPromptExecutor`] with
-    /// [`StdCliPromptRunner::for_scheduled`] so multi-step scheduled autopilot turns use
-    /// [`SCHEDULED_CLI_PROMPT_TIMEOUT`] (bounded by [`CLI_PROMPT_TIMEOUT_ENV`] when set).
-    #[must_use]
-    pub fn for_harness(harness: Arc<HarnessService>, fw_dir: impl Into<PathBuf>) -> Self {
-        let runner = StdCliPromptRunner::for_scheduled();
-        let cli_timeout = runner.timeout();
-        let executor = HarnessPromptExecutor::from_service(harness)
-            .with_fw_dir(fw_dir)
-            .with_cli_runner(Arc::new(runner));
-        Self {
-            executor: SchedulePromptExecutor::Harness(executor),
-            cli_timeout: Some(cli_timeout),
-            toggles: None,
-            routes: Default::default(),
-            cloud_snapshot: None,
-            now_fn: Utc::now,
-            memory_fn: crate::host::sample_memory,
-        }
-    }
-
-    /// Return the scheduled CLI runner timeout when constructed via [`Self::for_harness`].
-    #[must_use]
-    pub fn cli_timeout(&self) -> Option<Duration> {
-        self.cli_timeout
-    }
-}
-
-impl PromptExecutorScheduleDispatcher {
-    /// Run a scheduled `"auto"` request on the quota-aware tool-capable CLI chosen from the
-    /// live snapshot. Toolless loopback providers are never selected; when no tool-capable
-    /// CLI is eligible the run fails with [`NO_TOOL_CAPABLE_PROVIDER`].
-    fn execute_auto_on_tool_capable_cli(
-        &self,
-        req: &ResolvedPromptRequest,
-        is_orchestrator: bool,
-    ) -> Result<PromptExecutionOutput, PromptError> {
-        let no_provider = || PromptError::Unavailable(NO_TOOL_CAPABLE_PROVIDER.to_owned());
-        let (status, mut providers) = self
-            .cloud_snapshot
-            .as_ref()
-            .and_then(|f| f())
-            .ok_or_else(no_provider)?;
-        for kind in [
-            ProviderKind::Claude,
-            ProviderKind::Codex,
-            ProviderKind::Antigravity,
-            ProviderKind::Bonsai,
-        ] {
-            if !SCHEDULE_TOOL_CAPABLE_PROVIDERS.contains(&kind) {
-                disable_provider_in_map(&mut providers, kind.as_str());
-            }
-        }
-        let mut last = None;
-        // Each pass picks the best quota-eligible tool-capable CLI; one whose binary is not
-        // installed is excluded and the next eligible CLI is tried.
-        for _ in 0..SCHEDULE_TOOL_CAPABLE_PROVIDERS.len() {
-            let now = (self.now_fn)();
-            let selection =
-                select_auto_provider_for_policy(&status, &providers, RiskLevel::Medium, None, now)
-                    .ok()
-                    .or_else(|| {
-                        if !is_orchestrator {
-                            return None;
-                        }
-                        // Reuse the normal evaluator's reasons so critical RAM,
-                        // disabled providers, and invalid telemetry still apply.
-                        let request = DispatchEvalRequest {
-                            task_kind: TaskKind::Implementation,
-                            risk_level: RiskLevel::Medium,
-                            scope_size: Some(ScopeSize::Medium),
-                            author_provider: None,
-                            touched_paths: None,
-                        };
-                        evaluate_at(&request, &status, &providers, None, now)
-                            .considered_providers
-                            .into_iter()
-                            .find(|candidate| {
-                                matches!(
-                                    candidate.reason.as_str(),
-                                    "provider_pacing_hold" | "hard_cap" | "session_review_reserve"
-                                )
-                            })
-                            .and_then(|candidate| {
-                                let model =
-                                    candidate.model.filter(|model| !is_forbidden_model(model))?;
-                                Some((candidate.provider.as_str().to_owned(), Some(model)))
-                            })
-                    });
-            let Some((provider, model)) = selection else {
-                break;
-            };
-            if !SCHEDULE_TOOL_CAPABLE_PROVIDERS
-                .iter()
-                .any(|&kind| provider_aliases(kind).contains(&provider.as_str()))
-            {
-                break;
-            }
-            // Use the selected provider's own model (or its default when none is chosen);
-            // a per-schedule model only applies when the schedule pins a provider.
-            let cloud_req = ResolvedPromptRequest {
-                provider: provider.clone(),
-                model,
-                ..req.clone()
-            };
-            let result = self.executor.execute(&cloud_req).and_then(|out| {
-                if out.reply.trim().is_empty() {
-                    Err(PromptError::Backend(CLI_EMPTY_OUTPUT.into()))
-                } else {
-                    Ok(out)
-                }
-            });
-            let missing = matches!(&result, Err(PromptError::Unavailable(m)) if m == "cli_not_found");
-            if !missing {
-                return result;
-            }
-            last = Some(result);
-            disable_provider_in_map(&mut providers, &provider);
-        }
-        match last {
-            Some(Err(PromptError::Unavailable(_))) | None => Err(no_provider()),
-            Some(other) => other,
-        }
-    }
-}
-
-/// Marks `provider` (and its aliases) disabled in a providers map so re-selection skips it.
-pub(crate) fn disable_provider_in_map(providers: &mut Value, provider: &str) {
-    if !providers.is_object() {
-        *providers = Value::Object(Map::new());
-    }
-    let Some(map) = providers.as_object_mut() else {
-        return;
-    };
-    let mut names: Vec<&str> = vec![provider];
-    for kind in [
-        ProviderKind::Claude,
-        ProviderKind::Codex,
-        ProviderKind::Antigravity,
-        ProviderKind::Bonsai,
-    ] {
-        if provider_aliases(kind).contains(&provider) {
-            names.extend_from_slice(provider_aliases(kind));
-        }
-    }
-    for name in names {
-        let entry = map
-            .entry(name.to_owned())
-            .or_insert_with(|| Value::Object(Map::new()));
-        if let Some(obj) = entry.as_object_mut() {
-            obj.insert("enabled".to_owned(), Value::Bool(false));
-        } else {
-            let mut obj = Map::new();
-            obj.insert("enabled".to_owned(), Value::Bool(false));
-            *entry = Value::Object(obj);
-        }
-    }
-}
+mod schedule_dispatcher;
+pub use schedule_dispatcher::*;
 
 #[path = "schedule_runner.rs"]
 pub(crate) mod schedule_runner;
 
-/// [`crate::feature_requests::DispatchSink`] backed by a [`PromptExecutor`] (such as
-/// [`HarnessPromptExecutor`]). Dispatches queued feature requests through `"auto"`
-/// provider routing for the item's `project_id`.
-pub struct PromptExecutorFeatureRequestSink {
-    executor: Arc<dyn PromptExecutor>,
-}
+mod provider_holds;
+pub use provider_holds::*;
 
-impl PromptExecutorFeatureRequestSink {
-    #[must_use]
-    pub fn new(executor: Arc<dyn PromptExecutor>) -> Self {
-        Self { executor }
-    }
-}
+mod vision;
+pub(crate) use vision::*;
 
-impl crate::feature_requests::DispatchSink for PromptExecutorFeatureRequestSink {
-    fn dispatch(
-        &self,
-        record: &crate::feature_requests::FeatureRequestRecord,
-    ) -> Result<crate::feature_requests::DispatchReceipt, String> {
-        let mut prompt = record.prompt.clone();
-        self.executor.append_project_rules(Some(&record.project_id), &mut prompt);
-        let req = ResolvedPromptRequest {
-            prompt,
-            provider: "auto".to_owned(),
-            model: None,
-            effort: None,
-            project: Some(record.project_id.clone()),
-            attachments: Vec::new(),
-            history: Vec::new(),
-            prompt_id: None,
-            permission_mode: None,
-        };
-        match self.executor.execute(&req) {
-            Ok(_out) => Ok(crate::feature_requests::DispatchReceipt {
-                target_thread_id: record.target_thread_id.clone(),
-            }),
-            Err(err) => Err(err.to_string()),
-        }
-    }
-}
-
-fn provider_aliases(provider: ProviderKind) -> &'static [&'static str] {
-    match provider {
-        ProviderKind::Claude => &["claude", "anthropic"],
-        ProviderKind::Codex => &["codex", "openai"],
-        ProviderKind::Antigravity => &["antigravity", "gemini", "agy"],
-        ProviderKind::Bonsai => &["bonsai"],
-    }
-}
-
-fn value_is_hold_mode(val: &Value) -> bool {
-    val.as_str()
-        .is_some_and(|s| s.trim().eq_ignore_ascii_case("hold"))
-}
-
-fn value_is_burn_mode(val: &Value) -> bool {
-    val.as_str()
-        .is_some_and(|s| s.trim().eq_ignore_ascii_case("burn"))
-}
-
-pub(crate) fn provider_name_aliases(provider: &str) -> &'static [&'static str] {
-    match provider {
-        "claude" | "anthropic" => &["claude", "anthropic"],
-        "codex" | "openai" => &["codex", "openai"],
-        "antigravity" | "gemini" | "agy" => &["antigravity", "gemini", "agy"],
-        "bonsai" => &["bonsai"],
-        "qwen4" | "qwen4_local" => &["qwen4", "qwen4_local", "local"],
-        "local" => &["local", "qwen4", "qwen4_local", "bonsai"],
-        "colab" | "qwen4_colab" => &["colab", "qwen4_colab"],
-        _ => &[],
-    }
-}
-
-pub(crate) fn endpoint_is_held(
-    status: &Value,
-    providers: &Value,
-    toggles: Option<&ToggleState>,
-    provider: &str,
-) -> bool {
-    let aliases = provider_name_aliases(provider);
-    let check_name = |k: &str| {
-        if let Some(modes) = status.get("provider_pacing_modes").and_then(Value::as_object)
-            && modes.get(k).is_some_and(value_is_hold_mode)
-        {
-            return true;
-        }
-        if let Some(meters) = status.get("meters").and_then(Value::as_object)
-            && meters.get(k).is_some_and(|m| {
-                m.get("hold") == Some(&Value::Bool(true))
-                    || m.get("pacing_mode").is_some_and(value_is_hold_mode)
-            })
-        {
-            return true;
-        }
-        if let Some(map) = providers.as_object()
-            && map.get(k).is_some_and(|p| {
-                p.get("hold") == Some(&Value::Bool(true))
-                    || p.get("pacing_mode").is_some_and(value_is_hold_mode)
-            })
-        {
-            return true;
-        }
-        if let Some(t) = toggles
-            && t.provider_pacing
-                .get(k)
-                .and_then(|p| p.mode.as_deref())
-                .is_some_and(|m| m.trim().eq_ignore_ascii_case("hold"))
-        {
-            return true;
-        }
-        false
-    };
-    if aliases.is_empty() {
-        check_name(provider)
-    } else {
-        aliases.iter().any(|k| check_name(k))
-    }
-}
-
-/// Applies explicit `hold` pacing modes (from status, providers, and live toggles) onto a
-/// cloned providers map so [`crate::dispatch_eval::evaluate_at`] skips every held provider
-/// alongside capped, disabled, stale, and limit-reached providers.
-fn providers_with_hold_overlay(status: &Value, providers: &Value) -> Value {
-    providers_with_effective_holds(status, providers, None)
-}
-
-fn providers_with_effective_holds(
-    status: &Value,
-    providers: &Value,
-    toggles: Option<&ToggleState>,
-) -> Value {
-    let mut map = providers.as_object().cloned().unwrap_or_default();
-    for provider in [
-        ProviderKind::Claude,
-        ProviderKind::Codex,
-        ProviderKind::Antigravity,
-        ProviderKind::Bonsai,
-    ] {
-        if endpoint_is_held(status, providers, toggles, provider.as_str()) {
-            for &alias in provider_aliases(provider) {
-                let entry = map
-                    .entry(alias.to_owned())
-                    .or_insert_with(|| Value::Object(Map::new()));
-                if let Some(obj) = entry.as_object_mut() {
-                    obj.insert("enabled".to_owned(), Value::Bool(false));
-                } else {
-                    let mut obj = Map::new();
-                    obj.insert("enabled".to_owned(), Value::Bool(false));
-                    *entry = Value::Object(obj);
-                }
-            }
-        }
-    }
-    Value::Object(map)
-}
-
-pub(crate) fn apply_pacing_holds_to_policy(
-    policy: &mut AutoRoutePolicy,
-    status: &Value,
-    providers: &Value,
-    toggles: Option<&ToggleState>,
-) {
-    let qwen_held = endpoint_is_held(status, providers, toggles, "qwen4");
-    let bonsai_held = endpoint_is_held(status, providers, toggles, "bonsai");
-    let colab_held = endpoint_is_held(status, providers, toggles, "colab");
-    if qwen_held || bonsai_held {
-        let mut expanded = Vec::new();
-        for item in &policy.allowed_providers {
-            if item == "local" {
-                if !qwen_held {
-                    expanded.push("qwen4".to_owned());
-                }
-                if !bonsai_held {
-                    expanded.push("bonsai".to_owned());
-                }
-            } else if (item == "qwen4" && qwen_held) || (item == "bonsai" && bonsai_held) {
-                continue;
-            } else {
-                expanded.push(item.clone());
-            }
-        }
-        policy.allowed_providers = expanded;
-    }
-    if colab_held {
-        policy.allowed_providers.retain(|p| p != "colab");
-    }
-}
-
-fn provider_is_burn_mode(
-    status: &Value,
-    providers: &Value,
-    toggles: Option<&ToggleState>,
-    provider: ProviderKind,
-) -> bool {
-    let aliases = provider_aliases(provider);
-    if let Some(modes) = status.get("provider_pacing_modes").and_then(Value::as_object)
-        && aliases
-            .iter()
-            .any(|k| modes.get(*k).is_some_and(value_is_burn_mode))
-    {
-        return true;
-    }
-    if let Some(meters) = status.get("meters").and_then(Value::as_object)
-        && aliases.iter().any(|k| {
-            meters
-                .get(*k)
-                .is_some_and(|m| m.get("pacing_mode").is_some_and(value_is_burn_mode))
-        })
-    {
-        return true;
-    }
-    if let Some(map) = providers.as_object()
-        && aliases.iter().any(|k| {
-            map.get(*k).is_some_and(|p| {
-                p.get("burn_mode") == Some(&Value::Bool(true))
-                    || p.get("pacing_mode").is_some_and(value_is_burn_mode)
-            })
-        })
-    {
-        return true;
-    }
-    if let Some(t) = toggles
-        && aliases.iter().any(|k| {
-            t.provider_pacing
-                .get(*k)
-                .and_then(|p| p.mode.as_deref())
-                .is_some_and(|m| m.trim().eq_ignore_ascii_case("burn"))
-                || t.providers.get(*k).is_some_and(|s| s.burn_mode)
-        })
-    {
-        return true;
-    }
-    false
-}
-
-const VISION_UNAVAILABLE_CODE: &str = "vision_provider_unavailable";
-const VISION_UNAVAILABLE_MESSAGE: &str =
-    "image attachments require a vision-capable provider (Claude, Codex, or Gemini)";
-
-const VISION_UNAVAILABLE_DETAIL: &str = "vision_provider_unavailable: image attachments require a vision-capable provider (Claude, Codex, or Gemini)";
-
-pub(crate) fn vision_unavailable() -> PromptError {
-    PromptError::Unavailable(VISION_UNAVAILABLE_DETAIL.to_owned())
-}
-
-pub(crate) fn vision_error_response(err: &PromptError) -> Response {
-    if matches!(err, PromptError::ForbiddenModel(_)) {
-        return error(400, "forbidden_model");
-    }
-    json_response(503, &json!({
-        "schema_version": SCHEMA_VERSION,
-        "ok": false,
-        "error": { "code": VISION_UNAVAILABLE_CODE, "message": VISION_UNAVAILABLE_MESSAGE }
-    }))
-}
-
-pub(crate) fn is_vision_provider(provider: &str) -> bool {
-    matches!(provider, "claude" | "codex" | "gemini" | "antigravity")
-        || fw_core::providers::codex_api_id(provider).is_some()
-}
-
-pub(crate) fn is_image_attachment(attachment: &Value) -> bool {
-    let has_image_extension = |name: &str| {
-        Path::new(name)
-            .extension()
-            .and_then(OsStr::to_str)
-            .is_some_and(|ext| matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" |
-                "svg" | "ico" | "avif" | "heic" | "heif"
-            ))
-    };
-    ["type", "mime", "mime_type", "content_type"].into_iter().any(|key| {
-        attachment[key].as_str().is_some_and(|mime| mime.to_ascii_lowercase().starts_with("image/"))
-    }) || attachment["data_url"].as_str().is_some_and(|url| url.starts_with("data:image/"))
-        || ["name", "filename", "upload_id", "saved_path"].into_iter().any(|key| {
-            attachment[key].as_str().is_some_and(has_image_extension)
-        })
-        || attachment.as_str().is_some_and(has_image_extension)
-}
-
-pub(crate) fn select_vision_candidate_from_map(
-    status: &Value,
-    providers: &Value,
-    executor: Option<&dyn PromptExecutor>,
-    risk: RiskLevel,
-    toggles: Option<&ToggleState>,
-    now: DateTime<Utc>,
-) -> Result<(String, Option<String>), PromptError> {
-    let mut policy = AutoRoutePolicy::fail_safe_cloud(VISION_UNAVAILABLE_CODE);
-    // Constrain eligibility independently of the task's tier preference.
-    policy.is_high_risk = false;
-    policy.allowed_providers = ["claude", "codex", "antigravity"]
-        .into_iter()
-        .filter(|provider| {
-            executor.is_some_and(|exec| {
-                exec.vision_provider_available(provider)
-                    || (*provider == "antigravity" && exec.vision_provider_available("gemini"))
-            })
-        })
-        .map(str::to_owned)
-        .collect();
-    let (mut selected, model) = select_cloud_candidate(
-        status,
-        providers,
-        risk,
-        Some(&policy),
-        toggles,
-        true,
-        now,
-    )
-    .map_err(|code| match code {
-        "forbidden_model" => PromptError::ForbiddenModel(code.into()),
-        _ => vision_unavailable(),
-    })?;
-    if selected == "antigravity"
-        && executor.is_some_and(|exec| {
-            !exec.vision_provider_available("antigravity")
-                && exec.vision_provider_available("gemini")
-        })
-    {
-        selected = "gemini".to_owned();
-    }
-    Ok((selected, model))
-}
-
-/// Trims a requested project id once, before assignment lookup, backlog, ad-hoc and execution,
-/// so a whitespace-padded id cannot miss the project's provider assignment and then be trimmed
-/// into the real project at dispatch.
-pub(crate) fn normalize_request_project(project: &mut Option<String>) {
-    *project = project
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-}
-
-pub(crate) fn auto_project(project: &str) -> bool {
-    project.eq_ignore_ascii_case("Auto (RAG)") || project.eq_ignore_ascii_case("auto")
-}
-
-pub(crate) fn append_workspace_grounding(prompt: &mut String, project: Option<&str>) {
-    let workspace = std::env::var_os(CLI_WORKSPACE_DIR_ENV);
-    append_workspace_grounding_from(prompt, project, workspace.as_deref());
-}
-
-fn append_workspace_grounding_from(
-    prompt: &mut String,
-    project: Option<&str>,
-    workspace: Option<&OsStr>,
-) {
-    if project.is_some_and(|name| !auto_project(name)) {
-        return;
-    }
-    if !prompt.is_empty() {
-        prompt.push_str("\n\n");
-    }
-    prompt.push_str("Workspace context: FW and Fleet Watch refer to this Fleet Watch workspace.");
-    if let Some(dir) = resolve_cli_workspace_dir_from(workspace, None)
-        && let Some(name) = dir.file_name().and_then(OsStr::to_str)
-        && !name.chars().any(char::is_control)
-    {
-        prompt.push_str(" Active folder: ");
-        prompt.push_str(name);
-        prompt.push('.');
-    }
-}
-
-/// Quota-aware `auto` provider selection skipping capped, held, disabled, and stale
-/// providers. Fails closed when no provider is eligible (never performs blind fallback).
-pub fn select_auto_provider(
-    status: &Value,
-    providers: &Value,
-    now: DateTime<Utc>,
-) -> Result<(String, Option<String>), &'static str> {
-    select_auto_provider_with_risk(status, providers, RiskLevel::Medium, now)
-}
-
-/// Quota-aware `auto` provider selection parameterized by [`RiskLevel`] so high-risk
-/// prompts escalate directly to Flagship cloud models.
-pub fn select_auto_provider_with_risk(
-    status: &Value,
-    providers: &Value,
-    risk_level: RiskLevel,
-    now: DateTime<Utc>,
-) -> Result<(String, Option<String>), &'static str> {
-    select_auto_provider_for_policy(status, providers, risk_level, None, now)
-}
-
-/// Quota-aware `auto` provider selection that also restricts eligible cloud providers
-/// to those permitted by an [`AutoRoutePolicy`] (e.g., single-provider categories).
-pub(crate) fn select_auto_provider_for_policy(
-    status: &Value,
-    providers: &Value,
-    risk_level: RiskLevel,
-    policy: Option<&AutoRoutePolicy>,
-    now: DateTime<Utc>,
-) -> Result<(String, Option<String>), &'static str> {
-    let mut overlay = providers_with_hold_overlay(status, providers);
-    if let Some(p) = policy
-        && let Some(map) = overlay.as_object_mut()
-    {
-        for provider in [
-            ProviderKind::Claude,
-            ProviderKind::Codex,
-            ProviderKind::Antigravity,
-            ProviderKind::Bonsai,
-        ] {
-            let allowed = provider_aliases(provider)
-                .iter()
-                .any(|alias| p.allows_endpoint(alias));
-            if !allowed {
-                for &alias in provider_aliases(provider) {
-                    let entry = map
-                        .entry(alias.to_owned())
-                        .or_insert_with(|| Value::Object(Map::new()));
-                    if let Some(obj) = entry.as_object_mut() {
-                        obj.insert("enabled".to_owned(), Value::Bool(false));
-                    } else {
-                        let mut obj = Map::new();
-                        obj.insert("enabled".to_owned(), Value::Bool(false));
-                        *entry = Value::Object(obj);
-                    }
-                }
-            }
-        }
-    }
-    let eval_req = DispatchEvalRequest {
-        task_kind: TaskKind::Implementation,
-        risk_level,
-        scope_size: Some(ScopeSize::Medium),
-        author_provider: None,
-        touched_paths: None,
-    };
-    let decision = evaluate_for_tier(
-        &eval_req,
-        status,
-        &overlay,
-        None,
-        now,
-        TierSelection {
-            tier: None,
-            policy,
-        },
-        |_| true,
-    );
-    if !decision.allowed {
-        return Err("no_eligible_provider");
-    }
-    let Some(provider) = decision.provider else {
-        return Err("no_eligible_provider");
-    };
-    if let Some(p) = policy
-        && !p.allows_endpoint(provider.as_str())
-    {
-        return Err("no_eligible_provider");
-    }
-    if let Some(ref model) = decision.model
-        && is_forbidden_model(model)
-    {
-        return Err("forbidden_model");
-    }
-    Ok((provider.as_str().to_owned(), decision.model))
-}
-
-/// Select an eligible cloud/auto candidate while honoring hold gates, `AutoRoutePolicy`,
-/// optional `exclude_bonsai`, and burn-mode prioritization.
-pub(crate) fn select_cloud_candidate(
-    status: &Value,
-    providers: &Value,
-    risk_level: RiskLevel,
-    policy: Option<&AutoRoutePolicy>,
-    toggles: Option<&ToggleState>,
-    exclude_bonsai: bool,
-    now: DateTime<Utc>,
-) -> Result<(String, Option<String>), &'static str> {
-    let mut base_providers = providers_with_effective_holds(status, providers, toggles);
-    if exclude_bonsai {
-        disable_provider_in_map(&mut base_providers, "bonsai");
-    }
-    let burn_candidates: Vec<ProviderKind> = [
-        ProviderKind::Claude,
-        ProviderKind::Codex,
-        ProviderKind::Antigravity,
-        ProviderKind::Bonsai,
-    ]
-    .into_iter()
-    .filter(|&kind| !(exclude_bonsai && kind == ProviderKind::Bonsai))
-    .filter(|&kind| provider_is_burn_mode(status, &base_providers, toggles, kind))
-    .collect();
-    if !burn_candidates.is_empty() {
-        let mut burn_only = base_providers.clone();
-        for kind in [
-            ProviderKind::Claude,
-            ProviderKind::Codex,
-            ProviderKind::Antigravity,
-            ProviderKind::Bonsai,
-        ] {
-            if !burn_candidates.contains(&kind) {
-                disable_provider_in_map(&mut burn_only, kind.as_str());
-            }
-        }
-        match select_auto_provider_for_policy(status, &burn_only, risk_level, policy, now) {
-            Ok(choice) => return Ok(choice),
-            Err("forbidden_model") => return Err("forbidden_model"),
-            Err(_) => {}
-        }
-    }
-    select_auto_provider_for_policy(status, &base_providers, risk_level, policy, now)
-}
-
-pub(crate) struct TaskRoute {
-    pub provider: String,
-    pub model: String,
-    pub effort: EffortLevel,
-}
-
-/// Select a healthy provider within the resolved task tier. An explicit rule model
-/// pins its provider and a failed admission never upgrades the tier.
-pub(crate) fn select_task_route(
-    snap: &Snapshot<'_>,
-    rule: &AutoRoutingRule,
-    policy: Option<&AutoRoutePolicy>,
-    now: DateTime<Utc>,
-) -> Result<TaskRoute, &'static str> {
-    select_task_route_from_providers(snap.status, snap.providers, rule, policy, false, now)
-}
-
-pub(crate) fn select_task_route_from_providers(
-    status: &Value,
-    providers: &Value,
-    rule: &AutoRoutingRule,
-    policy: Option<&AutoRoutePolicy>,
-    allow_unpin_on_fallback: bool,
-    now: DateTime<Utc>,
-) -> Result<TaskRoute, &'static str> {
-    let overlay = providers_with_hold_overlay(status, providers);
-    let req = DispatchEvalRequest {
-        task_kind: TaskKind::Implementation,
-        risk_level: match rule.tier {
-            TaskTier::Light => RiskLevel::Low,
-            TaskTier::Standard => RiskLevel::Medium,
-            TaskTier::Complex => RiskLevel::High,
-        },
-        scope_size: None,
-        author_provider: None,
-        touched_paths: None,
-    };
-    let pinned = if allow_unpin_on_fallback {
-        None
-    } else {
-        rule.pinned_provider()
-    };
-    let decision = evaluate_for_tier(
-        &req,
-        status,
-        &overlay,
-        None,
-        now,
-        TierSelection {
-            tier: Some(rule.tier.model_tier()),
-            policy,
-        },
-        |provider| {
-            matches!(provider, ProviderKind::Claude | ProviderKind::Codex)
-                && pinned.is_none_or(|wanted| wanted == provider)
-                && policy.is_none_or(|p| {
-                    provider_aliases(provider)
-                        .iter()
-                        .any(|alias| p.allows_endpoint(alias))
-                })
-        },
-    );
-    match (decision.allowed, decision.provider, decision.model) {
-        (true, Some(provider), Some(model)) => Ok(TaskRoute {
-            provider: provider.as_str().into(),
-            model,
-            effort: rule.effort,
-        }),
-        _ => Err("no_eligible_provider_for_task_tier"),
-    }
-}
-
-pub(crate) fn configured_task_route_with_rule(
-    config: Option<&WebHostConfig>,
-    policy: &AutoRoutePolicy,
-    prompt: &str,
-    touched_paths: &[String],
-    snap: &Snapshot<'_>,
-    now: DateTime<Utc>,
-) -> Result<Option<(TaskRoute, AutoRoutingRule)>, &'static str> {
-    let Some(store) = config.and_then(|config| config.task_routing_toggles.as_ref()) else {
-        return Ok(None);
-    };
-    if policy.matched_rules.iter().any(|rule| rule == "auto_policy_unavailable") {
-        return Err("auto_policy_unavailable");
-    }
-    let state = store.load().map_err(|_| "auto_routing_unavailable")?;
-    let rule = resolve_rule(&state.auto_routing_rules, prompt, touched_paths, policy.is_high_risk);
-    select_task_route(snap, &rule, Some(policy), now).map(|route| Some((route, rule)))
-}
+mod auto_select;
+pub use auto_select::*;
 
 mod compression;
 pub use compression::*;
@@ -5953,6 +2252,7 @@ fn validate_and_extract_prompt_history(
         let role = match role_str.trim().to_ascii_lowercase().as_str() {
             "user" => ChatRole::User,
             "assistant" => ChatRole::Assistant,
+            "system" if crate::frozen_context::reserved(content) => return Err((400, "invalid_history")),
             "system" => ChatRole::System,
             _ => continue,
         };
@@ -5964,7 +2264,7 @@ fn validate_and_extract_prompt_history(
     Ok(messages)
 }
 
-/// Handle `POST /api/prompt`.
+/// Handle `POST /v1/prompt`.
 pub fn respond_api_prompt(
     query: Option<&str>,
     body: &[u8],
@@ -6069,7 +2369,7 @@ pub(crate) fn prepare_prompt_attachments(
     Ok((processed_attachments, saved_paths))
 }
 
-/// Handle `POST /api/prompt` with optional [`AutoPolicyStore`] and [`ProviderEvalStore`]
+/// Handle `POST /v1/prompt` with optional [`AutoPolicyStore`] and [`ProviderEvalStore`]
 /// backing risk-aware, category-tiered, capability-filtered `"auto"` routing.
 pub fn respond_api_prompt_with_stores(
     query: Option<&str>,
@@ -6093,427 +2393,8 @@ pub fn respond_api_prompt_with_stores(
     )
 }
 
-pub(crate) struct AutoFallbackContext {
-    pub(crate) status: Value,
-    pub(crate) providers: Value,
-    pub(crate) policy: AutoRoutePolicy,
-    pub(crate) cloud_risk: RiskLevel,
-    pub(crate) has_image: bool,
-    pub(crate) local_auto_fallback: bool,
-    pub(crate) requested_model: Option<String>,
-    pub(crate) task_rule: Option<AutoRoutingRule>,
-    pub(crate) toggles: Option<ToggleState>,
-    pub(crate) now: DateTime<Utc>,
-}
-
-pub(crate) struct AutoFallbackSuccess {
-    pub(crate) output: PromptExecutionOutput,
-    pub(crate) attempts: Vec<PromptAttemptRecord>,
-}
-
-pub(crate) struct AutoFallbackFailure {
-    pub(crate) error: PromptError,
-    pub(crate) no_eligible_cloud_after_loopback: bool,
-}
-
-fn format_candidate_label(provider: &str, model: Option<&str>) -> String {
-    match model.map(str::trim).filter(|m| !m.is_empty()) {
-        Some(m) => format!("{provider}/{m}"),
-        None => provider.to_owned(),
-    }
-}
-
-fn loopback_model_override(requested_model: &Option<String>) -> Option<String> {
-    requested_model.clone().filter(|m| {
-        infer_provider_from_model(m).is_none_or(|p| is_local_provider(p) || p == "colab")
-    })
-}
-
-fn model_for_fallback_provider(
-    selected_provider: &str,
-    selected_model: Option<String>,
-    requested_model: Option<&str>,
-) -> Option<String> {
-    match requested_model.and_then(infer_provider_from_model) {
-        Some(inferred) if inferred != selected_provider => selected_model,
-        Some(_) => requested_model.map(str::to_owned).or(selected_model),
-        None => selected_model.or_else(|| requested_model.map(str::to_owned)),
-    }
-}
-
-pub(crate) fn execute_auto_with_fallback(
-    executor: &dyn PromptExecutor,
-    initial_request: &ResolvedPromptRequest,
-    trace_store: Option<&PromptTraceStore>,
-    ctx: &AutoFallbackContext,
-) -> Result<AutoFallbackSuccess, AutoFallbackFailure> {
-    let trace_pid = initial_request
-        .prompt_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|id| is_valid_thread_output_id(id));
-    if let (Some(store), Some(pid)) = (trace_store, trace_pid) {
-        store.defer_terminal(pid, true);
-    }
-
-    let total_started = Instant::now();
-    let mut attempts: Vec<PromptAttemptRecord> = Vec::new();
-    let mut remaining_providers =
-        providers_with_effective_holds(&ctx.status, &ctx.providers, ctx.toggles.as_ref());
-    if ctx.has_image {
-        disable_provider_in_map(&mut remaining_providers, "bonsai");
-    }
-
-    let mut tried_loopback = initial_request.provider == "auto";
-    let mut task_fallback_exhausted = ctx.task_rule.is_none();
-    let mut current_req = initial_request.clone();
-    let mut last_err: Option<PromptError> = None;
-    let mut no_eligible_cloud_after_loopback = false;
-
-    for attempt_num in 1..=MAX_AUTO_FALLBACK_CANDIDATES {
-        let attempt_started = Instant::now();
-        let is_cloud_candidate = current_req.provider != "auto"
-            && AutoRouteTier::from_provider(&current_req.provider) == AutoRouteTier::Cloud;
-        let raw_res = if thread_prompt_interrupted() {
-            Err(PromptError::InvalidInput("prompt_interrupted".into()))
-        } else {
-            executor.execute_auto_with_context(&current_req, trace_store, &ctx.policy)
-        };
-        let exec_res = if is_cloud_candidate {
-            raw_res.and_then(|out| {
-                if out.reply.trim().is_empty() {
-                    Err(PromptError::Backend(CLI_EMPTY_OUTPUT.into()))
-                } else {
-                    Ok(out)
-                }
-            })
-        } else {
-            raw_res
-        };
-        let attempt_elapsed_ms = elapsed_millis_u64(attempt_started);
-
-        match exec_res {
-            Ok(out) => {
-                if is_forbidden_model(&out.model) {
-                    let rec = PromptAttemptRecord {
-                        attempt: attempt_num,
-                        provider: out.provider,
-                        model: Some(out.model),
-                        status: "failed",
-                        failure_reason: Some("forbidden_model".to_owned()),
-                        elapsed_ms: attempt_elapsed_ms,
-                    };
-                    if let (Some(store), Some(pid)) = (trace_store, trace_pid) {
-                        store.record_attempt(pid, rec.clone());
-                        store.defer_terminal(pid, false);
-                        store.push_event(
-                            pid,
-                            PromptTraceEvent::new(
-                                "error",
-                                "Error",
-                                "forbidden_model",
-                                "error",
-                                elapsed_millis_u64(total_started),
-                            ),
-                        );
-                    }
-                    attempts.push(rec);
-                    return Err(AutoFallbackFailure {
-                        error: PromptError::ForbiddenModel("forbidden model".into()),
-                        no_eligible_cloud_after_loopback: false,
-                    });
-                }
-                let rec = PromptAttemptRecord {
-                    attempt: attempt_num,
-                    provider: out.provider.clone(),
-                    model: Some(out.model.clone()),
-                    status: "ok",
-                    failure_reason: None,
-                    elapsed_ms: attempt_elapsed_ms,
-                };
-                if let (Some(store), Some(pid)) = (trace_store, trace_pid) {
-                    store.record_attempt(pid, rec.clone());
-                    if attempt_num > 1 {
-                        store.push_event(
-                            pid,
-                            PromptTraceEvent::new(
-                                "status",
-                                &format!("Fallback succeeded ({})", out.provider),
-                                &format!(
-                                    "attempt {} succeeded with {}/{}",
-                                    attempt_num, out.provider, out.model
-                                ),
-                                "ok",
-                                elapsed_millis_u64(total_started),
-                            ),
-                        );
-                    }
-                    store.defer_terminal(pid, false);
-                    store.push_event(
-                        pid,
-                        PromptTraceEvent::new(
-                            "done",
-                            "Done",
-                            &out.reply,
-                            "ok",
-                            elapsed_millis_u64(total_started),
-                        ),
-                    );
-                }
-                attempts.push(rec);
-                return Ok(AutoFallbackSuccess {
-                    output: out,
-                    attempts,
-                });
-            }
-            Err(err @ (PromptError::InvalidInput(_) | PromptError::ForbiddenModel(_))) => {
-                let reason = retry_trace_detail(&err);
-                let rec = PromptAttemptRecord {
-                    attempt: attempt_num,
-                    provider: current_req.provider.clone(),
-                    model: current_req.model.clone(),
-                    status: "failed",
-                    failure_reason: Some(reason.clone()),
-                    elapsed_ms: attempt_elapsed_ms,
-                };
-                if let (Some(store), Some(pid)) = (trace_store, trace_pid) {
-                    store.record_attempt(pid, rec.clone());
-                    store.defer_terminal(pid, false);
-                    store.push_event(
-                        pid,
-                        PromptTraceEvent::new(
-                            "error",
-                            "Error",
-                            &reason,
-                            "error",
-                            elapsed_millis_u64(total_started),
-                        ),
-                    );
-                }
-                attempts.push(rec);
-                return Err(AutoFallbackFailure {
-                    error: err,
-                    no_eligible_cloud_after_loopback: false,
-                });
-            }
-            Err(err) => {
-                let scrubbed_reason = retry_trace_detail(&err);
-                let rec = PromptAttemptRecord {
-                    attempt: attempt_num,
-                    provider: current_req.provider.clone(),
-                    model: current_req.model.clone(),
-                    status: "failed",
-                    failure_reason: Some(scrubbed_reason.clone()),
-                    elapsed_ms: attempt_elapsed_ms,
-                };
-                if let (Some(store), Some(pid)) = (trace_store, trace_pid) {
-                    store.record_attempt(pid, rec.clone());
-                }
-                attempts.push(rec);
-                last_err = Some(err.clone());
-
-                if current_req.provider == "auto" {
-                    tried_loopback = true;
-                    disable_provider_in_map(&mut remaining_providers, "bonsai");
-                } else {
-                    disable_provider_in_map(&mut remaining_providers, &current_req.provider);
-                }
-
-                if attempt_num >= MAX_AUTO_FALLBACK_CANDIDATES {
-                    break;
-                }
-
-                let current_is_cloud =
-                    AutoRouteTier::from_provider(&current_req.provider) == AutoRouteTier::Cloud;
-                let should_try_loopback_now = !tried_loopback
-                    && !ctx.has_image
-                    && ctx.local_auto_fallback
-                    && !ctx.policy.is_high_risk
-                    && ctx.task_rule.is_none()
-                    && (ctx.policy.allows_tier(AutoRouteTier::Local)
-                        || ctx.policy.allows_tier(AutoRouteTier::Colab))
-                    && err.permits_loopback_retry(current_is_cloud, true);
-
-                let next_candidate: Option<(String, Option<String>, Option<String>, bool)> =
-                    if should_try_loopback_now {
-                        tried_loopback = true;
-                        Some((
-                            "auto".to_owned(),
-                            loopback_model_override(&ctx.requested_model),
-                            current_req.effort.clone(),
-                            true,
-                        ))
-                    } else if ctx.has_image {
-                        match select_vision_candidate_from_map(
-                            &ctx.status,
-                            &remaining_providers,
-                            Some(executor),
-                            ctx.cloud_risk,
-                            ctx.toggles.as_ref(),
-                            ctx.now,
-                        ) {
-                            Ok((p, m)) => {
-                                let model = model_for_fallback_provider(
-                                    &p,
-                                    m,
-                                    ctx.requested_model.as_deref(),
-                                );
-                                Some((p, model, current_req.effort.clone(), false))
-                            }
-                            Err(PromptError::ForbiddenModel(msg)) => {
-                                last_err = Some(PromptError::ForbiddenModel(msg));
-                                None
-                            }
-                            Err(_) => None,
-                        }
-                    } else {
-                        let mut picked: Option<(String, Option<String>, Option<String>, bool)> =
-                            None;
-                        if !task_fallback_exhausted
-                            && let Some(ref rule) = ctx.task_rule
-                        {
-                            match select_task_route_from_providers(
-                                &ctx.status,
-                                &remaining_providers,
-                                rule,
-                                Some(&ctx.policy),
-                                true,
-                                ctx.now,
-                            ) {
-                                Ok(route) => {
-                                    picked = Some((
-                                        route.provider,
-                                        Some(route.model),
-                                        Some(route.effort.as_str().to_owned()),
-                                        false,
-                                    ));
-                                }
-                                Err(_) => {
-                                    task_fallback_exhausted = true;
-                                }
-                            }
-                        }
-                        if picked.is_none() && ctx.policy.allows_tier(AutoRouteTier::Cloud) {
-                            match select_cloud_candidate(
-                                &ctx.status,
-                                &remaining_providers,
-                                ctx.cloud_risk,
-                                Some(&ctx.policy),
-                                ctx.toggles.as_ref(),
-                                tried_loopback,
-                                ctx.now,
-                            ) {
-                                Ok((p, m)) => {
-                                    let model = model_for_fallback_provider(
-                                        &p,
-                                        m,
-                                        ctx.requested_model.as_deref(),
-                                    );
-                                    picked = Some((p, model, current_req.effort.clone(), false));
-                                }
-                                Err("forbidden_model") => {
-                                    last_err = Some(PromptError::ForbiddenModel(
-                                        "forbidden model".into(),
-                                    ));
-                                }
-                                Err(_) => {
-                                    if attempt_num == 1 && current_req.provider == "auto" {
-                                        no_eligible_cloud_after_loopback = true;
-                                    }
-                                }
-                            }
-                        } else if picked.is_none()
-                            && attempt_num == 1
-                            && current_req.provider == "auto"
-                        {
-                            no_eligible_cloud_after_loopback = true;
-                        }
-                        if picked.is_none()
-                            && !no_eligible_cloud_after_loopback
-                            && !tried_loopback
-                            && ctx.local_auto_fallback
-                            && !ctx.policy.is_high_risk
-                            && (ctx.policy.allows_tier(AutoRouteTier::Local)
-                                || ctx.policy.allows_tier(AutoRouteTier::Colab))
-                        {
-                            tried_loopback = true;
-                            picked = Some((
-                                "auto".to_owned(),
-                                loopback_model_override(&ctx.requested_model),
-                                current_req.effort.clone(),
-                                true,
-                            ));
-                        }
-                        picked
-                    };
-
-                if let Some((next_provider, next_model, next_effort, via_loopback)) = next_candidate
-                {
-                    if let (Some(store), Some(pid)) = (trace_store, trace_pid) {
-                        let title = if via_loopback {
-                            "Retrying via loopback".to_owned()
-                        } else {
-                            format!("Fallback to {next_provider}")
-                        };
-                        let detail = format!(
-                            "attempt {} ({}) failed: {}; trying {}",
-                            attempt_num,
-                            format_candidate_label(
-                                &current_req.provider,
-                                current_req.model.as_deref()
-                            ),
-                            scrubbed_reason,
-                            format_candidate_label(&next_provider, next_model.as_deref()),
-                        );
-                        store.push_event(
-                            pid,
-                            PromptTraceEvent::new(
-                                "status",
-                                &title,
-                                &detail,
-                                "running",
-                                elapsed_millis_u64(total_started),
-                            ),
-                        );
-                    }
-                    current_req = ResolvedPromptRequest {
-                        provider: next_provider,
-                        model: next_model,
-                        effort: next_effort,
-                        ..initial_request.clone()
-                    };
-                } else {
-                    break;
-                }
-            }
-        }
-    }
-
-    let final_err = if matches!(last_err, Some(PromptError::ForbiddenModel(_))) {
-        last_err.expect("forbidden model checked")
-    } else if ctx.has_image {
-        vision_unavailable()
-    } else {
-        last_err.unwrap_or_else(|| PromptError::Unavailable("no eligible provider".into()))
-    };
-    if let (Some(store), Some(pid)) = (trace_store, trace_pid) {
-        store.defer_terminal(pid, false);
-        store.push_event(
-            pid,
-            PromptTraceEvent::new(
-                "error",
-                "Error",
-                &retry_trace_detail(&final_err),
-                "error",
-                elapsed_millis_u64(total_started),
-            ),
-        );
-    }
-    Err(AutoFallbackFailure {
-        error: final_err,
-        no_eligible_cloud_after_loopback,
-    })
-}
+mod auto_fallback;
+pub(crate) use auto_fallback::*;
 
 fn recent_thread_history(thread: &ThreadRecord) -> Vec<Value> {
     const MAX_HISTORY_BYTES: usize = 12 * 1024;
@@ -6565,7 +2446,7 @@ fn append_thread_prompt_message(
     Ok(message)
 }
 
-/// Handle `POST /api/prompt` with optional [`AutoPolicyStore`], [`ProviderEvalStore`],
+/// Handle `POST /v1/prompt` with optional [`AutoPolicyStore`], [`ProviderEvalStore`],
 /// [`crate::ad_hoc::AdHocStore`], and [`crate::feature_requests::FeatureRequestStore`]
 /// backing decoupled Ad-Hoc detached background threads and Backlog saves.
 #[allow(clippy::too_many_arguments)]
@@ -6589,7 +2470,7 @@ pub fn respond_api_prompt_with_all_stores(
     response
 }
 
-/// What one `/api/prompt` request holds while it runs: the thread's prompt slot
+/// What one `/v1/prompt` request holds while it runs: the thread's prompt slot
 /// and, for `log_in_thread` sends, the turn being saved in that thread.
 #[derive(Default)]
 struct PromptTurn<'a> {
@@ -6813,9 +2694,10 @@ fn respond_api_prompt_inner<'a>(
         },
         None => None,
     };
-    // Only the private scheduler supplies a pre-admitted compute target. Keep
-    // recording in the requested thread without replacing that target.
+    // Only the private scheduler supplies an explicit pin or pre-admitted compute target.
+    let orchestrator = config.is_some_and(|cfg| cfg.scheduled_turn && cfg.schedule_orchestrator);
     let scheduled_target = config.is_some_and(|cfg| cfg.scheduled_turn) && req.provider.is_some();
+    let pinned = scheduled_target && config.is_some_and(|cfg| cfg.scheduled_compute.is_none());
     let log_in_thread = req.log_in_thread && !req.record_in_thread && recovery.is_none();
     let recording = if req.record_in_thread {
         let Some(id) = thread_id.as_deref() else {
@@ -6844,14 +2726,33 @@ fn respond_api_prompt_inner<'a>(
         req.history = Some(recent_thread_history(&thread));
         // Project feeds carry a role and a placeholder model. Use the selected
         // project target, subject to the normal prompt validation below.
-        if !scheduled_target && thread.role.as_deref() != Some(crate::threads::PROJECT_FEED_ROLE) {
-            if config.is_some_and(|cfg| cfg.scheduled_turn)
-                && schedule_runner::check_provider(snap.status, snap.providers, &thread.provider, now).is_err()
-            {
-                return error(503, "scheduled_thread_provider_unavailable");
-            }
+        let reads_thread_route = thread.role.as_deref() != Some(crate::threads::PROJECT_FEED_ROLE);
+        if reads_thread_route && !scheduled_target {
             req.provider = Some(thread.provider);
             req.model = Some(thread.model);
+        }
+        if pinned {
+            let Ok(provider) = crate::threads::project_assignment::canonical(req.provider.as_deref().unwrap_or_default()) else {
+                return error(503, "scheduled_thread_provider_unavailable");
+            };
+            // Interactive Bonsai requests with a Qwen model try Qwen first. A pin cannot switch endpoints.
+            if provider == "bonsai" && is_qwen_model(req.model.as_deref()) {
+                return error(503, "scheduled_thread_provider_unavailable");
+            }
+            req.provider = Some(provider);
+        }
+        if (pinned || (reads_thread_route && !scheduled_target))
+            && config.is_some_and(|cfg| cfg.scheduled_turn)
+            && req.provider.as_deref().is_some_and(|provider| {
+                if (pinned || orchestrator) && provider != "auto" {
+                    schedule_runner::admission::admit_pin(snap, provider, req.model.as_deref(),
+                        Default::default(), orchestrator, is_local_provider(provider).then(crate::host::sample_memory).flatten(), now).is_err()
+                } else {
+                    !schedule_runner::admission::project_available(snap, provider, orchestrator, now)
+                }
+            })
+        {
+            return error(503, "scheduled_thread_provider_unavailable");
         }
         req.resolved_model = None;
         req.project = thread.project_id;
@@ -6883,18 +2784,24 @@ fn respond_api_prompt_inner<'a>(
         }
         req.resolved_model = None;
     }
-    if let Some(exec) = config.and_then(|cfg| cfg.prompt_executor.as_deref()) {
-        if let Some(turn) = config.and_then(|cfg| cfg.scheduled_compute.as_deref()) {
-            if turn.project != req.project {
-                return error(409, "schedule_project_changed");
-            }
-            req.prompt.clone_from(&turn.prompt);
-        } else {
-            exec.append_project_rules(req.project.as_deref(), &mut req.prompt);
+    let mut core = crate::frozen_context::Core::default();
+    let original_len = req.prompt.len();
+    if let Some(turn) = config.and_then(|cfg| cfg.scheduled_compute.as_deref()) {
+        if turn.project != req.project {
+            return error(409, "schedule_project_changed");
         }
-        if req.prompt.len() > MAX_PROMPT_BODY_BYTES {
-            return error(413, "payload_too_large");
-        }
+        req.prompt.clone_from(&turn.prompt);
+    } else if let Some(store) = config.and_then(|cfg| cfg.frozen_context.as_ref()) {
+        core = match crate::frozen_context::Core::load(Some(store), req.project.as_deref()) {
+            Ok(core) => core,
+            Err(code) => return error(413, code),
+        };
+        core.classify(&mut req.prompt);
+    } else if let Some(exec) = config.and_then(|cfg| cfg.prompt_executor.as_deref()) {
+        exec.append_project_rules(req.project.as_deref(), &mut req.prompt);
+    }
+    if req.prompt.len() > MAX_PROMPT_BODY_BYTES {
+        return error(413, "payload_too_large");
     }
     let history_messages = match validate_and_extract_prompt_history(req.history) {
         Ok(msgs) => msgs,
@@ -6911,11 +2818,8 @@ fn respond_api_prompt_inner<'a>(
     if let Some(ids) = &assignment {
         let provider = match crate::threads::project_assignment::select(ids, req.provider.as_deref(), |id| {
             !toggle_unavailable
-                && !endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), id)
-                && schedule_runner::check_provider(snap.status, snap.providers, id, now).is_ok()
-                && !provider_name_aliases(id).iter().copied().chain([id]).any(|key| {
-                    snap.providers[key]["enabled"] == false || snap.providers[key]["available"] == false
-                })
+                && (orchestrator || !endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), id))
+                && schedule_runner::admission::project_available(snap, id, orchestrator, now)
         }) {
             Ok(id) => id,
             Err(code) => return error(503, code),
@@ -6994,13 +2898,9 @@ fn respond_api_prompt_inner<'a>(
         .permission_mode
         .as_deref()
         .is_some_and(|raw| !raw.trim().is_empty());
-    let default_policy_path;
-    let policy_path = match config {
-        Some(cfg) => cfg.managed_policy_path.as_path(),
-        None => {
-            default_policy_path = managed_policy_path(PolicyPlatform::current());
-            default_policy_path.as_path()
-        }
+    let managed = match crate::managed::load(config) {
+        Ok(policy) => policy,
+        Err(_) => return error(503, crate::managed::UNAVAILABLE),
     };
     let raw_provider = req
         .provider
@@ -7016,7 +2916,16 @@ fn respond_api_prompt_inner<'a>(
         Ok(harness) => harness,
         Err(response) => return response,
     };
+    let custom = config.and_then(|cfg| cfg.harness_dir.as_deref())
+        .zip(raw_provider.as_deref())
+        .and_then(|(dir, id)| crate::provider_ingest::runtime::candidate(dir, id))
+        .map(|record| crate::provider_ingest::runtime::CustomPrompt {
+            record,
+            quote: toggle_state.as_ref().and_then(crate::cache_advice::armed).cloned(),
+            monitor: config.map(|cfg| cfg.cache_monitor.as_ref()),
+        });
     let executor_opt = harness.as_ref().map(|h| h as &dyn PromptExecutor)
+        .or_else(|| custom.as_ref().map(|p| p as &dyn PromptExecutor))
         .or_else(|| config.and_then(|cfg| cfg.prompt_executor.as_deref()));
     let local_auto_fallback = executor_opt.is_some_and(PromptExecutor::supports_local_auto_fallback);
     let is_auto = matches!(raw_provider.as_deref(), None | Some("auto"));
@@ -7038,7 +2947,7 @@ fn respond_api_prompt_inner<'a>(
         snap
     };
 
-    if assignment.is_some() && !is_auto && (toggle_unavailable ||
+    if (assignment.is_some() || scheduled_target) && !is_auto && (toggle_unavailable || !orchestrator &&
         endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), raw_provider.as_deref().unwrap_or_default())) {
         return error(503, "project_provider_unavailable");
     }
@@ -7050,12 +2959,10 @@ fn respond_api_prompt_inner<'a>(
             &req.touched_paths,
             now,
         );
-        apply_pacing_holds_to_policy(
-            &mut policy,
-            snap.status,
-            snap.providers,
-            toggle_state.as_ref(),
-        );
+        policy.managed = managed.clone();
+        if !orchestrator {
+            apply_pacing_holds_to_policy(&mut policy, snap.status, snap.providers, toggle_state.as_ref());
+        }
         Some(policy)
     } else {
         None
@@ -7217,15 +3124,19 @@ fn respond_api_prompt_inner<'a>(
         return error(400, "forbidden_model");
     }
 
-    // Permission modes are Claude-only: apply the managed-policy ceiling only once the provider is
-    // resolved to Claude, and drop the mode for every other provider so they never see a 403.
+    if provider != "auto" && !crate::managed::allows(managed.as_ref(), &provider) {
+        return error(403, crate::managed::DENIED);
+    }
+    if config.is_some_and(|cfg| cfg.scheduled_turn)
+        && let Err(code) = schedule_runner::admission::check_scheduled_mode(&provider, managed.as_ref())
+    {
+        return error(403, code);
+    }
     let permission_mode = if provider == "claude" {
-        match enforce_claude_mode_ceiling(permission_mode, explicit_permission_mode, policy_path) {
+        let ceiling = managed.as_ref().and_then(|p| p.limits.max_runtime_mode);
+        match enforce_claude_mode_ceiling(permission_mode, explicit_permission_mode, ceiling) {
             ClaudeModeCeiling::Allowed(mode) => mode,
             ClaudeModeCeiling::Refused => return error(403, "runtime_mode_ceiling"),
-            ClaudeModeCeiling::PolicyUnavailable => {
-                return error(503, "managed_policy_unavailable");
-            }
         }
     } else {
         None
@@ -7246,6 +3157,7 @@ fn respond_api_prompt_inner<'a>(
         };
 
     let mut prompt_text = req.prompt;
+    if core.len() > 0 { prompt_text.truncate(original_len); }
     prepend_orbis_delegation_context(&mut prompt_text, delegate_mode, max_agents.as_deref());
     if !saved_paths.is_empty() {
         prompt_text.push_str("\n\nAttached files:\n");
@@ -7292,12 +3204,7 @@ fn respond_api_prompt_inner<'a>(
         }
     }
 
-    let resolved_project = req
-        .project
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let resolved_project = req.project;
 
     // Pre-execution Dynamic RAG stage: runs right after AutoPolicy classification and before
     // provider dispatch. KV-cache safe: never mutates static system prompts in `history_messages`,
@@ -7321,14 +3228,7 @@ fn respond_api_prompt_inner<'a>(
         rag_auto_inject_override: req.rag_auto_inject,
         has_inline_file_context,
     };
-    let default_rag_stage;
-    let rag_stage = match config.and_then(|cfg| cfg.dynamic_rag.as_deref()) {
-        Some(stage) => stage,
-        None => {
-            default_rag_stage = DynamicRagStage::default();
-            &default_rag_stage
-        }
-    };
+    let rag_stage = config.and_then(|cfg| cfg.dynamic_rag.clone()).unwrap_or_default();
     append_workspace_grounding(&mut prompt_text, resolved_project.as_deref());
     let pre_rag_prompt_len = prompt_text.len();
     let rag_result = rag_stage.execute(&rag_input, &prompt_text);
@@ -7355,6 +3255,7 @@ fn respond_api_prompt_inner<'a>(
         permission_mode,
     };
 
+    let mut generation = String::new();
     let user_message = match recording {
         Some((store, id)) => {
             let Ok(store) = store.lock() else {
@@ -7368,7 +3269,7 @@ fn respond_api_prompt_inner<'a>(
             {
                 return error(409, "recovery_superseded");
             }
-            match crate::harness_api::recorded_history(&store, &thread, &resolved) {
+            match crate::harness_api::recorded_history(&store, &thread, &resolved, core.len(), &mut generation) {
                 Ok(Some(history)) => resolved.history = history,
                 Ok(None) => {}
                 Err(response) => return response,
@@ -7395,6 +3296,7 @@ fn respond_api_prompt_inner<'a>(
             None
         }
     };
+    core.attach(&mut resolved, thread_id.as_deref(), generation, harness.is_some());
     if recovery.is_none() && user_message.is_some()
         && let Some((id, held)) = thread_id.as_ref().zip(config.and_then(|cfg| cfg.held_prompts.as_ref()))
         && let Ok(mut held) = held.lock()
@@ -7442,7 +3344,7 @@ fn respond_api_prompt_inner<'a>(
         };
         if retry && !thread_prompt_interrupted() && let Some(route) = fallback {
             let name = route.provider.as_str();
-            if toggle_unavailable || endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), name)
+            if !crate::managed::allows(managed.as_ref(), name) || toggle_unavailable || !orchestrator && endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), name)
                 || assignment.as_ref().is_some_and(|ids| !crate::threads::project_assignment::permits(ids, name))
             {
                 (Err(PromptError::Unavailable("project_provider_unavailable".into())), Vec::new())
@@ -7463,7 +3365,7 @@ fn respond_api_prompt_inner<'a>(
     // Steers posted against this prompt_id mid-turn were never read by the CLI. Never drop them:
     // carry them to the thread queue (applied by the next turn, on every outcome) or, without a
     // thread, return them as `drained_steers` on success and otherwise leave them queued for
-    // `GET /api/prompt/steer?id=<prompt_id>&drain=1`.
+    // `GET /v1/prompt/steer?id=<prompt_id>&drain=1`.
     let carried_steers = match (prompt_id.as_deref(), thread_id.as_deref(), config) {
         (Some(pid), Some(tid), Some(cfg)) => {
             let carried = cfg.prompt_steer_queue.carry_over(pid, tid);
@@ -7691,460 +3593,18 @@ fn respond_api_prompt_inner<'a>(
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PromptTraceQuery<'a> {
-    pub(crate) id: &'a str,
-    pub(crate) after: Option<usize>,
-    pub(crate) stream: bool,
-}
-
-pub(crate) fn parse_prompt_trace_query(
-    query: Option<&str>,
-) -> Result<PromptTraceQuery<'_>, &'static str> {
-    let query = query.unwrap_or_default();
-    if query.is_empty() {
-        return Err("missing_prompt_id");
-    }
-    let mut id: Option<&str> = None;
-    let mut after: Option<usize> = None;
-    let mut stream: Option<bool> = None;
-    for pair in query.split('&') {
-        let Some((key, value)) = pair.split_once('=') else {
-            return Err("invalid_query");
-        };
-        match key {
-            "id" | "prompt_id" => {
-                if id.replace(value).is_some() {
-                    return Err("duplicate_query_parameter");
-                }
-            }
-            "after" => {
-                let parsed = value.parse::<usize>().map_err(|_| "invalid_after")?;
-                if after.replace(parsed).is_some() {
-                    return Err("duplicate_query_parameter");
-                }
-            }
-            "stream" => {
-                let flag = match value {
-                    "1" | "true" => true,
-                    "0" | "false" => false,
-                    _ => return Err("invalid_stream"),
-                };
-                if stream.replace(flag).is_some() {
-                    return Err("duplicate_query_parameter");
-                }
-            }
-            "format" => {
-                let flag = match value {
-                    "sse" => true,
-                    "json" => false,
-                    _ => return Err("invalid_format"),
-                };
-                if stream.replace(flag).is_some() {
-                    return Err("duplicate_query_parameter");
-                }
-            }
-            _ => return Err("unknown_query_parameter"),
-        }
-    }
-    let Some(prompt_id) = id else {
-        return Err("missing_prompt_id");
-    };
-    if !is_valid_thread_output_id(prompt_id) {
-        return Err("invalid_prompt_id");
-    }
-    Ok(PromptTraceQuery {
-        id: prompt_id,
-        after,
-        stream: stream.unwrap_or(false),
-    })
-}
-
-/// Handle `GET` or `HEAD` `/api/prompt/trace?id=<prompt_id>` (polling snapshot).
-pub fn respond_prompt_trace(query: Option<&str>, config: Option<&WebHostConfig>) -> Response {
-    let parsed = match parse_prompt_trace_query(query) {
-        Ok(q) => q,
-        Err(code) => return error(400, code),
-    };
-    let snap = match config {
-        Some(cfg) => cfg.prompt_trace_store.snapshot(parsed.id, parsed.after),
-        None => PromptTraceSnapshot {
-            prompt_id: parsed.id.to_owned(),
-            found: false,
-            done: false,
-            events: Vec::new(),
-            next_index: 0,
-            rag: None,
-            rag_trace: None,
-            attempts: Vec::new(),
-        },
-    };
-    let mut payload = json!({
-        "ok": true,
-        "schema_version": SCHEMA_VERSION,
-        "prompt_id": snap.prompt_id,
-        "found": snap.found,
-        "done": snap.done,
-        "events": snap.events,
-        "next_index": snap.next_index,
-    });
-    if !snap.attempts.is_empty()
-        && let Some(obj) = payload.as_object_mut()
-        && let Ok(attempts_val) = serde_json::to_value(&snap.attempts)
-    {
-        obj.insert("attempts".to_owned(), attempts_val);
-    }
-    if let Some(ref rag) = snap.rag
-        && let Some(obj) = payload.as_object_mut()
-    {
-        obj.insert("rag_engine".to_owned(), json!(rag.rag_engine));
-        obj.insert("rag_hits".to_owned(), json!(rag.rag_hits));
-        obj.insert("rag_latency_ms".to_owned(), json!(rag.rag_latency_ms));
-        obj.insert("rag_status".to_owned(), json!(rag.rag_status));
-        if let Ok(rag_val) = serde_json::to_value(rag) {
-            obj.insert("rag".to_owned(), rag_val);
-        }
-    }
-    if let Some(ref rag_trace) = snap.rag_trace
-        && let Some(obj) = payload.as_object_mut()
-    {
-        if let Ok(rag_trace_val) = serde_json::to_value(rag_trace) {
-            obj.insert("rag_trace".to_owned(), rag_trace_val);
-        }
-        if let Some(ref preview) = rag_trace.retrieved_context {
-            obj.insert(
-                "rag_context_preview".to_owned(),
-                Value::String(preview.clone()),
-            );
-        }
-    }
-    json_response(200, &payload)
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PromptSteerRequest {
-    #[serde(default)]
-    id: Option<String>,
-    #[serde(default)]
-    prompt_id: Option<String>,
-    #[serde(default)]
-    thread_id: Option<String>,
-    #[serde(default)]
-    message: Option<String>,
-    #[serde(default)]
-    prompt: Option<String>,
-    #[serde(default)]
-    text: Option<String>,
-    #[serde(rename = "requestId")]
-    request_id: Option<String>,
-    #[serde(default, rename = "whenIdle")]
-    when_idle: IdleDispatchMode,
-}
-
-fn pick_single_non_empty_field<'a>(
-    candidates: [Option<&'a str>; 3],
-    missing_code: &'static str,
-    conflict_code: &'static str,
-) -> Result<&'a str, (u16, &'static str)> {
-    let mut chosen: Option<&str> = None;
-    for raw in candidates.into_iter().flatten() {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(prev) = chosen {
-            if prev != trimmed {
-                return Err((400, conflict_code));
-            }
-        } else {
-            chosen = Some(trimmed);
-        }
-    }
-    chosen.ok_or((400, missing_code))
-}
-
-fn parse_prompt_steer_query(query: Option<&str>) -> Result<(&str, bool), &'static str> {
-    let query = query.unwrap_or_default();
-    if query.is_empty() {
-        return Err("missing_id");
-    }
-    let mut id: Option<&str> = None;
-    let mut drain: Option<bool> = None;
-    for pair in query.split('&') {
-        let Some((key, value)) = pair.split_once('=') else {
-            return Err("invalid_query");
-        };
-        match key {
-            "id" | "prompt_id" | "thread_id" => {
-                if id.replace(value).is_some() {
-                    return Err("duplicate_query_parameter");
-                }
-            }
-            "drain" => {
-                let flag = match value {
-                    "1" | "true" => true,
-                    "0" | "false" => false,
-                    _ => return Err("invalid_drain"),
-                };
-                if drain.replace(flag).is_some() {
-                    return Err("duplicate_query_parameter");
-                }
-            }
-            _ => return Err("unknown_query_parameter"),
-        }
-    }
-    let Some(target_id) = id else {
-        return Err("missing_id");
-    };
-    if !is_valid_thread_output_id(target_id) {
-        return Err("invalid_id");
-    }
-    Ok((target_id, drain.unwrap_or(false)))
-}
-
-/// Handle `GET` / `HEAD` / `POST` `/api/prompt/steer`.
-/// POST accepts `requestId` for retry deduplication and `whenIdle: "reject"` for thread targets.
-pub fn respond_prompt_steer(
-    method: &str,
-    query: Option<&str>,
-    body: &[u8],
-    config: Option<&WebHostConfig>,
-    now: DateTime<Utc>,
-) -> Response {
-    let Some(cfg) = config else {
-        return error(503, "steer_queue_unavailable");
-    };
-    match method {
-        "GET" | "HEAD" => {
-            let (target_id, drain) = match parse_prompt_steer_query(query) {
-                Ok(parsed) => parsed,
-                Err(code) => return error(400, code),
-            };
-            let steers = if drain {
-                cfg.prompt_steer_queue.drain(target_id)
-            } else {
-                cfg.prompt_steer_queue.list(target_id)
-            };
-            json_response(
-                200,
-                &json!({
-                    "ok": true,
-                    "schema_version": SCHEMA_VERSION,
-                    "id": target_id,
-                    "drained": drain,
-                    "queued_count": steers.len(),
-                    "steers": steers,
-                }),
-            )
-        }
-        "POST" => {
-            if query.is_some_and(|q| !q.is_empty()) {
-                return error(400, "unknown_query_parameter");
-            }
-            if body.is_empty() {
-                return error(400, "empty_body");
-            }
-            if body.len() > MAX_PROMPT_STEER_BODY_BYTES {
-                return error(413, "payload_too_large");
-            }
-            let limits = Limits {
-                max_bytes: MAX_PROMPT_STEER_BODY_BYTES,
-                ..Limits::default()
-            };
-            let parsed_value = match parse_strict(body, limits) {
-                Ok(v) => v,
-                Err(_) => return error(400, "invalid_json"),
-            };
-            let req: PromptSteerRequest = match serde_json::from_value(parsed_value) {
-                Ok(v) => v,
-                Err(_) => return error(400, "invalid_request"),
-            };
-            let target_id = match pick_single_non_empty_field(
-                [
-                    req.id.as_deref(),
-                    req.prompt_id.as_deref(),
-                    req.thread_id.as_deref(),
-                ],
-                "missing_id",
-                "conflicting_id",
-            ) {
-                Ok(id) => id,
-                Err((status, code)) => return error(status, code),
-            };
-            let raw_message = match pick_single_non_empty_field(
-                [
-                    req.message.as_deref(),
-                    req.prompt.as_deref(),
-                    req.text.as_deref(),
-                ],
-                "empty_steer",
-                "conflicting_steer",
-            ) {
-                Ok(msg) => msg,
-                Err((status, code)) => return error(status, code),
-            };
-            let reject_when_idle = req.when_idle == IdleDispatchMode::RejectWhenIdle;
-            if reject_when_idle
-                && req
-                    .thread_id
-                    .as_deref()
-                    .is_none_or(|id| id.trim().is_empty())
-            {
-                return error(400, "thread_id_required_for_when_idle");
-            }
-            let enqueue = |target_active| {
-                cfg.prompt_steer_queue.enqueue_submission(
-                    target_id,
-                    raw_message,
-                    now,
-                    req.request_id.as_deref(),
-                    req.when_idle,
-                    target_active,
-                )
-            };
-            let submit = if reject_when_idle {
-                // Keep the running-state check and queue insertion atomic with respect
-                // to thread start, interrupt and finish.
-                let active = cfg
-                    .active_thread_prompts
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let running = active
-                    .get(target_id)
-                    .is_some_and(|state| state.signal.load(Ordering::Acquire) == PROMPT_RUNNING);
-                enqueue(running)
-            } else {
-                enqueue(false)
-            };
-            let (item, queued_count) = match submit {
-                Ok(res) => res,
-                Err((status, code)) => return error(status, code),
-            };
-            // `after: usize::MAX` checks the trace's state without cloning its events.
-            let trace = cfg.prompt_trace_store.snapshot(target_id, Some(usize::MAX));
-            let target_active = reject_when_idle
-                || cfg.is_thread_prompt_active(target_id)
-                || (trace.found && !trace.done);
-            let delivery = if target_active {
-                STEER_DELIVERY_ACTIVE_TURN
-            } else {
-                STEER_DELIVERY_NEXT_TURN
-            };
-            if trace.found {
-                cfg.prompt_trace_store.push_event(
-                    target_id,
-                    PromptTraceEvent::new(
-                        "status",
-                        "Steer · waiting to be read",
-                        &item.message,
-                        "running",
-                        0,
-                    ),
-                );
-            }
-            json_response(
-                200,
-                &json!({
-                    "ok": true,
-                    "schema_version": SCHEMA_VERSION,
-                    "steer": item,
-                    "queued_count": queued_count,
-                    "target_active": target_active,
-                    "delivery": delivery,
-                }),
-            )
-        }
-        _ => error(405, "method_not_allowed"),
-    }
-}
-
-fn parse_thread_output_query(query: Option<&str>) -> Result<&str, &'static str> {
-    let query = query.unwrap_or_default();
-    if query.is_empty() {
-        return Err("missing_thread_id");
-    }
-    let mut thread_id = None;
-    for pair in query.split('&') {
-        let Some((key, value)) = pair.split_once('=') else {
-            return Err("invalid_query");
-        };
-        if key != "id" {
-            return Err("unknown_query_parameter");
-        }
-        if thread_id.replace(value).is_some() {
-            return Err("duplicate_query_parameter");
-        }
-    }
-    let Some(id) = thread_id else {
-        return Err("missing_thread_id");
-    };
-    if !is_valid_thread_output_id(id) {
-        return Err("invalid_thread_id");
-    }
-    Ok(id)
-}
-
-fn redact_and_bound_messages(messages: Vec<ThreadOutputMessage>) -> Vec<ThreadOutputMessage> {
-    let mut kept = Vec::new();
-    let mut used_bytes = 0usize;
-    for msg in messages.into_iter().rev() {
-        if kept.len() >= MAX_THREAD_OUTPUT_MESSAGES {
-            break;
-        }
-        let redacted = ThreadOutputMessage {
-            role: secrets::redact_string(&msg.role),
-            content: secrets::redact_string(&msg.content),
-            timestamp: msg.timestamp.map(|ts| secrets::redact_string(&ts)),
-        };
-        let msg_bytes = redacted.role.len()
-            + redacted.content.len()
-            + redacted.timestamp.as_ref().map_or(0, String::len);
-        if used_bytes.saturating_add(msg_bytes) > MAX_THREAD_OUTPUT_BYTES {
-            break;
-        }
-        used_bytes += msg_bytes;
-        kept.push(redacted);
-    }
-    kept.reverse();
-    kept
-}
-
-/// Handle `GET /api/thread-output?id=<thread_id>` (or `HEAD`).
-pub fn respond_thread_output(query: Option<&str>, config: Option<&WebHostConfig>) -> Response {
-    let thread_id = match parse_thread_output_query(query) {
-        Ok(id) => id,
-        Err(code) => return error(400, code),
-    };
-    let Some(reader) = config.and_then(|cfg| cfg.thread_output_reader.as_deref()) else {
-        return error(503, "thread_output_unavailable");
-    };
-    match reader.read_thread_output(
-        thread_id,
-        MAX_THREAD_OUTPUT_MESSAGES,
-        MAX_THREAD_OUTPUT_BYTES,
-    ) {
-        Ok(messages) => {
-            let bounded = redact_and_bound_messages(messages);
-            json_response(
-                200,
-                &json!({
-                    "ok": true,
-                    "thread_id": thread_id,
-                    "messages": bounded,
-                }),
-            )
-        }
-        Err(ThreadOutputError::NotFound) => error(404, "not_found"),
-        Err(ThreadOutputError::InvalidInput(_)) => error(400, "invalid_thread_id"),
-        Err(ThreadOutputError::Unavailable(_)) => error(503, "thread_output_unavailable"),
-        Err(ThreadOutputError::Internal(_)) => error(500, "internal_error"),
-    }
-}
+mod trace_steer_output;
+pub use trace_steer_output::*;
 
 mod prompt_history;
 pub use prompt_history::*;
 
+mod connectors_routes;
+mod desktop_hooks_routes;
+mod desktop_settings;
+pub(crate) use desktop_settings::DesktopRoute;
+mod hooks_config;
+mod hooks_custom;
 mod hooks_toggle;
 pub use hooks_toggle::*;
 
@@ -8277,7 +3737,7 @@ pub(crate) mod tests {
         let snap = Snapshot { status: &status, providers: &providers };
         for (id, status) in [("limited", &status), ("expired", &expired), ("superseded", &status)] {
             let body = json!({"prompt":"original task","thread_id":id,"record_in_thread":true});
-            let request = http_post("/api/prompt", body.to_string().as_bytes(),
+            let request = http_post("/v1/prompt", body.to_string().as_bytes(),
                 "Authorization: Bearer 0123456789abcdef0123456789abcdef\r\n");
             let response = route_with_web_host(
                 &request, &Snapshot { status, providers: &providers }, &web, Some(&token), now,
@@ -8333,7 +3793,7 @@ pub(crate) mod tests {
         };
         for prompt in ["next", "again"] {
             let body = json!({"prompt":prompt,"thread_id":id,"record_in_thread":true});
-            let request = http_post(API_PROMPT_PATH, body.to_string().as_bytes(), "");
+            let request = http_post(V1_PROMPT_PATH, body.to_string().as_bytes(), "");
             let response = route_with_web_host(&request, &snap, &cfg, None, fixed_now());
             assert_eq!(response.status, 200, "{}", String::from_utf8_lossy(&response.body));
         }
@@ -8366,7 +3826,7 @@ pub(crate) mod tests {
         let snap = Snapshot { status: &json!({}), providers: &providers };
         for prompt in ["next", "again"] {
             let body = json!({"prompt":prompt,"thread_id":id,"record_in_thread":true});
-            let request = http_post(API_PROMPT_PATH, body.to_string().as_bytes(), "");
+            let request = http_post(V1_PROMPT_PATH, body.to_string().as_bytes(), "");
             let response = route_with_web_host(&request, &snap, &cfg, None, fixed_now());
             assert_eq!(response.status, 200, "{}", String::from_utf8_lossy(&response.body));
         }
@@ -8427,7 +3887,7 @@ pub(crate) mod tests {
         let providers = json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}});
         let snap = Snapshot { status: &status, providers: &providers };
         let run = |request: &[u8]| route_with_web_host(request, &snap, &config, Some(&token), fixed_now());
-        let prompt = http_post("/api/prompt",
+        let prompt = http_post("/v1/prompt",
             br#"{"prompt":"ping","thread_id":"thread-1","record_in_thread":true}"#,
             &auth);
 
@@ -9233,7 +4693,7 @@ pub(crate) mod tests {
         cfg.core_dir = Some(root);
         let payload = json!({"core_id":"user-review","provider":"claude","prompt":"Review this"});
         let resp = route_with_web_host(
-            &http_post("/api/prompt", payload.to_string().as_bytes(), ""),
+            &http_post("/v1/prompt", payload.to_string().as_bytes(), ""),
             &snap,
             &cfg,
             None,
@@ -9259,7 +4719,7 @@ pub(crate) mod tests {
             ("codex", "codex"),
         ] {
             let payload = json!({"provider": provider, "prompt":"test", "model":"gpt-example"});
-            let resp = route_with_web_host(&http_post("/api/prompt", payload.to_string().as_bytes(), ""),
+            let resp = route_with_web_host(&http_post("/v1/prompt", payload.to_string().as_bytes(), ""),
                 &snap, &cfg, None, fixed_now());
             assert_eq!(resp.status, 200);
             assert_eq!(parse_json_body(&resp)["provider"], expected);
@@ -9278,7 +4738,7 @@ pub(crate) mod tests {
         })).unwrap();
         for (provider, expected) in [("work-API", "codex_api"), ("codex_2", "codex_2")] {
             let payload = json!({"provider":provider,"prompt":"test","model":"gpt-example"});
-            let resp = route_with_web_host(&http_post("/api/prompt", payload.to_string().as_bytes(), ""),
+            let resp = route_with_web_host(&http_post("/v1/prompt", payload.to_string().as_bytes(), ""),
                 &snap, &cfg, None, fixed_now());
             assert_eq!(parse_json_body(&resp)["provider"], expected);
         }
@@ -9305,7 +4765,7 @@ pub(crate) mod tests {
         }))
         .unwrap();
         let resp = route_with_web_host(
-            &http_post("/api/prompt", &payload, ""),
+            &http_post("/v1/prompt", &payload, ""),
             &snap,
             &cfg,
             None,
@@ -9332,7 +4792,7 @@ pub(crate) mod tests {
             }))
             .unwrap();
             let resp = route_with_web_host(
-                &http_post("/api/prompt", &bad, ""),
+                &http_post("/v1/prompt", &bad, ""),
                 &snap,
                 &cfg,
                 None,
@@ -9350,7 +4810,7 @@ pub(crate) mod tests {
         }))
         .unwrap();
         let resp = route_with_web_host(
-            &http_post("/api/prompt", &too_many, ""),
+            &http_post("/v1/prompt", &too_many, ""),
             &snap,
             &cfg,
             None,
@@ -9499,33 +4959,17 @@ pub(crate) mod tests {
         assert_eq!(claude_permission_runtime_mode(Some(DontAsk)), RuntimeMode::Auto);
         assert_eq!(claude_permission_runtime_mode(Some(BypassPermissions)), RuntimeMode::FullAccess);
 
-        let path = unique_temp_policy_path("clamp");
-        // No policy file: nothing is clamped.
         assert_eq!(
-            enforce_claude_mode_ceiling(Some(BypassPermissions), true, &path),
+            enforce_claude_mode_ceiling(Some(BypassPermissions), true, None),
             ClaudeModeCeiling::Allowed(Some(BypassPermissions))
         );
-        write_ceiling_policy(&path, "auto-accept-edits");
+        let ceiling = Some(RuntimeMode::AutoAcceptEdits);
         assert_eq!(
-            enforce_claude_mode_ceiling(Some(AcceptEdits), true, &path),
+            enforce_claude_mode_ceiling(Some(AcceptEdits), true, ceiling),
             ClaudeModeCeiling::Allowed(Some(AcceptEdits))
         );
-        // An env default above the ceiling is dropped (no flag); an explicit one is refused.
-        assert_eq!(
-            enforce_claude_mode_ceiling(Some(DontAsk), false, &path),
-            ClaudeModeCeiling::Allowed(None)
-        );
-        assert_eq!(
-            enforce_claude_mode_ceiling(Some(DontAsk), true, &path),
-            ClaudeModeCeiling::Refused
-        );
-        // No mode needs no policy read, even when the policy is unreadable.
-        fs::write(&path, "{bad policy").unwrap();
-        assert_eq!(enforce_claude_mode_ceiling(None, false, &path), ClaudeModeCeiling::Allowed(None));
-        assert_eq!(
-            enforce_claude_mode_ceiling(Some(AcceptEdits), true, &path),
-            ClaudeModeCeiling::PolicyUnavailable
-        );
+        assert_eq!(enforce_claude_mode_ceiling(Some(DontAsk), false, ceiling), ClaudeModeCeiling::Allowed(None));
+        assert_eq!(enforce_claude_mode_ceiling(Some(DontAsk), true, ceiling), ClaudeModeCeiling::Refused);
     }
 
     #[test]
@@ -9546,7 +4990,7 @@ pub(crate) mod tests {
                 body["permission_mode"] = json!(mode);
             }
             let body = serde_json::to_vec(&body).unwrap();
-            route_with_web_host(&http_post("/api/prompt", &body, ""), &snap, &cfg, None, fixed_now())
+            route_with_web_host(&http_post("/v1/prompt", &body, ""), &snap, &cfg, None, fixed_now())
         };
 
         for mode in ["bypassPermissions", "dontAsk", "acceptEdits"] {
@@ -9578,8 +5022,10 @@ pub(crate) mod tests {
         let resp = post(Some("acceptEdits"));
         assert_eq!(resp.status, 503);
         assert_eq!(parse_json_body(&resp)["error"]["code"], "managed_policy_unavailable");
-        assert_eq!(post(None).status, 200, "no mode needs no policy");
-        assert_eq!(executor.recorded.lock().unwrap().len(), before + 1);
+        assert_eq!(post(None).status, 503);
+        fs::write(&policy, r#"{"schema_version":1,"organization":"Org","limits":{"denied_providers":["anthropic"]}}"#).unwrap();
+        assert_eq!(post(None).status, 403);
+        assert_eq!(executor.recorded.lock().unwrap().len(), before);
     }
 
     #[test]
@@ -9594,7 +5040,7 @@ pub(crate) mod tests {
             .with_prompt_executor(executor.clone());
         let send = |body: serde_json::Value| {
             let body = serde_json::to_vec(&body).unwrap();
-            route_with_web_host(&http_post("/api/prompt", &body, ""), &snap, &cfg, None, fixed_now())
+            route_with_web_host(&http_post("/v1/prompt", &body, ""), &snap, &cfg, None, fixed_now())
         };
         let resp = send(json!({
             "prompt": "test", "provider": "codex", "permission_mode": "bypassPermissions"
@@ -9628,7 +5074,7 @@ pub(crate) mod tests {
                 body[k] = v.clone();
             }
             let body = serde_json::to_vec(&body).unwrap();
-            route_with_web_host(&http_post("/api/prompt", &body, ""), &snap, &cfg, None, fixed_now())
+            route_with_web_host(&http_post("/v1/prompt", &body, ""), &snap, &cfg, None, fixed_now())
         };
         for flag in ["ad_hoc", "save_to_backlog"] {
             let resp = post(json!({ flag: true, "permission_mode": "plan" }));
@@ -9657,7 +5103,7 @@ pub(crate) mod tests {
                 "prompt": "test", "provider": "claude", "model": "claude-sonnet-5-5",
                 "permission_mode": mode
             })).unwrap();
-            route_with_web_host(&http_post("/api/prompt", &body, ""), &snap, &cfg, None, fixed_now())
+            route_with_web_host(&http_post("/v1/prompt", &body, ""), &snap, &cfg, None, fixed_now())
         };
 
         for (raw, expected) in [
@@ -9682,6 +5128,31 @@ pub(crate) mod tests {
         assert_eq!(parse_json_body(&resp)["error"]["code"], "invalid_permission_mode");
         // Rejected requests never reach the executor.
         assert_eq!(executor.recorded.lock().unwrap().len(), accepted);
+    }
+
+    #[test]
+    fn managed_and_per_model_burn_filter_auto_candidates_before_execution() {
+        let status = quota_status_with_meters(10.0, 10.0, 20.0, 20.0, 30.0, 30.0, json!({}));
+        let providers = json!({"bonsai":{"enabled":false}});
+        let snap = Snapshot { status:&status, providers:&providers };
+        let executor = Arc::new(StubPromptExecutor::new("ok"));
+        let policy = unique_temp_policy_path("auto-provider");
+        let mut cfg = WebHostConfig::new()
+            .with_managed_policy_path(policy.clone())
+            .with_prompt_executor(executor.clone());
+        let store = ToggleStore::new(policy.parent().unwrap());
+        let patch = serde_json::from_value(json!({
+            "burn_mode":{"claude":true},
+            "burn_mode_models":{"claude-sonnet-5-5":false,"gpt-6.2-sol":true}
+        })).unwrap();
+        store.apply_patch(&patch, 1).unwrap();
+        cfg.task_routing_toggles = Some(store);
+        let send = || route_with_web_host(&http_post("/v1/prompt", br#"{"prompt":"Summarize this","provider":"auto"}"#, ""), &snap, &cfg, None, fixed_now());
+        assert_eq!(send().status, 200);
+        assert_eq!(executor.recorded.lock().unwrap()[0].provider, "codex");
+        fs::write(&policy, r#"{"schema_version":1,"organization":"Org","limits":{"allowed_providers":["claude"]}}"#).unwrap();
+        assert_eq!(send().status, 200);
+        assert_eq!(executor.recorded.lock().unwrap()[1].provider, "claude");
     }
 
     #[test]
@@ -9716,7 +5187,7 @@ pub(crate) mod tests {
         }))
         .unwrap();
         let resp = route_with_web_host(
-            &http_post("/api/prompt", &payload, ""),
+            &http_post("/v1/prompt", &payload, ""),
             &snap,
             &cfg,
             None,
@@ -9743,7 +5214,7 @@ pub(crate) mod tests {
             providers: &providers,
         };
         let resp = route_with_web_host(
-            &http_post("/api/prompt", &payload, ""),
+            &http_post("/v1/prompt", &payload, ""),
             &blocked_snap,
             &cfg,
             None,
@@ -9775,7 +5246,7 @@ pub(crate) mod tests {
         assert!(payload.len() > MAX_PROMPT_BODY_BYTES);
 
         let resp = route_with_web_host(
-            &http_post("/api/prompt", &payload, ""),
+            &http_post("/v1/prompt", &payload, ""),
             &snap,
             &cfg,
             None,
@@ -9918,7 +5389,7 @@ pub(crate) mod tests {
         assert!(raw_health.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(raw_health.contains("\"engine\":\"fw-daemon-rust\""));
 
-        // 3. POST /api/prompt without auth -> 401; with auth -> 200
+        // 3. POST /v1/prompt without auth -> 401; with auth -> 200
         let prompt_body = serde_json::to_vec(&json!({
             "prompt": "ping",
             "provider": "claude",
@@ -9928,21 +5399,21 @@ pub(crate) mod tests {
         let raw_unauth = send_loopback_request(
             &server,
             &snap,
-            &http_post("/api/prompt", &prompt_body, ""),
+            &http_post("/v1/prompt", &prompt_body, ""),
         );
         assert!(raw_unauth.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
 
         let raw_prompt = send_loopback_request(
             &server,
             &snap,
-            &http_post("/api/prompt", &prompt_body, &auth_hdr),
+            &http_post("/v1/prompt", &prompt_body, &auth_hdr),
         );
         assert!(raw_prompt.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(raw_prompt.contains("\"reply\":\"loopback reply\""));
 
-        // 4. POST /api/prompt oversized body over TCP -> 413 preflight rejection
+        // 4. POST /v1/prompt oversized body over TCP -> 413 preflight rejection
         let huge_headers = format!(
-            "POST /api/prompt HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{auth_hdr}\r\n",
+            "POST /v1/prompt HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{auth_hdr}\r\n",
             MAX_PROMPT_BODY_BYTES + 1
         )
         .into_bytes();
@@ -10257,7 +5728,7 @@ pub(crate) mod tests {
             }))
             .unwrap();
             let resp = route_with_web_host(
-                &http_post(API_PROMPT_PATH, &body, auth_hdr),
+                &http_post(V1_PROMPT_PATH, &body, auth_hdr),
                 &snap,
                 &cfg,
                 Some(&token),
@@ -10279,9 +5750,9 @@ pub(crate) mod tests {
         assert!(!all_str.contains("secretvalue1234567890abcdef"));
         assert!(!all_str.contains("0123456789abcdef0123456789abcdef0123"));
 
-        // Legacy alias + ?limit=1 returns only the latest entry
+        // The ?limit=1 query returns only the latest entry
         let hist = route_with_web_host(
-            &http_get("/api/prompt/history?limit=1", auth_hdr),
+            &http_get("/v1/prompt/history?limit=1", auth_hdr),
             &snap,
             &cfg,
             Some(&token),
@@ -10373,7 +5844,7 @@ pub(crate) mod tests {
         }))
         .unwrap();
         let resp = route_with_web_host(
-            &http_post(API_PROMPT_PATH, &payload, ""),
+            &http_post(V1_PROMPT_PATH, &payload, ""),
             &snap,
             &cfg,
             None,
@@ -10418,7 +5889,7 @@ pub(crate) mod tests {
             }))
             .unwrap();
             let resp = route_with_web_host(
-                &http_post(API_PROMPT_PATH, &bad_body, ""),
+                &http_post(V1_PROMPT_PATH, &bad_body, ""),
                 &snap,
                 &cfg,
                 None,
@@ -10427,7 +5898,7 @@ pub(crate) mod tests {
             assert_eq!(resp.status, 400, "bad_url={bad_url}");
         }
 
-        // Legacy decode_image_data_url rejects > 6 MiB decoded with TooLarge, while POST /api/prompt
+        // Legacy decode_image_data_url rejects > 6 MiB decoded with TooLarge, while POST /v1/prompt
         // rejects attachments > 12 MiB decoded (MAX_PROMPT_ATTACHMENT_BYTES) with 413.
         let over_6mib_raw = vec![0x42u8; MAX_PROMPT_IMAGE_BYTES + 1];
         let over_6mib_url = format!("data:image/png;base64,{}", encode_base64(&over_6mib_raw));
@@ -10444,7 +5915,7 @@ pub(crate) mod tests {
         }))
         .unwrap();
         let huge_resp = route_with_web_host(
-            &http_post(API_PROMPT_PATH, &huge_body, ""),
+            &http_post(V1_PROMPT_PATH, &huge_body, ""),
             &snap,
             &cfg,
             None,
@@ -10468,7 +5939,7 @@ pub(crate) mod tests {
             .with_prompt_executor(executor.clone())
             .with_uploads_dir(&fx.link);
         let reparse_resp = route_with_web_host(
-            &http_post(API_PROMPT_PATH, &payload, ""),
+            &http_post(V1_PROMPT_PATH, &payload, ""),
             &snap,
             &cfg_reparse,
             None,
@@ -10636,7 +6107,7 @@ pub(crate) mod tests {
         .unwrap();
         assert!(body.len() > MAX_PROMPT_BODY_BYTES);
 
-        let raw_resp = send_loopback_request(&server, &snap, &http_post(API_PROMPT_PATH, &body, &auth_hdr));
+        let raw_resp = send_loopback_request(&server, &snap, &http_post(V1_PROMPT_PATH, &body, &auth_hdr));
         assert!(raw_resp.starts_with("HTTP/1.1 200 OK\r\n"), "resp={raw_resp}");
         assert!(raw_resp.contains("\"reply\":\"screenshot analyzed\""));
 
@@ -10679,13 +6150,13 @@ pub(crate) mod tests {
         // 1. Upload an image, receive an upload_id.
         let data_url = format!("data:image/png;base64,{}", encode_base64(b"\x89PNG\r\n\x1a\n-pad"));
         let up = serde_json::to_vec(&json!({ "data_url": data_url, "name": "a.png" })).unwrap();
-        let raw = send_loopback_request(&server, &snap, &http_post("/api/attachments", &up, &auth_hdr));
+        let raw = send_loopback_request(&server, &snap, &http_post("/v1/attachments", &up, &auth_hdr));
         assert!(raw.starts_with("HTTP/1.1 200 OK\r\n"), "resp={raw}");
         let upload_id = json_body(&raw)["upload_id"].as_str().unwrap().to_owned();
 
         // 2. Disallowed MIME is rejected.
         let bad = serde_json::to_vec(&json!({ "data_url": "data:application/x-msdownload;base64,AAAA" })).unwrap();
-        let raw = send_loopback_request(&server, &snap, &http_post("/api/attachments", &bad, &auth_hdr));
+        let raw = send_loopback_request(&server, &snap, &http_post("/v1/attachments", &bad, &auth_hdr));
         assert!(raw.starts_with("HTTP/1.1 400"), "resp={raw}");
 
         let spoof = serde_json::to_vec(&json!({
@@ -10705,7 +6176,7 @@ pub(crate) mod tests {
             ]
         }))
         .unwrap();
-        let raw = send_loopback_request(&server, &snap, &http_post(API_PROMPT_PATH, &prompt, &auth_hdr));
+        let raw = send_loopback_request(&server, &snap, &http_post(V1_PROMPT_PATH, &prompt, &auth_hdr));
         assert!(raw.starts_with("HTTP/1.1 200 OK\r\n"), "resp={raw}");
         let recorded = cli.recorded.lock().unwrap();
         assert!(recorded[0].prompt.contains(&upload_id));
@@ -10719,7 +6190,7 @@ pub(crate) mod tests {
                 "attachments": [{ "name": "z", "upload_id": id }]
             }))
             .unwrap();
-            let raw = send_loopback_request(&server, &snap, &http_post(API_PROMPT_PATH, &p, &auth_hdr));
+            let raw = send_loopback_request(&server, &snap, &http_post(V1_PROMPT_PATH, &p, &auth_hdr));
             assert!(raw.starts_with("HTTP/1.1 404") || raw.starts_with("HTTP/1.1 400"), "resp={raw}");
         }
 
@@ -10727,7 +6198,7 @@ pub(crate) mod tests {
         if std::env::var_os(crate::attachments_routes::TRANSCRIBE_CMD_ENV).is_none() {
             let audio = format!("data:audio/webm;base64,{}", encode_base64(&[1u8; 512]));
             let t = serde_json::to_vec(&json!({ "data_url": audio })).unwrap();
-            let raw = send_loopback_request(&server, &snap, &http_post("/api/transcribe", &t, &auth_hdr));
+            let raw = send_loopback_request(&server, &snap, &http_post("/v1/transcribe", &t, &auth_hdr));
             assert!(raw.starts_with("HTTP/1.1 503"), "resp={raw}");
             assert!(raw.contains("transcribe_backend_unconfigured"));
         }
@@ -10815,7 +6286,7 @@ pub(crate) mod tests {
         }))
         .unwrap();
         let resp = route_with_web_host(
-            &http_post(API_PROMPT_PATH, &payload, ""),
+            &http_post(V1_PROMPT_PATH, &payload, ""),
             &snap,
             &cfg,
             None,
@@ -10853,7 +6324,7 @@ pub(crate) mod tests {
         .unwrap();
         assert!(seven_mib_body.len() <= MAX_PROMPT_WITH_IMAGES_BODY_BYTES);
         let seven_mib_resp = route_with_web_host(
-            &http_post(API_PROMPT_PATH, &seven_mib_body, ""),
+            &http_post(V1_PROMPT_PATH, &seven_mib_body, ""),
             &snap,
             &cfg,
             None,
@@ -10884,7 +6355,7 @@ pub(crate) mod tests {
             }))
             .unwrap();
             let bad_resp = route_with_web_host(
-                &http_post(API_PROMPT_PATH, &bad_body, ""),
+                &http_post(V1_PROMPT_PATH, &bad_body, ""),
                 &snap,
                 &cfg,
                 None,
@@ -10908,7 +6379,7 @@ pub(crate) mod tests {
         .unwrap();
         assert!(huge_body.len() <= MAX_PROMPT_WITH_IMAGES_BODY_BYTES);
         let huge_resp = route_with_web_host(
-            &http_post(API_PROMPT_PATH, &huge_body, ""),
+            &http_post(V1_PROMPT_PATH, &huge_body, ""),
             &snap,
             &cfg,
             None,
@@ -10933,7 +6404,7 @@ pub(crate) mod tests {
         }))
         .unwrap();
         let reparse_resp = route_with_web_host(
-            &http_post(API_PROMPT_PATH, &reparse_body, ""),
+            &http_post(V1_PROMPT_PATH, &reparse_body, ""),
             &snap,
             &cfg_reparse,
             None,
@@ -10990,7 +6461,7 @@ pub(crate) mod tests {
         assert!(body.len() > 16 * 1024 * 1024);
         assert!(body.len() <= MAX_PROMPT_WITH_IMAGES_BODY_BYTES);
 
-        let raw_request = http_post(API_PROMPT_PATH, &body, &auth_hdr);
+        let raw_request = http_post(V1_PROMPT_PATH, &body, &auth_hdr);
         let addr = server.local_addr().unwrap();
         let client = thread::spawn(move || {
             let mut stream = TcpStream::connect(addr).unwrap();
@@ -11033,7 +6504,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn post_api_orchestrator_chat_routes_to_prompt_executor_and_requires_auth() {
+    fn post_v1_prompt_routes_to_prompt_executor_and_requires_auth() {
         let dir = temp_dir("orchestrator-chat");
         let token_raw = "0123456789abcdef0123456789abcdef";
         let token = BearerToken::new(token_raw).unwrap();
@@ -11064,14 +6535,14 @@ pub(crate) mod tests {
         let unauth = send_loopback_request(
             &server,
             &snap,
-            &http_post(API_ORCHESTRATOR_CHAT_PATH, &payload, ""),
+            &http_post(V1_PROMPT_PATH, &payload, ""),
         );
         assert!(unauth.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
 
         let ok = send_loopback_request(
             &server,
             &snap,
-            &http_post(API_ORCHESTRATOR_CHAT_PATH, &payload, &auth_hdr),
+            &http_post(V1_PROMPT_PATH, &payload, &auth_hdr),
         );
         assert!(ok.starts_with("HTTP/1.1 200 OK\r\n"), "resp={ok}");
         assert!(ok.contains("\"ok\":true"));
@@ -11086,7 +6557,7 @@ pub(crate) mod tests {
         assert_eq!(recorded[0].project.as_deref(), Some("fleet-watch"));
         assert_eq!(recorded[0].attachments.len(), 1);
 
-        // Forbidden model rejected on /api/orchestrator/chat too.
+        // Forbidden model rejected on /v1/prompt too.
         let bad_payload = serde_json::to_vec(&json!({
             "prompt": "bad",
             "provider": "gemini",
@@ -11096,7 +6567,7 @@ pub(crate) mod tests {
         let bad = send_loopback_request(
             &server,
             &snap,
-            &http_post(API_ORCHESTRATOR_CHAT_PATH, &bad_payload, &auth_hdr),
+            &http_post(V1_PROMPT_PATH, &bad_payload, &auth_hdr),
         );
         assert!(bad.starts_with("HTTP/1.1 400 Bad Request\r\n"));
         assert!(bad.contains("forbidden_model"));
@@ -11140,15 +6611,15 @@ pub(crate) mod tests {
     #[test]
     fn guard_selections_are_neither_global_enablement_nor_host_activity() {
         let dir = temp_dir("guard-status");
-        let status = || read_hooks_status(Some(&dir), Some(&dir));
-        assert_eq!(status(), HooksStatusReport::unavailable());
+        let status = || read_hooks_status_with(Some(&dir), Some(&dir), &HookSignals::default());
+        assert!(!status().available && status().modules.is_empty());
         let overlay = dir.join(HOOKS_TOGGLES_FILE_NAME);
         fs::write(&overlay, br#"{"schema_version":1,"hooks":{
             "guard_commands":true,"handoff_snapshot":true,"lesson_prompt_inject":true}}"#).unwrap();
         assert_eq!(status().enabled, None);
         assert_eq!(status().selected_count, Some(1));
-        fs::write(dir.join("hooks-config.json"), br#"{"enabled":true}"#).unwrap();
-        let config = dir.join("hooks-guard-config.json");
+        fs::write(dir.join("hooks-guard-config.json"), br#"{"enabled":true}"#).unwrap();
+        let config = dir.join("hooks-config.json");
         for enabled in [false, true] {
             fs::write(&config, json!({"enabled":enabled,"modules":{
                 "guard_commands":{"enabled":false},"guard_paths":{"enabled":true}
@@ -11166,7 +6637,32 @@ pub(crate) mod tests {
             assert_eq!(report.last_invocation, None);
         }
         fs::write(&overlay, b"{").unwrap();
-        assert_eq!(status(), HooksStatusReport::unavailable());
+        assert!(!status().available && status().registry.iter().any(|m| m.configured.is_none()));
+    }
+
+    #[test]
+    fn hooks_toggle_edit_routes_check_cookie_origin_and_use_distinct_roots() {
+        let root = crate::storage::tests::TempDir::new("hook-edit-cookie");
+        let skill = root.path();
+        let daemon = skill.join("daemon");
+        fs::create_dir(&daemon).unwrap();
+        let token = BearerToken::new("0123456789abcdef0123456789abcdef").unwrap();
+        let cookie = format!("Cookie: fw_session={}\r\n", token.legacy_browser_cookie());
+        let server = LoopbackServer::bind(0, Some(token)).unwrap()
+            .with_rw_options(daemon.clone(), skill.to_owned())
+            .with_web_ui_index_path(skill.join("index.html"));
+        let snap = Snapshot { status: &Value::Null, providers: &Value::Null };
+        for (path, body, status) in [
+            (API_HOOKS_CONFIG_PATH, r#"{"hook":"rag_inject","config":{"enabled":true}}"#, "200 OK"),
+            (API_HOOKS_CUSTOM_PATH, r#"{"name":"My hook","trigger":"Stop","command":"check"}"#, "201 Created"),
+        ] {
+            let post = |origin: &str| send_loopback_request(&server, &snap,
+                &http_post(path, body.as_bytes(), &format!("{cookie}Origin: {origin}\r\n")));
+            assert!(post("http://localhost:7777").starts_with("HTTP/1.1 403 "));
+            assert!(post("http://127.0.0.1:7777").starts_with(&format!("HTTP/1.1 {status}")));
+        }
+        assert!(skill.join("hooks-config.json").is_file());
+        assert!(daemon.join("custom-hooks.json").is_file());
     }
 
     #[test]
@@ -11269,8 +6765,8 @@ pub(crate) mod tests {
         assert_eq!(stored["hooks"]["guard_paths"], true);
         assert_eq!(stored["hooks"]["guard_commands"], false);
 
-        // 6. GET /api/live reflects persisted hook toggles
-        let live = send_loopback_request(&server, &snap, &http_get("/api/live", &auth_hdr));
+        // 6. GET /v1/live reflects persisted hook toggles
+        let live = send_loopback_request(&server, &snap, &http_get("/v1/live", &auth_hdr));
         assert!(live.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(live.contains("\"available\":true"));
         assert!(live.contains("\"guard_paths\""));
@@ -11445,7 +6941,7 @@ pub(crate) mod tests {
         assert!(api(&first).starts_with("HTTP/1.1 200"));
         let same = format!("{first}Origin: http://127.0.0.1:7777\r\n");
         let cross = format!("{first}Origin: http://127.0.0.1:7778\r\n");
-        let mutate = |headers: &str| send(http_post("/api/toggles", br#"{"auto_clear":true}"#, headers));
+        let mutate = |headers: &str| send(http_post("/v1/toggles", br#"{"auto_clear":true}"#, headers));
         assert!(mutate(&cross).starts_with("HTTP/1.1 403"));
         assert!(mutate(&same).starts_with("HTTP/1.1 200"));
         assert!(mutate(&format!("{bearer}{cross}")).starts_with("HTTP/1.1 200"));
@@ -11459,7 +6955,10 @@ pub(crate) mod tests {
         assert!(reply.contains(&format!("Set-Cookie: {name}=;")) && reply.contains("Max-Age=0"));
         let body: Value = serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(body["recovery_codes"].as_array().unwrap().len(), 10);
-        assert!(request().starts_with("HTTP/1.1 401"));
+        const SIXTH_FAILURE: usize = 6;
+        for _ in 1..SIXTH_FAILURE {
+            assert!(request().starts_with("HTTP/1.1 401"));
+        }
         assert!(request().starts_with("HTTP/1.1 429"));
         assert!(api(&second).starts_with("HTTP/1.1 401"));
         fs::write(dir.join("auth/auth.enc"), "broken").unwrap();
@@ -11515,13 +7014,13 @@ pub(crate) mod tests {
             .expect("Set-Cookie header present");
         assert_eq!(cookie_pair, format!("fw_session={legacy_cookie}"));
 
-        // 2. Subsequent /api/* requests authenticate with Cookie: fw_session=... (no Authorization header).
+        // 2. Subsequent web requests authenticate with Cookie: fw_session=... (no Authorization header).
         let cookie_hdr = format!("Cookie: {cookie_pair}\r\nOrigin: http://127.0.0.1:7777\r\n");
-        let raw_live = send_loopback_request(&server, &snap, &http_get("/api/live", &cookie_hdr));
+        let raw_live = send_loopback_request(&server, &snap, &http_get("/v1/live", &cookie_hdr));
         assert!(raw_live.starts_with("HTTP/1.1 200 OK\r\n"), "live={raw_live}");
 
         let raw_models =
-            send_loopback_request(&server, &snap, &http_get("/api/models", &cookie_hdr));
+            send_loopback_request(&server, &snap, &http_get("/v1/models", &cookie_hdr));
         assert!(
             raw_models.starts_with("HTTP/1.1 200 OK\r\n"),
             "models={raw_models}"
@@ -11531,7 +7030,7 @@ pub(crate) mod tests {
         let raw_toggles = send_loopback_request(
             &server,
             &snap,
-            &http_post("/api/toggles", &toggle_body, &cookie_hdr),
+            &http_post("/v1/toggles", &toggle_body, &cookie_hdr),
         );
         assert!(
             raw_toggles.starts_with("HTTP/1.1 200 OK\r\n"),
@@ -11560,7 +7059,7 @@ pub(crate) mod tests {
         let raw_orch_chat = send_loopback_request(
             &server,
             &snap,
-            &http_post(API_ORCHESTRATOR_CHAT_PATH, &orch_chat_body, &cookie_hdr),
+            &http_post(V1_PROMPT_PATH, &orch_chat_body, &cookie_hdr),
         );
         assert!(
             raw_orch_chat.starts_with("HTTP/1.1 200 OK\r\n"),
@@ -11571,7 +7070,7 @@ pub(crate) mod tests {
         // Multiple cookies in a single Cookie header also work.
         let multi_cookie_hdr = format!("Cookie: other=foo; {cookie_pair}; theme=dark\r\n");
         let raw_multi =
-            send_loopback_request(&server, &snap, &http_get("/api/live", &multi_cookie_hdr));
+            send_loopback_request(&server, &snap, &http_get("/v1/live", &multi_cookie_hdr));
         assert!(raw_multi.starts_with("HTTP/1.1 200 OK\r\n"));
 
         // 3. Wrong, malformed, or duplicate fw_session cookies return 401 without echoing secrets.
@@ -11584,7 +7083,7 @@ pub(crate) mod tests {
             format!("Cookie: fw_session={token_raw}; fw_session={wrong_token}\r\n"),
             format!("Authorization: Bearer {wrong_token}\r\n{cookie_hdr}"),
         ] {
-            let resp = send_loopback_request(&server, &snap, &http_get("/api/live", &bad_hdr));
+            let resp = send_loopback_request(&server, &snap, &http_get("/v1/live", &bad_hdr));
             assert!(
                 resp.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
                 "expected 401 for {bad_hdr:?}, got {resp}"
@@ -11595,7 +7094,7 @@ pub(crate) mod tests {
 
         // Duplicate Cookie header lines are rejected cleanly without echoing cookie values.
         let dup_hdr = format!("Cookie: a=1\r\n{cookie_hdr}");
-        let raw_dup = send_loopback_request(&server, &snap, &http_get("/api/live", &dup_hdr));
+        let raw_dup = send_loopback_request(&server, &snap, &http_get("/v1/live", &dup_hdr));
         assert!(raw_dup.starts_with("HTTP/1.1 400 Bad Request\r\n"));
         assert!(raw_dup.contains("duplicate_cookie"));
         assert!(!raw_dup.contains(token_raw));
@@ -11612,19 +7111,19 @@ pub(crate) mod tests {
                     .with_service_prober(Arc::new(StubServiceProber)),
             );
         for (req, label) in [
-            (http_get("/api/live", &cookie_hdr), "GET /api/live"),
-            (http_get("/api/models", &cookie_hdr), "GET /api/models"),
+            (http_get("/v1/live", &cookie_hdr), "GET /v1/live"),
+            (http_get("/v1/models", &cookie_hdr), "GET /v1/models"),
             (
-                http_post("/api/toggles", &toggle_body, &cookie_hdr),
-                "POST /api/toggles",
+                http_post("/v1/toggles", &toggle_body, &cookie_hdr),
+                "POST /v1/toggles",
             ),
             (
                 http_post(API_HOOKS_TOGGLE_PATH, hooks_toggle_body, &cookie_hdr),
                 "POST /api/hooks/toggle",
             ),
             (
-                http_post(API_ORCHESTRATOR_CHAT_PATH, &orch_chat_body, &cookie_hdr),
-                "POST /api/orchestrator/chat",
+                http_post(V1_PROMPT_PATH, &orch_chat_body, &cookie_hdr),
+                "POST /v1/prompt",
             ),
         ] {
             let resp = send_loopback_request(&server_no_web_host, &snap, &req);
@@ -11638,7 +7137,7 @@ pub(crate) mod tests {
         let bearer_ok = send_loopback_request(
             &server_no_web_host,
             &snap,
-            &http_get("/api/live", &bearer_hdr),
+            &http_get("/v1/live", &bearer_hdr),
         );
         assert!(bearer_ok.starts_with("HTTP/1.1 200 OK\r\n"));
 
@@ -11778,7 +7277,7 @@ pub(crate) mod tests {
         }))
         .unwrap();
         let resp = route_with_web_host(
-            &http_post("/api/prompt", &ui_payload, ""),
+            &http_post("/v1/prompt", &ui_payload, ""),
             &empty_snap,
             &cfg,
             None,
@@ -11814,7 +7313,7 @@ pub(crate) mod tests {
             providers: &cloud_providers,
         };
         let resp2 = route_with_web_host(
-            &http_post("/api/prompt", &ui_payload, ""),
+            &http_post("/v1/prompt", &ui_payload, ""),
             &cloud_snap,
             &cfg,
             None,
@@ -11848,7 +7347,7 @@ pub(crate) mod tests {
         }))
         .unwrap();
         let resp_unknown = route_with_web_host(
-            &http_post("/api/prompt", &bad_unknown, ""),
+            &http_post("/v1/prompt", &bad_unknown, ""),
             &empty_snap,
             &cfg,
             None,
@@ -11865,7 +7364,7 @@ pub(crate) mod tests {
         }))
         .unwrap();
         let resp_forb = route_with_web_host(
-            &http_post("/api/prompt", &bad_resolved, ""),
+            &http_post("/v1/prompt", &bad_resolved, ""),
             &empty_snap,
             &cfg,
             None,
@@ -11881,7 +7380,7 @@ pub(crate) mod tests {
         }))
         .unwrap();
         let resp_hist = route_with_web_host(
-            &http_post("/api/prompt", &bad_history, ""),
+            &http_post("/v1/prompt", &bad_history, ""),
             &empty_snap,
             &cfg,
             None,
@@ -11897,7 +7396,7 @@ pub(crate) mod tests {
         }))
         .unwrap();
         let resp_env = route_with_web_host(
-            &http_post("/api/prompt", &bad_env, ""),
+            &http_post("/v1/prompt", &bad_env, ""),
             &empty_snap,
             &cfg,
             None,
@@ -11913,7 +7412,7 @@ pub(crate) mod tests {
         }))
         .unwrap();
         let resp_mode = route_with_web_host(
-            &http_post("/api/prompt", &bad_mode, ""),
+            &http_post("/v1/prompt", &bad_mode, ""),
             &empty_snap,
             &cfg,
             None,
@@ -12798,7 +8297,9 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             schedule_id: "sched-1".into(),
             name: "audit".into(),
             prompt: "Run audit".into(),
-            legacy_target: false, execution_mode: crate::schedules::ExecutionMode::Direct, target_thread_id: None,
+            legacy_target: false, execution_mode: crate::schedules::ExecutionMode::Direct,
+            use_schedule_provider: false,
+            target_thread_id: None,
             provider: None,
             model: None,
             compute: None,
@@ -12812,6 +8313,8 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         assert!(stub.recorded.lock().unwrap().is_empty());
         let mut pinned = run.clone();
         pinned.provider = Some("claude".into());
+        assert_eq!(dispatcher.dispatch(&pinned).unwrap_err(), "schedule_snapshot_unavailable");
+        let dispatcher = dispatcher.with_schedule_test_memory().with_cloud_fallback_snapshot(cloud_snapshot_for_test()).with_now_fn(fixed_now);
         let outcome = dispatcher.dispatch(&pinned).unwrap();
         assert!(outcome.contains("done"));
         let recorded = stub.recorded.lock().unwrap();
@@ -12952,7 +8455,9 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             schedule_id: "sched-1".into(),
             name: "nightly".into(),
             prompt: "Run nightly check".into(),
-            legacy_target: false, execution_mode: crate::schedules::ExecutionMode::Direct, target_thread_id: None,
+            legacy_target: false, execution_mode: crate::schedules::ExecutionMode::Direct,
+            use_schedule_provider: false,
+            target_thread_id: None,
             provider: provider.map(str::to_owned),
             model: model.map(str::to_owned),
             compute: None,
@@ -12980,22 +8485,24 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             )
             .unwrap();
 
+        let configured = PromptExecutorScheduleDispatcher::new(stub.clone())
+            .with_toggle_store(store.clone()).with_schedule_test_memory().with_cloud_fallback_snapshot(cloud_snapshot_for_test()).with_now_fn(fixed_now);
         // 2a. Empty/None schedule fields fall back to Settings defaults.
-        dispatcher.dispatch(&make_run(None, None)).unwrap();
+        configured.dispatch(&make_run(None, None)).unwrap();
         // 2b. Explicit "auto" provider and empty model fall back to Settings defaults.
-        dispatcher
+        configured
             .dispatch(&make_run(Some("auto"), Some("")))
             .unwrap();
         // 2c. Per-schedule explicit provider + model ALWAYS take precedence over Settings defaults.
-        dispatcher
+        configured
             .dispatch(&make_run(Some("codex"), Some("gpt-6-luna")))
             .unwrap();
         // 2d. Per-schedule explicit provider wins while None model falls back to Settings default.
-        dispatcher
+        configured
             .dispatch(&make_run(Some("codex"), None))
             .unwrap();
         // 2e. "auto" provider falls back to Settings default while per-schedule model wins.
-        dispatcher
+        configured
             .dispatch(&make_run(Some("auto"), Some("gemini-4-neon")))
             .unwrap();
 
@@ -13185,9 +8692,10 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             fs::set_permissions(script, fs::Permissions::from_mode(0o700)).unwrap();
         }
 
-        let runner = StdCliPromptRunner::for_scheduled()
+        let mut runner = StdCliPromptRunner::for_scheduled()
             .with_path_override(bin.into_os_string())
             .with_workspace_dir(&workspace);
+        runner.managed_policy_path = root.join("policy.json");
         let req = ResolvedPromptRequest {
             prompt: "check workspace".into(),
             provider: "claude".into(),
@@ -13199,6 +8707,12 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             prompt_id: None,
             permission_mode: None,
         };
+        for ceiling in ["approval-required", "auto-accept-edits"] {
+            write_ceiling_policy(&runner.managed_policy_path, ceiling);
+            assert!(matches!(runner.run_prompt(&req),
+                Err(PromptError::Unavailable(code)) if code == "runtime_mode_ceiling"));
+        }
+        write_ceiling_policy(&runner.managed_policy_path, "auto");
         let reply = runner.run_prompt(&req).unwrap().reply;
         assert_eq!(fs::canonicalize(reply.trim()).unwrap(), fs::canonicalize(&workspace).unwrap());
         fs::remove_dir_all(root).unwrap();
@@ -13415,7 +8929,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         assert!(byte_bounded.contains("..."));
         assert!(byte_bounded.ends_with("\n\nCurrent user message:\nfollow-up"));
 
-        // 5. POST /api/prompt forwards history through to CliPromptRunner.
+        // 5. POST /v1/prompt forwards history through to CliPromptRunner.
         let transport = MockHarnessTransport::ok("unused", "bonsai-2.5-27b");
         let native_runner = crate::native_harness::NativeHarnessRunner::new(
             transport,
@@ -13446,7 +8960,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         }))
         .unwrap();
         let resp = route_with_web_host(
-            &http_post("/api/prompt", &payload, ""),
+            &http_post("/v1/prompt", &payload, ""),
             &snap,
             &cfg,
             None,
@@ -13487,7 +9001,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         prepend_orbis_delegation_context(&mut none_prompt, None, Some("4"));
         assert_eq!(none_prompt, "Default prompt");
 
-        // End-to-end POST /api/prompt forwards Orbis delegation context to CLI runner for smart/full only.
+        // End-to-end POST /v1/prompt forwards Orbis delegation context to CLI runner for smart/full only.
         let transport = MockHarnessTransport::ok("unused", "bonsai-2.5-27b");
         let native_runner = crate::native_harness::NativeHarnessRunner::new(
             transport,
@@ -13547,7 +9061,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         ] {
             let body = serde_json::to_vec(&payload).unwrap();
             let resp = route_with_web_host(
-                &http_post("/api/prompt", &body, ""),
+                &http_post("/v1/prompt", &body, ""),
                 &snap,
                 &cfg,
                 None,
@@ -13580,7 +9094,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         ] {
             let body = serde_json::to_vec(&bad_payload).unwrap();
             let resp = route_with_web_host(
-                &http_post("/api/prompt", &body, ""),
+                &http_post("/v1/prompt", &body, ""),
                 &snap,
                 &cfg,
                 None,
@@ -13815,7 +9329,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
 
         // 1. Auth required when token is configured.
         let unauth = route_with_web_host(
-            &http_get("/api/prompt/steer?id=thr_steer_1", ""),
+            &http_get("/v1/prompt/steer?id=thr_steer_1", ""),
             &snap,
             &cfg,
             Some(&token),
@@ -13825,7 +9339,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
 
         // 2. Strict ID validation rejects traversal / missing IDs.
         let bad_id = route_with_web_host(
-            &http_get("/api/prompt/steer?id=../escape", auth_hdr),
+            &http_get("/v1/prompt/steer?id=../escape", auth_hdr),
             &snap,
             &cfg,
             Some(&token),
@@ -13845,7 +9359,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         }))
         .unwrap();
         let posted = route_with_web_host(
-            &http_post("/api/prompt/steer", &steer_payload, auth_hdr),
+            &http_post("/v1/prompt/steer", &steer_payload, auth_hdr),
             &snap,
             &cfg,
             Some(&token),
@@ -13860,7 +9374,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
 
         // 4. GET peeks without draining; GET?drain=1 drains.
         let peeked = route_with_web_host(
-            &http_get("/api/prompt/steer?id=thr_steer_1", auth_hdr),
+            &http_get("/v1/prompt/steer?id=thr_steer_1", auth_hdr),
             &snap,
             &cfg,
             Some(&token),
@@ -13869,7 +9383,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         assert_eq!(peeked.status, 200);
         assert_eq!(parse_json_body(&peeked)["queued_count"], 1);
 
-        // 5. Next POST /api/prompt on the same thread_id drains queued steers into prompt.
+        // 5. Next POST /v1/prompt on the same thread_id drains queued steers into prompt.
         let prompt_payload = serde_json::to_vec(&json!({
             "prompt": "Continue work",
             "provider": "claude",
@@ -13878,7 +9392,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         }))
         .unwrap();
         let prompt_resp = route_with_web_host(
-            &http_post("/api/prompt", &prompt_payload, auth_hdr),
+            &http_post("/v1/prompt", &prompt_payload, auth_hdr),
             &snap,
             &cfg,
             Some(&token),
@@ -13899,7 +9413,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         }))
         .unwrap();
         let huge_resp = route_with_web_host(
-            &http_post("/api/prompt/steer", &huge_steer, auth_hdr),
+            &http_post("/v1/prompt/steer", &huge_steer, auth_hdr),
             &snap,
             &cfg,
             Some(&token),
@@ -13914,7 +9428,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             }))
             .unwrap();
             let r = route_with_web_host(
-                &http_post("/api/prompt/steer", &item, auth_hdr),
+                &http_post("/v1/prompt/steer", &item, auth_hdr),
                 &snap,
                 &cfg,
                 Some(&token),
@@ -13928,7 +9442,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         }))
         .unwrap();
         let overflow_resp = route_with_web_host(
-            &http_post("/api/prompt/steer", &overflow, auth_hdr),
+            &http_post("/v1/prompt/steer", &overflow, auth_hdr),
             &snap,
             &cfg,
             Some(&token),
@@ -13941,7 +9455,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         );
 
         let drained = route_with_web_host(
-            &http_get("/api/prompt/steer?id=thr_bounds&drain=1", auth_hdr),
+            &http_get("/v1/prompt/steer?id=thr_bounds&drain=1", auth_hdr),
             &snap,
             &cfg,
             Some(&token),
@@ -13987,7 +9501,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         );
 
         let payload = json!({"prompt":"go","provider":"claude","thread_id":thread}).to_string();
-        let request = http_post("/api/prompt", payload.as_bytes(), "");
+        let request = http_post("/v1/prompt", payload.as_bytes(), "");
         let (status, providers) = (json!({}), json!({}));
         let snap = Snapshot {
             status: &status,
@@ -14071,7 +9585,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 .with_prompt_executor(executor.clone())
                 .with_prompt_steer_queue(Arc::clone(&queue));
             let body = serde_json::to_vec(&payload).unwrap();
-            let resp = route_with_web_host(&http_post("/api/prompt", &body, ""), &snap, &cfg, None, fixed_now());
+            let resp = route_with_web_host(&http_post("/v1/prompt", &body, ""), &snap, &cfg, None, fixed_now());
             let prompts = executor.recorded.lock().unwrap().clone();
             (resp, prompts)
         };
@@ -14123,7 +9637,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         let post = |payload: Value| {
             let body = serde_json::to_vec(&payload).unwrap();
             parse_json_body(&route_with_web_host(
-                &http_post("/api/prompt/steer", &body, ""), &snap, &cfg, None, fixed_now(),
+                &http_post("/v1/prompt/steer", &body, ""), &snap, &cfg, None, fixed_now(),
             ))
         };
 
@@ -14143,7 +9657,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
 
         // The legacy client shape `{target_id, text}` is rejected loudly, never silently queued.
         let legacy = route_with_web_host(
-            &http_post("/api/prompt/steer", br#"{"target_id":"pr_live","text":"x"}"#, ""),
+            &http_post("/v1/prompt/steer", br#"{"target_id":"pr_live","text":"x"}"#, ""),
             &snap, &cfg, None, fixed_now(),
         );
         assert_eq!(legacy.status, 400);
@@ -14188,7 +9702,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             );
         }
         let resp = route_with_web_host(
-            &http_get("/api/prompt/trace?id=trace_cap", ""),
+            &http_get("/v1/prompt/trace?id=trace_cap", ""),
             &snap,
             &cfg,
             None,
@@ -14211,7 +9725,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         assert!(!last["detail"].as_str().unwrap().contains("sk-ant-"));
 
         let bad = route_with_web_host(
-            &http_get("/api/prompt/trace?id=../bad", ""),
+            &http_get("/v1/prompt/trace?id=../bad", ""),
             &snap,
             &cfg,
             None,
@@ -14267,7 +9781,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             let _ = fs::remove_dir_all(&root);
         }
 
-        // 3. LoopbackServer serves GET /api/prompt/trace?id=...&stream=1 over SSE and closes on done.
+        // 3. LoopbackServer serves GET /v1/prompt/trace?id=...&stream=1 over SSE and closes on done.
         let token = BearerToken::new("0123456789abcdef0123456789abcdef").unwrap();
         let auth_hdr = "Authorization: Bearer 0123456789abcdef0123456789abcdef\r\n";
         let live_cfg = WebHostConfig::new();
@@ -14283,7 +9797,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 .unwrap();
             stream
                 .write_all(&http_get(
-                    "/api/prompt/trace?id=sse_prompt_1&stream=1",
+                    "/v1/prompt/trace?id=sse_prompt_1&stream=1",
                     auth_hdr,
                 ))
                 .unwrap();
@@ -14612,7 +10126,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 "attachments": [{"data_url": format!("data:{mime};base64,{}", encode_base64(bytes))}]
             })).unwrap();
             let response = route_with_web_host(
-                &http_post(API_PROMPT_PATH, &image_payload, ""),
+                &http_post(V1_PROMPT_PATH, &image_payload, ""),
                 &cloud_snap, &cfg_images, None, fixed_now(),
             );
             assert_eq!(response.status, 200);
@@ -14636,7 +10150,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             "attachments": [{"name": "screenshot.PNG"}],
         })).unwrap();
         let response = route_with_web_host(
-            &http_post(API_PROMPT_PATH, &image_payload, ""),
+            &http_post(V1_PROMPT_PATH, &image_payload, ""),
             &held_snap, &cfg_images, None, fixed_now(),
         );
         assert_eq!(response.status, 503);
@@ -14650,7 +10164,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             true,
             Arc::new(LocalConcurrencyTracker::default()),
         )));
-        let r1 = route_with_web_host(&http_post("/api/prompt", &payload, ""), &cloud_snap, &cfg1, None, fixed_now());
+        let r1 = route_with_web_host(&http_post("/v1/prompt", &payload, ""), &cloud_snap, &cfg1, None, fixed_now());
         assert_eq!(r1.status, 200);
         assert_eq!(parse_json_body(&r1)["provider"], "qwen4");
 
@@ -14662,7 +10176,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             true,
             busy_tracker,
         )));
-        let r2 = route_with_web_host(&http_post("/api/prompt", &payload, ""), &cloud_snap, &cfg2, None, fixed_now());
+        let r2 = route_with_web_host(&http_post("/v1/prompt", &payload, ""), &cloud_snap, &cfg2, None, fixed_now());
         assert_eq!(r2.status, 200);
         assert_eq!(parse_json_body(&r2)["provider"], "colab");
 
@@ -14672,7 +10186,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             false,
             Arc::new(LocalConcurrencyTracker::default()),
         )));
-        let r3 = route_with_web_host(&http_post("/api/prompt", &payload, ""), &cloud_snap, &cfg3, None, fixed_now());
+        let r3 = route_with_web_host(&http_post("/v1/prompt", &payload, ""), &cloud_snap, &cfg3, None, fixed_now());
         assert_eq!(r3.status, 200);
         assert_eq!(parse_json_body(&r3)["reply"], "cloud reply");
 
@@ -14733,7 +10247,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         ] {
             let cfg = WebHostConfig::new()
                 .with_prompt_executor(Arc::new(ErrorThenCloudExecutor { first_error }));
-            let resp = route_with_web_host(&http_post("/api/prompt", &payload, ""), &cloud_snap, &cfg, None, fixed_now());
+            let resp = route_with_web_host(&http_post("/v1/prompt", &payload, ""), &cloud_snap, &cfg, None, fixed_now());
             assert_eq!(resp.status, 200);
             let body = parse_json_body(&resp);
             assert_eq!(body["ok"], true);
@@ -14767,6 +10281,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
     }
 
     include!("schedule_compute_tests.rs");
+    include!("schedule_admission_tests.rs");
 
     fn schedule_run_for_fallback_test() -> crate::schedules::DueScheduleRun {
         crate::schedules::DueScheduleRun {
@@ -14776,7 +10291,9 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             schedule_id: "sched-fb".into(),
             name: "fallback".into(),
             prompt: "Inspect repo and summarise".into(),
-            legacy_target: false, execution_mode: crate::schedules::ExecutionMode::Direct, target_thread_id: None,
+            legacy_target: false, execution_mode: crate::schedules::ExecutionMode::Direct,
+            use_schedule_provider: false,
+            target_thread_id: None,
             provider: Some("auto".into()),
             model: None,
             compute: None,
@@ -14839,7 +10356,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             json!({"claude":"hold"}),
         );
         let dispatcher = PromptExecutorScheduleDispatcher::new(Arc::clone(&exec) as Arc<dyn PromptExecutor>)
-            .with_cloud_fallback_snapshot(Arc::new(move || Some((status.clone(), json!({
+            .with_schedule_test_memory().with_cloud_fallback_snapshot(Arc::new(move || Some((status.clone(), json!({
                 "claude":{"enabled":true}, "codex":{"enabled":false}, "antigravity":{"enabled":false},
             })))))
             .with_now_fn(fixed_now);
@@ -14865,7 +10382,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             recorded: Mutex::new(Vec::new()),
         });
         let dispatcher = PromptExecutorScheduleDispatcher::new(Arc::clone(&exec) as Arc<dyn PromptExecutor>)
-            .with_cloud_fallback_snapshot(cloud_snapshot_for_test())
+            .with_schedule_test_memory().with_cloud_fallback_snapshot(cloud_snapshot_for_test())
             .with_now_fn(fixed_now);
         let out = dispatcher.dispatch(&schedule_run_for_fallback_test()).unwrap();
         assert!(out.contains("cloud ran on"), "{out}");
@@ -14905,7 +10422,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         let mixed: Arc<ScheduleCloudSnapshot> =
             Arc::new(move || Some((snapshot_status.clone(), all_enabled.clone())));
         let dispatcher = PromptExecutorScheduleDispatcher::new(Arc::clone(&exec) as Arc<dyn PromptExecutor>)
-            .with_cloud_fallback_snapshot(mixed)
+            .with_schedule_test_memory().with_cloud_fallback_snapshot(mixed)
             .with_now_fn(fixed_now);
         dispatcher.dispatch(&schedule_run_for_fallback_test()).unwrap();
         {
@@ -14966,7 +10483,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 recorded: Mutex::new(Vec::new()),
             });
             let dispatcher = PromptExecutorScheduleDispatcher::new(Arc::clone(&exec) as Arc<dyn PromptExecutor>)
-                .with_cloud_fallback_snapshot(cloud_snapshot_for_test())
+                .with_schedule_test_memory().with_cloud_fallback_snapshot(cloud_snapshot_for_test())
                 .with_now_fn(fixed_now);
             let mut run = schedule_run_for_fallback_test();
             run.provider = Some(pin.into());
@@ -15002,7 +10519,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         };
         let payload = json!({"prompt":"ping","thread_id":feed.id,"record_in_thread":true,
                 "provider":"claude","model":"claude-sonnet-4-5","effort":"high"});
-        let raw = http_post("/api/prompt", payload.to_string().as_bytes(), &auth);
+        let raw = http_post("/v1/prompt", payload.to_string().as_bytes(), &auth);
         let result = route_with_web_host(&raw, &snap, &config, Some(&token), fixed_now());
         assert_eq!(result.status, 200, "{:?}", result.body);
         assert_eq!(
@@ -15029,7 +10546,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         std::fs::write(&path, br#"[{"id":"demo","providers":["claude"]}]"#).unwrap();
         let mut conflicting = payload.clone();
         conflicting["provider"] = json!("codex");
-        let other = http_post("/api/prompt", conflicting.to_string().as_bytes(), &auth);
+        let other = http_post("/v1/prompt", conflicting.to_string().as_bytes(), &auth);
         let result = route_with_web_host(&other, &snap, &config, Some(&token), fixed_now());
         assert_eq!(result.status, 200, "{:?}", result.body);
         assert_eq!(exec.calls.lock().unwrap().last().unwrap().0, "claude");
@@ -15038,10 +10555,43 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         let auto = Snapshot { status: &status, providers: &providers };
         let mut auto_request = payload.clone();
         auto_request["provider"] = json!("auto");
-        let auto_raw = http_post("/api/prompt", auto_request.to_string().as_bytes(), &auth);
+        let auto_raw = http_post("/v1/prompt", auto_request.to_string().as_bytes(), &auth);
         let result = route_with_web_host(&auto_raw, &auto, &config, Some(&token), fixed_now());
         assert_eq!(result.status, 200, "{:?}", result.body);
         assert_ne!(exec.calls.lock().unwrap().last().unwrap().0, "codex");
+    }
+
+    #[test]
+    fn scheduled_pins_enforce_admission_and_canonical_project_assignment() {
+        let root = temp_dir("scheduled-pins");
+        let store = Arc::new(Mutex::new(ThreadStore::open(&root).unwrap()));
+        let feed = store.lock().unwrap().ensure_project_thread("demo", None).unwrap();
+        let exec = Arc::new(ModelRecordingExecutor { calls: Mutex::new(vec![]), missing: vec![] });
+        let config = WebHostConfig::new().with_prompt_threads(store).with_prompt_executor(exec.clone()).for_schedule();
+        let providers = json!({"codex":{"enabled":true},"gemini":{"enabled":true},"bonsai":{"enabled":true}});
+        let run = |provider: &str, model: &str, status: Value| {
+            let payload = json!({"prompt":"ping","thread_id":feed.id,"record_in_thread":true,
+                "provider":provider,"model":model});
+            let raw = http_post("/v1/prompt", payload.to_string().as_bytes(), "");
+            route_with_web_host(&raw, &Snapshot { status: &status, providers: &providers }, &config, None, fixed_now())
+        };
+        for result in [
+            run("Codex", "", json!({"provider_pacing_modes":{"codex":"hold"}})),
+            run("CoDeX", "", quota_status_with_meters(1., 1., 100., 1., 1., 1., json!({}))),
+            run("Bonsai", "qwen4-35b", json!({"provider_pacing_modes":{"qwen4":"hold"}})),
+        ] {
+            assert_eq!(result.status, 503, "{:?}", parse_json_body(&result));
+            assert_eq!(parse_json_body(&result)["error"]["code"], "scheduled_thread_provider_unavailable");
+        }
+        std::fs::write(root.join("projects.json"), br#"[{"id":"demo","providers":["gemini"]}]"#).unwrap();
+        let healthy = quota_status_with_meters(1., 1., 1., 1., 1., 1., json!({}));
+        let denied = run("codex", "", healthy.clone());
+        assert_eq!(denied.status, 503);
+        assert_eq!(parse_json_body(&denied)["error"]["code"], "project_provider_unavailable");
+        assert!(exec.calls.lock().unwrap().is_empty());
+        let allowed = run("AGY", "", healthy);
+        assert_eq!(allowed.status, 200, "{:?}", parse_json_body(&allowed));
+        assert_eq!(exec.calls.lock().unwrap()[0].0, "gemini");
     }
 
     #[test]
@@ -15063,7 +10613,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         std::fs::write(root.join("projects.json"), br#"[{"id":"demo","providers":["claude","codex"]}]"#).unwrap();
         let run = |provider: &str| {
             let payload = json!({"prompt":"ping","thread_id":feed.id,"record_in_thread":true,"provider":provider});
-            let raw = http_post("/api/prompt", payload.to_string().as_bytes(), &auth);
+            let raw = http_post("/v1/prompt", payload.to_string().as_bytes(), &auth);
             let result = route_with_web_host(&raw, &snap, &config, Some(&token), fixed_now());
             assert_eq!(result.status, 200, "{:?}", result.body);
             exec.calls.lock().unwrap().last().unwrap().0.clone()
@@ -15092,7 +10642,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         std::fs::write(root.join("projects.json"), br#"[{"id":"demo","providers":["claude"]}]"#).unwrap();
         for project in ["demo", " demo ", "\tdemo\n"] {
             let payload = json!({"prompt":"ping","project":project,"provider":"gemini"});
-            let raw = http_post("/api/prompt", payload.to_string().as_bytes(), &auth);
+            let raw = http_post("/v1/prompt", payload.to_string().as_bytes(), &auth);
             let result = route_with_web_host(&raw, &snap, &config, Some(&token), fixed_now());
             assert_eq!(result.status, 200, "{project:?}: {:?}", result.body);
             let call = exec.calls.lock().unwrap().last().unwrap().clone();
@@ -15135,7 +10685,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             missing: vec!["claude"],
         });
         let dispatcher = PromptExecutorScheduleDispatcher::new(Arc::clone(&exec) as Arc<dyn PromptExecutor>)
-            .with_cloud_fallback_snapshot(cloud_snapshot_for_test())
+            .with_schedule_test_memory().with_cloud_fallback_snapshot(cloud_snapshot_for_test())
             .with_now_fn(fixed_now);
         let mut run = schedule_run_for_fallback_test();
         run.model = Some("qwen3-coder-30b".into());
@@ -15183,7 +10733,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 "mode": "power"
             }))
             .unwrap();
-            let resp = route_with_web_host(&http_post("/api/prompt", &payload, ""), &snap, &cfg, None, fixed_now());
+            let resp = route_with_web_host(&http_post("/v1/prompt", &payload, ""), &snap, &cfg, None, fixed_now());
             let body = parse_json_body(&resp);
             assert_ne!(body["error"]["code"], "invalid_request", "{label}: {body}");
             assert_ne!(body["error"]["code"], "invalid_model", "{label}: {body}");
@@ -15299,7 +10849,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         let (status, providers) = (json!({}), json!({}));
         let snap = Snapshot { status: &status, providers: &providers };
         let executor = Arc::new(FailingPromptExecutor {
-            error: PromptError::Backend("cli_failed: token=sk-live-SECRET path /home/example".into()),
+            error: PromptError::Backend("cli_failed: token=sk-live-SECRET path /home/example (exit 1, authentication)".into()),
             calls: Mutex::new(0),
         });
         let cfg = WebHostConfig::new().with_prompt_executor(executor.clone());
@@ -15309,12 +10859,13 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             "model": "claude-sonnet-4-5"
         }))
         .unwrap();
-        let resp = route_with_web_host(&http_post("/api/prompt", &payload, ""), &snap, &cfg, None, fixed_now());
+        let resp = route_with_web_host(&http_post("/v1/prompt", &payload, ""), &snap, &cfg, None, fixed_now());
         assert_eq!(resp.status, 502);
         assert_eq!(*executor.calls.lock().unwrap(), 1, "pinned provider runs exactly once");
         let body = parse_json_body(&resp);
         assert_eq!(body["error"]["code"], "prompt_backend_error");
         assert_eq!(body["error"]["reason"], "cli_failed");
+        assert_eq!(body["error"]["detail"], "authentication");
         assert_eq!(body["error"]["message"], BackendFailure::CliFailed.message());
         let raw_body = String::from_utf8(resp.body.clone()).unwrap();
         assert!(!raw_body.contains("SECRET"), "{raw_body}");
@@ -15347,6 +10898,14 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
 
         let store_dir = crate::storage::tests::temp_root("fw-prompt-adhoc");
         let store = crate::ad_hoc::AdHocStore::new(&store_dir);
+        let policy = unique_temp_policy_path("detached");
+        fs::write(&policy, r#"{"schema_version":1,"organization":"Org","limits":{"denied_providers":["claude"]}}"#).unwrap();
+        let denied = cfg.clone().with_managed_policy_path(policy);
+        let refused = respond_api_prompt_with_all_stores(
+            None, &payload, &snap, Some(&denied), None, None, Some(&store), None, fixed_now(),
+        );
+        assert_eq!(refused.status, 403);
+        assert_eq!(parse_json_body(&refused)["error"]["code"], crate::managed::DENIED);
         let resp = respond_api_prompt_with_all_stores(
             None,
             &payload,
@@ -15489,7 +11048,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             "prompt_id": PROMPT_ID,
         }))
         .unwrap();
-        let resp = route_with_web_host(&http_post("/api/prompt", &payload, ""), &snap, &cfg, None, fixed_now());
+        let resp = route_with_web_host(&http_post("/v1/prompt", &payload, ""), &snap, &cfg, None, fixed_now());
         assert_eq!(resp.status, 200);
         let body = parse_json_body(&resp);
         assert_eq!(body["provider"], "qwen4");
@@ -15516,7 +11075,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             let status = quota_status_with_meters(
                 usage, usage, 20.0, 20.0, 80.0, 80.0, json!({}),
             );
-            select_task_route_from_providers(&status, &providers, rule, Some(policy), false, now)
+            select_task_route_from_providers(&status, &providers, rule, Some(policy), false, false, now)
                 .unwrap()
                 .provider
         };
@@ -15563,7 +11122,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 80.0,
                 json!({}),
             );
-            select_task_route_from_providers(&status, &providers, rule, Some(&policy()), false, now)
+            select_task_route_from_providers(&status, &providers, rule, Some(&policy()), false, false, now)
                 .unwrap()
                 .provider
         };
@@ -15690,7 +11249,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         std::fs::write(dir.join("projects.json"), rows.to_string()).unwrap();
         let prompt = br#"{"prompt":"Adjust the palette","project":"demo","provider":"auto"}"#;
         let response = route_with_web_host_and_auto_stores(
-            &http_post("/api/prompt", prompt, ""), &cloud_snap, &cfg,
+            &http_post("/v1/prompt", prompt, ""), &cloud_snap, &cfg,
             Some(&policy_store), Some(&eval_store), None, fixed_now(),
         );
         assert_eq!(response.status, 200);
@@ -15706,7 +11265,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         }))
         .unwrap();
         let r_high = route_with_web_host_and_auto_stores(
-            &http_post("/api/prompt", &high_risk_body, ""),
+            &http_post("/v1/prompt", &high_risk_body, ""),
             &cloud_snap,
             &cfg,
             Some(&policy_store),
@@ -15736,7 +11295,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         }))
         .unwrap();
         let r_path = route_with_web_host_and_auto_stores(
-            &http_post("/api/prompt", &path_body, ""),
+            &http_post("/v1/prompt", &path_body, ""),
             &cloud_snap,
             &cfg,
             Some(&policy_store),
@@ -15761,7 +11320,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         }))
         .unwrap();
         let r_corrupt = route_with_web_host_and_auto_stores(
-            &http_post("/api/prompt", &normal_body, ""),
+            &http_post("/v1/prompt", &normal_body, ""),
             &cloud_snap,
             &cfg,
             Some(&policy_store),
@@ -15870,7 +11429,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         }))
         .unwrap();
         let r_research = route_with_web_host_and_auto_stores(
-            &http_post("/api/prompt", &research_body, ""),
+            &http_post("/v1/prompt", &research_body, ""),
             &cloud_snap,
             &cfg,
             Some(&policy_store),
@@ -15920,7 +11479,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         .unwrap();
         // With 1 permit held on qwen4 and policy limit=2, qwen4 still handles the 2nd slot.
         let r_conc_ok = route_with_web_host_and_auto_stores(
-            &http_post("/api/prompt", &chat_body, ""),
+            &http_post("/v1/prompt", &chat_body, ""),
             &cloud_snap,
             &cfg,
             Some(&policy_store),
@@ -15938,7 +11497,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         let p_bon1 = tracker.try_acquire_with_limit(&bonsai_url, 2).unwrap();
         let p_bon2 = tracker.try_acquire_with_limit(&bonsai_url, 2).unwrap();
         let r_conc_overflow = route_with_web_host_and_auto_stores(
-            &http_post("/api/prompt", &chat_body, ""),
+            &http_post("/v1/prompt", &chat_body, ""),
             &cloud_snap,
             &cfg,
             Some(&policy_store),
@@ -15971,7 +11530,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 .unwrap();
         }
         let r_cap_fallback = route_with_web_host_and_auto_stores(
-            &http_post("/api/prompt", &chat_body, ""),
+            &http_post("/v1/prompt", &chat_body, ""),
             &cloud_snap,
             &cfg,
             Some(&policy_store),
@@ -16003,7 +11562,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 .unwrap();
         }
         let r_cap_colab = route_with_web_host_and_auto_stores(
-            &http_post("/api/prompt", &chat_body, ""),
+            &http_post("/v1/prompt", &chat_body, ""),
             &cloud_snap,
             &cfg,
             Some(&policy_store),
@@ -16568,7 +12127,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 providers: &providers_t1,
             };
             let body = serde_json::to_vec(&json!({"prompt": "first local", "provider": "local"})).unwrap();
-            route_with_web_host(&http_post("/api/prompt", &body, ""), &snap, &cfg_t1, None, fixed_now())
+            route_with_web_host(&http_post("/v1/prompt", &body, ""), &snap, &cfg_t1, None, fixed_now())
         });
         local_entered.recv_timeout(Duration::from_secs(3)).expect("t1 should enter local server");
 
@@ -16587,7 +12146,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
 
         // 3. Second concurrent explicit "local" request fails fast with 429 provider_busy + Retry-After.
         let local_body = serde_json::to_vec(&json!({"prompt": "second local", "provider": "local"})).unwrap();
-        let r_local_busy = route_with_web_host(&http_post("/api/prompt", &local_body, ""), &cloud_snap, &cfg, None, fixed_now());
+        let r_local_busy = route_with_web_host(&http_post("/v1/prompt", &local_body, ""), &cloud_snap, &cfg, None, fixed_now());
         assert_eq!(r_local_busy.status, 429);
         assert_eq!(
             r_local_busy.header("Retry-After"),
@@ -16611,7 +12170,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 providers: &providers_t2,
             };
             let body = serde_json::to_vec(&json!({"prompt": "auto to colab", "provider": "auto"})).unwrap();
-            route_with_web_host(&http_post("/api/prompt", &body, ""), &snap, &cfg_t2, None, fixed_now())
+            route_with_web_host(&http_post("/v1/prompt", &body, ""), &snap, &cfg_t2, None, fixed_now())
         });
         colab_entered.recv_timeout(Duration::from_secs(3)).expect("t2 should skip busy local and enter colab");
 
@@ -16625,7 +12184,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
 
         //    - Concurrent explicit "colab" fails fast with 429 provider_busy + Retry-After.
         let colab_body = serde_json::to_vec(&json!({"prompt": "second colab", "provider": "colab"})).unwrap();
-        let r_colab_busy = route_with_web_host(&http_post("/api/prompt", &colab_body, ""), &cloud_snap, &cfg, None, fixed_now());
+        let r_colab_busy = route_with_web_host(&http_post("/v1/prompt", &colab_body, ""), &cloud_snap, &cfg, None, fixed_now());
         assert_eq!(r_colab_busy.status, 429);
         assert_eq!(
             r_colab_busy.header("Retry-After"),
@@ -16635,7 +12194,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
 
         //    - Concurrent "auto" skips both busy Local and busy Colab and falls through to Cloud CLI.
         let auto_body = serde_json::to_vec(&json!({"prompt": "auto to cloud", "provider": "auto"})).unwrap();
-        let r_auto_cloud = route_with_web_host(&http_post("/api/prompt", &auto_body, ""), &cloud_snap, &cfg, None, fixed_now());
+        let r_auto_cloud = route_with_web_host(&http_post("/v1/prompt", &auto_body, ""), &cloud_snap, &cfg, None, fixed_now());
         assert_eq!(r_auto_cloud.status, 200);
         assert_eq!(parse_json_body(&r_auto_cloud)["reply"], "cloud fallback reply");
 
@@ -16670,7 +12229,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             .with_local_concurrency(Arc::clone(&err_tracker)),
         );
         let err_cfg = WebHostConfig::new().with_prompt_executor(err_exec);
-        let r_err = route_with_web_host(&http_post("/api/prompt", &colab_body, ""), &cloud_snap, &err_cfg, None, fixed_now());
+        let r_err = route_with_web_host(&http_post("/v1/prompt", &colab_body, ""), &cloud_snap, &err_cfg, None, fixed_now());
         let _ = err_entered.recv_timeout(Duration::from_secs(3));
         err_handle.join().unwrap();
         assert_eq!(r_err.status, 502);
@@ -16685,7 +12244,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             .with_local_concurrency(Arc::clone(&err_tracker)),
         );
         let ok_cfg = WebHostConfig::new().with_prompt_executor(ok_exec);
-        let r_ok = route_with_web_host(&http_post("/api/prompt", &colab_body, ""), &cloud_snap, &ok_cfg, None, fixed_now());
+        let r_ok = route_with_web_host(&http_post("/v1/prompt", &colab_body, ""), &cloud_snap, &ok_cfg, None, fixed_now());
         ok_handle.join().unwrap();
         assert_eq!(r_ok.status, 200);
         assert_eq!(parse_json_body(&r_ok)["reply"], "recovered ok");
@@ -16756,6 +12315,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             std::env::temp_dir(),
         )
         .with_local_concurrency(Arc::clone(&shared_tracker))
+        .with_schedule_test_memory().with_cloud_fallback_snapshot(cloud_snapshot_for_test())
         .with_loopback_endpoints(endpoints);
 
         let cfg = WebHostConfig::new().with_prompt_executor(shared_exec);
@@ -16787,7 +12347,9 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             schedule_id: "sched-local-slot".into(),
             name: "local-autopilot".into(),
             prompt: "Run scheduled local turn".into(),
-            legacy_target: false, execution_mode: crate::schedules::ExecutionMode::Direct, target_thread_id: None,
+            legacy_target: false, execution_mode: crate::schedules::ExecutionMode::Direct,
+            use_schedule_provider: false,
+            target_thread_id: None,
             provider: Some("local".into()),
             model: None,
             compute: None,
@@ -16808,15 +12370,15 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         assert_eq!(status_json["provider_slots"]["local_in_flight"], 1);
         assert_eq!(status_json["provider_slots"]["colab_in_flight"], 0);
 
-        // Concurrent explicit `/api/prompt` on local is blocked with 429 provider_busy.
+        // Concurrent explicit `/v1/prompt` on local is blocked with 429 provider_busy.
         let local_body = serde_json::to_vec(&json!({"prompt": "concurrent local", "provider": "local"})).unwrap();
-        let r_local_busy = route_with_web_host(&http_post("/api/prompt", &local_body, ""), &cloud_snap, &cfg, None, fixed_now());
+        let r_local_busy = route_with_web_host(&http_post("/v1/prompt", &local_body, ""), &cloud_snap, &cfg, None, fixed_now());
         assert_eq!(r_local_busy.status, 429);
         assert_eq!(parse_json_body(&r_local_busy)["error"]["code"], PROVIDER_BUSY_ERROR_CODE);
 
-        // Concurrent `/api/prompt` on "auto" skips busy local and falls back to cloud.
+        // Concurrent `/v1/prompt` on "auto" skips busy local and falls back to cloud.
         let auto_body = serde_json::to_vec(&json!({"prompt": "concurrent auto", "provider": "auto"})).unwrap();
-        let r_auto = route_with_web_host(&http_post("/api/prompt", &auto_body, ""), &cloud_snap, &cfg, None, fixed_now());
+        let r_auto = route_with_web_host(&http_post("/v1/prompt", &auto_body, ""), &cloud_snap, &cfg, None, fixed_now());
         assert_eq!(r_auto.status, 200);
         assert_eq!(parse_json_body(&r_auto)["reply"], "cloud fallback reply");
 
@@ -16921,7 +12483,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 providers: &providers_t1,
             };
             let body = serde_json::to_vec(&json!({"prompt": "occupy local", "provider": "qwen4"})).unwrap();
-            route_with_web_host(&http_post("/api/prompt", &body, ""), &snap, &cfg_t1, None, fixed_now())
+            route_with_web_host(&http_post("/v1/prompt", &body, ""), &snap, &cfg_t1, None, fixed_now())
         });
         local_entered
             .recv_timeout(Duration::from_secs(3))
@@ -16944,7 +12506,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 "model": "qwen4-35b-abliterated-ud-iq4_xs"
             }))
             .unwrap();
-            route_with_web_host(&http_post("/api/prompt", &body, ""), &snap, &cfg_t2, None, fixed_now())
+            route_with_web_host(&http_post("/v1/prompt", &body, ""), &snap, &cfg_t2, None, fixed_now())
         });
         colab_entered
             .recv_timeout(Duration::from_secs(3))
@@ -16963,7 +12525,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         }))
         .unwrap();
         let r_auto_cloud = route_with_web_host(
-            &http_post("/api/prompt", &auto_hint_body, ""),
+            &http_post("/v1/prompt", &auto_hint_body, ""),
             &cloud_snap,
             &cfg,
             None,
@@ -16978,7 +12540,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         }))
         .unwrap();
         let r_omitted_cloud = route_with_web_host(
-            &http_post("/api/prompt", &omitted_hint_body, ""),
+            &http_post("/v1/prompt", &omitted_hint_body, ""),
             &cloud_snap,
             &cfg,
             None,
@@ -17140,7 +12702,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             "prompt_id": "trace-fb-1"
         }))
         .unwrap();
-        let resp = route_with_web_host(&http_post("/api/prompt", &payload, ""), &snap, &cfg, None, fixed_now());
+        let resp = route_with_web_host(&http_post("/v1/prompt", &payload, ""), &snap, &cfg, None, fixed_now());
         assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
         let body = parse_json_body(&resp);
         assert_eq!(body["ok"], true);
@@ -17153,7 +12715,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         assert_eq!(body["attempts"][1]["status"], "ok");
 
         let trace_resp = route_with_web_host(
-            &http_get("/api/prompt/trace?id=trace-fb-1", ""),
+            &http_get("/v1/prompt/trace?id=trace-fb-1", ""),
             &snap,
             &cfg,
             None,
@@ -17220,7 +12782,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             "prompt_id": "trace-burn-hold"
         }))
         .unwrap();
-        let resp = route_with_web_host(&http_post("/api/prompt", &payload, ""), &snap, &cfg, None, fixed_now());
+        let resp = route_with_web_host(&http_post("/v1/prompt", &payload, ""), &snap, &cfg, None, fixed_now());
         assert_eq!(resp.status, 200);
         let body = parse_json_body(&resp);
         assert_eq!(body["provider"], "antigravity");
@@ -17257,7 +12819,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             "prompt_id": "trace-cap-3"
         }))
         .unwrap();
-        let cap_resp = route_with_web_host(&http_post("/api/prompt", &cap_payload, ""), &cap_snap, &cap_cfg, None, fixed_now());
+        let cap_resp = route_with_web_host(&http_post("/v1/prompt", &cap_payload, ""), &cap_snap, &cap_cfg, None, fixed_now());
         assert_eq!(cap_resp.status, 504);
         assert_eq!(cap_exec.calls.lock().unwrap().len(), MAX_AUTO_FALLBACK_CANDIDATES);
         let cap_trace = cap_cfg.prompt_trace_store.snapshot("trace-cap-3", None);
@@ -17300,7 +12862,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             "attachments": [{"name": "screen.png", "data_url": "data:image/png;base64,iVBORw0KGgpzaG90"}]
         }))
         .unwrap();
-        let resp = route_with_web_host(&http_post("/api/prompt", &payload, ""), &snap, &cfg, None, fixed_now());
+        let resp = route_with_web_host(&http_post("/v1/prompt", &payload, ""), &snap, &cfg, None, fixed_now());
         assert_eq!(resp.status, 200);
         let body = parse_json_body(&resp);
         assert_eq!(body["provider"], "codex");
@@ -17326,7 +12888,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         let fail_cfg = WebHostConfig::new()
             .with_prompt_executor(fail_exec.clone())
             .with_uploads_dir(&uploads);
-        let fail_resp = route_with_web_host(&http_post("/api/prompt", &payload, ""), &snap, &fail_cfg, None, fixed_now());
+        let fail_resp = route_with_web_host(&http_post("/v1/prompt", &payload, ""), &snap, &fail_cfg, None, fixed_now());
         assert_eq!(fail_resp.status, 503);
         assert_eq!(parse_json_body(&fail_resp)["error"]["code"], VISION_UNAVAILABLE_CODE);
         let fail_calls = fail_exec.calls.lock().unwrap();
@@ -17367,7 +12929,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             "model": "claude-sonnet-4-6"
         }))
         .unwrap();
-        let resp = route_with_web_host(&http_post("/api/prompt", &payload, ""), &snap, &cfg, None, fixed_now());
+        let resp = route_with_web_host(&http_post("/v1/prompt", &payload, ""), &snap, &cfg, None, fixed_now());
         assert_eq!(resp.status, 504);
         assert_eq!(parse_json_body(&resp)["error"]["code"], "prompt_timeout");
         let calls = exec.calls.lock().unwrap();
@@ -17421,7 +12983,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             ],
         });
         let rag_stage = Arc::new(DynamicRagStage::with_static_policy(
-            RagPolicyConfig::default(),
+            RagPolicyConfig { rag_auto_inject: true, ..Default::default() },
             Some(retriever),
         ));
         let cfg = WebHostConfig::new()
@@ -17448,7 +13010,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         }))
         .unwrap();
         let resp = route_with_web_host(
-            &http_post("/api/prompt", &payload, ""),
+            &http_post("/v1/prompt", &payload, ""),
             &snap,
             &cfg,
             None,
@@ -17478,7 +13040,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         assert!(!preview.contains(&secret_token));
         assert!(preview.len() <= MAX_TRACE_CONTEXT_PREVIEW_BYTES);
 
-        // GET /api/prompt/trace exposes the same redacted rag_trace + rag_context_preview.
+        // GET /v1/prompt/trace exposes the same redacted rag_trace + rag_context_preview.
         let trace_resp = respond_prompt_trace(Some(&format!("id={prompt_id}")), Some(&cfg));
         assert_eq!(trace_resp.status, 200);
         let trace_body = parse_json_body(&trace_resp);
@@ -17510,7 +13072,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         }))
         .unwrap();
         let trivial_resp = route_with_web_host(
-            &http_post("/api/prompt", &trivial_payload, ""),
+            &http_post("/v1/prompt", &trivial_payload, ""),
             &snap,
             &cfg,
             None,

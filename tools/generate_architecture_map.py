@@ -9,6 +9,9 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 CRATES = ROOT / "rust/crates"
 OUTPUT = ROOT / "docs/ARCHITECTURE_MAP.md"
+ROUTE_LITERAL = r'"(/(?:api|v1)/[a-z0-9_/-]+)"'
+ROUTE_CONSTANT = r'const (\w+):\s*&str\s*=\s*' + ROUTE_LITERAL
+WEBHOOK_PREFIXES = {"API_HOOKS_PREFIX", "V1_HOOKS_PREFIX"}
 
 
 def read(path):
@@ -66,11 +69,14 @@ def route_groups():
     dispatch = "\n".join(production(src / n) for n in ("http.rs", "web_host_routes.rs"))
     dispatch = re.sub(r"(?m)^\s*//.*$", "", dispatch)
     names = set(re.findall(r"\b[A-Z][A-Z_0-9]+\b", dispatch))
-    pattern = r'(/(?:api|v1)/[a-z0-9_/-]+)'
-    paths = set(re.findall('"' + pattern + '"', dispatch))
+    paths = set(re.findall(ROUTE_LITERAL, dispatch))
+    if "cores::suffix(p)" in dispatch:
+        cores = production(src / "cores.rs")
+        suffix = cores.split("fn suffix(", 1)[1].split("\n}", 1)[0]
+        paths.update(re.findall(r"strip_prefix\(" + ROUTE_LITERAL + r"\)", suffix))
     # Resolve imported route constants in their owning modules.
     for file in src.glob("*.rs"):
-        for key, path in re.findall(r'const (\w+):\s*&str\s*=\s*"' + pattern + '"', production(file)):
+        for key, path in re.findall(ROUTE_CONSTANT, production(file)):
             if key in names:
                 paths.add(path)
     groups = defaultdict(list)
@@ -78,6 +84,12 @@ def route_groups():
         _, family, topic, *tail = path.split("/")
         groups[f"/{family}/" + (topic if tail else "(root)")].append(path)
     return groups
+
+
+def webhook_formats():
+    """Prefixes consumed by the URL redactor, independent of HTTP dispatch."""
+    source = production(CRATES / "fw-daemon/src/webhook_triggers.rs")
+    return sorted(path for key, path in re.findall(ROUTE_CONSTANT, source) if key in WEBHOOK_PREFIXES)
 
 
 def routes():
@@ -209,7 +221,10 @@ Line counts include inline tests.
 
 Start at `fw-daemon/src/http.rs` for dispatch and `web_host_routes.rs` for web handlers.
 The table includes referenced constants and literal paths. Trailing slashes mark prefixes for
-dynamic resources. Check the handler for verbs, suffixes and access rules.
+dynamic resources. Core routes use the suffix parser in `cores.rs`.
+Webhook URL redaction in `webhook_triggers.rs` recognizes {", ".join(webhook_formats())}.
+These formats are listed separately from HTTP dispatch.
+Check the handler for verbs, suffixes and access rules.
 `GET /v1/events/stream` uses server-sent events (SSE). WebSocket references in the web host
 concern upstream connections.
 

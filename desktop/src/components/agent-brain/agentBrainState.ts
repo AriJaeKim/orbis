@@ -332,6 +332,7 @@ export type AgentBrainAction =
   | { type: "add_agent_file"; agent: Omit<AgentFileEntry, "id"> }
   | { type: "update_agent_file"; id: string; patch: Partial<Omit<AgentFileEntry, "id">> }
   | { type: "remove_agent_file"; id: string }
+  | { type: "load_skills"; skills: SkillEntry[] }
   | { type: "toggle_skill"; id: string }
   | { type: "update_memory_note"; id: string; title: string; content: string; updatedAt?: string }
   | { type: "add_memory_note"; title: string; content: string; updatedAt?: string }
@@ -431,11 +432,10 @@ export function agentBrainReducer(state: AgentBrainState, action: AgentBrainActi
     case "remove_agent_file":
       return { ...state, agentFiles: state.agentFiles.filter((a) => a.id !== action.id) };
 
+    case "load_skills":
+      return { ...state, skills: action.skills };
     case "toggle_skill":
-      return {
-        ...state,
-        skills: state.skills.map((s) => (s.id === action.id ? { ...s, enabled: !s.enabled } : s)),
-      };
+      return { ...state, skills: state.skills.map((s) => (s.id === action.id ? { ...s, enabled: !s.enabled } : s)) };
 
     case "update_memory_note": {
       const title = action.title.trim();
@@ -733,6 +733,16 @@ export function loadAgentBrainState(storage: StorageLike | null = getBrowserStor
   } catch {
     return defaults;
   }
+}
+
+// Demo entries may also be present in drafts saved before daemon integration.
+export const SAMPLE_MCP_IDS = new Set(createDefaultAgentBrainState().mcpServers.map(({ id }) => id));
+
+export function loadHostAgentBrainState(storage = getBrowserStorage()): AgentBrainState {
+  const state = loadAgentBrainState(storage);
+  const mcpServers = state.mcpServers.filter(({ id }) => !SAMPLE_MCP_IDS.has(id))
+    .map((server) => ({ ...server, enabled: false }));
+  return { ...state, mcpServers };
 }
 
 export function saveAgentBrainState(state: AgentBrainState, storage: StorageLike | null = getBrowserStorage()): boolean {

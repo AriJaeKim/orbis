@@ -56,7 +56,8 @@ test("postToggles requires 2xx and ok:true; offline and malformed answers are fa
 
 test("engine Apply only shows Applied after the daemon accepted, and stays dirty otherwise", () => {
   const handler = between('applyBtn.addEventListener("click", async () => {', 'resetBtn.addEventListener("click"');
-  const reject = handler.indexOf("if (!r.ok)");
+  assert.match(handler, /Routing rules not saved: daemon rejected/);
+  const reject = handler.indexOf("if (!r.ok) {");
   assert.ok(reject > 0, "rejection branch missing");
   const rejectBranch = handler.slice(reject, handler.indexOf("return;", reject) + 7);
   assert.match(rejectBranch, /Not applied/);
@@ -191,7 +192,7 @@ function engineHarness(data = new Map(), reply = jsonRes(200, {ok:true})) {
 
 function serverEngine(disk = 10) {
   return {engine_settings:{disk_free_gb:disk, tailscale_hosts:"server", tailscale_enabled:true, phone_https_bridge:false,
-    parallel_streams:6, slot_refill:{enabled:true, min_active_streams:3}, limits:{max_open_prs:7}}};
+    parallel_streams:6, slot_refill:{enabled:true, min_active_streams:3, max_active_streams:8, max_ram_pct:72}, limits:{max_open_prs:7}}};
 }
 
 test("disk-only Apply waits for saved streams, hosts and phone bridge before posting", async () => {
@@ -214,7 +215,43 @@ test("disk-only Apply waits for saved streams, hosts and phone bridge before pos
   assert.equal(h.ap.disabled, true);
 });
 
-test("a failed settings load keeps Engine writes blocked and routing-only edits local", async () => {
+test("Engine refill limits hydrate, reject invalid drafts and save a cleared cap", async () => {
+  const h = engineHarness();
+  await h.hydrate(serverEngine());
+  const max = h.$("fwxMaxStreams"), ram = h.$("fwxMaxRamPct");
+  assert.equal(max.value, "8");
+  assert.equal(ram.value, "72");
+  for (const [streams, pct] of [["2", "72"], ["4", "96"], ["", "9"], ["3.5", "80"]]) {
+    max.edit(streams);
+    ram.edit(pct);
+    h.ap.click();
+    await flush();
+    assert.deepEqual(h.posts, []);
+  }
+  h.rs.click();
+  assert.equal(max.value, "8");
+  assert.equal(ram.value, "72");
+  max.edit("");
+  ram.edit("85");
+  h.ap.click();
+  await flush();
+  assert.deepEqual(h.posts[0].engine_settings.slot_refill, {
+    enabled:true, min_active_streams:3, max_active_streams:null, max_ram_pct:85
+  });
+});
+
+test("unrelated Engine saves preserve legacy refill policy inheritance", async () => {
+  const h = engineHarness();
+  const saved = serverEngine();
+  saved.engine_settings.slot_refill = {enabled:true, min_active_streams:3};
+  await h.hydrate(saved);
+  h.disk.edit("50");
+  h.ap.click();
+  await flush();
+  assert.deepEqual(h.posts[0].engine_settings.slot_refill, saved.engine_settings.slot_refill);
+});
+
+test("a failed settings load keeps Engine and routing writes blocked", async () => {
   const h = engineHarness();
   h.disk.edit("50");
   await h.hydrate(null, 503);
@@ -226,11 +263,12 @@ test("a failed settings load keeps Engine writes blocked and routing-only edits 
   h.rs.click();
   h.name().edit("Offline route");
   h.ap.click();
-  assert.equal(engineHarness(h.data).name().value, "Offline route");
+  await flush();
+  assert.equal(engineHarness(h.data).name().value, "Code review");
   assert.deepEqual(h.posts, []);
 });
 
-test("a pending routing edit leaves server hydration intact and Apply local", async () => {
+test("a pending routing edit leaves server hydration intact and Apply saves only rules", async () => {
   const h = engineHarness();
   h.name().edit("Private route");
   await h.hydrate(serverEngine());
@@ -242,17 +280,18 @@ test("a pending routing edit leaves server hydration intact and Apply local", as
   assert.equal(h.ap.disabled, false);
   h.ap.click();
   await flush();
-  assert.deepEqual(h.posts, []);
+  assert.deepEqual(h.posts.map(p => Object.keys(p)), [["auto_routing_rules"]]);
+  assert.equal(h.posts[0].auto_routing_rules[0].name, "Private route");
   assert.equal(h.ap.disabled, true);
-  assert.equal(engineHarness(h.data).name().value, "Private route");
+  assert.equal(engineHarness(h.data).name().value, "Code review");
   h.host.edit("new");
   h.ap.click();
   await flush();
-  assert.deepEqual(h.posts, [{engine_settings:{...serverEngine().engine_settings, tailscale_hosts:"new",
+  assert.deepEqual(h.posts.slice(1), [{engine_settings:{...serverEngine().engine_settings, tailscale_hosts:"new",
     limits:{max_concurrent_agents:null, max_open_prs:7, max_backlog_items:null}}}]);
 });
 
-test("Reset restores Auto through disk change and the next routing Apply stays local", async () => {
+test("Reset restores Auto through disk change and the next routing Apply sends only rules", async () => {
   const h = engineHarness();
   await h.hydrate(serverEngine(null));
   assert.equal(h.disk.value, "");
@@ -267,7 +306,8 @@ test("Reset restores Auto through disk change and the next routing Apply stays l
   h.name().edit("Local only");
   h.ap.click();
   await flush();
-  assert.deepEqual(h.posts, []);
+  assert.deepEqual(h.posts.map(p => Object.keys(p)), [["auto_routing_rules"]]);
+  assert.equal(h.posts[0].auto_routing_rules[0].name, "Local only");
   assert.equal(h.ap.disabled, true);
 });
 
@@ -368,8 +408,10 @@ test("Engine rejects oversized UTF-8 host lists without cutting off names", asyn
   assert.equal(h.posts[0].engine_settings.tailscale_hosts, exact);
 });
 
-test("Safety routing edits reset and apply locally, and survive daemon hydration on reload", async () => {
+test("Pro routing edits reset, save to the daemon and hydrate from it on reload", async () => {
   const h = engineHarness();
+  await h.hydrate({});
+  assert.match(h.$("fwxRoutingCount").textContent, /not saved/);
   const original = h.name().value;
   h.name().edit("Private route");
   assert.equal(h.ap.disabled, false);
@@ -379,15 +421,30 @@ test("Safety routing edits reset and apply locally, and survive daemon hydration
   h.name().edit("Private route");
   h.ap.click();
   await flush();
-  assert.deepEqual(h.posts, []);
+  assert.equal(h.posts.length, 1);
+  assert.deepEqual(Object.keys(h.posts[0]), ["auto_routing_rules"]);
+  assert.equal(h.posts[0].auto_routing_rules[0].name, "Private route");
   assert.equal(h.ap.disabled, true);
+  assert.match(h.$("fwxRoutingCount").textContent, /daemon/);
+  assert.doesNotMatch(JSON.stringify([...h.data.values()]), /Private route|routing_rules/);
+  const tier = {id:"standard", label:"Standard", match_keywords:[], tier:"standard", model:"auto", effort:"medium", enabled:true};
   const reload = engineHarness(h.data);
-  await reload.hydrate({routing_rules:[]});
+  await reload.hydrate({auto_routing_rules:[tier, ...h.posts[0].auto_routing_rules]});
   assert.equal(reload.name().value, "Private route");
   assert.equal(reload.ap.disabled, true);
 });
 
-test("a MagicDNS clear survives blur, polling, Apply and reload, mixed saves never transmit rules", async () => {
+test("Pro routing rejects invalid drafts before posting", async () => {
+  const h = engineHarness();
+  await h.hydrate({});
+  h.name().edit("   ");
+  h.ap.click();
+  await flush();
+  assert.deepEqual(h.posts, []);
+  assert.equal(h.ap.disabled, false);
+});
+
+test("a MagicDNS clear survives blur, polling, Apply and reload, mixed saves send rules only as auto_routing_rules", async () => {
   const h = engineHarness();
   h.poll();
   assert.equal(h.host.value, "pc.tail.ts.net");
@@ -401,11 +458,12 @@ test("a MagicDNS clear survives blur, polling, Apply and reload, mixed saves nev
   await flush();
   assert.equal(h.posts.length, 1);
   assert.equal(h.posts[0].engine_settings.tailscale_hosts, "");
-  assert.doesNotMatch(JSON.stringify(h.posts), /Private route|routing_rules/);
+  assert.doesNotMatch(JSON.stringify(h.posts[0].engine_settings), /Private route|routing_rules/);
+  assert.equal(h.posts[0].auto_routing_rules[0].name, "Private route");
   h.poll();
   assert.equal(h.host.value, "");
   const reload = engineHarness(h.data);
-  await reload.hydrate({engine_settings:h.posts[0].engine_settings});
+  await reload.hydrate({engine_settings:h.posts[0].engine_settings, auto_routing_rules:h.posts[0].auto_routing_rules});
   reload.poll();
   assert.equal(reload.host.value, "");
   assert.equal(reload.name().value, "Private route");
@@ -449,13 +507,15 @@ test("mixed Apply saves only the submitted revision while newer edits remain pen
   assert.equal(h.host.value, "");
   assert.equal(h.name().value, "Newer draft");
   assert.equal(h.ap.disabled, false);
-  assert.equal(engineHarness(h.data).name().value, "At submission");
+  assert.equal(h.posts.length, 1);
+  assert.equal(h.posts[0].auto_routing_rules[0].name, "At submission");
+  assert.equal(h.posts[0].engine_settings.tailscale_hosts, "first");
   h.rs.click();
   assert.equal(h.name().value, "At submission");
   assert.equal(h.host.value, "first");
 });
 
-test("failed saves keep Safety edits pending", async () => {
+test("failed saves keep Safety and routing edits pending", async () => {
   const data = new Map();
   const h = engineHarness(data, jsonRes(400, {error:{code:"invalid_request"}}));
   await h.hydrate({});
@@ -468,8 +528,10 @@ test("failed saves keep Safety edits pending", async () => {
   h.host.edit("");
   data.set = () => { throw new Error("quota"); };
   h.ap.click();
+  await flush();
   assert.equal(h.ap.disabled, false);
-  assert.equal(h.posts.length, 1);
+  assert.deepEqual(h.posts.map(p => Object.keys(p)), [["engine_settings", "auto_routing_rules"], ["auto_routing_rules"]]);
+  assert.equal(data.has("fw_engine_w2_v1"), false);
 });
 
 test("Orbit reports configured, disabled, overlay only and unavailable guard states", () => {
@@ -576,7 +638,10 @@ function coreHarness(fetchImpl) {
     $: (id) => (id === "coreCustomStatus" ? statusEl : (id === "customCoreEndpoint" ? input : null)),
     ENCRYPTION_META: {}
   };
-  const verify = vm.runInNewContext(src + "\nverifyCustomCoreEndpoint", ctx);
+  const verify = vm.runInNewContext(src + "\nverifyCustomCoreEndpoint", ctx, {
+    filename: require.resolve("../web/index.html"),
+    importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER
+  });
   return { verify, state, toasts, statusEl, input };
 }
 
@@ -616,16 +681,38 @@ test("custom core: unreachable, HTTP error, wrong body and CORS block all stay u
   }
 });
 
-test("custom core: binary paths and unix sockets cannot be verified from a browser", async () => {
-  let fetched = 0;
-  for (const value of ["/usr/local/bin/fw-core", "unix:///run/fw.sock"]) {
-    const h = coreHarness(async () => { fetched++; return jsonRes(200, { ok: true, engine: "x" }); });
+test("custom core: binary paths and unix sockets are checked by the daemon, never the browser", async () => {
+  const calls = [];
+  const replies = {
+    "/usr/local/bin/fw-core": { ok: true, kind: "binary", executed: false,
+      checks: [{ check: "exists", ok: true }, { check: "regular_file", ok: true }, { check: "executable", ok: true }] },
+    "unix:///run/fw.sock": { ok: false, kind: "unix_socket", checks: [{ check: "exists", ok: true }, { check: "accepts_connection", ok: false }] }
+  };
+  for (const value of Object.keys(replies)) {
+    const h = coreHarness(async (url, opts) => { calls.push([url, opts.method, JSON.parse(opts.body)]); return jsonRes(200, replies[value]); });
     h.input.value = value;
     await h.verify("customCoreEndpoint");
-    assert.equal(h.state.coreConfig.verified, false);
-    assert.match(h.state.coreConfig.note, /cannot be checked from the browser/);
+    assert.equal(h.state.coreConfig.verified, value.startsWith("/"));
   }
-  assert.equal(fetched, 0);
+  assert.deepEqual(calls.map((c) => c[0] + " " + c[1]), ["/v1/cores/verify POST", "/v1/cores/verify POST"]);
+  assert.deepEqual(calls[0][2], { endpoint: "/usr/local/bin/fw-core" });
+  const sock = coreHarness(async () => jsonRes(200, replies["unix:///run/fw.sock"]));
+  sock.input.value = "unix:///run/fw.sock";
+  await sock.verify("customCoreEndpoint");
+  assert.equal(sock.state.coreConfig.note, "Unverified: daemon check failed: accepts connection");
+  const bin = coreHarness(async () => jsonRes(200, replies["/usr/local/bin/fw-core"]));
+  bin.input.value = "/usr/local/bin/fw-core";
+  await bin.verify("customCoreEndpoint");
+  assert.match(bin.state.coreConfig.note, /not launched/);
+  assert.equal(bin.toasts.at(-1), "Daemon verified /usr/local/bin/fw-core");
+  for (const fail of [async () => { throw new Error("offline"); }, async () => jsonRes(400, { error: { code: "invalid_endpoint" } }),
+    async () => jsonRes(200, { ok: true, checks: [] })]) {
+    const h = coreHarness(fail);
+    h.input.value = "/usr/local/bin/fw-core";
+    await h.verify("customCoreEndpoint");
+    assert.equal(h.state.coreConfig.verified, false);
+    assert.match(h.state.coreConfig.note, /^Unverified: /);
+  }
 });
 
 test("custom core: invalid endpoints fail closed and a saved 'verified' flag is never restored", () => {

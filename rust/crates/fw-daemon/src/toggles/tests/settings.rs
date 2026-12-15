@@ -12,7 +12,7 @@ fn dashboard_engine_apply_round_trips_and_rejects_form_data() {
         let bytes = body.to_string();
         let headers = format!("{}Content-Length: {}\r\n", auth_hdr(), bytes.len());
         route_with_toggles(
-            &req_bytes("POST", "/api/toggles", &headers, bytes.as_bytes()),
+            &req_bytes("POST", "/v1/toggles", &headers, bytes.as_bytes()),
             &snap,
             Some(&store),
             Some(&bearer()),
@@ -22,7 +22,7 @@ fn dashboard_engine_apply_round_trips_and_rejects_form_data() {
     let mut body = json!({"pq_tls":"hybrid_preferred", "engine_settings":{
         "disk_free_gb":50, "tailscale_enabled":true, "tailscale_hosts":"pc.tail.ts.net",
         "phone_https_bridge":false, "parallel_streams":null,
-        "slot_refill":{"enabled":true,"min_active_streams":2},
+        "slot_refill":{"enabled":true,"min_active_streams":2,"max_active_streams":4,"max_ram_pct":80},
         "limits":{"max_concurrent_agents":null,"max_open_prs":5,"max_backlog_items":null}
     }});
     assert_eq!(send(&body).status, 200);
@@ -42,12 +42,58 @@ fn dashboard_engine_apply_round_trips_and_rejects_form_data() {
         assert_eq!(send(&bad).status, 400);
         assert_eq!(store.load().unwrap(), saved);
     }
+    for (key, value) in [
+        ("future_option", json!(true)),
+        ("max_active_streams", json!(1)),
+        ("max_active_streams", json!(100_001)),
+        ("max_ram_pct", json!(9)),
+        ("max_ram_pct", json!(96)),
+        ("max_ram_pct", json!(80.5)),
+        ("max_ram_pct", json!("80")),
+    ] {
+        let mut bad = body.clone();
+        bad["engine_settings"]["slot_refill"][key] = value;
+        assert_eq!(send(&bad).status, 400);
+        assert_eq!(store.load().unwrap(), saved);
+    }
+    for (max, ram) in [(json!(2), 10), (json!(100_000), 95), (Value::Null, 90)] {
+        let refill = &mut body["engine_settings"]["slot_refill"];
+        refill["max_active_streams"] = max.clone();
+        refill["max_ram_pct"] = json!(ram);
+        assert_eq!(send(&body).status, 200);
+        let loaded = json!(store.load().unwrap().engine_settings.unwrap().slot_refill);
+        assert_eq!(loaded["max_active_streams"], max);
+        assert_eq!(loaded["max_ram_pct"], ram);
+    }
     body["engine_settings"]["disk_free_gb"] = Value::Null;
     assert_eq!(send(&body).status, 200);
     assert_eq!(
         store.load().unwrap().engine_settings.unwrap().disk_free_gb,
         None
     );
+}
+
+#[test]
+fn future_toggle_fields_are_tolerated_only_on_disk() {
+    let mut state = json!(ToggleState::default());
+    state["engine_settings"] = json!(super::super::state::EngineSettings::default());
+    state["maximize_usage"] = json!({
+        "enabled": true, "modules": MaximizeUsageModules::default(),
+        "cache_quote": {"provider":"lab","model":"tiny","next_turn_probability":0.9,
+            "refresh_output_tokens":1,"input_usd_per_token":0.01,
+            "cache_read_usd_per_token":0.001,"output_usd_per_token":0.02}
+    });
+    let patch = |settings: &Value| {
+        let body = json!({"maximize_usage": settings});
+        parse_toggle_patch(body.to_string().as_bytes())
+    };
+    assert!(patch(&state["maximize_usage"]).is_ok());
+    state["engine_settings"]["slot_refill"]["future_option"] = json!(true);
+    state["maximize_usage"]["cache_quote"]["future_rate"] = json!(1);
+    assert!(patch(&state["maximize_usage"]).is_err());
+    let loaded: ToggleState = serde_json::from_value(state).unwrap();
+    assert_eq!(loaded.maximize_usage.unwrap().cache_quote.unwrap().model, "tiny");
+    assert_eq!(loaded.engine_settings.unwrap().slot_refill.min_active_streams.get(), 1);
 }
 
 #[test]
@@ -163,4 +209,52 @@ fn mcp_manager_wave_maximize_usage_round_trips_through_toggles() {
         settings
     );
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn maximize_usage_pacing_routes_compute_glide_and_preserve_unknown() {
+    let root = temp_root("maximize-routes");
+    let store = ToggleStore::new(&root);
+    let now = at_now();
+    let obs = now.timestamp();
+    let mut status = json!({"meters":{"codex":{"ok":true,"as_of":obs,
+        "primary":{"pct":20,"window_min":300,"resets_at_epoch":obs+3600},
+        "secondary":{"pct":25,"window_min":10080,"resets_at_epoch":obs+302400}
+    }}});
+    let read = |path: &str, status: &Value| {
+        let providers = json!({});
+        let snap = Snapshot {
+            status,
+            providers: &providers,
+        };
+        let request = req_bytes("GET", path, &auth_hdr(), b"");
+        let response = route_with_toggles(&request, &snap, Some(&store), Some(&bearer()), now);
+        assert_eq!(response.status, 200);
+        parsed_body(&response)["pacing"].clone()
+    };
+    assert!(read("/v1/pacing", &status).get("maximize_usage").is_none());
+    let patch = serde_json::from_value(json!({
+        "maximize_usage":{"enabled":true,"modules":{
+            "kickoff":false,"glidePath":true,"endBurn":false,"cacheBatch":false,"spillover":false}},
+        "burn_mode":{"codex":true},"burn_mode_models":{"gpt-6.2-sol":false}
+    }))
+    .unwrap();
+    store.apply_patch(&patch, now.timestamp_millis()).unwrap();
+    for path in ["/v1/pacing", "/v1/dashboard/snapshot"] {
+        let view = read(path, &status);
+        let plan = &view["maximize_usage"]["codex"];
+        assert_eq!(
+            plan["levers"][1]["action"]["weekly_glide_path"]["gap_pct"], -25.0,
+            "{plan}"
+        );
+        let rows = view["pace_models"].as_array().unwrap();
+        let burn = |id: &str| rows.iter().find(|r| r["model"] == id).unwrap()["burn_mode"].clone();
+        assert_eq!(burn("gpt-6.2-sol"), false);
+        assert_eq!(burn("gpt-6-luna"), true);
+    }
+    status["meters"]["codex"]["stale"] = json!(true);
+    assert_eq!(
+        read("/v1/pacing", &status)["maximize_usage"]["codex"]["status"],
+        "unknown"
+    );
 }

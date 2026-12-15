@@ -124,7 +124,7 @@ pub(super) fn append_prompt_history(path: &Path, entry: PromptHistoryItem) -> io
     atomic(path, &encoded, None)
 }
 
-/// Handle `GET` or `HEAD` `/v1/prompt/history` (and legacy `/api/prompt/history`).
+/// Handle `GET` or `HEAD` `/v1/prompt/history`.
 pub(crate) fn respond_prompt_history(
     query: Option<&str>,
     config: Option<&WebHostConfig>,

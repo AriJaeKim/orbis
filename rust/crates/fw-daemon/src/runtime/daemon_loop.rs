@@ -41,6 +41,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+// The PreToolUse hook rejects observations older than 60 seconds. Heartbeats
+// can be configured up to five minutes apart, so refill needs its own deadline.
+const SLOT_REFILL_INTERVAL: Duration = Duration::from_secs(15);
+
 /// Host RAM reader for the scheduler's ceiling guard; shares the RAG auto-sync source.
 fn host_ram_probe() -> crate::schedules::RamProbe {
     Arc::new(|| crate::host::sample_memory().map(|snap| snap.used_percent))
@@ -100,6 +104,7 @@ where
             "native_harness.enabled requires daemon_http.enabled",
         ));
     }
+    crate::auth_store::repair_acl_if_present(dir);
     ensure_dir_no_reparse(dir)?;
     let stopped = dir.join("stopped.json");
     if regular_exists_no_follow(&stopped)? {
@@ -147,10 +152,13 @@ where
     }
     let skill_dir = resolve_skill_dir_for_state_dir(dir).unwrap_or_else(|| PathBuf::from("."));
     let fw_dir = default_runtime_fw_dir().unwrap_or_else(|| skill_dir.clone());
+    let rules = crate::project_rules::Source(dir.to_path_buf(), options.workspace_roots.clone());
+    let frozen = crate::frozen_context::Store::new(rules.clone());
     let harness_service = http.as_ref().and_then(|server| {
         if options.harness.enabled {
             Some(Arc::new(
                 HarnessService::from_config(options.harness.clone())
+                    .with_frozen_context(Arc::clone(&frozen))
                     .with_events(server.event_bus().clone()),
             ))
         } else {
@@ -158,15 +166,14 @@ where
         }
     });
     let shared_local_concurrency = Arc::new(crate::auto_router::LocalConcurrencyTracker::default());
-    let rules = crate::project_rules::Source(dir.to_path_buf(), options.workspace_roots.clone());
     let shared_harness = harness_service.as_ref().map(|service| {
         let mut executor = HarnessPromptExecutor::from_service(Arc::clone(service))
-                .with_cli_runner(Arc::new(
-                    crate::web_host_routes::StdCliPromptRunner::new()
-                        .with_codex_api_dir(skill_dir.clone()),
-                ))
-                .with_fw_dir(&fw_dir)
-                .with_local_concurrency(Arc::clone(&shared_local_concurrency));
+            .with_cli_runner(Arc::new(
+                crate::web_host_routes::StdCliPromptRunner::new()
+                    .with_codex_api_dir(skill_dir.clone()),
+            ))
+            .with_fw_dir(&fw_dir)
+            .with_local_concurrency(Arc::clone(&shared_local_concurrency));
         executor.project_rules = Some(rules.clone());
         Arc::new(executor)
     });
@@ -206,6 +213,7 @@ where
     } else {
         ScheduleAccess::Disabled
     };
+    let schedules_execute = harness_service.is_some();
     let hook_timer_access = if options.hook_timers.enabled && http.is_some() {
         HookTimerAccess::open(dir)
     } else {
@@ -241,7 +249,7 @@ where
     let mut refill_web = None;
     let has_runner = runner.is_some();
     let mut schedule_web = None;
-    let http = http.map(|server| {
+    let mut http = http.map(|server| {
         let license = options
             .license
             .clone()
@@ -328,6 +336,7 @@ where
             Some(Arc::new(composite_rag)),
         ));
         let configure = |mut web_host: WebHostConfig| {
+            web_host.frozen_context = Some(Arc::clone(&frozen));
             web_host.task_routing_toggles = Some(ToggleStore::new(dir));
             let web_host = if let Some(ref executor) = shared_prompt_executor {
                 web_host.with_prompt_executor(Arc::clone(executor))
@@ -509,6 +518,21 @@ where
         Some(s) if s.is_object() => s,
         _ => empty_status(),
     };
+    // HTTP serves this snapshot before the first poll. The runtime environment
+    // is already known, even though the cached readings have no fresh evidence.
+    status["environment"] = json!(options.environment.as_str());
+    if let Some(server) = &mut http {
+        let workers = crate::runtime_capabilities::RuntimeWiring {
+            runner_attached: has_runner,
+            refill_web_attached: refill_web.is_some(),
+            pr_watcher_attached: pr_watcher.is_some(),
+            hook_timer_worker_running: hook_timer_worker.is_some(),
+            schedule_executor_attached: schedules_execute,
+            scheduler_running: scheduler.is_some(),
+            ..Default::default()
+        };
+        server.capture_runtime(options, workers);
+    }
     let http = http.map(Arc::new);
     // Publish immutable snapshots to HTTP workers. Start accepting before
     // even the first provider poll, which may block on external tools.
@@ -541,9 +565,12 @@ where
         let _ = slot_refill_publisher::clear(dir);
     }
     let mut next = Instant::now();
+    let mut next_refill = next;
+    let mut status_observed_at = None;
     while !stop.load(Ordering::Relaxed) && !regular_exists_no_follow(&stopped)? {
         if Instant::now() >= next {
             let started = Instant::now();
+            let observed_at = crate::clock::epoch_now();
             let sample = poll();
             let valid = matches!(sample, Ok(Value::Object(_)));
             match sample {
@@ -554,7 +581,21 @@ where
                 Ok(_) => status["error"] = json!("invalid poll snapshot"),
                 Err(e) => status["error"] = json!(e.to_string()),
             }
+            // Heartbeat updated_at also advances on errors. Never renew refill
+            // evidence from a failed poll or from the previous on-disk status.
+            status_observed_at = (valid && status["error"].is_null()).then_some(observed_at);
             let poll_duration = started.elapsed();
+            if let Some(snapshot) = status.as_object_mut() {
+                snapshot.remove("cache_warming");
+                if !options.shared_state && status_observed_at.is_some()
+                    && let Some(web) = &refill_web
+                    && let Some(advice) = web.cache_monitor.tick(Instant::now(), || {
+                        web.task_routing_toggles.as_ref()?.load().ok()
+                    })
+                {
+                    snapshot.insert("cache_warming".into(), advice);
+                }
+            }
             status["pid"] = json!(std::process::id());
             status["start_time_s"] = json!(start_time_s);
             status["interval_s"] = json!(interval.as_secs_f64());
@@ -601,19 +642,19 @@ where
                 }
                 server.refresh_token_economics();
             }
-            // Only the primary dispatches and publishes shared refill state.
-            // Run every tick regardless of the startup flag: `tick` re-reads the
-            // config, so enabling publishes and disabling clears, both live.
-            if !options.shared_state {
-                let _ = slot_refill_publisher::live::tick(
-                    dir,
-                    &status,
-                    slot_refill_publisher::live::prompt_count(refill_web.as_ref()),
-                    sessions.as_deref().filter(|_| has_runner),
-                    || crate::host::sample_memory().map(|m| m.used_percent),
-                );
-            }
             next = Instant::now() + interval;
+        }
+        // Only the primary dispatches. Re-read settings even when disabled at startup.
+        if !options.shared_state && Instant::now() >= next_refill {
+            let _ = slot_refill_publisher::live::tick(
+                dir,
+                &status,
+                status_observed_at,
+                || slot_refill_publisher::live::prompt_count(refill_web.as_ref()),
+                sessions.as_deref().filter(|_| has_runner),
+                || crate::host::sample_memory().map(|m| m.used_percent),
+            );
+            next_refill = Instant::now() + SLOT_REFILL_INTERVAL;
         }
         api.serve_one(&status)?;
         if !options.shared_state

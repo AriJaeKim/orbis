@@ -1,3 +1,4 @@
+import { V1_ROUTES } from "../../generated/v1-client";
 import { invoke } from "@tauri-apps/api/core";
 import { isLiveTauri } from "../../api";
 import { browserDaemonFetchJson } from "../../browserDaemonTransport";
@@ -38,7 +39,7 @@ async function request(rules?: RoutingRule[]): Promise<RoutingSettings> {
       ? invoke<RoutingSettings>("daemon_patch_toggles", { payload })
       : invoke<RoutingSettings>("daemon_get_toggles"))
     : await browserDaemonFetchJson({
-      path: "/api/toggles",
+      path: payload ? V1_ROUTES.patchToggles : V1_ROUTES.getToggles,
       method: payload ? "PATCH" : "GET",
       body: payload,
     }) as unknown as RoutingSettings;

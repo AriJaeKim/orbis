@@ -43,7 +43,7 @@ async function mount() {
       const result = await response.clone().json();
       if (!response.ok) throw Error(url + " " + JSON.stringify(result));
       if (result.project) rows.set(result.project.id, result.project);
-      if (url === "/api/prompt") {
+      if (url === "/v1/prompt") {
         turns.push(data);
         const thread = await transport("/v1/threads/" + data.thread_id, { method: "GET" });
         const transcript = await thread.json();
@@ -52,7 +52,7 @@ async function mount() {
       return response;
     }
     const ok = (value: unknown) => ({ ok: true, json: async () => JSON.parse(JSON.stringify(value)) });
-    if (url === "/api/prompt") {
+    if (url === "/v1/prompt") {
       turns.push(data);
       return ok({ ok: true, reply: "Ready", model: data.model, thread_id: data.thread_id });
     }
@@ -109,7 +109,8 @@ it("migrates a legacy queue and docs, creates manually and resumes the selected 
   const result = await second.send("Continue");
   expect(result.ok, result.error).toBe(true);
   expect(turns[0]).toMatchObject({ project: p.id, provider: "codex", model: "example-model", effort: "High",
-    thread_id: p.mainThreadId, record_in_thread: true, rag_auto_inject: true });
+    thread_id: p.mainThreadId, record_in_thread: true });
+  expect(turns[0]).not.toHaveProperty("rag_auto_inject");
 });
 
 it("creates once from Tools, saves Clarify answers and continues in the same thread", async () => {

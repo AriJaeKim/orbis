@@ -95,7 +95,7 @@ export function RefillHookPanelView(props: RefillHookPanelViewProps) {
             Max: {formatMaxActiveStreams(draft.maxActiveStreams)}
           </span>
           <span className="rh-pill" data-testid="refill-hook-ram-badge">
-            RAM ≤ {draft.ramCeilingPct}%
+            RAM &lt; {draft.ramCeilingPct}%
           </span>
         </div>
       </header>

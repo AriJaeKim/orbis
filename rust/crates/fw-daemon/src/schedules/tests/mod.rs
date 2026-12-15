@@ -22,6 +22,7 @@ mod preview;
 mod quota;
 mod resource_limits;
 mod routing;
+mod stall;
 
 fn sample_req(cadence: ScheduleCadence) -> CreateScheduleRequest {
     CreateScheduleRequest {
@@ -34,6 +35,7 @@ fn sample_req(cadence: ScheduleCadence) -> CreateScheduleRequest {
         cadence,
         category: None,
         execution_mode: ExecutionMode::Direct,
+        use_schedule_provider: false,
         target_thread_id: Some("neon-main".into()),
         provider: Some("gemini".into()),
         model: Some("gemini-4-neon".into()),

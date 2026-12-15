@@ -56,7 +56,7 @@ function selfPeerIp(peer: FleetPeer | undefined): string | null {
 
 /**
  * Pure helper: derive local Tailscale status and HTTPS MagicDNS pairing URL
- * from live `/api/fleet/peers` telemetry and optional local preferences.
+ * from live fleet peer telemetry and optional local preferences.
  */
 export function deriveTailscalePairingInfo(
   response: FleetPeersResponse | null,

@@ -444,6 +444,7 @@ pub struct HarnessService {
     events: Option<EventBus>,
     in_flight: AtomicUsize,
     totals: Mutex<HarnessUsageTotals>,
+    frozen_context: Option<Arc<crate::frozen_context::Store>>,
 }
 
 impl fmt::Debug for HarnessService {
@@ -561,7 +562,13 @@ impl HarnessService {
             events: None,
             in_flight: AtomicUsize::new(0),
             totals: Mutex::new(HarnessUsageTotals::default()),
+            frozen_context: None,
         }
+    }
+
+    pub(crate) fn with_frozen_context(mut self, store: Arc<crate::frozen_context::Store>) -> Self {
+        self.frozen_context = Some(store);
+        self
     }
 
     /// Publish redacted `harness_prompt_started` / `harness_prompt_finished` events here.
@@ -638,6 +645,7 @@ impl HarnessService {
             .targets
             .get(&input.target)
             .ok_or_else(|| error(400, "unknown_target"))?;
+        crate::managed::check(&input.target).map_err(|(status, code)| error(status, code))?;
         if !valid_harness_model(&input.model) || validate_model(&input.model).is_err() {
             return Err(error(400, "invalid_model"));
         }
@@ -698,14 +706,7 @@ impl HarnessService {
                 let budget = input
                     .max_context_bytes
                     .unwrap_or(DEFAULT_THREAD_CONTEXT_BYTES);
-                let mut system = input.system.clone().unwrap_or_default();
-                if thread_id == crate::threads::MAIN_CONSOLE_THREAD_ID {
-                    crate::web_host_routes::append_workspace_grounding(
-                        &mut system,
-                        thread.project_id.as_deref(),
-                    );
-                }
-                let system = (!system.is_empty()).then_some(system);
+                let system = context::thread_system(self, &thread, &input, budget)?;
                 let store = sessions.thread_store();
                 let registry = store.lock().map_err(|_| error(500, "internal_error"))?.registry.clone();
                 let policy = sessions.context_policy().map_err(|_| error(500, "context_policy_unavailable"))?;

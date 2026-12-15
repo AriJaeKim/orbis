@@ -1,5 +1,5 @@
 //! Native read-only `/v1/export/configs-md`, `/v1/export/info`, `/v1/import/service`, and
-//! `/v1/diagnostics/export` routes (with legacy `/api/*` aliases for `:8444` web-UI cutover parity).
+//! `/v1/diagnostics/export` routes.
 //!
 //! Zero new dependencies, fail-closed on invalid input or denied paths, always redacts secrets,
 //! tokens, personal paths, and Tailscale addresses/MagicDNS names before returning export payloads.
@@ -23,16 +23,10 @@ use std::path::{Component, Path, PathBuf};
 
 /// Canonical versioned Markdown config export route (`POST`).
 pub const EXPORT_CONFIGS_MD_PATH: &str = "/v1/export/configs-md";
-/// Legacy web-UI alias for `/v1/export/configs-md`.
-pub const LEGACY_EXPORT_CONFIGS_MD_PATH: &str = "/api/export/configs-md";
 /// Canonical versioned redacted JSON info export route (`POST`).
 pub const EXPORT_INFO_PATH: &str = "/v1/export/info";
-/// Legacy web-UI alias for `/v1/export/info`.
-pub const LEGACY_EXPORT_INFO_PATH: &str = "/api/export/info";
 /// Canonical versioned read-only service import scan route (`POST`).
 pub const IMPORT_SERVICE_PATH: &str = "/v1/import/service";
-/// Legacy web-UI alias for `/v1/import/service`.
-pub const LEGACY_IMPORT_SERVICE_PATH: &str = "/api/import/service";
 /// Canonical versioned redacted diagnostics zip bundle export route (`POST`).
 pub const DIAGNOSTICS_EXPORT_PATH: &str = "/v1/diagnostics/export";
 
@@ -225,7 +219,7 @@ struct ImportServiceRequest {
 #[serde(deny_unknown_fields)]
 struct DiagnosticsExportRequest {}
 
-/// Handle `POST /v1/export/configs-md` and `/api/export/configs-md`.
+/// Handle `POST /v1/export/configs-md`.
 pub(crate) fn respond_export_configs_md(
     head: &Head<'_>,
     toggles: Option<&ToggleStore>,
@@ -392,7 +386,7 @@ pub(crate) fn respond_export_configs_md(
     export_result_response(&filename, "text/markdown", content, &sections, &ctr, now)
 }
 
-/// Handle `POST /v1/export/info` and `/api/export/info`.
+/// Handle `POST /v1/export/info`.
 pub(crate) fn respond_export_info(
     head: &Head<'_>,
     snap: &Snapshot<'_>,
@@ -563,7 +557,7 @@ pub(crate) fn respond_export_info(
     export_result_response(&filename, "application/json", content, &sections, &ctr, now)
 }
 
-/// Handle `POST /v1/import/service` and `/api/import/service`.
+/// Handle `POST /v1/import/service`.
 pub(crate) fn respond_import_service(
     head: &Head<'_>,
     live: Option<&LiveServices>,
@@ -2063,11 +2057,8 @@ mod tests {
 
         for path in [
             EXPORT_CONFIGS_MD_PATH,
-            LEGACY_EXPORT_CONFIGS_MD_PATH,
             EXPORT_INFO_PATH,
-            LEGACY_EXPORT_INFO_PATH,
             IMPORT_SERVICE_PATH,
-            LEGACY_IMPORT_SERVICE_PATH,
         ] {
             let unauth =
                 route_with_live_services(&http_post(path, b"{}", ""), &snap, None, Some(&token), Utc::now());
@@ -2131,7 +2122,8 @@ mod tests {
                 }
             }
         });
-        for path in [EXPORT_CONFIGS_MD_PATH, LEGACY_EXPORT_CONFIGS_MD_PATH] {
+        {
+            let path = EXPORT_CONFIGS_MD_PATH;
             let resp = route_with_live_services(
                 &http_post(path, body.to_string().as_bytes(), &auth_hdr()),
                 &snap,
@@ -2230,7 +2222,7 @@ mod tests {
             "other_glob": "*.md"
         });
         let resp = route_with_live_services(
-            &http_post(LEGACY_EXPORT_INFO_PATH, body.to_string().as_bytes(), &auth_hdr()),
+            &http_post(EXPORT_INFO_PATH, body.to_string().as_bytes(), &auth_hdr()),
             &snap,
             Some(&services),
             Some(&token),
@@ -2305,7 +2297,9 @@ mod tests {
         };
         let token = BearerToken::new(TOKEN).unwrap();
 
-        for path in [IMPORT_SERVICE_PATH, LEGACY_IMPORT_SERVICE_PATH] {
+        {
+
+            let path = IMPORT_SERVICE_PATH;
             let resp = route_with_live_services(
                 &http_post(path, br#"{"service":"claude"}"#, &auth_hdr()),
                 &snap,

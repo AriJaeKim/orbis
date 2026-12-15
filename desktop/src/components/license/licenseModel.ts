@@ -47,6 +47,14 @@ export interface LicenseSnapshot {
   verification: LicenseVerification;
 }
 
+/// Shown in place of the customer (a name or e-mail): the card never renders an unverified file's customer.
+export const LICENSE_CUSTOMER_HIDDEN = "Not shown";
+
+/// `fields` with the customer replaced by `LICENSE_CUSTOMER_HIDDEN`, for anything kept or displayed.
+export function redactLicenseFields(fields: LicenseFields): LicenseFields {
+  return { ...fields, customer: LICENSE_CUSTOMER_HIDDEN };
+}
+
 export type LicenseStateKind =
   | "personal_fallback"
   | "commercial_active"
@@ -139,7 +147,9 @@ export type LicenseImportError =
   | "bad_signature_field"
   | "bad_seats"
   | "bad_expiry_format"
-  | "bad_signature_encoding";
+  | "bad_signature_encoding"
+  | "import_refused"
+  | "import_unreachable";
 
 /// Fixed messages; none ever includes any part of the pasted text.
 export const LICENSE_IMPORT_MESSAGES: Record<LicenseImportError, string> = {
@@ -156,7 +166,20 @@ export const LICENSE_IMPORT_MESSAGES: Record<LicenseImportError, string> = {
   bad_seats: "Seats must be a whole number of at least 1.",
   bad_expiry_format: "Expiry must look like 2030-01-01T00:00:00Z.",
   bad_signature_encoding: `The signature must be ${SIGNATURE_HEX_DIGITS} hex digits.`,
+  import_refused: "The license was not imported: the daemon refused it or could not confirm it. Nothing changed.",
+  import_unreachable: "The license was not imported: the Fleet Watch daemon could not be reached. Nothing changed.",
 };
+
+/// Error codes (`ShellError` / Tauri `IpcError`) meaning the daemon was never reached, so nothing was checked.
+const UNREACHABLE_IMPORT_CODES: ReadonlySet<string> = new Set([
+  "offline", "unconfigured", "daemon_absent", "daemon_http_disabled", "daemon_invalid_endpoint", "daemon_unreachable",
+]);
+
+/// A failed daemon import as a fixed-text result; the error's own text is never shown.
+export function importFailureResult(error: unknown): LicenseImportResult {
+  const code = typeof error === "object" && error !== null ? (error as { code?: unknown }).code : undefined;
+  return fail(typeof code === "string" && UNREACHABLE_IMPORT_CODES.has(code) ? "import_unreachable" : "import_refused");
+}
 
 export type LicenseImportResult =
   | { ok: true; fields: LicenseFields; verification: "unverified" }

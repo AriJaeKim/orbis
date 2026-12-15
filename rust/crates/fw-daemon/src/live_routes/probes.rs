@@ -25,7 +25,7 @@ pub const DEFAULT_T3_CODE_PORT: u16 = 3773;
 /// Default loopback port for Ollama.
 pub const DEFAULT_OLLAMA_PORT: u16 = 11434;
 
-/// Loopback service ports probed on `127.0.0.1` for `/v1/live` and `/api/live`.
+/// Loopback service ports probed on `127.0.0.1` for `/v1/live`.
 pub const LOCAL_SERVICE_PORTS: &[(&str, u16)] = &[
     ("bonsai", DEFAULT_BONSAI_PORT),
     ("qwen4_local", DEFAULT_LOCAL_LLM_PORT),
@@ -33,7 +33,7 @@ pub const LOCAL_SERVICE_PORTS: &[(&str, u16)] = &[
     ("ollama", DEFAULT_OLLAMA_PORT),
 ];
 
-/// Loopback TCP probe status for one local service in `/v1/live` / `/api/live`.
+/// Loopback TCP probe status for one local service in `/v1/live`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LocalServiceStatus {
     pub up: bool,
@@ -41,7 +41,7 @@ pub struct LocalServiceStatus {
     pub latency_ms: Option<f64>,
 }
 
-/// Pluggable local loopback service prober for `/v1/live` and `/api/live`.
+/// Pluggable local loopback service prober for `/v1/live`.
 pub trait ServiceProbeBackend: Send + Sync {
     fn probe_services(&self) -> BTreeMap<String, LocalServiceStatus>;
 }

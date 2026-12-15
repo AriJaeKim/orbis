@@ -1,17 +1,30 @@
 """Static wiring evidence for the feature catalog. No host state or network access."""
 from collections import Counter
+from functools import cache
 import json
 from pathlib import Path
 import re
 
+from tools import catalog_wiring
+from tools import feature_reality_callers
 from tools import generate_architecture_map as atlas
+from tools.tauri_calls import invocations
 from tools.settings_bindings import has_binding, script_controls
+from tools.wiring_ratchet import (
+    DEBT_BASELINE,
+    check_base_debt,
+    check_shrink_only,
+    check_wiring,
+    wiring_debt,
+)
 
 ROOT, CRATES = atlas.ROOT, atlas.CRATES
 DAEMON = CRATES / "fw-daemon/src"
 MANIFEST = ROOT / "docs/feature_reality_manifest.json"
 LIVE, BUILT, PARTIAL, DEAD = STATUSES = (
     "Live & Wired", "Built / Unwired", "Partially Wired / Drifted", "Dead / Legacy")
+HOOK_SURFACE = "Hook modes"
+LOOP_SURFACE = "Curated loops"
 ROUTE = r"/(?:api|v1)/[a-z0-9_/-]+"
 
 
@@ -67,7 +80,7 @@ def requests(source):
                               r"(?:format!\()?" + LITERAL, source)
     arguments.update(re.findall(r'"(?:GET|POST|PATCH|DELETE|PUT) \{(\w+)\} HTTP/', source))
     paths.update(path for key, path in re.findall(r"(\w+):\s*" + LITERAL, source)
-                 if "IE.api." + key in arguments)
+                 if "IE.api." + key in arguments or "CFG.api." + key in arguments)
     # Rust clients also pass route fields and method/path tuples to their transport.
     if re.search(r"\b(?:loopback_request|loopback_exchange|client\.request|daemon_request)\(", source):
         paths.update(re.findall(r'\broute:\s*(?:format!\()?' + LITERAL, source))
@@ -87,6 +100,14 @@ def requests(source):
 
 def web_requests(script):
     paths = requests(script)
+    # Trace actual request arguments through the web client's generated route map.
+    # Neither importing the module nor mentioning a route in a label is a call.
+    if re.search(r'const\s*{\s*V1_ROUTES\s*}\s*=\s*await import\("\./assets/generated/v1-routes\.js"\)', script):
+        exports = atlas.read(ROOT / "web/assets/generated/v1-routes.js")
+        routes = dict(re.findall(r'^  (\w+): "(' + ROUTE + ')",$', exports, re.M))
+        for key in re.findall(CALL + r"V1_ROUTES\.(\w+)(?=\s*[,)+])", script):
+            if key in routes:
+                paths.add(routes[key])
     # Resolve the page's local request helpers within their own script. A
     # suffix argument is evidence only when the helper passes it to fetch.
     for match in re.finditer(r"function request\(([^)]*)\)\s*\{", script):
@@ -132,13 +153,16 @@ def mounted(entry):
                 r"""["'](\.[\w./-]+)["']""", source):
             names, relative = match.groups()
             base = (path.parent / relative).resolve()
-            target = next((file for file in (base.with_suffix(".tsx"), base.with_suffix(".ts"),
-                                             base / "index.ts", base / "index.tsx") if file.is_file()), None)
+            extensions = (".tsx", ".ts", ".jsx", ".js")
+            stem = base.with_suffix("") if base.suffix in extensions else base
+            candidates = (Path(f"{prefix}{ext}") for prefix in (stem, base / "index")
+                          for ext in extensions)
+            target = next((file for file in candidates if file.is_file()), None)
             if not target or not target.is_relative_to(entry.parent) or "__tests__" in target.parts:
                 continue
             if {"test", "spec"} & set(target.stem.split(".")):
                 continue
-            if target.suffix == ".tsx":
+            if target.suffix in (".tsx", ".jsx"):
                 if match[0].startswith("export"):
                     # An index can re-export unused siblings. Require JSX in an importer.
                     if not any(re.search(rf"<{target.stem}(?=[\s/>])", text) for text in seen.values()):
@@ -159,6 +183,22 @@ def mounted(entry):
                     continue
             pending.append(target)
     return seen
+
+
+def tauri_commands(directory, graph):
+    defined, registered = set(), set()
+    for path in directory.rglob("*.rs"):
+        source = rust(path)
+        defined.update(re.findall(
+            r"#\[tauri::command(?:\([^]]*\))?\]\s*(?:#\[[^]]+\]\s*)*"
+            r"(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+(\w+)", source))
+        for block in re.findall(r"\bgenerate_handler!\s*\[([^]]*)\]", source):
+            registered.update(re.findall(r"(\w+)\s*(?=,|$)", block))
+    called = set().union(*(invocations(source) for source in graph.values()))
+    # A definition keeps its inventory slot even if a caller lacks registration.
+    return {name: PARTIAL if name not in defined else
+            LIVE if name in registered and name in called else BUILT
+            for name in sorted(defined | called)}
 
 
 def desktop(views, panels, graph):
@@ -184,8 +224,12 @@ def web_tabs(tabs, script, page):
 
 def web_scripts(page):
     scripts = re.findall(r"<script\b[^>]*>(.*?)</script>", page, re.S)
-    scripts.extend(atlas.read(ROOT / "web" / path) for path in
-                   re.findall(r'<script\b[^>]*src="(assets/(?:[\w-]+/)*[\w.-]+\.js)"', page))
+    for path in re.findall(r'<script\b[^>]*src="(assets/(?:[\w-]+/)*[\w.-]+\.js)"', page):
+        source = atlas.read(ROOT / "web" / path)
+        # Resolve the generated module relative to the script that imports it.
+        if Path(path).parent == Path("assets"):
+            source = source.replace('import("./generated/v1-routes.js")', 'import("./assets/generated/v1-routes.js")')
+        scripts.append(source)
     return [code(block) for block in scripts]
 
 
@@ -265,34 +309,40 @@ def cli(commands):
     return result
 
 
+def _proof(surface, page, scripts, rows, read):
+    if scripts is None:
+        page = atlas.read(ROOT / "web/index.html")
+        scripts = web_scripts(page)
+
+    @cache
+    def daemon(module):
+        return read(DAEMON / f"{module}.rs")
+
+    if surface == HOOK_SURFACE:
+        @cache
+        def hook(module):
+            path = CRATES / f"fw-hooks/src/{module}.rs"
+            return read(path) if path.is_file() else ""
+
+        installer = read(CRATES / "fw-cli/src/hooks.rs")
+        gaps, drift = catalog_wiring.hooks(hook, installer, daemon, page, scripts, cli(["hooks"])["hooks"] == LIVE)
+    else:
+        gaps, drift = catalog_wiring.loops(daemon, page, scripts)
+    grouped = {}
+    for name, reasons in gaps.items():
+        if reasons:
+            grouped.setdefault(tuple(reasons), []).append(name)
+    for reasons, names in grouped.items():
+        rows.append([surface, atlas.codes(sorted(names)), "Missing or inconsistent evidence for " + ", ".join(reasons) + "."])
+    return {name: PARTIAL if name in drift else BUILT if reasons else LIVE for name, reasons in gaps.items()}
+
+
 def hooks():
-    folder = CRATES / "fw-hooks/src"
-    modes = rust(folder / "main.rs").split("match module.as_str() {", 1)[1].split("_ =>", 1)[0]
-    guards = dict(re.findall(r'const (\w+): &str = "(\w+)"', rust(folder / "guards.rs")))
-    names = re.findall(r'"(\w+)" =>', modes)
-    names.extend(value for key, value in guards.items() if re.search(rf"\b{key}\b", modes))
-    for module in re.findall(r"(\w+)::MODULE_NAME\s*(?:\||=>)", modes):
-        names.append(re.search(r'const MODULE_NAME: &str = "(\w+)"', rust(folder / f"{module}.rs"))[1])
-    # The shim offers these modes. Registration belongs to an external host.
-    return dict.fromkeys(names, BUILT)
+    return _proof(HOOK_SURFACE, None, None, [], rust)
 
 
 def loops():
-    source = rust(DAEMON / "modular_choices.rs")
-    constants = dict(re.findall(r'const (\w+): &str = "([\w-]+)"', source))
-    for module in re.findall(r"use crate::(\w+)::", source):
-        path = DAEMON / f"{module}.rs"
-        if path.is_file():
-            constants.update(re.findall(r'const (\w+): &str = "([\w-]+)"', rust(path)))
-    catalog = source.split("const LOOP_CATALOG:", 1)[1].split("];", 1)[0]
-    enrolled = "!entry.opted_in" in rust(DAEMON / "schedules/service.rs")
-    result = {}
-    for spec in catalog.split("LoopCatalogSpec {")[1:]:
-        key = re.search(r'id: ("?[\w-]+"?),', spec)[1]
-        name = key.strip('"') if key.startswith('"') else constants[key]
-        enabled = "default_enabled: true" in spec
-        result[name] = (PARTIAL if enrolled else LIVE) if enabled else BUILT
-    return result
+    return _proof(LOOP_SURFACE, None, None, [], rust)
 
 
 def mobile():
@@ -359,21 +409,24 @@ def classify(families, modules, commands, tabs, settings, views, panels):
     for label, (_, _, route) in manifest["bindings"].items():
         if route not in registered:
             raise ValueError(f"Unregistered settings route for {label}: {route}")
-    web = web_calls(page, scripts)
+    web = web_calls(page, scripts) | feature_reality_callers.web_callers(page, scripts)
     called = web.copy()
+    called.update(feature_reality_callers.desktop_callers(graph))
     for source in graph.values():
         called.update(requests(source))
     for source in native_callers():
         called.update(requests(source))
+    proof_rows = []
     matrix = {
         "API route families": {key: family_status(paths, registered, called) for key, paths in families.items()},
         "MCP tools": mcp(modules),
         "CLI commands": cli(commands),
         "Web tabs": web_tabs(tabs, script, page),
         "Settings groups": settings_status(settings, page, scripts, registered & web, manifest["bindings"]),
+        "Tauri commands": tauri_commands(ROOT / "desktop/src-tauri/src", graph),
         **desktop(views, panels, graph),
-        "Hook modes": hooks(),
-        "Curated loops": loops(),
+        HOOK_SURFACE: _proof(HOOK_SURFACE, page, scripts, proof_rows, rust),
+        LOOP_SURFACE: _proof(LOOP_SURFACE, page, scripts, proof_rows, rust),
         "Mobile shells and screens": mobile(),
     }
     mounted_count = sum(s == LIVE for s in matrix["Desktop panels"].values())
@@ -388,7 +441,7 @@ def classify(families, modules, commands, tabs, settings, views, panels):
     total = sum(map(len, matrix.values()))
     signals += (f" Static checks determine **{total - changed}** entries. "
                 f"Manifest overrides determine **{changed}** entries.")
-    return matrix, rows, signals
+    return matrix, rows + proof_rows, signals
 
 
 def scorecard(matrix, gaps, signals):
@@ -406,10 +459,14 @@ def scorecard(matrix, gaps, signals):
     return "\n\n".join([
         "## Feature Reality Scorecard & Open Gaps",
         "These counts describe source wiring. Deployment and runtime behavior require separate checks. "
-        "Each surface counts once per inventory. "
+        "Each surface counts once per inventory. Tauri commands need registration and a reachable "
+        "literal call (including known bridges). Caller-only names indicate drift. "
         "API families need dispatch and a client request for every literal or prefix. Mixed coverage is partial. "
         "A settings group needs a bound control, which can act locally. Dynamic calls can be missed. "
-        "Built includes external hooks and opt-in features. "
+        "Hook modes need shim dispatch, compatible CLI events, matching config consumption, "
+        "an authenticated handler, a mounted editor and custom creation. Curated loops need a resolved "
+        "Rust prompt, persisted opt-in, authenticated editing and custom creation, and a scheduler "
+        "that collects due work and executes prompts. Record-only dispatch cannot qualify. "
         "Legacy includes duplicate controls and aliases that may still serve callers.",
         signals,
         atlas.table(["Surface", *STATUSES, "Total"], counts),
@@ -418,7 +475,8 @@ def scorecard(matrix, gaps, signals):
         "</details>",
         "### Open gaps",
         "The [classifier](../tools/feature_reality.py) checks client requests, command and tool dispatch, "
-        "control bindings, app mounts and loop defaults. Review the [manifest](feature_reality_manifest.json) "
+        "control bindings and app mounts. [Hook and loop checks](../tools/catalog_wiring.py) report "
+        "missing links per item. Review the [manifest](feature_reality_manifest.json) "
         "when controls change or a behavioral gap closes. Each override requires a registered route or "
         "an exact source excerpt. Remove the override after verifying the fix.",
         atlas.table(["Surface", "Affected entries", "Evidence and follow-up"], gaps),

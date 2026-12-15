@@ -112,7 +112,7 @@ fn authenticated_policy_persists_and_plain_http_is_unknown() {
     let post = |auth: &str, mode: &str| {
         let body = json!({"pq_tls":mode}).to_string();
         let raw = format!(
-            "POST /api/toggles HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            "POST /v1/toggles HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
         route_with_toggles(

@@ -6,7 +6,7 @@ use crate::auto_policy::{
 
 #[test]
 fn routes_by_task_need_symbol_doc_hybrid_and_trivial_none() {
-    let router = DynamicRagRouter::default();
+    let router = DynamicRagRouter::new(automatic_policy());
 
     // Code / bug-fix / refactor -> SymbolAst
     let code_paths = vec!["rust/crates/fw-daemon/src/http.rs".to_owned()];
@@ -85,7 +85,7 @@ fn routes_by_task_need_symbol_doc_hybrid_and_trivial_none() {
 
 #[test]
 fn casual_multi_word_chat_skips_retrieval() {
-    let router = DynamicRagRouter::default();
+    let router = DynamicRagRouter::new(automatic_policy());
     for prompt in [
         "Read out the first 5 lines of the declaration of independence but replace every third word with meow",
         "Generate the sound of a cat meowing",
@@ -108,7 +108,7 @@ fn casual_multi_word_chat_skips_retrieval() {
 
 #[test]
 fn general_chat_with_repo_doc_or_conceptual_cues_retains_retrieval() {
-    let router = DynamicRagRouter::default();
+    let router = DynamicRagRouter::new(automatic_policy());
     let paths = ["notes.md".to_owned()];
     for (prompt, project, touched_paths, engine) in [
         ("Fix this", None, &[][..], RagEngineKind::SymbolAst),
@@ -150,7 +150,7 @@ fn routes_by_device_tier_desktop_vs_thin_wearable() {
     let cfg_local_thin = RagPolicyConfig {
         device_tier: DeviceTier::ThinWearable,
         federated_peer_available: false,
-        ..RagPolicyConfig::default()
+        ..automatic_policy()
     };
     let router_local_thin = DynamicRagRouter::new(cfg_local_thin);
     let d_meta = router_local_thin.route(&RagRouteInput {
@@ -173,7 +173,7 @@ fn routes_by_device_tier_desktop_vs_thin_wearable() {
     let cfg_fed = RagPolicyConfig {
         device_tier: DeviceTier::ThinWearable,
         federated_peer_available: true,
-        ..RagPolicyConfig::default()
+        ..automatic_policy()
     };
     let router_fed = DynamicRagRouter::new(cfg_fed);
     let d_fed = router_fed.route(&RagRouteInput {
@@ -194,7 +194,7 @@ fn routes_by_device_tier_desktop_vs_thin_wearable() {
 
 #[test]
 fn routes_by_project_override_and_engineer_custom_sources() {
-    let mut cfg = RagPolicyConfig::default();
+    let mut cfg = automatic_policy();
     cfg.custom_sources.push(CustomRagSource {
         id: "arch-notes".to_owned(),
         label: "Architecture Notes".to_owned(),
@@ -270,7 +270,7 @@ fn routes_by_project_override_and_engineer_custom_sources() {
 
 #[test]
 fn meta_conversation_and_trivial_prompts_skip_rag_with_or_without_project() {
-    let router = DynamicRagRouter::default();
+    let router = DynamicRagRouter::new(automatic_policy());
     let prompts = [
         "Make this convo copy and pastable",
         "copy and paste this",
@@ -316,7 +316,7 @@ fn meta_conversation_and_trivial_prompts_skip_rag_with_or_without_project() {
 
 #[test]
 fn explicit_recall_runs_rag_with_real_topic_and_skips_when_topicless() {
-    let router = DynamicRagRouter::default();
+    let router = DynamicRagRouter::new(automatic_policy());
 
     // Explicit recall with a real topic runs RAG both with and without project.
     for project in [Some("fleet-watch"), None] {

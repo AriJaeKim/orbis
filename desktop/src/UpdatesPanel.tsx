@@ -1,6 +1,3 @@
-// Step 6: airgap-optional signed update check and rollback status. Read-only: the panel shows the commands to run
-// and never downloads, applies, rolls back or downgrades anything itself.
-
 import { useCallback, useEffect, useState } from "react";
 import { isLiveTauri } from "./api";
 import { ErrorBanner, OfflineBanner } from "./Banners";
@@ -8,6 +5,8 @@ import { bytes, UNKNOWN } from "./format";
 import { SettingRow, SettingsPage } from "./SettingsPrimitives";
 import {
   CHANNELS,
+  daemonUpdater,
+  type UpdaterAction,
   type CheckState,
   DEFAULT_AIRGAP,
   DEFAULT_CHANNEL,
@@ -57,12 +56,61 @@ function StatusCards({ status }: { status: StatusState | null }) {
               <dd>{data.backups.length === 0 ? "None" : data.backups.map((b) => <div key={b.name}><code>{b.name}</code></div>)}</dd>
             </dl>
             {data.rollback_available && (
-              <p className="muted small">Close Fleet Watch. {data.rollback_command}. This window never rolls back.</p>
+              <p className="muted small">For a manual rollback, close Fleet Watch. {data.rollback_command}.</p>
             )}
           </>
         )}
       </article>
     </>
+  );
+}
+
+type UpdaterState = Awaited<ReturnType<typeof daemonUpdater>>;
+
+function AutoUpdater() {
+  const [status, setStatus] = useState<UpdaterState | null>(null);
+  const [confirm, setConfirm] = useState(false);
+  const [busy, setBusy] = useState(true);
+  const [failed, setFailed] = useState(false);
+
+  const request = useCallback(async (action?: UpdaterAction) => {
+    setBusy(true);
+    setConfirm(false);
+    setFailed(false);
+    try {
+      setStatus(await daemonUpdater(action));
+    } catch {
+      setStatus(null);
+      setFailed(true);
+    } finally {
+      setBusy(false);
+    }
+  }, []);
+
+  useEffect(() => { void request(); }, [request]);
+
+  return (
+    <article className="card">
+      <div className="card-head"><h2>Daemon auto-updater</h2></div>
+      {busy && <p role="status">Checking updater state…</p>}
+      {failed && <p role="alert">Could not confirm the updater state. Refresh before retrying.</p>}
+      {!busy && status && <>
+        <dl className="facts">
+          <dt>Auto-updater</dt><dd>{status.removed ? "Removed" : status.enabled ? "Enabled" : "Disabled by policy"}</dd>
+          <dt>Rollback SHA</dt><dd><code>{text(status.rollbackSha)}</code></dd>
+          <dt>Rollback binary SHA-256</dt><dd><code>{text(status.binarySha)}</code></dd>
+          {status.cleared !== null && <><dt>Schedules cleared</dt><dd>{status.cleared}</dd></>}
+        </dl>
+        {status.removed
+          ? <button type="button" className="btn" onClick={() => void request("restore")}>Restore auto-updater</button>
+          : confirm ? <>
+            <p role="alert">Removal clears updater schedules. Restoring the updater leaves those schedules deleted.</p>
+            <button type="button" className="btn" onClick={() => void request("remove")}>Confirm removal</button>
+            <button type="button" className="btn" onClick={() => setConfirm(false)}>Cancel</button>
+          </> : <button type="button" className="btn" onClick={() => setConfirm(true)}>Remove auto-updater</button>}
+      </>}
+      <button type="button" className="btn" disabled={busy} onClick={() => void request()}>Refresh updater</button>
+    </article>
   );
 }
 
@@ -127,6 +175,7 @@ export function UpdatesView(p: UpdatesViewProps) {
         <div className="grid two">
           <StatusCards status={p.status} />
         </div>
+        <AutoUpdater />
         <article className="card fw-check-card">
           <div className="card-head"><h2>Check a manifest</h2></div>
           <SettingRow label="Release channel" description="Which signed release stream the manifest is checked against." htmlFor="update-channel">

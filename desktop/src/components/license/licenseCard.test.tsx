@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { LicenseCard, LicenseImportPanel } from "./LicenseCard";
 import {
   deriveLicenseState,
+  LICENSE_CUSTOMER_HIDDEN,
   LICENSE_IMPORT_MESSAGES,
   MAX_JSON_DEPTH,
   MAX_LICENSE_BYTES,
@@ -234,6 +235,8 @@ describe("LicenseCard markup", () => {
     expect(html).toContain("Signature check pending");
     expect(html).toContain('aria-label="Screened license"');
     expect(html).not.toContain(SIGNATURE);
+    expect(html).not.toContain("Acme Studio");
+    expect(html).toContain(LICENSE_CUSTOMER_HIDDEN);
   });
 });
 
@@ -295,12 +298,23 @@ describe("hardening", () => {
     expect(errorOf(license({ passphrase: "p" }))).toBe("private_key");
   });
 
-  it("labels unverified fields as Unverified license and escapes hostile text", () => {
+  it("labels unverified fields as Unverified license and never renders their customer", () => {
+    for (const verification of ["unverified", "invalid"] as const) {
+      const html = renderToStaticMarkup(
+        <LicenseCard snapshot={{ fields: { ...FIELDS, customer: "jane@example.com" }, verification }} nowUnixSecs={BEFORE} />,
+      );
+      expect(html).toContain('aria-label="Unverified license"');
+      expect(html).not.toContain("jane@example.com");
+      expect(html).toContain(LICENSE_CUSTOMER_HIDDEN);
+    }
+  });
+
+  it("escapes hostile text in an installed license", () => {
     const hostile: LicenseFields = { ...FIELDS, customer: "<script>alert(1)</script>" };
     const html = renderToStaticMarkup(
-      <LicenseCard snapshot={{ fields: hostile, verification: "unverified" }} nowUnixSecs={BEFORE} />,
+      <LicenseCard snapshot={{ fields: hostile, verification: "valid" }} nowUnixSecs={BEFORE} />,
     );
-    expect(html).toContain('aria-label="Unverified license"');
+    expect(html).toContain('aria-label="Installed license"');
     expect(html).not.toContain("<script>");
     expect(html).toContain("&lt;script&gt;");
   });

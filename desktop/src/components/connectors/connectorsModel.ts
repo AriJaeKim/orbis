@@ -364,9 +364,36 @@ export function validateEnvVarName(raw: string, allowEmpty = false): Validation 
   return ok;
 }
 
+const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
 /**
- * Validates an optional endpoint URL: HTTPS or loopback HTTP only, rejecting
- * ASCII control characters (`[\u0000-\u001f\u007f]`, including `\t`, `\r`, `\n`),
+ * The daemon's `parse_authority`: an ASCII name of letters, digits, '-' and '.', or a bracketed IPv6 literal,
+ * then an optional decimal port from 1 to 65535. Non-ASCII (IDN) hosts are refused rather than punycoded.
+ */
+function daemonAuthorityOk(authority: string): boolean {
+  let rest: string;
+  if (authority.startsWith("[")) {
+    const close = authority.indexOf("]");
+    if (close < 0 || !/^[0-9A-Fa-f:.]+$/.test(authority.slice(1, close))) return false;
+    // validateEndpointUrl parses the complete URL next, including the IPv6 literal.
+    rest = authority.slice(close + 1);
+  } else {
+    const colon = authority.indexOf(":");
+    const name = colon < 0 ? authority : authority.slice(0, colon);
+    if (!/^[A-Za-z0-9.-]+$/.test(name)) return false;
+    rest = colon < 0 ? "" : authority.slice(colon);
+  }
+  if (rest === "") return true;
+  const port = /^:([0-9]{1,5})$/.exec(rest);
+  if (!port) return false;
+  const n = Number(port[1]);
+  return n >= 1 && n <= 65535;
+}
+
+/**
+ * Validates an optional endpoint URL: lowercase `https://`, or lowercase `http://` for loopback only, with an
+ * ASCII host and an optional port from 1 to 65535, exactly as the daemon checks it. It also rejects
+ * ASCII control characters (`[\u0000-\u001f\u007f]`, including `\t`, `\r`, `\n`), whitespace, '@', backslashes,
  * unspecified/wildcard bind hosts (`0.0.0.0`, `[::]`, `::`), query strings (`?`),
  * fragments (`#`), userinfo (`user:pass@`), dot-segments (`.` / `..`), raw
  * secrets, and credential-bearing webhook URL paths (checked on both raw
@@ -386,6 +413,18 @@ export function validateEndpointUrl(raw: string): Validation {
   }
   if (URL_USERINFO_RE.test(trimmed)) {
     return fail("Endpoint URL must not contain embedded credentials or raw secrets.");
+  }
+  // Mirrors the daemon's connector endpoint check (connectors_routes.rs `endpoint_url`): the raw text, before
+  // the browser URL parser lowercases the scheme or punycodes the host, must already be acceptable to it.
+  if (/[@\\\s]/.test(trimmed)) {
+    return fail("Endpoint URL must not contain '@', backslashes or whitespace.");
+  }
+  const rawUrl = /^(https|http):\/\/([^/]*)/.exec(trimmed);
+  if (!rawUrl) {
+    return fail("Endpoint URL must start with lowercase https:// (or http:// for localhost / 127.0.0.1).");
+  }
+  if (!daemonAuthorityOk(rawUrl[2])) {
+    return fail("Endpoint URL host must be an ASCII host name or IP address, with an optional port from 1 to 65535.");
   }
   let parsed: URL;
   try {
@@ -415,11 +454,14 @@ export function validateEndpointUrl(raw: string): Validation {
   if (looksLikeRawSecret(trimmed, false)) {
     return fail("Endpoint URL must not contain embedded credentials or raw secrets.");
   }
-  if (parsed.protocol === "https:") {
+  if (rawUrl[1] === "https" && parsed.protocol === "https:") {
     return ok;
   }
+  const rawHost = rawUrl[2].startsWith("[") ? rawUrl[2].slice(0, rawUrl[2].indexOf("]") + 1) : rawUrl[2].split(":")[0];
   if (
+    rawUrl[1] === "http" &&
     parsed.protocol === "http:" &&
+    LOOPBACK_HOSTS.has(rawHost.toLowerCase()) &&
     (host === "localhost" || host === "127.0.0.1" || host === "[::1]")
   ) {
     return ok;
@@ -498,6 +540,8 @@ export type ConnectorsAction =
   | { type: "addCustom"; draft: CustomConnectorDraft }
   | { type: "removeCustom"; id: string }
   | { type: "apply" }
+  /** The host confirmed these connectors: they become the baseline, and later edits stay unsaved. */
+  | { type: "applied"; connectors: readonly ConnectorConfig[] }
   | { type: "discard" }
   | { type: "resetDefaults" }
   | { type: "clearError" };
@@ -727,6 +771,9 @@ export function connectorsReducer(state: ConnectorsState, action: ConnectorsActi
         error: null,
       };
 
+    case "applied":
+      return { ...state, baseline: cloneConnectors(action.connectors), error: null };
+
     case "discard":
       return {
         ...state,
@@ -920,6 +967,7 @@ export function loadConnectorsConfig(
     for (const d of defaults) {
       byId.set(d.id, d);
     }
+    const loadedBuiltinIds = new Set<string>();
 
     const custom: ConnectorConfig[] = [];
     for (const rawEntry of parsed.connectors.slice(0, MAX_CONNECTORS)) {
@@ -946,12 +994,23 @@ export function loadConnectorsConfig(
       if (!sanitized) continue;
       if (byId.has(sanitized.id)) {
         byId.set(sanitized.id, { ...sanitized, builtin: true, redactPayloads: true });
-      } else {
+        loadedBuiltinIds.add(sanitized.id);
+      } else if (!custom.some((c) => c.id === sanitized.id)) {
         custom.push({ ...sanitized, builtin: false, redactPayloads: true });
       }
     }
 
-    return [...byId.values(), ...custom];
+    // Every loaded entry is kept. Built-ins the stored list does not hold are filled in from the defaults only
+    // while room remains under MAX_CONNECTORS, so the merged list never exceeds the cap and a later save never
+    // has to drop a stored connector to fit.
+    let room = MAX_CONNECTORS - loadedBuiltinIds.size - custom.length;
+    const builtins = [...byId.values()].filter((c) => {
+      if (loadedBuiltinIds.has(c.id)) return true;
+      if (room <= 0) return false;
+      room -= 1;
+      return true;
+    });
+    return [...builtins, ...custom];
   } catch {
     return defaults;
   }

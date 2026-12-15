@@ -154,7 +154,7 @@ fn read_prompt(input: impl Read) -> Result<String, &'static str> {
     Ok(prompt)
 }
 
-fn parse_endpoint(input: &str) -> Result<u16, ()> {
+pub(crate) fn parse_endpoint(input: &str) -> Result<u16, ()> {
     // Match the daemon's IPv4 loopback bind. Resolve localhost ourselves; no DNS or proxy.
     let authority = input.strip_prefix("http://").ok_or(())?;
     let authority = authority.strip_suffix('/').unwrap_or(authority);
@@ -174,7 +174,7 @@ fn valid_token(token: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
 }
 
-fn credentials(dir: &Path, port_override: Option<u16>) -> Result<(u16, String), Failure> {
+pub(crate) fn credentials(dir: &Path, port_override: Option<u16>) -> Result<(u16, String), Failure> {
     let record = path_safety::read_bytes_safe(&dir.join("daemon/local-api.json"), None, 512)
         .ok()
         .and_then(|bytes| json_strict::parse_strict(&bytes).ok())
@@ -202,7 +202,7 @@ fn credentials(dir: &Path, port_override: Option<u16>) -> Result<(u16, String), 
     Ok((port, token.to_owned()))
 }
 
-enum Failure {
+pub(crate) enum Failure {
     Config(&'static str),
     Unreachable,
     Transport,
@@ -213,7 +213,7 @@ enum Failure {
 }
 
 impl Failure {
-    fn output(self, as_json: bool) -> CliOutput {
+    pub(crate) fn output(self, as_json: bool) -> CliOutput {
         let (code, message, status) = match self {
             Self::Config(message) => ("daemon_unconfigured", message.into(), None),
             Self::Unreachable => (
@@ -279,11 +279,11 @@ impl Failure {
     }
 }
 
-fn render(value: &Value) -> String {
+pub(crate) fn render(value: &Value) -> String {
     json_strict::to_pretty_sorted_ascii_json(value).expect("serialize harness JSON")
 }
 
-fn request(
+pub(crate) fn request(
     port: u16,
     token: &str,
     method: &str,

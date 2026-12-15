@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { loadHardware, loadRefill, loadRouting, loadPacing, mapRagPolicy } from "./panelFeeds";
+import { api } from "../api";
 import { App } from "../App";
 import type { DataSourceKind } from "../daemonApi";
 import { ONBOARDING_STORAGE_KEY } from "../shellState";
@@ -46,7 +48,7 @@ describe("registry coverage of audit Gap #5", () => {
     const registrySource = fs.readFileSync("src/panelWorkbench/panelRegistry.tsx", "utf8") as string;
     const consolidated = new Set(WORKBENCH_CONSOLIDATED.map((c) => c.component));
     for (const name of AUDIT_UNMOUNTED) {
-      const mounted = registrySource.includes(`m.${name} `) || registrySource.includes(`m.${name}\n`);
+      const mounted = registrySource.includes(`<${name} `) || registrySource.includes(`<${name}\n`);
       expect(mounted || consolidated.has(name), name).toBe(true);
     }
     expect(WORKBENCH_PANELS.length + WORKBENCH_CONSOLIDATED.length).toBe(AUDIT_UNMOUNTED.length);
@@ -117,10 +119,33 @@ describe("fail-closed behaviour of the mounted panels", () => {
     expect(stage.textContent).toMatch(/unavailable/i);
   });
 
-  it("keeps chat sending unavailable without a host", async () => {
+  it.each([
+    ["connectors", "connectors-unloaded"],
+    ["pretool-settings", "pretool-rules-unloaded"],
+  ])("never offers an active Apply over local defaults when %s fails to load", async (panelId, testId) => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("daemon offline"));
+    try {
+      render(<PanelWorkbench sourceKind="live" live initialPanelId={panelId} />);
+      const stage = await readyStage();
+      const notice = await within(stage).findByTestId(testId);
+      expect(notice.textContent).toMatch(/not loaded from the daemon/);
+      const fieldset = notice.nextElementSibling as HTMLFieldSetElement;
+      expect(fieldset.tagName).toBe("FIELDSET");
+      expect(fieldset.disabled).toBe(true);
+      const apply = within(fieldset).getByRole("button", { name: /apply/i });
+      expect(apply.matches(":disabled")).toBe(true);
+      fireEvent.click(apply);
+      const writes = fetchSpy.mock.calls.filter(([, init]) => init?.method && init.method !== "GET");
+      expect(writes).toEqual([]);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("routes chat sending through the daemon harness instead of reporting it unavailable", async () => {
     render(<PanelWorkbench sourceKind="live" initialPanelId="live-chat" />);
     const stage = await readyStage();
-    expect(stage.textContent).toContain("Live sending is unavailable");
+    expect(stage.textContent).not.toContain("Live sending is unavailable");
   });
 
   it("does not leak secrets or credential-shaped values in any panel", async () => {
@@ -171,5 +196,161 @@ describe("review fixes: stale live source, local-only routing, mobile nav column
     const declarations = css.split("\n").filter((line) => /\.bottom-nav\s*\{[^}]*grid-template-columns/.test(line));
     expect(declarations.length).toBeGreaterThanOrEqual(2);
     for (const line of declarations) expect(line).toMatch(new RegExp(`repeat\\(${tabs},`));
+  });
+
+  it("shows an unavailable state instead of zero counts when the work queue feed fails or is loading", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValueOnce(new Error("daemon offline"));
+    try {
+      render(<PanelWorkbench sourceKind="live" live initialPanelId="queue-bookmarks" />);
+      const stage = await readyStage();
+      await waitFor(() => expect(within(stage).getByTestId("live-feed-error")).toBeTruthy());
+      expect(within(stage).getByTestId("queue-feed-unavailable")).toBeTruthy();
+      expect(stage.textContent).not.toContain("Queue (0)");
+      expect(stage.querySelector("[data-summary-status]")).toBeNull();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("writes edited context policy and keeps daemon-only fields", async () => {
+    const payload = {
+      schema_version: 1,
+      context_policy: {
+        auto_compact_enabled: true,
+        auto_compact_threshold_pct: 68,
+        auto_clear_enabled: false,
+        auto_clear_trigger: "manual_only",
+        context_window_k_tokens: 512,
+        compact_rearm_pct: 55,
+      },
+    };
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(JSON.stringify(payload), { status: 200, headers: { "Content-Type": "application/json" } }),
+    );
+    try {
+      render(<PanelWorkbench sourceKind="live" live initialPanelId="context-window" />);
+      const stage = await readyStage();
+      await waitFor(() => expect(within(stage).getByTestId("context-window-summary").textContent).toContain("512K window"));
+      expect(stage.textContent).toContain("Host confirmed");
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      const edited = { ...payload.context_policy, auto_compact_enabled: false };
+      fetchSpy.mockResolvedValueOnce(Response.json({ ...payload, context_policy: edited }));
+      fireEvent.click(within(stage).getByLabelText("Toggle Auto-Compact"));
+      await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(2));
+      const [, options] = fetchSpy.mock.calls[1];
+      expect(options?.method).toBe("PUT");
+      expect(JSON.parse(String(options?.body))).toEqual(edited);
+      await waitFor(() => expect(within(stage).getByLabelText("Toggle Auto-Compact")
+        .getAttribute("aria-checked")).toBe("false"));
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+});
+
+describe("live workbench writes", () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  const engine = {
+    disk_free_gb: 50, parallel_streams: 3, phone_https_bridge: true, tailscale_enabled: true,
+    tailscale_hosts: "example.ts.net", slot_refill: { enabled: true, min_active_streams: 2 },
+    limits: { max_open_prs: 12, max_concurrent_agents: null, max_backlog_items: 42 },
+  };
+
+  function daemon(toggles: Record<string, unknown>) {
+    const patches: Record<string, unknown>[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (path, init) => {
+      if (String(path).endsWith("/tailscale/status")) {
+        return Response.json({ schema_version: 1, available: true, connected: true, online_peers: 4 });
+      }
+      if (init?.method === "PATCH") {
+        const patch = JSON.parse(String(init.body));
+        patches.push(patch);
+        toggles = { ...toggles, ...patch };
+      }
+      return Response.json({ schema_version: 1, toggles, ok: true });
+    });
+    return patches;
+  }
+
+  it("round trips engine replacements without losing other panels' fields", async () => {
+    const patches = daemon({ engine_settings: engine });
+    const gates = await loadHardware();
+    expect(gates.note).toContain("Online peers: 4");
+    expect(gates.value.tailscaleHosts[0].hostname).toBe("example.ts.net");
+    const updated = await gates.save({ ...gates.value, storageGateFreeGb: 75 });
+    expect(updated.value.storageGateFreeGb).toBe(75);
+    const refill = await loadRefill();
+    expect(refill.value).toEqual({ enabled: true, minActiveStreams: 2, maxActiveStreams: null, ramCeilingPct: 90 });
+    const next = { enabled: false, minActiveStreams: 3, maxActiveStreams: 6, ramCeilingPct: 72 };
+    expect((await refill.save(next)).value).toEqual(next);
+    expect(patches[1]).toEqual({ engine_settings: {
+      ...engine, disk_free_gb: 75, slot_refill: { enabled: false, min_active_streams: 3, max_active_streams: 6, max_ram_pct: 72 },
+    } });
+    await expect(gates.save({ ...gates.value, storageGateFreeGb: 100 })).rejects.toThrow();
+    expect(patches).toHaveLength(2);
+  });
+
+  it("keeps refill limits on hardware edits and clears only the stream cap on Unlimited", async () => {
+    const slot = { ...engine.slot_refill, max_active_streams: 7, max_ram_pct: 81 };
+    const patches = daemon({ engine_settings: { ...engine, slot_refill: slot } });
+    const gates = await loadHardware();
+    await gates.save({ ...gates.value, storageGateFreeGb: 75 });
+    expect(patches[0]).toMatchObject({ engine_settings: { slot_refill: slot } });
+    const refill = await loadRefill();
+    expect(refill.value).toMatchObject({ maxActiveStreams: 7, ramCeilingPct: 81 });
+    const cleared = await refill.save({ ...refill.value, maxActiveStreams: null });
+    expect(cleared.value.maxActiveStreams).toBeNull();
+    expect(patches[1]).toMatchObject({ engine_settings: { slot_refill: { ...slot, max_active_streams: null } } });
+  });
+
+  it("rejects malformed refill limits before they can be replaced by defaults", async () => {
+    const slot = { ...engine.slot_refill, max_active_streams: 1, max_ram_pct: 80 };
+    const patches = daemon({ engine_settings: { ...engine, slot_refill: slot } });
+    await expect(loadRefill()).rejects.toThrow("Invalid engine settings");
+    slot.max_active_streams = 3;
+    slot.max_ram_pct = 96;
+    await expect(loadHardware()).rejects.toThrow("Invalid engine settings");
+    expect(patches).toHaveLength(0);
+  });
+
+  it("preserves task tier, effort and keywords on rule edits", async () => {
+    const rule = { id: "standard", label: "Review", tier: "standard", effort: "medium",
+      match_keywords: ["review", "review changes"], model: "auto", enabled: true };
+    const patches = daemon({ auto_routing_rules: [rule] });
+    const setting = await loadRouting();
+    await setting.save({ ...setting.value, rules: [{ ...setting.value.rules[0], enabled: false }] });
+    expect(patches).toEqual([{ auto_routing_rules: [{ ...rule, enabled: false }] }]);
+  });
+
+  it("only patches edited provider fields and persists the pacing mode", async () => {
+    const patches = daemon({ provider_pacing: { codex: { reserve_5h_pct: 73, mode: "burn" } } });
+    vi.spyOn(api, "providersPacing").mockRejectedValue(new Error("No registry"));
+    const setMode = vi.spyOn(api, "setPacingMode").mockResolvedValue({} as Awaited<ReturnType<typeof api.setPacingMode>>);
+    const setting = await loadPacing();
+    expect(setting.value.codex.reserve5hPct).toBe(73);
+    await setting.save({ ...setting.value, codex: { ...setting.value.codex, mode: "auto", hardCapPct: 90 } });
+    expect(setMode).toHaveBeenCalledWith("codex", "normal");
+    expect(patches).toEqual([{ provider_pacing: { codex: { mode: "normal", hard_cap_pct: 90 } } }]);
+  });
+
+  it("writes RAG policy without replaying personal paths or overwriting other profiles", async () => {
+    const profile = { default_engine: "hybrid", auto_select: true, allow_custom_sources: false,
+      max_tokens: 1500, max_inject_bytes: 6144 };
+    const policy = { rag_auto_inject: true, max_inject_bytes: 6144, stage_timeout_ms: 1500,
+      mode_defaults: { default: profile, engineer: profile }, custom_sources: [],
+      project_overrides: { work: { enabled: false, max_tokens: 1024 } },
+      pc_roots: ["private"], withdrawn_roots: [], updated_at_ms: 12 };
+    const setting = mapRagPolicy({ policy });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      Response.json({ schema_version: 1, policy: { ...policy, rag_auto_inject: false } }));
+    const saved = await setting.save({ ...setting.value, mode: "off" });
+    expect(saved.value.mode).toBe("off");
+    const [, request] = fetchSpy.mock.calls[0];
+    expect(request?.method).toBe("PUT");
+    const body = JSON.parse(String(request?.body));
+    expect(body).toMatchObject({ rag_auto_inject: false, mode_defaults: policy.mode_defaults,
+      project_overrides: policy.project_overrides });
+    for (const key of ["pc_roots", "withdrawn_roots", "updated_at_ms"]) expect(body).not.toHaveProperty(key);
   });
 });

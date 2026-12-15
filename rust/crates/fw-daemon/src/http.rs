@@ -6,7 +6,7 @@
 //! IPv4 `127.0.0.1` and hands each bounded request to [`route_with_auth`].
 //!
 //! With a [`BearerToken`] configured, `/v1/status`, `/v1/pacing`, `/v1/providers`,
-//! `/v1/dashboard/snapshot`, `/v1/ready`, `/v1/t3/quota`, `/v1/colab/pacing`,
+//! `/v1/dashboard/snapshot`, `/v1/ready`, `/v1/integrations/t3/quota-source`, `/v1/colab/pacing`,
 //! `/v1/colab/status`, `/v1/colab/start`, `/v1/colab/stop`, `/v1/colab/clear-lock`, `/v1/colab/settings`,
 //! `/v1/token-economics`, `/v1/telemetry/resources`, `/v1/dispatch/evaluate`, `/v1/coach/lessons`, `/v1/license*`, and
 //! `/v1/events/stream` require `Authorization: Bearer <token>`.
@@ -21,6 +21,7 @@
 //! on a worker thread so the poll loop remains responsive.
 #![forbid(unsafe_code)]
 
+mod api_sunset;
 mod auth;
 mod authority;
 mod dispatch_pool;
@@ -28,8 +29,37 @@ pub(crate) mod projects;
 mod status;
 mod worktree_activity;
 
-pub(crate) use authority::is_strict_loopback_host;
+pub(crate) use authority::{is_strict_loopback_host, parse_authority};
 use authority::loopback_host;
+
+mod bearer;
+mod bodies;
+mod head;
+mod hook_timer_routes;
+mod list_queries;
+mod misc_routes;
+mod preflight;
+mod readiness_views;
+mod representation;
+mod responses;
+mod route_builders;
+mod rw_options;
+mod session_routes;
+mod verify_routes;
+pub use bearer::*;
+pub(crate) use bodies::*;
+pub(crate) use head::*;
+use hook_timer_routes::*;
+use list_queries::*;
+pub(crate) use misc_routes::*;
+use preflight::*;
+pub use readiness_views::*;
+use representation::*;
+pub use responses::*;
+pub use route_builders::*;
+pub(crate) use rw_options::*;
+use session_routes::*;
+use verify_routes::*;
 
 const AUTH_STATUS: &str = "/v1/auth/status";
 const AUTH_LOGIN: &str = "/v1/auth/login";
@@ -38,13 +68,13 @@ const AUTH_RESET: &str = "/v1/auth/reset";
 
 use crate::{
     ad_hoc::{
-        ADHOC_THREAD_ITEM_PREFIX, ADHOC_THREADS_PATH, AdHocStore, LEGACY_ADHOC_THREAD_ITEM_PREFIX,
-        LEGACY_ADHOC_THREADS_PATH, MAX_ADHOC_BODY_BYTES, respond_adhoc_collection,
+        ADHOC_THREAD_ITEM_PREFIX, ADHOC_THREADS_PATH, AdHocStore,
+        MAX_ADHOC_BODY_BYTES, respond_adhoc_collection,
         respond_adhoc_item,
     },
     auto_policy::{
-        AUTO_CLASSIFY_PATH, AUTO_POLICY_PATH, AutoPolicyStore, LEGACY_AUTO_CLASSIFY_PATH,
-        LEGACY_AUTO_POLICY_PATH, MAX_AUTO_CLASSIFY_BODY_BYTES, MAX_AUTO_POLICY_BODY_BYTES,
+        AUTO_CLASSIFY_PATH, AUTO_POLICY_PATH, AutoPolicyStore,
+        MAX_AUTO_CLASSIFY_BODY_BYTES, MAX_AUTO_POLICY_BODY_BYTES,
         respond_auto_classify, respond_auto_policy,
     },
     coach_lessons::{
@@ -75,13 +105,13 @@ use crate::{
         DEVICE_ACTION_SUFFIX, DEVICE_SCREENSHOT_SUFFIX, DEVICES_ITEM_PREFIX, DEVICES_PATH,
         MAX_CONCURRENT_DEVICE_OPS, MAX_DEVICE_BODY_BYTES,
     },
-    dispatch_eval::{DispatchEvalRequest, MAX_DISPATCH_EVAL_BODY_BYTES, evaluate_at},
+    dispatch_eval::{DispatchEvalRequest, MAX_DISPATCH_EVAL_BODY_BYTES},
     dispatch_ledger::{
         DISPATCH_LEDGER_ALLOW, DISPATCH_LEDGER_PATH, DispatchLedgerStore,
         MAX_DISPATCH_LEDGER_BODY_BYTES, respond_dispatch_ledger,
     },
     dynamic_rag::{
-        DYNAMIC_RAG_POLICY_PATH, LEGACY_DYNAMIC_RAG_POLICY_PATH, MAX_RAG_POLICY_BODY_BYTES,
+        DYNAMIC_RAG_POLICY_PATH, MAX_RAG_POLICY_BODY_BYTES,
         RagPolicyStore, respond_rag_policy,
     },
     experiment_routes::{
@@ -102,7 +132,6 @@ use crate::{
     host::{MemorySnapshot, sample_memory},
     license::{ImportError, LicenseConfig},
     modular_choices::{
-        LEGACY_LOOPS_CATALOG_PATH, LEGACY_LOOPS_TOGGLE_PATH, LEGACY_RAG_ENGINE_PATH,
         LOOPS_CATALOG_PATH, LOOPS_TOGGLE_PATH, MAX_LOOPS_TOGGLE_BODY_BYTES,
         MAX_RAG_ENGINE_BODY_BYTES, ModularChoicesStore, RAG_ENGINE_PATH, respond_loops_catalog,
         respond_loops_toggle, respond_rag_engine,
@@ -112,7 +141,6 @@ use crate::{
         PREVIEW_OPEN_PATH, PREVIEW_SCREENSHOT_PATH, PREVIEW_STATUS_PATH, PreviewSessionStore,
     },
     provider_eval::{
-        LEGACY_PROVIDER_CAPABILITIES_PATH, LEGACY_PROVIDER_EVAL_PATH, LEGACY_PROVIDER_OUTCOME_PATH,
         MAX_EVAL_BODY_BYTES, MAX_OUTCOME_BODY_BYTES, PROVIDER_CAPABILITIES_PATH,
         PROVIDER_EVAL_PATH, PROVIDER_OUTCOME_PATH, ProviderEvalStore,
         respond_provider_capabilities, respond_provider_eval, respond_provider_outcome,
@@ -128,7 +156,7 @@ use crate::{
     },
     runner::{ServiceError, SessionService, StartDelegateRequest},
     schedules::{
-        CreateScheduleRequest, MAX_SCHEDULE_PREVIEW_BODY_BYTES, MAX_SCHEDULE_RUN_BODY_BYTES,
+        MAX_SCHEDULE_PREVIEW_BODY_BYTES, MAX_SCHEDULE_RUN_BODY_BYTES,
         MAX_SCHEDULE_WRITE_BODY_BYTES, ScheduleAccess, ScheduleCategory, ScheduleError,
         SchedulePreviewRequest, ScheduleStatus, UpdateScheduleRequest, preview_schedule_local_times,
     },
@@ -146,16 +174,18 @@ use crate::{
     },
     toggles::{MAX_TOGGLES_BODY_BYTES, TOGGLES_PATH, ToggleStore, respond_toggles},
     web_host_routes::{
-        API_HOOKS_TOGGLE_PATH, API_ORCHESTRATOR_CHAT_PATH, API_PROMPT_HISTORY_PATH,
-        API_PROMPT_PATH, API_PROMPT_STEER_PATH, API_PROMPT_TRACE_PATH, API_THREAD_OUTPUT_PATH,
+        API_HOOKS_CONFIG_PATH, API_HOOKS_CUSTOM_PATH, API_HOOKS_TOGGLE_PATH,
+        API_THREAD_OUTPUT_PATH, DesktopRoute, V1_HOOK_MODULES_TOGGLE_PATH, V1_THREAD_OUTPUT_PATH,
         APK_DOWNLOAD_PATH, APK_DOWNLOAD_PREFIX, APK_MANIFEST_PATH, HEALTHZ_PATH,
-        MAX_HOOKS_TOGGLE_BODY_BYTES, MAX_PROMPT_BODY_BYTES, MAX_PROMPT_STEER_BODY_BYTES,
+        MAX_HOOKS_EDIT_BODY_BYTES, MAX_HOOKS_TOGGLE_BODY_BYTES,
+        MAX_PROMPT_BODY_BYTES, MAX_PROMPT_STEER_BODY_BYTES,
         MAX_PROMPT_WITH_IMAGES_BODY_BYTES, PromptExecutor, ThreadOutputReader,
-        V1_PROMPT_HISTORY_PATH, V1_PROMPT_STEER_PATH, V1_PROMPT_TRACE_PATH, WEB_UI_ASSETS_PREFIX,
+        V1_PROMPT_HISTORY_PATH, V1_PROMPT_PATH, V1_PROMPT_STEER_PATH, V1_PROMPT_TRACE_PATH, WEB_UI_ASSETS_PREFIX,
         WEB_UI_INDEX_PATH, WebHostConfig, is_spa_fallback_path, parse_prompt_trace_query,
         respond_api_prompt_with_all_stores, respond_apk_download,
         respond_apk_download_for_filename, respond_apk_manifest, respond_healthz,
-        respond_hooks_toggle, respond_prompt_history, respond_prompt_steer, respond_prompt_trace,
+        respond_hooks_config, respond_hooks_custom, respond_hooks_toggle,
+        respond_prompt_history, respond_prompt_steer, respond_prompt_trace,
         respond_thread_output, respond_web_ui_asset_conditional, respond_web_ui_index_with_token,
         respond_web_ui_spa_fallback_with_token,
     },
@@ -271,183 +301,11 @@ pub const READY_DEFAULT_MAX_AGE_S: f64 = 300.0;
 pub const READY_FUTURE_TOLERANCE_S: f64 = 5.0;
 /// The only query parameter `/v1/ready` accepts.
 const READY_MAX_AGE_PARAM: &str = "max_snapshot_age";
-/// The only query parameter `/v1/t3/quota` accepts.
+/// The only query parameter `/v1/integrations/t3/quota-source` accepts.
 const T3_QUOTA_MAX_AGE_PARAM: &str = "max_age";
 /// Maximum serialized message bytes per desktop transcript page.
 const THREAD_PAGE_MAX_BYTES: usize = 768 * 1024;
 const MILLIS_PER_SECOND: f64 = 1000.0;
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ThreadPageCursor {
-    thread_id: String,
-    clear_generation: String,
-    before_id: String,
-}
-
-fn thread_page_query(query: Option<&str>) -> Result<Option<(usize, Option<String>)>, &'static str> {
-    let Some(query) = query.filter(|q| !q.is_empty()) else { return Ok(None) };
-    let mut max_bytes = None;
-    let mut cursor = None;
-    for pair in query.split('&') {
-        let Some((key, value)) = pair.split_once('=') else { return Err("invalid_query_parameter") };
-        match key {
-            "max_bytes" => {
-                let parsed = value.parse::<usize>().map_err(|_| "invalid_thread_page_limit")?;
-                if !(1..=THREAD_PAGE_MAX_BYTES).contains(&parsed) || max_bytes.replace(parsed).is_some() {
-                    return Err("invalid_thread_page_limit");
-                }
-            }
-            "cursor" => {
-                if value.is_empty() || cursor.replace(value.to_owned()).is_some() {
-                    return Err("invalid_thread_page_cursor");
-                }
-            }
-            _ => return Err("unknown_query_parameter"),
-        }
-    }
-    let Some(max_bytes) = max_bytes else { return Err("missing_thread_page_limit") };
-    Ok(Some((max_bytes, cursor)))
-}
-
-#[derive(Default)]
-struct ThreadsListQuery {
-    project: Option<String>,
-    limit: Option<usize>,
-    archived: Option<bool>,
-}
-
-fn threads_list_query(query: Option<&str>) -> Result<ThreadsListQuery, &'static str> {
-    let Some(query) = query.filter(|q| !q.is_empty()) else {
-        return Ok(ThreadsListQuery::default());
-    };
-    let mut result = ThreadsListQuery::default();
-    for pair in query.split('&') {
-        let Some((key, value)) = pair.split_once('=') else {
-            return Err("invalid_query_parameter");
-        };
-        match key {
-            "project" => {
-                validate_thread_project_id(value).map_err(|_| "invalid_project_id")?;
-                if result.project.replace(value.to_owned()).is_some() {
-                    return Err("duplicate_query_parameter");
-                }
-            }
-            "limit" => {
-                let parsed = value.parse::<usize>().map_err(|_| "invalid_limit")?;
-                if !(1..=1000).contains(&parsed) || result.limit.replace(parsed).is_some() {
-                    return Err("invalid_limit");
-                }
-            }
-            "archived" => {
-                let archived = value.parse::<bool>().map_err(|_| "invalid_archived")?;
-                if result.archived.replace(archived).is_some() {
-                    return Err("duplicate_query_parameter");
-                }
-            }
-            _ => return Err("unknown_query_parameter"),
-        }
-    }
-    Ok(result)
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct SchedulesListQuery {
-    category: Option<ScheduleCategory>,
-    compact: bool,
-}
-
-fn schedules_list_query(query: Option<&str>) -> Result<SchedulesListQuery, &'static str> {
-    let Some(query) = query.filter(|q| !q.is_empty()) else {
-        return Ok(SchedulesListQuery::default());
-    };
-    let mut category = None;
-    let mut compact = None;
-    for pair in query.split('&') {
-        let Some((key, value)) = pair.split_once('=') else {
-            return Err("invalid_query_parameter");
-        };
-        match key {
-            "category" => {
-                let parsed = match value {
-                    "autopilot" => ScheduleCategory::Autopilot,
-                    "model_calibration" => ScheduleCategory::ModelCalibration,
-                    "custom" => ScheduleCategory::Custom,
-                    _ => return Err("invalid_category"),
-                };
-                if category.replace(parsed).is_some() {
-                    return Err("duplicate_query_parameter");
-                }
-            }
-            "compact" => {
-                let parsed = match value {
-                    "1" | "true" => true,
-                    "0" | "false" => false,
-                    _ => return Err("invalid_compact"),
-                };
-                if compact.replace(parsed).is_some() {
-                    return Err("duplicate_query_parameter");
-                }
-            }
-            _ => return Err("unknown_query_parameter"),
-        }
-    }
-    Ok(SchedulesListQuery {
-        category,
-        compact: compact.unwrap_or(false),
-    })
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 15) as usize] as char);
-    }
-    out
-}
-
-fn hex_decode(value: &str) -> Option<Vec<u8>> {
-    if !value.len().is_multiple_of(2) || !value.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
-    value.as_bytes().chunks(2).map(|pair| {
-        if pair.len() != 2 { return None; }
-        let digit = |b: u8| (b as char).to_digit(16).map(|n| n as u8);
-        Some(digit(pair[0])? * 16 + digit(pair[1])?)
-    }).collect()
-}
-
-fn thread_page(thread: crate::threads::ThreadRecord, max_bytes: usize, cursor: Option<&str>) -> Result<serde_json::Value, Response> {
-    let generation = thread.clear_events.last().map(|event| event.handoff_message_id.as_str()).unwrap_or("");
-    let before_id = if let Some(encoded) = cursor {
-        let bytes = hex_decode(encoded).ok_or_else(|| error(400, "invalid_thread_page_cursor"))?;
-        let cursor: ThreadPageCursor = serde_json::from_slice(&bytes).map_err(|_| error(400, "invalid_thread_page_cursor"))?;
-        if cursor.thread_id != thread.id { return Err(error(409, "cursor_thread_mismatch")); }
-        if cursor.clear_generation != generation { return Err(error(409, "cursor_expired")); }
-        if !thread.messages.iter().any(|message| message.id == cursor.before_id) { return Err(error(409, "cursor_expired")); }
-        Some(cursor.before_id)
-    } else { None };
-    let end = before_id.as_deref().and_then(|id| thread.messages.iter().position(|message| message.id == id)).unwrap_or(thread.messages.len());
-    let mut start = end;
-    let mut used = 0usize;
-    while start > 0 {
-        let message = &thread.messages[start - 1];
-        let bytes = serde_json::to_vec(message).expect("thread message serializes").len();
-        if used + bytes > max_bytes { break; }
-        used += bytes;
-        start -= 1;
-    }
-    if start == end && end > 0 { return Err(error(413, "thread_message_exceeds_page_limit")); }
-    let messages = thread.messages[start..end].to_vec();
-    let has_more = start > 0;
-    let older_cursor = if has_more {
-        let value = ThreadPageCursor { thread_id: thread.id.clone(), clear_generation: generation.to_owned(), before_id: messages[0].id.clone() };
-        Some(hex_encode(&serde_json::to_vec(&value).expect("thread page cursor serializes")))
-    } else { None };
-    let mut page_thread = thread;
-    page_thread.messages = messages;
-    Ok(json!({"thread": page_thread, "older_cursor": older_cursor, "has_more": has_more}))
-}
 
 /// Status pacing fields projected into `/v1/pacing`.
 const PACING_FIELDS: [&str; 12] = [
@@ -520,277 +378,6 @@ fn write_json_object(path: &std::path::Path, object: &Map<String, Value>) -> io:
     crate::storage::atomic(path, &bytes, None)
 }
 
-/// Registry id that backs a provider-test id (the UI's `gemini` is the
-/// `antigravity` registry entry).
-fn registry_provider_id(provider: &str) -> &str {
-    match provider {
-        "gemini" => "antigravity",
-        other => other,
-    }
-}
-
-/// Whether the CLI that serves a subscription provider is on `PATH`.
-/// Providers without a known CLI are treated as installed.
-pub(crate) fn provider_cli_installed(id: &str) -> bool {
-    let candidates: &[&str] = match id {
-        "claude" => &["claude", "claude.exe", "claude.cmd"],
-        "codex" => &["codex", "codex.exe", "codex.cmd"],
-        "antigravity" | "gemini" => &[
-            "agy",
-            "agy.exe",
-            "agy.cmd",
-            "gemini",
-            "gemini.exe",
-            "gemini.cmd",
-        ],
-        _ => return true,
-    };
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    for dir in std::env::split_paths(&path_var) {
-        for bin in candidates {
-            if dir.join(bin).is_file() {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// CLI OAuth readiness rule shared by `/v1/providers/auth` and
-/// `/v1/providers/test`: an enabled `subscription` provider whose CLI is installed.
-fn subscription_auth_ready(p: &fw_core::providers::Provider, installed: bool) -> bool {
-    p.auth_mode == "subscription" && p.enabled && installed
-}
-
-/// Whether `provider` (a provider-test id) is authenticated through its CLI's
-/// OAuth subscription, judged exactly as `/v1/providers/auth` judges it.
-pub(crate) fn provider_cli_oauth_ready(skill_dir: &std::path::Path, provider: &str) -> bool {
-    provider_cli_oauth_ready_with(skill_dir, provider, provider_cli_installed)
-}
-
-fn provider_cli_oauth_ready_with(
-    skill_dir: &std::path::Path,
-    provider: &str,
-    cli_installed: impl Fn(&str) -> bool,
-) -> bool {
-    let registry_id = registry_provider_id(provider);
-    let registry = fw_core::providers::inspect(
-        fw_core::providers::Source::SkillDir(skill_dir),
-        |name| std::env::var_os(name).is_some(),
-    );
-    registry.providers.iter().any(|(id, p)| {
-        (id == registry_id || id == provider)
-            && subscription_auth_ready(p, cli_installed(id))
-    })
-}
-
-fn rw_options_response(res: Resource<'_>, head: &Head<'_>, rw: Option<&RwOptions>) -> Response {
-    let Some(rw) = rw else {
-        return error(503, "endpoint_unavailable");
-    };
-    match res {
-        Resource::CodexApiSettings => crate::codex_api::save(&rw.skill_dir, head.body),
-        Resource::ProviderPacingMode => {
-            let body = match parse_json_body::<PacingModeBody>(head.body) {
-                Ok(v) => v,
-                Err(r) => return r,
-            };
-            if !["normal", "catch_up", "burn", "hold"].contains(&body.mode.as_str()) {
-                return error(400, "invalid_pacing_mode");
-            }
-            if !valid_provider_id(&body.provider_id) {
-                return error(400, "unknown_provider");
-            }
-            let path = rw.skill_dir.join("config.json");
-            match crate::storage::regular_exists_no_follow(&path) {
-                Ok(true) => {}
-                Ok(false) => return error(503, "config_unavailable"),
-                Err(_) => return error(500, "config_unavailable"),
-            }
-            let lock_path = rw.skill_dir.join("config.json.lock");
-            let Ok(_lock) = fw_core::storage::lock_sidecar(
-                &lock_path,
-                Duration::from_millis(500),
-                Duration::from_millis(25),
-            ) else {
-                return error(503, "config_unavailable");
-            };
-            let mut config = match read_existing_json_object(&path) {
-                Ok(v) => v,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    return error(503, "config_unavailable");
-                }
-                Err(_) => return error(500, "config_unavailable"),
-            };
-            let registry = fw_core::providers::inspect(
-                fw_core::providers::Source::File(&path),
-                |name| std::env::var_os(name).is_some(),
-            );
-            match registry.source {
-                Some("missing") => return error(503, "config_unavailable"),
-                Some("present") => {}
-                _ => return error(500, "config_unavailable"),
-            }
-            if !registry.ok || !registry.providers.contains_key(&body.provider_id) {
-                return error(400, "unknown_provider");
-            }
-            let mut modes = match config.remove("provider_pacing_modes") {
-                None => Map::new(),
-                Some(Value::Object(v)) => v,
-                Some(_) => return error(500, "config_unavailable"),
-            };
-            modes.insert(body.provider_id, Value::String(body.mode));
-            config.insert("provider_pacing_modes".into(), Value::Object(modes.clone()));
-            match write_json_object(&path, &config) {
-                Ok(()) => json_response(200, &json!({"provider_pacing_modes":modes})),
-                Err(_) => error(500, "config_write_failed"),
-            }
-        }
-        Resource::ProviderAuth => {
-            const LOCAL_PROBE_TIMEOUT_MS: u64 = 100;
-            fn probe_local_loopback_endpoint(base_url: Option<&str>) -> bool {
-                let Some(raw) = base_url.map(str::trim).filter(|s| !s.is_empty()) else {
-                    return false;
-                };
-                let rest = raw
-                    .strip_prefix("http://")
-                    .or_else(|| raw.strip_prefix("https://"))
-                    .unwrap_or(raw);
-                let host_port = rest.split('/').next().unwrap_or("").trim();
-                let (host, port_str) = if let Some(after_bracket) = host_port.strip_prefix('[') {
-                    let Some((h, tail)) = after_bracket.split_once(']') else {
-                        return false;
-                    };
-                    (h, tail.strip_prefix(':').unwrap_or("80"))
-                } else {
-                    match host_port.rsplit_once(':') {
-                        Some((h, p)) => (h, p),
-                        None => (host_port, "80"),
-                    }
-                };
-                if !matches!(host, "127.0.0.1" | "localhost" | "::1") {
-                    return false;
-                }
-                let Ok(port) = port_str.parse::<u16>() else {
-                    return false;
-                };
-                let ip = if host == "::1" {
-                    std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
-                } else {
-                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
-                };
-                let addr = std::net::SocketAddr::new(ip, port);
-                std::net::TcpStream::connect_timeout(
-                    &addr,
-                    Duration::from_millis(LOCAL_PROBE_TIMEOUT_MS),
-                )
-                .is_ok()
-            }
-            let registry = fw_core::providers::inspect(
-                fw_core::providers::Source::SkillDir(&rw.skill_dir),
-                |name| std::env::var_os(name).is_some(),
-            );
-            let ok = registry.ok;
-            let mut providers = Map::new();
-            let mut root = Map::new();
-            root.insert("schema_version".into(), json!(1));
-            root.insert("ok".into(), json!(ok));
-            for (id, p) in registry.providers {
-                if fw_core::providers::codex_api_id(&id).is_some() {
-                    continue;
-                }
-                let installed = match p.auth_mode.as_str() {
-                    "subscription" => provider_cli_installed(&id),
-                    _ => true,
-                };
-                let local_up = if p.auth_mode == "local" {
-                    probe_local_loopback_endpoint(p.base_url.as_deref())
-                } else {
-                    false
-                };
-                let auth_ready = match p.auth_mode.as_str() {
-                    "none" => true,
-                    "local" => local_up,
-                    "subscription" => subscription_auth_ready(&p, installed),
-                    "api_key" => p.api_key_present,
-                    _ => p.unmetered || p.api_key_present,
-                };
-                let auth_method = match p.auth_mode.as_str() {
-                    "subscription" => "cli_oauth",
-                    "api_key" => {
-                        if p.api_key_present {
-                            "api_key_env"
-                        } else {
-                            "none"
-                        }
-                    }
-                    "local" => "local",
-                    _ => "none",
-                };
-                let status = if !p.enabled {
-                    "offline"
-                } else if !installed {
-                    "not_installed"
-                } else if p.auth_mode == "local" {
-                    if local_up { "connected" } else { "offline" }
-                } else if auth_ready {
-                    "connected"
-                } else {
-                    "auth_required"
-                };
-                let mut entry = Map::new();
-                entry.insert("enabled".into(), json!(p.enabled));
-                entry.insert("installed".into(), json!(installed));
-                entry.insert("authenticated".into(), json!(auth_ready));
-                entry.insert("auth_ready".into(), json!(auth_ready));
-                entry.insert("auth_mode".into(), json!(p.auth_mode));
-                entry.insert("auth_method".into(), json!(auth_method));
-                entry.insert("status".into(), json!(status));
-                if let Some(ep) = p.base_url {
-                    entry.insert("endpoint".into(), json!(ep));
-                }
-                let val = Value::Object(entry);
-                if !matches!(id.as_str(), "schema_version" | "ok" | "providers") {
-                    root.insert(id.clone(), val.clone());
-                }
-                providers.insert(id, val);
-            }
-            if !root.contains_key("gemini")
-                && let Some(agy) = providers.get("antigravity")
-            {
-                root.insert("gemini".into(), agy.clone());
-            }
-            if !root.contains_key("qwen4")
-                && let Some(qwen) = providers.get("qwen-local")
-            {
-                root.insert("qwen4".into(), qwen.clone());
-            }
-            // A damaged API store must not take subscription probes offline.
-            let profiles = crate::codex_api::views(&rw.skill_dir).unwrap_or_else(|_| {
-                root.insert("codex_api_error".into(), json!("store_unavailable"));
-                Default::default()
-            });
-            for (id, view) in profiles {
-                root.insert(id.clone(), view.clone());
-                providers.insert(id, view);
-            }
-            root.insert("providers".into(), Value::Object(providers));
-            json_response(200, &Value::Object(root))
-        }
-        _ => error(404, "not_found"),
-    }
-}
-
-fn valid_provider_id(id: &str) -> bool {
-    (1..=64).contains(&id.len())
-        && id != "schema_version"
-        && (id.as_bytes()[0].is_ascii_lowercase() || id.as_bytes()[0].is_ascii_digit())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b))
-}
 impl Response {
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
@@ -836,21 +423,21 @@ impl Response {
 const SCHEDULES_PATH: &str = "/v1/schedules";
 const SCHEDULE_ITEM_PREFIX: &str = "/v1/schedules/";
 const SCHEDULE_PREVIEW_PATH: &str = "/v1/schedules/preview";
-/// Legacy `:8444` web-UI aliases for `/v1/schedules*`.
-const LEGACY_FW_SCHEDULES_PATH: &str = "/api/fw-schedules";
-const LEGACY_FW_SCHEDULE_ITEM_PREFIX: &str = "/api/fw-schedules/";
-const LEGACY_FW_SCHEDULE_PREVIEW_PATH: &str = "/api/fw-schedules/preview";
-/// `/api/*` web-host aliases for `/v1/schedules*`.
-const API_SCHEDULES_PATH: &str = "/api/schedules";
-const API_SCHEDULE_ITEM_PREFIX: &str = "/api/schedules/";
-const API_SCHEDULE_PREVIEW_PATH: &str = "/api/schedules/preview";
 const SCHEDULE_RUN_SUFFIX: &str = "/run";
 const PROJECTS_PREFIX: &str = "/v1/projects/";
-const API_PROJECTS_PREFIX: &str = "/api/projects/";
 const DESIGN_DOC_SUFFIX: &str = "/design-doc";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Resource<'a> {
+    Approvals,
+    ApprovalDecide(&'a str),
+    Bookmarks,
+    Skills,
+    RagTelemetry,
+    TeamRoster,
+    TeamInvite,
+    TeamRole,
+    GlassesHud,
     Health,
     Capabilities,
     WakeStatus,
@@ -961,10 +548,16 @@ enum Resource<'a> {
     ApkManifest,
     Healthz,
     WebPrompt,
-    LocalLlm(crate::local_llm::Action),
+    LocalLlmStatus,
+    LocalLlmStart,
+    LocalLlmStop,
+    LocalLlmConfig,
     Attachments,
     Transcribe,
+    Desktop(DesktopRoute<'a>),
     HooksToggle,
+    HooksConfig,
+    HooksCustom,
     Clarify,
     PromptHistory,
     PromptTrace,
@@ -989,6 +582,7 @@ enum Resource<'a> {
     RagContents,
     RagProbe,
     RagQuery,
+    RagDocument,
     RagThreadsSearch,
     RagEngine,
     RagCollections,
@@ -997,6 +591,7 @@ enum Resource<'a> {
     RagSyncConfig,
     RagPolicy,
     Cores,
+    CoreVerify,
     Grants,
     LoopsCatalog,
     LoopsToggle,
@@ -1034,6 +629,8 @@ enum Resource<'a> {
     PreviewOpen,
     PreviewScreenshot,
     PreviewHtmlValidate,
+    /// `GET /v1/threads/{id}/tail`.
+    ThreadTail(&'a str),
     /// `GET /v1/wake/inbox`: structured wake events (delegate completions, PR updates).
     WakeInbox,
     /// `GET /v1/prs`.
@@ -1047,18 +644,44 @@ enum Resource<'a> {
     /// `POST /v1/prs/{id}/ci-rerun`.
     PrCiRerun(&'a str),
 }
+
+impl Resource<'_> {
+    fn local_llm_action(self) -> Option<crate::local_llm::Action> {
+        match self {
+            Self::LocalLlmStatus => Some(crate::local_llm::Action::Status),
+            Self::LocalLlmStart => Some(crate::local_llm::Action::Start),
+            Self::LocalLlmStop => Some(crate::local_llm::Action::Stop),
+            Self::LocalLlmConfig => Some(crate::local_llm::Action::Config),
+            _ => None,
+        }
+    }
+}
 fn resource(path: &str) -> Option<Resource<'_>> {
+    if let Some(route) = DesktopRoute::resolve(path) {
+        return Some(Resource::Desktop(route));
+    }
     if let Some(rest) = path.strip_prefix("/v1/integrations/t3/threads/") {
         return Some(match rest.strip_suffix("/send") {
             Some(id) if !id.is_empty() && !id.contains('/') => Resource::T3Send(id),
             _ => Resource::T3Read(crate::t3_chat::Target::Thread(rest)),
         });
     }
-    if let Some(rest) = path.strip_prefix("/api/t3/threads/") {
-        return Some(Resource::T3Read(crate::t3_chat::Target::Thread(rest)));
+    if let Some(id) = path.strip_prefix(crate::approval_inbox::APPROVAL_INBOX_PATH)
+        .and_then(|s| s.strip_prefix('/')).and_then(|s| s.strip_suffix("/decide"))
+        .filter(|s| !s.is_empty() && !s.contains('/'))
+    {
+        return Some(Resource::ApprovalDecide(id));
     }
     match path {
-        "/api/t3/outputs" | "/v1/integrations/t3/outputs" => Some(Resource::T3Read(crate::t3_chat::Target::Outputs)),
+        crate::approval_inbox::APPROVAL_INBOX_PATH => Some(Resource::Approvals),
+        "/v1/skills" => Some(Resource::Skills),
+        "/v1/backlog/bookmarks" => Some(Resource::Bookmarks),
+        "/v1/rag/telemetry" => Some(Resource::RagTelemetry),
+        "/v1/team/roster" => Some(Resource::TeamRoster),
+        "/v1/team/invite" => Some(Resource::TeamInvite),
+        "/v1/team/role" => Some(Resource::TeamRole),
+        "/v1/glasses/hud" => Some(Resource::GlassesHud),
+        "/v1/integrations/t3/outputs" => Some(Resource::T3Read(crate::t3_chat::Target::Outputs)),
         EXPERIMENTS_PATH => Some(Resource::Experiments(ExperimentRoute::Collection)),
         EXPERIMENTS_SETTINGS_PATH => Some(Resource::Experiments(ExperimentRoute::Settings)),
         p if p.starts_with(EXPERIMENTS_ITEM_PREFIX) => {
@@ -1069,72 +692,55 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         APK_DOWNLOAD_PATH => Some(Resource::ApkDownload),
         APK_MANIFEST_PATH => Some(Resource::ApkManifest),
         HEALTHZ_PATH => Some(Resource::Healthz),
-        API_PROMPT_PATH | API_ORCHESTRATOR_CHAT_PATH => Some(Resource::WebPrompt),
-        "/api/local-llm/status" => Some(Resource::LocalLlm(crate::local_llm::Action::Status)),
-        "/api/local-llm/start" => Some(Resource::LocalLlm(crate::local_llm::Action::Start)),
-        "/api/local-llm/stop" => Some(Resource::LocalLlm(crate::local_llm::Action::Stop)),
-        "/api/local-llm/config" => Some(Resource::LocalLlm(crate::local_llm::Action::Config)),
-        API_HOOKS_TOGGLE_PATH => Some(Resource::HooksToggle),
-        crate::attachments_routes::API_ATTACHMENTS_PATH
-        | crate::attachments_routes::V1_ATTACHMENTS_PATH => Some(Resource::Attachments),
-        crate::attachments_routes::API_TRANSCRIBE_PATH
-        | crate::attachments_routes::V1_TRANSCRIBE_PATH => Some(Resource::Transcribe),
-        crate::clarify::CLARIFY_PATH | crate::clarify::LEGACY_CLARIFY_PATH => {
-            Some(Resource::Clarify)
-        }
-        V1_PROMPT_HISTORY_PATH | API_PROMPT_HISTORY_PATH => Some(Resource::PromptHistory),
-        V1_PROMPT_TRACE_PATH | API_PROMPT_TRACE_PATH => Some(Resource::PromptTrace),
-        V1_PROMPT_STEER_PATH | API_PROMPT_STEER_PATH => Some(Resource::PromptSteer),
-        API_THREAD_OUTPUT_PATH => Some(Resource::ThreadOutput),
-        "/v1/file-policy" | "/api/file-policy" => Some(Resource::FilePolicy),
-        "/v1/file-policy/check" | "/api/file-policy/check" => Some(Resource::FileCheck),
+        V1_PROMPT_PATH => Some(Resource::WebPrompt),
+        "/v1/local-llm/status" | "/api/local-llm/status" => Some(Resource::LocalLlmStatus),
+        "/v1/local-llm/start" | "/api/local-llm/start" => Some(Resource::LocalLlmStart),
+        "/v1/local-llm/stop" | "/api/local-llm/stop" => Some(Resource::LocalLlmStop),
+        "/v1/local-llm/config" | "/api/local-llm/config" => Some(Resource::LocalLlmConfig),
+        V1_HOOK_MODULES_TOGGLE_PATH | API_HOOKS_TOGGLE_PATH => Some(Resource::HooksToggle),
+        API_HOOKS_CONFIG_PATH => Some(Resource::HooksConfig),
+        API_HOOKS_CUSTOM_PATH => Some(Resource::HooksCustom),
+        crate::attachments_routes::V1_ATTACHMENTS_PATH => Some(Resource::Attachments),
+        crate::attachments_routes::V1_TRANSCRIBE_PATH => Some(Resource::Transcribe),
+        crate::clarify::CLARIFY_PATH => Some(Resource::Clarify),
+        V1_PROMPT_HISTORY_PATH => Some(Resource::PromptHistory),
+        V1_PROMPT_TRACE_PATH => Some(Resource::PromptTrace),
+        V1_PROMPT_STEER_PATH => Some(Resource::PromptSteer),
+        V1_THREAD_OUTPUT_PATH | API_THREAD_OUTPUT_PATH => Some(Resource::ThreadOutput),
+        "/v1/file-policy" => Some(Resource::FilePolicy),
+        "/v1/file-policy/check" => Some(Resource::FileCheck),
         "/v1/file-policy/session" => Some(Resource::FileSession),
-        crate::workspace_routes::WORKSPACE_TREE_PATH
-        | crate::workspace_routes::LEGACY_WORKSPACE_TREE_PATH => Some(Resource::WorkspaceTree),
-        crate::workspace_routes::WORKSPACE_FILE_PATH
-        | crate::workspace_routes::LEGACY_WORKSPACE_FILE_PATH => Some(Resource::WorkspaceFile),
-        crate::workspace_routes::WORKSPACE_GIT_PATH
-        | crate::workspace_routes::LEGACY_WORKSPACE_GIT_PATH => Some(Resource::WorkspaceGit),
-        crate::live_routes::LIVE_PATH | crate::live_routes::LEGACY_LIVE_PATH => {
-            Some(Resource::Live)
-        }
-        crate::live_routes::FLEET_PEERS_PATH | crate::live_routes::LEGACY_FLEET_PEERS_PATH => {
-            Some(Resource::FleetPeers)
-        }
-        crate::live_routes::PROVIDERS_TEST_PATH | crate::live_routes::LEGACY_PROVIDERS_TEST_PATH => {
-            Some(Resource::ProvidersTest)
-        }
-        crate::live_routes::PROVIDERS_SCRIPT_PATH
-        | crate::live_routes::LEGACY_PROVIDERS_SCRIPT_PATH => Some(Resource::ProvidersScript),
-        crate::live_routes::RAG_CONTENTS_PATH | crate::live_routes::LEGACY_RAG_CONTENTS_PATH => {
-            Some(Resource::RagContents)
-        }
-        crate::live_routes::RAG_PROBE_PATH | crate::live_routes::LEGACY_RAG_PROBE_PATH => {
-            Some(Resource::RagProbe)
-        }
-        crate::thread_rag::RAG_THREADS_SEARCH_PATH
-        | crate::thread_rag::LEGACY_RAG_THREADS_SEARCH_PATH => Some(Resource::RagThreadsSearch),
+        crate::workspace_routes::WORKSPACE_TREE_PATH => Some(Resource::WorkspaceTree),
+        crate::workspace_routes::WORKSPACE_FILE_PATH => Some(Resource::WorkspaceFile),
+        crate::workspace_routes::WORKSPACE_GIT_PATH => Some(Resource::WorkspaceGit),
+        crate::live_routes::LIVE_PATH => Some(Resource::Live),
+        crate::live_routes::FLEET_PEERS_PATH => Some(Resource::FleetPeers),
+        crate::live_routes::PROVIDERS_TEST_PATH => Some(Resource::ProvidersTest),
+        crate::live_routes::PROVIDERS_SCRIPT_PATH => Some(Resource::ProvidersScript),
+        crate::live_routes::RAG_CONTENTS_PATH => Some(Resource::RagContents),
+        crate::live_routes::RAG_PROBE_PATH => Some(Resource::RagProbe),
+        crate::thread_rag::RAG_THREADS_SEARCH_PATH => Some(Resource::RagThreadsSearch),
+        "/v1/rag/document" => Some(Resource::RagDocument),
         "/v1/rag/query" => Some(Resource::RagQuery),
-        "/v1/rag/sync" | "/api/rag/sync" => Some(Resource::RagSync),
-        "/v1/rag/sync/config" | "/api/rag/sync/config" => Some(Resource::RagSyncConfig),
-        "/v1/rag/rebuild" | "/api/rag/rebuild" => Some(Resource::RagRebuild),
-        "/v1/rag/collections" | "/api/rag/collections" => Some(Resource::RagCollections),
-        RAG_ENGINE_PATH | LEGACY_RAG_ENGINE_PATH => Some(Resource::RagEngine),
-        DYNAMIC_RAG_POLICY_PATH | LEGACY_DYNAMIC_RAG_POLICY_PATH => Some(Resource::RagPolicy),
+        "/v1/rag/sync" => Some(Resource::RagSync),
+        "/v1/rag/sync/config" => Some(Resource::RagSyncConfig),
+        "/v1/rag/rebuild" => Some(Resource::RagRebuild),
+        "/v1/rag/collections" => Some(Resource::RagCollections),
+        RAG_ENGINE_PATH => Some(Resource::RagEngine),
+        DYNAMIC_RAG_POLICY_PATH => Some(Resource::RagPolicy),
+        "/v1/cores/verify" => Some(Resource::CoreVerify),
         p if crate::cores::suffix(p).is_some() => Some(Resource::Cores),
         crate::grants::PATH => Some(Resource::Grants),
-        LOOPS_CATALOG_PATH | LEGACY_LOOPS_CATALOG_PATH => Some(Resource::LoopsCatalog),
-        LOOPS_TOGGLE_PATH | LEGACY_LOOPS_TOGGLE_PATH => Some(Resource::LoopsToggle),
-        AUTO_POLICY_PATH | LEGACY_AUTO_POLICY_PATH => Some(Resource::AutoPolicy),
-        AUTO_CLASSIFY_PATH | LEGACY_AUTO_CLASSIFY_PATH => Some(Resource::AutoClassify),
-        ADHOC_THREADS_PATH | LEGACY_ADHOC_THREADS_PATH => Some(Resource::AdHocThreads),
-        CUSTOM_SCRIPTS_PATH | "/v1/custom-scripts" | "/api/custom-scripts" => Some(Resource::CustomScripts),
-        CUSTOM_SCRIPTS_CONFIG_PATH | "/v1/custom-scripts/config" | "/api/custom-scripts/config" => Some(Resource::CustomScriptsConfig),
-        PROVIDER_CAPABILITIES_PATH | LEGACY_PROVIDER_CAPABILITIES_PATH => {
-            Some(Resource::ProviderCapabilities)
-        }
-        PROVIDER_EVAL_PATH | LEGACY_PROVIDER_EVAL_PATH => Some(Resource::ProviderEval),
-        PROVIDER_OUTCOME_PATH | LEGACY_PROVIDER_OUTCOME_PATH => Some(Resource::ProviderOutcome),
+        LOOPS_CATALOG_PATH => Some(Resource::LoopsCatalog),
+        LOOPS_TOGGLE_PATH => Some(Resource::LoopsToggle),
+        AUTO_POLICY_PATH => Some(Resource::AutoPolicy),
+        AUTO_CLASSIFY_PATH => Some(Resource::AutoClassify),
+        ADHOC_THREADS_PATH => Some(Resource::AdHocThreads),
+        CUSTOM_SCRIPTS_PATH => Some(Resource::CustomScripts),
+        CUSTOM_SCRIPTS_CONFIG_PATH => Some(Resource::CustomScriptsConfig),
+        PROVIDER_CAPABILITIES_PATH => Some(Resource::ProviderCapabilities),
+        PROVIDER_EVAL_PATH => Some(Resource::ProviderEval),
+        PROVIDER_OUTCOME_PATH => Some(Resource::ProviderOutcome),
         crate::model_drift::MODEL_DRIFT_PATH => Some(Resource::ModelDrift(
             crate::model_drift::routes::DriftRoute::View,
         )),
@@ -1145,30 +751,23 @@ fn resource(path: &str) -> Option<Resource<'_>> {
             crate::model_drift::routes::DriftRoute::Config,
         )),
         "/api/thread" => Some(Resource::LegacyThreadDetail),
-        crate::export_import_routes::EXPORT_CONFIGS_MD_PATH
-        | crate::export_import_routes::LEGACY_EXPORT_CONFIGS_MD_PATH => {
-            Some(Resource::ExportConfigsMd)
-        }
-        crate::export_import_routes::EXPORT_INFO_PATH
-        | crate::export_import_routes::LEGACY_EXPORT_INFO_PATH => Some(Resource::ExportInfo),
-        crate::export_import_routes::IMPORT_SERVICE_PATH
-        | crate::export_import_routes::LEGACY_IMPORT_SERVICE_PATH => {
-            Some(Resource::ImportService)
-        }
+        crate::export_import_routes::EXPORT_CONFIGS_MD_PATH => Some(Resource::ExportConfigsMd),
+        crate::export_import_routes::EXPORT_INFO_PATH => Some(Resource::ExportInfo),
+        crate::export_import_routes::IMPORT_SERVICE_PATH => Some(Resource::ImportService),
         crate::export_import_routes::DIAGNOSTICS_EXPORT_PATH => Some(Resource::DiagnosticsExport),
         "/v1/capabilities" => Some(Resource::Capabilities),
         "/v1/health" => Some(Resource::Health),
         "/v1/cutover/readiness" => Some(Resource::CutoverReadiness),
         "/v1/cutover/safe-console-check" => Some(Resource::SafeConsoleCheck),
-        "/v1/status" | "/api/status" => Some(Resource::Status),
+        "/v1/status" => Some(Resource::Status),
         "/v1/pacing" => Some(Resource::Pacing),
         "/v1/providers" => Some(Resource::Providers),
-        TOGGLES_PATH | "/api/toggles" => Some(Resource::Toggles),
+        TOGGLES_PATH => Some(Resource::Toggles),
         crate::mcp_manager::COLLECTION => Some(Resource::McpConfigs),
         crate::mcp_manager::SERVERS => Some(Resource::McpServers),
-        "/v1/providers/codex-api" | "/api/providers/codex-api" => Some(Resource::CodexApiSettings),
+        "/v1/providers/codex-api" => Some(Resource::CodexApiSettings),
         "/v1/providers/pacing-mode" => Some(Resource::ProviderPacingMode),
-        "/v1/providers/auth" | "/api/providers/auth" => Some(Resource::ProviderAuth),
+        "/v1/providers/auth" => Some(Resource::ProviderAuth),
         _ if path.starts_with(crate::review_process_routes::ROOT) => {
             crate::review_process_routes::Target::parse(path).map(Resource::ReviewProcess)
         }
@@ -1182,20 +781,19 @@ fn resource(path: &str) -> Option<Resource<'_>> {
                 Resource::Pack(id)
             })
         }
-        "/v1/harnesses" | "/api/harnesses" => Some(Resource::CustomHarnesses),
+        "/v1/harnesses" => Some(Resource::CustomHarnesses),
         "/v1/models/registry" => Some(Resource::ModelRegistry),
-        "/v1/models/registry/probe" => Some(Resource::RegistryProbe),
+        "/v1/models/probe" | "/v1/models/registry/probe" => Some(Resource::RegistryProbe),
         p if p.starts_with("/v1/models/registry/") => Some(Resource::RegistryItem),
         CUSTOM_PROVIDERS_PATH => Some(Resource::CustomProviders),
         PROVIDER_INGEST_PATH => Some(Resource::ProviderIngest),
         "/v1/dashboard" | "/v1/dashboard/snapshot" => Some(Resource::DashboardSnapshot),
         "/v1/ready" => Some(Resource::Ready),
         "/v1/integrations/t3" => Some(Resource::IntegrationStatus),
-        "/v1/integrations/t3/quota-source" | "/v1/t3/quota" => Some(Resource::T3Quota),
-        "/v1/colab/pacing" | "/api/colab/pacing" => Some(Resource::ColabPacing),
-        crate::regression::REGRESSION_SUMMARY_PATH
-        | crate::regression::LEGACY_REGRESSION_SUMMARY_PATH => Some(Resource::RegressionSummary),
-        COLAB_STATUS_PATH => Some(Resource::ColabStatus),
+        "/v1/integrations/t3/quota-source" => Some(Resource::T3Quota),
+        "/v1/colab/pacing" => Some(Resource::ColabPacing),
+        crate::regression::REGRESSION_SUMMARY_PATH => Some(Resource::RegressionSummary),
+        COLAB_STATUS_PATH | crate::colab_routes::COLAB_PROBE_PATH => Some(Resource::ColabStatus),
         COLAB_START_PATH => Some(Resource::ColabStart),
         COLAB_STOP_PATH => Some(Resource::ColabStop),
         COLAB_CLEAR_LOCK_PATH => Some(Resource::ColabClearLock),
@@ -1208,25 +806,18 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         "/v1/telemetry/resources" => Some(Resource::TelemetryResources),
         "/v1/delegation/balance" => Some(Resource::DelegationBalance),
         "/v1/delegation/balance/policy" => Some(Resource::DelegationBalancePolicy),
-        crate::tailscale::TAILSCALE_STATUS_PATH | crate::tailscale::API_TAILSCALE_STATUS_PATH => {
-            Some(Resource::TailscaleStatus)
-        }
-        crate::standalone_cutover_route::STANDALONE_CUTOVER_PATH
-        | crate::standalone_cutover_route::API_STANDALONE_CUTOVER_PATH => {
-            Some(Resource::StandaloneCutover)
-        }
+        crate::tailscale::TAILSCALE_STATUS_PATH => Some(Resource::TailscaleStatus),
+        crate::standalone_cutover_route::STANDALONE_CUTOVER_PATH => Some(Resource::StandaloneCutover),
         COACH_LESSONS_PATH => Some(Resource::CoachLessons),
         COACH_LESSONS_PROPOSE_PATH => Some(Resource::CoachLessonsPropose),
-        "/v1/coach/tick" | "/api/coach/tick" => Some(Resource::CoachTick),
+        "/v1/coach/tick" => Some(Resource::CoachTick),
         COACH_LESSONS_VERIFY_PATH => Some(Resource::CoachLessonsVerify),
         "/v1/license" => Some(Resource::License),
         LICENSE_IMPORT_PATH => Some(Resource::LicenseImport),
-        crate::model_catalog_routes::MODEL_CATALOG_PATH | "/api/models" => {
+        crate::model_catalog_routes::MODEL_CATALOG_PATH | "/v1/models" => {
             Some(Resource::ModelCatalog)
         }
-        crate::model_catalog_routes::MODEL_REFRESH_PATH | "/api/models/refresh" => {
-            Some(Resource::ModelRefresh)
-        }
+        crate::model_catalog_routes::MODEL_REFRESH_PATH => Some(Resource::ModelRefresh),
         "/v1/dispatch/evaluate" => Some(Resource::DispatchEvaluate),
         DISPATCH_LEDGER_PATH => Some(Resource::DispatchLedger),
         SECRETS_REQUEST_PATH => Some(Resource::SecretsRequest),
@@ -1236,29 +827,27 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         PREVIEW_OPEN_PATH => Some(Resource::PreviewOpen),
         PREVIEW_SCREENSHOT_PATH => Some(Resource::PreviewScreenshot),
         PREVIEW_HTML_VALIDATE_PATH => Some(Resource::PreviewHtmlValidate),
-        SCHEDULE_PREVIEW_PATH | LEGACY_FW_SCHEDULE_PREVIEW_PATH | API_SCHEDULE_PREVIEW_PATH => {
-            Some(Resource::SchedulePreview)
-        }
+        SCHEDULE_PREVIEW_PATH => Some(Resource::SchedulePreview),
         "/v1/wake/status" => Some(Resource::WakeStatus),
         "/v1/wake/poll" => Some(Resource::WakePoll),
         "/v1/wake/delivery" => Some(Resource::WakeDelivery),
         "/v1/wake/inbox" => Some(Resource::WakeInbox),
         "/v1/prs" => Some(Resource::PrWatches),
         "/v1/prs/watch" => Some(Resource::PrWatchCreate),
-        SCHEDULES_PATH | LEGACY_FW_SCHEDULES_PATH | API_SCHEDULES_PATH => Some(Resource::Schedules),
+        SCHEDULES_PATH => Some(Resource::Schedules),
         HOOK_TIMERS_PATH => Some(Resource::HookTimers),
         crate::sse::SSE_STREAM_PATH => Some(Resource::EventsStream),
         HARNESS_PROMPT_PATH => Some(Resource::HarnessPrompt),
         "/v1/context-policy" => Some(Resource::ContextPolicy),
-        "/v1/projects" | "/api/projects" => Some(Resource::Projects),
-        "/v1/threads" | "/api/threads" => Some(Resource::Threads),
+        "/v1/projects" => Some(Resource::Projects),
+        "/v1/threads" => Some(Resource::Threads),
         "/v1/delegates" => Some(Resource::Delegates),
         "/v1/verify" => Some(Resource::Verify),
         "/v1/reviews" => Some(Resource::Reviews),
         "/v1/worktrees/prune" => Some(Resource::WorktreePrune),
         "/v1/worktrees" => Some(Resource::Worktrees),
-        "/v1/feature-requests" | "/api/feature-requests" => Some(Resource::FeatureRequests),
-        "/api/backlog" | "/v1/backlog" => Some(Resource::Backlog),
+        "/v1/feature-requests" => Some(Resource::FeatureRequests),
+        "/v1/backlog" => Some(Resource::Backlog),
         "/v1/backlog/status-summary" => Some(Resource::BacklogSummary),
         _ if path.strip_prefix("/v1/backlog/").and_then(|s| s.strip_suffix("/close"))
             .is_some_and(|id| !id.is_empty() && !id.contains('/')) => Some(Resource::BacklogClose),
@@ -1266,10 +855,7 @@ fn resource(path: &str) -> Option<Resource<'_>> {
             if let Some(name) = path.strip_prefix(crate::mcp_manager::SERVER_PREFIX) {
                 return Some(Resource::McpServer(name));
             }
-            if let Some(rest) = path
-                .strip_prefix("/v1/threads/")
-                .or_else(|| path.strip_prefix("/api/threads/"))
-            {
+            if let Some(rest) = path.strip_prefix("/v1/threads/") {
                 if rest == "import-handoff" {
                     return Some(Resource::ImportHandoff);
                 }
@@ -1288,6 +874,10 @@ fn resource(path: &str) -> Option<Resource<'_>> {
                 if let Some(id) = rest.strip_suffix("/interrupt") {
                     return (!id.is_empty() && !id.contains('/'))
                         .then_some(Resource::ThreadInterrupt(id));
+                }
+                if let Some(id) = rest.strip_suffix("/tail") {
+                    return (!id.is_empty() && !id.contains('/'))
+                        .then_some(Resource::ThreadTail(id));
                 }
                 if let Some(id) = rest.strip_suffix("/messages") {
                     if !id.is_empty() && !id.contains('/') {
@@ -1335,17 +925,11 @@ fn resource(path: &str) -> Option<Resource<'_>> {
             if let Some(id) = path.strip_prefix("/v1/reviews/") {
                 return (!id.is_empty() && !id.contains('/')).then_some(Resource::Review(id));
             }
-            if let Some(id) = path
-                .strip_prefix("/v1/feature-requests/")
-                .or_else(|| path.strip_prefix("/api/feature-requests/"))
-            {
+            if let Some(id) = path.strip_prefix("/v1/feature-requests/") {
                 return (!id.is_empty() && !id.contains('/'))
                     .then_some(Resource::FeatureRequest(id));
             }
-            if let Some(id) = path
-                .strip_prefix(ADHOC_THREAD_ITEM_PREFIX)
-                .or_else(|| path.strip_prefix(LEGACY_ADHOC_THREAD_ITEM_PREFIX))
-            {
+            if let Some(id) = path.strip_prefix(ADHOC_THREAD_ITEM_PREFIX) {
                 return (!id.is_empty() && !id.contains('/'))
                     .then_some(Resource::AdHocThread(id));
             }
@@ -1364,9 +948,7 @@ fn resource(path: &str) -> Option<Resource<'_>> {
                 }
                 return None;
             }
-            if let Some(rest) = path.strip_prefix(CUSTOM_SCRIPTS_ITEM_PREFIX)
-                .or_else(|| path.strip_prefix("/v1/custom-scripts/"))
-                .or_else(|| path.strip_prefix("/api/custom-scripts/")) {
+            if let Some(rest) = path.strip_prefix(CUSTOM_SCRIPTS_ITEM_PREFIX) {
                 if let Some(id) = rest.strip_suffix(CUSTOM_SCRIPTS_RUN_SUFFIX) {
                     return (!id.is_empty() && !id.contains('/'))
                         .then_some(Resource::CustomScriptRun(id));
@@ -1386,22 +968,16 @@ fn resource(path: &str) -> Option<Resource<'_>> {
                 }
                 return None;
             }
-            if path == "/v1/memory-files" || path == "/api/memory-files" {
+            if path == "/v1/memory-files" {
                 return Some(Resource::MemoryFiles);
             }
-            if let Some(slot_key) = path
-                .strip_prefix("/v1/memory-files/")
-                .or_else(|| path.strip_prefix("/api/memory-files/"))
-            {
+            if let Some(slot_key) = path.strip_prefix("/v1/memory-files/") {
                 if !slot_key.is_empty() && !slot_key.contains('/') {
                     return Some(Resource::MemoryFile(slot_key));
                 }
                 return None;
             }
-            if let Some(rest) = path
-                .strip_prefix(PROJECTS_PREFIX)
-                .or_else(|| path.strip_prefix(API_PROJECTS_PREFIX))
-            {
+            if let Some(rest) = path.strip_prefix(PROJECTS_PREFIX) {
                 if let Some(id) = rest.strip_suffix("/rules")
                     && !id.is_empty()
                     && !id.contains('/')
@@ -1419,13 +995,8 @@ fn resource(path: &str) -> Option<Resource<'_>> {
                 }
                 return None;
             }
-            // `/v1/schedules/preview`, `/api/fw-schedules/preview`, and `/api/schedules/preview`
-            // matched exactly above, so `preview` is never parsed as an id.
-            if let Some(rest) = path
-                .strip_prefix(SCHEDULE_ITEM_PREFIX)
-                .or_else(|| path.strip_prefix(LEGACY_FW_SCHEDULE_ITEM_PREFIX))
-                .or_else(|| path.strip_prefix(API_SCHEDULE_ITEM_PREFIX))
-            {
+            // The preview route matched above, so preview is never parsed as an id.
+            if let Some(rest) = path.strip_prefix(SCHEDULE_ITEM_PREFIX) {
                 let single_segment = |id: &str| !id.is_empty() && !id.contains('/');
                 if let Some(path) = rest.strip_suffix("/artifact") {
                     let (id, raw) = path.split_once("/runs/")?;
@@ -1475,6 +1046,9 @@ fn resource(path: &str) -> Option<Resource<'_>> {
 
 fn allowed_methods(res: Resource<'_>) -> &'static str {
     match res {
+        Resource::ApprovalDecide(_) | Resource::TeamInvite | Resource::TeamRole => "POST",
+        Resource::Bookmarks | Resource::Skills => "GET, HEAD, PUT",
+        Resource::Approvals | Resource::RagTelemetry | Resource::TeamRoster | Resource::GlassesHud => ALLOW,
         Resource::DelegationBalancePolicy => "PUT",
         Resource::Health
         | Resource::Capabilities
@@ -1512,6 +1086,8 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::PromptHistory
         | Resource::PromptTrace
         | Resource::ThreadOutput
+        | Resource::ThreadTail(_)
+        | Resource::LocalLlmStatus
         | Resource::WorkspaceTree
         | Resource::WorkspaceFile
         | Resource::WorkspaceGit
@@ -1544,6 +1120,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::CustomScriptsConfig => "GET, HEAD, PUT",
         Resource::CustomScript(_) => "GET, HEAD, PUT, PATCH, DELETE",
         Resource::CustomScriptRun(_) => "POST",
+        Resource::CoreVerify => "POST",
         Resource::Cores => "GET, POST, PATCH, DELETE",
         Resource::Packs => "GET, POST",
         Resource::Pack(_) => "PUT, DELETE",
@@ -1559,11 +1136,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::ProviderIngest => "POST",
         Resource::PromptSteer => "GET, HEAD, POST",
         Resource::Toggles => "GET, HEAD, POST, PATCH",
-        Resource::LocalLlm(action) => match action {
-            crate::local_llm::Action::Status => ALLOW,
-            crate::local_llm::Action::Start | crate::local_llm::Action::Stop => "POST",
-            crate::local_llm::Action::Config => "PUT",
-        },
+        Resource::LocalLlmConfig => "PUT",
         Resource::McpConfigs => "GET",
         Resource::McpServers => "POST",
         Resource::McpServer(_) => "DELETE",
@@ -1573,7 +1146,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::FileCheck
         | Resource::CodexApiSettings
         | Resource::ProviderPacingMode
-        | Resource::BacklogClose | Resource::RagSyncConfig => "POST",
+        | Resource::BacklogClose | Resource::RagDocument | Resource::RagSyncConfig => "POST",
         Resource::RagPolicy => "GET, HEAD, PUT, POST",
         Resource::ContextPolicy | Resource::AutoPolicy | Resource::Grants => {
             "GET, HEAD, PUT"
@@ -1598,6 +1171,9 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::ColabClearLock
         | Resource::WebPrompt
         | Resource::HooksToggle
+        | Resource::LocalLlmStart
+        | Resource::LocalLlmStop
+        | Resource::HooksConfig
         | Resource::Clarify
         | Resource::Attachments
         | Resource::Transcribe
@@ -1644,7 +1220,8 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::T3Threads | Resource::Schedules => "GET, HEAD, POST",
         Resource::Schedule(_) => "GET, HEAD, PATCH, DELETE",
         Resource::ScheduleRun(_) => "POST",
-        Resource::HookTimers => "GET, HEAD, POST",
+        Resource::Desktop(route) => route.methods(),
+        Resource::HookTimers | Resource::HooksCustom => "GET, HEAD, POST",
         Resource::HookTimer(_) => "GET, HEAD, PATCH, DELETE",
         Resource::HookTimerRun(_) => "POST",
         Resource::HookTimerLogs(_) | Resource::ScheduleArtifact(..) => ALLOW,
@@ -1656,6 +1233,9 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
 
 fn method_allowed(res: Resource<'_>, method: &str) -> bool {
     match res {
+        Resource::ApprovalDecide(_) | Resource::TeamInvite | Resource::TeamRole => method == "POST",
+        Resource::Bookmarks | Resource::Skills => matches!(method, "GET" | "HEAD" | "PUT"),
+        Resource::Approvals | Resource::RagTelemetry | Resource::TeamRoster | Resource::GlassesHud => matches!(method, "GET" | "HEAD"),
         Resource::DelegationBalancePolicy => method == "PUT",
         Resource::Health
         | Resource::Capabilities
@@ -1693,6 +1273,8 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::PromptHistory
         | Resource::PromptTrace
         | Resource::ThreadOutput
+        | Resource::ThreadTail(_)
+        | Resource::LocalLlmStatus
         | Resource::WorkspaceTree
         | Resource::WorkspaceFile
         | Resource::WorkspaceGit
@@ -1726,6 +1308,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::CustomScriptsConfig => matches!(method, "GET" | "HEAD" | "PUT"),
         Resource::CustomScript(_) => matches!(method, "GET" | "HEAD" | "PUT" | "PATCH" | "DELETE"),
         Resource::WorktreePrune | Resource::CustomScriptRun(_) => method == "POST",
+        Resource::CoreVerify => method == "POST",
         Resource::Cores => matches!(method, "GET" | "POST" | "PATCH" | "DELETE"),
         Resource::Packs => matches!(method, "GET" | "POST"),
         Resource::Pack(_) => matches!(method, "PUT" | "DELETE"),
@@ -1741,9 +1324,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::ProviderIngest => method == "POST",
         Resource::PromptSteer => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::Toggles => matches!(method, "GET" | "HEAD" | "POST" | "PATCH"),
-        Resource::LocalLlm(_) => allowed_methods(res)
-            .split(", ")
-            .any(|allowed| method == allowed),
+        Resource::LocalLlmConfig => method == "PUT",
         Resource::McpConfigs => method == "GET",
         Resource::McpServers => method == "POST",
         Resource::McpServer(_) => method == "DELETE",
@@ -1753,7 +1334,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::FileCheck
         | Resource::CodexApiSettings
         | Resource::ProviderPacingMode
-        | Resource::BacklogClose | Resource::RagSyncConfig => {
+        | Resource::BacklogClose | Resource::RagDocument | Resource::RagSyncConfig => {
             method == "POST"
         }
         Resource::RagPolicy => matches!(method, "GET" | "HEAD" | "PUT" | "POST"),
@@ -1780,6 +1361,9 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::ColabClearLock
         | Resource::WebPrompt
         | Resource::HooksToggle
+        | Resource::LocalLlmStart
+        | Resource::LocalLlmStop
+        | Resource::HooksConfig
         | Resource::Clarify
         | Resource::Attachments
         | Resource::Transcribe
@@ -1826,7 +1410,8 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::T3Threads | Resource::Schedules => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::Schedule(_) => matches!(method, "GET" | "HEAD" | "PATCH" | "DELETE"),
         Resource::ScheduleRun(_) => method == "POST",
-        Resource::HookTimers => matches!(method, "GET" | "HEAD" | "POST"),
+        Resource::Desktop(route) => route.methods().split(", ").any(|m| m == method),
+        Resource::HookTimers | Resource::HooksCustom => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::HookTimer(_) => matches!(method, "GET" | "HEAD" | "PATCH" | "DELETE"),
         Resource::HookTimerRun(_) => method == "POST",
         Resource::HookTimerLogs(_) | Resource::ScheduleArtifact(..) => {
@@ -1848,6 +1433,9 @@ fn method_carries_body(method: &str) -> bool {
 
 fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
     match res {
+        Resource::ApprovalDecide(_) => crate::approval_inbox::MAX_APPROVAL_DECIDE_BODY_BYTES,
+        Resource::TeamInvite | Resource::TeamRole => crate::team_collab::MAX_BODY_BYTES,
+        Resource::Bookmarks => crate::backlog_bookmarks::MAX_BODY_BYTES,
         Resource::DelegationBalancePolicy => crate::workload_balancer::MAX_POLICY_BYTES,
         Resource::ModelRefresh => crate::model_catalog_routes::MAX_MODEL_REFRESH_BODY_BYTES,
         Resource::DispatchEvaluate => MAX_DISPATCH_EVAL_BODY_BYTES,
@@ -1880,8 +1468,8 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
         Resource::ThreadHandoff(_) => MAX_HANDOFF_EXPORT_BODY_BYTES,
         Resource::ImportHandoff => crate::handoff_budget::HANDOFF_BYTE_CAP as usize,
         Resource::McpServers => crate::mcp_manager::MAX_BODY_BYTES,
-        Resource::LocalLlm(crate::local_llm::Action::Config) => crate::local_llm::MAX_CONFIG_BYTES,
-        Resource::LocalLlm(_) => 0,
+        Resource::LocalLlmConfig => crate::local_llm::MAX_CONFIG_BYTES,
+        Resource::LocalLlmStatus | Resource::LocalLlmStart | Resource::LocalLlmStop => 0,
         Resource::WebPrompt => {
             if web_host_uploads {
                 MAX_PROMPT_WITH_IMAGES_BODY_BYTES
@@ -1890,7 +1478,9 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
             }
         }
         Resource::PromptSteer => MAX_PROMPT_STEER_BODY_BYTES,
+        Resource::Desktop(route) => route.body_limit(),
         Resource::HooksToggle => MAX_HOOKS_TOGGLE_BODY_BYTES,
+        Resource::HooksConfig | Resource::HooksCustom => MAX_HOOKS_EDIT_BODY_BYTES,
         Resource::Clarify => crate::clarify::MAX_CLARIFY_BODY_BYTES,
         Resource::Attachments | Resource::Transcribe => {
             if web_host_uploads {
@@ -1926,8 +1516,9 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
         Resource::RagEngine => MAX_RAG_ENGINE_BODY_BYTES,
         Resource::FilePolicy | Resource::FileCheck => crate::file_policy::MAX_BODY_BYTES,
         Resource::RagPolicy => crate::rag_admin::MAX_SOURCE_BODY_BYTES.max(MAX_RAG_POLICY_BODY_BYTES),
-        Resource::RagQuery => crate::rag_admin::MAX_QUERY_BODY_BYTES,
+        Resource::RagQuery | Resource::RagDocument => crate::rag_admin::MAX_QUERY_BODY_BYTES,
         Resource::RagSyncConfig => crate::rag_indexer::MAX_CONFIG_BODY_BYTES,
+        Resource::CoreVerify => crate::cores::VERIFY_LIMIT,
         Resource::Cores => crate::cores::LIMIT,
         Resource::Grants => crate::grants::MAX_BODY_BYTES,
         Resource::LoopsToggle => MAX_LOOPS_TOGGLE_BODY_BYTES,
@@ -1952,1878 +1543,15 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
     }
 }
 
-fn base_headers(cache: &'static str) -> Vec<(&'static str, String)> {
-    vec![
-        ("Cache-Control", cache.into()),
-        ("X-Content-Type-Options", "nosniff".into()),
-        ("Connection", "close".into()),
-    ]
-}
-
-// Error bodies are fixed strings. They never echo request bytes.
-pub(crate) fn error(status: u16, code: &str) -> Response {
-    error_with_allow(status, code, (status == 405).then_some(ALLOW))
-}
-
-pub(crate) fn error_with_allow(
-    status: u16,
-    code: &str,
-    allow: Option<&'static str>,
-) -> Response {
-    let body = serde_json::to_vec(&json!({"schema_version":SCHEMA_VERSION,"error":{"code":code}}))
-        .expect("static JSON");
-    let mut headers = base_headers("no-store");
-    if let Some(methods) = allow {
-        headers.push(("Allow", methods.into()));
-    }
-    if status == 401 {
-        headers.push(("WWW-Authenticate", WWW_AUTHENTICATE.into()));
-    }
-    headers.push(("Content-Type", "application/json".into()));
-    headers.push(("Content-Length", body.len().to_string()));
-    Response {
-        status,
-        headers,
-        body,
-    }
-}
-
-pub(crate) fn error_with_retry_after(
-    status: u16,
-    code: &'static str,
-    message: &'static str,
-    retry_after_secs: u64,
-) -> Response {
-    let body = serde_json::to_vec(&json!({
-        "schema_version": SCHEMA_VERSION,
-        "error": {
-            "code": code,
-            "message": message,
-        },
-        "retry_after_seconds": retry_after_secs,
-    }))
-    .expect("static JSON");
-    let mut headers = base_headers("no-store");
-    headers.push(("Retry-After", retry_after_secs.to_string()));
-    headers.push(("Content-Type", "application/json".into()));
-    headers.push(("Content-Length", body.len().to_string()));
-    Response {
-        status,
-        headers,
-        body,
-    }
-}
-
-pub(crate) fn json_bytes_response(status: u16, body: Vec<u8>) -> Response {
-    json_with_cache(status, body, "no-store")
-}
-
-fn json_with_cache(status: u16, body: Vec<u8>, cache: &'static str) -> Response {
-    let mut headers = base_headers(cache);
-    headers.push(("Content-Type", "application/json".into()));
-    headers.push(("Content-Length", body.len().to_string()));
-    Response {
-        status,
-        headers,
-        body,
-    }
-}
-
-pub(crate) fn json_response(status: u16, value: &Value) -> Response {
-    let body = serde_json::to_vec(value).expect("serializable JSON response");
-    json_bytes_response(status, body)
-}
-
-fn encode_api_json(head: &Head<'_>, response: &mut Response) {
-    use crate::web_host_routes::negotiate;
-
-    if response.header("Content-Type") != Some("application/json")
-        || response.header("Content-Encoding").is_some()
-        || response.header("ETag").is_some()
-    {
-        return;
-    }
-    response.headers.push(("Vary", "Accept-Encoding".into()));
-    if head.method != "HEAD"
-        && !matches!(response.status, 204 | 304)
-        && let Some(coding) = negotiate(head.accept_encoding.as_deref(), response.body.len())
-        && let Ok(encoded) = coding.compress(&response.body)
-    {
-        response.body = encoded;
-        response.headers.retain(|(name, _)| !name.eq_ignore_ascii_case("Content-Length"));
-        response.headers.push(("Content-Length", response.body.len().to_string()));
-        response.headers.push(("Content-Encoding", coding.name().into()));
-    }
-}
-
-// Validate the selected wire representation, including any negotiated coding.
-pub(crate) fn tagged_json(head: &Head<'_>, body: Vec<u8>, cache: &'static str) -> Response {
-    let mut response = json_with_cache(200, body, cache);
-    encode_api_json(head, &mut response);
-    let tag = etag(&response.body);
-    if head.if_none_match.is_some_and(|h| none_match(h, &tag)) {
-        response.status = 304;
-        response.body.clear();
-        response.headers = base_headers(cache);
-        response.headers.push(("Vary", "Accept-Encoding".into()));
-    }
-    response.headers.push(("ETag", tag));
-    response
-}
-
-fn json_etag_response(value: &Value, head: &Head<'_>) -> Response {
-    tagged_json(head, serde_json::to_vec(value).expect("serializable JSON response"), "no-cache")
-}
-
-/// Strong entity tag over the exact representation bytes.
-pub fn etag(body: &[u8]) -> String {
-    let digest = hex::encode(Sha256::digest(body));
-    format!("\"{}\"", &digest[..ETAG_HEX_LEN])
-}
-
-/// token68 (RFC 9110 11.2): `=` padding is allowed only at the end.
-fn is_token68(s: &str) -> bool {
-    let body = s.trim_end_matches('=');
-    !body.is_empty()
-        && body
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
-}
-
-/// SHA-256 the presented secret, then compare digests with [`ct_eq_32`]. Hashing first
-/// reduces every input to 32 bytes, so the presented length never changes the loop.
-fn digest_eq(expected: &[u8; 32], presented: &[u8]) -> bool {
-    let presented: [u8; 32] = Sha256::digest(presented).into();
-    ct_eq_32(expected, &presented)
-}
-
-/// Constant-time equality of two 32-byte digests. Every byte's XOR and the running
-/// OR-accumulator pass through [`std::hint::black_box`], so LLVM cannot see that the
-/// result is decided once the accumulator is non-zero and turn the fold into an
-/// early-exit branch. The loop always visits all 32 bytes.
-fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut acc = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        acc = std::hint::black_box(acc | std::hint::black_box(x ^ y));
-    }
-    std::hint::black_box(acc) == 0
-}
-
-/// The bearer secret a [`LoopbackServer`] requires. Constant-time comparison uses only
-/// its SHA-256 `digest`, and `Debug` never prints the secret so it cannot reach a log
-/// through this type. The raw token is retained privately solely to issue the
-/// `HttpOnly; SameSite=Strict` session cookie when `GET /` serves the opt-in web UI.
-#[derive(Clone, PartialEq, Eq)]
-pub struct BearerToken {
-    digest: [u8; 32],
-    secret: String,
-    browser: auth::Browser,
-    pub(crate) environment: RuntimeEnvironment,
-}
-impl BearerToken {
-    /// Accept a token68 secret of [`MIN_TOKEN_LEN`]..=[`MAX_TOKEN_LEN`] characters.
-    /// The error never contains the candidate.
-    pub fn new(token: &str) -> io::Result<Self> {
-        if !(MIN_TOKEN_LEN..=MAX_TOKEN_LEN).contains(&token.len()) || !is_token68(token) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "bearer token must be 32-256 token68 characters",
-            ));
-        }
-        Ok(Self {
-            digest: Sha256::digest(token.as_bytes()).into(),
-            secret: token.to_owned(),
-            browser: auth::Browser::Legacy,
-            environment: RuntimeEnvironment::Production,
-        })
-    }
-    /// Raw token string for internal domain-separated credential derivation.
-    pub(crate) fn raw_token(&self) -> &str {
-        &self.secret
-    }
-    /// Domain-separated browser cookie derived from the daemon secret for local
-    /// legacy mode. One-way derived so `GET /` never exposes the master bearer token.
-    pub(crate) fn legacy_browser_cookie(&self) -> String {
-        let mut digest = Sha256::new();
-        digest.update(b"orbis.web-ui.legacy-cookie.v1\0");
-        digest.update(self.secret.as_bytes());
-        hex::encode(digest.finalize())
-    }
-    /// Constant-time comparison against a presented secret.
-    pub fn matches(&self, presented: &str) -> bool {
-        digest_eq(&self.digest, presented.as_bytes())
-    }
-    /// Check an `Authorization` header value: `Bearer` (any case), one or more spaces,
-    /// then a token68 credential. Missing or malformed values never match.
-    pub fn authorizes(&self, header: Option<&str>) -> bool {
-        let Some((scheme, credential)) = header.and_then(|h| h.split_once(' ')) else {
-            return false;
-        };
-        let credential = credential.trim_start_matches(' ');
-        scheme.eq_ignore_ascii_case("bearer")
-            && credential.len() <= MAX_TOKEN_LEN
-            && is_token68(credential)
-            && self.matches(credential)
-    }
-    /// Check a `Cookie` header value for this environment's session cookie.
-    /// Missing, malformed, or duplicate session entries never match.
-    pub fn authorizes_cookie(&self, header: Option<&str>) -> bool {
-        let Some(credential) = auth::credential(header, self.environment.session_cookie()) else {
-            return false;
-        };
-        credential.len() <= MAX_TOKEN_LEN
-            && is_token68(credential)
-            && match &self.browser {
-                auth::Browser::Legacy => {
-                    let expected: [u8; 32] =
-                        Sha256::digest(self.legacy_browser_cookie().as_bytes()).into();
-                    digest_eq(&expected, credential.as_bytes())
-                }
-                auth::Browser::Denied => false,
-                auth::Browser::Session(hash) => digest_eq(hash, credential.as_bytes()),
-            }
-    }
-
-    pub(crate) fn issues_browser_bearer(&self) -> bool {
-        self.browser == auth::Browser::Legacy
-    }
-}
-impl fmt::Debug for BearerToken {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("BearerToken(<redacted>)")
-    }
-}
-
 pub(crate) use crate::http_guards::none_match;
-
-fn hidden_key(key: &str) -> bool {
-    secrets::is_forbidden_secret_field(key)
-        || secrets::looks_like_raw_secret(key, false)
-        || PRIVATE_KEYS.iter().any(|k| k.eq_ignore_ascii_case(key))
-}
-
-/// Remove credential-like keys at every depth (any casing or separator style,
-/// e.g. `x-api-key`, `accessToken`, `headers`), redact string values that carry
-/// raw secrets or URL credentials, and bound nesting.
-pub fn sanitize(value: &Value) -> Value {
-    fn walk(value: &Value, depth: usize) -> Value {
-        if depth >= MAX_SNAPSHOT_DEPTH {
-            return Value::Null;
-        }
-        match value {
-            Value::Object(map) => Value::Object(
-                map.iter()
-                    .filter(|(k, _)| !hidden_key(k))
-                    .map(|(k, v)| (k.clone(), walk(v, depth + 1)))
-                    .collect::<Map<_, _>>(),
-            ),
-            Value::Array(items) => Value::Array(items.iter().map(|v| walk(v, depth + 1)).collect()),
-            Value::String(s) => Value::String(secrets::redact_string(s)),
-            other => other.clone(),
-        }
-    }
-    walk(value, 0)
-}
-
-/// Project the pacing fields of a daemon status. Missing fields are `null`, never 0.
-pub fn pacing_view(status: &Value) -> Value {
-    Value::Object(
-        PACING_FIELDS
-            .iter()
-            .map(|&k| (k.to_owned(), status.get(k).cloned().unwrap_or(Value::Null)))
-            .collect(),
-    )
-}
-
-/// Parse `/v1/ready`'s query: absent or empty, or exactly one
-/// `max_snapshot_age=<seconds>` with a finite value greater than 0. Anything else is
-/// an error code; the presented value is never echoed.
-fn ready_max_age(query: Option<&str>) -> Result<f64, &'static str> {
-    let query = query.unwrap_or_default();
-    if query.is_empty() {
-        return Ok(READY_DEFAULT_MAX_AGE_S);
-    }
-    let mut max_age = None;
-    for pair in query.split('&') {
-        let Some((name, value)) = pair.split_once('=') else {
-            return Err("invalid_query");
-        };
-        if name != READY_MAX_AGE_PARAM {
-            return Err("unknown_query_parameter");
-        }
-        let seconds = value
-            .parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .ok_or("invalid_max_snapshot_age")?;
-        if max_age.replace(seconds).is_some() {
-            return Err("duplicate_query_parameter");
-        }
-    }
-    max_age.ok_or("invalid_query")
-}
-
-/// Strict readiness from the status snapshot alone, matching
-/// `usage_watch.py status --check-ready`: it needs a zoned RFC 3339 `snapshot_at`
-/// that is at most `max_age_s` old and at most [`READY_FUTURE_TOLERANCE_S`] ahead.
-/// `updated_at` is never used, so a live heartbeat over a stale snapshot is not ready.
-/// Returns `(ready, ready_reason, snapshot_age_s)`; every doubt fails closed.
-pub fn readiness(
-    status: &Value,
-    now: DateTime<Utc>,
-    max_age_s: f64,
-) -> (bool, &'static str, Option<f64>) {
-    let Some(status) = status.as_object() else {
-        return (false, "status_missing_or_unreadable", None);
-    };
-    let Some(raw) = status.get("snapshot_at").and_then(Value::as_str) else {
-        return (false, "snapshot_at_missing", None);
-    };
-    // RFC 3339 requires an offset, so a naive timestamp is invalid, never assumed UTC.
-    let Ok(stamp) = DateTime::parse_from_rfc3339(raw.trim()) else {
-        return (false, "snapshot_at_invalid", None);
-    };
-    let age = now.signed_duration_since(stamp).num_milliseconds() as f64 / MILLIS_PER_SECOND;
-    if age < -READY_FUTURE_TOLERANCE_S {
-        (false, "snapshot_at_in_future", Some(age))
-    } else if age > max_age_s {
-        (false, "snapshot_stale", Some(age))
-    } else {
-        (true, "ok", Some(age))
-    }
-}
-
-/// `/v1/ready`: 200 when ready, 503 otherwise, 400 for a bad query. Time-varying,
-/// so it is `no-store` and carries no ETag.
-fn ready_response(query: Option<&str>, snap: &Snapshot, now: DateTime<Utc>) -> Response {
-    let max_age = match ready_max_age(query) {
-        Ok(v) => v,
-        Err(code) => return error(400, code),
-    };
-    let (ready, reason, age) = readiness(snap.status, now, max_age);
-    let body = serde_json::to_vec(&json!({
-        "schema_version": SCHEMA_VERSION,
-        "ready": ready,
-        "ready_reason": reason,
-        "snapshot_age_s": age,
-        "max_snapshot_age_s": max_age,
-    }))
-    .expect("finite JSON numbers");
-    let mut headers = base_headers("no-store");
-    headers.push(("Content-Type", "application/json".into()));
-    headers.push(("Content-Length", body.len().to_string()));
-    Response {
-        status: if ready { 200 } else { 503 },
-        headers,
-        body,
-    }
-}
-
-/// Parse `/v1/t3/quota`'s optional query: absent/empty, or exactly one
-/// `max_age=<seconds>` with a finite positive number. Never echoes presented input.
-fn t3_quota_max_age(query: Option<&str>) -> Result<Option<f64>, &'static str> {
-    let query = query.unwrap_or_default();
-    if query.is_empty() {
-        return Ok(None);
-    }
-    let mut max_age = None;
-    for pair in query.split('&') {
-        let Some((name, value)) = pair.split_once('=') else {
-            return Err("invalid_query");
-        };
-        if name != T3_QUOTA_MAX_AGE_PARAM {
-            return Err("unknown_query_parameter");
-        }
-        let seconds = value
-            .parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .ok_or("invalid_max_age")?;
-        if max_age.replace(seconds).is_some() {
-            return Err("duplicate_query_parameter");
-        }
-    }
-    Ok(max_age)
-}
-
-/// `/v1/t3/quota`: T3 Code HTTP quota-source v1 payload (`no-store`, no ETag).
-fn t3_quota_response(
-    query: Option<&str>,
-    snap: &Snapshot,
-    t3_quota: &T3QuotaConfig,
-    now: DateTime<Utc>,
-) -> Response {
-    let max_age = match t3_quota_max_age(query) {
-        Ok(v) => v,
-        Err(code) => return error(400, code),
-    };
-    let payload = project_quota(snap.status, t3_quota, now, max_age);
-    json_response(200, &payload)
-}
-
-fn sanitized_status(snap: &Snapshot) -> Value {
-    sanitize(snap.status)
-}
-
-fn derived_pacing(snap: &Snapshot, now: DateTime<Utc>) -> Value {
-    let mut view = pacing_view(snap.status);
-    view["pre_reset_burn"] =
-        crate::dispatch_eval::pre_reset_burn_status(snap.status, snap.providers, now);
-    sanitize(&view)
-}
-
-fn providers_view(snap: &Snapshot) -> Value {
-    sanitize(snap.providers)
-}
-
-/// `/v1/dashboard/snapshot`: single atomic capture of sanitized `status`, `pacing`,
-/// and `providers` from one [`Snapshot`] generation, avoiding torn reads across
-/// separate `/v1/status`, `/v1/pacing`, and `/v1/providers` requests.
-fn dashboard_snapshot_response(
-    snap: &Snapshot,
-    now: DateTime<Utc>,
-    environment: RuntimeEnvironment,
-) -> Response {
-    json_response(
-        200,
-        &json!({
-            "schema_version": SCHEMA_VERSION,
-            "captured_at": now.to_rfc3339(),
-            "environment": environment.as_str(),
-            "status": sanitized_status(snap),
-            "pacing": derived_pacing(snap, now),
-            "providers": providers_view(snap),
-        }),
-    )
-}
-
-fn health_value(environment: RuntimeEnvironment) -> Value {
-    json!({
-        "schema_version": SCHEMA_VERSION,
-        "ok": true,
-        "service": "fw-daemon",
-        "version": env!("CARGO_PKG_VERSION"),
-        "environment": environment.as_str(),
-    })
-}
-
-fn representation(
-    res: Resource<'_>,
-    snap: &Snapshot,
-    environment: RuntimeEnvironment,
-    now: DateTime<Utc>,
-) -> (Value, &'static str) {
-    match res {
-        Resource::Capabilities => (
-            json!({
-                "schema_version": SCHEMA_VERSION,
-                "environment": environment.as_str(),
-                "simd_backend": fw_core::rag_compact::simd_backend(),
-            }),
-            "no-store",
-        ),
-        Resource::Health => (health_value(environment), "no-store"),
-        Resource::Status => (
-            json!({
-                "schema_version": SCHEMA_VERSION,
-                "environment": environment.as_str(),
-                "status": sanitized_status(snap),
-            }),
-            "no-cache",
-        ),
-        Resource::Pacing => (
-            json!({"schema_version":SCHEMA_VERSION,"pacing":derived_pacing(snap, now)}),
-            "no-cache",
-        ),
-        Resource::Providers => (
-            json!({"schema_version":SCHEMA_VERSION,"providers":providers_view(snap)}),
-            "no-cache",
-        ),
-        Resource::DashboardSnapshot
-        | Resource::Ready
-        | Resource::T3Quota
-        | Resource::IntegrationStatus
-        | Resource::T3Threads | Resource::T3Read(_) | Resource::T3Send(_)
-        | Resource::ColabPacing
-        | Resource::RegressionSummary
-        | Resource::ColabStatus
-        | Resource::ColabStart
-        | Resource::ColabStop
-        | Resource::ColabClearLock
-        | Resource::ColabSettings
-        | Resource::TokenEconomics
-        | Resource::TelemetryResources
-        | Resource::DelegationBalance
-        | Resource::DelegationBalancePolicy
-        | Resource::TailscaleStatus
-        | Resource::StandaloneCutover
-        | Resource::CoachLessons
-        | Resource::CoachLessonsPropose
-        | Resource::CoachTick
-        | Resource::CoachLessonsVerify
-        | Resource::ModelCatalog
-        | Resource::License
-        | Resource::LicenseImport
-        | Resource::Toggles
-        | Resource::McpConfigs
-        | Resource::McpServers
-        | Resource::McpServer(_)
-        | Resource::CodexApiSettings
-        | Resource::ProviderPacingMode
-        | Resource::Experiments(_)
-        | Resource::CustomHarnesses
-        | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
-        | Resource::ReviewProcess(_)
-        | Resource::ModelRegistry | Resource::RegistryItem | Resource::RegistryProbe
-
-        | Resource::CustomProviders
-        | Resource::CustomProvider(_)
-        | Resource::ProviderIngest
-        | Resource::CutoverReadiness
-        | Resource::ProviderAuth
-        | Resource::EventsStream
-        | Resource::Threads
-        | Resource::Thread(_)
-        | Resource::ThreadMessages(_)
-        | Resource::ThreadHandoff(_)
-        | Resource::ImportHandoff
-        | Resource::ThreadClear(_)
-        | Resource::ThreadArchive(_)
-        | Resource::ThreadInterrupt(_)
-        | Resource::ContextPolicy
-        | Resource::Delegates
-        | Resource::Delegate(_)
-        | Resource::DelegateCancel(_)
-        | Resource::DelegateLogs(_)
-        | Resource::Verify
-        | Resource::WorktreePrune
-        | Resource::Worktrees
-        | Resource::Worktree(_)
-        | Resource::WorktreeDiff(_)
-        | Resource::Reviews
-        | Resource::Review(_)
-        | Resource::Backlog | Resource::BacklogSummary | Resource::BacklogClose | Resource::FeatureRequests
-        | Resource::FeatureRequest(_)
-        | Resource::ModelRefresh
-        | Resource::DispatchEvaluate
-        | Resource::DispatchLedger
-        | Resource::SafeConsoleCheck
-        | Resource::FleetPeers
-        | Resource::WakeStatus
-        | Resource::WakePoll
-        | Resource::WakeDelivery
-        | Resource::WakeInbox
-        | Resource::PrWatches
-        | Resource::PrWatchCreate
-        | Resource::PrUnwatch(_)
-        | Resource::PrCiLogs(_)
-        | Resource::PrCiRerun(_)
-        | Resource::SchedulePreview
-        | Resource::Schedules
-        | Resource::Schedule(_)
-        | Resource::ScheduleRun(_)
-        | Resource::ScheduleArtifact(..)
-        | Resource::HarnessPrompt
-        | Resource::WebUiIndex
-        | Resource::WebUiSpaFallback
-        | Resource::WebUiAsset(_)
-        | Resource::ApkDownload
-        | Resource::ApkDownloadNamed(_)
-        | Resource::ApkManifest
-        | Resource::Healthz
-        | Resource::WebPrompt
-        | Resource::LocalLlm(_)
-        | Resource::HooksToggle
-        | Resource::Clarify
-        | Resource::Attachments
-        | Resource::Transcribe
-        | Resource::PromptHistory
-        | Resource::PromptTrace
-        | Resource::PromptSteer
-        | Resource::ThreadOutput
-        | Resource::Projects
-        | Resource::Project(_) | Resource::ProjectRules(_)
-        | Resource::ProjectDesignDoc(_)
-        | Resource::MemoryFiles
-        | Resource::MemoryFile(_)
-        | Resource::WorkspaceTree
-        | Resource::WorkspaceFile
-        | Resource::WorkspaceGit
-        | Resource::Live
-        | Resource::ProvidersTest
-        | Resource::ProvidersScript
-        | Resource::RagContents
-        | Resource::RagProbe
-        | Resource::RagQuery
-        | Resource::RagSyncConfig
-        | Resource::RagThreadsSearch
-        | Resource::RagEngine
-        | Resource::RagCollections
-        | Resource::RagRebuild
-        | Resource::RagSync
-        | Resource::FileSession
-        | Resource::FilePolicy
-        | Resource::FileCheck
-        | Resource::RagPolicy
-        | Resource::Cores
-        | Resource::Grants
-        | Resource::LoopsCatalog
-        | Resource::LoopsToggle
-        | Resource::AutoPolicy
-        | Resource::AutoClassify
-        | Resource::AdHocThreads
-        | Resource::AdHocThread(_)
-        | Resource::CustomScripts
-        | Resource::CustomScriptsConfig
-        | Resource::CustomScript(_)
-        | Resource::CustomScriptRun(_)
-        | Resource::ProviderCapabilities
-        | Resource::ProviderEval
-        | Resource::ProviderOutcome
-        | Resource::ModelDrift(_)
-        | Resource::LegacyThreadDetail
-        | Resource::ExportConfigsMd
-        | Resource::ExportInfo
-        | Resource::ImportService
-        | Resource::DiagnosticsExport
-        | Resource::UpdaterStatus
-        | Resource::UpdaterCheck
-        | Resource::UpdaterRemove
-        | Resource::UpdaterRestore
-        | Resource::HookTimers
-        | Resource::HookTimer(_)
-        | Resource::HookTimerRun(_)
-        | Resource::HookTimerLogs(_)
-        | Resource::SecretsRequest
-        | Resource::SecretsPending
-        | Resource::SecretsSubmit(_)
-        | Resource::SecretsCancel(_)
-        | Resource::SecretsConsume(_)
-        | Resource::Devices
-        | Resource::DeviceScreenshot(_)
-        | Resource::DeviceAction(_)
-        | Resource::PreviewStatus
-        | Resource::PreviewOpen
-        | Resource::PreviewScreenshot
-        | Resource::PreviewHtmlValidate => {
-            unreachable!("route handled by dedicated responder")
-        }
-    }
-}
-
-fn is_tchar(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
-}
-fn is_token(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(is_tchar)
-}
-fn valid_value(s: &str) -> bool {
-    s.bytes().all(|b| b == b'\t' || (0x20..0x7f).contains(&b))
-}
-fn valid_target(s: &str) -> bool {
-    s.starts_with('/') && s.bytes().all(|b| (0x21..0x7f).contains(&b))
-}
-pub(crate) struct Head<'a> {
-    pub(crate) tls_group: &'static str,
-    pub(crate) secure_cookie: bool,
-    pub(crate) host: Option<&'a str>,
-    pub(crate) origin: Option<&'a str>,
-    pub(crate) method: &'a str,
-    pub(crate) path: &'a str,
-    pub(crate) query: Option<&'a str>,
-    pub(crate) if_none_match: Option<&'a str>,
-    pub(crate) if_modified_since: Option<&'a str>,
-    pub(crate) authorization: Option<&'a str>,
-    pub(crate) cookie: Option<&'a str>,
-    pub(crate) accept: Option<Cow<'a, str>>,
-    pub(crate) accept_encoding: Option<Cow<'a, str>>,
-    pub(crate) last_event_id: Option<&'a str>,
-    pub(crate) content_length: Option<u64>,
-    pub(crate) body_start: usize,
-    pub(crate) body: &'a [u8],
-}
-
-/// Parses the request line and headers without requiring the POST body to have
-/// been read yet. Body-length enforcement happens in [`preflight_head`] after
-/// route lookup, Bearer authentication, and method checks.
-pub(crate) fn parse_head(raw: &[u8]) -> Result<Head<'_>, Response> {
-    let end = raw.windows(HEAD_END.len()).position(|w| w == HEAD_END);
-    let end = match end {
-        Some(e) if e + HEAD_END.len() > MAX_REQUEST_BYTES => {
-            return Err(error(431, "request_header_too_large"));
-        }
-        None if raw.len() > MAX_REQUEST_BYTES => {
-            return Err(error(431, "request_header_too_large"));
-        }
-        None => return Err(error(400, "malformed_request")),
-        Some(e) => e,
-    };
-    let head = std::str::from_utf8(&raw[..end]).map_err(|_| error(400, "malformed_request"))?;
-    let mut lines = head.split("\r\n");
-    let request_line = lines.next().unwrap_or_default();
-    let mut parts = request_line.split(' ');
-    let (Some(method), Some(target), Some(version), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return Err(error(400, "malformed_request_line"));
-    };
-    if !is_token(method) || !valid_target(target) {
-        return Err(error(400, "malformed_request_line"));
-    }
-    if !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
-        return Err(if version.starts_with("HTTP/") {
-            error(505, "http_version_not_supported")
-        } else {
-            error(400, "malformed_request_line")
-        });
-    }
-    let mut host = None;
-    let mut origin = None;
-    let mut if_none_match = None;
-    let mut secure_cookie = false;
-    let mut if_modified_since = None;
-    let mut authorization = None;
-    let mut cookie = None;
-    let mut accept: Option<Cow<'_, str>> = None;
-    let mut accept_encoding: Option<Cow<'_, str>> = None;
-    let mut last_event_id = None;
-    let mut content_length = None;
-    let mut count = 0;
-    for line in lines {
-        count += 1;
-        if count > MAX_HEADERS {
-            return Err(error(431, "too_many_headers"));
-        }
-        // Rejects obs-fold continuation lines and bare LF framing.
-        let Some((name, value)) = line.split_once(':') else {
-            return Err(error(400, "malformed_header"));
-        };
-        if !is_token(name) || !valid_value(value) {
-            return Err(error(400, "malformed_header"));
-        }
-        let value = value.trim_matches([' ', '\t']);
-        if name.eq_ignore_ascii_case("host") {
-            if host.replace(value).is_some() {
-                return Err(error(400, "duplicate_host"));
-            }
-        } else if name.eq_ignore_ascii_case("origin") {
-            // Repeated Origin fields can never identify a single caller.
-            origin = Some(if origin.is_some() { "" } else { value });
-        } else if name.eq_ignore_ascii_case("x-forwarded-proto") {
-            secure_cookie |= value.eq_ignore_ascii_case("https");
-        } else if name.eq_ignore_ascii_case("if-modified-since") {
-            // Repeated dates are invalid. Keep an unparseable sentinel for all repeats.
-            if_modified_since = Some(if if_modified_since.is_some() { "" } else { value });
-        } else if name.eq_ignore_ascii_case("if-none-match") {
-            if if_none_match.replace(value).is_some() {
-                return Err(error(400, "duplicate_if_none_match"));
-            }
-        } else if name.eq_ignore_ascii_case("authorization") {
-            if authorization.replace(value).is_some() {
-                return Err(error(400, "duplicate_authorization"));
-            }
-        } else if name.eq_ignore_ascii_case("cookie") {
-            if cookie.replace(value).is_some() {
-                return Err(error(400, "duplicate_cookie"));
-            }
-        } else if name.eq_ignore_ascii_case("accept") {
-            match &mut accept {
-                None => accept = Some(Cow::Borrowed(value)),
-                Some(existing) => {
-                    let mut combined = String::with_capacity(existing.len() + 2 + value.len());
-                    combined.push_str(existing);
-                    combined.push_str(", ");
-                    combined.push_str(value);
-                    *existing = Cow::Owned(combined);
-                }
-            }
-        } else if name.eq_ignore_ascii_case("accept-encoding") {
-            match &mut accept_encoding {
-                None => accept_encoding = Some(Cow::Borrowed(value)),
-                Some(existing) => {
-                    let mut combined = String::with_capacity(existing.len() + 2 + value.len());
-                    combined.push_str(existing);
-                    combined.push_str(", ");
-                    combined.push_str(value);
-                    *existing = Cow::Owned(combined);
-                }
-            }
-        } else if name.eq_ignore_ascii_case("last-event-id") {
-            if last_event_id.replace(value).is_some() {
-                return Err(error(400, "duplicate_last_event_id"));
-            }
-        } else if name.eq_ignore_ascii_case("content-length") {
-            let n: u64 = value
-                .parse()
-                .ok()
-                .filter(|_| value.bytes().all(|b| b.is_ascii_digit()))
-                .ok_or_else(|| error(400, "malformed_header"))?;
-            if content_length.replace(n).is_some() {
-                return Err(error(400, "duplicate_content_length"));
-            }
-        } else if name.eq_ignore_ascii_case("transfer-encoding") {
-            return Err(error(400, "transfer_encoding_not_allowed"));
-        }
-    }
-    match host {
-        Some(h) if loopback_host(h) => {}
-        None if version == "HTTP/1.0" => {}
-        _ => return Err(error(400, "invalid_host")),
-    }
-    let body_start = end + HEAD_END.len();
-    let body = &raw[body_start..];
-    let (path, query) = match target.split_once('?') {
-        Some((p, q)) => (p, Some(q)),
-        None => (target, None),
-    };
-    Ok(Head {
-        tls_group: "unknown",
-        secure_cookie,
-        host,
-        origin,
-        method,
-        path,
-        query,
-        if_none_match,
-        if_modified_since,
-        authorization,
-        cookie,
-        accept,
-        accept_encoding,
-        last_event_id,
-        content_length,
-        body_start,
-        body,
-    })
-}
-
-/// Parses a complete request (used by `sse::authorize_stream_request`).
-pub(crate) fn parse(raw: &[u8]) -> Result<Head<'_>, Response> {
-    let head = parse_head(raw)?;
-    if matches!(head.method, "POST" | "PUT" | "PATCH") {
-        if let Some(n) = head.content_length {
-            if n > if head.path == LICENSE_IMPORT_PATH {
-                MAX_LICENSE_BYTES
-            } else {
-                MAX_BODY_BYTES
-            } as u64
-            {
-                return Err(error(413, "payload_too_large"));
-            }
-            if head.body.len() as u64 != n {
-                return Err(error(400, "malformed_request"));
-            }
-        } else if !head.body.is_empty() {
-            return Err(error(400, "missing_content_length"));
-        }
-    } else if head.content_length.is_some_and(|n| n > 0) || !head.body.is_empty() {
-        return Err(error(413, "request_body_not_allowed"));
-    }
-    Ok(head)
-}
-
-/// Authenticate a request head against the configured [`BearerToken`].
-///
-/// When `Authorization` is present, only Bearer auth is checked (never falling back to
-/// cookies). When `Authorization` is absent and `cookie_auth_enabled` is true (i.e.
-/// `web_host.web_ui_index_path` is configured), accepts the environment-specific session cookie.
-fn authorized(head: &Head<'_>, token: &BearerToken, cookie_auth_enabled: bool) -> bool {
-    if head.authorization.is_some() {
-        return token.authorizes(head.authorization);
-    }
-    cookie_auth_enabled && token.authorizes_cookie(head.cookie)
-}
-
-const LOCAL_LLM_BEARER_HEADER: &str = "X-Orbis-Local-LLM-Bearer";
-
-fn file_session(token: &BearerToken) -> String {
-    let mut digest = Sha256::new();
-    digest.update(b"orbis.file-policy.browser.v1\0");
-    digest.update(token.raw_token().as_bytes());
-    hex::encode(digest.finalize())
-}
-
-fn local_llm_browser_bearer(token: &BearerToken) -> String {
-    // Domain-separated, with the daemon secret last. The derived credential
-    // is valid only for these mutations and only with the existing web session.
-    let mut digest = Sha256::new();
-    digest.update(b"orbis.local-llm.browser.v1\0");
-    digest.update(token.raw_token().as_bytes());
-    hex::encode(digest.finalize())
-}
-
-/// Validates route existence, Bearer/cookie authentication, allowed HTTP method, and
-/// route-specific body size cap from the parsed headers BEFORE reading any POST
-/// body bytes from the socket.
-fn preflight_head<'a>(
-    head: &Head<'a>,
-    token: Option<&BearerToken>,
-    harness_attached: bool,
-    web_host_uploads: bool,
-    web_host_cookie_auth: bool,
-    web_host_spa_fallback: bool,
-) -> Result<Resource<'a>, Response> {
-    let res = match worktree_routes::request_resource(head) {
-        Some(Resource::ImportHandoff) if head.method != "POST" => Resource::Thread("import-handoff"),
-        Some(res) => res,
-        None if web_host_spa_fallback && is_spa_fallback_path(head.path) => {
-            Resource::WebUiSpaFallback
-        }
-        None => return Err(error(404, "not_found")),
-    };
-    // Configuration and control routes require the private local API bearer even when
-    // this listener also accepts browser cookies.
-    if matches!(
-        res,
-        Resource::WorktreePrune
-            | Resource::Experiments(_)
-            | Resource::ModelDrift(crate::model_drift::routes::DriftRoute::Config)
-            | Resource::CustomHarnesses
-            | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
-            | Resource::ReviewProcess(_)
-            | Resource::WakeStatus
-            | Resource::WakePoll
-            | Resource::WakeDelivery
-            | Resource::McpConfigs
-            | Resource::McpServers
-            | Resource::McpServer(_)
-    ) && !token.is_some_and(|token| token.authorizes(head.authorization))
-    {
-        return Err(error(401, "unauthorized"));
-    }
-    // Authentication precedes method and body handling so an unauthenticated
-    // client cannot force body buffering or probe protected routes.
-    if matches!(
-        res,
-        Resource::FilePolicy | Resource::FileCheck | Resource::FileSession
-    ) {
-        if !token.is_some_and(|t| {
-            t.authorizes(head.authorization)
-                || (web_host_cookie_auth
-                    && t.authorizes_cookie(head.cookie)
-                    && (res == Resource::FileSession
-                        || BearerToken::new(&file_session(t))
-                            .is_ok_and(|b| b.authorizes(head.authorization))))
-        }) {
-            return Err(error(401, "unauthorized"));
-        }
-    } else if let Resource::LocalLlm(action) = res {
-        let valid = token.is_some_and(|token| {
-            if action == crate::local_llm::Action::Status {
-                return authorized(head, token, web_host_cookie_auth);
-            }
-            token.authorizes(head.authorization)
-                || (web_host_cookie_auth
-                    && head.authorization.is_some()
-                    && token.authorizes_cookie(head.cookie)
-                    && BearerToken::new(&local_llm_browser_bearer(token))
-                        .is_ok_and(|scoped| scoped.authorizes(head.authorization)))
-        });
-        if !valid {
-            return Err(error(401, "unauthorized"));
-        }
-    } else if !matches!(
-        res,
-        Resource::Health
-            | Resource::WebUiIndex
-            | Resource::WebUiSpaFallback
-            | Resource::WebUiAsset(_)
-            | Resource::ApkDownload
-            | Resource::ApkDownloadNamed(_)
-            | Resource::ApkManifest
-            | Resource::Healthz
-    )
-        && (matches!(
-            res,
-            Resource::T3Threads | Resource::T3Read(_) | Resource::T3Send(_) | Resource::IntegrationStatus
-                | Resource::TokenEconomics
-                | Resource::TelemetryResources
-                | Resource::DelegationBalance
-                | Resource::DelegationBalancePolicy
-                | Resource::TailscaleStatus
-                | Resource::StandaloneCutover
-                | Resource::CoachLessons
-                | Resource::CoachLessonsPropose
-                | Resource::CoachTick
-                | Resource::CoachLessonsVerify
-                | Resource::DispatchLedger
-                | Resource::LicenseImport
-                | Resource::Toggles
-                | Resource::HooksToggle
-                | Resource::CodexApiSettings
-                | Resource::ProviderPacingMode
-                | Resource::CustomHarnesses
-                | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
-                | Resource::ReviewProcess(_)
-                | Resource::ModelRegistry | Resource::RegistryItem | Resource::RegistryProbe
-                | Resource::CustomProviders
-                | Resource::CustomProvider(_)
-                | Resource::ProviderIngest
-                | Resource::CutoverReadiness
-                | Resource::SafeConsoleCheck
-                | Resource::ProviderAuth
-                | Resource::ColabStart
-                | Resource::ColabStop
-                | Resource::ColabClearLock
-                | Resource::ColabSettings
-                | Resource::RegressionSummary
-                | Resource::Backlog | Resource::BacklogSummary | Resource::BacklogClose | Resource::FeatureRequests
-                | Resource::FeatureRequest(_)
-                | Resource::Projects
-                | Resource::Project(_) | Resource::ProjectRules(_)
-                | Resource::ProjectDesignDoc(_)
-                | Resource::MemoryFiles
-                | Resource::MemoryFile(_)
-                | Resource::WorkspaceTree
-                | Resource::WorkspaceFile
-                | Resource::WorkspaceGit
-                | Resource::Live
-                | Resource::FleetPeers
-                | Resource::ProvidersTest
-                | Resource::ProvidersScript
-                | Resource::RagContents
-                | Resource::RagProbe
-                | Resource::RagQuery
-                | Resource::RagSyncConfig
-                | Resource::RagThreadsSearch
-                | Resource::RagEngine
-                | Resource::RagCollections
-                | Resource::RagRebuild
-                | Resource::RagSync
-                | Resource::RagPolicy
-                | Resource::Cores
-                | Resource::Grants
-                | Resource::LoopsCatalog
-                | Resource::LoopsToggle
-                | Resource::AutoPolicy
-                | Resource::AutoClassify
-                | Resource::AdHocThreads
-                | Resource::AdHocThread(_)
-                | Resource::CustomScripts
-                | Resource::CustomScriptsConfig
-                | Resource::CustomScript(_)
-                | Resource::CustomScriptRun(_)
-                | Resource::ProviderCapabilities
-                | Resource::ProviderEval
-                | Resource::ProviderOutcome
-                | Resource::LegacyThreadDetail
-                | Resource::ThreadInterrupt(_)
-                | Resource::ExportConfigsMd
-                | Resource::ExportInfo
-                | Resource::ImportService
-                | Resource::DiagnosticsExport
-                | Resource::Schedules
-                | Resource::Schedule(_)
-                | Resource::ScheduleRun(_)
-                | Resource::ScheduleArtifact(..)
-                | Resource::HookTimers
-                | Resource::HookTimer(_)
-                | Resource::HookTimerRun(_)
-                | Resource::ModelDrift(_)
-                | Resource::HookTimerLogs(_)
-                | Resource::UpdaterStatus
-                | Resource::UpdaterCheck
-                | Resource::UpdaterRemove
-                | Resource::UpdaterRestore
-                | Resource::SecretsRequest
-                | Resource::SecretsPending
-                | Resource::SecretsSubmit(_)
-                | Resource::SecretsCancel(_)
-                | Resource::SecretsConsume(_)
-                | Resource::Devices
-                | Resource::DeviceScreenshot(_)
-                | Resource::DeviceAction(_)
-                | Resource::PreviewStatus
-                | Resource::PreviewOpen
-                | Resource::PreviewScreenshot
-                | Resource::PreviewHtmlValidate
-                | Resource::WakeInbox
-                | Resource::PrWatches
-                | Resource::PrWatchCreate
-                | Resource::PrUnwatch(_)
-                | Resource::PrCiLogs(_)
-                | Resource::PrCiRerun(_)
-        ) && token.is_none()
-            || token.is_some_and(|token| !authorized(head, token, web_host_cookie_auth)))
-    {
-        return Err(error(401, "unauthorized"));
-    }
-    // Scoped browser bearers also rely on the session cookie. Only the
-    // primary API bearer can authorize a mutation independently of Origin.
-    if web_host_cookie_auth
-        && matches!(head.method, "POST" | "PATCH" | "PUT" | "DELETE")
-        && token.is_some_and(|t| !t.authorizes(head.authorization) && t.authorizes_cookie(head.cookie))
-    {
-        auth::check_origin(head)?;
-    }
-    if !method_allowed(res, head.method) {
-        return Err(error_with_allow(
-            405,
-            "method_not_allowed",
-            Some(allowed_methods(res)),
-        ));
-    }
-    if res == Resource::HarnessPrompt {
-        if !harness_attached {
-            return Err(error(503, "harness_disabled"));
-        }
-        if token.is_none() {
-            return Err(error(503, "harness_requires_auth"));
-        }
-    }
-    if method_carries_body(head.method) {
-        let max_body = max_body_bytes_for(res, web_host_uploads) as u64;
-        if let Some(n) = head.content_length {
-            if n > max_body {
-                return Err(error(413, "payload_too_large"));
-            }
-            if head.body.len() as u64 > n {
-                return Err(error(400, "malformed_request"));
-            }
-        } else if !head.body.is_empty() {
-            return Err(error(400, "missing_content_length"));
-        }
-    } else if head.content_length.is_some_and(|n| n > 0) || !head.body.is_empty() {
-        // GET, HEAD, and other bodyless methods carry no body; bytes after the head
-        // are a body or a pipelined request.
-        return Err(error(413, "request_body_not_allowed"));
-    }
-    Ok(res)
-}
-
-/// Validate a harness prompt after its bounded body has been read. The socket path
-/// performs the service and token gates before reading the body as well.
-fn harness_preflight<'h>(
-    head: &Head<'_>,
-    harness: Option<&'h Arc<HarnessService>>,
-    sessions: Option<&SessionService>,
-    token: Option<&BearerToken>,
-    cookie_auth_enabled: bool,
-) -> Result<(&'h Arc<HarnessService>, PreparedPrompt), Response> {
-    if let Some(token) = token
-        && !authorized(head, token, cookie_auth_enabled)
-    {
-        return Err(error(401, "unauthorized"));
-    }
-    if head.method != "POST" {
-        return Err(error_with_allow(
-            405,
-            "method_not_allowed",
-            Some(allowed_methods(Resource::HarnessPrompt)),
-        ));
-    }
-    let Some(service) = harness else {
-        return Err(error(503, "harness_disabled"));
-    };
-    // This endpoint can spend local compute and call an inference server, so it always
-    // requires bearer authentication even when an embedded listener has no global token.
-    if token.is_none() {
-        return Err(error(503, "harness_requires_auth"));
-    }
-    let prepared = service.prepare_with_sessions(head.body, sessions)?;
-    Ok((service, prepared))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CreateThreadBody {
-    #[serde(default)]
-    id: Option<String>,
-    title: String,
-    provider: String,
-    model: String,
-    #[serde(default)]
-    project_id: Option<String>,
-    /// First user prompt, recorded atomically with the new thread so a send
-    /// that fails afterwards cannot leave an empty thread behind.
-    #[serde(default)]
-    initial_message: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CreateMessageBody {
-    #[serde(default)]
-    id: Option<String>,
-    role: String,
-    content: String,
-    #[serde(default)]
-    finish_reason: Option<String>,
-    #[serde(default)]
-    partial: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ClearThreadBody {
-    expected_last_message_id: String,
-    handoff_summary: String,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct CreateDelegateBody {
-    #[serde(default)]
-    id: Option<String>,
-    parent_thread_id: String,
-    provider: String,
-    #[serde(default)]
-    model: Option<String>,
-    prompt: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    batch_group_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    batch_size: Option<usize>,
-    #[serde(default)]
-    worktree: Option<String>,
-    /// `"worktree"` runs the delegate in a fresh git worktree; `"none"` (or absent) keeps
-    /// the caller-supplied `worktree` behavior.
-    #[serde(default)]
-    isolation: Option<String>,
-    /// Base ref for an isolated worktree (default: the repository HEAD).
-    #[serde(default)]
-    base_branch: Option<String>,
-    /// Repository to branch the isolated worktree from (default: the configured repo).
-    #[serde(default)]
-    repo_path: Option<String>,
-    /// Omitted requests use the supervised default, subject to the stored parent ceiling.
-    #[serde(default)]
-    permission_mode: crate::runner::PermissionMode,
-    #[serde(default)]
-    target_node: Option<String>,
-    #[serde(default)]
-    required_capabilities: Vec<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WatchPrBody {
-    url: String,
-    #[serde(default)]
-    thread_id: Option<String>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-struct CiRerunBody {
-    #[serde(default)]
-    run_id: Option<u64>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CancelDelegateBody {
-    #[serde(default)]
-    reason: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CreateWorktreeBody {
-    id: String,
-    branch: String,
-    #[serde(default)]
-    base_ref: Option<String>,
-    #[serde(default)]
-    repo_path: Option<String>,
-}
-
-fn parse_json_body<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Result<T, Response> {
-    parse_json_body_with_limit(body, MAX_BODY_BYTES)
-}
-
-pub(crate) fn parse_json_body_with_limit<T: for<'de> Deserialize<'de>>(
-    body: &[u8],
-    max_bytes: usize,
-) -> Result<T, Response> {
-    if body.is_empty() {
-        return Err(error(400, "empty_body"));
-    }
-    if body.len() > max_bytes {
-        return Err(error(413, "payload_too_large"));
-    }
-    let limits = Limits {
-        max_bytes,
-        ..Limits::default()
-    };
-    let value = parse_strict(body, limits).map_err(|_| error(400, "invalid_json"))?;
-    serde_json::from_value(value).map_err(|_| error(400, "invalid_request"))
-}
-
-fn map_worktree_error(err: WorktreeError) -> Response {
-    match err {
-        WorktreeError::IgnoredUntrackedFiles { count } => json_response(
-            409,
-            &json!({"schema_version":SCHEMA_VERSION,"error":{"code":"ignored_untracked_files","count":count}}),
-        ),
-        WorktreeError::IgnoredInventoryIncomplete => error(409, "ignored_inventory_incomplete"),
-        WorktreeError::InvalidInput(_) => error(400, "invalid_request"),
-        WorktreeError::ForbiddenPath(_) => error(403, "forbidden_path"),
-        WorktreeError::NotFound(_) => error(404, "not_found"),
-        WorktreeError::AlreadyExists(_) | WorktreeError::Conflict(_) => error(409, "conflict"),
-        WorktreeError::TimedOut(_) => error(504, "git_timeout"),
-        WorktreeError::LimitExceeded(_) => error(502, "git_output_limit"),
-        WorktreeError::GitFailed { .. } => error(502, "git_error"),
-        WorktreeError::Io(_) => crate::http_guards::internal_error_response(),
-    }
-}
-
-fn query_byte_options(
-    query: Option<&str>,
-    max_bytes: usize,
-    allow_cursor: bool,
-) -> Result<(Option<usize>, Option<crate::runner::LogCursor>), &'static str> {
-    let query = query.unwrap_or_default();
-    if query.is_empty() {
-        return Ok((None, None));
-    }
-    let mut cap = None;
-    let mut cursor = None;
-    for pair in query.split('&') {
-        let Some((name, value)) = pair.split_once('=') else {
-            return Err("invalid_query");
-        };
-        if allow_cursor && name == "cursor" {
-            let parsed = crate::runner::LogCursor::parse(value)?;
-            if cursor.replace(parsed).is_some() {
-                return Err("duplicate_query_parameter");
-            }
-            continue;
-        }
-        if name != "max_bytes" {
-            return Err("unknown_query_parameter");
-        }
-        let parsed = value
-            .parse::<usize>()
-            .ok()
-            .filter(|&v| v > 0 && v <= max_bytes && value.bytes().all(|b| b.is_ascii_digit()))
-            .ok_or("invalid_max_bytes")?;
-        if cap.replace(parsed).is_some() {
-            return Err("duplicate_query_parameter");
-        }
-    }
-    Ok((cap, cursor))
-}
-
-const DEFAULT_DELEGATES_LIMIT: usize = 200;
-const MAX_DELEGATES_LIMIT: usize = 500;
-
-fn delegate_list_limit(query: Option<&str>) -> Result<usize, &'static str> {
-    let query = query.unwrap_or_default();
-    if query.is_empty() {
-        return Ok(DEFAULT_DELEGATES_LIMIT);
-    }
-    let mut limit = None;
-    for pair in query.split('&') {
-        let Some((name, value)) = pair.split_once('=') else {
-            return Err("invalid_query");
-        };
-        if name != "limit" {
-            return Err("unknown_query_parameter");
-        }
-        let parsed = value
-            .parse::<usize>()
-            .ok()
-            .filter(|&v| {
-                v > 0 && v <= MAX_DELEGATES_LIMIT && value.bytes().all(|b| b.is_ascii_digit())
-            })
-            .ok_or("invalid_limit")?;
-        if limit.replace(parsed).is_some() {
-            return Err("duplicate_query_parameter");
-        }
-    }
-    Ok(limit.unwrap_or(DEFAULT_DELEGATES_LIMIT))
-}
-
-fn worktree_remove_force(query: Option<&str>) -> Result<bool, &'static str> {
-    let query = query.unwrap_or_default();
-    if query.is_empty() {
-        return Ok(false);
-    }
-    let mut force = None;
-    for pair in query.split('&') {
-        let Some((name, value)) = pair.split_once('=') else {
-            return Err("invalid_query");
-        };
-        if name != "force" {
-            return Err("unknown_query_parameter");
-        }
-        let parsed = match value {
-            "true" => true,
-            "false" => false,
-            _ => return Err("invalid_force_parameter"),
-        };
-        if force.replace(parsed).is_some() {
-            return Err("duplicate_query_parameter");
-        }
-    }
-    Ok(force.unwrap_or(false))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct VerifyBody {
-    worktree_id: String,
-    head_sha: String,
-    max_bytes: Option<usize>,
-    timeout_ms: Option<u64>,
-}
-
-struct VerifyJob {
-    worktree_id: String,
-    head_sha: String,
-    max_bytes: usize,
-    timeout: Duration,
-}
-
-fn verify_job(
-    head: &Head<'_>,
-    sessions: Option<&SessionService>,
-    worktrees: Option<&WorktreeService>,
-) -> Result<VerifyJob, Response> {
-    use crate::worktrees::{VERIFY_MAX_BYTES, VERIFY_TIMEOUT_MS};
-    if !sessions.is_some_and(|svc| svc.verify_endpoint_enabled) {
-        return Err(error(501, "verify_disabled"));
-    }
-    if head.method != "POST" {
-        return Err(error_with_allow(
-            405,
-            "method_not_allowed",
-            Some(allowed_methods(Resource::Verify)),
-        ));
-    }
-    if worktrees.is_none() {
-        return Err(error(503, "worktrees_unavailable"));
-    }
-    if head.query.is_some_and(|query| !query.is_empty()) {
-        return Err(error(400, "unknown_query_parameter"));
-    }
-    let input: VerifyBody = parse_json_body_with_limit(head.body, MAX_WORKTREE_BODY_BYTES)?;
-    let max_bytes = input.max_bytes.unwrap_or(VERIFY_MAX_BYTES);
-    let timeout_ms = input.timeout_ms.unwrap_or(VERIFY_TIMEOUT_MS);
-    if !(1..=VERIFY_MAX_BYTES).contains(&max_bytes)
-        || !(1..=VERIFY_TIMEOUT_MS).contains(&timeout_ms)
-    {
-        return Err(error(400, "invalid_verify_limits"));
-    }
-    Ok(VerifyJob {
-        worktree_id: input.worktree_id,
-        head_sha: input.head_sha,
-        max_bytes,
-        timeout: Duration::from_millis(timeout_ms),
-    })
-}
-
-fn verify_response(job: VerifyJob, verifier: &dyn VerifyBackend) -> Response {
-    match verifier.verify(&job.worktree_id, &job.head_sha, job.max_bytes, job.timeout) {
-        Ok(receipt) => verify_receipt_response(receipt),
-        Err(err) => map_worktree_error(err),
-    }
-}
-
-fn verify_receipt_response(receipt: VerifyReceipt) -> Response {
-    json_response(
-        200,
-        &json!({"schema_version": SCHEMA_VERSION, "receipt": receipt}),
-    )
-}
-
-fn respond_verification(
-    res: Resource<'_>,
-    head: &Head<'_>,
-    sessions: Option<&SessionService>,
-    worktrees: Option<&WorktreeService>,
-    token: Option<&BearerToken>,
-) -> Response {
-    if token.is_none() {
-        return error(503, "endpoint_auth_required");
-    }
-    match res {
-        Resource::DelegateLogs(id) => {
-            use crate::runner::DelegateLogTail;
-            let Some(svc) = sessions.filter(|svc| svc.delegate_logs_enabled) else {
-                return error(501, "delegate_logs_disabled");
-            };
-            if !matches!(head.method, "GET" | "HEAD") {
-                return error_with_allow(405, "method_not_allowed", Some(allowed_methods(res)));
-            }
-            let (max_bytes, cursor) =
-                match query_byte_options(head.query, DelegateLogTail::MAX_BYTES, true) {
-                    Ok((cap, cursor)) => (cap.unwrap_or(DelegateLogTail::MAX_BYTES), cursor),
-                    Err(code) => return error(400, code),
-                };
-            match svc.delegate_log_page(id, cursor, max_bytes) {
-                Ok(page) => json_response(
-                    200,
-                    &json!({
-                        "schema_version": SCHEMA_VERSION, "delegate_id": id, "logs": page.logs,
-                        "next_cursor": page.next_cursor, "gap": page.gap, "gap_reason": page.gap_reason,
-                    }),
-                ),
-                Err(err) => map_service_error(err),
-            }
-        }
-        Resource::Verify => match verify_job(head, sessions, worktrees) {
-            Ok(job) => match worktrees.expect("verified worktree service").verify(
-                &job.worktree_id,
-                &job.head_sha,
-                job.max_bytes,
-                job.timeout,
-            ) {
-                Ok(receipt) => verify_receipt_response(receipt),
-                Err(err) => map_worktree_error(err),
-            },
-            Err(response) => response,
-        },
-        _ => unreachable!("verification responder received an unrelated route"),
-    }
-}
-
-fn respond_review(
-    res: Resource<'_>,
-    head: &Head<'_>,
-    worktrees: Option<&WorktreeService>,
-    token: Option<&BearerToken>,
-    now: DateTime<Utc>,
-) -> Response {
-    use crate::reviews::{MAX_REVIEW_BODY_BYTES, ReviewRequest};
-
-    if token.is_none() {
-        return error(503, "review_auth_required");
-    }
-    let Some((svc, receipts)) =
-        worktrees.and_then(|svc| svc.reviews.as_deref().map(|receipts| (svc, receipts)))
-    else {
-        return error(501, "reviews_disabled");
-    };
-    let (status, result) = match (res, head.method) {
-        (Resource::Reviews, "POST") => {
-            if head.query.is_some_and(|q| !q.is_empty()) {
-                return error(400, "unknown_query_parameter");
-            }
-            let input: ReviewRequest =
-                match parse_json_body_with_limit(head.body, MAX_REVIEW_BODY_BYTES) {
-                    Ok(input) => input,
-                    Err(response) => return response,
-                };
-            (
-                201,
-                receipts
-                    .create(svc, input, now.timestamp_millis())
-                    .map(Some),
-            )
-        }
-        (Resource::Review(id), "GET") => {
-            if head.query.is_some_and(|q| !q.is_empty()) {
-                return error(400, "unknown_query_parameter");
-            }
-            if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return error(400, "invalid_id");
-            }
-            (200, receipts.get(id))
-        }
-        _ => return error_with_allow(405, "method_not_allowed", Some(allowed_methods(res))),
-    };
-    match result {
-        Ok(Some(receipt)) => json_response(
-            status,
-            &json!({
-                "schema_version": SCHEMA_VERSION,
-                "review": receipt,
-            }),
-        ),
-        Ok(None) => error(404, "not_found"),
-        Err(err) => map_worktree_error(err),
-    }
-}
 
 #[path = "worktree_routes.rs"]
 mod worktree_routes;
 use worktree_routes::respond_worktree;
 
-fn respond_dispatch_evaluate(
-    head: &Head<'_>,
-    snap: &Snapshot,
-    now: DateTime<Utc>,
-    host_memory: Option<MemorySnapshot>,
-) -> Response {
-    if head.method != "POST" {
-        return error_with_allow(
-            405,
-            "method_not_allowed",
-            Some(allowed_methods(Resource::DispatchEvaluate)),
-        );
-    }
-    let input: DispatchEvalRequest =
-        match parse_json_body_with_limit(head.body, MAX_DISPATCH_EVAL_BODY_BYTES) {
-            Ok(v) => v,
-            Err(r) => return r,
-        };
-    let decision = evaluate_at(&input, snap.status, snap.providers, host_memory, now);
-    let body = json!({
-        "schema_version": SCHEMA_VERSION,
-        "allowed": decision.allowed,
-        "provider": decision.provider,
-        "model": decision.model,
-        "effort": decision.effort,
-        "effective_risk": decision.effective_risk,
-        "escalated_risk": decision.escalated_risk,
-        "reason": decision.reason,
-        "considered_providers": decision.considered_providers,
-        "fallback": decision.fallback,
-    });
-    json_response(200, &body)
-}
-
-fn is_schedule_resource(res: Resource<'_>) -> bool {
-    matches!(
-        res,
-        Resource::Schedules
-            | Resource::Schedule(_)
-            | Resource::ScheduleRun(_)
-            | Resource::ScheduleArtifact(..)
-    )
-}
-
-fn is_hook_timer_resource(res: Resource<'_>) -> bool {
-    matches!(
-        res,
-        Resource::HookTimers
-            | Resource::HookTimer(_)
-            | Resource::HookTimerRun(_)
-            | Resource::HookTimerLogs(_)
-    )
-}
-
-fn map_hook_timer_error(err: HookTimerError) -> Response {
-    match err {
-        HookTimerError::InvalidInput(_) => error(400, "invalid_hook_timer"),
-        HookTimerError::NotFound(_) => error(404, "not_found"),
-        HookTimerError::CapacityExceeded => error(409, "hook_timer_limit_reached"),
-        HookTimerError::Backlogged => error(429, "hook_timer_run_backlog_full"),
-        HookTimerError::Io(_) => crate::http_guards::internal_error_response(),
-    }
-}
-
-fn hook_timer_logs_query(query: Option<&str>) -> Result<(bool, Option<usize>), &'static str> {
-    let Some(query) = query.filter(|q| !q.is_empty()) else {
-        return Ok((false, None));
-    };
-    let mut errors_only = None;
-    let mut limit = None;
-    for pair in query.split('&') {
-        let Some((key, value)) = pair.split_once('=') else {
-            return Err("invalid_query_parameter");
-        };
-        match key {
-            "errors_only" => {
-                let parsed = match value {
-                    "1" | "true" => true,
-                    "0" | "false" => false,
-                    _ => return Err("invalid_errors_only"),
-                };
-                if errors_only.replace(parsed).is_some() {
-                    return Err("duplicate_query_parameter");
-                }
-            }
-            "limit" => {
-                let parsed = value.parse::<usize>().map_err(|_| "invalid_limit")?;
-                if !(1..=MAX_HOOK_TIMER_RUN_LOGS).contains(&parsed)
-                    || limit.replace(parsed).is_some()
-                {
-                    return Err("invalid_limit");
-                }
-            }
-            _ => return Err("unknown_query_parameter"),
-        }
-    }
-    Ok((errors_only.unwrap_or(false), limit))
-}
-
-fn require_empty_hook_run_body(body: &[u8]) -> Result<(), Response> {
-    if body.is_empty() {
-        return Ok(());
-    }
-    match parse_json_body_with_limit::<Value>(body, MAX_HOOK_TIMER_RUN_BODY_BYTES)? {
-        Value::Object(fields) if fields.is_empty() => Ok(()),
-        _ => Err(error(400, "invalid_request")),
-    }
-}
-
-fn respond_hook_timers(
-    res: Resource<'_>,
-    head: &Head<'_>,
-    access: Option<&HookTimerAccess>,
-    now: DateTime<Utc>,
-) -> Response {
-    let service = match access {
-        None | Some(HookTimerAccess::Disabled) => return error(503, "endpoint_unavailable"),
-        Some(HookTimerAccess::StoreUnavailable) => {
-            return error(503, "hook_timers_store_unavailable");
-        }
-        Some(HookTimerAccess::Ready(service)) => service,
-    };
-    let now_ms = now.timestamp_millis();
-    match (res, head.method) {
-        (Resource::HookTimers, "GET" | "HEAD") => match service.store().list() {
-            Ok(timers) => {
-                let with_status = |st| timers.iter().filter(|t| t.status == st).count();
-                let failing = timers
-                    .iter()
-                    .filter(|t| t.last_status.is_some_and(crate::hook_timers::HookRunStatus::is_error))
-                    .count();
-                json_response(
-                    200,
-                    &json!({
-                        "schema_version": SCHEMA_VERSION,
-                        "hook_timers": timers,
-                        "counts": {
-                            "total": timers.len(),
-                            "active": with_status(HookTimerStatus::Active),
-                            "paused": with_status(HookTimerStatus::Paused),
-                            "completed": with_status(HookTimerStatus::Completed),
-                            "failing": failing,
-                        }
-                    }),
-                )
-            }
-            Err(err) => map_hook_timer_error(err),
-        },
-        (Resource::HookTimers, "POST") => {
-            let input: CreateHookTimerRequest =
-                match parse_json_body_with_limit(head.body, MAX_HOOK_TIMER_WRITE_BODY_BYTES) {
-                    Ok(v) => v,
-                    Err(r) => return r,
-                };
-            match service.store().create(input, now_ms) {
-                Ok(timer) => schedule_response(201, "hook_timer", &timer),
-                Err(err) => map_hook_timer_error(err),
-            }
-        }
-        (Resource::HookTimer(id), "GET" | "HEAD") => match service.store().get(id) {
-            Ok(Some(timer)) => schedule_response(200, "hook_timer", &timer),
-            Ok(None) => error(404, "not_found"),
-            Err(err) => map_hook_timer_error(err),
-        },
-        (Resource::HookTimer(id), "PATCH") => {
-            let patch: UpdateHookTimerRequest =
-                match parse_json_body_with_limit(head.body, MAX_HOOK_TIMER_WRITE_BODY_BYTES) {
-                    Ok(v) => v,
-                    Err(r) => return r,
-                };
-            match service.store().update(id, patch, now_ms) {
-                Ok(timer) => schedule_response(200, "hook_timer", &timer),
-                Err(err) => map_hook_timer_error(err),
-            }
-        }
-        (Resource::HookTimer(id), "DELETE") => match service.store().delete(id) {
-            Ok(removed) => json_response(
-                200,
-                &json!({"schema_version": SCHEMA_VERSION, "deleted": true, "id": removed.id}),
-            ),
-            Err(err) => map_hook_timer_error(err),
-        },
-        (Resource::HookTimerRun(id), "POST") => {
-            if let Err(r) = require_empty_hook_run_body(head.body) {
-                return r;
-            }
-            match service.request_run(id, now_ms) {
-                Ok(timer) => json_response(
-                    202,
-                    &json!({
-                        "schema_version": SCHEMA_VERSION,
-                        "hook_timer": timer,
-                        "queued": true,
-                    }),
-                ),
-                Err(err) => map_hook_timer_error(err),
-            }
-        }
-        (Resource::HookTimerLogs(id), "GET" | "HEAD") => {
-            let (errors_only, limit) = match hook_timer_logs_query(head.query) {
-                Ok(parsed) => parsed,
-                Err(code) => return error(400, code),
-            };
-            match service.store().logs(id, errors_only, limit) {
-                Ok(logs) => json_response(
-                    200,
-                    &json!({
-                        "schema_version": SCHEMA_VERSION,
-                        "id": id,
-                        "errors_only": errors_only,
-                        "count": logs.len(),
-                        "logs": logs,
-                    }),
-                ),
-                Err(err) => map_hook_timer_error(err),
-            }
-        }
-        _ => error_with_allow(405, "method_not_allowed", Some(allowed_methods(res))),
-    }
-}
-
-/// Fixed error codes only: store paths and validation text never reach the client.
-fn map_schedule_error(err: ScheduleError) -> Response {
-    match err {
-        ScheduleError::InvalidInput(_) => error(400, "invalid_schedule"),
-        ScheduleError::NotFound(_) => error(404, "not_found"),
-        ScheduleError::CapacityExceeded => error(409, "schedule_limit_reached"),
-        ScheduleError::Backlogged => error(429, "schedule_run_backlog_full"),
-        ScheduleError::Io(_) => crate::http_guards::internal_error_response(),
-    }
-}
-
-fn schedule_response<T: Serialize>(status: u16, key: &str, value: &T) -> Response {
-    let mut body = Map::new();
-    body.insert("schema_version".into(), json!(SCHEMA_VERSION));
-    match serde_json::to_value(value) {
-        Ok(value) => body.insert(key.into(), value),
-        Err(_) => return error(500, "internal_error"),
-    };
-    json_response(status, &Value::Object(body))
-}
-
-/// `POST /v1/schedules/{id}/run` takes no input: an empty body or exactly `{}`.
-fn require_empty_run_body(body: &[u8]) -> Result<(), Response> {
-    if body.is_empty() {
-        return Ok(());
-    }
-    match parse_json_body_with_limit::<Value>(body, MAX_SCHEDULE_RUN_BODY_BYTES)? {
-        Value::Object(fields) if fields.is_empty() => Ok(()),
-        _ => Err(error(400, "invalid_request")),
-    }
-}
-
-fn respond_wake(
-    res: Resource<'_>,
-    head: &Head<'_>,
-    router: Option<&Arc<crate::wake_router::WakeRouter>>,
-) -> Response {
-    if head.query.is_some() {
-        return error(400, "wake_query_not_allowed");
-    }
-    let Some(router) = router else {
-        return error(503, "wake_router_unavailable");
-    };
-    if res == Resource::WakeStatus {
-        return json_response(200, &router.status());
-    }
-    if res == Resource::WakeDelivery {
-        let feedback = match serde_json::from_slice(head.body) {
-            Ok(feedback) => feedback,
-            Err(_) => return error(400, "invalid_wake_delivery_feedback"),
-        };
-        return match router.delivery_feedback(feedback, std::time::Instant::now()) {
-            Ok(()) => json_response(200, &json!({"accepted": true})),
-            Err(code) => error(400, code),
-        };
-    }
-    match router.start() {
-        Ok(true) => json_response(202, &json!({"accepted": true})),
-        Ok(false) => error(409, "wake_poll_running"),
-        Err(_) => error(503, "wake_worker_unavailable"),
-    }
-}
+mod dispatch_evaluate;
+use dispatch_evaluate::respond_dispatch_evaluate;
+mod panels;
 
 /// Stored-schedule CRUD and run-now. Preflight has already enforced the bearer
 /// token, the method allow-list, and the per-route body cap. A run is recorded
@@ -3875,6 +1603,7 @@ fn map_service_error(err: ServiceError) -> Response {
         ServiceError::NotFound(_) => error(404, "not_found"),
         ServiceError::Conflict(_) => error(409, "conflict"),
         ServiceError::RunnerUnconfigured => error(501, "runner_unconfigured"),
+        ServiceError::ManagedProviderDenied => error(403, crate::managed::DENIED),
         ServiceError::RuntimeModeCeiling => error(403, "runtime_mode_ceiling_exceeded"),
         ServiceError::Runner(crate::runner::RunnerError::AtCapacity { .. }) => {
             error(503, "runner_at_capacity")
@@ -3935,1444 +1664,8 @@ enum DelegatePlacement {
     },
 }
 
-fn delegate_requirements(required: &[String], provider: &str) -> Result<Vec<String>, Response> {
-    let mut requirements = required.to_vec();
-    let capability = format!("provider:{provider}");
-    if !requirements.contains(&capability) {
-        requirements.push(capability);
-    }
-    if !crate::workload_balancer::valid_capabilities(&requirements) {
-        return Err(error(400, "invalid_delegate_placement"));
-    }
-    Ok(requirements)
-}
-
 include!("delegate_placement.rs");
 mod delegate_guards;
-
-#[allow(clippy::too_many_arguments)]
-fn respond_session(
-    live: Option<&crate::live_routes::LiveServices>,
-    res: Resource<'_>,
-    head: &Head<'_>,
-    sessions: Option<&SessionService>,
-    snap: &Snapshot<'_>,
-    toggles: Option<&ToggleStore>,
-    auto_policy: Option<&AutoPolicyStore>,
-    now: DateTime<Utc>,
-) -> Response {
-    let Some(svc) = sessions else {
-        return error(503, "sessions_unavailable");
-    };
-    match (res, head.method) {
-        (Resource::ContextPolicy, "GET" | "HEAD" | "PUT") => {
-            let result = if head.method == "PUT" {
-                let policy: ContextPolicy = match parse_json_body(head.body) {
-                    Ok(policy) => policy,
-                    Err(response) => return response,
-                };
-                svc.set_context_policy(policy)
-            } else {
-                svc.context_policy()
-            };
-            match result {
-                Ok(policy) => json_response(
-                    200,
-                    &json!({"schema_version": SCHEMA_VERSION, "context_policy": policy,
-                        "presets": crate::context_policy::window_presets(),
-                        "min_tokens": crate::context_policy::MIN_THRESHOLD_TOKENS,
-                        "max_tokens": crate::context_policy::MAX_THRESHOLD_TOKENS,
-                        "max_profiles": crate::context_policy::MAX_THRESHOLD_OVERRIDES}),
-                ),
-                Err(err) => map_service_error(err),
-            }
-        }
-        (Resource::ThreadHandoff(id), "POST") => {
-            if validate_id(id).is_err() {
-                return error(400, "invalid_id");
-            }
-            let request = if head.body.is_empty() {
-                crate::portable_handoff::Export::default()
-            } else {
-                match parse_json_body(head.body) {
-                    Ok(request) => request,
-                    Err(response) => return response,
-                }
-            };
-            match svc.get_thread(id).and_then(|thread| {
-                request.build(&thread, &svc.context_policy()?).map_err(Into::into)
-            }) {
-                Ok(bytes) => json_bytes_response(200, bytes),
-                Err(err) => map_service_error(err),
-            }
-        }
-        (Resource::ImportHandoff, "POST") => {
-            let packet: crate::portable_handoff::Packet = match parse_json_body(head.body) {
-                Ok(packet) => packet,
-                Err(response) => return response,
-            };
-            let (title, messages) = match packet.hydrate(now) {
-                Ok(data) => data,
-                Err(err) => return map_service_error(err.into()),
-            };
-            let store = svc.thread_store();
-            let Ok(store) = store.lock() else {
-                return crate::http_guards::internal_error_response();
-            };
-            match store.import_handoff(title, messages, now) {
-                Ok(thread) => json_response(201, &json!({"schema_version": SCHEMA_VERSION, "thread": thread})),
-                Err(err) => map_service_error(err.into()),
-            }
-        }
-        (Resource::ThreadClear(id), "POST") => {
-            if validate_id(id).is_err() {
-                return error(400, "invalid_id");
-            }
-            let input: ClearThreadBody = match parse_json_body(head.body) {
-                Ok(input) => input,
-                Err(response) => return response,
-            };
-            match svc.clear_with_handoff(
-                id,
-                &input.expected_last_message_id,
-                &input.handoff_summary,
-                now,
-            ) {
-                Ok(thread) => {
-                    if let Some(policy) = auto_policy {
-                        policy.release_session_denials(id);
-                    }
-                    json_response(
-                        200,
-                        &json!({"schema_version": SCHEMA_VERSION, "thread": thread}),
-                    )
-                }
-                Err(err) => map_service_error(err),
-            }
-        }
-        (Resource::Threads, "GET" | "HEAD") => {
-            let ThreadsListQuery { project, limit, archived } = match threads_list_query(head.query) {
-                Ok(parsed) => parsed,
-                Err(code) => return error(400, code),
-            };
-            let listed = match project.as_deref() {
-                Some(project_id) => svc.list_threads_by_project(project_id, None),
-                None => svc.list_threads(),
-            }.map(|mut threads| {
-                if let Some(archived) = archived {
-                    threads.retain(|thread| thread.archived == archived);
-                    threads.sort_by_key(|thread| !thread.pinned);
-                }
-                if let Some(max) = limit {
-                    threads.truncate(max);
-                }
-                threads
-            });
-            match listed {
-                Ok(threads) => tagged_json(
-                    head,
-                    serde_json::to_vec(&json!({"schema_version": SCHEMA_VERSION, "threads": threads}))
-                        .expect("serializable thread list"),
-                    "private, no-cache",
-                ),
-                Err(e) => map_service_error(e),
-            }
-        }
-        (Resource::Threads, "POST") => {
-            let input: CreateThreadBody = match parse_json_body(head.body) {
-                Ok(v) => v,
-                Err(r) => return r,
-            };
-            // `sched-` IDs belong to daemon-owned scheduled work threads.
-            if input
-                .id
-                .as_deref()
-                .is_some_and(crate::threads::is_reserved_scheduled_id)
-            {
-                return error(400, "reserved_thread_id");
-            }
-            match svc.create_thread_with_initial_message(
-                NewThread {
-                    id: input.id,
-                    title: input.title,
-                    provider: input.provider,
-                    model: input.model,
-                    project_id: input.project_id,
-                },
-                input.initial_message.as_deref(),
-                now,
-            ) {
-                Ok(thread) => json_response(
-                    201,
-                    &json!({"schema_version": SCHEMA_VERSION, "thread": thread}),
-                ),
-                Err(e) => map_service_error(e),
-            }
-        }
-        (Resource::LegacyThreadDetail, "GET" | "HEAD") => {
-            let id = match legacy_thread_id_query(head.query) {
-                Ok(id) => id,
-                Err(code) => return error(400, code),
-            };
-            if validate_id(&id).is_err() {
-                return error(400, "invalid_id");
-            }
-            match svc.get_thread(&id) {
-                Ok(thread) => {
-                    let subagents: Vec<_> = svc
-                        .list_delegates(40)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter(|d| d.parent_thread_id == id)
-                        .collect();
-                    json_response(
-                        200,
-                        &json!({
-                            "schema_version": SCHEMA_VERSION,
-                            "ok": true,
-                            "thread": thread,
-                            "subagents": subagents,
-                        }),
-                    )
-                }
-                Err(e) => map_service_error(e),
-            }
-        }
-        (Resource::Thread(id), "GET" | "HEAD") => {
-            if validate_id(id).is_err() {
-                return error(400, "invalid_id");
-            }
-            let paging = match thread_page_query(head.query) {
-                Ok(paging) => paging,
-                Err(code) => return error(400, code),
-            };
-            match svc.get_thread(id) {
-                Ok(thread) => match paging {
-                    Some((max_bytes, cursor)) => match thread_page(thread, max_bytes, cursor.as_deref()) {
-                        Ok(page) => json_etag_response(
-                            &json!({
-                                "schema_version": SCHEMA_VERSION,
-                                "thread": page["thread"],
-                                "older_cursor": page["older_cursor"],
-                                "has_more": page["has_more"],
-                            }),
-                            head,
-                        ),
-                        Err(response) => response,
-                    },
-                    None => json_etag_response(
-                        &json!({"schema_version": SCHEMA_VERSION, "thread": thread}),
-                        head,
-                    ),
-                },
-                Err(e) => map_service_error(e),
-            }
-        }
-        (Resource::Thread(id), "PATCH") | (Resource::ThreadArchive(id), "POST") => {
-            let patch: ThreadPatch = if head.method == "POST" {
-                ThreadPatch {
-                    archived: Some(true),
-                    ..ThreadPatch::default()
-                }
-            } else {
-                match parse_json_body_with_limit(head.body, MAX_THREAD_PATCH_BODY_BYTES) {
-                    Ok(patch) => patch,
-                    Err(response) => return response,
-                }
-            };
-            if patch.archived == Some(true) && crate::threads::ThreadStore::ensure_removable(id).is_err() {
-                return error(409, "main_console_protected");
-            }
-            let archiving = patch.archived == Some(true);
-            match svc.patch_thread(id, patch) {
-                Ok(thread) => {
-                    if archiving && let Some(policy) = auto_policy {
-                        policy.release_session_denials(id);
-                    }
-                    json_response(
-                        200,
-                        &json!({
-                            "schema_version": SCHEMA_VERSION,
-                            "thread": {
-                                "id": thread.id,
-                                "title": thread.title,
-                                "pinned": thread.pinned,
-                                "starred": thread.starred,
-                                "archived": thread.archived,
-                            },
-                        }),
-                    )
-                }
-                Err(err) => map_service_error(err),
-            }
-        }
-        (Resource::Thread(id), "DELETE") => {
-            if crate::threads::ThreadStore::ensure_removable(id).is_err() {
-                return error(409, "main_console_protected");
-            }
-            match svc.delete_thread(id) {
-                Ok(()) => {
-                    if let Some(policy) = auto_policy {
-                        policy.release_session_denials(id);
-                    }
-                    json_response(200, &json!({"schema_version": SCHEMA_VERSION, "ok": true}))
-                }
-                Err(err) => map_service_error(err),
-            }
-        }
-        (Resource::ThreadMessages(id), "POST") => {
-            if validate_id(id).is_err() {
-                return error(400, "invalid_id");
-            }
-            let input: CreateMessageBody = match parse_json_body(head.body) {
-                Ok(v) => v,
-                Err(r) => return r,
-            };
-            match svc.append_message(
-                id,
-                NewMessage {
-                    id: input.id,
-                    role: input.role,
-                    content: input.content,
-                    finish_reason: input.finish_reason,
-                    partial: input.partial,
-                },
-                now,
-            ) {
-                Ok((message, thread)) => json_response(
-                    201,
-                    &json!({
-                        "schema_version": SCHEMA_VERSION,
-                        "message": message,
-                        "thread": thread,
-                    }),
-                ),
-                Err(e) => map_service_error(e),
-            }
-        }
-        (Resource::Delegates, "GET" | "HEAD") => {
-            let limit = match delegate_list_limit(head.query) {
-                Ok(limit) => limit,
-                Err(code) => return error(400, code),
-            };
-            match svc.list_delegates(limit) {
-                Ok(delegates) => tagged_json(
-                    head,
-                    serde_json::to_vec(&sanitize(&json!({"schema_version": SCHEMA_VERSION, "delegates": delegates})))
-                        .expect("serializable delegate list"),
-                    "private, no-cache",
-                ),
-                Err(e) => map_service_error(e),
-            }
-        }
-        (Resource::Delegates, "POST") => {
-            match place_delegate(head.body, svc, snap, toggles, auto_policy, BalanceContext { live, ..Default::default() }, now) {
-                Ok(DelegatePlacement::Local(response)) | Err(response) => response,
-                Ok(DelegatePlacement::Remote { .. }) => error(503, "balance_unavailable"),
-            }
-        }
-        (Resource::WakeInbox, "GET" | "HEAD") => {
-            let query = match wake_inbox_query(head.query) {
-                Ok(query) => query,
-                Err(code) => return error(400, code),
-            };
-            let page = svc
-                .wake_inbox()
-                .poll(query.thread_id.as_deref(), query.since, query.limit);
-            json_response(
-                200,
-                &sanitize(&json!({"schema_version": SCHEMA_VERSION, "inbox": page})),
-            )
-        }
-        (
-            Resource::PrWatches
-            | Resource::PrWatchCreate
-            | Resource::PrUnwatch(_)
-            | Resource::PrCiLogs(_)
-            | Resource::PrCiRerun(_),
-            _,
-        ) => respond_pr_watch(res, head, svc, now),
-        (Resource::Delegate(id), "GET" | "HEAD") => {
-            if validate_id(id).is_err() {
-                return error(400, "invalid_id");
-            }
-            match svc.get_delegate(id) {
-                Ok(delegate) => json_response(
-                    200,
-                    &json!({"schema_version": SCHEMA_VERSION, "delegate": delegate}),
-                ),
-                Err(e) => map_service_error(e),
-            }
-        }
-        (Resource::DelegateCancel(id), "POST") => {
-            if validate_id(id).is_err() {
-                return error(400, "invalid_id");
-            }
-            let reason = if head.body.is_empty() {
-                None
-            } else {
-                match parse_json_body::<CancelDelegateBody>(head.body) {
-                    Ok(v) => v.reason,
-                    Err(r) => return r,
-                }
-            };
-            match svc.cancel_delegate(id, reason, now) {
-                Ok(delegate) => json_response(
-                    200,
-                    &json!({"schema_version": SCHEMA_VERSION, "delegate": delegate}),
-                ),
-                Err(e) => map_service_error(e),
-            }
-        }
-        _ => error_with_allow(405, "method_not_allowed", Some(allowed_methods(res))),
-    }
-}
-
-struct WakeInboxQuery {
-    thread_id: Option<String>,
-    since: u64,
-    limit: usize,
-}
-
-/// `?thread_id=&since=&limit=` for `GET /v1/wake/inbox` (all optional, no repeats).
-fn wake_inbox_query(query: Option<&str>) -> Result<WakeInboxQuery, &'static str> {
-    let mut out = WakeInboxQuery {
-        thread_id: None,
-        since: 0,
-        limit: crate::wake_inbox::DEFAULT_POLL_LIMIT,
-    };
-    let mut seen = [false; 3];
-    for pair in query.unwrap_or_default().split('&').filter(|p| !p.is_empty()) {
-        let (key, raw) = pair.split_once('=').ok_or("invalid_query")?;
-        let value = decode_query_component(raw)?;
-        let slot = match key {
-            "thread_id" => 0,
-            "since" => 1,
-            "limit" => 2,
-            _ => return Err("unknown_query_parameter"),
-        };
-        if std::mem::replace(&mut seen[slot], true) {
-            return Err("duplicate_query_parameter");
-        }
-        match slot {
-            0 => {
-                validate_id(&value).map_err(|_| "invalid_thread_id")?;
-                out.thread_id = Some(value);
-            }
-            1 => out.since = value.parse().map_err(|_| "invalid_since")?,
-            _ => {
-                let limit: usize = value.parse().map_err(|_| "invalid_limit")?;
-                if !(1..=crate::wake_inbox::MAX_POLL_LIMIT).contains(&limit) {
-                    return Err("invalid_limit");
-                }
-                out.limit = limit;
-            }
-        }
-    }
-    Ok(out)
-}
-
-struct CiLogsQuery {
-    run_id: Option<u64>,
-    max_bytes: Option<usize>,
-}
-
-/// `?run_id=&max_bytes=` for `GET /v1/prs/{id}/ci-logs`.
-fn ci_logs_query(query: Option<&str>) -> Result<CiLogsQuery, &'static str> {
-    let mut out = CiLogsQuery {
-        run_id: None,
-        max_bytes: None,
-    };
-    for pair in query.unwrap_or_default().split('&').filter(|p| !p.is_empty()) {
-        let (key, raw) = pair.split_once('=').ok_or("invalid_query")?;
-        let value = decode_query_component(raw)?;
-        match key {
-            "run_id" => {
-                let run: u64 = value.parse().map_err(|_| "invalid_run_id")?;
-                if run == 0 || out.run_id.replace(run).is_some() {
-                    return Err("invalid_run_id");
-                }
-            }
-            "max_bytes" => {
-                let bytes: usize = value.parse().map_err(|_| "invalid_max_bytes")?;
-                if bytes == 0 || out.max_bytes.replace(bytes).is_some() {
-                    return Err("invalid_max_bytes");
-                }
-            }
-            _ => return Err("unknown_query_parameter"),
-        }
-    }
-    Ok(out)
-}
-
-fn pr_watch_error(err: crate::pr_watch::PrWatchError) -> Response {
-    error(err.status, err.code)
-}
-
-/// `/v1/prs` routes. Every route answers 503 `pr_watch_unavailable` when the watcher is off.
-fn respond_pr_watch(
-    res: Resource<'_>,
-    head: &Head<'_>,
-    svc: &SessionService,
-    now: DateTime<Utc>,
-) -> Response {
-    let Some(watcher) = svc.pr_watcher() else {
-        return error(503, "pr_watch_unavailable");
-    };
-    let result = match (res, head.method) {
-        (Resource::PrWatches, "GET" | "HEAD") => {
-            if head.query.is_some_and(|q| !q.is_empty()) {
-                return error(400, "unknown_query_parameter");
-            }
-            Ok((200, watcher.list()))
-        }
-        (Resource::PrWatchCreate, "POST") => {
-            let input: WatchPrBody =
-                match parse_json_body_with_limit(head.body, MAX_PR_WATCH_BODY_BYTES) {
-                    Ok(v) => v,
-                    Err(r) => return r,
-                };
-            watcher
-                .watch(&input.url, input.thread_id.as_deref(), now)
-                .map(|body| (if body["created"] == true { 201 } else { 200 }, body))
-        }
-        (Resource::PrUnwatch(id), "DELETE") => {
-            if validate_id(id).is_err() {
-                return error(400, "invalid_id");
-            }
-            watcher.unwatch(id).map(|body| (200, body))
-        }
-        (Resource::PrCiLogs(id), "GET" | "HEAD") => {
-            if validate_id(id).is_err() {
-                return error(400, "invalid_id");
-            }
-            let query = match ci_logs_query(head.query) {
-                Ok(query) => query,
-                Err(code) => return error(400, code),
-            };
-            watcher
-                .ci_logs(id, query.run_id, query.max_bytes)
-                .map(|body| (200, body))
-        }
-        (Resource::PrCiRerun(id), "POST") => {
-            if validate_id(id).is_err() {
-                return error(400, "invalid_id");
-            }
-            let input = if head.body.is_empty() {
-                CiRerunBody::default()
-            } else {
-                match parse_json_body_with_limit::<CiRerunBody>(head.body, MAX_PR_WATCH_BODY_BYTES)
-                {
-                    Ok(v) => v,
-                    Err(r) => return r,
-                }
-            };
-            watcher.ci_rerun(id, input.run_id).map(|body| (202, body))
-        }
-        _ => return error_with_allow(405, "method_not_allowed", Some(allowed_methods(res))),
-    };
-    match result {
-        Ok((status, mut body)) => {
-            if let Some(map) = body.as_object_mut() {
-                map.insert("schema_version".into(), json!(SCHEMA_VERSION));
-            }
-            json_response(status, &body)
-        }
-        Err(err) => pr_watch_error(err),
-    }
-}
-
-pub(crate) fn decode_query_component(raw: &str) -> Result<String, &'static str> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("invalid_query");
-            }
-            let hi = (bytes[i + 1] as char)
-                .to_digit(16)
-                .ok_or("invalid_query")?;
-            let lo = (bytes[i + 2] as char)
-                .to_digit(16)
-                .ok_or("invalid_query")?;
-            out.push(((hi << 4) | lo) as u8);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|_| "invalid_query")
-}
-
-fn feature_request_list_query(
-    query: Option<&str>,
-) -> Result<(Option<String>, Option<FeatureRequestStatus>, bool), &'static str> {
-    let query = query.unwrap_or_default();
-    if query.is_empty() {
-        return Ok((None, None, false));
-    }
-    let mut project_id = None;
-    let mut status = None;
-    let mut ready: Option<bool> = None;
-    for pair in query.split('&') {
-        if pair.is_empty() {
-            return Err("invalid_query");
-        }
-        let Some((name, raw_value)) = pair.split_once('=') else {
-            return Err("invalid_query");
-        };
-        match name {
-            "project_id" => {
-                let decoded = decode_query_component(raw_value)?;
-                let validated = validate_project_id(&decoded).map_err(|_| "invalid_project_id")?;
-                if project_id.replace(validated).is_some() {
-                    return Err("duplicate_query_parameter");
-                }
-            }
-            "status" => {
-                let parsed = FeatureRequestStatus::parse(raw_value).ok_or("invalid_status")?;
-                if status.replace(parsed).is_some() {
-                    return Err("duplicate_query_parameter");
-                }
-            }
-            "ready" => {
-                let parsed = match raw_value {
-                    "true" | "1" => true,
-                    "false" | "0" => false,
-                    _ => return Err("invalid_ready"),
-                };
-                if ready.replace(parsed).is_some() {
-                    return Err("duplicate_query_parameter");
-                }
-            }
-            _ => return Err("unknown_query_parameter"),
-        }
-    }
-    Ok((project_id, status, ready.unwrap_or(false)))
-}
-
-fn map_feature_request_error(err: FeatureRequestError) -> Response {
-    match err {
-        FeatureRequestError::InvalidInput(_) => error(400, "invalid_request"),
-        FeatureRequestError::NotFound(_) => error(404, "not_found"),
-        FeatureRequestError::AlreadyExists(_) => error(409, "conflict"),
-        FeatureRequestError::CapacityExceeded => error(409, "capacity_exceeded"),
-        FeatureRequestError::StoreUnavailable(_) => error(503, "feature_requests_unavailable"),
-    }
-}
-
-fn respond_feature_requests(
-    res: Resource<'_>,
-    head: &Head<'_>,
-    store: Option<&FeatureRequestStore>,
-    dispatcher: Option<&FeatureRequestDispatcher>,
-    now: DateTime<Utc>,
-) -> Response {
-    let Some(store) = store else {
-        return error(503, "feature_requests_unavailable");
-    };
-    match (res, head.method) {
-        (Resource::FeatureRequests, "GET" | "HEAD") => {
-            let (project_id, status, ready_only) = match feature_request_list_query(head.query) {
-                Ok(parsed) => parsed,
-                Err(code) => return error(400, code),
-            };
-            let result = if ready_only {
-                store.list_ready(project_id.as_deref(), status)
-            } else {
-                store.list(project_id.as_deref(), status)
-            };
-            let dispatcher_status = dispatcher
-                .map(FeatureRequestDispatcher::status)
-                .unwrap_or_default();
-            match result {
-                Ok(list) => json_response(
-                    200,
-                    &json!({
-                        "schema_version": SCHEMA_VERSION,
-                        "items": list.items,
-                        "counts": list.counts,
-                        "dispatcher": dispatcher_status,
-                    }),
-                ),
-                Err(err) => map_feature_request_error(err),
-            }
-        }
-        (Resource::FeatureRequests, "POST") => {
-            if head.query.is_some_and(|q| !q.is_empty()) {
-                return error(400, "unknown_query_parameter");
-            }
-            let input: CreateFeatureRequest =
-                match parse_json_body_with_limit(head.body, MAX_FEATURE_REQUEST_BODY_BYTES) {
-                    Ok(v) => v,
-                    Err(r) => return r,
-                };
-            match store.create(input, now.timestamp_millis()) {
-                Ok(item) => json_response(
-                    201,
-                    &json!({"schema_version": SCHEMA_VERSION, "item": item}),
-                ),
-                Err(err) => map_feature_request_error(err),
-            }
-        }
-        (Resource::FeatureRequest(id), "PATCH") => {
-            if head.query.is_some_and(|q| !q.is_empty()) {
-                return error(400, "unknown_query_parameter");
-            }
-            if validate_feature_request_id(id).is_err() {
-                return error(400, "invalid_id");
-            }
-            let patch: FeatureRequestPatch =
-                match parse_json_body_with_limit(head.body, MAX_FEATURE_REQUEST_BODY_BYTES) {
-                    Ok(v) => v,
-                    Err(r) => return r,
-                };
-            match store.update(id, patch, now.timestamp_millis()) {
-                Ok(item) => json_response(
-                    200,
-                    &json!({"schema_version": SCHEMA_VERSION, "item": item}),
-                ),
-                Err(err) => map_feature_request_error(err),
-            }
-        }
-        (Resource::FeatureRequest(id), "DELETE") => {
-            if head.query.is_some_and(|q| !q.is_empty()) {
-                return error(400, "unknown_query_parameter");
-            }
-            if validate_feature_request_id(id).is_err() {
-                return error(400, "invalid_id");
-            }
-            match store.delete(id) {
-                Ok(item) => json_response(
-                    200,
-                    &json!({"schema_version": SCHEMA_VERSION, "deleted": true, "item": item}),
-                ),
-                Err(err) => map_feature_request_error(err),
-            }
-        }
-        _ => error_with_allow(405, "method_not_allowed", Some(allowed_methods(res))),
-    }
-}
-pub fn route(raw: &[u8], snap: &Snapshot) -> Response {
-    route_with_auth(raw, snap, None)
-}
-
-/// Route one complete request head. With `token`, every route except `/v1/health`
-/// answers 401 unless the request carries `Authorization: Bearer <token>`. The 401
-/// body is fixed and never echoes the presented header. Token economics also
-/// answers 401 without a configured token. Reads only the wall clock.
-pub fn route_with_auth(raw: &[u8], snap: &Snapshot, token: Option<&BearerToken>) -> Response {
-    route_at(raw, snap, token, Utc::now())
-}
-
-/// [`route_with_auth`] at a given time. Pure: no sockets, files, clocks or environment.
-pub fn route_at(
-    raw: &[u8],
-    snap: &Snapshot,
-    token: Option<&BearerToken>,
-    now: DateTime<Utc>,
-) -> Response {
-    route_with_sessions(raw, snap, None, token, now)
-}
-
-/// Route one complete request with an explicit [`RuntimeEnvironment`] reported by
-/// `/v1/health` and `/v1/status`.
-pub fn route_with_environment(
-    raw: &[u8],
-    snap: &Snapshot,
-    token: Option<&BearerToken>,
-    environment: RuntimeEnvironment,
-    now: DateTime<Utc>,
-) -> Response {
-    route_full(
-        raw,
-        snap,
-        RouteServices {
-            environment,
-            ..RouteServices::default()
-        },
-        token,
-        &T3QuotaConfig::default(),
-        now,
-    )
-}
-
-#[derive(Default, Clone, Copy)]
-struct RouteServices<'a> {
-    environment: RuntimeEnvironment,
-    sessions: Option<&'a SessionService>,
-    worktrees: Option<&'a WorktreeService>,
-    harness: Option<&'a Arc<HarnessService>>,
-    colab: Option<&'a Arc<dyn ColabController>>,
-    toggles: Option<&'a ToggleStore>,
-    dispatch_ledger: Option<&'a DispatchLedgerStore>,
-    modular_choices: Option<&'a ModularChoicesStore>,
-    rag_policy: Option<&'a RagPolicyStore>,
-    auto_policy: Option<&'a AutoPolicyStore>,
-    ad_hoc: Option<&'a AdHocStore>,
-    custom_scripts: Option<&'a CustomScriptsStore>,
-    web_host: Option<&'a WebHostConfig>,
-    feature_requests: Option<&'a FeatureRequestStore>,
-    feature_request_dispatcher: Option<&'a FeatureRequestDispatcher>,
-    design_docs: Option<&'a DesignDocStore>,
-    coach_lessons_path: Option<&'a std::path::Path>,
-    clarify_backend: Option<&'a Arc<dyn crate::clarify::ClarifyBackend>>,
-    workspace_roots: Option<&'a crate::workspace_routes::WorkspaceRoots>,
-    live_services: Option<&'a crate::live_routes::LiveServices>,
-    tailscale_probe: Option<&'a dyn crate::tailscale::TailscaleProbe>,
-    standalone_cutover_paths: Option<&'a crate::standalone_cutover_route::StandaloneCutoverPaths>,
-    schedules: Option<&'a ScheduleAccess>,
-    wake_router: Option<&'a Arc<crate::wake_router::WakeRouter>>,
-    hook_timers: Option<&'a HookTimerAccess>,
-    custom_providers: Option<&'a CustomProviderStore>,
-    provider_eval: Option<&'a ProviderEvalStore>,
-    provider_ingest_transport: Option<&'a Arc<dyn ProviderIngestTransport>>,
-    provider_secret_lookup: Option<&'a Arc<dyn SecretLookup>>,
-    repo_updater: Option<&'a Arc<RepoUpdater>>,
-    secrets_prompt: Option<&'a SecretPromptStore>,
-    preview_sessions: Option<&'a PreviewSessionStore>,
-}
-
-/// Route one complete HTTP/1.1 request with optional [`SessionService`] backing the
-/// `/v1/threads*` and `/v1/delegates*` endpoints under the same bearer-auth middleware.
-pub fn route_with_sessions(
-    raw: &[u8],
-    snap: &Snapshot,
-    sessions: Option<&SessionService>,
-    token: Option<&BearerToken>,
-    now: DateTime<Utc>,
-) -> Response {
-    route_full(
-        raw,
-        snap,
-        RouteServices {
-            sessions,
-            ..RouteServices::default()
-        },
-        token,
-        &T3QuotaConfig::default(),
-        now,
-    )
-}
-
-/// [`route_at`] with explicit [`T3QuotaConfig`] overrides for `GET /v1/t3/quota`.
-pub fn route_at_with_t3_config(
-    raw: &[u8],
-    snap: &Snapshot,
-    token: Option<&BearerToken>,
-    t3_quota: &T3QuotaConfig,
-    now: DateTime<Utc>,
-) -> Response {
-    route_full(raw, snap, RouteServices::default(), token, t3_quota, now)
-}
-
-/// Route one complete HTTP/1.1 request with optional [`SessionService`] and opt-in
-/// [`WorktreeService`] backing `/v1/worktrees*` under the same bearer-auth middleware.
-pub fn route_with_services(
-    raw: &[u8],
-    snap: &Snapshot,
-    sessions: Option<&SessionService>,
-    worktrees: Option<&WorktreeService>,
-    token: Option<&BearerToken>,
-    now: DateTime<Utc>,
-) -> Response {
-    route_full(
-        raw,
-        snap,
-        RouteServices {
-            sessions,
-            worktrees,
-            ..RouteServices::default()
-        },
-        token,
-        &T3QuotaConfig::default(),
-        now,
-    )
-}
-
-/// Route one complete HTTP/1.1 request with a [`WebHostConfig`] backing `/`, `/healthz`,
-/// `POST /api/prompt`, and `GET /api/thread-output`.
-pub fn route_with_web_host(
-    raw: &[u8],
-    snap: &Snapshot,
-    web_host: &WebHostConfig,
-    token: Option<&BearerToken>,
-    now: DateTime<Utc>,
-) -> Response {
-    route_full(
-        raw,
-        snap,
-        RouteServices {
-            web_host: Some(web_host),
-            ..RouteServices::default()
-        },
-        token,
-        &T3QuotaConfig::default(),
-        now,
-    )
-}
-
-/// Route one complete HTTP/1.1 request with a [`WebHostConfig`] plus optional
-/// [`AutoPolicyStore`] and [`ProviderEvalStore`] backing policy- and capability-aware
-/// `"auto"` routing on `POST /api/prompt`.
-pub fn route_with_web_host_and_auto_stores(
-    raw: &[u8],
-    snap: &Snapshot,
-    web_host: &WebHostConfig,
-    auto_policy: Option<&AutoPolicyStore>,
-    provider_eval: Option<&ProviderEvalStore>,
-    token: Option<&BearerToken>,
-    now: DateTime<Utc>,
-) -> Response {
-    route_full(
-        raw,
-        snap,
-        RouteServices {
-            web_host: Some(web_host),
-            auto_policy,
-            provider_eval,
-            ..RouteServices::default()
-        },
-        token,
-        &T3QuotaConfig::default(),
-        now,
-    )
-}
-
-/// Route a complete request with an optional native harness service. When attached,
-/// this synchronous helper may perform I/O to the configured loopback inference target.
-pub fn route_with_harness(
-    raw: &[u8],
-    snap: &Snapshot,
-    sessions: Option<&SessionService>,
-    harness: Option<&Arc<HarnessService>>,
-    token: Option<&BearerToken>,
-    now: DateTime<Utc>,
-) -> Response {
-    route_full(
-        raw,
-        snap,
-        RouteServices {
-            sessions,
-            harness,
-            ..RouteServices::default()
-        },
-        token,
-        &T3QuotaConfig::default(),
-        now,
-    )
-}
-
-/// Route one complete HTTP/1.1 request with a [`CustomScriptsStore`] backing `/v1/scripts*`.
-pub fn route_with_custom_scripts(
-    raw: &[u8],
-    snap: &Snapshot,
-    custom_scripts: Option<&CustomScriptsStore>,
-    token: Option<&BearerToken>,
-    now: DateTime<Utc>,
-) -> Response {
-    route_full(
-        raw,
-        snap,
-        RouteServices {
-            custom_scripts,
-            ..RouteServices::default()
-        },
-        token,
-        &T3QuotaConfig::default(),
-        now,
-    )
-}
-
-/// Route a complete request with an optional [`ColabController`] backing `/v1/colab/*`.
-pub fn route_with_colab(
-    raw: &[u8],
-    snap: &Snapshot,
-    colab: Option<&Arc<dyn ColabController>>,
-    token: Option<&BearerToken>,
-    now: DateTime<Utc>,
-) -> Response {
-    route_full(
-        raw,
-        snap,
-        RouteServices {
-            colab,
-            ..RouteServices::default()
-        },
-        token,
-        &T3QuotaConfig::default(),
-        now,
-    )
-}
-
-/// Route a complete request with an optional [`FeatureRequestStore`] backing
-/// `/v1/feature-requests*` under the same bearer-auth-first middleware.
-pub fn route_with_feature_requests(
-    raw: &[u8],
-    snap: &Snapshot,
-    feature_requests: Option<&FeatureRequestStore>,
-    token: Option<&BearerToken>,
-    now: DateTime<Utc>,
-) -> Response {
-    route_full(
-        raw,
-        snap,
-        RouteServices {
-            feature_requests,
-            ..RouteServices::default()
-        },
-        token,
-        &T3QuotaConfig::default(),
-        now,
-    )
-}
-
-/// Route a complete request with an optional [`HookTimerAccess`] backing `/v1/hook-timers*`.
-pub fn route_with_hook_timers(
-    raw: &[u8],
-    snap: &Snapshot,
-    hook_timers: Option<&HookTimerAccess>,
-    token: Option<&BearerToken>,
-    now: DateTime<Utc>,
-) -> Response {
-    route_full(
-        raw,
-        snap,
-        RouteServices {
-            hook_timers,
-            ..RouteServices::default()
-        },
-        token,
-        &T3QuotaConfig::default(),
-        now,
-    )
-}
-
-/// Route a complete request with an optional [`ToggleStore`] backing `/v1/toggles`.
-pub fn route_with_toggles(
-    raw: &[u8],
-    snap: &Snapshot,
-    toggles: Option<&ToggleStore>,
-    token: Option<&BearerToken>,
-    now: DateTime<Utc>,
-) -> Response {
-    route_full(
-        raw,
-        snap,
-        RouteServices {
-            toggles,
-            ..RouteServices::default()
-        },
-        token,
-        &T3QuotaConfig::default(),
-        now,
-    )
-}
-
-/// Route a complete request with an optional [`DispatchLedgerStore`] backing `/v1/dispatch/ledger`.
-pub fn route_with_dispatch_ledger(
-    raw: &[u8],
-    snap: &Snapshot,
-    dispatch_ledger: Option<&DispatchLedgerStore>,
-    token: Option<&BearerToken>,
-    now: DateTime<Utc>,
-) -> Response {
-    route_full(
-        raw,
-        snap,
-        RouteServices {
-            dispatch_ledger,
-            ..RouteServices::default()
-        },
-        token,
-        &T3QuotaConfig::default(),
-        now,
-    )
-}
-
-/// Route a complete request with an optional [`ProviderEvalStore`] backing
-/// `/v1/providers/capabilities`, `/v1/providers/eval`, and `/v1/providers/outcome`.
-pub fn route_with_provider_eval(
-    raw: &[u8],
-    snap: &Snapshot,
-    provider_eval: Option<&ProviderEvalStore>,
-    token: Option<&BearerToken>,
-    now: DateTime<Utc>,
-) -> Response {
-    route_full(
-        raw,
-        snap,
-        RouteServices {
-            provider_eval,
-            ..RouteServices::default()
-        },
-        token,
-        &T3QuotaConfig::default(),
-        now,
-    )
-}
-
-/// Route a complete request with an optional [`ModularChoicesStore`] backing
-/// `/v1/rag/engine`, `/v1/loops/catalog`, and `/v1/loops/toggle`.
-pub fn route_with_modular_choices(
-    raw: &[u8],
-    snap: &Snapshot,
-    modular_choices: Option<&ModularChoicesStore>,
-    token: Option<&BearerToken>,
-    now: DateTime<Utc>,
-) -> Response {
-    route_full(
-        raw,
-        snap,
-        RouteServices {
-            modular_choices,
-            ..RouteServices::default()
-        },
-        token,
-        &T3QuotaConfig::default(),
-        now,
-    )
-}
-
-/// Route a complete request with an optional [`AutoPolicyStore`] backing
-/// `/v1/auto/policy` and `/v1/auto/classify`.
-pub fn route_with_auto_policy(
-    raw: &[u8],
-    snap: &Snapshot,
-    auto_policy: Option<&AutoPolicyStore>,
-    token: Option<&BearerToken>,
-    now: DateTime<Utc>,
-) -> Response {
-    route_full(
-        raw,
-        snap,
-        RouteServices {
-            auto_policy,
-            ..RouteServices::default()
-        },
-        token,
-        &T3QuotaConfig::default(),
-        now,
-    )
-}
-
-/// Route a complete request with an optional [`DesignDocStore`] backing
-/// `/v1/projects/{id}/design-doc`.
-pub fn route_with_design_docs(
-    raw: &[u8],
-    snap: &Snapshot,
-    design_docs: Option<&DesignDocStore>,
-    token: Option<&BearerToken>,
-    now: DateTime<Utc>,
-) -> Response {
-    route_full(
-        raw,
-        snap,
-        RouteServices {
-            design_docs,
-            ..RouteServices::default()
-        },
-        token,
-        &T3QuotaConfig::default(),
-        now,
-    )
-}
-
-/// Route a complete request with an optional Coach lessons snapshot path backing
-/// `GET`/`HEAD /v1/coach/lessons`.
-pub fn route_with_coach_lessons(
-    raw: &[u8],
-    snap: &Snapshot,
-    coach_lessons_path: Option<&std::path::Path>,
-    token: Option<&BearerToken>,
-    now: DateTime<Utc>,
-) -> Response {
-    route_full(
-        raw,
-        snap,
-        RouteServices {
-            coach_lessons_path,
-            ..RouteServices::default()
-        },
-        token,
-        &T3QuotaConfig::default(),
-        now,
-    )
-}
-
-/// Route a complete request with an optional [`crate::clarify::ClarifyBackend`]
-/// backing `POST /v1/clarify` (and legacy alias `POST /api/clarify`).
-pub fn route_with_clarify_backend(
-    raw: &[u8],
-    snap: &Snapshot,
-    clarify_backend: Option<&Arc<dyn crate::clarify::ClarifyBackend>>,
-    token: Option<&BearerToken>,
-    now: DateTime<Utc>,
-) -> Response {
-    route_full(
-        raw,
-        snap,
-        RouteServices {
-            clarify_backend,
-            ..RouteServices::default()
-        },
-        token,
-        &T3QuotaConfig::default(),
-        now,
-    )
-}
-
-/// Route a complete request with optional [`crate::workspace_routes::WorkspaceRoots`]
-/// backing `/v1/workspace/{tree,file,git}` and `/api/workspace/{tree,file,git}`.
-pub fn route_with_workspace_roots(
-    raw: &[u8],
-    snap: &Snapshot,
-    workspace_roots: Option<&crate::workspace_routes::WorkspaceRoots>,
-    token: Option<&BearerToken>,
-    now: DateTime<Utc>,
-) -> Response {
-    route_full(
-        raw,
-        snap,
-        RouteServices {
-            workspace_roots,
-            ..RouteServices::default()
-        },
-        token,
-        &T3QuotaConfig::default(),
-        now,
-    )
-}
-
-#[cfg(test)]
-pub(crate) fn route_with_workspace_roots_and_web_host(
-    raw: &[u8],
-    snap: &Snapshot,
-    workspace_roots: Option<&crate::workspace_routes::WorkspaceRoots>,
-    web_host: Option<&WebHostConfig>,
-    token: Option<&BearerToken>,
-    now: DateTime<Utc>,
-) -> Response {
-    route_full(
-        raw,
-        snap,
-        RouteServices {
-            workspace_roots,
-            web_host,
-            ..RouteServices::default()
-        },
-        token,
-        &T3QuotaConfig::default(),
-        now,
-    )
-}
-
-/// Route a complete request with an explicit [`crate::tailscale::TailscaleProbe`]
-/// backing `GET`/`HEAD /v1/tailscale/status` and `/api/tailscale/status`.
-pub fn route_with_tailscale_probe(
-    raw: &[u8],
-    snap: &Snapshot,
-    tailscale_probe: Option<&dyn crate::tailscale::TailscaleProbe>,
-    token: Option<&BearerToken>,
-    now: DateTime<Utc>,
-) -> Response {
-    route_full(
-        raw,
-        snap,
-        RouteServices {
-            tailscale_probe,
-            ..RouteServices::default()
-        },
-        token,
-        &T3QuotaConfig::default(),
-        now,
-    )
-}
-
-#[cfg(test)]
-pub(crate) fn route_with_toggles_and_live(
-    raw: &[u8],
-    snap: &Snapshot,
-    toggles: Option<&ToggleStore>,
-    live_services: Option<&crate::live_routes::LiveServices>,
-    token: Option<&BearerToken>,
-    now: DateTime<Utc>,
-) -> Response {
-    route_full(
-        raw,
-        snap,
-        RouteServices {
-            toggles,
-            live_services,
-            ..RouteServices::default()
-        },
-        token,
-        &T3QuotaConfig::default(),
-        now,
-    )
-}
-
-/// Route a complete request with explicit [`crate::standalone_cutover_route::StandaloneCutoverPaths`]
-/// backing `GET`/`HEAD /v1/standalone/cutover` and `/api/standalone/cutover`.
-pub fn route_with_standalone_cutover_paths(
-    raw: &[u8],
-    snap: &Snapshot,
-    standalone_cutover_paths: Option<&crate::standalone_cutover_route::StandaloneCutoverPaths>,
-    token: Option<&BearerToken>,
-    now: DateTime<Utc>,
-) -> Response {
-    route_full(
-        raw,
-        snap,
-        RouteServices {
-            standalone_cutover_paths,
-            ..RouteServices::default()
-        },
-        token,
-        &T3QuotaConfig::default(),
-        now,
-    )
-}
-
-/// Route a complete request with optional [`crate::live_routes::LiveServices`]
-/// backing `/v1/live`, `/v1/providers/test`, `/v1/rag/contents`, `/v1/rag/probe`
-/// and their `/api/*` aliases.
-pub fn route_with_live_services(
-    raw: &[u8],
-    snap: &Snapshot,
-    live_services: Option<&crate::live_routes::LiveServices>,
-    token: Option<&BearerToken>,
-    now: DateTime<Utc>,
-) -> Response {
-    route_full(
-        raw,
-        snap,
-        RouteServices {
-            live_services,
-            ..RouteServices::default()
-        },
-        token,
-        &T3QuotaConfig::default(),
-        now,
-    )
-}
-
-/// Route a complete request with an optional [`CustomProviderStore`] and optional
-/// injectable [`ProviderIngestTransport`] / [`SecretLookup`] backing
-/// `/v1/providers/custom`, `/v1/providers/custom/:id`, and `/v1/providers/ingest`.
-pub fn route_with_custom_providers(
-    raw: &[u8],
-    snap: &Snapshot,
-    custom_providers: Option<&CustomProviderStore>,
-    provider_ingest_transport: Option<&Arc<dyn ProviderIngestTransport>>,
-    provider_secret_lookup: Option<&Arc<dyn SecretLookup>>,
-    token: Option<&BearerToken>,
-    now: DateTime<Utc>,
-) -> Response {
-    route_full(
-        raw,
-        snap,
-        RouteServices {
-            custom_providers,
-            provider_ingest_transport,
-            provider_secret_lookup,
-            ..RouteServices::default()
-        },
-        token,
-        &T3QuotaConfig::default(),
-        now,
-    )
-}
-
-/// Route a complete request with an optional [`RepoUpdater`] backing `/v1/updater/*`.
-pub fn route_with_repo_updater(
-    raw: &[u8],
-    snap: &Snapshot,
-    repo_updater: Option<&Arc<RepoUpdater>>,
-    token: Option<&BearerToken>,
-    now: DateTime<Utc>,
-) -> Response {
-    route_with_repo_updater_and_schedules(raw, snap, repo_updater, None, token, now)
-}
-
-/// Route a complete request with an optional [`RepoUpdater`] and [`ScheduleAccess`]
-/// backing `/v1/updater/*` (including schedule cleanup on `POST /v1/updater/remove`).
-pub fn route_with_repo_updater_and_schedules(
-    raw: &[u8],
-    snap: &Snapshot,
-    repo_updater: Option<&Arc<RepoUpdater>>,
-    schedules: Option<&ScheduleAccess>,
-    token: Option<&BearerToken>,
-    now: DateTime<Utc>,
-) -> Response {
-    route_full(
-        raw,
-        snap,
-        RouteServices {
-            repo_updater,
-            schedules,
-            ..RouteServices::default()
-        },
-        token,
-        &T3QuotaConfig::default(),
-        now,
-    )
-}
-
-/// Route a complete request with a [`SecretPromptStore`] backing `/v1/secrets/*`.
-pub fn route_with_secrets_prompt(
-    raw: &[u8],
-    snap: &Snapshot,
-    secrets_prompt: &SecretPromptStore,
-    token: Option<&BearerToken>,
-    now: DateTime<Utc>,
-) -> Response {
-    route_full(
-        raw,
-        snap,
-        RouteServices {
-            secrets_prompt: Some(secrets_prompt),
-            ..RouteServices::default()
-        },
-        token,
-        &T3QuotaConfig::default(),
-        now,
-    )
-}
-
-fn is_secrets_prompt_resource(res: Resource<'_>) -> bool {
-    matches!(
-        res,
-        Resource::SecretsRequest
-            | Resource::SecretsPending
-            | Resource::SecretsSubmit(_)
-            | Resource::SecretsCancel(_)
-            | Resource::SecretsConsume(_)
-    )
-}
-
-fn respond_secrets_prompt(
-    res: Resource<'_>,
-    head: &Head<'_>,
-    store: Option<&SecretPromptStore>,
-    shutdown: Option<&AtomicBool>,
-    now: DateTime<Utc>,
-) -> Response {
-    let Some(store) = store else {
-        return error(503, "secrets_prompt_unavailable");
-    };
-    match res {
-        Resource::SecretsRequest => respond_secret_request(head, store, shutdown, now),
-        Resource::SecretsPending => respond_secret_pending(head, store),
-        Resource::SecretsSubmit(id) => respond_secret_submit(head, id, store),
-        Resource::SecretsCancel(id) => respond_secret_cancel(head, id, store),
-        Resource::SecretsConsume(id) => respond_secret_consume(head, id, store),
-        _ => error(404, "not_found"),
-    }
-}
 
 fn route_full(
     raw: &[u8],
@@ -5484,6 +1777,7 @@ fn route_full(
         Err(r) => r,
     };
     encode_api_json(&head, &mut response);
+    api_sunset::annotate(&mut response, head.path);
     // HEAD never carries a body, errors included; Content-Length still describes GET.
     if head.method == "HEAD" {
         response.body.clear();
@@ -5703,6 +1997,9 @@ fn respond_preflighted(
             &Value::Null,
             Some(&state),
         );
+        if matches!(res, Resource::Pacing | Resource::DashboardSnapshot) {
+            crate::dispatch_eval::usage::overlay(&mut pacing_status, snap.providers, &state, now);
+        }
         pacing_snapshot = Snapshot {
             status: &pacing_status,
             providers: snap.providers,
@@ -5762,11 +2059,31 @@ fn respond_preflighted(
     let effective_daemon_dir = rw
         .map(|r| r.daemon_dir.as_path())
         .or_else(|| live_services.and_then(|s| s.daemon_dir.as_deref()));
-    if res == Resource::Cores {
+    let panel_dir = || effective_daemon_dir.or_else(|| modular_choices.map(|s| s.state_dir()))
+        .or_else(|| rag_policy.map(RagPolicyStore::state_dir));
+    if matches!(res, Resource::Approvals | Resource::ApprovalDecide(_) | Resource::Bookmarks | Resource::Skills
+        | Resource::RagTelemetry | Resource::TeamRoster | Resource::TeamInvite | Resource::TeamRole | Resource::GlassesHud) {
+        return panels::respond(res, head, panel_dir(), now, snap, sessions, live_services, resource_telemetry);
+    }
+    if matches!(res, Resource::Cores | Resource::CoreVerify) {
         return crate::cores::respond(head, effective_daemon_dir);
     }
     if res == Resource::Grants {
         return crate::grants::respond(head, effective_daemon_dir);
+    }
+    if let Resource::Desktop(route) = res {
+        return route.respond(head, panel_dir());
+    }
+    if res == Resource::HooksConfig {
+        return respond_hooks_config(
+            head.query,
+            head.body,
+            rw.map(|r| r.skill_dir.as_path()),
+            live_services.and_then(|s| s.fw_dir.as_deref()),
+        );
+    }
+    if res == Resource::HooksCustom {
+        return respond_hooks_custom(head.method, head.query, head.body, effective_daemon_dir);
     }
     if res == Resource::HooksToggle {
         return respond_hooks_toggle(
@@ -5777,7 +2094,7 @@ fn respond_preflighted(
             now,
         );
     }
-    if let Resource::LocalLlm(action) = res {
+    if let Some(action) = res.local_llm_action() {
         return respond_local_llm(action, head, web_host, live_services, token);
     }
     if matches!(res, Resource::Attachments | Resource::Transcribe) {
@@ -5849,7 +2166,7 @@ fn respond_preflighted(
         return respond_prompt_steer(head.method, head.query, head.body, web_host, now);
     }
     if res == Resource::ThreadOutput {
-        return respond_thread_output(head.query, web_host);
+        return respond_thread_output(head.query, web_host, sessions);
     }
     if matches!(res, Resource::Verify | Resource::DelegateLogs(_)) {
         return respond_verification(res, head, sessions, worktrees, token);
@@ -5940,9 +2257,12 @@ fn respond_preflighted(
             respond_rag_policy(head, rag_policy, now)
         };
     }
+    if res == Resource::RagDocument {
+        return crate::rag_admin::respond_document(head, live_services, rag_policy.map(RagPolicyStore::state_dir));
+    }
     if res == Resource::RagQuery {
         return crate::rag_admin::respond_query(
-            head,
+            head, modular_choices,
             live_services,
             rag_policy.map(RagPolicyStore::state_dir),
         );
@@ -6004,6 +2324,7 @@ fn respond_preflighted(
         res,
         Resource::Threads
             | Resource::Thread(_)
+            | Resource::ThreadTail(_)
             | Resource::LegacyThreadDetail
             | Resource::ThreadMessages(_)
             | Resource::ThreadHandoff(_)
@@ -6267,10 +2588,7 @@ fn respond_preflighted(
     }
     if res == Resource::TailscaleStatus {
         let default_probe = crate::tailscale::SystemTailscaleProbe;
-        let fleet_sharing = toggles
-            .and_then(|store| store.load().ok())
-            .map(|state| state.fleet_sharing)
-            .unwrap_or_default();
+        let fleet_sharing = crate::toggles::FleetSharingConfig::from_store(toggles);
         return crate::tailscale::respond(
             head,
             tailscale_probe.unwrap_or(&default_probe),
@@ -6297,6 +2615,9 @@ fn respond_preflighted(
         return crate::sse::sse_handshake_response();
     }
     let (mut value, cache) = representation(res, snap, environment, now);
+    if res == Resource::Capabilities {
+        value["runtime"] = json!(live_services.and_then(|s| s.runtime_capabilities));
+    }
     if res == Resource::Status {
         value["tls_group"] = json!(head.tls_group);
         if let Some(store) = toggles && let Ok(state) = store.load() {
@@ -6724,7 +3045,7 @@ impl LoopbackServer {
         self.custom_providers = Some(store);
         self
     }
-    /// Attach a [`CustomScriptsStore`] backing `/v1/scripts*`.
+    /// Attach a [`CustomScriptsStore`] backing `/v1/custom-scripts*`.
     pub fn with_custom_scripts(mut self, store: CustomScriptsStore) -> Self {
         self.custom_scripts = Some(store);
         self
@@ -6798,7 +3119,7 @@ impl LoopbackServer {
         self.harness = Some(harness);
         self
     }
-    /// Configure the Stage-1 web host routes (`/`, `/healthz`, `/api/prompt`, `/api/thread-output`).
+    /// Configure the Stage-1 web host routes (`/`, `/healthz`, `/v1/prompt`, `/api/thread-output`).
     pub fn with_web_host(mut self, mut web_host: WebHostConfig) -> Self {
         web_host.t3_quota = self.t3_quota.clone();
         self.web_host = web_host;
@@ -6814,12 +3135,12 @@ impl LoopbackServer {
         self.web_host.ui_dir = Some(path);
         self
     }
-    /// Set the injectable [`PromptExecutor`] backing `POST /api/prompt`.
+    /// Set the injectable [`PromptExecutor`] backing `POST /v1/prompt`.
     pub fn with_prompt_executor(mut self, executor: Arc<dyn PromptExecutor>) -> Self {
         self.web_host.prompt_executor = Some(executor);
         self
     }
-    /// Set the uploads directory for base64 image attachments on `POST /api/prompt`.
+    /// Set the uploads directory for base64 image attachments on `POST /v1/prompt`.
     pub fn with_uploads_dir(mut self, path: PathBuf) -> Self {
         self.web_host.uploads_dir = Some(path);
         self
@@ -6956,6 +3277,7 @@ impl LoopbackServer {
         let mut parsed = parse_head(&raw);
         if let Ok(head) = &mut parsed {
             head.secure_cookie |= secure;
+            stream.response_headers = api_sunset::headers_for(head.path);
         }
         if let Ok(head) = &parsed && auth::is_route(head.path) {
             let length = match auth::preflight(head) {
@@ -7116,7 +3438,7 @@ impl LoopbackServer {
         {
             head.tls_group = stream.group;
             head.secure_cookie |= secure;
-            if let Resource::LocalLlm(action) = res {
+            if let Some(action) = res.local_llm_action() {
                 let unavailable = |code| {
                     let mut response = error(503, code);
                     if is_head {
@@ -7664,7 +3986,7 @@ impl LoopbackServer {
 /// could hide the response from clients that sent a body with the headers.
 fn reject_from_head(stream: &mut crate::tls::HttpStream, response: &Response) {
     if stream.set_write_timeout(Some(IO_DEADLINE)).is_err()
-        || stream.write_all(&response.to_bytes()).is_err()
+        || stream.write_all(&api_sunset::wire_bytes(response, &stream.response_headers)).is_err()
     {
         return;
     }
@@ -7700,7 +4022,7 @@ fn write_response(stream: &mut crate::tls::HttpStream, response: Response) {
         .set_write_timeout(Some(RESPONSE_WRITE_DEADLINE))
         .is_ok()
     {
-        let _ = stream.write_all(&response.to_bytes());
+        let _ = stream.write_all(&api_sunset::wire_bytes(&response, &stream.response_headers));
         let _ = stream.flush();
     }
     let _ = stream.shutdown(Shutdown::Write);
@@ -7778,7 +4100,7 @@ mod tests {
         assert_eq!(call(api, None, true).status, 200);
         assert_eq!(call(api, Some(policy.clone()), true).status, 200);
         assert_eq!(call(api, Some(json!({"extra":true})), true).status, 400);
-        let get = call("/api/file-policy", None, true);
+        let get = call("/v1/file-policy", None, true);
         assert_eq!(serde_json::from_slice::<Value>(&get.body).unwrap(), policy);
         let result = call(check, Some(json!({"path":dir.join("hidden.txt")})), true);
         assert_eq!(
@@ -7795,7 +4117,7 @@ mod tests {
             "{listing}"
         );
         assert!(!listing.contains("otherworkspace"));
-        let file = call("/api/workspace/file?root=demo&path=hidden.txt", None, true);
+        let file = call("/v1/workspace/file?root=demo&path=hidden.txt", None, true);
         assert_eq!(file.status, 403);
         assert!(
             String::from_utf8(file.body)
@@ -7803,7 +4125,7 @@ mod tests {
                 .contains("file_policy_blocked")
         );
         let mut modes = json!({"mode":"specific","allowed_roots":[],"blocked_paths":["hidden.txt"],"blocked_globs":[]});
-        let hidden = "/api/workspace/file?root=demo&path=hidden.txt";
+        let hidden = "/v1/workspace/file?root=demo&path=hidden.txt";
         for (mode, expected) in [("specific", 403), ("exclusions", 403), ("full_access", 200)] {
             modes["mode"] = json!(mode);
             assert_eq!(call(api, Some(modes.clone()), true).status, 200);
@@ -7874,7 +4196,7 @@ mod tests {
                 Resource::ReviewProcess(crate::review_process_routes::Target::Profile("custom-a")),
             ),
             ("GET", "/v1/harnesses", Resource::CustomHarnesses),
-            ("POST", "/api/harnesses", Resource::CustomHarnesses),
+            ("POST", "/v1/harnesses", Resource::CustomHarnesses),
             ("DELETE", "/v1/harnesses?id=example", Resource::CustomHarnesses),
             ("GET", "/v1/mcp", Resource::McpConfigs),
             ("POST", "/v1/mcp/servers", Resource::McpServers),
@@ -8642,7 +4964,7 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_cookie_authenticates_automation_and_coach_aliases() {
+    fn dashboard_cookie_authenticates_automation_and_coach_routes() {
         use crate::hook_timers::{
             HookExecutionResult, HookTimerExecutor, HookTimerRecord, HookTimerService, HookTimerStore,
         };
@@ -8714,7 +5036,7 @@ mod tests {
         std::fs::create_dir_all(scripts.default_scripts_dir()).unwrap();
         let path = scripts.default_scripts_dir().join("confirm.py");
         std::fs::write(&path, "# inert fixture").unwrap();
-        let registered = json("POST", "/api/custom-scripts", json!({
+        let registered = json("POST", "/v1/custom-scripts", json!({
             "name": "confirm", "path": path, "invocation": "python",
             "permissions": {"policy": "confirm", "enabled": false}
         }));
@@ -8728,35 +5050,33 @@ mod tests {
         assert_eq!(edited.status, 200);
         assert!(body(&edited)["script"]["updated_at_ms"].as_i64().unwrap() > revision);
 
-        for prefix in ["/api", "/v1"] {
-            let list = format!("{prefix}/custom-scripts");
-            assert_eq!(send(&get(&list, "")).status, 401);
-            assert_eq!(send(&get(&list, &cookie)).status, 200);
-            assert_eq!(
-                send(&get(
-                    &list,
-                    &format!("{cookie}Authorization: Bearer bad\r\n")
-                ))
-                .status,
-                401
-            );
-            let run = format!("{list}/{script_id}/run");
-            for request in [json!({}), json!({"confirmed_revision": revision})] {
-                let refused = json("POST", &run, request);
-                assert_eq!(refused.status, 403);
-                assert_eq!(body(&refused)["error"]["code"], "script_confirmation_required");
-            }
-            let tick = format!("{prefix}/coach/tick");
-            assert_eq!(send(&post(&tick, "", b"{}")).status, 401);
-            // Authenticated and dispatched, but this fixture has no intake runner.
-            let result = send(&post(&tick, &cookie, b"{}"));
-            assert_eq!(result.status, 503);
-            assert!(String::from_utf8_lossy(&result.body).contains("coach_unavailable"));
+        let list = "/v1/custom-scripts";
+        assert_eq!(send(&get(list, "")).status, 401);
+        assert_eq!(send(&get(list, &cookie)).status, 200);
+        assert_eq!(
+            send(&get(
+                list,
+                &format!("{cookie}Authorization: Bearer bad\r\n")
+            ))
+            .status,
+            401
+        );
+        let run = format!("{list}/{script_id}/run");
+        for request in [json!({}), json!({"confirmed_revision": revision})] {
+            let refused = json("POST", &run, request);
+            assert_eq!(refused.status, 403);
+            assert_eq!(body(&refused)["error"]["code"], "script_confirmation_required");
         }
+        let tick = "/v1/coach/tick";
+        assert_eq!(send(&post(tick, "", b"{}")).status, 401);
+        // Authenticated and dispatched, but this fixture has no intake runner.
+        let result = send(&post(tick, &cookie, b"{}"));
+        assert_eq!(result.status, 503);
+        assert!(String::from_utf8_lossy(&result.body).contains("coach_unavailable"));
     }
 
     #[test]
-    fn api_threads_alias_respects_bearer_and_web_host_cookie_auth() {
+    fn threads_route_respects_bearer_and_web_host_cookie_auth() {
         let (root, svc, _stub) = session_harness();
         let ui_html = root.join("index.html");
         std::fs::write(&ui_html, "<html></html>").unwrap();
@@ -8796,28 +5116,28 @@ mod tests {
         };
 
         // Unauthenticated -> 401.
-        let unauth = route_threads(&get("/api/threads?limit=30", ""), Some(&web_host));
+        let unauth = route_threads(&get("/v1/threads?limit=30", ""), Some(&web_host));
         assert_eq!(unauth.status, 401);
 
         // Cookie auth WITHOUT web_host -> 401.
         let legacy_cookie = bearer().legacy_browser_cookie();
         let cookie_hdr = format!("Cookie: fw_session={legacy_cookie}\r\n");
-        let no_wh = route_threads(&get("/api/threads", &cookie_hdr), None);
+        let no_wh = route_threads(&get("/v1/threads", &cookie_hdr), None);
         assert_eq!(no_wh.status, 401);
 
         // Legacy cookie auth on Tailscale MagicDNS Host (without auth_store) -> 401 (fails closed).
         let magic_req = format!(
-            "GET /api/threads?limit=30 HTTP/1.1\r\nHost: dev-host.tail1234.ts.net:8444\r\n{cookie_hdr}\r\n"
+            "GET /v1/threads?limit=30 HTTP/1.1\r\nHost: dev-host.tail1234.ts.net:8444\r\n{cookie_hdr}\r\n"
         );
         let magic_denied = route_threads(magic_req.as_bytes(), Some(&web_host));
         assert_eq!(magic_denied.status, 401);
 
         // Raw master bearer token presented as legacy cookie -> 401 even on loopback.
         let raw_cookie_hdr = format!("Cookie: fw_session={TOKEN}\r\n");
-        assert_eq!(route_threads(&get("/api/threads?limit=30", &raw_cookie_hdr), Some(&web_host)).status, 401);
+        assert_eq!(route_threads(&get("/v1/threads?limit=30", &raw_cookie_hdr), Some(&web_host)).status, 401);
 
         // Cookie auth WITH web_host on literal loopback -> 200 matching /v1/threads.
-        let via_cookie = route_threads(&get("/api/threads?limit=30", &cookie_hdr), Some(&web_host));
+        let via_cookie = route_threads(&get("/v1/threads?limit=30", &cookie_hdr), Some(&web_host));
         assert_eq!(via_cookie.status, 200);
         let via_v1 = route_threads(&get("/v1/threads", &bearer_hdr), Some(&web_host));
         assert_eq!(via_v1.status, 200);
@@ -9540,7 +5860,7 @@ mod tests {
             )
         };
         let list = "/v1/projects";
-        let item = "/api/projects/demo";
+        let item = "/v1/projects/demo";
         let rules = "/v1/projects/demo/rules";
         assert_eq!(send("GET", rules, "", Value::Null).status, 401);
         let row = json!({"rules":[{"enabled":true,"text":"Run tests"}],
@@ -9620,7 +5940,7 @@ mod tests {
             .status,
             409
         );
-        let saved = body(&send("GET", "/api/projects", &hdr, Value::Null));
+        let saved = body(&send("GET", "/v1/projects", &hdr, Value::Null));
         let p = &saved["projects"][0];
         assert_eq!(p["priority"], 1);
         assert_eq!(p["docs"][0], row["docs"][0]);
@@ -9630,19 +5950,21 @@ mod tests {
             assert_eq!(p[key], row[key]);
         }
         assert_eq!(send("PATCH", item, &hdr, json!({"assigned_providers":["Claude","agy"]})).status, 200);
-        let saved = body(&send("GET", "/api/projects", &hdr, Value::Null));
+        let saved = body(&send("GET", "/v1/projects", &hdr, Value::Null));
         assert_eq!(saved["projects"][0]["providers"], json!(["claude","gemini"]));
         assert_eq!(send("PATCH", item, &hdr, json!({"providers":["codex",null]})).status, 400);
-        let saved = body(&send("GET", "/api/projects", &hdr, Value::Null));
+        let saved = body(&send("GET", "/v1/projects", &hdr, Value::Null));
         assert_eq!(saved["projects"][0]["providers"], json!(["claude","gemini"]));
         assert_eq!(send("PATCH", item, &hdr, json!({"target":null})).status, 200);
-        let saved = body(&send("GET", "/api/projects", &hdr, Value::Null));
+        let saved = body(&send("GET", "/v1/projects", &hdr, Value::Null));
         assert!(saved["projects"][0].get("providers").is_none());
         assert_eq!(send("DELETE", item, &hdr, Value::Null).status, 200);
         assert_eq!(send("GET", item, &hdr, Value::Null).status, 404);
     }
 
     include!("http/retrieval_tests.rs");
+    include!("http/panel_tests.rs");
+    include!("http/desktop_settings_tests.rs");
 
     #[test]
     fn rag_policy_post_saves_atomically_and_rejects_invalid_sources_without_changes() {
@@ -9715,167 +6037,7 @@ mod tests {
         assert_eq!(body(&send(&get(url, &hdr)))["policy"]["excluded_paths"], valid["excluded_paths"]);
     }
 
-    #[test]
-    fn rag_sync_requires_auth_and_polls_the_same_job() {
-        use crate::live_routes::{LiveServices, LocalRagBackend};
-        let dir = crate::storage::tests::temp_root("sync-route");
-        let path = dir.join("symbols.sqlite3");
-        let db = rusqlite::Connection::open(&path).unwrap();
-        db.execute_batch(crate::rag_sqlite::tests::SYMBOL_SCHEMA).unwrap();
-        let fixture = crate::rag_indexer::Fixture::new();
-        std::fs::write(fixture.0.join("source.rs"), "fn route_example() {}").unwrap();
-        db.execute("INSERT INTO repos VALUES ('demo', ?)", [fixture.0.to_str().unwrap()]).unwrap();
-        let live = LiveServices::new().with_rag(std::sync::Arc::new(LocalRagBackend::new(path)));
-        let policy = RagPolicyStore::new(&dir);
-        let hdr = auth(&format!("Bearer {TOKEN}"));
-        let send = |raw: &[u8]| route_full(
-            raw,
-            &Snapshot { status: &status(), providers: &providers() },
-            RouteServices {
-                live_services: Some(&live), rag_policy: Some(&policy), ..Default::default()
-            },
-            Some(&bearer()), &T3QuotaConfig::default(), at(NOW),
-        );
-        let url = "/v1/rag/sync";
-        assert_eq!(send(&get(url, "")).status, 401);
-        assert_eq!(send(&post(url, "", b"{}")).status, 401);
-        assert_eq!(send(&post(url, &hdr, br#"{"root":"other"}"#)).status, 400);
-        let idle = body(&send(&get(url, &hdr)));
-        assert_eq!(idle["state"], "idle");
-        assert_eq!(idle["auto_sync_enabled"], false);
-        assert_eq!(idle["auto_sync_interval_secs"], json!(null));
-        assert_eq!(idle["last_auto_sync_skipped_reason"], json!(null));
-        live.sync.set_auto_interval(Some(std::time::Duration::from_secs(300)));
-        let auto = body(&send(&get(url, &hdr)));
-        assert_eq!((&auto["auto_sync_enabled"], &auto["auto_sync_interval_secs"]), (&json!(true), &json!(300)));
-        db.execute_batch("BEGIN IMMEDIATE").unwrap();
-        let start = body(&send(&post(url, &hdr, b"{}")));
-        assert_eq!(start["state"], "running");
-        assert_eq!(body(&send(&post("/api/rag/sync", &hdr, b"{}")))["id"], start["id"]);
-        db.execute_batch("ROLLBACK").unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            let report = body(&send(&get(url, &hdr)));
-            assert_eq!(report["id"], start["id"]);
-            if report["state"] != "running" {
-                assert_eq!(report["state"], "complete", "{report}");
-                assert_eq!(report["files_scanned"], 1);
-                assert_eq!(report["files_updated"], 1);
-                assert_eq!(report["files_skipped_unchanged"], 0);
-                assert_eq!(report["symbols_indexed"], 1);
-                assert_eq!(report["languages"], json!(["rust"]));
-                break;
-            }
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-    }
-
-    #[test]
-    fn rag_sync_config_requires_auth_validates_and_persists() {
-        use crate::live_routes::{LiveServices, LocalRagBackend};
-        let dir = crate::storage::tests::temp_root("sync-config-route");
-        let path = dir.join("symbols.sqlite3");
-        let db = rusqlite::Connection::open(&path).unwrap();
-        db.execute_batch(crate::rag_sqlite::tests::SYMBOL_SCHEMA).unwrap();
-        let config = dir.join("config.json");
-        let seed = r#"{"daemon_http":{"enabled":true},"daemon_rag_sync":{"interval_secs":600}}"#;
-        std::fs::write(&config, seed).unwrap();
-        let live = LiveServices::new()
-            .with_rag(std::sync::Arc::new(LocalRagBackend::new(path)))
-            .with_skill_dir(&dir);
-        let hdr = auth(&format!("Bearer {TOKEN}"));
-        let send = |raw: &[u8]| route_full(
-            raw,
-            &Snapshot { status: &status(), providers: &providers() },
-            RouteServices { live_services: Some(&live), ..Default::default() },
-            Some(&bearer()), &T3QuotaConfig::default(), at(NOW),
-        );
-        let url = "/v1/rag/sync/config";
-        let on = br#"{"enabled":true,"interval_secs":900}"#;
-        assert_eq!(send(&post(url, "", on)).status, 401);
-        assert_eq!(send(&get(url, &hdr)).status, 405);
-        // Every rejection leaves config.json and the live cadence untouched.
-        let big = format!(r#"{{"enabled":true,"interval_secs":900,"pad":"{}"}}"#, "x".repeat(512));
-        for (target, bad, status_code, error) in [
-            (format!("{url}?enabled=false"), on.to_vec(), 400, "invalid_request"),
-            (url.to_owned(), b"{}".to_vec(), 400, "invalid_request"),
-            (url.to_owned(), br#"{"enabled":"yes"}"#.to_vec(), 400, "invalid_request"),
-            (url.to_owned(), br#"{"enabled":true,"extra":1}"#.to_vec(), 400, "invalid_request"),
-            (url.to_owned(), br#"{"enabled":true,"enabled":false}"#.to_vec(), 400, "invalid_request"),
-            (url.to_owned(), br#"{"enabled":true,"interval_secs":"90"}"#.to_vec(), 400, "invalid_request"),
-            (url.to_owned(), br#"{"enabled":true,"interval_secs":59}"#.to_vec(), 400, "invalid_interval"),
-            (url.to_owned(), br#"{"enabled":true,"interval_secs":0}"#.to_vec(), 400, "invalid_interval"),
-            (url.to_owned(), br#"{"enabled":true,"interval_secs":86401}"#.to_vec(), 400, "invalid_interval"),
-            (url.to_owned(), big.into_bytes(), 413, ""),
-        ] {
-            let r = send(&post(&target, &hdr, &bad));
-            assert_eq!(r.status, status_code, "{target} {}", String::from_utf8_lossy(&bad));
-            if !error.is_empty() {
-                assert_eq!(code(&r), error);
-            }
-        }
-        assert_eq!(std::fs::read_to_string(&config).unwrap(), seed);
-        assert_eq!(live.sync.report_interval_secs(), None);
-        // Valid edits answer with the `GET /v1/rag/sync` shape and persist.
-        let default = body(&send(&post(url, &hdr, br#"{"enabled":true}"#)));
-        assert_eq!((&default["auto_sync_enabled"], &default["auto_sync_interval_secs"]), (&json!(true), &json!(300)));
-        assert_eq!(default["state"], "idle");
-        assert!(default["last_auto_sync_skipped_reason"].is_null());
-        let saved: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
-        assert_eq!(saved["daemon_http"], json!({"enabled": true}));
-        assert_eq!(saved["daemon_rag_sync"], json!({"interval_secs": 300, "enabled": true}));
-        let alias = body(&send(&post("/api/rag/sync/config", &hdr, on)));
-        assert_eq!(alias["auto_sync_interval_secs"], 900);
-        assert_eq!(body(&send(&get("/v1/rag/sync", &hdr)))["auto_sync_interval_secs"], 900);
-        for edge in [60, 86_400] {
-            let raw = format!(r#"{{"enabled":true,"interval_secs":{edge}}}"#);
-            assert_eq!(body(&send(&post(url, &hdr, raw.as_bytes())))["auto_sync_interval_secs"], edge);
-        }
-        let off = body(&send(&post(url, &hdr, br#"{"enabled":false,"interval_secs":900}"#)));
-        assert_eq!((&off["auto_sync_enabled"], &off["auto_sync_interval_secs"]), (&json!(false), &json!(null)));
-        let saved: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
-        assert_eq!(saved["daemon_rag_sync"], json!({"enabled": false}));
-        // An env override wins over config.json, so edits are refused and nothing is written.
-        live.sync.lock_auto_interval_to_env();
-        let locked = send(&post(url, &hdr, on));
-        assert_eq!((locked.status, code(&locked).as_str()), (409, "auto_sync_env_override"));
-        assert_eq!(body(&send(&get("/v1/rag/sync", &hdr)))["auto_sync_env_override"], true);
-        let after: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
-        assert_eq!(after, saved);
-    }
-
-    #[test]
-    fn rag_sync_config_fails_closed_without_an_index_or_a_readable_config() {
-        use crate::live_routes::{LiveServices, LocalRagBackend};
-        let dir = crate::storage::tests::temp_root("sync-config-closed");
-        let path = dir.join("symbols.sqlite3");
-        rusqlite::Connection::open(&path)
-            .unwrap()
-            .execute_batch(crate::rag_sqlite::tests::SYMBOL_SCHEMA)
-            .unwrap();
-        let hdr = auth(&format!("Bearer {TOKEN}"));
-        let run = |live: Option<&LiveServices>| {
-            let r = route_full(
-                &post("/v1/rag/sync/config", &hdr, br#"{"enabled":true}"#),
-                &Snapshot { status: &status(), providers: &providers() },
-                RouteServices { live_services: live, ..Default::default() },
-                Some(&bearer()), &T3QuotaConfig::default(), at(NOW),
-            );
-            (r.status, code(&r))
-        };
-        assert_eq!(run(None), (503, "rag_unavailable".to_owned()));
-        assert_eq!(run(Some(&LiveServices::new())), (503, "symbol_index_unavailable".to_owned()));
-        let no_skill = LiveServices::new().with_rag(std::sync::Arc::new(LocalRagBackend::new(path.clone())));
-        assert_eq!(run(Some(&no_skill)), (503, "config_unavailable".to_owned()));
-        let live = LiveServices::new()
-            .with_rag(std::sync::Arc::new(LocalRagBackend::new(path)))
-            .with_skill_dir(&dir);
-        std::fs::write(dir.join("config.json"), "{not json").unwrap();
-        assert_eq!(run(Some(&live)), (500, "config_invalid".to_owned()));
-        assert_eq!(std::fs::read_to_string(dir.join("config.json")).unwrap(), "{not json");
-        assert_eq!(live.sync.report_interval_secs(), None, "a failed save never retunes the worker");
-    }
+    include!("http/rag_sync_tests.rs");
 
     #[test]
     fn projects_respect_file_visibility() {
@@ -9895,13 +6057,13 @@ mod tests {
             },
             Some(&bearer()), &T3QuotaConfig::default(), at(NOW),
         );
-        let list = get("/api/projects", &hdr);
+        let list = get("/v1/projects", &hdr);
         assert_eq!(body(&send(&list))["roots"], json!(["demo"]));
         let rules = json!({"allowed_roots":[],"blocked_paths":[root],"blocked_globs":[]});
         std::fs::write(root.join("file-policy.json"), rules.to_string()).unwrap();
         assert_eq!(body(&send(&list))["roots"], json!([]));
         let data = br#"{"name":"Demo","id":"demo","workspace":"demo"}"#;
-        assert_eq!(send(&post("/api/projects", &hdr, data)).status, 403);
+        assert_eq!(send(&post("/v1/projects", &hdr, data)).status, 403);
         for (mode, expected) in [("specific", json!([])), ("exclusions", json!([])), ("full_access", json!(["demo"]))] {
             let mut saved = rules.clone();
             saved["mode"] = json!(mode);
@@ -9915,7 +6077,7 @@ mod tests {
         let fixture = crate::storage::tests::RedirectFixture::new("project-redirect");
         let docs = DesignDocStore::new(&fixture.link);
         let response = route_with_design_docs(
-            &get("/api/projects", &auth(&format!("Bearer {TOKEN}"))),
+            &get("/v1/projects", &auth(&format!("Bearer {TOKEN}"))),
             &Snapshot {
                 status: &status(),
                 providers: &providers(),
@@ -11168,7 +7330,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    // ---- /v1/t3/quota ----
+    // ---- /v1/integrations/t3/quota-source ----
     fn t3_quota_status(now_iso: &str) -> Value {
         let now_dt = at(now_iso);
         let reset_5h = (now_dt + chrono::Duration::hours(3)).timestamp();
@@ -11255,7 +7417,7 @@ mod tests {
         assert_eq!(response.status, 200);
         assert_eq!(response.header("cache-control"), Some("no-store"));
         let b = body(&response);
-        assert_eq!(b, body(&route_at(&get("/v1/t3/quota", &hdr), &snap, Some(&tok), at(NOW))));
+        assert_eq!(route_at(&get("/v1/t3/quota", &hdr), &snap, Some(&tok), at(NOW)).status, 404);
         assert_eq!(b["version"], 1);
         assert_eq!(b["accounts"][0]["providerInstanceId"], "claudeAgent");
         assert_eq!(b["accounts"][1]["windows"][0]["usedPercent"], 0.0);
@@ -11337,14 +7499,14 @@ mod tests {
 
         // Missing, wrong, or malformed bearer token -> 401 before method or query checks.
         for raw in [
-            get("/v1/t3/quota", ""),
+            get("/v1/integrations/t3/quota-source", ""),
             get(
-                "/v1/t3/quota",
+                "/v1/integrations/t3/quota-source",
                 &auth("Bearer wrong-token-000000000000000000000"),
             ),
-            get("/v1/t3/quota", &auth(&format!("Basic {TOKEN}"))),
-            get("/v1/t3/quota?max_age=0", ""),
-            b"POST /v1/t3/quota HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".to_vec(),
+            get("/v1/integrations/t3/quota-source", &auth(&format!("Basic {TOKEN}"))),
+            get("/v1/integrations/t3/quota-source?max_age=0", ""),
+            b"POST /v1/integrations/t3/quota-source HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".to_vec(),
         ] {
             let r = route_at(&raw, &snap, Some(&tok), at(NOW));
             assert_unauthorized(&r, &String::from_utf8_lossy(&raw));
@@ -11352,7 +7514,7 @@ mod tests {
 
         // Non-GET/HEAD methods -> 405 Method Not Allowed with Allow: GET, HEAD.
         for method in ["POST", "PUT", "DELETE", "PATCH"] {
-            let raw = format!("{method} /v1/t3/quota HTTP/1.1\r\nHost: 127.0.0.1\r\n{hdr}\r\n");
+            let raw = format!("{method} /v1/integrations/t3/quota-source HTTP/1.1\r\nHost: 127.0.0.1\r\n{hdr}\r\n");
             let r = route_at(raw.as_bytes(), &snap, Some(&tok), at(NOW));
             assert_eq!(r.status, 405, "{method}");
             assert_eq!(r.header("allow"), Some(ALLOW), "{method}");
@@ -11360,8 +7522,8 @@ mod tests {
         }
 
         // HEAD keeps 200 and Content-Length, drops body.
-        let get_r = route_at(&get("/v1/t3/quota", &hdr), &snap, Some(&tok), at(NOW));
-        let head_raw = format!("HEAD /v1/t3/quota HTTP/1.1\r\nHost: 127.0.0.1\r\n{hdr}\r\n");
+        let get_r = route_at(&get("/v1/integrations/t3/quota-source", &hdr), &snap, Some(&tok), at(NOW));
+        let head_raw = format!("HEAD /v1/integrations/t3/quota-source HTTP/1.1\r\nHost: 127.0.0.1\r\n{hdr}\r\n");
         let head_r = route_at(head_raw.as_bytes(), &snap, Some(&tok), at(NOW));
         assert_eq!(get_r.status, 200);
         assert_eq!(head_r.status, 200);
@@ -11382,7 +7544,7 @@ mod tests {
             ("?max_age", "invalid_query"),
         ] {
             let r = route_at(
-                &get(&format!("/v1/t3/quota{q}"), &hdr),
+                &get(&format!("/v1/integrations/t3/quota-source{q}"), &hdr),
                 &snap,
                 Some(&tok),
                 at(NOW),
@@ -11404,7 +7566,7 @@ mod tests {
         let tok = bearer();
         let hdr = auth(&format!("Bearer {TOKEN}"));
 
-        let r = route_at(&get("/v1/t3/quota", &hdr), &snap, Some(&tok), at(NOW));
+        let r = route_at(&get("/v1/integrations/t3/quota-source", &hdr), &snap, Some(&tok), at(NOW));
         assert_eq!(r.status, 200);
         assert_eq!(r.header("content-type"), Some("application/json"));
         assert_eq!(r.header("cache-control"), Some("no-store"));
@@ -11452,7 +7614,7 @@ mod tests {
         }))
         .unwrap();
         let r_custom =
-            route_at_with_t3_config(&get("/v1/t3/quota", &hdr), &snap, Some(&tok), &cfg, at(NOW));
+            route_at_with_t3_config(&get("/v1/integrations/t3/quota-source", &hdr), &snap, Some(&tok), &cfg, at(NOW));
         assert_eq!(r_custom.status, 200);
         let b_custom = body(&r_custom);
         assert_eq!(b_custom["accounts"][0]["providerInstanceId"], "claude-work");
@@ -11471,7 +7633,7 @@ mod tests {
         // No meters at all -> {"version": 1, "accounts": []}.
         let empty_st = json!({"updated_at": NOW});
         let r = route_at(
-            &get("/v1/t3/quota", &hdr),
+            &get("/v1/integrations/t3/quota-source", &hdr),
             &Snapshot {
                 status: &empty_st,
                 providers: &p,
@@ -11486,7 +7648,7 @@ mod tests {
         let mut demo_st = t3_quota_status(NOW);
         demo_st["demo"] = json!(true);
         let r = route_at(
-            &get("/v1/t3/quota", &hdr),
+            &get("/v1/integrations/t3/quota-source", &hdr),
             &Snapshot {
                 status: &demo_st,
                 providers: &p,
@@ -11527,7 +7689,7 @@ mod tests {
             status: &partial,
             providers: &p,
         };
-        let r = route_at(&get("/v1/t3/quota", &hdr), &snap, Some(&tok), at(NOW));
+        let r = route_at(&get("/v1/integrations/t3/quota-source", &hdr), &snap, Some(&tok), at(NOW));
         assert_eq!(r.status, 200);
         assert_eq!(
             body(&r),
@@ -11550,7 +7712,7 @@ mod tests {
 
         // Tighter ?max_age=10 filters out the 30s-old gemini meter -> empty accounts.
         let r_tight = route_at(
-            &get("/v1/t3/quota?max_age=10", &hdr),
+            &get("/v1/integrations/t3/quota-source?max_age=10", &hdr),
             &snap,
             Some(&tok),
             at(NOW),
@@ -11588,12 +7750,12 @@ mod tests {
                 s.read_to_end(&mut out).unwrap();
                 out
             };
-            let unauth = ask("GET /v1/t3/quota HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+            let unauth = ask("GET /v1/integrations/t3/quota-source HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
             let post_res = ask(&format!(
-                "POST /v1/t3/quota HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
+                "POST /v1/integrations/t3/quota-source HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
             ));
             let ok = ask(&format!(
-                "GET /v1/t3/quota HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
+                "GET /v1/integrations/t3/quota-source HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
             ));
             (unauth, post_res, ok)
         });
@@ -12887,7 +9049,7 @@ mod tests {
         let cross = format!("{scoped_header}{cookie}Origin: http://localhost:7778\r\n");
         assert!(request("PUT", CONFIG, &cross, &config).starts_with("HTTP/1.1 403"));
         let browser = format!("{scoped_header}{cookie}Origin: http://localhost\r\n");
-        assert!(request("GET", "/api/providers/auth", &browser, b"").starts_with("HTTP/1.1 401"));
+        assert!(request("GET", "/v1/providers/auth", &browser, b"").starts_with("HTTP/1.1 401"));
         assert!(request("PUT", CONFIG, &browser, &config).starts_with("HTTP/1.1 200"));
         assert!(request("GET", START, &primary, b"").starts_with("HTTP/1.1 405"));
         assert!(request("POST", START, &primary, b"x").starts_with("HTTP/1.1 413"));
@@ -12938,18 +9100,23 @@ mod tests {
             (code, serde_json::from_str::<Value>(body).unwrap())
         };
 
-        assert_eq!(request("/api/cores", "GET", false, b"").0, 401);
+        let verify = "/v1/cores/verify";
+        let unc = br#"{"endpoint":"\\\\host\\share\\core.exe"}"#;
+        assert_eq!(request(verify, "POST", false, unc).0, 401);
+        assert_eq!(request(verify, "GET", true, b"").0, 405);
+        assert_eq!(request(verify, "POST", true, unc).0, 400);
+        assert_eq!(request("/v1/cores", "GET", false, b"").0, 401);
         let (code, spec) = request("/v1/cores/template", "GET", true, b"");
         assert_eq!(code, 200);
-        assert_eq!(spec, request("/api/cores/template", "GET", true, b"").1);
+        assert_eq!(spec, request("/v1/cores/template", "GET", true, b"").1);
         assert_eq!(
             spec["schema"],
             serde_json::from_str::<Value>(include_str!("../../../../docs/custom-core.schema.json"))
                 .unwrap()
         );
         let body = serde_json::to_vec(&spec["examples"][0]).unwrap();
-        assert_eq!(request("/api/cores", "POST", false, &body).0, 401);
-        assert_eq!(request("/api/cores", "POST", true, &body).0, 200);
+        assert_eq!(request("/v1/cores", "POST", false, &body).0, 401);
+        assert_eq!(request("/v1/cores", "POST", true, &body).0, 200);
         assert_eq!(request("/v1/cores", "POST", true, &body).0, 409);
         assert_eq!(request("/v1/cores/review", "DELETE", true, b"").0, 404);
         assert_eq!(
@@ -13004,7 +9171,7 @@ mod tests {
         assert_eq!(provider.as_deref(), Some("codex"));
         assert_eq!(
             request(
-                "/api/cores/user-copy",
+                "/v1/cores/user-copy",
                 "PATCH",
                 true,
                 br#"{"enabled":false}"#
@@ -13023,7 +9190,7 @@ mod tests {
             )
             .is_err()
         );
-        assert_eq!(request("/api/cores/user-copy", "DELETE", true, b"").0, 200);
+        assert_eq!(request("/v1/cores/user-copy", "DELETE", true, b"").0, 200);
         assert_eq!(
             request("/v1/cores", "GET", true, b"").1["items"],
             json!([spec["examples"][0]])
@@ -13092,12 +9259,10 @@ mod tests {
     }
 
     #[test]
-    fn regression_summary_requires_auth_and_serves_get_and_head_on_v1_and_api_aliases() {
+    fn regression_summary_requires_auth_and_serves_get_and_head() {
         let header = auth(&format!("Bearer {TOKEN}"));
-        for path in [
-            crate::regression::REGRESSION_SUMMARY_PATH,
-            crate::regression::LEGACY_REGRESSION_SUMMARY_PATH,
-        ] {
+        {
+            let path = crate::regression::REGRESSION_SUMMARY_PATH;
             assert_unauthorized(&send_auth(&get(path, "")), "no authorization header");
             assert_unauthorized(
                 &send_auth(&get(path, &auth("Bearer invalid"))),
@@ -13141,10 +9306,8 @@ mod tests {
             wire
         };
 
-        for path in [
-            crate::regression::REGRESSION_SUMMARY_PATH,
-            crate::regression::LEGACY_REGRESSION_SUMMARY_PATH,
-        ] {
+        {
+            let path = crate::regression::REGRESSION_SUMMARY_PATH;
             let post = request("POST", path, &header);
             assert!(post.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
             assert!(post.contains("Allow: GET, HEAD\r\n"));
@@ -14124,7 +10287,7 @@ mod tests {
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();
             stream
-                .write_all(b"GET /api/providers/auth HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\n\r\n")
+                .write_all(b"GET /v1/providers/auth HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\n\r\n")
                 .unwrap();
             let mut bytes = Vec::new();
             stream.read_to_end(&mut bytes).unwrap();
@@ -14747,59 +10910,102 @@ mod tests {
     }
 
     #[test]
-    fn legacy_api_aliases_resolve_identically_to_v1_routes() {
-        assert!(resource("/api/status") == Some(Resource::Status));
-        assert!(resource("/api/live") == Some(Resource::Live));
+    fn canonical_web_routes_resolve_and_retired_aliases_are_absent() {
+        assert!(resource("/v1/status") == Some(Resource::Status));
         assert!(resource("/v1/live") == Some(Resource::Live));
-        assert!(resource("/api/toggles") == Some(Resource::Toggles));
-        assert!(resource("/api/colab/pacing") == Some(Resource::ColabPacing));
-        assert!(resource("/api/models") == Some(Resource::ModelCatalog));
-        assert!(resource("/api/models/refresh") == Some(Resource::ModelRefresh));
-        assert!(resource("/api/threads") == Some(Resource::Threads));
-        assert!(resource("/api/threads/thr_1") == Some(Resource::Thread("thr_1")));
+        assert!(resource("/v1/toggles") == Some(Resource::Toggles));
+        assert!(resource("/v1/colab/pacing") == Some(Resource::ColabPacing));
+        assert!(resource("/v1/models") == Some(Resource::ModelCatalog));
+        assert!(resource("/v1/models/refresh") == Some(Resource::ModelRefresh));
+        assert!(resource("/v1/threads") == Some(Resource::Threads));
+        assert!(resource("/v1/threads/thr_1") == Some(Resource::Thread("thr_1")));
         assert!(
-            resource("/api/threads/thr_1/messages") == Some(Resource::ThreadMessages("thr_1"))
+            resource("/v1/threads/thr_1/messages") == Some(Resource::ThreadMessages("thr_1"))
         );
-        assert!(resource("/api/threads/thr_1/clear") == Some(Resource::ThreadClear("thr_1")));
-        assert!(resource("/api/feature-requests") == Some(Resource::FeatureRequests));
+        assert!(resource("/v1/threads/thr_1/clear") == Some(Resource::ThreadClear("thr_1")));
+        assert!(resource("/v1/feature-requests") == Some(Resource::FeatureRequests));
         assert!(
-            resource("/api/feature-requests/fr_1") == Some(Resource::FeatureRequest("fr_1"))
+            resource("/v1/feature-requests/fr_1") == Some(Resource::FeatureRequest("fr_1"))
         );
         // Nested slash or empty id stays rejected (None -> 404).
-        assert!(resource("/api/threads/").is_none());
-        assert!(resource("/api/threads/a/b").is_none());
-        assert!(resource("/api/feature-requests/").is_none());
-        assert!(resource("/api/feature-requests/a/b").is_none());
+        assert!(resource("/v1/threads/").is_none());
+        assert!(resource("/v1/threads/a/b").is_none());
+        assert!(resource("/v1/feature-requests/").is_none());
+        assert!(resource("/v1/feature-requests/a/b").is_none());
         assert!(resource("/api/thread") == Some(Resource::LegacyThreadDetail));
-        assert!(resource("/api/providers/script") == Some(Resource::ProvidersScript));
         assert!(resource("/v1/providers/script") == Some(Resource::ProvidersScript));
-        assert!(resource("/api/export/configs-md") == Some(Resource::ExportConfigsMd));
         assert!(resource("/v1/export/configs-md") == Some(Resource::ExportConfigsMd));
-        assert!(resource("/api/export/info") == Some(Resource::ExportInfo));
         assert!(resource("/v1/export/info") == Some(Resource::ExportInfo));
-        assert!(resource("/api/import/service") == Some(Resource::ImportService));
         assert!(resource("/v1/import/service") == Some(Resource::ImportService));
-        assert!(resource("/api/orchestrator/chat") == Some(Resource::WebPrompt));
+        assert!(resource("/v1/prompt") == Some(Resource::WebPrompt));
         assert!(resource("/api/hooks/toggle") == Some(Resource::HooksToggle));
-        assert!(resource("/api/fw-schedules") == Some(Resource::Schedules));
-        assert!(resource("/api/fw-schedules/preview") == Some(Resource::SchedulePreview));
-        assert!(resource("/api/fw-schedules/sched_1") == Some(Resource::Schedule("sched_1")));
+        assert!(resource("/v1/schedules") == Some(Resource::Schedules));
+        assert!(resource("/v1/schedules/preview") == Some(Resource::SchedulePreview));
+        assert!(resource("/v1/schedules/sched_1") == Some(Resource::Schedule("sched_1")));
         assert!(
-            resource("/api/fw-schedules/sched_1/run") == Some(Resource::ScheduleRun("sched_1"))
+            resource("/v1/schedules/sched_1/run") == Some(Resource::ScheduleRun("sched_1"))
         );
-        assert!(resource("/api/fw-schedules/").is_none());
-        assert!(resource("/api/fw-schedules/a/b").is_none());
-        assert!(resource("/api/schedules") == Some(Resource::Schedules));
-        assert!(resource("/api/schedules/preview") == Some(Resource::SchedulePreview));
-        assert!(resource("/api/schedules/sched_1") == Some(Resource::Schedule("sched_1")));
-        assert!(resource("/api/schedules/sched_1/run") == Some(Resource::ScheduleRun("sched_1")));
-        assert!(resource("/api/schedules/").is_none());
-        assert!(resource("/api/schedules/a/b").is_none());
+        assert!(resource("/v1/schedules/").is_none());
+        assert!(resource("/v1/schedules/a/b").is_none());
         assert!(
-            resource("/api/projects/demo/design-doc") == Some(Resource::ProjectDesignDoc("demo"))
+            resource("/v1/projects/demo/design-doc") == Some(Resource::ProjectDesignDoc("demo"))
         );
-        assert!(resource("/api/projects//design-doc").is_none());
-        assert!(resource("/api/projects/a/b/design-doc").is_none());
+        assert!(resource("/v1/projects//design-doc").is_none());
+        assert!(resource("/v1/projects/a/b/design-doc").is_none());
+        for path in [
+            "/api/status",
+            "/api/live",
+            "/api/toggles",
+            "/api/colab/pacing",
+            "/api/models",
+            "/api/models/refresh",
+            "/api/threads",
+            "/api/threads/thr_1",
+            "/api/threads/thr_1/messages",
+            "/api/threads/thr_1/clear",
+            "/api/feature-requests",
+            "/api/feature-requests/fr_1",
+            "/api/threads/",
+            "/api/threads/a/b",
+            "/api/feature-requests/",
+            "/api/feature-requests/a/b",
+            "/api/providers/script",
+            "/api/export/configs-md",
+            "/api/export/info",
+            "/api/import/service",
+            "/api/orchestrator/chat",
+            "/api/prompt",
+            "/api/prompt/trace",
+            "/api/prompt/history",
+            "/api/prompt/steer",
+            "/api/fw-schedules",
+            "/api/fw-schedules/preview",
+            "/api/fw-schedules/sched_1",
+            "/api/fw-schedules/sched_1/run",
+            "/api/fw-schedules/",
+            "/api/fw-schedules/a/b",
+            "/api/schedules",
+            "/api/schedules/preview",
+            "/api/schedules/sched_1",
+            "/api/schedules/sched_1/run",
+            "/api/schedules/",
+            "/api/schedules/a/b",
+            "/api/projects/demo/design-doc",
+            "/api/projects//design-doc",
+            "/api/projects/a/b/design-doc",
+            "/api/t3/outputs",
+            "/api/t3/threads/abc",
+            "/api/custom-scripts/demo/run",
+            "/v1/scripts/demo",
+            "/v1/t3/quota",
+            "/api/loops/catalog",
+            "/api/adhoc/item",
+            "/api/standalone/cutover",
+            "/api/hooks/config",
+            "/api/hooks/custom",
+        ] {
+            assert!(resource(path).is_none(), "{path}");
+        }
     }
 
     #[test]
@@ -15895,12 +12101,12 @@ mod tests {
         assert_eq!(entry["display_name"], "Codex API Key");
         assert_eq!(entry["burn_mode"], false);
         assert!(entry["caps"].is_object());
-        let probe = send(post("/api/providers/test", &hdr, br#"{"provider":"codex_2"}"#));
+        let probe = send(post("/v1/providers/test", &hdr, br#"{"provider":"codex_2"}"#));
         assert_eq!(probe["status"], api["status"]);
         assert_eq!(probe["ok"], api["auth_ready"]);
         settings["clear"] = json!(true);
         send(post(path, &hdr, settings.to_string().as_bytes()));
-        let missing = send(get("/api/providers/auth", &hdr));
+        let missing = send(get("/v1/providers/auth", &hdr));
         assert_eq!(missing["codex_api"]["api_key_present"], false);
         assert_eq!(missing["codex_api"]["auth_ready"], false);
         assert!(!dir.join("config.json").exists());
@@ -15909,7 +12115,7 @@ mod tests {
             "t3_provider_instance_ids": {"codex_api": "work-API"}
         })).unwrap();
         let server = server.with_t3_quota_config(custom);
-        for route in ["/api/providers/test", "/api/providers/script"] {
+        for route in ["/v1/providers/test", "/v1/providers/script"] {
             let probe = |id| schedule_socket_exchange(&server, &post(
                 route, &hdr, json!({"provider": id}).to_string().as_bytes(),
             )).0;
@@ -16094,7 +12300,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_fw_schedules_aliases_support_bearer_and_web_host_cookie_auth() {
+    fn schedules_support_bearer_and_web_host_cookie_auth() {
         let dir = crate::storage::tests::temp_root("fw-legacy-schedules-cookie");
         let index_path = dir.join("index.html");
         std::fs::write(&index_path, "<!doctype html><html><body>OK</body></html>").unwrap();
@@ -16102,7 +12308,7 @@ mod tests {
         let legacy_cookie = bearer().legacy_browser_cookie();
         let cookie_hdr = format!("Cookie: fw_session={legacy_cookie}\r\nOrigin: http://127.0.0.1:7777\r\n");
 
-        // 1. With web_host_cookie_auth enabled, Cookie: fw_session=... works across /api/fw-schedules*.
+        // 1. With web_host_cookie_auth enabled, Cookie: fw_session=... works across /v1/schedules*.
         let server = LoopbackServer::bind(0, Some(bearer()))
             .unwrap()
             .with_schedules(access.clone())
@@ -16112,7 +12318,7 @@ mod tests {
             &server,
             &json_request(
                 "POST",
-                LEGACY_FW_SCHEDULES_PATH,
+                SCHEDULES_PATH,
                 &cookie_hdr,
                 &hourly_schedule("legacy-cookie-sched"),
             ),
@@ -16121,11 +12327,11 @@ mod tests {
         let id = created["schedule"]["id"].as_str().unwrap().to_owned();
 
         let (st, listed) =
-            schedule_socket_exchange(&server, &get(LEGACY_FW_SCHEDULES_PATH, &cookie_hdr));
+            schedule_socket_exchange(&server, &get(SCHEDULES_PATH, &cookie_hdr));
         assert_eq!(st, 200, "{listed}");
         assert_eq!(listed["counts"]["total"], 1);
 
-        let item_path = format!("{LEGACY_FW_SCHEDULE_ITEM_PREFIX}{id}");
+        let item_path = format!("{SCHEDULE_ITEM_PREFIX}{id}");
         let (st, patched) = schedule_socket_exchange(
             &server,
             &json_request("PATCH", &item_path, &cookie_hdr, br#"{"status":"paused"}"#),
@@ -16150,13 +12356,13 @@ mod tests {
             .with_schedules(access);
         let (st, unauth) = schedule_socket_exchange(
             &no_cookie_server,
-            &get(LEGACY_FW_SCHEDULES_PATH, &cookie_hdr),
+            &get(SCHEDULES_PATH, &cookie_hdr),
         );
         assert_eq!(st, 401, "{unauth}");
 
         let (st, bearer_ok) = schedule_socket_exchange(
             &no_cookie_server,
-            &get(LEGACY_FW_SCHEDULES_PATH, &schedule_auth()),
+            &get(SCHEDULES_PATH, &schedule_auth()),
         );
         assert_eq!(st, 200, "{bearer_ok}");
 
@@ -16164,7 +12370,7 @@ mod tests {
     }
 
     #[test]
-    fn api_web_host_route_aliases_support_design_doc_schedules_and_feature_requests() {
+    fn web_host_routes_support_design_doc_schedules_and_feature_requests() {
         let dir = crate::storage::tests::temp_root("fw-api-route-aliases");
         let index_path = dir.join("index.html");
         std::fs::write(&index_path, "<!doctype html><html><body>OK</body></html>").unwrap();
@@ -16182,8 +12388,8 @@ mod tests {
             .with_feature_requests(feature_requests)
             .with_web_ui_index_path(index_path);
 
-        // 1. /api/projects/{id}/design-doc (PUT + GET)
-        let design_doc_path = "/api/projects/fleet-watch/design-doc";
+        // 1. /v1/projects/{id}/design-doc (PUT + GET)
+        let design_doc_path = "/v1/projects/fleet-watch/design-doc";
         let (st, put_doc) = schedule_socket_exchange(
             &server,
             &json_request(
@@ -16202,7 +12408,7 @@ mod tests {
         assert_eq!(st, 200, "{get_doc}");
         assert_eq!(get_doc["design_doc"]["content"], "# Design\nAlias test");
 
-        // 2. /api/schedules (POST + GET with category=autopilot) + item routes
+        // 2. /v1/schedules (POST + GET with category=autopilot) + item routes
         const AUTOPILOT_INTERVAL_SECS: u64 = 3600;
         let autopilot_payload = json!({
             "name": "Autopilot alias sweep",
@@ -16215,7 +12421,7 @@ mod tests {
             &server,
             &json_request(
                 "POST",
-                API_SCHEDULES_PATH,
+                SCHEDULES_PATH,
                 &cookie_hdr,
                 autopilot_payload.as_bytes(),
             ),
@@ -16225,13 +12431,13 @@ mod tests {
 
         let (st, listed_autopilot) = schedule_socket_exchange(
             &server,
-            &get(&format!("{API_SCHEDULES_PATH}?category=autopilot"), &cookie_hdr),
+            &get(&format!("{SCHEDULES_PATH}?category=autopilot"), &cookie_hdr),
         );
         assert_eq!(st, 200, "{listed_autopilot}");
         assert_eq!(listed_autopilot["counts"]["total"], 1);
         assert_eq!(listed_autopilot["schedules"][0]["id"], sched_id);
 
-        let item_path = format!("{API_SCHEDULE_ITEM_PREFIX}{sched_id}");
+        let item_path = format!("{SCHEDULE_ITEM_PREFIX}{sched_id}");
         let (st, patched) = schedule_socket_exchange(
             &server,
             &json_request("PATCH", &item_path, &cookie_hdr, br#"{"status":"paused"}"#),
@@ -16250,21 +12456,21 @@ mod tests {
         assert_eq!(st, 200, "{deleted}");
         assert_eq!(deleted["deleted"], true);
 
-        // 3. /api/feature-requests (POST + GET)
+        // 3. /v1/feature-requests (POST + GET)
         let (st, created_fr) = schedule_socket_exchange(
             &server,
             &json_request(
                 "POST",
-                "/api/feature-requests",
+                "/v1/feature-requests",
                 &cookie_hdr,
-                br#"{"id":"fr_alias_1","project_id":"fleet-watch","prompt":"Verify /api/feature-requests","priority":"high","source":"adhoc"}"#,
+                br#"{"id":"fr_alias_1","project_id":"fleet-watch","prompt":"Verify /v1/feature-requests","priority":"high","source":"adhoc"}"#,
             ),
         );
         assert_eq!(st, 201, "{created_fr}");
         let fr_id = created_fr["item"]["id"].as_str().unwrap().to_owned();
 
         let (st, listed_fr) =
-            schedule_socket_exchange(&server, &get("/api/feature-requests", &schedule_auth()));
+            schedule_socket_exchange(&server, &get("/v1/feature-requests", &schedule_auth()));
         assert_eq!(st, 200, "{listed_fr}");
         assert_eq!(listed_fr["items"][0]["id"], fr_id);
 
@@ -16316,7 +12522,7 @@ mod tests {
         service
             .store()
             .create(
-                CreateScheduleRequest {
+                crate::schedules::CreateScheduleRequest {
                     route: Default::default(),
                     actions_mode: Default::default(),
                     backlog_repo: None,
@@ -16325,7 +12531,9 @@ mod tests {
                     prompt: "check fleet health".into(),
                     cadence: crate::schedules::ScheduleCadence::Interval { interval_secs: 3600 },
                     category: None,
-                    execution_mode: crate::schedules::ExecutionMode::Direct, target_thread_id: None,
+                    execution_mode: crate::schedules::ExecutionMode::Direct,
+                    use_schedule_provider: false,
+                    target_thread_id: None,
                     provider: None,
                     model: None,
                     compute: None,
@@ -16343,7 +12551,9 @@ mod tests {
             .with_rw_options(dir.clone(), dir.clone())
             .with_schedules(access);
 
-        for path in ["/v1/live", "/api/live"] {
+        {
+
+            let path = "/v1/live";
             let (st, live_body) = schedule_socket_exchange(&server, &get(path, &schedule_auth()));
             assert_eq!(st, 200, "path={path} body={live_body}");
             assert_eq!(live_body["fw_schedules"]["available"], true);
@@ -16418,17 +12628,17 @@ mod tests {
         let unauth_backlog = route_full(&get("/v1/backlog", ""), &snap, services, Some(&bearer()), &t3, now);
         assert_eq!(unauth_backlog.status, 401);
 
-        // POST /api/prompt with BOTH ad_hoc=true and save_to_backlog=true fails closed with 400.
+        // POST /v1/prompt with BOTH ad_hoc=true and save_to_backlog=true fails closed with 400.
         let both_req = mk_post(
-            "/api/prompt",
+            "/v1/prompt",
             &json!({"prompt": "conflict test", "ad_hoc": true, "save_to_backlog": true}),
         );
         let both_resp = route_full(&both_req, &snap, services, Some(&bearer()), &t3, now);
         assert_eq!(both_resp.status, 400);
 
-        // POST /api/prompt with ad_hoc=true spawns a detached thread (202) and does NOT touch Backlog.
+        // POST /v1/prompt with ad_hoc=true spawns a detached thread (202) and does NOT touch Backlog.
         let adhoc_prompt = mk_post(
-            "/api/prompt",
+            "/v1/prompt",
             &json!({"prompt": "run detached check", "provider": "qwen4_local", "project": "fleet-watch", "ad_hoc": true}),
         );
         let adhoc_resp = route_full(&adhoc_prompt, &snap, services, Some(&bearer()), &t3, now);
@@ -16439,13 +12649,13 @@ mod tests {
         let tid = adhoc_body["thread_id"].as_str().unwrap().to_owned();
 
         // Backlog is still empty (strictly decoupled from Ad-Hoc).
-        let bl_empty = route_full(&get("/api/backlog", &hdr), &snap, services, Some(&bearer()), &t3, now);
+        let bl_empty = route_full(&get("/v1/backlog", &hdr), &snap, services, Some(&bearer()), &t3, now);
         assert_eq!(bl_empty.status, 200);
         assert_eq!(body(&bl_empty)["counts"]["total"], 0);
 
-        // POST /api/prompt with save_to_backlog=true saves to Backlog (202) and does NOT spawn another Ad-Hoc thread.
+        // POST /v1/prompt with save_to_backlog=true saves to Backlog (202) and does NOT spawn another Ad-Hoc thread.
         let bl_prompt = mk_post(
-            "/api/prompt",
+            "/v1/prompt",
             &json!({"prompt": "later feature idea", "project": "fleet-watch", "save_to_backlog": true}),
         );
         let bl_resp = route_full(&bl_prompt, &snap, services, Some(&bearer()), &t3, now);
@@ -16456,10 +12666,10 @@ mod tests {
         assert_eq!(bl_list.status, 200);
         assert_eq!(body(&bl_list)["counts"]["total"], 1);
 
-        // Poll detached thread until terminal, then dismiss via DELETE /api/adhoc/<id>.
+        // Poll detached thread until terminal, then dismiss via DELETE /v1/adhoc/<id>.
         for _ in 0..50 {
             let item = route_full(
-                &get(&format!("/api/adhoc/{tid}"), &hdr),
+                &get(&format!("/v1/adhoc/{tid}"), &hdr),
                 &snap,
                 services,
                 Some(&bearer()),
@@ -16472,7 +12682,7 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        let del_raw = format!("DELETE /api/adhoc/{tid} HTTP/1.1\r\nHost: 127.0.0.1\r\n{hdr}\r\n").into_bytes();
+        let del_raw = format!("DELETE /v1/adhoc/{tid} HTTP/1.1\r\nHost: 127.0.0.1\r\n{hdr}\r\n").into_bytes();
         let del = route_full(
             &del_raw,
             &snap,
@@ -16519,7 +12729,8 @@ mod tests {
             );
             route_full(raw.as_bytes(), &snap, services, Some(&bearer()), &t3, now)
         };
-        for list_path in ["/v1/adhoc", "/api/adhoc"] {
+        {
+            let list_path = "/v1/adhoc";
             let empty = send("GET", list_path, None);
             assert_eq!(empty.status, 200);
             assert_eq!(body(&empty)["threads"], json!([]));
@@ -16531,7 +12742,7 @@ mod tests {
         assert_eq!(body(&created)["thread"]["status"], "running");
         let mut item = Value::Null;
         for _ in 0..100 {
-            let resp = send("GET", &format!("/api/adhoc/{tid}"), None);
+            let resp = send("GET", &format!("/v1/adhoc/{tid}"), None);
             assert_eq!(resp.status, 200);
             item = body(&resp)["thread"].clone();
             if item["status"] != "running" { break; }
@@ -16540,26 +12751,26 @@ mod tests {
         assert_eq!(item["status"], "completed");
         assert!(item["reply"].as_str().unwrap().starts_with("inbox ok: inbox check"));
         assert!(item["updated_at_ms"].as_i64().unwrap() >= item["created_at_ms"].as_i64().unwrap());
-        let listed = body(&send("GET", "/api/adhoc?status=completed", None));
+        let listed = body(&send("GET", "/v1/adhoc?status=completed", None));
         assert_eq!(listed["threads"][0]["id"], tid.as_str());
         // Errors carry a machine-readable code instead of an empty success.
-        let bad = send("POST", "/api/adhoc", Some(r#"{"prompt":"   "}"#));
+        let bad = send("POST", "/v1/adhoc", Some(r#"{"prompt":"   "}"#));
         assert_eq!((bad.status, body(&bad)["error"]["code"].clone()), (400, json!("empty_prompt")));
         let bad_query = send("GET", "/v1/adhoc?status=bogus", None);
         assert_eq!((bad_query.status, body(&bad_query)["error"]["code"].clone()), (400, json!("invalid_status")));
         assert_eq!(send("DELETE", &format!("/v1/adhoc/{tid}"), None).status, 200);
-        let gone = send("GET", &format!("/api/adhoc/{tid}"), None);
+        let gone = send("GET", &format!("/v1/adhoc/{tid}"), None);
         assert_eq!((gone.status, body(&gone)["error"]["code"].clone()), (404, json!("not_found")));
-        assert_eq!(send("DELETE", &format!("/api/adhoc/{tid}"), None).status, 404);
+        assert_eq!(send("DELETE", &format!("/v1/adhoc/{tid}"), None).status, 404);
         // A record left `running` by a previous daemon process is surfaced as failed and is dismissable.
         let orphan = json!({"schema_version": 1, "threads": [{"id": "adhoc_prev", "prompt_id": "adhoc_p_prev",
             "prompt_preview": "before restart", "provider": "qwen4_local", "status": "running",
             "created_at_ms": 5, "updated_at_ms": 5}]});
         std::fs::write(dir.join(crate::ad_hoc::ADHOC_THREADS_FILE_NAME), orphan.to_string()).unwrap();
-        let after = body(&send("GET", "/api/adhoc", None));
+        let after = body(&send("GET", "/v1/adhoc", None));
         assert_eq!(after["threads"][0]["status"], "failed");
         assert_eq!(after["threads"][0]["error"], crate::ad_hoc::ADHOC_INTERRUPTED_ERROR);
-        assert_eq!(send("DELETE", "/api/adhoc/adhoc_prev", None).status, 200);
+        assert_eq!(send("DELETE", "/v1/adhoc/adhoc_prev", None).status, 200);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

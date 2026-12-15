@@ -708,7 +708,7 @@ fn projects_browser_loopback() {
         }
     });
     let auth = format!("Authorization: Bearer {token}\r\n");
-    let (status, data) = http_exchange(port, "GET", "/api/projects", &auth, b"");
+    let (status, data) = http_exchange(port, "GET", "/v1/projects", &auth, b"");
     assert_eq!(status, 200);
     assert_eq!(data["roots"], json!(["demo"]));
     if std::env::var("ORBIS_PROJECT_VITEST").as_deref() == Ok("1") {

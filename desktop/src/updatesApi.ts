@@ -1,8 +1,6 @@
-// Step 6: typed bridge and display rules for the read-only update check and rollback status.
-// The window never downloads, applies, rolls back or downgrades anything; it shows the commands to run instead.
-// Rust (src-tauri/src/updates.rs) is authoritative for every rule; the lexical pre-check here only avoids a round trip
-// for input that would be refused anyway. Demo data is used ONLY outside the Tauri window, never for a real error.
-
+// Local, signed manifest checks and independent daemon auto-updater controls.
+import { apiJson } from "./panelWorkbench/panelFeeds";
+import { V1_ROUTES } from "./generated/v1-client";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { isOfflineError, OFFLINE } from "./api";
 import { errorCode, errorText } from "./format";
@@ -285,4 +283,25 @@ export async function runUpdateCheck(path: string, channel: string, airgap: bool
     }
     return { check: null, error: errorText(err), errorCode: errorCode(err) };
   }
+}
+
+const UPDATER_STATUS = V1_ROUTES.getUpdaterStatus;
+const UPDATER_ACTIONS = { remove: V1_ROUTES.postUpdaterRemove, restore: V1_ROUTES.postUpdaterRestore } as const;
+export type UpdaterAction = keyof typeof UPDATER_ACTIONS;
+
+export async function daemonUpdater(action?: UpdaterAction) {
+  const reply = action
+    ? await apiJson("POST", UPDATER_ACTIONS[action], {})
+    : await apiJson("GET", UPDATER_STATUS);
+  if (typeof reply.removed !== "boolean" || typeof reply.enabled !== "boolean" || (reply.removed && reply.enabled) ||
+      (action && (reply.ok !== true || reply.removed !== (action === "remove")))) {
+    throw new Error("Unconfirmed updater status");
+  }
+  return {
+    enabled: reply.enabled,
+    removed: reply.removed,
+    rollbackSha: typeof reply.rollback_sha === "string" ? reply.rollback_sha : null,
+    binarySha: typeof reply.rollback_binary_sha256 === "string" ? reply.rollback_binary_sha256 : null,
+    cleared: typeof reply.cleared_schedules === "number" ? reply.cleared_schedules : null,
+  };
 }

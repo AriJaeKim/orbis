@@ -1,0 +1,243 @@
+#[test]
+fn panel_routes_auth_and_persisted_round_trips() {
+    use crate::approval_inbox::{ApprovalCategory, ApprovalInboxStore, ApprovalRisk, NewApproval};
+    let dir = crate::storage::tests::temp_root("panel-routes");
+    let choices = ModularChoicesStore::new(&dir);
+    let snapshot = Snapshot {
+        status: &status(),
+        providers: &json!({"claude":{"weekly_pct":23}}),
+    };
+    let now = Utc::now();
+    let hdr = auth(&format!("Bearer {TOKEN}"));
+    let send = |raw: Vec<u8>| {
+        route_full(
+            &raw,
+            &snapshot,
+            RouteServices {
+                modular_choices: Some(&choices),
+                ..Default::default()
+            },
+            Some(&bearer()),
+            &T3QuotaConfig::default(),
+            now,
+        )
+    };
+    for path in [
+        "/v1/approvals",
+        "/v1/approvals/apr-x/decide",
+        "/v1/backlog/bookmarks",
+        "/v1/skills",
+        "/v1/rag/telemetry",
+        "/v1/team/roster",
+        "/v1/team/invite",
+        "/v1/team/role",
+        "/v1/glasses/hud",
+    ] {
+        assert_eq!(send(get(path, "")).status, 401, "{path}");
+        assert_eq!(
+            send(json_request("DELETE", path, &hdr, b"")).status,
+            405,
+            "{path}"
+        );
+    }
+    let read = |path| {
+        let response = send(get(path, &hdr));
+        assert_eq!(response.status, 200, "{path}");
+        let value = body(&response);
+        assert_eq!(value["schema_version"], SCHEMA_VERSION);
+        value
+    };
+    let write = |method, path, data: Value| {
+        let response = send(json_request(
+            method,
+            path,
+            &hdr,
+            data.to_string().as_bytes(),
+        ));
+        assert_eq!(response.status, 200, "{path}: {:?}", body(&response));
+        body(&response)
+    };
+    let pending = ApprovalInboxStore::new(&dir)
+        .enqueue_approval(
+            NewApproval {
+                category: ApprovalCategory::PolicyChange,
+                risk: ApprovalRisk::High,
+                title: "Change policy".into(),
+                summary: "Review settings".into(),
+                requested_by: "test".into(),
+            },
+            now.timestamp_millis(),
+        )
+        .unwrap();
+    assert_eq!(read("/v1/approvals")["pending"][0]["id"], pending.id);
+    let path = format!("/v1/approvals/{}/decide", pending.id);
+    let decision = json!({"revision":pending.revision, "attemptId":"attempt", "actor":"desktop", "decision":"reject"});
+    assert_eq!(
+        write("POST", &path, decision.clone())["status"],
+        "confirmed"
+    );
+    assert_eq!(write("POST", &path, decision)["attemptId"], "attempt");
+    assert_eq!(read("/v1/approvals")["count"], 0);
+    let list = json!({"bookmarks":[{"id":"b","title":"docs","url":"https://example.org","track":"docs","verdict":"bookmark","summary":"","tags":[]}]});
+    let saved = write("PUT", "/v1/backlog/bookmarks", list.clone());
+    assert_eq!(saved["bookmarks"], list["bookmarks"]);
+    assert_eq!(read("/v1/backlog/bookmarks"), saved);
+    let skills = "/v1/skills";
+    assert_eq!(read(skills)["configured"], false);
+    let entry = json!({"id":"skill-a","name":"a","path":".agents/skills/a/SKILL.md","triggerDescription":"A","enabled":true});
+    let list = json!({"skills":[entry]});
+    assert_eq!(send(json_request("PUT", skills, "", b"{}")).status, 401);
+    assert_eq!(route_with_auth(&get(skills, ""), &snapshot, None).status, 401);
+    let saved = write("PUT", skills, list.clone());
+    assert_eq!(saved["skills"], list["skills"]);
+    assert_eq!(saved["configured"], true);
+    let mut bad = entry.clone();
+    bad["path"] = json!(".agents/skills/../SKILL.md");
+    for invalid in [
+        json!({"skills":[bad]}),
+        json!({"skills":[entry,entry]}),
+        json!({"skills":[entry],"extra":true}),
+        json!({"skills":vec![entry;129]}),
+    ] {
+        assert_eq!(send(json_request("PUT", skills, &hdr, invalid.to_string().as_bytes())).status, 400);
+    }
+    assert_eq!(read(skills), saved);
+    assert_eq!(write("PUT", skills, json!({"skills":[]}))["skills"], json!([]));
+    assert_eq!(read(skills)["configured"], true);
+    let file = dir.join("skills.json");
+    std::fs::write(&file, b"corrupt").unwrap();
+    assert_eq!(send(get(skills, &hdr)).status, 503);
+    assert_eq!(send(json_request("PUT", skills, &hdr, b"{}")).status, 400);
+    assert_eq!(std::fs::read(&file).unwrap(), b"corrupt");
+    assert_eq!(write("PUT", skills, list), saved);
+    assert_eq!(read(skills), saved);
+    let invite = write(
+        "POST",
+        "/v1/team/invite",
+        json!({"name":"Test","handle":"test@example.org","role":"Viewer"}),
+    );
+    let id = &invite["teammate"]["id"];
+    assert_eq!(read("/v1/team/roster")["roster"][0]["id"], *id);
+    write("POST", "/v1/team/role", json!({"id":id,"role":"Reviewer"}));
+    assert_eq!(read("/v1/team/roster")["roster"][0]["role"], "Reviewer");
+    assert_eq!(read("/v1/glasses/hud")["providers"][0]["usedPct"], 23.0);
+    assert!(read("/v1/rag/telemetry")["query_count"].is_number());
+}
+
+#[test]
+fn skills_reject_redirected_storage_and_excessive_bodies() {
+    let fixture = crate::storage::tests::RedirectFixture::new("skills-redirect");
+    let choices = ModularChoicesStore::new(&fixture.link);
+    let snapshot = Snapshot { status: &status(), providers: &json!({}) };
+    let send = |raw: Vec<u8>| route_full(
+        &raw, &snapshot, RouteServices { modular_choices: Some(&choices), ..Default::default() },
+        Some(&bearer()), &T3QuotaConfig::default(), Utc::now(),
+    );
+    let hdr = auth(&format!("Bearer {TOKEN}"));
+    let put = |body| send(json_request("PUT", "/v1/skills", &hdr, body));
+    assert_eq!(send(get("/v1/skills", &hdr)).status, 503);
+    assert_eq!(put(br#"{"skills":[]}"#).status, 503);
+    assert!(!fixture.target.join("skills.json").exists());
+    assert_eq!(put(&vec![b' '; MAX_BODY_BYTES + 1]).status, 413);
+}
+
+#[test]
+fn panel_engine_limits_block_growth_and_allow_updates() {
+    let (dir, svc, stub) = session_harness();
+    let toggles = ToggleStore::new(&dir);
+    let patch = serde_json::from_value(json!({"engine_settings":{
+        "disk_free_gb":50,"tailscale_enabled":false,"tailscale_hosts":"","phone_https_bridge":false,
+        "parallel_streams":null,"slot_refill":{"enabled":false,"min_active_streams":1},
+        "limits":{"max_concurrent_agents":1,"max_open_prs":1,"max_backlog_items":1}
+    }}))
+    .unwrap();
+    toggles
+        .apply_patch(&patch, Utc::now().timestamp_millis())
+        .unwrap();
+    let requests = FeatureRequestStore::new(&dir);
+    let snapshot = Snapshot {
+        status: &status(),
+        providers: &providers(),
+    };
+    let hdr = auth(&format!("Bearer {TOKEN}"));
+    let send = |path, payload: Value, prs| {
+        let live = delegate_guards::sample(Some(20.0), Some(100.0), prs);
+        route_full(
+            &post(path, &hdr, payload.to_string().as_bytes()),
+            &snapshot,
+            RouteServices {
+                sessions: Some(&svc),
+                toggles: Some(&toggles),
+                feature_requests: Some(&requests),
+                live_services: Some(&live),
+                ..Default::default()
+            },
+            Some(&bearer()),
+            &T3QuotaConfig::default(),
+            Utc::now(),
+        )
+    };
+    let add = |pr| {
+        send(
+            "/v1/backlog",
+            json!({"repo":"org/fw","title":"test","pr_number":pr}),
+            None,
+        )
+    };
+    assert_eq!(add(1).status, 200);
+    assert_eq!(add(1).status, 200);
+    assert_eq!(add(2).status, 409);
+    assert_eq!(
+        send(
+            "/v1/threads",
+            json!({"id":"thr_w","title":"Parent","provider":"claude","model":"claude-opus-4-6"}),
+            None
+        )
+        .status,
+        201
+    );
+    let start = |id, prs| {
+        send(
+            "/v1/delegates",
+            json!({"id":id,"parent_thread_id":"thr_w","provider":"codex","model":"gpt-5.3-codex","prompt":"go"}),
+            prs,
+        )
+    };
+    assert_eq!(code(&start("del_a", None)), "engine_count_unavailable");
+    assert_eq!(code(&start("del_a", Some(1))), "engine_limit_reached");
+    assert_eq!(start("del_a", Some(0)).status, 201);
+    assert_eq!(code(&start("del_b", Some(0))), "engine_limit_reached");
+    stub.finish_success("del_a", "done").unwrap();
+    assert_eq!(start("del_b", Some(0)).status, 201);
+}
+
+#[test]
+fn panel_capabilities_reflect_the_attached_runner() {
+    let mut options = crate::runtime::Options::default();
+    options.http.enabled = true;
+    let mut server = LoopbackServer::bind(0, Some(bearer())).unwrap();
+    let workers = crate::runtime_capabilities::RuntimeWiring {
+        runner_attached: true,
+        ..Default::default()
+    };
+    server.capture_runtime(&options, workers);
+    let reply = route_full(
+        &get("/v1/capabilities", &auth(&format!("Bearer {TOKEN}"))),
+        &Snapshot {
+            status: &status(),
+            providers: &providers(),
+        },
+        RouteServices {
+            live_services: server.live_services.as_ref(),
+            ..Default::default()
+        },
+        Some(&bearer()),
+        &T3QuotaConfig::default(),
+        Utc::now(),
+    );
+    assert_eq!(reply.status, 200);
+    assert_eq!(body(&reply)["runtime"]["delegates"]["status"], "active");
+    assert_eq!(body(&reply)["runtime"]["harness"]["status"], "disabled");
+    assert_eq!(body(&reply)["runtime"]["slot_refill"]["status"], "unavailable");
+    assert_eq!(body(&reply)["runtime"]["schedules"]["status"], "disabled");
+}

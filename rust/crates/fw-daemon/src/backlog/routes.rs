@@ -93,6 +93,20 @@ pub(crate) fn respond(
 ) -> Response {
     handle(head, store).unwrap_or_else(failure)
 }
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Mutation {
+    Create(Box<Entry>),
+    Transition(Transition),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Transition {
+    id: String,
+    action: String,
+}
+
 fn handle(
     head: &Head,
     store: Option<&crate::feature_requests::FeatureRequestStore>,
@@ -119,7 +133,30 @@ fn handle(
             return Ok(json_response(200, &json!({"ok":true,"id":id})));
         }
         let e = parse_json_body_with_limit(head.body, limit).map_err(|_| Error::Invalid)?;
-        return add(store, e, 200);
+        let change = match e {
+            Mutation::Create(entry) => return add(store, *entry, 200),
+            Mutation::Transition(change) => change,
+        };
+        let (from, to) = match change.action.as_str() {
+            "unblock" => ("blocked", "todo"),
+            "approve" => ("todo", "in_progress"),
+            _ => return Err(Error::Invalid),
+        };
+        with_ledger(store, |db| {
+            db.write(|tx| {
+                let now = Utc::now().to_rfc3339();
+                if tx.execute(
+                    "UPDATE backlog_items SET status=?,updated_at=? \
+                     WHERE id=? AND status=? AND terminal_receipt_json IS NULL",
+                    params![to, now, change.id, from],
+                )? != 1
+                {
+                    return Err(Error::Conflict);
+                }
+                event(tx, &change.id, &now, &change.action)
+            })
+        })?;
+        return Ok(json_response(200, &json!({"ok":true,"id":change.id})));
     }
     let f = filter(head.query)?;
     let listed = with_ledger(store, |db| snapshot::list(&mut db.0, f))?;

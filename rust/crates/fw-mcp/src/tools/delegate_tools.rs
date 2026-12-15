@@ -79,8 +79,10 @@ pub const MAX_LIST_LIMIT: u64 = 100;
 /// Bounds for group membership on the fw-daemon delegate API.
 const MIN_DELEGATE_BATCH_SIZE: u64 = 2;
 const MAX_DELEGATE_BATCH_SIZE: u64 = 16;
-/// Largest accepted id (`task_id`, `parent_thread_id`) length in bytes.
+/// Largest accepted id (`task_id`, `parent_thread_id`, `client_request_id`) length in bytes.
 pub const MAX_ID_BYTES: usize = 128;
+/// JSON Schema regex matching safe path/idempotency identifiers (`is_safe_id`).
+pub const SAFE_ID_PATTERN: &str = "^[A-Za-z0-9._-]+$";
 /// Largest accepted `provider` length in bytes.
 pub const MAX_PROVIDER_BYTES: usize = 64;
 /// Largest accepted `model` length in bytes.
@@ -164,6 +166,7 @@ pub enum DelegateRequest {
         model: Option<String>,
         worktree: Option<String>,
         batch: Option<(String, u64)>,
+        client_request_id: Option<String>,
     },
     Status {
         task_id: String,
@@ -199,6 +202,7 @@ impl DelegateRequest {
                 model,
                 worktree,
                 batch,
+                client_request_id,
             } => {
                 let mut body = Map::new();
                 body.insert("parent_thread_id".to_owned(), json!(parent_thread_id));
@@ -216,6 +220,9 @@ impl DelegateRequest {
                 if let Some((group_id, size)) = batch {
                     body.insert("batch_group_id".to_owned(), json!(group_id));
                     body.insert("batch_size".to_owned(), json!(size));
+                }
+                if let Some(client_request_id) = client_request_id {
+                    body.insert("client_request_id".to_owned(), json!(client_request_id));
                 }
                 ("POST", DELEGATES_PATH.to_owned(), Value::Object(body).to_string())
             }
@@ -279,7 +286,7 @@ fn delegate_task_descriptor() -> Value {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": MAX_ID_BYTES,
-                    "pattern": "^[A-Za-z0-9._-]+$",
+                    "pattern": SAFE_ID_PATTERN,
                     "description": "Parent thread id (default main-console)."
                 },
                 "prompt": {
@@ -310,7 +317,7 @@ fn delegate_task_descriptor() -> Value {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": MAX_ID_BYTES,
-                    "pattern": "^[A-Za-z0-9._-]+$",
+                    "pattern": SAFE_ID_PATTERN,
                     "description": "Use the same group ID and batch_size across one parent's parallel tasks. Use a fresh ID for each batch."
                 },
                 "batch_size": {
@@ -324,6 +331,13 @@ fn delegate_task_descriptor() -> Value {
                     "minLength": 1,
                     "maxLength": MAX_WORKTREE_BYTES,
                     "description": "Optional worktree path for the delegate."
+                },
+                "client_request_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_ID_BYTES,
+                    "pattern": SAFE_ID_PATTERN,
+                    "description": "Optional caller-supplied idempotency key for deduplicating retries."
                 }
             }
         }
@@ -340,7 +354,7 @@ fn task_id_schema() -> Value {
                 "type": "string",
                 "minLength": 1,
                 "maxLength": MAX_ID_BYTES,
-                "pattern": "^[A-Za-z0-9._-]+$",
+                "pattern": SAFE_ID_PATTERN,
                 "description": "Delegate id returned by delegate_task."
             }
         }
@@ -552,6 +566,7 @@ pub fn parse_request(name: &str, args: &Map<String, Value>) -> Result<DelegateRe
                     "worktree",
                     "batch_group_id",
                     "batch_size",
+                    "client_request_id",
                 ],
             )?;
             let parent_thread_id = match args.get("parent_thread_id") {
@@ -617,6 +632,10 @@ pub fn parse_request(name: &str, args: &Map<String, Value>) -> Result<DelegateRe
                     ))
                 }
             };
+            let client_request_id = match args.get("client_request_id") {
+                None => None,
+                Some(_) => Some(required_id(args, "client_request_id")?),
+            };
             Ok(DelegateRequest::Create {
                 parent_thread_id,
                 prompt,
@@ -625,6 +644,7 @@ pub fn parse_request(name: &str, args: &Map<String, Value>) -> Result<DelegateRe
                 model,
                 worktree,
                 batch,
+                client_request_id,
             })
         }
         TASK_STATUS => {
@@ -1193,7 +1213,8 @@ mod tests {
                 "permission_mode": "auto_accept_edits",
                 "worktree": "C:/wt/t1",
                 "batch_group_id": "parallel-fixes",
-                "batch_size": MIN_DELEGATE_BATCH_SIZE
+                "batch_size": MIN_DELEGATE_BATCH_SIZE,
+                "client_request_id": "req_01.alpha-2"
             }),
             &dir.0,
         );
@@ -1209,7 +1230,8 @@ mod tests {
                 "permission_mode": "auto_accept_edits",
                 "worktree": "C:/wt/t1",
                 "batch_group_id": "parallel-fixes",
-                "batch_size": MIN_DELEGATE_BATCH_SIZE
+                "batch_size": MIN_DELEGATE_BATCH_SIZE,
+                "client_request_id": "req_01.alpha-2"
             })
         );
         assert!(!out.is_error);
@@ -1238,6 +1260,39 @@ mod tests {
             "batch_size": MAX_DELEGATE_BATCH_SIZE,
         }));
         assert!(parse_request(DELEGATE_TASK, &valid).is_ok());
+    }
+
+    #[test]
+    fn delegate_client_request_id_validates_bounds_and_omits_when_absent() {
+        let too_long = "r".repeat(MAX_ID_BYTES + 1);
+        for bad in [
+            json!(""),
+            json!("   "),
+            json!("."),
+            json!("a..b"),
+            json!("../req"),
+            json!("req/1"),
+            json!("req 1"),
+            json!("req\n1"),
+            json!(too_long),
+            json!(42),
+            json!(null),
+        ] {
+            let input = args(json!({"prompt": "x", "client_request_id": bad}));
+            assert!(parse_request(DELEGATE_TASK, &input).is_err(), "{bad}");
+        }
+        let max_id = "r".repeat(MAX_ID_BYTES);
+        let with_id = parse_request(
+            DELEGATE_TASK,
+            &args(json!({"prompt": "x", "client_request_id": max_id})),
+        )
+        .unwrap();
+        let sent: Value = serde_json::from_str(&with_id.http_parts().2).unwrap();
+        assert_eq!(sent["client_request_id"], max_id);
+
+        let without_id = parse_request(DELEGATE_TASK, &args(json!({"prompt": "x"}))).unwrap();
+        let sent_without: Value = serde_json::from_str(&without_id.http_parts().2).unwrap();
+        assert!(sent_without.get("client_request_id").is_none());
     }
 
     #[test]

@@ -1,4 +1,5 @@
-use super::GUARD_BYTES;
+/// Bytes covered by each guard hash.
+pub const GUARD_BYTES: u64 = 4096;
 
 /// Newest consumed bytes hashed into the tail guard.
 pub(super) const TAIL_HASH_WINDOW_BYTES: usize = GUARD_BYTES as usize;

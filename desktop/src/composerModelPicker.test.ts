@@ -30,7 +30,7 @@ function mount(storage: Pick<Storage, "getItem" | "setItem"> = localStorage, dis
   const scriptTag = '<script id="fwModelSheetScript">';
   const script = [
     "const state = { composer: {} }, saveLivePrefs = () => {}, renderProvidersModelsSettings = () => {};",
-    between("const BUILTIN_COMPOSER_PROVIDERS =", 'fetch("/api/models")'),
+    between("const BUILTIN_COMPOSER_PROVIDERS =", 'window.__fwReloadModelCatalog ='),
     between("function getCustomProviderByName(", "function findFamilyForModel("),
     between("function populateComposerEfforts(", "const NL_ROUTE_TARGETS ="),
     between("const autoDefaults = window.FW_COMPOSER_DEFAULTS", "function resolveComposerSelection()"),

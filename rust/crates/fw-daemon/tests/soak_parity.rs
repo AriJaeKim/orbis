@@ -476,13 +476,15 @@ fn soak_parity_api_prompt_casual_chat_skips_rag_and_uses_loopback_fallback() {
 
     let payload = serde_json::to_vec(&json!({
         "prompt": "hi there",
-        "provider": "auto"
+        "provider": "auto",
+        // Exercise the casual-chat skip decision with retrieval enabled for this request.
+        "rag_auto_inject": true
     }))
     .expect("serialize prompt payload");
 
     let build_post = |auth_header: &str| {
         let mut req = format!(
-            "POST /api/prompt HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth_header}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            "POST /v1/prompt HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth_header}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
             payload.len()
         )
         .into_bytes();
@@ -494,15 +496,15 @@ fn soak_parity_api_prompt_casual_chat_skips_rag_and_uses_loopback_fallback() {
     let unauth_resp = route_with_web_host(&build_post(""), &snap, &web_cfg, Some(&token), now);
     assert_eq!(unauth_resp.status, 401);
     let unauth_json: Value =
-        serde_json::from_slice(&unauth_resp.body).expect("unauth /api/prompt JSON");
-    assert_schema_version("POST /api/prompt (unauth)", &unauth_json);
+        serde_json::from_slice(&unauth_resp.body).expect("unauth /v1/prompt JSON");
+    assert_schema_version("POST /v1/prompt (unauth)", &unauth_json);
     assert_eq!(unauth_json["error"]["code"], "unauthorized");
 
     // Authenticated casual-chat request skips RAG and routes via loopback fallback.
     let auth_header = format!("Authorization: Bearer {TEST_BEARER_TOKEN}\r\n");
     let ok_resp = route_with_web_host(&build_post(&auth_header), &snap, &web_cfg, Some(&token), now);
     assert_eq!(ok_resp.status, 200);
-    let ok_json: Value = serde_json::from_slice(&ok_resp.body).expect("ok /api/prompt JSON");
+    let ok_json: Value = serde_json::from_slice(&ok_resp.body).expect("ok /v1/prompt JSON");
     assert_eq!(ok_json["ok"], true, "{ok_json}");
     assert_eq!(ok_json["provider"], "qwen4", "{ok_json}");
     assert_eq!(ok_json["model"], DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL);

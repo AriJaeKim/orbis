@@ -58,7 +58,7 @@ class ArchitectureMapTests(unittest.TestCase):
                     defined.add(match[1])
                 self.assertIn(match[1], defined)
         self.assertTrue({"Daemon", "Clients", "Providers", "RAG", "Bridge"} <= defined)
-        for item in ("/api/prompt", "/v1/health", "/v1/rag/sync", "schedule_task",
+        for item in ("/v1/prompt", "/v1/health", "/v1/rag/sync", "schedule_task",
                      "lesson_verify", "fleet-watch", "Reply defaults", "__fw"):
             self.assertIn(item, doc)
 

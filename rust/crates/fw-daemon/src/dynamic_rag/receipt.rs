@@ -136,7 +136,9 @@ mod tests {
             Some(Arc::new(RevokeDuringSearch(fixture.0.clone()))),
         );
         let prompt = "Refactor verify_session_guard in src/guard.rs";
-        let result = stage.execute(&RagRouteInput::for_prompt(prompt), prompt);
+        let mut input = RagRouteInput::for_prompt(prompt);
+        input.rag_auto_inject_override = Some(true);
+        let result = stage.execute(&input, prompt);
         assert_eq!(result.prompt, prompt);
         assert_eq!(result.trace.retrieval_receipt.visibility_filtered_count, 1);
         assert_eq!(result.trace.retrieval_receipt.injected_count, 0);

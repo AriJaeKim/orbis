@@ -96,14 +96,26 @@ impl TreeIndex {
         {
             return Err(TreeError::Stale);
         }
+        Ok(Self::rank_sections(&self.path, &text, &self.nodes, query))
+    }
+
+    /// Query an immutable indexed snapshot. No request-derived file is opened.
+    pub(crate) fn query_indexed(path: &str, text: &str, query: &str) -> Result<String, TreeError> {
+        if text.len() > MAX_TREE_BYTES {
+            return Err(TreeError::TooLarge);
+        }
+        Ok(Self::rank_sections(path, text, &parse(text)?, query))
+    }
+
+    fn rank_sections(path: &str, text: &str, nodes: &[Node], query: &str) -> String {
         let query = query.trim().to_lowercase();
         if query.is_empty() {
-            return Ok(String::new());
+            return String::new();
         }
         let words = |c: char| !c.is_alphanumeric();
         let terms: BTreeSet<_> = query.split(words).filter(|word| !word.is_empty()).collect();
         let mut ranked = Vec::new();
-        for node in &self.nodes {
+        for node in nodes {
             let title = node.title.to_lowercase();
             let matches: BTreeSet<_> = title
                 .split(words)
@@ -121,7 +133,7 @@ impl TreeIndex {
             let mut end = start - 1;
             let mut bytes = 0;
             let separator = if output.is_empty() { "" } else { "\n" };
-            let prefix = format!("{separator}{}:{start}-", self.path);
+            let prefix = format!("{separator}{path}:{start}-");
             for line in &lines[start - 1..node.end_line] {
                 if output.len()
                     + prefix.len()
@@ -141,7 +153,7 @@ impl TreeIndex {
                 output.extend(lines[start - 1..end].iter().copied());
             }
         }
-        Ok(output)
+        output
     }
 }
 

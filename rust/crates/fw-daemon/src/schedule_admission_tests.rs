@@ -1,0 +1,123 @@
+// Keep dispatcher tests independent of concurrent host builds.
+impl PromptExecutorScheduleDispatcher {
+    pub(crate) fn with_schedule_test_memory(mut self) -> Self {
+        const TOTAL: u64 = 100;
+        const AVAILABLE: u64 = 40;
+        self.memory_fn = || crate::host::snapshot_from_bytes(TOTAL, AVAILABLE);
+        self
+    }
+}
+
+mod schedule_admission_tests {
+    use super::*;
+    use crate::schedules::{ExecutionMode, ScheduleDispatcher};
+    use fw_core::policy_eval::compute::{ComputeContext, Phase, REPLAN_STALL_COUNT};
+
+    fn target() -> crate::schedules::DueScheduleRun {
+        let mut run = schedule_run_for_fallback_test();
+        run.name = "Neon".into();
+        run.compute = Some(ComputeContext {
+            phase: Phase::Build,
+            ..Default::default()
+        });
+        run
+    }
+
+    #[test]
+    fn pins_require_a_snapshot_before_any_execution_mode() {
+        let exec = Arc::new(StubPromptExecutor::new("unexpected"));
+        let dispatcher =
+            PromptExecutorScheduleDispatcher::new(exec.clone()).with_schedule_test_memory();
+        let mut run = target();
+        run.provider = Some("codex".into());
+        for mode in [
+            ExecutionMode::Console,
+            ExecutionMode::Delegate,
+            ExecutionMode::Direct,
+        ] {
+            run.execution_mode = mode;
+            run.use_schedule_provider = mode == ExecutionMode::Console;
+            assert_eq!(
+                dispatcher.dispatch(&run).unwrap_err(),
+                "schedule_snapshot_unavailable"
+            );
+        }
+        assert!(exec.recorded.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn pacing_exemption_cannot_revive_an_unusable_provider() {
+        for case in [
+            "hold", "reserve", "cap", "stale", "unknown", "disabled", "auth", "missing", "critical",
+        ] {
+            let exec = Arc::new(StubPromptExecutor::new("ok"));
+            let (mut status, mut providers) = cloud_snapshot_for_test()().unwrap();
+            match case {
+                "reserve" => status["meters"]["codex"]["five_hour"]["pct"] = json!(90),
+                "cap" => status["meters"]["codex"]["weekly"]["pct"] = json!(100),
+                _ => status["provider_pacing_modes"]["openai"] = json!("hold"),
+            }
+            match case {
+                "stale" => status["meters"]["codex"]["stale"] = json!(true),
+                "unknown" => status["meters"]["codex"] = Value::Null,
+                "disabled" => providers["codex"]["enabled"] = json!(false),
+                "auth" => providers["codex"]["authenticated"] = json!(false),
+                "missing" => providers["openai"]["available"] = json!(false),
+                "critical" => status["ram_used_pct"] = json!(99),
+                _ => {}
+            }
+            let mut dispatcher = PromptExecutorScheduleDispatcher::new(exec.clone())
+                .with_schedule_test_memory()
+                .with_now_fn(fixed_now)
+                .with_cloud_fallback_snapshot(Arc::new(move || {
+                    Some((status.clone(), providers.clone()))
+                }));
+            dispatcher.memory_fn = || None;
+            for provider in ["auto", "codex"] {
+                let mut run = target();
+                run.provider = Some(provider.into());
+                let allowed = matches!(case, "hold" | "reserve" | "cap");
+                assert_eq!(
+                    dispatcher.dispatch(&run).is_ok(),
+                    allowed,
+                    "{provider}/{case}"
+                );
+                run.name = "ordinary".into();
+                assert!(dispatcher.dispatch(&run).is_err(), "{provider}/{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn pin_never_overrides_blind_review_or_forbidden_models() {
+        let exec = Arc::new(StubPromptExecutor::new("unexpected"));
+        let dispatcher = PromptExecutorScheduleDispatcher::new(exec.clone())
+            .with_schedule_test_memory()
+            .with_cloud_fallback_snapshot(cloud_snapshot_for_test())
+            .with_now_fn(fixed_now);
+        let mut run = target();
+        run.provider = Some("codex".into());
+        for author_provider in [None, Some(ProviderKind::Codex)] {
+            run.compute = Some(ComputeContext {
+                blind_review: true,
+                author_provider,
+                ..Default::default()
+            });
+            assert!(dispatcher.dispatch(&run).is_err());
+        }
+        run.compute = None;
+        run.model = Some("gemini-4-carbon".into());
+        assert_eq!(dispatcher.dispatch(&run).unwrap_err(), "forbidden_model");
+        assert!(exec.recorded.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn replan_does_not_probe_or_execute() {
+        let dispatcher =
+            PromptExecutorScheduleDispatcher::new(Arc::new(StubPromptExecutor::new("unexpected")))
+                .with_cloud_fallback_snapshot(Arc::new(|| panic!("unexpected probe")));
+        let mut run = target();
+        run.compute.as_mut().unwrap().stall_count = REPLAN_STALL_COUNT;
+        assert_eq!(dispatcher.dispatch(&run).unwrap_err(), "replan_required");
+    }
+}

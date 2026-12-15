@@ -110,8 +110,7 @@ pub(in crate::worktrees) fn remove_worktree_locked(
         ));
     }
 
-    // Confirm the target is actually registered as a linked worktree of `canonical_repo`
-    // and resolve its authoritative metadata dir for the filter policy below.
+    // Verify the linked worktree registration in `canonical_repo` and resolve its metadata dir.
     let wt_git_dir =
         resolve_registered_worktree_git_dir(canonical_repo, &canonical_target, timeout)?;
 
@@ -672,15 +671,16 @@ fn remove_regular_file(
     use windows_sys::Win32::Storage::FileSystem::{
         DELETE, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ, FILE_WRITE_ATTRIBUTES,
     };
-    // regular sets FILE_FLAG_OPEN_REPARSE_POINT and validates the open handle.
     let mut options = fs::File::options();
     options
         .access_mode(DELETE | FILE_READ_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
         .share_mode(FILE_SHARE_READ);
+    // regular sets FILE_FLAG_OPEN_REPARSE_POINT and validates the open handle.
     let (file, meta) = crate::storage::regular(path, &mut options)?;
     verify_entry(contents, relative, &file, false)?;
     let mut perms = meta.permissions();
     if perms.readonly() {
+        #[expect(clippy::permissions_set_readonly_false, reason = "Windows attributes only")]
         perms.set_readonly(false);
         file.set_permissions(perms)?;
     }

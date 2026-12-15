@@ -21,7 +21,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Mutex,
 };
 
 mod approval;
@@ -40,7 +40,7 @@ pub use approval::{
 pub use providers::{
     ProviderPacingPatch, ProviderPacingSettings, ProviderTogglePatch, ProviderToggleSettings,
 };
-pub(crate) use routes::respond_toggles;
+pub(crate) use routes::{pace_models, respond_toggles};
 pub use sharing::{
     FleetCapability, FleetSharingConfig, FleetSharingPatch, PeerSharingOverrides,
     PeerSharingOverridesPatch,

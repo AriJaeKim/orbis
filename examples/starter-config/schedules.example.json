@@ -12,6 +12,16 @@
   },
   "schedules": [
     {
+      "name": "Tier-0 watch dedup smoke check",
+      "category": "autopilot",
+      "status": "paused",
+      "execution_mode": "direct",
+      "provider": "colab",
+      "cadence": {"kind": "interval", "interval_secs": 86400},
+      "timezone": "UTC",
+      "prompt": "Classify these synthetic [WATCH] duplicates without tools. Recheck on changed tag, unknown age or age >= 7 days. Otherwise skip. Return only a JSON array of decisions in order. Cases (age in days, stored tag, observed tag): (1,v1,v1), (1,v1,v2), (7,v1,v1), (unknown,v1,v1)."
+    },
+    {
       "name": "Queue and Gate Tick",
       "category": "autopilot",
       "status": "paused",

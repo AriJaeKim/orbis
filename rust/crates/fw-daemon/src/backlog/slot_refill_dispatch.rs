@@ -37,19 +37,22 @@ impl Ledger {
     pub(crate) fn refill(
         &mut self,
         id: &str,
-        cap: usize,
+        admit: impl FnOnce(usize) -> std::result::Result<(), &'static str>,
         svc: &SessionService,
         provider: &str,
         model: &str,
     ) -> Result<&'static str> {
+        // The delegate rechecks policy at dispatch. Avoid durable claims and
+        // parent threads for providers already known to be ineligible.
+        match svc.delegate_policy(Some(provider)) {
+            Ok(_) => {}
+            Err(ServiceError::ManagedProviderDenied) => return Ok(crate::managed::DENIED),
+            Err(_) => return Ok(crate::managed::UNAVAILABLE),
+        }
         let now = Utc::now();
         let stamp = now.to_rfc3339();
+        let mut denied = "conflict";
         let claim = self.write(|tx| {
-            // The primary runs ticks serially. Recheck runner capacity here because
-            // completed delegates may still have backlog work awaiting review.
-            if !svc.refill_delegate_count(Some(id)).is_some_and(|n| n < cap) {
-                return Ok(None);
-            }
             let path: Option<String> = tx.query_row(
                 "SELECT worktree FROM backlog_items WHERE id=?", [id], |row| row.get(0)
             )?;
@@ -65,6 +68,15 @@ impl Ledger {
                         return Ok(None);
                     }
                 }
+            }
+            // The primary serializes ticks, but live occupancy and RAM may
+            // change between launches. Check both before committing a claim.
+            let Some(delegates) = svc.refill_delegate_count(Some(id)) else {
+                return Ok(None);
+            };
+            if let Err(reason) = admit(delegates) {
+                denied = reason;
+                return Ok(None);
             }
             let changed = tx.execute(
                 "UPDATE backlog_items AS q SET status='in_progress', updated_at=?
@@ -93,7 +105,7 @@ impl Ledger {
             Ok(Some(task))
         })?;
         let Some((prompt, worktree)) = claim else {
-            return Ok("conflict");
+            return Ok(denied);
         };
         let run_id = format!("refill-{id}-{}", now.timestamp_micros());
         let result = svc

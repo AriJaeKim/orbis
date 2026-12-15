@@ -9,7 +9,6 @@
 //! Routes wired in [`crate::http`]:
 //! - `GET /v1/rag/threads/search?q=<query>&project_id=<opt>&thread_id=<opt>&role=<opt>&limit=<opt>&include_delegates=<opt>`
 //! - `POST /v1/rag/threads/search` with JSON `{ "query", "project_id"?, "thread_id"?, "role"?, "limit"?, "include_delegates"? }`
-//! - Legacy aliases `/api/rag/threads/search`
 #![forbid(unsafe_code)]
 
 use crate::{
@@ -27,7 +26,6 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 pub const RAG_THREADS_SEARCH_PATH: &str = "/v1/rag/threads/search";
-pub const LEGACY_RAG_THREADS_SEARCH_PATH: &str = "/api/rag/threads/search";
 
 /// Upper bound on JSON request body size for `POST /v1/rag/threads/search`.
 pub const MAX_THREAD_RAG_BODY_BYTES: usize = 4 * 1024;

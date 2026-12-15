@@ -1,0 +1,202 @@
+//! Private scheduler admission. Only the scheduler supplies the role. A pacing
+//! exemption never manufactures a healthy meter or an enabled endpoint.
+use super::*;
+use crate::dispatch_eval::{self, ModelTier};
+use crate::host::{MemoryPressure, MemorySnapshot};
+use fw_core::policy_eval::compute::{ComputeContext, LOCAL_RAM_CEILING_PCT};
+
+// Scheduled Claude uses dontAsk even when no permission mode was requested.
+// Interactive selection shares endpoint checks but does not inject this flag.
+pub(in crate::web_host_routes) fn check_scheduled_mode(
+    name: &str,
+    policy: Option<&fw_core::managed_policy::ManagedPolicy>,
+) -> Result<(), &'static str> {
+    if cloud_kind(name) == Some(ProviderKind::Claude)
+        && RuntimeMode::Auto.is_above(policy.and_then(|p| p.limits.max_runtime_mode))
+    {
+        return Err("runtime_mode_ceiling");
+    }
+    Ok(())
+}
+
+pub(super) fn scheduled_available(
+    status: &Value,
+    providers: &Value,
+    name: &str,
+    orchestrator: bool,
+) -> bool {
+    crate::managed::load(None).is_ok_and(|policy| {
+        check_scheduled_mode(name, policy.as_ref()).is_ok()
+            && crate::managed::allows(policy.as_ref(), name)
+            && endpoint_available(status, providers, name, orchestrator)
+    })
+}
+
+pub(crate) fn available(status: &Value, providers: &Value, name: &str, orchestrator: bool) -> bool {
+    crate::managed::check(name).is_ok() && endpoint_available(status, providers, name, orchestrator)
+}
+
+fn endpoint_available(status: &Value, providers: &Value, name: &str, orchestrator: bool) -> bool {
+    (orchestrator || !endpoint_is_held(status, providers, None, name))
+        && provider_name_aliases(name)
+            .iter()
+            .copied()
+            .chain([name])
+            .all(|key| {
+                let endpoint = &providers[key];
+                let meter = &status["meters"][key];
+                [endpoint, meter].into_iter().all(|entry| {
+                    [
+                        "enabled",
+                        "available",
+                        "installed",
+                        "authenticated",
+                        "login_valid",
+                        "auth_ok",
+                    ]
+                    .iter()
+                    .all(|field| entry[*field] != false)
+                })
+            })
+}
+
+fn cloud_kind(name: &str) -> Option<ProviderKind> {
+    SCHEDULE_TOOL_CAPABLE_PROVIDERS
+        .into_iter()
+        .find(|&kind| provider_aliases(kind).contains(&name))
+}
+
+// Also used by interactive project assignment. An unclassified thread may
+// have no quota meter, but known exhaustion still prevents selection.
+pub(crate) fn project_available(
+    snap: &Snapshot<'_>,
+    name: &str,
+    orchestrator: bool,
+    now: DateTime<Utc>,
+) -> bool {
+    available(snap.status, snap.providers, name, orchestrator)
+        && (orchestrator
+            || !cloud_kind(name)
+                .is_some_and(|kind| dispatch_eval::known_quota_exhausted(snap.status, kind, now)))
+}
+
+pub(super) fn safe_memory(
+    status: &Value,
+    providers: &Value,
+    live: Option<MemorySnapshot>,
+) -> Result<Option<MemorySnapshot>, &'static str> {
+    if !status.is_object()
+        || !providers.is_object()
+        || dispatch_eval::is_demo_object(status)
+        || status["stale"] == true
+        || status["ok"] == false
+        || !status["error"].is_null()
+    {
+        return Err("schedule_snapshot_unavailable");
+    }
+    let memory = dispatch_eval::resolve_host_memory(status, live);
+    if memory.is_some_and(|m| m.pressure == MemoryPressure::Critical) {
+        return Err("host_ram_critical");
+    }
+    Ok(memory)
+}
+
+pub(super) fn request(context: ComputeContext) -> DispatchEvalRequest {
+    DispatchEvalRequest {
+        task_kind: if context.blind_review {
+            TaskKind::BlindReview
+        } else {
+            TaskKind::Implementation
+        },
+        risk_level: RiskLevel::Medium,
+        scope_size: Some(ScopeSize::Medium),
+        author_provider: context.author_provider,
+        touched_paths: None,
+    }
+}
+
+pub(crate) fn admit_pin(
+    snap: &Snapshot<'_>,
+    name: &str,
+    model: Option<&str>,
+    context: ComputeContext,
+    is_orchestrator: bool,
+    live: Option<MemorySnapshot>,
+    now: DateTime<Utc>,
+) -> Result<(), String> {
+    let memory = safe_memory(snap.status, snap.providers, live)?;
+    if model.is_some_and(is_forbidden_model) || (name == "bonsai" && is_qwen_model(model)) {
+        return Err("forbidden_model".into());
+    }
+    if !scheduled_available(snap.status, snap.providers, name, is_orchestrator) {
+        return Err("scheduled_thread_provider_unavailable".into());
+    }
+    if let Some(kind) = cloud_kind(name) {
+        let decision = evaluate_for_tier(
+            &request(context),
+            snap.status,
+            snap.providers,
+            memory,
+            now,
+            TierSelection {
+                is_orchestrator,
+                tier: Some(ModelTier::MidWeight),
+                policy: None,
+            },
+            |candidate| candidate == kind,
+        );
+        if !decision.allowed || decision.provider != Some(kind) {
+            return Err(decision
+                .considered_providers
+                .iter()
+                .find(|c| c.provider == kind)
+                .map_or(decision.reason, |c| c.reason.clone()));
+        }
+    } else {
+        // An unclassified endpoint cannot establish independent authorship.
+        if context.blind_review {
+            return Err("blind_review_provider_unverified".into());
+        }
+        let id = crate::threads::project_assignment::canonical(name)?;
+        if !matches!(id.as_str(), "qwen4" | "bonsai" | "colab")
+            && snap.providers[name]["available"] != true
+        {
+            return Err("scheduled_thread_provider_unavailable".into());
+        }
+        if matches!(id.as_str(), "qwen4" | "bonsai")
+            && memory.is_none_or(|m| m.used_percent >= f64::from(LOCAL_RAM_CEILING_PCT))
+        {
+            return Err("local_memory_unavailable".into());
+        }
+    }
+    Ok(())
+}
+
+pub(in crate::web_host_routes) fn auto_cli(
+    status: &Value,
+    providers: &Value,
+    memory: Option<MemorySnapshot>,
+    is_orchestrator: bool,
+    now: DateTime<Utc>,
+) -> Option<(String, Option<String>)> {
+    let memory = safe_memory(status, providers, memory).ok()?;
+    let decision = evaluate_for_tier(
+        &request(ComputeContext::default()),
+        status,
+        providers,
+        memory,
+        now,
+        TierSelection {
+            is_orchestrator,
+            ..Default::default()
+        },
+        |kind| {
+            SCHEDULE_TOOL_CAPABLE_PROVIDERS.contains(&kind)
+                && scheduled_available(status, providers, kind.as_str(), is_orchestrator)
+        },
+    );
+    if !decision.allowed || decision.model.as_deref().is_some_and(is_forbidden_model) {
+        return None;
+    }
+    Some((decision.provider?.as_str().into(), decision.model))
+}

@@ -1,0 +1,336 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const scriptPath = path.join(__dirname, "../web/assets/safety_hooks_panel.js");
+const source = fs.readFileSync(scriptPath, "utf8");
+const panelMod = require(scriptPath);
+
+function createFakeDom() {
+  const byId = new Map();
+  function makeNode(tag) {
+    const children = [];
+    const attrs = new Map();
+    const listeners = new Map();
+    let text = "";
+    let idVal = "";
+    const node = {
+      tagName: String(tag).toUpperCase(),
+      dataset: {},
+      style: "",
+      className: "",
+      value: "",
+      children,
+      get id() { return idVal; },
+      set id(v) {
+        if (idVal && byId.get(idVal) === node) byId.delete(idVal);
+        idVal = String(v || "");
+        if (idVal) byId.set(idVal, node);
+      },
+      set textContent(v) { text = String(v ?? ""); children.length = 0; },
+      get textContent() { return text + children.map(c => c.textContent).join("\n"); },
+      append(...nodes) { for (const n of nodes) children.push(n); },
+      replaceChildren(...nodes) { text = ""; children.length = 0; for (const n of nodes) children.push(n); },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      async dispatch(type, ev = {}) {
+        const event = Object.assign({ preventDefault() {} }, ev);
+        for (const fn of listeners.get(type) || []) await fn(event);
+      },
+      remove() {
+        if (idVal && byId.get(idVal) === node) byId.delete(idVal);
+      },
+      findAll(pred) {
+        const out = [];
+        if (pred(node)) out.push(node);
+        for (const c of children) out.push(...c.findAll(pred));
+        return out;
+      },
+    };
+    return node;
+  }
+  const safetyHost = makeNode("div");
+  safetyHost.id = "fleetSafetyProSection";
+  const body = makeNode("body");
+  body.append(safetyHost);
+  return {
+    document: {
+      body,
+      createElement: makeNode,
+      getElementById(id) { return byId.get(id) || null; },
+    },
+    safetyHost,
+  };
+}
+
+function jsonRes(status, body) {
+  return { ok: status >= 200 && status < 300, status, async json() { return body; } };
+}
+
+test("safety_hooks_panel.js enforces strict DOM (zero innerHTML), <= 500 lines, and <= 200 char lines", () => {
+  const lines = source.split(/\r?\n/);
+  assert.ok(lines.length <= 500, `Expected <= 500 lines, got ${lines.length}`);
+  const maxLen = Math.max(...lines.map(l => l.length));
+  assert.ok(maxLen <= 200, `Expected max line length <= 200, got ${maxLen}`);
+  assert.doesNotMatch(source, /innerHTML|outerHTML|insertAdjacentHTML/);
+});
+
+test("mounts into Safety tab, sends live /v1/* requests with safe fetch options, and renders all tabs", async () => {
+  const { document, safetyHost } = createFakeDom();
+  const calls = [];
+  const fetchFn = async (url, opts) => {
+    calls.push({ url, opts });
+    assert.equal(opts.credentials, "same-origin");
+    assert.equal(opts.redirect, "error");
+    assert.equal(opts.cache, "no-store");
+    if (url === "/v1/hook-timers") {
+      return jsonRes(200, { hook_timers: [{ id: "ht-1", name: "Nightly Lint", command: "cargo", status: "active", cadence: { kind: "interval", interval_secs: 300 } }] });
+    }
+    if (url === "/v1/custom-scripts") {
+      return jsonRes(200, { allowed_dirs: ["/scripts"], scripts: [{ id: "sc-1", name: "Audit", path: "/scripts/audit.py", invocation: "python", permissions: { enabled: true } }] });
+    }
+    if (url === "/v1/memory-files") {
+      return jsonRes(200, { memory_files: [{ slot_key: "global__shared", bytes: 42, sha256: "abc123" }] });
+    }
+    if (url === "/v1/file-policy/session") {
+      return jsonRes(200, { bearer: "fp-tok-1" });
+    }
+    if (url === "/v1/file-policy") {
+      assert.equal(opts.headers && opts.headers.Authorization, "Bearer fp-tok-1");
+      return jsonRes(200, { mode: "exclusions", allowed_roots: [], blocked_paths: ["vault"], blocked_globs: ["*.env"], project_exclusions: [] });
+    }
+    if (url === "/v1/feature-requests") {
+      return jsonRes(200, { items: [{ id: "fr_1", project_id: "orbis", prompt: "Add wave 3B", priority: "high", status: "queued" }] });
+    }
+    return jsonRes(404, { error: "not_found" });
+  };
+
+  const api = panelMod.mount({ document, fetch: fetchFn, autoLoad: false });
+  assert.ok(api);
+  await api.refreshAll();
+
+  const urls = calls.map(c => c.url).sort();
+  assert.deepEqual(urls, [
+    "/v1/custom-scripts",
+    "/v1/feature-requests",
+    "/v1/file-policy",
+    "/v1/file-policy/session",
+    "/v1/hook-timers",
+    "/v1/memory-files",
+  ]);
+  assert.match(safetyHost.textContent, /Nightly Lint/);
+  assert.match(safetyHost.textContent, /1 items/);
+
+  api.selectTab("scripts");
+  assert.match(safetyHost.textContent, /Audit/);
+
+  api.selectTab("memory");
+  assert.match(safetyHost.textContent, /global__shared/);
+
+  api.selectTab("policy");
+  assert.match(safetyHost.textContent, /mode: exclusions/);
+
+  api.selectTab("requests");
+  assert.match(safetyHost.textContent, /Add wave 3B/);
+});
+
+test("create/edit/delete forms submit expected POST/PATCH/PUT/DELETE payloads", async () => {
+  const { document } = createFakeDom();
+  const mutations = [];
+  const fetchFn = async (url, opts) => {
+    const parsed = opts.body ? JSON.parse(opts.body) : undefined;
+    if (opts.method !== "GET") mutations.push({ method: opts.method, url, body: parsed });
+    if (url === "/v1/hook-timers" && opts.method === "POST") return jsonRes(201, { hook_timer: { id: "ht-new" } });
+    if (url === "/v1/hook-timers") return jsonRes(200, { hook_timers: [] });
+    if (url === "/v1/custom-scripts" && opts.method === "POST") return jsonRes(201, { script: { id: "sc-new" } });
+    if (url === "/v1/custom-scripts") return jsonRes(200, { scripts: [] });
+    if (url === "/v1/memory-files/global__shared" && opts.method === "PUT") return jsonRes(200, { ok: true, memory_file: { slot_key: "global__shared", content: parsed.content, sha256: "newsha" } });
+    if (url === "/v1/memory-files") return jsonRes(200, { memory_files: [] });
+    if (url === "/v1/file-policy/session") return jsonRes(200, { bearer: "fp-tok-1" });
+    if (url === "/v1/file-policy" && opts.method === "POST") {
+      assert.equal(opts.headers && opts.headers.Authorization, "Bearer fp-tok-1");
+      return jsonRes(200, parsed);
+    }
+    if (url === "/v1/file-policy/check" && opts.method === "POST") {
+      assert.equal(opts.headers && opts.headers.Authorization, "Bearer fp-tok-1");
+      return jsonRes(200, { mode: "exclusions", allowed: false, reason: "blocked_glob" });
+    }
+    if (url === "/v1/file-policy") {
+      assert.equal(opts.headers && opts.headers.Authorization, "Bearer fp-tok-1");
+      return jsonRes(200, { mode: "exclusions", allowed_roots: [], blocked_paths: [], blocked_globs: ["*.env"], project_exclusions: [] });
+    }
+    if (url === "/v1/feature-requests" && opts.method === "POST") return jsonRes(201, { item: { id: "fr_new" } });
+    if (url === "/v1/feature-requests") return jsonRes(200, { items: [] });
+    return jsonRes(404, { error: "not_found" });
+  };
+
+  const api = panelMod.mount({ document, fetch: fetchFn, autoLoad: false });
+  await api.refreshAll();
+
+  // 1. Create hook timer
+  const hookForm = api.panel.findAll(n => n.dataset.shForm === "hookCreate")[0];
+  api.panel.findAll(n => n.dataset.shField === "hookName")[0].value = "Check";
+  api.panel.findAll(n => n.dataset.shField === "hookCommand")[0].value = "python";
+  api.panel.findAll(n => n.dataset.shField === "hookArgs")[0].value = "-V";
+  api.panel.findAll(n => n.dataset.shField === "hookKind")[0].value = "interval";
+  api.panel.findAll(n => n.dataset.shField === "hookCadence")[0].value = "120";
+  await hookForm.dispatch("submit");
+
+  // 2. Register custom script
+  api.selectTab("scripts");
+  const scriptForm = api.panel.findAll(n => n.dataset.shForm === "scriptCreate")[0];
+  api.panel.findAll(n => n.dataset.shField === "scriptName")[0].value = "Build";
+  api.panel.findAll(n => n.dataset.shField === "scriptPath")[0].value = "/scripts/build.py";
+  api.panel.findAll(n => n.dataset.shField === "scriptInvocation")[0].value = "python";
+  await scriptForm.dispatch("submit");
+
+  // 3. Save memory file slot and verify saved content immediately renders in editor
+  api.selectTab("memory");
+  const memForm = api.panel.findAll(n => n.dataset.shForm === "memorySave")[0];
+  api.panel.findAll(n => n.dataset.shField === "memorySlot")[0].value = "global__shared";
+  api.panel.findAll(n => n.dataset.shField === "memoryContent")[0].value = "# Shared memory";
+  await memForm.dispatch("submit");
+  assert.equal(api.panel.findAll(n => n.dataset.shField === "memoryContent")[0].value, "# Shared memory");
+
+  // 4. Save file policy & check path
+  api.selectTab("policy");
+  const polForm = api.panel.findAll(n => n.dataset.shForm === "policySave")[0];
+  api.panel.findAll(n => n.dataset.shField === "policyMode")[0].value = "exclusions";
+  api.panel.findAll(n => n.dataset.shField === "policyBlockedGlobs")[0].value = "*.env\n*.key";
+  await polForm.dispatch("submit");
+  const checkForm = api.panel.findAll(n => n.dataset.shForm === "policyCheck")[0];
+  api.panel.findAll(n => n.dataset.shField === "policyCheckPath")[0].value = "/repo/secret.env";
+  await checkForm.dispatch("submit");
+  assert.match(api.panel.textContent, /DENIED \(blocked_glob\)/);
+
+  // 5. Add feature request
+  api.selectTab("requests");
+  const frForm = api.panel.findAll(n => n.dataset.shForm === "frCreate")[0];
+  api.panel.findAll(n => n.dataset.shField === "frProject")[0].value = "orbis";
+  api.panel.findAll(n => n.dataset.shField === "frPrompt")[0].value = "Ship wave 3B";
+  api.panel.findAll(n => n.dataset.shField === "frPriority")[0].value = "high";
+  await frForm.dispatch("submit");
+
+  assert.deepEqual(
+    mutations.map(m => `${m.method} ${m.url}`),
+    [
+      "POST /v1/hook-timers",
+      "POST /v1/custom-scripts",
+      "PUT /v1/memory-files/global__shared",
+      "POST /v1/file-policy",
+      "POST /v1/file-policy/check",
+      "POST /v1/feature-requests",
+    ],
+  );
+  assert.deepEqual(mutations[0].body.cadence, { kind: "interval", interval_secs: 120 });
+  assert.deepEqual(mutations[3].body.blocked_globs, ["*.env", "*.key"]);
+});
+
+test("error and unavailable states show ? / unavailable and never report unknown as 0", async () => {
+  const { document } = createFakeDom();
+  const fetchFn = async (url) => {
+    if (url === "/v1/hook-timers") return jsonRes(503, { error: "endpoint_unavailable" });
+    if (url === "/v1/custom-scripts") throw new Error("connection refused");
+    if (url === "/v1/memory-files") return jsonRes(200, { unexpected: true });
+    if (url === "/v1/file-policy") return jsonRes(503, { error: "file_policy_unavailable" });
+    return jsonRes(503, { error: "feature_requests_unavailable" });
+  };
+
+  const api = panelMod.mount({ document, fetch: fetchFn, autoLoad: false });
+  await api.refreshAll();
+
+  for (const key of ["hooks", "scripts", "memory", "policy", "requests"]) {
+    api.selectTab(key);
+    const text = api.panel.textContent;
+    assert.match(text, /Unavailable \(\?\)/);
+    assert.doesNotMatch(text, /0 items|No hook timers|No custom scripts|No memory files|No feature requests/);
+  }
+});
+
+test("file-policy bearer handshake retries once on 401 session expiry", async () => {
+  const { document } = createFakeDom();
+  let sessionCount = 0;
+  let postAttempts = 0;
+  const authHeaders = [];
+  const fetchFn = async (url, opts) => {
+    if (url === "/v1/file-policy/session") {
+      sessionCount += 1;
+      return jsonRes(200, { bearer: "tok-" + sessionCount });
+    }
+    if (url === "/v1/file-policy" && opts.method === "GET") {
+      authHeaders.push({ method: "GET", url, auth: opts.headers && opts.headers.Authorization });
+      return jsonRes(200, { mode: "specific", allowed_roots: ["/ok"], blocked_paths: [], blocked_globs: [], project_exclusions: [] });
+    }
+    if (url === "/v1/file-policy" && opts.method === "POST") {
+      postAttempts += 1;
+      authHeaders.push({ method: "POST", url, auth: opts.headers && opts.headers.Authorization });
+      if (postAttempts === 1) return jsonRes(401, { error: "session_expired" });
+      return jsonRes(200, JSON.parse(opts.body));
+    }
+    if (url === "/v1/file-policy/check" && opts.method === "POST") {
+      authHeaders.push({ method: "POST", url, auth: opts.headers && opts.headers.Authorization });
+      return jsonRes(200, { mode: "specific", allowed: true, reason: "allowed_root" });
+    }
+    if (url === "/v1/hook-timers") return jsonRes(200, { hook_timers: [] });
+    if (url === "/v1/custom-scripts") return jsonRes(200, { scripts: [] });
+    if (url === "/v1/memory-files") return jsonRes(200, { memory_files: [] });
+    if (url === "/v1/feature-requests") return jsonRes(200, { items: [] });
+    return jsonRes(404, { error: "not_found" });
+  };
+
+  const api = panelMod.mount({ document, fetch: fetchFn, autoLoad: false });
+  await api.refreshAll();
+  api.selectTab("policy");
+
+  const polForm = api.panel.findAll(n => n.dataset.shForm === "policySave")[0];
+  await polForm.dispatch("submit");
+
+  const checkForm = api.panel.findAll(n => n.dataset.shForm === "policyCheck")[0];
+  api.panel.findAll(n => n.dataset.shField === "policyCheckPath")[0].value = "/ok/file.txt";
+  await checkForm.dispatch("submit");
+
+  assert.equal(sessionCount, 2);
+  assert.equal(postAttempts, 2);
+  assert.deepEqual(authHeaders, [
+    { method: "GET", url: "/v1/file-policy", auth: "Bearer tok-1" },
+    { method: "POST", url: "/v1/file-policy", auth: "Bearer tok-1" },
+    { method: "POST", url: "/v1/file-policy", auth: "Bearer tok-2" },
+    { method: "GET", url: "/v1/file-policy", auth: "Bearer tok-2" },
+    { method: "POST", url: "/v1/file-policy/check", auth: "Bearer tok-2" },
+  ]);
+  assert.match(api.panel.textContent, /ALLOWED \(allowed_root\)/);
+});
+
+test("failed mutate shows error banner in place without wiping user-entered form inputs", async () => {
+  const { document } = createFakeDom();
+  const fetchFn = async (url, opts) => {
+    if (url === "/v1/hook-timers" && opts.method === "POST") return jsonRes(400, { error: "invalid_cadence" });
+    if (url === "/v1/hook-timers") return jsonRes(200, { hook_timers: [] });
+    if (url === "/v1/custom-scripts") return jsonRes(200, { scripts: [] });
+    if (url === "/v1/memory-files") return jsonRes(200, { memory_files: [] });
+    if (url === "/v1/file-policy/session") return jsonRes(200, { bearer: "tok-1" });
+    if (url === "/v1/file-policy") return jsonRes(200, { mode: "specific", allowed_roots: [], blocked_paths: [], blocked_globs: [], project_exclusions: [] });
+    if (url === "/v1/feature-requests") return jsonRes(200, { items: [] });
+    return jsonRes(404, { error: "not_found" });
+  };
+
+  const api = panelMod.mount({ document, fetch: fetchFn, autoLoad: false });
+  await api.refreshAll();
+
+  const hookForm = api.panel.findAll(n => n.dataset.shForm === "hookCreate")[0];
+  const nameIn = api.panel.findAll(n => n.dataset.shField === "hookName")[0];
+  const cmdIn = api.panel.findAll(n => n.dataset.shField === "hookCommand")[0];
+  nameIn.value = "My Draft Timer";
+  cmdIn.value = "cargo";
+  await hookForm.dispatch("submit");
+
+  assert.match(document.getElementById("fwShStatus").textContent, /Create timer failed: invalid_cadence/);
+  assert.equal(api.panel.findAll(n => n.dataset.shField === "hookName")[0], nameIn);
+  assert.equal(nameIn.value, "My Draft Timer");
+  assert.equal(cmdIn.value, "cargo");
+});

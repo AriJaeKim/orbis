@@ -1,0 +1,212 @@
+"""Offline contract, generated export and raw route regression checks."""
+from collections import Counter
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+try:
+    from tools.generate_v1_clients import method_name
+    from tools.wiring_ratchet import base_inventory
+finally:
+    sys.path.pop(0)
+
+CLIENTS = ("desktop/src/generated/v1-client.ts", "mobile/src/generated/v1-client.ts")
+WEB = "web/assets/generated/v1-routes.js"
+BASELINE = ROOT / "docs/raw_route_literal_baseline.json"
+INITIAL_SHA256 = "6bd13acd7c7e3e5d9254d034298fd7cfabafc27b67dd661665de8156a45cf7b4"
+# Count duplicates and interpolated templates too. Deliberately conservative in comments.
+LITERAL = re.compile(
+    r"""(?P<quote>['"]|(?P<template>`))"""
+    r"""(?:\\[\s\S]|(?!(?P=quote))(?(template)[^\\]|[^\\\r\n]))*?"""
+    r"""(?<!@tauri-apps)(?P<route>/(?:v1|api)/(?:\\.|(?!(?P=quote))[^\\\r\n])*)(?P=quote)"""
+)
+
+
+# Independent of the generated spec so a dropped operation cannot pass by regenerating all clients.
+AUDITED_ROUTES = {
+    "/v1/approvals": {"GET"},
+    "/v1/approvals/{id}/decide": {"POST"},
+    "/v1/backlog/bookmarks": {"GET", "PUT"},
+    "/v1/rag/telemetry": {"GET"},
+    "/v1/team/roster": {"GET"},
+    "/v1/team/invite": {"POST"},
+    "/v1/team/role": {"POST"},
+    "/v1/glasses/hud": {"GET"},
+    "/v1/auth/logout": {"POST"},
+    "/v1/rag/query": {"GET", "POST"},
+    "/v1/custom-scripts": {"GET", "POST"},
+    "/v1/hook-timers": {"GET", "POST"},
+    "/v1/integrations/t3": {"GET"},
+    "/v1/file-policy": {"GET", "POST"},
+    "/v1/memory-files": {"GET"},
+    "/v1/feature-requests": {"GET", "POST"},
+    "/v1/backlog": {"GET", "POST"},
+    "/v1/worktrees/prune": {"POST"},
+    "/v1/cores/verify": {"POST"},
+    "/v1/coach/tick": {"POST"},
+    "/v1/coach/lessons": {"GET"},
+    "/v1/dispatch/evaluate": {"POST"},
+    "/v1/cutover/readiness": {"GET"},
+    "/v1/standalone/cutover": {"GET"},
+}
+
+
+def inventory(root=ROOT):
+    result = {}
+    for folder in ("desktop/src", "mobile/src", "web"):
+        for file in (root / folder).rglob("*"):
+            path = file.relative_to(root).as_posix()
+            if path in (*CLIENTS, WEB):
+                continue
+            if path != "web/index.html" and file.suffix.lower() not in {
+                ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts",
+            }:
+                continue
+            counts = Counter(m["route"] for m in LITERAL.finditer(file.read_text(encoding="utf-8")))
+            if counts:
+                result[path] = dict(counts)
+    return result
+
+
+def additions(current, previous):
+    return {file: extra for file, counts in current.items()
+            if (extra := Counter(counts) - Counter(previous.get(file, {})))}
+
+
+def expected_routes():
+    paths = json.loads((ROOT / "docs/openapi.v1.json").read_bytes())["paths"]
+    return {method_name(verb, path):
+            [verb.upper(), path] for path, item in paths.items() for verb in item
+            if verb in "get put post delete options head patch trace".split()}
+
+
+def node(script, source):
+    return json.loads(subprocess.check_output(
+        ["node", "--input-type=module", "-e", script], input=source, cwd=ROOT))
+
+
+class GeneratedClients(unittest.TestCase):
+    def test_audited_operations(self):
+        routes = expected_routes().values()
+        for path, methods in AUDITED_ROUTES.items():
+            with self.subTest(path=path):
+                self.assertEqual({verb for verb, route in routes if route == path}, methods)
+
+    def test_byte_drift(self):
+        with TemporaryDirectory() as tmp:
+            subprocess.run([sys.executable, "-I", "tools/generate_v1_clients.py", "--output-root", tmp],
+                           check=True, cwd=ROOT)
+            for path in (*CLIENTS, WEB):
+                with self.subTest(path=path):
+                    self.assertEqual((ROOT / path).read_bytes(), (Path(tmp) / path).read_bytes())
+
+    def test_web_exports(self):
+        subprocess.run(["node", "--check", WEB], cwd=ROOT, check=True)
+        result = node("""
+            import {readFileSync} from 'node:fs';
+            const mod = await import('data:text/javascript;base64,' + readFileSync(0).toString('base64'));
+            const routes = mod.V1_ROUTES;
+            console.log(JSON.stringify([Object.keys(mod).sort(), Object.isFrozen(routes), routes,
+                Object.fromEntries(Object.keys(routes).map(k => [k, mod.v1Route(k, "apr-test")]))]));
+        """, (ROOT / WEB).read_bytes())
+        paths = {name: path for name, (_, path) in expected_routes().items()}
+        self.assertEqual(result, [["V1_ROUTES", "v1Route"], True, paths,
+                                  {k: v.replace("{id}", "apr-test") for k, v in paths.items()}])
+
+    def test_typescript_exports(self):
+        expected = expected_routes()
+        for path in CLIENTS:
+            source = (ROOT / path).read_text(encoding="utf-8")
+            self.assertEqual(re.findall(r"^export const (\w+)", source, re.M), ["V1_ROUTES", "V1_CLIENT"])
+            self.assertEqual(dict(re.findall(r'^  (\w+): "([^"]+)",', source, re.M)),
+                             {name: route for name, (_, route) in expected.items()})
+            methods = re.findall(r"^  async (\w+)<", source, re.M)
+            self.assertCountEqual(methods, expected.keys())
+
+    def test_typescript_dispatch(self):
+        local = [ROOT / app / "node_modules/typescript/bin/tsc" for app in ("desktop", "mobile")]
+        compiler = next((["node", str(path)] for path in local if path.is_file()), None)
+        if not compiler:
+            tsc = shutil.which("tsc")
+            if not tsc:
+                if os.environ.get("CI"):
+                    self.fail("TypeScript compiler required in CI")
+                self.skipTest("TypeScript compiler unavailable")
+            compiler = [tsc]
+        with TemporaryDirectory() as tmp:
+            subprocess.run([*compiler, "--strict", "--noUnusedLocals", "--noUnusedParameters",
+                            "--target", "ES2020", "--module", "ESNext", "--allowJs", "--checkJs",
+                            "--outDir", tmp, *CLIENTS, WEB], cwd=ROOT, check=True)
+            for path in CLIENTS:
+                compiled = (Path(tmp) / path).with_suffix(".js")
+                result = node("""
+                    import {readFileSync} from 'node:fs';
+                    const mod = await import('data:text/javascript;base64,' + readFileSync(0).toString('base64'));
+                    const calls = {};
+                    for (const [key, method] of Object.entries(mod.V1_CLIENT)) {
+                        calls[key] = await method(async (verb, path) => [verb, path], "apr-test");
+                        if (mod.V1_ROUTES[key].includes("{id}")) {
+                            let rejected = false;
+                            try { await method(async () => null, "../other"); } catch { rejected = true; }
+                            if (!rejected) throw new Error("invalid path accepted");
+                        }
+                    }
+                    console.log(JSON.stringify([Object.keys(mod).sort(), calls]));
+                """, compiled.read_bytes())
+                dispatched = {key: [verb, route.replace("{id}", "apr-test")]
+                              for key, (verb, route) in expected_routes().items()}
+                self.assertEqual(result, [["V1_CLIENT", "V1_ROUTES"], dispatched])
+
+    def test_raw_literal_inventory(self):
+        baseline = json.loads(BASELINE.read_bytes())
+        current = inventory()
+        self.assertFalse(additions(current, baseline), additions(current, baseline))
+        self.assertEqual(current, baseline, "Retire stale raw literal allowances")
+        previous = base_inventory(BASELINE, baseline, INITIAL_SHA256, require_base=True)
+        if previous is not None:
+            self.assertEqual(additions(baseline, previous), {})
+
+    def test_no_live_alias_allowances_in_app_code(self):
+        registry = json.loads((ROOT / "docs/api_sunset.json").read_bytes())
+        live = {route["path"]: route["alias_of"] for route in registry["routes"]
+                if route.get("successor_live", True)}
+        for file, counts in json.loads(BASELINE.read_bytes()).items():
+            if not file.startswith(("desktop/src/", "mobile/src/")):
+                continue
+            if "/__tests__/" in file or re.search(r"\.(test|spec)\.", file):
+                continue
+            for literal in counts:
+                path = literal.partition("?")[0]
+                for alias, successor in live.items():
+                    if path == alias or (alias.endswith("/") and path.startswith(alias)):
+                        self.fail(f"{file}: replace {literal} with {successor}")
+
+    def test_scan_scope_and_prefixed_literals(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = ("web/index.html", "web/auth_gate.js", "web/assets/generated/custom.js",
+                     "desktop/src/generated/custom.ts", "mobile/src/generated/custom.ts")
+            for path in (*files, *CLIENTS, WEB):
+                file = root / path
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text('`prefix\n${base}/v1/threads/${id}/clear`; "http://host/api/items"', encoding="utf-8")
+            self.assertEqual(inventory(root), {
+                path: {"/v1/threads/${id}/clear": 1, "/api/items": 1} for path in files
+            })
+
+    def test_duplicate_replacement_and_removal(self):
+        sample = """'/v1/a' "/v1/a" `/api/items/${id}`"""
+        counts = Counter(m["route"] for m in LITERAL.finditer(sample))
+        self.assertEqual(counts, {"/v1/a": 2, "/api/items/${id}": 1})
+        prior = {"a.ts": {"/v1/a": 1, "/v1/b": 2}}
+        self.assertEqual(additions({"a.ts": counts}, prior),
+                         {"a.ts": {"/v1/a": 1, "/api/items/${id}": 1}})
+        self.assertEqual(additions({"a.ts": {"/v1/b": 1}}, prior), {})

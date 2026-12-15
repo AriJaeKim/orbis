@@ -80,9 +80,11 @@ describe("defaults and slot_refill wire mapping", () => {
       enabled: true,
       min_active_streams: 8,
       max_active_streams: 24,
-      ram_ceiling_pct: 85,
+      max_ram_pct: 85,
     });
     expect(fromSlotRefillConfig(wire)).toEqual(cfg);
+    expect(evaluateRefillPreview(fromSlotRefillConfig(wire), 7, 85).shouldRefill).toBe(false);
+    expect(evaluateRefillPreview(fromSlotRefillConfig(wire), 7, 84).streamsToSpawn).toBe(1);
     expect(fromSlotRefillConfig(undefined)).toEqual(DEFAULT_REFILL_HOOK_CONFIG);
     expect(fromSlotRefillConfig({ enabled: true })).toEqual({
       enabled: true,
@@ -120,11 +122,11 @@ describe("field and cross-field validation", () => {
     expect(validateMaxActiveStreams("nope", 4).valid).toBe(false);
   });
 
-  it("validates RAM Ceiling % within 60..95", () => {
-    expect(validateRamCeilingPct(RAM_CEILING_MIN)).toEqual({ valid: true, value: 60, error: null });
+  it("validates RAM Ceiling % within 10..95", () => {
+    expect(validateRamCeilingPct(RAM_CEILING_MIN)).toEqual({ valid: true, value: 10, error: null });
     expect(validateRamCeilingPct(RAM_CEILING_MAX)).toEqual({ valid: true, value: 95, error: null });
     expect(validateRamCeilingPct("90")).toEqual({ valid: true, value: 90, error: null });
-    for (const bad of ["", "59", "96", "89.5", "high", 59, 96, 80.1, Number.NaN]) {
+    for (const bad of ["", "9", "96", "89.5", "high", 9, 96, 80.1, Number.NaN]) {
       expect(validateRamCeilingPct(bad).valid, String(bad)).toBe(false);
     }
   });
@@ -255,9 +257,9 @@ describe("RefillHookPanel SSR rendering and dirty-only bar", () => {
       committed,
       committed,
       { ...configToRawInputs(committed), ramCeilingPct: "99" },
-      { ...EMPTY_FIELD_ERRORS, ramCeilingPct: "RAM Ceiling must be between 60% and 95%." },
+      { ...EMPTY_FIELD_ERRORS, ramCeilingPct: "RAM Ceiling must be between 10% and 95%." },
     );
-    expect(html).toContain("RAM Ceiling must be between 60% and 95%.");
+    expect(html).toContain("RAM Ceiling must be between 10% and 95%.");
     expect(html).toContain("refill-hook-ram-error");
     expect(html).not.toContain("refill-hook-action-bar");
     expect(html).not.toContain("Apply Changes");
@@ -270,11 +272,11 @@ describe("RefillHookPanel SSR rendering and dirty-only bar", () => {
       draft,
       committed,
       { ...configToRawInputs(draft), ramCeilingPct: "99" },
-      { ...EMPTY_FIELD_ERRORS, ramCeilingPct: "RAM Ceiling must be between 60% and 95%." },
+      { ...EMPTY_FIELD_ERRORS, ramCeilingPct: "RAM Ceiling must be between 10% and 95%." },
     );
     expect(html).toContain("refill-hook-action-bar");
     expect(html).toContain("Fix validation errors before applying.");
-    expect(html).toContain("RAM Ceiling must be between 60% and 95%.");
+    expect(html).toContain("RAM Ceiling must be between 10% and 95%.");
     expect(html).toMatch(/data-testid="refill-hook-apply-btn"[^>]*disabled/);
   });
 });

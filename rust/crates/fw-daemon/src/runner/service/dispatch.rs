@@ -13,7 +13,7 @@ use crate::threads::{
 };
 use crate::wake_inbox::{BatchAdmissionError, DelegateBatch};
 use chrono::{DateTime, Utc};
-use fw_core::managed_policy::read_managed_policy_file;
+use fw_core::managed_policy::{ManagedPolicy, read_managed_policy_file};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -22,6 +22,7 @@ impl SessionService {
         &self,
         parent_thread_id: &str,
         requested_mode: Option<PermissionMode>,
+        provider: Option<&str>,
     ) -> Result<PermissionMode, ServiceError> {
         let parent_ceiling = {
             let store = self
@@ -48,9 +49,7 @@ impl SessionService {
         let permission_mode = PermissionMode::enforce_ceiling(requested_mode, Some(parent_ceiling))
             .map_err(|e| ServiceError::InvalidInput(e.to_string()))?;
 
-        let policy = read_managed_policy_file(&self.managed_policy_path)
-            .map_err(|_| ServiceError::Unavailable("managed_policy_unavailable"))?;
-        if let Some(policy) = policy
+        if let Some(policy) = self.delegate_policy(provider)?
             && let Some(ceiling) = policy.limits.max_runtime_mode
         {
             let thread_id = parent_thread_id.to_owned();
@@ -67,6 +66,18 @@ impl SessionService {
         }
 
         Ok(permission_mode)
+    }
+
+    pub(crate) fn delegate_policy(
+        &self,
+        provider: Option<&str>,
+    ) -> Result<Option<ManagedPolicy>, ServiceError> {
+        let policy = read_managed_policy_file(&self.managed_policy_path)
+            .map_err(|_| ServiceError::Unavailable(crate::managed::UNAVAILABLE))?;
+        if provider.is_some_and(|id| !crate::managed::allows(policy.as_ref(), id)) {
+            return Err(ServiceError::ManagedProviderDenied);
+        }
+        Ok(policy)
     }
 
     fn persist_delegate(
@@ -131,7 +142,7 @@ impl SessionService {
                 "invalid text-only delegate".into(),
             ));
         }
-        self.authorized_delegate_mode(&input.parent_thread_id, Some(PermissionMode::ReadOnly))?;
+        self.authorized_delegate_mode(&input.parent_thread_id, Some(PermissionMode::ReadOnly), Some(&input.provider))?;
         let (executor, default_model) = pinned
             .or_else(|| {
                 self.loopback_executor
@@ -325,7 +336,7 @@ impl SessionService {
             None => None,
         };
         let permission_mode =
-            self.authorized_delegate_mode(&input.parent_thread_id, input.permission_mode)?;
+            self.authorized_delegate_mode(&input.parent_thread_id, input.permission_mode, Some(provider.as_str()))?;
 
         // Reserve runner capacity BEFORE persisting the delegate record so a 503
         // AtCapacity rejection never consumes the delegate ID or emits a failure wake.

@@ -170,6 +170,10 @@ pub struct RagSqliteStats {
 pub trait RagSqliteProbeRunner: Send + Sync {
     fn probe_sqlite(&self, db_path: &Path) -> Option<RagSqliteStats>;
 
+    fn query_symbols(&self, path: &Path, terms: &[String], limit: usize) -> Option<Vec<RawRagProbeHit>> {
+        self.query_terms(path, None, terms, limit)
+    }
+
     /// Execute a bounded read-only term search against `db_path` (and optional `docs_path`).
     /// Returns `None` when the DB cannot be queried or the runner does not support term search.
     fn query_terms(
@@ -217,6 +221,10 @@ pub use crate::rag_sqlite::NativeSqliteRagProber;
 pub struct PythonSqliteRagProber;
 
 impl RagSqliteProbeRunner for PythonSqliteRagProber {
+    fn query_symbols(&self, path: &Path, terms: &[String], limit: usize) -> Option<Vec<RawRagProbeHit>> {
+        NativeSqliteRagProber.query_symbols(path, terms, limit)
+    }
+
     fn probe_sqlite(&self, db_path: &Path) -> Option<RagSqliteStats> {
         NativeSqliteRagProber.probe_sqlite(db_path)
     }
@@ -408,14 +416,16 @@ impl LocalRagBackend {
             return RagProbeReport::unavailable(terms.to_vec());
         };
         let raw = match project {
-            Some(id) => crate::rag_sqlite::query_scoped_terms(
+            Some(id) => crate::rag_sqlite::query(
                 path,
                 docs_path.as_deref(),
                 &bounded_terms,
                 RAG_PROBE_TOP_K,
                 Some(id),
                 false,
+                include_docs,
             ),
+            None if !include_docs => prober.query_symbols(path, &bounded_terms, RAG_PROBE_TOP_K),
             None => prober.query_terms(path, docs_path.as_deref(), &bounded_terms, RAG_PROBE_TOP_K),
         };
         let Some(raw_hits) = raw else {

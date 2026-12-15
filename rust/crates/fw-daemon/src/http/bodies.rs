@@ -1,0 +1,305 @@
+//! HTTP bodies (extracted from `http.rs`).
+
+use super::*;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CreateThreadBody {
+    #[serde(default)]
+    pub(super) id: Option<String>,
+    pub(super) title: String,
+    pub(super) provider: String,
+    pub(super) model: String,
+    #[serde(default)]
+    pub(super) project_id: Option<String>,
+    /// First user prompt, recorded atomically with the new thread so a send
+    /// that fails afterwards cannot leave an empty thread behind.
+    #[serde(default)]
+    pub(super) initial_message: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CreateMessageBody {
+    #[serde(default)]
+    pub(super) id: Option<String>,
+    pub(super) role: String,
+    pub(super) content: String,
+    #[serde(default)]
+    pub(super) finish_reason: Option<String>,
+    #[serde(default)]
+    pub(super) partial: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ClearThreadBody {
+    pub(super) expected_last_message_id: String,
+    pub(super) handoff_summary: String,
+}
+
+pub(crate) fn client_request_id<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<String>, D::Error> {
+    const MAX_ID_BYTES: usize = 128;
+    let id = String::deserialize(de)?;
+    if !(1..=MAX_ID_BYTES).contains(&id.len())
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return Err(serde::de::Error::custom("invalid client_request_id"));
+    }
+    Ok(Some(id))
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CreateDelegateBody {
+    #[serde(
+        default,
+        deserialize_with = "client_request_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(super) client_request_id: Option<String>,
+    #[serde(default)]
+    pub(super) id: Option<String>,
+    pub(super) parent_thread_id: String,
+    pub(super) provider: String,
+    #[serde(default)]
+    pub(super) model: Option<String>,
+    pub(super) prompt: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) batch_group_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) batch_size: Option<usize>,
+    #[serde(default)]
+    pub(super) worktree: Option<String>,
+    /// `"worktree"` runs the delegate in a fresh git worktree; `"none"` (or absent) keeps
+    /// the caller-supplied `worktree` behavior.
+    #[serde(default)]
+    pub(super) isolation: Option<String>,
+    /// Base ref for an isolated worktree (default: the repository HEAD).
+    #[serde(default)]
+    pub(super) base_branch: Option<String>,
+    /// Repository to branch the isolated worktree from (default: the configured repo).
+    #[serde(default)]
+    pub(super) repo_path: Option<String>,
+    /// Omitted requests use the supervised default, subject to the stored parent ceiling.
+    #[serde(default)]
+    pub(super) permission_mode: crate::runner::PermissionMode,
+    #[serde(default)]
+    pub(super) target_node: Option<String>,
+    #[serde(default)]
+    pub(super) required_capabilities: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WatchPrBody {
+    pub(super) url: String,
+    #[serde(default)]
+    pub(super) thread_id: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CiRerunBody {
+    #[serde(default)]
+    pub(super) run_id: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CancelDelegateBody {
+    #[serde(default)]
+    pub(super) reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CreateWorktreeBody {
+    pub(super) id: String,
+    pub(super) branch: String,
+    #[serde(default)]
+    pub(super) base_ref: Option<String>,
+    #[serde(default)]
+    pub(super) repo_path: Option<String>,
+}
+
+pub(super) fn parse_json_body<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Result<T, Response> {
+    parse_json_body_with_limit(body, MAX_BODY_BYTES)
+}
+
+pub(crate) fn parse_json_body_with_limit<T: for<'de> Deserialize<'de>>(
+    body: &[u8],
+    max_bytes: usize,
+) -> Result<T, Response> {
+    if body.is_empty() {
+        return Err(error(400, "empty_body"));
+    }
+    if body.len() > max_bytes {
+        return Err(error(413, "payload_too_large"));
+    }
+    let limits = Limits {
+        max_bytes,
+        ..Limits::default()
+    };
+    let value = parse_strict(body, limits).map_err(|_| error(400, "invalid_json"))?;
+    serde_json::from_value(value).map_err(|_| error(400, "invalid_request"))
+}
+
+pub(super) fn map_worktree_error(err: WorktreeError) -> Response {
+    match err {
+        WorktreeError::IgnoredUntrackedFiles { count } => json_response(
+            409,
+            &json!({"schema_version":SCHEMA_VERSION,"error":{"code":"ignored_untracked_files","count":count}}),
+        ),
+        WorktreeError::IgnoredInventoryIncomplete => error(409, "ignored_inventory_incomplete"),
+        WorktreeError::InvalidInput(_) => error(400, "invalid_request"),
+        WorktreeError::ForbiddenPath(_) => error(403, "forbidden_path"),
+        WorktreeError::NotFound(_) => error(404, "not_found"),
+        WorktreeError::AlreadyExists(_) | WorktreeError::Conflict(_) => error(409, "conflict"),
+        WorktreeError::TimedOut(_) => error(504, "git_timeout"),
+        WorktreeError::LimitExceeded(_) => error(502, "git_output_limit"),
+        WorktreeError::GitFailed { .. } => error(502, "git_error"),
+        WorktreeError::Io(_) => crate::http_guards::internal_error_response(),
+    }
+}
+
+pub(super) fn query_byte_options(
+    query: Option<&str>,
+    max_bytes: usize,
+    allow_cursor: bool,
+) -> Result<(Option<usize>, Option<crate::runner::LogCursor>), &'static str> {
+    let query = query.unwrap_or_default();
+    if query.is_empty() {
+        return Ok((None, None));
+    }
+    let mut cap = None;
+    let mut cursor = None;
+    for pair in query.split('&') {
+        let Some((name, value)) = pair.split_once('=') else {
+            return Err("invalid_query");
+        };
+        if allow_cursor && name == "cursor" {
+            let parsed = crate::runner::LogCursor::parse(value)?;
+            if cursor.replace(parsed).is_some() {
+                return Err("duplicate_query_parameter");
+            }
+            continue;
+        }
+        if name != "max_bytes" {
+            return Err("unknown_query_parameter");
+        }
+        let parsed = value
+            .parse::<usize>()
+            .ok()
+            .filter(|&v| v > 0 && v <= max_bytes && value.bytes().all(|b| b.is_ascii_digit()))
+            .ok_or("invalid_max_bytes")?;
+        if cap.replace(parsed).is_some() {
+            return Err("duplicate_query_parameter");
+        }
+    }
+    Ok((cap, cursor))
+}
+
+pub(super) const DEFAULT_DELEGATES_LIMIT: usize = 200;
+pub(super) const MAX_DELEGATES_LIMIT: usize = 500;
+
+pub(super) fn delegate_list_limit(query: Option<&str>) -> Result<usize, &'static str> {
+    let query = query.unwrap_or_default();
+    if query.is_empty() {
+        return Ok(DEFAULT_DELEGATES_LIMIT);
+    }
+    let mut limit = None;
+    for pair in query.split('&') {
+        let Some((name, value)) = pair.split_once('=') else {
+            return Err("invalid_query");
+        };
+        if name != "limit" {
+            return Err("unknown_query_parameter");
+        }
+        let parsed = value
+            .parse::<usize>()
+            .ok()
+            .filter(|&v| {
+                v > 0 && v <= MAX_DELEGATES_LIMIT && value.bytes().all(|b| b.is_ascii_digit())
+            })
+            .ok_or("invalid_limit")?;
+        if limit.replace(parsed).is_some() {
+            return Err("duplicate_query_parameter");
+        }
+    }
+    Ok(limit.unwrap_or(DEFAULT_DELEGATES_LIMIT))
+}
+
+pub(super) fn worktree_remove_force(query: Option<&str>) -> Result<bool, &'static str> {
+    let query = query.unwrap_or_default();
+    if query.is_empty() {
+        return Ok(false);
+    }
+    let mut force = None;
+    for pair in query.split('&') {
+        let Some((name, value)) = pair.split_once('=') else {
+            return Err("invalid_query");
+        };
+        if name != "force" {
+            return Err("unknown_query_parameter");
+        }
+        let parsed = match value {
+            "true" => true,
+            "false" => false,
+            _ => return Err("invalid_force_parameter"),
+        };
+        if force.replace(parsed).is_some() {
+            return Err("duplicate_query_parameter");
+        }
+    }
+    Ok(force.unwrap_or(false))
+}
+
+#[test]
+fn create_routes_accept_only_safe_client_request_ids() {
+    use crate::schedules::CreateScheduleBody;
+    let mut delegate = json!({"parent_thread_id":"thread","provider":"codex","prompt":"work"});
+    let mut schedule =
+        json!({"name":"daily","prompt":"work","cadence":{"kind":"interval","interval_secs":60}});
+    let check = |d: &Value, s: &Value, expected: Option<&str>, valid: bool| {
+        let a = parse_json_body::<CreateDelegateBody>(&serde_json::to_vec(d).unwrap());
+        let b = parse_json_body::<CreateScheduleBody>(&serde_json::to_vec(s).unwrap());
+        if valid {
+            assert_eq!(a.unwrap().client_request_id.as_deref(), expected);
+            assert_eq!(b.unwrap().client_request_id.as_deref(), expected);
+        } else {
+            assert_eq!(a.err().unwrap().status, 400);
+            assert_eq!(b.unwrap_err().status, 400);
+        }
+    };
+    check(&delegate, &schedule, None, true);
+    for id in [
+        json!("abc_.-09"),
+        json!("a".repeat(128)),
+        json!("a".repeat(129)),
+        json!(""),
+        json!("x/y"),
+        json!("\u{e9}"),
+        json!(null),
+        json!(1),
+    ] {
+        delegate["client_request_id"] = id.clone();
+        schedule["client_request_id"] = id.clone();
+        check(
+            &delegate,
+            &schedule,
+            id.as_str(),
+            id.as_str()
+                .is_some_and(|v| v == "abc_.-09" || v.len() == 128),
+        );
+    }
+    for body in [&mut delegate, &mut schedule] {
+        body["client_request_id"] = json!("ok");
+        body["unknown"] = json!(true);
+    }
+    check(&delegate, &schedule, None, false);
+}

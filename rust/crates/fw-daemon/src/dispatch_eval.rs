@@ -23,6 +23,8 @@
 //!   and never recommends forbidden models such as `gemini-4-carbon`.
 #![forbid(unsafe_code)]
 
+pub(crate) mod usage;
+
 use crate::{
     host::{MemoryPressure, MemorySnapshot, classify_used_percent, snapshot_from_bytes},
     toggles::ToggleState,
@@ -55,6 +57,7 @@ const FUTURE_SKEW_S: f64 = 300.0;
 const SESSION_WINDOW_MINS: u64 = 300;
 const WEEKLY_WINDOW_MINS: u64 = 10_080;
 const SECONDS_PER_MINUTE: f64 = 60.0;
+const MILLIS_PER_SECOND: f64 = 1000.0;
 const RESET_ROUNDING_TOLERANCE_S: f64 = 1.0;
 
 /// Models that must never be recommended by the deterministic evaluator.
@@ -291,7 +294,7 @@ pub fn resolve_risk(req: &DispatchEvalRequest) -> (RiskLevel, bool) {
     }
 }
 
-fn select_tier(task_kind: TaskKind, effective_risk: RiskLevel, scope: ScopeSize) -> ModelTier {
+pub(crate) fn select_tier(task_kind: TaskKind, effective_risk: RiskLevel, scope: ScopeSize) -> ModelTier {
     if effective_risk == RiskLevel::High || task_kind == TaskKind::BlindReview {
         ModelTier::Flagship
     } else if task_kind == TaskKind::Mechanical
@@ -364,7 +367,7 @@ fn tier_tiebreak_rank(tier: ModelTier, provider: ProviderKind) -> u8 {
     }
 }
 
-fn is_demo_object(v: &Value) -> bool {
+pub(crate) fn is_demo_object(v: &Value) -> bool {
     v["demo"] == Value::Bool(true)
         || v["mode"]
             .as_str()
@@ -522,7 +525,7 @@ fn is_timestamp_stale(raw: &Value, now: DateTime<Utc>) -> bool {
 /// Uses the caller-supplied live [`MemorySnapshot`] first when available,
 /// falling back to host memory embedded in `status` only when no live sample
 /// was supplied.
-fn resolve_host_memory(
+pub(crate) fn resolve_host_memory(
     status: &Value,
     live_memory: Option<MemorySnapshot>,
 ) -> Option<MemorySnapshot> {
@@ -655,7 +658,6 @@ fn quota_window_reset_ms(
     {
         return None;
     }
-    const MILLIS_PER_SECOND: f64 = 1000.0;
     let now_s = now.timestamp_millis() as f64 / MILLIS_PER_SECOND;
     let windows = ["five_hour", "seven_day", "weekly", "primary", "secondary"]
         .iter()
@@ -899,6 +901,12 @@ fn pre_reset_burn_active(
 pub(crate) fn overlay_pre_reset_burn_windows(status: &mut Value, toggles: &ToggleState) {
     if let Some(obj) = status.as_object_mut() {
         obj.insert(
+            "model_burn_modes".into(),
+            Value::Object(crate::toggles::pace_models(toggles).into_iter().filter_map(|row| {
+                Some((row["model"].as_str()?.to_owned(), row["burn_mode"].clone()))
+            }).collect()),
+        );
+        obj.insert(
             "provider_pre_reset_burn_windows".into(),
             Value::Object(
                 toggles
@@ -1058,6 +1066,7 @@ pub fn evaluate_at(
 
 #[derive(Default)]
 pub(crate) struct TierSelection<'a> {
+    pub is_orchestrator: bool,
     pub tier: Option<ModelTier>,
     pub policy: Option<&'a crate::auto_router::AutoRoutePolicy>,
 }
@@ -1118,15 +1127,14 @@ pub(crate) fn evaluate_for_tier(
         } else if model_pair.is_none() {
             within_budget = false;
             reject_reason = Some("tier_mismatch");
-        } else if !allows_provider(provider) || provider_is_disabled(providers, provider) {
+        } else if !allows_provider(provider) || provider_is_disabled(providers, provider)
+            || selection.policy.is_some_and(|p| !crate::managed::allows(p.managed.as_ref(), provider.as_str()))
+        {
             enabled = false;
             reject_reason = Some("provider_disabled");
-        } else if crate::web_host_routes::endpoint_is_held(
-            status,
-            providers,
-            None,
-            provider.as_str(),
-        ) {
+        } else if !selection.is_orchestrator
+            && crate::web_host_routes::endpoint_is_held(status, providers, None, provider.as_str())
+        {
             within_quota = false;
             reject_reason = Some("provider_pacing_hold");
         } else if provider == ProviderKind::Bonsai {
@@ -1165,13 +1173,13 @@ pub(crate) fn evaluate_for_tier(
                     if provider.has_weekly_quota() && weekly_pct.is_none() {
                         login_valid = false;
                         reject_reason = Some("unknown_telemetry");
-                    } else if limit_reached
+                    } else if !selection.is_orchestrator && (limit_reached
                         || session_pct.is_some_and(|s| s >= hard_session)
-                        || weekly_pct.is_some_and(|w| w >= hard_week)
+                        || weekly_pct.is_some_and(|w| w >= hard_week))
                     {
                         within_quota = false;
                         reject_reason = Some("hard_cap");
-                    } else if !auto_burn
+                    } else if !selection.is_orchestrator && !auto_burn
                         && !req.task_kind.is_review_class()
                         && session_pct.is_some_and(|s| s >= SESSION_REVIEW_RESERVE_PCT)
                     {
@@ -1225,7 +1233,8 @@ pub(crate) fn evaluate_for_tier(
                     model: m,
                     effort: e,
                     is_metered,
-                    auto_burn,
+                    // Model preferences affect ranking only, after eligibility checks.
+                    auto_burn: auto_burn || status["model_burn_modes"][m] == true,
                     effective_util_bps: eff_bps,
                     session_bps: sess_bps,
                     weekly_bps: week_bps,

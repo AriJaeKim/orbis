@@ -52,12 +52,8 @@ use std::{
 
 /// Canonical v1 collection route for detached Ad-Hoc background threads.
 pub const ADHOC_THREADS_PATH: &str = "/v1/adhoc";
-/// Legacy web-UI alias for [`ADHOC_THREADS_PATH`].
-pub const LEGACY_ADHOC_THREADS_PATH: &str = "/api/adhoc";
 /// Canonical v1 item route prefix for detached Ad-Hoc background threads.
 pub const ADHOC_THREAD_ITEM_PREFIX: &str = "/v1/adhoc/";
-/// Legacy web-UI alias for [`ADHOC_THREAD_ITEM_PREFIX`].
-pub const LEGACY_ADHOC_THREAD_ITEM_PREFIX: &str = "/api/adhoc/";
 
 /// Persisted filename inside `<state_dir>`.
 pub const ADHOC_THREADS_FILE_NAME: &str = "adhoc-threads.json";
@@ -166,7 +162,7 @@ pub struct AdHocCounts {
     pub failed: usize,
 }
 
-/// Request payload for `POST /v1/adhoc` (and `/api/adhoc`).
+/// Request payload for `POST /v1/adhoc`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdHocCreateRequest {
@@ -198,6 +194,7 @@ pub struct AdHocCreateRequest {
 pub enum AdHocError {
     InvalidInput(&'static str),
     ForbiddenModel,
+    ManagedPolicy(u16, &'static str),
     NotFound,
     StillRunning,
     ConcurrencyLimit,
@@ -213,6 +210,7 @@ impl fmt::Display for AdHocError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidInput(code) => write!(f, "invalid input: {code}"),
+            Self::ManagedPolicy(_, code) => f.write_str(code),
             Self::ForbiddenModel => f.write_str("forbidden model"),
             Self::NotFound => f.write_str("ad-hoc thread not found"),
             Self::StillRunning => f.write_str("ad-hoc thread is still running"),
@@ -732,7 +730,15 @@ impl AdHocStore {
             config.and_then(|cfg| cfg.dynamic_rag.clone());
 
         let prompt_preview = bound_redacted(&prompt, MAX_ADHOC_PREVIEW_CHARS);
-        executor.append_project_rules(project.as_deref(), &mut prompt);
+        let frozen = config.and_then(|cfg| cfg.frozen_context.as_ref());
+        let core = crate::frozen_context::Core::load(frozen, project.as_deref())
+            .map_err(AdHocError::InvalidInput)?;
+        let original_len = prompt.len();
+        if frozen.is_some() {
+            core.classify(&mut prompt);
+        } else {
+            executor.append_project_rules(project.as_deref(), &mut prompt);
+        }
         if prompt.len() > MAX_ADHOC_PROMPT_BYTES {
             return Err(AdHocError::InvalidInput("prompt_too_large"));
         }
@@ -742,6 +748,8 @@ impl AdHocStore {
         let toggle_state = config
             .and_then(|cfg| cfg.task_routing_toggles.as_ref())
             .and_then(|store| store.load().ok());
+        let managed = crate::managed::load(config)
+            .map_err(|_| AdHocError::ManagedPolicy(503, crate::managed::UNAVAILABLE))?;
         let mut auto_route_policy = if is_auto {
             let mut policy = AutoRoutePolicy::from_stores(
                 auto_policy,
@@ -750,6 +758,7 @@ impl AdHocStore {
                 &req.touched_paths,
                 now,
             );
+            policy.managed = managed.clone();
             apply_pacing_holds_to_policy(
                 &mut policy,
                 snap.status,
@@ -861,6 +870,9 @@ impl AdHocStore {
             return Err(AdHocError::ForbiddenModel);
         }
 
+        if provider != "auto" && !crate::managed::allows(managed.as_ref(), &provider) {
+            return Err(AdHocError::ManagedPolicy(403, crate::managed::DENIED));
+        }
         if has_image && !is_vision_provider(&provider) {
             return Err(AdHocError::Vision(vision_unavailable()));
         }
@@ -906,7 +918,10 @@ impl AdHocStore {
         let touched_paths = req.touched_paths;
         let rag_auto_inject = req.rag_auto_inject;
 
-        let resolved_req = ResolvedPromptRequest {
+        if frozen.is_some() {
+            prompt.truncate(original_len);
+        }
+        let mut resolved_req = ResolvedPromptRequest {
             prompt,
             provider,
             model: resolved_model,
@@ -917,6 +932,7 @@ impl AdHocStore {
             prompt_id: Some(prompt_id),
             permission_mode: None,
         };
+        core.attach(&mut resolved_req, Some(&thread_id), String::new(), false);
         let fallback_ctx = auto_route_policy.clone().map(|policy| AutoFallbackContext {
             status: snap.status.clone(),
             providers: snap.providers.clone(),
@@ -947,14 +963,7 @@ impl AdHocStore {
                         rag_auto_inject_override: rag_auto_inject,
                         has_inline_file_context: !worker_req.attachments.is_empty(),
                     };
-                    let default_stage;
-                    let stage = match dynamic_rag.as_deref() {
-                        Some(s) => s,
-                        None => {
-                            default_stage = DynamicRagStage::default();
-                            &default_stage
-                        }
-                    };
+                    let stage = dynamic_rag.unwrap_or_default();
                     let mut prompt = worker_req.prompt.clone();
                     append_workspace_grounding(&mut prompt, worker_req.project.as_deref());
                     let rag_result = stage.execute(&rag_input, &prompt);
@@ -1089,6 +1098,7 @@ fn parse_list_query(query: Option<&str>) -> Result<(Option<String>, Option<AdHoc
 fn map_adhoc_error(err: AdHocError) -> Response {
     match err {
         AdHocError::InvalidInput(code) => error(400, code),
+        AdHocError::ManagedPolicy(status, code) => error(status, code),
         AdHocError::ForbiddenModel => error(400, "forbidden_model"),
         AdHocError::NotFound => error(404, "not_found"),
         AdHocError::StillRunning => error(409, "adhoc_still_running"),
@@ -1102,7 +1112,7 @@ fn map_adhoc_error(err: AdHocError) -> Response {
     }
 }
 
-/// Handle `GET` / `HEAD` / `POST /v1/adhoc` (and `/api/adhoc`).
+/// Handle `GET` / `HEAD` / `POST /v1/adhoc`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn respond_adhoc_collection(
     head: &Head<'_>,
@@ -1177,7 +1187,7 @@ pub(crate) fn respond_adhoc_collection(
     }
 }
 
-/// Handle `GET` / `HEAD` / `DELETE /v1/adhoc/<id>` (and `/api/adhoc/<id>`).
+/// Handle `GET` / `HEAD` / `DELETE /v1/adhoc/<id>`.
 pub(crate) fn respond_adhoc_item(head: &Head<'_>, id: &str, store: Option<&AdHocStore>) -> Response {
     let Some(store) = store else {
         return error(503, "adhoc_unavailable");
@@ -1213,7 +1223,7 @@ pub(crate) fn respond_adhoc_item(head: &Head<'_>, id: &str, store: Option<&AdHoc
     }
 }
 
-/// Convenience helper for `POST /api/prompt` when `ad_hoc: true` is set.
+/// Convenience helper for `POST /v1/prompt` when `ad_hoc: true` is set.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_adhoc_from_prompt(
     store: Option<&AdHocStore>,

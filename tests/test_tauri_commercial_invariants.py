@@ -80,7 +80,7 @@ UNSAFE_PATTERN = re.compile(r'\bunsafe\b')
 UNSAFE_LINT_ALLOWED = re.compile(r'#!?\[\s*(?:forbid|deny)\s*\(\s*unsafe_code\s*\)\s*\]')
 URL_PATTERN = re.compile(r'\b(?:https?|wss?|ftp)://([^\s"\'`<>/?#\\]+)', re.IGNORECASE)
 RUST_RAW_STRING = re.compile(r'b?r(#*)"')
-RUST_TEST_MODULE = re.compile(r'#\[cfg\(test\)\]\s*(?:pub\s+)?mod\s+\w+\s*\{')
+RUST_TEST_MODULE = re.compile(r'#\[cfg\(test\)\]\s*(?:pub(?:\((?:super|crate|self)\))?\s+)?mod\s+\w+\s*\{')
 SCHEMA_CONST_RS = re.compile(r'pub\s+const\s+DASHBOARD_SCHEMA\s*:\s*u\d+\s*=\s*(\d+)\s*;')
 SCHEMA_CONST_TS = re.compile(r'export\s+const\s+DASHBOARD_SCHEMA\b[^=]*=\s*(\d+)')
 SCHEMA_CONST_PY = re.compile(r'^DASHBOARD_SCHEMA\s*=\s*(\d+)\s*$', re.MULTILINE)
@@ -315,7 +315,7 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(code.count('{'), code.count('}'))
 
     def test_test_modules_are_cut_out(self):
-        src = 'fn a() {}\n#[cfg(test)]\nmod tests {\n fn b() { let s = "}"; }\n}\nfn c() {}\n'
+        src = 'fn a() {}\n#[cfg(test)]\npub(super) mod tests {\n fn b() { let s = "}"; }\n}\nfn c() {}\n'
         keep, code = strip_source(src, rust=True)
         prod = ''.join(code[a:b] for a, b in rust_non_test_spans(code))
         self.assertIn('fn a', prod)

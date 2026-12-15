@@ -53,6 +53,7 @@ impl ScheduleStore {
                 legacy_target: record.legacy_target,
                 execution_mode: record.execution_mode,
                 routing: ScheduleRouting::of(record),
+                use_schedule_provider: record.use_schedule_provider,
                 target_thread_id: record.target_thread_id.clone(),
                 provider: record.provider.clone(),
                 model: record.model.clone(),
@@ -119,9 +120,11 @@ impl ScheduleStore {
             run.status = outcome.status;
             run.finished_at_ms = Some(outcome.finished_at_ms);
             run.summary = summary;
+            let run = run.clone();
+            stall::terminal(record, run.run_number, run.status, run.summary.as_deref().unwrap_or_default());
             Ok((
                 true,
-                OccurrenceOutcomeDisposition::Recorded { run: run.clone() },
+                OccurrenceOutcomeDisposition::Recorded { run },
             ))
         })
     }
@@ -207,7 +210,8 @@ impl ScheduleStore {
                     scheduled_for_ms,
                     now_ms,
                     quota_windows.schedule_reset_ms(record),
-                    is_orchestrator(&record.name, record.target_thread_id.as_deref()),
+                    record.category != ScheduleCategory::ModelCalibration
+                        && is_orchestrator(&record.name, record.target_thread_id.as_deref()),
                 ) {
                     record.next_run_at_ms = Some(recovery_ms);
                     changed = true;
@@ -261,6 +265,7 @@ impl ScheduleStore {
                     legacy_target: record.legacy_target,
                     execution_mode: record.execution_mode,
                     routing: ScheduleRouting::of(record),
+                    use_schedule_provider: record.use_schedule_provider,
                     target_thread_id: record.target_thread_id.clone(),
                     provider: record.provider.clone(),
                     model: record.model.clone(),

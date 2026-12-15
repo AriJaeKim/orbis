@@ -158,6 +158,7 @@ fn tick_due_isolates_leap_day_and_invalid_schedule_errors() {
         serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
     let invalid_id = "sched-0000000000000000".to_owned();
     persisted.items.push(ScheduleRecord {
+        stall: None,
         route: Default::default(),
         actions_mode: Default::default(),
         backlog_repo: None,
@@ -172,6 +173,7 @@ fn tick_due_isolates_leap_day_and_invalid_schedule_errors() {
         category: ScheduleCategory::Custom,
         legacy_target: false,
         execution_mode: ExecutionMode::Direct,
+        use_schedule_provider: false,
         target_thread_id: None,
         provider: None,
         model: None,
@@ -255,6 +257,7 @@ fn tick_due_skips_idle_scans_via_due_hint_and_invalidates_on_write() {
                 status: Some(ScheduleStatus::Active),
                 category: None,
                 execution_mode: ExecutionMode::Direct,
+                use_schedule_provider: false,
                 target_thread_id: None,
                 provider: None,
                 model: None,

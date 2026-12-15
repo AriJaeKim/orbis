@@ -1,5 +1,8 @@
 import { Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
-import { api, isLiveTauri, isOfflineError } from "./api";
+import {
+  api, importAndReloadLicense, importedLicenseSnapshot, isLiveTauri, isOfflineError, keepSamePanels, loadReleasePanels,
+  type LiveReleasePanels, type ReleasePanelsInput, type TokenEconomicsPayload,
+} from "./api";
 import { isBrowserDaemonActive, isBrowserHostedOrigin, probeBrowserDaemon } from "./browserDaemonTransport";
 import { ErrorBanner, OfflineBanner } from "./Banners";
 import {
@@ -21,6 +24,7 @@ import { COLAB_CONTROLS_CARD_ID, ColabControlsCard } from "./components/colab-co
 import { FleetMeshSharingCard } from "./components/FleetMeshSharingCard";
 import { TAILSCALE_PAIRING_CARD_ID, TailscalePairingCard } from "./components/tailscale-qr";
 import { CommandPalette, useCommandPaletteShortcut, type CommandPaletteAction } from "./components/CommandPalette";
+import { loadRagPolicy } from "./panelWorkbench/panelFeeds";
 import { DYNAMIC_RAG_CARD_ID, DynamicRagSettingsCard } from "./components/dynamic-rag";
 import {
   applyThemeVarsToElement, loadThemeStudioState, themeTokensToCssVars, type ThemeStudioState,
@@ -44,9 +48,8 @@ import {
 } from "./format";
 import { ModeSwitcher } from "./ModeSwitcher";
 import { NavTabs, panelId, tabId } from "./NavTabs";
-import { LicenseCard as EditionLicenseCard, type LicenseFields, type LicenseSnapshot } from "./components/license";
-import type { OrbisDependencyNode, OrbisFlowSnapshot } from "./components/orbis-flowchart";
-import { TokenEconomicsCard, type TokenEconomicsCardProps } from "./components/token-economics";
+import { LicenseCard as EditionLicenseCard, type LicenseSnapshot } from "./components/license";
+import { TokenEconomicsCard } from "./components/token-economics";
 import type { SendPromptHandler, StreamEntry } from "./components/orchestrator-page/orchestratorPageModel";
 import {
   DEFAULT_THREAD_MODEL, DEFAULT_THREAD_PROVIDER, INITIAL_DAEMON_WORKSPACE, PROMPTER_CLOSED, PROMPTER_LABEL,
@@ -58,6 +61,7 @@ import {
   togglePrompter, upsertDaemonDelegate, type DaemonWorkspaceState,
 } from "./prompterShell";
 import { ThreadsToggleButton } from "./ThreadsToggleButton";
+import { buildDelegateSwimlanes } from "./timeline/swimlanes";
 import {
   compareThreadsDesc,
   fromDaemonThreads,
@@ -82,6 +86,7 @@ import {
   TimelinePanel, preloadTimeline,
   FleetGraphPanel, preloadGraph,
   ScheduledTasksPanel, preloadSchedules,
+  ImprovementLoops, preloadLoops,
   OrbisFlowchartView, preloadFlowchart,
   LicenseDiagnosticsPanel, preloadDiagnostics,
   UpdatesPanel, preloadUpdates,
@@ -101,7 +106,7 @@ const viewPreloaders: Partial<Record<View, () => void>> = {
   flowchart: preloadFlowchart,
   diagnostics: preloadDiagnostics,
   updates: () => { preloadUpdates(); preloadThemeStudio(); },
-  schedules: preloadSchedules,
+  schedules: () => { preloadSchedules(); preloadLoops(); },
   panels: preloadWorkbench,
 };
 
@@ -176,24 +181,7 @@ export const VIEWS: { id: View; label: string }[] = [
   { id: "schedules", label: "Schedules" },
   { id: "panels", label: "Panels" },
 ];
-/// Live token-economics payload as the card accepts it; `null` until a live source feeds one (renders Unknown).
-export type TokenEconomicsPayload = TokenEconomicsCardProps["payload"];
-
-/// Host-fed data for the release panels. Every field is optional and fails closed when absent:
-/// token economics reads Unknown (never 0), the license reads Perpetual Fallback (never Commercial),
-/// and the flowchart reads "Snapshot unavailable".
-export interface ReleasePanelsInput {
-  tokenEconomics?: TokenEconomicsPayload;
-  license?: LicenseSnapshot | null;
-  orbisSnapshot?: OrbisFlowSnapshot | null;
-  orbisDependencies?: readonly OrbisDependencyNode[];
-}
-
-/// A pasted license has passed only the local screen, not the Rust verifier: it stays "unverified",
-/// so the card can never show Commercial Active from an import alone.
-export function importedLicenseSnapshot(fields: LicenseFields): LicenseSnapshot {
-  return { fields, verification: "unverified" };
-}
+export { importedLicenseSnapshot, type ReleasePanelsInput, type TokenEconomicsPayload } from "./api";
 /// How often the countdowns re-render.
 const TICK_MS = 30_000;
 /// The polite live region that carries the data-source reason.
@@ -254,9 +242,11 @@ export function App(
   } = {},
 ) {
   const [view, setView] = useState<View>(initialView);
-  // A local import only ever records an unverified license; the host's verified snapshot wins when given.
+  // Panels the host leaves out come from the daemon. A pasted license shows as unverified until the daemon has
+  // persisted it and been re-read; the host's snapshot wins when given.
   const [importedLicense, setImportedLicense] = useState<LicenseSnapshot | null>(null);
-  const licenseSnapshot = releasePanels.license ?? importedLicense;
+  const [livePanels, setLivePanels] = useState<LiveReleasePanels>({});
+  const licenseSnapshot = releasePanels.license ?? importedLicense ?? livePanels.license ?? null;
   const [prompter, setPrompter] = useState(PROMPTER_CLOSED);
   const [threadsOpen, setThreadsOpen] = useState(false);
   const [subagentsOpen, setSubagentsOpen] = useState(false);
@@ -499,6 +489,12 @@ export function App(
     const id = window.setInterval(() => setNow(Date.now()), TICK_MS);
     return () => window.clearInterval(id);
   }, []);
+  useEffect(() => { // Re-read the daemon-fed release panels on every tick; the commands are Tauri-only.
+    if (!isLiveTauri()) return undefined;
+    let current = true;
+    void loadReleasePanels(releasePanels).then((next) => { if (current) setLivePanels((prev) => keepSamePanels(prev, next)); });
+    return () => { current = false; };
+  }, [now, releasePanels.tokenEconomics, releasePanels.license, releasePanels.orbisSnapshot]);
 
   const live = prompterLive(source, connStatus);
   useEffect(() => { if (live) void rehydrateSavedLists(); }, [live, rehydrateSavedLists]);
@@ -1220,7 +1216,7 @@ export function App(
               guideDismissed={guideDismissed}
               onDismissGuide={handleDismissGuide}
               onRestoreGuide={handleRestoreGuide}
-              tokenEconomics={releasePanels.tokenEconomics ?? null}
+              tokenEconomics={releasePanels.tokenEconomics ?? livePanels.tokenEconomics ?? null}
               cachedSnapshotAtMs={cachedSnapshotAtMs}
               onNewProject={() => setNewProjectOpen(true)}
               projectNotice={projectNotice}
@@ -1241,9 +1237,7 @@ export function App(
                   + New Project
                 </button>
               </div>
-              <Suspense fallback={null}>
-                <TimelinePanel snapshot={snap?.data} nowMs={now} />
-              </Suspense>
+              <Suspense fallback={null}><TimelinePanel snapshot={snap?.data} nowMs={now} swimlanes={{ lanes: buildDelegateSwimlanes(delegateList, now) }} /></Suspense>
               <ProvidersPacing loaded={pacing} meters={snap?.data?.meters ?? null} busy={busy} pendingId={pendingId}
                                actionError={pacingError} onSetMode={setPacingMode} onRefresh={refresh} />
               <BurnModeModelsCard
@@ -1283,13 +1277,14 @@ export function App(
           {view === "schedules" && (
             <Suspense fallback={null}>
               <ScheduledTasksPanel client={scheduleClient} />
+              <ImprovementLoops />
             </Suspense>
           )}
           {view === "panels" && <Suspense fallback={null}><PanelWorkbench sourceKind={source?.kind ?? null} live={connStatus?.live === true} /></Suspense>}
           {view === "flowchart" && (
             <Suspense fallback={null}>
               <OrbisFlowchartView
-                snapshot={releasePanels.orbisSnapshot ?? null}
+                snapshot={releasePanels.orbisSnapshot ?? livePanels.orbisSnapshot ?? null}
                 isDemo={Boolean(releasePanels.orbisSnapshot) && source?.kind === "demo"}
                 dependencyNodes={releasePanels.orbisDependencies}
               />
@@ -1301,7 +1296,13 @@ export function App(
                 <EditionLicenseCard
                   snapshot={licenseSnapshot}
                   nowUnixSecs={Math.floor(now / 1000)}
-                  onImport={(fields) => setImportedLicense(importedLicenseSnapshot(fields))}
+                  onImport={(fields, raw) => {
+                    setImportedLicense(importedLicenseSnapshot(fields));
+                    // Settled either way: the pending preview goes, and the card shows a refusal or disconnection.
+                    return importAndReloadLicense(raw)
+                      .then((license) => setLivePanels((prev) => ({ ...prev, license })))
+                      .finally(() => setImportedLicense(null));
+                  }}
                 />
                 <Suspense fallback={null}>
                   <LicenseDiagnosticsPanel />
@@ -1338,8 +1339,7 @@ export function App(
                 />
               </SettingsGroup>
               <SettingsGroup id="routing" title="Routing and knowledge" description="How tasks pick a model and which context they can retrieve.">
-                <DynamicRagSettingsCard
-                  minimized={Boolean(minimized[DYNAMIC_RAG_CARD_ID])}
+                <DynamicRagSettingsCard feed={loadRagPolicy} minimized={Boolean(minimized[DYNAMIC_RAG_CARD_ID])}
                   onToggleMinimize={handleToggleMinimize}
                 />
                 <CollapsibleCard

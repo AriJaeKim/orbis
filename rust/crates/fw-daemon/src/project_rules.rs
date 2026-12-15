@@ -13,19 +13,29 @@ pub(crate) struct Source(pub PathBuf, pub WorkspaceRoots);
 
 impl Source {
     pub(crate) fn append(&self, id: Option<&str>, repo: Option<&Path>, prompt: &mut String) {
+        if let Some(project) = self.lookup(id, repo) {
+            let block = section(&project);
+            if !block.is_empty() {
+                prompt.push_str("\n\n");
+                prompt.push_str(&block);
+            }
+        }
+    }
+
+    pub(crate) fn lookup(&self, id: Option<&str>, repo: Option<&Path>) -> Option<Value> {
         if id.is_none() && repo.is_none() {
-            return;
+            return None;
         }
         let Ok(bytes) = storage::read(&self.0.join("projects.json"), projects::STORE_LIMIT) else {
-            return;
+            return None;
         };
         let Ok(rows) = serde_json::from_slice::<Vec<Value>>(&bytes) else {
-            return;
+            return None;
         };
         if !projects::valid_store(&rows) {
-            return;
+            return None;
         }
-        let mut matches = rows.iter().filter(|p| {
+        let mut matches = rows.into_iter().filter(|p| {
             if let Some(id) = id {
                 return p["id"] == id;
             }
@@ -39,21 +49,23 @@ impl Source {
                     })
                 })
         });
-        if let Some(project) = matches.next()
-            && matches.next().is_none()
-        {
-            let block = section(project);
-            if !block.is_empty() {
-                prompt.push_str("\n\n");
-                prompt.push_str(&block);
-            }
-        }
+        let project = matches.next()?;
+        matches.next().is_none().then_some(project)
     }
 }
 
 pub(crate) fn section(project: &Value) -> String {
+    render(project, false).unwrap_or_default()
+}
+
+/// Frozen snapshots must not silently drop any enabled rule at the legacy display limits.
+pub(crate) fn mandatory(project: &Value) -> Result<String, &'static str> {
+    render(project, true)
+}
+
+fn render(project: &Value, strict: bool) -> Result<String, &'static str> {
     let mut result = String::new();
-    for text in project["rules"]
+    for (index, text) in project["rules"]
         .as_array()
         .into_iter()
         .flatten()
@@ -61,8 +73,14 @@ pub(crate) fn section(project: &Value) -> String {
         .filter_map(|r| r["text"].as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .take(MAX_RULES)
+        .enumerate()
     {
+        if index >= MAX_RULES {
+            if strict {
+                return Err("frozen_rules_too_large");
+            }
+            break;
+        }
         let sanitized: String = text
             .chars()
             .map(|c| {
@@ -73,15 +91,19 @@ pub(crate) fn section(project: &Value) -> String {
                 }
             })
             .collect();
-        let clean: String = fw_core::secrets::redact_rule(&sanitized)
-            .chars()
-            .take(MAX_RULE_CHARS)
-            .collect();
+        let redacted = fw_core::secrets::redact_rule(&sanitized);
+        if strict && redacted.chars().count() > MAX_RULE_CHARS {
+            return Err("frozen_rules_too_large");
+        }
+        let clean: String = redacted.chars().take(MAX_RULE_CHARS).collect();
         let line = format!("\n- {}", Value::String(clean));
         if result.is_empty() {
             result.push_str(HEADER);
         }
-        if result.chars().count() + line.chars().count() + END.chars().count() > MAX_SECTION_CHARS {
+        if !strict
+            && result.chars().count() + line.chars().count() + END.chars().count()
+                > MAX_SECTION_CHARS
+        {
             break;
         }
         result.push_str(&line);
@@ -89,7 +111,7 @@ pub(crate) fn section(project: &Value) -> String {
     if !result.is_empty() {
         result.push_str(END);
     }
-    result
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -99,15 +121,27 @@ mod tests {
     #[test]
     fn project_rules_redact_embedded_credentials() {
         for (text, secret) in [
-            ("Use Authorization: Bearer exampleCredential123", "exampleCredential123"),
+            (
+                "Use Authorization: Bearer exampleCredential123",
+                "exampleCredential123",
+            ),
             ("Use Basic dTpw", "dTpw"),
             ("Use bearer exampleCredential123", "exampleCredential123"),
-            ("Use Authorization: exampleCredential123", "exampleCredential123"),
-            ("Use Bearer\u{0001}exampleCredential123", "exampleCredential123"),
+            (
+                "Use Authorization: exampleCredential123",
+                "exampleCredential123",
+            ),
+            (
+                "Use Bearer\u{0001}exampleCredential123",
+                "exampleCredential123",
+            ),
             ("Use Basic\u{0000}dXNlcjpwYXNz", "dXNlcjpwYXNz"),
         ] {
             let output = section(&json!({"rules":[{"enabled":true,"text":text}]}));
-            assert!(output.contains(fw_core::secrets::REDACTED), "{text:?} -> {output}");
+            assert!(
+                output.contains(fw_core::secrets::REDACTED),
+                "{text:?} -> {output}"
+            );
             assert!(!output.contains(secret), "{text:?} -> {output}");
         }
     }

@@ -396,6 +396,7 @@ fn preview_saved_reports_halt_reason_when_cadence_would_pause_the_schedule() {
     let persisted = PersistedSchedules {
         version: SCHEDULES_FILE_VERSION,
         items: vec![ScheduleRecord {
+            stall: None,
             route: Default::default(),
             actions_mode: Default::default(),
             backlog_repo: None,
@@ -410,6 +411,7 @@ fn preview_saved_reports_halt_reason_when_cadence_would_pause_the_schedule() {
             category: ScheduleCategory::Custom,
             legacy_target: false,
             execution_mode: ExecutionMode::Direct,
+            use_schedule_provider: false,
             target_thread_id: None,
             provider: None,
             model: None,
