@@ -14,7 +14,7 @@ STORES = {
     "backlog.sqlite3", "backlog.sqlite3-wal", "backlog.sqlite3-shm", "backlog.sqlite3-journal",
     "balance_input.json", "daemon.lock", "daemon.log", "local-api.json",
     "schedules.json", "schedules.json.lock", "schedules.worker.lock",
-    "status.json", "toggles.json",
+    "status.json", "team_collab.json", "toggles.json",
     "sessions/permission-ceilings/main-console.json",
     "sessions/threads/.threads.lock",
     "sessions/threads/main-console.json",

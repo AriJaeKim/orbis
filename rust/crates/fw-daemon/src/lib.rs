@@ -117,6 +117,7 @@ pub mod subprocess_runner;
 mod t3_integration;
 pub mod t3_quota;
 pub mod tailscale;
+pub mod team_collab;
 pub mod telemetry_sqlite;
 pub mod text_generation_prompts;
 pub mod thread_rag;
