@@ -88,7 +88,8 @@ describe("web/index.html auth login gate", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    new Function(loadAuthGateScript())();
+    const reload = vi.fn();
+    new Function("location", loadAuthGateScript())({ reload });
     await flushMicrotasks();
 
     const overlay = document.getElementById(OVERLAY_ID)!;
@@ -100,6 +101,12 @@ describe("web/index.html auth login gate", () => {
     const inputs = overlay.querySelectorAll("input");
     const form = overlay.querySelector("form")!;
 
+    const stay = form.querySelector<HTMLInputElement>('input[name="stay_logged_in"]')!;
+    expect(stay.type).toBe("checkbox");
+    expect(stay.checked).toBe(false);
+    expect(stay.labels![0].textContent).toContain("Stay logged in");
+    expect(stay.labels![0].hidden).toBe(false);
+
     // 401: invalid credentials, no replay, proper JSON headers & same-origin credentials
     inputs[0].value = "owner";
     inputs[1].value = "wrong";
@@ -109,6 +116,9 @@ describe("web/index.html auth login gate", () => {
     expect(overlay.textContent).toContain("Invalid username or password.");
     const loginCalls = calls.filter((c) => c.url === "/v1/auth/login");
     expect(loginCalls).toHaveLength(1);
+    expect(JSON.parse(String(loginCalls[0].init?.body))).toEqual({
+      username: "owner", password: "wrong", stay_logged_in: false,
+    });
     expect(loginCalls[0].init?.credentials).toBe("same-origin");
     expect((loginCalls[0].init?.headers as Record<string, string>)["Content-Type"]).toBe("application/json");
 
@@ -121,12 +131,17 @@ describe("web/index.html auth login gate", () => {
     expect(statusCalls).toBe(2);
 
     // 200: removes overlay
+    stay.labels![0].click();
+    expect(stay.checked).toBe(true);
     inputs[1].value = "correct-pass";
     form.dispatchEvent(new Event("submit", { cancelable: true }));
     await flushMicrotasks();
 
     expect(document.getElementById(OVERLAY_ID)).toBeNull();
-    expect(calls.filter((c) => c.url === "/v1/auth/login")).toHaveLength(3);
+    expect(reload).toHaveBeenCalledTimes(1);
+    const logins = calls.filter((c) => c.url === "/v1/auth/login");
+    expect(logins).toHaveLength(3);
+    expect(JSON.parse(String(logins[2].init?.body)).stay_logged_in).toBe(true);
   });
 
   it("disables mode toggle during pending reset so rotated recovery codes are never lost, and never replays reset 401", async () => {
@@ -161,7 +176,10 @@ describe("web/index.html auth login gate", () => {
 
     const overlay = document.getElementById(OVERLAY_ID)!;
     const [submitBtn, toggleBtn] = overlay.querySelectorAll("button");
+    const stay = overlay.querySelector<HTMLInputElement>('input[name="stay_logged_in"]')!;
+    stay.click();
     toggleBtn.click();
+    expect(stay.labels![0].hidden).toBe(true);
 
     const inputs = overlay.querySelectorAll("input");
     const form = overlay.querySelector("form")!;
@@ -174,6 +192,9 @@ describe("web/index.html auth login gate", () => {
 
     expect(overlay.textContent).toContain("Invalid recovery code.");
     expect(resetCalls).toHaveLength(1);
+    expect(JSON.parse(resetCalls[0].body)).toEqual({
+      recovery_code: "bad-code", new_password: "new-secret-password",
+    });
     expect(resetCalls[0].init?.credentials).toBe("same-origin");
 
     // In-flight valid reset: toggleBtn is disabled and clicking it cannot switch mode
@@ -198,5 +219,8 @@ describe("web/index.html auth login gate", () => {
     expect(overlay.textContent).toContain("rot-aaaa");
     expect(overlay.textContent).toContain("rot-bbbb");
     expect(toggleBtn.disabled).toBe(false);
+    expect(stay.labels![0].hidden).toBe(false);
+    expect(stay.disabled).toBe(false);
+    expect(stay.checked).toBe(false);
   });
 });
