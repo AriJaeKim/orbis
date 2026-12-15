@@ -26,6 +26,77 @@ function setup(t, fetch) {
   return ctx;
 }
 
+test("login overlay suppresses cookie refresh until sign-in clears it", async t => {
+  const calls = [];
+  const ctx = setup(t, async url => {
+    calls.push(url);
+    return response(url === "/" ? 200 : 401);
+  });
+  ctx.document.getElementById = id => id === "fwAuthLoginOverlay" ? {} : null;
+  await assert.rejects(ctx.fwPanelRead("/api/live"), /HTTP 401/);
+  assert.deepEqual(calls, []);
+  const check = t.mock.fn();
+  ctx.__fwCheckAuthGate = check;
+  for (const url of ["/api/live", "/v1/loops/catalog"]) assert.equal((await ctx.fetch(url)).status, 401);
+  assert.deepEqual(calls, ["/api/live", "/v1/loops/catalog"]);
+  assert.equal(check.mock.callCount(), 0);
+  ctx.document.getElementById = () => null;
+  await ctx.fetch("/api/live");
+  assert.deepEqual(calls.slice(-3), ["/api/live", "/", "/api/live"]);
+  assert.equal(check.mock.callCount(), 1);
+});
+
+test("panel readers share one bounded retry sequence, then release failed reads", async t => {
+  let calls = 0;
+  const ctx = setup(t, async () => response(++calls <= 3 ? 503 : 200, "ok"));
+  const pending = ctx.fwPanelRead("/api/live");
+  assert.equal(ctx.fwPanelRead("/api/live"), pending);
+  const failure = assert.rejects(pending, /HTTP 503/);
+  for (const delay of [750, 1500]) {
+    await tick();
+    const before = calls;
+    t.mock.timers.tick(delay - 1);
+    assert.equal(calls, before);
+    t.mock.timers.tick(1);
+    await tick();
+    assert.equal(calls, before + 1);
+  }
+  await failure;
+  assert.equal((await ctx.fwPanelRead("/api/live")).data, "ok");
+  assert.equal(calls, 4);
+});
+
+test("catalog GET retries 503 and transport errors but returns other HTTP errors directly", async t => {
+  const statuses = [503, 0, 200, 403];
+  const ctx = setup(t, async () => {
+    const status = statuses.shift();
+    if (!status) throw Error("offline");
+    return { ...response(status), text: async () => "[]" };
+  });
+  vm.runInContext(between("  const WAVE_API_TIMEOUT_MS", "  function setStatus(el, msg, tone)") +
+    "this.catalog = () => apiJsonLive('/v1/loops/catalog');", ctx);
+  const result = ctx.catalog();
+  await tick();
+  t.mock.timers.tick(750);
+  await tick();
+  t.mock.timers.tick(1500);
+  assert.equal((await result).status, 200);
+  assert.equal((await ctx.catalog()).status, 403);
+  assert.deepEqual(statuses, []);
+});
+
+test("Mika includes the exact 24-hour boundary and unknown dates without mutating the PR feed", () => {
+  const now = Date.parse("2026-12-14T12:00:00Z");
+  const items = [{ updatedAt: "2026-12-13T11:59:59Z" }, { updated_at: "2026-12-13T12:00:00Z" },
+    { updatedAt: "2026-12-14T11:00:00Z" }, {}, { updatedAt: "invalid" }];
+  const ctx = vm.createContext({ Date: { now: () => now, parse: Date.parse },
+    liveData: { open_prs: { items } }, computeCompanionMood: () => ({}) });
+  vm.runInContext(between("  const STALE_PR_WINDOW_MS", "  function handleCompanionChat"), ctx);
+  assert.match(ctx.buildCompanionLocalReply("PR count"), /4 recent open/);
+  assert.deepEqual(ctx.recentOpenPrs(items), items.slice(1));
+  assert.equal(items.length, 5);
+});
+
 test("a rejected login or reset is submitted once without cookie refresh", async t => {
   const calls = [];
   const ctx = setup(t, async input => {

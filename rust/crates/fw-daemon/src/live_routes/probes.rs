@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 /// Maximum request body size for `POST /v1/providers/test` (4 KiB).
@@ -74,10 +75,103 @@ impl LocalServiceProber {
     }
 }
 
-impl ServiceProbeBackend for LocalServiceProber {
-    fn probe_services(&self) -> BTreeMap<String, LocalServiceStatus> {
-        Self::probe_ports(LOCAL_SERVICE_PORTS, SERVICE_PROBE_TIMEOUT)
+type ServiceMap = BTreeMap<String, LocalServiceStatus>;
+const PROBE_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_PROBE_AGE: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct ServiceCache {
+    last: Option<(Instant, ServiceMap)>,
+    pending: Option<mpsc::Receiver<(Instant, ServiceMap)>>,
+}
+
+impl ServiceCache {
+    // Never wait for a socket or claim a service is down before its first measurement.
+    fn snapshot(&mut self, probe: impl FnOnce() -> ServiceMap + Send + 'static) -> ServiceMap {
+        if let Some(rx) = &self.pending {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.last = Some(result);
+                    self.pending = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.pending = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self.pending.is_none()
+            && self
+                .last
+                .as_ref()
+                .is_none_or(|(at, _)| at.elapsed() >= PROBE_REFRESH_INTERVAL)
+        {
+            let (tx, rx) = mpsc::channel();
+            if std::thread::Builder::new()
+                .name("fw-service-probe".into())
+                .spawn(move || {
+                    let result = probe();
+                    let _ = tx.send((Instant::now(), result));
+                })
+                .is_ok()
+            {
+                self.pending = Some(rx);
+            }
+        }
+        self.last
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < MAX_PROBE_AGE)
+            .map(|(_, services)| services.clone())
+            .unwrap_or_default()
     }
+}
+
+impl ServiceProbeBackend for LocalServiceProber {
+    fn probe_services(&self) -> ServiceMap {
+        // These fixed loopback targets are identical across all live route aliases.
+        static CACHE: LazyLock<Mutex<ServiceCache>> = LazyLock::new(Mutex::default);
+        CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot(|| Self::probe_ports(LOCAL_SERVICE_PORTS, SERVICE_PROBE_TIMEOUT))
+    }
+}
+
+#[test]
+fn live_service_snapshot_does_not_wait_or_duplicate_a_stalled_probe() {
+    const WAIT: Duration = Duration::from_secs(5);
+    let (release, blocked) = mpsc::channel();
+    let (entered, started) = mpsc::channel();
+    let mut cache = ServiceCache::default();
+    let first = cache.snapshot(move || {
+        entered.send(()).unwrap();
+        blocked.recv_timeout(WAIT).unwrap();
+        ServiceMap::from([(
+            "ollama".into(),
+            LocalServiceStatus {
+                up: true,
+                port: DEFAULT_OLLAMA_PORT,
+                latency_ms: Some(1.0),
+            },
+        )])
+    });
+    assert!(first.is_empty());
+    started.recv_timeout(WAIT).unwrap();
+    assert!(cache.snapshot(ServiceMap::new).is_empty());
+    release.send(()).unwrap();
+    const CHECK_INTERVAL: Duration = Duration::from_millis(5);
+    let deadline = Instant::now() + WAIT;
+    let measured = loop {
+        let result = cache.snapshot(ServiceMap::new);
+        if !result.is_empty() {
+            break result;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::park_timeout(CHECK_INTERVAL);
+    };
+    assert!(measured["ollama"].up);
+    assert!(cache.pending.is_none());
+    cache.last.as_mut().unwrap().0 -= PROBE_REFRESH_INTERVAL;
+    assert_eq!(cache.snapshot(ServiceMap::new), measured);
+    assert!(cache.pending.is_some());
 }
 
 /// Result of a single provider connection probe (`POST /v1/providers/test`).

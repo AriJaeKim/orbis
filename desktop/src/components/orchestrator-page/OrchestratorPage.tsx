@@ -1,5 +1,5 @@
-import { ReplyDisclosure, useReplyDisclosure } from "../ReplyDisclosure";
-import { useEffect, useRef, useState, type KeyboardEvent, type RefObject } from "react";
+import { type ReplyToggle, ReplyDisclosure, useReplyDisclosure } from "../ReplyDisclosure";
+import { memo, useEffect, useRef, useState, type KeyboardEvent, type RefObject } from "react";
 import "./orchestratorPage.css";
 import { RichText } from "../../RichText";
 import { RagTraceCard } from "../rag-trace";
@@ -103,6 +103,45 @@ export interface OrchestratorPageProps {
   experienceMode?: UiComplexityMode;
 }
 
+const StreamRow = memo(function StreamRow({ entry: e, ...disclosure }: { entry: StreamEntry } & ReplyToggle) {
+  const ts = e.kind === "orchestrator" ? formatEntryTimestamp(e.createdAt) : null;
+  const isPartial = e.kind === "orchestrator" && Boolean(e.partial);
+  const rawAgent = e.agent ?? "agent";
+  const compactAgent = e.kind === "delegate"
+    ? formatCompactThreadLabel(rawAgent, { isSubagent: true })
+    : rawAgent;
+  return (
+    <li
+      className={`orch-entry orch-${e.kind}${isPartial ? " orch-entry-partial" : ""}`}
+      data-kind={e.kind}
+      data-partial={isPartial ? "true" : undefined}
+    >
+      {e.kind === "delegate" && (
+        <span className="orch-agent" title={rawAgent}>
+          {compactAgent}{e.status ? ` (${e.status})` : ""}:{" "}
+        </span>
+      )}
+      {e.kind === "orchestrator" ? (
+        <ReplyDisclosure {...disclosure} text={e.text}>
+          {e.ragTrace && <RagTraceCard trace={e.ragTrace} />}
+          <RichText text={e.text} />
+        </ReplyDisclosure>
+      ) : e.kind === "user" ? e.text : <RichText text={e.text} />}
+      {e.kind === "orchestrator" && (
+        <footer className="orch-msg-foot">
+          {isPartial && (
+            <span className="orch-partial-badge" role="status">
+              Partial (token limit reached)
+            </span>
+          )}
+          <CopyEntryButton text={e.text} />
+          {ts && <time className="orch-msg-time" dateTime={e.createdAt}>{ts}</time>}
+        </footer>
+      )}
+    </li>
+  );
+});
+
 export function OrchestratorPageView(p: OrchestratorPageViewProps) {
   const entries = capStream(p.entries);
   const thread = p.threadPills?.find(pill => pill.active)?.id ?? "";
@@ -162,45 +201,9 @@ export function OrchestratorPageView(p: OrchestratorPageViewProps) {
         </div>
       )}
       <ol className="orch-stream" aria-live="polite" aria-label="Orchestrator events" ref={p.streamRef} onScroll={p.onStreamScroll}>
-        {entries.map((e) => {
-          const ts = e.kind === "orchestrator" ? formatEntryTimestamp(e.createdAt) : null;
-          const isPartial = e.kind === "orchestrator" && Boolean(e.partial);
-          const rawAgent = e.agent ?? "agent";
-          const compactAgent = e.kind === "delegate"
-            ? formatCompactThreadLabel(rawAgent, { isSubagent: true })
-            : rawAgent;
-          return (
-            <li
-              key={e.replyId ?? e.seq}
-              className={`orch-entry orch-${e.kind}${isPartial ? " orch-entry-partial" : ""}`}
-              data-kind={e.kind}
-              data-partial={isPartial ? "true" : undefined}
-            >
-              {e.kind === "delegate" && (
-                <span className="orch-agent" title={rawAgent}>
-                  {compactAgent}{e.status ? ` (${e.status})` : ""}:{" "}
-                </span>
-              )}
-              {e.kind === "orchestrator" ? (
-                <ReplyDisclosure {...output.props(replyKey(e))} text={e.text}>
-                  {e.ragTrace && <RagTraceCard trace={e.ragTrace} />}
-                  <RichText text={e.text} />
-                </ReplyDisclosure>
-              ) : e.kind === "user" ? e.text : <RichText text={e.text} />}
-              {e.kind === "orchestrator" && (
-                <footer className="orch-msg-foot">
-                  {isPartial && (
-                    <span className="orch-partial-badge" role="status">
-                      Partial (token limit reached)
-                    </span>
-                  )}
-                  <CopyEntryButton text={e.text} />
-                  {ts && <time className="orch-msg-time" dateTime={e.createdAt}>{ts}</time>}
-                </footer>
-              )}
-            </li>
-          );
-        })}
+        {entries.map(e => (
+          <StreamRow key={e.replyId ?? e.seq} entry={e} {...output.props(replyKey(e))} />
+        ))}
       </ol>
       {p.error && (
         <div className="orch-error" role="alert">

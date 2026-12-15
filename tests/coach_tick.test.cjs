@@ -4,7 +4,7 @@ const vm = require("node:vm");
 const html = require("node:fs").readFileSync(require.resolve("../web/index.html"), "utf8");
 const source = html.match(/\(function initFleetCoachLoopCard\(\)[\s\S]*?\}\)\(\);/)[0];
 
-function card(fetch) {
+function card(fetch, liveData) {
   const elements = {};
   let poll;
   const document = {
@@ -17,7 +17,9 @@ function card(fetch) {
     createElement() { return {}; },
   };
   vm.runInNewContext(source, {
-    fetch, document, window: {}, AbortController, clearTimeout,
+    fetch, document, window: { liveData }, AbortController, clearTimeout,
+    fwPanelReadsInvalidate() {},
+    fwPanelRead: async path => ({ data: await (await fetch(path, {})).json() }),
     setTimeout(fn) { poll ??= fn; }, fwVisibleInterval() {},
   });
   return { elements, poll };
@@ -40,6 +42,23 @@ test("off, stale and legacy configuration never advertise automatic activity", a
   }
 });
 
+test("a fresh Coach snapshot skips polling but missing or old data triggers a read", async () => {
+  const snapshot = await live("manual", "success").json();
+  const calls = [];
+  const fetch = async path => { calls.push(path); return live("stale", "success"); };
+  const generated_at = new Date().toISOString();
+  const { elements, poll } = card(fetch, { ...snapshot, generated_at });
+  await poll();
+  assert.equal(elements.fwCoachModeTag.textContent, "MANUAL REFRESH");
+  assert.deepEqual(calls, []);
+  for (const cached of [{ generated_at }, snapshot, { ...snapshot, generated_at: new Date(0).toISOString() }]) {
+    const stale = card(fetch, cached);
+    await stale.poll();
+    assert.equal(stale.elements.fwCoachModeTag.textContent, "STALE");
+  }
+  assert.deepEqual(calls, Array(3).fill("/api/live"));
+});
+
 test("manual tick posts no lesson decision and refreshes without the live cache", async () => {
   const calls = [];
   const { elements } = card(async (path, opts) => {
@@ -50,7 +69,7 @@ test("manual tick posts no lesson decision and refreshes without the live cache"
       return { ok: true, json: async () => ({ outcome: "success", pending_l2_count: 0 }) };
     }
     return live("manual", "success");
-  });
+  }, { generated_at: new Date().toISOString(), coach_loop: {} });
   await elements.fwCoachRunTick.click();
   assert.deepEqual(calls, ["/api/coach/tick", "/api/live?refresh=1"]);
   assert.equal(elements.fwCoachRunTick.disabled, false);

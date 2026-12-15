@@ -16,7 +16,7 @@
   font-family: Inter, "Segoe UI", system-ui, -apple-system, sans-serif; font-size: 14px; line-height: 1.45;
   color: var(--text); background: var(--bg); color-scheme: dark;
 }
-@media (prefers-reduced-transparency: reduce) {
+@media (pointer: coarse), (prefers-reduced-transparency: reduce) {
   :root { --popover-scrim-bg: var(--panel); --popover-scrim-filter: none; }
 }
 * { box-sizing: border-box; }

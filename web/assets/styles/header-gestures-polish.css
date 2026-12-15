@@ -106,8 +106,8 @@
   border-radius: 999px !important;
   border: 1px solid color-mix(in srgb, var(--u-accent, var(--gem-accent, #8ab4f8)) 48%, var(--u-line-strong, rgba(255, 255, 255, 0.22))) !important;
   background: color-mix(in srgb, var(--u-surface, var(--gem-surface-2, #161822)) 92%, transparent) !important;
-  backdrop-filter: blur(22px) saturate(160%) !important;
-  -webkit-backdrop-filter: blur(22px) saturate(160%) !important;
+  backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(160%)) !important;
+  -webkit-backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(160%)) !important;
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42), 0 0 0 1px color-mix(in srgb, var(--u-accent, var(--gem-accent, #8ab4f8)) 26%, transparent) !important;
   color: var(--u-accent, var(--gem-accent, #8ab4f8)) !important;
   display: flex !important;

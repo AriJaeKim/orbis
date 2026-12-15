@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { ONBOARDING_STORAGE_KEY } from "./shellState";
@@ -54,7 +54,7 @@ describe("lazy desktop panels", () => {
     fireEvent.click(screen.getByRole("menuitem", { name: "Change Mode / Onboarding" }));
 
     const dialog = await screen.findByRole("dialog");
-    expect(dialog.contains(document.activeElement)).toBe(true);
+    await waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true));
     fireEvent.keyDown(document.activeElement!, { key: "Escape" });
 
     expect(screen.queryByRole("dialog")).toBeNull();

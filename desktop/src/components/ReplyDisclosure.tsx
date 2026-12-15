@@ -1,4 +1,4 @@
-import { useId, useState, type ReactNode } from "react";
+import { useCallback, useId, useState, type ReactNode } from "react";
 import "./replyDisclosure.css";
 
 const ORCH_COLLAPSE_PREVIEW_CHARS = 120;
@@ -23,7 +23,7 @@ export function useReplyDisclosure(thread: string, replies: { id: string; stream
   const ready = replies.filter(reply => !reply.streaming).map(reply => key(reply.id));
   const allCollapsed = ready.length > 0 && ready.every(id => collapsed.has(id));
 
-  function toggle(ids: string[], expand: boolean) {
+  const toggle = useCallback((ids: string[], expand: boolean) => {
     setCollapsed(previous => {
       const next = new Set(previous);
       for (const id of ids) {
@@ -32,7 +32,7 @@ export function useReplyDisclosure(thread: string, replies: { id: string; stream
       }
       return next;
     });
-  }
+  }, []);
 
   return {
     toolbar: replies.length > 0 && (
@@ -43,7 +43,7 @@ export function useReplyDisclosure(thread: string, replies: { id: string; stream
     ),
     props(id: string): ReplyToggle {
       const hidden = collapsed.has(key(id));
-      return { hidden, streaming: streamingIds.has(id), onToggle: () => toggle([key(id)], hidden) };
+      return { hidden, streaming: streamingIds.has(id), disclosureKey: key(id), toggle };
     },
   };
 }
@@ -51,7 +51,8 @@ export function useReplyDisclosure(thread: string, replies: { id: string; stream
 export interface ReplyToggle {
   hidden: boolean;
   streaming: boolean;
-  onToggle: () => void;
+  disclosureKey: string;
+  toggle: (ids: string[], expand: boolean) => void;
 }
 
 type ReplyProps = ReplyToggle & {
@@ -59,14 +60,14 @@ type ReplyProps = ReplyToggle & {
   children: ReactNode;
 };
 
-export function ReplyDisclosure({ hidden, onToggle, streaming, text, children }: ReplyProps) {
+export function ReplyDisclosure({ hidden, disclosureKey, toggle, streaming, text, children }: ReplyProps) {
   const bodyId = useId();
   const expanded = streaming || !hidden;
   const action = expanded ? "Collapse" : "Expand";
   return (
     <>
       <button type="button" className="reply-toggle" aria-label={action + " reply"}
-        aria-expanded={expanded} aria-controls={bodyId} disabled={streaming} onClick={onToggle}>
+        aria-expanded={expanded} aria-controls={bodyId} disabled={streaming} onClick={() => toggle([disclosureKey], hidden)}>
         <span aria-hidden="true">{expanded ? "\u25be" : "\u25b8"}</span> {action}
       </button>
       {!expanded && <ReplyPreview text={text} />}

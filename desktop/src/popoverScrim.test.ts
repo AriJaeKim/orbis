@@ -56,9 +56,9 @@ describe("popover glass scrim", () => {
     expect(root.has("--popover-scrim-shadow")).toBe(true);
   });
 
-  it("falls back to an opaque surface when the user asks for reduced transparency", () => {
+  it("falls back to an opaque surface on coarse pointers or when the user asks for reduced transparency", () => {
     expect(styles).toMatch(
-      /@media\s*\(prefers-reduced-transparency:\s*reduce\)\s*\{\s*:root\s*\{[^}]*--popover-scrim-bg:\s*var\(--panel\)[^}]*--popover-scrim-filter:\s*none/,
+      /@media\s*\(pointer:\s*coarse\),\s*\(prefers-reduced-transparency:\s*reduce\)\s*\{\s*:root\s*\{[^}]*--popover-scrim-bg:\s*var\(--panel\)[^}]*--popover-scrim-filter:\s*none/,
     );
   });
 
