@@ -12,6 +12,26 @@ mod schedule_compute_tests {
     }
 
     #[test]
+    fn blind_review_requires_an_independent_astra_provider() {
+        let exec = Arc::new(StubPromptExecutor::new("review"));
+        let d = dispatcher(exec.clone());
+        let mut run = schedule_run_for_fallback_test();
+        run.compute = Some(serde_json::from_value(json!({"blind_review":true})).unwrap());
+        assert_eq!(d.dispatch(&run).unwrap_err(), "missing_author_provider");
+        run.compute.as_mut().unwrap().author_provider = Some(ProviderKind::Codex);
+        assert_eq!(d.dispatch(&run).unwrap_err(), "astra_unavailable");
+        assert!(exec.recorded.lock().unwrap().is_empty());
+        run.compute = Some(
+            serde_json::from_value(json!({
+                "phase":"audit", "blind_review":true, "author_provider":"claude"
+            }))
+            .unwrap(),
+        );
+        assert_eq!(d.dispatch(&run).unwrap(), "[codex/gpt-6.3-astra] review");
+        assert_eq!(exec.recorded.lock().unwrap().len(), 1);
+    }
+
+    #[test]
     fn observe_uses_real_slot_checks_then_colab_then_cloud() {
         let cli = Arc::new(MockCliPromptRunner::new("cloud"));
         let harness = (*delegate_executor(true, true))
@@ -131,4 +151,24 @@ mod schedule_compute_tests {
         assert_ne!(calls[1].1.as_deref(), Some("gpt-6.3-astra"));
         assert_eq!(calls[2], ("codex".into(), Some("pinned".into())));
     }
+}
+
+/// A healthy probe with a separately observable transport for scheduled route tests.
+pub(crate) fn schedule_test_harness(
+    status: u16,
+    snapshot: Arc<ScheduleCloudSnapshot>,
+) -> (PromptExecutorScheduleDispatcher, impl Fn() -> Vec<String>) {
+    let transport = MockHarnessTransport::ok("local", DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL);
+    transport.reply.lock().unwrap().as_mut().unwrap().status = status;
+    let harness = (*delegate_executor(true, false))
+        .clone()
+        .with_loopback_runner(Arc::new(NativeHarnessRunner::new(
+            transport.clone(),
+            Arc::new(crate::native_harness::MapSecretProvider::new()),
+        )));
+    let mut d = PromptExecutorScheduleDispatcher::new(Arc::new(harness.clone()))
+        .with_cloud_fallback_snapshot(snapshot);
+    d.memory_fn = || crate::host::snapshot_from_bytes(100, 30);
+    d.executor = SchedulePromptExecutor::Harness(harness);
+    (d, move || transport.captured_bodies.lock().unwrap().clone())
 }

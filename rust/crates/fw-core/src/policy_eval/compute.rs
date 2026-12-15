@@ -18,6 +18,42 @@ pub enum Phase {
     Build,
 }
 
+/// Supported dispatch providers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    Claude,
+    Codex,
+    Antigravity,
+    Bonsai,
+}
+
+impl ProviderKind {
+    /// Canonical lowercase provider identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
+            Self::Bonsai => "bonsai",
+        }
+    }
+
+    /// Returns `true` for providers that enforce a weekly quota window in addition
+    /// to their 5-hour session window. Local unmetered providers (`bonsai`) have no
+    /// weekly quota.
+    #[must_use]
+    pub const fn has_weekly_quota(self) -> bool {
+        match self {
+            Self::Claude | Self::Codex | Self::Antigravity => true,
+            Self::Bonsai => false,
+        }
+    }
+
+    pub const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::Antigravity, Self::Bonsai];
+}
+
 /// Observe, dedup and audit declare a self-contained, text-only tick.
 /// Unclassified work requires a tool-capable CLI.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -29,6 +65,9 @@ pub struct ComputeContext {
     pub conflict: bool,
     pub high_risk: bool,
     pub blind_review: bool,
+    /// Required by blind-review admission. Never infer authorship from a routing pin.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author_provider: Option<ProviderKind>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]

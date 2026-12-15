@@ -38,12 +38,14 @@ fn place_delegate(
     if input.prompt.trim().is_empty() || input.prompt.contains('\0') {
         return Err(error(400, "invalid_prompt"));
     }
-    svc.prepare_delegate_prompt(
-        &input.parent_thread_id,
-        isolation.as_ref(),
-        input.worktree.as_deref(),
-        &mut input.prompt,
-    ).map_err(map_service_error)?;
+    if balance.prepared_project.is_none() {
+        svc.prepare_delegate_prompt(
+            &input.parent_thread_id,
+            isolation.as_ref(),
+            input.worktree.as_deref(),
+            &mut input.prompt,
+        ).map_err(map_service_error)?;
+    }
     if input.prompt.len() > crate::runner::MAX_PROMPT_BYTES {
         return Err(error(400, "invalid_prompt"));
     }
@@ -91,11 +93,13 @@ fn place_delegate(
         None
     };
     let parent = svc.get_thread(&input.parent_thread_id).map_err(map_service_error)?;
+    if balance.prepared_project.is_some_and(|project| project != parent.project_id.as_deref()) {
+        return Err(error(409, "schedule_project_changed"));
+    }
     let assigned = svc.thread_store().lock().map_err(|_| error(503, "threads_unavailable"))?
         .project_assignment(parent.project_id.as_deref()).map_err(|code| error(503, code))?
         .unwrap_or_default();
-    let permitted = |name: &str| assigned.is_empty() ||
-        crate::threads::project_assignment::canonical(name).is_ok_and(|id| assigned.contains(&id));
+    let permitted = |name: &str| crate::threads::project_assignment::permits(&assigned, name);
     let mut restricted;
     let snap = if assigned.is_empty() {
         snap

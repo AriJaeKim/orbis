@@ -1,8 +1,8 @@
 //! Resolve a classified schedule once, before console recording or delegate
-//! admission. Only direct, text-only work can retry a loopback transport failure.
+//! admission. Only text-only work can retry a loopback transport failure.
 use super::*;
 use crate::auto_router::{LOCAL_PROVIDER_QWEN4, MAX_CONCURRENT_LOCAL_REQUESTS};
-use crate::dispatch_eval::ModelTier;
+use crate::dispatch_eval::{FallbackRoute, ModelTier};
 use crate::schedules::{DueScheduleRun, ExecutionMode};
 use fw_core::policy_eval::compute::{
     ComputeContext, ComputeDecision, ComputeInput, LOCAL_RAM_CEILING_PCT, REPLAN_STALL_COUNT,
@@ -29,10 +29,17 @@ impl PromptExecutorScheduleDispatcher {
             .ok_or("schedule_snapshot_unavailable")?;
         let now = (self.now_fn)();
         let routes = self.routes.get();
+        let assigned = if run.execution_mode == ExecutionMode::Direct {
+            Vec::new()
+        } else {
+            routes
+                .ok_or("schedule_routes_unavailable")?
+                .prepare_compute(run, &mut request)?
+        };
         let mut policy = AutoRoutePolicy::from_stores(
             routes.and_then(|r| r.policy.as_ref()),
             routes.and_then(|r| r.eval.as_ref()),
-            &run.prompt,
+            &request.prompt,
             &[],
             now,
         );
@@ -54,7 +61,8 @@ impl PromptExecutorScheduleDispatcher {
         // A retry permanently excludes one endpoint from this occurrence.
         loop {
             let enabled = |name: &str| {
-                !endpoint_is_held(&status, &providers, None, name)
+                crate::threads::project_assignment::permits(&assigned, name)
+                    && !endpoint_is_held(&status, &providers, None, name)
                     && provider_name_aliases(name).iter().all(|key| {
                         providers[*key]["enabled"] != false && providers[*key]["available"] != false
                     })
@@ -79,10 +87,14 @@ impl PromptExecutorScheduleDispatcher {
             // other CLI dispatches. Astra needs Codex itself to be eligible.
             let cloud = evaluate_for_tier(
                 &DispatchEvalRequest {
-                    task_kind: TaskKind::Implementation,
+                    task_kind: if context.blind_review {
+                        TaskKind::BlindReview
+                    } else {
+                        TaskKind::Implementation
+                    },
                     risk_level: RiskLevel::Medium,
                     scope_size: Some(ScopeSize::Medium),
-                    author_provider: None,
+                    author_provider: context.author_provider,
                     touched_paths: None,
                 },
                 &status,
@@ -99,12 +111,25 @@ impl PromptExecutorScheduleDispatcher {
                         && enabled(kind.as_str())
                 },
             );
+            if context.blind_review && context.author_provider.is_none() {
+                return Err(cloud.reason);
+            }
+            let fast = match (cloud.provider, cloud.model, cloud.effort) {
+                (Some(provider), Some(model), Some(effort)) if cloud.allowed => {
+                    Some(FallbackRoute {
+                        provider,
+                        model,
+                        effort,
+                    })
+                }
+                _ => None,
+            };
             let decision = evaluate(ComputeInput {
                 context,
                 ram_used_pct,
                 qwen_ready: endpoint == Some(LOCAL_PROVIDER_QWEN4),
                 colab_ready: endpoint == Some(COLAB_PROVIDER),
-                fast_cloud_ready: cloud.allowed,
+                fast_cloud_ready: fast.is_some(),
                 astra_ready: cloud
                     .considered_providers
                     .iter()
@@ -119,13 +144,10 @@ impl PromptExecutorScheduleDispatcher {
                     request.effort = None;
                 }
                 ComputeDecision::FastCloud => {
-                    request.provider = cloud
-                        .provider
-                        .ok_or(NO_TOOL_CAPABLE_PROVIDER)?
-                        .as_str()
-                        .into();
-                    request.model = cloud.model;
-                    request.effort = cloud.effort.map(|e| e.as_str().into());
+                    let route = fast.as_ref().ok_or(NO_TOOL_CAPABLE_PROVIDER)?;
+                    request.provider = route.provider.as_str().into();
+                    request.model = Some(route.model.clone());
+                    request.effort = Some(route.effort.as_str().into());
                 }
                 ComputeDecision::Astra(reason) => {
                     request.provider = ProviderKind::Codex.as_str().into();
@@ -149,7 +171,7 @@ impl PromptExecutorScheduleDispatcher {
                     &request,
                     true,
                     is_orchestrator,
-                    local.map(|(_, exec, _)| exec),
+                    local.map(|(_, exec, _)| (exec, fast)),
                     &Snapshot {
                         status: &status,
                         providers: &providers,

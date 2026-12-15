@@ -4441,6 +4441,7 @@ pub struct WebHostConfig {
     pub prompt_steer_queue: Arc<PromptSteerQueue>,
     active_thread_prompts: Arc<Mutex<BTreeMap<String, ThreadPromptState>>>,
     scheduled_turn: bool,
+    pub(crate) scheduled_compute: Option<Arc<crate::http::schedule_dispatch::ScheduledConsole>>,
     held_prompts: Option<Arc<Mutex<BTreeMap<String, HeldPrompt>>>>,
     prompt_threads: Option<Arc<Mutex<ThreadStore>>>,
     prompt_wake_inbox: Arc<WakeInbox>,
@@ -4692,6 +4693,7 @@ impl WebHostConfig {
             prompt_steer_queue: Arc::new(PromptSteerQueue::new()),
             active_thread_prompts: Arc::default(),
             scheduled_turn: false,
+            scheduled_compute: None,
             held_prompts: None,
             prompt_threads: None,
             prompt_wake_inbox: Arc::new(WakeInbox::new()),
@@ -5543,7 +5545,7 @@ pub(crate) fn select_vision_candidate_from_map(
 /// Trims a requested project id once, before assignment lookup, backlog, ad-hoc and execution,
 /// so a whitespace-padded id cannot miss the project's provider assignment and then be trimmed
 /// into the real project at dispatch.
-fn normalize_request_project(project: &mut Option<String>) {
+pub(crate) fn normalize_request_project(project: &mut Option<String>) {
     *project = project
         .as_deref()
         .map(str::trim)
@@ -6847,7 +6849,14 @@ fn respond_api_prompt_inner(
         req.resolved_model = None;
     }
     if let Some(exec) = config.and_then(|cfg| cfg.prompt_executor.as_deref()) {
-        exec.append_project_rules(req.project.as_deref(), &mut req.prompt);
+        if let Some(turn) = config.and_then(|cfg| cfg.scheduled_compute.as_deref()) {
+            if turn.project != req.project {
+                return error(409, "schedule_project_changed");
+            }
+            req.prompt.clone_from(&turn.prompt);
+        } else {
+            exec.append_project_rules(req.project.as_deref(), &mut req.prompt);
+        }
         if req.prompt.len() > MAX_PROMPT_BODY_BYTES {
             return error(413, "payload_too_large");
         }
@@ -7377,6 +7386,33 @@ fn respond_api_prompt_inner(
         }
     } else if thread_prompt_interrupted() {
         (Err(PromptError::InvalidInput("prompt_interrupted".into())), Vec::new())
+    } else if let Some((local, fallback)) = config.and_then(|cfg| cfg.scheduled_compute.as_ref())
+        .and_then(|turn| turn.loopback.as_ref())
+    {
+        // Retry within this recorded turn, keeping the same project, history, steers and rules.
+        let result = local.execute_via_loopback_with_policy(&resolved, None, None);
+        let retry = match &result {
+            Ok(out) => out.reply.trim().is_empty(),
+            Err(PromptError::InvalidInput(_) | PromptError::ForbiddenModel(_)) => false,
+            Err(_) => true,
+        };
+        if retry && !thread_prompt_interrupted() && let Some(route) = fallback {
+            let name = route.provider.as_str();
+            if toggle_unavailable || endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), name)
+                || assignment.as_ref().is_some_and(|ids| !crate::threads::project_assignment::permits(ids, name))
+            {
+                (Err(PromptError::Unavailable("project_provider_unavailable".into())), Vec::new())
+            } else {
+                resolved.provider = name.into();
+                resolved.model = Some(route.model.clone());
+                resolved.effort = Some(route.effort.as_str().into());
+                (executor.execute_with_trace(&resolved, trace_store), Vec::new())
+            }
+        } else if result.as_ref().is_ok_and(|out| out.reply.trim().is_empty()) {
+            (Err(PromptError::Backend(CLI_EMPTY_OUTPUT.into())), Vec::new())
+        } else {
+            (result, Vec::new())
+        }
     } else {
         (executor.execute_with_trace(&resolved, trace_store), Vec::new())
     };

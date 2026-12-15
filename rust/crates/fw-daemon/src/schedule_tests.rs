@@ -127,6 +127,168 @@ mod schedule_routes {
         assert!(service.store().get(id).unwrap().unwrap().compute.is_none());
     }
 
+    fn run_project_tick(
+        mode: &str,
+        rule: &str,
+        providers: Value,
+        status: u16,
+    ) -> (String, Vec<String>, Arc<SessionService>) {
+        struct Cloud(crate::project_rules::Source);
+        impl PromptExecutor for Cloud {
+            fn append_project_rules(&self, project: Option<&str>, prompt: &mut String) {
+                self.0.append(project, None, prompt);
+            }
+            fn execute(
+                &self,
+                req: &ResolvedPromptRequest,
+            ) -> Result<PromptExecutionOutput, PromptError> {
+                Ok(PromptExecutionOutput {
+                    reply: format!(
+                        "{} {} {}",
+                        req.provider,
+                        req.model.as_deref().unwrap(),
+                        req.prompt.matches("the project rule").count()
+                    ),
+                    provider: req.provider.clone(),
+                    model: req.model.clone().unwrap(),
+                    latency_ms: None,
+                })
+            }
+        }
+        let (dir, mut svc, stub) = session_harness();
+        let rows = json!([{"id":"demo","name":"Demo","providers":providers,
+            "rules":[{"enabled":true,"text":rule}]}]);
+        std::fs::write(dir.join("projects.json"), rows.to_string()).unwrap();
+        let source = crate::project_rules::Source(dir.clone(), Default::default());
+        svc.project_rules = Some(source.clone());
+        svc.create_thread(
+            crate::threads::NewThread {
+                id: Some("scheduled".into()),
+                title: "Scheduled".into(),
+                provider: "codex".into(),
+                model: "test".into(),
+                project_id: Some("demo".into()),
+            },
+            Utc::now(),
+        )
+        .unwrap();
+        let svc = Arc::new(svc);
+        stub.set_behavior(crate::runner::StubBehavior::CompleteImmediately {
+            summary: "cloud delegate".into(),
+        });
+        let server = LoopbackServer::bind(0, Some(bearer()))
+            .unwrap()
+            .with_prompt_executor(Arc::new(Cloud(source)))
+            .with_live_services(delegate_guards::healthy())
+            .with_auto_policy(AutoPolicyStore::new(&dir));
+        let (dispatcher, requests) = crate::web_host_routes::tests::schedule_test_harness(
+            status,
+            Arc::new(delegate_snapshot),
+        );
+        server.attach_schedule_routes(&dispatcher.routes, svc.clone(), None);
+        let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
+        let service = access.service().unwrap();
+        let mut input: Value = serde_json::from_slice(&hourly_schedule("observe")).unwrap();
+        input["target_thread_id"] = json!("scheduled");
+        input["execution_mode"] = json!(mode);
+        input["provider"] = json!("auto");
+        input["prompt"] = json!("Summarize these notes");
+        input["compute"] = json!({"phase":"observe"});
+        let row = create_schedule(&access, input.to_string().as_bytes());
+        let id = row["id"].as_str().unwrap();
+        service.request_run(id, 1).unwrap();
+        let report = service.drain_pending(1);
+        let result = service
+            .store()
+            .get(id)
+            .unwrap()
+            .unwrap()
+            .last_outcome
+            .unwrap();
+        assert_eq!(
+            report.succeeded,
+            usize::from(status != 403),
+            "{mode}: {result}"
+        );
+        (result, requests(), svc)
+    }
+
+    #[test]
+    fn schedule_compute_classifies_and_preserves_console_rules() {
+        let (out, local, _) = run_project_tick(
+            "console",
+            "Deploy to production per the project rule",
+            json!([]),
+            200,
+        );
+        assert!(out.contains("codex gpt-6.3-astra 1"), "{out}");
+        assert!(local.is_empty());
+        let (_, local, _) = run_project_tick("console", "Follow the project rule", json!([]), 200);
+        assert_eq!(local.len(), 1);
+        assert_eq!(local[0].matches("the project rule").count(), 1);
+    }
+
+    #[test]
+    fn schedule_compute_filters_local_and_cloud_before_ranking() {
+        for mode in ["console", "delegate"] {
+            let (out, local, svc) =
+                run_project_tick(mode, "Follow the project rule", json!(["claude"]), 200);
+            assert!(local.is_empty());
+            if mode == "console" {
+                assert!(out.contains("claude ") && out.ends_with(" 1"), "{out}");
+            } else {
+                let delegates = svc.list_delegates(10).unwrap();
+                assert_eq!(delegates.len(), 1);
+                assert_eq!(delegates[0].provider, "claude");
+            }
+        }
+    }
+
+    #[test]
+    fn schedule_compute_retries_failed_loopback_once_in_console_and_delegate() {
+        for mode in ["console", "delegate"] {
+            let (out, local, svc) = run_project_tick(
+                mode,
+                "Follow the project rule",
+                json!(["qwen4", "claude"]),
+                503,
+            );
+            assert_eq!(local.len(), 1);
+            assert_eq!(local[0].matches("the project rule").count(), 1);
+            if mode == "console" {
+                assert!(out.contains("claude ") && out.ends_with(" 1"), "{out}");
+                let messages = svc.get_thread("scheduled").unwrap().messages;
+                assert_eq!(messages.len(), 2);
+                assert!(!messages[0].content.contains("the project rule"));
+            } else {
+                assert!(out.contains("cloud delegate"), "{out}");
+                let delegates = svc.list_delegates(10).unwrap();
+                assert_eq!(delegates.len(), 2);
+                assert!(
+                    delegates.iter().any(|d| d.provider == "qwen4"
+                        && d.state == crate::threads::DelegateState::Failed)
+                );
+                assert!(delegates.iter().any(|d| d.provider == "claude"
+                    && d.state == crate::threads::DelegateState::Completed));
+            }
+        }
+    }
+
+    #[test]
+    fn schedule_compute_never_retries_a_loopback_refusal() {
+        for mode in ["console", "delegate"] {
+            let (out, local, svc) =
+                run_project_tick(mode, "Follow the project rule", json!([]), 403);
+            assert_eq!(local.len(), 1);
+            if mode == "console" {
+                assert!(out.contains("forbidden_model"), "{out}");
+            } else {
+                assert!(out.contains("loopback_request_rejected"), "{out}");
+                assert_eq!(svc.list_delegates(10).unwrap().len(), 1);
+            }
+        }
+    }
+
     #[test]
     fn schedule_legacy_foreign_targets_survive_store_writes_and_use_console() {
         let (dir, svc, _) = session_harness();
