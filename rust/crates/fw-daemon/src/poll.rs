@@ -3,16 +3,17 @@ use crate::{
     claude,
     clock::epoch_now,
     gemini,
-    ledger::{History, Reading as LedgerReading},
+    ledger::{History, HistoryCache, Reading as LedgerReading},
     meters::{self, MIN_POLL_S, View},
     pace::{self, Config, Reading, ResetTimes, Window},
-    tokens::{self, Scanner},
+    tokens::{self, Events, Scanner},
     worker::Worker,
 };
 use serde_json::{Value, json};
 use std::{
     io,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -66,13 +67,13 @@ impl HeldResets {
 
 struct LedgerScan {
     cutoff: f64,
-    history: History,
-    events: Option<Vec<(f64, f64)>>,
+    history: Arc<History>,
+    events: Option<Events>,
 }
 
 impl LedgerScan {
     fn load(
-        skill: &Path,
+        cache: &mut HistoryCache,
         dir: &Path,
         config: &Config,
         scanner: Option<&mut Scanner>,
@@ -85,7 +86,7 @@ impl LedgerScan {
         let (start, _, _) = pace::week(config, now, resets)
             .ok_or_else(|| io::Error::other("invalid ledger clock"))?;
         let cutoff = pace::previous_week(config, start, resets).unwrap_or(start);
-        let mut history = History::load(skill, &config.zone, now)?;
+        let history = cache.refresh()?;
         if config.meter_record && config.meters.iter().any(|name| name == "claude") {
             retain_observation(
                 recent,
@@ -95,9 +96,8 @@ impl LedgerScan {
                 now,
                 history.count_start(start, now),
             );
-            history.readings.extend(recent.iter().cloned());
-            history.readings.sort_by(|a, b| a.at.total_cmp(&b.at));
         }
+        let history = cache.snapshot(now, recent);
         let events = scanner.filter(|_| !config.limits_only).and_then(|scanner| {
             scanner
                 .load(cutoff)
@@ -190,13 +190,13 @@ impl Poll {
             )
         });
         let scan = skill.filter(|_| !config.limits_only).map(|skill| {
-            let skill = skill.to_path_buf();
+            let mut cache = HistoryCache::new(skill.to_path_buf(), config.zone.clone());
             let dir = dir.to_path_buf();
             let config = config.clone();
             let mut scanner = tokens::transcripts_root().map(Scanner::new);
             let mut recent = Vec::new();
             Worker::spawn("pace-ledger", interval, move || {
-                LedgerScan::load(&skill, &dir, &config, scanner.as_mut(), &mut recent)
+                LedgerScan::load(&mut cache, &dir, &config, scanner.as_mut(), &mut recent)
             })
         });
         if let Some(worker) = &scan {
@@ -305,7 +305,7 @@ impl Poll {
                 .then_some((*at, result.as_ref().as_ref().ok()?))
         });
         let empty = History::default();
-        let history = usable.map_or(&empty, |(_, s)| &s.history);
+        let history = usable.map_or(&empty, |(_, s)| s.history.as_ref());
         let events = usable.and_then(|(_, s)| {
             let (start, _, _) = pace::week(&self.config, now, resets)?;
             (s.cutoff <= start)
@@ -435,13 +435,14 @@ mod tests {
         let dir = skill.join("daemon");
         fs::create_dir(&dir).unwrap();
         let mut recent = Vec::new();
+        let mut cache = HistoryCache::new(skill.clone(), config.zone.clone());
         let normal =
-            LedgerScan::load(&skill, &dir, &config, Some(&mut scanner), &mut recent).unwrap();
+            LedgerScan::load(&mut cache, &dir, &config, Some(&mut scanner), &mut recent).unwrap();
         assert_eq!(normal.events.unwrap().len(), 1);
 
         let limits = Config::from_value(&json!({"limits_only": true}));
         let fast =
-            LedgerScan::load(&skill, &dir, &limits, Some(&mut scanner), &mut recent).unwrap();
+            LedgerScan::load(&mut cache, &dir, &limits, Some(&mut scanner), &mut recent).unwrap();
         assert!(fast.events.is_none());
         fs::remove_dir_all(skill).unwrap();
     }
