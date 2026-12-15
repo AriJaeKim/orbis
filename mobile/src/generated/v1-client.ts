@@ -13,6 +13,7 @@ export const V1_ROUTES = Object.freeze({
   putBacklogBookmarks: "/v1/backlog/bookmarks",
   getBacklogStatusSummary: "/v1/backlog/status-summary",
   getCapabilities: "/v1/capabilities",
+  postClarify: "/v1/clarify",
   getCoachLessons: "/v1/coach/lessons",
   postCoachTick: "/v1/coach/tick",
   getColabPacing: "/v1/colab/pacing",
@@ -141,6 +142,9 @@ export const V1_CLIENT = Object.freeze({
   },
   async getCapabilities<T>(request: Request<"GET", typeof V1_ROUTES.getCapabilities, T>) {
     return request("GET", V1_ROUTES.getCapabilities);
+  },
+  async postClarify<T>(request: Request<"POST", typeof V1_ROUTES.postClarify, T>) {
+    return request("POST", V1_ROUTES.postClarify);
   },
   async getCoachLessons<T>(request: Request<"GET", typeof V1_ROUTES.getCoachLessons, T>) {
     return request("GET", V1_ROUTES.getCoachLessons);
