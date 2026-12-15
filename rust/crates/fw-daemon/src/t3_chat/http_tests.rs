@@ -52,6 +52,7 @@ mod t3_chat_pagination {
                 CREATE TABLE orchestration_v2_projection_messages(
                     message_id TEXT PRIMARY KEY,thread_id,role,created_at TEXT,payload_json);
                 CREATE INDEX thread_created ON orchestration_v2_projection_messages(thread_id,created_at,message_id);
+                CREATE TABLE orchestration_v2_projection_runs(thread_id,ordinal,status);
                 CREATE TABLE orchestration_v2_projection_subagents(
                     subagent_id,thread_id,status,updated_at,payload_json,child_thread_id,completed_at);
                 CREATE TABLE orchestration_v2_projection_turn_items(
@@ -89,6 +90,95 @@ mod t3_chat_pagination {
                 String::from_utf8_lossy(&response.body)
             );
             body(&response)
+        }
+    }
+
+    #[test]
+    fn list_previews_redact_tokens_split_at_display_limits() {
+        let f = Fixture::new();
+        let token = ["sk-", &"x".repeat(32)].concat();
+        for (id, limit) in [("z", 180), ("a", PREVIEW_CHARS)] {
+            let text = format!("{} {token} end", "a".repeat(limit - 9));
+            f.insert("t2", id, STAMP, &text);
+        }
+        let list = f.json("/v1/integrations/t3/threads");
+        let thread = &list["threads"][0];
+        for (field, limit) in [
+            (&thread["preview"], 180),
+            (&thread["recent_outputs"][1]["text"], PREVIEW_CHARS),
+        ] {
+            let preview = field.as_str().unwrap();
+            assert_eq!(preview.chars().count(), limit);
+            assert!(!preview.contains("sk-"));
+            assert!(preview.ends_with("<redacte"));
+        }
+    }
+
+    #[test]
+    fn outputs_resume_unusual_keys_and_reject_reused_anchors() {
+        let f = Fixture::new();
+        f.db.execute(
+            "UPDATE orchestration_v2_projection_threads SET title=NULL",
+            [],
+        )
+        .unwrap();
+        let long = "y".repeat(8192);
+        for id in ["z/import", &long, "a"] {
+            f.insert("t2", id, STAMP, "reply");
+        }
+        let first = f.json(&format!("{OUTPUTS}?limit=1"));
+        assert_eq!(first["outputs"][0]["thread_title"], "");
+        assert_eq!(first["outputs"][0]["message_id"], "z/import");
+        let next = format!(
+            "{OUTPUTS}?limit=1&cursor={}",
+            first["next_cursor"].as_str().unwrap()
+        );
+        let second = f.json(&next);
+        assert_eq!(second["outputs"][0]["message_id"], long);
+        let last = f.json(&format!(
+            "{OUTPUTS}?cursor={}",
+            second["next_cursor"].as_str().unwrap()
+        ));
+        assert_eq!(last["outputs"][0]["message_id"], "a");
+        assert!(last["next_cursor"].is_null());
+        f.db.execute("UPDATE orchestration_v2_projection_messages SET message_id='new' WHERE message_id='z/import'", []).unwrap();
+        assert_eq!(f.request(&next).status, 409);
+    }
+
+    #[test]
+    fn message_named_send_is_readable_and_list_and_detail_scrub_spans() {
+        let f = Fixture::new();
+        let text = "Before KEY=hiddenvalue then Bearer opaquevalue after";
+        f.insert("t2", "send", STAMP, text);
+        f.db.execute("INSERT INTO orchestration_v2_projection_subagents VALUES('s','t2','running',1,json_object('title',?1),NULL,NULL)", [text]).unwrap();
+        f.db.execute(
+            "UPDATE orchestration_v2_projection_threads SET title=?1 WHERE thread_id='t2'",
+            [text],
+        )
+        .unwrap();
+        let base = "/v1/integrations/t3/threads";
+        let list = f.json(base);
+        let thread = &list["threads"][0];
+        let detail = f.json(&format!("{base}/t2"));
+        let message = f.json(&format!("{base}/t2/messages/send"));
+        let outputs = f.json(OUTPUTS);
+        let clean = message["content"].as_str().unwrap();
+        assert!(
+            clean.starts_with("Before ") && clean.contains(" then ") && clean.ends_with(" after"),
+            "{clean}"
+        );
+        assert!(!clean.contains("hiddenvalue") && !clean.contains("opaquevalue"));
+        assert_eq!(message["total_chars"], clean.chars().count());
+        for field in [
+            &thread["title"],
+            &thread["preview"],
+            &thread["recent_outputs"][0]["text"],
+            &detail["messages"][0]["content"],
+            &detail["subagents"][0]["title"],
+            &outputs["outputs"][0]["preview"],
+            &outputs["outputs"][0]["thread_title"],
+        ] {
+            assert_eq!(field, clean);
         }
     }
 
@@ -218,7 +308,13 @@ mod t3_chat_pagination {
             "Bearer example-secret-token-1234567890",
         );
         let full = f.json(&format!("{THREAD}/messages/secret"));
-        assert_eq!(full["content"], fw_core::secrets::REDACTED);
+        assert!(
+            full["content"]
+                .as_str()
+                .unwrap()
+                .contains(fw_core::secrets::REDACTED)
+        );
+        assert!(!full["content"].as_str().unwrap().contains("example-secret"));
         assert_eq!(f.json(OUTPUTS)["outputs"][0]["preview"], full["content"]);
     }
 

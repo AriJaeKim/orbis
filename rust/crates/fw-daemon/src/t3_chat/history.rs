@@ -2,7 +2,6 @@
 //! converting RFC3339 to milliseconds loses precision and changes SQLite ordering.
 use super::*;
 use crate::{dynamic_rag::truncate_utf8_bytes, http::decode_query_component};
-use fw_core::secrets::redact_string;
 use rusqlite::OptionalExtension;
 
 const DEFAULT_MESSAGE_ROWS: usize = 50;
@@ -11,7 +10,11 @@ const TRACE_SUMMARY_CHARS: i64 = 240;
 const MESSAGE_CHARS: usize = 16_384;
 const MAX_MESSAGE_BYTES: usize = 256 * 1024;
 const MAX_HISTORY_ID_BYTES: usize = 1024;
-const MAX_CURSOR_BYTES: usize = 3 * MAX_HISTORY_ID_BYTES;
+// Hex doubles the JSON bytes. Literal history IDs need no JSON escaping.
+// Reserve space for the timestamp, quotes and tuple delimiters.
+const HEX_CHARS_PER_BYTE: usize = 2;
+const CURSOR_METADATA_BYTES: usize = 128;
+const MAX_CURSOR_BYTES: usize = HEX_CHARS_PER_BYTE * (MAX_HISTORY_ID_BYTES + CURSOR_METADATA_BYTES);
 const MAX_PAGE_ROWS: usize = 100;
 const DEFAULT_OUTPUT_ROWS: usize = 50;
 
@@ -25,7 +28,7 @@ pub(crate) enum Target<'a> {
 #[derive(Default)]
 pub(super) struct Page {
     limit: Option<usize>,
-    cursor: Option<(Value, String)>,
+    cursor: Option<Cursor>,
     before_id: Option<String>,
     before_seq: Option<i64>,
     before_trace_id: Option<String>,
@@ -57,12 +60,42 @@ fn history_id(value: &str) -> bool {
         })
 }
 
-fn decode_cursor(raw: &str) -> Option<(Value, String)> {
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Cursor {
+    Key(Value, String),
+    Reference { rowid: i64, digest: [u8; 32] },
+}
+
+// Keep ordinary cursors independent of the anchor row. For unusual or oversized
+// keys, bind a compact SQLite reference to the exact tuple so rowid reuse expires it.
+fn encode_cursor(db: &Connection, key: &(Value, String)) -> rusqlite::Result<String> {
+    let bytes = json!(key).to_string();
+    if history_id(&key.1) && bytes.len() <= MAX_CURSOR_BYTES / HEX_CHARS_PER_BYTE {
+        return Ok(hex::encode(bytes));
+    }
+    let rowid: i64 = db.query_row(
+        "SELECT rowid FROM orchestration_v2_projection_messages WHERE message_id=?1",
+        [&key.1],
+        |r| r.get(0),
+    )?;
+    let digest = blake3::hash(bytes.as_bytes());
+    Ok(hex::encode(
+        json!({"rowid":rowid,"digest":digest.as_bytes()}).to_string(),
+    ))
+}
+
+fn decode_cursor(raw: &str) -> Option<Cursor> {
     if raw.len() > MAX_CURSOR_BYTES {
         return None;
     }
-    let (stamp, id): (Value, String) = serde_json::from_slice(&hex::decode(raw).ok()?).ok()?;
-    (history_id(&id) && millis(&stamp).is_some()).then_some((stamp, id))
+    let cursor = serde_json::from_slice(&hex::decode(raw).ok()?).ok()?;
+    if let Cursor::Key(stamp, id) = &cursor
+        && (!history_id(id) || millis(stamp).is_none())
+    {
+        return None;
+    }
+    Some(cursor)
 }
 
 fn millis(stamp: &Value) -> Option<i64> {
@@ -160,7 +193,24 @@ impl Request {
     pub(super) fn read(&self, db: &Connection) -> rusqlite::Result<Response> {
         let data = match self {
             Self::Threads(offset) => list(db, *offset)?,
-            Self::Outputs(page) => outputs(db, page)?,
+            Self::Outputs(page) => {
+                let after = match &page.cursor {
+                    None => None,
+                    Some(Cursor::Key(at, id)) => Some((at.clone(), id.clone())),
+                    Some(Cursor::Reference { rowid, digest }) => {
+                        let key = db.query_row(
+                            "SELECT created_at,message_id FROM orchestration_v2_projection_messages WHERE rowid=?1",
+                            [rowid], |r| Ok((stamp(r, 0)?, r.get::<_, String>(1)?))).optional()?;
+                        let Some(key) = key.filter(|key| {
+                            blake3::hash(json!(key).to_string().as_bytes()).as_bytes() == digest
+                        }) else {
+                            return Ok(error(409, "cursor_expired"));
+                        };
+                        Some(key)
+                    }
+                };
+                outputs(db, page, after)?
+            }
             Self::Thread(id, page) => {
                 if let Some(mid) = &page.before_id
                     && !db
@@ -193,7 +243,7 @@ impl Request {
 }
 
 fn bounded(text: &str, limit: Option<usize>) -> (String, usize, bool) {
-    let mut clean = redact_string(text);
+    let mut clean = redact_text(text);
     let total = clean.chars().count();
     let bytes = match limit {
         Some(n) => clean
@@ -231,7 +281,11 @@ fn message(row: &rusqlite::Row<'_>, limit: Option<usize>) -> rusqlite::Result<Va
 // Fetch JSON for a bounded batch afterwards, skipping user/blank rows until
 // we have one more output than requested, or exhaust the active threads.
 const OUTPUT_SCAN_ROWS: usize = MAX_PAGE_ROWS * 2;
-fn outputs(db: &Connection, page: &Page) -> rusqlite::Result<Value> {
+fn outputs(
+    db: &Connection,
+    page: &Page,
+    mut after: Option<(Value, String)>,
+) -> rusqlite::Result<Value> {
     let limit = page.limit.unwrap_or(DEFAULT_OUTPUT_ROWS);
     let sql = format!(
         "WITH active AS (SELECT t.thread_id,t.title {ACTIVE}),
@@ -240,14 +294,13 @@ fn outputs(db: &Connection, page: &Page) -> rusqlite::Result<Value> {
           CROSS JOIN orchestration_v2_projection_messages m ON m.thread_id=a.thread_id
           WHERE ?1 IS NULL OR (m.created_at,m.message_id)<(?1,?2)
           ORDER BY m.created_at DESC,m.message_id DESC LIMIT ?3)
-        SELECT b.created_at,b.message_id,b.thread_id,substr(a.title,1,?4),
+        SELECT b.created_at,b.message_id,b.thread_id,coalesce(substr(a.title,1,?4),''),
           CASE WHEN m.role='assistant' THEN json_extract(m.payload_json,'$.text') END
         FROM batch b JOIN active a ON a.thread_id=b.thread_id
         JOIN orchestration_v2_projection_messages m ON m.message_id=b.message_id
         ORDER BY b.created_at DESC,b.message_id DESC"
     );
     let mut stmt = db.prepare(&sql)?;
-    let mut after = page.cursor.clone();
     let mut result = Vec::new();
     let mut cursor = None;
     loop {
@@ -259,7 +312,7 @@ fn outputs(db: &Connection, page: &Page) -> rusqlite::Result<Value> {
             at,
             after.as_ref().map(|(_, id)| id),
             OUTPUT_SCAN_ROWS as i64,
-            MAX_TITLE_CHARS
+            MAX_TITLE_CHARS + REDACTION_LOOKAHEAD
         ])?;
         let mut scanned = 0;
         while let Some(row) = batch.next()? {
@@ -279,11 +332,11 @@ fn outputs(db: &Connection, page: &Page) -> rusqlite::Result<Value> {
             let created = millis(&key.0).ok_or(rusqlite::Error::InvalidQuery)?;
             result.push(
                 json!({"message_id":key.1,"thread_id":row.get::<_,String>(2)?,
-                "thread_title":redact_string(&row.get::<_,String>(3)?),"created_at_ms":created,
+                "thread_title":redacted_preview(&row.get::<_,String>(3)?, MAX_TITLE_CHARS),"created_at_ms":created,
                 "preview":preview,"total_chars":total,"truncated":truncated}),
             );
             if result.len() == limit {
-                cursor = Some(hex::encode(json!(key).to_string()));
+                cursor = Some(encode_cursor(db, &key)?);
             }
         }
         if scanned < OUTPUT_SCAN_ROWS {
@@ -315,14 +368,17 @@ pub(super) fn detail(db: &Connection, id: &str, page: &Page) -> rusqlite::Result
     messages.truncate(limit);
     messages.reverse();
     let next_id = more.then(|| messages[0]["message_id"].clone());
-    let agents = rows(
+    let mut agents = rows(
         db,
         "SELECT json_object('id',subagent_id,'title',substr(json_extract(payload_json,'$.title'),1,?3),\
          'status',status,'child_thread_id',child_thread_id) \
          FROM orchestration_v2_projection_subagents \
          WHERE thread_id=?1 AND completed_at IS NULL ORDER BY updated_at DESC LIMIT ?2",
-        params![id, PAGE as i64, MAX_TITLE_CHARS],
+        params![id, PAGE as i64, MAX_TITLE_CHARS + REDACTION_LOOKAHEAD],
     )?;
+    for agent in &mut agents {
+        redact_field(&mut agent["title"], MAX_TITLE_CHARS);
+    }
     let trace_sql = "SELECT json_object('id',turn_item_id,'seq',ordinal,'type',type,'status',status,\
         'updated_at',updated_at,'summary',substr(\
         CASE type \
@@ -364,7 +420,7 @@ pub(super) fn detail(db: &Connection, id: &str, page: &Page) -> rusqlite::Result
             trace_sql,
             params![
                 id,
-                TRACE_SUMMARY_CHARS,
+                TRACE_SUMMARY_CHARS + REDACTION_LOOKAHEAD,
                 limit as i64 + 1,
                 page.before_seq,
                 page.before_trace_id
@@ -375,9 +431,7 @@ pub(super) fn detail(db: &Connection, id: &str, page: &Page) -> rusqlite::Result
     traces.truncate(limit);
     traces.reverse();
     for trace in &mut traces {
-        if let Some(summary) = trace["summary"].as_str() {
-            trace["summary"] = json!(redact_string(summary));
-        }
+        redact_field(&mut trace["summary"], TRACE_SUMMARY_CHARS);
     }
     Ok(
         json!({"source":"t3","id":id,"messages":messages,"subagents":agents,"traces":traces,

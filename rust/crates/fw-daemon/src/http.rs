@@ -1046,8 +1046,8 @@ enum Resource<'a> {
 fn resource(path: &str) -> Option<Resource<'_>> {
     if let Some(rest) = path.strip_prefix("/v1/integrations/t3/threads/") {
         return Some(match rest.strip_suffix("/send") {
-            Some(id) => Resource::T3Send(id),
-            None => Resource::T3Read(crate::t3_chat::Target::Thread(rest)),
+            Some(id) if !id.is_empty() && !id.contains('/') => Resource::T3Send(id),
+            _ => Resource::T3Read(crate::t3_chat::Target::Thread(rest)),
         });
     }
     if let Some(rest) = path.strip_prefix("/api/t3/threads/") {

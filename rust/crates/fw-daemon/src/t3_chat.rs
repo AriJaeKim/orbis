@@ -1,4 +1,5 @@
 //! Read T3's v2 projections. Only the installed T3 client writes to its server.
+use crate::harness_api::redact_text;
 use crate::{
     http::{Head, Response, error, json_response, parse_json_body_with_limit},
     live_routes::LiveServices,
@@ -72,6 +73,18 @@ pub(crate) fn inventory(live: Option<&LiveServices>) -> Option<Value> {
         .ok()?;
     Some(json!({"projects":projects,"leases":leases,"thread_count":count}))
 }
+// Read past the display boundary so a split token still has its identifying suffix.
+const REDACTION_LOOKAHEAD: i64 = 128;
+fn redacted_preview(text: &str, limit: i64) -> String {
+    redact_text(text).chars().take(limit as usize).collect()
+}
+
+fn redact_field(field: &mut Value, limit: i64) {
+    if let Some(text) = field.as_str() {
+        *field = Value::String(redacted_preview(text, limit));
+    }
+}
+
 fn list(db: &Connection, offset: u32) -> rusqlite::Result<Value> {
     let sql = format!(
         "SELECT json_object(\
@@ -101,16 +114,26 @@ fn list(db: &Connection, offset: u32) -> rusqlite::Result<Value> {
         db,
         &sql,
         params![
-            PREVIEW_CHARS,
+            PREVIEW_CHARS + REDACTION_LOOKAHEAD,
             PAGE as i64 + 1,
             offset,
-            MAX_TITLE_CHARS,
-            OUTPUT_PREVIEW_CHARS,
+            MAX_TITLE_CHARS + REDACTION_LOOKAHEAD,
+            OUTPUT_PREVIEW_CHARS + REDACTION_LOOKAHEAD,
             RECENT_OUTPUTS_PER_THREAD
         ],
     )?;
     let next = (threads.len() > PAGE).then_some(u64::from(offset) + PAGE as u64);
     threads.truncate(PAGE);
+    for thread in &mut threads {
+        redact_field(&mut thread["title"], MAX_TITLE_CHARS);
+        redact_field(&mut thread["project"], MAX_TITLE_CHARS);
+        redact_field(&mut thread["preview"], PREVIEW_CHARS);
+        if let Some(outputs) = thread["recent_outputs"].as_array_mut() {
+            for output in outputs {
+                redact_field(&mut output["text"], OUTPUT_PREVIEW_CHARS);
+            }
+        }
+    }
     Ok(json!({"threads":threads,"next_offset":next}))
 }
 #[derive(Deserialize)]
