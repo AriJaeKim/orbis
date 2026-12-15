@@ -18,10 +18,14 @@ import {
   type PreToolSettingsState,
 } from "./preToolSettingsModel";
 
+/** The host's answer to an Apply: only `ok: true` makes the rules the saved baseline. */
+export interface ApplyResult { ok: boolean; message: string }
+
 export interface PreToolSettingsPanelProps {
   initialRules?: PreToolRule[];
-  /** Called with the applied rules when the user presses Apply Changes. */
-  onApply?: (rules: PreToolRule[]) => void;
+  /** Called with the applied rules when the user presses Apply Changes. A returned promise is a host save: the
+   *  rules count as saved only when it resolves `ok`, and its message is shown either way. */
+  onApply?: (rules: PreToolRule[]) => void | Promise<ApplyResult>;
 }
 
 export interface PreToolSettingsViewProps {
@@ -32,6 +36,9 @@ export interface PreToolSettingsViewProps {
   onDryTool: (v: string) => void;
   onDryInput: (v: string) => void;
   onApply: () => void;
+  /** A host save in flight, and the last host save result. */
+  saving?: boolean;
+  applyStatus?: ApplyResult | null;
 }
 
 const ACTION_LABEL: Record<PreToolAction, string> = { block: "Block", warn: "Warn", advisory: "Advisory", off: "Off" };
@@ -121,8 +128,9 @@ function RuleDrawer({ rule, state, dispatch }: { rule: PreToolRule; state: PreTo
   );
 }
 
-export function PreToolSettingsView({ state, dispatch, dryTool, dryInput, onDryTool, onDryInput, onApply }: PreToolSettingsViewProps) {
+export function PreToolSettingsView({ state, dispatch, dryTool, dryInput, onDryTool, onDryInput, onApply, saving = false, applyStatus = null }: PreToolSettingsViewProps) {
   const dirty = stateIsDirty(state);
+  const barMessage = saving ? "Saving…" : applyStatus && (!applyStatus.ok || !dirty) ? applyStatus.message : dirty ? "Unsaved changes" : "No changes";
   const dry = useMemo(() => (dryInput.trim() ? evaluateDryRun(state.draft, dryTool, dryInput) : null), [state.draft, dryTool, dryInput]);
   return (
     <section className="pt-root" aria-label="Pre-Tool Hooks & Guardrails">
@@ -190,9 +198,9 @@ export function PreToolSettingsView({ state, dispatch, dryTool, dryInput, onDryT
       </div>
 
       <div className="pt-bar" role="group" aria-label="Apply changes">
-        <span className="pt-bar-msg">{dirty ? "Unsaved changes" : "No changes"}</span>
-        <button type="button" className="pt-btn" disabled={!dirty} onClick={() => dispatch({ type: "discard" })}>Discard</button>
-        <button type="button" className="pt-btn pt-primary" disabled={!dirty} onClick={onApply}>Apply Changes</button>
+        <span className={`pt-bar-msg${!saving && applyStatus?.ok === false ? " pt-bar-bad" : ""}`} role="status">{barMessage}</span>
+        <button type="button" className="pt-btn" disabled={!dirty || saving} onClick={() => dispatch({ type: "discard" })}>Discard</button>
+        <button type="button" className="pt-btn pt-primary" disabled={!dirty || saving} onClick={onApply}>Apply Changes</button>
       </div>
     </section>
   );
@@ -202,11 +210,21 @@ export function PreToolSettingsPanel({ initialRules, onApply }: PreToolSettingsP
   const [state, dispatch] = useReducer(preToolSettingsReducer, initialRules, createInitialState);
   const [dryTool, setDryTool] = useState("Bash");
   const [dryInput, setDryInput] = useState("");
+  const [save, setSave] = useState<{ saving: boolean; status: ApplyResult | null }>({ saving: false, status: null });
+  const apply = () => {
+    const rules = cloneRules(state.draft);
+    const pending = onApply?.(rules);
+    if (!pending) return dispatch({ type: "apply" });
+    setSave({ saving: true, status: null });
+    void pending.catch((): ApplyResult => ({ ok: false, message: "The save failed. Changes are not saved." })).then((status) => {
+      if (status.ok) dispatch({ type: "applied", rules });
+      setSave({ saving: false, status });
+    });
+  };
   return (
     <PreToolSettingsView
       state={state} dispatch={dispatch} dryTool={dryTool} dryInput={dryInput}
-      onDryTool={setDryTool} onDryInput={setDryInput}
-      onApply={() => { dispatch({ type: "apply" }); onApply?.(cloneRules(state.draft)); }}
+      onDryTool={setDryTool} onDryInput={setDryInput} onApply={apply} saving={save.saving} applyStatus={save.status}
     />
   );
 }

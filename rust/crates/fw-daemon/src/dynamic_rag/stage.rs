@@ -81,7 +81,7 @@ enum PolicySource {
     Store(RagPolicyStore),
 }
 
-/// Pre-execution Dynamic RAG pipeline stage wired into `POST /api/prompt` and `POST /api/adhoc`.
+/// Pre-execution Dynamic RAG pipeline stage wired into `POST /v1/prompt` and `POST /v1/adhoc`.
 #[derive(Clone)]
 pub struct DynamicRagStage {
     policy: PolicySource,

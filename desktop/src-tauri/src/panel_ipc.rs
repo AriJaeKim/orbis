@@ -7,11 +7,21 @@
 
 use serde_json::Value;
 
+mod settings_put;
+
 use crate::daemon_client::{
     encode_json_body, request_object_client_deadline, DIAGNOSTICS_IO_DEADLINE, IO_DEADLINE, DaemonClientError, DaemonErrorCode, LocalApi,
 };
 
 const DECIDE: &str = "/v1/approvals/{id}/decide";
+const WORKTREE: &str = "/v1/worktrees/{id}";
+const AGENT_MEMORY: &str = "/v1/memory-files/global__agent__{id}";
+const CONNECTOR_TEST: &str = "/v1/connectors/{id}/test";
+const PROVIDERS: &[&str] = &["claude", "codex", "codex_api", "gemini", "bonsai", "ollama"];
+const MAX_MEMORY_FILE_BYTES: usize = 32 * 1024;
+const MAX_MEMORY_PUT_BODY_BYTES: usize = 48 * 1024;
+const CONNECTORS: &str = "/v1/connectors";
+const PRETOOL_RULES: &str = "/v1/hooks/pretool-rules";
 
 fn panel_deadline(route: &str) -> std::time::Duration {
     match route {
@@ -21,12 +31,32 @@ fn panel_deadline(route: &str) -> std::time::Duration {
     }
 }
 
+fn route_param<'a>(pattern: &str, route: &'a str) -> Option<&'a str> {
+    let (prefix, suffix) = pattern.split_once("{id}")?;
+    route.strip_prefix(prefix)?.strip_suffix(suffix)
+}
+
+/// The daemon's worktree and connector ids: an ASCII alphanumeric, then alphanumerics, `_` or `-`.
+fn item_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+/// A memory agent id: lowercase, no `__` (the daemon also refuses its reserved and device names).
+fn memory_id(id: &str) -> bool {
+    item_id(id) && !id.contains("__") && id.bytes().all(|b| !b.is_ascii_uppercase())
+}
+
 fn matches_route(pattern: &str, route: &str) -> bool {
-    if pattern != DECIDE {
-        return pattern == route;
+    let Some(id) = route_param(pattern, route) else { return pattern == route };
+    match pattern {
+        DECIDE => id.starts_with("apr-") && id.len() > 4 && valid_identifier(id),
+        WORKTREE => item_id(id) && id != "prune",
+        CONNECTOR_TEST => item_id(id),
+        AGENT_MEMORY => memory_id(id),
+        _ => false,
     }
-    route.strip_prefix("/v1/approvals/").and_then(|s| s.strip_suffix("/decide"))
-        .is_some_and(|id| id.starts_with("apr-") && id.len() > 4 && valid_identifier(id))
 }
 
 /// Every route a desktop panel may reach, with whether the reply stamps `schema_version`.
@@ -66,6 +96,18 @@ pub const PANEL_ROUTES: &[(&str, &str, bool)] = &[
     ("GET", "/v1/hook-timers", true),
     ("GET", "/v1/custom-scripts", true),
     ("GET", "/v1/custom-scripts/config", true),
+    // Remaining panel wiring: approved worktree removal, agent memory files, and contracts the daemon adds next.
+    ("DELETE", WORKTREE, true),
+    ("GET", AGENT_MEMORY, true),
+    ("PUT", AGENT_MEMORY, true),
+    ("POST", "/v1/hooks/safety", true),
+    ("POST", "/v1/hooks/guard-preview", true),
+    ("POST", "/v1/hooks/guard-rules", true),
+    ("POST", CONNECTOR_TEST, true),
+    ("GET", CONNECTORS, true),
+    ("PUT", CONNECTORS, true),
+    ("GET", PRETOOL_RULES, true),
+    ("PUT", PRETOOL_RULES, true),
 ];
 
 #[derive(Debug, serde::Deserialize)]
@@ -148,6 +190,40 @@ fn valid_loop_change(body: &serde_json::Map<String, Value>) -> bool {
         })
 }
 
+// Content plus either a create-only flag or the expected SHA-256 of the file being replaced.
+fn valid_memory_put(payload: &Value) -> bool {
+    let Some(body) = payload.as_object() else { return false };
+    let hex = |v: &Value| v.as_str().is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+    body.len() == 2
+        && body.get("content").and_then(Value::as_str).is_some_and(|c| c.len() <= MAX_MEMORY_FILE_BYTES)
+        && (body.get("create_only") == Some(&Value::Bool(true)) || body.get("expected_sha256").is_some_and(hex))
+}
+
+fn objects(value: &Value, max: usize) -> bool {
+    value.as_array().is_some_and(|items| items.len() <= max && items.iter().all(Value::is_object))
+}
+
+fn valid_safety_change(body: &serde_json::Map<String, Value>) -> bool {
+    body.len() == 2
+        && body.get("master_disable_hooks").is_some_and(Value::is_boolean)
+        && body.get("enabled_by_id").and_then(Value::as_object).is_some_and(|ids| {
+            (1..=32).contains(&ids.len()) && ids.iter().all(|(id, on)| valid_identifier(id) && on.is_boolean())
+        })
+}
+
+/// One `PUT` body the settings panels may send, with its byte limit.
+fn valid_settings_put(route: &str, payload: &Value) -> Option<usize> {
+    let body = payload.as_object()?;
+    let (key, valid_item, max_items, limit): (_, fn(&Value) -> bool, _, _) = match route {
+        CONNECTORS => ("connectors", settings_put::connector, settings_put::MAX_CONNECTORS, 64 * 1024),
+        PRETOOL_RULES => ("rules", settings_put::pretool_rule, settings_put::MAX_PRETOOL_RULES, 256 * 1024),
+        _ => return None,
+    };
+    let items = body.get(key)?.as_array()?;
+    let ids: std::collections::HashSet<_> = items.iter().filter_map(|item| item["id"].as_str()).collect();
+    (body.len() == 1 && items.len() <= max_items && ids.len() == items.len() && items.iter().all(valid_item)).then_some(limit)
+}
+
 fn valid_post(route: &str, payload: &Value) -> bool {
     let Some(body) = payload.as_object() else { return false };
     let fields = |keys: &[&str]| body.len() == keys.len() && keys.iter().all(|key| {
@@ -161,7 +237,17 @@ fn valid_post(route: &str, payload: &Value) -> bool {
         "/v1/team/role" => fields(&["id", "role"]),
         "/v1/loops/toggle" => valid_loop_change(body),
         "/v1/mcp/servers" => valid_mcp_add(body),
-        "/v1/providers/test" => payload == &serde_json::json!({"provider": "codex_api"}),
+        "/v1/providers/test" => body.len() == 1 && payload["provider"].as_str().is_some_and(|p| PROVIDERS.contains(&p)),
+        "/v1/hooks/safety" => valid_safety_change(body),
+        "/v1/hooks/guard-preview" => body.len() == 4
+            && payload["matcherType"] == "command_regex"
+            && objects(&payload["currentPolicy"], 64)
+            && payload["draftRule"].is_object()
+            && objects(&payload["examples"], 32),
+        "/v1/hooks/guard-rules" => body.len() == 1
+            && payload["draft"]["kind"].is_string()
+            && payload["draft"]["id"].as_str().is_some_and(valid_identifier),
+        CONNECTOR_TEST => body.is_empty(),
         "/v1/diagnostics/export" | "/v1/updater/remove" | "/v1/updater/restore" => body.is_empty(),
         "/v1/worktrees/prune" => payload == &serde_json::json!({"dry_run": true}),
         _ => false,
@@ -177,7 +263,14 @@ pub fn daemon_request(api: &LocalApi, request: PanelRequest) -> Result<Value, Da
         return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
     };
     let body = match (method, request.body) {
-        ("GET", None) => None,
+        ("GET" | "DELETE", None) => None,
+        ("PUT", Some(ref payload)) if route == AGENT_MEMORY => {
+            let encoded = encode_json_body(payload)?;
+            if !valid_memory_put(payload) || encoded.len() > MAX_MEMORY_PUT_BODY_BYTES {
+                return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
+            }
+            Some(encoded)
+        }
         ("PUT", Some(ref payload)) if route == "/v1/backlog/bookmarks" => {
             if !payload.as_object().is_some_and(|o| o.len() == 1 && payload["bookmarks"].is_array()) {
                 return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
@@ -190,10 +283,19 @@ pub fn daemon_request(api: &LocalApi, request: PanelRequest) -> Result<Value, Da
             }
             Some(encoded)
         }
+        ("PUT", Some(ref payload)) if matches!(route, CONNECTORS | PRETOOL_RULES) => {
+            let limit = valid_settings_put(route, payload).ok_or_else(|| DaemonClientError::new(DaemonErrorCode::InvalidInput))?;
+            let encoded = encode_json_body(payload)?;
+            if encoded.len() > limit {
+                return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
+            }
+            Some(encoded)
+        }
         ("PUT", Some(payload @ Value::Object(_))) => Some(encode_json_body(&payload)?),
         ("POST", Some(payload)) if valid_post(route, &payload) => {
             let encoded = encode_json_body(&payload)?;
-            let limit = if matches!(route, "/v1/loops/toggle" | DECIDE | "/v1/team/invite" | "/v1/team/role") { 4096 } else { 64 * 1024 };
+            let small = matches!(route, "/v1/loops/toggle" | DECIDE | "/v1/team/invite" | "/v1/team/role" | "/v1/hooks/safety" | CONNECTOR_TEST);
+            let limit = if small { 4096 } else { 64 * 1024 };
             if encoded.len() > limit {
                 return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
             }
@@ -288,6 +390,11 @@ mod tests {
             ),
             ("/v1/mcp/servers", mcp_body()),
             ("/v1/providers/test", json!({"provider":"codex_api"})),
+            ("/v1/providers/test", json!({"provider":"gemini"})),
+            ("/v1/hooks/safety", json!({"master_disable_hooks":false,"enabled_by_id":{"pre_tool_safety_guard":true}})),
+            ("/v1/hooks/guard-preview", json!({"matcherType":"command_regex","currentPolicy":[],"draftRule":{},"examples":[{}]})),
+            ("/v1/hooks/guard-rules", json!({"draft":{"kind":"safety_rule","id":"r1"}})),
+            (CONNECTOR_TEST, json!({})),
             ("/v1/diagnostics/export", json!({})),
             ("/v1/worktrees/prune", json!({"dry_run":true})),
         ] {
@@ -344,6 +451,11 @@ mod tests {
             reject("/v1/loops/toggle", body);
         }
         reject("/v1/providers/test", json!({"provider":"other"}));
+        reject("/v1/providers/test", json!({"provider":"custom_byok"}));
+        reject("/v1/hooks/safety", json!({"master_disable_hooks":"no","enabled_by_id":{"a":true}}));
+        reject("/v1/hooks/safety", json!({"master_disable_hooks":false,"enabled_by_id":{"a":1}}));
+        reject("/v1/hooks/guard-preview", json!({"matcherType":"glob","currentPolicy":[],"draftRule":{},"examples":[]}));
+        reject("/v1/hooks/guard-rules", json!({"draft":{"kind":"safety_rule","id":"../x"}}));
         reject("/v1/diagnostics/export", json!({"redact":false}));
     }
 
@@ -365,6 +477,26 @@ mod tests {
     }
 
     #[test]
+    fn removes_one_worktree_and_saves_agent_memory_with_cas() {
+        let (port, handle) = serve_once(ok_reply(r#"{"schema_version":1,"worktree":{"id":"wt-1","removed":true}}"#));
+        let reply = daemon_request(&api(port), request(json!({"method":"DELETE","route":"/v1/worktrees/wt-1"}))).unwrap();
+        assert_eq!(reply["worktree"]["removed"], true);
+        assert!(handle.join().unwrap().starts_with("DELETE /v1/worktrees/wt-1 HTTP/1.1\r\n"));
+        for body in [json!({"content":"x","create_only":true}), json!({"content":"x","expected_sha256":"a".repeat(64)})] {
+            let (port, handle) = serve_once(ok_reply(r#"{"schema_version":1,"ok":true}"#));
+            let req = request(json!({"method":"PUT","route":"/v1/memory-files/global__agent__agent-a","body":body}));
+            assert_eq!(daemon_request(&api(port), req).unwrap()["ok"], true);
+            assert!(handle.join().unwrap().starts_with("PUT /v1/memory-files/global__agent__agent-a HTTP/1.1\r\n"));
+        }
+        for path in ["/v1/worktrees/prune", "/v1/worktrees/.q-a", "/v1/worktrees/a/b", "/v1/worktrees/"] {
+            assert!(!matches_route(WORKTREE, path), "{path}");
+        }
+        for path in ["/v1/memory-files/global__shared", "/v1/memory-files/global__agent__A", "/v1/memory-files/global__agent__a__b"] {
+            assert!(!matches_route(AGENT_MEMORY, path), "{path}");
+        }
+    }
+
+    #[test]
     fn rejects_unlisted_routes_and_body_mismatches_before_connecting() {
         // Nothing listens on the port: every case must fail validation before connecting.
         let cases = [
@@ -382,11 +514,61 @@ mod tests {
             json!({"method":"POST","route":"/v1/approvals/apr-x/../decide","body":{}}),
             json!({"method":"PUT","route":"/v1/backlog/bookmarks","body":{}}),
             json!({"method":"POST","route":"/v1/worktrees/prune"}),
+            json!({"method":"DELETE","route":"/v1/worktrees/wt-1","body":{}}),
+            json!({"method":"DELETE","route":"/v1/worktrees/wt-1?force=true"}),
+            json!({"method":"DELETE","route":"/v1/worktrees/prune"}),
+            json!({"method":"PUT","route":"/v1/memory-files/global__agent__a","body":{"content":"x"}}),
+            json!({"method":"PUT","route":"/v1/memory-files/global__agent__a","body":{"content":"x","create_only":false}}),
+            json!({"method":"PUT","route":"/v1/memory-files/global__agent__a","body":{"content":"x","expected_sha256":"zz"}}),
+            json!({"method":"PUT","route":"/v1/memory-files/global__agent__a","body":{"content":"x".repeat(32 * 1024 + 1),"create_only":true}}),
+            json!({"method":"PUT","route":"/v1/memory-files/project__p__shared","body":{"content":"x","create_only":true}}),
+            json!({"method":"POST","route":"/v1/connectors/a/test","body":{"force":true}}),
         ];
         for case in cases {
             let err = daemon_request(&api(unused_port()), request(case)).unwrap_err();
             assert_eq!(err.code, DaemonErrorCode::InvalidInput);
         }
         assert!(serde_json::from_value::<PanelRequest>(json!({"method":"GET","route":"/v1/backlog","x":1})).is_err());
+    }
+
+    #[test]
+    fn reads_and_saves_connector_and_pretool_settings_with_strict_bodies() {
+        use settings_put::tests::{connector_entry, rule_entry};
+        for route in [CONNECTORS, PRETOOL_RULES] {
+            let (port, handle) = serve_once(ok_reply(r#"{"schema_version":1,"rules":[],"connectors":[]}"#));
+            daemon_request(&api(port), request(json!({"method":"GET","route":route}))).unwrap();
+            assert!(handle.join().unwrap().starts_with(&format!("GET {route} HTTP/1.1\r\n")));
+        }
+        for (route, body) in [
+            (CONNECTORS, json!({"connectors":[connector_entry()]})),
+            (CONNECTORS, json!({"connectors":[]})),
+            (PRETOOL_RULES, json!({"rules":[rule_entry()]})),
+        ] {
+            let (port, handle) = serve_once(ok_reply(r#"{"schema_version":1,"ok":true}"#));
+            let req = request(json!({"method":"PUT","route":route,"body":body}));
+            assert_eq!(daemon_request(&api(port), req).unwrap()["ok"], true);
+            let raw = handle.join().unwrap();
+            assert!(raw.starts_with(&format!("PUT {route} HTTP/1.1\r\n")));
+            assert!(raw.ends_with(&serde_json::to_string(&body).unwrap()));
+        }
+        let mut no_redact = connector_entry();
+        no_redact["redactPayloads"] = json!(false);
+        let mut bad_action = rule_entry();
+        bad_action["action"] = json!("allow");
+        let cases = [
+            (CONNECTORS, json!({"connectors":[no_redact]})),
+            (CONNECTORS, json!({"connectors":[connector_entry(), connector_entry()]})),
+            (CONNECTORS, json!({"connectors":[connector_entry()],"extra":true})),
+            (CONNECTORS, json!({"rules":[]})),
+            (CONNECTORS, json!({"connectors":vec![json!({}); settings_put::MAX_CONNECTORS + 1]})),
+            (PRETOOL_RULES, json!({"rules":[bad_action]})),
+            (PRETOOL_RULES, json!({"rules":[rule_entry(), rule_entry()]})),
+            (PRETOOL_RULES, json!({"connectors":[]})),
+            (PRETOOL_RULES, json!([rule_entry()])),
+        ];
+        for (route, body) in cases {
+            let err = daemon_request(&api(unused_port()), request(json!({"method":"PUT","route":route,"body":body}))).unwrap_err();
+            assert_eq!(err.code, DaemonErrorCode::InvalidInput, "{route}");
+        }
     }
 }

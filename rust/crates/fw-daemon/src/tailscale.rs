@@ -1,4 +1,4 @@
-//! Read-only `/v1/tailscale/status` and `/api/tailscale/status` route.
+//! Read-only `/v1/tailscale/status` route.
 //!
 //! Invokes `tailscale status --json` and `tailscale serve status --json` via
 //! [`TailscaleProbe`] with bounded stdout and bounded wall-clock timeout,
@@ -27,8 +27,6 @@ const MIB_BYTES: usize = 1024 * KIB_BYTES;
 
 /// Canonical versioned Tailscale status route (`GET`/`HEAD`).
 pub const TAILSCALE_STATUS_PATH: &str = "/v1/tailscale/status";
-/// Web-UI `/api/*` alias for `/v1/tailscale/status`.
-pub const API_TAILSCALE_STATUS_PATH: &str = "/api/tailscale/status";
 /// Default HTTPS port used for Tailscale Serve endpoints.
 pub const DEFAULT_TAILSCALE_SERVE_PORT: u16 = 8444;
 /// Minimum valid TCP port accepted for Tailscale Serve pairing derivation.
@@ -710,7 +708,7 @@ fn parse_pairing_query(query: Option<&str>) -> Result<TailscalePairingOptions, &
     Ok(options)
 }
 
-/// Handle `GET`/`HEAD /v1/tailscale/status` and `/api/tailscale/status`.
+/// Handle `GET`/`HEAD /v1/tailscale/status`.
 pub(crate) fn respond(
     head: &Head,
     probe: &dyn TailscaleProbe,

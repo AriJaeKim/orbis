@@ -7,8 +7,7 @@ import {
 } from './contracts';
 
 export const DAEMON_REQUEST_TIMEOUT_MS = 12_000;
-// The daemon does not yet dispatch the canonical prompt route.
-const ORCHESTRATOR_CHAT_PATH = '/api/orchestrator/chat';
+const ORCHESTRATOR_CHAT_PATH = '/v1/prompt';
 const DAEMON_PROMPT_TIMEOUT_MS = 180_000;
 const THREAD_LIST_LIMIT = 30;
 const BACKLOG_LIST_LIMIT = 20;

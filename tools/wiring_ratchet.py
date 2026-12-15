@@ -36,6 +36,26 @@ def base_inventory(file, baseline, initial_sha256, *, require_base=False):
     def git(*args):
         return subprocess.check_output(["git", *args], cwd=ROOT, encoding="utf-8").strip()
 
+    path = file.relative_to(ROOT).as_posix()
+
+    def pinned_initial():
+        try:
+            commits = git("log", "--format=%H", "--", path).splitlines()
+        except Exception:
+            commits = []
+        for commit in commits:
+            commit = commit.strip()
+            if not commit:
+                continue
+            try:
+                candidate = json.loads(git("show", f"{commit}:{path}"))
+            except Exception:
+                continue
+            cand_digest = hashlib.sha256(json.dumps(candidate, sort_keys=True).encode()).hexdigest()
+            if cand_digest == initial_sha256:
+                return candidate
+        return None
+
     if not base:
         ref = f"refs/remotes/origin/{branch}"
         has_ref = (
@@ -61,12 +81,14 @@ def base_inventory(file, baseline, initial_sha256, *, require_base=False):
                 f"Unable to compute merge-base against {ref}; set WIRING_BASE_SHA or fetch base ref"
             ) from exc
 
-    path = file.relative_to(ROOT).as_posix()
     if not git("ls-tree", base, "--", path):
         digest = hashlib.sha256(json.dumps(baseline, sort_keys=True).encode()).hexdigest()
-        if digest != initial_sha256:
-            raise ValueError("Missing base wiring debt file and unexpected initial inventory")
-        return
+        if digest == initial_sha256:
+            return
+        pinned = pinned_initial()
+        if pinned is not None:
+            return pinned
+        raise ValueError("Missing base wiring debt file and unexpected initial inventory")
     return json.loads(git("show", f"{base}:{path}"))
 
 

@@ -24,7 +24,7 @@ fn coach_worker_starts_with_daemon_and_http_reports_busy_without_second_intake()
     with_live_daemon(&dir, options, |port, token| {
         wait_for(&skill.join("calls"));
         let (status, _, body) =
-            raw_http_request(port, "POST", "/api/coach/tick", Some(token), Some(b"{}"));
+            raw_http_request(port, "POST", "/v1/coach/tick", Some(token), Some(b"{}"));
         fs::write(skill.join("release"), "").unwrap();
         assert_eq!(status, 409, "{body}");
         assert!(body.contains("coach_busy"));
@@ -53,7 +53,7 @@ fn coach_non_primary_service_without_staging_flag_cannot_start_intake() {
     options.http.enabled = true;
     with_live_daemon(&dir, options, |port, token| {
         let (status, _, body) =
-            raw_http_request(port, "POST", "/api/coach/tick", Some(token), Some(b"{}"));
+            raw_http_request(port, "POST", "/v1/coach/tick", Some(token), Some(b"{}"));
         assert_eq!(status, 503, "{body}");
         assert!(body.contains("coach_unavailable"));
     });

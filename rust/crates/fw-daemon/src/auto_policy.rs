@@ -3,8 +3,8 @@
 //!
 //! Persists `<state_dir>/auto-policy.json` atomically using [`crate::storage`]
 //! no-reparse / no-follow guards and backs:
-//! - `GET` / `HEAD` / `PUT /v1/auto/policy` (and `/api/auto/policy`)
-//! - `POST /v1/auto/classify` (and `/api/auto/classify`)
+//! - `GET` / `HEAD` / `PUT /v1/auto/policy`
+//! - `POST /v1/auto/classify`
 //!
 //! Corrupt or redirected stores fail closed with [`AutoPolicyError::StoreUnavailable`]
 //! (HTTP `503`) and are never overwritten.
@@ -161,12 +161,8 @@ impl FrozenSecurityFlags {
 
 /// Route path for reading and replacing the Auto Mode policy.
 pub const AUTO_POLICY_PATH: &str = "/v1/auto/policy";
-/// Legacy web-UI alias for [`AUTO_POLICY_PATH`].
-pub const LEGACY_AUTO_POLICY_PATH: &str = "/api/auto/policy";
 /// Route path for deterministic prompt + touched-path risk classification.
 pub const AUTO_CLASSIFY_PATH: &str = "/v1/auto/classify";
-/// Legacy web-UI alias for [`AUTO_CLASSIFY_PATH`].
-pub const LEGACY_AUTO_CLASSIFY_PATH: &str = "/api/auto/classify";
 
 /// Persisted file name for the Auto Mode policy inside `<state_dir>`.
 pub const AUTO_POLICY_FILE_NAME: &str = "auto-policy.json";
@@ -1257,7 +1253,7 @@ fn parse_json_object<T: serde::de::DeserializeOwned>(
     serde_json::from_value(value).map_err(|_| error(400, "invalid_request"))
 }
 
-/// Handle `GET` / `HEAD` / `PUT /v1/auto/policy` (and `/api/auto/policy`) after auth preflight.
+/// Handle `GET` / `HEAD` / `PUT /v1/auto/policy` after auth preflight.
 pub(crate) fn respond_auto_policy(
     head: &Head<'_>,
     store: Option<&AutoPolicyStore>,
@@ -1304,7 +1300,7 @@ pub(crate) fn respond_auto_policy(
     }
 }
 
-/// Handle `POST /v1/auto/classify` (and `/api/auto/classify`) after auth preflight.
+/// Handle `POST /v1/auto/classify` after auth preflight.
 pub(crate) fn respond_auto_classify(head: &Head<'_>, store: Option<&AutoPolicyStore>) -> Response {
     if head.method != "POST" {
         return error_with_allow(405, "method_not_allowed", Some("POST"));
@@ -1852,7 +1848,7 @@ mod tests {
         );
         assert_eq!(wrong_method_classify.status, 405);
 
-        // GET & HEAD on both /v1/auto/policy and /api/auto/policy
+        // GET & HEAD on /v1/auto/policy
         let get_v1 = route_with_auto_policy(
             &req_bytes("GET", AUTO_POLICY_PATH, &auth_hdr(), b""),
             &snap,
@@ -1865,14 +1861,14 @@ mod tests {
         assert_eq!(v1_json["policy"]["categories"].as_array().unwrap().len(), 7);
         assert_eq!(v1_json["policy"]["eval_on_add_provider"], true);
 
-        let head_legacy = route_with_auto_policy(
-            &req_bytes("HEAD", LEGACY_AUTO_POLICY_PATH, &auth_hdr(), b""),
+        let head_v1 = route_with_auto_policy(
+            &req_bytes("HEAD", AUTO_POLICY_PATH, &auth_hdr(), b""),
             &snap,
             Some(&store),
             Some(&token),
             now,
         );
-        assert_eq!(head_legacy.status, 200);
+        assert_eq!(head_v1.status, 200);
 
         // PUT /v1/auto/policy updates policy & persists
         let mut policy_obj = v1_json["policy"].clone();
@@ -1978,7 +1974,7 @@ mod tests {
             addr,
             &server,
             &snap,
-            &req_bytes("GET", LEGACY_AUTO_POLICY_PATH, &auth_hdr(), b""),
+            &req_bytes("GET", AUTO_POLICY_PATH, &auth_hdr(), b""),
         );
         assert!(buf2.starts_with("HTTP/1.1 200 OK"), "unexpected response: {buf2}");
         assert!(buf2.contains("high_risk_sensitive"));

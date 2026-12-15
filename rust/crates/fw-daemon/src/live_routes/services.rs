@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-/// Short TTL (milliseconds) for the bounded in-memory `/v1/live` & `/api/live` snapshot cache.
+/// Short TTL (milliseconds) for the bounded in-memory `/v1/live` snapshot cache.
 pub const LIVE_SNAPSHOT_CACHE_TTL_MS: u64 = 1_500;
 /// Duration corresponding to [`LIVE_SNAPSHOT_CACHE_TTL_MS`].
 pub const LIVE_SNAPSHOT_CACHE_TTL: Duration = Duration::from_millis(LIVE_SNAPSHOT_CACHE_TTL_MS);
@@ -171,7 +171,7 @@ impl LiveServices {
         Self::default()
     }
 
-    /// Invalidate any cached `/v1/live` or `/api/live` snapshot so the next poll
+    /// Invalidate any cached `/v1/live` snapshot so the next poll
     /// recomputes fresh state immediately (e.g. after a mutating route succeeds).
     pub fn invalidate_live_cache(&self) {
         let mut guard = self

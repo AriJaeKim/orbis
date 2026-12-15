@@ -171,7 +171,7 @@ impl RagPolicyStore {
     }
 }
 
-/// Handle `GET` / `HEAD` / `PUT /v1/rag/policy` (and `/api/rag/policy`).
+/// Handle `GET` / `HEAD` / `PUT /v1/rag/policy`.
 pub(crate) fn respond_rag_policy(
     head: &Head<'_>,
     store: Option<&RagPolicyStore>,

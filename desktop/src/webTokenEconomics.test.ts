@@ -46,7 +46,7 @@ it("saves consent, reads the flat daemon response and clears on opt-out", async 
   })).mockResolvedValueOnce(saved(false));
   toggle().click();
   await vi.waitFor(() => expect(values()).toEqual(["110", "75", "25", "10", "75%", "$1.20", "$0.45"]));
-  expect(request).toHaveBeenNthCalledWith(1, "/api/toggles", expect.objectContaining({
+  expect(request).toHaveBeenNthCalledWith(1, "/v1/toggles", expect.objectContaining({
     method: "PATCH", body: JSON.stringify({ [key]: true })
   }));
   expect(request).toHaveBeenNthCalledWith(2, "/v1/token-economics", expect.objectContaining({ credentials: "same-origin" }));

@@ -90,7 +90,7 @@ def loop_editor(page, scripts, daemon):
               and authenticated(http_bundle(daemon), "SCHEDULES_PATH", "Schedules", "POST", "respond_schedules")
               and 'const SCHEDULES_PATH: &str = "/v1/schedules"' in daemon("http")
               and has(fn(daemon("schedule_dispatch"), "respond_schedules"),
-                      '(Resource::Schedules, "POST") =>', 'service.store().create(input, now_ms)'))
+                      '(Resource::Schedules, "POST") =>', 'service.store().create(input.schedule, now_ms)'))
     shows_default = "initialActive = isNew ? true : (item.enabled === true)" in fn(script, "openLoopEditor")
     return {"mounted loop editor": editor, "authenticated catalog and edit calls": client,
             "custom loop creation": create}, shows_default
@@ -265,18 +265,20 @@ def registrations(cli, registry, aliases):
 def consumer(name, guard, cli, registry, hook):
     if guard:
         guards = hook("guards")
-        switch = fn(guards, "installed_switch")
+        if "mod desktop;" in guards:
+            guards += "\n" + hook("guards/desktop")
+        switch = fn(guards, "load") or fn(guards, "installed_switch")
         if registry:
             path = (has(registry, f'CANONICAL_CONFIG_FILE: &str = "{HOOKS_CONFIG_FILE}"', 'ShimArg::Config => "--config"',
                         "ShimArg::Config => canonical_config_path(skill_dir)", "skill_dir.join(CANONICAL_CONFIG_FILE)",
                         "OVERLAY_CONFIG_FILES: [&str; 2] = [CANONICAL_CONFIG_FILE", f'TOGGLES_FILE_NAME: &str = "{TOGGLES_FILE}"')
-                    and has(switch, "registry::is_overlay_config(path)", "bounded_read(registry::TOGGLES_FILE_NAME,"))
+                    and has(switch, "registry::is_overlay_config(", "registry::TOGGLES_FILE_NAME,"))
         else:
             path = (f'("--config", skill.join("{HOOKS_CONFIG_FILE}"))' in fn(cli, "install")
                     and has(switch, f'"{HOOKS_CONFIG_FILE}"', f'bounded_read("{TOGGLES_FILE}",'))
-        return (path and '.get(module)' in switch
-                and has(fn(guards, "run_with_reader"), "installed_switch(&cli.config, &cli.module)",
-                        "config_with_switch(&doc, &cli.module, enabled)", "evaluate(&cli.module, &cfg, &event)")
+        return (path and ('.get(module)' in switch or '.get(&cli.module)' in switch)
+                and has(fn(guards, "run_with_reader"), "desktop::load(cli)",
+                        "config_with_switch(&doc, &cli.module, overlay.enabled)", "evaluate(&cli.module, &cfg, &event)")
                 and "m.get(module)" in fn(guards, "config_with_switch"))
     path = (has(registry, 'ShimArg::SkillDir => "--skill-dir"', "ShimArg::SkillDir => skill_dir.to_path_buf()")
             if registry else '("--skill-dir", skill)' in fn(cli, "install"))
@@ -321,9 +323,9 @@ def custom_hooks(page, scripts, daemon):
     return (mounted_form(page, script, "fwCfgDlgForm", "dlgForm", "saveActiveModalEntry")
             and 'data-custom-config-add="hooks"' in page and "openCustomConfigModal(domainKey, null)" in script
             and has(schema, 'key: "hooks"', "supportsDaemonApi: true") and api_client(script)
-            and post(save, "/api/hooks/custom", "values")
+            and post(save, "/v1/hooks/custom", "values")
             and authenticated(http_bundle(daemon), "API_HOOKS_CUSTOM_PATH", "HooksCustom", "POST", "respond_hooks_custom")
-            and 'API_HOOKS_CUSTOM_PATH: &str = "/api/hooks/custom"' in daemon("web_host_routes")
+            and 'API_HOOKS_CUSTOM_PATH: &str = "/v1/hooks/custom"' in daemon("web_host_routes")
             and "store.create(" in fn(daemon("web_host_routes/hooks_toggle"), "respond_hooks_custom"))
 
 
@@ -333,17 +335,23 @@ def config_editor(name, page, scripts):
             and f'"{name}"' in fn(script, "renderHookEditors")
             and 'renderHookEditors();' in script and 'hookEditForm' in fn(script, "openHookEditor")
             and "openHookEditor(item)" in fn(script, "renderHookEditors")
-            and api_client(script) and post(fn(script, "saveHookFromEditor"), "/api/hooks/config", "hook", "config"))
+            and api_client(script) and post(fn(script, "saveHookFromEditor"), "/v1/hooks/config", "hook", "config"))
 
 
 def config_handler(name, daemon):
     """Require a per-mode config write. A guard switch only establishes the overlay."""
     source = daemon("web_host_routes/hooks_toggle")
     handler = fn(source, "respond_hooks_config")
-    filename = CONFIG_FILE if name in CONFIG_MODES else HOOKS_CONFIG_FILE
+    is_config_mode = name in CONFIG_MODES
+    if is_config_mode:
+        arm_ok = (re.search(rf'"{re.escape(name)}"[^,;=>]*=> Some\(', handler)
+                  and has(handler, f'(skill_dir.or(fw_dir), "{CONFIG_FILE}")', "dir.join(filename)"))
+    else:
+        arm_ok = (re.search(rf'"{re.escape(name)}"[^,;=>]*=> None', handler)
+                  and has(handler, "(fw_dir.or(skill_dir), hook_registry::CANONICAL_CONFIG_FILE)", "dir.join(filename)"))
     return (authenticated(http_bundle(daemon), "API_HOOKS_CONFIG_PATH", "HooksConfig", "POST", "respond_hooks_config")
-            and 'API_HOOKS_CONFIG_PATH: &str = "/api/hooks/config"' in daemon("web_host_routes")
-            and re.search(rf'"{re.escape(name)}"[^,;=>]*=> [^,;=>]*?\.join\("{re.escape(filename)}"\)', handler)
+            and 'API_HOOKS_CONFIG_PATH: &str = "/v1/hooks/config"' in daemon("web_host_routes")
+            and bool(arm_ok)
             and has(handler, "match req.hook.as_str()", "atomic(&path, &encoded, None)"))
 
 

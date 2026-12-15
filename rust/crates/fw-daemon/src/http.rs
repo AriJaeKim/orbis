@@ -6,7 +6,7 @@
 //! IPv4 `127.0.0.1` and hands each bounded request to [`route_with_auth`].
 //!
 //! With a [`BearerToken`] configured, `/v1/status`, `/v1/pacing`, `/v1/providers`,
-//! `/v1/dashboard/snapshot`, `/v1/ready`, `/v1/t3/quota`, `/v1/colab/pacing`,
+//! `/v1/dashboard/snapshot`, `/v1/ready`, `/v1/integrations/t3/quota-source`, `/v1/colab/pacing`,
 //! `/v1/colab/status`, `/v1/colab/start`, `/v1/colab/stop`, `/v1/colab/clear-lock`, `/v1/colab/settings`,
 //! `/v1/token-economics`, `/v1/telemetry/resources`, `/v1/dispatch/evaluate`, `/v1/coach/lessons`, `/v1/license*`, and
 //! `/v1/events/stream` require `Authorization: Bearer <token>`.
@@ -29,7 +29,7 @@ pub(crate) mod projects;
 mod status;
 mod worktree_activity;
 
-pub(crate) use authority::is_strict_loopback_host;
+pub(crate) use authority::{is_strict_loopback_host, parse_authority};
 use authority::loopback_host;
 
 mod bearer;
@@ -68,13 +68,13 @@ const AUTH_RESET: &str = "/v1/auth/reset";
 
 use crate::{
     ad_hoc::{
-        ADHOC_THREAD_ITEM_PREFIX, ADHOC_THREADS_PATH, AdHocStore, LEGACY_ADHOC_THREAD_ITEM_PREFIX,
-        LEGACY_ADHOC_THREADS_PATH, MAX_ADHOC_BODY_BYTES, respond_adhoc_collection,
+        ADHOC_THREAD_ITEM_PREFIX, ADHOC_THREADS_PATH, AdHocStore,
+        MAX_ADHOC_BODY_BYTES, respond_adhoc_collection,
         respond_adhoc_item,
     },
     auto_policy::{
-        AUTO_CLASSIFY_PATH, AUTO_POLICY_PATH, AutoPolicyStore, LEGACY_AUTO_CLASSIFY_PATH,
-        LEGACY_AUTO_POLICY_PATH, MAX_AUTO_CLASSIFY_BODY_BYTES, MAX_AUTO_POLICY_BODY_BYTES,
+        AUTO_CLASSIFY_PATH, AUTO_POLICY_PATH, AutoPolicyStore,
+        MAX_AUTO_CLASSIFY_BODY_BYTES, MAX_AUTO_POLICY_BODY_BYTES,
         respond_auto_classify, respond_auto_policy,
     },
     coach_lessons::{
@@ -111,7 +111,7 @@ use crate::{
         MAX_DISPATCH_LEDGER_BODY_BYTES, respond_dispatch_ledger,
     },
     dynamic_rag::{
-        DYNAMIC_RAG_POLICY_PATH, LEGACY_DYNAMIC_RAG_POLICY_PATH, MAX_RAG_POLICY_BODY_BYTES,
+        DYNAMIC_RAG_POLICY_PATH, MAX_RAG_POLICY_BODY_BYTES,
         RagPolicyStore, respond_rag_policy,
     },
     experiment_routes::{
@@ -132,7 +132,6 @@ use crate::{
     host::{MemorySnapshot, sample_memory},
     license::{ImportError, LicenseConfig},
     modular_choices::{
-        LEGACY_LOOPS_CATALOG_PATH, LEGACY_LOOPS_TOGGLE_PATH, LEGACY_RAG_ENGINE_PATH,
         LOOPS_CATALOG_PATH, LOOPS_TOGGLE_PATH, MAX_LOOPS_TOGGLE_BODY_BYTES,
         MAX_RAG_ENGINE_BODY_BYTES, ModularChoicesStore, RAG_ENGINE_PATH, respond_loops_catalog,
         respond_loops_toggle, respond_rag_engine,
@@ -142,7 +141,6 @@ use crate::{
         PREVIEW_OPEN_PATH, PREVIEW_SCREENSHOT_PATH, PREVIEW_STATUS_PATH, PreviewSessionStore,
     },
     provider_eval::{
-        LEGACY_PROVIDER_CAPABILITIES_PATH, LEGACY_PROVIDER_EVAL_PATH, LEGACY_PROVIDER_OUTCOME_PATH,
         MAX_EVAL_BODY_BYTES, MAX_OUTCOME_BODY_BYTES, PROVIDER_CAPABILITIES_PATH,
         PROVIDER_EVAL_PATH, PROVIDER_OUTCOME_PATH, ProviderEvalStore,
         respond_provider_capabilities, respond_provider_eval, respond_provider_outcome,
@@ -158,7 +156,7 @@ use crate::{
     },
     runner::{ServiceError, SessionService, StartDelegateRequest},
     schedules::{
-        CreateScheduleRequest, MAX_SCHEDULE_PREVIEW_BODY_BYTES, MAX_SCHEDULE_RUN_BODY_BYTES,
+        MAX_SCHEDULE_PREVIEW_BODY_BYTES, MAX_SCHEDULE_RUN_BODY_BYTES,
         MAX_SCHEDULE_WRITE_BODY_BYTES, ScheduleAccess, ScheduleCategory, ScheduleError,
         SchedulePreviewRequest, ScheduleStatus, UpdateScheduleRequest, preview_schedule_local_times,
     },
@@ -176,16 +174,18 @@ use crate::{
     },
     toggles::{MAX_TOGGLES_BODY_BYTES, TOGGLES_PATH, ToggleStore, respond_toggles},
     web_host_routes::{
-        API_HOOKS_TOGGLE_PATH, API_ORCHESTRATOR_CHAT_PATH, API_PROMPT_HISTORY_PATH,
-        API_PROMPT_PATH, API_PROMPT_STEER_PATH, API_PROMPT_TRACE_PATH, API_THREAD_OUTPUT_PATH,
+        API_HOOKS_CONFIG_PATH, API_HOOKS_CUSTOM_PATH, API_HOOKS_TOGGLE_PATH,
+        API_THREAD_OUTPUT_PATH, DesktopRoute,
         APK_DOWNLOAD_PATH, APK_DOWNLOAD_PREFIX, APK_MANIFEST_PATH, HEALTHZ_PATH,
-        MAX_HOOKS_TOGGLE_BODY_BYTES, MAX_PROMPT_BODY_BYTES, MAX_PROMPT_STEER_BODY_BYTES,
+        MAX_HOOKS_EDIT_BODY_BYTES, MAX_HOOKS_TOGGLE_BODY_BYTES,
+        MAX_PROMPT_BODY_BYTES, MAX_PROMPT_STEER_BODY_BYTES,
         MAX_PROMPT_WITH_IMAGES_BODY_BYTES, PromptExecutor, ThreadOutputReader,
-        V1_PROMPT_HISTORY_PATH, V1_PROMPT_STEER_PATH, V1_PROMPT_TRACE_PATH, WEB_UI_ASSETS_PREFIX,
+        V1_PROMPT_HISTORY_PATH, V1_PROMPT_PATH, V1_PROMPT_STEER_PATH, V1_PROMPT_TRACE_PATH, WEB_UI_ASSETS_PREFIX,
         WEB_UI_INDEX_PATH, WebHostConfig, is_spa_fallback_path, parse_prompt_trace_query,
         respond_api_prompt_with_all_stores, respond_apk_download,
         respond_apk_download_for_filename, respond_apk_manifest, respond_healthz,
-        respond_hooks_toggle, respond_prompt_history, respond_prompt_steer, respond_prompt_trace,
+        respond_hooks_config, respond_hooks_custom, respond_hooks_toggle,
+        respond_prompt_history, respond_prompt_steer, respond_prompt_trace,
         respond_thread_output, respond_web_ui_asset_conditional, respond_web_ui_index_with_token,
         respond_web_ui_spa_fallback_with_token,
     },
@@ -301,7 +301,7 @@ pub const READY_DEFAULT_MAX_AGE_S: f64 = 300.0;
 pub const READY_FUTURE_TOLERANCE_S: f64 = 5.0;
 /// The only query parameter `/v1/ready` accepts.
 const READY_MAX_AGE_PARAM: &str = "max_snapshot_age";
-/// The only query parameter `/v1/t3/quota` accepts.
+/// The only query parameter `/v1/integrations/t3/quota-source` accepts.
 const T3_QUOTA_MAX_AGE_PARAM: &str = "max_age";
 /// Maximum serialized message bytes per desktop transcript page.
 const THREAD_PAGE_MAX_BYTES: usize = 768 * 1024;
@@ -423,17 +423,8 @@ impl Response {
 const SCHEDULES_PATH: &str = "/v1/schedules";
 const SCHEDULE_ITEM_PREFIX: &str = "/v1/schedules/";
 const SCHEDULE_PREVIEW_PATH: &str = "/v1/schedules/preview";
-/// Legacy `:8444` web-UI aliases for `/v1/schedules*`.
-const LEGACY_FW_SCHEDULES_PATH: &str = "/api/fw-schedules";
-const LEGACY_FW_SCHEDULE_ITEM_PREFIX: &str = "/api/fw-schedules/";
-const LEGACY_FW_SCHEDULE_PREVIEW_PATH: &str = "/api/fw-schedules/preview";
-/// `/api/*` web-host aliases for `/v1/schedules*`.
-const API_SCHEDULES_PATH: &str = "/api/schedules";
-const API_SCHEDULE_ITEM_PREFIX: &str = "/api/schedules/";
-const API_SCHEDULE_PREVIEW_PATH: &str = "/api/schedules/preview";
 const SCHEDULE_RUN_SUFFIX: &str = "/run";
 const PROJECTS_PREFIX: &str = "/v1/projects/";
-const API_PROJECTS_PREFIX: &str = "/api/projects/";
 const DESIGN_DOC_SUFFIX: &str = "/design-doc";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -559,7 +550,10 @@ enum Resource<'a> {
     LocalLlm(crate::local_llm::Action),
     Attachments,
     Transcribe,
+    Desktop(DesktopRoute<'a>),
     HooksToggle,
+    HooksConfig,
+    HooksCustom,
     Clarify,
     PromptHistory,
     PromptTrace,
@@ -644,14 +638,14 @@ enum Resource<'a> {
     PrCiRerun(&'a str),
 }
 fn resource(path: &str) -> Option<Resource<'_>> {
+    if let Some(route) = DesktopRoute::resolve(path) {
+        return Some(Resource::Desktop(route));
+    }
     if let Some(rest) = path.strip_prefix("/v1/integrations/t3/threads/") {
         return Some(match rest.strip_suffix("/send") {
             Some(id) if !id.is_empty() && !id.contains('/') => Resource::T3Send(id),
             _ => Resource::T3Read(crate::t3_chat::Target::Thread(rest)),
         });
-    }
-    if let Some(rest) = path.strip_prefix("/api/t3/threads/") {
-        return Some(Resource::T3Read(crate::t3_chat::Target::Thread(rest)));
     }
     if let Some(id) = path.strip_prefix(crate::approval_inbox::APPROVAL_INBOX_PATH)
         .and_then(|s| s.strip_prefix('/')).and_then(|s| s.strip_suffix("/decide"))
@@ -667,7 +661,7 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         "/v1/team/invite" => Some(Resource::TeamInvite),
         "/v1/team/role" => Some(Resource::TeamRole),
         "/v1/glasses/hud" => Some(Resource::GlassesHud),
-        "/api/t3/outputs" | "/v1/integrations/t3/outputs" => Some(Resource::T3Read(crate::t3_chat::Target::Outputs)),
+        "/v1/integrations/t3/outputs" => Some(Resource::T3Read(crate::t3_chat::Target::Outputs)),
         EXPERIMENTS_PATH => Some(Resource::Experiments(ExperimentRoute::Collection)),
         EXPERIMENTS_SETTINGS_PATH => Some(Resource::Experiments(ExperimentRoute::Settings)),
         p if p.starts_with(EXPERIMENTS_ITEM_PREFIX) => {
@@ -678,73 +672,54 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         APK_DOWNLOAD_PATH => Some(Resource::ApkDownload),
         APK_MANIFEST_PATH => Some(Resource::ApkManifest),
         HEALTHZ_PATH => Some(Resource::Healthz),
-        API_PROMPT_PATH | API_ORCHESTRATOR_CHAT_PATH => Some(Resource::WebPrompt),
+        V1_PROMPT_PATH => Some(Resource::WebPrompt),
         "/api/local-llm/status" => Some(Resource::LocalLlm(crate::local_llm::Action::Status)),
         "/api/local-llm/start" => Some(Resource::LocalLlm(crate::local_llm::Action::Start)),
         "/api/local-llm/stop" => Some(Resource::LocalLlm(crate::local_llm::Action::Stop)),
         "/api/local-llm/config" => Some(Resource::LocalLlm(crate::local_llm::Action::Config)),
         API_HOOKS_TOGGLE_PATH => Some(Resource::HooksToggle),
-        crate::attachments_routes::API_ATTACHMENTS_PATH
-        | crate::attachments_routes::V1_ATTACHMENTS_PATH => Some(Resource::Attachments),
-        crate::attachments_routes::API_TRANSCRIBE_PATH
-        | crate::attachments_routes::V1_TRANSCRIBE_PATH => Some(Resource::Transcribe),
-        crate::clarify::CLARIFY_PATH | crate::clarify::LEGACY_CLARIFY_PATH => {
-            Some(Resource::Clarify)
-        }
-        V1_PROMPT_HISTORY_PATH | API_PROMPT_HISTORY_PATH => Some(Resource::PromptHistory),
-        V1_PROMPT_TRACE_PATH | API_PROMPT_TRACE_PATH => Some(Resource::PromptTrace),
-        V1_PROMPT_STEER_PATH | API_PROMPT_STEER_PATH => Some(Resource::PromptSteer),
+        API_HOOKS_CONFIG_PATH => Some(Resource::HooksConfig),
+        API_HOOKS_CUSTOM_PATH => Some(Resource::HooksCustom),
+        crate::attachments_routes::V1_ATTACHMENTS_PATH => Some(Resource::Attachments),
+        crate::attachments_routes::V1_TRANSCRIBE_PATH => Some(Resource::Transcribe),
+        crate::clarify::CLARIFY_PATH => Some(Resource::Clarify),
+        V1_PROMPT_HISTORY_PATH => Some(Resource::PromptHistory),
+        V1_PROMPT_TRACE_PATH => Some(Resource::PromptTrace),
+        V1_PROMPT_STEER_PATH => Some(Resource::PromptSteer),
         API_THREAD_OUTPUT_PATH => Some(Resource::ThreadOutput),
-        "/v1/file-policy" | "/api/file-policy" => Some(Resource::FilePolicy),
-        "/v1/file-policy/check" | "/api/file-policy/check" => Some(Resource::FileCheck),
+        "/v1/file-policy" => Some(Resource::FilePolicy),
+        "/v1/file-policy/check" => Some(Resource::FileCheck),
         "/v1/file-policy/session" => Some(Resource::FileSession),
-        crate::workspace_routes::WORKSPACE_TREE_PATH
-        | crate::workspace_routes::LEGACY_WORKSPACE_TREE_PATH => Some(Resource::WorkspaceTree),
-        crate::workspace_routes::WORKSPACE_FILE_PATH
-        | crate::workspace_routes::LEGACY_WORKSPACE_FILE_PATH => Some(Resource::WorkspaceFile),
-        crate::workspace_routes::WORKSPACE_GIT_PATH
-        | crate::workspace_routes::LEGACY_WORKSPACE_GIT_PATH => Some(Resource::WorkspaceGit),
-        crate::live_routes::LIVE_PATH | crate::live_routes::LEGACY_LIVE_PATH => {
-            Some(Resource::Live)
-        }
-        crate::live_routes::FLEET_PEERS_PATH | crate::live_routes::LEGACY_FLEET_PEERS_PATH => {
-            Some(Resource::FleetPeers)
-        }
-        crate::live_routes::PROVIDERS_TEST_PATH | crate::live_routes::LEGACY_PROVIDERS_TEST_PATH => {
-            Some(Resource::ProvidersTest)
-        }
-        crate::live_routes::PROVIDERS_SCRIPT_PATH
-        | crate::live_routes::LEGACY_PROVIDERS_SCRIPT_PATH => Some(Resource::ProvidersScript),
-        crate::live_routes::RAG_CONTENTS_PATH | crate::live_routes::LEGACY_RAG_CONTENTS_PATH => {
-            Some(Resource::RagContents)
-        }
-        crate::live_routes::RAG_PROBE_PATH | crate::live_routes::LEGACY_RAG_PROBE_PATH => {
-            Some(Resource::RagProbe)
-        }
-        crate::thread_rag::RAG_THREADS_SEARCH_PATH
-        | crate::thread_rag::LEGACY_RAG_THREADS_SEARCH_PATH => Some(Resource::RagThreadsSearch),
+        crate::workspace_routes::WORKSPACE_TREE_PATH => Some(Resource::WorkspaceTree),
+        crate::workspace_routes::WORKSPACE_FILE_PATH => Some(Resource::WorkspaceFile),
+        crate::workspace_routes::WORKSPACE_GIT_PATH => Some(Resource::WorkspaceGit),
+        crate::live_routes::LIVE_PATH => Some(Resource::Live),
+        crate::live_routes::FLEET_PEERS_PATH => Some(Resource::FleetPeers),
+        crate::live_routes::PROVIDERS_TEST_PATH => Some(Resource::ProvidersTest),
+        crate::live_routes::PROVIDERS_SCRIPT_PATH => Some(Resource::ProvidersScript),
+        crate::live_routes::RAG_CONTENTS_PATH => Some(Resource::RagContents),
+        crate::live_routes::RAG_PROBE_PATH => Some(Resource::RagProbe),
+        crate::thread_rag::RAG_THREADS_SEARCH_PATH => Some(Resource::RagThreadsSearch),
         "/v1/rag/document" => Some(Resource::RagDocument),
         "/v1/rag/query" => Some(Resource::RagQuery),
-        "/v1/rag/sync" | "/api/rag/sync" => Some(Resource::RagSync),
-        "/v1/rag/sync/config" | "/api/rag/sync/config" => Some(Resource::RagSyncConfig),
-        "/v1/rag/rebuild" | "/api/rag/rebuild" => Some(Resource::RagRebuild),
-        "/v1/rag/collections" | "/api/rag/collections" => Some(Resource::RagCollections),
-        RAG_ENGINE_PATH | LEGACY_RAG_ENGINE_PATH => Some(Resource::RagEngine),
-        DYNAMIC_RAG_POLICY_PATH | LEGACY_DYNAMIC_RAG_POLICY_PATH => Some(Resource::RagPolicy),
+        "/v1/rag/sync" => Some(Resource::RagSync),
+        "/v1/rag/sync/config" => Some(Resource::RagSyncConfig),
+        "/v1/rag/rebuild" => Some(Resource::RagRebuild),
+        "/v1/rag/collections" => Some(Resource::RagCollections),
+        RAG_ENGINE_PATH => Some(Resource::RagEngine),
+        DYNAMIC_RAG_POLICY_PATH => Some(Resource::RagPolicy),
         p if crate::cores::suffix(p).is_some() => Some(Resource::Cores),
         crate::grants::PATH => Some(Resource::Grants),
-        LOOPS_CATALOG_PATH | LEGACY_LOOPS_CATALOG_PATH => Some(Resource::LoopsCatalog),
-        LOOPS_TOGGLE_PATH | LEGACY_LOOPS_TOGGLE_PATH => Some(Resource::LoopsToggle),
-        AUTO_POLICY_PATH | LEGACY_AUTO_POLICY_PATH => Some(Resource::AutoPolicy),
-        AUTO_CLASSIFY_PATH | LEGACY_AUTO_CLASSIFY_PATH => Some(Resource::AutoClassify),
-        ADHOC_THREADS_PATH | LEGACY_ADHOC_THREADS_PATH => Some(Resource::AdHocThreads),
-        CUSTOM_SCRIPTS_PATH | "/v1/custom-scripts" | "/api/custom-scripts" => Some(Resource::CustomScripts),
-        CUSTOM_SCRIPTS_CONFIG_PATH | "/v1/custom-scripts/config" | "/api/custom-scripts/config" => Some(Resource::CustomScriptsConfig),
-        PROVIDER_CAPABILITIES_PATH | LEGACY_PROVIDER_CAPABILITIES_PATH => {
-            Some(Resource::ProviderCapabilities)
-        }
-        PROVIDER_EVAL_PATH | LEGACY_PROVIDER_EVAL_PATH => Some(Resource::ProviderEval),
-        PROVIDER_OUTCOME_PATH | LEGACY_PROVIDER_OUTCOME_PATH => Some(Resource::ProviderOutcome),
+        LOOPS_CATALOG_PATH => Some(Resource::LoopsCatalog),
+        LOOPS_TOGGLE_PATH => Some(Resource::LoopsToggle),
+        AUTO_POLICY_PATH => Some(Resource::AutoPolicy),
+        AUTO_CLASSIFY_PATH => Some(Resource::AutoClassify),
+        ADHOC_THREADS_PATH => Some(Resource::AdHocThreads),
+        CUSTOM_SCRIPTS_PATH => Some(Resource::CustomScripts),
+        CUSTOM_SCRIPTS_CONFIG_PATH => Some(Resource::CustomScriptsConfig),
+        PROVIDER_CAPABILITIES_PATH => Some(Resource::ProviderCapabilities),
+        PROVIDER_EVAL_PATH => Some(Resource::ProviderEval),
+        PROVIDER_OUTCOME_PATH => Some(Resource::ProviderOutcome),
         crate::model_drift::MODEL_DRIFT_PATH => Some(Resource::ModelDrift(
             crate::model_drift::routes::DriftRoute::View,
         )),
@@ -755,30 +730,23 @@ fn resource(path: &str) -> Option<Resource<'_>> {
             crate::model_drift::routes::DriftRoute::Config,
         )),
         "/api/thread" => Some(Resource::LegacyThreadDetail),
-        crate::export_import_routes::EXPORT_CONFIGS_MD_PATH
-        | crate::export_import_routes::LEGACY_EXPORT_CONFIGS_MD_PATH => {
-            Some(Resource::ExportConfigsMd)
-        }
-        crate::export_import_routes::EXPORT_INFO_PATH
-        | crate::export_import_routes::LEGACY_EXPORT_INFO_PATH => Some(Resource::ExportInfo),
-        crate::export_import_routes::IMPORT_SERVICE_PATH
-        | crate::export_import_routes::LEGACY_IMPORT_SERVICE_PATH => {
-            Some(Resource::ImportService)
-        }
+        crate::export_import_routes::EXPORT_CONFIGS_MD_PATH => Some(Resource::ExportConfigsMd),
+        crate::export_import_routes::EXPORT_INFO_PATH => Some(Resource::ExportInfo),
+        crate::export_import_routes::IMPORT_SERVICE_PATH => Some(Resource::ImportService),
         crate::export_import_routes::DIAGNOSTICS_EXPORT_PATH => Some(Resource::DiagnosticsExport),
         "/v1/capabilities" => Some(Resource::Capabilities),
         "/v1/health" => Some(Resource::Health),
         "/v1/cutover/readiness" => Some(Resource::CutoverReadiness),
         "/v1/cutover/safe-console-check" => Some(Resource::SafeConsoleCheck),
-        "/v1/status" | "/api/status" => Some(Resource::Status),
+        "/v1/status" => Some(Resource::Status),
         "/v1/pacing" => Some(Resource::Pacing),
         "/v1/providers" => Some(Resource::Providers),
-        TOGGLES_PATH | "/api/toggles" => Some(Resource::Toggles),
+        TOGGLES_PATH => Some(Resource::Toggles),
         crate::mcp_manager::COLLECTION => Some(Resource::McpConfigs),
         crate::mcp_manager::SERVERS => Some(Resource::McpServers),
-        "/v1/providers/codex-api" | "/api/providers/codex-api" => Some(Resource::CodexApiSettings),
+        "/v1/providers/codex-api" => Some(Resource::CodexApiSettings),
         "/v1/providers/pacing-mode" => Some(Resource::ProviderPacingMode),
-        "/v1/providers/auth" | "/api/providers/auth" => Some(Resource::ProviderAuth),
+        "/v1/providers/auth" => Some(Resource::ProviderAuth),
         _ if path.starts_with(crate::review_process_routes::ROOT) => {
             crate::review_process_routes::Target::parse(path).map(Resource::ReviewProcess)
         }
@@ -792,7 +760,7 @@ fn resource(path: &str) -> Option<Resource<'_>> {
                 Resource::Pack(id)
             })
         }
-        "/v1/harnesses" | "/api/harnesses" => Some(Resource::CustomHarnesses),
+        "/v1/harnesses" => Some(Resource::CustomHarnesses),
         "/v1/models/registry" => Some(Resource::ModelRegistry),
         "/v1/models/probe" | "/v1/models/registry/probe" => Some(Resource::RegistryProbe),
         p if p.starts_with("/v1/models/registry/") => Some(Resource::RegistryItem),
@@ -801,10 +769,9 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         "/v1/dashboard" | "/v1/dashboard/snapshot" => Some(Resource::DashboardSnapshot),
         "/v1/ready" => Some(Resource::Ready),
         "/v1/integrations/t3" => Some(Resource::IntegrationStatus),
-        "/v1/integrations/t3/quota-source" | "/v1/t3/quota" => Some(Resource::T3Quota),
-        "/v1/colab/pacing" | "/api/colab/pacing" => Some(Resource::ColabPacing),
-        crate::regression::REGRESSION_SUMMARY_PATH
-        | crate::regression::LEGACY_REGRESSION_SUMMARY_PATH => Some(Resource::RegressionSummary),
+        "/v1/integrations/t3/quota-source" => Some(Resource::T3Quota),
+        "/v1/colab/pacing" => Some(Resource::ColabPacing),
+        crate::regression::REGRESSION_SUMMARY_PATH => Some(Resource::RegressionSummary),
         COLAB_STATUS_PATH | crate::colab_routes::COLAB_PROBE_PATH => Some(Resource::ColabStatus),
         COLAB_START_PATH => Some(Resource::ColabStart),
         COLAB_STOP_PATH => Some(Resource::ColabStop),
@@ -818,25 +785,18 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         "/v1/telemetry/resources" => Some(Resource::TelemetryResources),
         "/v1/delegation/balance" => Some(Resource::DelegationBalance),
         "/v1/delegation/balance/policy" => Some(Resource::DelegationBalancePolicy),
-        crate::tailscale::TAILSCALE_STATUS_PATH | crate::tailscale::API_TAILSCALE_STATUS_PATH => {
-            Some(Resource::TailscaleStatus)
-        }
-        crate::standalone_cutover_route::STANDALONE_CUTOVER_PATH
-        | crate::standalone_cutover_route::API_STANDALONE_CUTOVER_PATH => {
-            Some(Resource::StandaloneCutover)
-        }
+        crate::tailscale::TAILSCALE_STATUS_PATH => Some(Resource::TailscaleStatus),
+        crate::standalone_cutover_route::STANDALONE_CUTOVER_PATH => Some(Resource::StandaloneCutover),
         COACH_LESSONS_PATH => Some(Resource::CoachLessons),
         COACH_LESSONS_PROPOSE_PATH => Some(Resource::CoachLessonsPropose),
-        "/v1/coach/tick" | "/api/coach/tick" => Some(Resource::CoachTick),
+        "/v1/coach/tick" => Some(Resource::CoachTick),
         COACH_LESSONS_VERIFY_PATH => Some(Resource::CoachLessonsVerify),
         "/v1/license" => Some(Resource::License),
         LICENSE_IMPORT_PATH => Some(Resource::LicenseImport),
-        crate::model_catalog_routes::MODEL_CATALOG_PATH | "/api/models" | "/v1/models" => {
+        crate::model_catalog_routes::MODEL_CATALOG_PATH | "/v1/models" => {
             Some(Resource::ModelCatalog)
         }
-        crate::model_catalog_routes::MODEL_REFRESH_PATH | "/api/models/refresh" => {
-            Some(Resource::ModelRefresh)
-        }
+        crate::model_catalog_routes::MODEL_REFRESH_PATH => Some(Resource::ModelRefresh),
         "/v1/dispatch/evaluate" => Some(Resource::DispatchEvaluate),
         DISPATCH_LEDGER_PATH => Some(Resource::DispatchLedger),
         SECRETS_REQUEST_PATH => Some(Resource::SecretsRequest),
@@ -846,29 +806,27 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         PREVIEW_OPEN_PATH => Some(Resource::PreviewOpen),
         PREVIEW_SCREENSHOT_PATH => Some(Resource::PreviewScreenshot),
         PREVIEW_HTML_VALIDATE_PATH => Some(Resource::PreviewHtmlValidate),
-        SCHEDULE_PREVIEW_PATH | LEGACY_FW_SCHEDULE_PREVIEW_PATH | API_SCHEDULE_PREVIEW_PATH => {
-            Some(Resource::SchedulePreview)
-        }
+        SCHEDULE_PREVIEW_PATH => Some(Resource::SchedulePreview),
         "/v1/wake/status" => Some(Resource::WakeStatus),
         "/v1/wake/poll" => Some(Resource::WakePoll),
         "/v1/wake/delivery" => Some(Resource::WakeDelivery),
         "/v1/wake/inbox" => Some(Resource::WakeInbox),
         "/v1/prs" => Some(Resource::PrWatches),
         "/v1/prs/watch" => Some(Resource::PrWatchCreate),
-        SCHEDULES_PATH | LEGACY_FW_SCHEDULES_PATH | API_SCHEDULES_PATH => Some(Resource::Schedules),
+        SCHEDULES_PATH => Some(Resource::Schedules),
         HOOK_TIMERS_PATH => Some(Resource::HookTimers),
         crate::sse::SSE_STREAM_PATH => Some(Resource::EventsStream),
         HARNESS_PROMPT_PATH => Some(Resource::HarnessPrompt),
         "/v1/context-policy" => Some(Resource::ContextPolicy),
-        "/v1/projects" | "/api/projects" => Some(Resource::Projects),
-        "/v1/threads" | "/api/threads" => Some(Resource::Threads),
+        "/v1/projects" => Some(Resource::Projects),
+        "/v1/threads" => Some(Resource::Threads),
         "/v1/delegates" => Some(Resource::Delegates),
         "/v1/verify" => Some(Resource::Verify),
         "/v1/reviews" => Some(Resource::Reviews),
         "/v1/worktrees/prune" => Some(Resource::WorktreePrune),
         "/v1/worktrees" => Some(Resource::Worktrees),
-        "/v1/feature-requests" | "/api/feature-requests" => Some(Resource::FeatureRequests),
-        "/api/backlog" | "/v1/backlog" => Some(Resource::Backlog),
+        "/v1/feature-requests" => Some(Resource::FeatureRequests),
+        "/v1/backlog" => Some(Resource::Backlog),
         "/v1/backlog/status-summary" => Some(Resource::BacklogSummary),
         _ if path.strip_prefix("/v1/backlog/").and_then(|s| s.strip_suffix("/close"))
             .is_some_and(|id| !id.is_empty() && !id.contains('/')) => Some(Resource::BacklogClose),
@@ -876,10 +834,7 @@ fn resource(path: &str) -> Option<Resource<'_>> {
             if let Some(name) = path.strip_prefix(crate::mcp_manager::SERVER_PREFIX) {
                 return Some(Resource::McpServer(name));
             }
-            if let Some(rest) = path
-                .strip_prefix("/v1/threads/")
-                .or_else(|| path.strip_prefix("/api/threads/"))
-            {
+            if let Some(rest) = path.strip_prefix("/v1/threads/") {
                 if rest == "import-handoff" {
                     return Some(Resource::ImportHandoff);
                 }
@@ -945,17 +900,11 @@ fn resource(path: &str) -> Option<Resource<'_>> {
             if let Some(id) = path.strip_prefix("/v1/reviews/") {
                 return (!id.is_empty() && !id.contains('/')).then_some(Resource::Review(id));
             }
-            if let Some(id) = path
-                .strip_prefix("/v1/feature-requests/")
-                .or_else(|| path.strip_prefix("/api/feature-requests/"))
-            {
+            if let Some(id) = path.strip_prefix("/v1/feature-requests/") {
                 return (!id.is_empty() && !id.contains('/'))
                     .then_some(Resource::FeatureRequest(id));
             }
-            if let Some(id) = path
-                .strip_prefix(ADHOC_THREAD_ITEM_PREFIX)
-                .or_else(|| path.strip_prefix(LEGACY_ADHOC_THREAD_ITEM_PREFIX))
-            {
+            if let Some(id) = path.strip_prefix(ADHOC_THREAD_ITEM_PREFIX) {
                 return (!id.is_empty() && !id.contains('/'))
                     .then_some(Resource::AdHocThread(id));
             }
@@ -974,9 +923,7 @@ fn resource(path: &str) -> Option<Resource<'_>> {
                 }
                 return None;
             }
-            if let Some(rest) = path.strip_prefix(CUSTOM_SCRIPTS_ITEM_PREFIX)
-                .or_else(|| path.strip_prefix("/v1/custom-scripts/"))
-                .or_else(|| path.strip_prefix("/api/custom-scripts/")) {
+            if let Some(rest) = path.strip_prefix(CUSTOM_SCRIPTS_ITEM_PREFIX) {
                 if let Some(id) = rest.strip_suffix(CUSTOM_SCRIPTS_RUN_SUFFIX) {
                     return (!id.is_empty() && !id.contains('/'))
                         .then_some(Resource::CustomScriptRun(id));
@@ -996,22 +943,16 @@ fn resource(path: &str) -> Option<Resource<'_>> {
                 }
                 return None;
             }
-            if path == "/v1/memory-files" || path == "/api/memory-files" {
+            if path == "/v1/memory-files" {
                 return Some(Resource::MemoryFiles);
             }
-            if let Some(slot_key) = path
-                .strip_prefix("/v1/memory-files/")
-                .or_else(|| path.strip_prefix("/api/memory-files/"))
-            {
+            if let Some(slot_key) = path.strip_prefix("/v1/memory-files/") {
                 if !slot_key.is_empty() && !slot_key.contains('/') {
                     return Some(Resource::MemoryFile(slot_key));
                 }
                 return None;
             }
-            if let Some(rest) = path
-                .strip_prefix(PROJECTS_PREFIX)
-                .or_else(|| path.strip_prefix(API_PROJECTS_PREFIX))
-            {
+            if let Some(rest) = path.strip_prefix(PROJECTS_PREFIX) {
                 if let Some(id) = rest.strip_suffix("/rules")
                     && !id.is_empty()
                     && !id.contains('/')
@@ -1029,13 +970,8 @@ fn resource(path: &str) -> Option<Resource<'_>> {
                 }
                 return None;
             }
-            // `/v1/schedules/preview`, `/api/fw-schedules/preview`, and `/api/schedules/preview`
-            // matched exactly above, so `preview` is never parsed as an id.
-            if let Some(rest) = path
-                .strip_prefix(SCHEDULE_ITEM_PREFIX)
-                .or_else(|| path.strip_prefix(LEGACY_FW_SCHEDULE_ITEM_PREFIX))
-                .or_else(|| path.strip_prefix(API_SCHEDULE_ITEM_PREFIX))
-            {
+            // The preview route matched above, so preview is never parsed as an id.
+            if let Some(rest) = path.strip_prefix(SCHEDULE_ITEM_PREFIX) {
                 let single_segment = |id: &str| !id.is_empty() && !id.contains('/');
                 if let Some(path) = rest.strip_suffix("/artifact") {
                     let (id, raw) = path.split_once("/runs/")?;
@@ -1211,6 +1147,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::ColabClearLock
         | Resource::WebPrompt
         | Resource::HooksToggle
+        | Resource::HooksConfig
         | Resource::Clarify
         | Resource::Attachments
         | Resource::Transcribe
@@ -1257,7 +1194,8 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::T3Threads | Resource::Schedules => "GET, HEAD, POST",
         Resource::Schedule(_) => "GET, HEAD, PATCH, DELETE",
         Resource::ScheduleRun(_) => "POST",
-        Resource::HookTimers => "GET, HEAD, POST",
+        Resource::Desktop(route) => route.methods(),
+        Resource::HookTimers | Resource::HooksCustom => "GET, HEAD, POST",
         Resource::HookTimer(_) => "GET, HEAD, PATCH, DELETE",
         Resource::HookTimerRun(_) => "POST",
         Resource::HookTimerLogs(_) | Resource::ScheduleArtifact(..) => ALLOW,
@@ -1396,6 +1334,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::ColabClearLock
         | Resource::WebPrompt
         | Resource::HooksToggle
+        | Resource::HooksConfig
         | Resource::Clarify
         | Resource::Attachments
         | Resource::Transcribe
@@ -1442,7 +1381,8 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::T3Threads | Resource::Schedules => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::Schedule(_) => matches!(method, "GET" | "HEAD" | "PATCH" | "DELETE"),
         Resource::ScheduleRun(_) => method == "POST",
-        Resource::HookTimers => matches!(method, "GET" | "HEAD" | "POST"),
+        Resource::Desktop(route) => route.methods().split(", ").any(|m| m == method),
+        Resource::HookTimers | Resource::HooksCustom => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::HookTimer(_) => matches!(method, "GET" | "HEAD" | "PATCH" | "DELETE"),
         Resource::HookTimerRun(_) => method == "POST",
         Resource::HookTimerLogs(_) | Resource::ScheduleArtifact(..) => {
@@ -1509,7 +1449,9 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
             }
         }
         Resource::PromptSteer => MAX_PROMPT_STEER_BODY_BYTES,
+        Resource::Desktop(route) => route.body_limit(),
         Resource::HooksToggle => MAX_HOOKS_TOGGLE_BODY_BYTES,
+        Resource::HooksConfig | Resource::HooksCustom => MAX_HOOKS_EDIT_BODY_BYTES,
         Resource::Clarify => crate::clarify::MAX_CLARIFY_BODY_BYTES,
         Resource::Attachments | Resource::Transcribe => {
             if web_host_uploads {
@@ -2094,6 +2036,22 @@ fn respond_preflighted(
     }
     if res == Resource::Grants {
         return crate::grants::respond(head, effective_daemon_dir);
+    }
+    if let Resource::Desktop(route) = res {
+        let dir = effective_daemon_dir.or_else(|| modular_choices.map(|s| s.state_dir()))
+            .or_else(|| rag_policy.map(RagPolicyStore::state_dir));
+        return route.respond(head, dir);
+    }
+    if res == Resource::HooksConfig {
+        return respond_hooks_config(
+            head.query,
+            head.body,
+            rw.map(|r| r.skill_dir.as_path()),
+            live_services.and_then(|s| s.fw_dir.as_deref()),
+        );
+    }
+    if res == Resource::HooksCustom {
+        return respond_hooks_custom(head.method, head.query, head.body, effective_daemon_dir);
     }
     if res == Resource::HooksToggle {
         return respond_hooks_toggle(
@@ -3057,7 +3015,7 @@ impl LoopbackServer {
         self.custom_providers = Some(store);
         self
     }
-    /// Attach a [`CustomScriptsStore`] backing `/v1/scripts*`.
+    /// Attach a [`CustomScriptsStore`] backing `/v1/custom-scripts*`.
     pub fn with_custom_scripts(mut self, store: CustomScriptsStore) -> Self {
         self.custom_scripts = Some(store);
         self
@@ -3131,7 +3089,7 @@ impl LoopbackServer {
         self.harness = Some(harness);
         self
     }
-    /// Configure the Stage-1 web host routes (`/`, `/healthz`, `/api/prompt`, `/api/thread-output`).
+    /// Configure the Stage-1 web host routes (`/`, `/healthz`, `/v1/prompt`, `/api/thread-output`).
     pub fn with_web_host(mut self, mut web_host: WebHostConfig) -> Self {
         web_host.t3_quota = self.t3_quota.clone();
         self.web_host = web_host;
@@ -3147,12 +3105,12 @@ impl LoopbackServer {
         self.web_host.ui_dir = Some(path);
         self
     }
-    /// Set the injectable [`PromptExecutor`] backing `POST /api/prompt`.
+    /// Set the injectable [`PromptExecutor`] backing `POST /v1/prompt`.
     pub fn with_prompt_executor(mut self, executor: Arc<dyn PromptExecutor>) -> Self {
         self.web_host.prompt_executor = Some(executor);
         self
     }
-    /// Set the uploads directory for base64 image attachments on `POST /api/prompt`.
+    /// Set the uploads directory for base64 image attachments on `POST /v1/prompt`.
     pub fn with_uploads_dir(mut self, path: PathBuf) -> Self {
         self.web_host.uploads_dir = Some(path);
         self
@@ -4112,7 +4070,7 @@ mod tests {
         assert_eq!(call(api, None, true).status, 200);
         assert_eq!(call(api, Some(policy.clone()), true).status, 200);
         assert_eq!(call(api, Some(json!({"extra":true})), true).status, 400);
-        let get = call("/api/file-policy", None, true);
+        let get = call("/v1/file-policy", None, true);
         assert_eq!(serde_json::from_slice::<Value>(&get.body).unwrap(), policy);
         let result = call(check, Some(json!({"path":dir.join("hidden.txt")})), true);
         assert_eq!(
@@ -4129,7 +4087,7 @@ mod tests {
             "{listing}"
         );
         assert!(!listing.contains("otherworkspace"));
-        let file = call("/api/workspace/file?root=demo&path=hidden.txt", None, true);
+        let file = call("/v1/workspace/file?root=demo&path=hidden.txt", None, true);
         assert_eq!(file.status, 403);
         assert!(
             String::from_utf8(file.body)
@@ -4137,7 +4095,7 @@ mod tests {
                 .contains("file_policy_blocked")
         );
         let mut modes = json!({"mode":"specific","allowed_roots":[],"blocked_paths":["hidden.txt"],"blocked_globs":[]});
-        let hidden = "/api/workspace/file?root=demo&path=hidden.txt";
+        let hidden = "/v1/workspace/file?root=demo&path=hidden.txt";
         for (mode, expected) in [("specific", 403), ("exclusions", 403), ("full_access", 200)] {
             modes["mode"] = json!(mode);
             assert_eq!(call(api, Some(modes.clone()), true).status, 200);
@@ -4208,7 +4166,7 @@ mod tests {
                 Resource::ReviewProcess(crate::review_process_routes::Target::Profile("custom-a")),
             ),
             ("GET", "/v1/harnesses", Resource::CustomHarnesses),
-            ("POST", "/api/harnesses", Resource::CustomHarnesses),
+            ("POST", "/v1/harnesses", Resource::CustomHarnesses),
             ("DELETE", "/v1/harnesses?id=example", Resource::CustomHarnesses),
             ("GET", "/v1/mcp", Resource::McpConfigs),
             ("POST", "/v1/mcp/servers", Resource::McpServers),
@@ -4976,7 +4934,7 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_cookie_authenticates_automation_and_coach_aliases() {
+    fn dashboard_cookie_authenticates_automation_and_coach_routes() {
         use crate::hook_timers::{
             HookExecutionResult, HookTimerExecutor, HookTimerRecord, HookTimerService, HookTimerStore,
         };
@@ -5048,7 +5006,7 @@ mod tests {
         std::fs::create_dir_all(scripts.default_scripts_dir()).unwrap();
         let path = scripts.default_scripts_dir().join("confirm.py");
         std::fs::write(&path, "# inert fixture").unwrap();
-        let registered = json("POST", "/api/custom-scripts", json!({
+        let registered = json("POST", "/v1/custom-scripts", json!({
             "name": "confirm", "path": path, "invocation": "python",
             "permissions": {"policy": "confirm", "enabled": false}
         }));
@@ -5062,35 +5020,33 @@ mod tests {
         assert_eq!(edited.status, 200);
         assert!(body(&edited)["script"]["updated_at_ms"].as_i64().unwrap() > revision);
 
-        for prefix in ["/api", "/v1"] {
-            let list = format!("{prefix}/custom-scripts");
-            assert_eq!(send(&get(&list, "")).status, 401);
-            assert_eq!(send(&get(&list, &cookie)).status, 200);
-            assert_eq!(
-                send(&get(
-                    &list,
-                    &format!("{cookie}Authorization: Bearer bad\r\n")
-                ))
-                .status,
-                401
-            );
-            let run = format!("{list}/{script_id}/run");
-            for request in [json!({}), json!({"confirmed_revision": revision})] {
-                let refused = json("POST", &run, request);
-                assert_eq!(refused.status, 403);
-                assert_eq!(body(&refused)["error"]["code"], "script_confirmation_required");
-            }
-            let tick = format!("{prefix}/coach/tick");
-            assert_eq!(send(&post(&tick, "", b"{}")).status, 401);
-            // Authenticated and dispatched, but this fixture has no intake runner.
-            let result = send(&post(&tick, &cookie, b"{}"));
-            assert_eq!(result.status, 503);
-            assert!(String::from_utf8_lossy(&result.body).contains("coach_unavailable"));
+        let list = "/v1/custom-scripts";
+        assert_eq!(send(&get(list, "")).status, 401);
+        assert_eq!(send(&get(list, &cookie)).status, 200);
+        assert_eq!(
+            send(&get(
+                list,
+                &format!("{cookie}Authorization: Bearer bad\r\n")
+            ))
+            .status,
+            401
+        );
+        let run = format!("{list}/{script_id}/run");
+        for request in [json!({}), json!({"confirmed_revision": revision})] {
+            let refused = json("POST", &run, request);
+            assert_eq!(refused.status, 403);
+            assert_eq!(body(&refused)["error"]["code"], "script_confirmation_required");
         }
+        let tick = "/v1/coach/tick";
+        assert_eq!(send(&post(tick, "", b"{}")).status, 401);
+        // Authenticated and dispatched, but this fixture has no intake runner.
+        let result = send(&post(tick, &cookie, b"{}"));
+        assert_eq!(result.status, 503);
+        assert!(String::from_utf8_lossy(&result.body).contains("coach_unavailable"));
     }
 
     #[test]
-    fn api_threads_alias_respects_bearer_and_web_host_cookie_auth() {
+    fn threads_route_respects_bearer_and_web_host_cookie_auth() {
         let (root, svc, _stub) = session_harness();
         let ui_html = root.join("index.html");
         std::fs::write(&ui_html, "<html></html>").unwrap();
@@ -5130,28 +5086,28 @@ mod tests {
         };
 
         // Unauthenticated -> 401.
-        let unauth = route_threads(&get("/api/threads?limit=30", ""), Some(&web_host));
+        let unauth = route_threads(&get("/v1/threads?limit=30", ""), Some(&web_host));
         assert_eq!(unauth.status, 401);
 
         // Cookie auth WITHOUT web_host -> 401.
         let legacy_cookie = bearer().legacy_browser_cookie();
         let cookie_hdr = format!("Cookie: fw_session={legacy_cookie}\r\n");
-        let no_wh = route_threads(&get("/api/threads", &cookie_hdr), None);
+        let no_wh = route_threads(&get("/v1/threads", &cookie_hdr), None);
         assert_eq!(no_wh.status, 401);
 
         // Legacy cookie auth on Tailscale MagicDNS Host (without auth_store) -> 401 (fails closed).
         let magic_req = format!(
-            "GET /api/threads?limit=30 HTTP/1.1\r\nHost: dev-host.tail1234.ts.net:8444\r\n{cookie_hdr}\r\n"
+            "GET /v1/threads?limit=30 HTTP/1.1\r\nHost: dev-host.tail1234.ts.net:8444\r\n{cookie_hdr}\r\n"
         );
         let magic_denied = route_threads(magic_req.as_bytes(), Some(&web_host));
         assert_eq!(magic_denied.status, 401);
 
         // Raw master bearer token presented as legacy cookie -> 401 even on loopback.
         let raw_cookie_hdr = format!("Cookie: fw_session={TOKEN}\r\n");
-        assert_eq!(route_threads(&get("/api/threads?limit=30", &raw_cookie_hdr), Some(&web_host)).status, 401);
+        assert_eq!(route_threads(&get("/v1/threads?limit=30", &raw_cookie_hdr), Some(&web_host)).status, 401);
 
         // Cookie auth WITH web_host on literal loopback -> 200 matching /v1/threads.
-        let via_cookie = route_threads(&get("/api/threads?limit=30", &cookie_hdr), Some(&web_host));
+        let via_cookie = route_threads(&get("/v1/threads?limit=30", &cookie_hdr), Some(&web_host));
         assert_eq!(via_cookie.status, 200);
         let via_v1 = route_threads(&get("/v1/threads", &bearer_hdr), Some(&web_host));
         assert_eq!(via_v1.status, 200);
@@ -5874,7 +5830,7 @@ mod tests {
             )
         };
         let list = "/v1/projects";
-        let item = "/api/projects/demo";
+        let item = "/v1/projects/demo";
         let rules = "/v1/projects/demo/rules";
         assert_eq!(send("GET", rules, "", Value::Null).status, 401);
         let row = json!({"rules":[{"enabled":true,"text":"Run tests"}],
@@ -5954,7 +5910,7 @@ mod tests {
             .status,
             409
         );
-        let saved = body(&send("GET", "/api/projects", &hdr, Value::Null));
+        let saved = body(&send("GET", "/v1/projects", &hdr, Value::Null));
         let p = &saved["projects"][0];
         assert_eq!(p["priority"], 1);
         assert_eq!(p["docs"][0], row["docs"][0]);
@@ -5964,13 +5920,13 @@ mod tests {
             assert_eq!(p[key], row[key]);
         }
         assert_eq!(send("PATCH", item, &hdr, json!({"assigned_providers":["Claude","agy"]})).status, 200);
-        let saved = body(&send("GET", "/api/projects", &hdr, Value::Null));
+        let saved = body(&send("GET", "/v1/projects", &hdr, Value::Null));
         assert_eq!(saved["projects"][0]["providers"], json!(["claude","gemini"]));
         assert_eq!(send("PATCH", item, &hdr, json!({"providers":["codex",null]})).status, 400);
-        let saved = body(&send("GET", "/api/projects", &hdr, Value::Null));
+        let saved = body(&send("GET", "/v1/projects", &hdr, Value::Null));
         assert_eq!(saved["projects"][0]["providers"], json!(["claude","gemini"]));
         assert_eq!(send("PATCH", item, &hdr, json!({"target":null})).status, 200);
-        let saved = body(&send("GET", "/api/projects", &hdr, Value::Null));
+        let saved = body(&send("GET", "/v1/projects", &hdr, Value::Null));
         assert!(saved["projects"][0].get("providers").is_none());
         assert_eq!(send("DELETE", item, &hdr, Value::Null).status, 200);
         assert_eq!(send("GET", item, &hdr, Value::Null).status, 404);
@@ -5978,6 +5934,7 @@ mod tests {
 
     include!("http/retrieval_tests.rs");
     include!("http/panel_tests.rs");
+    include!("http/desktop_settings_tests.rs");
 
     #[test]
     fn rag_policy_post_saves_atomically_and_rejects_invalid_sources_without_changes() {
@@ -6070,13 +6027,13 @@ mod tests {
             },
             Some(&bearer()), &T3QuotaConfig::default(), at(NOW),
         );
-        let list = get("/api/projects", &hdr);
+        let list = get("/v1/projects", &hdr);
         assert_eq!(body(&send(&list))["roots"], json!(["demo"]));
         let rules = json!({"allowed_roots":[],"blocked_paths":[root],"blocked_globs":[]});
         std::fs::write(root.join("file-policy.json"), rules.to_string()).unwrap();
         assert_eq!(body(&send(&list))["roots"], json!([]));
         let data = br#"{"name":"Demo","id":"demo","workspace":"demo"}"#;
-        assert_eq!(send(&post("/api/projects", &hdr, data)).status, 403);
+        assert_eq!(send(&post("/v1/projects", &hdr, data)).status, 403);
         for (mode, expected) in [("specific", json!([])), ("exclusions", json!([])), ("full_access", json!(["demo"]))] {
             let mut saved = rules.clone();
             saved["mode"] = json!(mode);
@@ -6090,7 +6047,7 @@ mod tests {
         let fixture = crate::storage::tests::RedirectFixture::new("project-redirect");
         let docs = DesignDocStore::new(&fixture.link);
         let response = route_with_design_docs(
-            &get("/api/projects", &auth(&format!("Bearer {TOKEN}"))),
+            &get("/v1/projects", &auth(&format!("Bearer {TOKEN}"))),
             &Snapshot {
                 status: &status(),
                 providers: &providers(),
@@ -7343,7 +7300,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    // ---- /v1/t3/quota ----
+    // ---- /v1/integrations/t3/quota-source ----
     fn t3_quota_status(now_iso: &str) -> Value {
         let now_dt = at(now_iso);
         let reset_5h = (now_dt + chrono::Duration::hours(3)).timestamp();
@@ -7430,7 +7387,7 @@ mod tests {
         assert_eq!(response.status, 200);
         assert_eq!(response.header("cache-control"), Some("no-store"));
         let b = body(&response);
-        assert_eq!(b, body(&route_at(&get("/v1/t3/quota", &hdr), &snap, Some(&tok), at(NOW))));
+        assert_eq!(route_at(&get("/v1/t3/quota", &hdr), &snap, Some(&tok), at(NOW)).status, 404);
         assert_eq!(b["version"], 1);
         assert_eq!(b["accounts"][0]["providerInstanceId"], "claudeAgent");
         assert_eq!(b["accounts"][1]["windows"][0]["usedPercent"], 0.0);
@@ -7512,14 +7469,14 @@ mod tests {
 
         // Missing, wrong, or malformed bearer token -> 401 before method or query checks.
         for raw in [
-            get("/v1/t3/quota", ""),
+            get("/v1/integrations/t3/quota-source", ""),
             get(
-                "/v1/t3/quota",
+                "/v1/integrations/t3/quota-source",
                 &auth("Bearer wrong-token-000000000000000000000"),
             ),
-            get("/v1/t3/quota", &auth(&format!("Basic {TOKEN}"))),
-            get("/v1/t3/quota?max_age=0", ""),
-            b"POST /v1/t3/quota HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".to_vec(),
+            get("/v1/integrations/t3/quota-source", &auth(&format!("Basic {TOKEN}"))),
+            get("/v1/integrations/t3/quota-source?max_age=0", ""),
+            b"POST /v1/integrations/t3/quota-source HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".to_vec(),
         ] {
             let r = route_at(&raw, &snap, Some(&tok), at(NOW));
             assert_unauthorized(&r, &String::from_utf8_lossy(&raw));
@@ -7527,7 +7484,7 @@ mod tests {
 
         // Non-GET/HEAD methods -> 405 Method Not Allowed with Allow: GET, HEAD.
         for method in ["POST", "PUT", "DELETE", "PATCH"] {
-            let raw = format!("{method} /v1/t3/quota HTTP/1.1\r\nHost: 127.0.0.1\r\n{hdr}\r\n");
+            let raw = format!("{method} /v1/integrations/t3/quota-source HTTP/1.1\r\nHost: 127.0.0.1\r\n{hdr}\r\n");
             let r = route_at(raw.as_bytes(), &snap, Some(&tok), at(NOW));
             assert_eq!(r.status, 405, "{method}");
             assert_eq!(r.header("allow"), Some(ALLOW), "{method}");
@@ -7535,8 +7492,8 @@ mod tests {
         }
 
         // HEAD keeps 200 and Content-Length, drops body.
-        let get_r = route_at(&get("/v1/t3/quota", &hdr), &snap, Some(&tok), at(NOW));
-        let head_raw = format!("HEAD /v1/t3/quota HTTP/1.1\r\nHost: 127.0.0.1\r\n{hdr}\r\n");
+        let get_r = route_at(&get("/v1/integrations/t3/quota-source", &hdr), &snap, Some(&tok), at(NOW));
+        let head_raw = format!("HEAD /v1/integrations/t3/quota-source HTTP/1.1\r\nHost: 127.0.0.1\r\n{hdr}\r\n");
         let head_r = route_at(head_raw.as_bytes(), &snap, Some(&tok), at(NOW));
         assert_eq!(get_r.status, 200);
         assert_eq!(head_r.status, 200);
@@ -7557,7 +7514,7 @@ mod tests {
             ("?max_age", "invalid_query"),
         ] {
             let r = route_at(
-                &get(&format!("/v1/t3/quota{q}"), &hdr),
+                &get(&format!("/v1/integrations/t3/quota-source{q}"), &hdr),
                 &snap,
                 Some(&tok),
                 at(NOW),
@@ -7579,7 +7536,7 @@ mod tests {
         let tok = bearer();
         let hdr = auth(&format!("Bearer {TOKEN}"));
 
-        let r = route_at(&get("/v1/t3/quota", &hdr), &snap, Some(&tok), at(NOW));
+        let r = route_at(&get("/v1/integrations/t3/quota-source", &hdr), &snap, Some(&tok), at(NOW));
         assert_eq!(r.status, 200);
         assert_eq!(r.header("content-type"), Some("application/json"));
         assert_eq!(r.header("cache-control"), Some("no-store"));
@@ -7627,7 +7584,7 @@ mod tests {
         }))
         .unwrap();
         let r_custom =
-            route_at_with_t3_config(&get("/v1/t3/quota", &hdr), &snap, Some(&tok), &cfg, at(NOW));
+            route_at_with_t3_config(&get("/v1/integrations/t3/quota-source", &hdr), &snap, Some(&tok), &cfg, at(NOW));
         assert_eq!(r_custom.status, 200);
         let b_custom = body(&r_custom);
         assert_eq!(b_custom["accounts"][0]["providerInstanceId"], "claude-work");
@@ -7646,7 +7603,7 @@ mod tests {
         // No meters at all -> {"version": 1, "accounts": []}.
         let empty_st = json!({"updated_at": NOW});
         let r = route_at(
-            &get("/v1/t3/quota", &hdr),
+            &get("/v1/integrations/t3/quota-source", &hdr),
             &Snapshot {
                 status: &empty_st,
                 providers: &p,
@@ -7661,7 +7618,7 @@ mod tests {
         let mut demo_st = t3_quota_status(NOW);
         demo_st["demo"] = json!(true);
         let r = route_at(
-            &get("/v1/t3/quota", &hdr),
+            &get("/v1/integrations/t3/quota-source", &hdr),
             &Snapshot {
                 status: &demo_st,
                 providers: &p,
@@ -7702,7 +7659,7 @@ mod tests {
             status: &partial,
             providers: &p,
         };
-        let r = route_at(&get("/v1/t3/quota", &hdr), &snap, Some(&tok), at(NOW));
+        let r = route_at(&get("/v1/integrations/t3/quota-source", &hdr), &snap, Some(&tok), at(NOW));
         assert_eq!(r.status, 200);
         assert_eq!(
             body(&r),
@@ -7725,7 +7682,7 @@ mod tests {
 
         // Tighter ?max_age=10 filters out the 30s-old gemini meter -> empty accounts.
         let r_tight = route_at(
-            &get("/v1/t3/quota?max_age=10", &hdr),
+            &get("/v1/integrations/t3/quota-source?max_age=10", &hdr),
             &snap,
             Some(&tok),
             at(NOW),
@@ -7763,12 +7720,12 @@ mod tests {
                 s.read_to_end(&mut out).unwrap();
                 out
             };
-            let unauth = ask("GET /v1/t3/quota HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+            let unauth = ask("GET /v1/integrations/t3/quota-source HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
             let post_res = ask(&format!(
-                "POST /v1/t3/quota HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
+                "POST /v1/integrations/t3/quota-source HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
             ));
             let ok = ask(&format!(
-                "GET /v1/t3/quota HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
+                "GET /v1/integrations/t3/quota-source HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
             ));
             (unauth, post_res, ok)
         });
@@ -9062,7 +9019,7 @@ mod tests {
         let cross = format!("{scoped_header}{cookie}Origin: http://localhost:7778\r\n");
         assert!(request("PUT", CONFIG, &cross, &config).starts_with("HTTP/1.1 403"));
         let browser = format!("{scoped_header}{cookie}Origin: http://localhost\r\n");
-        assert!(request("GET", "/api/providers/auth", &browser, b"").starts_with("HTTP/1.1 401"));
+        assert!(request("GET", "/v1/providers/auth", &browser, b"").starts_with("HTTP/1.1 401"));
         assert!(request("PUT", CONFIG, &browser, &config).starts_with("HTTP/1.1 200"));
         assert!(request("GET", START, &primary, b"").starts_with("HTTP/1.1 405"));
         assert!(request("POST", START, &primary, b"x").starts_with("HTTP/1.1 413"));
@@ -9113,18 +9070,18 @@ mod tests {
             (code, serde_json::from_str::<Value>(body).unwrap())
         };
 
-        assert_eq!(request("/api/cores", "GET", false, b"").0, 401);
+        assert_eq!(request("/v1/cores", "GET", false, b"").0, 401);
         let (code, spec) = request("/v1/cores/template", "GET", true, b"");
         assert_eq!(code, 200);
-        assert_eq!(spec, request("/api/cores/template", "GET", true, b"").1);
+        assert_eq!(spec, request("/v1/cores/template", "GET", true, b"").1);
         assert_eq!(
             spec["schema"],
             serde_json::from_str::<Value>(include_str!("../../../../docs/custom-core.schema.json"))
                 .unwrap()
         );
         let body = serde_json::to_vec(&spec["examples"][0]).unwrap();
-        assert_eq!(request("/api/cores", "POST", false, &body).0, 401);
-        assert_eq!(request("/api/cores", "POST", true, &body).0, 200);
+        assert_eq!(request("/v1/cores", "POST", false, &body).0, 401);
+        assert_eq!(request("/v1/cores", "POST", true, &body).0, 200);
         assert_eq!(request("/v1/cores", "POST", true, &body).0, 409);
         assert_eq!(request("/v1/cores/review", "DELETE", true, b"").0, 404);
         assert_eq!(
@@ -9179,7 +9136,7 @@ mod tests {
         assert_eq!(provider.as_deref(), Some("codex"));
         assert_eq!(
             request(
-                "/api/cores/user-copy",
+                "/v1/cores/user-copy",
                 "PATCH",
                 true,
                 br#"{"enabled":false}"#
@@ -9198,7 +9155,7 @@ mod tests {
             )
             .is_err()
         );
-        assert_eq!(request("/api/cores/user-copy", "DELETE", true, b"").0, 200);
+        assert_eq!(request("/v1/cores/user-copy", "DELETE", true, b"").0, 200);
         assert_eq!(
             request("/v1/cores", "GET", true, b"").1["items"],
             json!([spec["examples"][0]])
@@ -9267,12 +9224,10 @@ mod tests {
     }
 
     #[test]
-    fn regression_summary_requires_auth_and_serves_get_and_head_on_v1_and_api_aliases() {
+    fn regression_summary_requires_auth_and_serves_get_and_head() {
         let header = auth(&format!("Bearer {TOKEN}"));
-        for path in [
-            crate::regression::REGRESSION_SUMMARY_PATH,
-            crate::regression::LEGACY_REGRESSION_SUMMARY_PATH,
-        ] {
+        {
+            let path = crate::regression::REGRESSION_SUMMARY_PATH;
             assert_unauthorized(&send_auth(&get(path, "")), "no authorization header");
             assert_unauthorized(
                 &send_auth(&get(path, &auth("Bearer invalid"))),
@@ -9316,10 +9271,8 @@ mod tests {
             wire
         };
 
-        for path in [
-            crate::regression::REGRESSION_SUMMARY_PATH,
-            crate::regression::LEGACY_REGRESSION_SUMMARY_PATH,
-        ] {
+        {
+            let path = crate::regression::REGRESSION_SUMMARY_PATH;
             let post = request("POST", path, &header);
             assert!(post.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
             assert!(post.contains("Allow: GET, HEAD\r\n"));
@@ -10299,7 +10252,7 @@ mod tests {
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();
             stream
-                .write_all(b"GET /api/providers/auth HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\n\r\n")
+                .write_all(b"GET /v1/providers/auth HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\n\r\n")
                 .unwrap();
             let mut bytes = Vec::new();
             stream.read_to_end(&mut bytes).unwrap();
@@ -10922,59 +10875,102 @@ mod tests {
     }
 
     #[test]
-    fn legacy_api_aliases_resolve_identically_to_v1_routes() {
-        assert!(resource("/api/status") == Some(Resource::Status));
-        assert!(resource("/api/live") == Some(Resource::Live));
+    fn canonical_web_routes_resolve_and_retired_aliases_are_absent() {
+        assert!(resource("/v1/status") == Some(Resource::Status));
         assert!(resource("/v1/live") == Some(Resource::Live));
-        assert!(resource("/api/toggles") == Some(Resource::Toggles));
-        assert!(resource("/api/colab/pacing") == Some(Resource::ColabPacing));
-        assert!(resource("/api/models") == Some(Resource::ModelCatalog));
-        assert!(resource("/api/models/refresh") == Some(Resource::ModelRefresh));
-        assert!(resource("/api/threads") == Some(Resource::Threads));
-        assert!(resource("/api/threads/thr_1") == Some(Resource::Thread("thr_1")));
+        assert!(resource("/v1/toggles") == Some(Resource::Toggles));
+        assert!(resource("/v1/colab/pacing") == Some(Resource::ColabPacing));
+        assert!(resource("/v1/models") == Some(Resource::ModelCatalog));
+        assert!(resource("/v1/models/refresh") == Some(Resource::ModelRefresh));
+        assert!(resource("/v1/threads") == Some(Resource::Threads));
+        assert!(resource("/v1/threads/thr_1") == Some(Resource::Thread("thr_1")));
         assert!(
-            resource("/api/threads/thr_1/messages") == Some(Resource::ThreadMessages("thr_1"))
+            resource("/v1/threads/thr_1/messages") == Some(Resource::ThreadMessages("thr_1"))
         );
-        assert!(resource("/api/threads/thr_1/clear") == Some(Resource::ThreadClear("thr_1")));
-        assert!(resource("/api/feature-requests") == Some(Resource::FeatureRequests));
+        assert!(resource("/v1/threads/thr_1/clear") == Some(Resource::ThreadClear("thr_1")));
+        assert!(resource("/v1/feature-requests") == Some(Resource::FeatureRequests));
         assert!(
-            resource("/api/feature-requests/fr_1") == Some(Resource::FeatureRequest("fr_1"))
+            resource("/v1/feature-requests/fr_1") == Some(Resource::FeatureRequest("fr_1"))
         );
         // Nested slash or empty id stays rejected (None -> 404).
-        assert!(resource("/api/threads/").is_none());
-        assert!(resource("/api/threads/a/b").is_none());
-        assert!(resource("/api/feature-requests/").is_none());
-        assert!(resource("/api/feature-requests/a/b").is_none());
+        assert!(resource("/v1/threads/").is_none());
+        assert!(resource("/v1/threads/a/b").is_none());
+        assert!(resource("/v1/feature-requests/").is_none());
+        assert!(resource("/v1/feature-requests/a/b").is_none());
         assert!(resource("/api/thread") == Some(Resource::LegacyThreadDetail));
-        assert!(resource("/api/providers/script") == Some(Resource::ProvidersScript));
         assert!(resource("/v1/providers/script") == Some(Resource::ProvidersScript));
-        assert!(resource("/api/export/configs-md") == Some(Resource::ExportConfigsMd));
         assert!(resource("/v1/export/configs-md") == Some(Resource::ExportConfigsMd));
-        assert!(resource("/api/export/info") == Some(Resource::ExportInfo));
         assert!(resource("/v1/export/info") == Some(Resource::ExportInfo));
-        assert!(resource("/api/import/service") == Some(Resource::ImportService));
         assert!(resource("/v1/import/service") == Some(Resource::ImportService));
-        assert!(resource("/api/orchestrator/chat") == Some(Resource::WebPrompt));
+        assert!(resource("/v1/prompt") == Some(Resource::WebPrompt));
         assert!(resource("/api/hooks/toggle") == Some(Resource::HooksToggle));
-        assert!(resource("/api/fw-schedules") == Some(Resource::Schedules));
-        assert!(resource("/api/fw-schedules/preview") == Some(Resource::SchedulePreview));
-        assert!(resource("/api/fw-schedules/sched_1") == Some(Resource::Schedule("sched_1")));
+        assert!(resource("/v1/schedules") == Some(Resource::Schedules));
+        assert!(resource("/v1/schedules/preview") == Some(Resource::SchedulePreview));
+        assert!(resource("/v1/schedules/sched_1") == Some(Resource::Schedule("sched_1")));
         assert!(
-            resource("/api/fw-schedules/sched_1/run") == Some(Resource::ScheduleRun("sched_1"))
+            resource("/v1/schedules/sched_1/run") == Some(Resource::ScheduleRun("sched_1"))
         );
-        assert!(resource("/api/fw-schedules/").is_none());
-        assert!(resource("/api/fw-schedules/a/b").is_none());
-        assert!(resource("/api/schedules") == Some(Resource::Schedules));
-        assert!(resource("/api/schedules/preview") == Some(Resource::SchedulePreview));
-        assert!(resource("/api/schedules/sched_1") == Some(Resource::Schedule("sched_1")));
-        assert!(resource("/api/schedules/sched_1/run") == Some(Resource::ScheduleRun("sched_1")));
-        assert!(resource("/api/schedules/").is_none());
-        assert!(resource("/api/schedules/a/b").is_none());
+        assert!(resource("/v1/schedules/").is_none());
+        assert!(resource("/v1/schedules/a/b").is_none());
         assert!(
-            resource("/api/projects/demo/design-doc") == Some(Resource::ProjectDesignDoc("demo"))
+            resource("/v1/projects/demo/design-doc") == Some(Resource::ProjectDesignDoc("demo"))
         );
-        assert!(resource("/api/projects//design-doc").is_none());
-        assert!(resource("/api/projects/a/b/design-doc").is_none());
+        assert!(resource("/v1/projects//design-doc").is_none());
+        assert!(resource("/v1/projects/a/b/design-doc").is_none());
+        for path in [
+            "/api/status",
+            "/api/live",
+            "/api/toggles",
+            "/api/colab/pacing",
+            "/api/models",
+            "/api/models/refresh",
+            "/api/threads",
+            "/api/threads/thr_1",
+            "/api/threads/thr_1/messages",
+            "/api/threads/thr_1/clear",
+            "/api/feature-requests",
+            "/api/feature-requests/fr_1",
+            "/api/threads/",
+            "/api/threads/a/b",
+            "/api/feature-requests/",
+            "/api/feature-requests/a/b",
+            "/api/providers/script",
+            "/api/export/configs-md",
+            "/api/export/info",
+            "/api/import/service",
+            "/api/orchestrator/chat",
+            "/api/prompt",
+            "/api/prompt/trace",
+            "/api/prompt/history",
+            "/api/prompt/steer",
+            "/api/fw-schedules",
+            "/api/fw-schedules/preview",
+            "/api/fw-schedules/sched_1",
+            "/api/fw-schedules/sched_1/run",
+            "/api/fw-schedules/",
+            "/api/fw-schedules/a/b",
+            "/api/schedules",
+            "/api/schedules/preview",
+            "/api/schedules/sched_1",
+            "/api/schedules/sched_1/run",
+            "/api/schedules/",
+            "/api/schedules/a/b",
+            "/api/projects/demo/design-doc",
+            "/api/projects//design-doc",
+            "/api/projects/a/b/design-doc",
+            "/api/t3/outputs",
+            "/api/t3/threads/abc",
+            "/api/custom-scripts/demo/run",
+            "/v1/scripts/demo",
+            "/v1/t3/quota",
+            "/api/loops/catalog",
+            "/api/adhoc/item",
+            "/api/standalone/cutover",
+            "/api/hooks/config",
+            "/api/hooks/custom",
+        ] {
+            assert!(resource(path).is_none(), "{path}");
+        }
     }
 
     #[test]
@@ -12070,12 +12066,12 @@ mod tests {
         assert_eq!(entry["display_name"], "Codex API Key");
         assert_eq!(entry["burn_mode"], false);
         assert!(entry["caps"].is_object());
-        let probe = send(post("/api/providers/test", &hdr, br#"{"provider":"codex_2"}"#));
+        let probe = send(post("/v1/providers/test", &hdr, br#"{"provider":"codex_2"}"#));
         assert_eq!(probe["status"], api["status"]);
         assert_eq!(probe["ok"], api["auth_ready"]);
         settings["clear"] = json!(true);
         send(post(path, &hdr, settings.to_string().as_bytes()));
-        let missing = send(get("/api/providers/auth", &hdr));
+        let missing = send(get("/v1/providers/auth", &hdr));
         assert_eq!(missing["codex_api"]["api_key_present"], false);
         assert_eq!(missing["codex_api"]["auth_ready"], false);
         assert!(!dir.join("config.json").exists());
@@ -12084,7 +12080,7 @@ mod tests {
             "t3_provider_instance_ids": {"codex_api": "work-API"}
         })).unwrap();
         let server = server.with_t3_quota_config(custom);
-        for route in ["/api/providers/test", "/api/providers/script"] {
+        for route in ["/v1/providers/test", "/v1/providers/script"] {
             let probe = |id| schedule_socket_exchange(&server, &post(
                 route, &hdr, json!({"provider": id}).to_string().as_bytes(),
             )).0;
@@ -12269,7 +12265,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_fw_schedules_aliases_support_bearer_and_web_host_cookie_auth() {
+    fn schedules_support_bearer_and_web_host_cookie_auth() {
         let dir = crate::storage::tests::temp_root("fw-legacy-schedules-cookie");
         let index_path = dir.join("index.html");
         std::fs::write(&index_path, "<!doctype html><html><body>OK</body></html>").unwrap();
@@ -12277,7 +12273,7 @@ mod tests {
         let legacy_cookie = bearer().legacy_browser_cookie();
         let cookie_hdr = format!("Cookie: fw_session={legacy_cookie}\r\nOrigin: http://127.0.0.1:7777\r\n");
 
-        // 1. With web_host_cookie_auth enabled, Cookie: fw_session=... works across /api/fw-schedules*.
+        // 1. With web_host_cookie_auth enabled, Cookie: fw_session=... works across /v1/schedules*.
         let server = LoopbackServer::bind(0, Some(bearer()))
             .unwrap()
             .with_schedules(access.clone())
@@ -12287,7 +12283,7 @@ mod tests {
             &server,
             &json_request(
                 "POST",
-                LEGACY_FW_SCHEDULES_PATH,
+                SCHEDULES_PATH,
                 &cookie_hdr,
                 &hourly_schedule("legacy-cookie-sched"),
             ),
@@ -12296,11 +12292,11 @@ mod tests {
         let id = created["schedule"]["id"].as_str().unwrap().to_owned();
 
         let (st, listed) =
-            schedule_socket_exchange(&server, &get(LEGACY_FW_SCHEDULES_PATH, &cookie_hdr));
+            schedule_socket_exchange(&server, &get(SCHEDULES_PATH, &cookie_hdr));
         assert_eq!(st, 200, "{listed}");
         assert_eq!(listed["counts"]["total"], 1);
 
-        let item_path = format!("{LEGACY_FW_SCHEDULE_ITEM_PREFIX}{id}");
+        let item_path = format!("{SCHEDULE_ITEM_PREFIX}{id}");
         let (st, patched) = schedule_socket_exchange(
             &server,
             &json_request("PATCH", &item_path, &cookie_hdr, br#"{"status":"paused"}"#),
@@ -12325,13 +12321,13 @@ mod tests {
             .with_schedules(access);
         let (st, unauth) = schedule_socket_exchange(
             &no_cookie_server,
-            &get(LEGACY_FW_SCHEDULES_PATH, &cookie_hdr),
+            &get(SCHEDULES_PATH, &cookie_hdr),
         );
         assert_eq!(st, 401, "{unauth}");
 
         let (st, bearer_ok) = schedule_socket_exchange(
             &no_cookie_server,
-            &get(LEGACY_FW_SCHEDULES_PATH, &schedule_auth()),
+            &get(SCHEDULES_PATH, &schedule_auth()),
         );
         assert_eq!(st, 200, "{bearer_ok}");
 
@@ -12339,7 +12335,7 @@ mod tests {
     }
 
     #[test]
-    fn api_web_host_route_aliases_support_design_doc_schedules_and_feature_requests() {
+    fn web_host_routes_support_design_doc_schedules_and_feature_requests() {
         let dir = crate::storage::tests::temp_root("fw-api-route-aliases");
         let index_path = dir.join("index.html");
         std::fs::write(&index_path, "<!doctype html><html><body>OK</body></html>").unwrap();
@@ -12357,8 +12353,8 @@ mod tests {
             .with_feature_requests(feature_requests)
             .with_web_ui_index_path(index_path);
 
-        // 1. /api/projects/{id}/design-doc (PUT + GET)
-        let design_doc_path = "/api/projects/fleet-watch/design-doc";
+        // 1. /v1/projects/{id}/design-doc (PUT + GET)
+        let design_doc_path = "/v1/projects/fleet-watch/design-doc";
         let (st, put_doc) = schedule_socket_exchange(
             &server,
             &json_request(
@@ -12377,7 +12373,7 @@ mod tests {
         assert_eq!(st, 200, "{get_doc}");
         assert_eq!(get_doc["design_doc"]["content"], "# Design\nAlias test");
 
-        // 2. /api/schedules (POST + GET with category=autopilot) + item routes
+        // 2. /v1/schedules (POST + GET with category=autopilot) + item routes
         const AUTOPILOT_INTERVAL_SECS: u64 = 3600;
         let autopilot_payload = json!({
             "name": "Autopilot alias sweep",
@@ -12390,7 +12386,7 @@ mod tests {
             &server,
             &json_request(
                 "POST",
-                API_SCHEDULES_PATH,
+                SCHEDULES_PATH,
                 &cookie_hdr,
                 autopilot_payload.as_bytes(),
             ),
@@ -12400,13 +12396,13 @@ mod tests {
 
         let (st, listed_autopilot) = schedule_socket_exchange(
             &server,
-            &get(&format!("{API_SCHEDULES_PATH}?category=autopilot"), &cookie_hdr),
+            &get(&format!("{SCHEDULES_PATH}?category=autopilot"), &cookie_hdr),
         );
         assert_eq!(st, 200, "{listed_autopilot}");
         assert_eq!(listed_autopilot["counts"]["total"], 1);
         assert_eq!(listed_autopilot["schedules"][0]["id"], sched_id);
 
-        let item_path = format!("{API_SCHEDULE_ITEM_PREFIX}{sched_id}");
+        let item_path = format!("{SCHEDULE_ITEM_PREFIX}{sched_id}");
         let (st, patched) = schedule_socket_exchange(
             &server,
             &json_request("PATCH", &item_path, &cookie_hdr, br#"{"status":"paused"}"#),
@@ -12425,21 +12421,21 @@ mod tests {
         assert_eq!(st, 200, "{deleted}");
         assert_eq!(deleted["deleted"], true);
 
-        // 3. /api/feature-requests (POST + GET)
+        // 3. /v1/feature-requests (POST + GET)
         let (st, created_fr) = schedule_socket_exchange(
             &server,
             &json_request(
                 "POST",
-                "/api/feature-requests",
+                "/v1/feature-requests",
                 &cookie_hdr,
-                br#"{"id":"fr_alias_1","project_id":"fleet-watch","prompt":"Verify /api/feature-requests","priority":"high","source":"adhoc"}"#,
+                br#"{"id":"fr_alias_1","project_id":"fleet-watch","prompt":"Verify /v1/feature-requests","priority":"high","source":"adhoc"}"#,
             ),
         );
         assert_eq!(st, 201, "{created_fr}");
         let fr_id = created_fr["item"]["id"].as_str().unwrap().to_owned();
 
         let (st, listed_fr) =
-            schedule_socket_exchange(&server, &get("/api/feature-requests", &schedule_auth()));
+            schedule_socket_exchange(&server, &get("/v1/feature-requests", &schedule_auth()));
         assert_eq!(st, 200, "{listed_fr}");
         assert_eq!(listed_fr["items"][0]["id"], fr_id);
 
@@ -12491,7 +12487,7 @@ mod tests {
         service
             .store()
             .create(
-                CreateScheduleRequest {
+                crate::schedules::CreateScheduleRequest {
                     route: Default::default(),
                     actions_mode: Default::default(),
                     backlog_repo: None,
@@ -12520,7 +12516,9 @@ mod tests {
             .with_rw_options(dir.clone(), dir.clone())
             .with_schedules(access);
 
-        for path in ["/v1/live", "/api/live"] {
+        {
+
+            let path = "/v1/live";
             let (st, live_body) = schedule_socket_exchange(&server, &get(path, &schedule_auth()));
             assert_eq!(st, 200, "path={path} body={live_body}");
             assert_eq!(live_body["fw_schedules"]["available"], true);
@@ -12595,17 +12593,17 @@ mod tests {
         let unauth_backlog = route_full(&get("/v1/backlog", ""), &snap, services, Some(&bearer()), &t3, now);
         assert_eq!(unauth_backlog.status, 401);
 
-        // POST /api/prompt with BOTH ad_hoc=true and save_to_backlog=true fails closed with 400.
+        // POST /v1/prompt with BOTH ad_hoc=true and save_to_backlog=true fails closed with 400.
         let both_req = mk_post(
-            "/api/prompt",
+            "/v1/prompt",
             &json!({"prompt": "conflict test", "ad_hoc": true, "save_to_backlog": true}),
         );
         let both_resp = route_full(&both_req, &snap, services, Some(&bearer()), &t3, now);
         assert_eq!(both_resp.status, 400);
 
-        // POST /api/prompt with ad_hoc=true spawns a detached thread (202) and does NOT touch Backlog.
+        // POST /v1/prompt with ad_hoc=true spawns a detached thread (202) and does NOT touch Backlog.
         let adhoc_prompt = mk_post(
-            "/api/prompt",
+            "/v1/prompt",
             &json!({"prompt": "run detached check", "provider": "qwen4_local", "project": "fleet-watch", "ad_hoc": true}),
         );
         let adhoc_resp = route_full(&adhoc_prompt, &snap, services, Some(&bearer()), &t3, now);
@@ -12616,13 +12614,13 @@ mod tests {
         let tid = adhoc_body["thread_id"].as_str().unwrap().to_owned();
 
         // Backlog is still empty (strictly decoupled from Ad-Hoc).
-        let bl_empty = route_full(&get("/api/backlog", &hdr), &snap, services, Some(&bearer()), &t3, now);
+        let bl_empty = route_full(&get("/v1/backlog", &hdr), &snap, services, Some(&bearer()), &t3, now);
         assert_eq!(bl_empty.status, 200);
         assert_eq!(body(&bl_empty)["counts"]["total"], 0);
 
-        // POST /api/prompt with save_to_backlog=true saves to Backlog (202) and does NOT spawn another Ad-Hoc thread.
+        // POST /v1/prompt with save_to_backlog=true saves to Backlog (202) and does NOT spawn another Ad-Hoc thread.
         let bl_prompt = mk_post(
-            "/api/prompt",
+            "/v1/prompt",
             &json!({"prompt": "later feature idea", "project": "fleet-watch", "save_to_backlog": true}),
         );
         let bl_resp = route_full(&bl_prompt, &snap, services, Some(&bearer()), &t3, now);
@@ -12633,10 +12631,10 @@ mod tests {
         assert_eq!(bl_list.status, 200);
         assert_eq!(body(&bl_list)["counts"]["total"], 1);
 
-        // Poll detached thread until terminal, then dismiss via DELETE /api/adhoc/<id>.
+        // Poll detached thread until terminal, then dismiss via DELETE /v1/adhoc/<id>.
         for _ in 0..50 {
             let item = route_full(
-                &get(&format!("/api/adhoc/{tid}"), &hdr),
+                &get(&format!("/v1/adhoc/{tid}"), &hdr),
                 &snap,
                 services,
                 Some(&bearer()),
@@ -12649,7 +12647,7 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        let del_raw = format!("DELETE /api/adhoc/{tid} HTTP/1.1\r\nHost: 127.0.0.1\r\n{hdr}\r\n").into_bytes();
+        let del_raw = format!("DELETE /v1/adhoc/{tid} HTTP/1.1\r\nHost: 127.0.0.1\r\n{hdr}\r\n").into_bytes();
         let del = route_full(
             &del_raw,
             &snap,
@@ -12696,7 +12694,8 @@ mod tests {
             );
             route_full(raw.as_bytes(), &snap, services, Some(&bearer()), &t3, now)
         };
-        for list_path in ["/v1/adhoc", "/api/adhoc"] {
+        {
+            let list_path = "/v1/adhoc";
             let empty = send("GET", list_path, None);
             assert_eq!(empty.status, 200);
             assert_eq!(body(&empty)["threads"], json!([]));
@@ -12708,7 +12707,7 @@ mod tests {
         assert_eq!(body(&created)["thread"]["status"], "running");
         let mut item = Value::Null;
         for _ in 0..100 {
-            let resp = send("GET", &format!("/api/adhoc/{tid}"), None);
+            let resp = send("GET", &format!("/v1/adhoc/{tid}"), None);
             assert_eq!(resp.status, 200);
             item = body(&resp)["thread"].clone();
             if item["status"] != "running" { break; }
@@ -12717,26 +12716,26 @@ mod tests {
         assert_eq!(item["status"], "completed");
         assert!(item["reply"].as_str().unwrap().starts_with("inbox ok: inbox check"));
         assert!(item["updated_at_ms"].as_i64().unwrap() >= item["created_at_ms"].as_i64().unwrap());
-        let listed = body(&send("GET", "/api/adhoc?status=completed", None));
+        let listed = body(&send("GET", "/v1/adhoc?status=completed", None));
         assert_eq!(listed["threads"][0]["id"], tid.as_str());
         // Errors carry a machine-readable code instead of an empty success.
-        let bad = send("POST", "/api/adhoc", Some(r#"{"prompt":"   "}"#));
+        let bad = send("POST", "/v1/adhoc", Some(r#"{"prompt":"   "}"#));
         assert_eq!((bad.status, body(&bad)["error"]["code"].clone()), (400, json!("empty_prompt")));
         let bad_query = send("GET", "/v1/adhoc?status=bogus", None);
         assert_eq!((bad_query.status, body(&bad_query)["error"]["code"].clone()), (400, json!("invalid_status")));
         assert_eq!(send("DELETE", &format!("/v1/adhoc/{tid}"), None).status, 200);
-        let gone = send("GET", &format!("/api/adhoc/{tid}"), None);
+        let gone = send("GET", &format!("/v1/adhoc/{tid}"), None);
         assert_eq!((gone.status, body(&gone)["error"]["code"].clone()), (404, json!("not_found")));
-        assert_eq!(send("DELETE", &format!("/api/adhoc/{tid}"), None).status, 404);
+        assert_eq!(send("DELETE", &format!("/v1/adhoc/{tid}"), None).status, 404);
         // A record left `running` by a previous daemon process is surfaced as failed and is dismissable.
         let orphan = json!({"schema_version": 1, "threads": [{"id": "adhoc_prev", "prompt_id": "adhoc_p_prev",
             "prompt_preview": "before restart", "provider": "qwen4_local", "status": "running",
             "created_at_ms": 5, "updated_at_ms": 5}]});
         std::fs::write(dir.join(crate::ad_hoc::ADHOC_THREADS_FILE_NAME), orphan.to_string()).unwrap();
-        let after = body(&send("GET", "/api/adhoc", None));
+        let after = body(&send("GET", "/v1/adhoc", None));
         assert_eq!(after["threads"][0]["status"], "failed");
         assert_eq!(after["threads"][0]["error"], crate::ad_hoc::ADHOC_INTERRUPTED_ERROR);
-        assert_eq!(send("DELETE", "/api/adhoc/adhoc_prev", None).status, 200);
+        assert_eq!(send("DELETE", "/v1/adhoc/adhoc_prev", None).status, 200);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

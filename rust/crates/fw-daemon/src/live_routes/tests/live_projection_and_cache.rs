@@ -101,7 +101,9 @@ fn live_route_projects_fleet_usage_daemon_team_gate_coach_loop_rag_and_scheduled
         .with_fleet_peers(Arc::new(StubFleetPeers(vec![peer])))
         .with_service_prober(Arc::new(StubServiceProber));
 
-    for path in [LIVE_PATH, LEGACY_LIVE_PATH] {
+    {
+
+        let path = LIVE_PATH;
         let resp = route_with_live_services(
             &http_get(path, &auth_hdr()),
             &snap,
@@ -228,7 +230,9 @@ fn live_route_projects_worktrees_and_redacted_collab_tail() {
     };
     let tok = BearerToken::new(TOKEN).unwrap();
 
-    for path in [LIVE_PATH, LEGACY_LIVE_PATH] {
+    {
+
+        let path = LIVE_PATH;
         let resp = crate::http::route_with_toggles_and_live(
             &http_get(path, &auth_hdr()),
             &snap,
@@ -341,7 +345,7 @@ fn live_snapshot_cache_hits_within_ttl_and_bypasses_on_refresh() {
 
     // 1. First poll misses cache and executes probes once.
     let r1 = route_with_live_services(
-        &http_get(LEGACY_LIVE_PATH, &auth_hdr()),
+        &http_get(LIVE_PATH, &auth_hdr()),
         &snap,
         Some(&services),
         Some(&token),
@@ -354,10 +358,10 @@ fn live_snapshot_cache_hits_within_ttl_and_bypasses_on_refresh() {
     let b1: Value = serde_json::from_slice(&r1.body).unwrap();
     assert_eq!(b1["refresh"], false);
 
-    // 2. Rapid follow-up polls on both /api/live and /v1/live hit cache with zero re-probing.
-    for path in [LEGACY_LIVE_PATH, LIVE_PATH] {
+    // 2. Rapid follow-up polls on /v1/live hit cache with zero re-probing.
+    for _ in 0..2 {
         let r_hit = route_with_live_services(
-            &http_get(path, &auth_hdr()),
+            &http_get(LIVE_PATH, &auth_hdr()),
             &snap,
             Some(&services),
             Some(&token),
@@ -384,7 +388,7 @@ fn live_snapshot_cache_hits_within_ttl_and_bypasses_on_refresh() {
 
     // 3. `?refresh=1` always bypasses and invalidates cache.
     let r_refresh = route_with_live_services(
-        &http_get("/api/live?refresh=1", &auth_hdr()),
+        &http_get("/v1/live?refresh=1", &auth_hdr()),
         &snap,
         Some(&services),
         Some(&token),
@@ -399,7 +403,7 @@ fn live_snapshot_cache_hits_within_ttl_and_bypasses_on_refresh() {
 
     // 4. Next non-refresh poll rebuilds a fresh cached non-refresh snapshot, then caches it.
     let r_after_refresh = route_with_live_services(
-        &http_get(LEGACY_LIVE_PATH, &auth_hdr()),
+        &http_get(LIVE_PATH, &auth_hdr()),
         &snap,
         Some(&services),
         Some(&token),
@@ -411,7 +415,7 @@ fn live_snapshot_cache_hits_within_ttl_and_bypasses_on_refresh() {
     assert_eq!(b_after["refresh"], false);
 
     let r_hit2 = route_with_live_services(
-        &http_get(LEGACY_LIVE_PATH, &auth_hdr()),
+        &http_get(LIVE_PATH, &auth_hdr()),
         &snap,
         Some(&services),
         Some(&token),
@@ -424,7 +428,7 @@ fn live_snapshot_cache_hits_within_ttl_and_bypasses_on_refresh() {
     // 5. Explicit dirty invalidation forces immediate recomputation.
     services.invalidate_live_cache();
     let r_dirty = route_with_live_services(
-        &http_get(LEGACY_LIVE_PATH, &auth_hdr()),
+        &http_get(LIVE_PATH, &auth_hdr()),
         &snap,
         Some(&services),
         Some(&token),
@@ -441,7 +445,7 @@ fn live_snapshot_cache_hits_within_ttl_and_bypasses_on_refresh() {
         }))
         .with_snapshot_cache_ttl(Duration::from_millis(15));
     let _ = route_with_live_services(
-        &http_get(LEGACY_LIVE_PATH, &auth_hdr()),
+        &http_get(LIVE_PATH, &auth_hdr()),
         &snap,
         Some(&short_services),
         Some(&token),
@@ -450,7 +454,7 @@ fn live_snapshot_cache_hits_within_ttl_and_bypasses_on_refresh() {
     assert_eq!(short_ttl_calls.load(Ordering::SeqCst), 1);
     thread::sleep(Duration::from_millis(25));
     let _ = route_with_live_services(
-        &http_get(LEGACY_LIVE_PATH, &auth_hdr()),
+        &http_get(LIVE_PATH, &auth_hdr()),
         &snap,
         Some(&short_services),
         Some(&token),

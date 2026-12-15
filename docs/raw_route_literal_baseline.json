@@ -1,13 +1,13 @@
 {
   "desktop/src/ProjectCreation.test.ts": {
-    "/api/prompt": 2,
+    "/v1/prompt": 2,
     "/v1/threads/": 1
   },
   "desktop/src/ProviderConfigEditor.test.tsx": {
     "/api/v1": 1
   },
   "desktop/src/__tests__/PaceGoal.test.ts": {
-    "/api/toggles": 2
+    "/v1/toggles": 2
   },
   "desktop/src/__tests__/ThreadsWorkspace.test.tsx": {
     "/v1/threads messages[] and preserves null when count is unknown": 1
@@ -29,13 +29,13 @@
     "/v1/status provider_pacing_modes) wins over config.json": 1
   },
   "desktop/src/browserDaemonTransport.ts": {
-    "/api/prompt": 1,
     "/v1/dashboard/snapshot": 3,
     "/v1/delegates": 3,
     "/v1/delegates/{id}": 1,
     "/v1/delegates/{id}/cancel": 1,
     "/v1/harness/prompt": 2,
     "/v1/health": 3,
+    "/v1/prompt": 1,
     "/v1/providers": 4,
     "/v1/schedules": 3,
     "/v1/schedules/preview": 2,
@@ -81,8 +81,8 @@
     "/api/webhooks/...": 1
   },
   "desktop/src/components/live-chat/ComposerAttachments.test.tsx": {
-    "/api/attachments": 1,
-    "/api/prompt": 1
+    "/v1/attachments": 1,
+    "/v1/prompt": 1
   },
   "desktop/src/components/live-chat/LiveChatComposerLifecycle.test.tsx": {
     "/v1/threads/new-thread/clear": 1
@@ -103,7 +103,7 @@
     "/api/webhooks)/[^\\s\"'<>]+": 1
   },
   "desktop/src/components/provider-connect/codexApiWeb.test.ts": {
-    "/api/providers/codex-api": 1
+    "/v1/providers/codex-api": 1
   },
   "desktop/src/components/provider-connect/providerConnectPanelModel.test.ts": {
     "/api/v1": 3
@@ -124,9 +124,9 @@
     "/v1/token-economics": 3
   },
   "desktop/src/customCores.test.ts": {
-    "/api/prompt": 2,
     "/v1/cores": 2,
-    "/v1/cores/template": 1
+    "/v1/cores/template": 1,
+    "/v1/prompt": 2
   },
   "desktop/src/daemonPersistence.test.ts": {
     "/v1/delegation/balance/policy": 1,
@@ -149,18 +149,42 @@
     "/v1/file-policy/check": 1
   },
   "desktop/src/instantSend.test.ts": {
-    "/api/prompt": 1,
+    "/v1/prompt": 1,
     "/v1/threads": 3
   },
   "desktop/src/pacingPersistence.ts": {
     "/v1/providers/pacing-mode": 1,
     "/v1/status": 1
   },
+  "desktop/src/panelSettingsActions.test.ts": {
+    "/v1/connectors": 3,
+    "/v1/hooks/guard-preview": 1,
+    "/v1/hooks/guard-rules": 1,
+    "/v1/hooks/pretool-rules": 2,
+    "/v1/hooks/safety": 1
+  },
+  "desktop/src/panelSettingsActions.ts": {
+    "/v1/connectors": 3,
+    "/v1/hooks/pretool-rules": 3
+  },
+  "desktop/src/panelWiringActions.test.ts": {
+    "/v1/worktrees/a": 3,
+    "/v1/worktrees/b": 2
+  },
+  "desktop/src/panelWiringActions.ts": {
+    "/v1/connectors/${id}/test": 1,
+    "/v1/hooks/guard-preview": 1,
+    "/v1/hooks/guard-rules": 1,
+    "/v1/hooks/safety": 2,
+    "/v1/memory-files/${slot}": 1,
+    "/v1/providers/test": 1,
+    "/v1/worktrees/${id}": 1
+  },
   "desktop/src/panelWorkbench/panelFeeds.ts": {
     "/v1/context-policy": 1
   },
   "desktop/src/pqTls.test.ts": {
-    "/api/toggles": 1
+    "/v1/toggles": 1
   },
   "desktop/src/previewSandbox.test.ts": {
     "/v1/preview/html/validate": 1
@@ -176,7 +200,7 @@
     "/v1/threads": 4
   },
   "desktop/src/webTokenEconomics.test.ts": {
-    "/api/toggles": 1,
+    "/v1/toggles": 1,
     "/v1/token-economics": 1
   },
   "mobile/src/App.tsx": {
@@ -184,11 +208,11 @@
     "/api/daemonClient": 1
   },
   "mobile/src/api/daemonClient.ts": {
-    "/api/orchestrator/chat": 1,
     "/v1/backlog/": 1,
     "/v1/backlog?limit=": 1,
     "/v1/delegation/balance": 1,
     "/v1/grants": 2,
+    "/v1/prompt": 1,
     "/v1/schedules/": 1,
     "/v1/schedules?compact=1": 1,
     "/v1/threads/": 1,
@@ -279,76 +303,26 @@
     "/v1/auth/status": 1
   },
   "web/index.html": {
-    "/api/adhoc": 5,
-    "/api/adhoc/": 4,
-    "/api/attachments": 1,
-    "/api/auto/policy": 2,
-    "/api/auto/policy...": 1,
-    "/api/backlog": 1,
-    "/api/clarify": 1,
-    "/api/coach/tick": 1,
-    "/api/export/configs-md": 1,
-    "/api/export/info": 1,
-    "/api/export/info unavailable": 1,
-    "/api/fleet/peers": 1,
-    "/api/fleet/peers returned 404; using /api/tailscale/status + /api/toggles": 1,
-    "/api/fw-schedules": 3,
-    "/api/fw-schedules: ": 1,
     "/api/hooks/toggle": 3,
-    "/api/import/service": 1,
-    "/api/live": 11,
-    "/api/live ": 1,
-    "/api/live (": 1,
-    "/api/live activity \u2014 unknown values stay unknown, never coerced to 0.": 1,
-    "/api/live and /api/prompt/trace activity. Zero simulated traffic.": 1,
-    "/api/live data.": 1,
-    "/api/live reconnects.": 1,
-    "/api/live reconnects:\\n": 1,
-    "/api/live telemetry": 1,
-    "/api/live updates": 2,
-    "/api/live) + hooks_toggles": 1,
-    "/api/live.": 1,
-    "/api/live.</div>": 1,
-    "/api/live: ": 1,
-    "/api/live?refresh=1": 3,
-    "/api/live?refresh=1&t=": 1,
-    "/api/live\u2026</div>": 2,
     "/api/local-llm/": 1,
-    "/api/orchestrator/chat": 1,
-    "/api/prompt": 3,
-    "/api/prompt/steer": 2,
-    "/api/prompt/steer?id=": 1,
-    "/api/prompt/trace?id=": 2,
-    "/api/prompt: ": 1,
-    "/api/providers/auth": 3,
-    "/api/providers/codex-api": 1,
-    "/api/providers/eval": 1,
-    "/api/providers/script": 1,
-    "/api/providers/test": 1,
-    "/api/rag/contents": 2,
-    "/api/rag/contents. Values are Unknown, not 0.": 1,
-    "/api/rag/contents: ": 1,
-    "/api/rag/sync": 1,
-    "/api/regression/summary": 1,
-    "/api/status": 2,
-    "/api/tailscale/status": 2,
     "/api/thread-output?id=": 3,
     "/api/thread?id=": 2,
-    "/api/threads?": 1,
-    "/api/threads?limit=20": 1,
-    "/api/threads?limit=40": 2,
-    "/api/toggles": 23,
-    "/api/toggles ": 1,
-    "/api/toggles for ": 1,
-    "/api/toggles: ": 3,
-    "/api/transcribe": 1,
     "/api/uploads/": 2,
     "/api/v1": 1,
-    "/api/workspace/file": 1,
-    "/api/workspace/git?root=": 1,
-    "/api/workspace/tree": 1,
+    "/v1/adhoc": 5,
+    "/v1/adhoc/": 4,
+    "/v1/attachments": 1,
     "/v1/auth/": 1,
+    "/v1/auto/classify": 1,
+    "/v1/auto/policy": 2,
+    "/v1/auto/policy...": 1,
+    "/v1/backlog": 1,
     "/v1/backlog), each concrete and bounded: ": 1,
+    "/v1/clarify": 1,
+    "/v1/coach/lessons": 1,
+    "/v1/coach/lessons/propose": 1,
+    "/v1/coach/lessons/verify": 1,
+    "/v1/coach/tick": 1,
     "/v1/colab/clear-lock": 2,
     "/v1/colab/pacing": 1,
     "/v1/colab/settings": 2,
@@ -366,14 +340,39 @@
     "/v1/delegates?limit=500": 2,
     "/v1/delegation/balance": 2,
     "/v1/delegation/balance/policy": 1,
+    "/v1/export/configs-md": 1,
+    "/v1/export/info": 1,
+    "/v1/export/info unavailable": 1,
     "/v1/file-policy": 1,
+    "/v1/fleet/peers": 1,
+    "/v1/fleet/peers returned 404; using /v1/tailscale/status + /v1/toggles": 1,
     "/v1/grants": 1,
     "/v1/harnesses": 2,
     "/v1/health": 3,
     "/v1/hook-timers": 1,
+    "/v1/hooks/config": 1,
+    "/v1/hooks/custom": 1,
+    "/v1/import/service": 1,
     "/v1/integrations/t3": 1,
     "/v1/license": 1,
     "/v1/license/import": 1,
+    "/v1/live": 11,
+    "/v1/live ": 1,
+    "/v1/live (": 1,
+    "/v1/live activity \u2014 unknown values stay unknown, never coerced to 0.": 1,
+    "/v1/live and /v1/prompt/trace activity. Zero simulated traffic.": 1,
+    "/v1/live data.": 1,
+    "/v1/live reconnects.": 1,
+    "/v1/live reconnects:\\n": 1,
+    "/v1/live telemetry": 1,
+    "/v1/live updates": 2,
+    "/v1/live) + hooks_toggles": 1,
+    "/v1/live.": 1,
+    "/v1/live.</div>": 1,
+    "/v1/live: ": 1,
+    "/v1/live?refresh=1": 3,
+    "/v1/live?refresh=1&t=": 1,
+    "/v1/live\u2026</div>": 2,
     "/v1/loops/catalog": 3,
     "/v1/loops/catalog unavailable (HTTP ": 1,
     "/v1/loops/catalog.": 1,
@@ -386,7 +385,15 @@
     "/v1/packs": 1,
     "/v1/preview/html/validate": 1,
     "/v1/projects": 1,
+    "/v1/prompt": 4,
+    "/v1/prompt/history": 1,
+    "/v1/prompt/steer": 2,
+    "/v1/prompt/steer?id=": 1,
+    "/v1/prompt/trace?id=": 2,
+    "/v1/prompt: ": 1,
     "/v1/providers": 1,
+    "/v1/providers/auth": 3,
+    "/v1/providers/codex-api": 1,
     "/v1/providers/custom": 3,
     "/v1/providers/custom (": 1,
     "/v1/providers/custom returned HTTP ": 1,
@@ -394,13 +401,17 @@
     "/v1/providers/custom.": 1,
     "/v1/providers/custom/": 1,
     "/v1/providers/custom\u2026": 1,
+    "/v1/providers/eval": 1,
     "/v1/providers/ingest": 1,
     "/v1/providers/ingest not yet active on this daemon (HTTP ": 1,
     "/v1/providers/ingest\u2026": 1,
     "/v1/providers/pacing-mode": 1,
+    "/v1/providers/script": 1,
+    "/v1/providers/test": 1,
     "/v1/rag/collections": 3,
-    "/v1/rag/contents": 1,
+    "/v1/rag/contents": 2,
     "/v1/rag/contents + liveData.rag": 1,
+    "/v1/rag/contents. Values are Unknown, not 0.": 1,
     "/v1/rag/contents: ": 1,
     "/v1/rag/engine": 3,
     "/v1/rag/engine unavailable (HTTP ": 1,
@@ -408,10 +419,11 @@
     "/v1/rag/engine\u2026": 1,
     "/v1/rag/policy": 2,
     "/v1/rag/query": 1,
-    "/v1/rag/sync": 1,
+    "/v1/rag/sync": 2,
     "/v1/rag/sync/config": 1,
     "/v1/rag/threads/search?q=": 2,
-    "/v1/schedules": 8,
+    "/v1/regression/summary": 1,
+    "/v1/schedules": 10,
     "/v1/schedules with local fallback if offline.": 1,
     "/v1/schedules/": 13,
     "/v1/schedules/<id>/run": 1,
@@ -419,16 +431,23 @@
     "/v1/schedules\u2026": 1,
     "/v1/secrets/": 2,
     "/v1/secrets/pending": 1,
-    "/v1/status": 1,
+    "/v1/status": 3,
+    "/v1/tailscale/status": 2,
     "/v1/threads": 1,
     "/v1/threads/": 4,
     "/v1/threads/import-handoff": 1,
-    "/v1/threads?": 1,
+    "/v1/threads?": 2,
     "/v1/threads?limit=": 1,
     "/v1/threads?limit=100&archived=false": 1,
-    "/v1/toggles": 5,
+    "/v1/threads?limit=20": 1,
+    "/v1/threads?limit=40": 2,
+    "/v1/toggles": 29,
+    "/v1/toggles ": 1,
+    "/v1/toggles for ": 1,
+    "/v1/toggles: ": 3,
     "/v1/token-economics": 2,
     "/v1/token-economics summary.": 1,
+    "/v1/transcribe": 1,
     "/v1/updater/check": 1,
     "/v1/updater/check not active yet \u00b7 Live telemetry synced (": 1,
     "/v1/updater/check\u2026": 1,
@@ -438,7 +457,9 @@
     "/v1/updater/restore": 1,
     "/v1/updater/restore\u2026": 1,
     "/v1/updater/status": 1,
-    "/v1/workspace/tree": 1,
+    "/v1/workspace/file": 1,
+    "/v1/workspace/git?root=": 1,
+    "/v1/workspace/tree": 2,
     "/v1/worktrees": 1
   }
 }

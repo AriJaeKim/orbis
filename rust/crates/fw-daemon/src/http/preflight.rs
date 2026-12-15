@@ -99,7 +99,10 @@ pub(super) fn preflight_head<'a>(
                 | Resource::DispatchLedger
                 | Resource::LicenseImport
                 | Resource::Toggles
+                | Resource::Desktop(_)
                 | Resource::HooksToggle
+                | Resource::HooksConfig
+                | Resource::HooksCustom
                 | Resource::CodexApiSettings
                 | Resource::ProviderPacingMode
                 | Resource::CustomHarnesses

@@ -28,13 +28,7 @@ SUNSET_DATE = "2027-06-30"
 # Most aliases change only the namespace. Pin the exceptions so an unrelated but
 # reachable v1 path cannot silently become the advertised successor.
 RENAMED_ROUTES = {
-    "/api/fw-schedules": "/v1/schedules",
-    "/api/fw-schedules/": "/v1/schedules/",
-    "/api/fw-schedules/preview": "/v1/schedules/preview",
     "/api/hooks/toggle": "/v1/hook-modules/toggle",
-    "/api/orchestrator/chat": "/v1/prompt",
-    "/api/t3/outputs": "/v1/integrations/t3/outputs",
-    "/api/t3/threads/": "/v1/integrations/t3/threads/",
     "/api/thread": "/v1/threads",
 }
 
@@ -109,8 +103,9 @@ class ApiFreezeTests(TempDirTest):
         self.assertEqual(
             sorted(listed - served), [],
             "Remove routes the daemon no longer serves from docs/api_sunset.json.")
-        self.assertIn("/api/status", served)
-        self.assertIn("/api/threads/", served)
+        self.assertIn("/api/thread", served)
+        self.assertIn("/api/hooks/toggle", served)
+        self.assertTrue(served.isdisjoint({"/api/prompt", "/api/status", "/api/threads/", "/api/threads"}))
 
     def test_successor_live_matches_the_served_v1_routes(self):
         canonical = set(gates.route_literals(SOURCE, "v1"))

@@ -37,7 +37,7 @@ function setup() {
   const urls = { createObjectURL: vi.fn((file: File) => "blob:" + file.name), revokeObjectURL: vi.fn() };
   const fetch = vi.fn(async (url: string, _options: RequestInit) => ({
     ok: true,
-    json: async () => url === "/api/attachments" ? { upload_id: "uploaded" } : { ok: true, detached: true },
+    json: async () => url === "/v1/attachments" ? { upload_id: "uploaded" } : { ok: true, detached: true },
   }));
   const clipboard = { read: vi.fn(), readText: vi.fn() };
   const script = [
@@ -95,7 +95,7 @@ it("retains previews on failure and clears only the submitted files on success",
     return { ok: true, json: async () => ({ ok: true, detached: true }) };
   });
   expect((await send("again")).ok).toBe(true);
-  const body = fetch.mock.calls.find(([url]) => url === "/api/prompt")![1].body as string;
+  const body = fetch.mock.calls.find(([url]) => url === "/v1/prompt")![1].body as string;
   expect(JSON.parse(body).attachments[0].upload_id).toBe("uploaded");
   expect(body).not.toContain("blob:");
   expect(urls.revokeObjectURL.mock.calls).toEqual([["blob:screen.jpg"], ["blob:two.PNG"]]);

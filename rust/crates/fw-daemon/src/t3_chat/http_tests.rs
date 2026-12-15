@@ -7,7 +7,7 @@ mod t3_chat_pagination {
     use rusqlite::{Connection, params};
     use std::{collections::BTreeMap, sync::Arc};
 
-    const OUTPUTS: &str = "/api/t3/outputs";
+    const OUTPUTS: &str = "/v1/integrations/t3/outputs";
     const THREAD: &str = "/v1/integrations/t3/threads/t%3A1";
     const STAMP: &str = "2026-01-01T00:00:00.123456Z";
     const PREVIEW_CHARS: usize = 1_200;
@@ -269,7 +269,7 @@ mod t3_chat_pagination {
             f.request(&format!("{THREAD}/messages/elsewhere")).status,
             404
         );
-        assert_eq!(f.request("/api/t3/threads/arch/messages/a").status, 404);
+        assert_eq!(f.request("/v1/integrations/t3/threads/arch/messages/a").status, 404);
     }
 
     #[test]
@@ -294,7 +294,7 @@ mod t3_chat_pagination {
         assert_eq!(detail["messages"][1]["truncated"], false);
         assert_eq!(detail["messages"][2]["truncated"], true);
         assert_eq!(detail["messages"][2]["content"], exact);
-        let expanded = f.json("/api/t3/threads/t%3A1/messages/c%3A1");
+        let expanded = f.json("/v1/integrations/t3/threads/t%3A1/messages/c%3A1");
         assert_eq!(expanded["content"], long);
         assert_eq!(expanded["truncated"], false);
         let capped = f.json(&format!("{THREAD}/messages/d"));
@@ -358,7 +358,8 @@ mod t3_chat_pagination {
         };
         let token = bearer();
         let hdr = auth(&format!("Bearer {TOKEN}"));
-        for base in ["/api/t3", "/v1/integrations/t3"] {
+        {
+            let base = "/v1/integrations/t3";
             for suffix in ["outputs", "threads/abc", "threads/abc/messages/m1"] {
                 let path = format!("{base}/{suffix}");
                 for tok in [None, Some(&token)] {
@@ -391,7 +392,7 @@ mod t3_chat_pagination {
             "threads/a/messages/..",
             "threads/a/messages/",
         ] {
-            let raw = get(&format!("/api/t3/{suffix}"), &hdr);
+            let raw = get(&format!("/v1/integrations/t3/{suffix}"), &hdr);
             assert_eq!(
                 route_at(&raw, &snap, Some(&token), at(NOW)).status,
                 400,

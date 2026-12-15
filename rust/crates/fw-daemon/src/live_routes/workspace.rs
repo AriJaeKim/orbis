@@ -21,7 +21,7 @@ const MAX_LIVE_COLLAB_ENTRIES: usize = 20;
 const MAX_COLLAB_TAIL_BYTES: usize = 128 * KIB_BYTES;
 /// Maximum size in bytes read for each installed `<dir>/*/SKILL.md` (16 KiB).
 pub const MAX_SKILL_MD_BYTES: usize = 16 * KIB_BYTES;
-/// Maximum number of deduplicated installed skills returned in `/v1/live` and `/api/live`.
+/// Maximum number of deduplicated installed skills returned in `/v1/live`.
 pub const MAX_INSTALLED_SKILLS: usize = 100;
 const MAX_SKILL_DIR_SCAN_ENTRIES: usize = 512;
 

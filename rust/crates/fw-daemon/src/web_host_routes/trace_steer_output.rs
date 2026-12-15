@@ -71,7 +71,7 @@ pub(crate) fn parse_prompt_trace_query(
     })
 }
 
-/// Handle `GET` or `HEAD` `/api/prompt/trace?id=<prompt_id>` (polling snapshot).
+/// Handle `GET` or `HEAD` `/v1/prompt/trace?id=<prompt_id>` (polling snapshot).
 pub fn respond_prompt_trace(query: Option<&str>, config: Option<&WebHostConfig>) -> Response {
     let parsed = match parse_prompt_trace_query(query) {
         Ok(q) => q,
@@ -214,7 +214,7 @@ pub(super) fn parse_prompt_steer_query(query: Option<&str>) -> Result<(&str, boo
     Ok((target_id, drain.unwrap_or(false)))
 }
 
-/// Handle `GET` / `HEAD` / `POST` `/api/prompt/steer`.
+/// Handle `GET` / `HEAD` / `POST` `/v1/prompt/steer`.
 /// POST accepts `requestId` for retry deduplication and `whenIdle: "reject"` for thread targets.
 pub fn respond_prompt_steer(
     method: &str,

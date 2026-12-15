@@ -58,7 +58,7 @@ fn parse_catalog_query(query: Option<&str>) -> Result<Option<LoopCategory>, &'st
     Ok(category)
 }
 
-/// Handle `GET` / `HEAD` / `POST /v1/rag/engine` (and `/api/rag/engine`) after auth preflight.
+/// Handle `GET` / `HEAD` / `POST /v1/rag/engine` after auth preflight.
 pub(crate) fn respond_rag_engine(
     head: &Head<'_>,
     store: Option<&ModularChoicesStore>,
@@ -120,7 +120,7 @@ fn scheduler_status(
     )
 }
 
-/// Handle `GET` / `HEAD /v1/loops/catalog` (and `/api/loops/catalog`) after auth preflight.
+/// Handle `GET` / `HEAD /v1/loops/catalog` after auth preflight.
 pub(crate) fn respond_loops_catalog(
     head: &Head<'_>,
     store: Option<&ModularChoicesStore>,
@@ -183,7 +183,7 @@ fn enqueue_loop(schedules: Option<&ScheduleAccess>, id: &str, now_ms: i64) -> Re
     }
 }
 
-/// Handle `POST /v1/loops/toggle` (and `/api/loops/toggle`) after auth preflight.
+/// Handle `POST /v1/loops/toggle` after auth preflight.
 pub(crate) fn respond_loops_toggle(
     head: &Head<'_>,
     store: Option<&ModularChoicesStore>,

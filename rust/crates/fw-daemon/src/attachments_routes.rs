@@ -1,11 +1,11 @@
 //! Attachment upload and speech-transcription routes for the web/phone UI.
 //!
-//! - `POST /v1/attachments` (alias `/api/attachments`): validates a base64 `data_url`
+//! - `POST /v1/attachments`: validates a base64 `data_url`
 //!   (MIME allowlist + 12 MiB bound), saves it atomically into the configured bounded
-//!   `uploads_dir`, and returns an `upload_id` that `POST /api/prompt` accepts as
+//!   `uploads_dir`, and returns an `upload_id` that `POST /v1/prompt` accepts as
 //!   `{"attachments":[{"upload_id":"..."}]}` (the saved path is appended to the prompt),
 //!   mirroring T3 Code's upload-then-reference attachment flow.
-//! - `POST /v1/transcribe` (alias `/api/transcribe`): validates a base64 audio `data_url`
+//! - `POST /v1/transcribe`: validates a base64 audio `data_url`
 //!   and pipes it to an operator-configured local speech command (`FW_TRANSCRIBE_CMD`,
 //!   called as `<cmd> <audio-file>`, transcript on stdout). With no backend configured it
 //!   fails closed with `503 transcribe_backend_unconfigured` and never fakes a transcript.
@@ -31,12 +31,8 @@ use std::{
 
 /// Canonical versioned attachment upload route.
 pub const V1_ATTACHMENTS_PATH: &str = "/v1/attachments";
-/// Web UI compatibility alias for attachment upload.
-pub const API_ATTACHMENTS_PATH: &str = "/api/attachments";
 /// Canonical versioned speech transcription route.
 pub const V1_TRANSCRIBE_PATH: &str = "/v1/transcribe";
-/// Web UI compatibility alias for speech transcription.
-pub const API_TRANSCRIBE_PATH: &str = "/api/transcribe";
 /// Environment variable naming the local speech-to-text command.
 pub const TRANSCRIBE_CMD_ENV: &str = "FW_TRANSCRIBE_CMD";
 /// Maximum accepted audio size (12 MiB).
@@ -65,7 +61,7 @@ struct UploadRequest {
 }
 
 /// Resolve a client-supplied `upload_id` (a bare file name previously returned by
-/// `/api/attachments`) to an existing file inside `uploads_dir`.
+/// `/v1/attachments`) to an existing file inside `uploads_dir`.
 pub(crate) fn resolve_upload_id(uploads_dir: &Path, id: &str) -> Result<PathBuf, Response> {
     let ok_shape = id.starts_with(crate::web_host_routes::UPLOAD_ID_PREFIX)
         && id.len() <= 96

@@ -21,7 +21,7 @@ async function boot(providers = {}, paid = true, saved = {}, online = true, scor
   vi.stubGlobal("fwStopInterval", vi.fn());
   const request = vi.fn(async (path: string, init: RequestInit) => {
     if (init.method === "POST" && !online) throw Error();
-    const payload = path === "/api/toggles" ? {
+    const payload = path === "/v1/toggles" ? {
       pace_models: models, toggles: init.body ? JSON.parse(String(init.body)) : saved
     } : path.includes("economics") ? { available: paid, by_model: prices }
       : { calibration: { fresh: true, scores } };
@@ -42,7 +42,7 @@ it("persists Optimal via toggles and restores the server selection", async () =>
   choose(3);
   await new Promise(resolve => setTimeout(resolve, 0));
   const post = request.mock.calls.find(([, init]) => init.method === "POST")!;
-  expect(post[0]).toBe("/api/toggles");
+  expect(post[0]).toBe("/v1/toggles");
   const saved = JSON.parse(String(post[1].body));
   expect(saved.pace_goal.profiles[saved.pace_goal.selected].strategy).toBe("optimal");
   localStorage.clear();

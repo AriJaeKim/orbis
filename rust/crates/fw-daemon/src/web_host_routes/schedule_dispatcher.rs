@@ -91,7 +91,7 @@ impl PromptExecutorScheduleDispatcher {
 
     /// Share a [`LocalConcurrencyTracker`] with the daemon's prompt executor so
     /// scheduled autopilot runs on local/Colab share the exact same 1-task work
-    /// slot and `/v1/status` `provider_slots` counter as `/api/prompt` and `/api/adhoc`.
+    /// slot and `/v1/status` `provider_slots` counter as `/v1/prompt` and `/v1/adhoc`.
     #[must_use]
     pub fn with_local_concurrency(mut self, tracker: Arc<LocalConcurrencyTracker>) -> Self {
         if let SchedulePromptExecutor::Harness(exec) = self.executor {

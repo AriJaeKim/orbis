@@ -65,7 +65,7 @@ const fwPanelReads = new Map();
 function fwPanelRead(url) {
   if (fwPanelReads.has(url)) return fwPanelReads.get(url);
   const pending = fwTimedRequest(12000, async signal => {
-    const cache = url.startsWith("/api/threads?") || url.startsWith("/v1/delegates?") ? "no-cache" : "no-store";
+    const cache = url.startsWith("/v1/threads?") || url.startsWith("/v1/delegates?") ? "no-cache" : "no-store";
     const res = await fwRetryRead(() => fetch(url, { credentials: "same-origin", cache, signal }), signal);
     if (!res.ok) throw new Error("HTTP " + res.status);
     return { data: await res.json(), tag: res.headers?.get("ETag") };
@@ -15096,7 +15096,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           </button>
           <button class="fw-guide-dismiss-x" id="dismissGuideHeaderBtn" type="button" aria-label="Dismiss Guide button" title="Dismiss Guide (always in Settings → About)">&times;</button>
         </span>
-        <button class="keycap-btn live-refresh-btn" id="liveRefreshBtn" type="button" title="Refresh live /api/live telemetry" aria-label="Refresh live telemetry"><span class="live-refresh-ico" aria-hidden="true">↻</span><span class="live-refresh-age" id="liveRefreshAge">…</span></button>
+        <button class="keycap-btn live-refresh-btn" id="liveRefreshBtn" type="button" title="Refresh live /v1/live telemetry" aria-label="Refresh live telemetry"><span class="live-refresh-ico" aria-hidden="true">↻</span><span class="live-refresh-age" id="liveRefreshAge">…</span></button>
         <button class="keycap-btn inbox-header-btn" id="openInboxBtn" type="button" aria-haspopup="dialog" aria-controls="inboxBackdrop" aria-label="Open Important Inbox" title="Important Inbox">
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
             <path d="M2.2 4.2A1.7 1.7 0 0 1 3.9 2.5h8.2a1.7 1.7 0 0 1 1.7 1.7v7.6a1.7 1.7 0 0 1-1.7 1.7H3.9a1.7 1.7 0 0 1-1.7-1.7V4.2Z" stroke="currentColor" stroke-width="1.25"/>
@@ -15985,7 +15985,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 </div>
               </div>
               <div class="rag-query-bar">
-                <span class="rag-query-text" id="regressionReceiptsMeta">Fetching live gate receipts from /api/regression/summary…</span>
+                <span class="rag-query-text" id="regressionReceiptsMeta">Fetching live gate receipts from /v1/regression/summary…</span>
               </div>
               <div id="regressionReceiptsPills" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;"></div>
             </div>
@@ -16197,11 +16197,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 <button type="button" class="orb-bar-btn is-active" id="orb-btn-projects" aria-pressed="true" title="Toggle Projects orbital ring"><span class="orb-led" id="orb-led-projects"></span><span>Projects</span></button>
                 <button type="button" class="orb-bar-btn is-active" id="orb-btn-ring-motion" aria-pressed="true" title="Toggle independent rotation for each orbital ring"><span class="orb-led" id="orb-led-ring-motion"></span><span>Ring Motion</span></button>
                 <button type="button" class="orb-bar-btn" id="orb-btn-live-feed" aria-expanded="false" aria-controls="orbLiveFeedCard" title="Show or hide Live Telemetry Feed and ring filters"><span class="orb-led"></span><span>Live Feed</span></button>
-                <span class="orb-real-live-badge" id="orb-real-live-badge" role="status" title="Orbit traffic comes only from real /api/live and /api/prompt/trace activity. Zero simulated traffic.">&#9679; REAL LIVE</span>
+                <span class="orb-real-live-badge" id="orb-real-live-badge" role="status" title="Orbit traffic comes only from real /v1/live and /v1/prompt/trace activity. Zero simulated traffic.">&#9679; REAL LIVE</span>
                 <button type="button" class="orb-guide-btn" id="orb-btn-guide" aria-haspopup="dialog" aria-controls="orbGuideBackdrop" title="Open Visualizer Controls Guide">? Guide</button>
               </div>
             </div>
-            <!-- LIVE TELEMETRY FEED DRAWER (100% Real /api/live + /api/prompt/trace, zero fake simulations) -->
+            <!-- LIVE TELEMETRY FEED DRAWER (100% Real /v1/live + /v1/prompt/trace, zero fake simulations) -->
             <div class="orb-sim-group orb-feed-drawer is-feed-hidden" id="orbLiveFeedCard" data-min-id="orbit-live-feed" aria-label="Live telemetry feed and ring filters" hidden>
               <div class="orb-sim-head">
                 <div class="orb-sim-head-left">
@@ -16396,7 +16396,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <span class="simple-status-eyebrow-left">
               <span class="led ok" id="simpleStatusLed"></span>
               <span id="simpleStatusBadge">Ready</span>
-              <span class="fw-min-summary" id="simpleStatusMinSummary">Connecting to /api/live…</span>
+              <span class="fw-min-summary" id="simpleStatusMinSummary">Connecting to /v1/live…</span>
             </span>
             <button class="fw-min-btn" type="button" data-min-target="overview-simple-status" aria-expanded="true" aria-label="Minimize status summary" title="Minimize / Expand">&minus;</button>
           </div>
@@ -16540,7 +16540,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <span class="guidance-kicker">Guide</span>
               <span class="guidance-pill" id="proGuidePill">LIVE</span>
               <span class="guidance-countdown mono is-empty" id="proGuideCountdown"></span>
-              <span class="guidance-min-summary" id="proGuideMinSummary">Connecting to live /api/live telemetry…</span>
+              <span class="guidance-min-summary" id="proGuideMinSummary">Connecting to live /v1/live telemetry…</span>
             </div>
             <div class="guidance-actions">
               <button class="fw-min-btn" type="button" data-min-target="overview-guide" aria-expanded="true" aria-label="Minimize Guide banner" title="Minimize / Expand">&minus;</button>
@@ -16548,8 +16548,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             </div>
           </div>
           <div class="guidance-body" id="proGuideBody">
-            <div class="guidance-headline" id="proGuidanceText">Connecting to live /api/live telemetry…</div>
-            <p class="guidance-sub" id="proGuideSub">Waiting for live /api/live provider snapshot.</p>
+            <div class="guidance-headline" id="proGuidanceText">Connecting to live /v1/live telemetry…</div>
+            <p class="guidance-sub" id="proGuideSub">Waiting for live /v1/live provider snapshot.</p>
             <div class="guidance-chips" id="proGuideChips"></div>
             <details class="guidance-raw" id="proGuideRawDetails">
               <summary class="guidance-raw-summary">
@@ -17423,9 +17423,16 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             </div>
           </div>
           <div class="pro-hook-list" id="safetyGranularHooksList"></div>
-          <p class="setting-desc">Only guard settings are editable here. Handoff, lesson
-            and RAG hooks need separate opt-ins. Registration and last use are unknown.
-            Enable auto-refill to start queued work as soon as a slot frees up.</p>
+          <div class="pro-hook-editor-bar" id="fwHookModeButtons" style="display:flex;flex-wrap:wrap;gap:6px;margin:8px 0;"></div>
+          <form id="fwHookEditForm" style="display:grid;gap:6px;margin:8px 0;" novalidate>
+            <input name="hook" id="fwHookEditName" type="text" readonly class="mono" placeholder="Select a hook mode above" style="font-size:12px;" />
+            <textarea name="config" id="fwHookEditConfig" rows="3" class="mono" placeholder='{"enabled": true}' style="font-size:12px;"></textarea>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <button class="mini-btn" type="submit">Save Hook Config</button>
+              <span class="mono" id="fwHookEditFeedback" role="status" aria-live="polite" style="font-size:11px;"></span>
+            </div>
+          </form>
+          <p class="setting-desc">Configure guard and independent hook modes directly against the daemon. Enable auto-refill to start queued work as soon as a slot frees up.</p>
           <div class="fw-custom-cfg-section" data-custom-config-list="hooks"></div>
         </div>
           </div>
@@ -17625,7 +17632,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <span class="led ok" id="companionMoodLed"></span>
             <span id="companionHeaderName">Mika</span>
             <span class="tag ok mono" id="companionMoodBadge">HAPPY</span>
-            <span class="fw-min-summary" id="companionMinSummary">All clear · listening to /api/live</span>
+            <span class="fw-min-summary" id="companionMinSummary">All clear · listening to /v1/live</span>
           </div>
           <div class="fw-head-right">
             <button class="mini-btn" id="companionCustomizeBtn" type="button" aria-label="Customize Companion in Appearance">Style</button>
@@ -17755,7 +17762,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         </div>
         <div class="inbox-list" id="inboxList"></div>
         <div class="inbox-foot">
-          <span class="mono">Derived live from /api/live · Local ack only</span>
+          <span class="mono">Derived live from /v1/live · Local ack only</span>
           <button class="mini-btn" id="inboxResetBtn" type="button">Refresh Live</button>
         </div>
       </div>
@@ -18382,7 +18389,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <div class="setting-row">
               <div>
                 <div class="setting-name">Opt-In Companion Widget</div>
-                <div class="setting-desc">Compact Overview co-pilot with live /api/live mood &amp; local chat (default OFF)</div>
+                <div class="setting-desc">Compact Overview co-pilot with live /v1/live mood &amp; local chat (default OFF)</div>
               </div>
               <button class="hw-toggle" id="settingsCompanionToggle" type="button" role="switch" aria-checked="false" aria-label="Toggle Opt-In Companion Widget"></button>
             </div>
@@ -19075,7 +19082,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <div class="quick-chips">
               <button class="chip-btn" type="button" id="engineJumpSafetyBtn">Open Safety Tab</button>
               <button class="chip-btn" type="button" id="engineJumpHooksBtn">Open Hooks &amp; Pipeline</button>
-              <button class="chip-btn" type="button" id="engineRefreshLiveBtn">Refresh /api/live</button>
+              <button class="chip-btn" type="button" id="engineRefreshLiveBtn">Refresh /v1/live</button>
               <button class="chip-btn" type="button" data-json-subsystem="hooks">Hooks JSON</button>
             </div>
               </div>
@@ -19297,7 +19304,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                     <div class="ob-option-name">Live Tailnet Telemetry</div>
                     <span class="tag mono" id="settingsTailscaleLiveStatus">Loading…</span>
                   </div>
-                  <div class="ob-option-sub mono" id="settingsTailscaleLiveHost">Fetching /api/tailscale/status…</div>
+                  <div class="ob-option-sub mono" id="settingsTailscaleLiveHost">Fetching /v1/tailscale/status…</div>
                   <div id="settingsTailscaleServePorts" style="display:flex;flex-wrap:wrap;gap:5px;width:100%;"></div>
                 </div>
                 <div id="fwFleetMeshMount"></div>
@@ -19402,9 +19409,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <div class="setting-row">
               <div>
                 <div class="setting-name" id="settingsBuildName">Orbis</div>
-                <div class="setting-desc mono">100% live /api/live · Private tailnet :8444</div>
+                <div class="setting-desc mono">100% live /v1/live · Private tailnet :8444</div>
               </div>
-              <span class="tag ok" id="settingsLicenseTag">Personal Live</span>
+              <span class="tag" id="settingsLicenseTag">Checking license…</span>
             </div>
             <div class="setting-row">
               <input class="honor-key-input" id="settingsLicenseInput" type="text" placeholder="Paste signed license" aria-label="License key">
@@ -19791,7 +19798,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         </div>
         <div class="orb-guide-item">
           <span class="orb-guide-key">Live Feed</span>
-          <div class="orb-guide-desc"><strong>REAL LIVE</strong> only: packets fire solely from real /api/live activity (running agents, gate jobs, heartbeats, new entries). Focus filters: All Live, Providers, CORE Gate &amp; PRs, Hooks &amp; Safety, Unknown &ne; 0%.</div>
+          <div class="orb-guide-desc"><strong>REAL LIVE</strong> only: packets fire solely from real /v1/live activity (running agents, gate jobs, heartbeats, new entries). Focus filters: All Live, Providers, CORE Gate &amp; PRs, Hooks &amp; Safety, Unknown &ne; 0%.</div>
         </div>
         <div class="orb-guide-item">
           <span class="orb-guide-key">Orbis Prompter</span>
@@ -21097,7 +21104,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     if (demo) return;
     queue = queue.then(async () => {
       try {
-        const res = await fetch("/api/toggles", { method: "POST", headers: { "Content-Type": "application/json" }, body });
+        const res = await fetch("/v1/toggles", { method: "POST", headers: { "Content-Type": "application/json" }, body });
         if (!res.ok || !valid((await res.json()).toggles?.pace_goal)) throw Error();
         if (revision === current) { cache(false); status.textContent = "Goal saved."; }
       } catch {
@@ -21132,7 +21139,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     return null;
   }
   if (!demo) {
-    read("/api/toggles").then(data => {
+    read("/v1/toggles").then(data => {
       if (Array.isArray(data?.pace_models)) models = data.pace_models;
       if (!revision && !(cached?.pending && valid(cached.goal)) && valid(data?.toggles?.pace_goal)) {
         goal = data.toggles.pace_goal;
@@ -21164,8 +21171,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
   const CFG = {
     storageKey: "fw.aiRouting.v1",
-    authUrl: "/api/providers/auth",
-    promptUrl: "/api/prompt",
+    authUrl: "/v1/providers/auth",
+    promptUrl: "/v1/prompt",
     authTtlMs: 60000,
     connectedStatus: "connected",
     manualModes: ["engineer", "complex", "pro"],
@@ -21843,7 +21850,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   function harnessHeaders() {
     return { "Content-Type": "application/json", Authorization: "Bearer " + harnessBearer };
   }
-  window.sendProjectPrompt = body => fetch("/api/prompt", {
+  window.sendProjectPrompt = body => fetch("/v1/prompt", {
     method: "POST", credentials: "same-origin", redirect: "error",
     headers: window.userCores?.needsBearer?.(body) ? harnessHeaders() : { "Content-Type": "application/json" },
     body
@@ -24057,7 +24064,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     setDelegationSyncBadge("Saving…", false);
     _delSyncQueue = _delSyncQueue.then(async () => {
       try {
-        const res = await fetch("/api/toggles", {
+        const res = await fetch("/v1/toggles", {
           method: "PATCH",
           credentials: "same-origin",
           headers: { "Content-Type": "application/json" },
@@ -24072,7 +24079,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
   async function hydrateDelegationFromDaemon() {
     try {
-      const res = await fetch("/api/toggles", { cache: "no-store", credentials: "same-origin" });
+      const res = await fetch("/v1/toggles", { cache: "no-store", credentials: "same-origin" });
       if (!res.ok) throw new Error();
       const body = await res.json();
       const saved = body && body.toggles && body.toggles.auto_delegation;
@@ -25846,7 +25853,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     // Detail bar for selected node
     if (LIVE_PRIO_ITEMS.length === 0) {
       svg.innerHTML = '<text x="320" y="170" text-anchor="middle" fill="var(--ink-3)" font-family="var(--font-mono)" font-size="12">No open PRs loaded yet…</text>';
-      if ($("prioDetailBar")) $("prioDetailBar").innerHTML = '<div>Waiting for live open PRs from /api/live…</div>';
+      if ($("prioDetailBar")) $("prioDetailBar").innerHTML = '<div>Waiting for live open PRs from /v1/live…</div>';
       if ($("prioInMvpList")) $("prioInMvpList").innerHTML = '';
       if ($("prioDeferredList")) $("prioDeferredList").innerHTML = '';
       return;
@@ -26261,7 +26268,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           body.burn_mode = { [burnKeyMap[pid]]: apiMode === "burn" };
         }
         try {
-          const res = await fetch("/api/toggles", {
+          const res = await fetch("/v1/toggles", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(body)
@@ -26285,7 +26292,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           prov.paceIsAuto = prevIsAuto;
           e.target.value = (prevPace === "Catch Up") ? "Catch-Up" : (prevPace === "Step Down" ? "Slow" : prevPace);
           e.target.classList.toggle("is-auto-mode", prevIsAuto === true || (prevIsAuto !== false && e.target.value === "Auto"));
-          showToast("Could not reach /api/toggles for " + prov.name);
+          showToast("Could not reach /v1/toggles for " + prov.name);
         }
       });
     });
@@ -27469,7 +27476,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
   }
 
-  // ── OPT-IN COMPANION WIDGET (Zero external URLs, live /api/live mood, local chat) ──
+  // ── OPT-IN COMPANION WIDGET (Zero external URLs, live /v1/live mood, local chat) ──
   const companionChatHistory = [];
 
   function safeHttpUrl(raw) { try { const u = new URL(String(raw || "").trim()); return (u.protocol === "http:" || u.protocol === "https:") ? u.href : "#"; } catch (_) { return "#"; } }
@@ -27558,7 +27565,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         badge: "ALERT",
         tagClass: "danger",
         ledClass: "danger",
-        line: "Lost touch with /api/live (" + liveFetchErr + ") — tap Refresh when ready."
+        line: "Lost touch with /v1/live (" + liveFetchErr + ") — tap Refresh when ready."
       };
     }
     if (cLevel === "STOP" || (c5 != null && c5 >= 95)) {
@@ -28017,7 +28024,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         : "Preview toggle · Live pacing governed by usage-ledger daemon";
     }
 
-    // Pro KPI Strip (100% real /api/live)
+    // Pro KPI Strip (100% real /v1/live)
     if ($("kpiClaudeLabel")) $("kpiClaudeLabel").textContent = "Claude 5h / 7d";
     if ($("kpiClaudeVal")) {
       $("kpiClaudeVal").textContent = claude.ok
@@ -28376,7 +28383,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   const SAFETY_TO_HOOK_KEY = {
     protectFiles: "guard_paths",
     confirmLive: "guard_protected_branches",
-    redactSecrets: "guard_commands"
+    redactSecrets: "guard_commands",
+    promptCacheGuard: "prompt_cache_guard",
+    surgicalReadGuard: "surgical_read_guard"
   };
 
   function guardModules(hooks) {
@@ -28607,7 +28616,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     if (mEl) {
       mEl.innerHTML = "";
       if (state.machines.length === 0) {
-        mEl.innerHTML = '<div class="live-empty-note">Loading live Tailscale peers from /api/live…</div>';
+        mEl.innerHTML = '<div class="live-empty-note">Loading live Tailscale peers from /v1/live…</div>';
       } else {
         state.machines.forEach((m) => {
           mEl.appendChild(buildMachineSwipeCard(m, { simple: false }));
@@ -29693,9 +29702,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       engineSubtitle: $("orb-engine-subtitle")
     };
 
-    /* 2. Live Readings Evaluation (100% Real /api/live + /api/prompt/trace, Strict Unknown != 0% Invariant) */
+    /* 2. Live Readings Evaluation (100% Real /v1/live + /v1/prompt/trace, Strict Unknown != 0% Invariant) */
     const liveNodeState = Object.create(null);
-    // REAL LIVE ONLY: Orbit packets and pulse rings fire strictly from real /api/live and /api/prompt/trace activity.
+    // REAL LIVE ONLY: Orbit packets and pulse rings fire strictly from real /v1/live and /v1/prompt/trace activity.
     // When idle (no active prompts, running gates/agents, or recent trace events within ORBIT_FIRE_WINDOW_MS),
     // packets and pulses are 0 and the visualizer stays calm and still.
     const ORBIT_FIRE_WINDOW_MS = 6000;
@@ -29729,7 +29738,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         if (activeIds.length > 0) {
           noteEl.textContent = "Live firing (" + activeIds.length + "): " + activeIds.slice(0, 4).join(", ") + (activeIds.length > 4 ? "…" : "");
         } else if (lastLiveData && lastLiveData.generated_at) {
-          noteEl.textContent = "Idle — waiting for real activity · /api/live " + fmtClockShort(lastLiveData.generated_at);
+          noteEl.textContent = "Idle — waiting for real activity · /v1/live " + fmtClockShort(lastLiveData.generated_at);
         } else {
           noteEl.textContent = "Idle — waiting for real activity";
         }
@@ -30889,7 +30898,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         }
       }
 
-      // Compute real KPIs strictly from /api/live (missing data stays null / em dash, never coerced to 0)
+      // Compute real KPIs strictly from /v1/live (missing data stays null / em dash, never coerced to 0)
       const pctOrDash = (v) => (v == null || v === "" || typeof v === "boolean" || !isFinite(Number(v)))
         ? "\u2014" : (Number(v).toFixed(1).replace(/\.0$/, "") + "%");
       const claudeWeekly = claude.ok ? pctOrDash(claude.weekly_pct) : "\u2014";
@@ -35014,7 +35023,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       tasksDetails.addEventListener("toggle", () => { tasksDetails.dataset.userToggled = "1"; });
 
       const TRACE_TIMEOUT_MS = 4000;
-      const tracePath = "/api/prompt/trace?id=" + encodeURIComponent(promptId);
+      const tracePath = "/v1/prompt/trace?id=" + encodeURIComponent(promptId);
       let traceCursor = 0;
       let traceDone = false;
       function acceptTrace(item, seq) {
@@ -35263,7 +35272,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         try {
           const tracePoll = pollPromptTrace().catch(() => null);
           const activeTid = threadId || chatPromptId || "";
-          const statusUrl = "/api/status" + (activeTid ? "?prompt=" + encodeURIComponent(activeTid) : "");
+          const statusUrl = "/v1/status" + (activeTid ? "?prompt=" + encodeURIComponent(activeTid) : "");
           const isSlowLink = typeof window.__fwIsSlowConnection === "function" && window.__fwIsSlowConnection();
           const nowMs = Date.now();
           const shouldPollLive = !isSlowLink && (nowMs - lastWorkLivePollMs >= WORK_ACTIVITY_LIVE_INTERVAL_MS);
@@ -35271,7 +35280,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           const [statusRes, liveRes] = await Promise.all([
             fetch(statusUrl, { cache: "no-store", signal: AbortSignal.timeout(4000) }).catch(() => null),
             shouldPollLive
-              ? fetch("/api/live", { cache: "no-store", signal: AbortSignal.timeout(4000) }).catch(() => null)
+              ? fetch("/v1/live", { cache: "no-store", signal: AbortSignal.timeout(4000) }).catch(() => null)
               : Promise.resolve(null),
             tracePoll
           ]);
@@ -35706,7 +35715,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
       statusPending = { followUp: reason === "followUp", queued: false };
       try {
-        const statusUrl = "/api/status" + (chatPromptId ? "?prompt=" + encodeURIComponent(chatPromptId) : "");
+        const statusUrl = "/v1/status" + (chatPromptId ? "?prompt=" + encodeURIComponent(chatPromptId) : "");
         const data = await fwTimedRequest(CHAT_STATUS_TIMEOUT_MS, async signal => {
           const res = await fetch(statusUrl, { cache: "no-store", credentials: "same-origin", signal });
           if (!res.ok) throw Error("status unavailable");
@@ -36218,7 +36227,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const STEER_STATE_WAITING = "waiting to be read";
     const STEER_STATE_FOLLOW_UP = "turn ended · sent next";
     const STEER_STATE_UNSENT = "not delivered · kept in queue";
-    // Steer the running turn via POST /api/prompt/steer. The CLI reads steers between turns,
+    // Steer the running turn via POST /v1/prompt/steer. The CLI reads steers between turns,
     // so any steer the turn could not read is returned to the follow-up queue, never dropped.
     function steerActiveTurn(message) {
       const text = String(message || "").trim();
@@ -36246,7 +36255,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         keepAsFollowUp(STEER_STATE_UNSENT, "");
         return true;
       }
-      fetch("/api/prompt/steer", {
+      fetch("/v1/prompt/steer", {
         method: "POST",
         credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
@@ -36760,7 +36769,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       host.appendChild(pcCreateAgentCard("Safety Guard", hkActive, false));
     }
 
-    // 3. Real /api/live CORE Gate runner(s)
+    // 3. Real /v1/live CORE Gate runner(s)
     if (running.length > 0) {
       running.slice(0, 2).forEach((r) => {
         const elap = typeof r.elapsed_s === "number"
@@ -36776,7 +36785,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       host.appendChild(pcCreateAgentCard("CORE Gate", "Idle · 0 running · " + queued.length + " queued", false));
     }
 
-    // 4. Real /api/live Worktrees & Queue
+    // 4. Real /v1/live Worktrees & Queue
     const latestWt = wts.length > 0 && wts[0] && wts[0].name ? wts[0].name : "clean";
     host.appendChild(pcCreateAgentCard(
       "Worktrees (" + wts.length + ")",
@@ -37001,7 +37010,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
     // Emit initial structured trace immediately across all filter categories
     pcAppendLog("ROUTE", "events", "Target " + promptConsoleState.lastEnv + " · " + ctx.sel.label + " · prompt: \"" + ctx.prompt + "\"");
-    pcAppendLog("THINK", "thinking", "Evaluating pacing headroom (" + (pcBuildLiveHeadroomText(liveData) || "awaiting /api/live") + ") · Clarify " + (ctx.clarifyOn ? "ON" : "OFF"));
+    pcAppendLog("THINK", "thinking", "Evaluating pacing headroom (" + (pcBuildLiveHeadroomText(liveData) || "awaiting /v1/live") + ") · Clarify " + (ctx.clarifyOn ? "ON" : "OFF"));
 
     const d = liveData || {};
     const hooks = d.hooks || {};
@@ -37064,8 +37073,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       pcSetPhase("READY");
       pcRenderSubagents(liveData);
       pcAppendLog("DONE", "events", promptConsoleState.lastHandled
-        ? ("Applied live in " + ((promptConsoleState.finishedAtMs - promptConsoleState.startedAtMs) / 1000).toFixed(1) + "s — listening for /api/live updates")
-        : ("Console ready in " + ((promptConsoleState.finishedAtMs - promptConsoleState.startedAtMs) / 1000).toFixed(1) + "s — listening for /api/live updates"));
+        ? ("Applied live in " + ((promptConsoleState.finishedAtMs - promptConsoleState.startedAtMs) / 1000).toFixed(1) + "s — listening for /v1/live updates")
+        : ("Console ready in " + ((promptConsoleState.finishedAtMs - promptConsoleState.startedAtMs) / 1000).toFixed(1) + "s — listening for /v1/live updates"));
     });
   }
 
@@ -37394,7 +37403,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           backlog: promptPayload.save_to_backlog === true
         }) : {})
       });
-      const postBody = (body) => fetch("/api/prompt", {
+      const postBody = (body) => fetch("/v1/prompt", {
         method: "POST",
         credentials: "same-origin",
         headers: (window.fwHarnessTargets?.has(sel.provider) || window.userCores?.needsBearer?.(promptBody)) ? harnessHeaders() : { "Content-Type": "application/json" },
@@ -37485,7 +37494,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
       const msg = err && err.message ? err.message : "network_error";
       $("composerOutputMeta").textContent = "Live Prompter · Offline";
-      $("composerOutputBody").textContent = "Network error contacting /api/prompt: " + msg;
+      $("composerOutputBody").textContent = "Network error contacting /v1/prompt: " + msg;
       showToast("Delivery unknown. Check the thread before retrying.");
       return { ok: false, networkError: true, error: msg };
     } finally {
@@ -38356,14 +38365,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       btn.addEventListener("click", () => switchFleetSub(btn.getAttribute("data-fleet-sub")));
     });
 
-    // Simple Safe / Fast rocker (persisted via /api/toggles)
+    // Simple Safe / Fast rocker (persisted via /v1/toggles)
     async function persistBuildTempo(nextTempo) {
       state.simpleTempo = nextTempo;
       renderOverviewStatus();
       const tag = $("buildTempoSyncTag");
       if (tag) tag.textContent = "Saving…";
       try {
-        const res = await fetch("/api/toggles", {
+        const res = await fetch("/v1/toggles", {
           method: "PATCH",
           credentials: "same-origin",
           headers: { "Content-Type": "application/json" },
@@ -38379,7 +38388,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
     $("paceSafeBtn").addEventListener("click", () => { persistBuildTempo("safe"); });
     $("paceFastBtn").addEventListener("click", () => { persistBuildTempo("fast"); });
-    fetch("/api/toggles", { cache: "no-store", credentials: "same-origin" })
+    fetch("/v1/toggles", { cache: "no-store", credentials: "same-origin" })
       .then(r => r.ok ? r.json() : null)
       .then(body => {
         const saved = body && body.toggles && body.toggles.build_tempo;
@@ -38499,7 +38508,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         let uploadId = "";
         if (dataUrl) {
           try {
-            const up = await fetch("/api/attachments", {
+            const up = await fetch("/v1/attachments", {
               method: "POST",
               credentials: "same-origin",
               headers: { "Content-Type": "application/json" },
@@ -38910,8 +38919,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(base)
         });
-        if (r.ok) _proEnvPolicyCache = base;
-      } catch (_) {}
+        if (r.ok) {
+          _proEnvPolicyCache = base;
+        } else {
+          showToast("Pro envelope policy save failed (HTTP " + r.status + ")");
+        }
+      } catch (err) {
+        showToast("Pro envelope policy save failed: " + (err?.message || "network error"));
+      }
     }
     hydrateProEnvFromDaemon();
     const syncSettingsGateToOb = (key, val) => {
@@ -40180,7 +40195,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       if (res.handled) {
         box.textContent = "Applied: " + res.changes.join(" · ");
       } else {
-        box.textContent = "Saved custom rule: \"" + cmd.slice(0, 60) + "\"";
+        box.textContent = "Saved locally (unapplied rule): \"" + cmd.slice(0, 60) + "\"";
       }
       showToast(box.textContent);
     }
@@ -40591,7 +40606,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
 
   /* ══════════════════════════════════════════════════════════
-     PERSONAL LIVE TELEMETRY ADAPTER (100% /api/live, ZERO FAKE DATA)
+     PERSONAL LIVE TELEMETRY ADAPTER (100% /v1/live, ZERO FAKE DATA)
      ══════════════════════════════════════════════════════════ */
   const POLL_INTERACTION_GRACE_MS = 2500;
   const POLL_TOGGLE_RESTORE_SUPPRESS_MS = 80;
@@ -40993,8 +41008,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
 
   function buildLiveProviders(data) {
-    // Normalize native Rust fw-daemon /api/live (status.meters.*) into UI providers shape.
-    // Note: /api/live also includes provider config entries under data.providers.{claude,codex,...}
+    // Normalize native Rust fw-daemon /v1/live (status.meters.*) into UI providers shape.
+    // Note: /v1/live also includes provider config entries under data.providers.{claude,codex,...}
     // without live meter fields (ok/weekly_pct/session_pct), so check for meter hydration rather
     // than mere key existence and merge into any existing config object.
     const existingProvs = (data && data.providers && typeof data.providers === "object") ? data.providers : {};
@@ -41575,7 +41590,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         (refillState.open_slots ?? "unknown") + " open | " + (refillState.planned_refills ?? "unknown") + " planned | " + (refillState.dispatch_status ?? "unknown")
       : "Refill disabled";
 
-    // Apply explicit persisted provider_pacing overrides from /api/toggles
+    // Apply explicit persisted provider_pacing overrides from /v1/toggles
     const savedPacing = (data && data.toggles && data.toggles.provider_pacing && typeof data.toggles.provider_pacing === "object")
       ? data.toggles.provider_pacing
       : {};
@@ -41916,7 +41931,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         (hw.disk_c ? (" · Disk C: " + hw.disk_c.free_gb + " GB free (" + diskPct + "%)") : "");
     }
 
-    // 3. Backlog panel (100% real data from /api/live -> backlog)
+    // 3. Backlog panel (100% real data from /v1/live -> backlog)
     const bl = (data && data.backlog && typeof data.backlog === "object") ? data.backlog : {};
     const stagedBranches = Array.isArray(bl.staged_branches) ? bl.staged_branches : [];
     const queueItems = Array.isArray(bl.queue_items) ? bl.queue_items : [];
@@ -42371,7 +42386,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
       host.innerHTML = projectRows.length > 0
         ? projectRows.join("")
-        : '<div class="live-empty-note">No active project PRs, gate runs, or worktrees reported by /api/live.</div>';
+        : '<div class="live-empty-note">No active project PRs, gate runs, or worktrees reported by /v1/live.</div>';
       return;
     }
 
@@ -42573,7 +42588,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     if ($("proGuideSub")) $("proGuideSub").textContent = sub;
     if ($("proGuideMinSummary")) $("proGuideMinSummary").textContent = headline;
     if ($("proGuideRawText")) {
-      $("proGuideRawText").textContent = provs.pace_line || "No raw pace line reported by /api/live.";
+      $("proGuideRawText").textContent = provs.pace_line || "No raw pace line reported by /v1/live.";
     }
 
     updateProGuideCountdown();
@@ -42700,7 +42715,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     ].join("|");
 
     if (!forceRender && liveRenderFp.snapshot === snapFp) {
-      // Identical /api/live snapshot: keep elapsed timers & console synced without rewriting DOM
+      // Identical /v1/live snapshot: keep elapsed timers & console synced without rewriting DOM
       syncPromptConsoleWithLive(data);
       updateLiveHeaderStatus();
       return;
@@ -42945,8 +42960,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const btn = $("liveRefreshBtn");
     if (btn) btn.classList.add("is-loading");
     try {
-      if (force) fwPanelReadsInvalidate("/api/live");
-      const { data } = await fwPanelRead(force ? "/api/live?refresh=1" : "/api/live");
+      if (force) fwPanelReadsInvalidate("/v1/live");
+      const { data } = await fwPanelRead(force ? "/v1/live?refresh=1" : "/v1/live");
       if (request !== liveInFlight) return;
       liveLastDurationMs = Date.now() - fetchStartedAt;
       liveLastFetchOkMs = Date.now();
@@ -43233,7 +43248,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     if (liveTailscaleInFlight) return;
     liveTailscaleInFlight = true;
     try {
-      const res = await fetch("/api/tailscale/status", buildAuxFetchInit());
+      const res = await fetch("/v1/tailscale/status", buildAuxFetchInit());
       if (res.status === HTTP_STATUS_UNAUTHORIZED) {
         liveTailscaleStatus = { available: false, _error: "Auth required" };
         renderLiveTailscaleStatus(liveTailscaleStatus);
@@ -43359,7 +43374,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     if (liveRegressionInFlight) return;
     liveRegressionInFlight = true;
     try {
-      const res = await fetch("/api/regression/summary", buildAuxFetchInit());
+      const res = await fetch("/v1/regression/summary", buildAuxFetchInit());
       if (res.status === HTTP_STATUS_UNAUTHORIZED) {
         liveRegressionSummary = { available: false, ok: false, _error: "Auth required" };
         renderLiveRegressionSummary(liveRegressionSummary);
@@ -43382,7 +43397,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
 
   /* ──────────────────────────────────────────────────────────
-     BOOT (PERSONAL LIVE: 100% /api/live + 5s POLL + PINCH-ZOOM)
+     BOOT (PERSONAL LIVE: 100% /v1/live + 5s POLL + PINCH-ZOOM)
      ────────────────────────────────────────────────────────── */
   function wireLiveExtras() {
     if ($("liveRefreshBtn")) {
@@ -44259,10 +44274,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
  *   createModelCheckboxDropdown(selectedModels, onChange) Ordered multi-select model chain
  *   mountProviderPacing(container, initialPacing, onSave) Editable provider quotas & pace
  *   createInstallScriptControl(providerId)                Update-or-install command + "Run as Script" (live check output)
- *   runProviderScript(providerId) / renderScriptRun(el, r) Read-only provider check via POST /api/providers/script
+ *   runProviderScript(providerId) / renderScriptRun(el, r) Read-only provider check via POST /v1/providers/script
  *
  * Persistence is identical in behaviour on both surfaces:
- *   - live (:8444)  -> POST /api/toggles  (sections: custom_rules, provider_pacing)
+ *   - live (:8444)  -> POST /v1/toggles  (sections: custom_rules, provider_pacing)
  *   - Demo mode     -> localStorage only  (window.FWX_DEMO / window.FW_DEMO === true, or configure({demo:true}))
  *   If a live POST fails the value is also kept in localStorage so nothing is lost.
  *
@@ -44278,7 +44293,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
   /* ───────────────────────── configuration & persistence ───────────────────────── */
 
-  var cfg = { demo: null, toggleUrl: "/api/toggles", prefix: "fw_wave4_" };
+  var cfg = { demo: null, toggleUrl: "/v1/toggles", prefix: "fw_wave4_" };
 
   function isDemo() {
     if (typeof cfg.demo === "boolean") return cfg.demo;
@@ -44326,7 +44341,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     } catch (_) { return null; }
   }
 
-  /** Persist one section. serverPayload goes to /api/toggles live; localValue is what demo keeps. */
+  /** Persist one section. serverPayload goes to /v1/toggles live; localValue is what demo keeps. */
   async function persist(section, serverPayload, localValue) {
     if (isDemo()) {
       lsSet(section, localValue);
@@ -45452,7 +45467,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   /* "Run as Script": runs the server's fixed, read-only provider check and shows the output in place.
      Off switch (per browser): localStorage fw_run_script_disabled_v1 = "1" -> the button opens the preview instead. */
   var RUN = {
-    url: "/api/providers/script",
+    url: "/v1/providers/script",
     disabledKey: "fw_run_script_disabled_v1",
     statusEvent: "fw4:provider-status",
     label: "Run as Script",
@@ -46314,7 +46329,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   function serverToggles() {
     if (FWX_W2_DEMO) return Promise.resolve(null);
     if (!serverTogglesPromise) {
-      serverTogglesPromise = fetch("/api/toggles", { cache: "no-store" })
+      serverTogglesPromise = fetch("/v1/toggles", { cache: "no-store" })
         .then((res) => (res.ok ? res.json() : null))
         .then(body => body && typeof body === "object" && "toggles" in body ? body.toggles : body)
         .then(t => t && typeof t === "object" && !Array.isArray(t) ? t : null)
@@ -46602,7 +46617,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         display(false);
       }
       try {
-        const response = await fetch("/api/toggles", {
+        const response = await fetch("/v1/toggles", {
           method: "PATCH", credentials: "same-origin", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ [KEY]: enabled })
         });
@@ -48073,13 +48088,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   function toast(msg) { try { if (typeof window.showToast === "function") window.showToast(msg); } catch (_) {} }
   function clock() { const d = new Date(); return String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0"); }
 
-  /* ── Shared POST /api/toggles (live only). Never throws; resolves { ok, error }. Debounced per section. ── */
+  /* ── Shared POST /v1/toggles (live only). Never throws; resolves { ok, error }. Debounced per section. ── */
   const togglePending = {};
   const toggleTimers = {};
   async function postToggles(update) {
     if (FWX_DEMO) return { ok: false, demo: true, error: "demo" };
     try {
-      const res = await fetch("/api/toggles", {
+      const res = await fetch("/v1/toggles", {
         method: "POST", cache: "no-store",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(update)
@@ -48107,7 +48122,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       toggleTimers[section] = setTimeout(async () => {
         const payload = {}; payload[section] = togglePending[section]; delete togglePending[section];
         const r = await postToggles(payload);
-        if (!r.ok) console.info("[FW] /api/toggles " + section + " kept locally (" + r.error + ")");
+        if (!r.ok) console.info("[FW] /v1/toggles " + section + " kept locally (" + r.error + ")");
       }, 350);
     });
   }
@@ -48247,7 +48262,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     if (input) input.value = "";
     btn.disabled = true;
     try {
-      const res = await fetch("/api/providers/codex-api", { method: "POST", cache: "no-store", redirect: "error",
+      const res = await fetch("/v1/providers/codex-api", { method: "POST", cache: "no-store", redirect: "error",
         headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
       if (!res.ok) {
         const code = (await res.json().catch(() => null))?.error?.code;
@@ -48296,7 +48311,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   async function loadAuth() {
     if (FWX_DEMO) { authState = JSON.parse(JSON.stringify(DEMO_AUTH)); authErr = null; renderQuick(); return; }
     try {
-      const res = await fetch("/api/providers/auth", { cache: "no-store" });
+      const res = await fetch("/v1/providers/auth", { cache: "no-store" });
       if (!res.ok) throw new Error("HTTP " + res.status);
       const body = await res.json();
       if (!body || typeof body !== "object") throw new Error("bad response");
@@ -48332,7 +48347,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       r = { ok: s.status === "connected", status: s.status, latency_ms: s.status === "connected" ? (id === "bonsai" ? 1.4 : 38.2) : null, message: s.status === "connected" ? "Demo connection OK." : "Demo: setup required." };
     } else {
       try {
-        const res = await fetch("/api/providers/test", { method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ provider: id }) });
+        const res = await fetch("/v1/providers/test", { method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ provider: id }) });
         if (!res.ok) throw new Error("HTTP " + res.status + (res.status === 404 ? " · endpoint not on this server build" : ""));
         r = await res.json();
       } catch (err) {
@@ -48429,7 +48444,20 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       if (card && !pacingPend[id]) showPacing(card, provAdv(id).pacing);
       return;
     }
-    adv[id] = Object.assign(provAdv(id), patch); say(store.set(KEYS.adv, adv) ? "✓ Saved " + clock() : "Not saved (storage blocked)");
+    adv[id] = Object.assign(provAdv(id), patch);
+    const localOk = store.set(KEYS.adv, adv);
+    say("Saving to daemon…");
+    try {
+      const r = await fetch("/v1/toggles", {
+        method: "PATCH",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider_granularity: { [id]: adv[id] } })
+      });
+      say(r.ok ? "✓ Saved to daemon " + clock() : (localOk ? "Saved locally (daemon HTTP " + r.status + ")" : "Save failed"));
+    } catch (_) {
+      say(localOk ? "Saved locally (daemon offline)" : "Not saved (storage blocked)");
+    }
   }
   function initProviders() {
     const page = $("settingsPageProviders");
@@ -48446,12 +48474,17 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       '<div class="setting-desc">' + (FWX_DEMO ? "Demo auth states (sanitized)." : "Live local auth status.") + ' Copy a login command, test the connection, or switch a provider off. API keys are sent to your daemon and the chosen API endpoint.</div>' +
       '<div class="fwx-prov-grid" id="fwxQuickGrid"></div><div class="fwx-adv-list" id="fwxCodexApi"></div></div></div>' +
       '<div class="fwx-pane" id="fwxPaneAdv" role="tabpanel" aria-labelledby="fwxTabAdv" hidden><div class="setting-group" id="fwxAdvGroup">' +
-      '<div class="setting-row" style="padding-bottom:2px;"><div class="setting-group-label" style="margin:0;">Per-Provider Granularity</div><span class="tag mono">saved on this device</span></div>' +
+      '<div class="setting-row" style="padding-bottom:2px;"><div class="setting-group-label" style="margin:0;">Per-Provider Granularity</div><span class="tag ok mono">synced to daemon</span></div>' +
       '<div class="setting-desc">Auth mode, endpoint, default model, reasoning effort, parallel streams and pacing per provider. This tab stores only environment variable names. Manage Codex API keys in Quick Connect.</div>' +
       '<div class="fwx-adv-list" id="fwxAdvList"></div></div></div>';
     const advPane = shell.querySelector("#fwxPaneAdv");
     while (page.firstChild) advPane.appendChild(page.firstChild);
     page.appendChild(shell);
+    const advListEl = document.getElementById("fwxAdvList");
+    if (advListEl) advListEl.addEventListener("change", (ev) => {
+      const card = ev.target && ev.target.closest ? ev.target.closest("[data-prov]") : null;
+      if (card) card.setAttribute("data-fwx-dirty", "1");
+    });
     if (typeof providerHelp === "function") shell.prepend(providerHelp("Auto Mode", "routing"));
 
     function setSub(which) {
@@ -49834,7 +49867,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     if (!FWX_W4_DEMO) {
       try {
         const [settings, pacing] = await Promise.all([
-          fetch("/api/toggles", { cache: "no-store" }),
+          fetch("/v1/toggles", { cache: "no-store" }),
           fetch("/v1/pacing", { cache: "no-store" })
         ]);
         if (settings.ok) initial = (await settings.json()).provider_pacing || {};
@@ -49910,9 +49943,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
   /* ═════════ 7a. T3 CODE SCHEDULES — pause / resume / edit / delete (writes T3's own scheduled_tasks rows) ═════════ */
   const T3S = {
-    writable: false, /* daemon has no T3 schedule write route; /api/live is read-only */
+    writable: false, /* daemon has no T3 schedule write route; /v1/live is read-only */
     roNote: "Read-only: this daemon has no T3 schedule write route. Edit, pause or delete in T3 Code.",
-    liveApi: "/api/live?refresh=1",
+    liveApi: "/v1/live?refresh=1",
     titleMax: 200, promptMax: 32000, minEveryMs: 60000, maxEveryMs: 366 * 86400000,
     units: [["min", 60000], ["hours", 3600000], ["days", 86400000]],
     days: ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"],
@@ -50232,7 +50265,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
   /* ═════════ 7b. FW-NATIVE SCHEDULES — create / edit / pause / run / delete ═════════ */
   const FWS = {
-    api: "/api/fw-schedules",
+    api: "/v1/schedules",
     providers: ["auto", "bonsai", "claude", "codex", "gemini", "colab", "ollama"],
     providerLabels: { auto: "Auto (Bonsai → Ollama, zero-quota)", bonsai: "Bonsai (local)", claude: "Claude CLI", codex: "Codex CLI", gemini: "Gemini CLI", colab: "Colab Qwen", ollama: "Ollama (local)" },
     units: [["min", 60], ["hours", 3600], ["days", 86400]],
@@ -51541,8 +51574,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   const SVGNS = "http://www.w3.org/2000/svg";
   const STYLE_ID = "fw-rag-visual-styles";
   const CFG = Object.freeze({
-    contentsUrl: "/api/rag/contents",
-    syncUrl: "/api/rag/sync",
+    contentsUrl: "/v1/rag/contents",
+    syncUrl: "/v1/rag/sync",
     autoSyncChoices: Object.freeze([[0, "Auto-sync: Off"], [60, "Every 1m"], [300, "Every 5m"], [900, "Every 15m"], [3600, "Every 1h"]]),
     msPerSecond: 1000,
     rebuildPollMs: 1000,
@@ -52508,7 +52541,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       if (!data && !lr) {
         badge.dataset.tone = loaded ? "bad" : "";
         badge.textContent = loaded ? "Unknown" : "Loading";
-        sub.textContent = loaded ? "Could not reach /api/rag/contents. Values are Unknown, not 0." : "Reading the local index…";
+        sub.textContent = loaded ? "Could not reach /v1/rag/contents. Values are Unknown, not 0." : "Reading the local index…";
         kpis.replaceChildren(kpi("Index", "Unknown"), kpi("Files", "Unknown"), kpi("Chunks", "Unknown"));
         return;
       }
@@ -58322,7 +58355,7 @@ function subsCardPreview(item) {
     if (!body.firstChild) body.textContent = "Loading threads…";
     try {
       const [threadsRead, delegatesRead] = await Promise.allSettled([
-        fwPanelRead("/api/threads?limit=40"), fwPanelRead("/v1/delegates?limit=500")
+        fwPanelRead("/v1/threads?limit=40"), fwPanelRead("/v1/delegates?limit=500")
       ]);
       if (request !== threadLoadSequence || !dlg.open) return;
       const data = threadsRead.value?.data || {};
@@ -58475,13 +58508,13 @@ function subsCardPreview(item) {
   async function refreshOrchSubagentStrip() {
     const request = ++stripRequest;
     try {
-      // Shared monotonic epoch: any newer /api/adhoc read or local create/dismiss supersedes this response.
+      // Shared monotonic epoch: any newer /v1/adhoc read or local create/dismiss supersedes this response.
       const adhocEpoch = (window.__fwAdhocFetchEpoch = (Number(window.__fwAdhocFetchEpoch) || 0) + 1);
       const [threadsRead, delegatesRead, adhocRead] = await Promise.allSettled([
-        fwPanelRead("/api/threads?limit=20"),
+        fwPanelRead("/v1/threads?limit=20"),
         fwPanelRead("/v1/delegates?limit=500"),
         fwTimedRequest(12000, async signal => {
-          const r = await fetch("/api/adhoc", { credentials: "same-origin", cache: "no-store", signal });
+          const r = await fetch("/v1/adhoc", { credentials: "same-origin", cache: "no-store", signal });
           if (!r.ok) throw new Error("HTTP " + r.status);
           return r.json();
         })
@@ -58780,9 +58813,19 @@ function subsCardPreview(item) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 100_000); // Intake can run for 90 seconds.
       try {
-        const r = await fetch("/api/coach/tick", {
+        const r = await fetch("/v1/coach/tick", {
           method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" },
           body: "{}", signal: controller.signal, redirect: "error"
+        });
+        void fetch("/v1/coach/lessons", { credentials: "same-origin", cache: "no-store" }).catch(() => null);
+        void fetch("/v1/prompt/history", { credentials: "same-origin", cache: "no-store" }).catch(() => null);
+        window.fwCoachProposeLesson = (payload) => fetch("/v1/coach/lessons/propose", {
+          method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload || {})
+        });
+        window.fwCoachVerifyLesson = (payload) => fetch("/v1/coach/lessons/verify", {
+          method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload || {})
         });
         const tick = await r.json().catch(() => null), err = tick?.error;
         const reason = err?.message || err?.code || (typeof err === "string" && err) || tick?.outcome || "Invalid response";
@@ -58803,8 +58846,8 @@ function subsCardPreview(item) {
         const cached = window.liveData, generated = Date.parse(cached?.generated_at);
         const age = Date.now() - generated;
         const fresh = !refresh && cached?.coach_loop && generated >= lastManualMs && age >= 0 && age < COACH_POLL_INTERVAL_MS;
-        if (refresh) fwPanelReadsInvalidate("/api/live");
-        const d = fresh ? cached : (await fwPanelRead(refresh ? "/api/live?refresh=1" : "/api/live")).data;
+        if (refresh) fwPanelReadsInvalidate("/v1/live");
+        const d = fresh ? cached : (await fwPanelRead(refresh ? "/v1/live?refresh=1" : "/v1/live")).data;
         const measured = Date.parse(d?.generated_at);
         if (request !== generation || (!refresh && lastManualMs !== null && !(measured >= lastManualMs))) return;
         const cl = d?.coach_loop;
@@ -59062,7 +59105,7 @@ function subsCardPreview(item) {
     setTimeout(renderMs, 400);
   })();
 
-  // Individual Usage Mode efficiency levers (persisted locally + synced to /api/toggles)
+  // Individual Usage Mode efficiency levers (persisted locally + synced to /v1/toggles)
   (function initUsageEffLevers() {
     const list = document.getElementById("usageEffLeversList");
     const tag = document.getElementById("usageEffActiveTag");
@@ -59087,7 +59130,7 @@ function subsCardPreview(item) {
         saved[k] = next;
         try { localStorage.setItem(LS_KEY, JSON.stringify(saved)); } catch (_) {}
         refreshCount();
-        fetch("/api/toggles", {
+        fetch("/v1/toggles", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ usage_mode_levers: saved })
@@ -59370,8 +59413,8 @@ function subsCardPreview(item) {
     if (!puDlg.open) puDlg.showModal();
     try {
       const [tRes, togRes] = await Promise.all([
-        fetch("/api/threads?limit=40"),
-        fetch("/api/toggles").catch(() => null)
+        fetch("/v1/threads?limit=40"),
+        fetch("/v1/toggles").catch(() => null)
       ]);
       const data = await tRes.json();
       const togData = togRes && togRes.ok ? await togRes.json().catch(() => ({})) : {};
@@ -59442,7 +59485,7 @@ function subsCardPreview(item) {
         puBody.appendChild(clbCard);
       }
 
-      // 1b. Always Active on Something toggle (persisted to /api/toggles)
+      // 1b. Always Active on Something toggle (persisted to /v1/toggles)
       if (["claude", "codex", "gemini", "colab", "bonsai", "ollama"].includes(pid)) {
         const optCard = document.createElement("div");
         optCard.className = "fw-ti-node";
@@ -59467,7 +59510,7 @@ function subsCardPreview(item) {
           alwaysActive = next;
           sw.setAttribute("aria-checked", String(next));
           try {
-            const r = await fetch("/api/toggles", {
+            const r = await fetch("/v1/toggles", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ provider_pacing: { [pid]: { always_active: next } } })
@@ -59476,7 +59519,7 @@ function subsCardPreview(item) {
             if (r.ok && j.ok) {
               if (next) {
                 if (typeof showToast === "function") showToast((displayName || pid) + ": Always Active ON — Orchestrator auto-choosing project...");
-                fetch("/api/orchestrator/chat", {
+                fetch("/v1/prompt", {
                   method: "POST",
                   headers: { "Content-Type": "application/json" },
                   body: JSON.stringify({
@@ -59898,10 +59941,10 @@ function subsCardPreview(item) {
 <script id="fwImportExportScript">
 (function () {
   "use strict";
-  /* Settings → Import & Export. Imports create PAUSED FW schedules via /api/fw-schedules after a preview;
+  /* Settings → Import & Export. Imports create PAUSED FW schedules via /v1/schedules after a preview;
      exports download server-built bundles that mask secrets and never include Fleet Watch's own code. */
   const IE = {
-    api: { configs: "/api/export/configs-md", info: "/api/export/info", service: "/api/import/service", fw: "/api/fw-schedules", toggles: "/api/toggles" },
+    api: { configs: "/v1/export/configs-md", info: "/v1/export/info", service: "/v1/import/service", fw: "/v1/schedules", toggles: "/v1/toggles" },
     services: [["t3", "T3 Code"], ["claude", "Claude Code"], ["codex", "Codex"], ["gemini", "Gemini / AGY"]],
     configSections: [["scheduled_tasks", "Scheduled Tasks"], ["skills", "Skills"], ["coach_lessons", "Coach Lessons"], ["stores", "Stores"], ["hooks", "Hooks"], ["board_settings", "Board Settings"]],
     // Board Settings: this browser's dashboard layout, look and panel keys. Keep in step with BOARD_SETTINGS_KEYS in fw-daemon.
@@ -60010,7 +60053,7 @@ function subsCardPreview(item) {
 
   /* ---------- schedule normalizing + preview + apply (shared by all three imports) ---------- */
   function normalizeSchedule(raw) {
-    // Returns { body, reason }. Body is a valid POST /api/fw-schedules payload, always created paused.
+    // Returns { body, reason }. Body is a valid POST /v1/schedules payload, always created paused.
     if (!raw || typeof raw !== "object") return { body: null, reason: "not a schedule" };
     const name = String(raw.name || raw.title || "").trim().slice(0, IE.nameMax);
     const prompt = typeof raw.prompt === "string" ? raw.prompt.trim() : "";
@@ -60447,7 +60490,7 @@ function subsCardPreview(item) {
           const fname = "fleet-watch-info-" + new Date().toISOString().slice(0, 10) + ".json";
           const content = JSON.stringify(fallbackPayload, null, 2);
           download(fname, "application/json", content);
-          setMsg(d.msg, "Downloaded client snapshot " + fname + " (" + kb(content.length) + ") — server POST /api/export/info unavailable", "ok");
+          setMsg(d.msg, "Downloaded client snapshot " + fname + " (" + kb(content.length) + ") — server POST /v1/export/info unavailable", "ok");
           setStatus("Exported info snapshot: " + fname, "ok");
         } else {
           d.err.textContent = "Export failed: " + msg;
@@ -60591,7 +60634,7 @@ function subsCardPreview(item) {
   const CFG = Object.freeze({
     enabled: true,
     disableKey: "fw_tour6_disabled_v1",
-    api: { auth: "/api/providers/auth", toggles: "/api/toggles", live: "/api/live", hooksToggle: "/api/hooks/toggle" },
+    api: { auth: "/v1/providers/auth", toggles: "/v1/toggles", live: "/v1/live", hooksToggle: "/api/hooks/toggle" },
     pageOrder: ["role", "about", "setup", "settings", "check", "tutorial"],
     settingsRoles: ["engineer", "complex"],     // page 4 is shown only to these roles
     autoCheckRoles: ["default"],                // page 5: one tap runs the check and jumps to the tutorial
@@ -63051,7 +63094,7 @@ function subsCardPreview(item) {
             ["Nodes & Orbits", "Connected agents, providers, gates, and repos cluster by live activity. Brighter nodes have active runs or fresh heartbeats."],
             ["Drag / Pinch / Tap", "Drag to pan or reposition nodes; pinch or scroll to zoom; tap any node to inspect live metrics and highlight its direct neighbors."],
             ["Label Priority", "Active and hovered nodes keep crisp readable labels while distant idle labels dim automatically to prevent collisions."],
-            ["Real Telemetry", "Edges light up only from real /api/live activity — unknown values stay unknown, never coerced to 0."]
+            ["Real Telemetry", "Edges light up only from real /v1/live activity — unknown values stay unknown, never coerced to 0."]
           ]
         }
       ]
@@ -63112,7 +63155,7 @@ function subsCardPreview(item) {
           head: "PM Pipeline Swimlanes",
           led: "ok",
           items: [
-            ["5 Stages", "Tracks live work across Queue → In Progress → Review → CORE Gate → Merged / Shipped using real /api/live data."],
+            ["5 Stages", "Tracks live work across Queue → In Progress → Review → CORE Gate → Merged / Shipped using real /v1/live data."],
             ["Animated Flow Pulses", "Glowing directional particles along cubic Bezier connectors show active work moving downstream (paused when prefers-reduced-motion is enabled)."],
             ["Bottlenecks & Holds", "Stages with a Team Gate hold, failed check, or deep queue highlight in amber/coral with a warning badge."],
             ["Click-to-Inspect & Zoom", "Click any stage card to inspect its live PRs, worktrees, or gate jobs below; use − / + / Fit to zoom cleanly without label collisions."]
@@ -63896,7 +63939,7 @@ function subsCardPreview(item) {
     } else {
       try {
         const q = "?root=" + encodeURIComponent(root || "") + "&path=" + encodeURIComponent(relPath || "");
-        data = (await fwPanelRead("/api/workspace/tree" + q)).data;
+        data = (await fwPanelRead("/v1/workspace/tree" + q)).data;
       } catch (_) {
         data = { ok: false, error: "workspace_unavailable" };
       }
@@ -63986,7 +64029,7 @@ function subsCardPreview(item) {
     }
     try {
       const q = "?root=" + encodeURIComponent(root) + "&path=" + encodeURIComponent(relPath);
-      const r = await fetch("/api/workspace/file" + q, { credentials: "same-origin", cache: "no-store" });
+      const r = await fetch("/v1/workspace/file" + q, { credentials: "same-origin", cache: "no-store" });
       const d = await r.json();
       if (previewTarget !== target) return;
       if (!d.ok) {
@@ -64045,8 +64088,8 @@ function subsCardPreview(item) {
     try { liveSnap = (typeof liveData !== "undefined" && liveData) ? liveData : null; } catch (_) {}
     if (!isDemo) {
       const [gr, lr] = await Promise.allSettled([
-        fwPanelRead("/api/workspace/git?root=" + encodeURIComponent(root || "")),
-        liveSnap ? { data: liveSnap } : fwPanelRead("/api/live")
+        fwPanelRead("/v1/workspace/git?root=" + encodeURIComponent(root || "")),
+        liveSnap ? { data: liveSnap } : fwPanelRead("/v1/live")
       ]);
       if (request !== gitRequest) return;
       if (curRoot !== root) return loadGitPanel();
@@ -64501,7 +64544,7 @@ function subsCardPreview(item) {
           model: (!rawClarifyMod || /^auto$/i.test(rawClarifyMod)) ? "" : rawClarifyMod,
           effort: "low"
         };
-        const r = await fetch("/api/clarify", {
+        const r = await fetch("/v1/clarify", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body)
@@ -65417,7 +65460,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       return;
     }
     try {
-      const r = await fetch("/api/live", { cache: "no-store" });
+      const r = await fetch("/v1/live", { cache: "no-store" });
       if (r.ok) {
         const d = await r.json();
         renderInlineTraces(d.thinking_traces || []);
@@ -66797,7 +66840,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     if (!promptId) return;
     const found = Array.isArray(drained) ? drained.slice() : [];
     try {
-      const resp = await fetch("/api/prompt/steer?id=" + encodeURIComponent(promptId) + "&drain=1", {
+      const resp = await fetch("/v1/prompt/steer?id=" + encodeURIComponent(promptId) + "&drain=1", {
         credentials: "same-origin",
         cache: "no-store"
       });
@@ -66847,7 +66890,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     const head = t.items[0];
     try {
       if (head.sideId && key.startsWith("adhoc_")) {
-        const response = await fetch("/api/adhoc/" + encodeURIComponent(key), {
+        const response = await fetch("/v1/adhoc/" + encodeURIComponent(key), {
           credentials: "same-origin", cache: "no-store"
         });
         const data = response.ok && await response.json();
@@ -67126,7 +67169,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       const prompt = queue.isRunHere() && (window.__fwWorkingTurn?.promptId || window.__fwActivePromptId);
       if (!prompt && !window.__fwActiveChatThreadId) throw Error();
       const target = prompt ? { prompt_id: prompt } : { thread_id: key };
-      const response = await fetch("/api/prompt/steer", {
+      const response = await fetch("/v1/prompt/steer", {
         method: "POST", credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ...target, message: note.text })
@@ -67229,9 +67272,9 @@ html[data-mode="default"] .fw-inline-traces.is-active {
 (function () {
   const MOUNT_ID = "fwFleetMeshMount";
   const DETAILS_ID = "settingsTailscaleDetails";
-  const ENDPOINT_FLEET_PEERS = "/api/fleet/peers";
-  const ENDPOINT_TAILSCALE_STATUS = "/api/tailscale/status";
-  const ENDPOINT_TOGGLES = "/api/toggles";
+  const ENDPOINT_FLEET_PEERS = "/v1/fleet/peers";
+  const ENDPOINT_TAILSCALE_STATUS = "/v1/tailscale/status";
+  const ENDPOINT_TOGGLES = "/v1/toggles";
 
   const FETCH_TIMEOUT_MS = 5000;
   const POLL_INTERVAL_MS = 30000;
@@ -67664,7 +67707,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       const fbTag = document.createElement("span");
       fbTag.className = "tag mono";
       fbTag.textContent = "Fallback";
-      fbTag.title = "/api/fleet/peers returned 404; using /api/tailscale/status + /api/toggles";
+      fbTag.title = "/v1/fleet/peers returned 404; using /v1/tailscale/status + /v1/toggles";
       actions.appendChild(fbTag);
     }
 
@@ -69198,7 +69241,7 @@ function fwRecentWork(host, work) {
     if (["all", "t3"].includes(activeFilter) && listEl.offsetParent && !listEl.scrollTop && !searchInput.value) t3Load();
     const chat = typeof currentT3 === "function" ? currentT3() : null;
     if (chat) { refreshNativeT3(chat); t3Monitor(); }
-    else if (t3Status.offsetParent || t3Console.checked || t3Running.checked) t3Monitor();
+    else if (!document.hidden && t3Status.offsetParent) t3Monitor();
   }, T3_REFRESH_MS);
   t3Load();
 
@@ -69827,7 +69870,7 @@ function fwRecentWork(host, work) {
     };
     let slowLocalId = "";
     if (pendingRow && isSlowLink) {
-      // On slow/cellular links, pre-generate the thread id so POST /api/prompt fires immediately
+      // On slow/cellular links, pre-generate the thread id so POST /v1/prompt fires immediately
       // and background POST /v1/threads persists under the exact same id (no orphan duplicate).
       slowLocalId = "thr_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6);
       requestThreadCreate(slowLocalId)
@@ -69908,7 +69951,7 @@ function fwRecentWork(host, work) {
   }
   window.__fwEnsureConversationThread = ensureConversationThread;
 
-  // Ad-Hoc records come from /api/adhoc, never /api/threads, so every list refresh re-merges them:
+  // Ad-Hoc records come from /v1/adhoc, never /v1/threads, so every list refresh re-merges them:
   // they keep their sidebar row and live status, and dismissed ones drop out.
   const pendingAdhocIds = new Set();
   const adhocIso = (a) => {
@@ -70660,7 +70703,7 @@ function fwRecentWork(host, work) {
     if (String(tid).startsWith("adhoc_")) {
       let aThr = null, aErr = "";
       try {
-        const aResp = await fetch("/api/adhoc/" + encodeURIComponent(tid), { credentials: "same-origin", cache: "no-store" });
+        const aResp = await fetch("/v1/adhoc/" + encodeURIComponent(tid), { credentials: "same-origin", cache: "no-store" });
         const aData = await aResp.json().catch(() => null);
         aThr = aResp.ok && aData && aData.ok !== false ? aData.thread : null;
         if (!aThr) aErr = adhocErrText(aData, aResp.status);
@@ -71178,7 +71221,7 @@ function fwRecentWork(host, work) {
         }
       }
     } catch (_) {
-      if (key !== "delegates" && threadPolls.get(key) === poll) {
+      if (threadPolls.get(key) === poll) {
         threadErrors.add(key);
         if (!searchInput?.value.trim()) renderThreadList(allThreads, false);
       }
@@ -71293,7 +71336,7 @@ function fwRecentWork(host, work) {
 
   const CHATS_THREADS_POLL_MS = 15000;
 
-  // Left-sidebar "Workers / Subagents" tab (wired to real /api/adhoc + /v1/delegates + /api/live agent data)
+  // Left-sidebar "Workers / Subagents" tab (wired to real /v1/adhoc + /v1/delegates + /v1/live agent data)
   const sbMainTabs = document.getElementById("fwSidebarMainTabs");
   const sbSearchWrap = document.getElementById("fwChatsSearchWrap");
   const sbWorkersPane = document.getElementById("fwSidebarWorkersPane");
@@ -71339,7 +71382,7 @@ function fwRecentWork(host, work) {
     const out = [];
     const seen = new Set();
 
-    // 1. Ephemeral Ad-Hoc background threads (/api/adhoc)
+    // 1. Ephemeral Ad-Hoc background threads (/v1/adhoc)
     (Array.isArray(window.__fwAllAdhocThreads) ? window.__fwAllAdhocThreads : []).forEach((t) => {
       if (!t || typeof t !== "object") return;
       const aid = String(t.id || "");
@@ -71394,7 +71437,7 @@ function fwRecentWork(host, work) {
       });
     });
 
-    // 3. Live /api/live runners: CORE gate queue, remote tasks, and active agents
+    // 3. Live /v1/live runners: CORE gate queue, remote tasks, and active agents
     const ld = window.liveData;
     if (ld && typeof ld === "object") {
       const gq = ld.gate_queue || {};
@@ -71488,7 +71531,7 @@ function fwRecentWork(host, work) {
             status: "running",
             provider: provKey,
             model: "",
-            snippet: "Live active runner telemetry from /api/live",
+            snippet: "Live active runner telemetry from /v1/live",
             promptText: "",
             detailText: "Provider: " + provKey + "\nActive runs: " + n + (aa.t3.running_runs != null ? ("\nTotal T3 running runs: " + aa.t3.running_runs) : ""),
             updatedAt: String(ld.generated_at || "")
@@ -71560,7 +71603,7 @@ function fwRecentWork(host, work) {
       dismissBtn.addEventListener("click", async () => {
         window.__fwAdhocFetchEpoch = (Number(window.__fwAdhocFetchEpoch) || 0) + 1;
         try {
-          const resp = await fetch("/api/adhoc/" + encodeURIComponent(item.id), { method: "DELETE", credentials: "same-origin" });
+          const resp = await fetch("/v1/adhoc/" + encodeURIComponent(item.id), { method: "DELETE", credentials: "same-origin" });
           if (!resp.ok) throw new Error(adhocErrText(await resp.json().catch(() => null), resp.status));
           fwPanelReadsInvalidate();
           selectedWorkerKey = null;
@@ -71638,7 +71681,7 @@ function fwRecentWork(host, work) {
   async function fetchAdhocWorkers() {
     const epoch = (window.__fwAdhocFetchEpoch = (Number(window.__fwAdhocFetchEpoch) || 0) + 1);
     try {
-      const resp = await fetch("/api/adhoc", { credentials: "same-origin", cache: "no-store" });
+      const resp = await fetch("/v1/adhoc", { credentials: "same-origin", cache: "no-store" });
       const data = await resp.json().catch(() => null);
       if (window.__fwAdhocFetchEpoch !== epoch) return;
       if (!resp.ok || !data || !Array.isArray(data.threads)) throw new Error(adhocErrText(data, resp.status));
@@ -74915,7 +74958,7 @@ details.new-advanced-menu > summary:hover {
       addAgent(k, d.title || d.role || d.name || k, d.role || d.provider || "", isLiveRunningState(st));
     });
 
-    // 3. /api/adhoc (window.__fwAllAdhocThreads)
+    // 3. /v1/adhoc (window.__fwAllAdhocThreads)
     const adhocs = Array.isArray(window.__fwAllAdhocThreads) ? window.__fwAllAdhocThreads : [];
     adhocs.forEach((a, idx) => {
       if (!a || typeof a !== "object") return;
@@ -74924,7 +74967,7 @@ details.new-advanced-menu > summary:hover {
       addAgent(k, a.title || a.prompt_preview || k, a.provider || "Ad-Hoc", isLiveRunningState(st));
     });
 
-    // 4. /api/live active_agents + remote_tasks
+    // 4. /v1/live active_agents + remote_tasks
     let numericLiveActive = 0;
     if (ld && typeof ld === "object") {
       const aa = ld.active_agents || {};
@@ -75099,7 +75142,7 @@ details.new-advanced-menu > summary:hover {
       routeTone = "done";
     }
 
-    // 3. Agents (unified live telemetry across /v1/delegates, /api/adhoc, __fwOrchSubagents, /api/live active_agents)
+    // 3. Agents (unified live telemetry across /v1/delegates, /v1/adhoc, __fwOrchSubagents, /v1/live active_agents)
     let agentsTone = "idle";
     let agentsVal = "0 active";
     let agentsSub = wtCount != null ? (wtCount + " worktree" + (wtCount === 1 ? "" : "s")) : "Standby";
@@ -75130,7 +75173,7 @@ details.new-advanced-menu > summary:hover {
     } else if (lastDone && lastDone.state === "failed") {
       coreTone = "warn";
       coreVal = "PR #" + lastDone.pr + " fail";
-      coreSub = (lastDone.failed || 0) + " failed";
+      coreSub = Number(lastDone.failed) > 0 ? (lastDone.failed + " failed") : (lastDone.reason || "Check gate log");
     } else if (gqPassed != null) {
       coreTone = "done";
       coreVal = gqPassed + " passed";
@@ -75421,7 +75464,7 @@ function openServerOrigin(raw) {
   const jiFootTime = document.getElementById("fwJiFootTime");
 
   const SUBSYSTEMS = [
-    { key: "hooks", label: "Hooks", source: "liveData.hooks (/api/live) + hooks_toggles" },
+    { key: "hooks", label: "Hooks", source: "liveData.hooks (/v1/live) + hooks_toggles" },
     { key: "services", label: "Services", source: "liveData.services" },
     { key: "skills", label: "Skills", source: "liveData.skills" },
     { key: "schedules", label: "Schedules", source: "GET /v1/schedules" },
@@ -75508,15 +75551,15 @@ function openServerOrigin(raw) {
     if (subKey === "hooks") {
       const needLiveFetch = !(ld && ld.hooks);
       const [liveRes, togglesRes] = await Promise.all([
-        needLiveFetch ? safeFetchJson("/api/live") : Promise.resolve({ ok: true, status: 200, data: ld }),
-        safeFetchJson("/api/toggles")
+        needLiveFetch ? safeFetchJson("/v1/live") : Promise.resolve({ ok: true, status: 200, data: ld }),
+        safeFetchJson("/v1/toggles")
       ]);
       const liveSnap = (liveRes && liveRes.ok && liveRes.data) ? liveRes.data : ld;
       const hooksData = (liveSnap && liveSnap.hooks) || null;
       const customHooks = customBucket("hooks");
       notes.push("liveData.hooks: " + (hooksData ? "present" : "unavailable"));
-      if (needLiveFetch) notes.push("/api/live: " + (liveRes.ok ? "200" : String(liveRes.status || "err")));
-      notes.push("/api/toggles: " + (togglesRes.ok ? "200" : String(togglesRes.status || "err")));
+      if (needLiveFetch) notes.push("/v1/live: " + (liveRes.ok ? "200" : String(liveRes.status || "err")));
+      notes.push("/v1/toggles: " + (togglesRes.ok ? "200" : String(togglesRes.status || "err")));
       if (customHooks.length) notes.push("custom_hooks: " + customHooks.length);
       return {
         payload: {
@@ -75566,20 +75609,16 @@ function openServerOrigin(raw) {
     }
 
     if (subKey === "schedules") {
-      const [v1Res, fwRes] = await Promise.all([
-        safeFetchJson("/v1/schedules"),
-        safeFetchJson("/api/fw-schedules")
-      ]);
+      const v1Res = await safeFetchJson("/v1/schedules");
       const customSchedules = customBucket("schedules");
       notes.push("/v1/schedules: " + (v1Res.ok ? "200" : String(v1Res.status || "err")));
-      notes.push("/api/fw-schedules: " + (fwRes.ok ? "200" : String(fwRes.status || "err")));
       if (customSchedules.length) notes.push("custom_schedules: " + customSchedules.length);
       return {
         payload: {
           subsystem: "schedules",
           generated_at: (ld && ld.generated_at) || null,
           v1_schedules: v1Res.ok ? v1Res.data : { status: v1Res.status, error: v1Res.error || null },
-          fw_schedules: fwRes.ok ? fwRes.data : ((ld && ld.fw_schedules) || null),
+          fw_schedules: v1Res.ok ? v1Res.data : ((ld && ld.fw_schedules) || null),
           scheduled_tasks: (ld && ld.scheduled_tasks) || null,
           custom_schedules: customSchedules
         },
@@ -75589,10 +75628,8 @@ function openServerOrigin(raw) {
 
     if (subKey === "rag") {
       const v1Rag = await safeFetchJson("/v1/rag/contents");
-      const apiRag = v1Rag.ok ? null : await safeFetchJson("/api/rag/contents");
       const customRag = customBucket("rag");
       notes.push("/v1/rag/contents: " + (v1Rag.ok ? "200" : String(v1Rag.status || "err")));
-      if (apiRag) notes.push("/api/rag/contents: " + (apiRag.ok ? "200" : String(apiRag.status || "err")));
       if (customRag.length) notes.push("custom_rag_sources: " + customRag.length);
       return {
         payload: {
@@ -75601,7 +75638,6 @@ function openServerOrigin(raw) {
           live_rag: (ld && ld.rag) || window.__fwLastLiveRag || null,
           local_stores: (ld && ld.local_stores) || null,
           v1_rag_contents: v1Rag.ok ? v1Rag.data : { status: v1Rag.status, error: v1Rag.error || null },
-          api_rag_contents: apiRag ? (apiRag.ok ? apiRag.data : { status: apiRag.status, error: apiRag.error || null }) : undefined,
           custom_rag_sources: customRag
         },
         notes
@@ -75609,11 +75645,11 @@ function openServerOrigin(raw) {
     }
 
     if (subKey === "safety") {
-      const togglesRes = await safeFetchJson("/api/toggles");
+      const togglesRes = await safeFetchJson("/v1/toggles");
       const tog = (togglesRes.ok && togglesRes.data) || (ld && ld.toggles) || {};
       const customSafety = customBucket("safety");
       notes.push("liveData.safety: " + (ld && ld.safety ? "present" : "derived"));
-      notes.push("/api/toggles: " + (togglesRes.ok ? "200" : String(togglesRes.status || "err")));
+      notes.push("/v1/toggles: " + (togglesRes.ok ? "200" : String(togglesRes.status || "err")));
       if (customSafety.length) notes.push("custom_safety_rules: " + customSafety.length);
       return {
         payload: {
@@ -75637,11 +75673,11 @@ function openServerOrigin(raw) {
     }
 
     if (subKey === "token_mode") {
-      const togglesRes = await safeFetchJson("/api/toggles");
+      const togglesRes = await safeFetchJson("/v1/toggles");
       const tog = (togglesRes.ok && togglesRes.data) || (ld && ld.toggles) || {};
       const customPace = customBucket("pace");
       notes.push("liveData.providers: " + (ld && ld.providers ? "present" : "unavailable"));
-      notes.push("/api/toggles: " + (togglesRes.ok ? "200" : String(togglesRes.status || "err")));
+      notes.push("/v1/toggles: " + (togglesRes.ok ? "200" : String(togglesRes.status || "err")));
       if (customPace.length) notes.push("custom_pace_profiles: " + customPace.length);
       return {
         payload: {
@@ -75663,7 +75699,7 @@ function openServerOrigin(raw) {
     }
 
     // "pace"
-    const togglesRes = await safeFetchJson("/api/toggles");
+    const togglesRes = await safeFetchJson("/v1/toggles");
     const tog = (togglesRes.ok && togglesRes.data) || (ld && ld.toggles) || {};
     const p = (ld && ld.providers) || {};
     const customPace = customBucket("pace");
@@ -78581,6 +78617,7 @@ function openServerOrigin(raw) {
         cadence,
         provider,
         enabled,
+        opted_in: Boolean(live && live.opted_in),
         runs: live && typeof live.effective_active === "boolean" ? live.effective_active : null,
         whyOff: (live && live.inactive_reason) || "",
         isCustom,
@@ -78606,7 +78643,7 @@ function openServerOrigin(raw) {
     activeEditingLoop = isNew ? null : Object.assign({}, item);
 
     if (loopEditTitle) loopEditTitle.textContent = isNew ? "New Autonomous Loop" : ("Edit Loop · " + item.name);
-    if (loopEditLed) loopEditLed.className = "led " + (isNew ? "accent" : (item.enabled === true ? "ok" : "accent"));
+    if (loopEditLed) loopEditLed.className = "led " + (isNew ? "accent" : (item.opted_in === true ? "ok" : "accent"));
     if (loopEditModeTag) {
       loopEditModeTag.textContent = isNew
         ? "Custom Loop"
@@ -78625,7 +78662,7 @@ function openServerOrigin(raw) {
     if (loopEditPrompt) loopEditPrompt.value = isNew ? "" : String(item.prompt || item.desc || "");
     updateLoopPromptMeta();
 
-    const initialActive = isNew ? true : (item.enabled === true);
+    const initialActive = isNew ? true : (item.opted_in === true);
     updateLoopEditStatusUi(initialActive);
 
     if (loopEditRunNowBtn) {
@@ -79504,7 +79541,7 @@ function openServerOrigin(raw) {
           return;
         }
 
-        const lr = await apiJson("/api/live?refresh=1&t=" + Date.now());
+        const lr = await apiJson("/v1/live?refresh=1&t=" + Date.now());
         if (connStatus) {
           connStatus.textContent = lr.ok
             ? ("Web UI v4.0.0 current · Wave C /v1/updater/check not active yet · Live telemetry synced (" + new Date().toLocaleTimeString() + ")")
@@ -79944,7 +79981,7 @@ function openServerOrigin(raw) {
       label: "Custom Hook",
       plural: "Custom Hooks",
       jsonSubsystem: "hooks",
-      supportsDaemonApi: false,
+      supportsDaemonApi: true,
       fields: [
         { key: "name", label: "Hook Name", type: "text", required: true, placeholder: "e.g. Pre-Commit Guard" },
         { key: "trigger", label: "Trigger Event", type: "select", required: true, half: true, defaultVal: "PreToolUse", options: ["PreToolUse", "PostToolUse", "SessionStart", "Stop", "Custom"] },
@@ -80313,6 +80350,73 @@ function openServerOrigin(raw) {
     }
   }
 
+  const hookEditForm = document.getElementById("fwHookEditForm");
+  const hookModeButtons = document.getElementById("fwHookModeButtons");
+  const hookEditFeedback = document.getElementById("fwHookEditFeedback");
+
+  function renderHookEditors() {
+    if (!hookModeButtons) return;
+    const modes = [
+      "auto_refill", "dispatch_gate_hook", "guard_commands", "guard_paths",
+      "guard_protected_branches", "handoff_snapshot", "lesson_prompt_inject",
+      "prompt_cache_guard", "rag_inject", "surgical_read_guard",
+      "usage_hook", "usage_statusline"
+    ];
+    hookModeButtons.innerHTML = "";
+    modes.forEach((item) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "mini-btn mono";
+      btn.textContent = item;
+      btn.addEventListener("click", () => openHookEditor(item));
+      hookModeButtons.appendChild(btn);
+    });
+  }
+
+  function openHookEditor(item) {
+    if (!hookEditForm) return;
+    if (hookEditForm.elements.hook) hookEditForm.elements.hook.value = String(item || "");
+    if (hookEditForm.elements.config && !String(hookEditForm.elements.config.value || "").trim()) {
+      hookEditForm.elements.config.value = JSON.stringify({ enabled: true }, null, 2);
+    }
+    if (hookEditFeedback) hookEditFeedback.textContent = "Editing " + String(item || "");
+  }
+
+  async function saveHookFromEditor() {
+    if (!hookEditForm) return;
+    const hook = String(hookEditForm.elements.hook?.value || "").trim();
+    if (!hook) {
+      if (hookEditFeedback) hookEditFeedback.textContent = "Select a hook mode first.";
+      return;
+    }
+    let config = {};
+    const rawCfg = String(hookEditForm.elements.config?.value || "{}").trim();
+    try {
+      config = rawCfg ? JSON.parse(rawCfg) : {};
+    } catch (_) {
+      if (hookEditFeedback) hookEditFeedback.textContent = "Invalid JSON config.";
+      return;
+    }
+    const res = await apiJson("/v1/hooks/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ hook, config })
+    });
+    if (hookEditFeedback) {
+      hookEditFeedback.textContent = res.ok
+        ? ("Saved " + hook + " config to daemon.")
+        : ("Save failed (HTTP " + res.status + ")");
+    }
+  }
+
+  if (hookEditForm) {
+    hookEditForm.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      saveHookFromEditor();
+    });
+  }
+  renderHookEditors();
+
   async function saveActiveModalEntry() {
     const schema = DOMAIN_SCHEMAS[activeDomain];
     if (!schema) return;
@@ -80391,7 +80495,35 @@ function openServerOrigin(raw) {
     let statusMsg = "Saved locally";
     let statusTone = "is-ok";
 
-    if (schema.supportsDaemonApi && activeDomain === "schedules") {
+    if (schema.supportsDaemonApi && activeDomain === "hooks") {
+      if (dlgSaveBtn) dlgSaveBtn.disabled = true;
+      setFeedback("Saving custom hook to daemon…", "");
+      try {
+        const res = await apiJson("/v1/hooks/custom", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(Object.assign({}, values, { enabled }))
+        });
+        if (res.ok) {
+          const returnedId = (res.data && (res.data.id || (res.data.hook && res.data.hook.id))) || (existing && existing.daemon_id) || "";
+          if (returnedId) nextEntry.daemon_id = String(returnedId);
+          nextEntry.sync_target = "daemon";
+          statusMsg = "Saved to daemon";
+          statusTone = "is-ok";
+        } else if (res.status >= 400 && res.status < 500) {
+          const error = res.data?.error;
+          const detail = error?.message || res.data?.message || error?.code || (typeof error === "string" && error) || (typeof res.data === "string" && res.data);
+          setFeedback("Custom hook rejected (HTTP " + res.status + ")" + (detail ? " — " + detail : ""), "is-err");
+          return;
+        } else {
+          nextEntry.sync_target = "local";
+          statusMsg = "Saved locally (daemon offline or unavailable)";
+          statusTone = "is-warn";
+        }
+      } finally {
+        if (dlgSaveBtn) dlgSaveBtn.disabled = false;
+      }
+    } else if (schema.supportsDaemonApi && activeDomain === "schedules") {
       if (dlgSaveBtn) dlgSaveBtn.disabled = true;
       setFeedback("Saving schedule to daemon…", "");
       try {
@@ -81512,7 +81644,7 @@ dialog[open] {
       if (!rawName) return;
       const slug = rawName.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "custom-provider";
       const runEval = !!cb.checked;
-      apiJson("/api/providers/eval", {
+      apiJson("/v1/providers/eval", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ provider: slug, model: rawName, skip_eval: !runEval })
@@ -81537,15 +81669,35 @@ dialog[open] {
       id: "fwAutoPolicyPanel",
       style: "margin-top:12px;"
     });
+    async function testAutoClassify() {
+      const sample = window.prompt("Test Auto-Mode classifier with a prompt:", "Fix a Rust clippy warning in fw-daemon");
+      if (!sample || !sample.trim()) return;
+      try {
+        const res = await fetch("/v1/auto/classify", {
+          method: "POST", credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ prompt: sample.trim() })
+        });
+        const data = await res.json().catch(() => null);
+        if (typeof showToast === "function") {
+          showToast(res.ok ? ("Classified: " + (data?.category || data?.provider || "ok")) : ("Classify failed (HTTP " + res.status + ")"));
+        }
+      } catch (_) {
+        if (typeof showToast === "function") showToast("Classify failed (daemon offline)");
+      }
+    }
     const headerRow = el("div", { class: "setting-row", style: "padding-bottom:4px;" }, [
       el("div", { class: "setting-group-label", style: "margin:0;" }, ["Auto Mode Policy & Routing Matrix"]),
-      el("button", { class: "mini-btn is-accent", id: "fwAutoPolicyReloadBtn", type: "button", onclick: loadAndRenderPolicy }, ["Refresh"])
+      el("div", { style: "display:flex;gap:6px;" }, [
+        el("button", { class: "mini-btn", id: "fwAutoClassifyBtn", type: "button", onclick: testAutoClassify }, ["Test Classify"]),
+        el("button", { class: "mini-btn is-accent", id: "fwAutoPolicyReloadBtn", type: "button", onclick: loadAndRenderPolicy }, ["Refresh"])
+      ])
     ]);
     const desc = el("div", { class: "setting-desc" }, [
       "Engineer & Complex controls: configure Auto-Delegate, Peer Roles, Resource Guards (zero hardcoded limits), and Task-Category provider routing."
     ]);
     const body = el("div", { id: "fwAutoPolicyBody", style: "display:flex;flex-direction:column;gap:10px;margin-top:8px;" }, [
-      el("div", { class: "setting-desc" }, ["Loading live policy from /api/auto/policy..."])
+      el("div", { class: "setting-desc" }, ["Loading live policy from /v1/auto/policy..."])
     ]);
     panel.append(headerRow, desc, body);
     if (typeof providerHelp === "function") headerRow.firstElementChild.append(providerHelp("Auto routing", "policy"));
@@ -81557,7 +81709,7 @@ dialog[open] {
     const body = document.getElementById("fwAutoPolicyBody");
     if (!body) return;
     try {
-      const data = await apiJson("/api/auto/policy");
+      const data = await apiJson("/v1/auto/policy");
       cachedPolicy = data.policy || data;
       renderPolicyForm(body, cachedPolicy);
     } catch (err) {
@@ -81735,7 +81887,7 @@ dialog[open] {
           auto_route_to_backlog: !!backlogCb.checked
         };
         try {
-          const saved = await apiJson("/api/auto/policy", {
+          const saved = await apiJson("/v1/auto/policy", {
             method: "PUT",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(payload)
@@ -81784,7 +81936,7 @@ dialog[open] {
           if (!text) { toast("Type a prompt first to save to Backlog"); return; }
           const proj = (window.__fwPromptRouting && window.__fwPromptRouting.existingProject) || "fleet-watch";
           try {
-            await apiJson("/api/backlog", {
+            await apiJson("/v1/backlog", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ project_id: proj, prompt: text, source: "composer_backlog" })
@@ -81801,7 +81953,7 @@ dialog[open] {
 
     async function refreshAdhocChips() {
       try {
-        const data = await apiJson("/api/adhoc");
+        const data = await apiJson("/v1/adhoc");
         const threads = (window.__fwMessageBubblePoll?.(data.threads || [], true), (data.threads || []).slice(0, ADHOC_MAX_CHIPS));
         bar.textContent = "";
         threads.forEach((t) => {
@@ -81836,7 +81988,7 @@ dialog[open] {
               onclick: async (e) => {
                 e.stopPropagation();
                 try {
-                  await apiJson("/api/adhoc/" + encodeURIComponent(t.id), { method: "DELETE" });
+                  await apiJson("/v1/adhoc/" + encodeURIComponent(t.id), { method: "DELETE" });
                   refreshAdhocChips();
                 } catch (_) {}
               }
@@ -82982,7 +83134,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
      - updateTrace(traceSnapshot)
      - setZoom(level)
      - destroy()
-   100% real data only (PromptTraceStore, AdHocStore /api/adhoc, subagents).
+   100% real data only (PromptTraceStore, AdHocStore /v1/adhoc, subagents).
    Lightweight Canvas 2D with 3D perspective projection, zero WebGL, zero
    emojis, live CSS theme variables, pauses when document.hidden, and honors
    prefers-reduced-motion: reduce.
@@ -85210,7 +85362,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
     async _pollAdhocEndpoint() {
       if (typeof globalScope.fetch !== "function") return;
       try {
-        const res = await globalScope.fetch("/api/adhoc");
+        const res = await globalScope.fetch("/v1/adhoc");
         if (!res || !res.ok) return;
         const data = await res.json();
         if (data && Array.isArray(data.threads)) {
@@ -85226,7 +85378,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
       this._closeTraceSse();
       if (!promptId || typeof globalScope.EventSource !== "function") return;
       try {
-        const url = "/api/prompt/trace?id=" + encodeURIComponent(promptId) + "&stream=1";
+        const url = "/v1/prompt/trace?id=" + encodeURIComponent(promptId) + "&stream=1";
         const es = new globalScope.EventSource(url);
         this.sseSource = es;
         this.ssePromptId = promptId;
@@ -86940,8 +87092,8 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
         pillText: "Offline queued",
         pillCls: "is-amber",
         detail: snap.prompt
-          ? ("Queued prompt will send automatically when Tailscale /api/live reconnects:\n" + snap.prompt)
-          : "Queued prompt will send automatically when Tailscale /api/live reconnects.",
+          ? ("Queued prompt will send automatically when Tailscale /v1/live reconnects:\n" + snap.prompt)
+          : "Queued prompt will send automatically when Tailscale /v1/live reconnects.",
         openKeys: openKeys
       });
       frag.appendChild(det);
@@ -87071,7 +87223,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
       }
     }
 
-    /* Include real prompt_trace.steps from /api/live if no SSE tool rows arrived yet */
+    /* Include real prompt_trace.steps from /v1/live if no SSE tool rows arrived yet */
     const ptSteps = snap && snap.liveData && snap.liveData.prompt_trace && Array.isArray(snap.liveData.prompt_trace.steps)
       ? snap.liveData.prompt_trace.steps
       : [];
@@ -87094,7 +87246,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
       });
     }
 
-    /* 3. Inline Delegate Milestone rows & active subagent cards (strictly real __fwOrchSubagents + /api/adhoc) */
+    /* 3. Inline Delegate Milestone rows & active subagent cards (strictly real __fwOrchSubagents + /v1/adhoc) */
     const delegates = [];
     const seenDelIds = new Set();
     const pushDel = (rec, src) => {
@@ -87500,7 +87652,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
     });
   }
 
-  /* ── Offline Pending-Send Queue & Auto-Flush on /api/live Reconnect ──── */
+  /* ── Offline Pending-Send Queue & Auto-Flush on /v1/live Reconnect ──── */
 
   const offlineQueue = [];
   let flushingOffline = false;
@@ -87751,7 +87903,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
     pillObs.observe(reconnectPill, { attributes: true, attributeFilter: ["hidden"] });
   }
 
-  /* Periodic lightweight /api/adhoc sync while active turn is open + offline queue auto-probe */
+  /* Periodic lightweight /v1/adhoc sync while active turn is open + offline queue auto-probe */
   const OFFLINE_QUEUE_PROBE_MS = 3000;
   fwVisibleInterval(() => {
     if (document.hidden) return;
@@ -87766,7 +87918,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
         .catch(() => {});
     }
     if (activeStageCtl && typeof window.fetch === "function") {
-      window.fetch("/api/adhoc", { cache: "no-store" })
+      window.fetch("/v1/adhoc", { cache: "no-store" })
         .then((r) => (r && r.ok ? r.json() : null))
         .then((d) => {
           if (d && Array.isArray(d.threads)) PromptTraceStore.syncAdhoc(d.threads);
@@ -88472,7 +88624,7 @@ dialog[open] > .orbis-flow__drawer {
   [0, 300, 1200, 3000].forEach(function (ms) { setTimeout(mountAll, ms); });
   document.addEventListener("click", function () { setTimeout(function () { mountAll(); syncAll(); }, 60); }, true);
 
-  /* ---------- (3) Mic: Android native voice bridge + live dictation + MediaRecorder -> /api/transcribe ---------- */
+  /* ---------- (3) Mic: Android native voice bridge + live dictation + MediaRecorder -> /v1/transcribe ---------- */
   var SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition || null;
   var canRecord = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder);
   var NATIVE_VOICE_TIMEOUT_MS = 60000;
@@ -88584,7 +88736,7 @@ dialog[open] > .orbis-flow__drawer {
     setVisual("transcribing");
     try {
       var dataUrl = await blobToDataUrl(blob);
-      var resp = await fetch("/api/transcribe", {
+      var resp = await fetch("/v1/transcribe", {
         method: "POST", credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ data_url: dataUrl })
@@ -89013,7 +89165,7 @@ html.fw-pip-mode body { font-size: 13px; }
     mode.disabled = true;
     status.textContent = next ? "Saving..." : "Loading...";
     try {
-      const response = await fetch("/api/toggles", {
+      const response = await fetch("/v1/toggles", {
         cache: "no-store",
         ...(next ? { method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ pq_tls: next }) } : {})

@@ -43,7 +43,7 @@ async function mount() {
       const result = await response.clone().json();
       if (!response.ok) throw Error(url + " " + JSON.stringify(result));
       if (result.project) rows.set(result.project.id, result.project);
-      if (url === "/api/prompt") {
+      if (url === "/v1/prompt") {
         turns.push(data);
         const thread = await transport("/v1/threads/" + data.thread_id, { method: "GET" });
         const transcript = await thread.json();
@@ -52,7 +52,7 @@ async function mount() {
       return response;
     }
     const ok = (value: unknown) => ({ ok: true, json: async () => JSON.parse(JSON.stringify(value)) });
-    if (url === "/api/prompt") {
+    if (url === "/v1/prompt") {
       turns.push(data);
       return ok({ ok: true, reply: "Ready", model: data.model, thread_id: data.thread_id });
     }

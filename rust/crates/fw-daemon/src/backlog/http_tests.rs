@@ -37,7 +37,7 @@ fn backlog_http_lifecycle() {
     assert_eq!(
         call(
             "POST",
-            "/api/backlog",
+            "/v1/backlog",
             r#"{"project_id":"other","prompt":"idea"}"#
         )
         .status,

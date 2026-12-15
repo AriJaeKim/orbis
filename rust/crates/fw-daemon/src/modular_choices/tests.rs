@@ -578,7 +578,7 @@ fn http_rag_engine_routes_enforce_auth_validation_and_persistence() {
         "invalid_external_url"
     );
 
-    // Valid POST external_http persists and is returned via GET and legacy /api alias.
+    // Valid POST external_http persists and is returned via GET.
     let ok_payload = br#"{"engine":"external_http","external_url":"http://127.0.0.1:8088/v1/rag"}"#;
     let ok_resp = route_with_modular_choices(
         &req_bytes(
@@ -598,15 +598,15 @@ fn http_rag_engine_routes_enforce_auth_validation_and_persistence() {
     assert_eq!(ok_body["engine"], "external_http");
     assert_eq!(ok_body["external_url"], "http://127.0.0.1:8088/v1/rag");
 
-    let legacy_get = route_with_modular_choices(
-        &req_bytes("GET", LEGACY_RAG_ENGINE_PATH, &auth_hdr(), b""),
+    let persisted_get = route_with_modular_choices(
+        &req_bytes("GET", RAG_ENGINE_PATH, &auth_hdr(), b""),
         &snap,
         Some(&store),
         Some(&tok),
         at_now(),
     );
-    assert_eq!(legacy_get.status, 200);
-    assert_eq!(parsed_body(&legacy_get)["engine"], "external_http");
+    assert_eq!(persisted_get.status, 200);
+    assert_eq!(parsed_body(&persisted_get)["engine"], "external_http");
 
     // Oversized POST body rejected at preflight (413).
     let huge = vec![b'x'; MAX_RAG_ENGINE_BODY_BYTES + 1];

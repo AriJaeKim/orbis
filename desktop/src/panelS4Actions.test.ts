@@ -5,7 +5,7 @@ import type { ByokProviderConfig } from "./components/commercial-ops/types";
 import { ChatSubmissionRejectedError, type ChatSendRequest, type ChatStreamEvent } from "./components/live-chat/types";
 import type { HarnessPromptResponse } from "./daemonApi";
 import {
-  applyAgentBrainDraft, candidateSetHash, DIAGNOSTICS_ARTIFACTS, exportDiagnosticsBundle, pruneIdleWorktrees,
+  applyAgentBrainDraft, candidateSetHash, DIAGNOSTICS_ARTIFACTS, exportDiagnosticsBundle,
   runHealthProbe, scanIdleWorktrees, sendLiveChatTurn, sha256Hex, testByokConnection,
 } from "./panelS4Actions";
 import { S4_ROUTES, type Json } from "./panelS4Feeds";
@@ -222,7 +222,6 @@ describe("idle worktree sweeper", () => {
     last_run_ms: 0, removed_count: 0, skipped_active: 1, skipped_dirty: 1, skipped_unpushed: 0, skipped_unknown: 0,
     dry_run: true, candidates, ...extra,
   });
-  const approved = { previewId: "p", previewHash: candidateSetHash(["a", "b"]), safeItemIds: ["b", "a"] };
 
   it("previews the daemon's dry run and refuses worktrees the panel never showed", async () => {
     const { read, calls } = fakeDaemon({ [S4_ROUTES.worktreesPrune]: [dryRun(["b", "a"])] });
@@ -232,12 +231,11 @@ describe("idle worktree sweeper", () => {
     await expect(scanIdleWorktrees([{ id: "a" }], read, () => 0)).rejects.toThrow(/New idle worktrees/);
   });
 
-  it("accepts an empty host scan and never sends a destructive request", async () => {
+  it("accepts an empty host scan without a destructive request", async () => {
     const { read, calls } = fakeDaemon({ [S4_ROUTES.worktreesPrune]: [dryRun([])] });
     const preview = await scanIdleWorktrees([], read);
     expect(isValidHostSweeperPreview(preview, [])).toBe(true);
     expect(preview.safeToPruneItems).toEqual([]);
-    await expect(pruneIdleWorktrees(approved, read)).rejects.toThrow(/disabled/);
     expect(calls).toEqual([["POST", S4_ROUTES.worktreesPrune, { dry_run: true }]]);
   });
 });

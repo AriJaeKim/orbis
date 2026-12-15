@@ -1,10 +1,14 @@
-//! Hook module status and the `POST /api/hooks/toggle` overlay store.
+//! Hook status, configuration, guard overlays and custom declarations.
 //!
 //! `modules` lists only the guard overlays the Safety tab can switch. `registry`
 //! covers every `fw-hook-shim` mode from [`fw_hooks::registry`] and reports
 //! configured, enabled, registered and observed separately; a signal the daemon
 //! has not observed is `null` (unknown), never `false`.
 
+use super::hooks_config::{
+    HOOK_LIMITS, HookConfigRequest, lock_for_edit, merge_config, parse_edit, read_object,
+};
+use super::hooks_custom::CustomHooksStore;
 use super::*;
 use fw_hooks::registry::{self as hook_registry, Client, ConfigSource, HookKind, HookMode};
 use std::collections::BTreeSet;
@@ -21,8 +25,6 @@ pub const ALLOWED_HOOK_NAMES: &[&str] = &[
 const TOGGLES_SCHEMA_VERSION: u8 = 1;
 /// JSON nesting allowed in `hooks_toggles.json`.
 const TOGGLES_MAX_DEPTH: usize = 16;
-/// JSON nesting allowed in `hooks-config.json` / `hooks-guard-config.json`.
-const CONFIG_MAX_DEPTH: usize = 32;
 /// JSON nesting allowed in a `POST /api/hooks/toggle` body.
 const TOGGLE_BODY_MAX_DEPTH: usize = 8;
 /// Upper bound on one client hook registration file read for `registered` (2 MB).
@@ -248,26 +250,15 @@ pub(super) fn read_hooks_toggles_file(path: &Path) -> io::Result<Option<HooksTog
 }
 
 fn read_config_doc(fw: &Path, name: &str) -> io::Result<Option<Value>> {
-    let path = fw.join(name);
-    if !regular_exists_no_follow(&path)? {
+    let Some(doc) = read_object(&fw.join(name), HOOK_LIMITS)? else {
         return Ok(None);
-    }
-    let bytes = storage_read(&path, MAX_HOOKS_CONFIG_FILE_BYTES)?;
-    let doc = parse_strict(
-        &bytes,
-        Limits {
-            max_bytes: MAX_HOOKS_CONFIG_FILE_BYTES,
-            max_depth: CONFIG_MAX_DEPTH,
-        },
-    )
-    .map_err(|_| invalid("invalid hook configuration"))?;
+    };
     let module_ok = |key: &str| {
         doc["modules"]
             .get(key)
             .is_none_or(|m| m.is_object() && m.get("enabled").is_none_or(Value::is_boolean))
     };
-    if !doc.is_object()
-        || doc.get("enabled").is_some_and(|v| !v.is_boolean())
+    if doc.get("enabled").is_some_and(|v| !v.is_boolean())
         || doc.get("modules").is_some_and(|v| !v.is_object())
         || !ALLOWED_HOOK_NAMES.iter().all(|name| module_ok(name))
     {
@@ -473,6 +464,110 @@ pub fn read_hooks_status_with(
     with_registry(report, &inputs)
 }
 
+/// Persist only the selected mode's settings, under the same sidecar lock as pacing edits.
+pub(crate) fn respond_hooks_config(
+    query: Option<&str>,
+    body: &[u8],
+    skill_dir: Option<&Path>,
+    fw_dir: Option<&Path>,
+) -> Response {
+    if query.is_some_and(|q| !q.is_empty()) {
+        return error(400, "unknown_query_parameter");
+    }
+    let mut req: HookConfigRequest = match parse_edit(body) {
+        Ok(req) => req,
+        Err(response) => return response,
+    };
+    if req.config.get("enabled").is_some_and(|v| !v.is_boolean())
+        || (req.hook == "usage_statusline"
+            && req
+                .config
+                .get("meter_refresh_s")
+                .is_some_and(|v| v.as_f64().is_none_or(|n| n < 0.0)))
+    {
+        return error(400, "invalid_request");
+    }
+    let skill_key = match req.hook.as_str() {
+        "usage_hook" => Some(fw_hooks::inject::CONFIG_KEY),
+        "auto_refill" => Some(crate::slot_refill_publisher::CONFIG_KEY),
+        "dispatch_gate_hook" => Some(fw_hooks::team_gate::CONFIG_KEY),
+        "usage_statusline" => Some("usage_statusline"),
+        "guard_commands"
+        | "guard_paths"
+        | "guard_protected_branches"
+        | "prompt_cache_guard"
+        | "surgical_read_guard"
+        | "rag_inject"
+        | "lesson_prompt_inject"
+        | "handoff_snapshot" => None,
+        _ => return error(400, "invalid_hook"),
+    };
+    let (dir, filename) = if skill_key.is_some() {
+        (skill_dir.or(fw_dir), "config.json")
+    } else {
+        (fw_dir.or(skill_dir), hook_registry::CANONICAL_CONFIG_FILE)
+    };
+    let Some(dir) = dir else {
+        return error(503, "hooks_config_unavailable");
+    };
+    let path = dir.join(filename);
+    if validate_dir_path(dir).is_err() {
+        return error(503, "hooks_config_unavailable");
+    }
+    let Ok(_lock) = lock_for_edit(&path) else {
+        return error(503, "hooks_config_unavailable");
+    };
+    let Ok((doc, limits)) = merge_config(dir, &path, skill_key, &mut req) else {
+        return error(503, "hooks_config_unavailable");
+    };
+    if req.hook == "auto_refill" && fw_hooks::auto_refill::policy(&doc).is_none() {
+        return error(400, "invalid_hook_config");
+    }
+    if is_valid_hook_name(&req.hook) && fw_hooks::guards::config(&doc, &req.hook).is_err() {
+        return error(400, "invalid_hook_config");
+    }
+    let Ok(mut encoded) = serde_json::to_vec_pretty(&doc) else {
+        return error(500, "hooks_write_failed");
+    };
+    encoded.push(b'\n');
+    if encoded.len() > limits.max_bytes {
+        return error(413, "payload_too_large");
+    }
+    if parse_strict(&encoded, limits).is_err() {
+        return error(400, "invalid_request");
+    }
+    if atomic(&path, &encoded, None).is_err() {
+        return error(500, "hooks_write_failed");
+    }
+    json_response(
+        200,
+        &json!({"schema_version": SCHEMA_VERSION, "ok": true, "hook": req.hook}),
+    )
+}
+
+/// Create or list daemon-local declarations, without registering commands with a host.
+pub(crate) fn respond_hooks_custom(
+    method: &str,
+    query: Option<&str>,
+    body: &[u8],
+    daemon_dir: Option<&Path>,
+) -> Response {
+    if query.is_some_and(|q| !q.is_empty()) {
+        return error(400, "unknown_query_parameter");
+    }
+    let Some(dir) = daemon_dir.filter(|dir| validate_dir_path(dir).is_ok()) else {
+        return error(503, "custom_hooks_unavailable");
+    };
+    let store = CustomHooksStore::new(dir);
+    if matches!(method, "GET" | "HEAD") {
+        return store.list();
+    }
+    match parse_edit(body) {
+        Ok(hook) => store.create(hook),
+        Err(response) => response,
+    }
+}
+
 /// Handle `POST /api/hooks/toggle`.
 ///
 /// Persists `{ hook: <safe_id>, enabled: <bool> }` atomically into
@@ -563,230 +658,39 @@ pub(crate) fn respond_hooks_toggle(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use fw_hooks::registry::{HOOK_MODE_COUNT, PRE_TOOL_USE, STATUS_LINE, USER_PROMPT_SUBMIT};
-    use std::fs;
+#[path = "hooks_toggle_tests.rs"]
+mod tests;
 
-    const OBSERVED_AT: &str = "2026-12-15T01:02:03Z";
-
-    fn scratch(tag: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "fw-hooks-registry-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+#[test]
+fn hook_edits_use_consumer_directories_and_preserve_valid_ram_ceiling() {
+    use crate::storage::tests::TempDir;
+    let skill = TempDir::new("hook-skill");
+    let fw = TempDir::new("hook-fw");
+    let write = |hook: &str, config: Value| {
+        let body = serde_json::to_vec(&json!({"hook":hook,"config":config})).unwrap();
+        respond_hooks_config(None, &body, Some(skill.path()), Some(fw.path())).status
+    };
+    assert_eq!(write("guard_commands", json!({"enabled":true})), 200);
+    assert!(fw.path().join("hooks-config.json").exists());
+    assert!(!skill.path().join("hooks-config.json").exists());
+    let path = skill.path().join("config.json");
+    for ceiling in [1, 100, 65] {
+        assert_eq!(write("auto_refill", json!({"max_ram_pct":ceiling})), 200);
     }
-
-    fn entry<'a>(report: &'a HooksStatusReport, key: &str) -> &'a HookModeStatus {
-        report.registry.iter().find(|m| m.key == key).unwrap()
-    }
-
-    fn write_config(fw: &Path) {
-        let doc = json!({"enabled":true,"modules":{
-            "guard_paths":{"enabled":true},
-            "rag_inject":{"enabled":true},
-            "handoff_snapshot":{"enabled":false}
-        }});
-        fs::write(
-            fw.join(hook_registry::CANONICAL_CONFIG_FILE),
-            doc.to_string(),
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn hooks_toggle_allowlist_matches_registry_guard_overlays() {
-        let guards: Vec<_> = hook_registry::guard_overlay_names().collect();
-        assert_eq!(guards, ALLOWED_HOOK_NAMES);
-        let independent = hook_registry::HOOK_MODES
-            .iter()
-            .filter(|m| m.kind == HookKind::Independent);
-        for mode in independent {
-            assert!(!is_valid_hook_name(mode.name), "{}", mode.name);
-            let body = json!({"hook":mode.name,"enabled":true}).to_string();
-            let response = respond_hooks_toggle(None, body.as_bytes(), None, None, Utc::now());
-            assert_eq!(response.status, 400);
-        }
-    }
-
-    #[test]
-    fn hooks_toggle_registry_reports_every_mode_with_unknown_signals() {
-        let fw = scratch("modes");
-        write_config(&fw);
-        let report = read_hooks_status_with(None, Some(&fw), &HookSignals::default());
-        assert!(report.available);
-        assert_eq!(report.registry.len(), HOOK_MODE_COUNT);
-        assert_eq!(report.total_count, ALLOWED_HOOK_NAMES.len());
-        assert_eq!(report.modules.len(), ALLOWED_HOOK_NAMES.len());
-        let paths = entry(&report, "guard_paths");
-        assert_eq!((paths.configured, paths.enabled), (Some(true), Some(true)));
-        let commands = entry(&report, "guard_commands");
-        assert_eq!(
-            (commands.configured, commands.enabled),
-            (Some(false), Some(false))
-        );
-        let rag = entry(&report, "rag_inject");
-        assert_eq!((rag.configured, rag.enabled), (Some(true), Some(true)));
-        let handoff = entry(&report, "handoff_snapshot");
-        assert_eq!(
-            (handoff.configured, handoff.enabled),
-            (Some(true), Some(false))
-        );
-        let lesson = entry(&report, "lesson_prompt_inject");
-        assert_eq!(
-            (lesson.configured, lesson.enabled),
-            (Some(false), Some(false))
-        );
-        let usage = entry(&report, "usage_hook");
-        assert_eq!((usage.configured, usage.enabled), (Some(true), Some(true)));
-        assert_eq!(usage.config_source, ConfigSource::SkillState);
-        for mode in &report.registry {
-            assert_eq!(mode.registered, None, "{}", mode.key);
-            assert_eq!((mode.observed, mode.last_observed.as_deref()), (None, None));
-            assert_eq!(mode.toggleable, mode.kind == HookKind::GuardOverlay);
-        }
-        let status = entry(&report, "usage_statusline");
-        assert_eq!(
-            status.supported_events,
-            BTreeMap::from([("claude".to_owned(), vec![STATUS_LINE.to_owned()])])
-        );
-        assert_eq!(
-            entry(&report, "prompt_cache_guard").supported_events["codex"],
-            [PRE_TOOL_USE, USER_PROMPT_SUBMIT]
-        );
-        let encoded = serde_json::to_value(&report).unwrap();
-        assert_eq!(encoded["registry"][0]["registered"], Value::Null);
-        assert_eq!(encoded["registry"][0]["kind"], "guard_overlay");
-        assert_eq!(report.host_registered, None);
-        let _ = fs::remove_dir_all(fw);
-    }
-
-    #[test]
-    fn hooks_toggle_overlay_and_host_signals_are_reported_separately() {
-        let fw = scratch("signals");
-        write_config(&fw);
-        let daemon = fw.join(hook_registry::DAEMON_DIR_NAME);
-        fs::create_dir(&daemon).unwrap();
-        fs::write(
-            daemon.join(HOOKS_TOGGLES_FILE_NAME),
-            br#"{"schema_version":1,"hooks":{"guard_paths":false,"rag_inject":true}}"#,
-        )
-        .unwrap();
-        let signals = HookSignals {
-            registered: Some(BTreeMap::from([(
-                "usage_hook".to_owned(),
-                BTreeSet::from([USER_PROMPT_SUBMIT.to_owned()]),
-            )])),
-            observed: BTreeMap::from([("usage_hook".to_owned(), OBSERVED_AT.to_owned())]),
-        };
-        let report = read_hooks_status_with(Some(&daemon), Some(&fw), &signals);
-        let paths = entry(&report, "guard_paths");
-        assert_eq!((paths.configured, paths.enabled), (Some(true), Some(false)));
-        assert_eq!(entry(&report, "rag_inject").enabled, Some(true));
-        let usage = entry(&report, "usage_hook");
-        assert_eq!((usage.registered, usage.observed), (Some(true), Some(true)));
-        assert_eq!(usage.last_observed.as_deref(), Some(OBSERVED_AT));
-        let rag = entry(&report, "rag_inject");
-        assert_eq!((rag.registered, rag.observed), (Some(false), None));
-        assert_eq!(report.host_registered, Some(true));
-        assert_eq!(report.last_invocation.as_deref(), Some(OBSERVED_AT));
-        let _ = fs::remove_dir_all(fw);
-    }
-
-    #[test]
-    fn hooks_toggle_registered_modules_scans_installer_output() {
-        let fw = scratch("hosts");
-        let doc = json!({
-            "statusLine":{"type":"command","command":"fw-hook-shim --module usage_statusline --skill-dir \"/s\""},
-            "hooks":{
-                "PreToolUse":[{"hooks":[
-                    {"type":"command","command":"fw-hook-shim --module guard_paths --config \"/s/hooks-config.json\""},
-                    {"type":"command","command":"other-tool --module guard_commands"}
-                ]}],
-                "UserPromptSubmit":[{"hooks":[
-                    {"type":"command","command":"fw-hook-shim --module prompt_cache_guard --config \"/s/hooks-config.json\""},
-                    {"type":"command","command":"fw-hook-shim --module not_a_mode --skill-dir \"/s\""}
-                ]}]
-            }
-        });
-        let found = registered_modules(&doc);
-        assert_eq!(
-            found.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["guard_paths", "prompt_cache_guard", "usage_statusline"]
-        );
-        assert!(found["usage_statusline"].contains(STATUS_LINE));
-        let file = fw.join("settings.json");
-        fs::write(&file, doc.to_string()).unwrap();
-        let merged = read_host_registrations(&[file, fw.join("missing.json")]);
-        assert_eq!(merged, Some(found));
-        assert_eq!(read_host_registrations(&[fw.join("missing.json")]), None);
-        let _ = fs::remove_dir_all(fw);
-    }
-
-    #[test]
-    fn hooks_toggle_status_prefers_the_installer_config_over_the_guard_file() {
-        let fw = scratch("priority");
-        let guard_file = json!({"enabled":false,"modules":{"guard_commands":{"enabled":true}}});
-        fs::write(
-            fw.join(hook_registry::GUARD_CONFIG_FILE),
-            guard_file.to_string(),
-        )
-        .unwrap();
-        write_config(&fw);
-        let report = read_hooks_status_with(None, Some(&fw), &HookSignals::default());
-        assert_eq!(report.enabled, Some(true));
-        assert_eq!(entry(&report, "guard_paths").enabled, Some(true));
-        assert_eq!(entry(&report, "guard_commands").configured, Some(false));
-        fs::remove_file(fw.join(hook_registry::CANONICAL_CONFIG_FILE)).unwrap();
-        let fallback = read_hooks_status_with(None, Some(&fw), &HookSignals::default());
-        assert_eq!(fallback.enabled, Some(false));
-        assert_eq!(entry(&fallback, "guard_commands").configured, Some(true));
-        let _ = fs::remove_dir_all(fw);
-    }
-
-    #[test]
-    fn hooks_toggle_registry_survives_missing_or_unreadable_guard_config() {
-        let fw = scratch("no-guard");
-        let home = fw.join("home");
-        let files = host_registration_files(Some(&home), |_| None);
-        assert_eq!(files.len(), 3);
-        assert_eq!(
-            read_hooks_status_with(None, Some(&fw), &HookSignals::default()).host_registered,
-            None
-        );
-        fs::create_dir_all(home.join(".claude")).unwrap();
-        let cmd = "fw-hook-shim --module usage_hook --skill-dir \"/s\"";
-        let doc = json!({"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":cmd}]}]}});
-        fs::write(&files[0], doc.to_string()).unwrap();
-        let signals = HookSignals {
-            registered: read_host_registrations(&files),
-            ..HookSignals::default()
-        };
-        for corrupt in [false, true] {
-            if corrupt {
-                fs::write(fw.join(hook_registry::CANONICAL_CONFIG_FILE), b"{").unwrap();
-            }
-            let report = read_hooks_status_with(None, Some(&fw), &signals);
-            assert!(!report.available && report.modules.is_empty());
-            assert_eq!(report.registry.len(), HOOK_MODE_COUNT);
-            assert_eq!(report.host_registered, Some(true));
-            assert_eq!(entry(&report, "usage_hook").registered, Some(true));
-            assert_eq!(entry(&report, "rag_inject").registered, Some(false));
-            let guard = entry(&report, "guard_paths");
-            let known = (!corrupt).then_some(false);
-            assert_eq!((guard.configured, guard.enabled), (known, None));
-        }
-        // Production callers probe the host instead of reporting `null`.
-        assert_eq!(
-            read_hooks_status(None, Some(&fw)).registry.len(),
-            HOOK_MODE_COUNT
-        );
-        let _ = fs::remove_dir_all(fw);
+    assert!(!fw.path().join("config.json").exists());
+    let saved = std::fs::read(&path).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&saved).unwrap()["slot_refill"]["max_ram_pct"],
+        65
+    );
+    for patch in [
+        json!({"max_ram_pct":"80"}),
+        json!({"max_ram_pct":0.9}),
+        json!({"max_ram_pct":101}),
+        json!({"max_heavy_local":false}),
+        json!({"max_ram_percent":99}),
+    ] {
+        assert_eq!(write("auto_refill", patch), 400);
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
     }
 }

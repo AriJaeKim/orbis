@@ -8,12 +8,13 @@ use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 pub const COMMANDS: &str = "guard_commands";
 pub const PATHS: &str = "guard_paths";
 pub const BRANCHES: &str = "guard_protected_branches";
 const MAX_PATH_BYTES: usize = 4096;
+const MAX_CONFIG_BYTES: usize = 64 * 1024;
 const MAX_INPUT: usize = 1024 * 1024;
 const INVALID: &str = "The guard configuration is missing or invalid; confirm to proceed.";
 const ERROR: &str = "A configured guard could not evaluate this tool call; confirm to proceed.";
@@ -26,6 +27,8 @@ pub enum Failure {
 }
 use Failure::Invalid;
 mod commands;
+mod desktop;
+pub use desktop::valid_matcher;
 mod protected_branches;
 mod shell;
 pub type Checked<T> = Result<T, Failure>;
@@ -542,54 +545,30 @@ pub fn evaluate(module: &str, cfg: &Config, event: &Value) -> Checked<String> {
     }
 }
 
-/// Upper bound on the daemon guard overlay store read by the shim (64 KiB).
-const MAX_TOGGLES_BYTES: usize = 65_536;
-
-// The Safety tab overlays the two installed config files (see `registry`). Standalone --config files
-// retain their own settings, even if their parent contains unrelated daemon data.
-fn installed_switch(path: &Path, module: &str) -> Checked<Option<bool>> {
-    if !registry::is_overlay_config(path) {
-        return Ok(None);
-    }
-    let daemon = std::path::absolute(path)
-        .map_err(|_| Invalid)?
-        .parent()
-        .ok_or(Invalid)?
-        .join(registry::DAEMON_DIR_NAME);
-    let bytes = match fw_core::storage::open_verified_dir(&daemon)
-        .and_then(|dir| dir.bounded_read(registry::TOGGLES_FILE_NAME, MAX_TOGGLES_BYTES))
-    {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(Invalid),
-    };
-    let state = parse(&bytes)?;
-    require(state["schema_version"].as_u64() == Some(1))?;
-    object(&state["hooks"])?
-        .get(module)
-        .map(|v| v.as_bool().ok_or(Invalid))
-        .transpose()
-}
-
 pub fn run(cli: &GuardCli) -> String {
     run_with_reader(cli, io::stdin().lock())
 }
 
 pub fn run_with_reader(cli: &GuardCli, reader: impl Read) -> String {
-    let bytes = File::open(&cli.config).and_then(|f| bounded(f, 65536));
-    let cfg = bytes
-        .ok()
-        .filter(|b| b.len() <= 65536)
-        .ok_or(Invalid)
-        .and_then(|b| parse(&b))
-        .and_then(|doc| {
-            let enabled = installed_switch(&cli.config, &cli.module)?;
-            config_with_switch(&doc, &cli.module, enabled)
-        });
+    let overlay = desktop::load(cli);
+    if matches!(&overlay, Ok(state) if state.enabled == Some(false)) {
+        return ALLOW.to_owned();
+    }
+    let cfg = overlay.and_then(|overlay| {
+        let bytes = bounded(
+            File::open(&cli.config).map_err(|_| Invalid)?,
+            MAX_CONFIG_BYTES,
+        )
+        .map_err(|_| Invalid)?;
+        require(bytes.len() <= MAX_CONFIG_BYTES)?;
+        let doc = parse(&bytes)?;
+        let cfg = config_with_switch(&doc, &cli.module, overlay.enabled)?;
+        Ok((cfg, overlay))
+    });
     let mut data = Vec::new();
-    let cfg = match cfg {
-        Ok(c) if !c.enabled => return ALLOW.to_owned(),
-        Ok(c) => c,
+    let (cfg, overlay) = match cfg {
+        Ok((c, _)) if !c.enabled => return ALLOW.to_owned(),
+        Ok(pair) => pair,
         Err(_) if cli.module == surgical_read_guard::MODULE_NAME => return ALLOW.to_owned(),
         Err(_) => {
             if cli.module == prompt_cache_guard::MODULE_NAME {
@@ -627,10 +606,19 @@ pub fn run_with_reader(cli: &GuardCli, reader: impl Read) -> String {
             input_error(&data)
         };
     };
+    let warning = match overlay.evaluate(&event) {
+        Ok(desktop::Verdict::Block(id)) => return envelope(&cli.module, "deny", id, ""),
+        Ok(desktop::Verdict::Warn(id)) => {
+            Some(advisory("PreToolUse", &format!("Guard warning: {id}")))
+        }
+        Ok(desktop::Verdict::Allow) => None,
+        Err(_) => return ask(&cli.module),
+    };
     match evaluate(&cli.module, &cfg, &event) {
         Err(_) if advisory_only || event["hook_event_name"] == "UserPromptSubmit" => {
             ALLOW.to_owned()
         }
+        Ok(s) if s == ALLOW => warning.unwrap_or(s),
         Ok(s) => s,
         Err(Failure::ParserBudgetExceeded) => envelope(
             &cli.module,

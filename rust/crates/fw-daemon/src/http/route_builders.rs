@@ -104,7 +104,7 @@ pub fn route_with_sessions(
     )
 }
 
-/// [`route_at`] with explicit [`T3QuotaConfig`] overrides for `GET /v1/t3/quota`.
+/// [`route_at`] with explicit [`T3QuotaConfig`] overrides for `GET /v1/integrations/t3/quota-source`.
 pub fn route_at_with_t3_config(
     raw: &[u8],
     snap: &Snapshot,
@@ -140,7 +140,7 @@ pub fn route_with_services(
 }
 
 /// Route one complete HTTP/1.1 request with a [`WebHostConfig`] backing `/`, `/healthz`,
-/// `POST /api/prompt`, and `GET /api/thread-output`.
+/// `POST /v1/prompt`, and `GET /api/thread-output`.
 pub fn route_with_web_host(
     raw: &[u8],
     snap: &Snapshot,
@@ -163,7 +163,7 @@ pub fn route_with_web_host(
 
 /// Route one complete HTTP/1.1 request with a [`WebHostConfig`] plus optional
 /// [`AutoPolicyStore`] and [`ProviderEvalStore`] backing policy- and capability-aware
-/// `"auto"` routing on `POST /api/prompt`.
+/// `"auto"` routing on `POST /v1/prompt`.
 pub fn route_with_web_host_and_auto_stores(
     raw: &[u8],
     snap: &Snapshot,
@@ -212,7 +212,7 @@ pub fn route_with_harness(
     )
 }
 
-/// Route one complete HTTP/1.1 request with a [`CustomScriptsStore`] backing `/v1/scripts*`.
+/// Route one complete HTTP/1.1 request with a [`CustomScriptsStore`] backing `/v1/custom-scripts*`.
 pub fn route_with_custom_scripts(
     raw: &[u8],
     snap: &Snapshot,
@@ -450,7 +450,7 @@ pub fn route_with_coach_lessons(
 }
 
 /// Route a complete request with an optional [`crate::clarify::ClarifyBackend`]
-/// backing `POST /v1/clarify` (and legacy alias `POST /api/clarify`).
+/// backing `POST /v1/clarify`.
 pub fn route_with_clarify_backend(
     raw: &[u8],
     snap: &Snapshot,
@@ -472,7 +472,7 @@ pub fn route_with_clarify_backend(
 }
 
 /// Route a complete request with optional [`crate::workspace_routes::WorkspaceRoots`]
-/// backing `/v1/workspace/{tree,file,git}` and `/api/workspace/{tree,file,git}`.
+/// backing `/v1/workspace/{tree,file,git}`.
 pub fn route_with_workspace_roots(
     raw: &[u8],
     snap: &Snapshot,
@@ -517,7 +517,7 @@ pub(crate) fn route_with_workspace_roots_and_web_host(
 }
 
 /// Route a complete request with an explicit [`crate::tailscale::TailscaleProbe`]
-/// backing `GET`/`HEAD /v1/tailscale/status` and `/api/tailscale/status`.
+/// backing `GET`/`HEAD /v1/tailscale/status`.
 pub fn route_with_tailscale_probe(
     raw: &[u8],
     snap: &Snapshot,
@@ -562,7 +562,7 @@ pub(crate) fn route_with_toggles_and_live(
 }
 
 /// Route a complete request with explicit [`crate::standalone_cutover_route::StandaloneCutoverPaths`]
-/// backing `GET`/`HEAD /v1/standalone/cutover` and `/api/standalone/cutover`.
+/// backing `GET`/`HEAD /v1/standalone/cutover`.
 pub fn route_with_standalone_cutover_paths(
     raw: &[u8],
     snap: &Snapshot,
@@ -584,8 +584,7 @@ pub fn route_with_standalone_cutover_paths(
 }
 
 /// Route a complete request with optional [`crate::live_routes::LiveServices`]
-/// backing `/v1/live`, `/v1/providers/test`, `/v1/rag/contents`, `/v1/rag/probe`
-/// and their `/api/*` aliases.
+/// backing `/v1/live`, `/v1/providers/test`, `/v1/rag/contents`, `/v1/rag/probe`.
 pub fn route_with_live_services(
     raw: &[u8],
     snap: &Snapshot,

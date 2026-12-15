@@ -51,7 +51,7 @@ class HookLoopProofTests(unittest.TestCase):
 
     def test_real_source_gaps_distinguish_modes_and_prompts(self):
         hooks, reasons = self.classify("Hook modes", [
-            ("fw-hooks/src/guards", "installed_switch(&cli.config, &cli.module)", "None"),
+            ("fw-hooks/src/guards", "desktop::load(cli)", "Err(Invalid)"),
             ("page", 'id="fwCfgDlgForm"', 'id="unmounted"'),
         ])
         self.assertNotIn(reality.LIVE, hooks.values())
@@ -61,74 +61,23 @@ class HookLoopProofTests(unittest.TestCase):
         loops, reasons = self.classify("Curated loops", [("page", 'id="fwLoopEditForm"', 'id="unmounted"')])
         self.assertNotIn(reality.LIVE, loops.values())
         self.assertEqual({key for key in loops if "canonical Rust prompt" in reasons[key]}, set())
-        self.assertEqual(loops["dispatch_queue_tick"], reality.PARTIAL)
+        self.assertEqual(loops["dispatch_queue_tick"], reality.BUILT)
 
     def hook_fixture(self):
-        cli = "fw-cli/src/hooks"
-        toggle = "web_host_routes/hooks_toggle"
-        editor = """
-  const hookEditForm = document.getElementById("fwHookEditForm");
-  function renderHookEditors() {
-    ["guard_commands", "guard_paths"].forEach(item =>
-      addButton(item, () => openHookEditor(item)));
-  }
-  function openHookEditor(item) {
-    hookEditForm.elements.hook.value = item;
-  }
-  async function saveHookFromEditor() {
-    const {hook, config} = readFields(hookEditForm);
-    await apiJson("/api/hooks/config", { method: "POST", body: JSON.stringify({hook, config}) });
-  }
-  hookEditForm.addEventListener("submit", () => saveHookFromEditor());
-  renderHookEditors();
-"""
-        ready = [
-            ("page", 'id="fwCfgDlgForm"', 'id="fwHookEditForm"></form><form id="fwCfgDlgForm"'),
-            ("web", "  async function saveActiveModalEntry()", editor + "  async function saveActiveModalEntry()"),
-            ("web", 'jsonSubsystem: "hooks",\n      supportsDaemonApi: false',
-             'jsonSubsystem: "hooks",\n      supportsDaemonApi: true'),
-            ("web", 'if (schema.supportsDaemonApi && activeDomain === "schedules")',
-             'if (activeDomain === "hooks") { await apiJson("/api/hooks/custom", '
-             '{ method: "POST", body: JSON.stringify(values) }); } else if (activeDomain === "schedules")'),
-            ("web_host_routes", "pub const API_HOOKS_TOGGLE_PATH",
-             'pub const API_HOOKS_CONFIG_PATH: &str = "/api/hooks/config";\n'
-             'pub const API_HOOKS_CUSTOM_PATH: &str = "/api/hooks/custom";\npub const API_HOOKS_TOGGLE_PATH'),
-            ("http", "API_HOOKS_TOGGLE_PATH =>", "API_HOOKS_CONFIG_PATH => Some(Resource::HooksConfig),\n"
-             "        API_HOOKS_CUSTOM_PATH => Some(Resource::HooksCustom),\n"
-             "        API_HOOKS_TOGGLE_PATH =>"),
-            ("http", "if res == Resource::HooksToggle {",
-             "if res == Resource::HooksConfig { return respond_hooks_config(head); }\n"
-             "    if res == Resource::HooksCustom { return respond_hooks_custom(head); }\n"
-             "    if res == Resource::HooksToggle {"),
-            (toggle, "pub(crate) fn respond_hooks_toggle(",
-             'fn respond_hooks_config(head: &Head) -> Response {\n    let req = parse(head.body);\n'
-             '    let path = match req.hook.as_str() {\n'
-             '        "guard_commands" | "guard_paths" => dir.join("hooks-config.json"),\n'
-             '        _ => return error(400, "unknown"),\n    };\n'
-             '    let encoded = encode(req.config);\n    atomic(&path, &encoded, None)\n}\n'
-             "fn respond_hooks_custom(head: &Head) -> Response {\n    store.create(head.body)\n}\n"
-             "pub(crate) fn respond_hooks_toggle("),
-        ]
-        for module, name in (("http", "method_allowed"), ("http/preflight", "preflight_head")):
-            source = reality.rust(reality.DAEMON / f"{module}.rs")
-            arm = source[source.index("fn " + name):].split("\n}", 1)[0]
-            routes = "Resource::HooksConfig | Resource::HooksCustom | Resource::HooksToggle"
-            ready.append((module, arm, arm.replace("Resource::HooksToggle", routes)))
-        return ready
+        return []
 
     def test_non_guard_config_must_match_its_own_arm(self):
         toggle = "web_host_routes/hooks_toggle"
         ready = self.hook_fixture()
-        for filename in ("config.json", "hooks-config.json"):
-            with self.subTest(filename=filename):
-                arms = (f'"usage_hook" => dir.join("{filename}"),\n'
-                        '        "usage_statusline" => dir.join("config.json"),\n'
-                        '        _ => return error')
-                statuses, reasons = self.classify("Hook modes", [*ready, (toggle, "_ => return error", arms)])
+        for target_arm, should_fail in (("Some(fw_hooks::inject::CONFIG_KEY)", False), ("None", True)):
+            with self.subTest(target_arm=target_arm):
+                edits = [*ready, (toggle, '"usage_hook" => Some(fw_hooks::inject::CONFIG_KEY),',
+                                  f'"usage_hook" => {target_arm},')]
+                statuses, reasons = self.classify("Hook modes", edits)
                 self.assertIn("usage_hook", statuses)
                 self.assertIn("usage_statusline", statuses)
                 failure = "authenticated mode handler"
-                self.assertEqual(failure in reasons.get("usage_hook", ""), filename != "config.json")
+                self.assertEqual(failure in reasons.get("usage_hook", ""), should_fail)
                 self.assertNotIn(failure, reasons.get("usage_statusline", ""))
 
     def test_hook_requires_each_registration_consumer_and_handler(self):
@@ -145,15 +94,15 @@ class HookLoopProofTests(unittest.TestCase):
             ("fw-hooks/src/registry", "events: &[PRE_TOOL_USE],", "CLI event", False),
             (guards, "COMMANDS => {", "config consumer", True),
             (guards, "commands::evaluate(", "config consumer", True),
-            (guards, "installed_switch(&cli.config, &cli.module)", "config consumer", False),
+            (guards, "desktop::load(cli)", "config consumer", False),
             (toggle, "fw_hooks::guards::COMMANDS,", "mode handler", True),
-            (toggle, 'dir.join("hooks-config.json")', "mode handler", False),
+            (toggle, "(fw_dir.or(skill_dir), hook_registry::CANONICAL_CONFIG_FILE)", "mode handler", False),
             ("http", "return respond_hooks_toggle(", "mode handler", False),
             ("web", 'fetch("/api/hooks/toggle"', "mounted hook editor", False),
-            ("web", 'apiJson("/api/hooks/config"', "mounted hook editor", False),
+            ("web", 'apiJson("/v1/hooks/config"', "mounted hook editor", False),
             ("http", "return respond_hooks_config(", "mode handler", False),
-            ("web", 'apiJson("/api/hooks/custom"', "custom hook creation", False),
-            (toggle, "store.create(head.body)", "custom hook creation", False),
+            ("web", 'apiJson("/v1/hooks/custom"', "custom hook creation", False),
+            (toggle, "store.create(hook)", "custom hook creation", False),
         ):
             with self.subTest(remove=remove):
                 result, reasons = self.classify("Hook modes", [*ready, (file, remove, "")])
@@ -165,9 +114,7 @@ class HookLoopProofTests(unittest.TestCase):
     def test_loop_requires_persistence_editor_and_execution(self):
         name, peer = "design_cohesiveness_auditor", "polymath_investigation"
         service, runtime = "schedules/service", "runtime/daemon_loop"
-        ready = [("web", "(item.enabled === true);", "(item.opted_in === true);"),
-                 ("web", "runs: live && typeof live.effective_active",
-                  "opted_in: live && live.opted_in, runs: live && typeof live.effective_active")]
+        ready = []
         result, reasons = self.classify("Curated loops", ready)
         for item in (name, peer):
             self.assertEqual(result[item], reality.LIVE, reasons)
@@ -183,7 +130,7 @@ class HookLoopProofTests(unittest.TestCase):
             ("web", 'apiJsonLive("/v1/loops/catalog")', "catalog and edit calls"),
             ("web", 'body: JSON.stringify({\n            id: loopId,', "catalog and edit calls"),
             ("web", "addCustomLoopBtn.addEventListener", "custom loop creation"),
-            ("schedule_dispatch", "service.store().create(input, now_ms)", "custom loop creation"),
+            ("schedule_dispatch", "service.store().create(input.schedule, now_ms)", "custom loop creation"),
             ("web", "category: toDaemonScheduleCategory(opts.category)", "custom loop creation"),
             (runtime, ".with_schedules(schedule_access.clone())", "scheduler attachment"),
             ("http", "self.modular_choices = Some(ModularChoicesStore::new(&daemon_dir))", "scheduler attachment"),

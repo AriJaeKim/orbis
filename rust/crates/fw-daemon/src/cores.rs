@@ -17,9 +17,7 @@ const ID: &str = "^user-[a-z0-9]+(-[a-z0-9]+)*$";
 const TARGET: &str = "^([A-Za-z0-9][A-Za-z0-9_.:/-]*)?$";
 
 pub(crate) fn suffix(path: &str) -> Option<&str> {
-    let tail = path
-        .strip_prefix("/v1/cores")
-        .or_else(|| path.strip_prefix("/api/cores"))?;
+    let tail = path.strip_prefix("/v1/cores")?;
     if tail.is_empty() {
         Some("")
     } else {

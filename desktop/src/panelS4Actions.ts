@@ -4,7 +4,6 @@ import type { HealthProbeState, SupportBundleArtifact, SupportBundleDisposition,
 import { DAEMON_IPC_FAILURE_COPY } from "./components/commercial-ops/types";
 import type { ByokProviderConfig } from "./components/commercial-ops/types";
 import { ChatSubmissionRejectedError, type ChatSendRequest } from "./components/live-chat/types";
-import type { HostSweeperPruneRequest } from "./components/pro-power/ProPowerPanel";
 import type { SweeperDryRunPreview } from "./components/pro-power/types";
 import { fetchFleetPeers, listDaemonDelegates, listDaemonThreads, sendDaemonHarnessPrompt, triageDaemonError, type HarnessPromptRequest, type HarnessPromptResponse } from "./daemonApi";
 import { listDaemonProjects } from "./daemonPersistence";
@@ -225,10 +224,6 @@ export async function scanIdleWorktrees(candidates: readonly { id: string }[], r
   };
 }
 
-// A destructive request would rescan independently of the preview. Never submit one.
-export async function pruneIdleWorktrees(_request: HostSweeperPruneRequest, _read: Read = s4Json): Promise<never> {
-  throw new Error("Pruning is disabled until the daemon can enforce the approved candidate set atomically.");
-}
 
 // ---- Visualizers ----
 

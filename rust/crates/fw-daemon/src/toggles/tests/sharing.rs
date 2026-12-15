@@ -33,8 +33,8 @@ fn patch_toggles_persists_share_tailscale_local_llms_across_v1_and_api_routes() 
     let now = at_now();
     let hdr = auth_hdr();
 
-    // GET /v1/toggles and /api/toggles expose share_tailscale_local_llms: true initially.
-    for path in [TOGGLES_PATH, "/api/toggles"] {
+    // GET /v1/toggles exposes share_tailscale_local_llms: true initially.
+    for path in [TOGGLES_PATH, "/v1/toggles"] {
         let resp = route_with_toggles(
             &req_bytes("GET", path, &hdr, b""),
             &snap,
@@ -68,11 +68,11 @@ fn patch_toggles_persists_share_tailscale_local_llms_across_v1_and_api_routes() 
     let reloaded = ToggleStore::new(&root).load().unwrap();
     assert!(!reloaded.share_tailscale_local_llms);
 
-    // PATCH /api/toggles re-enables share_tailscale_local_llms: true.
+    // PATCH /v1/toggles re-enables share_tailscale_local_llms: true.
     let enable_payload = br#"{"share_tailscale_local_llms":true}"#;
     let enable_hdr = format!("{hdr}Content-Length: {}\r\n", enable_payload.len());
     let api_patch_resp = route_with_toggles(
-        &req_bytes("PATCH", "/api/toggles", &enable_hdr, enable_payload),
+        &req_bytes("PATCH", "/v1/toggles", &enable_hdr, enable_payload),
         &snap,
         Some(&store),
         Some(&tok),
@@ -137,11 +137,11 @@ fn patch_api_toggles_updates_fleet_sharing_matrix_clears_overrides_and_syncs() {
     let now = at_now();
     let hdr = auth_hdr();
 
-    // 1. PATCH /api/toggles sets global flags + per-peer overrides + syncs local_llms -> share_tailscale_local_llms.
+    // 1. PATCH /v1/toggles sets global flags + per-peer overrides + syncs local_llms -> share_tailscale_local_llms.
     let patch_payload = br#"{"fleet_sharing":{"local_llms":false,"rag":false,"peers":{"mac-studio.tailnet.ts.net":{"local_llms":true,"rag":false},"linux-box":{"skills":false}}}}"#;
     let patch_hdr = format!("{hdr}Content-Length: {}\r\n", patch_payload.len());
     let resp = route_with_toggles(
-        &req_bytes("PATCH", "/api/toggles", &patch_hdr, patch_payload),
+        &req_bytes("PATCH", "/v1/toggles", &patch_hdr, patch_payload),
         &snap,
         Some(&store),
         Some(&tok),
@@ -190,7 +190,7 @@ fn patch_api_toggles_updates_fleet_sharing_matrix_clears_overrides_and_syncs() {
     let clear_cap_payload = br#"{"fleet_sharing":{"peers":{"mac-studio.tailnet.ts.net":{"local_llms":null},"linux-box":{"skills":null}}}}"#;
     let clear_cap_hdr = format!("{hdr}Content-Length: {}\r\n", clear_cap_payload.len());
     let clear_resp = route_with_toggles(
-        &req_bytes("PATCH", "/api/toggles", &clear_cap_hdr, clear_cap_payload),
+        &req_bytes("PATCH", "/v1/toggles", &clear_cap_hdr, clear_cap_payload),
         &snap,
         Some(&store),
         Some(&tok),
@@ -209,7 +209,7 @@ fn patch_api_toggles_updates_fleet_sharing_matrix_clears_overrides_and_syncs() {
     let clear_peer_payload = br#"{"fleet_sharing":{"peers":{"mac-studio.tailnet.ts.net":null}}}"#;
     let clear_peer_hdr = format!("{hdr}Content-Length: {}\r\n", clear_peer_payload.len());
     let clear_peer_resp = route_with_toggles(
-        &req_bytes("PATCH", "/api/toggles", &clear_peer_hdr, clear_peer_payload),
+        &req_bytes("PATCH", "/v1/toggles", &clear_peer_hdr, clear_peer_payload),
         &snap,
         Some(&store),
         Some(&tok),
@@ -224,7 +224,7 @@ fn patch_api_toggles_updates_fleet_sharing_matrix_clears_overrides_and_syncs() {
     let sync_resp = route_with_toggles(
         &req_bytes(
             "PATCH",
-            "/api/toggles",
+            "/v1/toggles",
             &legacy_sync_hdr,
             legacy_sync_payload,
         ),
@@ -243,7 +243,7 @@ fn patch_api_toggles_updates_fleet_sharing_matrix_clears_overrides_and_syncs() {
         br#"{"share_tailscale_local_llms":true,"fleet_sharing":{"local_llms":false}}"#;
     let conflict_hdr = format!("{hdr}Content-Length: {}\r\n", conflict_payload.len());
     let conflict_resp = route_with_toggles(
-        &req_bytes("PATCH", "/api/toggles", &conflict_hdr, conflict_payload),
+        &req_bytes("PATCH", "/v1/toggles", &conflict_hdr, conflict_payload),
         &snap,
         Some(&store),
         Some(&tok),
@@ -288,7 +288,7 @@ fn patch_toggles_rejects_invalid_peer_ids_and_excess_peers() {
         .unwrap();
         let req_hdr = format!("{hdr}Content-Length: {}\r\n", payload.len());
         let resp = route_with_toggles(
-            &req_bytes("PATCH", "/api/toggles", &req_hdr, &payload),
+            &req_bytes("PATCH", "/v1/toggles", &req_hdr, &payload),
             &snap,
             Some(&store),
             Some(&tok),
@@ -310,7 +310,7 @@ fn patch_toggles_rejects_invalid_peer_ids_and_excess_peers() {
     .unwrap();
     let too_many_hdr = format!("{hdr}Content-Length: {}\r\n", too_many_payload.len());
     let too_many_resp = route_with_toggles(
-        &req_bytes("PATCH", "/api/toggles", &too_many_hdr, &too_many_payload),
+        &req_bytes("PATCH", "/v1/toggles", &too_many_hdr, &too_many_payload),
         &snap,
         Some(&store),
         Some(&tok),

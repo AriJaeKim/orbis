@@ -259,7 +259,7 @@ class LiveDaemonTest(unittest.TestCase):
         status, auth = self.call("GET", "/v1/auth/status", auth=False)
         self.assertEqual((status, auth["enabled"], auth["authenticated"]), (200, False, False))
 
-        for path in ("/v1/projects", "/api/projects", "/v1/adhoc", "/v1/threads", "/v1/schedules"):
+        for path in ("/v1/projects", "/v1/adhoc", "/v1/threads", "/v1/schedules"):
             self.assertEqual(self.call("GET", path, auth=False)[0], 401, path)
         bad = self._raw("GET", "/v1/projects", headers={"Authorization": "Bearer wrong-token"})
         self.assertEqual(bad[0], 401)
@@ -285,7 +285,7 @@ class LiveDaemonTest(unittest.TestCase):
         self.assertEqual(project["mainThreadId"], "proj_e2e-enforce")
         try:
             self.assertEqual(self.call("GET", "/v1/projects/e2e-enforce")[1]["project"]["name"], "Enforce")
-            self.assertEqual(self.call("GET", "/api/projects")[1]["projects"][0]["id"], "e2e-enforce")
+            self.assertEqual(self.call("GET", "/v1/projects")[1]["projects"][0]["id"], "e2e-enforce")
 
             status, dup = self.call("POST", "/v1/projects", {"id": "e2e-enforce", "name": "again"})
             self.assertEqual((status, self.error_code(dup)), (409, "duplicate_project"))
@@ -311,42 +311,42 @@ class LiveDaemonTest(unittest.TestCase):
 
     # -- c) ad-hoc ------------------------------------------------------------------------------------
     def test_c_adhoc_round_trip_has_no_capacity_or_conflict_leak(self):
-        for prefix in ("/v1/adhoc", "/api/adhoc"):
-            status, empty = self.call("GET", prefix)
-            self.assertEqual(status, 200, prefix)
-            self.assertIs(empty["ok"], True)
-            self.assertEqual(empty["threads"], [])
-            self.assertEqual(empty["counts"]["total"], 0)
-            self.assertEqual(empty["active_workers"], 0)
-            self.assertGreaterEqual(empty["max_concurrent"], 1)
-            self.assertEqual(self.call("GET", prefix, auth=False)[0], 401)
+        prefix = "/v1/adhoc"
+        status, empty = self.call("GET", prefix)
+        self.assertEqual(status, 200, prefix)
+        self.assertIs(empty["ok"], True)
+        self.assertEqual(empty["threads"], [])
+        self.assertEqual(empty["counts"]["total"], 0)
+        self.assertEqual(empty["active_workers"], 0)
+        self.assertGreaterEqual(empty["max_concurrent"], 1)
+        self.assertEqual(self.call("GET", prefix, auth=False)[0], 401)
 
-            # Far more creates than max_concurrent: a leaked slot would surface as 429, a stuck record as 409.
-            for attempt in range(empty["max_concurrent"] * 2):
-                status, reply = self.call("POST", prefix, {"prompt": "hermetic e2e %d" % attempt,
-                                                           "provider": STUB_TARGET, "model": STUB_MODEL})
-                self.assertEqual(status, 202, "%s attempt %d: %s" % (prefix, attempt, reply))
-                thread = reply["thread"]
-                self.assertIs(reply["ad_hoc"], True)
-                done = self._await_terminal(prefix, thread["id"])
-                self.assertEqual(done["ok"], True)
-                self.assertEqual(done["thread"]["status"], "completed", done)
-                self.assertEqual(done["thread"]["reply"], STUB_REPLY)
-                self.assertEqual(self.call("DELETE", "%s/%s" % (prefix, thread["id"]))[1]["dismissed"], True)
-                self.assertEqual(self.call("GET", "%s/%s" % (prefix, thread["id"]))[0], 404)
+        # Far more creates than max_concurrent: a leaked slot would surface as 429, a stuck record as 409.
+        for attempt in range(empty["max_concurrent"] * 2):
+            status, reply = self.call("POST", prefix, {"prompt": "hermetic e2e %d" % attempt,
+                                                       "provider": STUB_TARGET, "model": STUB_MODEL})
+            self.assertEqual(status, 202, "%s attempt %d: %s" % (prefix, attempt, reply))
+            thread = reply["thread"]
+            self.assertIs(reply["ad_hoc"], True)
+            done = self._await_terminal(prefix, thread["id"])
+            self.assertEqual(done["ok"], True)
+            self.assertEqual(done["thread"]["status"], "completed", done)
+            self.assertEqual(done["thread"]["reply"], STUB_REPLY)
+            self.assertEqual(self.call("DELETE", "%s/%s" % (prefix, thread["id"]))[1]["dismissed"], True)
+            self.assertEqual(self.call("GET", "%s/%s" % (prefix, thread["id"]))[0], 404)
 
-            status, after = self.call("GET", prefix)
-            self.assertEqual((after["counts"]["running"], after["active_workers"]), (0, 0))
-            self.assertEqual(after["threads"], [])
+        status, after = self.call("GET", prefix)
+        self.assertEqual((after["counts"]["running"], after["active_workers"]), (0, 0))
+        self.assertEqual(after["threads"], [])
 
-            status, missing = self.call("GET", prefix + "/adhoc_missing")
-            self.assertEqual((status, self.error_code(missing)), (404, "not_found"))
-            status, missing = self.call("DELETE", prefix + "/adhoc_missing")
-            self.assertEqual((status, self.error_code(missing)), (404, "not_found"))
-            for body in (b"", b"{not json", {"prompt": 5}, {"nope": True}):
-                status, bad = self.call("POST", prefix, body)
-                self.assertEqual(status, 400, (prefix, body))
-                self.assertIn(self.error_code(bad), ("empty_body", "invalid_json", "invalid_request"))
+        status, missing = self.call("GET", prefix + "/adhoc_missing")
+        self.assertEqual((status, self.error_code(missing)), (404, "not_found"))
+        status, missing = self.call("DELETE", prefix + "/adhoc_missing")
+        self.assertEqual((status, self.error_code(missing)), (404, "not_found"))
+        for body in (b"", b"{not json", {"prompt": 5}, {"nope": True}):
+            status, bad = self.call("POST", prefix, body)
+            self.assertEqual(status, 400, (prefix, body))
+            self.assertIn(self.error_code(bad), ("empty_body", "invalid_json", "invalid_request"))
 
     def _await_terminal(self, prefix, thread_id):
         deadline = time.monotonic() + 30

@@ -56,7 +56,7 @@ test("a fresh Coach snapshot skips polling but missing or old data triggers a re
     await stale.poll();
     assert.equal(stale.elements.fwCoachModeTag.textContent, "STALE");
   }
-  assert.deepEqual(calls, Array(3).fill("/api/live"));
+  assert.deepEqual(calls, Array(3).fill("/v1/live"));
 });
 
 test("manual tick posts no lesson decision and refreshes without the live cache", async () => {
@@ -71,7 +71,7 @@ test("manual tick posts no lesson decision and refreshes without the live cache"
     return live("manual", "success");
   }, { generated_at: new Date().toISOString(), coach_loop: {} });
   await elements.fwCoachRunTick.click();
-  assert.deepEqual(calls, ["/api/coach/tick", "/api/live?refresh=1"]);
+  assert.deepEqual(calls, ["/v1/coach/tick", "/v1/live?refresh=1"]);
   assert.equal(elements.fwCoachRunTick.disabled, false);
   assert.match(elements.fwCoachTickResult.textContent, /Refreshed/);
   assert.equal(elements.fwCoachModeTag.textContent, "MANUAL REFRESH");
@@ -87,14 +87,14 @@ test("an older live snapshot cannot overwrite MANUAL REFRESH on the next schedul
   const calls = [];
   const { elements, poll } = card(async path => {
     calls.push(path);
-    const data = path === "/api/coach/tick" ? { outcome: "success", pending_l2_count: 0 }
+    const data = path === "/v1/coach/tick" ? { outcome: "success", pending_l2_count: 0 }
       : path.endsWith("?refresh=1") ? manual : cached;
     return { ok: true, json: async () => data };
   }, cached);
   await elements.fwCoachRunTick.click();
   await poll();
   assert.equal(elements.fwCoachModeTag.textContent, "MANUAL REFRESH");
-  assert.deepEqual(calls, ["/api/coach/tick", "/api/live?refresh=1", "/api/live"]);
+  assert.deepEqual(calls, ["/v1/coach/tick", "/v1/live?refresh=1", "/v1/live"]);
   Object.assign(cached, await snapshot("active", 0));
   await poll();
   assert.equal(elements.fwCoachModeTag.textContent, "CLOSED-LOOP · ON");

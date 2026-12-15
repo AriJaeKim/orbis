@@ -352,7 +352,7 @@ fn http_routes_validate_port_and_path_query_params() {
 }
 
 #[test]
-fn http_routes_enforce_auth_methods_and_aliases() {
+fn http_routes_enforce_auth_and_methods() {
     let (st, pr) = empty_snapshot();
     let snap = Snapshot {
         status: &st,
@@ -370,7 +370,9 @@ fn http_routes_enforce_auth_methods_and_aliases() {
     };
     let now = Utc::now();
 
-    for path in [TAILSCALE_STATUS_PATH, API_TAILSCALE_STATUS_PATH] {
+    {
+
+        let path = TAILSCALE_STATUS_PATH;
         // 1. No configured token -> 401 fail-closed
         let no_cfg = route_with_tailscale_probe(
             &http_req("GET", path, ""),

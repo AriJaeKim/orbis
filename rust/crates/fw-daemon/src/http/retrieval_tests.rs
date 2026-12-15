@@ -95,7 +95,8 @@ fn warm_thread_rag_scoped() {
     assert_eq!(result["indexed_threads"], 1);
     assert_eq!(result["hits"][0]["thread_id"], "thread_7");
     median_us("warm GET /v1/rag/threads/search (1 of 40)", send);
-    for path in ["/v1/threads", "/api/threads"] {
+    {
+        let path = "/v1/threads";
         check_wire(path, &hdr, |raw| send_session(Some(&svc), raw));
     }
     let delegates = send_session(Some(&svc), &get("/v1/delegates?limit=500", &hdr));

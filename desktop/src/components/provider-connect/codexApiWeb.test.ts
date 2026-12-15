@@ -75,7 +75,7 @@ it("keeps keys out of browser storage and distinguishes save, retain, clear and 
   const posts: Record<string, unknown>[] = [];
   vi.stubGlobal("fetch", vi.fn(async (url: string, options: RequestInit) => {
     if (options.method === "POST") {
-      expect(url).toBe("/api/providers/codex-api");
+      expect(url).toBe("/v1/providers/codex-api");
       posts.push(JSON.parse(String(options.body)));
     }
     return { ok: true, json: async () => ({ providers: { codex_api: profile } }) };

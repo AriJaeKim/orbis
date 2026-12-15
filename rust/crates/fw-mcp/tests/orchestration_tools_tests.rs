@@ -254,7 +254,7 @@ fn thread_launch_dispatches_a_recorded_prompt() {
             json!({"thread":thread_fixture()}),
         ),
         exchange(
-            "POST /api/prompt",
+            "POST /v1/prompt",
             json!({"thread_id":"thread-1","prompt":"Hello","record_in_thread":true,"effort":"high"}),
             200,
             json!({"ok":true,"reply":"World","thread_id":"thread-1"}),
@@ -272,7 +272,7 @@ fn thread_launch_dispatches_a_recorded_prompt() {
 #[test]
 fn thread_send_dispatches_a_recorded_prompt_to_the_existing_thread() {
     let (skill, worker) = spawn_daemon(vec![exchange(
-        "POST /api/prompt",
+        "POST /v1/prompt",
         json!({"thread_id":"thread-1","prompt":"Continue","record_in_thread":true}),
         200,
         json!({"ok":true,"reply":"Answer","thread_id":"thread-1"}),
@@ -292,7 +292,7 @@ fn launch_failure_returns_created_id_for_follow_up() {
             json!({"thread":thread_fixture()}),
         ),
         exchange(
-            "POST /api/prompt",
+            "POST /v1/prompt",
             json!({"thread_id":"thread-1","prompt":"Hello","record_in_thread":true}),
             503,
             json!({"error":{"message":TOKEN}}),
@@ -370,6 +370,7 @@ fn schedules_support_once_recurring_listing_and_deletion() {
         exchange(
             "POST /v1/schedules",
             json!({"name":"Recurring","prompt":"Check","status":"paused",
+            "client_request_id":"sched_req-01.v2",
             "cadence":{"kind":"cron","expression":"30 12 * * *"}}),
             201,
             json!({"schedule":{"id":"sch-2"}}),
@@ -395,7 +396,8 @@ fn schedules_support_once_recurring_listing_and_deletion() {
     assert_eq!(assert_ok(once)["schedule"]["max_iterations"], 1);
     let recurring = skill.call(
         "schedule_task",
-        json!({"name":"Recurring","prompt":"Check","cron":"30 12 * * *","status":"paused"}),
+        json!({"name":"Recurring","prompt":"Check","cron":"30 12 * * *","status":"paused",
+        "client_request_id":"sched_req-01.v2"}),
     );
     assert_eq!(assert_ok(recurring)["schedule"]["id"], "sch-2");
     let listed = skill.call("schedule_list", json!({"category":"custom"}));

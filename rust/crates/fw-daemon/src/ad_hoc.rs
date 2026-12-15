@@ -52,12 +52,8 @@ use std::{
 
 /// Canonical v1 collection route for detached Ad-Hoc background threads.
 pub const ADHOC_THREADS_PATH: &str = "/v1/adhoc";
-/// Legacy web-UI alias for [`ADHOC_THREADS_PATH`].
-pub const LEGACY_ADHOC_THREADS_PATH: &str = "/api/adhoc";
 /// Canonical v1 item route prefix for detached Ad-Hoc background threads.
 pub const ADHOC_THREAD_ITEM_PREFIX: &str = "/v1/adhoc/";
-/// Legacy web-UI alias for [`ADHOC_THREAD_ITEM_PREFIX`].
-pub const LEGACY_ADHOC_THREAD_ITEM_PREFIX: &str = "/api/adhoc/";
 
 /// Persisted filename inside `<state_dir>`.
 pub const ADHOC_THREADS_FILE_NAME: &str = "adhoc-threads.json";
@@ -166,7 +162,7 @@ pub struct AdHocCounts {
     pub failed: usize,
 }
 
-/// Request payload for `POST /v1/adhoc` (and `/api/adhoc`).
+/// Request payload for `POST /v1/adhoc`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdHocCreateRequest {
@@ -1107,7 +1103,7 @@ fn map_adhoc_error(err: AdHocError) -> Response {
     }
 }
 
-/// Handle `GET` / `HEAD` / `POST /v1/adhoc` (and `/api/adhoc`).
+/// Handle `GET` / `HEAD` / `POST /v1/adhoc`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn respond_adhoc_collection(
     head: &Head<'_>,
@@ -1182,7 +1178,7 @@ pub(crate) fn respond_adhoc_collection(
     }
 }
 
-/// Handle `GET` / `HEAD` / `DELETE /v1/adhoc/<id>` (and `/api/adhoc/<id>`).
+/// Handle `GET` / `HEAD` / `DELETE /v1/adhoc/<id>`.
 pub(crate) fn respond_adhoc_item(head: &Head<'_>, id: &str, store: Option<&AdHocStore>) -> Response {
     let Some(store) = store else {
         return error(503, "adhoc_unavailable");
@@ -1218,7 +1214,7 @@ pub(crate) fn respond_adhoc_item(head: &Head<'_>, id: &str, store: Option<&AdHoc
     }
 }
 
-/// Convenience helper for `POST /api/prompt` when `ad_hoc: true` is set.
+/// Convenience helper for `POST /v1/prompt` when `ad_hoc: true` is set.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_adhoc_from_prompt(
     store: Option<&AdHocStore>,

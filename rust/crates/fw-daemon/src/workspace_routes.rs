@@ -1,7 +1,6 @@
-//! Bounded read-only workspace inspection routes (`/v1/workspace/*` and `/api/workspace/*`).
+//! Bounded read-only workspace inspection routes (`/v1/workspace/*`).
 //!
-//! Replaces the Python `personal-live/server.py` `/api/workspace/tree`, `/api/workspace/file`,
-//! and `/api/workspace/git` endpoints natively in `fw-daemon` with zero new dependencies:
+//! Native workspace tree, file and Git endpoints:
 //! - Explicit allowlisted workspace root map (`WorkspaceRoots`), fail-closed on unknown roots.
 //! - Rejects symlinks and Windows reparse points/junctions (`verify_dir_no_reparse`,
 //!   `verify_file_no_reparse`, `is_reparse_or_symlink`, TOCTOU-safe `storage::regular`),
@@ -36,22 +35,16 @@ use std::time::{Duration, Instant};
 
 /// Canonical versioned workspace tree route (`GET/HEAD`).
 pub const WORKSPACE_TREE_PATH: &str = "/v1/workspace/tree";
-/// Legacy web UI alias for workspace tree.
-pub const LEGACY_WORKSPACE_TREE_PATH: &str = "/api/workspace/tree";
 /// Canonical versioned workspace file route (`GET/HEAD`).
 pub const WORKSPACE_FILE_PATH: &str = "/v1/workspace/file";
-/// Legacy web UI alias for workspace file.
-pub const LEGACY_WORKSPACE_FILE_PATH: &str = "/api/workspace/file";
 /// Canonical versioned workspace git status route (`GET/HEAD`).
 pub const WORKSPACE_GIT_PATH: &str = "/v1/workspace/git";
-/// Legacy web UI alias for workspace git status.
-pub const LEGACY_WORKSPACE_GIT_PATH: &str = "/api/workspace/git";
 
-/// Maximum directory entries returned by `/api/workspace/tree` and `/v1/workspace/tree`.
+/// Maximum directory entries returned by `/v1/workspace/tree`.
 pub const MAX_WORKSPACE_TREE_ENTRIES: usize = 500;
 /// Backwards-compatible alias for [`MAX_WORKSPACE_TREE_ENTRIES`].
 pub const MAX_TREE_ENTRIES: usize = MAX_WORKSPACE_TREE_ENTRIES;
-/// Maximum file bytes read by `/api/workspace/file` and `/v1/workspace/file` (128 KiB).
+/// Maximum file bytes read by `/v1/workspace/file` (128 KiB).
 pub const MAX_WORKSPACE_FILE_BYTES: usize = 128 * 1024;
 /// Backwards-compatible alias for [`MAX_WORKSPACE_FILE_BYTES`].
 pub const MAX_FILE_BYTES: usize = MAX_WORKSPACE_FILE_BYTES;
@@ -306,7 +299,7 @@ pub(crate) fn is_blocked_file(name: &str) -> bool {
     false
 }
 
-fn percent_decode(raw: &str) -> Result<String, &'static str> {
+pub(crate) fn percent_decode(raw: &str) -> Result<String, &'static str> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -997,11 +990,8 @@ mod tests {
         // Unauthenticated rejected on all three routes
         for route_path in [
             WORKSPACE_TREE_PATH,
-            LEGACY_WORKSPACE_TREE_PATH,
             WORKSPACE_FILE_PATH,
-            LEGACY_WORKSPACE_FILE_PATH,
             WORKSPACE_GIT_PATH,
-            LEGACY_WORKSPACE_GIT_PATH,
         ] {
             let unauth = route_with_workspace_roots(
                 &get_req(route_path, None),
@@ -1033,9 +1023,9 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["src"]);
 
-        // File read works via legacy /api alias, exposes size + size_bytes, and redacts secrets
+        // File read works via the workspace route, exposes size + size_bytes, and redacts secrets
         let file = route_with_workspace_roots(
-            &get_req("/api/workspace/file?root=demo&path=src/app.rs", Some(tok_str)),
+            &get_req("/v1/workspace/file?root=demo&path=src/app.rs", Some(tok_str)),
             &snap,
             Some(&roots),
             Some(&tok),
@@ -1121,7 +1111,7 @@ mod tests {
         let tok = BearerToken::new(tok_str).unwrap();
 
         let r_big = route_with_workspace_roots(
-            &get_req("/api/workspace/file?root=demo&path=big.txt", Some(tok_str)),
+            &get_req("/v1/workspace/file?root=demo&path=big.txt", Some(tok_str)),
             &snap,
             Some(&roots),
             Some(&tok),
@@ -1139,7 +1129,7 @@ mod tests {
         );
 
         let r_bin = route_with_workspace_roots(
-            &get_req("/api/workspace/file?root=demo&path=bin.dat", Some(tok_str)),
+            &get_req("/v1/workspace/file?root=demo&path=bin.dat", Some(tok_str)),
             &snap,
             Some(&roots),
             Some(&tok),
@@ -1202,7 +1192,7 @@ mod tests {
 
             // Directory listing omits the junction/symlink
             let tree = route_with_workspace_roots(
-                &get_req("/api/workspace/tree?root=demo", Some(tok_str)),
+                &get_req("/v1/workspace/tree?root=demo", Some(tok_str)),
                 &snap,
                 Some(&roots),
                 Some(&tok),
@@ -1220,7 +1210,7 @@ mod tests {
 
             // Direct traversal through junction/symlink returns 403
             let direct_tree = route_with_workspace_roots(
-                &get_req("/api/workspace/tree?root=demo&path=escape_link", Some(tok_str)),
+                &get_req("/v1/workspace/tree?root=demo&path=escape_link", Some(tok_str)),
                 &snap,
                 Some(&roots),
                 Some(&tok),
@@ -1230,7 +1220,7 @@ mod tests {
 
             let direct_file = route_with_workspace_roots(
                 &get_req(
-                    "/api/workspace/file?root=demo&path=escape_link/leak.txt",
+                    "/v1/workspace/file?root=demo&path=escape_link/leak.txt",
                     Some(tok_str),
                 ),
                 &snap,
@@ -1287,7 +1277,7 @@ mod tests {
         let tok = BearerToken::new(tok_str).unwrap();
 
         let r = route_with_workspace_roots(
-            &get_req("/api/workspace/git?root=demo", Some(tok_str)),
+            &get_req("/v1/workspace/git?root=demo", Some(tok_str)),
             &snap,
             Some(&roots),
             Some(&tok),
@@ -1351,7 +1341,7 @@ mod tests {
         let tok_str = "workspace-secret-token-1234567890abcdef";
         let tok = BearerToken::new(tok_str).unwrap();
         let legacy = tok.legacy_browser_cookie();
-        let cookie_req = get_req_cookie("/api/workspace/tree?root=alpha", &legacy);
+        let cookie_req = get_req_cookie("/v1/workspace/tree?root=alpha", &legacy);
         let without_wh = route_with_workspace_roots_and_web_host(
             &cookie_req,
             &snap,
@@ -1409,7 +1399,7 @@ mod tests {
         for blocked in [
             "/v1/workspace/file?root=wt&path=.git",
             "/v1/workspace/file?root=wt&path=.git.",
-            "/api/workspace/file?root=wt&path=.git",
+            "/v1/workspace/file?root=wt&path=.git",
         ] {
             let r = route_with_workspace_roots(
                 &get_req(blocked, Some(tok_str)),

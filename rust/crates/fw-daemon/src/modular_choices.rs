@@ -34,16 +34,10 @@ use std::{collections::BTreeMap, fmt};
 
 /// Route path for reading and updating the selected RAG engine.
 pub const RAG_ENGINE_PATH: &str = "/v1/rag/engine";
-/// Legacy web-UI alias for [`RAG_ENGINE_PATH`].
-pub const LEGACY_RAG_ENGINE_PATH: &str = "/api/rag/engine";
 /// Route path for listing the curated improvement and 24/7 autopilot loop catalog.
 pub const LOOPS_CATALOG_PATH: &str = "/v1/loops/catalog";
-/// Legacy web-UI alias for [`LOOPS_CATALOG_PATH`].
-pub const LEGACY_LOOPS_CATALOG_PATH: &str = "/api/loops/catalog";
 /// Route path for toggling and overriding a catalog loop's enabled state, cadence, or provider.
 pub const LOOPS_TOGGLE_PATH: &str = "/v1/loops/toggle";
-/// Legacy web-UI alias for [`LOOPS_TOGGLE_PATH`].
-pub const LEGACY_LOOPS_TOGGLE_PATH: &str = "/api/loops/toggle";
 
 /// Persisted file name for the RAG engine configuration inside `<state_dir>`.
 pub const RAG_ENGINE_FILE_NAME: &str = "rag-engine.json";

@@ -66,6 +66,21 @@ pub enum ScheduleCategory {
     Custom,
 }
 
+/// Request metadata belongs to the create call, never the recurring schedule.
+/// Reject unmatched keys at the outer boundary after extracting schedule fields.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CreateScheduleBody {
+    #[serde(
+        default,
+        deserialize_with = "crate::http::client_request_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub client_request_id: Option<String>,
+    #[serde(flatten)]
+    pub schedule: CreateScheduleRequest,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateScheduleRequest {

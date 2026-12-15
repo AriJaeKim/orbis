@@ -152,7 +152,7 @@ class FreezeTests(RepoTest):
         self.assertIn("sunset 1 legacy /api routes", self.check("0.4.0"))
         self.package(registry(entry(), entry("/api/brand-new", "/v1/brand-new")))
         self.commit("grow")
-        with self.assertRaisesRegex(release.Stop, "differs from the initial registry"):
+        with self.assertRaisesRegex(release.Stop, r"lists entries that .* does not.*/api/brand-new"):
             self.check("0.4.0")
 
     def test_outside_git_only_the_pinned_initial_registry_passes(self):
@@ -196,10 +196,10 @@ class SubActionTests(RepoTest):
             "/api/threads/": ["import-handoff", "{id}/archive", "{id}/clear"],
         })
 
-    def test_the_checked_in_registry_pins_the_served_thread_sub_actions(self):
+    def test_the_checked_in_registry_pins_only_remaining_sub_actions(self):
         table = json.loads((ROOT / gates.SUNSET_REGISTRY).read_text(encoding="utf-8"))
         served = gates.prefix_sub_actions(ROOT / gates.DAEMON_SOURCE)
-        self.assertIn("{id}/messages", served["/api/threads/"])
+        self.assertNotIn("/api/threads/", served)
         pinned = {route["path"]: sorted(route["sub_actions"])
                   for route in table["routes"] if route.get("sub_actions")}
         self.assertEqual(pinned, {path: names for path, names in served.items() if names})

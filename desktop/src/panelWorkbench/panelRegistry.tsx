@@ -17,6 +17,13 @@ import {
   applyAgentBrainDraft, DIAGNOSTICS_ARTIFACTS, exportDiagnosticsBundle, loadFleetGraph, loadProjectVisualizer,
   runHealthProbe, scanIdleWorktrees, sendLiveChatTurn, testByokConnection,
 } from "../panelS4Actions";
+import {
+  applyAgentFiles, approveGuardRule, authorizeSafetyChange, daemonGuardPreview, pruneApprovedWorktrees, testConnector,
+  testProviderConnection,
+} from "../panelWiringActions";
+import {
+  loadDaemonConnectors, loadPreToolRules, refuseUnloadedSave, saveDaemonConnectors, savePreToolRules,
+} from "../panelSettingsActions";
 import type { HealthProbeAndSupportCardProps } from "../components/commercial-ops/HealthProbeAndSupportCard";
 import type { ByokByoSubPanelProps } from "../components/commercial-ops/ByokByoSubPanel";
 import type { StorageSweeperTelemetry } from "../components/pro-power/types";
@@ -38,6 +45,19 @@ function Editor<T>({ setting, render }: {
   if (state === "saving") return <p role="status">Saving settings…</p>;
   if (state === "error") return <p role="alert">Could not confirm all changes. Refresh to check saved settings.</p>;
   return <>{current.note && <p className="muted">{current.note}</p>}{render(current.value, save)}</>;
+}
+
+/// A whole-list settings panel whose daemon GET failed or is still in flight. Its Apply would PUT the full list,
+/// so it must never send the local defaults shown here: the controls are disabled and the panel's Apply handler
+/// refuses without calling the daemon.
+function UnloadedSettings({ source, testId, children }: { source: string; testId: string; children: ReactNode }) {
+  return <>
+    <p className="banner" role="status" data-testid={testId}>
+      {source} are not loaded from the daemon. Editing and Apply are off, so local defaults cannot overwrite the
+      daemon's saved {source.toLowerCase()}.
+    </p>
+    <fieldset disabled>{children}</fieldset>
+  </>;
 }
 
 /// Registry of the feature panels the desktop shell reaches through the Panels view.
@@ -158,20 +178,25 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
     () => import("../components/operator-controls/ProSafetyHooksPanel")
       .then(({ ProSafetyHooksPanel }) => ({
         default: () => <LiveFeed source="Hook timers, custom scripts and grants" load={loadSafetyHostFeed}
-          render={(rows) => <><HostSummary label="Daemon safety state" rows={rows} /><ProSafetyHooksPanel /></>} />,
+          render={(rows) => <><HostSummary label="Daemon safety state" rows={rows} /><ProSafetyHooksPanel onAuthorizeSafetyChange={(draft) => authorizeSafetyChange(draft)} /></>} />,
       })),
-    "Hook timers, custom scripts and grant status are read from the daemon. The daemon has no master hooks switch, so the toggles here stay a local draft."),
+    "Hook timers, custom scripts and grant status are read from the daemon. Apply sends the switches to the daemon's hooks safety route."),
   def("pretool-settings", "Pre-tool rules", "operator", "Rules evaluated before an agent tool call runs.",
     () => import("../components/pretool-settings/PreToolSettingsPanel")
       .then(({ PreToolSettingsPanel }) => ({
         default: () => <LiveFeed source="File policy" load={loadFilePolicyFeed}
-          render={(rows) => <><HostSummary label="Daemon file policy" rows={rows} /><PreToolSettingsPanel /></>} />,
+          render={(rows) => <><HostSummary label="Daemon file policy" rows={rows} />
+            <LiveFeed source="Pre-tool rules" load={loadPreToolRules} render={(rules) => rules
+              ? <PreToolSettingsPanel key="daemon" initialRules={rules} onApply={(next) => savePreToolRules(next)} />
+              : <UnloadedSettings source="Pre-tool rules" testId="pretool-rules-unloaded">
+                <PreToolSettingsPanel key="local" onApply={refuseUnloadedSave("Pre-tool rules")} />
+              </UnloadedSettings>} /></>} />,
       })),
-    "The file-access policy is read from the daemon. Rules drafted here are not sent to it and stay a local draft."),
+    "The file-access policy is read from the daemon. Rules load from and save to the daemon's pre-tool rules route. Until they load, editing and Apply stay off."),
   def("rule-builder", "Rule builder", "operator", "Draft safety rules, hooks and skills with a read-only guard preview.",
     () => import("../components/rule-builder/RuleBuilderPanel")
-      .then(({ RuleBuilderPanel }) => ({ default: () => <RuleBuilderPanel /> })),
-    "The daemon has no guard evaluator, so the guard preview is unavailable. Nothing is saved from here."),
+      .then(({ RuleBuilderPanel }) => ({ default: () => <RuleBuilderPanel guardPreviewEvaluator={daemonGuardPreview()} onApprove={(draft) => approveGuardRule(draft)} /> })),
+    "The guard preview is evaluated read-only by the daemon's guard preview route. Approve saves the rule through the daemon's guard rule route."),
   def("refill-hook", "Refill hook", "operator", "Keep a minimum number of agent streams active.",
     () => import("../components/refill-hook/RefillHookPanel")
       .then(({ RefillHookPanel }) => ({
@@ -194,9 +219,10 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
         default: () => <LiveFeed source="Idle worktrees" load={loadSweeperTelemetry}
           render={(telemetry) => <ProPowerPanel key={telemetry?.asOfIso ?? "unknown"} storage={null}
             initialSweeperTelemetry={telemetry ?? UNKNOWN_SWEEPER} initialTokenTelemetry={UNKNOWN_TOKEN_TELEMETRY} initialSnapshot={null}
-            onHostSweeperScan={(candidates) => scanIdleWorktrees(candidates)} />} />,
+            onHostSweeperScan={(candidates) => scanIdleWorktrees(candidates)}
+            onHostSweeperPrune={(request) => pruneApprovedWorktrees(request)} />} />,
       })),
-    "Idle worktrees come from a daemon dry run. Pruning is disabled. Disk space and savings are unknown. Air-gap and rollback are local previews."),
+    "Idle worktrees come from a daemon dry run. Prune removes only the approved worktrees, after a fresh scan matches the preview. Disk space and savings are unknown. Air-gap and rollback are local previews."),
   def("approval-inbox", "Approval inbox", "operator", "Pending tool and merge approvals awaiting a human decision.",
     () => import("../components/approval-inbox/ApprovalInboxPanel")
       .then(({ ApprovalInboxPanel }) => ({
@@ -206,8 +232,8 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
 
   def("agent-brain", "Agent brain", "agents", "Agent rules, skills and MCP server drafts.",
     () => import("../components/agent-brain/AgentBrainPanel")
-      .then(({ AgentBrainPanel }) => ({ default: () => <AgentBrainPanel initialState={loadHostAgentBrainState()} onApplyDraft={(request) => applyAgentBrainDraft(request)} /> })),
-    "Add a server or enable a saved draft before applying. Apply adds selected stdio servers to the Claude and Codex configs through the daemon. Agent files and skills cannot be applied yet."),
+      .then(({ AgentBrainPanel }) => ({ default: () => <AgentBrainPanel initialState={loadHostAgentBrainState()} onApplyDraft={(request) => request.section === "agents" ? applyAgentFiles(request.files) : applyAgentBrainDraft(request)} /> })),
+    "Add a server or enable a saved draft before applying. Apply adds selected stdio servers to the Claude and Codex configs and saves enabled agent files to daemon agent memory. Skills cannot be applied yet."),
   def("live-chat", "Chat composer", "agents", "Draft a prompt with attachments, voice and context controls.",
     () => import("../components/live-chat/LiveChatComposerPanel")
       .then(({ LiveChatComposerPanel }) => ({
@@ -225,16 +251,24 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
       }))),
   def("connectors", "Connectors", "agents", "Outbound connector configuration with secret-free apply.",
     () => import("../components/connectors/ConnectorsPanel")
-      .then(({ ConnectorsPanel }) => ({ default: () => <ConnectorsPanel /> })),
-    "The daemon has no outbound connector API yet, so connector changes and tests stay a local draft."),
+      .then(({ ConnectorsPanel }) => ({
+        default: () => <LiveFeed source="Connectors" load={loadDaemonConnectors} render={(connectors) => connectors
+          ? <ConnectorsPanel key="daemon" initialConnectors={connectors}
+            onApply={(next) => saveDaemonConnectors(next)} onTestConnector={(connector) => testConnector(connector)} />
+          : <UnloadedSettings source="Connectors" testId="connectors-unloaded">
+            <ConnectorsPanel key="local" storage={null} onApply={refuseUnloadedSave("Connectors")} />
+          </UnloadedSettings>} />,
+      })),
+    "Connectors load from and save to the daemon's connectors route. Until they load, editing and Apply stay off. Test checks the saved config and credential env var on the daemon; it does not contact the connector."),
 
   def("provider-connect", "Connect providers", "providers", "Quick connect and per-provider granularity for CLI sign-in.",
     () => import("../components/provider-connect/ProviderConnectPanel")
       .then(({ ProviderConnectPanel }) => ({
         default: () => <LiveFeed source="Provider sign-in status" load={loadProviderAuth}
-          render={(feed) => <ProviderConnectPanel observations={feed?.observations} nowMs={feed?.checkedAtMs} />} />,
+          render={(feed) => <ProviderConnectPanel observations={feed?.observations} nowMs={feed?.checkedAtMs}
+            onTestConnection={(providerId) => testProviderConnection(providerId)} />} />,
       })),
-    "Connection status is read from the daemon provider auth check. Sign-in still runs in each provider CLI."),
+    "Connection status and Test come from the daemon provider checks. Sign-in still runs in each provider CLI."),
   def("provider-pacing", "Pacing and install", "providers", "Per-provider pacing and install commands.",
     () => import("../components/provider-pacing/ProviderPacingAndInstallPanel")
       .then(({ ProviderPacingAndInstallPanel }) => ({

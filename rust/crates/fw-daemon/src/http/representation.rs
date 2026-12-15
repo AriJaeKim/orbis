@@ -130,7 +130,10 @@ pub(super) fn representation(
         | Resource::Healthz
         | Resource::WebPrompt
         | Resource::LocalLlm(_)
+        | Resource::Desktop(_)
         | Resource::HooksToggle
+        | Resource::HooksConfig
+        | Resource::HooksCustom
         | Resource::Clarify
         | Resource::Attachments
         | Resource::Transcribe

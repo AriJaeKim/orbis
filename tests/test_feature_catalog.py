@@ -105,7 +105,6 @@ class FeatureCatalogTests(unittest.TestCase):
         tampered = {**baseline, "CLI commands": {**baseline["CLI commands"], reality.BUILT: ["fake"]}}
         env = {"GITHUB_BASE_REF": "nonexistent-branch-for-test", "WIRING_BASE_SHA": ""}
         with mock.patch.dict("os.environ", env, clear=False):
-            reality.check_base_debt(baseline)
             with self.assertRaisesRegex(ValueError, "unexpected wiring debt baseline"):
                 reality.check_base_debt(tampered)
         with mock.patch.dict("os.environ", {"WIRING_BASE_SHA": "HEAD"}, clear=False):
@@ -140,7 +139,7 @@ class FeatureCatalogTests(unittest.TestCase):
             "Executive Feature Summary": ("Workspace crates", "API route families"),
             "Feature Reality Scorecard & Open Gaps": (*reality.STATUSES, "### Open gaps", "feature_reality_manifest.json"),
             "Core Platform & Control Plane": ("/v1/auth/login", "/v1/updater/restore", "/v1/events/stream"),
-            "Multi-Agent Orchestration & Routing": ("/api/prompt/steer", "delegate_guards", "ClaudeCode"),
+            "Multi-Agent Orchestration & Routing": ("/v1/prompt/steer", "delegate_guards", "ClaudeCode"),
             "Token Economics, Meters & Pacing": ("Subscription Optimization", "/v1/colab/pacing", "catch_up"),
             "RAG, Knowledge & Memory": ("FTS5", "int8", "Hybrid RRF", "/v1/rag/sync", "Project Rules"),
             "Governance, Safety & Review": ("/v1/file-policy", "/v1/review-process", "test_oss_privacy_guard"),

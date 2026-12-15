@@ -1,4 +1,4 @@
-//! HTTP handlers for `/v1/live` and `/v1/fleet/peers` (and legacy `/api/*` aliases).
+//! HTTP handlers for `/v1/live` and `/v1/fleet/peers`.
 use super::backlog_schedules::{live_backlog, read_scheduled_tasks};
 use super::coach_stores::{build_coach_loop_projection, read_local_stores};
 use super::colab::{build_live_colab_pacing, scan_colab_profiles};
@@ -29,7 +29,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// Handle `GET/HEAD /v1/fleet/peers` and `/api/fleet/peers`.
+/// Handle `GET/HEAD /v1/fleet/peers`.
 pub(crate) fn respond_fleet_peers(
     head: &Head<'_>,
     toggles: Option<&ToggleStore>,
@@ -65,7 +65,7 @@ pub(crate) fn respond_fleet_peers(
     )
 }
 
-/// Handle `GET/HEAD /v1/live` and `/api/live`.
+/// Handle `GET/HEAD /v1/live`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn respond_live(
     head: &Head<'_>,

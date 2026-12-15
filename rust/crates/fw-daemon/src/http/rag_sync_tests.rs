@@ -55,7 +55,7 @@ fn rag_sync_requires_auth_and_polls_the_same_job() {
     let start = body(&send(&post(url, &hdr, b"{}")));
     assert_eq!(start["state"], "running");
     assert_eq!(
-        body(&send(&post("/api/rag/sync", &hdr, b"{}")))["id"],
+        body(&send(&post("/v1/rag/sync", &hdr, b"{}")))["id"],
         start["id"]
     );
     db.execute_batch("ROLLBACK").unwrap();
@@ -227,8 +227,8 @@ fn rag_sync_config_requires_auth_validates_and_persists() {
         saved["daemon_rag_sync"],
         json!({"interval_secs": 300, "enabled": true})
     );
-    let alias = body(&send(&post("/api/rag/sync/config", &hdr, on)));
-    assert_eq!(alias["auto_sync_interval_secs"], 900);
+    let updated = body(&send(&post("/v1/rag/sync/config", &hdr, on)));
+    assert_eq!(updated["auto_sync_interval_secs"], 900);
     assert_eq!(
         body(&send(&get("/v1/rag/sync", &hdr)))["auto_sync_interval_secs"],
         900

@@ -189,7 +189,7 @@ fn pr_snapshot_backend_handles_injected_cache_file_ttl_and_unavailable() {
         .with_pr_snapshot(Arc::new(stub_valid))
         .with_service_prober(Arc::new(StubServiceProber));
     let resp = route_with_live_services(
-        &http_get(LEGACY_LIVE_PATH, &auth_hdr()),
+        &http_get(LIVE_PATH, &auth_hdr()),
         &snap,
         Some(&services),
         Some(&token),
@@ -514,7 +514,9 @@ fn fleet_peers_route_exposes_share_toggle_and_enforces_auth_and_methods() {
     };
     let services = LiveServices::new().with_fleet_peers(Arc::new(StubFleetPeers(vec![peer])));
 
-    for path in [FLEET_PEERS_PATH, LEGACY_FLEET_PEERS_PATH] {
+    {
+
+        let path = FLEET_PEERS_PATH;
         let unauth = crate::http::route_with_toggles_and_live(
             &http_get(path, ""),
             &snap,
@@ -651,7 +653,7 @@ fn per_peer_local_llms_override_disables_probing_for_single_peer_only() {
     let disabled_node = nodes.iter().find(|n| n.hostname == "peer-disabled").unwrap();
     assert!(disabled_node.local_llms.is_empty());
 
-    // Also verify GET /api/fleet/peers projects fleet_sharing and filters per-peer local_llms.
+    // Also verify GET /v1/fleet/peers projects fleet_sharing and filters per-peer local_llms.
     let root = crate::storage::tests::temp_root("fw-fleet-peers-per-peer");
     let store = ToggleStore::new(&root);
     let (status, providers) = (json!({"ok": true}), json!({}));
@@ -715,7 +717,7 @@ fn per_peer_local_llms_override_disables_probing_for_single_peer_only() {
     store.apply_patch(&patch_req, 200).unwrap();
 
     let resp = crate::http::route_with_toggles_and_live(
-        &http_get(LEGACY_FLEET_PEERS_PATH, &auth_hdr()),
+        &http_get(FLEET_PEERS_PATH, &auth_hdr()),
         &snap,
         Some(&store),
         Some(&services),

@@ -15,7 +15,7 @@ import type { CreatedProjectPayload } from "./components/project-create";
 /// the panel shows its unavailable state, and a value the daemon does not report stays null instead of 0.
 
 export type Json = Record<string, unknown>;
-type Method = "GET" | "POST";
+type Method = "GET" | "POST" | "PUT" | "DELETE";
 
 export const S4_ROUTES = {
   mcp: V1_ROUTES.getMcp,

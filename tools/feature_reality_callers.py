@@ -16,7 +16,7 @@ TRANSPORT = "browserDaemonTransport"
 ROUTE = re.compile(r"/(?:api|v1)/[a-z0-9_/-]+")
 HELPERS = {"request", "requestRag", "mountRagAdmin", "apiJson", "apiJsonLive", "api",
            "loadList", "policyApi", "mutate", "putSettings", "readJson", "save",
-           "browserDaemonFetchJson", "fetchWithTimeout"}
+           "browserDaemonFetchJson", "fetchWithTimeout", "fwPanelRead"}
 FREEZE = ["Object", ".", "freeze"]
 FETCH = object()
 UNKNOWN = frozenset()
@@ -301,7 +301,7 @@ def web_callers(page, scripts, web=WEB):
     scan = _Scan(tables, ROUTES)
     for block in blocks:
         if any(key in block for key in ("/api/", "/v1/", "V1_ROUTES")):
-            scan.walk(_parse(block), {"fetch": FETCH})
+            scan.walk(_parse(block), {"fetch": FETCH, "fwPanelRead": FETCH})
     return scan.paths
 
 

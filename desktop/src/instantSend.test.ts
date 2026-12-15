@@ -99,7 +99,7 @@ for (const width of [390, 1280]) {
           expect(requests[0].url).toBe("/v1/threads");
           requests[0].resolve({ thread: { id: "new" } });
         }
-        await vi.waitFor(() => expect(requests[requests.length - 1]?.url).toBe("/api/prompt"));
+        await vi.waitFor(() => expect(requests[requests.length - 1]?.url).toBe("/v1/prompt"));
         const first = requests[requests.length - 1];
         expect(first.body.thread_id).toBe(overview ? "new" : "existing");
         expect(first.body.prompt).toBe("hello");

@@ -223,16 +223,16 @@ fn http_loops_catalog_and_toggle_routes_enforce_contracts() {
     assert_eq!(tbody["loop"]["provider"], "codex");
     assert_eq!(tbody["loop"]["has_override"], true);
 
-    // Verify persisted state via legacy /api/loops/catalog alias.
-    let legacy_cat = route_with_modular_choices(
-        &req_bytes("GET", LEGACY_LOOPS_CATALOG_PATH, &auth_hdr(), b""),
+    // Verify persisted state via /v1/loops/catalog.
+    let persisted_cat = route_with_modular_choices(
+        &req_bytes("GET", LOOPS_CATALOG_PATH, &auth_hdr(), b""),
         &snap,
         Some(&store),
         Some(&tok),
         at_now(),
     );
-    assert_eq!(legacy_cat.status, 200);
-    let lbody = parsed_body(&legacy_cat);
+    assert_eq!(persisted_cat.status, 200);
+    let lbody = parsed_body(&persisted_cat);
     let entry = lbody["groups"]["improvement"]
         .as_array()
         .unwrap()
@@ -247,7 +247,7 @@ fn http_loops_catalog_and_toggle_routes_enforce_contracts() {
 }
 
 #[test]
-fn loop_polymath_investigation_is_listed_opt_in_and_toggles_over_both_route_aliases() {
+fn loop_polymath_investigation_is_listed_opt_in_and_toggles_over_http() {
     let dir = temp_root("fw-modular-choices-polymath");
     let store = ModularChoicesStore::new(&dir);
     let (st, pr) = snap_values();
@@ -316,7 +316,7 @@ fn loop_polymath_investigation_is_listed_opt_in_and_toggles_over_both_route_alia
     assert_eq!(on["loop"]["enabled"], true);
     assert_eq!(on["loop"]["opted_in"], true);
     assert!(dir.join(LOOPS_CONFIG_FILE_NAME).is_file());
-    let persisted = find(&get(LEGACY_LOOPS_CATALOG_PATH));
+    let persisted = find(&get(LOOPS_CATALOG_PATH));
     assert_eq!(persisted["enabled"], true);
     assert_eq!(persisted["opted_in"], true);
     // A fresh store over the same state dir sees the persisted opt-in.
@@ -331,7 +331,7 @@ fn loop_polymath_investigation_is_listed_opt_in_and_toggles_over_both_route_alia
     );
 
     let off = toggle(
-        LEGACY_LOOPS_TOGGLE_PATH,
+        LOOPS_TOGGLE_PATH,
         br#"{"id":"polymath_investigation","enabled":false}"#,
     );
     assert_eq!(off["loop"]["enabled"], false);

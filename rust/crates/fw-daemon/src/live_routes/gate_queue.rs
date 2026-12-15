@@ -101,7 +101,7 @@ pub struct GateQueueCompletedEntry {
     pub duration_s: Option<u64>,
 }
 
-/// Summary projection of `<daemon_dir>/gates/queue.json` for `/v1/live` and `/api/live`.
+/// Summary projection of `<daemon_dir>/gates/queue.json` for `/v1/live`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GateQueueSummary {
     pub available: bool,

@@ -81,7 +81,7 @@ fn colab_profiles_scan_handles_valid_missing_corrupt_and_redirected() {
         crate::storage::tests::remove_dir_redirect(&h100_dir);
     }
 
-    // Route integration check on /api/live and /v1/live.
+    // Route integration check on /v1/live.
     let (status, providers) = (json!({"ok": true}), json!({}));
     let snap = Snapshot {
         status: &status,
@@ -91,7 +91,8 @@ fn colab_profiles_scan_handles_valid_missing_corrupt_and_redirected() {
     let services = LiveServices::new()
         .with_fw_dir(&root)
         .with_service_prober(Arc::new(StubServiceProber));
-    for path in [LIVE_PATH, LEGACY_LIVE_PATH] {
+    {
+        let path = LIVE_PATH;
         let resp = route_with_live_services(
             &http_get(path, &auth_hdr()),
             &snap,
@@ -216,7 +217,7 @@ fn gate_queue_summary_projection_handles_valid_missing_and_corrupt() {
         .with_service_prober(Arc::new(StubServiceProber));
 
     let resp = route_with_live_services(
-        &http_get(LEGACY_LIVE_PATH, &auth_hdr()),
+        &http_get(LIVE_PATH, &auth_hdr()),
         &snap,
         Some(&services),
         Some(&token),
@@ -369,7 +370,9 @@ fn live_route_includes_colab_pacing_under_providers_and_top_level() {
         .with_fw_dir(&fw_dir)
         .with_service_prober(Arc::new(StubServiceProber));
 
-    for path in [LEGACY_LIVE_PATH, LIVE_PATH] {
+    {
+
+        let path = LIVE_PATH;
         let resp = route_with_live_services(
             &http_get(path, &auth_hdr()),
             &snap,
@@ -489,7 +492,7 @@ fn backlog_projection_reads_markdown_fail_closed_and_bounds_size() {
         .with_service_prober(Arc::new(StubServiceProber));
 
     let resp = route_with_live_services(
-        &http_get(LEGACY_LIVE_PATH, &auth_hdr()),
+        &http_get(LIVE_PATH, &auth_hdr()),
         &snap,
         Some(&services),
         Some(&token),

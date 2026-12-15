@@ -1,4 +1,4 @@
-//! T3 Code HTTP quota-source projection (`GET /v1/t3/quota`).
+//! T3 Code HTTP quota-source projection (`GET /v1/integrations/t3/quota-source`).
 //!
 //! Projects live `claude`, `codex`, and `gemini` meter windows from `fw-daemon`'s
 //! status snapshot into T3's `version: 1` HTTP quota-source contract

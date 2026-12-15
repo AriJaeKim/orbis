@@ -37,7 +37,7 @@ pub struct BacklogTodoItem {
     pub tag: String,
 }
 
-/// Backlog projection for `/v1/live` and `/api/live`.
+/// Backlog projection for `/v1/live`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BacklogReport {
     pub count: usize,

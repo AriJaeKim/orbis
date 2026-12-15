@@ -73,7 +73,7 @@ fn post_api_prompt_and_adhoc_wire_pre_execution_rag_and_record_prompt_trace() {
         providers: &providers,
     };
 
-    // 1. POST /api/prompt injects RAG at user-turn tail, preserves system prefix in history, and records trace.
+    // 1. POST /v1/prompt injects RAG at user-turn tail, preserves system prefix in history, and records trace.
     let body = serde_json::to_vec(&json!({
         "prompt": "Fix the clippy warning in route_with_options_and_services",
         "provider": "qwen4",
@@ -107,7 +107,7 @@ fn post_api_prompt_and_adhoc_wire_pre_execution_rag_and_record_prompt_trace() {
         assert!(calls[0].prompt.contains(RAG_TAIL_MARKER_BEGIN));
     }
 
-    // Verify PromptTraceStore + GET /api/prompt/trace exposes {rag_engine, rag_hits, rag_latency_ms, rag_status}.
+    // Verify PromptTraceStore + GET /v1/prompt/trace exposes {rag_engine, rag_hits, rag_latency_ms, rag_status}.
     let trace_resp = respond_prompt_trace(Some("id=trace_rag_1"), Some(&web_host));
     assert_eq!(trace_resp.status, 200);
     let trace_json: serde_json::Value =
@@ -153,7 +153,7 @@ fn post_api_prompt_and_adhoc_wire_pre_execution_rag_and_record_prompt_trace() {
         assert!(!calls[1].prompt.contains(RAG_TAIL_MARKER_BEGIN));
     }
 
-    // 3. POST /api/adhoc detached worker also runs pre-execution RAG stage & records trace.
+    // 3. POST /v1/adhoc detached worker also runs pre-execution RAG stage & records trace.
     let adhoc_dir = crate::storage::tests::temp_root("fw-dyn-rag-adhoc");
     let adhoc_store = AdHocStore::new(&adhoc_dir);
     let row =

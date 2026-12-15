@@ -31,6 +31,20 @@ fn read_json(root: &Path, path: &Path) -> Option<Value> {
     parse_strict(&raw?, JsonLimits::strict(MCP_MAX_BYTES, 128)).ok()
 }
 
+/// Both the daemon and the advisory must reject a malformed RAM ceiling. Only
+/// absence of the entire section allows engine settings to use the defaults.
+pub fn policy(config: &Value) -> Option<SlotRefillPolicy> {
+    const RAM_RANGE: std::ops::RangeInclusive<f64> = 1.0..=100.0;
+    let Some(section) = config.as_object()?.get("slot_refill") else {
+        return Some(SlotRefillPolicy::default());
+    };
+    let fields = section.as_object()?;
+    let policy: SlotRefillPolicy = serde_json::from_value(section.clone()).ok()?;
+    let known = serde_json::to_value(&policy).ok()?;
+    (RAM_RANGE.contains(&policy.max_ram_pct) && fields.keys().all(|k| known.get(k).is_some()))
+        .then_some(policy)
+}
+
 /// This module is registered only for PreToolUse. It needs no tool input.
 pub fn advisory(skill_dir: &Path) -> Option<Value> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
@@ -44,9 +58,13 @@ fn advisory_at(skill_dir: &Path, now: u64) -> Option<Value> {
     } else {
         Value::Null
     };
-    let config = read_json(skill_dir, &skill_dir.join(CONFIG_FILE)).unwrap_or_default();
-    let mut policy = serde_json::from_value::<SlotRefillPolicy>(config["slot_refill"].clone())
-        .unwrap_or_default();
+    let path = skill_dir.join(CONFIG_FILE);
+    let config = if path.try_exists().ok()? {
+        read_json(skill_dir, &path)?
+    } else {
+        json!({})
+    };
+    let mut policy = policy(&config)?;
     if let Some(ui) = toggles.pointer("/engine_settings/slot_refill") {
         policy.enabled = ui["enabled"].as_bool()?;
         policy.target_slots_per_pool = ui["min_active_streams"].as_u64()?.try_into().ok()?;

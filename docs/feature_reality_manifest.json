@@ -3,12 +3,17 @@
     "Import & Export": [
       "openExportConfigs",
       "btn(\"Export Configs (MD)\", \"\", openExportConfigs",
-      "/api/export/configs-md"
+      "/v1/export/configs-md"
     ],
     "Auto Mode Policy & Routing Matrix": [
       "fwAutoPolicyReloadBtn",
       "onclick: loadAndRenderPolicy",
-      "/api/auto/policy"
+      "/v1/auto/policy"
+    ],
+    "Per-Provider Granularity": [
+      "fwxAdvList",
+      "async function saveAdv(id, patch, card)",
+      "/v1/toggles"
     ]
   },
   "gaps": [
@@ -16,7 +21,6 @@
       "surface": "API route families",
       "status": "Built / Unwired",
       "items": [
-        "/api/orchestrator",
         "/v1/harness"
       ],
       "source": "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
@@ -45,196 +49,6 @@
     },
     {
       "surface": "API route families",
-      "status": "Dead / Legacy",
-      "items": [
-        "/api/colab"
-      ],
-      "source": "rust/crates/fw-daemon/src/http.rs",
-      "source_token": "\"/v1/colab/pacing\" | \"/api/colab/pacing\"",
-      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
-    },
-    {
-      "surface": "API route families",
-      "status": "Dead / Legacy",
-      "items": [
-        "/api/feature-requests"
-      ],
-      "source": "rust/crates/fw-daemon/src/http.rs",
-      "source_token": "| \"/api/feature-requests\"",
-      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
-    },
-    {
-      "surface": "API route families",
-      "status": "Dead / Legacy",
-      "items": [
-        "/api/file-policy"
-      ],
-      "source": "rust/crates/fw-daemon/src/http.rs",
-      "source_token": "\"/v1/file-policy\" | \"/api/file-policy\"",
-      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
-    },
-    {
-      "surface": "API route families",
-      "status": "Dead / Legacy",
-      "items": [
-        "/api/loops"
-      ],
-      "source": "rust/crates/fw-daemon/src/http.rs",
-      "source_token": "LOOPS_CATALOG_PATH | LEGACY_LOOPS_CATALOG_PATH",
-      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
-    },
-    {
-      "surface": "API route families",
-      "status": "Dead / Legacy",
-      "items": [
-        "/api/memory-files"
-      ],
-      "source": "rust/crates/fw-daemon/src/http.rs",
-      "source_token": "path == \"/v1/memory-files\" || path == \"/api/memory-files\"",
-      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
-    },
-    {
-      "surface": "API route families",
-      "status": "Dead / Legacy",
-      "items": [
-        "/api/models"
-      ],
-      "source": "rust/crates/fw-daemon/src/http.rs",
-      "source_token": "MODEL_CATALOG_PATH | \"/api/models\"",
-      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
-    },
-    {
-      "surface": "API route families",
-      "status": "Dead / Legacy",
-      "items": [
-        "/api/projects"
-      ],
-      "source": "rust/crates/fw-daemon/src/http.rs",
-      "source_token": "\"/v1/projects\" | \"/api/projects\"",
-      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
-    },
-    {
-      "surface": "API route families",
-      "status": "Dead / Legacy",
-      "items": [
-        "/api/schedules"
-      ],
-      "source": "rust/crates/fw-daemon/src/http.rs",
-      "source_token": "SCHEDULES_PATH | LEGACY_FW_SCHEDULES_PATH | API_SCHEDULES_PATH",
-      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
-    },
-    {
-      "surface": "API route families",
-      "status": "Dead / Legacy",
-      "items": [
-        "/api/standalone"
-      ],
-      "source": "rust/crates/fw-daemon/src/http.rs",
-      "source_token": "| crate::standalone_cutover_route::API_STANDALONE_CUTOVER_PATH",
-      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
-    },
-    {
-      "surface": "API route families",
-      "status": "Dead / Legacy",
-      "items": [
-        "/api/threads"
-      ],
-      "source": "rust/crates/fw-daemon/src/http.rs",
-      "source_token": "\"/v1/threads\" | \"/api/threads\"",
-      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
-    },
-    {
-      "surface": "API route families",
-      "status": "Dead / Legacy",
-      "items": [
-        "/v1/auto"
-      ],
-      "source": "rust/crates/fw-daemon/src/http.rs",
-      "source_token": "AUTO_POLICY_PATH | LEGACY_AUTO_POLICY_PATH",
-      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
-    },
-    {
-      "surface": "API route families",
-      "status": "Dead / Legacy",
-      "items": [
-        "/v1/export"
-      ],
-      "source": "rust/crates/fw-daemon/src/http.rs",
-      "source_token": "| crate::export_import_routes::LEGACY_EXPORT_CONFIGS_MD_PATH",
-      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
-    },
-    {
-      "surface": "API route families",
-      "status": "Dead / Legacy",
-      "items": [
-        "/v1/fleet"
-      ],
-      "source": "rust/crates/fw-daemon/src/http.rs",
-      "source_token": "FLEET_PEERS_PATH | crate::live_routes::LEGACY_FLEET_PEERS_PATH",
-      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
-    },
-    {
-      "surface": "API route families",
-      "status": "Dead / Legacy",
-      "items": [
-        "/v1/import"
-      ],
-      "source": "rust/crates/fw-daemon/src/http.rs",
-      "source_token": "| crate::export_import_routes::LEGACY_IMPORT_SERVICE_PATH",
-      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
-    },
-    {
-      "surface": "API route families",
-      "status": "Dead / Legacy",
-      "items": [
-        "/v1/prompt"
-      ],
-      "source": "rust/crates/fw-daemon/src/http.rs",
-      "source_token": "V1_PROMPT_HISTORY_PATH | API_PROMPT_HISTORY_PATH",
-      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
-    },
-    {
-      "surface": "API route families",
-      "status": "Dead / Legacy",
-      "items": [
-        "/v1/regression"
-      ],
-      "source": "rust/crates/fw-daemon/src/http.rs",
-      "source_token": "| crate::regression::LEGACY_REGRESSION_SUMMARY_PATH",
-      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
-    },
-    {
-      "surface": "API route families",
-      "status": "Dead / Legacy",
-      "items": [
-        "/v1/scripts"
-      ],
-      "source": "rust/crates/fw-daemon/src/http.rs",
-      "source_token": "CUSTOM_SCRIPTS_PATH | \"/v1/custom-scripts\"",
-      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
-    },
-    {
-      "surface": "API route families",
-      "status": "Dead / Legacy",
-      "items": [
-        "/v1/t3"
-      ],
-      "source": "rust/crates/fw-daemon/src/http.rs",
-      "source_token": "\"/v1/integrations/t3/quota-source\" | \"/v1/t3/quota\"",
-      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
-    },
-    {
-      "surface": "API route families",
-      "status": "Dead / Legacy",
-      "items": [
-        "/v1/tailscale"
-      ],
-      "source": "rust/crates/fw-daemon/src/http.rs",
-      "source_token": "TAILSCALE_STATUS_PATH | crate::tailscale::API_TAILSCALE_STATUS_PATH",
-      "note": "Compatibility and duplicate paths. Check consumers before retiring aliases."
-    },
-    {
-      "surface": "API route families",
       "status": "Partially Wired / Drifted",
       "items": [
         "/v1/schedules",
@@ -244,26 +58,6 @@
       "route": "/v1/loops/catalog",
       "source_token": "Box::new(crate::schedules::RecordOnlyDispatcher)",
       "note": "Distinguish enrollment, recording and actual execution."
-    },
-    {
-      "surface": "Web tabs",
-      "status": "Partially Wired / Drifted",
-      "items": [
-        "chats"
-      ],
-      "source": "web/index.html",
-      "source_token": "if (key !== \"delegates\" && threadPolls.get(key) === poll)",
-      "note": "Check the error fallback for delegate polling."
-    },
-    {
-      "surface": "Web tabs",
-      "status": "Partially Wired / Drifted",
-      "items": [
-        "monitor"
-      ],
-      "source": "web/index.html",
-      "source_token": "if (t3Status.offsetParent || t3Console.checked || t3Running.checked) t3Monitor();",
-      "note": "Check background polling when the Monitor tab is hidden."
     },
     {
       "surface": "Settings groups",
@@ -369,46 +163,6 @@
       "note": "The browser checks network endpoints via /healthz but cannot verify local binaries or Unix sockets."
     },
     {
-      "surface": "Settings groups",
-      "status": "Partially Wired / Drifted",
-      "items": [
-        "License & Build"
-      ],
-      "source": "web/index.html",
-      "source_token": "id=\"settingsLicenseTag\">Personal Live",
-      "note": "Distinguish local input checks from remote or license verification."
-    },
-    {
-      "surface": "Settings groups",
-      "status": "Partially Wired / Drifted",
-      "items": [
-        "Per-Provider Granularity"
-      ],
-      "source": "web/index.html",
-      "source_token": "store.set(KEYS.adv, adv)",
-      "note": "Distinguish browser preferences from persistent provider writes."
-    },
-    {
-      "surface": "Settings groups",
-      "status": "Partially Wired / Drifted",
-      "items": [
-        "Pro Operator Envelope"
-      ],
-      "source": "web/index.html",
-      "source_token": "if (r.ok) _proEnvPolicyCache = base;\n      } catch (_) {}",
-      "note": "Surface policy write failures."
-    },
-    {
-      "surface": "Settings groups",
-      "status": "Partially Wired / Drifted",
-      "items": [
-        "Customizability Prompt"
-      ],
-      "source": "web/index.html",
-      "source_token": "box.textContent = \"Saved custom rule:",
-      "note": "Distinguish locally saved rules from applied commands."
-    },
-    {
       "surface": "Desktop views",
       "status": "Built / Unwired",
       "items": [
@@ -432,50 +186,10 @@
       "surface": "Desktop panels",
       "status": "Partially Wired / Drifted",
       "items": [
-        "ConnectorsPanel"
-      ],
-      "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
-      "source_token": "The daemon has no outbound connector API yet",
-      "note": "Connector changes remain local drafts."
-    },
-    {
-      "surface": "Desktop panels",
-      "status": "Partially Wired / Drifted",
-      "items": [
-        "RuleBuilderPanel"
-      ],
-      "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
-      "source_token": "The daemon has no guard evaluator",
-      "note": "No guard evaluator or save path is available."
-    },
-    {
-      "surface": "Desktop panels",
-      "status": "Partially Wired / Drifted",
-      "items": [
-        "PreToolSettingsPanel"
-      ],
-      "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
-      "source_token": "Rules drafted here are not sent",
-      "note": "File policy is live. Rule edits remain local drafts."
-    },
-    {
-      "surface": "Desktop panels",
-      "status": "Partially Wired / Drifted",
-      "items": [
-        "ProSafetyHooksPanel"
-      ],
-      "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
-      "source_token": "The daemon has no master hooks switch",
-      "note": "Hook timers and scripts are live. The master switch is a local draft."
-    },
-    {
-      "surface": "Desktop panels",
-      "status": "Partially Wired / Drifted",
-      "items": [
         "AgentBrainPanel"
       ],
       "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
-      "source_token": "Agent files and skills cannot be applied yet.",
+      "source_token": "Skills cannot be applied yet.",
       "note": "MCP server changes are live. File and skill edits remain local drafts."
     },
     {
@@ -487,16 +201,6 @@
       "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
       "source_token": "Idle worktrees come from a daemon dry run.",
       "note": "Worktree scans are live. Pruning is disabled and rollback is a local preview."
-    },
-    {
-      "surface": "Desktop panels",
-      "status": "Partially Wired / Drifted",
-      "items": [
-        "ProviderConnectPanel"
-      ],
-      "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
-      "source_token": "Connection status is read from the daemon provider auth check. Sign-in still runs in each provider CLI.",
-      "note": "Reads /v1/providers/auth connection status, but in-app sign-in, Codex API key setup, and local provider probes are not wired in the workbench."
     }
   ]
 }

@@ -12,7 +12,7 @@ fn dashboard_engine_apply_round_trips_and_rejects_form_data() {
         let bytes = body.to_string();
         let headers = format!("{}Content-Length: {}\r\n", auth_hdr(), bytes.len());
         route_with_toggles(
-            &req_bytes("POST", "/api/toggles", &headers, bytes.as_bytes()),
+            &req_bytes("POST", "/v1/toggles", &headers, bytes.as_bytes()),
             &snap,
             Some(&store),
             Some(&bearer()),

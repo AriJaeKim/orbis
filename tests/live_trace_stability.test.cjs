@@ -132,7 +132,7 @@ test("an acknowledged turn recovers its saved reply without resending the prompt
   assert.equal(turn.accepted, true);
   ctx.fetch = async (url, options) => {
     assert.equal(options.method, undefined);
-    return { ok: true, json: async () => url === "/api/prompt/trace?id=p&after=1"
+    return { ok: true, json: async () => url === "/v1/prompt/trace?id=p&after=1"
       ? { prompt_id: "p", found: true, done: true, events: [], next_index: 1 }
       : { messages: [{ role: "user", content: "Hello" },
           { role: "assistant", content: "Answer", id: "reply", created_at: new Date(15000).toISOString() }] } };

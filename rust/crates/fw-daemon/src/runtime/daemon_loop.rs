@@ -41,6 +41,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+// The PreToolUse hook rejects observations older than 60 seconds. Heartbeats
+// can be configured up to five minutes apart, so refill needs its own deadline.
+const SLOT_REFILL_INTERVAL: Duration = Duration::from_secs(15);
+
 /// Host RAM reader for the scheduler's ceiling guard; shares the RAG auto-sync source.
 fn host_ram_probe() -> crate::schedules::RamProbe {
     Arc::new(|| crate::host::sample_memory().map(|snap| snap.used_percent))
@@ -512,6 +516,9 @@ where
         Some(s) if s.is_object() => s,
         _ => empty_status(),
     };
+    // HTTP serves this snapshot before the first poll. The runtime environment
+    // is already known, even though the cached readings have no fresh evidence.
+    status["environment"] = json!(options.environment.as_str());
     if let Some(server) = &mut http {
         server.capture_runtime(options, has_runner, pr_watcher.is_some(), hook_timer_worker.is_some());
     }
@@ -547,9 +554,12 @@ where
         let _ = slot_refill_publisher::clear(dir);
     }
     let mut next = Instant::now();
+    let mut next_refill = next;
+    let mut status_observed_at = None;
     while !stop.load(Ordering::Relaxed) && !regular_exists_no_follow(&stopped)? {
         if Instant::now() >= next {
             let started = Instant::now();
+            let observed_at = crate::clock::epoch_now();
             let sample = poll();
             let valid = matches!(sample, Ok(Value::Object(_)));
             match sample {
@@ -560,6 +570,9 @@ where
                 Ok(_) => status["error"] = json!("invalid poll snapshot"),
                 Err(e) => status["error"] = json!(e.to_string()),
             }
+            // Heartbeat updated_at also advances on errors. Never renew refill
+            // evidence from a failed poll or from the previous on-disk status.
+            status_observed_at = (valid && status["error"].is_null()).then_some(observed_at);
             let poll_duration = started.elapsed();
             status["pid"] = json!(std::process::id());
             status["start_time_s"] = json!(start_time_s);
@@ -607,19 +620,19 @@ where
                 }
                 server.refresh_token_economics();
             }
-            // Only the primary dispatches and publishes shared refill state.
-            // Run every tick regardless of the startup flag: `tick` re-reads the
-            // config, so enabling publishes and disabling clears, both live.
-            if !options.shared_state {
-                let _ = slot_refill_publisher::live::tick(
-                    dir,
-                    &status,
-                    slot_refill_publisher::live::prompt_count(refill_web.as_ref()),
-                    sessions.as_deref().filter(|_| has_runner),
-                    || crate::host::sample_memory().map(|m| m.used_percent),
-                );
-            }
             next = Instant::now() + interval;
+        }
+        // Only the primary dispatches. Re-read settings even when disabled at startup.
+        if !options.shared_state && Instant::now() >= next_refill {
+            let _ = slot_refill_publisher::live::tick(
+                dir,
+                &status,
+                status_observed_at,
+                slot_refill_publisher::live::prompt_count(refill_web.as_ref()),
+                sessions.as_deref().filter(|_| has_runner),
+                || crate::host::sample_memory().map(|m| m.used_percent),
+            );
+            next_refill = Instant::now() + SLOT_REFILL_INTERVAL;
         }
         api.serve_one(&status)?;
         if !options.shared_state

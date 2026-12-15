@@ -28,7 +28,7 @@ async function render(snapshot, response, gitResponse) {
   await panel.runInNewContext({
     AbortController, setTimeout, clearTimeout, document: { createElement: element }, gBody, isDemo: false, curRoot: "", liveData: snapshot,
     async fetch(url, options) {
-      if (url === "/api/live") {
+      if (url === "/v1/live") {
         assert.ok(options.signal instanceof AbortSignal);
         requests.push({ credentials: options.credentials, cache: options.cache });
         if (!response) throw new Error("offline");

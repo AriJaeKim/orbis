@@ -61,9 +61,8 @@ class DaemonSeams(LiveDaemonCase):
             "/v1/backlog": {"items": list, "counts": dict},
             "/v1/schedules": {"schedules": list, "counts": dict, "scheduler": dict},
             "/v1/loops/catalog": {"groups": dict, "loops": list, "scheduler": dict},
-            "/v1/models": {"providers": list},
             "/v1/models/catalog": {"providers": list},
-            "/api/models": {"providers": list},
+            "/v1/models": {"providers": list},
             "/v1/colab/status": {"status": str, "always_active": bool},
             "/v1/threads": {"threads": list},
         }

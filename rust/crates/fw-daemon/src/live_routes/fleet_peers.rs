@@ -60,7 +60,7 @@ pub struct PeerLocalLlm {
     pub reachable: bool,
 }
 
-/// Single Tailscale machine projected into `/v1/live` and `/api/live` under `fleet.nodes`.
+/// Single Tailscale machine projected into `/v1/live` under `fleet.nodes`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FleetPeer {
     pub host: String,

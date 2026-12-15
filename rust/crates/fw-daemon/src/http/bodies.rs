@@ -38,9 +38,30 @@ pub(super) struct ClearThreadBody {
     pub(super) handoff_summary: String,
 }
 
+pub(crate) fn client_request_id<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<String>, D::Error> {
+    const MAX_ID_BYTES: usize = 128;
+    let id = String::deserialize(de)?;
+    if !(1..=MAX_ID_BYTES).contains(&id.len())
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return Err(serde::de::Error::custom("invalid client_request_id"));
+    }
+    Ok(Some(id))
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CreateDelegateBody {
+    #[serde(
+        default,
+        deserialize_with = "client_request_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(super) client_request_id: Option<String>,
     #[serde(default)]
     pub(super) id: Option<String>,
     pub(super) parent_thread_id: String,
@@ -236,4 +257,49 @@ pub(super) fn worktree_remove_force(query: Option<&str>) -> Result<bool, &'stati
         }
     }
     Ok(force.unwrap_or(false))
+}
+
+#[test]
+fn create_routes_accept_only_safe_client_request_ids() {
+    use crate::schedules::CreateScheduleBody;
+    let mut delegate = json!({"parent_thread_id":"thread","provider":"codex","prompt":"work"});
+    let mut schedule =
+        json!({"name":"daily","prompt":"work","cadence":{"kind":"interval","interval_secs":60}});
+    let check = |d: &Value, s: &Value, expected: Option<&str>, valid: bool| {
+        let a = parse_json_body::<CreateDelegateBody>(&serde_json::to_vec(d).unwrap());
+        let b = parse_json_body::<CreateScheduleBody>(&serde_json::to_vec(s).unwrap());
+        if valid {
+            assert_eq!(a.unwrap().client_request_id.as_deref(), expected);
+            assert_eq!(b.unwrap().client_request_id.as_deref(), expected);
+        } else {
+            assert_eq!(a.err().unwrap().status, 400);
+            assert_eq!(b.unwrap_err().status, 400);
+        }
+    };
+    check(&delegate, &schedule, None, true);
+    for id in [
+        json!("abc_.-09"),
+        json!("a".repeat(128)),
+        json!("a".repeat(129)),
+        json!(""),
+        json!("x/y"),
+        json!("\u{e9}"),
+        json!(null),
+        json!(1),
+    ] {
+        delegate["client_request_id"] = id.clone();
+        schedule["client_request_id"] = id.clone();
+        check(
+            &delegate,
+            &schedule,
+            id.as_str(),
+            id.as_str()
+                .is_some_and(|v| v == "abc_.-09" || v.len() == 128),
+        );
+    }
+    for body in [&mut delegate, &mut schedule] {
+        body["client_request_id"] = json!("ok");
+        body["unknown"] = json!(true);
+    }
+    check(&delegate, &schedule, None, false);
 }

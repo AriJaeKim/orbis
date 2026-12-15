@@ -73,7 +73,7 @@ fn provider_pacing_daily_cu_cap_validates_bounds_and_persists() {
         );
     }
 
-    // Valid updates via /api/toggles for 1, 200, 3000, and null.
+    // Valid updates via /v1/toggles for 1, 200, 3000, and null.
     for (payload, expected) in [
         (
             br#"{"provider_pacing":{"colab":{"daily_cu_cap":1}}}"#.as_slice(),
@@ -94,7 +94,7 @@ fn provider_pacing_daily_cu_cap_validates_bounds_and_persists() {
     ] {
         let h = format!("{hdr}Content-Length: {}\r\n", payload.len());
         let resp = route_with_toggles(
-            &req_bytes("POST", "/api/toggles", &h, payload),
+            &req_bytes("POST", "/v1/toggles", &h, payload),
             &snap,
             Some(&store),
             Some(&tok),
@@ -119,7 +119,7 @@ fn provider_pacing_daily_cu_cap_validates_bounds_and_persists() {
 
     // Reloading from disk preserves provider_pacing state.
     let get_resp = route_with_toggles(
-        &req_bytes("GET", "/api/toggles", &hdr, b""),
+        &req_bytes("GET", "/v1/toggles", &hdr, b""),
         &snap,
         Some(&store),
         Some(&tok),
@@ -135,7 +135,7 @@ fn provider_pacing_daily_cu_cap_validates_bounds_and_persists() {
     let seed_h = format!("{hdr}Content-Length: {}\r\n", seed.len());
     assert_eq!(
         route_with_toggles(
-            &req_bytes("POST", "/api/toggles", &seed_h, seed),
+            &req_bytes("POST", "/v1/toggles", &seed_h, seed),
             &snap,
             Some(&store),
             Some(&tok),
@@ -177,7 +177,7 @@ fn provider_pacing_daily_cu_cap_validates_bounds_and_persists() {
     ] {
         let h = format!("{hdr}Content-Length: {}\r\n", bad_payload.len());
         let bad = route_with_toggles(
-            &req_bytes("POST", "/api/toggles", &h, bad_payload),
+            &req_bytes("POST", "/v1/toggles", &h, bad_payload),
             &snap,
             Some(&store),
             Some(&tok),
@@ -225,7 +225,7 @@ fn post_toggles_accepts_ui_provider_pacing_with_burn_mode_aliases() {
     let payload = br#"{"provider_pacing":{"claude":{"mode":"burn"},"gemini":{"mode":"slow"}},"burn_mode":{"anthropic":true,"gemini":false}}"#;
     let h = format!("{hdr}Content-Length: {}\r\n", payload.len());
     let resp = route_with_toggles(
-        &req_bytes("POST", "/api/toggles", &h, payload),
+        &req_bytes("POST", "/v1/toggles", &h, payload),
         &snap,
         Some(&store),
         Some(&tok),

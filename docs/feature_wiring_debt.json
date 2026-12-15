@@ -1,12 +1,6 @@
 {
   "API route families": {
     "Built / Unwired": [
-      "/api/custom-scripts",
-      "/api/fw-schedules",
-      "/api/orchestrator",
-      "/api/t3",
-      "/v1/adhoc",
-      "/v1/coach",
       "/v1/cutover",
       "/v1/delegates",
       "/v1/dispatch",
@@ -16,39 +10,12 @@
       "/v1/standalone"
     ],
     "Partially Wired / Drifted": [
-      "/api/(root)",
-      "/api/auto",
-      "/api/prompt",
-      "/api/providers",
-      "/api/rag",
-      "/api/workspace",
       "/v1/(root)",
       "/v1/loops",
       "/v1/providers",
-      "/v1/schedules",
-      "/v1/workspace"
+      "/v1/schedules"
     ],
-    "Dead / Legacy": [
-      "/api/colab",
-      "/api/feature-requests",
-      "/api/file-policy",
-      "/api/loops",
-      "/api/memory-files",
-      "/api/models",
-      "/api/projects",
-      "/api/schedules",
-      "/api/standalone",
-      "/api/threads",
-      "/v1/auto",
-      "/v1/export",
-      "/v1/fleet",
-      "/v1/import",
-      "/v1/prompt",
-      "/v1/regression",
-      "/v1/scripts",
-      "/v1/t3",
-      "/v1/tailscale"
-    ]
+    "Dead / Legacy": []
   },
   "MCP tools": {
     "Built / Unwired": [],
@@ -62,23 +29,16 @@
   },
   "Web tabs": {
     "Built / Unwired": [],
-    "Partially Wired / Drifted": [
-      "chats",
-      "monitor"
-    ],
+    "Partially Wired / Drifted": [],
     "Dead / Legacy": []
   },
   "Settings groups": {
     "Built / Unwired": [],
     "Partially Wired / Drifted": [
-      "Customizability Prompt",
       "Engine Limits & Refill",
       "Hook Timers & Custom Scripts",
       "Improvement & 24/7 Autopilot Loops",
       "Install / Connect Your Own Core",
-      "License & Build",
-      "Per-Provider Granularity",
-      "Pro Operator Envelope",
       "Pro Routing Rules",
       "Quick Connect",
       "RAG Engine Type",
@@ -105,54 +65,18 @@
     "Built / Unwired": [],
     "Partially Wired / Drifted": [
       "AgentBrainPanel",
-      "ConnectorsPanel",
-      "PreToolSettingsPanel",
-      "ProPowerPanel",
-      "ProSafetyHooksPanel",
-      "ProviderConnectPanel",
-      "RuleBuilderPanel"
+      "ProPowerPanel"
     ],
     "Dead / Legacy": []
   },
   "Hook modes": {
-    "Built / Unwired": [
-      "auto_refill",
-      "dispatch_gate_hook",
-      "guard_commands",
-      "guard_paths",
-      "guard_protected_branches",
-      "handoff_snapshot",
-      "lesson_prompt_inject",
-      "prompt_cache_guard",
-      "rag_inject",
-      "surgical_read_guard",
-      "usage_hook",
-      "usage_statusline"
-    ],
+    "Built / Unwired": [],
     "Partially Wired / Drifted": [],
     "Dead / Legacy": []
   },
   "Curated loops": {
-    "Built / Unwired": [
-      "competitor_parity",
-      "design_cohesiveness_auditor",
-      "docs_links_hygiene",
-      "model-capability-calibration",
-      "morning_review_digest",
-      "online_research",
-      "oss_competitor_harvest",
-      "oss_privacy_security",
-      "polymath_investigation",
-      "rag_quality",
-      "smart_glasses_perf",
-      "ui_design_guide",
-      "worktree_cleanup"
-    ],
-    "Partially Wired / Drifted": [
-      "daemon_meter_health",
-      "disk_grants_guard",
-      "dispatch_queue_tick"
-    ],
+    "Built / Unwired": [],
+    "Partially Wired / Drifted": [],
     "Dead / Legacy": []
   },
   "Mobile shells and screens": {

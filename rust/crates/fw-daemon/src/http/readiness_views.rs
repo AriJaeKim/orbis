@@ -125,7 +125,7 @@ pub(super) fn ready_response(query: Option<&str>, snap: &Snapshot, now: DateTime
     }
 }
 
-/// Parse `/v1/t3/quota`'s optional query: absent/empty, or exactly one
+/// Parse `/v1/integrations/t3/quota-source`'s optional query: absent/empty, or exactly one
 /// `max_age=<seconds>` with a finite positive number. Never echoes presented input.
 pub(super) fn t3_quota_max_age(query: Option<&str>) -> Result<Option<f64>, &'static str> {
     let query = query.unwrap_or_default();
@@ -152,7 +152,7 @@ pub(super) fn t3_quota_max_age(query: Option<&str>) -> Result<Option<f64>, &'sta
     Ok(max_age)
 }
 
-/// `/v1/t3/quota`: T3 Code HTTP quota-source v1 payload (`no-store`, no ETag).
+/// `/v1/integrations/t3/quota-source`: T3 Code HTTP quota-source v1 payload (`no-store`, no ETag).
 pub(super) fn t3_quota_response(
     query: Option<&str>,
     snap: &Snapshot,

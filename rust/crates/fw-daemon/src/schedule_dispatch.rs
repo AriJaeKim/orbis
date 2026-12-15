@@ -69,12 +69,12 @@ pub(super) fn respond_schedules(
             }
         }
         (Resource::Schedules, "POST") => {
-            let input: CreateScheduleRequest =
+            let input: crate::schedules::CreateScheduleBody =
                 match parse_json_body_with_limit(head.body, MAX_SCHEDULE_WRITE_BODY_BYTES) {
                     Ok(v) => v,
                     Err(r) => return r,
                 };
-            match service.store().create(input, now_ms) {
+            match service.store().create(input.schedule, now_ms) {
                 Ok(schedule) => schedule_response(201, "schedule", &schedule),
                 Err(err) => map_schedule_error(err),
             }

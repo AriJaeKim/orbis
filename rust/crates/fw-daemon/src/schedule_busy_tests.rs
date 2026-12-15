@@ -21,8 +21,7 @@
         assert_ne!(thread.provider, "codex");
         let server = LoopbackServer::bind(0, Some(bearer())).unwrap();
         let web = WebHostConfig::default().with_prompt_executor(Arc::new(RouteReply));
-        let dispatcher = PromptExecutorScheduleDispatcher::new(Arc::new(RouteReply))
-            .with_cloud_fallback_snapshot(Arc::new(|| Some((json!({}), json!({})))));
+        let dispatcher = schedule_fixture(Arc::new(RouteReply));
         server.attach_schedule_routes(&dispatcher.routes, svc.clone(), Some(web));
         let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
         let service = access.service().unwrap();

@@ -7,8 +7,8 @@ use serde_json::{json, Map, Value};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-// Keep the prompt timeout and request on the same path until its successor is served.
-pub(super) const WEB_PROMPT_PATH: &str = "/api/prompt";
+/// Canonical daemon prompt dispatch route (shares the extended prompt timeout).
+pub(super) const WEB_PROMPT_PATH: &str = "/v1/prompt";
 
 pub(super) struct DaemonClient(LocalApiEndpoint);
 
@@ -114,6 +114,16 @@ pub(super) fn id() -> Value {
     json!({"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"})
 }
 
+pub(super) fn client_request_id() -> Value {
+    json!({
+        "type": "string",
+        "minLength": 1,
+        "maxLength": super::delegate_tools::MAX_ID_BYTES,
+        "pattern": super::delegate_tools::SAFE_ID_PATTERN,
+        "description": "Optional caller-supplied idempotency key for deduplicating retries."
+    })
+}
+
 pub(super) fn boolean() -> Value {
     json!({"type": "boolean"})
 }
@@ -138,10 +148,17 @@ pub(super) fn validate(descriptor: &Value, args: &Map<String, Value>) -> Result<
             .ok_or_else(|| BadArguments("unknown argument".into()))?;
         let valid = match prop["type"].as_str() {
             Some("string") => value.as_str().is_some_and(|text| {
+                let pattern_ok = match prop["pattern"].as_str() {
+                    None => true,
+                    Some(super::delegate_tools::SAFE_ID_PATTERN) => {
+                        super::delegate_tools::is_safe_id(text)
+                    }
+                    Some(_) => valid_id(text),
+                };
                 !text.trim().is_empty()
                     && !text.contains('\0')
                     && (text.len() as u64) <= prop["maxLength"].as_u64().unwrap_or(64)
-                    && (prop["pattern"].is_null() || valid_id(text))
+                    && pattern_ok
             }),
             Some("boolean") => value.is_boolean(),
             Some("integer") => value.as_u64().is_some_and(|n| {
@@ -185,4 +202,14 @@ pub(super) fn select(value: &Value, fields: &[&str]) -> Value {
             })
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_route_uses_canonical_v1_path() {
+        assert_eq!(WEB_PROMPT_PATH, "/v1/prompt");
+    }
 }

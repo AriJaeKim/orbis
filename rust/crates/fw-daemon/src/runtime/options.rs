@@ -49,7 +49,7 @@ pub struct Options {
     pub providers: Value,
     /// Opt-in Phone PWA & attachment delivery server config (disabled by default).
     pub phone_pwa: PhonePwaRuntimeConfig,
-    /// Optional provider instance ID overrides for `GET /v1/t3/quota`.
+    /// Optional provider instance ID overrides for `GET /v1/integrations/t3/quota-source`.
     pub t3_quota: T3QuotaConfig,
     /// Opt-in `/v1/worktrees` service (disabled by default; needs the HTTP API).
     pub worktrees: WorktreeConfig,
@@ -62,7 +62,7 @@ pub struct Options {
     pub pr_watch_enabled: bool,
     /// Resume recorded web prompts after a known provider quota reset (off by default).
     pub usage_limit_recovery: bool,
-    /// Publish `slot_refill.json` each tick (`slot_refill.enabled: true`; off by default).
+    /// Initial refill setting. The primary re-reads it on each independent refill tick.
     pub slot_refill: bool,
     /// Local summary for `GET /v1/token-economics`. `None` leaves it unavailable.
     pub token_economics_summary: Option<PathBuf>,
@@ -92,7 +92,7 @@ pub struct Options {
     /// when constructed via `Options::default()` for test isolation; populated with
     /// `~/.fleet-watch` by [`Options::for_daemon_dir`]).
     pub colab_fw_dir: Option<PathBuf>,
-    /// Allowlisted read-only workspace roots for `/api/workspace/*` and `/v1/workspace/*`.
+    /// Allowlisted read-only workspace roots for `/v1/workspace/*`.
     pub workspace_roots: crate::workspace_routes::WorkspaceRoots,
     /// Opt-in period of the background incremental RAG sync ticker (`None` = off). Set from
     /// `FW_RAG_AUTO_SYNC_SECS` or `daemon_rag_sync`, clamped to 60..=86400 s; needs the HTTP API.

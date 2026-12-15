@@ -6,7 +6,7 @@
 //!   unconfigured).
 //! - `GET /healthz` — lightweight liveness probe returning `pid`, engine name, and
 //!   package version.
-//! - `POST /api/prompt` — bounded (64 KiB, max 8 attachments) prompt dispatch with
+//! - `POST /v1/prompt` — bounded (64 KiB, max 8 attachments) prompt dispatch with
 //!   model denylist enforcement (never `gemini-4-carbon`), quota-aware `auto`
 //!   provider selection skipping capped/held providers (no blind fallback), and an
 //!   injectable [`PromptExecutor`] trait.
@@ -119,10 +119,14 @@ pub const APK_MANIFEST_PATH: &str = "/download/fleet-watch.json";
 pub const APK_MANIFEST_FILENAME: &str = "fleet-watch.json";
 /// Route path for the Stage-1 liveness probe.
 pub const HEALTHZ_PATH: &str = "/healthz";
-/// Route path for web prompt execution.
-pub const API_PROMPT_PATH: &str = "/api/prompt";
-/// Legacy Stage-1 alias route path for orchestrator prompt execution.
-pub const API_ORCHESTRATOR_CHAT_PATH: &str = "/api/orchestrator/chat";
+/// Canonical prompt execution route.
+pub const V1_PROMPT_PATH: &str = "/v1/prompt";
+/// Per-mode configuration in the skill directory.
+pub const API_HOOKS_CONFIG_PATH: &str = "/v1/hooks/config";
+/// Persistent, user-defined hook declarations.
+pub const API_HOOKS_CUSTOM_PATH: &str = "/v1/hooks/custom";
+/// Bound JSON edits, including the custom hook script field.
+pub(crate) const MAX_HOOKS_EDIT_BODY_BYTES: usize = 64 * 1024;
 /// Legacy Stage-1 route path for Safety tab hook module toggles.
 pub const API_HOOKS_TOGGLE_PATH: &str = "/api/hooks/toggle";
 /// File name inside `<daemon_dir>` where Safety tab hook toggles are persisted.
@@ -135,16 +139,10 @@ pub const MAX_HOOKS_TOGGLES_FILE_BYTES: usize = 64 * 1024;
 const MAX_HOOKS_CONFIG_FILE_BYTES: usize = 256 * 1024;
 /// Canonical v1 route path for bounded redacted prompt history reads.
 pub const V1_PROMPT_HISTORY_PATH: &str = "/v1/prompt/history";
-/// Legacy Stage-1 alias route path for bounded redacted prompt history reads.
-pub const API_PROMPT_HISTORY_PATH: &str = "/api/prompt/history";
 /// Canonical v1 route path for live prompt trace polling and SSE streaming.
 pub const V1_PROMPT_TRACE_PATH: &str = "/v1/prompt/trace";
-/// Stage-1 route path for live prompt trace polling and SSE streaming (`?id=<prompt_id>`).
-pub const API_PROMPT_TRACE_PATH: &str = "/api/prompt/trace";
 /// Canonical v1 route path for mid-turn prompt steer queueing and inspection.
 pub const V1_PROMPT_STEER_PATH: &str = "/v1/prompt/steer";
-/// Stage-1 route path for mid-turn prompt steer queueing and inspection.
-pub const API_PROMPT_STEER_PATH: &str = "/api/prompt/steer";
 /// Route path for bounded redacted thread output reads.
 pub const API_THREAD_OUTPUT_PATH: &str = "/api/thread-output";
 
@@ -209,7 +207,7 @@ fn format_delegate_batch_wake_notice(payload: &serde_json::Value) -> Option<Stri
 pub const MAX_QUEUED_STEERS: usize = 16;
 /// Maximum byte length of a single mid-turn steer message (4 KiB).
 pub const MAX_STEER_MESSAGE_BYTES: usize = 4 * 1024;
-/// Upper bound on `POST /api/prompt/steer` JSON request bodies (8 KiB).
+/// Upper bound on `POST /v1/prompt/steer` JSON request bodies (8 KiB).
 pub const MAX_PROMPT_STEER_BODY_BYTES: usize = 8 * 1024;
 const MAX_STEER_QUEUES: usize = 64;
 /// `delivery` value for a steer posted while its target turn is still running.
@@ -260,15 +258,15 @@ pub const DEFAULT_MAX_APK_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_APK_MANIFEST_BYTES: usize = 64 * 1024;
 /// Default filename sent in `Content-Disposition` for `/download/fleet-watch.apk`.
 pub const DEFAULT_APK_DOWNLOAD_FILENAME: &str = "fleet-watch.apk";
-/// Upper bound on `POST /api/prompt` request bodies without image uploads (64 KiB).
+/// Upper bound on `POST /v1/prompt` request bodies without image uploads (64 KiB).
 pub const MAX_PROMPT_BODY_BYTES: usize = 64 * 1024;
-/// Upper bound on `POST /api/prompt` request bodies when `uploads_dir` is configured (24 MiB).
+/// Upper bound on `POST /v1/prompt` request bodies when `uploads_dir` is configured (24 MiB).
 pub const MAX_PROMPT_WITH_IMAGES_BODY_BYTES: usize = 24 * 1024 * 1024;
 /// Upper bound on each decoded base64 attachment (12 MiB).
 pub const MAX_PROMPT_ATTACHMENT_BYTES: usize = 12 * 1024 * 1024;
 /// Upper bound on each decoded base64 image attachment (6 MiB) for legacy image-only helpers.
 pub const MAX_PROMPT_IMAGE_BYTES: usize = 6 * 1024 * 1024;
-/// Maximum number of attachments accepted by `POST /api/prompt`.
+/// Maximum number of attachments accepted by `POST /v1/prompt`.
 pub const MAX_PROMPT_ATTACHMENTS: usize = 8;
 /// Maximum byte length of optional prompt metadata strings (`env`, `resolved_model`, `mode`).
 pub const MAX_PROMPT_META_FIELD_LEN: usize = 128;
@@ -322,7 +320,7 @@ const MAX_CLI_STDERR_BYTES: usize = 64 * 1024;
 /// Environment variable overriding the default working directory for spawned CLI prompt runners.
 pub const CLI_WORKSPACE_DIR_ENV: &str = "FW_WORKSPACE_DIR";
 /// Optional daemon-wide default for native `claude -p` turns served by synchronous
-/// `/api/prompt` (`FW_CLAUDE_PERMISSION_MODE`). It does not apply to ad-hoc, backlog or
+/// `/v1/prompt` (`FW_CLAUDE_PERMISSION_MODE`). It does not apply to ad-hoc, backlog or
 /// delegated runs, which never receive a `--permission-mode` flag from this path.
 /// Unset or not an exact allow-list value means no `--permission-mode` flag (fail closed), and a
 /// default above the managed policy's `limits.max_runtime_mode` is dropped (also no flag).
@@ -446,7 +444,7 @@ pub const MAX_THREAD_OUTPUT_MESSAGES: usize = 200;
 /// Maximum total serialized message content bytes returned by `GET /api/thread-output`.
 pub const MAX_THREAD_OUTPUT_BYTES: usize = 256 * 1024;
 
-/// Raw JSON payload accepted by `POST /api/prompt`.
+/// Raw JSON payload accepted by `POST /v1/prompt`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PromptRequest {
@@ -714,7 +712,7 @@ pub(crate) fn is_cli_failure_detail(detail: &str) -> bool {
     matches!(detail, "permission_denied" | "authentication" | "invalid_arguments" | "terminated" | "process_error")
 }
 
-/// Injectable backend that executes validated prompts for `POST /api/prompt`.
+/// Injectable backend that executes validated prompts for `POST /v1/prompt`.
 pub trait PromptExecutor: Send + Sync {
     /// Apply once before policy evaluation so retries use the same rule snapshot.
     fn append_project_rules(&self, _project: Option<&str>, _prompt: &mut String) {}
@@ -2265,7 +2263,7 @@ fn validate_and_extract_prompt_history(
     Ok(messages)
 }
 
-/// Handle `POST /api/prompt`.
+/// Handle `POST /v1/prompt`.
 pub fn respond_api_prompt(
     query: Option<&str>,
     body: &[u8],
@@ -2370,7 +2368,7 @@ pub(crate) fn prepare_prompt_attachments(
     Ok((processed_attachments, saved_paths))
 }
 
-/// Handle `POST /api/prompt` with optional [`AutoPolicyStore`] and [`ProviderEvalStore`]
+/// Handle `POST /v1/prompt` with optional [`AutoPolicyStore`] and [`ProviderEvalStore`]
 /// backing risk-aware, category-tiered, capability-filtered `"auto"` routing.
 pub fn respond_api_prompt_with_stores(
     query: Option<&str>,
@@ -2447,7 +2445,7 @@ fn append_thread_prompt_message(
     Ok(message)
 }
 
-/// Handle `POST /api/prompt` with optional [`AutoPolicyStore`], [`ProviderEvalStore`],
+/// Handle `POST /v1/prompt` with optional [`AutoPolicyStore`], [`ProviderEvalStore`],
 /// [`crate::ad_hoc::AdHocStore`], and [`crate::feature_requests::FeatureRequestStore`]
 /// backing decoupled Ad-Hoc detached background threads and Backlog saves.
 #[allow(clippy::too_many_arguments)]
@@ -2471,7 +2469,7 @@ pub fn respond_api_prompt_with_all_stores(
     response
 }
 
-/// What one `/api/prompt` request holds while it runs: the thread's prompt slot
+/// What one `/v1/prompt` request holds while it runs: the thread's prompt slot
 /// and, for `log_in_thread` sends, the turn being saved in that thread.
 #[derive(Default)]
 struct PromptTurn<'a> {
@@ -3360,7 +3358,7 @@ fn respond_api_prompt_inner<'a>(
     // Steers posted against this prompt_id mid-turn were never read by the CLI. Never drop them:
     // carry them to the thread queue (applied by the next turn, on every outcome) or, without a
     // thread, return them as `drained_steers` on success and otherwise leave them queued for
-    // `GET /api/prompt/steer?id=<prompt_id>&drain=1`.
+    // `GET /v1/prompt/steer?id=<prompt_id>&drain=1`.
     let carried_steers = match (prompt_id.as_deref(), thread_id.as_deref(), config) {
         (Some(pid), Some(tid), Some(cfg)) => {
             let carried = cfg.prompt_steer_queue.carry_over(pid, tid);
@@ -3594,6 +3592,12 @@ pub use trace_steer_output::*;
 mod prompt_history;
 pub use prompt_history::*;
 
+mod connectors_routes;
+mod desktop_hooks_routes;
+mod desktop_settings;
+pub(crate) use desktop_settings::DesktopRoute;
+mod hooks_config;
+mod hooks_custom;
 mod hooks_toggle;
 pub use hooks_toggle::*;
 
@@ -3726,7 +3730,7 @@ pub(crate) mod tests {
         let snap = Snapshot { status: &status, providers: &providers };
         for (id, status) in [("limited", &status), ("expired", &expired), ("superseded", &status)] {
             let body = json!({"prompt":"original task","thread_id":id,"record_in_thread":true});
-            let request = http_post("/api/prompt", body.to_string().as_bytes(),
+            let request = http_post("/v1/prompt", body.to_string().as_bytes(),
                 "Authorization: Bearer 0123456789abcdef0123456789abcdef\r\n");
             let response = route_with_web_host(
                 &request, &Snapshot { status, providers: &providers }, &web, Some(&token), now,
@@ -3782,7 +3786,7 @@ pub(crate) mod tests {
         };
         for prompt in ["next", "again"] {
             let body = json!({"prompt":prompt,"thread_id":id,"record_in_thread":true});
-            let request = http_post(API_PROMPT_PATH, body.to_string().as_bytes(), "");
+            let request = http_post(V1_PROMPT_PATH, body.to_string().as_bytes(), "");
             let response = route_with_web_host(&request, &snap, &cfg, None, fixed_now());
             assert_eq!(response.status, 200, "{}", String::from_utf8_lossy(&response.body));
         }
@@ -3815,7 +3819,7 @@ pub(crate) mod tests {
         let snap = Snapshot { status: &json!({}), providers: &providers };
         for prompt in ["next", "again"] {
             let body = json!({"prompt":prompt,"thread_id":id,"record_in_thread":true});
-            let request = http_post(API_PROMPT_PATH, body.to_string().as_bytes(), "");
+            let request = http_post(V1_PROMPT_PATH, body.to_string().as_bytes(), "");
             let response = route_with_web_host(&request, &snap, &cfg, None, fixed_now());
             assert_eq!(response.status, 200, "{}", String::from_utf8_lossy(&response.body));
         }
@@ -3876,7 +3880,7 @@ pub(crate) mod tests {
         let providers = json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}});
         let snap = Snapshot { status: &status, providers: &providers };
         let run = |request: &[u8]| route_with_web_host(request, &snap, &config, Some(&token), fixed_now());
-        let prompt = http_post("/api/prompt",
+        let prompt = http_post("/v1/prompt",
             br#"{"prompt":"ping","thread_id":"thread-1","record_in_thread":true}"#,
             &auth);
 
@@ -4682,7 +4686,7 @@ pub(crate) mod tests {
         cfg.core_dir = Some(root);
         let payload = json!({"core_id":"user-review","provider":"claude","prompt":"Review this"});
         let resp = route_with_web_host(
-            &http_post("/api/prompt", payload.to_string().as_bytes(), ""),
+            &http_post("/v1/prompt", payload.to_string().as_bytes(), ""),
             &snap,
             &cfg,
             None,
@@ -4708,7 +4712,7 @@ pub(crate) mod tests {
             ("codex", "codex"),
         ] {
             let payload = json!({"provider": provider, "prompt":"test", "model":"gpt-example"});
-            let resp = route_with_web_host(&http_post("/api/prompt", payload.to_string().as_bytes(), ""),
+            let resp = route_with_web_host(&http_post("/v1/prompt", payload.to_string().as_bytes(), ""),
                 &snap, &cfg, None, fixed_now());
             assert_eq!(resp.status, 200);
             assert_eq!(parse_json_body(&resp)["provider"], expected);
@@ -4727,7 +4731,7 @@ pub(crate) mod tests {
         })).unwrap();
         for (provider, expected) in [("work-API", "codex_api"), ("codex_2", "codex_2")] {
             let payload = json!({"provider":provider,"prompt":"test","model":"gpt-example"});
-            let resp = route_with_web_host(&http_post("/api/prompt", payload.to_string().as_bytes(), ""),
+            let resp = route_with_web_host(&http_post("/v1/prompt", payload.to_string().as_bytes(), ""),
                 &snap, &cfg, None, fixed_now());
             assert_eq!(parse_json_body(&resp)["provider"], expected);
         }
@@ -4754,7 +4758,7 @@ pub(crate) mod tests {
         }))
         .unwrap();
         let resp = route_with_web_host(
-            &http_post("/api/prompt", &payload, ""),
+            &http_post("/v1/prompt", &payload, ""),
             &snap,
             &cfg,
             None,
@@ -4781,7 +4785,7 @@ pub(crate) mod tests {
             }))
             .unwrap();
             let resp = route_with_web_host(
-                &http_post("/api/prompt", &bad, ""),
+                &http_post("/v1/prompt", &bad, ""),
                 &snap,
                 &cfg,
                 None,
@@ -4799,7 +4803,7 @@ pub(crate) mod tests {
         }))
         .unwrap();
         let resp = route_with_web_host(
-            &http_post("/api/prompt", &too_many, ""),
+            &http_post("/v1/prompt", &too_many, ""),
             &snap,
             &cfg,
             None,
@@ -4995,7 +4999,7 @@ pub(crate) mod tests {
                 body["permission_mode"] = json!(mode);
             }
             let body = serde_json::to_vec(&body).unwrap();
-            route_with_web_host(&http_post("/api/prompt", &body, ""), &snap, &cfg, None, fixed_now())
+            route_with_web_host(&http_post("/v1/prompt", &body, ""), &snap, &cfg, None, fixed_now())
         };
 
         for mode in ["bypassPermissions", "dontAsk", "acceptEdits"] {
@@ -5043,7 +5047,7 @@ pub(crate) mod tests {
             .with_prompt_executor(executor.clone());
         let send = |body: serde_json::Value| {
             let body = serde_json::to_vec(&body).unwrap();
-            route_with_web_host(&http_post("/api/prompt", &body, ""), &snap, &cfg, None, fixed_now())
+            route_with_web_host(&http_post("/v1/prompt", &body, ""), &snap, &cfg, None, fixed_now())
         };
         let resp = send(json!({
             "prompt": "test", "provider": "codex", "permission_mode": "bypassPermissions"
@@ -5077,7 +5081,7 @@ pub(crate) mod tests {
                 body[k] = v.clone();
             }
             let body = serde_json::to_vec(&body).unwrap();
-            route_with_web_host(&http_post("/api/prompt", &body, ""), &snap, &cfg, None, fixed_now())
+            route_with_web_host(&http_post("/v1/prompt", &body, ""), &snap, &cfg, None, fixed_now())
         };
         for flag in ["ad_hoc", "save_to_backlog"] {
             let resp = post(json!({ flag: true, "permission_mode": "plan" }));
@@ -5106,7 +5110,7 @@ pub(crate) mod tests {
                 "prompt": "test", "provider": "claude", "model": "claude-sonnet-5-5",
                 "permission_mode": mode
             })).unwrap();
-            route_with_web_host(&http_post("/api/prompt", &body, ""), &snap, &cfg, None, fixed_now())
+            route_with_web_host(&http_post("/v1/prompt", &body, ""), &snap, &cfg, None, fixed_now())
         };
 
         for (raw, expected) in [
@@ -5165,7 +5169,7 @@ pub(crate) mod tests {
         }))
         .unwrap();
         let resp = route_with_web_host(
-            &http_post("/api/prompt", &payload, ""),
+            &http_post("/v1/prompt", &payload, ""),
             &snap,
             &cfg,
             None,
@@ -5192,7 +5196,7 @@ pub(crate) mod tests {
             providers: &providers,
         };
         let resp = route_with_web_host(
-            &http_post("/api/prompt", &payload, ""),
+            &http_post("/v1/prompt", &payload, ""),
             &blocked_snap,
             &cfg,
             None,
@@ -5224,7 +5228,7 @@ pub(crate) mod tests {
         assert!(payload.len() > MAX_PROMPT_BODY_BYTES);
 
         let resp = route_with_web_host(
-            &http_post("/api/prompt", &payload, ""),
+            &http_post("/v1/prompt", &payload, ""),
             &snap,
             &cfg,
             None,
@@ -5367,7 +5371,7 @@ pub(crate) mod tests {
         assert!(raw_health.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(raw_health.contains("\"engine\":\"fw-daemon-rust\""));
 
-        // 3. POST /api/prompt without auth -> 401; with auth -> 200
+        // 3. POST /v1/prompt without auth -> 401; with auth -> 200
         let prompt_body = serde_json::to_vec(&json!({
             "prompt": "ping",
             "provider": "claude",
@@ -5377,21 +5381,21 @@ pub(crate) mod tests {
         let raw_unauth = send_loopback_request(
             &server,
             &snap,
-            &http_post("/api/prompt", &prompt_body, ""),
+            &http_post("/v1/prompt", &prompt_body, ""),
         );
         assert!(raw_unauth.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
 
         let raw_prompt = send_loopback_request(
             &server,
             &snap,
-            &http_post("/api/prompt", &prompt_body, &auth_hdr),
+            &http_post("/v1/prompt", &prompt_body, &auth_hdr),
         );
         assert!(raw_prompt.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(raw_prompt.contains("\"reply\":\"loopback reply\""));
 
-        // 4. POST /api/prompt oversized body over TCP -> 413 preflight rejection
+        // 4. POST /v1/prompt oversized body over TCP -> 413 preflight rejection
         let huge_headers = format!(
-            "POST /api/prompt HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{auth_hdr}\r\n",
+            "POST /v1/prompt HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{auth_hdr}\r\n",
             MAX_PROMPT_BODY_BYTES + 1
         )
         .into_bytes();
@@ -5706,7 +5710,7 @@ pub(crate) mod tests {
             }))
             .unwrap();
             let resp = route_with_web_host(
-                &http_post(API_PROMPT_PATH, &body, auth_hdr),
+                &http_post(V1_PROMPT_PATH, &body, auth_hdr),
                 &snap,
                 &cfg,
                 Some(&token),
@@ -5728,9 +5732,9 @@ pub(crate) mod tests {
         assert!(!all_str.contains("secretvalue1234567890abcdef"));
         assert!(!all_str.contains("0123456789abcdef0123456789abcdef0123"));
 
-        // Legacy alias + ?limit=1 returns only the latest entry
+        // The ?limit=1 query returns only the latest entry
         let hist = route_with_web_host(
-            &http_get("/api/prompt/history?limit=1", auth_hdr),
+            &http_get("/v1/prompt/history?limit=1", auth_hdr),
             &snap,
             &cfg,
             Some(&token),
@@ -5822,7 +5826,7 @@ pub(crate) mod tests {
         }))
         .unwrap();
         let resp = route_with_web_host(
-            &http_post(API_PROMPT_PATH, &payload, ""),
+            &http_post(V1_PROMPT_PATH, &payload, ""),
             &snap,
             &cfg,
             None,
@@ -5867,7 +5871,7 @@ pub(crate) mod tests {
             }))
             .unwrap();
             let resp = route_with_web_host(
-                &http_post(API_PROMPT_PATH, &bad_body, ""),
+                &http_post(V1_PROMPT_PATH, &bad_body, ""),
                 &snap,
                 &cfg,
                 None,
@@ -5876,7 +5880,7 @@ pub(crate) mod tests {
             assert_eq!(resp.status, 400, "bad_url={bad_url}");
         }
 
-        // Legacy decode_image_data_url rejects > 6 MiB decoded with TooLarge, while POST /api/prompt
+        // Legacy decode_image_data_url rejects > 6 MiB decoded with TooLarge, while POST /v1/prompt
         // rejects attachments > 12 MiB decoded (MAX_PROMPT_ATTACHMENT_BYTES) with 413.
         let over_6mib_raw = vec![0x42u8; MAX_PROMPT_IMAGE_BYTES + 1];
         let over_6mib_url = format!("data:image/png;base64,{}", encode_base64(&over_6mib_raw));
@@ -5893,7 +5897,7 @@ pub(crate) mod tests {
         }))
         .unwrap();
         let huge_resp = route_with_web_host(
-            &http_post(API_PROMPT_PATH, &huge_body, ""),
+            &http_post(V1_PROMPT_PATH, &huge_body, ""),
             &snap,
             &cfg,
             None,
@@ -5917,7 +5921,7 @@ pub(crate) mod tests {
             .with_prompt_executor(executor.clone())
             .with_uploads_dir(&fx.link);
         let reparse_resp = route_with_web_host(
-            &http_post(API_PROMPT_PATH, &payload, ""),
+            &http_post(V1_PROMPT_PATH, &payload, ""),
             &snap,
             &cfg_reparse,
             None,
@@ -6085,7 +6089,7 @@ pub(crate) mod tests {
         .unwrap();
         assert!(body.len() > MAX_PROMPT_BODY_BYTES);
 
-        let raw_resp = send_loopback_request(&server, &snap, &http_post(API_PROMPT_PATH, &body, &auth_hdr));
+        let raw_resp = send_loopback_request(&server, &snap, &http_post(V1_PROMPT_PATH, &body, &auth_hdr));
         assert!(raw_resp.starts_with("HTTP/1.1 200 OK\r\n"), "resp={raw_resp}");
         assert!(raw_resp.contains("\"reply\":\"screenshot analyzed\""));
 
@@ -6128,13 +6132,13 @@ pub(crate) mod tests {
         // 1. Upload an image, receive an upload_id.
         let data_url = format!("data:image/png;base64,{}", encode_base64(b"\x89PNG\r\n\x1a\n-pad"));
         let up = serde_json::to_vec(&json!({ "data_url": data_url, "name": "a.png" })).unwrap();
-        let raw = send_loopback_request(&server, &snap, &http_post("/api/attachments", &up, &auth_hdr));
+        let raw = send_loopback_request(&server, &snap, &http_post("/v1/attachments", &up, &auth_hdr));
         assert!(raw.starts_with("HTTP/1.1 200 OK\r\n"), "resp={raw}");
         let upload_id = json_body(&raw)["upload_id"].as_str().unwrap().to_owned();
 
         // 2. Disallowed MIME is rejected.
         let bad = serde_json::to_vec(&json!({ "data_url": "data:application/x-msdownload;base64,AAAA" })).unwrap();
-        let raw = send_loopback_request(&server, &snap, &http_post("/api/attachments", &bad, &auth_hdr));
+        let raw = send_loopback_request(&server, &snap, &http_post("/v1/attachments", &bad, &auth_hdr));
         assert!(raw.starts_with("HTTP/1.1 400"), "resp={raw}");
 
         let spoof = serde_json::to_vec(&json!({
@@ -6154,7 +6158,7 @@ pub(crate) mod tests {
             ]
         }))
         .unwrap();
-        let raw = send_loopback_request(&server, &snap, &http_post(API_PROMPT_PATH, &prompt, &auth_hdr));
+        let raw = send_loopback_request(&server, &snap, &http_post(V1_PROMPT_PATH, &prompt, &auth_hdr));
         assert!(raw.starts_with("HTTP/1.1 200 OK\r\n"), "resp={raw}");
         let recorded = cli.recorded.lock().unwrap();
         assert!(recorded[0].prompt.contains(&upload_id));
@@ -6168,7 +6172,7 @@ pub(crate) mod tests {
                 "attachments": [{ "name": "z", "upload_id": id }]
             }))
             .unwrap();
-            let raw = send_loopback_request(&server, &snap, &http_post(API_PROMPT_PATH, &p, &auth_hdr));
+            let raw = send_loopback_request(&server, &snap, &http_post(V1_PROMPT_PATH, &p, &auth_hdr));
             assert!(raw.starts_with("HTTP/1.1 404") || raw.starts_with("HTTP/1.1 400"), "resp={raw}");
         }
 
@@ -6176,7 +6180,7 @@ pub(crate) mod tests {
         if std::env::var_os(crate::attachments_routes::TRANSCRIBE_CMD_ENV).is_none() {
             let audio = format!("data:audio/webm;base64,{}", encode_base64(&[1u8; 512]));
             let t = serde_json::to_vec(&json!({ "data_url": audio })).unwrap();
-            let raw = send_loopback_request(&server, &snap, &http_post("/api/transcribe", &t, &auth_hdr));
+            let raw = send_loopback_request(&server, &snap, &http_post("/v1/transcribe", &t, &auth_hdr));
             assert!(raw.starts_with("HTTP/1.1 503"), "resp={raw}");
             assert!(raw.contains("transcribe_backend_unconfigured"));
         }
@@ -6264,7 +6268,7 @@ pub(crate) mod tests {
         }))
         .unwrap();
         let resp = route_with_web_host(
-            &http_post(API_PROMPT_PATH, &payload, ""),
+            &http_post(V1_PROMPT_PATH, &payload, ""),
             &snap,
             &cfg,
             None,
@@ -6302,7 +6306,7 @@ pub(crate) mod tests {
         .unwrap();
         assert!(seven_mib_body.len() <= MAX_PROMPT_WITH_IMAGES_BODY_BYTES);
         let seven_mib_resp = route_with_web_host(
-            &http_post(API_PROMPT_PATH, &seven_mib_body, ""),
+            &http_post(V1_PROMPT_PATH, &seven_mib_body, ""),
             &snap,
             &cfg,
             None,
@@ -6333,7 +6337,7 @@ pub(crate) mod tests {
             }))
             .unwrap();
             let bad_resp = route_with_web_host(
-                &http_post(API_PROMPT_PATH, &bad_body, ""),
+                &http_post(V1_PROMPT_PATH, &bad_body, ""),
                 &snap,
                 &cfg,
                 None,
@@ -6357,7 +6361,7 @@ pub(crate) mod tests {
         .unwrap();
         assert!(huge_body.len() <= MAX_PROMPT_WITH_IMAGES_BODY_BYTES);
         let huge_resp = route_with_web_host(
-            &http_post(API_PROMPT_PATH, &huge_body, ""),
+            &http_post(V1_PROMPT_PATH, &huge_body, ""),
             &snap,
             &cfg,
             None,
@@ -6382,7 +6386,7 @@ pub(crate) mod tests {
         }))
         .unwrap();
         let reparse_resp = route_with_web_host(
-            &http_post(API_PROMPT_PATH, &reparse_body, ""),
+            &http_post(V1_PROMPT_PATH, &reparse_body, ""),
             &snap,
             &cfg_reparse,
             None,
@@ -6439,7 +6443,7 @@ pub(crate) mod tests {
         assert!(body.len() > 16 * 1024 * 1024);
         assert!(body.len() <= MAX_PROMPT_WITH_IMAGES_BODY_BYTES);
 
-        let raw_request = http_post(API_PROMPT_PATH, &body, &auth_hdr);
+        let raw_request = http_post(V1_PROMPT_PATH, &body, &auth_hdr);
         let addr = server.local_addr().unwrap();
         let client = thread::spawn(move || {
             let mut stream = TcpStream::connect(addr).unwrap();
@@ -6482,7 +6486,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn post_api_orchestrator_chat_routes_to_prompt_executor_and_requires_auth() {
+    fn post_v1_prompt_routes_to_prompt_executor_and_requires_auth() {
         let dir = temp_dir("orchestrator-chat");
         let token_raw = "0123456789abcdef0123456789abcdef";
         let token = BearerToken::new(token_raw).unwrap();
@@ -6513,14 +6517,14 @@ pub(crate) mod tests {
         let unauth = send_loopback_request(
             &server,
             &snap,
-            &http_post(API_ORCHESTRATOR_CHAT_PATH, &payload, ""),
+            &http_post(V1_PROMPT_PATH, &payload, ""),
         );
         assert!(unauth.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
 
         let ok = send_loopback_request(
             &server,
             &snap,
-            &http_post(API_ORCHESTRATOR_CHAT_PATH, &payload, &auth_hdr),
+            &http_post(V1_PROMPT_PATH, &payload, &auth_hdr),
         );
         assert!(ok.starts_with("HTTP/1.1 200 OK\r\n"), "resp={ok}");
         assert!(ok.contains("\"ok\":true"));
@@ -6535,7 +6539,7 @@ pub(crate) mod tests {
         assert_eq!(recorded[0].project.as_deref(), Some("fleet-watch"));
         assert_eq!(recorded[0].attachments.len(), 1);
 
-        // Forbidden model rejected on /api/orchestrator/chat too.
+        // Forbidden model rejected on /v1/prompt too.
         let bad_payload = serde_json::to_vec(&json!({
             "prompt": "bad",
             "provider": "gemini",
@@ -6545,7 +6549,7 @@ pub(crate) mod tests {
         let bad = send_loopback_request(
             &server,
             &snap,
-            &http_post(API_ORCHESTRATOR_CHAT_PATH, &bad_payload, &auth_hdr),
+            &http_post(V1_PROMPT_PATH, &bad_payload, &auth_hdr),
         );
         assert!(bad.starts_with("HTTP/1.1 400 Bad Request\r\n"));
         assert!(bad.contains("forbidden_model"));
@@ -6616,6 +6620,31 @@ pub(crate) mod tests {
         }
         fs::write(&overlay, b"{").unwrap();
         assert!(!status().available && status().registry.iter().any(|m| m.configured.is_none()));
+    }
+
+    #[test]
+    fn hooks_toggle_edit_routes_check_cookie_origin_and_use_distinct_roots() {
+        let root = crate::storage::tests::TempDir::new("hook-edit-cookie");
+        let skill = root.path();
+        let daemon = skill.join("daemon");
+        fs::create_dir(&daemon).unwrap();
+        let token = BearerToken::new("0123456789abcdef0123456789abcdef").unwrap();
+        let cookie = format!("Cookie: fw_session={}\r\n", token.legacy_browser_cookie());
+        let server = LoopbackServer::bind(0, Some(token)).unwrap()
+            .with_rw_options(daemon.clone(), skill.to_owned())
+            .with_web_ui_index_path(skill.join("index.html"));
+        let snap = Snapshot { status: &Value::Null, providers: &Value::Null };
+        for (path, body, status) in [
+            (API_HOOKS_CONFIG_PATH, r#"{"hook":"rag_inject","config":{"enabled":true}}"#, "200 OK"),
+            (API_HOOKS_CUSTOM_PATH, r#"{"name":"My hook","trigger":"Stop","command":"check"}"#, "201 Created"),
+        ] {
+            let post = |origin: &str| send_loopback_request(&server, &snap,
+                &http_post(path, body.as_bytes(), &format!("{cookie}Origin: {origin}\r\n")));
+            assert!(post("http://localhost:7777").starts_with("HTTP/1.1 403 "));
+            assert!(post("http://127.0.0.1:7777").starts_with(&format!("HTTP/1.1 {status}")));
+        }
+        assert!(skill.join("hooks-config.json").is_file());
+        assert!(daemon.join("custom-hooks.json").is_file());
     }
 
     #[test]
@@ -6718,8 +6747,8 @@ pub(crate) mod tests {
         assert_eq!(stored["hooks"]["guard_paths"], true);
         assert_eq!(stored["hooks"]["guard_commands"], false);
 
-        // 6. GET /api/live reflects persisted hook toggles
-        let live = send_loopback_request(&server, &snap, &http_get("/api/live", &auth_hdr));
+        // 6. GET /v1/live reflects persisted hook toggles
+        let live = send_loopback_request(&server, &snap, &http_get("/v1/live", &auth_hdr));
         assert!(live.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(live.contains("\"available\":true"));
         assert!(live.contains("\"guard_paths\""));
@@ -6894,7 +6923,7 @@ pub(crate) mod tests {
         assert!(api(&first).starts_with("HTTP/1.1 200"));
         let same = format!("{first}Origin: http://127.0.0.1:7777\r\n");
         let cross = format!("{first}Origin: http://127.0.0.1:7778\r\n");
-        let mutate = |headers: &str| send(http_post("/api/toggles", br#"{"auto_clear":true}"#, headers));
+        let mutate = |headers: &str| send(http_post("/v1/toggles", br#"{"auto_clear":true}"#, headers));
         assert!(mutate(&cross).starts_with("HTTP/1.1 403"));
         assert!(mutate(&same).starts_with("HTTP/1.1 200"));
         assert!(mutate(&format!("{bearer}{cross}")).starts_with("HTTP/1.1 200"));
@@ -6964,13 +6993,13 @@ pub(crate) mod tests {
             .expect("Set-Cookie header present");
         assert_eq!(cookie_pair, format!("fw_session={legacy_cookie}"));
 
-        // 2. Subsequent /api/* requests authenticate with Cookie: fw_session=... (no Authorization header).
+        // 2. Subsequent web requests authenticate with Cookie: fw_session=... (no Authorization header).
         let cookie_hdr = format!("Cookie: {cookie_pair}\r\nOrigin: http://127.0.0.1:7777\r\n");
-        let raw_live = send_loopback_request(&server, &snap, &http_get("/api/live", &cookie_hdr));
+        let raw_live = send_loopback_request(&server, &snap, &http_get("/v1/live", &cookie_hdr));
         assert!(raw_live.starts_with("HTTP/1.1 200 OK\r\n"), "live={raw_live}");
 
         let raw_models =
-            send_loopback_request(&server, &snap, &http_get("/api/models", &cookie_hdr));
+            send_loopback_request(&server, &snap, &http_get("/v1/models", &cookie_hdr));
         assert!(
             raw_models.starts_with("HTTP/1.1 200 OK\r\n"),
             "models={raw_models}"
@@ -6980,7 +7009,7 @@ pub(crate) mod tests {
         let raw_toggles = send_loopback_request(
             &server,
             &snap,
-            &http_post("/api/toggles", &toggle_body, &cookie_hdr),
+            &http_post("/v1/toggles", &toggle_body, &cookie_hdr),
         );
         assert!(
             raw_toggles.starts_with("HTTP/1.1 200 OK\r\n"),
@@ -7009,7 +7038,7 @@ pub(crate) mod tests {
         let raw_orch_chat = send_loopback_request(
             &server,
             &snap,
-            &http_post(API_ORCHESTRATOR_CHAT_PATH, &orch_chat_body, &cookie_hdr),
+            &http_post(V1_PROMPT_PATH, &orch_chat_body, &cookie_hdr),
         );
         assert!(
             raw_orch_chat.starts_with("HTTP/1.1 200 OK\r\n"),
@@ -7020,7 +7049,7 @@ pub(crate) mod tests {
         // Multiple cookies in a single Cookie header also work.
         let multi_cookie_hdr = format!("Cookie: other=foo; {cookie_pair}; theme=dark\r\n");
         let raw_multi =
-            send_loopback_request(&server, &snap, &http_get("/api/live", &multi_cookie_hdr));
+            send_loopback_request(&server, &snap, &http_get("/v1/live", &multi_cookie_hdr));
         assert!(raw_multi.starts_with("HTTP/1.1 200 OK\r\n"));
 
         // 3. Wrong, malformed, or duplicate fw_session cookies return 401 without echoing secrets.
@@ -7033,7 +7062,7 @@ pub(crate) mod tests {
             format!("Cookie: fw_session={token_raw}; fw_session={wrong_token}\r\n"),
             format!("Authorization: Bearer {wrong_token}\r\n{cookie_hdr}"),
         ] {
-            let resp = send_loopback_request(&server, &snap, &http_get("/api/live", &bad_hdr));
+            let resp = send_loopback_request(&server, &snap, &http_get("/v1/live", &bad_hdr));
             assert!(
                 resp.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
                 "expected 401 for {bad_hdr:?}, got {resp}"
@@ -7044,7 +7073,7 @@ pub(crate) mod tests {
 
         // Duplicate Cookie header lines are rejected cleanly without echoing cookie values.
         let dup_hdr = format!("Cookie: a=1\r\n{cookie_hdr}");
-        let raw_dup = send_loopback_request(&server, &snap, &http_get("/api/live", &dup_hdr));
+        let raw_dup = send_loopback_request(&server, &snap, &http_get("/v1/live", &dup_hdr));
         assert!(raw_dup.starts_with("HTTP/1.1 400 Bad Request\r\n"));
         assert!(raw_dup.contains("duplicate_cookie"));
         assert!(!raw_dup.contains(token_raw));
@@ -7061,19 +7090,19 @@ pub(crate) mod tests {
                     .with_service_prober(Arc::new(StubServiceProber)),
             );
         for (req, label) in [
-            (http_get("/api/live", &cookie_hdr), "GET /api/live"),
-            (http_get("/api/models", &cookie_hdr), "GET /api/models"),
+            (http_get("/v1/live", &cookie_hdr), "GET /v1/live"),
+            (http_get("/v1/models", &cookie_hdr), "GET /v1/models"),
             (
-                http_post("/api/toggles", &toggle_body, &cookie_hdr),
-                "POST /api/toggles",
+                http_post("/v1/toggles", &toggle_body, &cookie_hdr),
+                "POST /v1/toggles",
             ),
             (
                 http_post(API_HOOKS_TOGGLE_PATH, hooks_toggle_body, &cookie_hdr),
                 "POST /api/hooks/toggle",
             ),
             (
-                http_post(API_ORCHESTRATOR_CHAT_PATH, &orch_chat_body, &cookie_hdr),
-                "POST /api/orchestrator/chat",
+                http_post(V1_PROMPT_PATH, &orch_chat_body, &cookie_hdr),
+                "POST /v1/prompt",
             ),
         ] {
             let resp = send_loopback_request(&server_no_web_host, &snap, &req);
@@ -7087,7 +7116,7 @@ pub(crate) mod tests {
         let bearer_ok = send_loopback_request(
             &server_no_web_host,
             &snap,
-            &http_get("/api/live", &bearer_hdr),
+            &http_get("/v1/live", &bearer_hdr),
         );
         assert!(bearer_ok.starts_with("HTTP/1.1 200 OK\r\n"));
 
@@ -7227,7 +7256,7 @@ pub(crate) mod tests {
         }))
         .unwrap();
         let resp = route_with_web_host(
-            &http_post("/api/prompt", &ui_payload, ""),
+            &http_post("/v1/prompt", &ui_payload, ""),
             &empty_snap,
             &cfg,
             None,
@@ -7263,7 +7292,7 @@ pub(crate) mod tests {
             providers: &cloud_providers,
         };
         let resp2 = route_with_web_host(
-            &http_post("/api/prompt", &ui_payload, ""),
+            &http_post("/v1/prompt", &ui_payload, ""),
             &cloud_snap,
             &cfg,
             None,
@@ -7297,7 +7326,7 @@ pub(crate) mod tests {
         }))
         .unwrap();
         let resp_unknown = route_with_web_host(
-            &http_post("/api/prompt", &bad_unknown, ""),
+            &http_post("/v1/prompt", &bad_unknown, ""),
             &empty_snap,
             &cfg,
             None,
@@ -7314,7 +7343,7 @@ pub(crate) mod tests {
         }))
         .unwrap();
         let resp_forb = route_with_web_host(
-            &http_post("/api/prompt", &bad_resolved, ""),
+            &http_post("/v1/prompt", &bad_resolved, ""),
             &empty_snap,
             &cfg,
             None,
@@ -7330,7 +7359,7 @@ pub(crate) mod tests {
         }))
         .unwrap();
         let resp_hist = route_with_web_host(
-            &http_post("/api/prompt", &bad_history, ""),
+            &http_post("/v1/prompt", &bad_history, ""),
             &empty_snap,
             &cfg,
             None,
@@ -7346,7 +7375,7 @@ pub(crate) mod tests {
         }))
         .unwrap();
         let resp_env = route_with_web_host(
-            &http_post("/api/prompt", &bad_env, ""),
+            &http_post("/v1/prompt", &bad_env, ""),
             &empty_snap,
             &cfg,
             None,
@@ -7362,7 +7391,7 @@ pub(crate) mod tests {
         }))
         .unwrap();
         let resp_mode = route_with_web_host(
-            &http_post("/api/prompt", &bad_mode, ""),
+            &http_post("/v1/prompt", &bad_mode, ""),
             &empty_snap,
             &cfg,
             None,
@@ -8872,7 +8901,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         assert!(byte_bounded.contains("..."));
         assert!(byte_bounded.ends_with("\n\nCurrent user message:\nfollow-up"));
 
-        // 5. POST /api/prompt forwards history through to CliPromptRunner.
+        // 5. POST /v1/prompt forwards history through to CliPromptRunner.
         let transport = MockHarnessTransport::ok("unused", "bonsai-2.5-27b");
         let native_runner = crate::native_harness::NativeHarnessRunner::new(
             transport,
@@ -8903,7 +8932,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         }))
         .unwrap();
         let resp = route_with_web_host(
-            &http_post("/api/prompt", &payload, ""),
+            &http_post("/v1/prompt", &payload, ""),
             &snap,
             &cfg,
             None,
@@ -8944,7 +8973,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         prepend_orbis_delegation_context(&mut none_prompt, None, Some("4"));
         assert_eq!(none_prompt, "Default prompt");
 
-        // End-to-end POST /api/prompt forwards Orbis delegation context to CLI runner for smart/full only.
+        // End-to-end POST /v1/prompt forwards Orbis delegation context to CLI runner for smart/full only.
         let transport = MockHarnessTransport::ok("unused", "bonsai-2.5-27b");
         let native_runner = crate::native_harness::NativeHarnessRunner::new(
             transport,
@@ -9004,7 +9033,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         ] {
             let body = serde_json::to_vec(&payload).unwrap();
             let resp = route_with_web_host(
-                &http_post("/api/prompt", &body, ""),
+                &http_post("/v1/prompt", &body, ""),
                 &snap,
                 &cfg,
                 None,
@@ -9037,7 +9066,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         ] {
             let body = serde_json::to_vec(&bad_payload).unwrap();
             let resp = route_with_web_host(
-                &http_post("/api/prompt", &body, ""),
+                &http_post("/v1/prompt", &body, ""),
                 &snap,
                 &cfg,
                 None,
@@ -9272,7 +9301,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
 
         // 1. Auth required when token is configured.
         let unauth = route_with_web_host(
-            &http_get("/api/prompt/steer?id=thr_steer_1", ""),
+            &http_get("/v1/prompt/steer?id=thr_steer_1", ""),
             &snap,
             &cfg,
             Some(&token),
@@ -9282,7 +9311,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
 
         // 2. Strict ID validation rejects traversal / missing IDs.
         let bad_id = route_with_web_host(
-            &http_get("/api/prompt/steer?id=../escape", auth_hdr),
+            &http_get("/v1/prompt/steer?id=../escape", auth_hdr),
             &snap,
             &cfg,
             Some(&token),
@@ -9302,7 +9331,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         }))
         .unwrap();
         let posted = route_with_web_host(
-            &http_post("/api/prompt/steer", &steer_payload, auth_hdr),
+            &http_post("/v1/prompt/steer", &steer_payload, auth_hdr),
             &snap,
             &cfg,
             Some(&token),
@@ -9317,7 +9346,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
 
         // 4. GET peeks without draining; GET?drain=1 drains.
         let peeked = route_with_web_host(
-            &http_get("/api/prompt/steer?id=thr_steer_1", auth_hdr),
+            &http_get("/v1/prompt/steer?id=thr_steer_1", auth_hdr),
             &snap,
             &cfg,
             Some(&token),
@@ -9326,7 +9355,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         assert_eq!(peeked.status, 200);
         assert_eq!(parse_json_body(&peeked)["queued_count"], 1);
 
-        // 5. Next POST /api/prompt on the same thread_id drains queued steers into prompt.
+        // 5. Next POST /v1/prompt on the same thread_id drains queued steers into prompt.
         let prompt_payload = serde_json::to_vec(&json!({
             "prompt": "Continue work",
             "provider": "claude",
@@ -9335,7 +9364,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         }))
         .unwrap();
         let prompt_resp = route_with_web_host(
-            &http_post("/api/prompt", &prompt_payload, auth_hdr),
+            &http_post("/v1/prompt", &prompt_payload, auth_hdr),
             &snap,
             &cfg,
             Some(&token),
@@ -9356,7 +9385,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         }))
         .unwrap();
         let huge_resp = route_with_web_host(
-            &http_post("/api/prompt/steer", &huge_steer, auth_hdr),
+            &http_post("/v1/prompt/steer", &huge_steer, auth_hdr),
             &snap,
             &cfg,
             Some(&token),
@@ -9371,7 +9400,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             }))
             .unwrap();
             let r = route_with_web_host(
-                &http_post("/api/prompt/steer", &item, auth_hdr),
+                &http_post("/v1/prompt/steer", &item, auth_hdr),
                 &snap,
                 &cfg,
                 Some(&token),
@@ -9385,7 +9414,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         }))
         .unwrap();
         let overflow_resp = route_with_web_host(
-            &http_post("/api/prompt/steer", &overflow, auth_hdr),
+            &http_post("/v1/prompt/steer", &overflow, auth_hdr),
             &snap,
             &cfg,
             Some(&token),
@@ -9398,7 +9427,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         );
 
         let drained = route_with_web_host(
-            &http_get("/api/prompt/steer?id=thr_bounds&drain=1", auth_hdr),
+            &http_get("/v1/prompt/steer?id=thr_bounds&drain=1", auth_hdr),
             &snap,
             &cfg,
             Some(&token),
@@ -9444,7 +9473,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         );
 
         let payload = json!({"prompt":"go","provider":"claude","thread_id":thread}).to_string();
-        let request = http_post("/api/prompt", payload.as_bytes(), "");
+        let request = http_post("/v1/prompt", payload.as_bytes(), "");
         let (status, providers) = (json!({}), json!({}));
         let snap = Snapshot {
             status: &status,
@@ -9528,7 +9557,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 .with_prompt_executor(executor.clone())
                 .with_prompt_steer_queue(Arc::clone(&queue));
             let body = serde_json::to_vec(&payload).unwrap();
-            let resp = route_with_web_host(&http_post("/api/prompt", &body, ""), &snap, &cfg, None, fixed_now());
+            let resp = route_with_web_host(&http_post("/v1/prompt", &body, ""), &snap, &cfg, None, fixed_now());
             let prompts = executor.recorded.lock().unwrap().clone();
             (resp, prompts)
         };
@@ -9580,7 +9609,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         let post = |payload: Value| {
             let body = serde_json::to_vec(&payload).unwrap();
             parse_json_body(&route_with_web_host(
-                &http_post("/api/prompt/steer", &body, ""), &snap, &cfg, None, fixed_now(),
+                &http_post("/v1/prompt/steer", &body, ""), &snap, &cfg, None, fixed_now(),
             ))
         };
 
@@ -9600,7 +9629,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
 
         // The legacy client shape `{target_id, text}` is rejected loudly, never silently queued.
         let legacy = route_with_web_host(
-            &http_post("/api/prompt/steer", br#"{"target_id":"pr_live","text":"x"}"#, ""),
+            &http_post("/v1/prompt/steer", br#"{"target_id":"pr_live","text":"x"}"#, ""),
             &snap, &cfg, None, fixed_now(),
         );
         assert_eq!(legacy.status, 400);
@@ -9645,7 +9674,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             );
         }
         let resp = route_with_web_host(
-            &http_get("/api/prompt/trace?id=trace_cap", ""),
+            &http_get("/v1/prompt/trace?id=trace_cap", ""),
             &snap,
             &cfg,
             None,
@@ -9668,7 +9697,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         assert!(!last["detail"].as_str().unwrap().contains("sk-ant-"));
 
         let bad = route_with_web_host(
-            &http_get("/api/prompt/trace?id=../bad", ""),
+            &http_get("/v1/prompt/trace?id=../bad", ""),
             &snap,
             &cfg,
             None,
@@ -9724,7 +9753,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             let _ = fs::remove_dir_all(&root);
         }
 
-        // 3. LoopbackServer serves GET /api/prompt/trace?id=...&stream=1 over SSE and closes on done.
+        // 3. LoopbackServer serves GET /v1/prompt/trace?id=...&stream=1 over SSE and closes on done.
         let token = BearerToken::new("0123456789abcdef0123456789abcdef").unwrap();
         let auth_hdr = "Authorization: Bearer 0123456789abcdef0123456789abcdef\r\n";
         let live_cfg = WebHostConfig::new();
@@ -9740,7 +9769,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 .unwrap();
             stream
                 .write_all(&http_get(
-                    "/api/prompt/trace?id=sse_prompt_1&stream=1",
+                    "/v1/prompt/trace?id=sse_prompt_1&stream=1",
                     auth_hdr,
                 ))
                 .unwrap();
@@ -10069,7 +10098,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 "attachments": [{"data_url": format!("data:{mime};base64,{}", encode_base64(bytes))}]
             })).unwrap();
             let response = route_with_web_host(
-                &http_post(API_PROMPT_PATH, &image_payload, ""),
+                &http_post(V1_PROMPT_PATH, &image_payload, ""),
                 &cloud_snap, &cfg_images, None, fixed_now(),
             );
             assert_eq!(response.status, 200);
@@ -10093,7 +10122,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             "attachments": [{"name": "screenshot.PNG"}],
         })).unwrap();
         let response = route_with_web_host(
-            &http_post(API_PROMPT_PATH, &image_payload, ""),
+            &http_post(V1_PROMPT_PATH, &image_payload, ""),
             &held_snap, &cfg_images, None, fixed_now(),
         );
         assert_eq!(response.status, 503);
@@ -10107,7 +10136,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             true,
             Arc::new(LocalConcurrencyTracker::default()),
         )));
-        let r1 = route_with_web_host(&http_post("/api/prompt", &payload, ""), &cloud_snap, &cfg1, None, fixed_now());
+        let r1 = route_with_web_host(&http_post("/v1/prompt", &payload, ""), &cloud_snap, &cfg1, None, fixed_now());
         assert_eq!(r1.status, 200);
         assert_eq!(parse_json_body(&r1)["provider"], "qwen4");
 
@@ -10119,7 +10148,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             true,
             busy_tracker,
         )));
-        let r2 = route_with_web_host(&http_post("/api/prompt", &payload, ""), &cloud_snap, &cfg2, None, fixed_now());
+        let r2 = route_with_web_host(&http_post("/v1/prompt", &payload, ""), &cloud_snap, &cfg2, None, fixed_now());
         assert_eq!(r2.status, 200);
         assert_eq!(parse_json_body(&r2)["provider"], "colab");
 
@@ -10129,7 +10158,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             false,
             Arc::new(LocalConcurrencyTracker::default()),
         )));
-        let r3 = route_with_web_host(&http_post("/api/prompt", &payload, ""), &cloud_snap, &cfg3, None, fixed_now());
+        let r3 = route_with_web_host(&http_post("/v1/prompt", &payload, ""), &cloud_snap, &cfg3, None, fixed_now());
         assert_eq!(r3.status, 200);
         assert_eq!(parse_json_body(&r3)["reply"], "cloud reply");
 
@@ -10190,7 +10219,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         ] {
             let cfg = WebHostConfig::new()
                 .with_prompt_executor(Arc::new(ErrorThenCloudExecutor { first_error }));
-            let resp = route_with_web_host(&http_post("/api/prompt", &payload, ""), &cloud_snap, &cfg, None, fixed_now());
+            let resp = route_with_web_host(&http_post("/v1/prompt", &payload, ""), &cloud_snap, &cfg, None, fixed_now());
             assert_eq!(resp.status, 200);
             let body = parse_json_body(&resp);
             assert_eq!(body["ok"], true);
@@ -10462,7 +10491,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         };
         let payload = json!({"prompt":"ping","thread_id":feed.id,"record_in_thread":true,
                 "provider":"claude","model":"claude-sonnet-4-5","effort":"high"});
-        let raw = http_post("/api/prompt", payload.to_string().as_bytes(), &auth);
+        let raw = http_post("/v1/prompt", payload.to_string().as_bytes(), &auth);
         let result = route_with_web_host(&raw, &snap, &config, Some(&token), fixed_now());
         assert_eq!(result.status, 200, "{:?}", result.body);
         assert_eq!(
@@ -10489,7 +10518,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         std::fs::write(&path, br#"[{"id":"demo","providers":["claude"]}]"#).unwrap();
         let mut conflicting = payload.clone();
         conflicting["provider"] = json!("codex");
-        let other = http_post("/api/prompt", conflicting.to_string().as_bytes(), &auth);
+        let other = http_post("/v1/prompt", conflicting.to_string().as_bytes(), &auth);
         let result = route_with_web_host(&other, &snap, &config, Some(&token), fixed_now());
         assert_eq!(result.status, 200, "{:?}", result.body);
         assert_eq!(exec.calls.lock().unwrap().last().unwrap().0, "claude");
@@ -10498,7 +10527,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         let auto = Snapshot { status: &status, providers: &providers };
         let mut auto_request = payload.clone();
         auto_request["provider"] = json!("auto");
-        let auto_raw = http_post("/api/prompt", auto_request.to_string().as_bytes(), &auth);
+        let auto_raw = http_post("/v1/prompt", auto_request.to_string().as_bytes(), &auth);
         let result = route_with_web_host(&auto_raw, &auto, &config, Some(&token), fixed_now());
         assert_eq!(result.status, 200, "{:?}", result.body);
         assert_ne!(exec.calls.lock().unwrap().last().unwrap().0, "codex");
@@ -10515,7 +10544,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         let run = |provider: &str, model: &str, status: Value| {
             let payload = json!({"prompt":"ping","thread_id":feed.id,"record_in_thread":true,
                 "provider":provider,"model":model});
-            let raw = http_post("/api/prompt", payload.to_string().as_bytes(), "");
+            let raw = http_post("/v1/prompt", payload.to_string().as_bytes(), "");
             route_with_web_host(&raw, &Snapshot { status: &status, providers: &providers }, &config, None, fixed_now())
         };
         for result in [
@@ -10556,7 +10585,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         std::fs::write(root.join("projects.json"), br#"[{"id":"demo","providers":["claude","codex"]}]"#).unwrap();
         let run = |provider: &str| {
             let payload = json!({"prompt":"ping","thread_id":feed.id,"record_in_thread":true,"provider":provider});
-            let raw = http_post("/api/prompt", payload.to_string().as_bytes(), &auth);
+            let raw = http_post("/v1/prompt", payload.to_string().as_bytes(), &auth);
             let result = route_with_web_host(&raw, &snap, &config, Some(&token), fixed_now());
             assert_eq!(result.status, 200, "{:?}", result.body);
             exec.calls.lock().unwrap().last().unwrap().0.clone()
@@ -10585,7 +10614,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         std::fs::write(root.join("projects.json"), br#"[{"id":"demo","providers":["claude"]}]"#).unwrap();
         for project in ["demo", " demo ", "\tdemo\n"] {
             let payload = json!({"prompt":"ping","project":project,"provider":"gemini"});
-            let raw = http_post("/api/prompt", payload.to_string().as_bytes(), &auth);
+            let raw = http_post("/v1/prompt", payload.to_string().as_bytes(), &auth);
             let result = route_with_web_host(&raw, &snap, &config, Some(&token), fixed_now());
             assert_eq!(result.status, 200, "{project:?}: {:?}", result.body);
             let call = exec.calls.lock().unwrap().last().unwrap().clone();
@@ -10676,7 +10705,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 "mode": "power"
             }))
             .unwrap();
-            let resp = route_with_web_host(&http_post("/api/prompt", &payload, ""), &snap, &cfg, None, fixed_now());
+            let resp = route_with_web_host(&http_post("/v1/prompt", &payload, ""), &snap, &cfg, None, fixed_now());
             let body = parse_json_body(&resp);
             assert_ne!(body["error"]["code"], "invalid_request", "{label}: {body}");
             assert_ne!(body["error"]["code"], "invalid_model", "{label}: {body}");
@@ -10802,7 +10831,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             "model": "claude-sonnet-4-5"
         }))
         .unwrap();
-        let resp = route_with_web_host(&http_post("/api/prompt", &payload, ""), &snap, &cfg, None, fixed_now());
+        let resp = route_with_web_host(&http_post("/v1/prompt", &payload, ""), &snap, &cfg, None, fixed_now());
         assert_eq!(resp.status, 502);
         assert_eq!(*executor.calls.lock().unwrap(), 1, "pinned provider runs exactly once");
         let body = parse_json_body(&resp);
@@ -10983,7 +11012,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             "prompt_id": PROMPT_ID,
         }))
         .unwrap();
-        let resp = route_with_web_host(&http_post("/api/prompt", &payload, ""), &snap, &cfg, None, fixed_now());
+        let resp = route_with_web_host(&http_post("/v1/prompt", &payload, ""), &snap, &cfg, None, fixed_now());
         assert_eq!(resp.status, 200);
         let body = parse_json_body(&resp);
         assert_eq!(body["provider"], "qwen4");
@@ -11184,7 +11213,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         std::fs::write(dir.join("projects.json"), rows.to_string()).unwrap();
         let prompt = br#"{"prompt":"Adjust the palette","project":"demo","provider":"auto"}"#;
         let response = route_with_web_host_and_auto_stores(
-            &http_post("/api/prompt", prompt, ""), &cloud_snap, &cfg,
+            &http_post("/v1/prompt", prompt, ""), &cloud_snap, &cfg,
             Some(&policy_store), Some(&eval_store), None, fixed_now(),
         );
         assert_eq!(response.status, 200);
@@ -11200,7 +11229,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         }))
         .unwrap();
         let r_high = route_with_web_host_and_auto_stores(
-            &http_post("/api/prompt", &high_risk_body, ""),
+            &http_post("/v1/prompt", &high_risk_body, ""),
             &cloud_snap,
             &cfg,
             Some(&policy_store),
@@ -11230,7 +11259,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         }))
         .unwrap();
         let r_path = route_with_web_host_and_auto_stores(
-            &http_post("/api/prompt", &path_body, ""),
+            &http_post("/v1/prompt", &path_body, ""),
             &cloud_snap,
             &cfg,
             Some(&policy_store),
@@ -11255,7 +11284,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         }))
         .unwrap();
         let r_corrupt = route_with_web_host_and_auto_stores(
-            &http_post("/api/prompt", &normal_body, ""),
+            &http_post("/v1/prompt", &normal_body, ""),
             &cloud_snap,
             &cfg,
             Some(&policy_store),
@@ -11364,7 +11393,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         }))
         .unwrap();
         let r_research = route_with_web_host_and_auto_stores(
-            &http_post("/api/prompt", &research_body, ""),
+            &http_post("/v1/prompt", &research_body, ""),
             &cloud_snap,
             &cfg,
             Some(&policy_store),
@@ -11414,7 +11443,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         .unwrap();
         // With 1 permit held on qwen4 and policy limit=2, qwen4 still handles the 2nd slot.
         let r_conc_ok = route_with_web_host_and_auto_stores(
-            &http_post("/api/prompt", &chat_body, ""),
+            &http_post("/v1/prompt", &chat_body, ""),
             &cloud_snap,
             &cfg,
             Some(&policy_store),
@@ -11432,7 +11461,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         let p_bon1 = tracker.try_acquire_with_limit(&bonsai_url, 2).unwrap();
         let p_bon2 = tracker.try_acquire_with_limit(&bonsai_url, 2).unwrap();
         let r_conc_overflow = route_with_web_host_and_auto_stores(
-            &http_post("/api/prompt", &chat_body, ""),
+            &http_post("/v1/prompt", &chat_body, ""),
             &cloud_snap,
             &cfg,
             Some(&policy_store),
@@ -11465,7 +11494,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 .unwrap();
         }
         let r_cap_fallback = route_with_web_host_and_auto_stores(
-            &http_post("/api/prompt", &chat_body, ""),
+            &http_post("/v1/prompt", &chat_body, ""),
             &cloud_snap,
             &cfg,
             Some(&policy_store),
@@ -11497,7 +11526,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 .unwrap();
         }
         let r_cap_colab = route_with_web_host_and_auto_stores(
-            &http_post("/api/prompt", &chat_body, ""),
+            &http_post("/v1/prompt", &chat_body, ""),
             &cloud_snap,
             &cfg,
             Some(&policy_store),
@@ -12062,7 +12091,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 providers: &providers_t1,
             };
             let body = serde_json::to_vec(&json!({"prompt": "first local", "provider": "local"})).unwrap();
-            route_with_web_host(&http_post("/api/prompt", &body, ""), &snap, &cfg_t1, None, fixed_now())
+            route_with_web_host(&http_post("/v1/prompt", &body, ""), &snap, &cfg_t1, None, fixed_now())
         });
         local_entered.recv_timeout(Duration::from_secs(3)).expect("t1 should enter local server");
 
@@ -12081,7 +12110,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
 
         // 3. Second concurrent explicit "local" request fails fast with 429 provider_busy + Retry-After.
         let local_body = serde_json::to_vec(&json!({"prompt": "second local", "provider": "local"})).unwrap();
-        let r_local_busy = route_with_web_host(&http_post("/api/prompt", &local_body, ""), &cloud_snap, &cfg, None, fixed_now());
+        let r_local_busy = route_with_web_host(&http_post("/v1/prompt", &local_body, ""), &cloud_snap, &cfg, None, fixed_now());
         assert_eq!(r_local_busy.status, 429);
         assert_eq!(
             r_local_busy.header("Retry-After"),
@@ -12105,7 +12134,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 providers: &providers_t2,
             };
             let body = serde_json::to_vec(&json!({"prompt": "auto to colab", "provider": "auto"})).unwrap();
-            route_with_web_host(&http_post("/api/prompt", &body, ""), &snap, &cfg_t2, None, fixed_now())
+            route_with_web_host(&http_post("/v1/prompt", &body, ""), &snap, &cfg_t2, None, fixed_now())
         });
         colab_entered.recv_timeout(Duration::from_secs(3)).expect("t2 should skip busy local and enter colab");
 
@@ -12119,7 +12148,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
 
         //    - Concurrent explicit "colab" fails fast with 429 provider_busy + Retry-After.
         let colab_body = serde_json::to_vec(&json!({"prompt": "second colab", "provider": "colab"})).unwrap();
-        let r_colab_busy = route_with_web_host(&http_post("/api/prompt", &colab_body, ""), &cloud_snap, &cfg, None, fixed_now());
+        let r_colab_busy = route_with_web_host(&http_post("/v1/prompt", &colab_body, ""), &cloud_snap, &cfg, None, fixed_now());
         assert_eq!(r_colab_busy.status, 429);
         assert_eq!(
             r_colab_busy.header("Retry-After"),
@@ -12129,7 +12158,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
 
         //    - Concurrent "auto" skips both busy Local and busy Colab and falls through to Cloud CLI.
         let auto_body = serde_json::to_vec(&json!({"prompt": "auto to cloud", "provider": "auto"})).unwrap();
-        let r_auto_cloud = route_with_web_host(&http_post("/api/prompt", &auto_body, ""), &cloud_snap, &cfg, None, fixed_now());
+        let r_auto_cloud = route_with_web_host(&http_post("/v1/prompt", &auto_body, ""), &cloud_snap, &cfg, None, fixed_now());
         assert_eq!(r_auto_cloud.status, 200);
         assert_eq!(parse_json_body(&r_auto_cloud)["reply"], "cloud fallback reply");
 
@@ -12164,7 +12193,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             .with_local_concurrency(Arc::clone(&err_tracker)),
         );
         let err_cfg = WebHostConfig::new().with_prompt_executor(err_exec);
-        let r_err = route_with_web_host(&http_post("/api/prompt", &colab_body, ""), &cloud_snap, &err_cfg, None, fixed_now());
+        let r_err = route_with_web_host(&http_post("/v1/prompt", &colab_body, ""), &cloud_snap, &err_cfg, None, fixed_now());
         let _ = err_entered.recv_timeout(Duration::from_secs(3));
         err_handle.join().unwrap();
         assert_eq!(r_err.status, 502);
@@ -12179,7 +12208,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             .with_local_concurrency(Arc::clone(&err_tracker)),
         );
         let ok_cfg = WebHostConfig::new().with_prompt_executor(ok_exec);
-        let r_ok = route_with_web_host(&http_post("/api/prompt", &colab_body, ""), &cloud_snap, &ok_cfg, None, fixed_now());
+        let r_ok = route_with_web_host(&http_post("/v1/prompt", &colab_body, ""), &cloud_snap, &ok_cfg, None, fixed_now());
         ok_handle.join().unwrap();
         assert_eq!(r_ok.status, 200);
         assert_eq!(parse_json_body(&r_ok)["reply"], "recovered ok");
@@ -12305,15 +12334,15 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         assert_eq!(status_json["provider_slots"]["local_in_flight"], 1);
         assert_eq!(status_json["provider_slots"]["colab_in_flight"], 0);
 
-        // Concurrent explicit `/api/prompt` on local is blocked with 429 provider_busy.
+        // Concurrent explicit `/v1/prompt` on local is blocked with 429 provider_busy.
         let local_body = serde_json::to_vec(&json!({"prompt": "concurrent local", "provider": "local"})).unwrap();
-        let r_local_busy = route_with_web_host(&http_post("/api/prompt", &local_body, ""), &cloud_snap, &cfg, None, fixed_now());
+        let r_local_busy = route_with_web_host(&http_post("/v1/prompt", &local_body, ""), &cloud_snap, &cfg, None, fixed_now());
         assert_eq!(r_local_busy.status, 429);
         assert_eq!(parse_json_body(&r_local_busy)["error"]["code"], PROVIDER_BUSY_ERROR_CODE);
 
-        // Concurrent `/api/prompt` on "auto" skips busy local and falls back to cloud.
+        // Concurrent `/v1/prompt` on "auto" skips busy local and falls back to cloud.
         let auto_body = serde_json::to_vec(&json!({"prompt": "concurrent auto", "provider": "auto"})).unwrap();
-        let r_auto = route_with_web_host(&http_post("/api/prompt", &auto_body, ""), &cloud_snap, &cfg, None, fixed_now());
+        let r_auto = route_with_web_host(&http_post("/v1/prompt", &auto_body, ""), &cloud_snap, &cfg, None, fixed_now());
         assert_eq!(r_auto.status, 200);
         assert_eq!(parse_json_body(&r_auto)["reply"], "cloud fallback reply");
 
@@ -12418,7 +12447,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 providers: &providers_t1,
             };
             let body = serde_json::to_vec(&json!({"prompt": "occupy local", "provider": "qwen4"})).unwrap();
-            route_with_web_host(&http_post("/api/prompt", &body, ""), &snap, &cfg_t1, None, fixed_now())
+            route_with_web_host(&http_post("/v1/prompt", &body, ""), &snap, &cfg_t1, None, fixed_now())
         });
         local_entered
             .recv_timeout(Duration::from_secs(3))
@@ -12441,7 +12470,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 "model": "qwen4-35b-abliterated-ud-iq4_xs"
             }))
             .unwrap();
-            route_with_web_host(&http_post("/api/prompt", &body, ""), &snap, &cfg_t2, None, fixed_now())
+            route_with_web_host(&http_post("/v1/prompt", &body, ""), &snap, &cfg_t2, None, fixed_now())
         });
         colab_entered
             .recv_timeout(Duration::from_secs(3))
@@ -12460,7 +12489,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         }))
         .unwrap();
         let r_auto_cloud = route_with_web_host(
-            &http_post("/api/prompt", &auto_hint_body, ""),
+            &http_post("/v1/prompt", &auto_hint_body, ""),
             &cloud_snap,
             &cfg,
             None,
@@ -12475,7 +12504,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         }))
         .unwrap();
         let r_omitted_cloud = route_with_web_host(
-            &http_post("/api/prompt", &omitted_hint_body, ""),
+            &http_post("/v1/prompt", &omitted_hint_body, ""),
             &cloud_snap,
             &cfg,
             None,
@@ -12637,7 +12666,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             "prompt_id": "trace-fb-1"
         }))
         .unwrap();
-        let resp = route_with_web_host(&http_post("/api/prompt", &payload, ""), &snap, &cfg, None, fixed_now());
+        let resp = route_with_web_host(&http_post("/v1/prompt", &payload, ""), &snap, &cfg, None, fixed_now());
         assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
         let body = parse_json_body(&resp);
         assert_eq!(body["ok"], true);
@@ -12650,7 +12679,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         assert_eq!(body["attempts"][1]["status"], "ok");
 
         let trace_resp = route_with_web_host(
-            &http_get("/api/prompt/trace?id=trace-fb-1", ""),
+            &http_get("/v1/prompt/trace?id=trace-fb-1", ""),
             &snap,
             &cfg,
             None,
@@ -12717,7 +12746,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             "prompt_id": "trace-burn-hold"
         }))
         .unwrap();
-        let resp = route_with_web_host(&http_post("/api/prompt", &payload, ""), &snap, &cfg, None, fixed_now());
+        let resp = route_with_web_host(&http_post("/v1/prompt", &payload, ""), &snap, &cfg, None, fixed_now());
         assert_eq!(resp.status, 200);
         let body = parse_json_body(&resp);
         assert_eq!(body["provider"], "antigravity");
@@ -12754,7 +12783,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             "prompt_id": "trace-cap-3"
         }))
         .unwrap();
-        let cap_resp = route_with_web_host(&http_post("/api/prompt", &cap_payload, ""), &cap_snap, &cap_cfg, None, fixed_now());
+        let cap_resp = route_with_web_host(&http_post("/v1/prompt", &cap_payload, ""), &cap_snap, &cap_cfg, None, fixed_now());
         assert_eq!(cap_resp.status, 504);
         assert_eq!(cap_exec.calls.lock().unwrap().len(), MAX_AUTO_FALLBACK_CANDIDATES);
         let cap_trace = cap_cfg.prompt_trace_store.snapshot("trace-cap-3", None);
@@ -12797,7 +12826,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             "attachments": [{"name": "screen.png", "data_url": "data:image/png;base64,iVBORw0KGgpzaG90"}]
         }))
         .unwrap();
-        let resp = route_with_web_host(&http_post("/api/prompt", &payload, ""), &snap, &cfg, None, fixed_now());
+        let resp = route_with_web_host(&http_post("/v1/prompt", &payload, ""), &snap, &cfg, None, fixed_now());
         assert_eq!(resp.status, 200);
         let body = parse_json_body(&resp);
         assert_eq!(body["provider"], "codex");
@@ -12823,7 +12852,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         let fail_cfg = WebHostConfig::new()
             .with_prompt_executor(fail_exec.clone())
             .with_uploads_dir(&uploads);
-        let fail_resp = route_with_web_host(&http_post("/api/prompt", &payload, ""), &snap, &fail_cfg, None, fixed_now());
+        let fail_resp = route_with_web_host(&http_post("/v1/prompt", &payload, ""), &snap, &fail_cfg, None, fixed_now());
         assert_eq!(fail_resp.status, 503);
         assert_eq!(parse_json_body(&fail_resp)["error"]["code"], VISION_UNAVAILABLE_CODE);
         let fail_calls = fail_exec.calls.lock().unwrap();
@@ -12864,7 +12893,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             "model": "claude-sonnet-4-6"
         }))
         .unwrap();
-        let resp = route_with_web_host(&http_post("/api/prompt", &payload, ""), &snap, &cfg, None, fixed_now());
+        let resp = route_with_web_host(&http_post("/v1/prompt", &payload, ""), &snap, &cfg, None, fixed_now());
         assert_eq!(resp.status, 504);
         assert_eq!(parse_json_body(&resp)["error"]["code"], "prompt_timeout");
         let calls = exec.calls.lock().unwrap();
@@ -12945,7 +12974,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         }))
         .unwrap();
         let resp = route_with_web_host(
-            &http_post("/api/prompt", &payload, ""),
+            &http_post("/v1/prompt", &payload, ""),
             &snap,
             &cfg,
             None,
@@ -12975,7 +13004,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         assert!(!preview.contains(&secret_token));
         assert!(preview.len() <= MAX_TRACE_CONTEXT_PREVIEW_BYTES);
 
-        // GET /api/prompt/trace exposes the same redacted rag_trace + rag_context_preview.
+        // GET /v1/prompt/trace exposes the same redacted rag_trace + rag_context_preview.
         let trace_resp = respond_prompt_trace(Some(&format!("id={prompt_id}")), Some(&cfg));
         assert_eq!(trace_resp.status, 200);
         let trace_body = parse_json_body(&trace_resp);
@@ -13007,7 +13036,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         }))
         .unwrap();
         let trivial_resp = route_with_web_host(
-            &http_post("/api/prompt", &trivial_payload, ""),
+            &http_post("/v1/prompt", &trivial_payload, ""),
             &snap,
             &cfg,
             None,

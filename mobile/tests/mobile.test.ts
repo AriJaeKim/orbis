@@ -93,7 +93,7 @@ test('typed route parsers and write payloads match the daemon', async () => {
         assert.equal(init.headers['Content-Type'], 'application/json');
         assert.deepEqual(JSON.parse(init.body!), { content: '# Grants' });
         return response(verified);
-      case '/api/orchestrator/chat':
+      case '/v1/prompt':
         assert.equal(init.method, 'POST');
         assert.deepEqual(JSON.parse(init.body!), {
           prompt: 'Hello', thread_id: 'main-console', record_in_thread: true, clarify: false,
@@ -161,7 +161,7 @@ test('secure connection record saves, loads, rejects invalid data, and clears at
 test('sendPrompt uses log_in_thread for ordinary chats, record_in_thread for role threads, and surfaces executor errors', async () => {
   const seen: Record<string, unknown>[] = [];
   const api = createDaemonClient(connection, async (url, init) => {
-    assert.equal(new URL(url).pathname, '/api/orchestrator/chat');
+    assert.equal(new URL(url).pathname, '/v1/prompt');
     const body = JSON.parse(init.body!) as Record<string, unknown>;
     seen.push(body);
     if (body.prompt === 'fail-exec') {

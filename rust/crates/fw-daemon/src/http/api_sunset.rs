@@ -245,15 +245,15 @@ mod tests {
 
     #[test]
     fn api_responses_carry_sunset_and_deprecation_headers() {
-        let legacy = routed("/api/status");
+        let legacy = routed("/api/thread");
         assert_eq!(legacy.header(HEADER_DEPRECATION), Some(DEPRECATION));
         assert_eq!(legacy.header(HEADER_SUNSET), Some(REGISTRY_SUNSET));
         assert_eq!(
             legacy.header(HEADER_LINK),
-            Some("</v1/status>; rel=\"successor-version\"")
+            Some("</v1/threads>; rel=\"successor-version\"")
         );
         // The pure router and the socket writer may both annotate. Headers appear once.
-        let wire = wire_bytes(&legacy, &headers_for("/api/status"));
+        let wire = wire_bytes(&legacy, &headers_for("/api/thread"));
         let text = String::from_utf8_lossy(&wire);
         assert_eq!(text.matches("\r\nSunset: ").count(), 1);
         assert_eq!(text.matches("\r\nDeprecation: ").count(), 1);
@@ -261,12 +261,14 @@ mod tests {
 
     #[test]
     fn v1_responses_carry_no_sunset_or_deprecation_headers() {
-        let canonical = routed("/v1/status");
-        assert_eq!(canonical.status, routed("/api/status").status);
+        let canonical = routed("/v1/threads");
+        // The collection lacks a session service here. The legacy detail route requires auth.
+        assert_eq!(canonical.status, 503);
+        assert_eq!(routed("/api/thread?id=abc").status, 401);
         for name in [HEADER_DEPRECATION, HEADER_SUNSET, HEADER_LINK] {
             assert_eq!(canonical.header(name), None, "{name}");
         }
-        assert!(headers_for("/v1/status").is_empty());
+        assert!(headers_for("/v1/threads").is_empty());
         assert!(headers_for("/healthz").is_empty());
         assert!(headers_for("/apiary").is_empty());
         assert_eq!(wire_bytes(&canonical, &[]), canonical.to_bytes());
@@ -276,21 +278,19 @@ mod tests {
     fn sunset_link_names_the_canonical_successor() {
         let link = |path: &str| header(&headers_for(path), HEADER_LINK).map(str::to_owned);
         let successor = |v1: &str| Some(format!("<{v1}>; rel=\"{SUCCESSOR_REL}\""));
-        assert_eq!(link("/api/threads/thr_1/messages"), successor("/v1/threads/thr_1/messages"));
-        assert_eq!(link("/api/threads?limit=30"), successor("/v1/threads"));
-        assert_eq!(link("/api/fw-schedules/sched_1/run"), successor("/v1/schedules/sched_1/run"));
-        assert_eq!(link("/api/schedules/preview"), successor("/v1/schedules/preview"));
-        assert_eq!(link("/api/cores/template"), successor("/v1/cores/template"));
-        assert_eq!(link("/api/t3/threads/abc"), successor("/v1/integrations/t3/threads/abc"));
+        assert_eq!(link("/api/prompt"), None);
+        assert_eq!(link("/api/thread?id=abc"), successor("/v1/threads"));
+        assert_eq!(link("/api/hooks/task"), successor("/v1/hooks/task"));
+        // A specific entry overrides the prefix, including for a pending successor.
+        assert_eq!(link("/api/hooks/toggle"), None);
         // Bytes that could end the URI reference never reach the header.
-        assert_eq!(link("/api/threads/a>;b"), successor("/v1/threads/"));
-        // `/api/threadsX` is not under the `/api/threads` entry.
-        assert_eq!(link("/api/threadsX"), None);
+        assert_eq!(link("/api/hooks/a>;b"), successor("/v1/hooks/"));
+        assert_eq!(link("/api/threads"), None);
     }
 
     #[test]
     fn sunset_headers_without_a_served_successor_omit_the_link() {
-        for path in ["/api/prompt", "/api/local-llm/status", "/api/not-a-route"] {
+        for path in ["/api/thread-output", "/api/local-llm/status", "/api/not-a-route"] {
             let headers = headers_for(path);
             assert_eq!(header(&headers, HEADER_DEPRECATION), Some(DEPRECATION), "{path}");
             assert_eq!(header(&headers, HEADER_SUNSET), Some(REGISTRY_SUNSET), "{path}");
@@ -324,15 +324,15 @@ mod tests {
             }
             client.join().unwrap()
         };
-        let legacy = fetch("/api/status");
+        let legacy = fetch("/api/thread");
         let (head, _) = legacy.split_once("\r\n\r\n").unwrap();
         assert!(head.contains(&format!("\r\nDeprecation: {DEPRECATION}\r\n")), "{head}");
         assert_eq!(head.matches(&format!("\r\nSunset: {REGISTRY_SUNSET}")).count(), 1, "{head}");
-        assert!(head.contains("\r\nLink: </v1/status>; rel=\"successor-version\""), "{head}");
+        assert!(head.contains("\r\nLink: </v1/threads>; rel=\"successor-version\""), "{head}");
         // A rejected legacy request is still a legacy request.
         let missing = fetch("/api/not-a-route");
         assert!(missing.contains("\r\nSunset: "), "{missing}");
-        let canonical = fetch("/v1/status");
+        let canonical = fetch("/v1/threads");
         let (head, _) = canonical.split_once("\r\n\r\n").unwrap();
         assert!(head.starts_with("HTTP/1.1 "), "{head}");
         for name in [HEADER_DEPRECATION, HEADER_SUNSET, HEADER_LINK] {

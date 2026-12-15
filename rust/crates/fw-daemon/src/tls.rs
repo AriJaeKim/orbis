@@ -305,7 +305,7 @@ mod tests {
         assert_eq!(
             exchange(
                 Mode::Standard,
-                "/api/toggles",
+                "/v1/toggles",
                 r#"{"pq_tls":"hybrid_required"}"#
             )
             .unwrap()["tls_group"],
@@ -314,7 +314,7 @@ mod tests {
         let err = exchange(Mode::Standard, "/v1/status", "").unwrap_err();
         assert!(err.to_string().contains("HandshakeFailure"), "{err}");
         assert_eq!(
-            exchange(Mode::HybridRequired, "/api/toggles", "").unwrap()["tls_group"],
+            exchange(Mode::HybridRequired, "/v1/toggles", "").unwrap()["tls_group"],
             "X25519MLKEM768"
         );
     }

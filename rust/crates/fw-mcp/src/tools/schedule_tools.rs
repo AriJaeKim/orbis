@@ -1,5 +1,5 @@
 use super::daemon_client::{
-    boolean, descriptor, id, integer, output, string, validate, DaemonClient,
+    boolean, client_request_id, descriptor, id, integer, output, string, validate, DaemonClient,
 };
 use super::{BadArguments, ToolOutput};
 use serde_json::{json, Map, Value};
@@ -31,7 +31,8 @@ pub(super) fn tool(name: &str) -> Value {
                 },
                 "max_iterations": integer(1, u64::MAX),
                 "status": {"type":"string","enum":["active","paused"]},
-                "timezone": {"type":"string","minLength":1,"maxLength":64,"description":"Display timezone for previews"}
+                "timezone": {"type":"string","minLength":1,"maxLength":64,"description":"Display timezone for previews"},
+                "client_request_id": client_request_id()
             }),
             &[], false, false);
             descriptor["inputSchema"]["oneOf"] = json!([
@@ -174,5 +175,53 @@ mod tests {
                 handle_call("schedule_task", args.as_object().unwrap(), Path::new(".")).is_err()
             );
         }
+    }
+
+    #[test]
+    fn schedule_rejects_invalid_client_request_id_before_connecting() {
+        let too_long = "s".repeat(super::super::delegate_tools::MAX_ID_BYTES + 1);
+        for bad in [
+            json!(""),
+            json!("   "),
+            json!("."),
+            json!("a..b"),
+            json!("../sched"),
+            json!("sched/1"),
+            json!("sched 1"),
+            json!("sched\n1"),
+            json!(too_long),
+            json!(123),
+            json!(null),
+        ] {
+            let args = json!({
+                "name": "tick",
+                "prompt": "check",
+                "cron": "0 * * * *",
+                "client_request_id": bad
+            });
+            assert!(
+                handle_call("schedule_task", args.as_object().unwrap(), Path::new(".")).is_err(),
+                "{bad}"
+            );
+        }
+        let edit_with_id = json!({
+            "schedule_id": "sch-1",
+            "reset_compute": true,
+            "client_request_id": "req-1"
+        });
+        assert!(handle_call(
+            "schedule_task",
+            edit_with_id.as_object().unwrap(),
+            Path::new(".")
+        )
+        .is_err());
+        let max_id = "s".repeat(super::super::delegate_tools::MAX_ID_BYTES);
+        let valid = json!({
+            "name": "tick",
+            "prompt": "check",
+            "cron": "0 * * * *",
+            "client_request_id": max_id
+        });
+        assert!(validate(&tool("schedule_task"), valid.as_object().unwrap()).is_ok());
     }
 }

@@ -27,7 +27,7 @@ function harness({ trace = { found: false }, thread = () => saved, hidden = fals
     clearTimeout: clearImmediate,
     async fetch(url, options) {
       requests.push([url, options.method || "GET"]);
-      if (url === "/api/prompt/trace?id=p&after=0") {
+      if (url === "/v1/prompt/trace?id=p&after=0") {
         return { ok: !!trace, json: async () => ({ prompt_id: "p", ...(trace?.found && { events: [], next_index: 0 }), ...trace }) };
       }
       return { ok: true, json: async () => thread() };
@@ -47,7 +47,7 @@ function harness({ trace = { found: false }, thread = () => saved, hidden = fals
 test("an expired trace recovers a saved pair even with later messages, without resending", async () => {
   const h = harness({ thread: () => ({ thread: { messages: [...saved.messages, { role: "user", content: "Next" }] } }) });
   assert.deepEqual(await h.recover(), expected);
-  assert.deepEqual(h.requests, [["/api/prompt/trace?id=p&after=0", "GET"], ["/v1/threads/a%2Fb", "GET"]]);
+  assert.deepEqual(h.requests, [["/v1/prompt/trace?id=p&after=0", "GET"], ["/v1/threads/a%2Fb", "GET"]]);
 });
 
 test("a done trace accepts a reply three seconds behind the client clock", async () => {
@@ -62,7 +62,7 @@ test("recovery waits through a minute hidden and checks trace and thread on resu
   assert.deepEqual(h.requests, []);
   h.visibility(false, 60000);
   assert.deepEqual(await result, expected);
-  assert.deepEqual(h.requests, [["/api/prompt/trace?id=p&after=0", "GET"], ["/v1/threads/a%2Fb", "GET"]]);
+  assert.deepEqual(h.requests, [["/v1/prompt/trace?id=p&after=0", "GET"], ["/v1/threads/a%2Fb", "GET"]]);
   assert.equal(getEventListeners(h.document, "visibilitychange").length, 0);
 });
 
@@ -73,7 +73,7 @@ test("a full hide/show during a suspended retry still gets a fresh trace poll", 
   h.visibility(true);
   h.visibility(false, 60000);
   assert.deepEqual(await result, expected);
-  assert.equal(h.requests.filter(([url]) => url.startsWith("/api/")).length, 2);
+  assert.equal(h.requests.filter(([url]) => url.startsWith("/v1/prompt/trace?")).length, 2);
 });
 
 test("resume grants a fresh disconnect interval if the daemon is still unreachable", async () => {
@@ -82,7 +82,7 @@ test("resume grants a fresh disconnect interval if the daemon is still unreachab
   const result = h.recover();
   h.visibility(false, 90000);
   assert.deepEqual(await result, expected);
-  assert.equal(h.requests.filter(([url]) => url.startsWith("/api/")).length, 30);
+  assert.equal(h.requests.filter(([url]) => url.startsWith("/v1/prompt/trace?")).length, 30);
 });
 
 test("Stop releases a hidden recovery without reading or accepting a reply", async () => {

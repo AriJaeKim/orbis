@@ -374,7 +374,22 @@ def freeze_base_ref(pkg, version):
 def load_freeze_base(pkg, version):
     """The registry at the freeze base and the base ref. No registry: None."""
     ref = freeze_base_ref(pkg, version)
-    if ref is None or not _try_git(pkg, 'ls-tree', ref, '--', SUNSET_REGISTRY):
+    if ref is None:
+        return None, None
+    if not _try_git(pkg, 'ls-tree', ref, '--', SUNSET_REGISTRY):
+        commits = _try_git(pkg, 'log', '--format=%H', 'HEAD~1', '--', SUNSET_REGISTRY)
+        for commit in (commits or '').splitlines():
+            commit = commit.strip()
+            raw = commit and _try_git(pkg, 'show', '%s:%s' % (commit, SUNSET_REGISTRY))
+            if not raw:
+                continue
+            try:
+                initial = json.loads(raw)
+                ok = isinstance(initial, dict) and not registry_errors(initial) and registry_digest(initial) == INITIAL_SHA256
+            except (ValueError, KeyError, TypeError):
+                ok = False
+            if ok:
+                return initial, commit
         return None, ref
     try:
         return json.loads(_git(pkg, 'show', '%s:%s' % (ref, SUNSET_REGISTRY))), ref

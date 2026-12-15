@@ -119,6 +119,29 @@ describe("fail-closed behaviour of the mounted panels", () => {
     expect(stage.textContent).toMatch(/unavailable/i);
   });
 
+  it.each([
+    ["connectors", "connectors-unloaded"],
+    ["pretool-settings", "pretool-rules-unloaded"],
+  ])("never offers an active Apply over local defaults when %s fails to load", async (panelId, testId) => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("daemon offline"));
+    try {
+      render(<PanelWorkbench sourceKind="live" live initialPanelId={panelId} />);
+      const stage = await readyStage();
+      const notice = await within(stage).findByTestId(testId);
+      expect(notice.textContent).toMatch(/not loaded from the daemon/);
+      const fieldset = notice.nextElementSibling as HTMLFieldSetElement;
+      expect(fieldset.tagName).toBe("FIELDSET");
+      expect(fieldset.disabled).toBe(true);
+      const apply = within(fieldset).getByRole("button", { name: /apply/i });
+      expect(apply.matches(":disabled")).toBe(true);
+      fireEvent.click(apply);
+      const writes = fetchSpy.mock.calls.filter(([, init]) => init?.method && init.method !== "GET");
+      expect(writes).toEqual([]);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
   it("routes chat sending through the daemon harness instead of reporting it unavailable", async () => {
     render(<PanelWorkbench sourceKind="live" initialPanelId="live-chat" />);
     const stage = await readyStage();
