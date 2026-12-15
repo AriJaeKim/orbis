@@ -1,0 +1,306 @@
+mod t3_chat_pagination {
+    use super::*;
+    use crate::{
+        live_routes::{LiveServices, LocalServiceStatus, ServiceProbeBackend},
+        worktrees::tests::TempGitFixture,
+    };
+    use rusqlite::{Connection, params};
+    use std::{collections::BTreeMap, sync::Arc};
+
+    const OUTPUTS: &str = "/api/t3/outputs";
+    const THREAD: &str = "/v1/integrations/t3/threads/t%3A1";
+    const STAMP: &str = "2026-01-01T00:00:00.123456Z";
+    const PREVIEW_CHARS: usize = 1_200;
+    const DETAIL_CHARS: usize = 16_384;
+    const FULL_BYTES: usize = 256 * 1024;
+
+    struct Online;
+    impl ServiceProbeBackend for Online {
+        fn probe_services(&self) -> BTreeMap<String, LocalServiceStatus> {
+            [(
+                "t3_code".into(),
+                LocalServiceStatus {
+                    up: true,
+                    port: 3773,
+                    latency_ms: None,
+                },
+            )]
+            .into()
+        }
+    }
+
+    struct Fixture {
+        db: Connection,
+        live: LiveServices,
+        _dir: TempGitFixture,
+    }
+    impl Fixture {
+        fn new() -> Self {
+            let dir = TempGitFixture::new("t3-pages");
+            let mut live = LiveServices::new().with_service_prober(Arc::new(Online));
+            live.bridge_userdata = Some(dir.outside.clone());
+            let db = Connection::open(dir.outside.join("statev2.sqlite")).unwrap();
+            db.execute_batch("
+                CREATE TABLE projection_projects(project_id TEXT PRIMARY KEY,title,deleted_at,archived_at);
+                INSERT INTO projection_projects VALUES('p','Demo',NULL,NULL),('q','Hidden',NULL,1);
+                CREATE TABLE orchestration_v2_projection_threads(
+                    thread_id TEXT PRIMARY KEY,title,project_id,updated_at,payload_json,archived_at,deleted_at);
+                INSERT INTO orchestration_v2_projection_threads VALUES
+                    ('t:1','Old','p',0,'{}',NULL,NULL),('t2','New','p',1,'{}',NULL,NULL),
+                    ('arch','Hidden','p',1,'{}',1,NULL),('gone','Deleted','p',1,'{}',NULL,1),
+                    ('other','Hidden project','q',1,'{}',NULL,NULL);
+                CREATE TABLE orchestration_v2_projection_messages(
+                    message_id TEXT PRIMARY KEY,thread_id,role,created_at TEXT,payload_json);
+                CREATE INDEX thread_created ON orchestration_v2_projection_messages(thread_id,created_at,message_id);
+                CREATE TABLE orchestration_v2_projection_subagents(
+                    subagent_id,thread_id,status,updated_at,payload_json,child_thread_id,completed_at);
+                CREATE TABLE orchestration_v2_projection_turn_items(
+                    turn_item_id TEXT PRIMARY KEY,thread_id,ordinal,type,status,updated_at,payload_json);
+            ").unwrap();
+            Self {
+                db,
+                live,
+                _dir: dir,
+            }
+        }
+        fn insert(&self, thread: &str, id: &str, at: &str, text: &str) {
+            self.db.execute("INSERT INTO orchestration_v2_projection_messages VALUES(?1,?2,'assistant',?3,json_object('text',?4))",params![id,thread,at,text]).unwrap();
+        }
+        fn request(&self, path: &str) -> Response {
+            let st = t3_quota_status(NOW);
+            let p = providers();
+            route_with_live_services(
+                &get(path, &auth(&format!("Bearer {TOKEN}"))),
+                &Snapshot {
+                    status: &st,
+                    providers: &p,
+                },
+                Some(&self.live),
+                Some(&bearer()),
+                at(NOW),
+            )
+        }
+        fn json(&self, path: &str) -> Value {
+            let response = self.request(path);
+            assert_eq!(
+                response.status,
+                200,
+                "{path} {}",
+                String::from_utf8_lossy(&response.body)
+            );
+            body(&response)
+        }
+    }
+
+    #[test]
+    fn outputs_span_old_threads_filter_hidden_rows_and_keep_exact_cursor_order() {
+        let f = Fixture::new();
+        f.db.execute_batch("
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<101)
+            INSERT INTO orchestration_v2_projection_threads
+                SELECT 'extra'||i,'busy','p',i+1,'{}',NULL,NULL FROM n;
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<201)
+            INSERT INTO orchestration_v2_projection_messages
+                SELECT 'user'||i,'t2','user','2026-02-01T00:00:00Z',json_object('text','ignore') FROM n;
+        ").unwrap();
+        for thread in ["arch", "gone", "other"] {
+            f.insert(thread, thread, STAMP, "hidden");
+        }
+        f.insert("t:1", "blank", STAMP, " \n\t ");
+        for i in 0..8 {
+            f.insert("t:1", &format!("m{i}"), STAMP, "reply");
+        }
+        f.insert("t2", "a", "2026-01-01T00:00:00.123457Z", "newest");
+        let first = f.json("/v1/integrations/t3/outputs?limit=2");
+        assert_eq!(first["outputs"][0]["message_id"], "a");
+        assert_eq!(
+            first["outputs"][1],
+            json!({"thread_id":"t:1","thread_title":"Old","message_id":"m7",
+            "preview":"reply","created_at_ms":1767225600123_i64,"truncated":false,"total_chars":5})
+        );
+        f.insert("t2", "later", "2026-01-02T00:00:00Z", "new arrival");
+        f.db.execute(
+            "DELETE FROM orchestration_v2_projection_messages WHERE message_id='m7'",
+            [],
+        )
+        .unwrap();
+        let cursor = first["next_cursor"].as_str().unwrap();
+        let last = f.json(&format!("{OUTPUTS}?cursor={cursor}&limit=7"));
+        let ids: Vec<_> = last["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["message_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["m6", "m5", "m4", "m3", "m2", "m1", "m0"]);
+        assert_eq!(last["next_cursor"], Value::Null);
+    }
+
+    #[test]
+    fn detail_cursors_advance_independently_across_ties() {
+        let f = Fixture::new();
+        for id in ["a", "b", "c", "d"] {
+            f.insert("t:1", id, STAMP, id);
+            f.db.execute(
+                "INSERT INTO orchestration_v2_projection_turn_items VALUES
+                    (?1,'t:1',7,'reasoning','completed',?2,json_object('text',?1))",
+                params![id, STAMP],
+            )
+            .unwrap();
+        }
+        f.insert("t2", "elsewhere", STAMP, "private");
+        let first = f.json(&format!("{THREAD}?limit=2"));
+        assert_eq!(first["messages"][0]["message_id"], "c");
+        assert_eq!(first["messages"][1]["message_id"], "d");
+        assert_eq!(first["traces"][0]["id"], "c");
+        assert_eq!(first["next_before_id"], "c");
+        assert_eq!(first["next_before_seq"], 7);
+        assert_eq!(first["next_before_trace_id"], "c");
+        let older = f.json(&format!(
+            "{THREAD}?limit=2&before_id=c&before_seq=7&before_trace_id=c"
+        ));
+        for (i, id) in ["a", "b"].iter().enumerate() {
+            assert_eq!(older["messages"][i]["content"], *id);
+            assert_eq!(older["traces"][i]["id"], *id);
+        }
+        assert!(older["next_before_id"].is_null() && older["next_before_seq"].is_null());
+        assert_eq!(
+            f.json(&format!("{THREAD}?before_id=c"))["traces"],
+            json!([])
+        );
+        let traces = f.json(&format!("{THREAD}?before_seq=8&limit=1"));
+        assert_eq!(traces["messages"], json!([]));
+        assert_eq!(traces["traces"][0]["id"], "d");
+        assert_eq!(
+            f.request(&format!("{THREAD}?before_id=elsewhere")).status,
+            409
+        );
+        assert_eq!(
+            f.request(&format!("{THREAD}/messages/elsewhere")).status,
+            404
+        );
+        assert_eq!(f.request("/api/t3/threads/arch/messages/a").status, 404);
+    }
+
+    #[test]
+    fn previews_expand_by_id_and_report_utf8_boundaries_and_redaction() {
+        let f = Fixture::new();
+        let preview = "\u{754c}".repeat(PREVIEW_CHARS);
+        let exact = "\u{1f333}".repeat(DETAIL_CHARS);
+        let long = format!("{exact}x");
+        let beyond = format!("{}\u{1f333}", "a".repeat(FULL_BYTES - 1));
+        f.insert("t:1", "a", STAMP, &preview);
+        f.insert("t:1", "b", STAMP, &exact);
+        f.insert("t:1", "c:1", STAMP, &long);
+        f.insert("t:1", "d", STAMP, &beyond);
+        let outputs = f.json(OUTPUTS);
+        let items = &outputs["outputs"];
+        assert_eq!(items[3]["truncated"], false);
+        assert_eq!(items[3]["preview"], preview);
+        assert_eq!(items[1]["truncated"], true);
+        assert_eq!(items[1]["total_chars"], DETAIL_CHARS + 1);
+        assert_eq!(items[1]["preview"], "\u{1f333}".repeat(PREVIEW_CHARS));
+        let detail = f.json(THREAD);
+        assert_eq!(detail["messages"][1]["truncated"], false);
+        assert_eq!(detail["messages"][2]["truncated"], true);
+        assert_eq!(detail["messages"][2]["content"], exact);
+        let expanded = f.json("/api/t3/threads/t%3A1/messages/c%3A1");
+        assert_eq!(expanded["content"], long);
+        assert_eq!(expanded["truncated"], false);
+        let capped = f.json(&format!("{THREAD}/messages/d"));
+        assert_eq!(capped["truncated"], true);
+        assert_eq!(capped["total_chars"], FULL_BYTES);
+        assert_eq!(capped["content"].as_str().unwrap().len(), FULL_BYTES - 1);
+        f.insert(
+            "t:1",
+            "secret",
+            STAMP,
+            "Bearer example-secret-token-1234567890",
+        );
+        let full = f.json(&format!("{THREAD}/messages/secret"));
+        assert_eq!(full["content"], fw_core::secrets::REDACTED);
+        assert_eq!(f.json(OUTPUTS)["outputs"][0]["preview"], full["content"]);
+    }
+
+    #[test]
+    fn default_pages_continue_past_both_legacy_caps_and_accept_long_imported_ids() {
+        let f = Fixture::new();
+        f.db.execute_batch("
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<51)
+            INSERT INTO orchestration_v2_projection_messages
+                SELECT printf('m%02d',i),'t:1','assistant','2026-02-01T00:00:00Z',json_object('text','answer') FROM n;
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<31)
+            INSERT INTO orchestration_v2_projection_turn_items
+                SELECT printf('s%02d',i),'t:1',i,'reasoning','completed',i,'{}' FROM n;
+        ").unwrap();
+        let first = f.json(THREAD);
+        assert_eq!(first["messages"].as_array().unwrap().len(), 50);
+        assert_eq!(first["traces"].as_array().unwrap().len(), 30);
+        assert_eq!(first["next_before_id"], "m02");
+        assert_eq!(first["next_before_seq"], 2);
+        let last = f.json(&format!("{THREAD}?before_id=m02&before_seq=2"));
+        assert_eq!(last["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(last["messages"][0]["message_id"], "m01");
+        assert_eq!(last["traces"].as_array().unwrap().len(), 1);
+        assert_eq!(last["traces"][0]["id"], "s01");
+        let imported = format!("import%3A{}", "x".repeat(300));
+        f.insert("t:1", &imported, STAMP, "imported");
+        let path = format!("{THREAD}/messages/{}", imported.replace('%', "%25"));
+        assert_eq!(f.json(&path)["content"], "imported");
+        let all = f.json(&format!("{OUTPUTS}?limit=100"));
+        assert_eq!(all["outputs"].as_array().unwrap().len(), 52);
+        assert!(all["next_cursor"].is_null());
+    }
+
+    #[test]
+    fn auth_precedes_query_validation_and_new_routes_are_read_only() {
+        let st = t3_quota_status(NOW);
+        let p = providers();
+        let snap = Snapshot {
+            status: &st,
+            providers: &p,
+        };
+        let token = bearer();
+        let hdr = auth(&format!("Bearer {TOKEN}"));
+        for base in ["/api/t3", "/v1/integrations/t3"] {
+            for suffix in ["outputs", "threads/abc", "threads/abc/messages/m1"] {
+                let path = format!("{base}/{suffix}");
+                for tok in [None, Some(&token)] {
+                    assert_eq!(
+                        route_at(&get(&format!("{path}?bad"), ""), &snap, tok, at(NOW)).status,
+                        401
+                    );
+                }
+                assert_eq!(
+                    route_at(&post(&path, &hdr, b"{}"), &snap, Some(&token), at(NOW)).status,
+                    405
+                );
+            }
+        }
+        for suffix in [
+            "outputs?limit=0",
+            "outputs?limit=101",
+            "outputs?limit=1&limit=2",
+            "outputs?cursor=ff",
+            "outputs?cursor=nothex",
+            "outputs?offset=1",
+            "outputs?before_id=a",
+            "threads/a?before_seq=-1",
+            "threads/a?limit=101",
+            "threads/a?before_id=..",
+            "threads/a?before_trace_id=b",
+            "threads/a?cursor=aa",
+            "threads/a/messages/a%2Fb",
+            "threads/a/messages/m?limit=1",
+            "threads/a/messages/..",
+            "threads/a/messages/",
+        ] {
+            let raw = get(&format!("/api/t3/{suffix}"), &hdr);
+            assert_eq!(
+                route_at(&raw, &snap, Some(&token), at(NOW)).status,
+                400,
+                "{suffix}"
+            );
+        }
+    }
+}

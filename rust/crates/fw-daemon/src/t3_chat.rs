@@ -15,16 +15,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod history;
+pub(crate) use history::Target;
+
 pub(crate) const MAX_BODY: usize = 64 * 1024;
 const MAX_TITLE_CHARS: i64 = 160;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 const PAGE: usize = 100;
-const RECENT: i64 = 50;
 const RECENT_OUTPUTS_PER_THREAD: i64 = 6;
 const OUTPUT_PREVIEW_CHARS: i64 = 1200;
-const RECENT_TRACES: i64 = 30;
-const TRACE_SUMMARY_CHARS: i64 = 240;
-const MESSAGE_CHARS: i64 = 16_384;
 const PREVIEW_CHARS: i64 = 180;
 const MAX_ID_BYTES: usize = 256;
 const CLI_TIMEOUT: Duration = Duration::from_secs(15);
@@ -114,60 +113,6 @@ fn list(db: &Connection, offset: u32) -> rusqlite::Result<Value> {
     threads.truncate(PAGE);
     Ok(json!({"threads":threads,"next_offset":next}))
 }
-fn detail(db: &Connection, id: &str) -> rusqlite::Result<Value> {
-    let mut messages = rows(
-        db,
-        "SELECT json_object('role',role,'content',substr(json_extract(payload_json,'$.text'),1,?2),\
-         'truncated',length(json_extract(payload_json,'$.text'))>?2,'created_at',created_at) \
-         FROM orchestration_v2_projection_messages \
-         WHERE thread_id=?1 ORDER BY created_at DESC,message_id DESC LIMIT ?3",
-        params![id, MESSAGE_CHARS, RECENT],
-    )?;
-    messages.reverse();
-    let agents = rows(
-        db,
-        "SELECT json_object('id',subagent_id,'title',substr(json_extract(payload_json,'$.title'),1,?3),\
-         'status',status,'child_thread_id',child_thread_id) \
-         FROM orchestration_v2_projection_subagents \
-         WHERE thread_id=?1 AND completed_at IS NULL ORDER BY updated_at DESC LIMIT ?2",
-        params![id, PAGE as i64, MAX_TITLE_CHARS],
-    )?;
-    let trace_sql = "SELECT json_object('id',turn_item_id,'type',type,'status',status,\
-        'updated_at',updated_at,'summary',substr(\
-        CASE type \
-        WHEN 'command_execution' THEN coalesce(\
-          nullif(trim(CASE WHEN json_type(payload_json,'$.input')='text' \
-            THEN json_extract(payload_json,'$.input') END,char(9,10,13,32)),''),\
-          nullif(trim(CASE WHEN json_type(payload_json,'$.title')='text' \
-            THEN json_extract(payload_json,'$.title') END,char(9,10,13,32)),''),type) \
-        WHEN 'dynamic_tool' THEN coalesce(\
-          nullif(trim(CASE WHEN json_type(payload_json,'$.title')='text' \
-            THEN json_extract(payload_json,'$.title') END,char(9,10,13,32)),''),\
-          nullif(trim(CASE WHEN json_type(payload_json,'$.toolName')='text' \
-            THEN json_extract(payload_json,'$.toolName') END,char(9,10,13,32)),''),type) \
-        WHEN 'file_change' THEN coalesce(\
-          nullif(trim(CASE WHEN json_type(payload_json,'$.fileName')='text' \
-            THEN json_extract(payload_json,'$.fileName') END,char(9,10,13,32)),''),\
-          nullif(trim(CASE WHEN json_type(payload_json,'$.title')='text' \
-            THEN json_extract(payload_json,'$.title') END,char(9,10,13,32)),''),type) \
-        ELSE coalesce(\
-          nullif(trim(CASE WHEN json_type(payload_json,'$.summary')='text' \
-            THEN json_extract(payload_json,'$.summary') END,char(9,10,13,32)),''),\
-          nullif(trim(CASE WHEN json_type(payload_json,'$.text')='text' \
-            THEN json_extract(payload_json,'$.text') END,char(9,10,13,32)),''),\
-          nullif(trim(CASE WHEN json_type(payload_json,'$.title')='text' \
-            THEN json_extract(payload_json,'$.title') END,char(9,10,13,32)),''),type) \
-        END,1,?2)) \
-        FROM orchestration_v2_projection_turn_items \
-        WHERE thread_id=?1 AND type IN \
-          ('reasoning','command_execution','dynamic_tool','file_change','file_search','web_search') \
-        ORDER BY ordinal DESC,turn_item_id DESC LIMIT ?3";
-    let mut traces = rows(db, trace_sql, params![id, TRACE_SUMMARY_CHARS, RECENT_TRACES])
-        .unwrap_or_default();
-    traces.reverse();
-    Ok(json!({"source":"t3","id":id,"messages":messages,"subagents":agents,"traces":traces}))
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Push {
@@ -181,25 +126,16 @@ struct Push {
 pub(crate) fn respond(
     deliver: impl FnOnce(&Path, &str, &str, Vec<u8>) -> std::io::Result<()>,
     head: &Head<'_>,
-    id: Option<&str>,
+    target: Target<'_>,
     live: Option<&LiveServices>,
     uploads: Option<&Path>,
     export: impl FnOnce(&str) -> Result<Vec<u8>, Response>,
 ) -> Response {
-    if id.is_some_and(|s| !valid(s)) {
-        return error(400, "invalid_id");
-    }
-    let offset = match head.query {
-        None | Some("") => 0,
-        Some(q) if id.is_none() && head.method != "POST" => match q
-            .strip_prefix("offset=")
-            .and_then(|s| s.parse::<u32>().ok())
-        {
-            Some(n) => n,
-            None => return error(400, "invalid_query"),
-        },
-        _ => return error(400, "invalid_query"),
+    let request = match history::Request::parse(target, head) {
+        Ok(request) => request,
+        Err(reason) => return error(400, reason),
     };
+    let id = request.thread_id();
     let Some(service) = bridge(live).filter(|s| s.up) else {
         return error(503, "t3_offline");
     };
@@ -220,10 +156,7 @@ pub(crate) fn respond(
         }
     }
     if head.method != "POST" {
-        return match id.map_or_else(|| list(&db, offset), |id| detail(&db, id)) {
-            Ok(v) => json_response(200, &v),
-            Err(_) => error(503, "t3_state_unavailable"),
-        };
+        return request.read(&db).unwrap_or_else(|_| error(503, "t3_state_unavailable"));
     }
     let push: Push = match parse_json_body_with_limit(head.body, MAX_BODY) {
         Ok(p) => p,
@@ -430,8 +363,8 @@ mod tests {
             )
         };
         let data = |id| serde_json::from_slice::<Value>(&read(id).body).unwrap();
-        let id = Some("mcp:launch:1");
-        let thread = &data(None)["threads"][0];
+        let id = Target::Thread("mcp:launch:1");
+        let thread = &data(Target::Threads)["threads"][0];
         assert_eq!(thread["preview"], "hello");
         assert_eq!(thread["subagents_count"], 1);
         assert_eq!(thread["model"], "model");
@@ -447,7 +380,7 @@ mod tests {
             db.execute(sql, [&long]).unwrap();
         }
         assert_eq!(inventory(Some(&live)).unwrap()["projects"][0]["title"], title);
-        let row = &data(None)["threads"][0];
+        let row = &data(Target::Threads)["threads"][0];
         assert_eq!(row["title"], title);
         assert_eq!(row["project"], title);
         assert_eq!(data(id)["subagents"][0]["title"], title);
@@ -511,7 +444,7 @@ mod tests {
         }
         for (target, body) in [
             (id, r#"{"message":"reply"}"#),
-            (None, r#"{"project_id":"p","thread_id":"local"}"#),
+            (Target::Threads, r#"{"project_id":"p","thread_id":"local"}"#),
         ] {
             let raw = format!(
                 "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
@@ -560,7 +493,7 @@ mod tests {
             .status,
             503
         );
-        assert_eq!(read(None).status, 503);
+        assert_eq!(read(Target::Threads).status, 503);
         assert_eq!(read(id).status, 503);
     }
 
@@ -601,7 +534,7 @@ mod tests {
         )
         .unwrap();
         // Fail-open when orchestration_v2_projection_turn_items does not exist.
-        let det_no_table = detail(&db, "mcp:launch:2").unwrap();
+        let det_no_table = history::detail(&db, "mcp:launch:2", &Default::default()).unwrap();
         assert_eq!(det_no_table["traces"].as_array().unwrap().len(), 0);
 
         db.execute_batch(
@@ -628,7 +561,7 @@ mod tests {
         let outputs = listed["threads"][0]["recent_outputs"].as_array().unwrap();
         let texts: Vec<&str> = outputs.iter().map(|v| v["text"].as_str().unwrap()).collect();
         assert_eq!(texts, vec!["Restored", "Saved checkpoint", "Step 1 passed"]);
-        let det = detail(&db, "mcp:launch:2").unwrap();
+        let det = history::detail(&db, "mcp:launch:2", &Default::default()).unwrap();
         assert_eq!(det["messages"].as_array().unwrap().len(), 7);
         let traces = det["traces"].as_array().unwrap();
         assert_eq!(traces.len(), 4);
