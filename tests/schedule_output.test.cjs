@@ -8,7 +8,7 @@ const scheduleSource = slice("function scheduleActivity(", "function collectSche
   + slice("function openScheduleAsThread(", "function collectSubagentEntries(");
 function el(tag, className, textContent) {
   return { tag, className, textContent, dataset:{}, children:[], style:{}, classList:{toggle(){}},
-    append(...items){ this.children.push(...items); }, appendChild(item){ this.append(item); },
+    add(item){ this.append(item); }, append(...items){ this.children.push(...items); }, appendChild(item){ this.append(item); },
     replaceChildren(...items){ this.children=items; }, get options(){ return this.children; },
     addEventListener(name,fn){ this[name]=fn; }, setAttribute(){}, close(){}, focus(){} };
 }
@@ -96,7 +96,7 @@ test("console and delegate labels default to the main thread",()=>{
 });
 test("native schedule editor defaults new schedules to a work thread and round-trips all modes",async()=>{
   const fields={}, calls=[];
-  const ctx={document,el,$:()=>null,TextEncoder,clearTimeout(){},setTimeout(){},fwsBtn:()=>el("button"),
+  const ctx={document,el,Option:function(text,value){return {...el("option","",text),value};},$:()=>null,TextEncoder,clearTimeout(){},setTimeout(){},fwsBtn:()=>el("button"),
     fwsField:(label,input)=>fields[label]=input,fwsToast(){},fwsRefresh(){},fwsEnabled:s=>s.status==="active",
     fwsCall:(...args)=>calls.push(args),FWS:{presets:[],providers:["auto","bonsai","ollama","codex"],providerLabels:{},units:[["hours",3600]],promptMaxBytes:8192}};
   const dialog=vm.runInNewContext(slice("function fwsBuildDialog()", "function fwsOpenDialog(")+";fwsBuildDialog()",ctx);
@@ -111,6 +111,7 @@ test("native schedule editor defaults new schedules to a work thread and round-t
   assert.equal(calls[0][2].route,"work_thread");
   assert.equal("target_thread_id" in calls[0][2],false);
   assert.equal(calls[0][2].cadence.interval_secs,3600);
+  assert.equal(calls[0][2].use_schedule_provider,undefined);
   const route=fields.Route;
   mode.value="direct";
   await submit();
@@ -146,6 +147,31 @@ test("native schedule editor defaults new schedules to a work thread and round-t
   assert.equal(calls[1][2].execution_mode,"direct");
   assert.equal(calls[1][2].route,"thread");
   assert.equal(calls[1][2].target_thread_id,"another");
+
+  dialog.fwsLoad({...calls[0][2],id:"daily",provider:"codex",model:"gpt-6.3-astra",use_schedule_provider:true});
+  const pin = dialog.children[0].children.find(node =>
+    node.children.some(child => child.textContent === "Use the schedule's provider and model")).children[0];
+  assert.equal(pin.checked,true);
+  assert.equal(provider.disabled,false);
+  await submit();
+  assert.equal(calls[2][2].use_schedule_provider,true);
+  assert.equal(calls[2][2].model,"gpt-6.3-astra");
+  let focused=false;
+  provider.focus=()=>{ focused=true; };
+  provider.value="auto";
+  await submit();
+  assert.equal(calls.length,3);
+  assert.equal(focused,true);
+  pin.checked=false; pin.change();
+  assert.equal(provider.disabled,true);
+  await submit();
+  assert.equal(calls[3][2].use_schedule_provider,false);
+  for (const stale of ["auto","codex"]) {
+    dialog.fwsLoad({...calls[0][2],id:"daily",provider:stale,model:"old"});
+    await submit();
+    const patch=calls.at(-1)[2];
+    for (const key of ["provider","model","use_schedule_provider"]) assert.equal(key in patch,false);
+  }
 });
 
 test("custom schedules filter Delegate providers and keep rejected edits open", async () => {

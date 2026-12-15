@@ -50561,7 +50561,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     cronRow.append(cron, preset);
     num.setAttribute("aria-label", "Interval amount");
     unit.setAttribute("aria-label", "Interval unit");
-    cron.setAttribute("aria-label", "Cron expression");
+    cron.setAttribute("aria-label", "Cron expression (UTC)");
     preset.setAttribute("aria-label", "Cron presets");
 
     const preview = el("div", "fws-preview mono", "");
@@ -50574,7 +50574,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       auto: [["", "Auto (cheapest / local Bonsai)"], ["bonsai-27b", "Bonsai 27B (local, zero quota)"], ["qwen4-35b", "Qwen4-35B (local :8096)"], ["gemini-4-hydrogen", "Gemini 4 Hydrogen (fast)"], ["gemini-4-neon", "Gemini 4 Neon"], ["claude-sonnet-4-6", "Claude Sonnet 4.6"], ["gpt-5.4", "GPT-5.4"]],
       gemini: [["", "Provider default"], ["gemini-4-hydrogen", "Gemini 4 Hydrogen (fast)"], ["gemini-4-neon", "Gemini 4 Neon"]],
       claude: [["", "Provider default"], ["claude-haiku-5-5", "Claude Haiku 5.5 (fast)"], ["claude-sonnet-4-6", "Claude Sonnet 4.6"], ["claude-opus-5-5", "Claude Opus 5.5"]],
-      codex: [["", "Provider default"], ["gpt-6-luna", "GPT-6 Luna (fast)"], ["gpt-5.4", "GPT-5.4"], ["gpt-6.2-sol", "GPT-6.2 Sol"]],
+      codex: [["", "Provider default"], ["gpt-6-luna", "GPT-6 Luna (fast)"], ["gpt-5.4", "GPT-5.4"], ["gpt-6.2-sol", "GPT-6.2 Sol"], ["gpt-6.3-astra", "GPT-6.3 Astra"]],
       bonsai: [["", "Bonsai 27B (local :8089)"], ["bonsai-27b", "bonsai-27b"], ["qwen4-35b", "qwen4-35b (local :8096)"]],
       ollama: [["", "Ollama default (:11434)"], ["qwen4-35b", "qwen4-35b"]]
     };
@@ -50604,7 +50604,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       option.value = value;
       mode.appendChild(option);
     }
-    function syncDelegateProviders() {
+    const pinProvider = el("input");
+    pinProvider.type = "checkbox";
+    const pinWrap = el("label", "fws-check");
+    pinWrap.append(pinProvider, el("span", "", "Use the schedule's provider and model"));
+    let wasPinned = false;
+    function syncScheduleProviders() {
+      pinWrap.style.display = mode.value === "console" ? "" : "none";
+      provider.disabled = modelSel.disabled = mode.value === "console" && !pinProvider.checked;
       for (const option of provider.options) {
         option.hidden = option.disabled = mode.value === "delegate" && ["bonsai", "ollama", "freehand"].includes(option.value.trim().toLowerCase());
         if (option.disabled && option.value === provider.value) {
@@ -50613,7 +50620,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         }
       }
     }
-    mode.addEventListener("change", syncDelegateProviders);
+    mode.addEventListener("change", syncScheduleProviders);
+    pinProvider.addEventListener("change", syncScheduleProviders);
     const targetThread = el("input", "fws-input");
     targetThread.placeholder = "main-console";
     targetThread.maxLength = 64;
@@ -50662,7 +50670,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       fwsField("Model", modelSel),
       fwsField("Route", route),
       fwsField("Actions", actions),
-      fwsField("Execution Mode", mode, el("span", "fws-hint", "Console uses the target thread's provider and model.")), targetField, repoField,
+      fwsField("Execution Mode", mode, el("span", "fws-hint", "Console follows the target thread's route by default.")), pinWrap, targetField, repoField,
       enWrap, err, foot);
     dlg.appendChild(form);
     document.body.appendChild(dlg);
@@ -50722,6 +50730,18 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       if (!repoField.hidden) payload.backlog_repo = backlogRepo.value.trim();
       if (route.value === "backlog" && !payload.backlog_repo) { err.textContent = "Backlog repo is required."; backlogRepo.focus(); return; }
       if (route.value === "work_thread" && mode.value === "direct") { err.textContent = "A Dedicated Work Thread needs Main Console or Delegate mode."; mode.focus(); return; }
+      const pinned = mode.value === "console" && pinProvider.checked;
+      if (pinned && (!payload.provider || payload.provider.toLowerCase() === "auto")) {
+        err.textContent = "Choose a specific provider to pin this schedule.";
+        provider.focus();
+        return;
+      }
+      if (pinned || wasPinned) payload.use_schedule_provider = pinned;
+      if (FWS.editing && mode.value === "console" && !pinned && !wasPinned) {
+        // Another editor may have pinned this schedule since it was opened.
+        delete payload.provider;
+        delete payload.model;
+      }
       if (!payload.name) { err.textContent = "Title is required."; name.focus(); return; }
       if (!payload.prompt) { err.textContent = "Prompt is required."; prompt.focus(); return; }
       if (new TextEncoder().encode(payload.prompt).length > FWS.promptMaxBytes) { err.textContent = "Prompt is over 8192 bytes."; prompt.focus(); return; }
@@ -50761,7 +50781,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       provider.value = rawProv || "auto";
       populateModels(provider.value, s && s.model ? String(s.model) : "");
       mode.value = s?.execution_mode || "console";
-      syncDelegateProviders();
+      wasPinned = s?.use_schedule_provider === true;
+      pinProvider.checked = wasPinned;
+      syncScheduleProviders();
       targetThread.value = s?.target_thread_id || "main-console";
       route.value = s ? (s.route || "thread") : "work_thread";
       actions.value = s?.actions_mode || "off";

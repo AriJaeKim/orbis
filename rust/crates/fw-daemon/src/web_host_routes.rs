@@ -692,17 +692,26 @@ impl BackendFailure {
 /// 502 body for a [`PromptError::Backend`]: fixed `code`, plus a sanitized `reason` and `message`.
 fn prompt_backend_error_response(raw: &str) -> Response {
     let failure = BackendFailure::classify(raw);
-    json_response(
-        502,
-        &json!({
-            "schema_version": SCHEMA_VERSION,
-            "error": {
-                "code": "prompt_backend_error",
-                "reason": failure.reason(),
-                "message": failure.message(),
-            },
-        }),
-    )
+    let mut error = json!({
+        "code": "prompt_backend_error", "reason": failure.reason(), "message": failure.message(),
+    });
+    if matches!(failure, BackendFailure::CliFailed)
+        && let Some((_, detail)) = raw.strip_suffix(')').and_then(|s| s.rsplit_once(", "))
+        && is_cli_failure_detail(detail)
+    {
+        error["detail"] = json!(detail);
+    }
+    json_response(502, &json!({"schema_version": SCHEMA_VERSION, "error": error}))
+}
+
+pub(crate) fn is_backend_failure_reason(reason: &str) -> bool {
+    use BackendFailure::*;
+    [EmptyReply, CliFailed, CliIo, CliError, OutputTooLarge, AgyError, LocalModel, HarnessResponse, Unknown]
+        .into_iter().any(|failure| failure.reason() == reason)
+}
+
+pub(crate) fn is_cli_failure_detail(detail: &str) -> bool {
+    matches!(detail, "permission_denied" | "authentication" | "invalid_arguments" | "terminated" | "process_error")
 }
 
 /// Injectable backend that executes validated prompts for `POST /api/prompt`.
@@ -3558,6 +3567,10 @@ impl fmt::Debug for HarnessPromptExecutor {
     }
 }
 
+fn is_qwen_model(model: Option<&str>) -> bool {
+    model.is_some_and(|m| m.trim().to_ascii_lowercase().starts_with("qwen"))
+}
+
 impl HarnessPromptExecutor {
     /// Wrap an optional [`HarnessService`]. `None` fails closed with [`PromptError::Unavailable`].
     #[must_use]
@@ -3690,9 +3703,6 @@ impl HarnessPromptExecutor {
         provider: &str,
         model: Option<&str>,
     ) -> Vec<&LoopbackPromptEndpoint> {
-        let model_is_qwen = model
-            .map(str::trim)
-            .is_some_and(|m| m.to_ascii_lowercase().starts_with("qwen"));
         match provider {
             "auto" => {
                 let mut ordered: Vec<&LoopbackPromptEndpoint> = self
@@ -3712,7 +3722,7 @@ impl HarnessPromptExecutor {
                 .iter()
                 .filter(|ep| matches!(ep.provider.as_str(), "local" | "qwen4" | "bonsai"))
                 .collect(),
-            "bonsai" if model_is_qwen => {
+            "bonsai" if is_qwen_model(model) => {
                 let mut ordered: Vec<&LoopbackPromptEndpoint> = self
                     .loopback_endpoints
                     .iter()
@@ -6813,9 +6823,9 @@ fn respond_api_prompt_inner<'a>(
         },
         None => None,
     };
-    // Only the private scheduler supplies a pre-admitted compute target. Keep
-    // recording in the requested thread without replacing that target.
+    // Only the private scheduler supplies an explicit pin or pre-admitted compute target.
     let scheduled_target = config.is_some_and(|cfg| cfg.scheduled_turn) && req.provider.is_some();
+    let pinned = scheduled_target && config.is_some_and(|cfg| cfg.scheduled_compute.is_none());
     let log_in_thread = req.log_in_thread && !req.record_in_thread && recovery.is_none();
     let recording = if req.record_in_thread {
         let Some(id) = thread_id.as_deref() else {
@@ -6844,14 +6854,28 @@ fn respond_api_prompt_inner<'a>(
         req.history = Some(recent_thread_history(&thread));
         // Project feeds carry a role and a placeholder model. Use the selected
         // project target, subject to the normal prompt validation below.
-        if !scheduled_target && thread.role.as_deref() != Some(crate::threads::PROJECT_FEED_ROLE) {
-            if config.is_some_and(|cfg| cfg.scheduled_turn)
-                && schedule_runner::check_provider(snap.status, snap.providers, &thread.provider, now).is_err()
-            {
-                return error(503, "scheduled_thread_provider_unavailable");
-            }
+        let reads_thread_route = thread.role.as_deref() != Some(crate::threads::PROJECT_FEED_ROLE);
+        if reads_thread_route && !scheduled_target {
             req.provider = Some(thread.provider);
             req.model = Some(thread.model);
+        }
+        if pinned {
+            let Ok(provider) = crate::threads::project_assignment::canonical(req.provider.as_deref().unwrap_or_default()) else {
+                return error(503, "scheduled_thread_provider_unavailable");
+            };
+            // Interactive Bonsai requests with a Qwen model try Qwen first. A pin cannot switch endpoints.
+            if provider == "bonsai" && is_qwen_model(req.model.as_deref()) {
+                return error(503, "scheduled_thread_provider_unavailable");
+            }
+            req.provider = Some(provider);
+        }
+        if (pinned || (reads_thread_route && !scheduled_target))
+            && config.is_some_and(|cfg| cfg.scheduled_turn)
+            && req.provider.as_deref().is_some_and(|provider| {
+                schedule_runner::check_provider(snap.status, snap.providers, provider, now).is_err()
+            })
+        {
+            return error(503, "scheduled_thread_provider_unavailable");
         }
         req.resolved_model = None;
         req.project = thread.project_id;
@@ -12798,7 +12822,9 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             schedule_id: "sched-1".into(),
             name: "audit".into(),
             prompt: "Run audit".into(),
-            legacy_target: false, execution_mode: crate::schedules::ExecutionMode::Direct, target_thread_id: None,
+            legacy_target: false, execution_mode: crate::schedules::ExecutionMode::Direct,
+            use_schedule_provider: false,
+            target_thread_id: None,
             provider: None,
             model: None,
             compute: None,
@@ -12952,7 +12978,9 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             schedule_id: "sched-1".into(),
             name: "nightly".into(),
             prompt: "Run nightly check".into(),
-            legacy_target: false, execution_mode: crate::schedules::ExecutionMode::Direct, target_thread_id: None,
+            legacy_target: false, execution_mode: crate::schedules::ExecutionMode::Direct,
+            use_schedule_provider: false,
+            target_thread_id: None,
             provider: provider.map(str::to_owned),
             model: model.map(str::to_owned),
             compute: None,
@@ -14776,7 +14804,9 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             schedule_id: "sched-fb".into(),
             name: "fallback".into(),
             prompt: "Inspect repo and summarise".into(),
-            legacy_target: false, execution_mode: crate::schedules::ExecutionMode::Direct, target_thread_id: None,
+            legacy_target: false, execution_mode: crate::schedules::ExecutionMode::Direct,
+            use_schedule_provider: false,
+            target_thread_id: None,
             provider: Some("auto".into()),
             model: None,
             compute: None,
@@ -15045,6 +15075,38 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
     }
 
     #[test]
+    fn scheduled_pins_enforce_admission_and_canonical_project_assignment() {
+        let root = temp_dir("scheduled-pins");
+        let store = Arc::new(Mutex::new(ThreadStore::open(&root).unwrap()));
+        let feed = store.lock().unwrap().ensure_project_thread("demo", None).unwrap();
+        let exec = Arc::new(ModelRecordingExecutor { calls: Mutex::new(vec![]), missing: vec![] });
+        let config = WebHostConfig::new().with_prompt_threads(store).with_prompt_executor(exec.clone()).for_schedule();
+        let providers = json!({"codex":{"enabled":true},"gemini":{"enabled":true},"bonsai":{"enabled":true}});
+        let run = |provider: &str, model: &str, status: Value| {
+            let payload = json!({"prompt":"ping","thread_id":feed.id,"record_in_thread":true,
+                "provider":provider,"model":model});
+            let raw = http_post("/api/prompt", payload.to_string().as_bytes(), "");
+            route_with_web_host(&raw, &Snapshot { status: &status, providers: &providers }, &config, None, fixed_now())
+        };
+        for result in [
+            run("Codex", "", json!({"provider_pacing_modes":{"codex":"hold"}})),
+            run("CoDeX", "", quota_status_with_meters(1., 1., 100., 1., 1., 1., json!({}))),
+            run("Bonsai", "qwen4-35b", json!({"provider_pacing_modes":{"qwen4":"hold"}})),
+        ] {
+            assert_eq!(result.status, 503, "{:?}", parse_json_body(&result));
+            assert_eq!(parse_json_body(&result)["error"]["code"], "scheduled_thread_provider_unavailable");
+        }
+        std::fs::write(root.join("projects.json"), br#"[{"id":"demo","providers":["gemini"]}]"#).unwrap();
+        let denied = run("codex", "", json!({}));
+        assert_eq!(denied.status, 503);
+        assert_eq!(parse_json_body(&denied)["error"]["code"], "project_provider_unavailable");
+        assert!(exec.calls.lock().unwrap().is_empty());
+        let allowed = run("AGY", "", json!({}));
+        assert_eq!(allowed.status, 200, "{:?}", parse_json_body(&allowed));
+        assert_eq!(exec.calls.lock().unwrap()[0].0, "gemini");
+    }
+
+    #[test]
     fn project_with_multiple_providers_honors_permitted_request_and_rejects_unassigned() {
         let root = temp_dir("project-multi");
         let store = Arc::new(Mutex::new(ThreadStore::open(&root).unwrap()));
@@ -15299,7 +15361,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         let (status, providers) = (json!({}), json!({}));
         let snap = Snapshot { status: &status, providers: &providers };
         let executor = Arc::new(FailingPromptExecutor {
-            error: PromptError::Backend("cli_failed: token=sk-live-SECRET path /home/example".into()),
+            error: PromptError::Backend("cli_failed: token=sk-live-SECRET path /home/example (exit 1, authentication)".into()),
             calls: Mutex::new(0),
         });
         let cfg = WebHostConfig::new().with_prompt_executor(executor.clone());
@@ -15315,6 +15377,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         let body = parse_json_body(&resp);
         assert_eq!(body["error"]["code"], "prompt_backend_error");
         assert_eq!(body["error"]["reason"], "cli_failed");
+        assert_eq!(body["error"]["detail"], "authentication");
         assert_eq!(body["error"]["message"], BackendFailure::CliFailed.message());
         let raw_body = String::from_utf8(resp.body.clone()).unwrap();
         assert!(!raw_body.contains("SECRET"), "{raw_body}");
@@ -16787,7 +16850,9 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             schedule_id: "sched-local-slot".into(),
             name: "local-autopilot".into(),
             prompt: "Run scheduled local turn".into(),
-            legacy_target: false, execution_mode: crate::schedules::ExecutionMode::Direct, target_thread_id: None,
+            legacy_target: false, execution_mode: crate::schedules::ExecutionMode::Direct,
+            use_schedule_provider: false,
+            target_thread_id: None,
             provider: Some("local".into()),
             model: None,
             compute: None,

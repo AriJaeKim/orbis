@@ -270,6 +270,7 @@ impl ScheduleStore {
                 } else {
                     req.execution_mode
                 },
+                use_schedule_provider: req.use_schedule_provider,
                 target_thread_id,
                 provider,
                 model,
@@ -284,7 +285,7 @@ impl ScheduleStore {
                 run_history: Vec::new(),
             };
             apply_routing(&mut record, None, req.backlog_repo, target_given)?;
-            record.validate_delegate_provider()?;
+            record.validate_provider()?;
             staged.insert(id, record.clone());
             Ok((true, record))
         })
@@ -366,6 +367,7 @@ impl ScheduleStore {
             route,
             actions_mode,
             backlog_repo,
+            use_schedule_provider,
             target_thread_id,
             model,
             core_id,
@@ -390,6 +392,7 @@ impl ScheduleStore {
             && backlog_repo.is_none()
             && core_id.is_none()
             && execution_mode.is_none()
+            && use_schedule_provider.is_none()
             && target.is_none()
             && model.is_none()
             && name.is_none()
@@ -443,6 +446,9 @@ impl ScheduleStore {
             if let Some(mode) = execution_mode {
                 record.execution_mode = mode;
             }
+            if let Some(pin) = use_schedule_provider {
+                record.use_schedule_provider = pin;
+            }
             if let Some(id) = target {
                 record.target_thread_id = Some(id);
             }
@@ -483,7 +489,7 @@ impl ScheduleStore {
                 record.actions_mode = mode;
             }
             apply_routing(record, route, backlog_repo, target_given)?;
-            record.validate_delegate_provider()?;
+            record.validate_provider()?;
             let resumed =
                 status == Some(ScheduleStatus::Active) && record.status == ScheduleStatus::Paused;
             if let Some(status) = status {

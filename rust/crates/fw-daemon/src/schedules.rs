@@ -46,6 +46,7 @@ pub use types::{
     ScheduleStatus, UpdateScheduleRequest, compact_prompt_preview,
 };
 pub use validation::validate_reasoning_effort;
+pub(crate) use types::explicit_schedule_provider;
 
 use cron::compute_next_run_ms;
 use occurrence::{bounded_summary, format_error_outcome, parse_occurrence_id, sanitize_outcome};
