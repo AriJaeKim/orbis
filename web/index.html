@@ -35379,14 +35379,17 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       let activityEl = null;
       let ragTraceEl = null;
       const inMainConsole = !window.__fwActiveChatThreadId || window.__fwActiveChatThreadId === "main-console";
-      if (kind === "assistant" && !inMainConsole) {
+      if (kind === "assistant") {
+        if (inMainConsole) row.dataset.editorial = "1";
         const turnSnapshot = meta?.snapshot || null;
-        const snapRag = turnSnapshot && turnSnapshot.ragTrace ? turnSnapshot.ragTrace : null;
-        const snapRagCtx = turnSnapshot && turnSnapshot.ragContextPreview ? turnSnapshot.ragContextPreview : null;
-        const turnRag = (meta && (meta.rag_trace || meta.rag)) || snapRag;
-        const turnRagCtx = (meta && meta.rag_context_preview) || snapRagCtx;
-        if (turnRag && typeof window.fwCreateRagTraceCard === "function") {
-          ragTraceEl = window.fwCreateRagTraceCard(turnRag, turnRagCtx);
+        if (!inMainConsole) {
+          const snapRag = turnSnapshot && turnSnapshot.ragTrace ? turnSnapshot.ragTrace : null;
+          const snapRagCtx = turnSnapshot && turnSnapshot.ragContextPreview ? turnSnapshot.ragContextPreview : null;
+          const turnRag = (meta && (meta.rag_trace || meta.rag)) || snapRag;
+          const turnRagCtx = (meta && meta.rag_context_preview) || snapRagCtx;
+          if (turnRag && typeof window.fwCreateRagTraceCard === "function") {
+            ragTraceEl = window.fwCreateRagTraceCard(turnRag, turnRagCtx);
+          }
         }
         activityEl = createReplyActivityDetails(turnSnapshot, meta);
       }
@@ -35403,12 +35406,19 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       copyBtn.type = "button";
       copyBtn.className = "fw-md-copy";
       copyBtn.textContent = "Copy";
-      copyBtn.addEventListener("click", () => {
-        navigator.clipboard?.writeText(String(message || "")).then(() => {
-          copyBtn.textContent = "Copied";
-          setTimeout(() => { copyBtn.textContent = "Copy"; }, 1400);
-        }).catch(() => {});
-      });
+      if (!stream.__fwDelegatedCopyBound) {
+        stream.__fwDelegatedCopyBound = true;
+        stream.addEventListener("click", (ev) => {
+          const btn = ev.target && ev.target.closest ? ev.target.closest(".fw-md-copy") : null;
+          if (!btn || !stream.contains(btn)) return;
+          const entry = btn.closest(".orch-entry");
+          const raw = entry && typeof entry.dataset.rawMessage === "string" ? entry.dataset.rawMessage : "";
+          navigator.clipboard?.writeText(raw).then(() => {
+            btn.textContent = "Copied";
+            setTimeout(() => { btn.textContent = "Copy"; }, 1400);
+          }).catch(() => {});
+        });
+      }
       const ts = document.createElement("span");
       ts.textContent = new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
       foot.append(copyBtn, ts);
@@ -66705,6 +66715,7 @@ function fwRecentWork(host, work) {
           const row = document.createElement("article");
           row.className = "orch-entry";
           row.dataset.kind = kind;
+          if (loadedIsMain && kind === "assistant") row.dataset.editorial = "1";
           const heading = document.createElement("strong");
           heading.textContent = kind === "user" ? "You" : kind === "system" ? "Fleet Watch" : (m.model || m.provider || "Fleet Watch");
           const body = document.createElement("div");
@@ -66730,8 +66741,28 @@ function fwRecentWork(host, work) {
           const ragCard = msgRag && typeof window.fwCreateRagTraceCard === "function"
             ? window.fwCreateRagTraceCard(msgRag, msgRagCtx)
             : null;
+          const histFoot = (loadedIsMain && kind === "assistant") ? (() => {
+            const f = document.createElement("div");
+            f.className = "fw-md-foot";
+            const cb = document.createElement("button");
+            cb.type = "button";
+            cb.className = "fw-md-copy";
+            cb.textContent = "Copy";
+            f.appendChild(cb);
+            const rawTs = m.created_at || m.timestamp || "";
+            if (rawTs) {
+              const parsed = Date.parse(rawTs);
+              const tsEl = document.createElement("span");
+              tsEl.textContent = Number.isFinite(parsed)
+                ? new Date(parsed).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
+                : String(rawTs);
+              f.appendChild(tsEl);
+            }
+            return f;
+          })() : null;
           if (ragCard) row.append(heading, ragCard, body);
           else row.append(heading, body);
+          if (histFoot) row.appendChild(histFoot);
           orchStream.appendChild(row);
         });
         if (delegates.length) {
@@ -82038,6 +82069,7 @@ html body #orchToolsMenu #orchSuggestBtn.fw-tools-suggest[aria-pressed="true"] {
 <script id="fwT3VisualsAndSecretsScript" src="assets/t3_visuals_and_secrets.js"></script>
 <link id="fwThemeAndSurfaceParity20261211Css" rel="stylesheet" href="assets/styles/theme-surface-parity-20261211-a.css">
 <link id="fwThemeAndSurfaceParity20261211CssB" rel="stylesheet" href="assets/styles/theme-surface-parity-20261211-b.css">
+<link id="fwMainConsoleEditorialCss" rel="stylesheet" href="assets/styles/main-console-editorial.css">
 <style>
 .reply-toggle {
   background: transparent;

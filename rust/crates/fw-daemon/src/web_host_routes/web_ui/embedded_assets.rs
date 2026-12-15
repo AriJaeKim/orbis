@@ -375,4 +375,9 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         WEB_UI_CONTENT_TYPE_CSS,
         include_bytes!("../../../../../../web/assets/styles/theme-surface-parity-20261211-b.css"),
     ),
+    (
+        "styles/main-console-editorial.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/main-console-editorial.css"),
+    ),
 ];
