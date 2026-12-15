@@ -2,7 +2,7 @@
 //! Run cargo run --manifest-path rust/Cargo.toml -p fw-contract --example openapi
 //! to regenerate docs/openapi.v1.json. Pass -- --stdout for drift checks.
 
-use fw_contract::CANONICAL_V1_ROUTES;
+use fw_contract::{AUTH_LOGOUT, CANONICAL_V1_ROUTES};
 use serde_json::{Value, to_value};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -12,10 +12,28 @@ fn object<const N: usize>(entries: [(&str, Value); N]) -> Value {
     to_value(BTreeMap::from(entries)).unwrap()
 }
 
+const SESSION: &str = "sessionCookie";
+const STAGING_SESSION: &str = "stagingSessionCookie";
+
+fn cookie(name: &str) -> Value {
+    object([
+        ("type", "apiKey".into()),
+        ("in", "cookie".into()),
+        ("name", name.into()),
+    ])
+}
+
 fn main() {
     let mut paths = BTreeMap::new();
     for route in CANONICAL_V1_ROUTES {
-        let security = if route.requires_auth {
+        let security = if route.path == AUTH_LOGOUT {
+            // Logout also clears a stale or missing cookie. A bearer cannot select the session.
+            vec![
+                object([(SESSION, Value::Array(vec![]))]),
+                object([(STAGING_SESSION, Value::Array(vec![]))]),
+                object([]),
+            ]
+        } else if route.requires_auth {
             vec![object([("bearerAuth", Value::Array(vec![]))])]
         } else {
             vec![]
@@ -35,7 +53,11 @@ fn main() {
         assert!(previous.is_none(), "duplicate operation: {route:?}");
     }
     let bearer = object([("type", "http".into()), ("scheme", "bearer".into())]);
-    let schemes = object([("bearerAuth", bearer)]);
+    let schemes = object([
+        ("bearerAuth", bearer),
+        (SESSION, cookie("fw_session")),
+        (STAGING_SESSION, cookie("fw_session_staging")),
+    ]);
     let doc = object([
         ("openapi", "3.0.3".into()),
         (

@@ -36,7 +36,7 @@ Line counts include inline tests.
 | Crate | Targets | Module files | Entry points and largest sources (lines) |
 | --- | --- | --- | --- |
 | fw-cli | `lib fw_cli`, `bin fleet-watch` | 18 | `lib.rs (1099)`, `main.rs (15)`, `doctor.rs (2061)`, `providers.rs (1184)`, `path_safety.rs (1003)` |
-| fw-contract | `lib fw_contract` | 0 | `lib.rs (87)` |
+| fw-contract | `lib fw_contract` | 0 | `lib.rs (128)` |
 | fw-core | `lib fw_core` | 60 | `lib.rs (56)`, `maximize_usage.rs (2906)`, `standalone_cutover.rs (2155)`, `rag_compact.rs (1933)` |
 | fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 499 | `lib.rs (147)`, `main.rs (402)`, `http.rs (17288)`, `web_host_routes.rs (13085)`, `rag_sqlite.rs (2900)` |
 | fw-hooks | `lib fw_hooks`, `bin fw-hook-shim` | 21 | `lib.rs (25)`, `main.rs (240)`, `team_gate.rs (2496)`, `handoff_snapshot.rs (2231)`, `core_compat/storage.rs (1585)` |
@@ -47,13 +47,15 @@ Line counts include inline tests.
 
 Start at `fw-daemon/src/http.rs` for dispatch and `web_host_routes.rs` for web handlers.
 The table includes referenced constants and literal paths. Trailing slashes mark prefixes for
-dynamic resources. Check the handler for verbs, suffixes and access rules.
+dynamic resources. Core routes use the suffix parser in `cores.rs`. The webhook prefixes in
+`webhook_triggers.rs` describe URL formats and do not establish HTTP dispatch.
+Check the handler for verbs, suffixes and access rules.
 `GET /v1/events/stream` uses server-sent events (SSE). WebSocket references in the web host
 concern upstream connections.
 
 | Family | Route literals |
 | --- | --- |
-| /api/(root) | `/api/adhoc`, `/api/attachments`, `/api/backlog`, `/api/clarify`, `/api/custom-scripts`, `/api/feature-requests`, `/api/file-policy`, `/api/fw-schedules`, `/api/harnesses`, `/api/live`, `/api/memory-files`, `/api/models`, `/api/projects`, `/api/prompt`, `/api/schedules`, `/api/status`, `/api/thread`, `/api/thread-output`, `/api/threads`, `/api/toggles`, `/api/transcribe` |
+| /api/(root) | `/api/adhoc`, `/api/attachments`, `/api/backlog`, `/api/clarify`, `/api/cores`, `/api/custom-scripts`, `/api/feature-requests`, `/api/file-policy`, `/api/fw-schedules`, `/api/harnesses`, `/api/live`, `/api/memory-files`, `/api/models`, `/api/projects`, `/api/prompt`, `/api/schedules`, `/api/status`, `/api/thread`, `/api/thread-output`, `/api/threads`, `/api/toggles`, `/api/transcribe` |
 | /api/adhoc | `/api/adhoc/` |
 | /api/auto | `/api/auto/classify`, `/api/auto/policy` |
 | /api/coach | `/api/coach/tick` |
@@ -64,7 +66,7 @@ concern upstream connections.
 | /api/file-policy | `/api/file-policy/check` |
 | /api/fleet | `/api/fleet/peers` |
 | /api/fw-schedules | `/api/fw-schedules/`, `/api/fw-schedules/preview` |
-| /api/hooks | `/api/hooks/toggle` |
+| /api/hooks | `/api/hooks/`, `/api/hooks/toggle` |
 | /api/import | `/api/import/service` |
 | /api/local-llm | `/api/local-llm/config`, `/api/local-llm/start`, `/api/local-llm/status`, `/api/local-llm/stop` |
 | /api/loops | `/api/loops/catalog`, `/api/loops/toggle` |
@@ -82,7 +84,7 @@ concern upstream connections.
 | /api/tailscale | `/api/tailscale/status` |
 | /api/threads | `/api/threads/` |
 | /api/workspace | `/api/workspace/file`, `/api/workspace/git`, `/api/workspace/tree` |
-| /v1/(root) | `/v1/adhoc`, `/v1/attachments`, `/v1/backlog`, `/v1/capabilities`, `/v1/clarify`, `/v1/context-policy`, `/v1/custom-scripts`, `/v1/dashboard`, `/v1/delegates`, `/v1/devices`, `/v1/experiments`, `/v1/feature-requests`, `/v1/file-policy`, `/v1/grants`, `/v1/harnesses`, `/v1/health`, `/v1/hook-timers`, `/v1/license`, `/v1/live`, `/v1/mcp`, `/v1/memory-files`, `/v1/models`, `/v1/pacing`, `/v1/packs`, `/v1/projects`, `/v1/providers`, `/v1/prs`, `/v1/ready`, `/v1/review-process`, `/v1/reviews`, `/v1/schedules`, `/v1/scripts`, `/v1/status`, `/v1/threads`, `/v1/toggles`, `/v1/token-economics`, `/v1/transcribe`, `/v1/verify`, `/v1/worktrees` |
+| /v1/(root) | `/v1/adhoc`, `/v1/attachments`, `/v1/backlog`, `/v1/capabilities`, `/v1/clarify`, `/v1/context-policy`, `/v1/cores`, `/v1/custom-scripts`, `/v1/dashboard`, `/v1/delegates`, `/v1/devices`, `/v1/experiments`, `/v1/feature-requests`, `/v1/file-policy`, `/v1/grants`, `/v1/harnesses`, `/v1/health`, `/v1/hook-timers`, `/v1/license`, `/v1/live`, `/v1/mcp`, `/v1/memory-files`, `/v1/models`, `/v1/pacing`, `/v1/packs`, `/v1/projects`, `/v1/providers`, `/v1/prs`, `/v1/ready`, `/v1/review-process`, `/v1/reviews`, `/v1/schedules`, `/v1/scripts`, `/v1/status`, `/v1/threads`, `/v1/toggles`, `/v1/token-economics`, `/v1/transcribe`, `/v1/verify`, `/v1/worktrees` |
 | /v1/adhoc | `/v1/adhoc/` |
 | /v1/auth | `/v1/auth/login`, `/v1/auth/logout`, `/v1/auth/reset`, `/v1/auth/status` |
 | /v1/auto | `/v1/auto/classify`, `/v1/auto/policy` |
@@ -105,6 +107,7 @@ concern upstream connections.
 | /v1/fleet | `/v1/fleet/peers` |
 | /v1/harness | `/v1/harness/prompt` |
 | /v1/hook-timers | `/v1/hook-timers/` |
+| /v1/hooks | `/v1/hooks/` |
 | /v1/import | `/v1/import/service` |
 | /v1/integrations | `/v1/integrations/t3`, `/v1/integrations/t3/outputs`, `/v1/integrations/t3/quota-source`, `/v1/integrations/t3/threads`, `/v1/integrations/t3/threads/` |
 | /v1/license | `/v1/license/import` |

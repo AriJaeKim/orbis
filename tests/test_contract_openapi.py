@@ -11,11 +11,16 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 try:
     from tools.feature_reality import DAEMON, ROUTE, rust
+    from tools.generate_architecture_map import route_groups
 finally:
     sys.path.pop(0)
 
 COMMAND = ["cargo", "run", "--locked", "--quiet", "--manifest-path", "rust/Cargo.toml",
            "-p", "fw-contract", "--example", "openapi"]
+
+
+LOGOUT = "/v1/auth/logout"
+SESSION_SCHEMES = {"sessionCookie": "fw_session", "stagingSessionCookie": "fw_session_staging"}
 
 
 def route_constants(root, http):
@@ -125,6 +130,40 @@ def dispatched_operations(http, constants):
                 path = constants.get(name) or constants.get("crate::http::" + name.removeprefix("self::"))
             if path:
                 operations.update((method, path) for method in methods.get(variant, ()))
+    # Static equality branches in the fallback arm bypass the main match table.
+    equality = r'path == "(' + ROUTE + r')"'
+    fallback = (
+        r'if (path == "' + ROUTE + r'"(?:\s*\|\|\s*path == "' + ROUTE + r'")*)'
+        r'\s*\{\s*return Some\(Resource::(\w+)\);\s*\}'
+    )
+    for condition, variant in re.findall(fallback, dispatch):
+        for path in re.findall(equality, condition):
+            operations.update((method, path) for method in methods.get(variant, ()))
+    return operations
+
+
+def auth_operations(http, auth, constants):
+    """Auth is dispatched before resource(). Require routing, preflight and a handler."""
+    if not re.search(r"if auth::is_route\(head\.path\)\s*\{\s*return auth::respond\(", http):
+        return set()
+    def body(name):
+        return auth.partition(f"fn {name}(")[2].partition("\n}")[0]
+
+    routes = re.search(r"matches!\(path, ([\w |]+)\)", body("is_route"))
+    rule = re.search(
+        r'let expected = if matches!\(head.path, ([\w |]+)\) \{ "([A-Z]+)" \} '
+        r'else \{ "([A-Z]+)" \};\s*if head.method != expected \{\s*return Err\(', body("preflight"))
+    respond = body("respond")
+    if not routes or not rule or "if let Err(e) = preflight(&head)" not in respond or "handle(&head," not in respond:
+        return set()
+    allowed = set(re.findall(r"\w+", routes[1]))
+    first = set(re.findall(r"\w+", rule[1]))
+    handlers = set(re.findall(r"(?m)^\s*(\w+) => \{", body("handle")))
+    operations = set()
+    for name, alias in re.findall(r"(AUTH_\w+) as (\w+)", auth):
+        path = constants.get("crate::http::" + name)
+        if path and alias in allowed & handlers:
+            operations.add((rule[2] if alias in first else rule[3], path))
     return operations
 
 
@@ -132,7 +171,9 @@ class ContractTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.generated = subprocess.check_output([*COMMAND, "--", "--stdout"], cwd=ROOT)
-        cls.paths = json.loads(cls.generated)["paths"]
+        doc = json.loads(cls.generated)
+        cls.paths = doc["paths"]
+        cls.schemes = doc["components"]["securitySchemes"]
 
     def test_committed_bytes(self):
         self.assertEqual((ROOT / "docs/openapi.v1.json").read_bytes(), self.generated,
@@ -148,15 +189,41 @@ class ContractTests(unittest.TestCase):
             for verb, operation in operations.items():
                 with self.subTest(path=path, verb=verb):
                     self.assertIn(operation["x-audience"], {"Ui", "Operator", "Internal"})
-                    self.assertEqual(operation["security"], [] if path == "/v1/health" else [{"bearerAuth": []}])
+                    security = [] if path == "/v1/health" else [{"bearerAuth": []}]
+                    if path == LOGOUT:
+                        security = [{name: []} for name in SESSION_SCHEMES] + [{}]
+                    self.assertEqual(operation["security"], security)
                     self.assertTrue(operation["summary"])
                     self.assertTrue(operation["responses"])
 
     def test_operations_are_dispatched(self):
         http = rust(DAEMON / "http.rs")
-        actual = dispatched_operations(http, route_constants(DAEMON, http))
+        constants = route_constants(DAEMON, http)
+        actual = dispatched_operations(http, constants)
+        actual.update(auth_operations(http, rust(DAEMON / "http/auth.rs"), constants))
         expected = {(verb.upper(), path) for path, operations in self.paths.items() for verb in operations}
         self.assertFalse(expected - actual, f"Missing daemon operations: {sorted(expected - actual)}")
+
+    def test_logout_uses_browser_session(self):
+        self.assertEqual(set(self.paths[LOGOUT]), {"post"})
+        for name, cookie in SESSION_SCHEMES.items():
+            self.assertEqual(self.schemes[name], {"type": "apiKey", "in": "cookie", "name": cookie})
+
+    def test_auth_dispatch_requires_all_three_stages(self):
+        http = rust(DAEMON / "http.rs")
+        auth = rust(DAEMON / "http/auth.rs")
+        constants = {"crate::http::AUTH_LOGOUT": LOGOUT}
+        self.assertEqual(auth_operations(http, auth, constants), {("POST", LOGOUT)})
+        for old in ("LOGOUT | RESET", "preflight(&head)", "LOGOUT =>"):
+            with self.subTest(old=old):
+                self.assertFalse(auth_operations(http, auth.replace(old, "REMOVED"), constants))
+
+    def test_inventory_includes_external_route_parsers(self):
+        groups = route_groups()
+        for family in ("/api", "/v1"):
+            self.assertIn(family + "/cores", groups[family + "/(root)"])
+            self.assertIn(family + "/hooks/", groups[family + "/hooks"])
+        self.assertIn("/api/hooks/toggle", groups["/api/hooks"])
 
     def test_nested_module_constants_are_scoped(self):
         http = """
@@ -184,6 +251,14 @@ fn method_allowed(res: Resource, method: &str) {
 fn resource(path: &str) {
         LIVE_PATH | "/api/live" => Some(Resource::Live),
         "/v1/removed" => None,
+        _ => {
+            if path == "/v1/fallback" || path == "/api/fallback" {
+                return Some(Resource::Live);
+            }
+            if path == "/v1/conditional" && enabled {
+                return Some(Resource::Other);
+            }
+        }
 }
 fn method_allowed(res: Resource, method: &str) {
         Resource::Live => matches!(method, "GET" | "HEAD"),
@@ -192,6 +267,9 @@ fn method_allowed(res: Resource, method: &str) {
 """
         operations = dispatched_operations(source, {"LIVE_PATH": "/v1/live", "UNUSED": "/v1/unused"})
         self.assertIn(("GET", "/v1/live"), operations)
+        self.assertIn(("GET", "/v1/fallback"), operations)
+        self.assertIn(("GET", "/api/fallback"), operations)
+        self.assertNotIn(("POST", "/v1/conditional"), operations)
         self.assertNotIn(("POST", "/v1/live"), operations)
         self.assertNotIn(("GET", "/v1/removed"), operations)
         self.assertNotIn(("GET", "/v1/unused"), operations)

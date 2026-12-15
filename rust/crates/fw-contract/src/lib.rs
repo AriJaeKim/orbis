@@ -21,6 +21,23 @@ pub struct Route {
 
 use Audience::*;
 
+const GET: &str = "GET";
+const POST: &str = "POST";
+pub const AUTH_LOGOUT: &str = "/v1/auth/logout";
+const RAG_QUERY: &str = "/v1/rag/query";
+const CUSTOM_SCRIPTS: &str = "/v1/custom-scripts";
+const HOOK_TIMERS: &str = "/v1/hook-timers";
+const T3_STATUS: &str = "/v1/integrations/t3";
+const FILE_POLICY: &str = "/v1/file-policy";
+const MEMORY_FILES: &str = "/v1/memory-files";
+const FEATURE_REQUESTS: &str = "/v1/feature-requests";
+const WORKTREES_PRUNE: &str = "/v1/worktrees/prune";
+const COACH_TICK: &str = "/v1/coach/tick";
+const COACH_LESSONS: &str = "/v1/coach/lessons";
+const DISPATCH_EVALUATE: &str = "/v1/dispatch/evaluate";
+const CUTOVER_READINESS: &str = "/v1/cutover/readiness";
+const STANDALONE_CUTOVER: &str = "/v1/standalone/cutover";
+
 const fn route(
     method: &'static str,
     path: &'static str,
@@ -53,6 +70,25 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("GET", "/v1/toggles", Ui, "Read feature toggles", true),
     route("PATCH", "/v1/toggles", Ui, "Update feature toggles", true),
     route("POST", "/v1/toggles", Ui, "Apply feature toggle changes", true),
+    route(POST, AUTH_LOGOUT, Ui, "Clear the browser session cookie and revoke its session if present", false),
+    route(GET, RAG_QUERY, Ui, "Search the retrieval index using query parameters", true),
+    route(POST, RAG_QUERY, Ui, "Search the retrieval index using a JSON request", true),
+    route(GET, CUSTOM_SCRIPTS, Ui, "List registered scripts", true),
+    route(POST, CUSTOM_SCRIPTS, Ui, "Register a custom script", true),
+    route(GET, HOOK_TIMERS, Ui, "List hook timers", true),
+    route(POST, HOOK_TIMERS, Ui, "Create a hook timer", true),
+    route(GET, T3_STATUS, Ui, "Read T3 bridge status", true),
+    route(GET, FILE_POLICY, Ui, "Read the file access policy", true),
+    route(POST, FILE_POLICY, Ui, "Update the file access policy", true),
+    route(GET, MEMORY_FILES, Ui, "List memory files", true),
+    route(GET, FEATURE_REQUESTS, Ui, "List feature requests", true),
+    route(POST, FEATURE_REQUESTS, Ui, "Submit a feature request", true),
+    route(POST, WORKTREES_PRUNE, Operator, "Prune worktrees", true),
+    route(POST, COACH_TICK, Operator, "Run a Coach tick", true),
+    route(GET, COACH_LESSONS, Ui, "List Coach lessons", true),
+    route(POST, DISPATCH_EVALUATE, Operator, "Evaluate a dispatch request", true),
+    route(GET, CUTOVER_READINESS, Operator, "Check cutover readiness", true),
+    route(GET, STANDALONE_CUTOVER, Operator, "Read standalone cutover status", true),
     route("GET", "/v1/backlog", Ui, "List backlog items", true),
     route("POST", "/v1/backlog", Ui, "Submit a backlog item", true),
     route("GET", "/v1/backlog/status-summary", Ui, "Summarize backlog items by status", true),
@@ -75,13 +111,18 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
 ];
 
 #[test]
-fn canonical_operations_are_unique_and_only_health_is_public() {
+fn canonical_operations_are_unique_and_auth_is_explicit() {
     let mut seen = std::collections::BTreeSet::new();
     for route in CANONICAL_V1_ROUTES {
         assert!(seen.insert((route.method, route.path)), "{route:?}");
         assert!(route.path.starts_with("/v1/") && route.alias_of.is_none());
         assert!(!route.summary.trim().is_empty());
-        assert_eq!(route.requires_auth, route.path != "/v1/health");
+        let optional = matches!(
+            (route.method, route.path),
+            (GET, "/v1/health") | (POST, AUTH_LOGOUT)
+        );
+        assert_eq!(route.requires_auth, !optional);
     }
-    assert!(seen.contains(&("GET", "/v1/health")));
+    assert!(seen.contains(&(GET, "/v1/health")));
+    assert!(seen.contains(&(POST, AUTH_LOGOUT)));
 }

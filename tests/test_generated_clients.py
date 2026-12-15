@@ -30,6 +30,26 @@ LITERAL = re.compile(
 )
 
 
+# Independent of the generated spec so a dropped operation cannot pass by regenerating all clients.
+AUDITED_ROUTES = {
+    "/v1/auth/logout": {"POST"},
+    "/v1/rag/query": {"GET", "POST"},
+    "/v1/custom-scripts": {"GET", "POST"},
+    "/v1/hook-timers": {"GET", "POST"},
+    "/v1/integrations/t3": {"GET"},
+    "/v1/file-policy": {"GET", "POST"},
+    "/v1/memory-files": {"GET"},
+    "/v1/feature-requests": {"GET", "POST"},
+    "/v1/backlog": {"GET", "POST"},
+    "/v1/worktrees/prune": {"POST"},
+    "/v1/coach/tick": {"POST"},
+    "/v1/coach/lessons": {"GET"},
+    "/v1/dispatch/evaluate": {"POST"},
+    "/v1/cutover/readiness": {"GET"},
+    "/v1/standalone/cutover": {"GET"},
+}
+
+
 def inventory(root=ROOT):
     result = {}
     for folder in ("desktop/src", "mobile/src", "web"):
@@ -65,6 +85,12 @@ def node(script, source):
 
 
 class GeneratedClients(unittest.TestCase):
+    def test_audited_operations(self):
+        routes = expected_routes().values()
+        for path, methods in AUDITED_ROUTES.items():
+            with self.subTest(path=path):
+                self.assertEqual({verb for verb, route in routes if route == path}, methods)
+
     def test_byte_drift(self):
         with TemporaryDirectory() as tmp:
             subprocess.run([sys.executable, "-I", "tools/generate_v1_clients.py", "--output-root", tmp],
