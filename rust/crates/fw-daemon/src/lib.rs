@@ -89,6 +89,8 @@ pub mod rag_sqlite;
 pub mod rag_vector_provider;
 #[cfg(test)]
 mod rag_golden_eval;
+#[cfg(test)]
+mod rag_fts_merge_bench;
 pub mod regression;
 pub mod restart_continuation;
 pub mod repo_updater;
