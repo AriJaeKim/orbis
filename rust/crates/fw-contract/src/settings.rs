@@ -7,7 +7,8 @@ use std::num::NonZeroU32;
 
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct SlotRefill {
+#[schemars(rename = "SlotRefill")]
+pub struct SlotRefillSettings {
     pub enabled: bool,
     pub min_active_streams: NonZeroU32,
     pub max_active_streams: Option<NonZeroU32>,
@@ -32,7 +33,7 @@ pub struct EngineSettings {
     pub phone_https_bridge: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parallel_streams: Option<NonZeroU32>,
-    pub slot_refill: SlotRefill,
+    pub slot_refill: SlotRefillSettings,
     pub limits: EngineLimits,
 }
 
