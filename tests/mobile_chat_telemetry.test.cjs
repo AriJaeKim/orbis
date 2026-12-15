@@ -151,6 +151,53 @@ test("image alone enables docked T3 Send and only confirmed uploads are removed"
   assert.equal(ctx.window.__fwCurrentT3().sending, false);
 });
 
+test("image alone enables Main Console Send once its upload is ready", () => {
+  const ctx = nativeChat(() => assert.fail("button state should not send a request"));
+  Object.assign(ctx, { liveRunning: () => false, demoRunning: false, stopInlineBtn: null,
+    send: { classList: { remove() {} }, setAttribute() {} } });
+  vm.runInContext(section("function syncRunningComposerButtons()", "function setOrchSendRunning("), ctx);
+  ctx.draft.value = "";
+  ctx.state.attachmentUploads = 1;
+  ctx.syncRunningComposerButtons();
+  assert.equal(ctx.send.disabled, true);
+  ctx.state.attachments.push({ upload_id: "att-photo.png" });
+  ctx.state.attachmentUploads = 0;
+  ctx.syncRunningComposerButtons();
+  assert.equal(ctx.send.disabled, false);
+});
+
+test("photo intake holds Send until upload finishes and reports a rejected image", async () => {
+  let finish;
+  const alerts = [];
+  const ctx = nativeChat((url, request) => {
+    assert.equal(url, "/v1/attachments");
+    assert.equal(JSON.parse(request.body).data_url, "data:image/png;base64,iVBORw0KGgo=");
+    return new Promise(resolve => { finish = resolve; });
+  });
+  Object.assign(ctx, {
+    state: { attachments: [], attachmentUploads: 0 },
+    showToast: message => alerts.push(message),
+    isTextLikeFile: () => false,
+    FileReader: class {
+      readAsDataURL() {
+        this.result = "data:image/png;base64,iVBORw0KGgo=";
+        this.onload();
+      }
+    }
+  });
+  vm.runInContext(section("async function ingestAttachedFiles(", "    // Composer Ask Clarifying Questions"), ctx);
+  const pending = ctx.window.fwAttachFiles([{ name: "screen.png", size: 8, type: "image/png" }]);
+  assert.equal(ctx.state.attachmentUploads, 1);
+  ctx.inline.value = "Check this screenshot";
+  assert.equal((await ctx.submitComposer()).error, "attachment_upload_pending");
+  assert.equal(ctx.inline.value, "Check this screenshot");
+  finish({ ok: false, status: 400 });
+  assert.equal(await pending, 0);
+  assert.equal(ctx.state.attachments.length, 0);
+  assert.equal(ctx.state.attachmentUploads, 0);
+  assert.match(alerts.at(-1), /Could not attach screen.png/);
+});
+
 test("overview preserves failed uploads and retries an image without a caption", async () => {
   let attempts = 0;
   const ctx = nativeChat(async (_, init) => {

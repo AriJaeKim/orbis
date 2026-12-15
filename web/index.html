@@ -23199,6 +23199,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     defaultModel: "claude-sonnet-5-5",
     voiceListening: false,
     attachments: [],
+    attachmentUploads: 0,
     ragEnabled: true,
     ragQueryIdx: 0,
     overviewBlocks: Object.assign({}, DEFAULT_OVERVIEW_BLOCKS),
@@ -35290,7 +35291,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         send.setAttribute("aria-label", "Send prompt");
         send.title = "Send prompt";
         send.innerHTML = "↑";
-        send.disabled = !draft.value.trim() && !(t3 && state.attachments.length);
+        send.disabled = Boolean(state.attachmentUploads) || (!draft.value.trim() && !state.attachments.length);
         if (stopInlineBtn) stopInlineBtn.hidden = true;
         return;
       }
@@ -35834,7 +35835,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       return result || { ok: false, error: errMsg };
     }
     async function runLiveOrchPrompt(message, opts) {
-      let promptText = String(message || "").trim();
+      const attachments = opts?.sideChat ? [] : (opts?.attachments ?? []);
+      let promptText = String(message || "").trim() || (attachments.length ? "Review the attached files." : "");
       if (!(opts && opts.skipNlRoute) && typeof window.__fwHandleNlModelRoute === "function") {
         const routed = window.__fwHandleNlModelRoute(promptText);
         if (routed && routed.matched) {
@@ -35860,7 +35862,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         inline.value = promptText;
         draft.value = "";
         updateGoalClarity();
-        return Promise.resolve(submitComposer(undefined, { promptId, skipNlRoute: true, skipEnsureThread: true, adhoc: true }))
+        return Promise.resolve(submitComposer(undefined, { promptId, skipNlRoute: true, skipEnsureThread: true, adhoc: true, attachments }))
           .catch((err) => ({ ok: false, error: err?.message || "request failed" }))
           .then((result) => finishAdhocDispatch(result, promptText));
       }
@@ -35892,7 +35894,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           retry.disabled = true;
           dispatchLiveOrchPrompt(promptText, {
             existingEntry: userEntry, skipNlRoute: true, promptId, project: createdProject,
-            skipEnsureThread: !!targetThreadId, targetThreadId
+            skipEnsureThread: !!targetThreadId, targetThreadId, attachments
           });
         });
         receipt.append(retry);
@@ -35901,7 +35903,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       let stayTargetId = opts?.targetThreadId || "";
       if (!createdProject && !opts?.skipEnsureThread) {
         try {
-          const target = await window.__fwEnsureConversationThread?.(promptText, userEntry.row, afterSendPaint);
+          const target = await window.__fwEnsureConversationThread?.(promptText, userEntry.row, afterSendPaint, attachments.length > 0);
           if (target?.routedToSideChat) return { ok: true, handled: true, ...target };
           if (target?.stayedInConsole) stayTargetId = String(target.threadId || "");
         } catch (err) {
@@ -35932,7 +35934,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         return !originThreadId || v === originThreadId || (Boolean(stayTargetId) && (!v || v === "main-console"));
       };
       setStatus("Running", "running", $("composerFamily")?.value || "Auto", "live");
-      return Promise.resolve(submitComposer(undefined, { promptId, skipNlRoute: true, skipEnsureThread: true, livePrompt: promptText, receipt, sideChat: opts?.sideChat, afterSendPaint, project: createdProject, targetThreadId: stayTargetId || undefined })).then((result) => {
+      if (attachments.length) removeAttachments(attachments);
+      return Promise.resolve(submitComposer(undefined, { promptId, skipNlRoute: true, skipEnsureThread: true, livePrompt: promptText, receipt, sideChat: opts?.sideChat, afterSendPaint, project: createdProject, targetThreadId: stayTargetId || undefined, attachments })).then((result) => {
         if (result?.ok || result?.aborted) receipt.textContent = result.aborted ? "Stopped" : "Sent";
         if (result && result.aborted) {
           if (onOrigin()) {
@@ -36075,6 +36078,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       let message = draft.value.trim();
+      if (state.attachmentUploads) {
+        showToast("Wait for the attachments to finish uploading");
+        return;
+      }
       const t3 = window.__fwCurrentT3?.();
       if (t3) {
         if (await sendT3Draft(t3, message) && window.__fwCurrentT3() === t3 && draft.value.trim() === message) {
@@ -36087,6 +36094,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const isLiveRunningHere = typeof liveRunning === "function" ? liveRunning() : Boolean(liveRunning);
       const adhocWhileRunning = isLiveRunningHere && !demo && isAdhocRoutingActive();
       if ((isLiveRunningHere || demoRunning) && !adhocWhileRunning) {
+        if (state.attachments.length) {
+          showToast("Wait for this turn to finish before sending files");
+          return;
+        }
         if (!message) return;
         if (typeof window.__fwHandleNlModelRoute === "function") {
           const rActive = window.__fwHandleNlModelRoute(message);
@@ -36109,7 +36120,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         steerActiveTurn(message);
         return;
       }
-      if (!message) return;
+      if (!message && (demo || !state.attachments.length)) return;
       if (typeof window.__fwHandleNlModelRoute === "function") {
         const routed = window.__fwHandleNlModelRoute(message);
         if (routed && routed.matched) {
@@ -36147,6 +36158,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         updateGoalClarity();
         simulateReply();
       } else if (typeof navigator !== "undefined" && navigator.onLine === false && typeof window.__fwQueueOfflinePrompt === "function") {
+        if (state.attachments.length) {
+          showToast("Reconnect to send attachments");
+          return;
+        }
         draft.value = "";
         inline.value = "";
         updateGoalClarity();
@@ -36154,7 +36169,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         setStatus("Pending send · waiting for connection", "warn", "offline", "cached");
         window.__fwQueueOfflinePrompt(message);
       } else {
-        dispatchLiveOrchPrompt(message, { skipNlRoute: true });
+        dispatchLiveOrchPrompt(message, { skipNlRoute: true, attachments: state.attachments.slice(0, 8) });
       }
     });
     clarify.addEventListener("click", () => { setAskClarify(!getAskClarify(), true); renderOptions(); });
@@ -36246,6 +36261,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const ext = String(file.name || "").toLowerCase().split(".").pop();
     return ["txt","md","markdown","json","js","ts","tsx","jsx","py","rs","go","java","c","cpp","h","hpp","css","html","xml","yaml","yml","toml","ini","cfg","csv","log","sh","ps1","sql"].includes(ext);
   }
+
+  window.__fwHasComposerAttachments = () => Boolean(state.attachmentUploads || state.attachments.length);
 
   async function sendT3Draft(chat, message) {
     const sent = state.attachments.slice();
@@ -36936,8 +36953,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const ta = $("composerTextarea");
     const fromOrbit = typeof promptOverride === "string";
     let prompt = (submitOpts?.livePrompt ?? (fromOrbit ? promptOverride : ta.value)).trim();
+    const sentAttachments = submitOpts?.sideChat ? [] : (submitOpts?.attachments ?? state.attachments.slice(0, 8));
     const t3 = !submitOpts?.skipEnsureThread && window.__fwCurrentT3?.();
-    if (!prompt && !(t3 && state.attachments.length)) {
+    if (!submitOpts?.skipEnsureThread && state.attachmentUploads) {
+      showToast("Wait for the attachments to finish uploading");
+      return { ok: false, error: "attachment_upload_pending" };
+    }
+    if (!prompt && !sentAttachments.length) {
       showToast("Describe what 'done' looks like first");
       return { ok: false, error: "empty_prompt" };
     }
@@ -36950,6 +36972,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
       return { ok, handled: true };
     }
+    if (!prompt) prompt = "Review the attached files.";
     if (!(submitOpts && submitOpts.skipNlRoute) && typeof window.__fwHandleNlModelRoute === "function") {
       const routed = window.__fwHandleNlModelRoute(prompt);
       if (routed && routed.matched) {
@@ -36962,7 +36985,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
     }
     if (!fromOrbit && !submitOpts?.skipEnsureThread && !/^\/(ui|cmd)\b/i.test(prompt) && window.__fwOrchDispatchPrompt) {
-      return window.__fwOrchDispatchPrompt?.(prompt, { overview: true, skipNlRoute: true, promptId: activePromptId });
+      return window.__fwOrchDispatchPrompt?.(prompt, { overview: true, skipNlRoute: true, promptId: activePromptId, attachments: sentAttachments });
     }
     let project = submitOpts?.project;
     let stayTargetId = String(submitOpts?.targetThreadId || "");
@@ -36972,7 +36995,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
     if (!project && !(submitOpts && submitOpts.skipEnsureThread) && typeof window.__fwEnsureConversationThread === "function") {
       try {
-        const target = await window.__fwEnsureConversationThread(prompt);
+        const target = await window.__fwEnsureConversationThread(prompt, undefined, undefined, sentAttachments.length > 0);
         if (target?.routedToSideChat) {
           const input = fromOrbit ? $("orbitPromptInput") : ta;
           if (input?.value.trim() === prompt) input.value = "";
@@ -37051,7 +37074,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       sendBtn.innerHTML = '<span>■</span><span>Stop</span>';
     }
     try {
-      const sentAttachments = submitOpts?.sideChat ? [] : state.attachments.slice(0, 8);
       const attachmentsPayload = sentAttachments.map((item) => {
         if (typeof item === "string") return { name: item, type: "text/plain", size: 0, content: "", binary: false };
         return {
@@ -38277,73 +38299,91 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       if (!files.length) return 0;
       const maxFiles = 8;
       let added = 0;
-      for (const file of files) {
-        if (state.attachments.length >= maxFiles) {
-          showToast("Max " + maxFiles + " attachments reached");
-          break;
-        }
-        const textLike = isTextLikeFile(file) && file.size <= 512 * 1024;
-        const binaryUploadable = !textLike && file.size > 0 && file.size <= 12 * 1024 * 1024;
-        let content = "";
-        let dataUrl = "";
-        let truncated = false;
-        if (textLike) {
-          try {
-            const raw = await file.text();
-            truncated = raw.length > 4000;
-            content = raw.slice(0, 4000);
-          } catch (_) {
-            content = "";
+      let photoError = "";
+      state.attachmentUploads++;
+      window.__fwSyncComposerButtons?.();
+      try {
+        for (const file of files) {
+          if (state.attachments.length >= maxFiles) {
+            showToast("Max " + maxFiles + " attachments reached");
+            break;
           }
-        } else if (binaryUploadable) {
-          try {
-            dataUrl = await new Promise((resolve) => {
-              const reader = new FileReader();
-              reader.onload = () => resolve(String(reader.result || ""));
-              reader.onerror = () => resolve("");
-              reader.readAsDataURL(file);
-            });
-          } catch (_) {
-            dataUrl = "";
-          }
-        }
-        let uploadId = "";
-        if (dataUrl) {
-          try {
-            const up = await fetch("/v1/attachments", {
-              method: "POST",
-              credentials: "same-origin",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ data_url: dataUrl, name: file.name }),
-            });
-            if (up.ok) {
-              const ub = await up.json();
-              if (ub && typeof ub.upload_id === "string") uploadId = ub.upload_id;
+          const image = file.type?.startsWith("image/") || /\.(avif|bmp|gif|heic|heif|jpe?g|png|svg|webp)$/i.test(file.name);
+          const textLike = !image && isTextLikeFile(file) && file.size <= 512 * 1024;
+          const binaryUploadable = !textLike && file.size > 0 && file.size <= 12 * 1024 * 1024;
+          let content = "";
+          let dataUrl = "";
+          let truncated = false;
+          if (textLike) {
+            try {
+              const raw = await file.text();
+              truncated = raw.length > 4000;
+              content = raw.slice(0, 4000);
+            } catch (_) {
+              content = "";
             }
-          } catch (_) { /* fall back to inline data_url */ }
-          if (uploadId) dataUrl = "";
+          } else if (binaryUploadable) {
+            try {
+              dataUrl = await new Promise((resolve) => {
+                const reader = new FileReader();
+                reader.onload = () => resolve(String(reader.result || ""));
+                reader.onerror = () => resolve("");
+                reader.readAsDataURL(file);
+              });
+            } catch (_) {
+              dataUrl = "";
+            }
+          }
+          let uploadId = "";
+          let rejected = false;
+          if (dataUrl) {
+            try {
+              const up = await fetch("/v1/attachments", {
+                method: "POST",
+                credentials: "same-origin",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ data_url: dataUrl, name: file.name }),
+              });
+              if (up.ok) {
+                const ub = await up.json();
+                if (ub && typeof ub.upload_id === "string") uploadId = ub.upload_id;
+              } else {
+                rejected = [400, 413, 415, 422].includes(up.status);
+              }
+            } catch (_) { /* fall back to inline data_url */ }
+            if (uploadId) dataUrl = "";
+          }
+          if (image && ((!dataUrl && !uploadId) || rejected)) {
+            photoError = file.size > 12 * 1024 * 1024
+              ? "Images must be 12 MB or smaller"
+              : "Could not attach " + file.name + ". Try a PNG, JPEG, WebP or GIF.";
+            continue;
+          }
+          // Another pick, paste or drop may have completed during the upload.
+          if (state.attachments.length >= maxFiles) {
+            showToast("Max " + maxFiles + " attachments reached");
+            break;
+          }
+          state.attachments.push({
+            previewUrl: image && URL.createObjectURL ? URL.createObjectURL(file) : "",
+            name: file.name,
+            type: file.type || "application/octet-stream",
+            size: file.size || 0,
+            content,
+            data_url: dataUrl,
+            upload_id: uploadId,
+            truncated,
+            binary: !textLike && !dataUrl && !uploadId,
+          });
+          renderAttachments();
+          added++;
         }
-        // Another pick, paste or drop may have completed during the upload.
-        if (state.attachments.length >= maxFiles) {
-          showToast("Max " + maxFiles + " attachments reached");
-          break;
-        }
-        const image = file.type?.startsWith("image/") || /\.(avif|bmp|gif|heic|heif|jpe?g|png|svg|webp)$/i.test(file.name);
-        state.attachments.push({
-          previewUrl: image && URL.createObjectURL ? URL.createObjectURL(file) : "",
-          name: file.name,
-          type: file.type || "application/octet-stream",
-          size: file.size || 0,
-          content,
-          data_url: dataUrl,
-          upload_id: uploadId,
-          truncated,
-          binary: !textLike && !dataUrl && !uploadId,
-        });
-        renderAttachments();
-        added++;
+        if (photoError) showToast(photoError);
+        else if (added > 0) showToast("Attached " + added + (added === 1 ? " file" : " files"));
+      } finally {
+        state.attachmentUploads--;
+        window.__fwSyncComposerButtons?.();
       }
-      if (added > 0) showToast("Attached " + added + (added === 1 ? " file" : " files"));
       return added;
     }
     window.fwAttachFiles = ingestAttachedFiles;
@@ -62619,6 +62659,10 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     try { form.requestSubmit(); } finally { bypassSteerQueue = false; }
   }
   function sendItemNow(key, itemId) {
+    if (window.__fwHasComposerAttachments?.()) {
+      toast("Finish the attachment draft before sending a queued message");
+      return;
+    }
     const picked = takeItem(key, itemId);
     if (!picked) return;
     bucket(key).paused = false;
@@ -62705,7 +62749,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   async function tryDrain() {
     const key = currentKey();
     const t = store.threads[key];
-    if (!t || !t.items.length || t.paused || draining || isRunActive()) return;
+    if (!t || !t.items.length || t.paused || draining || isRunActive() || window.__fwHasComposerAttachments?.()) return;
     if (typeof navigator !== "undefined" && navigator.onLine === false) return;
     draining = true;
     let delay = DRAIN_SETTLE_MS;
@@ -62769,6 +62813,10 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     toast("Queue is full (" + MAX_QUEUED_FOLLOWUPS + ") · message kept in the composer");
   }
   altBtn.addEventListener("click", () => {
+    if (window.__fwHasComposerAttachments?.()) {
+      toast("Send attachments with a new turn");
+      return;
+    }
     const steersNow = effectiveMode() === "queue" && isRunHere() && typeof window.__fwOrchSteer === "function";
     const text = takeDraft();
     if (!text) return;
@@ -62778,7 +62826,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   });
 
   form.addEventListener("submit", (ev) => {
-    if (bypassSteerQueue || !isRunActive()) return;
+    if (bypassSteerQueue || !isRunActive() || window.__fwHasComposerAttachments?.()) return;
     if (!(draft.value || "").trim()) return;
     // Steering (Steer, or Auto for a short follow-up) falls through to the composer's steer handler.
     if (isRunHere() && effectiveMode() === "steer") return;
@@ -65605,7 +65653,7 @@ function fwRecentWork(host, work) {
     if (thr && content) thr.snippet = String(content).slice(0, 120);
   };
 
-  async function ensureConversationThread(promptText, pendingRow, afterPaint) {
+  async function ensureConversationThread(promptText, pendingRow, afterPaint, hasAttachments) {
     if (pendingRow && window.innerWidth < 1024) setDrawerOpen(false);
     const cur = String(activeThreadId || window.__fwActiveChatThreadId || "");
     if (cur && cur !== MAIN_CONSOLE_ID && cur !== "subs-console") {
@@ -65619,7 +65667,7 @@ function fwRecentWork(host, work) {
     const mode = route && route.get();
     const stay = cur === MAIN_CONSOLE_ID && route?.stayInConsole?.() === true;
     const STAY_NOTE = " \u00b7 staying in Main Console";
-    if (mode === "auto_thread" || mode === "auto_side_chat") {
+    if (mode === "auto_thread" || (mode === "auto_side_chat" && !hasAttachments)) {
       const match = route.matchThread(promptText, allThreads, { project_id });
       if (match) {
         const threadId = String(match.thread_id || match.id);
@@ -79634,7 +79682,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
         if (typeof window.showToast === "function") {
           window.showToast("Connection restored — sending queued prompt");
         }
-        await window.__fwOrchDispatchPrompt(item.text, { existingEntry: item.entry });
+        await window.__fwOrchDispatchPrompt(item.text, { existingEntry: item.entry, attachments: [] });
       }
     } finally {
       flushingOffline = false;

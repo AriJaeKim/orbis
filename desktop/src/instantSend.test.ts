@@ -16,7 +16,7 @@ function section(start: string, end: string) {
   return html.slice(i, j);
 }
 
-function setup(width: number, overview: boolean) {
+function setup(width: number, overview: boolean, initialPrompt = "hello", initialAttachments: object[] = []) {
   document.body.innerHTML = `
     <textarea id="composerTextarea"></textarea><button id="composerSendBtn"></button>
     <div id="composerOutput"><div id="composerOutputBody"></div></div>
@@ -35,7 +35,9 @@ function setup(width: number, overview: boolean) {
   Object.defineProperty(stream, "scrollHeight", { get: measure });
   const append = vi.spyOn(stream, "append");
   const frames: FrameRequestCallback[] = [];
+  const composerState = { attachments: initialAttachments };
   const win = Object.assign(new EventTarget(), {
+    composerState,
     requestAnimationFrame: (cb: FrameRequestCallback) => frames.push(cb), innerWidth: width, __fwActiveChatThreadId: overview ? "main" : "existing",
     __fwCloseLeftDrawer: () => $("sidebar").classList.remove("is-open"),
     fwReplySettings: { projectFor: vi.fn(), notify: vi.fn() },
@@ -54,10 +56,10 @@ function setup(width: number, overview: boolean) {
     const orchTitleEl = $("orchPageTitle"), titleEl = null, srcTagEl = null;
     let activeThreadId = window.__fwActiveChatThreadId, allThreads = [], activePromptAbort;
     let activeLivePromptId, latestWorkSnapshot, chatPromptId, liveRunning, hasNew;
-    const state = { attachments: [] }, apiProfiles = new Map(), localThreadsCache = new Map();
+    const state = window.composerState, apiProfiles = new Map(), localThreadsCache = new Map();
     const ORCH_PAGE = { streamLimit: 100, bottomGap: 20 }, isOrchVisible = () => pageEl.parentElement.classList.contains("is-active");
     const noop = () => {}, renderOptions = noop, refreshOrchLiveStatus = noop, updateGoalClarity = noop;
-    const showToast = noop, openPromptConsoleForSubmission = noop, getAskClarify = noop;
+    const showToast = noop, openPromptConsoleForSubmission = noop, getAskClarify = noop, renderAttachments = noop;
     const getDelegationSummary = noop, resolveComposerSelection = () => ({ provider: "Auto" });
     const setStatus = noop, setOrchSendRunning = noop, createReplyActivityDetails = noop;
     const withMainConsole = rows => rows, renderThreadList = noop, renderSideChatsBar = noop;
@@ -72,10 +74,11 @@ function setup(width: number, overview: boolean) {
     section("async function ensureConversationThread(", "window.__fwEnsureConversationThread = ensureConversationThread;"),
     "window.__fwEnsureConversationThread = ensureConversationThread;",
     section("async function submitComposer(", "const onboardingDraft ="),
+    section("function removeAttachments(", "function renderAttachments("),
     section('$("composerSendBtn").addEventListener("click"', '$("composerTextarea").addEventListener("input"'),
   ].join("\n"))(win, $, fetch);
   const input = $(overview ? "composerTextarea" : "orchDraft") as HTMLTextAreaElement;
-  input.value = "hello";
+  input.value = initialPrompt;
   const start = performance.now();
   if (overview) $("composerSendBtn").click();
   else $("orchCompose").dispatchEvent(new Event("submit", { cancelable: true }));
@@ -122,6 +125,23 @@ for (const width of [390, 1280]) {
     }
   }
 }
+
+it("sends a photo without a caption and retries the original upload", async () => {
+  const photo = { name: "screen.png", type: "image/png", upload_id: "att-screen.png" };
+  const { requests, stream, win } = setup(390, false, "", [photo]);
+  await vi.waitFor(() => expect(requests[0]?.url).toBe("/v1/prompt"));
+  expect(requests[0].body.prompt).toBe("Review the attached files.");
+  expect(requests[0].body.attachments).toEqual([expect.objectContaining(photo)]);
+  win.composerState.attachments.push({ name: "next.png", type: "image/png", upload_id: "att-next.png" });
+  requests[0].reject(new Error("unavailable"));
+  const row = stream.querySelector('[data-kind="user"]')!;
+  await vi.waitFor(() => expect(row.textContent).toContain("Send failed"));
+  row.querySelector<HTMLButtonElement>(".orch-send-state button")!.click();
+  await vi.waitFor(() => expect(requests[1]?.url).toBe("/v1/prompt"));
+  expect(requests[1].body.attachments).toEqual([expect.objectContaining(photo)]);
+  requests[1].resolve({ ok: true, reply: "done" });
+  await vi.waitFor(() => expect(row.textContent).toContain("Sent"));
+});
 
 it("retries thread creation without losing the prompt or sending to the console", async () => {
   const { stream, requests } = setup(390, true);
