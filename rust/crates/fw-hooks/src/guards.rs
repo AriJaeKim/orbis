@@ -239,7 +239,7 @@ pub(crate) fn windows_prefix(path: &str) -> bool {
 }
 
 // Normalize as text, without consulting the host filesystem or crossing a volume root.
-fn normalized_tail(path: &str, windows: bool) -> String {
+pub(crate) fn normalized_tail(path: &str, windows: bool) -> String {
     let mut parts = Vec::new();
     for part in path.split('/') {
         match part {
@@ -509,7 +509,7 @@ pub fn evaluate(module: &str, cfg: &Config, event: &Value) -> Checked<String> {
         return prompt_cache_guard::evaluate(event, cfg.opts["strict"] == true);
     }
     if module == surgical_read_guard::MODULE_NAME {
-        return surgical_read_guard::evaluate(tool, input, event["cwd"].as_str());
+        return surgical_read_guard::evaluate(tool, input, event);
     }
     for key in ["command", "file_path", "notebook_path"] {
         let field = &input[key];
