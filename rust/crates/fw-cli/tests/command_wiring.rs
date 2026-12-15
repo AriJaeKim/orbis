@@ -380,47 +380,109 @@ mod hook_modes {
         fs::remove_dir_all(root).unwrap();
     }
 
+    fn legacy_command(module: &str, skill: &Path) -> String {
+        format!(
+            "fw-hook-shim --module {module} --config \"{}\"",
+            skill.join(LEGACY_CONFIG).display()
+        )
+    }
+
+    /// Write a Claude settings file under `root` and return its path.
+    fn settings(root: &Path, doc: &Value) -> PathBuf {
+        let file = root.join(".claude/settings.json");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, doc.to_string()).unwrap();
+        file
+    }
+
     #[test]
-    fn legacy_hooks_json_registration_is_migrated_and_conflicts_still_refuse() {
+    fn legacy_registration_is_migrated_in_place_with_its_config() {
         let root = scratch("legacy");
         let skill = std::path::absolute(root.join("skill")).unwrap();
         fs::create_dir_all(&skill).unwrap();
-        let file = root.join(".claude/settings.json");
-        fs::create_dir_all(file.parent().unwrap()).unwrap();
-        let legacy = format!(
-            "fw-hook-shim --module guard_paths --config \"{}\"",
-            skill.join(LEGACY_CONFIG).display()
-        );
-        let other = json!({"hooks":[{"type":"command","command":"other-tool"}]});
-        let original = json!({"hooks":{"PreToolUse":[
-            {"hooks":[{"type":"command","command":legacy}]}, other
-        ]}});
-        fs::write(&file, original.to_string()).unwrap();
+        let legacy_config = json!({"enabled":true,"modules":{"guard_paths":{"enabled":true}}});
+        fs::write(skill.join(LEGACY_CONFIG), legacy_config.to_string()).unwrap();
+        let sibling = json!({"type":"command","command":"other-tool","timeout":7});
+        let other = json!({"hooks":[{"type":"command","command":"another"}]});
+        let original = json!({"hooks":{"PreToolUse":[{"matcher":"Bash|Edit","hooks":[
+            {"type":"command","command":legacy_command("guard_paths", &skill),"timeout":30},
+            sibling
+        ]}, other]}});
+        let file = settings(&root, &original);
         let preview = install(&root, &skill, "claude", "guard_paths", true);
-        assert!(String::from_utf8_lossy(&preview.stdout).contains("migrated 1 legacy"));
+        let text = String::from_utf8_lossy(&preview.stdout);
+        assert!(text.contains("migrated 1 legacy") && text.contains("copied legacy config"));
         assert_eq!(fs::read(&file).unwrap(), original.to_string().as_bytes());
+        assert!(
+            !skill.join(GUARD_CONFIG).exists(),
+            "preview wrote the config"
+        );
         let out = install(&root, &skill, "claude", "guard_paths", false);
         assert!(out.status.success(), "{out:?}");
         let doc: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
         let list = doc["hooks"]["PreToolUse"].as_array().unwrap();
         assert_eq!(list.len(), 2);
-        assert_eq!(list[1], other);
-        let canonical = list[0]["hooks"][0]["command"].as_str().unwrap();
+        assert_eq!(
+            (&list[0]["matcher"], &list[1]),
+            (&json!("Bash|Edit"), &other)
+        );
+        let (migrated, kept) = (&list[0]["hooks"][0], &list[0]["hooks"][1]);
+        assert_eq!((&migrated["timeout"], kept), (&json!(30), &sibling));
+        let canonical = migrated["command"].as_str().unwrap();
         assert!(
             canonical.ends_with(&format!("{GUARD_CONFIG}\"")),
             "{canonical}"
         );
+        let copied: Value =
+            serde_json::from_slice(&fs::read(skill.join(GUARD_CONFIG)).unwrap()).unwrap();
+        assert_eq!(copied, legacy_config);
         let again = install(&root, &skill, "claude", "guard_paths", false);
         assert!(String::from_utf8_lossy(&again.stdout).starts_with("Already installed"));
-        let custom = json!({"hooks":{"PreToolUse":[{"hooks":[{"type":"command",
-            "command":"fw-hook-shim --module guard_commands --config \"/x/custom.json\""}]}]}});
-        fs::write(&file, custom.to_string()).unwrap();
-        let out = install(&root, &skill, "claude", "guard_commands", false);
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains("conflicting"),
-            "{out:?}"
-        );
-        assert_eq!(fs::read(&file).unwrap(), custom.to_string().as_bytes());
+        // A later migration never overwrites an existing canonical config.
+        let kept_config = br#"{"enabled":false}"#;
+        fs::write(skill.join(GUARD_CONFIG), kept_config).unwrap();
+        settings(&root, &original);
+        assert!(install(&root, &skill, "claude", "guard_paths", false)
+            .status
+            .success());
+        assert_eq!(fs::read(skill.join(GUARD_CONFIG)).unwrap(), kept_config);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn foreign_or_custom_registrations_are_refused_even_beside_a_legacy_one() {
+        let root = scratch("conflict");
+        let skill = std::path::absolute(root.join("skill")).unwrap();
+        let foreign = std::path::absolute(root.join("other-install")).unwrap();
+        fs::create_dir_all(&skill).unwrap();
+        let group = |cmd: String| json!({"hooks":[{"type":"command","command":cmd}]});
+        let custom = "fw-hook-shim --module guard_paths --config \"/x/custom.json\"".to_owned();
+        for list in [
+            // Another installation's legacy hooks.json: never redirected.
+            vec![group(legacy_command("guard_paths", &foreign))],
+            // This installation's legacy entry beside a custom one: still a conflict.
+            vec![
+                group(legacy_command("guard_paths", &skill)),
+                group(custom.clone()),
+            ],
+            vec![
+                group(custom.clone()),
+                group(legacy_command("guard_paths", &skill)),
+            ],
+        ] {
+            let original = json!({"hooks":{"PreToolUse":list}});
+            let file = settings(&root, &original);
+            for dry in [true, false] {
+                let out = install(&root, &skill, "claude", "guard_paths", dry);
+                assert!(
+                    !out.status.success()
+                        && String::from_utf8_lossy(&out.stderr).contains("conflicting"),
+                    "{original} {out:?}"
+                );
+            }
+            assert_eq!(fs::read(&file).unwrap(), original.to_string().as_bytes());
+            assert!(!skill.join(GUARD_CONFIG).exists());
+        }
         fs::remove_dir_all(root).unwrap();
     }
 }

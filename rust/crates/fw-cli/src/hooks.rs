@@ -84,14 +84,6 @@ fn parse(args: &[String]) -> BoxResult<Request> {
     })
 }
 
-fn client_file(client: Client) -> (&'static str, &'static str, Option<&'static str>) {
-    match client {
-        Client::Claude => (".claude", "settings.json", Some("CLAUDE_CONFIG_DIR")),
-        Client::Codex => (".codex", "hooks.json", Some("CODEX_HOME")),
-        Client::Antigravity => (".gemini/config", "hooks.json", None),
-    }
-}
-
 fn quoted_command(module: &str, flag: &str, target: &Path) -> BoxResult<String> {
     let target = std::path::absolute(target)?;
     let target = target.to_str().ok_or("non-UTF8 path")?;
@@ -107,47 +99,78 @@ fn quoted_command(module: &str, flag: &str, target: &Path) -> BoxResult<String> 
     ))
 }
 
-/// True when a hook group is an earlier installer's `--config .../hooks.json` guard entry.
-fn is_legacy_group(group: &Value, module: &str) -> bool {
-    let prefix = format!(
-        "{SHIM_BINARY} --module {module} {} \"",
-        ShimArg::Config.flag()
-    );
-    let entries = group["hooks"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-    entries.len() == 1
-        && entries[0]["command"].as_str().is_some_and(|cmd| {
-            cmd.strip_prefix(&prefix)
-                .and_then(|rest| rest.strip_suffix('"'))
-                .is_some_and(|target| registry::is_legacy_config(Path::new(target)))
-        })
+/// Commands this install manages for one module.
+struct Managed {
+    /// The command to register.
+    canonical: String,
+    /// This installation's legacy `--config <skill>/hooks.json` command (guards only).
+    legacy: Option<String>,
 }
 
-/// Result of registering one event: `true` when a legacy group was migrated.
-fn register_event(list: &mut Vec<Value>, group: &Value, module: &str) -> BoxResult<bool> {
+fn entry_commands(list: &[Value]) -> impl Iterator<Item = &str> {
+    list.iter()
+        .flat_map(|g| g["hooks"].as_array().into_iter().flatten())
+        .filter_map(|e| e["command"].as_str())
+}
+
+/// Register one event and return how many legacy entries were migrated.
+///
+/// Conflict detection runs first and on its own: any entry for this module that is
+/// neither the canonical command nor this installation's exact legacy command refuses
+/// the install. Legacy entries are rewritten in place, so matchers, timeouts and other
+/// hooks in their group are kept.
+fn register_event(
+    list: &mut Vec<Value>,
+    entry: &Value,
+    managed: &Managed,
+    module: &str,
+) -> BoxResult<usize> {
     let marker = format!("--module {module} ");
-    let mut migrated = false;
-    let mut kept = Vec::with_capacity(list.len());
-    for existing in list.drain(..) {
-        if is_legacy_group(&existing, module) {
-            migrated = true;
-            if !kept.contains(group) {
-                kept.push(group.clone());
+    let is_legacy = |cmd: Option<&str>| cmd.is_some() && cmd == managed.legacy.as_deref();
+    if entry_commands(list)
+        .any(|c| c.contains(&marker) && c != managed.canonical && !is_legacy(Some(c)))
+    {
+        return Err("conflicting module registration".into());
+    }
+    let mut present = entry_commands(list).any(|c| c == managed.canonical);
+    let (mut migrated, mut emptied) = (0, Vec::new());
+    for (index, group) in list.iter_mut().enumerate() {
+        let Some(entries) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let before = entries.len();
+        entries.retain_mut(|e| {
+            if !is_legacy(e["command"].as_str()) {
+                return true;
             }
-        } else {
-            kept.push(existing);
+            migrated += 1;
+            // A second managed copy would run the module twice: drop it.
+            if present {
+                return false;
+            }
+            e["command"] = json!(managed.canonical);
+            present = true;
+            true
+        });
+        if before > 0 && entries.is_empty() {
+            emptied.push(index);
         }
     }
-    *list = kept;
-    if !list.contains(group) {
-        if list.iter().any(|v| v.to_string().contains(&marker)) {
-            return Err("conflicting module registration".into());
-        }
-        list.push(group.clone());
+    for index in emptied.into_iter().rev() {
+        list.remove(index);
+    }
+    if !present {
+        list.push(json!({"hooks":[entry]}));
     }
     Ok(migrated)
 }
 
-fn apply(doc: &mut Value, req: &Request, entry: &Value) -> BoxResult<(Vec<&'static str>, usize)> {
+fn apply(
+    doc: &mut Value,
+    req: &Request,
+    entry: &Value,
+    managed: &Managed,
+) -> BoxResult<(Vec<&'static str>, usize)> {
     let events = req.mode.supported_events(req.client);
     if events == [STATUS_LINE] {
         if doc.get(STATUS_LINE).is_some() && doc[STATUS_LINE] != *entry {
@@ -167,7 +190,6 @@ fn apply(doc: &mut Value, req: &Request, entry: &Value) -> BoxResult<(Vec<&'stat
     if req.client == Client::Antigravity {
         entry["name"] = json!(format!("fw-{}", req.mode.name));
     }
-    let group = json!({"hooks":[entry]});
     let mut migrated = 0;
     for event in &events {
         let list = hooks
@@ -175,13 +197,30 @@ fn apply(doc: &mut Value, req: &Request, entry: &Value) -> BoxResult<(Vec<&'stat
             .or_insert(json!([]))
             .as_array_mut()
             .ok_or("invalid event")?;
-        migrated += usize::from(register_event(list, &group, req.mode.name)?);
+        migrated += register_event(list, &entry, managed, req.mode.name)?;
     }
     Ok((events, migrated))
 }
 
+/// Legacy `hooks.json` contents to copy to `hooks-config.json` when that file is absent.
+fn legacy_config_copy(skill: &Path) -> BoxResult<Option<(PathBuf, Vec<u8>)>> {
+    let safe = |p: PathBuf| -> BoxResult<(PathBuf, bool)> {
+        let p = std::path::absolute(p)?;
+        path_safety::prepare_safe_path(&p, false).map_err(|e| e.as_code().into())
+    };
+    let (target, target_exists) = safe(registry::canonical_config_path(skill))?;
+    let (legacy, legacy_exists) = safe(registry::legacy_config_path(skill))?;
+    if target_exists || !legacy_exists {
+        return Ok(None);
+    }
+    let bytes = path_safety::read_bytes_safe(&legacy, None, MAX_CLIENT_FILE_BYTES)
+        .map_err(|e| e.as_code())?;
+    json_strict::parse_object_strict(&bytes).map_err(|_| "invalid legacy hooks.json")?;
+    Ok(Some((target, bytes)))
+}
+
 fn host_root(req: &Request) -> BoxResult<PathBuf> {
-    let (dir, _, key) = client_file(req.client);
+    let (dir, _, key) = req.client.host_file();
     let root = match &req.home {
         Some(h) => h.join(dir),
         None => key
@@ -200,7 +239,7 @@ fn install(args: &[String]) -> BoxResult<String> {
     let req = parse(args)?;
     let root = host_root(&req)?;
     let (path, exists) =
-        path_safety::prepare_safe_path(&root.join(client_file(req.client).1), false)
+        path_safety::prepare_safe_path(&root.join(req.client.host_file().1), false)
             .map_err(|e| e.as_code())?;
     let original = if exists {
         path_safety::read_bytes_safe(&path, None, MAX_CLIENT_FILE_BYTES).map_err(|e| e.as_code())?
@@ -211,18 +250,40 @@ fn install(args: &[String]) -> BoxResult<String> {
         json_strict::parse_object_strict(&original).map_err(|_| "invalid client JSON")?,
     );
     let target = req.mode.shim_target(&req.skill);
-    let command = quoted_command(req.mode.name, req.mode.shim_arg.flag(), &target)?;
+    let flag = req.mode.shim_arg.flag();
+    let command = quoted_command(req.mode.name, flag, &target)?;
+    let managed = Managed {
+        legacy: (req.mode.shim_arg == ShimArg::Config)
+            .then(|| {
+                quoted_command(
+                    req.mode.name,
+                    flag,
+                    &registry::legacy_config_path(&req.skill),
+                )
+            })
+            .transpose()?,
+        canonical: command.clone(),
+    };
     let entry = json!({"type":"command","command":command});
-    let (events, migrated) = apply(&mut doc, &req, &entry)?;
+    let (events, migrated) = apply(&mut doc, &req, &entry, &managed)?;
     let mut plan = format!("{} {} {command}", path.display(), events.join(","));
+    let mut copy = None;
     if migrated > 0 {
         plan.push_str(&format!(" migrated {migrated} legacy registration(s)"));
+        copy = legacy_config_copy(&req.skill)?;
+    }
+    if let Some((config, _)) = &copy {
+        plan.push_str(&format!(" copied legacy config to {}", config.display()));
     }
     if req.dry {
         return Ok(format!("Preview {plan}"));
     }
     if json_strict::parse_strict(&original).ok().as_ref() == Some(&doc) {
         return Ok(format!("Already installed {plan}"));
+    }
+    // Config first: a failed client commit then leaves only an unused copy.
+    if let Some((config, bytes)) = copy {
+        write_private(&config, &bytes)?;
     }
     commit(&root, &path, exists, &original, &doc, &plan)
 }

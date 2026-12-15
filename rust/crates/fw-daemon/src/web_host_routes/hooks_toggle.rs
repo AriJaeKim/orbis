@@ -105,7 +105,7 @@ pub struct HooksStatusReport {
     pub last_invocation: Option<String>,
     pub total_count: usize,
     pub modules: Vec<HookModuleStatus>,
-    /// Every shim mode; empty when hook status is unavailable.
+    /// Every shim mode, reported even when no guard configuration exists.
     #[serde(default)]
     pub registry: Vec<HookModeStatus>,
 }
@@ -159,10 +159,11 @@ pub fn registered_modules(doc: &Value) -> BTreeMap<String, BTreeSet<String>> {
     found
 }
 
-/// Scan client hook files; unreadable or missing files contribute nothing.
+/// Scan client hook files; unreadable or missing files contribute nothing, and
+/// `None` means no file was scanned (registration unknown).
 #[must_use]
-pub fn read_host_registrations(files: &[PathBuf]) -> BTreeMap<String, BTreeSet<String>> {
-    let mut merged: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+pub fn read_host_registrations(files: &[PathBuf]) -> Option<BTreeMap<String, BTreeSet<String>>> {
+    let mut merged: Option<BTreeMap<String, BTreeSet<String>>> = None;
     for path in files {
         let Ok(true) = regular_exists_no_follow(path) else {
             continue;
@@ -177,11 +178,35 @@ pub fn read_host_registrations(files: &[PathBuf]) -> BTreeMap<String, BTreeSet<S
         let Ok(doc) = parse_strict(&bytes, limits) else {
             continue;
         };
+        let merged = merged.get_or_insert_with(BTreeMap::new);
         for (name, events) in registered_modules(&doc) {
             merged.entry(name).or_default().extend(events);
         }
     }
     merged
+}
+
+/// The client hook files `fleet-watch hooks install` writes, resolved like the installer.
+#[must_use]
+pub fn host_registration_files(
+    home: Option<&Path>,
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<PathBuf> {
+    Client::ALL
+        .into_iter()
+        .filter_map(|client| client.host_file_path(home, &var))
+        .collect()
+}
+
+/// Registration evidence from this host's client hook files.
+#[must_use]
+pub fn probe_host_signals() -> HookSignals {
+    let home = std::env::home_dir();
+    let files = host_registration_files(home.as_deref(), |key| std::env::var_os(key));
+    HookSignals {
+        registered: read_host_registrations(&files),
+        ..HookSignals::default()
+    }
 }
 
 pub(super) fn hooks_toggles_lock() -> &'static Mutex<()> {
@@ -259,15 +284,16 @@ fn existing_fw_dir(fw: &Path) -> io::Result<bool> {
     }
 }
 
-// Prefer the dedicated guard file for display. A client can explicitly
-// point the shim at a different file, so this is only a configuration view.
+// Prefer the canonical file `fleet-watch hooks install` points guards at, then the
+// dedicated guard file. A client can explicitly point the shim at a different file,
+// so this is only a configuration view.
 pub(super) fn guard_baseline(fw: &Path) -> io::Result<Option<Value>> {
     if !existing_fw_dir(fw)? {
         return Ok(None);
     }
     for name in [
-        hook_registry::GUARD_CONFIG_FILE,
         hook_registry::CANONICAL_CONFIG_FILE,
+        hook_registry::GUARD_CONFIG_FILE,
     ] {
         if let Some(doc) = read_config_doc(fw, name)? {
             return Ok(Some(doc));
@@ -288,6 +314,8 @@ fn canonical_config(fw: Option<&Path>) -> io::Result<Option<Option<Value>>> {
 }
 
 struct StatusInputs<'a> {
+    /// False when the guard configuration could not be read: guard state is unknown.
+    config_known: bool,
     baseline: Option<&'a Value>,
     overlay: Option<&'a HooksTogglesFile>,
     canonical: Option<Option<&'a Value>>,
@@ -304,6 +332,7 @@ fn guard_switch(inputs: &StatusInputs, key: &str) -> Option<bool> {
 fn mode_status(mode: &HookMode, inputs: &StatusInputs) -> HookModeStatus {
     let key = mode.name;
     let (configured, enabled) = match mode.config {
+        ConfigSource::GuardOverlay if !inputs.config_known => (None, None),
         ConfigSource::GuardOverlay => {
             let global = inputs.baseline.map(|doc| doc["enabled"] == true);
             let switch = guard_switch(inputs, key);
@@ -353,46 +382,76 @@ fn mode_status(mode: &HookMode, inputs: &StatusInputs) -> HookModeStatus {
     }
 }
 
-/// Report guard preferences separately from global enablement and host activity.
+/// Report guard preferences separately from global enablement and host activity,
+/// probing this host's client hook files for registrations.
 #[must_use]
 pub fn read_hooks_status(daemon_dir: Option<&Path>, fw_dir: Option<&Path>) -> HooksStatusReport {
-    read_hooks_status_with(daemon_dir, fw_dir, &HookSignals::default())
+    read_hooks_status_with(daemon_dir, fw_dir, &probe_host_signals())
 }
 
-/// [`read_hooks_status`] plus host registration and observation evidence.
+/// Fill the full registry and host summary into a guard report.
+fn with_registry(report: HooksStatusReport, inputs: &StatusInputs) -> HooksStatusReport {
+    let registry: Vec<_> = hook_registry::HOOK_MODES
+        .iter()
+        .map(|m| mode_status(m, inputs))
+        .collect();
+    let registered = registry.iter().any(|m| m.registered == Some(true));
+    HooksStatusReport {
+        host_registered: inputs.signals.registered.as_ref().map(|_| registered),
+        last_invocation: inputs.signals.observed.values().max().cloned(),
+        registry,
+        ..report
+    }
+}
+
+type ConfigState = (
+    Option<Value>,
+    Option<Option<Value>>,
+    Option<HooksTogglesFile>,
+);
+
+fn read_config_state(daemon_dir: Option<&Path>, fw_dir: Option<&Path>) -> io::Result<ConfigState> {
+    let baseline = fw_dir.map(guard_baseline).transpose()?.flatten();
+    let canonical = canonical_config(fw_dir)?;
+    let overlay = daemon_dir
+        .map(|dir| {
+            validate_dir_path(dir)?;
+            read_hooks_toggles_file(&dir.join(HOOKS_TOGGLES_FILE_NAME))
+        })
+        .transpose()?
+        .flatten();
+    Ok((baseline, canonical, overlay))
+}
+
+/// [`read_hooks_status`] with explicit host registration and observation evidence.
 #[must_use]
 pub fn read_hooks_status_with(
     daemon_dir: Option<&Path>,
     fw_dir: Option<&Path>,
     signals: &HookSignals,
 ) -> HooksStatusReport {
-    let Ok(baseline) = fw_dir.map(guard_baseline).transpose() else {
-        return HooksStatusReport::unavailable();
+    let Ok((baseline, canonical, overlay)) = read_config_state(daemon_dir, fw_dir) else {
+        // Unreadable configuration: guards unavailable, independent hooks still listed.
+        let unknown = StatusInputs {
+            config_known: false,
+            baseline: None,
+            overlay: None,
+            canonical: None,
+            signals,
+        };
+        return with_registry(HooksStatusReport::unavailable(), &unknown);
     };
-    let baseline = baseline.flatten();
-    let Ok(canonical) = canonical_config(fw_dir) else {
-        return HooksStatusReport::unavailable();
-    };
-    let Ok(overlay) = daemon_dir
-        .map(|dir| {
-            validate_dir_path(dir)?;
-            read_hooks_toggles_file(&dir.join(HOOKS_TOGGLES_FILE_NAME))
-        })
-        .transpose()
-    else {
-        return HooksStatusReport::unavailable();
-    };
-    let overlay = overlay.flatten();
-    // `guard_baseline` already falls back to the canonical file.
-    if baseline.is_none() && overlay.is_none() {
-        return HooksStatusReport::unavailable();
-    }
     let inputs = StatusInputs {
+        config_known: true,
         baseline: baseline.as_ref(),
         overlay: overlay.as_ref(),
         canonical: canonical.as_ref().map(Option::as_ref),
         signals,
     };
+    // `guard_baseline` already falls back to the dedicated guard file.
+    if baseline.is_none() && overlay.is_none() {
+        return with_registry(HooksStatusReport::unavailable(), &inputs);
+    }
     let modules: Vec<_> = hook_registry::HOOK_MODES
         .iter()
         .filter(|m| m.kind == HookKind::GuardOverlay)
@@ -403,25 +462,15 @@ pub fn read_hooks_status_with(
             enabled: guard_switch(&inputs, m.name).unwrap_or(false),
         })
         .collect();
-    let registry: Vec<_> = hook_registry::HOOK_MODES
-        .iter()
-        .map(|m| mode_status(m, &inputs))
-        .collect();
-    let registered_count = registry
-        .iter()
-        .filter(|m| m.registered == Some(true))
-        .count();
-    HooksStatusReport {
+    let report = HooksStatusReport {
         available: true,
         enabled: baseline.as_ref().map(|doc| doc["enabled"] == true),
         selected_count: Some(modules.iter().filter(|m| m.enabled).count()),
-        host_registered: signals.registered.as_ref().map(|_| registered_count > 0),
-        last_invocation: signals.observed.values().max().cloned(),
         total_count: modules.len(),
         modules,
-        registry,
         ..HooksStatusReport::default()
-    }
+    };
+    with_registry(report, &inputs)
 }
 
 /// Handle `POST /api/hooks/toggle`.
@@ -570,7 +619,7 @@ mod tests {
     fn hooks_toggle_registry_reports_every_mode_with_unknown_signals() {
         let fw = scratch("modes");
         write_config(&fw);
-        let report = read_hooks_status(None, Some(&fw));
+        let report = read_hooks_status_with(None, Some(&fw), &HookSignals::default());
         assert!(report.available);
         assert_eq!(report.registry.len(), HOOK_MODE_COUNT);
         assert_eq!(report.total_count, ALLOWED_HOOK_NAMES.len());
@@ -675,7 +724,69 @@ mod tests {
         let file = fw.join("settings.json");
         fs::write(&file, doc.to_string()).unwrap();
         let merged = read_host_registrations(&[file, fw.join("missing.json")]);
-        assert_eq!(merged, found);
+        assert_eq!(merged, Some(found));
+        assert_eq!(read_host_registrations(&[fw.join("missing.json")]), None);
+        let _ = fs::remove_dir_all(fw);
+    }
+
+    #[test]
+    fn hooks_toggle_status_prefers_the_installer_config_over_the_guard_file() {
+        let fw = scratch("priority");
+        let guard_file = json!({"enabled":false,"modules":{"guard_commands":{"enabled":true}}});
+        fs::write(
+            fw.join(hook_registry::GUARD_CONFIG_FILE),
+            guard_file.to_string(),
+        )
+        .unwrap();
+        write_config(&fw);
+        let report = read_hooks_status_with(None, Some(&fw), &HookSignals::default());
+        assert_eq!(report.enabled, Some(true));
+        assert_eq!(entry(&report, "guard_paths").enabled, Some(true));
+        assert_eq!(entry(&report, "guard_commands").configured, Some(false));
+        fs::remove_file(fw.join(hook_registry::CANONICAL_CONFIG_FILE)).unwrap();
+        let fallback = read_hooks_status_with(None, Some(&fw), &HookSignals::default());
+        assert_eq!(fallback.enabled, Some(false));
+        assert_eq!(entry(&fallback, "guard_commands").configured, Some(true));
+        let _ = fs::remove_dir_all(fw);
+    }
+
+    #[test]
+    fn hooks_toggle_registry_survives_missing_or_unreadable_guard_config() {
+        let fw = scratch("no-guard");
+        let home = fw.join("home");
+        let files = host_registration_files(Some(&home), |_| None);
+        assert_eq!(files.len(), 3);
+        assert_eq!(
+            read_hooks_status_with(None, Some(&fw), &HookSignals::default()).host_registered,
+            None
+        );
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        let cmd = "fw-hook-shim --module usage_hook --skill-dir \"/s\"";
+        let doc = json!({"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":cmd}]}]}});
+        fs::write(&files[0], doc.to_string()).unwrap();
+        let signals = HookSignals {
+            registered: read_host_registrations(&files),
+            ..HookSignals::default()
+        };
+        for corrupt in [false, true] {
+            if corrupt {
+                fs::write(fw.join(hook_registry::CANONICAL_CONFIG_FILE), b"{").unwrap();
+            }
+            let report = read_hooks_status_with(None, Some(&fw), &signals);
+            assert!(!report.available && report.modules.is_empty());
+            assert_eq!(report.registry.len(), HOOK_MODE_COUNT);
+            assert_eq!(report.host_registered, Some(true));
+            assert_eq!(entry(&report, "usage_hook").registered, Some(true));
+            assert_eq!(entry(&report, "rag_inject").registered, Some(false));
+            let guard = entry(&report, "guard_paths");
+            let known = (!corrupt).then_some(false);
+            assert_eq!((guard.configured, guard.enabled), (known, None));
+        }
+        // Production callers probe the host instead of reporting `null`.
+        assert_eq!(
+            read_hooks_status(None, Some(&fw)).registry.len(),
+            HOOK_MODE_COUNT
+        );
         let _ = fs::remove_dir_all(fw);
     }
 }

@@ -90,6 +90,34 @@ impl Client {
         }
     }
 
+    /// Client hook file as `(home sub-directory, file name, directory override variable)`.
+    ///
+    /// The override variable, when set, replaces `<home>/<sub-directory>`.
+    #[must_use]
+    pub const fn host_file(self) -> (&'static str, &'static str, Option<&'static str>) {
+        match self {
+            Client::Claude => (".claude", "settings.json", Some("CLAUDE_CONFIG_DIR")),
+            Client::Codex => (".codex", "hooks.json", Some("CODEX_HOME")),
+            Client::Antigravity => (".gemini/config", "hooks.json", None),
+        }
+    }
+
+    /// Resolve this client's hook file; `None` without an absolute directory.
+    #[must_use]
+    pub fn host_file_path(
+        self,
+        home: Option<&Path>,
+        var: impl Fn(&str) -> Option<std::ffi::OsString>,
+    ) -> Option<PathBuf> {
+        let (dir, file, key) = self.host_file();
+        key.and_then(var)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home.map(|h| h.join(dir)))
+            .filter(|root| root.is_absolute())
+            .map(|root| root.join(file))
+    }
+
     /// Hook events this host dispatches to command hooks.
     #[must_use]
     pub const fn events(self) -> &'static [&'static str] {
@@ -391,6 +419,32 @@ mod tests {
                 .supported_events(Client::Antigravity),
             [USER_PROMPT_SUBMIT]
         );
+    }
+
+    #[test]
+    fn host_file_path_prefers_the_override_then_home() {
+        let home = std::path::absolute("home").unwrap();
+        let custom = std::path::absolute("custom").unwrap();
+        let none = |_: &str| None;
+        let set = |key: &str| (key == "CODEX_HOME").then(|| custom.clone().into_os_string());
+        let resolve = |c: Client, var: &dyn Fn(&str) -> Option<std::ffi::OsString>| {
+            c.host_file_path(Some(&home), var)
+        };
+        assert_eq!(
+            resolve(Client::Claude, &none),
+            Some(home.join(".claude/settings.json"))
+        );
+        assert_eq!(
+            resolve(Client::Codex, &set),
+            Some(custom.join("hooks.json"))
+        );
+        assert_eq!(
+            resolve(Client::Antigravity, &set),
+            Some(home.join(".gemini/config/hooks.json"))
+        );
+        assert_eq!(Client::Codex.host_file_path(None, none), None);
+        let relative = |_: &str| Some("rel".into());
+        assert_eq!(Client::Codex.host_file_path(None, relative), None);
     }
 
     #[test]
