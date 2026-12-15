@@ -38,6 +38,15 @@
   const RUN_NOW_NAME_PREFIX = "[run-now] ";
   const CUSTOM_CATEGORY = "custom";
   const CALIBRATION_LOOP_ID = "model-capability-calibration";
+  // Record status values (schedules + hook timers) and the switch state for unknown server data.
+  const STATUS_ACTIVE = "active";
+  const STATUS_PAUSED = "paused";
+  const STATUS_RUNNING = "running";
+  const STATUS_INACTIVE = "inactive";
+  const STATUS_UNKNOWN = "unknown";
+  const NO_HTTP_STATUS = 0; // network failure or a client-side refusal before any request
+  const statusFor = on => (on ? STATUS_ACTIVE : STATUS_PAUSED);
+  const boolOrNull = v => (typeof v === "boolean" ? v : null); // null = unknown, never false
 
   // Capabilities: who can change a hook mode and how.
   const CAP_DAEMON_TOGGLE = "daemon_toggle"; // switch writes the daemon guard overlay
@@ -64,7 +73,7 @@
   ]);
 
   const utf8Bytes = text => new TextEncoder().encode(String(text)).length;
-  const fail = (error, status) => ({ ok: false, status: status || 0, error, data: null });
+  const fail = (error, status) => ({ ok: false, status: status || NO_HTTP_STATUS, error, data: null });
   const isObj = v => v !== null && typeof v === "object" && !Array.isArray(v);
 
   function errText(data, status) {
@@ -161,20 +170,21 @@
     const available = isObj(liveHooks) && liveHooks.available === true && Array.isArray(liveHooks.modules);
     const live = new Map(available ? liveHooks.modules.filter(m => isObj(m) && m.key).map(m => [m.key, m]) : []);
     const rows = HOOK_MODES.map(mode => {
+      const reported = live.has(mode.key); // a mode absent from the report is never editable
       const m = live.get(mode.key) || {};
       const capability = typeof m.capability === "string" ? m.capability : mode.capability;
       const editable = typeof m.editable === "boolean" ? m.editable : capability === CAP_DAEMON_TOGGLE;
+      const note = !available ? "Daemon hook status unavailable."
+        : !reported && capability === CAP_DAEMON_TOGGLE ? "Not reported by the daemon." : CAPABILITY_NOTES[capability] || "";
       return {
         key: mode.key, label: m.label || mode.label, desc: m.desc || "", event: m.event || mode.event,
-        capability, editable: editable && available,
-        enabled: typeof m.enabled === "boolean" ? m.enabled : null, // null = unknown, never false
-        note: available ? CAPABILITY_NOTES[capability] || "" : "Daemon hook status unavailable.",
+        capability, editable: editable && available && reported, enabled: boolOrNull(m.enabled), note,
       };
     });
     for (const [key, m] of live) {
       if (!HOOK_MODES.some(x => x.key === key)) {
         rows.push({ key, label: m.label || key, desc: m.desc || "", event: m.event || "", capability: m.capability || "unknown",
-          editable: m.editable === true, enabled: typeof m.enabled === "boolean" ? m.enabled : null, note: "" });
+          editable: m.editable === true, enabled: boolOrNull(m.enabled), note: "" });
       }
     }
     return rows;
@@ -196,8 +206,10 @@
       row.enabled = Boolean(enabled); // optimistic
       const res = await call("POST", HOOK_TOGGLE_PATH, { hook: key, enabled: Boolean(enabled) });
       if (!res.ok) { row.enabled = prev; return res; }
-      if (res.data && isObj(res.data.hooks)) loadHookModes(res.data.hooks);
-      else row.enabled = res.data && typeof res.data.enabled === "boolean" ? res.data.enabled : row.enabled;
+      // Success must carry authoritative state: a full hooks report or the saved boolean.
+      if (isObj(res.data) && isObj(res.data.hooks)) loadHookModes(res.data.hooks);
+      else if (isObj(res.data) && typeof res.data.enabled === "boolean") row.enabled = res.data.enabled;
+      else { row.enabled = prev; return fail("missing_hook_state", res.status); }
       return res;
     }
 
@@ -208,10 +220,11 @@
         if (f[k] !== undefined) body[k] = f[k];
       }
       if (f.cadence !== undefined) body.cadence = parseCadence(f.cadence, MIN_HOOK_INTERVAL_SECS).cadence;
-      if (f.active !== undefined) body.status = f.active ? "active" : "paused";
+      if (f.active !== undefined) body.status = statusFor(f.active);
       return body;
     }
     const keepHook = rec => { if (isObj(rec) && rec.id) state.customHooks.set(rec.id, rec); return rec; };
+    const hookRecord = res => (isObj(res.data) && isObj(res.data.hook_timer) && res.data.hook_timer.id ? res.data.hook_timer : null);
 
     async function listCustomHooks() {
       const res = await call("GET", HOOK_TIMERS_PATH);
@@ -224,17 +237,20 @@
       const errors = validateHookFields(fields, false);
       if (errors.length) return Object.assign(fail("invalid_input"), { errors });
       const res = await call("POST", HOOK_TIMERS_PATH, hookBody(fields));
-      return res.ok ? Object.assign(res, { item: keepHook(res.data && res.data.hook_timer) }) : res;
+      if (!res.ok) return res;
+      const rec = hookRecord(res);
+      return rec ? Object.assign(res, { item: keepHook(rec) }) : fail("missing_hook_timer_record", res.status);
     }
     async function updateCustomHook(id, patch) {
       if (!state.customHooks.has(id)) return fail("unknown_custom_hook");
       const errors = validateHookFields(patch, true);
       if (errors.length) return Object.assign(fail("invalid_input"), { errors });
       const prev = state.customHooks.get(id);
-      if (patch.active !== undefined) state.customHooks.set(id, Object.assign({}, prev, { status: patch.active ? "active" : "paused" }));
+      if (patch.active !== undefined) state.customHooks.set(id, Object.assign({}, prev, { status: statusFor(patch.active) }));
       const res = await call("PATCH", HOOK_TIMERS_PATH + "/" + encodeURIComponent(id), hookBody(patch));
-      if (!res.ok) { state.customHooks.set(id, prev); return res; }
-      return Object.assign(res, { item: keepHook(res.data && res.data.hook_timer) || prev });
+      const rec = res.ok ? hookRecord(res) : null;
+      if (!rec) { state.customHooks.set(id, prev); return res.ok ? fail("missing_hook_timer_record", res.status) : res; }
+      return Object.assign(res, { item: keepHook(rec) });
     }
     async function deleteCustomHook(id) {
       const prev = state.customHooks.get(id);
@@ -260,12 +276,11 @@
       for (const entry of loopsFrom(res.data)) if (isObj(entry) && entry.id) state.loops.set(entry.id, entry);
       return Object.assign(res, { items: Array.from(state.loops.values()) });
     }
+    // Missing/null enrollment fields stay explicitly unknown instead of reading as OFF/paused.
     function switchState(entry) {
-      return {
-        checked: entry.opted_in === true,
-        active: entry.effective_active === true,
-        reason: entry.effective_active === true ? null : entry.inactive_reason || "unknown",
-      };
+      const active = boolOrNull(entry.effective_active);
+      const status = active === null ? STATUS_UNKNOWN : active ? STATUS_RUNNING : STATUS_INACTIVE;
+      return { checked: boolOrNull(entry.opted_in), active, status, reason: active === true ? null : entry.inactive_reason || STATUS_UNKNOWN };
     }
     async function writeLoop(id, body, optimistic) {
       const prev = state.loops.get(id);
@@ -287,15 +302,16 @@
       for (const k of ["name", "prompt", "cadence", "provider"]) if (edits[k] !== undefined && edits[k] !== prev[k]) body[k] = edits[k];
       const errors = validateLoopFields(body);
       if (errors.length) return Object.assign(fail("invalid_input"), { errors });
-      if (!Object.keys(body).length) return { ok: true, status: 0, error: null, data: null, item: prev, unchanged: true };
+      if (!Object.keys(body).length) return { ok: true, status: NO_HTTP_STATUS, error: null, data: null, item: prev, unchanged: true };
       return writeLoop(id, body, null);
     }
 
     // Custom loops are native schedules; rebuilt from server records on every load.
     const isRunNowRecord = rec => String(rec.name || "").startsWith(RUN_NOW_NAME_PREFIX);
     function toCustomLoop(rec) {
-      return { id: rec.id, name: rec.name, prompt: rec.prompt, cadence: cadenceToText(rec.cadence),
-        provider: rec.provider || DEFAULT_PROVIDER, active: rec.status === "active", status: rec.status, isCustom: true };
+      const known = rec.status === STATUS_ACTIVE || rec.status === STATUS_PAUSED;
+      return { id: rec.id, name: rec.name, prompt: rec.prompt, cadence: cadenceToText(rec.cadence), provider: rec.provider || DEFAULT_PROVIDER,
+        active: known ? rec.status === STATUS_ACTIVE : null, status: known ? rec.status : STATUS_UNKNOWN, isCustom: true };
     }
     async function loadSchedules() {
       const res = await call("GET", SCHEDULES_PATH);
@@ -313,7 +329,7 @@
       if (errors.length) return Object.assign(fail("invalid_input"), { errors });
       const res = await call("POST", SCHEDULES_PATH, {
         name: f.name.trim(), prompt: f.prompt, cadence: parseCadence(f.cadence).cadence, provider: f.provider,
-        category: CUSTOM_CATEGORY, status: f.active === false ? "paused" : "active",
+        category: CUSTOM_CATEGORY, status: statusFor(f.active !== false),
       });
       const rec = res.ok && res.data && res.data.schedule;
       if (!isObj(rec) || !rec.id) return res.ok ? fail("missing_schedule_record", res.status) : res;
@@ -325,10 +341,10 @@
       const prev = state.customLoops.get(id);
       if (!prev) return fail("unknown_custom_loop");
       state.customLoops.set(id, Object.assign({}, prev, { active: Boolean(on) }));
-      const res = await call("PATCH", SCHEDULES_PATH + "/" + encodeURIComponent(id), { status: on ? "active" : "paused" });
+      const res = await call("PATCH", SCHEDULES_PATH + "/" + encodeURIComponent(id), { status: statusFor(on) });
       const rec = res.ok && res.data && res.data.schedule;
-      if (!res.ok) { state.customLoops.set(id, prev); return res; }
-      if (isObj(rec)) state.customLoops.set(id, toCustomLoop(rec));
+      if (!isObj(rec) || !rec.id) { state.customLoops.set(id, prev); return res.ok ? fail("missing_schedule_record", res.status) : res; }
+      state.customLoops.set(id, toCustomLoop(rec));
       return Object.assign(res, { item: state.customLoops.get(id) });
     }
     async function deleteCustomLoop(id) {
@@ -354,13 +370,14 @@
       const errors = validateLoopFields({ prompt: entry.prompt, cadence: entry.cadence });
       if (errors.length) return Object.assign(fail("invalid_input"), { errors });
       const name = RUN_NOW_NAME_PREFIX + id;
-      let rec = state.schedules.find(s => s.name === name && s.status === "paused" &&
-        s.max_iterations === ONE_SHOT_RUNS && s.prompt === entry.prompt);
+      const provider = entry.provider || DEFAULT_PROVIDER, category = oneShotCategory(entry);
+      // Reuse only a record that still matches the catalog's prompt, provider and category.
+      let rec = state.schedules.find(s => s.name === name && s.status === STATUS_PAUSED && s.max_iterations === ONE_SHOT_RUNS &&
+        s.prompt === entry.prompt && (s.provider || DEFAULT_PROVIDER) === provider && s.category === category);
       if (!rec) {
         const created = await call("POST", SCHEDULES_PATH, {
           name, prompt: entry.prompt, cadence: parseCadence(entry.cadence).cadence,
-          provider: entry.provider || DEFAULT_PROVIDER, category: oneShotCategory(entry),
-          status: "paused", max_iterations: ONE_SHOT_RUNS,
+          provider, category, status: STATUS_PAUSED, max_iterations: ONE_SHOT_RUNS,
         });
         rec = created.ok && created.data && created.data.schedule;
         if (!isObj(rec) || !rec.id) return created.ok ? fail("missing_schedule_record", created.status) : created;
@@ -419,7 +436,8 @@
       const sw = controller.switchState(entry);
       return el(doc, "div", { className: "fw-loop-row", attrs: { "data-loop-id": entry.id } }, [
         el(doc, "span", { className: "fw-loop-name", textContent: entry.name || entry.id }),
-        el(doc, "span", { className: "fw-loop-sub", textContent: entry.cadence + " · " + (sw.active ? "Running" : "Inactive: " + sw.reason) }),
+        el(doc, "span", { className: "fw-loop-sub", textContent: entry.cadence + " · " +
+          (sw.status === STATUS_UNKNOWN ? "Status unknown" : sw.active ? "Running" : "Inactive: " + sw.reason) }),
         switchButton(doc, sw.checked, false, entry.name || entry.id, () => h.onEnroll && h.onEnroll(entry.id, !sw.checked)),
         runButton(doc, () => h.onRunNow && h.onRunNow(entry.id)),
       ]);
@@ -427,7 +445,8 @@
     for (const loop of controller.state.customLoops.values()) {
       rows.push(el(doc, "div", { className: "fw-loop-row is-custom", attrs: { "data-loop-id": loop.id } }, [
         el(doc, "span", { className: "fw-loop-name", textContent: loop.name }),
-        el(doc, "span", { className: "fw-loop-sub", textContent: loop.cadence + " · " + (loop.active ? "Active" : "Paused") }),
+        el(doc, "span", { className: "fw-loop-sub", textContent: loop.cadence + " · " +
+          (loop.active === null ? "Status unknown" : loop.active ? "Active" : "Paused") }),
         switchButton(doc, loop.active, false, loop.name, () => h.onCustomActive && h.onCustomActive(loop.id, !loop.active)),
         runButton(doc, () => h.onRunNow && h.onRunNow(loop.id)),
       ]));
@@ -439,6 +458,7 @@
     createController, resolveHookModes, parseCadence, cadenceToText, validateLoopFields, validateHookFields,
     renderHookModes, renderLoops, apiJson, utf8Bytes, HOOK_MODES, CAPABILITY_NOTES,
     CAP_DAEMON_TOGGLE, CAP_SELF_OPT_IN, CAP_CLIENT_INSTALL, RUN_NOW_NAME_PREFIX, ONE_SHOT_RUNS,
+    STATUS_ACTIVE, STATUS_PAUSED, STATUS_RUNNING, STATUS_INACTIVE, STATUS_UNKNOWN, NO_HTTP_STATUS,
     MAX_LOOP_NAME_BYTES, MAX_LOOP_PROMPT_BYTES, MAX_CADENCE_BYTES,
     customHookSchema: { key: "hooks", label: "Custom Hook", plural: "Custom Hooks", supportsDaemonApi: true, endpoint: HOOK_TIMERS_PATH },
   };

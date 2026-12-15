@@ -247,10 +247,10 @@ test("switches follow opted_in, never enabled/default_enabled or stale local ove
   const c = mod.createController({ fetch: srv.fetch, storage: staleStorage });
   await c.loadCatalog();
   const ui = c.switchState(c.state.loops.get("ui_design_guide"));
-  assert.deepEqual(ui, { checked: false, active: false, reason: "not_opted_in" });
+  assert.deepEqual(ui, { checked: false, active: false, status: "inactive", reason: "not_opted_in" });
   const res = await c.setLoopEnrollment("ui_design_guide", true);
   assert.equal(res.ok, true);
-  assert.deepEqual(c.switchState(c.state.loops.get("ui_design_guide")), { checked: true, active: true, reason: null });
+  assert.deepEqual(c.switchState(c.state.loops.get("ui_design_guide")), { checked: true, active: true, status: "running", reason: null });
   assert.deepEqual(srv.calls.at(-1).body, { id: "ui_design_guide", enabled: true });
 });
 
@@ -260,7 +260,7 @@ test("opted-in loop on a record-only scheduler shows ON but not running", async 
   await c.loadCatalog();
   await c.setLoopEnrollment("design_cohesiveness_auditor", true);
   assert.deepEqual(c.switchState(c.state.loops.get("design_cohesiveness_auditor")),
-    { checked: true, active: false, reason: "scheduler_record_only" });
+    { checked: true, active: false, status: "inactive", reason: "scheduler_record_only" });
 });
 
 test("failed enrollment write restores the exact server record", async () => {
@@ -424,4 +424,112 @@ test("cadence helpers round-trip intervals and cron", () => {
   assert.equal(mod.cadenceToText({ kind: "cron", expression: "0 4 * * *" }), "0 4 * * *");
   assert.equal(mod.cadenceToText(null), "");
   assert.equal(mod.utf8Bytes("€"), 3);
+});
+
+// ---------- Astra blind-review regressions ----------
+const reply = body => ({ ok: true, status: 200, json: async () => body });
+// Wraps the daemon double so one "METHOD /path" prefix answers 200 with a fixed body.
+const overriding = (srv, method, prefix, body) => async (u, i) =>
+  (i.method === method && u.startsWith(prefix) ? (srv.calls.push({ method, url: u }), reply(body)) : srv.fetch(u, i));
+
+test("P1: 2xx replies without an authoritative record or state are failures that roll back", async () => {
+  for (const body of [{}, null, { ok: true }]) {
+    const srv = createServer();
+    const hooks = mod.createController({ fetch: overriding(srv, "POST", "/api/hooks/toggle", body) });
+    hooks.loadHookModes({ available: true, modules: [{ key: "guard_paths", enabled: false }] });
+    const toggled = await hooks.setHookMode("guard_paths", true);
+    assert.equal(toggled.ok, false);
+    assert.equal(toggled.error, "missing_hook_state");
+    assert.equal(toggled.status, 200);
+    assert.equal(hooks.state.hookRows.find(r => r.key === "guard_paths").enabled, false, "optimistic flip is reverted");
+  }
+  const srv = createServer();
+  const real = mod.createController({ fetch: srv.fetch });
+  const { item: hook } = await real.createCustomHook({ name: "Hook", command: "x", cadence: "1h" });
+  const { item: loop } = await real.createCustomLoop({ name: "Loop", prompt: "p", cadence: "1h" });
+
+  const c = mod.createController({ fetch: overriding(srv, "PATCH", "/v1/", {}) });
+  await c.listCustomHooks();
+  await c.loadSchedules();
+  const patched = await c.updateCustomHook(hook.id, { active: false });
+  assert.deepEqual([patched.ok, patched.error], [false, "missing_hook_timer_record"]);
+  assert.equal(c.state.customHooks.get(hook.id).status, "active");
+  const paused = await c.setCustomLoopActive(loop.id, false);
+  assert.deepEqual([paused.ok, paused.error], [false, "missing_schedule_record"]);
+  assert.equal(c.state.customLoops.get(loop.id).active, true);
+
+  const created = await mod.createController({ fetch: overriding(srv, "POST", "/v1/hook-timers", {}) })
+    .createCustomHook({ name: "New", command: "x", cadence: "1h" });
+  assert.deepEqual([created.ok, created.error], [false, "missing_hook_timer_record"]);
+});
+
+test("P1: missing or null opted_in/effective_active render as unknown, not OFF or paused", () => {
+  const c = mod.createController({ fetch: async () => reply({}) });
+  for (const over of [{ opted_in: undefined, effective_active: undefined }, { opted_in: null, effective_active: null }]) {
+    const entry = catalogEntry("x", over);
+    delete entry.inactive_reason;
+    assert.deepEqual(c.switchState(entry), { checked: null, active: null, status: "unknown", reason: "unknown" });
+  }
+  assert.equal(c.switchState(catalogEntry("y", { opted_in: true, effective_active: null })).checked, true);
+  c.state.loops.set("x", catalogEntry("x", { opted_in: null, effective_active: null }));
+  c.state.customLoops.set("s1", { id: "s1", name: "Odd", cadence: "1h", active: null, status: "unknown" });
+  const doc = fakeDoc();
+  mod.renderLoops(doc, doc.host, c, {});
+  assert.deepEqual(find(doc.host, n => n.getAttribute("role") === "switch").map(s => s.getAttribute("aria-checked")), ["mixed", "mixed"]);
+  assert.equal(find(doc.host, n => /Status unknown$/.test(n.textContent)).length, 2);
+});
+
+test("P1: schedules with a missing or unrecognised status load as unknown custom loops", async () => {
+  const srv = createServer();
+  srv.schedules.set("s1", { id: "s1", name: "No status", prompt: "p", category: "custom", cadence: { kind: "interval", interval_secs: 3600 } });
+  srv.schedules.set("s2", { id: "s2", name: "Weird", prompt: "p", category: "custom", status: "archived" });
+  const c = mod.createController({ fetch: srv.fetch });
+  await c.loadSchedules();
+  for (const id of ["s1", "s2"]) {
+    assert.equal(c.state.customLoops.get(id).active, null, id);
+    assert.equal(c.state.customLoops.get(id).status, "unknown", id);
+  }
+});
+
+test("P2: an available report with an empty module list enables no guard edits", async () => {
+  const rows = mod.resolveHookModes({ available: true, modules: [] });
+  assert.equal(rows.length, 12);
+  assert.ok(rows.every(r => !r.editable && r.enabled === null));
+  assert.ok(rows.filter(r => GUARD_KEYS.includes(r.key)).every(r => r.note === "Not reported by the daemon."));
+  const partial = mod.resolveHookModes({ available: true, modules: [{ key: "guard_paths", enabled: true }] });
+  assert.deepEqual(partial.filter(r => r.editable).map(r => r.key), ["guard_paths"]);
+  const srv = createServer();
+  const c = mod.createController({ fetch: srv.fetch });
+  c.loadHookModes({ available: true, modules: [] });
+  assert.equal((await c.setHookMode("guard_commands", true)).error, "hook_mode_not_editable");
+  assert.equal(srv.calls.length, 0);
+});
+
+test("P2: Run Now never reuses a one-shot schedule whose provider or category is stale", async () => {
+  const srv = createServer();
+  const c = mod.createController({ fetch: srv.fetch });
+  await c.loadCatalog();
+  await c.loadSchedules();
+  const id = "design_cohesiveness_auditor";
+  const first = await c.runLoopNow(id);
+  assert.equal(srv.schedules.get(first.scheduleId).provider, "auto");
+  c.state.loops.get(id).provider = "codex"; // catalog provider changed since the one-shot was created
+  const second = await c.runLoopNow(id);
+  assert.notEqual(second.scheduleId, first.scheduleId);
+  assert.equal(srv.schedules.get(second.scheduleId).provider, "codex");
+  assert.equal(srv.schedules.get(first.scheduleId).runs, 1, "stale record is not re-run");
+  c.state.loops.get(id).category = "autopilot"; // category moved: one-shot category changes too
+  const third = await c.runLoopNow(id);
+  assert.notEqual(third.scheduleId, second.scheduleId);
+  assert.equal(srv.schedules.get(third.scheduleId).category, "autopilot");
+  assert.equal((await c.runLoopNow(id)).scheduleId, third.scheduleId, "a fully matching record is reused");
+});
+
+test("status constants are exported and drive request bodies", async () => {
+  assert.deepEqual([mod.STATUS_ACTIVE, mod.STATUS_PAUSED, mod.STATUS_UNKNOWN, mod.NO_HTTP_STATUS], ["active", "paused", "unknown", 0]);
+  const srv = createServer();
+  const c = mod.createController({ fetch: srv.fetch });
+  await c.createCustomLoop({ name: "L", prompt: "p", cadence: "1h", active: false });
+  assert.equal(srv.calls.at(-1).body.status, mod.STATUS_PAUSED);
+  assert.equal((await c.setHookMode("nope", true)).status, mod.NO_HTTP_STATUS);
 });
