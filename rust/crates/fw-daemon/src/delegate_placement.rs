@@ -19,7 +19,83 @@ fn place_delegate(
     balance: BalanceContext<'_>,
     now: DateTime<Utc>,
 ) -> Result<DelegatePlacement, Response> {
+    use crate::execution_journal::{Admission, Ticket};
     let mut input: CreateDelegateBody = parse_json_body(body)?;
+    let mut ticket = None;
+    let is_keyed = input.client_request_id.is_some();
+    if input.client_request_id.is_some() || input.id.is_some() {
+        let key_owned = match input.client_request_id.clone() {
+            Some(k) => k,
+            None => crate::threads::generate_id("unkeyed").map_err(|e| map_service_error(e.into()))?,
+        };
+        let key = key_owned.as_str();
+        let root = match input.id.clone() {
+            Some(id) => id,
+            None => crate::threads::generate_id("del").map_err(|e| map_service_error(e.into()))?,
+        };
+        crate::threads::validate_id(&root).map_err(|_| error(400, "invalid_delegate_id"))?;
+        crate::threads::validate_id(&input.parent_thread_id).map_err(|_| error(400, "invalid_parent_thread_id"))?;
+        let dir = svc.thread_store().lock().map_err(|_| error(503, "store_unavailable"))?
+            .state_dir().to_owned();
+        let scope = format!("delegate/{}", input.parent_thread_id);
+        let unavailable = |_| error(503, "execution_journal_unavailable");
+        match Ticket::begin_submitted(&dir, &scope, key, &input, &root, None).map_err(unavailable)? {
+            Admission::Conflict => {
+                let code = if is_keyed { "client_request_id_conflict" } else { "delegate_id_already_exists" };
+                return Err(error(409, code));
+            }
+            Admission::Busy => return Err(error(503, "execution_journal_full")),
+            Admission::Replay(receipt) => {
+                let response = match svc.get_delegate(&receipt.root) {
+                    Ok(run) if run.parent_thread_id == input.parent_thread_id =>
+                        json_response(200, &json!({"schema_version": SCHEMA_VERSION, "delegate": run, "replayed": true})),
+                    Ok(_) => return Err(error(409, "delegate_id_already_exists")),
+                    Err(ServiceError::NotFound(_)) => json_response(202, &json!({
+                        "schema_version":SCHEMA_VERSION,"run_id":receipt.root,"phase":receipt.phase,"replayed":true
+                    })),
+                    Err(e) => return Err(map_service_error(e)),
+                };
+                return Ok(DelegatePlacement::Local(response));
+            }
+            Admission::New(t) => {
+                match svc.get_delegate(&root) {
+                    Err(ServiceError::NotFound(_)) => {}
+                    result => {
+                        t.release().map_err(unavailable)?;
+                        return Err(result.err().map(map_service_error).unwrap_or_else(|| error(409,"delegate_id_already_exists")));
+                    }
+                }
+                input.id = Some(root.clone());
+                ticket = Some((t, root));
+            }
+        }
+    }
+    let mut result = place_admitted_delegate(input, svc, snap, toggles, auto_policy, balance, now);
+    if let Some((t, root)) = ticket {
+        let write = match &mut result {
+            Ok(DelegatePlacement::Local(_)) if !is_keyed => t.release(),
+            Ok(DelegatePlacement::Local(response)) => t.confirm(response.status),
+            Ok(DelegatePlacement::Remote { pending, .. }) => {
+                pending.0 = Some(t);
+                Ok(())
+            }
+            Err(_) if matches!(svc.get_delegate(&root), Err(ServiceError::NotFound(_))) => t.release(),
+            Err(_) => t.unknown(),
+        };
+        write.map_err(|_| error(503, "execution_journal_unavailable"))?;
+    }
+    result
+}
+
+fn place_admitted_delegate(
+    mut input: CreateDelegateBody,
+    svc: &SessionService,
+    snap: &Snapshot<'_>,
+    toggles: Option<&ToggleStore>,
+    auto_policy: Option<&AutoPolicyStore>,
+    balance: BalanceContext<'_>,
+    now: DateTime<Utc>,
+) -> Result<DelegatePlacement, Response> {
     let batch = crate::wake_inbox::DelegateBatch::from_fields(
         input.batch_group_id.take(),
         input.batch_size.take(),
@@ -288,6 +364,7 @@ fn place_delegate(
                     endpoint: endpoint.clone(),
                     id,
                     input: Box::new(input),
+                    pending: PendingPeer::default(),
                 });
             }
             BalanceDecision::Selected { .. } => {}
@@ -363,5 +440,24 @@ fn place_delegate(
             Ok(DelegatePlacement::Local(json_response(201, &payload)))
         }
         Err(e) => Err(map_service_error(e)),
+    }
+}
+
+// Dropping an unstarted dispatch (including a failed thread spawn) must
+// release the reservation. Disarm just before the first possible wire write.
+#[derive(Default)]
+struct PendingPeer(Option<crate::execution_journal::Ticket>);
+
+impl Drop for PendingPeer {
+    fn drop(&mut self) {
+        if let Some(ticket) = self.0.take() && let Err(err) = ticket.release() {
+            eprintln!("peer receipt release failed: {err}");
+        }
+    }
+}
+
+impl PendingPeer {
+    fn start(&mut self) -> Option<crate::execution_journal::Ticket> {
+        self.0.take()
     }
 }

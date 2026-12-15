@@ -130,7 +130,7 @@ class HookLoopProofTests(unittest.TestCase):
             ("web", 'apiJsonLive("/v1/loops/catalog")', "catalog and edit calls"),
             ("web", 'body: JSON.stringify({\n            id: loopId,', "catalog and edit calls"),
             ("web", "addCustomLoopBtn.addEventListener", "custom loop creation"),
-            ("schedule_dispatch", "service.store().create(input.schedule, now_ms)", "custom loop creation"),
+            ("schedule_dispatch", "service.store().submit(input, now_ms)", "custom loop creation"),
             ("web", "category: toDaemonScheduleCategory(opts.category)", "custom loop creation"),
             (runtime, ".with_schedules(schedule_access.clone())", "scheduler attachment"),
             ("http", "self.modular_choices = Some(ModularChoicesStore::new(&daemon_dir))", "scheduler attachment"),

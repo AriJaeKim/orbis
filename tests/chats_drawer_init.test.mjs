@@ -196,6 +196,8 @@ test("schedule moves from a ticking running row to its own outcome and opens its
   assert.equal(running(), undefined);
   const card = findCard(w, ".orch-feed-output button", "Nightly");
   assert.match(card.textContent, /schedule-model · succeeded.*Latest <img> result/);
+  // The card carries its own finish time (regression: the formatter was out of scope and blanked the feed).
+  assert.match(card.querySelector(".orch-feed-meta").textContent, /^schedule-model · succeeded · \S/);
   assert.equal(card.querySelector("img"), null);
   card.click();
   assert.equal(w.__fwActiveChatThreadId, "schedule:night/1");

@@ -13,7 +13,7 @@ const TICK_MS = 7000;
 
 function element() {
   return {
-    dataset: {}, children: [], setAttribute() {}, addEventListener() {},
+    dataset: {}, style: {}, children: [], setAttribute() {}, addEventListener() {},
     set innerHTML(value) { this.children = []; },
     append(...nodes) { this.children.push(...nodes); },
     appendChild(node) { this.append(node); },
@@ -68,7 +68,12 @@ function harness() {
     fwVisibleInterval(fn) { const id = ++nextTimer; timers.set(id, fn); return id; },
     fwStopInterval(id) { timers.delete(id); }
   });
-  vm.runInContext(section("function summarizeOneLine(text, maxLen)", "  wrapOrbitEmit();") + "wrapOrbitEmit();" +
+  // The trace feed and thread loader call the page's real fwRecentWork and the chats workspace helpers.
+  vm.runInContext(section("function fwRecentWork(host, work) {", "(function initFwChatsWorkspace() {") +
+    section("  function esc(s) {", "  function setDrawerOpen(open) {") +
+    section("  function normStatus(obj) {", "  function isCompletedStatus(st) {") +
+    section("  function fwThreadMessageKind(role) {", "  window.__fwRecordLocalThreadMessage =") +
+    section("function summarizeOneLine(text, maxLen)", "  wrapOrbitEmit();") + "wrapOrbitEmit();" +
     section("const fwWorkingTurns =", "function getTraceIconMeta(") +
     section("function syncOrchWorkingBubble(", "function syncRunningComposerButtons(") +
     section("let nativeT3 =", "window.__fwLoadChatThread =") +

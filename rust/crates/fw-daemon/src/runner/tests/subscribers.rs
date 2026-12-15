@@ -157,3 +157,28 @@ fn blocking_output_subscriber_does_not_stall_other_subscribers_or_completion() {
     let _ = unblock_tx.send(());
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn durable_failed_outbox_still_notifies_live_subscribers_and_retries() {
+    let dir = temp_root("outbox-retry");
+    let store = ThreadStore::open(&dir).unwrap();
+    let stub = Arc::new(StubAgentRunner::new());
+    let svc = SessionService::new(store.clone(), stub.clone());
+    parent_thread(&svc, "parent");
+    let (tx, rx) = mpsc::channel();
+    svc.subscribe(Arc::new(ChannelSink::new(tx)));
+    svc.create_delegate(delegate_request("delivery", "parent"), Utc::now())
+        .unwrap();
+    let path = dir.join("completion-outbox.json");
+    fs::write(&path, "bad").unwrap();
+    stub.finish_success("delivery", "done").unwrap();
+    assert_eq!(rx.try_recv().unwrap().state, DelegateState::Completed);
+    assert!(store.delivery_pending("delivery").unwrap());
+    assert_eq!(svc.wake_inbox().latest_sequence(), 0);
+    fs::rename(&path, dir.join("bad-outbox")).unwrap();
+    svc.recover_completions().unwrap();
+    assert!(!store.delivery_pending("delivery").unwrap());
+    assert_eq!(svc.wake_inbox().latest_sequence(), 1);
+    assert_eq!(delegate_messages(&svc, "parent").len(), 1);
+    assert!(rx.try_recv().is_err());
+}

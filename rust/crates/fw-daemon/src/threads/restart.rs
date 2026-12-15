@@ -125,6 +125,7 @@ impl ThreadStore {
     /// Reconcile persisted work before serving session requests. Recovery only reads
     /// bounded local records and never starts a provider process.
     pub(crate) fn reconcile_interrupted_runs(&self, now: DateTime<Utc>) -> Result<(), StoreError> {
+        let live_refills = crate::backlog::reconcile_refills(self)?;
         let _guard = self.thread_lock()?;
         verify_dir_no_reparse(&self.restart_runs_dir)?;
         match fs::read_dir(&self.restart_runs_dir) {
@@ -145,7 +146,7 @@ impl ThreadStore {
             Err(error) => return Err(error.into()),
         }
         for mut run in self.list_delegates()? {
-            if !run.state.is_terminal()
+            if !run.state.is_terminal() && !live_refills.live.contains(&run.id)
                 && let Err(error) = self.reconcile_delegate(&mut run, now)
             {
                 eprintln!("warning: delegate run recovery failed: {error}");
@@ -368,7 +369,7 @@ impl ThreadStore {
         });
         run.state = DelegateState::Failed;
         run.updated_at = now.to_rfc3339();
-        self.write_delegate(run)
+        self.write_delegate(run, true)
     }
 }
 

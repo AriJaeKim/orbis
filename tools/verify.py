@@ -44,6 +44,33 @@ def bytecode_snapshot(root):
     return caches, files
 
 
+def web_node_tests(root=ROOT):
+    """Every node:test regular file under tests/ (web dashboard and Android), in a stable order."""
+    tests_dir = root / "tests"
+    if not tests_dir.is_dir():
+        return []
+    return sorted(path.relative_to(root).as_posix() for path in tests_dir.rglob("*.test.*")
+                  if path.is_file() and "node_modules" not in path.parts)
+
+
+def run_web_node(root=ROOT):
+    """Run all discovered node:test files under root/tests/, failing closed if none exist."""
+    files = web_node_tests(root)
+    node = shutil.which("node") or "node"
+    argv = [node, "--test", "--test-reporter=spec", *files]
+    if not files:
+        print("web_node: no tests/**/*.test.* files discovered", file=sys.stderr)
+        return dict(name="web_node", argv=argv, returncode=1, seconds=0.0, ran=0, skipped=0, failed=1)
+    return run("web_node", argv, cwd=root)
+
+
+def _safe_print(line):
+    try:
+        print(line, end="", flush=True)
+    except UnicodeEncodeError:
+        enc = sys.stdout.encoding or "ascii"
+        print(line.encode(enc, "replace").decode(enc), end="", flush=True)
+
 
 def run(name, argv, cwd=ROOT):
     start = time.monotonic()
@@ -52,7 +79,7 @@ def run(name, argv, cwd=ROOT):
         with subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               text=True, encoding="utf-8", errors="replace") as proc:
             for line in proc.stdout:
-                print(line, end="", flush=True)
+                _safe_print(line)
                 cargo = re.match(r"test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;", line)
                 if cargo:
                     passed, failures, ignored = map(int, cargo.groups())
@@ -67,6 +94,18 @@ def run(name, argv, cwd=ROOT):
                         ran = sum(counts.values())
                         failed = counts.get("failed", 0)
                         skipped = counts.get("skipped", 0) + counts.get("todo", 0)
+                if name == "web_node":
+                    # node --test summary, from the spec ("\u2139 tests 534") or TAP ("# tests 534") reporter.
+                    summary = re.sub(r"\x1b\[[0-9;]*m", "", line).strip()
+                    node = re.match(r"(?:\u2139|#) (tests|fail|skipped|todo) (\d+)$", summary)
+                    if node:
+                        label, n = node[1], int(node[2])
+                        if label == "tests":
+                            ran = n
+                        elif label == "fail":
+                            failed = n
+                        else:
+                            skipped += n
                 tests = re.match(r"Ran (\d+) tests? in ", line)
                 if tests:
                     ran = int(tests[1])
@@ -105,6 +144,7 @@ def main():
         run("desktop_frontend", [npm, "test"], desktop_dir),
         run("docs", [*PYTHON, "tools/check_docs_links.py"]),
         run("python", [*PYTHON, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py", "-v"]),
+        run_web_node(),
     ]
     final_caches, final_files = bytecode_snapshot(ROOT)
     added = sorted(final_caches - caches)

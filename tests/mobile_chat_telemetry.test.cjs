@@ -37,7 +37,8 @@ test("quota subtitle uses the displayed meters through a raw background refresh"
 });
 
 test("Qwen4 shows independent host and commit measurements and keeps port in footer", () => {
-  const ctx = vm.createContext({ state: { providers: [] }, fmtClockShort: () => "" });
+  // buildLiveProviders also paints the slot-refill status line when the page has one.
+  const ctx = vm.createContext({ state: { providers: [] }, fmtClockShort: () => "", document: { getElementById: () => null } });
   const start = html.indexOf("function buildLiveProviders(");
   const body = html.slice(html.indexOf("    const provs = (data && data.providers)", start), html.indexOf("  function buildLiveInbox(", start));
   vm.runInContext(section("function fmtPctOrUnknown(", "function buildLiveProviders(") + "function cards(data) {" + body, ctx);
@@ -50,7 +51,7 @@ test("Qwen4 shows independent host and commit measurements and keeps port in foo
 });
 
 function nativeChat(fetch) {
-  const stream = { children: [], appendChild(node) { this.children.push(node); } };
+  const stream = { children: [], appendChild(node) { this.children.push(node); }, querySelector() { return null; } };
   const ctx = vm.createContext({
     fetch, AbortSignal, URL, state: { attachments: [] }, renderAttachments() {},
     window: {}, activeThreadId: null, MAIN_CONSOLE_ID: "main-console",
@@ -60,6 +61,8 @@ function nativeChat(fetch) {
     isMainConsoleThread: () => false, draft: {}, inline: {}, updateGoalClarity() {}
   });
   vm.runInContext(section("function esc(s) {", "function setDrawerOpen(") +
+    section("function normStatus(obj) {", "function isCompletedStatus(st) {") +
+    section("function fwThreadMessageKind(role) {", "window.__fwRecordLocalThreadMessage =") +
     section("async function sendT3Draft(", "function renderAttachments(") +
     section("const T3_ROOT =", "function t3List(") +
     section("let nativeT3 =", "window.__fwLoadChatThread =") +

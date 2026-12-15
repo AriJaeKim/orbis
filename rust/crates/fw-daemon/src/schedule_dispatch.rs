@@ -74,7 +74,7 @@ pub(super) fn respond_schedules(
                     Ok(v) => v,
                     Err(r) => return r,
                 };
-            match service.store().create(input.schedule, now_ms) {
+            match service.store().submit(input, now_ms) {
                 Ok(schedule) => schedule_response(201, "schedule", &schedule),
                 Err(err) => map_schedule_error(err),
             }
@@ -325,10 +325,7 @@ impl ScheduleRoutes {
         } else {
             scheduled_prompt(run, &req.prompt)
         };
-        let id = format!(
-            "sched-{}",
-            hex::encode(&Sha256::digest(run.occurrence_id.as_bytes())[..24])
-        );
+        let id = crate::execution_journal::schedule_root(&run.occurrence_id);
         match run.execution_mode {
             ExecutionMode::Console => {
                 let _slot = try_acquire_slot(&self.slots, MAX_CONCURRENT_WEB_PROMPTS)

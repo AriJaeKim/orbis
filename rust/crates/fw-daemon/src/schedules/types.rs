@@ -6,6 +6,7 @@ use std::io;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScheduleError {
+    RequestConflict,
     InvalidInput(String),
     PinnedBonsaiQwen,
     NotFound(String),
@@ -18,6 +19,7 @@ pub enum ScheduleError {
 impl std::fmt::Display for ScheduleError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::RequestConflict => write!(f, "client request ID conflict"),
             Self::InvalidInput(msg) => write!(f, "invalid schedule input: {msg}"),
             Self::PinnedBonsaiQwen => write!(f, "Bonsai cannot be pinned to a Qwen model"),
             Self::NotFound(id) => write!(f, "schedule not found: {id}"),

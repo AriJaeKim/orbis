@@ -1,0 +1,360 @@
+//! The durable delivery boundary is the sequenced inbox, including prompt
+//! acknowledgements. Partial batches are flushed exactly once on restart.
+use super::*;
+use crate::storage;
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
+
+#[derive(Debug)]
+pub(super) struct Disk {
+    path: PathBuf,
+}
+
+impl Disk {
+    fn lock(&self) -> io::Result<fw_core::storage::SidecarLock> {
+        fw_core::storage::lock_sidecar(
+            &self.path.with_extension("lock"),
+            fw_core::storage::LOCK_WAIT,
+            crate::execution_journal::POLL,
+        )
+    }
+
+    fn save(&self, state: &InboxState) -> io::Result<()> {
+        if state.sequence == u64::MAX {
+            return Err(storage::invalid("outbox sequence exhausted"));
+        }
+        storage::atomic(&self.path, &encode(state)?, None)
+    }
+}
+
+const VERSION: u8 = 1;
+const MAX_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize)]
+struct Snapshot {
+    version: u8,
+    sequence: u64,
+    discarded_through: u64,
+    events: VecDeque<RetainedEvent>,
+    batches: Vec<((String, String), BatchGroup)>,
+}
+
+impl Disk {
+    fn read(&self) -> io::Result<InboxState> {
+        let mut state = InboxState::default();
+        match storage::read(&self.path, MAX_BYTES) {
+            Ok(bytes) => {
+                let value = fw_core::json::parse_strict(
+                    &bytes,
+                    fw_core::json::Limits {
+                        max_bytes: MAX_BYTES,
+                        ..Default::default()
+                    },
+                )
+                .map_err(|_| storage::invalid("invalid completion outbox"))?;
+                let snapshot: Snapshot = serde_json::from_value(value)?;
+                let mut previous = snapshot.discarded_through;
+                if snapshot.version != VERSION
+                    || snapshot.sequence == u64::MAX
+                    || snapshot.events.len() > MAX_INBOX_EVENTS
+                    || snapshot.batches.len() > MAX_TRACKED_BATCH_GROUPS
+                    || previous > snapshot.sequence
+                {
+                    return Err(storage::invalid("invalid outbox header"));
+                }
+                for row in &snapshot.events {
+                    let event = &row.event;
+                    if event.sequence <= previous
+                        || event.sequence > snapshot.sequence
+                        || !matches!(
+                            event.kind.as_str(),
+                            KIND_DELEGATE_COMPLETION | KIND_DELEGATE_COMPLETION_BATCH
+                        )
+                        || crate::threads::validate_id(&event.thread_id).is_err()
+                        || row.completed_batch_runs.is_empty()
+                        || row.completed_batch_runs.len() > MAX_DELEGATE_BATCH_SIZE
+                        || !matches_payload(row)
+                        || row.completed_batch_runs.iter().any(|id| {
+                            crate::threads::validate_id(id).is_err()
+                                || !state.completed_batch_runs.insert(id.clone())
+                        })
+                    {
+                        return Err(storage::invalid("invalid completion outbox entry"));
+                    }
+                    previous = event.sequence;
+                }
+                state.sequence = snapshot.sequence;
+                state.discarded_through = snapshot.discarded_through;
+                state.events = snapshot.events;
+                for (key, group) in snapshot.batches {
+                    if DelegateBatch::from_fields(Some(key.1.clone()), Some(group.size)).is_err()
+                        || !group.members.iter().any(|m| m.completion.is_some())
+                        || group.members.len() > group.size
+                        || crate::threads::validate_id(&key.0).is_err()
+                        || group
+                            .members
+                            .iter()
+                            .any(|m| crate::threads::validate_id(&m.id).is_err())
+                    {
+                        return Err(storage::invalid("invalid pending batch"));
+                    }
+                    if state.batches.insert(key, group).is_some() {
+                        return Err(storage::invalid("duplicate pending batch"));
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        Ok(state)
+    }
+}
+
+impl InboxState {
+    // Disk owns all issued cursors, acknowledgements, and completed runs.
+    // PR payloads and not-yet-completed batch registrations are process local.
+    fn merge_local(&mut self, local: &Self) -> io::Result<()> {
+        if self.sequence < local.sequence || self.discarded_through < local.discarded_through {
+            return Err(storage::invalid("outbox cursor regressed"));
+        }
+        self.events.extend(
+            local
+                .events
+                .iter()
+                .filter(|row| {
+                    row.completed_batch_runs.is_empty()
+                        && row.event.sequence > self.discarded_through
+                })
+                .cloned(),
+        );
+        self.events
+            .make_contiguous()
+            .sort_by_key(|row| row.event.sequence);
+        while self.events.len() > MAX_INBOX_EVENTS {
+            self.evict_oldest();
+        }
+        for (key, group) in &local.batches {
+            if self.events.iter().any(|row| {
+                row.event.thread_id == key.0
+                    && row.event.kind == KIND_DELEGATE_COMPLETION_BATCH
+                    && row.event.payload["batch_group_id"] == key.1
+            }) {
+                continue;
+            }
+            if let Some(saved) = self.batches.get_mut(key) {
+                saved.deadline = group.deadline;
+                for member in &group.members {
+                    if !saved.members.iter().any(|m| m.id == member.id) {
+                        saved.members.push(member.clone());
+                    }
+                }
+                if saved.size != group.size || saved.members.len() > saved.size {
+                    return Err(storage::invalid("conflicting pending batch"));
+                }
+            } else if group.deadline.is_none() {
+                self.batches.insert(key.clone(), group.clone());
+            }
+        }
+        if self.batches.len() > MAX_TRACKED_BATCH_GROUPS {
+            return Err(storage::invalid("outbox batch limit exceeded"));
+        }
+        for group in self.batches.values_mut() {
+            if group.members.iter().any(|m| m.completion.is_some()) {
+                group.deadline.get_or_insert_with(|| {
+                    Instant::now() + Duration::from_secs(BATCH_WAIT_TIMEOUT_SECS)
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl WakeInbox {
+    pub(crate) fn open(dir: &Path) -> io::Result<Self> {
+        let disk = Disk {
+            path: dir.join("completion-outbox.json"),
+        };
+        let _lock = disk.lock()?;
+        let mut state = disk.read()?;
+        if !state.batches.is_empty() {
+            for (key, group) in std::mem::take(&mut state.batches) {
+                state.publish_batch(key, group, true);
+            }
+            disk.save(&state)?;
+        }
+        Ok(Self {
+            state: Mutex::new(state),
+            disk: Some(disk),
+            unavailable: false,
+        })
+    }
+
+    // The sidecar covers reload, mutation AND replacement. Only publish a
+    // successful write to in-process consumers, even for timeout/ack paths.
+    pub(super) fn update<T>(
+        &self,
+        state: &mut InboxState,
+        change: impl FnOnce(&mut InboxState) -> T,
+    ) -> io::Result<T> {
+        if self.unavailable {
+            return Err(storage::invalid("outbox unavailable"));
+        }
+        let Some(disk) = &self.disk else {
+            state.flush_expired(Instant::now());
+            return Ok(change(state));
+        };
+        let _lock = disk.lock()?;
+        let mut staged = disk.read()?;
+        staged.merge_local(state)?;
+        staged.flush_expired(Instant::now());
+        let result = change(&mut staged);
+        disk.save(&staged)?;
+        *state = staged;
+        Ok(result)
+    }
+
+    pub(crate) fn available(&self) -> bool {
+        !self.unavailable
+    }
+
+    pub(crate) fn unavailable() -> Self {
+        Self {
+            unavailable: true,
+            ..Default::default()
+        }
+    }
+}
+
+fn matches_payload(row: &RetainedEvent) -> bool {
+    let payload = &row.event.payload;
+    match row.event.kind.as_str() {
+        KIND_DELEGATE_COMPLETION => {
+            row.completed_batch_runs.len() == 1
+                && payload["run_id"] == row.completed_batch_runs[0]
+                && payload["parent_thread_id"] == row.event.thread_id
+        }
+        KIND_DELEGATE_COMPLETION_BATCH => payload["completed"].as_array().is_some_and(|runs| {
+            runs.len() == row.completed_batch_runs.len()
+                && runs.iter().zip(&row.completed_batch_runs).all(|(run, id)| {
+                    run["run_id"] == *id && run["parent_thread_id"] == row.event.thread_id
+                })
+        }),
+        _ => false,
+    }
+}
+
+fn encode(state: &InboxState) -> io::Result<Vec<u8>> {
+    let snapshot = Snapshot {
+        version: VERSION,
+        sequence: state.sequence,
+        discarded_through: state.discarded_through,
+        events: state
+            .events
+            .iter()
+            .filter(|r| !r.completed_batch_runs.is_empty())
+            .cloned()
+            .collect(),
+        batches: state
+            .batches
+            .iter()
+            .filter(|(_, g)| g.deadline.is_some())
+            .map(|(key, g)| (key.clone(), g.clone()))
+            .collect(),
+    };
+    let bytes = serde_json::to_vec(&snapshot)?;
+    if bytes.len() > MAX_BYTES {
+        return Err(storage::invalid("outbox size exceeded"));
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::tests::temp_root;
+
+    fn complete(inbox: &WakeInbox, id: &str) -> io::Result<()> {
+        inbox.complete_delegate(
+            "parent",
+            id,
+            json!({"run_id":id,"parent_thread_id":"parent"}),
+            "now".into(),
+        )
+    }
+
+    #[test]
+    fn durable_pr_cursor_survives_restart_and_shared_writers_merge_acks() {
+        let dir = temp_root("shared-outbox");
+        let a = WakeInbox::open(&dir).unwrap();
+        let b = WakeInbox::open(&dir).unwrap();
+        let cursor = a.push("parent", KIND_PR_UPDATE, json!({"private":"pr"}), "now");
+        assert_eq!(cursor, 1);
+        assert_eq!(WakeInbox::open(&dir).unwrap().latest_sequence(), cursor);
+        complete(&b, "b").unwrap();
+        let page = b.poll(None, cursor, 2);
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].sequence, 2);
+        complete(&a, "a").unwrap();
+        assert_eq!(a.events_for("parent").len(), 3);
+        b.mark_applied_to_prompt(&HashSet::from([2]));
+        complete(&a, "a").unwrap();
+        complete(&b, "c").unwrap();
+        let restarted = WakeInbox::open(&dir).unwrap();
+        assert_eq!(restarted.latest_sequence(), 4);
+        assert_eq!(restarted.poll(None, cursor, 4).events.len(), 3);
+        assert_eq!(
+            restarted
+                .pending_for_prompt("parent")
+                .iter()
+                .map(|e| e.sequence)
+                .collect::<Vec<_>>(),
+            [3, 4]
+        );
+    }
+
+    #[test]
+    fn durable_shared_writer_preserves_pending_batch_and_flushes_once() {
+        let dir = temp_root("shared-batch");
+        let a = WakeInbox::open(&dir).unwrap();
+        let b = WakeInbox::open(&dir).unwrap();
+        let batch = DelegateBatch::from_fields(Some("group".into()), Some(2))
+            .unwrap()
+            .unwrap();
+        for id in ["first", "second"] {
+            a.register_batch_member("parent", &batch, id, || Ok::<_, ()>(()))
+                .unwrap();
+        }
+        complete(&a, "first").unwrap();
+        assert_eq!(b.push("parent", KIND_PR_UPDATE, json!({}), "now"), 1);
+        complete(&a, "second").unwrap();
+        complete(&b, "first").unwrap();
+        let page = WakeInbox::open(&dir).unwrap().poll(None, 0, 4);
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].kind, KIND_DELEGATE_COMPLETION_BATCH);
+        assert_eq!(page.events[0].payload["timed_out"], false);
+        assert_eq!(page.events[0].sequence, 2);
+    }
+
+    #[test]
+    fn durable_outbox_failed_mutations_publish_nothing() {
+        let dir = temp_root("failed-outbox");
+        let inbox = WakeInbox::open(&dir).unwrap();
+        complete(&inbox, "first").unwrap();
+        let path = dir.join("completion-outbox.json");
+        let good = std::fs::read(&path).unwrap();
+        std::fs::write(&path, "invalid").unwrap();
+        assert!(complete(&inbox, "second").is_err());
+        inbox.mark_applied_to_prompt(&HashSet::from([1]));
+        assert_eq!(inbox.push("parent", KIND_PR_UPDATE, json!({}), "now"), 0);
+        assert_eq!(inbox.latest_sequence(), 1);
+        assert_eq!(inbox.pending_for_prompt("parent").len(), 1);
+        std::fs::write(&path, good).unwrap();
+        complete(&inbox, "second").unwrap();
+        assert_eq!(inbox.latest_sequence(), 2);
+        let unavailable = WakeInbox::unavailable();
+        assert!(complete(&unavailable, "first").is_err());
+        assert_eq!(unavailable.latest_sequence(), 0);
+    }
+}

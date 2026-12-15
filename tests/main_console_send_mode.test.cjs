@@ -258,8 +258,11 @@ test("without the tools popover the bar still works (SideChat harness shape)", (
 });
 
 test("narrow screens wrap the bar row and CRLF line endings are preserved", () => {
-  assert.match(raw, /@media \(max-width: 480px\) \{\r\n  \.fw-sq-hint \{ flex-basis: 100%; order: 3; \}/);
-  assert.match(raw, /\.fw-sq-row \{ flex-wrap: wrap; \}/);
+  // The bar styles live in the extracted stylesheet; the page must still load it.
+  assert.match(raw, /<link id="fwSteerQueueCss" rel="stylesheet" href="assets\/styles\/steer-queue\.css">/);
+  const css = fs.readFileSync(path.join(__dirname, "../web/assets/styles/steer-queue.css"), "utf8");
+  assert.match(css, /@media \(max-width: 480px\) \{\r?\n  \.fw-sq-hint \{ flex-basis: 100%; order: 3; \}/);
+  assert.match(css, /\.fw-sq-row \{ flex-wrap: wrap; \}/);
   const script = '<script id="fwSteerQueueScript">' + scriptSource();
   const bareLf = script.split("\n").filter((line, i, all) => i < all.length - 1 && !line.endsWith("\r"));
   assert.deepEqual(bareLf, []);

@@ -14,7 +14,9 @@ test("Ultra Clear overlay fills stay frosted and legible in dark and light", () 
     const [, color, alpha] = tokens.match(/--u-overlay: rgba\(([\d, ]+), ([\d.]+)\);\r\n/);
     assert.equal(color, rgb);
     assert.ok(Number(alpha) >= floor && Number(alpha) < 1);
-    if (!theme) assert.match(tokens, /--u-surface-blur: blur\(22px\)/);
+    // Pointer devices keep the 22px frost; coarse-pointer touch devices may swap it for --fw-touch-filter
+    // (blur off for scroll performance), where the opaque --u-overlay floor above keeps text legible.
+    if (!theme) assert.match(tokens, /--u-surface-blur: (?:var\(--fw-touch-filter, )?blur\(22px\)/);
   }
 });
 

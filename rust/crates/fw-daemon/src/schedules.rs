@@ -14,6 +14,7 @@ mod execution;
 mod occurrence;
 mod preview;
 mod quota;
+mod receipts;
 #[path = "schedule_output.rs"]
 mod schedule_output;
 mod service;

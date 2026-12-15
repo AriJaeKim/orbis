@@ -371,12 +371,42 @@ def freeze_base_ref(pkg, version):
     return previous_release_tag(tags.split(), version) if tags else None
 
 
+def _fallback_branch_freeze_base(pkg, head):
+    """When the default branch predates the registry, check the PR/integration base (e.g. dev)."""
+    candidates = []
+    gh_base = (os.environ.get('GITHUB_BASE_REF') or '').strip()
+    if gh_base:
+        candidates.extend(('origin/' + gh_base, gh_base))
+    candidates.extend(('origin/dev', 'dev'))
+    seen = set()
+    for branch_ref in candidates:
+        if branch_ref in seen:
+            continue
+        seen.add(branch_ref)
+        if not _try_git(pkg, 'rev-parse', '--verify', '-q', branch_ref + '^{commit}'):
+            continue
+        base = _try_git(pkg, 'merge-base', 'HEAD', branch_ref)
+        if not base or base == head:
+            continue
+        if _try_git(pkg, 'ls-tree', base, '--', SUNSET_REGISTRY):
+            try:
+                return json.loads(_git(pkg, 'show', '%s:%s' % (base, SUNSET_REGISTRY))), base
+            except ValueError as e:
+                raise Stop('%s at %s is not valid JSON: %s' % (SUNSET_REGISTRY, base, e))
+    return None
+
+
 def load_freeze_base(pkg, version):
     """The registry at the freeze base and the base ref. No registry: None."""
     ref = freeze_base_ref(pkg, version)
     if ref is None:
         return None, None
     if not _try_git(pkg, 'ls-tree', ref, '--', SUNSET_REGISTRY):
+        head = _try_git(pkg, 'rev-parse', '--verify', '-q', 'HEAD^{commit}')
+        if head:
+            fallback = _fallback_branch_freeze_base(pkg, head)
+            if fallback is not None:
+                return fallback
         # On a PR merge checkout HEAD~1 is the target branch, missing the adoption commit.
         commits = _try_git(pkg, 'log', '--format=%H', 'HEAD', '--', SUNSET_REGISTRY)
         for commit in (commits or '').splitlines():

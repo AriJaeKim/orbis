@@ -137,7 +137,7 @@ fn malformed_json_wrong_schema_and_id_mismatch_fail_closed() {
     ));
     fs::remove_file(store.threads_dir().join("real-id.json")).unwrap();
 
-    // Unknown field on delegate envelope fails closed
+    // New envelope fields are compatible. Known delivery flags still require a terminal run.
     fs::write(
         store.delegates_dir().join("del-bad.json"),
         concat!(
@@ -149,6 +149,14 @@ fn malformed_json_wrong_schema_and_id_mismatch_fail_closed() {
         .as_bytes(),
     )
     .unwrap();
+    assert_eq!(
+        store.get_delegate("del-bad").unwrap().state,
+        DelegateState::Working
+    );
+    let path = store.delegates_dir().join("del-bad.json");
+    let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    record["pending_delivery"] = serde_json::json!(true);
+    fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
     assert!(matches!(
         store.get_delegate("del-bad"),
         Err(StoreError::Corrupt(_))

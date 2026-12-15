@@ -222,9 +222,65 @@ impl ScheduleStore {
         req: CreateScheduleRequest,
         now_ms: i64,
     ) -> Result<ScheduleRecord, ScheduleError> {
+        self.create_reserved(req, now_ms, None)
+    }
+
+    pub(crate) fn submit(
+        &self,
+        body: CreateScheduleBody,
+        now_ms: i64,
+    ) -> Result<ScheduleRecord, ScheduleError> {
+        use crate::execution_journal::{Admission, Ticket};
+        let Some(key) = body.client_request_id else {
+            return self.create(body.schedule, now_ms);
+        };
+        let dir = self
+            .path
+            .as_deref()
+            .and_then(Path::parent)
+            .ok_or_else(|| ScheduleError::Io("durable schedule store required".into()))?;
+        // Serialize keyed creates through publication, so simultaneous retries
+        // see the committed record, never a transient missing schedule.
+        crate::storage::ensure_dir_no_reparse(dir)?;
+        let _submit = fw_core::storage::lock_sidecar(
+            &dir.join("schedule-submit.lock"),
+            fw_core::storage::LOCK_WAIT,
+            crate::execution_journal::POLL,
+        )?;
+        let id = generate_schedule_id(&BTreeMap::new())?;
+        let target = schedule_target(&body.schedule)?;
+        let scope = format!("schedule/{}", target.as_deref().unwrap_or_default());
+        match Ticket::begin_submitted(dir, &scope, &key, &body.schedule, &id, None)? {
+            Admission::New(ticket) => {
+                let result = self.create_reserved(body.schedule, now_ms, Some(id));
+                match &result {
+                    Ok(_) => ticket.confirm(201)?,
+                    Err(ScheduleError::Io(_)) => ticket.unknown()?,
+                    Err(_) => ticket.release()?,
+                }
+                result
+            }
+            Admission::Replay(r) => self
+                .snapshot(true)?
+                .get(&r.root)
+                .filter(|record| record.target_thread_id == target)
+                .cloned()
+                .ok_or(ScheduleError::RequestConflict),
+            Admission::Busy => Err(ScheduleError::Backlogged),
+            Admission::Conflict => Err(ScheduleError::RequestConflict),
+        }
+    }
+
+    fn create_reserved(
+        &self,
+        req: CreateScheduleRequest,
+        now_ms: i64,
+        reserved: Option<String>,
+    ) -> Result<ScheduleRecord, ScheduleError> {
         validate_core_id(req.core_id.as_deref())?;
         let name = validate_short_label(&req.name, "name", MAX_NAME_LEN)?;
         let prompt = validate_prompt(&req.prompt)?;
+        let target_thread_id = schedule_target(&req)?;
         let status = req.status.unwrap_or(ScheduleStatus::Active);
         validate_requested_status(&status)?;
         let category = req.category.unwrap_or_default();
@@ -235,13 +291,6 @@ impl ScheduleStore {
             ));
         }
         let target_given = explicit_target(req.target_thread_id.as_deref());
-        let target_thread_id = if req.route == RunRoute::Thread {
-            Some(schedule_output::target(
-                req.target_thread_id.unwrap_or_default(),
-            )?)
-        } else {
-            None
-        };
         let provider = validate_optional_id(req.provider, "provider")?;
         let model = validate_optional_id(req.model, "model")?;
         let reasoning_effort = validate_reasoning_effort(req.reasoning_effort)?;
@@ -251,7 +300,11 @@ impl ScheduleStore {
             if staged.len() >= MAX_SCHEDULES {
                 return Err(ScheduleError::CapacityExceeded);
             }
-            let id = generate_schedule_id(staged)?;
+            let id = match reserved {
+                Some(id) if staged.contains_key(&id) => return Err(ScheduleError::RequestConflict),
+                Some(id) => id,
+                None => generate_schedule_id(staged)?,
+            };
             let mut record = ScheduleRecord {
                 stall: None,
                 compute: req.compute,
@@ -506,4 +559,10 @@ impl ScheduleStore {
             Ok((*record != before, record.clone()))
         })
     }
+}
+
+fn schedule_target(req: &CreateScheduleRequest) -> Result<Option<String>, ScheduleError> {
+    (req.route == RunRoute::Thread)
+        .then(|| schedule_output::target(req.target_thread_id.clone().unwrap_or_default()))
+        .transpose()
 }

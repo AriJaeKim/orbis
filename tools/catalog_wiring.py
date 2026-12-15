@@ -90,7 +90,7 @@ def loop_editor(page, scripts, daemon):
               and authenticated(http_bundle(daemon), "SCHEDULES_PATH", "Schedules", "POST", "respond_schedules")
               and 'const SCHEDULES_PATH: &str = "/v1/schedules"' in daemon("http")
               and has(fn(daemon("schedule_dispatch"), "respond_schedules"),
-                      '(Resource::Schedules, "POST") =>', 'service.store().create(input.schedule, now_ms)'))
+                      '(Resource::Schedules, "POST") =>', 'service.store().submit(input, now_ms)'))
     shows_default = "initialActive = isNew ? true : (item.enabled === true)" in fn(script, "openLoopEditor")
     return {"mounted loop editor": editor, "authenticated catalog and edit calls": client,
             "custom loop creation": create}, shows_default
