@@ -29,6 +29,7 @@ pub mod rag_directory;
 pub mod redact;
 pub mod remote_refill;
 pub mod repetition_guard;
+pub mod repo_integrity;
 pub mod routing_receipt;
 pub mod schedule_actions;
 pub mod scheduler;
