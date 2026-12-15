@@ -1,0 +1,202 @@
+{
+  "desktop/src/ProjectCreation.test.ts": {
+    "/api/prompt": 2,
+    "/v1/threads/": 1
+  },
+  "desktop/src/__tests__/PaceGoal.test.ts": {
+    "/api/toggles": 2
+  },
+  "desktop/src/authLoginGate.test.ts": {
+    "/v1/auth/login": 3,
+    "/v1/auth/reset": 1,
+    "/v1/auth/status": 3
+  },
+  "desktop/src/browserDaemonTransport.test.ts": {
+    "/api/attachments": 1,
+    "/api/transcribe": 1,
+    "/v1/status": 1
+  },
+  "desktop/src/browserDaemonTransport.ts": {
+    "/api/attachments": 1,
+    "/api/prompt": 2,
+    "/api/transcribe": 1,
+    "/v1/dashboard/snapshot": 1,
+    "/v1/delegates": 1,
+    "/v1/harness/prompt": 1,
+    "/v1/health": 1,
+    "/v1/providers": 1,
+    "/v1/schedules": 1,
+    "/v1/schedules/preview": 1,
+    "/v1/threads": 1
+  },
+  "desktop/src/components/FleetMeshSharingCard.test.tsx": {
+    "/api/fleet/peers": 1,
+    "/api/toggles": 4
+  },
+  "desktop/src/components/auto-task-routing/autoTaskRoutingClient.ts": {
+    "/api/toggles": 1
+  },
+  "desktop/src/components/burn-mode-models/burnModeModels.test.tsx": {
+    "/api/toggles": 2
+  },
+  "desktop/src/components/colab-controls/colabControlsApi.ts": {
+    "/v1/colab/*": 1,
+    "/v1/colab/settings": 1,
+    "/v1/colab/start": 1,
+    "/v1/colab/status": 1,
+    "/v1/colab/stop": 1
+  },
+  "desktop/src/components/connectors/connectors.test.tsx": {
+    "/api/webhooks/": 1
+  },
+  "desktop/src/components/connectors/connectorsModel.ts": {
+    "/api/webhooks/...": 1
+  },
+  "desktop/src/components/live-chat/ComposerAttachments.test.tsx": {
+    "/api/attachments": 1,
+    "/api/prompt": 1
+  },
+  "desktop/src/components/live-chat/LiveChatComposerLifecycle.test.tsx": {
+    "/v1/threads/new-thread/clear": 1
+  },
+  "desktop/src/components/onboarding/cohortBundle.test.ts": {
+    "/api/threads/42": 1
+  },
+  "desktop/src/components/provider-connect/codexApiWeb.test.ts": {
+    "/api/providers/codex-api": 1
+  },
+  "desktop/src/components/scheduled-tasks/loopsClient.ts": {
+    "/v1/loops/*": 1,
+    "/v1/loops/catalog": 1,
+    "/v1/loops/toggle": 1
+  },
+  "desktop/src/components/tailscale-qr/TailscalePairingCard.tsx": {
+    "/api/fleet/peers": 1
+  },
+  "desktop/src/components/token-economics/TokenEconomicsCard.tsx": {
+    "/v1/token-economics": 1
+  },
+  "desktop/src/components/token-economics/tokenEconomicsModel.ts": {
+    "/v1/token-economics": 3
+  },
+  "desktop/src/customCores.test.ts": {
+    "/api/prompt": 2,
+    "/v1/cores": 2,
+    "/v1/cores/template": 1
+  },
+  "desktop/src/daemonApi.ts": {
+    "/api/fleet/peers": 1,
+    "/api/toggles": 1
+  },
+  "desktop/src/daemonPersistence.test.ts": {
+    "/v1/delegation/balance/policy": 1,
+    "/v1/projects": 2,
+    "/v1/providers/custom": 1,
+    "/v1/providers/pacing-mode": 1,
+    "/v1/status": 1
+  },
+  "desktop/src/daemonPersistence.ts": {
+    "/v1/delegation/balance": 1,
+    "/v1/delegation/balance/policy": 1,
+    "/v1/projects": 1,
+    "/v1/providers/custom": 1
+  },
+  "desktop/src/fileVisibility.test.ts": {
+    "/v1/file-policy/check": 1
+  },
+  "desktop/src/instantSend.test.ts": {
+    "/api/prompt": 1,
+    "/v1/threads": 3
+  },
+  "desktop/src/pacingPersistence.ts": {
+    "/v1/providers/pacing-mode": 1,
+    "/v1/status": 1
+  },
+  "desktop/src/panelWorkbench/panelFeeds.ts": {
+    "/v1/*": 1,
+    "/v1/context-policy": 1,
+    "/v1/rag/contents": 2
+  },
+  "desktop/src/panelWorkbench/panelRegistry.tsx": {
+    "/v1/*": 1
+  },
+  "desktop/src/pqTls.test.ts": {
+    "/api/toggles": 1
+  },
+  "desktop/src/previewSandbox.test.ts": {
+    "/v1/preview/html/validate": 1
+  },
+  "desktop/src/t3Monitor.test.ts": {
+    "/v1/integrations/t3": 1,
+    "/v1/integrations/t3/threads?offset=0": 1
+  },
+  "desktop/src/webTokenEconomics.test.ts": {
+    "/api/toggles": 1,
+    "/v1/token-economics": 1
+  },
+  "mobile/src/api/daemonClient.ts": {
+    "/api/orchestrator/chat": 1,
+    "/v1/backlog/": 1,
+    "/v1/backlog?limit=": 1,
+    "/v1/delegation/balance": 1,
+    "/v1/grants": 2,
+    "/v1/schedules/": 1,
+    "/v1/schedules?compact=1": 1,
+    "/v1/threads/": 1,
+    "/v1/threads?archived=false&limit=": 1
+  },
+  "web/assets/backlog_panel.js": {
+    "/v1/backlog": 1
+  },
+  "web/assets/model_catalog_panel.js": {
+    "/api/local-llm/status": 1,
+    "/v1/colab/pacing": 1,
+    "/v1/colab/probe": 1,
+    "/v1/colab/settings": 1,
+    "/v1/colab/status": 1,
+    "/v1/models/catalog": 1,
+    "/v1/models/probe": 1,
+    "/v1/models/refresh": 1,
+    "/v1/models/registry": 2,
+    "/v1/models/registry/": 1,
+    "/v1/models/registry/probe": 1,
+    "/v1/providers": 1,
+    "/v1/providers/capabilities": 1,
+    "/v1/providers/custom": 1
+  },
+  "web/assets/ops_panels.js": {
+    "/v1/delegates": 1,
+    "/v1/delegates/": 2,
+    "/v1/diagnostics/export": 1,
+    "/v1/experiments": 1,
+    "/v1/experiments/": 1,
+    "/v1/experiments/settings": 1,
+    "/v1/prs": 1,
+    "/v1/prs/": 2,
+    "/v1/prs/watch": 1,
+    "/v1/prs/watch/": 1,
+    "/v1/reviews": 1,
+    "/v1/reviews/": 1,
+    "/v1/telemetry/resources": 1,
+    "/v1/wake/delivery": 1,
+    "/v1/wake/inbox": 1,
+    "/v1/wake/poll": 1,
+    "/v1/wake/status": 1
+  },
+  "web/assets/review_process_ui.js": {
+    "/v1/review-process": 1
+  },
+  "web/assets/safety_hooks_panel.js": {
+    "/v1/custom-scripts": 2,
+    "/v1/custom-scripts/": 1,
+    "/v1/feature-requests": 2,
+    "/v1/feature-requests/": 1,
+    "/v1/file-policy": 2,
+    "/v1/file-policy/check": 1,
+    "/v1/file-policy/session": 1,
+    "/v1/hook-timers": 2,
+    "/v1/hook-timers/": 1,
+    "/v1/memory-files": 1,
+    "/v1/memory-files/": 2
+  }
+}

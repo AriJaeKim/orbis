@@ -1,3 +1,4 @@
+import { V1_CLIENT, V1_ROUTES } from '../generated/v1-client';
 import { type Connection, validateConnection } from './connection';
 import {
   daemonErrorCode, InvalidDaemonResponse, parseBacklog, parseBacklogMutation, parseBalance, parseGrants,
@@ -92,7 +93,7 @@ export function createDaemonClient(connection: Connection, transport: DaemonFetc
   }
 
   return {
-    fetchStatus: () => request('/v1/status', parseStatus),
+    fetchStatus: () => V1_CLIENT.getStatus((_, path) => request(path, parseStatus)),
     fetchThreads: () => request('/v1/threads?archived=false&limit=' + THREAD_LIST_LIMIT, parseThreads),
     fetchThread: (id: string) =>
       request('/v1/threads/' + encodeURIComponent(id) + '?max_bytes=' + THREAD_TAIL_BYTES, parseThread),
@@ -125,7 +126,7 @@ export function createDaemonClient(connection: Connection, transport: DaemonFetc
       if (item.priority) body.priority = item.priority;
       if (item.branch != null) body.branch = item.branch;
       if (item.prNumber != null) body.pr_number = item.prNumber;
-      const result = await request('/v1/backlog', parseBacklogMutation, { method: 'POST', body });
+      const result = await request(V1_ROUTES.postBacklog, parseBacklogMutation, { method: 'POST', body });
       if (result.id !== item.id) {
         throw new DaemonError('The daemon updated ' + result.id + ' instead of ' + item.id
           + '. Refresh the backlog before retrying.');
@@ -154,7 +155,7 @@ export function createDaemonClient(connection: Connection, transport: DaemonFetc
       parseScheduleRun,
       { method: 'POST', body: {} },
     ),
-    fetchResources: () => request('/v1/telemetry/resources', parseResources),
+    fetchResources: () => request(V1_ROUTES.getTelemetryResources, parseResources),
     fetchDelegationBalance: () => request('/v1/delegation/balance', parseBalance),
     fetchGrants: () => request('/v1/grants', parseGrants),
     saveGrants: (content: string) => request('/v1/grants', parseGrants, { method: 'PUT', body: { content } }),

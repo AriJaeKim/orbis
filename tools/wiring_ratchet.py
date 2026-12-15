@@ -28,7 +28,7 @@ def wiring_debt(matrix):
     return debt
 
 
-def check_base_debt(baseline):
+def base_inventory(file, baseline, initial_sha256, *, require_base=False):
     """Use the PR base commit in CI and the local fork point otherwise."""
     base = os.environ.get("WIRING_BASE_SHA")
     branch = os.environ.get("GITHUB_BASE_REF") or "dev"
@@ -45,10 +45,10 @@ def check_base_debt(baseline):
             ).returncode == 0
         )
         if not has_ref:
-            if not os.environ.get("GITHUB_BASE_REF"):
+            if not os.environ.get("GITHUB_BASE_REF") and not require_base:
                 return
             digest = hashlib.sha256(json.dumps(baseline, sort_keys=True).encode()).hexdigest()
-            if digest != INITIAL_DEBT_SHA256:
+            if digest != initial_sha256:
                 raise ValueError(
                     "Shallow CI checkout without WIRING_BASE_SHA or fetched base ref "
                     f"({ref}) and unexpected wiring debt baseline"
@@ -61,14 +61,19 @@ def check_base_debt(baseline):
                 f"Unable to compute merge-base against {ref}; set WIRING_BASE_SHA or fetch base ref"
             ) from exc
 
-    path = DEBT_BASELINE.relative_to(ROOT).as_posix()
+    path = file.relative_to(ROOT).as_posix()
     if not git("ls-tree", base, "--", path):
         digest = hashlib.sha256(json.dumps(baseline, sort_keys=True).encode()).hexdigest()
-        if digest != INITIAL_DEBT_SHA256:
+        if digest != initial_sha256:
             raise ValueError("Missing base wiring debt file and unexpected initial inventory")
         return
-    previous = json.loads(git("show", f"{base}:{path}"))
-    check_shrink_only(baseline, previous)
+    return json.loads(git("show", f"{base}:{path}"))
+
+
+def check_base_debt(baseline):
+    previous = base_inventory(DEBT_BASELINE, baseline, INITIAL_DEBT_SHA256)
+    if previous is not None:
+        check_shrink_only(baseline, previous)
 
 
 def check_shrink_only(baseline, previous):
