@@ -7,6 +7,10 @@ import re
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+if not __package__:
+    sys.path.insert(0, str(ROOT))
+from tools import daemon_routes
+
 CRATES = ROOT / "rust/crates"
 OUTPUT = ROOT / "docs/ARCHITECTURE_MAP.md"
 ROUTE_LITERAL = r'"(/(?:api|v1)/[a-z0-9_/-]+)"'
@@ -75,24 +79,17 @@ def routing_source(daemon):
     return source
 
 
-def route_groups():
+def route_operations():
     src = CRATES / "fw-daemon/src"
-    dispatch = routing_source(lambda name: production(src / f"{name}.rs"))
-    dispatch += "\n" + production(src / "web_host_routes.rs")
-    dispatch = re.sub(r"(?m)^\s*//.*$", "", dispatch)
-    names = set(re.findall(r"\b[A-Z][A-Z_0-9]+\b", dispatch))
-    paths = set(re.findall(ROUTE_LITERAL, dispatch))
-    if "cores::suffix(p)" in dispatch:
-        cores = production(src / "cores.rs")
-        suffix = cores.split("fn suffix(", 1)[1].split("\n}", 1)[0]
-        paths.update(re.findall(r"strip_prefix\(" + ROUTE_LITERAL + r"\)", suffix))
-    # Resolve imported route constants in their owning modules.
-    for file in src.glob("*.rs"):
-        for key, path in re.findall(ROUTE_CONSTANT, production(file)):
-            if key in names:
-                paths.add(path)
+    http = routing_source(lambda name: daemon_routes.rust(src / f"{name}.rs"))
+    return daemon_routes.operations(src, http)
+
+
+def route_groups(operations=None):
+    if operations is None:
+        operations = route_operations()
     groups = defaultdict(list)
-    for path in sorted(paths):
+    for path in sorted({p for _, p in operations}):
         _, family, topic, *tail = path.split("/")
         groups[f"/{family}/" + (topic if tail else "(root)")].append(path)
     return groups
@@ -105,8 +102,17 @@ def webhook_formats():
 
 
 def routes():
-    groups = route_groups()
-    return table(["Family", "Route literals"], [[k, codes(groups[k])] for k in sorted(groups)])
+    operations = route_operations()
+    groups = route_groups(operations)
+    methods = defaultdict(list)
+    for method, path in sorted(operations):
+        methods[path].append(method)
+    summary = (f"**{len(groups)} API families / {len(methods)} paths / {len(operations)} operations**. "
+               "Each operation pairs a method with a path template. HEAD is excluded. "
+               "Single-segment paths share the namespace's root family.")
+    rows = [[family, f"`{path}`", ", ".join(methods[path])]
+            for family in sorted(groups) for path in groups[family]]
+    return summary + "\n\n" + table(["Family", "Path", "Methods"], rows)
 
 
 def tool_groups():
@@ -185,7 +191,7 @@ def web_inventory():
 def web():
     tabs, settings, scripts, contracts = web_inventory()
     return "\n\n".join([
-        "Main tabs (first button) · " + codes(f"{k} L{v}" for k, v in tabs.items()),
+        "Tab IDs (first button, Orbis uses the constellation ID) · " + codes(f"{k} L{v}" for k, v in tabs.items()),
         "### Dashboard assets in document order",
         codes(web_assets(read(ROOT / "web/index.html"))),
         "### Named scripts",
@@ -210,7 +216,7 @@ See the [Feature Catalog](FEATURE_CATALOG.md) for capabilities and [Architecture
 
 ```mermaid
 flowchart TD
-    Clients["Web UI / Android / Desktop Tauri"] --> Proxy["Local / Tailscale reverse proxy"]
+    Clients["Web UI / Android / iOS / Expo / Tauri"] --> Proxy["Local / Tailscale reverse proxy"]
     Proxy --> Daemon["fw-daemon · HTTP / IPC"]
     CLI["fleet-watch CLI"] --> Daemon
     MCP["fw-mcp · stdio"] --> Daemon
@@ -220,13 +226,13 @@ flowchart TD
     Daemon --> Schedules["Schedules"]
     Daemon --> RAG["RAG Engine"]
     Daemon --> Meters["Meters / Pacing"]
-    Daemon --> Bridge["T3 Bridge · HTTP / WebSocket"]
+    Daemon --> Bridge["T3 bridge · SQLite reads / CLI delivery"]
     Schedules --> Router
     Delegates --> Router
     RAG --> Router
     Meters --> Router
     Router --> Providers["External / local providers · Claude / Codex / Gemini (AGY) / Qwen4 / Bonsai / Colab"]
-    Bridge --> Providers
+    Bridge --> ClientCLI["T3 Code"]
 ```
 
 The proxy is optional. Local clients can connect directly. The CLI and MCP server also read local state.
@@ -238,16 +244,20 @@ Line counts include inline tests.
 
 {workspace()}
 
-## Daemon HTTP / WebSocket API Surface
+## Daemon HTTP API Surface
 
 Start at `fw-daemon/src/http.rs` for dispatch and `web_host_routes.rs` for web handlers.
-The table includes referenced constants and literal paths. Trailing slashes mark prefixes for
-dynamic resources. Core routes use the suffix parser in `cores.rs`.
+The table follows `http/resource_lookup.rs`, `http/method_policy.rs`, browser auth and the
+desktop, experiment, model drift, review profile and custom core handlers. It covers
+the /v1 and /api namespaces, including aliases. Braces mark dynamic segments.
+The typed OpenAPI contract covers a subset of these operations.
 Webhook URL redaction in `webhook_triggers.rs` recognizes {", ".join(webhook_formats())}.
 These formats are listed separately from HTTP dispatch.
-Check the handler for verbs, suffixes and access rules.
+Check each handler for access rules and accepted parameter values.
 `GET /v1/events/stream` uses server-sent events (SSE). WebSocket references in the web host
 concern upstream connections.
+
+{routes()}
 
 ### Typed v1 payloads
 
@@ -263,8 +273,6 @@ python -I -X utf8 tools/generate_v1_clients.py
 The second command reads `docs/openapi.v1.json` and writes the web route table and both
 clients’ `src/generated/v1-client.ts` and `src/generated/v1-contract.ts`. Use `V1Requests` and
 `V1Responses` by operation name. Callers still validate incoming data at runtime.
-
-{routes()}
 
 ## CLI & MCP Surface
 
@@ -283,7 +291,8 @@ clients’ `src/generated/v1-client.ts` and `src/generated/v1-contract.ts`. Use 
 - Desktop starts at `desktop/src/main.tsx` → `App.tsx`. Top-level directories include {codes(folders)}.
 - Native entry at `desktop/src-tauri/src/main.rs`. Follow `lib.rs` and `daemon_client.rs` for daemon calls.
 - Android APK build entrypoints include {codes(builds)}. Each shell has its own AndroidManifest.xml.
-- Mobile starts at `mobile/index.ts` → `mobile/src/App.tsx`. Build profiles live in `mobile/eas.json`.
+- The iOS WebView shell starts at `ios/FleetWatchApp/Sources/FleetWatchApp.swift` and embeds the web UI in WKWebView.
+- Expo Mobile starts at `mobile/index.ts` → `mobile/src/App.tsx`. Build profiles live in `mobile/eas.json`.
 
 ## RAG & Storage Architecture
 
@@ -304,7 +313,8 @@ clients’ `src/generated/v1-client.ts` and `src/generated/v1-contract.ts`. Use 
 | Scope | Discovery or command |
 | --- | --- |
 | Rust workspace | `cargo test --manifest-path rust/Cargo.toml --workspace --locked` |
-| Web | {len(list((ROOT / 'tests').glob('*.test.cjs'))) + len(list((ROOT / 'tests').glob('*.test.mjs')))} files matching `tests/*.test.cjs` and `tests/*.test.mjs` |
+| Web | {len(list((ROOT / 'tests').glob('*.test.*')))} files matching `tests/*.test.*` |
+| Android web settings | `tests/fw_android/phone_settings.test.js` is counted separately from Web. |
 | Live daemon E2E | `tests/test_live_daemon_regression.py` starts a built `fw-daemon` on a loopback port with a temporary state directory and checks the HTTP and dashboard contract |
 | Desktop | {len(list(desktop.rglob('*.test.*')))} files matching `desktop/src/**/*.test.*` |
 | OSS metadata and privacy | {len(list((ROOT / 'tests').glob('test_oss_*.py')))} files matching `tests/test_oss_*.py` |

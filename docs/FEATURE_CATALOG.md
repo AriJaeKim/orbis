@@ -7,8 +7,9 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | Surface | Count |
 | --- | --- |
 | Workspace crates | 7 |
-| API route families | 58 |
-| Route literals and prefixes | 183 |
+| API route families | 61 |
+| API paths | 222 |
+| API operations (excluding HEAD) | 287 |
 | MCP tools | 51 |
 | CLI commands | 15 |
 | Web tabs | 5 |
@@ -19,17 +20,17 @@ Generated from repository source. Some capabilities depend on build flags, confi
 
 Workspace · `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
 
-Route families follow the architecture map. Each namespace groups single-segment paths under `(root)`. Trailing slashes indicate dynamic prefixes. The tables below group paths by task.
+Route families follow the architecture map. Each namespace groups single-segment paths under `(root)`. Braces mark dynamic path segments. Each method and path pair counts once. The tables below group paths by task.
 
 ## Feature Reality Scorecard & Open Gaps
 
-These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. Tauri commands need registration and a reachable literal call (including known bridges). Caller-only names indicate drift. API families need dispatch and a client request for every literal or prefix. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Hook modes need shim dispatch, compatible CLI events, matching config consumption, an authenticated handler, a mounted editor and custom creation. Curated loops need a resolved Rust prompt, persisted opt-in, authenticated editing and custom creation, and a scheduler that collects due work and executes prompts. Record-only dispatch cannot qualify. Legacy includes duplicate controls and aliases that may still serve callers.
+These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. Tauri commands need registration and a reachable literal call (including known bridges). Caller-only names indicate drift. API families need dispatch and a client request for each client-facing literal or prefix. A prefix match does not establish use of each action or HTTP method. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Hook modes need shim dispatch, compatible CLI events, matching config consumption, an authenticated handler, a mounted editor and custom creation. Curated loops need a resolved Rust prompt, persisted opt-in, authenticated editing and custom creation, and a scheduler that collects due work and executes prompts. Record-only dispatch cannot qualify. Legacy includes duplicate controls and aliases that may still serve callers.
 
-Found client requests for **176 of 183** cataloged routes and reachable mounts for **31 of 31** desktop panels before applying behavioral overrides. Static checks determine **283** entries. Manifest overrides determine **11** entries.
+Found client requests for **188 of 198** distinct literals or dynamic prefixes across the full API. **31 of 31** desktop panels have reachable mounts before behavioral overrides. The v1/models family has partial client coverage overall. Its score below covers catalog, probe, refresh and registry calls. The **3** model drift endpoints are API only. Static checks determine **287** entries. Manifest overrides determine **11** entries.
 
 | Surface | Live & Wired | Built / Unwired | Partially Wired / Drifted | Dead / Legacy | Total |
 | --- | --- | --- | --- | --- | --- |
-| API route families | 51 | 3 | 4 | 0 | 58 |
+| API route families | 54 | 3 | 4 | 0 | 61 |
 | MCP tools | 51 | 0 | 0 | 0 | 51 |
 | CLI commands | 15 | 0 | 0 | 0 | 15 |
 | Web tabs | 5 | 0 | 0 | 0 | 5 |
@@ -39,14 +40,14 @@ Found client requests for **176 of 183** cataloged routes and reachable mounts f
 | Desktop panels | 30 | 0 | 1 | 0 | 31 |
 | Hook modes | 12 | 0 | 0 | 0 | 12 |
 | Curated loops | 16 | 0 | 0 | 0 | 16 |
-| Mobile shells and screens | 5 | 1 | 0 | 0 | 6 |
-| **Total** | 281 | 5 | 8 | 0 | 294 |
+| Mobile shells and screens | 6 | 1 | 0 | 0 | 7 |
+| **Total** | 285 | 5 | 8 | 0 | 298 |
 
 <details><summary>Per-surface status matrix (API families omit the leading slash)</summary>
 
 | Surface | Status | Entries |
 | --- | --- | --- |
-| API route families | Live & Wired | `api/(root)`, `api/hooks`, `api/local-llm`, `v1/adhoc`, `v1/auth`, `v1/auto`, `v1/backlog`, `v1/coach`, `v1/colab`, `v1/cores`, `v1/custom-scripts`, `v1/cutover`, `v1/dashboard`, `v1/delegation`, `v1/devices`, `v1/diagnostics`, `v1/dispatch`, `v1/events`, `v1/experiments`, `v1/export`, `v1/feature-requests`, `v1/file-policy`, `v1/fleet`, `v1/glasses`, `v1/hook-modules`, `v1/hook-timers`, `v1/hooks`, `v1/import`, `v1/integrations`, `v1/license`, `v1/local-llm`, `v1/mcp`, `v1/memory-files`, `v1/models`, `v1/packs`, `v1/preview`, `v1/projects`, `v1/prompt`, `v1/rag`, `v1/regression`, `v1/reviews`, `v1/secrets`, `v1/standalone`, `v1/tailscale`, `v1/team`, `v1/telemetry`, `v1/threads`, `v1/updater`, `v1/wake`, `v1/workspace`, `v1/worktrees` |
+| API route families | Live & Wired | `api/(root)`, `api/hooks`, `api/local-llm`, `v1/adhoc`, `v1/approvals`, `v1/auth`, `v1/auto`, `v1/backlog`, `v1/coach`, `v1/colab`, `v1/connectors`, `v1/cores`, `v1/custom-scripts`, `v1/cutover`, `v1/dashboard`, `v1/delegation`, `v1/devices`, `v1/diagnostics`, `v1/dispatch`, `v1/events`, `v1/experiments`, `v1/export`, `v1/feature-requests`, `v1/file-policy`, `v1/fleet`, `v1/glasses`, `v1/hook-modules`, `v1/hook-timers`, `v1/hooks`, `v1/import`, `v1/integrations`, `v1/license`, `v1/local-llm`, `v1/mcp`, `v1/memory-files`, `v1/models`, `v1/packs`, `v1/preview`, `v1/projects`, `v1/prompt`, `v1/rag`, `v1/regression`, `v1/review-process`, `v1/reviews`, `v1/secrets`, `v1/standalone`, `v1/tailscale`, `v1/team`, `v1/telemetry`, `v1/threads`, `v1/updater`, `v1/wake`, `v1/workspace`, `v1/worktrees` |
 | API route families | Built / Unwired | `v1/delegates`, `v1/harness`, `v1/prs` |
 | API route families | Partially Wired / Drifted | `v1/(root)`, `v1/loops`, `v1/providers`, `v1/schedules` |
 | MCP tools | Live & Wired | `ci_logs`, `ci_rerun`, `collab_fetch`, `collab_headers`, `collab_post`, `collab_read`, `collab_status`, `delegate_task`, `device_action`, `device_list`, `device_screenshot`, `lesson_get`, `lesson_list`, `lesson_match`, `lesson_propose`, `lesson_search`, `lesson_status`, `lesson_verify`, `mcp_server_update`, `orchestrator_capabilities`, `pace_status`, `pr_list`, `pr_unwatch`, `pr_watch`, `preview_open`, `preview_screenshot`, `preview_status`, `project_rules`, `queue_status`, `rag_document`, `rag_search`, `request_secret`, `roster_status`, `schedule_delete`, `schedule_list`, `schedule_task`, `task_cancel`, `task_list`, `task_status`, `team_gate`, `thread_interrupt`, `thread_launch`, `thread_list`, `thread_organize`, `thread_read`, `thread_send`, `usage_history`, `usage_status`, `worktree_create`, `worktree_list`, `worktree_remove` |
@@ -61,7 +62,7 @@ Found client requests for **176 of 183** cataloged routes and reachable mounts f
 | Desktop panels | Partially Wired / Drifted | `ProPowerPanel` |
 | Hook modes | Live & Wired | `auto_refill`, `dispatch_gate_hook`, `guard_commands`, `guard_paths`, `guard_protected_branches`, `handoff_snapshot`, `lesson_prompt_inject`, `prompt_cache_guard`, `rag_inject`, `surgical_read_guard`, `usage_hook`, `usage_statusline` |
 | Curated loops | Live & Wired | `competitor_parity`, `daemon_meter_health`, `design_cohesiveness_auditor`, `disk_grants_guard`, `dispatch_queue_tick`, `docs_links_hygiene`, `model-capability-calibration`, `morning_review_digest`, `online_research`, `oss_competitor_harvest`, `oss_privacy_security`, `polymath_investigation`, `rag_quality`, `smart_glasses_perf`, `ui_design_guide`, `worktree_cleanup` |
-| Mobile shells and screens | Live & Wired | `ConsoleScreen`, `FleetScreen`, `MonitorScreen`, `SettingsScreen`, `com.fleetwatch.app` |
+| Mobile shells and screens | Live & Wired | `ConsoleScreen`, `FleetScreen`, `MonitorScreen`, `SettingsScreen`, `com.fleetwatch.app`, `iOS WebView shell` |
 | Mobile shells and screens | Built / Unwired | `cuw.companion` |
 
 </details>
@@ -82,30 +83,31 @@ The [classifier](../tools/feature_reality.py) checks client requests, command an
 | Desktop views | `Schedules` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Requires daemon scheduling to be enabled. The Schedules view shows whether the daemon scheduler is active or disabled. |
 | Mobile shells and screens | `cuw.companion` | [MainActivity.java](../android/src/cuw/companion/MainActivity.java) · Standalone link launcher. |
 | Desktop panels | `ProPowerPanel` | [panelRegistry.tsx](../desktop/src/panelWorkbench/panelRegistry.tsx) · Worktree scans, pruning, updater controls and the air-gap preference are live. Dispatcher enforcement is unconfirmed. Build rollback is a preview. |
+| API route families | `v1/models` | [Model drift](../rust/crates/fw-daemon/src/model_drift/routes.rs) · No bundled client requests were detected for drift status, configuration or outcomes. |
 
 ## Core Platform & Control Plane
 
 | Capability | API entry points |
 | --- | --- |
 | Attachments & transcription | `/v1/attachments`, `/v1/transcribe` |
-| Authentication & sessions | `/v1/auth/login`, `/v1/auth/logout`, `/v1/auth/reset`, `/v1/auth/status`, `/v1/devices`, `/v1/devices/` |
+| Authentication & sessions | `/v1/auth/login`, `/v1/auth/logout`, `/v1/auth/reset`, `/v1/auth/status`, `/v1/devices`, `/v1/devices/{id}/action`, `/v1/devices/{id}/screenshot` |
 | Diagnostics & health | `/v1/diagnostics/export`, `/v1/health`, `/v1/ready`, `/v1/status`, `/v1/telemetry/resources` |
-| Feature requests & backlog | `/v1/backlog`, `/v1/backlog/`, `/v1/backlog/bookmarks`, `/v1/backlog/status-summary`, `/v1/feature-requests`, `/v1/feature-requests/` |
+| Feature requests & backlog | `/v1/backlog`, `/v1/backlog/bookmarks`, `/v1/backlog/status-summary`, `/v1/backlog/{id}/close`, `/v1/feature-requests`, `/v1/feature-requests/{id}` |
 | Fleet & dashboard | `/v1/dashboard`, `/v1/dashboard/snapshot`, `/v1/fleet/peers`, `/v1/live` |
 | Import & export | `/v1/export/configs-md`, `/v1/export/info`, `/v1/import/service` |
 | Licensing | `/v1/license`, `/v1/license/import` |
-| PR watch & CI | `/v1/prs`, `/v1/prs/`, `/v1/prs/watch`, `/v1/prs/watch/` |
+| PR watch & CI (Built / Unwired) | `/v1/prs`, `/v1/prs/watch`, `/v1/prs/watch/{id}`, `/v1/prs/{id}/ci-logs`, `/v1/prs/{id}/ci-rerun` |
 | Preview | `/v1/preview/html/validate`, `/v1/preview/open`, `/v1/preview/screenshot`, `/v1/preview/status` |
 | Runtime switches & capabilities | `/v1/capabilities`, `/v1/toggles` |
 | SSE events | `/v1/events/stream` |
-| Secrets request flow | `/v1/secrets/`, `/v1/secrets/pending`, `/v1/secrets/request` |
+| Secrets request flow | `/v1/secrets/pending`, `/v1/secrets/request`, `/v1/secrets/{id}/cancel`, `/v1/secrets/{id}/consume`, `/v1/secrets/{id}/submit` |
 | Standalone cutover | `/v1/cutover/readiness`, `/v1/cutover/safe-console-check`, `/v1/standalone/cutover` |
 | Tailscale & Serve proxy | `/v1/tailscale/status` |
 | Updater & rollback | `/v1/updater/check`, `/v1/updater/remove`, `/v1/updater/restore`, `/v1/updater/status` |
 | Workspace files & Git | `/v1/workspace/file`, `/v1/workspace/git`, `/v1/workspace/tree` |
-| Worktrees | `/v1/worktrees`, `/v1/worktrees/`, `/v1/worktrees/prune` |
+| Worktrees | `/v1/worktrees`, `/v1/worktrees/prune`, `/v1/worktrees/{id}`, `/v1/worktrees/{id}/diff` |
 
-Use `ci_logs` and `ci_rerun` for watched pull requests.
+The MCP server registers `ci_logs` and `ci_rerun`. PR polling requires daemon configuration.
 
 Source · [auth_store](../rust/crates/fw-daemon/src/auth_store.rs), [tailscale](../rust/crates/fw-daemon/src/tailscale.rs), [updater](../rust/crates/fw-daemon/src/updater.rs), [secrets_prompt](../rust/crates/fw-daemon/src/secrets_prompt.rs), [sse](../rust/crates/fw-daemon/src/sse.rs), [pr_watch](../rust/crates/fw-daemon/src/pr_watch.rs)
 
@@ -114,19 +116,27 @@ Source · [auth_store](../rust/crates/fw-daemon/src/auth_store.rs), [tailscale](
 | Capability | API entry points |
 | --- | --- |
 | 24/7 improvement loops | `/v1/loops/catalog`, `/v1/loops/toggle` |
-| Auto-delegation & resource guards | `/v1/auto/classify`, `/v1/auto/policy`, `/v1/delegates`, `/v1/delegates/` |
-| Coach loop & lessons | `/v1/coach/lessons`, `/v1/coach/lessons/propose`, `/v1/coach/lessons/verify`, `/v1/coach/tick` |
+| Auto-delegation & resource guards | `/v1/auto/classify`, `/v1/auto/policy`, `/v1/delegates`, `/v1/delegates/{id}`, `/v1/delegates/{id}/cancel`, `/v1/delegates/{id}/logs` |
+| Coach lessons (L2.5) | `/v1/coach/lessons`, `/v1/coach/lessons/propose`, `/v1/coach/lessons/verify`, `/v1/coach/tick` |
+| Custom cores | `/v1/cores`, `/v1/cores/template`, `/v1/cores/verify`, `/v1/cores/{id}`, `/v1/cores/{id}/duplicate` |
 | Custom harnesses | `/v1/harness/prompt`, `/v1/harnesses` |
 | Dispatch evaluation & ledger | `/v1/dispatch/evaluate`, `/v1/dispatch/ledger` |
-| Experiments | `/v1/experiments`, `/v1/experiments/`, `/v1/experiments/settings` |
-| MCP servers | `/v1/mcp`, `/v1/mcp/servers`, `/v1/mcp/servers/` |
-| Multi-provider adapters & models | `/api/local-llm/config`, `/api/local-llm/start`, `/api/local-llm/status`, `/api/local-llm/stop`, `/v1/local-llm/config`, `/v1/local-llm/start`, `/v1/local-llm/status`, `/v1/local-llm/stop`, `/v1/models`, `/v1/models/catalog`, `/v1/models/probe`, `/v1/models/refresh`, `/v1/models/registry`, `/v1/models/registry/`, `/v1/models/registry/probe`, `/v1/providers`, `/v1/providers/auth`, `/v1/providers/capabilities`, `/v1/providers/codex-api`, `/v1/providers/custom`, `/v1/providers/custom/`, `/v1/providers/eval`, `/v1/providers/ingest`, `/v1/providers/outcome`, `/v1/providers/script`, `/v1/providers/test` |
-| Polymath Packs | `/v1/packs`, `/v1/packs/` |
-| Prompt router, steering & queue | `/v1/adhoc`, `/v1/adhoc/`, `/v1/clarify`, `/v1/prompt`, `/v1/prompt/history`, `/v1/prompt/steer`, `/v1/prompt/trace` |
-| Schedules | `/v1/schedules`, `/v1/schedules/`, `/v1/schedules/preview` |
-| T3 bridge | `/v1/integrations/t3`, `/v1/integrations/t3/outputs`, `/v1/integrations/t3/quota-source`, `/v1/integrations/t3/threads`, `/v1/integrations/t3/threads/` |
-| Threads & output | `/api/thread`, `/api/thread-output`, `/v1/thread-output`, `/v1/threads`, `/v1/threads/` |
+| Experiments | `/v1/experiments`, `/v1/experiments/settings`, `/v1/experiments/{id}`, `/v1/experiments/{id}/record-epoch` |
+| MCP servers | `/v1/mcp`, `/v1/mcp/servers`, `/v1/mcp/servers/{id}` |
+| Model drift (API only) | `/v1/models/drift`, `/v1/models/drift/config`, `/v1/models/drift/outcome` |
+| Multi-provider adapters & models | `/api/local-llm/config`, `/api/local-llm/start`, `/api/local-llm/status`, `/api/local-llm/stop`, `/v1/local-llm/config`, `/v1/local-llm/start`, `/v1/local-llm/status`, `/v1/local-llm/stop`, `/v1/models`, `/v1/models/catalog`, `/v1/models/probe`, `/v1/models/refresh`, `/v1/models/registry`, `/v1/models/registry/probe`, `/v1/models/registry/{id}`, `/v1/providers`, `/v1/providers/auth`, `/v1/providers/capabilities`, `/v1/providers/codex-api`, `/v1/providers/custom`, `/v1/providers/custom/{id}`, `/v1/providers/eval`, `/v1/providers/ingest`, `/v1/providers/outcome`, `/v1/providers/script`, `/v1/providers/test` |
+| Polymath Packs | `/v1/packs`, `/v1/packs/{id}`, `/v1/packs/{id}/export` |
+| Prompt router, steering & queue | `/v1/adhoc`, `/v1/adhoc/{id}`, `/v1/clarify`, `/v1/prompt`, `/v1/prompt/history`, `/v1/prompt/steer`, `/v1/prompt/trace` |
+| Schedules | `/v1/schedules`, `/v1/schedules/preview`, `/v1/schedules/{id}`, `/v1/schedules/{id}/run`, `/v1/schedules/{id}/runs/{run}/artifact` |
+| T3 SQLite reads & CLI delivery | `/v1/integrations/t3`, `/v1/integrations/t3/outputs`, `/v1/integrations/t3/quota-source`, `/v1/integrations/t3/threads`, `/v1/integrations/t3/threads/{id}`, `/v1/integrations/t3/threads/{id}/send` |
+| Threads & output | `/api/thread`, `/api/thread-output`, `/v1/thread-output`, `/v1/threads`, `/v1/threads/import-handoff`, `/v1/threads/{id}`, `/v1/threads/{id}/archive`, `/v1/threads/{id}/clear`, `/v1/threads/{id}/handoff`, `/v1/threads/{id}/interrupt`, `/v1/threads/{id}/messages`, `/v1/threads/{id}/tail` |
 | Wake delivery | `/v1/wake/delivery`, `/v1/wake/inbox`, `/v1/wake/poll`, `/v1/wake/status` |
+
+Auto routing uses task tiers. Pro rules can be saved and reloaded, but dispatch ignores those rows.
+
+The T3 bridge reads SQLite projections in read-only mode and delivers messages through the installed CLI.
+
+Custom core verification checks an HTTP health endpoint, connects to a Unix socket or checks for an executable binary without launching it.
 
 The [research pre-filter](../tools/research_dedup.py) rechecks `[WATCH]` duplicates on a changed tag (`--observed-tag` or `--observed-release`), an unusable date or seven elapsed days. The [Tier-0 starter](../examples/starter-config/schedules.example.json) is a paused daily Colab check on synthetic cases. See [setup and activation](../examples/starter-config/README.md) for `POST /v1/schedules` and the required native harness.
 
@@ -134,21 +144,21 @@ Built-in harness adapters · `ClaudeCode`, `CodexCli`, `GeminiCli`, `Antigravity
 
 Starter packs · `music`, `math`, `science`, `racing`, `video_games`
 
-Source · [http/delegate_guards](../rust/crates/fw-daemon/src/http/delegate_guards.rs), [queued_run_order](../rust/crates/fw-daemon/src/queued_run_order.rs), [auto_router](../rust/crates/fw-daemon/src/auto_router.rs), [schedule_runner](../rust/crates/fw-daemon/src/schedule_runner.rs), [t3_integration](../rust/crates/fw-daemon/src/t3_integration.rs)
+Source · [http/delegate_guards](../rust/crates/fw-daemon/src/http/delegate_guards.rs), [queued_run_order](../rust/crates/fw-daemon/src/queued_run_order.rs), [auto_router](../rust/crates/fw-daemon/src/auto_router.rs), [schedule_runner](../rust/crates/fw-daemon/src/schedule_runner.rs), [t3_chat](../rust/crates/fw-daemon/src/t3_chat.rs), [cores](../rust/crates/fw-daemon/src/cores.rs)
 
 ## Token Economics, Meters & Pacing
 
 | Capability | API entry points |
 | --- | --- |
 | Colab pacing | `/v1/colab/pacing` |
-| Colab runtime | `/v1/colab/clear-lock`, `/v1/colab/probe`, `/v1/colab/settings`, `/v1/colab/start`, `/v1/colab/status`, `/v1/colab/stop` |
+| Colab probe & runtime | `/v1/colab/clear-lock`, `/v1/colab/probe`, `/v1/colab/settings`, `/v1/colab/start`, `/v1/colab/status`, `/v1/colab/stop` |
 | Delegation balance policy | `/v1/delegation/balance`, `/v1/delegation/balance/policy` |
 | Pacing modes | `/v1/pacing`, `/v1/providers/pacing-mode` |
 | Usage meters & token economics | `/v1/token-economics` |
 
-Accepted provider pacing modes · `auto`, `normal`, `catch_up`, `slow`, `burn`, `hold`
+Provider pacing modes accepted by Desktop and the daemon write route · `normal`, `catch_up`, `burn`, `hold`
 
-Source · [meters](../rust/crates/fw-daemon/src/meters.rs), [token_economics](../rust/crates/fw-daemon/src/token_economics.rs), [balance_input](../rust/crates/fw-daemon/src/balance_input.rs), [colab_pacing](../rust/crates/fw-daemon/src/colab_pacing.rs)
+Source · [http/rw_options](../rust/crates/fw-daemon/src/http/rw_options.rs), [meters](../rust/crates/fw-daemon/src/meters.rs), [token_economics](../rust/crates/fw-daemon/src/token_economics.rs), [balance_input](../rust/crates/fw-daemon/src/balance_input.rs), [colab_pacing](../rust/crates/fw-daemon/src/colab_pacing.rs)
 
 Web Settings includes **Subscription Optimization**.
 
@@ -158,8 +168,8 @@ Web Settings includes **Subscription Optimization**.
 | --- | --- |
 | Context policy | `/v1/context-policy` |
 | Incremental sync | `/v1/rag/sync`, `/v1/rag/sync/config` |
-| Memory files | `/v1/memory-files`, `/v1/memory-files/` |
-| Projects | `/v1/projects`, `/v1/projects/` |
+| Memory files | `/v1/memory-files`, `/v1/memory-files/{id}` |
+| Projects | `/v1/projects`, `/v1/projects/{id}`, `/v1/projects/{id}/design-doc`, `/v1/projects/{id}/rules` |
 | Retrieval & collections | `/v1/rag/collections`, `/v1/rag/contents`, `/v1/rag/document`, `/v1/rag/engine`, `/v1/rag/policy`, `/v1/rag/probe`, `/v1/rag/query`, `/v1/rag/rebuild`, `/v1/rag/telemetry` |
 | Thread search | `/v1/rag/threads/search` |
 
@@ -177,8 +187,8 @@ The project page exposes **Project Rules**.
 | --- | --- |
 | File visibility policy | `/v1/file-policy`, `/v1/file-policy/check`, `/v1/file-policy/session` |
 | Grants | `/v1/grants` |
-| Hooks, timers & scripts | `/api/hooks/toggle`, `/v1/custom-scripts`, `/v1/custom-scripts/`, `/v1/custom-scripts/config`, `/v1/hook-timers`, `/v1/hook-timers/`, `/v1/hooks/config`, `/v1/hooks/custom` |
-| Review process | `/v1/review-process`, `/v1/reviews`, `/v1/reviews/` |
+| Hooks, timers & scripts | `/api/hooks/toggle`, `/v1/custom-scripts`, `/v1/custom-scripts/config`, `/v1/custom-scripts/{id}`, `/v1/custom-scripts/{id}/run`, `/v1/hook-timers`, `/v1/hook-timers/{id}`, `/v1/hook-timers/{id}/logs`, `/v1/hook-timers/{id}/run`, `/v1/hooks/config`, `/v1/hooks/custom`, `/v1/hooks/guard-preview`, `/v1/hooks/guard-rules`, `/v1/hooks/pretool-rules`, `/v1/hooks/safety` |
+| Review process | `/v1/review-process`, `/v1/review-process/profiles`, `/v1/review-process/profiles/{id}`, `/v1/reviews`, `/v1/reviews/{id}` |
 | Verification gates & regression | `/v1/regression/summary`, `/v1/verify` |
 
 Source · [file_policy](../rust/crates/fw-daemon/src/file_policy.rs), [hook_timers](../rust/crates/fw-daemon/src/hook_timers.rs), [grants](../rust/crates/fw-daemon/src/grants.rs), [review_process](../rust/crates/fw-daemon/src/review_process.rs), [regression](../rust/crates/fw-daemon/src/regression.rs)
@@ -190,7 +200,8 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 | Suite | Files | Discovery |
 | --- | --- | --- |
 | Python | 61 | `tests/test_*.py` |
-| Web & shell scripts | 70 | `tests/**/*.test.*` |
+| Web | 69 | `tests/*.test.*` |
+| Android web settings | 1 | `tests/fw_android/*.test.js` |
 | Rust integration | 49 | `rust/crates/*/tests/*.rs` |
 | Desktop | 161 | `desktop/src/**/*.test.*` |
 | Mobile | 1 | `mobile/tests/*.test.*` |
@@ -203,8 +214,8 @@ Counts exclude inline Rust tests and nested integration helpers.
 
 | Capability | API entry points |
 | --- | --- |
-| approvals | `/v1/approvals` |
-| cores | `/v1/cores`, `/v1/cores/verify` |
+| approvals | `/v1/approvals`, `/v1/approvals/{id}/decide` |
+| connectors | `/v1/connectors`, `/v1/connectors/{id}/test` |
 | glasses | `/v1/glasses/hud` |
 | hook-modules | `/v1/hook-modules/toggle` |
 | skills | `/v1/skills` |
@@ -213,6 +224,8 @@ Counts exclude inline Rust tests and nested integration helpers.
 ## Client Surfaces
 
 ### Web tabs & Settings groups
+
+The Orbis tab uses the internal ID constellation.
 
 Tab IDs · `chats`, `project`, `constellation`, `monitor`, `fleet`
 
@@ -276,12 +289,13 @@ Panels are components whose names end in `Panel`. Paths are relative to `desktop
 | components/visualizer | `MultiVisualizerDeck`, `VisualizerPanel` |
 | panelWorkbench | `HostSummary`, `LiveFeed`, `PanelWorkbench` |
 
-### Android APK & Mobile Expo shells
+### Android APK, iOS WebView shell & Expo Mobile
 
 | Shell | Package or screens | Entry point |
 | --- | --- | --- |
 | Android APK | `cuw.companion` | `android/build_apk.py` |
 | Android APK | `com.fleetwatch.app` | `android/fw-app/build_fw_apk.py` |
+| iOS WebView shell | SwiftUI with WKWebView | `ios/FleetWatchApp/Sources/FleetWatchApp.swift` |
 | Mobile Expo | `ConsoleScreen`, `FleetScreen`, `MonitorScreen`, `SettingsScreen` | `mobile/src/App.tsx` |
 
 ### `fleet-watch` commands

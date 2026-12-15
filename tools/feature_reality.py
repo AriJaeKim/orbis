@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 
 from tools import catalog_wiring
+from tools.daemon_routes import ROUTE, code, rust
 from tools import feature_reality_callers
 from tools import generate_architecture_map as atlas
 from tools.tauri_calls import invocations
@@ -25,20 +26,6 @@ LIVE, BUILT, PARTIAL, DEAD = STATUSES = (
     "Live & Wired", "Built / Unwired", "Partially Wired / Drifted", "Dead / Legacy")
 HOOK_SURFACE = "Hook modes"
 LOOP_SURFACE = "Curated loops"
-ROUTE = r"/(?:api|v1)/[a-z0-9_/-]+"
-
-
-def code(text):
-    # Anchor comment starts so string literals such as image/* cannot swallow scripts.
-    return re.sub(r"(?ms)(?<!\S)(?:/\*.*?\*/|//[^\n]*)", "", text)
-
-
-def rust(path):
-    source = atlas.production(path)
-    # Some crates put test-only functions or differently named test modules inline.
-    source = re.sub(r"(?ms)^#\[cfg\(test\)\]\s*(?:#\[[^\n]+\]\s*)*(?:pub )?(?:fn|mod) \w+[^\n]*?\{.*?^}",
-                    "", source)
-    return code(source)
 
 
 def routing_source():
@@ -46,24 +33,13 @@ def routing_source():
 
 
 def handlers():
-    """Require a dispatch arm, not just a path declared in a route module."""
-    http = routing_source()
-    dispatch = http.split("fn resource(", 1)[1].split("\n}", 1)[0]
-    paths = set(re.findall(f'"({ROUTE})"', dispatch))
-    keys = set(re.findall(r"\b[A-Z][A-Z_0-9]+\b", dispatch))
-    if "auth::respond(" in http:
-        auth = rust(DAEMON / "http/auth.rs")
-        for key, alias in re.findall(r"(AUTH_\w+) as (\w+)", auth):
-            if re.search(rf"\b{alias} =>", auth):
-                keys.add(key)
-    for file in DAEMON.glob("*.rs"):
-        for key, path in re.findall(r'const (\w+):\s*&str\s*=\s*"(' + ROUTE + ')"', rust(file)):
-            if key in keys:
-                paths.add(path)
-    # User cores dispatch through a suffix parser outside the atlas literal inventory.
-    if "cores::suffix(p)" in dispatch:
-        paths.update(re.findall(r'strip_prefix\("(' + ROUTE + r')"\)', rust(DAEMON / "cores.rs")))
-    return paths
+    """Use the same mounted path templates as the architecture map."""
+    return {path for _, path in atlas.route_operations()}
+
+
+def request_keys(paths):
+    """Callers prove a dynamic prefix, not every possible action or method."""
+    return {path.partition("{")[0] for path in paths}
 
 
 # Match a request argument, including query strings, format! and dynamic item prefixes.
@@ -365,6 +341,12 @@ def mobile():
             entry = build.parent / "src" / package.replace(".", "/") / "MainActivity.java"
             launches = 'android.intent.action.MAIN' in xml and '".MainActivity"' in xml
             result[package] = LIVE if launches and entry.is_file() else BUILT
+    ios = ROOT / "ios/FleetWatchApp/Sources"
+    if (ios / "FleetWatchApp.swift").is_file():
+        mounted = all((ios / file).is_file() and token in code(atlas.read(ios / file)) for file, token in (
+            ("FleetWatchApp.swift", "ContentView()"), ("ContentView.swift", "WebView(controller:"),
+            ("WebView.swift", "WKWebView(")))
+        result["iOS WebView shell"] = LIVE if mounted else BUILT
     entry = ROOT / "mobile/src/App.tsx"
     app = code(atlas.read(entry))
     for screen in re.findall(r"""from ['"]\./screens/(\w+)['"]""", app):
@@ -426,9 +408,16 @@ def classify(families, modules, commands, tabs, settings, views, panels):
         called.update(requests(source))
     for source in native_callers():
         called.update(requests(source))
+    # The drift API exposes the daemon's advisory telemetry to external clients.
+    # Report those endpoints separately from the bundled clients' request matrix.
+    advisory = {"/v1/models/drift", "/v1/models/drift/config", "/v1/models/drift/outcome"}
+    if not advisory <= registered or advisory & called:
+        raise ValueError("Recheck model drift API-only classification against dispatch and client requests")
+    client_routes = {key: request_keys(set(paths) - advisory) for key, paths in families.items()}
+    registered_keys = request_keys(registered)
     proof_rows = []
     matrix = {
-        "API route families": {key: family_status(paths, registered, called) for key, paths in families.items()},
+        "API route families": {key: family_status(paths, registered_keys, called) for key, paths in client_routes.items()},
         "MCP tools": mcp(modules),
         "CLI commands": cli(commands),
         "Web tabs": web_tabs(tabs, script, page),
@@ -440,10 +429,15 @@ def classify(families, modules, commands, tabs, settings, views, panels):
         "Mobile shells and screens": mobile(),
     }
     mounted_count = sum(s == LIVE for s in matrix["Desktop panels"].values())
-    routes = {route for paths in families.values() for route in paths}
-    signals = (f"Found client requests for **{len(routes & registered & called)} of {len(routes)}** "
-               f"cataloged routes and reachable mounts for **{mounted_count} of {len(panels)}** desktop panels "
-               "before applying behavioral overrides.")
+    routes = request_keys(path for paths in families.values() for path in paths)
+    signals = (f"Found client requests for **{len(routes & registered_keys & called)} of {len(routes)}** "
+               "distinct literals or dynamic prefixes across the full API. "
+               f"**{mounted_count} of {len(panels)}** desktop panels have reachable mounts before behavioral overrides. "
+               "The v1/models family has partial client coverage overall. Its score below covers catalog, probe, "
+               f"refresh and registry calls. The **{len(advisory)}** model drift endpoints are API only.")
+    proof_rows.append(["API route families", "`v1/models`",
+                       "[Model drift](../rust/crates/fw-daemon/src/model_drift/routes.rs) · "
+                       "No bundled client requests were detected for drift status, configuration or outcomes."])
     raw = {surface: items.copy() for surface, items in matrix.items()}
     rows = apply_gaps(matrix, manifest["gaps"], registered, manifest["bindings"])
     changed = sum(status != raw[surface][name] for surface, items in matrix.items()
@@ -471,7 +465,7 @@ def scorecard(matrix, gaps, signals):
         "These counts describe source wiring. Deployment and runtime behavior require separate checks. "
         "Each surface counts once per inventory. Tauri commands need registration and a reachable "
         "literal call (including known bridges). Caller-only names indicate drift. "
-        "API families need dispatch and a client request for every literal or prefix. Mixed coverage is partial. "
+        "API families need dispatch and a client request for each client-facing literal or prefix. A prefix match does not establish use of each action or HTTP method. Mixed coverage is partial. "
         "A settings group needs a bound control, which can act locally. Dynamic calls can be missed. "
         "Hook modes need shim dispatch, compatible CLI events, matching config consumption, "
         "an authenticated handler, a mounted editor and custom creation. Curated loops need a resolved "

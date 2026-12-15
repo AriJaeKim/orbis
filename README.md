@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>Local-first, open-source control center for running AI coding agents.</b><br>
-  Run Claude, Codex, Gemini, Colab, and local LLMs from one place — with live quota pacing, a Rust daemon, a Tauri desktop app, and a private mobile web UI.
+  Run Claude, Codex, Gemini, and local models from one place. Track quotas, schedule work, and check Colab availability from a private web UI or the Tauri desktop app.
 </p>
 
 <p align="center">
@@ -39,9 +39,9 @@ If you run more than one AI coding tool, you end up juggling tabs, burning throu
 - **Native Rust runtime.** Run the daemon, CLI, hooks, and MCP tools locally. The Tauri desktop app reads live status or saved snapshots.
 - **Usage and pacing.** Track configured provider meters, reset windows, and available headroom. Missing readings stay unknown.
 - **Mobile over Tailscale.** The private web UI brings usage, threads, queues, and devices to your phone. Switch between Main Console and Subs, manage threads with long-press actions, and attach files from the composer. Voice input is available on supported clients.
-- **Task routing and schedules.** Choose a provider or configure task-aligned Auto-mode routing. The release scope includes quota-aware cloud fallback for scheduled tasks, plus optional Colab and local LLM offload.
+- **Task routing and schedules.** Choose a provider or configure task-aligned Auto-mode routing. Scheduled tasks support quota-aware cloud fallback. The Colab probe checks runtime availability.
 - **Search indexed sources.** Use the Live Query Playground to try queries against your RAG index and the Editable Source Manager to choose what to index. Select **Sync Files** for a manual refresh, or opt in to background indexing with the **Auto-sync cadence** control.
-- **Android companion.** The Android release scope includes native Bubbles API support on compatible devices where bubbles are enabled.
+- **Mobile apps.** Android supports bubbles on compatible devices. The [iOS WebView shell](ios/README.md) opens your private dashboard in WKWebView.
 
 ## See Orbis in Action
 
@@ -119,18 +119,21 @@ Orbis reads provider usage and reset times from configured sources. A missing re
 
 ## Full feature list
 
-Every capability below maps directly to [`docs/FEATURE_CATALOG.md`](docs/FEATURE_CATALOG.md) (**7 Rust crates**, **58 API families / 183 routes**, **51 MCP tools**, **15 CLI commands**, **5 Web tabs**, **52 Settings groups**, **40 Tauri commands**, **8 Desktop views**, **31 Desktop panels**, **12 Hook modes**, **16 Curated loops**, **350+ test suites**).
+The [feature catalog](docs/FEATURE_CATALOG.md) tracks implementation and wiring separately. The [daemon map](docs/ARCHITECTURE_MAP.md) lists **61 API families / 222 paths / 287 operations** across the /v1 and /api namespaces, excluding HEAD.
+
+The repository contains **7 Rust crates**, **51 MCP tools**, **15 CLI commands**, **12 hook modes**, **16 curated loops**, and **350 test suite files**.
 
 | Area | What Orbis includes |
 | --- | --- |
 | **Control plane** | Single-source `fw-daemon` store, authenticated loopback HTTP API, SSE event stream (`/v1/events/stream`), device auth & lockouts, Tailscale Serve status, secrets prompt flow, HTML preview, and offline-verified signed updater with rollback. |
 | **Zero-key trial** | Deterministic `DEMO MODE` (`fleet-watch demo` / `?demo=1`) and non-destructive `fleet-watch doctor --dry-run`. |
-| **Orchestration & routing** | Adapters for `ClaudeCode`, `CodexCli`, `GeminiCli`, `Antigravity`, `Freehand`, `OpenCode`, and `Pi`; universal custom providers & user cores; GLiClass task classification (`/v1/auto/classify`), Auto/Pro routing matrices, quota-aware fallback, prompt steering, isolated git worktrees, PR watch/CI logs, and the T3 Code HTTP/WS bridge. |
-| **Schedules & loops** | Cron/interval scheduler, 16 editable & custom-creatable 24/7 loops, Polymath starter packs (`music`, `math`, `science`, `racing`, `video_games`), custom scripts, and Coach Loop L2 lesson verification. |
-| **Meters & pacing** | Per-provider usage ledgers, cache-miss tracking, reset windows, token economics, delegation balance, Colab pacing, and six pacing modes (`auto`, `normal`, `catch_up`, `slow`, `burn`, `hold`). Missing readings stay `unknown`. |
+| **Orchestration & routing** | Adapters for `ClaudeCode`, `CodexCli`, `GeminiCli`, `Antigravity`, `Freehand`, `OpenCode`, and `Pi`; custom providers and core verification (HTTP endpoint, Unix socket, or binary path). Auto routing uses task tiers, with quota-aware fallback, prompt steering, and isolated Git worktrees. Pro rules can be saved and reloaded but do not drive dispatch. |
+| **Integrations** | Orbis reads T3 Code threads from SQLite in read-only mode and sends messages through the installed T3 CLI. PR watch and CI logs are classified as **Built / Unwired**. PR polling requires daemon configuration. |
+| **Schedules & loops** | Cron/interval scheduler, 16 editable & custom-creatable 24/7 loops, Polymath starter packs (`music`, `math`, `science`, `racing`, `video_games`), custom scripts, and [Coach lessons (L2.5)](docs/COACH_LESSONS.md). |
+| **Meters & pacing** | Per-provider usage ledgers, cache-miss tracking, reset windows, token economics, delegation balance, Colab pacing, and four provider pacing modes in Desktop and the daemon write route (`normal`, `catch_up`, `burn`, `hold`). Missing readings stay `unknown`. |
 | **RAG & memory** | Local SQLite FTS5 lexical + compact int8 vector Hybrid RRF search, incremental file sync with configurable cadence, Live Query Playground, Editable Source Manager, thread search, project rules, and memory files. |
 | **Safety & hooks** | 12 `fw-hook-shim` modes (`auto_refill`, `dispatch_gate_hook`, `guard_commands`, `guard_paths`, `guard_protected_branches`, `handoff_snapshot`, `lesson_prompt_inject`, `prompt_cache_guard`, `rag_inject`, `surgical_read_guard`, `usage_hook`, `usage_statusline`), file visibility policy, hash-verified grants, skill frontmatter/link validator + local guard, and CLI repetition guard. |
-| **Clients** | **Web & Mobile Webview** (5 tabs: `Chats`, `Project`, `Constellation` 3D Orbit, `Monitor`, `Fleet`; 52 settings groups; Theme Studio); **Tauri Desktop** (8 views, 31 panels, 40 IPC commands, including XREAL HUD); **Android APK** (`com.fleetwatch.app`, Bubbles API) & **Expo Mobile** shells. |
+| **Clients** | **Web & Mobile Webview** (5 tabs: `Chats`, `Project`, `Orbis` (3D visualizer), `Monitor`, `Fleet`; 52 settings groups; Theme Studio); **Tauri Desktop** (8 views, 31 panels, 40 IPC commands, including XREAL HUD); **Android APK** (`com.fleetwatch.app`, Bubbles API), **iOS WebView shell**, and **Expo Mobile**. |
 
 <details>
 <summary>Complete itemized inventory (CLI commands, 51 MCP tools, 16 curated loops, 31 desktop panels)</summary>
@@ -146,14 +149,14 @@ Every capability below maps directly to [`docs/FEATURE_CATALOG.md`](docs/FEATURE
 
 ![Orbis Application Architecture Map showing client surfaces, fw-daemon control plane subsystems, external/local providers, and the 7 native Rust crates](docs/media/orbis-architecture-map.png)
 
-*Full source-generated topology, crate breakdown, and OpenAPI v1 route tables: [`docs/ARCHITECTURE_MAP.md`](docs/ARCHITECTURE_MAP.md) · [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).*
+*See the topology, crate breakdown, and HTTP methods for each path in [`docs/ARCHITECTURE_MAP.md`](docs/ARCHITECTURE_MAP.md) · [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).*
 
 | Component | Role |
 | --- | --- |
 | `fw-daemon` | Collects state, runs routing/RAG/schedules, and serves the canonical local `/v1/*` API & Web UI |
 | `fleet-watch` | Inspects health, usage, licenses, ops, and diagnostics from the terminal (15 commands) |
 | `fw-hook-shim` | Handles 12 configured agent guard, pacing, RAG, and handoff hook modes |
-| `fw-mcp` | Exposes 51 Orbis orchestration, RAG, PR, and collab tools over stdio MCP |
+| `fw-mcp` | Registers 51 tools over stdio MCP. Availability depends on daemon configuration |
 | `fw-core` / `fw-contract` / `fw-meters` | Shared pacing, int8 RAG, skills/safety validators, typed OpenAPI v1 schemas, and usage ledgers |
 | Tauri desktop & Mobile | Presents dashboards, 3D Orbit, Theme Studio, diagnostics, and private Tailscale mobile console |
 
@@ -165,7 +168,7 @@ Measured pure-Rust v0.1.0 footprints on Windows x64 across the four release prof
 | --- | --- | --- | --- | --- | --- | --- |
 | **Headless Server** (`headless`) | `fw-daemon` (8.27 MB) + `fleet-watch` CLI (2.49 MB) + `fw-mcp` (3.45 MB) | None (headless service unit via systemd / Task Scheduler / launchd) | 14.2 MB uncompressed (8.27 + 2.49 + 3.45 = 14.21 MB; ~5.5 MB zip) | 14.2 MB | ~38-45 MB live RSS RAM | 128 MB |
 | **Barebones** (`barebones`) | Headless binaries + `fw-hook-shim` (2.37 MB) | Main Console Web UI (3.34 MB) + pacing/burn gates + Auto router & fallback chain | 16.6 MB uncompressed (14.21 + 2.37 = 16.58 MB; ~6.4 MB zip) | 19.9 MB (16.58 + 3.34 = 19.92 MB) | ~40-60 MB daemon RSS RAM | 256 MB |
-| **Pared Down (Essential)** (`essential`) | Headless binaries + `fw-hook-shim` (2.37 MB) | Main Console Web UI (3.34 MB) + Android APK (0.12 MB) + safety/guard hooks + local SQLite repo RAG index + Coach Loop + starter 24/7 loops & skills | 16.6 MB uncompressed (16.58 MB; ~6.4 MB zip) | 20.0 MB (20.04 MB) + local SQLite repo RAG index | ~45-80 MB daemon RSS RAM | 256-512 MB |
+| **Pared Down (Essential)** (`essential`) | Headless binaries + `fw-hook-shim` (2.37 MB) | Main Console Web UI (3.34 MB) + Android APK (0.12 MB) + safety/guard hooks + local SQLite repo RAG index + Coach lessons (L2.5) + starter 24/7 loops & skills | 16.6 MB uncompressed (16.58 MB; ~6.4 MB zip) | 20.0 MB (20.04 MB) + local SQLite repo RAG index | ~45-80 MB daemon RSS RAM | 256-512 MB |
 | **Full** (`full`) | Headless binaries + `fw-hook-shim` (2.37 MB) | Essential add-ons + Desktop Tauri app (3.45 MB) + Orbis topology + 2D grid + Theme Studio + all 24/7 loops + sanitized presets (zero secrets or personal paths) | 16.6 MB uncompressed (16.58 MB; ~6.4 MB zip) | 23.5 MB (23.49 MB) + local SQLite repo RAG index | ~45-80 MB daemon RSS + ~120-220 MB while Desktop WebView2 window is open | 512 MB (optional local LLMs like Bonsai/Qwen separate) |
 
 See [Setup and service options](docs/SETUP.md#package-footprints-and-ram) for profile selection notes.

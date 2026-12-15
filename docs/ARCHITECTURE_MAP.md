@@ -7,7 +7,7 @@ See the [Feature Catalog](FEATURE_CATALOG.md) for capabilities and [Architecture
 
 ```mermaid
 flowchart TD
-    Clients["Web UI / Android / Desktop Tauri"] --> Proxy["Local / Tailscale reverse proxy"]
+    Clients["Web UI / Android / iOS / Expo / Tauri"] --> Proxy["Local / Tailscale reverse proxy"]
     Proxy --> Daemon["fw-daemon · HTTP / IPC"]
     CLI["fleet-watch CLI"] --> Daemon
     MCP["fw-mcp · stdio"] --> Daemon
@@ -17,13 +17,13 @@ flowchart TD
     Daemon --> Schedules["Schedules"]
     Daemon --> RAG["RAG Engine"]
     Daemon --> Meters["Meters / Pacing"]
-    Daemon --> Bridge["T3 Bridge · HTTP / WebSocket"]
+    Daemon --> Bridge["T3 bridge · SQLite reads / CLI delivery"]
     Schedules --> Router
     Delegates --> Router
     RAG --> Router
     Meters --> Router
     Router --> Providers["External / local providers · Claude / Codex / Gemini (AGY) / Qwen4 / Bonsai / Colab"]
-    Bridge --> Providers
+    Bridge --> ClientCLI["T3 Code"]
 ```
 
 The proxy is optional. Local clients can connect directly. The CLI and MCP server also read local state.
@@ -43,16 +43,245 @@ Line counts include inline tests.
 | fw-mcp | `lib fw_mcp`, `bin fw-mcp` | 50 | `lib.rs (46)`, `main.rs (273)`, `tools/team_gate.rs (1798)`, `tools/delegate_tools.rs (1506)`, `tools/usage_history.rs (1434)` |
 | fw-meters | `lib fw_meters` | 19 | `lib.rs (36)`, `process.rs (811)`, `ledger.rs (767)`, `meter.rs (638)` |
 
-## Daemon HTTP / WebSocket API Surface
+## Daemon HTTP API Surface
 
 Start at `fw-daemon/src/http.rs` for dispatch and `web_host_routes.rs` for web handlers.
-The table includes referenced constants and literal paths. Trailing slashes mark prefixes for
-dynamic resources. Core routes use the suffix parser in `cores.rs`.
+The table follows `http/resource_lookup.rs`, `http/method_policy.rs`, browser auth and the
+desktop, experiment, model drift, review profile and custom core handlers. It covers
+the /v1 and /api namespaces, including aliases. Braces mark dynamic segments.
+The typed OpenAPI contract covers a subset of these operations.
 Webhook URL redaction in `webhook_triggers.rs` recognizes /api/hooks/, /v1/hooks/.
 These formats are listed separately from HTTP dispatch.
-Check the handler for verbs, suffixes and access rules.
+Check each handler for access rules and accepted parameter values.
 `GET /v1/events/stream` uses server-sent events (SSE). WebSocket references in the web host
 concern upstream connections.
+
+**61 API families / 222 paths / 287 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
+
+| Family | Path | Methods |
+| --- | --- | --- |
+| /api/(root) | `/api/thread` | GET |
+| /api/(root) | `/api/thread-output` | GET |
+| /api/hooks | `/api/hooks/toggle` | POST |
+| /api/local-llm | `/api/local-llm/config` | PUT |
+| /api/local-llm | `/api/local-llm/start` | POST |
+| /api/local-llm | `/api/local-llm/status` | GET |
+| /api/local-llm | `/api/local-llm/stop` | POST |
+| /v1/(root) | `/v1/adhoc` | GET, POST |
+| /v1/(root) | `/v1/approvals` | GET |
+| /v1/(root) | `/v1/attachments` | POST |
+| /v1/(root) | `/v1/backlog` | GET, POST |
+| /v1/(root) | `/v1/capabilities` | GET |
+| /v1/(root) | `/v1/clarify` | POST |
+| /v1/(root) | `/v1/connectors` | GET, PUT |
+| /v1/(root) | `/v1/context-policy` | GET, PUT |
+| /v1/(root) | `/v1/cores` | GET, POST |
+| /v1/(root) | `/v1/custom-scripts` | GET, POST |
+| /v1/(root) | `/v1/dashboard` | GET |
+| /v1/(root) | `/v1/delegates` | GET, POST |
+| /v1/(root) | `/v1/devices` | GET |
+| /v1/(root) | `/v1/experiments` | GET, POST |
+| /v1/(root) | `/v1/feature-requests` | GET, POST |
+| /v1/(root) | `/v1/file-policy` | GET, POST |
+| /v1/(root) | `/v1/grants` | GET, PUT |
+| /v1/(root) | `/v1/harnesses` | DELETE, GET, POST |
+| /v1/(root) | `/v1/health` | GET |
+| /v1/(root) | `/v1/hook-timers` | GET, POST |
+| /v1/(root) | `/v1/license` | GET |
+| /v1/(root) | `/v1/live` | GET |
+| /v1/(root) | `/v1/mcp` | GET |
+| /v1/(root) | `/v1/memory-files` | GET |
+| /v1/(root) | `/v1/models` | GET |
+| /v1/(root) | `/v1/pacing` | GET |
+| /v1/(root) | `/v1/packs` | GET, POST |
+| /v1/(root) | `/v1/projects` | GET, POST |
+| /v1/(root) | `/v1/prompt` | POST |
+| /v1/(root) | `/v1/providers` | GET |
+| /v1/(root) | `/v1/prs` | GET |
+| /v1/(root) | `/v1/ready` | GET |
+| /v1/(root) | `/v1/review-process` | GET, PUT |
+| /v1/(root) | `/v1/reviews` | POST |
+| /v1/(root) | `/v1/schedules` | GET, POST |
+| /v1/(root) | `/v1/skills` | GET, PUT |
+| /v1/(root) | `/v1/status` | GET |
+| /v1/(root) | `/v1/thread-output` | GET |
+| /v1/(root) | `/v1/threads` | GET, POST |
+| /v1/(root) | `/v1/toggles` | GET, PATCH, POST |
+| /v1/(root) | `/v1/token-economics` | GET |
+| /v1/(root) | `/v1/transcribe` | POST |
+| /v1/(root) | `/v1/verify` | POST |
+| /v1/(root) | `/v1/worktrees` | GET, POST |
+| /v1/adhoc | `/v1/adhoc/{id}` | DELETE, GET |
+| /v1/approvals | `/v1/approvals/{id}/decide` | POST |
+| /v1/auth | `/v1/auth/login` | POST |
+| /v1/auth | `/v1/auth/logout` | POST |
+| /v1/auth | `/v1/auth/reset` | POST |
+| /v1/auth | `/v1/auth/status` | GET |
+| /v1/auto | `/v1/auto/classify` | POST |
+| /v1/auto | `/v1/auto/policy` | GET, PUT |
+| /v1/backlog | `/v1/backlog/bookmarks` | GET, PUT |
+| /v1/backlog | `/v1/backlog/status-summary` | GET |
+| /v1/backlog | `/v1/backlog/{id}/close` | POST |
+| /v1/coach | `/v1/coach/lessons` | GET |
+| /v1/coach | `/v1/coach/lessons/propose` | POST |
+| /v1/coach | `/v1/coach/lessons/verify` | POST |
+| /v1/coach | `/v1/coach/tick` | POST |
+| /v1/colab | `/v1/colab/clear-lock` | POST |
+| /v1/colab | `/v1/colab/pacing` | GET |
+| /v1/colab | `/v1/colab/probe` | GET |
+| /v1/colab | `/v1/colab/settings` | PATCH |
+| /v1/colab | `/v1/colab/start` | POST |
+| /v1/colab | `/v1/colab/status` | GET |
+| /v1/colab | `/v1/colab/stop` | POST |
+| /v1/connectors | `/v1/connectors/{id}/test` | POST |
+| /v1/cores | `/v1/cores/template` | GET |
+| /v1/cores | `/v1/cores/verify` | POST |
+| /v1/cores | `/v1/cores/{id}` | DELETE, PATCH |
+| /v1/cores | `/v1/cores/{id}/duplicate` | POST |
+| /v1/custom-scripts | `/v1/custom-scripts/config` | GET, PUT |
+| /v1/custom-scripts | `/v1/custom-scripts/{id}` | DELETE, GET, PATCH, PUT |
+| /v1/custom-scripts | `/v1/custom-scripts/{id}/run` | POST |
+| /v1/cutover | `/v1/cutover/readiness` | GET |
+| /v1/cutover | `/v1/cutover/safe-console-check` | POST |
+| /v1/dashboard | `/v1/dashboard/snapshot` | GET |
+| /v1/delegates | `/v1/delegates/{id}` | GET |
+| /v1/delegates | `/v1/delegates/{id}/cancel` | POST |
+| /v1/delegates | `/v1/delegates/{id}/logs` | GET |
+| /v1/delegation | `/v1/delegation/balance` | GET |
+| /v1/delegation | `/v1/delegation/balance/policy` | PUT |
+| /v1/devices | `/v1/devices/{id}/action` | POST |
+| /v1/devices | `/v1/devices/{id}/screenshot` | POST |
+| /v1/diagnostics | `/v1/diagnostics/export` | POST |
+| /v1/dispatch | `/v1/dispatch/evaluate` | POST |
+| /v1/dispatch | `/v1/dispatch/ledger` | GET, PATCH, POST |
+| /v1/events | `/v1/events/stream` | GET |
+| /v1/experiments | `/v1/experiments/settings` | GET, PUT |
+| /v1/experiments | `/v1/experiments/{id}` | DELETE, GET, PUT |
+| /v1/experiments | `/v1/experiments/{id}/record-epoch` | POST |
+| /v1/export | `/v1/export/configs-md` | POST |
+| /v1/export | `/v1/export/info` | POST |
+| /v1/feature-requests | `/v1/feature-requests/{id}` | DELETE, PATCH |
+| /v1/file-policy | `/v1/file-policy/check` | POST |
+| /v1/file-policy | `/v1/file-policy/session` | GET |
+| /v1/fleet | `/v1/fleet/peers` | GET |
+| /v1/glasses | `/v1/glasses/hud` | GET |
+| /v1/harness | `/v1/harness/prompt` | POST |
+| /v1/hook-modules | `/v1/hook-modules/toggle` | POST |
+| /v1/hook-timers | `/v1/hook-timers/{id}` | DELETE, GET, PATCH |
+| /v1/hook-timers | `/v1/hook-timers/{id}/logs` | GET |
+| /v1/hook-timers | `/v1/hook-timers/{id}/run` | POST |
+| /v1/hooks | `/v1/hooks/config` | POST |
+| /v1/hooks | `/v1/hooks/custom` | GET, POST |
+| /v1/hooks | `/v1/hooks/guard-preview` | POST |
+| /v1/hooks | `/v1/hooks/guard-rules` | POST |
+| /v1/hooks | `/v1/hooks/pretool-rules` | GET, PUT |
+| /v1/hooks | `/v1/hooks/safety` | POST |
+| /v1/import | `/v1/import/service` | POST |
+| /v1/integrations | `/v1/integrations/t3` | GET |
+| /v1/integrations | `/v1/integrations/t3/outputs` | GET |
+| /v1/integrations | `/v1/integrations/t3/quota-source` | GET |
+| /v1/integrations | `/v1/integrations/t3/threads` | GET, POST |
+| /v1/integrations | `/v1/integrations/t3/threads/{id}` | GET |
+| /v1/integrations | `/v1/integrations/t3/threads/{id}/send` | POST |
+| /v1/license | `/v1/license/import` | POST |
+| /v1/local-llm | `/v1/local-llm/config` | PUT |
+| /v1/local-llm | `/v1/local-llm/start` | POST |
+| /v1/local-llm | `/v1/local-llm/status` | GET |
+| /v1/local-llm | `/v1/local-llm/stop` | POST |
+| /v1/loops | `/v1/loops/catalog` | GET |
+| /v1/loops | `/v1/loops/toggle` | POST |
+| /v1/mcp | `/v1/mcp/servers` | POST |
+| /v1/mcp | `/v1/mcp/servers/{id}` | DELETE |
+| /v1/memory-files | `/v1/memory-files/{id}` | GET, PUT |
+| /v1/models | `/v1/models/catalog` | GET |
+| /v1/models | `/v1/models/drift` | GET |
+| /v1/models | `/v1/models/drift/config` | PATCH |
+| /v1/models | `/v1/models/drift/outcome` | POST |
+| /v1/models | `/v1/models/probe` | POST |
+| /v1/models | `/v1/models/refresh` | POST |
+| /v1/models | `/v1/models/registry` | GET, POST |
+| /v1/models | `/v1/models/registry/probe` | POST |
+| /v1/models | `/v1/models/registry/{id}` | DELETE, PUT |
+| /v1/packs | `/v1/packs/{id}` | DELETE, PUT |
+| /v1/packs | `/v1/packs/{id}/export` | POST |
+| /v1/preview | `/v1/preview/html/validate` | POST |
+| /v1/preview | `/v1/preview/open` | POST |
+| /v1/preview | `/v1/preview/screenshot` | POST |
+| /v1/preview | `/v1/preview/status` | GET |
+| /v1/projects | `/v1/projects/{id}` | DELETE, GET, PATCH |
+| /v1/projects | `/v1/projects/{id}/design-doc` | GET, POST, PUT |
+| /v1/projects | `/v1/projects/{id}/rules` | GET |
+| /v1/prompt | `/v1/prompt/history` | GET |
+| /v1/prompt | `/v1/prompt/steer` | GET, POST |
+| /v1/prompt | `/v1/prompt/trace` | GET |
+| /v1/providers | `/v1/providers/auth` | GET |
+| /v1/providers | `/v1/providers/capabilities` | GET |
+| /v1/providers | `/v1/providers/codex-api` | POST |
+| /v1/providers | `/v1/providers/custom` | GET, POST |
+| /v1/providers | `/v1/providers/custom/{id}` | DELETE |
+| /v1/providers | `/v1/providers/eval` | POST |
+| /v1/providers | `/v1/providers/ingest` | POST |
+| /v1/providers | `/v1/providers/outcome` | POST |
+| /v1/providers | `/v1/providers/pacing-mode` | POST |
+| /v1/providers | `/v1/providers/script` | POST |
+| /v1/providers | `/v1/providers/test` | POST |
+| /v1/prs | `/v1/prs/watch` | POST |
+| /v1/prs | `/v1/prs/watch/{id}` | DELETE |
+| /v1/prs | `/v1/prs/{id}/ci-logs` | GET |
+| /v1/prs | `/v1/prs/{id}/ci-rerun` | POST |
+| /v1/rag | `/v1/rag/collections` | GET, POST |
+| /v1/rag | `/v1/rag/contents` | GET |
+| /v1/rag | `/v1/rag/document` | POST |
+| /v1/rag | `/v1/rag/engine` | GET, POST |
+| /v1/rag | `/v1/rag/policy` | GET, POST, PUT |
+| /v1/rag | `/v1/rag/probe` | GET |
+| /v1/rag | `/v1/rag/query` | GET, POST |
+| /v1/rag | `/v1/rag/rebuild` | GET, POST |
+| /v1/rag | `/v1/rag/sync` | GET, POST |
+| /v1/rag | `/v1/rag/sync/config` | POST |
+| /v1/rag | `/v1/rag/telemetry` | GET |
+| /v1/rag | `/v1/rag/threads/search` | GET, POST |
+| /v1/regression | `/v1/regression/summary` | GET |
+| /v1/review-process | `/v1/review-process/profiles` | POST |
+| /v1/review-process | `/v1/review-process/profiles/{id}` | DELETE, PUT |
+| /v1/reviews | `/v1/reviews/{id}` | GET |
+| /v1/schedules | `/v1/schedules/preview` | POST |
+| /v1/schedules | `/v1/schedules/{id}` | DELETE, GET, PATCH |
+| /v1/schedules | `/v1/schedules/{id}/run` | POST |
+| /v1/schedules | `/v1/schedules/{id}/runs/{run}/artifact` | GET |
+| /v1/secrets | `/v1/secrets/pending` | GET |
+| /v1/secrets | `/v1/secrets/request` | POST |
+| /v1/secrets | `/v1/secrets/{id}/cancel` | POST |
+| /v1/secrets | `/v1/secrets/{id}/consume` | POST |
+| /v1/secrets | `/v1/secrets/{id}/submit` | POST |
+| /v1/standalone | `/v1/standalone/cutover` | GET |
+| /v1/tailscale | `/v1/tailscale/status` | GET |
+| /v1/team | `/v1/team/invite` | POST |
+| /v1/team | `/v1/team/role` | POST |
+| /v1/team | `/v1/team/roster` | GET |
+| /v1/telemetry | `/v1/telemetry/resources` | GET |
+| /v1/threads | `/v1/threads/import-handoff` | POST |
+| /v1/threads | `/v1/threads/{id}` | DELETE, GET, PATCH |
+| /v1/threads | `/v1/threads/{id}/archive` | POST |
+| /v1/threads | `/v1/threads/{id}/clear` | POST |
+| /v1/threads | `/v1/threads/{id}/handoff` | POST |
+| /v1/threads | `/v1/threads/{id}/interrupt` | POST |
+| /v1/threads | `/v1/threads/{id}/messages` | POST |
+| /v1/threads | `/v1/threads/{id}/tail` | GET |
+| /v1/updater | `/v1/updater/check` | POST |
+| /v1/updater | `/v1/updater/remove` | POST |
+| /v1/updater | `/v1/updater/restore` | POST |
+| /v1/updater | `/v1/updater/status` | GET |
+| /v1/wake | `/v1/wake/delivery` | POST |
+| /v1/wake | `/v1/wake/inbox` | GET |
+| /v1/wake | `/v1/wake/poll` | POST |
+| /v1/wake | `/v1/wake/status` | GET |
+| /v1/workspace | `/v1/workspace/file` | GET |
+| /v1/workspace | `/v1/workspace/git` | GET |
+| /v1/workspace | `/v1/workspace/tree` | GET |
+| /v1/worktrees | `/v1/worktrees/prune` | POST |
+| /v1/worktrees | `/v1/worktrees/{id}` | DELETE |
+| /v1/worktrees | `/v1/worktrees/{id}/diff` | GET |
 
 ### Typed v1 payloads
 
@@ -68,67 +297,6 @@ python -I -X utf8 tools/generate_v1_clients.py
 The second command reads `docs/openapi.v1.json` and writes the web route table and both
 clients’ `src/generated/v1-client.ts` and `src/generated/v1-contract.ts`. Use `V1Requests` and
 `V1Responses` by operation name. Callers still validate incoming data at runtime.
-
-| Family | Route literals |
-| --- | --- |
-| /api/(root) | `/api/thread`, `/api/thread-output` |
-| /api/hooks | `/api/hooks/toggle` |
-| /api/local-llm | `/api/local-llm/config`, `/api/local-llm/start`, `/api/local-llm/status`, `/api/local-llm/stop` |
-| /v1/(root) | `/v1/adhoc`, `/v1/approvals`, `/v1/attachments`, `/v1/backlog`, `/v1/capabilities`, `/v1/clarify`, `/v1/context-policy`, `/v1/cores`, `/v1/custom-scripts`, `/v1/dashboard`, `/v1/delegates`, `/v1/devices`, `/v1/experiments`, `/v1/feature-requests`, `/v1/file-policy`, `/v1/grants`, `/v1/harnesses`, `/v1/health`, `/v1/hook-timers`, `/v1/license`, `/v1/live`, `/v1/mcp`, `/v1/memory-files`, `/v1/models`, `/v1/pacing`, `/v1/packs`, `/v1/projects`, `/v1/prompt`, `/v1/providers`, `/v1/prs`, `/v1/ready`, `/v1/review-process`, `/v1/reviews`, `/v1/schedules`, `/v1/skills`, `/v1/status`, `/v1/thread-output`, `/v1/threads`, `/v1/toggles`, `/v1/token-economics`, `/v1/transcribe`, `/v1/verify`, `/v1/worktrees` |
-| /v1/adhoc | `/v1/adhoc/` |
-| /v1/auth | `/v1/auth/login`, `/v1/auth/logout`, `/v1/auth/reset`, `/v1/auth/status` |
-| /v1/auto | `/v1/auto/classify`, `/v1/auto/policy` |
-| /v1/backlog | `/v1/backlog/`, `/v1/backlog/bookmarks`, `/v1/backlog/status-summary` |
-| /v1/coach | `/v1/coach/lessons`, `/v1/coach/lessons/propose`, `/v1/coach/lessons/verify`, `/v1/coach/tick` |
-| /v1/colab | `/v1/colab/clear-lock`, `/v1/colab/pacing`, `/v1/colab/probe`, `/v1/colab/settings`, `/v1/colab/start`, `/v1/colab/status`, `/v1/colab/stop` |
-| /v1/cores | `/v1/cores/verify` |
-| /v1/custom-scripts | `/v1/custom-scripts/`, `/v1/custom-scripts/config` |
-| /v1/cutover | `/v1/cutover/readiness`, `/v1/cutover/safe-console-check` |
-| /v1/dashboard | `/v1/dashboard/snapshot` |
-| /v1/delegates | `/v1/delegates/` |
-| /v1/delegation | `/v1/delegation/balance`, `/v1/delegation/balance/policy` |
-| /v1/devices | `/v1/devices/` |
-| /v1/diagnostics | `/v1/diagnostics/export` |
-| /v1/dispatch | `/v1/dispatch/evaluate`, `/v1/dispatch/ledger` |
-| /v1/events | `/v1/events/stream` |
-| /v1/experiments | `/v1/experiments/`, `/v1/experiments/settings` |
-| /v1/export | `/v1/export/configs-md`, `/v1/export/info` |
-| /v1/feature-requests | `/v1/feature-requests/` |
-| /v1/file-policy | `/v1/file-policy/check`, `/v1/file-policy/session` |
-| /v1/fleet | `/v1/fleet/peers` |
-| /v1/glasses | `/v1/glasses/hud` |
-| /v1/harness | `/v1/harness/prompt` |
-| /v1/hook-modules | `/v1/hook-modules/toggle` |
-| /v1/hook-timers | `/v1/hook-timers/` |
-| /v1/hooks | `/v1/hooks/config`, `/v1/hooks/custom` |
-| /v1/import | `/v1/import/service` |
-| /v1/integrations | `/v1/integrations/t3`, `/v1/integrations/t3/outputs`, `/v1/integrations/t3/quota-source`, `/v1/integrations/t3/threads`, `/v1/integrations/t3/threads/` |
-| /v1/license | `/v1/license/import` |
-| /v1/local-llm | `/v1/local-llm/config`, `/v1/local-llm/start`, `/v1/local-llm/status`, `/v1/local-llm/stop` |
-| /v1/loops | `/v1/loops/catalog`, `/v1/loops/toggle` |
-| /v1/mcp | `/v1/mcp/servers`, `/v1/mcp/servers/` |
-| /v1/memory-files | `/v1/memory-files/` |
-| /v1/models | `/v1/models/catalog`, `/v1/models/probe`, `/v1/models/refresh`, `/v1/models/registry`, `/v1/models/registry/`, `/v1/models/registry/probe` |
-| /v1/packs | `/v1/packs/` |
-| /v1/preview | `/v1/preview/html/validate`, `/v1/preview/open`, `/v1/preview/screenshot`, `/v1/preview/status` |
-| /v1/projects | `/v1/projects/` |
-| /v1/prompt | `/v1/prompt/history`, `/v1/prompt/steer`, `/v1/prompt/trace` |
-| /v1/providers | `/v1/providers/auth`, `/v1/providers/capabilities`, `/v1/providers/codex-api`, `/v1/providers/custom`, `/v1/providers/custom/`, `/v1/providers/eval`, `/v1/providers/ingest`, `/v1/providers/outcome`, `/v1/providers/pacing-mode`, `/v1/providers/script`, `/v1/providers/test` |
-| /v1/prs | `/v1/prs/`, `/v1/prs/watch`, `/v1/prs/watch/` |
-| /v1/rag | `/v1/rag/collections`, `/v1/rag/contents`, `/v1/rag/document`, `/v1/rag/engine`, `/v1/rag/policy`, `/v1/rag/probe`, `/v1/rag/query`, `/v1/rag/rebuild`, `/v1/rag/sync`, `/v1/rag/sync/config`, `/v1/rag/telemetry`, `/v1/rag/threads/search` |
-| /v1/regression | `/v1/regression/summary` |
-| /v1/reviews | `/v1/reviews/` |
-| /v1/schedules | `/v1/schedules/`, `/v1/schedules/preview` |
-| /v1/secrets | `/v1/secrets/`, `/v1/secrets/pending`, `/v1/secrets/request` |
-| /v1/standalone | `/v1/standalone/cutover` |
-| /v1/tailscale | `/v1/tailscale/status` |
-| /v1/team | `/v1/team/invite`, `/v1/team/role`, `/v1/team/roster` |
-| /v1/telemetry | `/v1/telemetry/resources` |
-| /v1/threads | `/v1/threads/` |
-| /v1/updater | `/v1/updater/check`, `/v1/updater/remove`, `/v1/updater/restore`, `/v1/updater/status` |
-| /v1/wake | `/v1/wake/delivery`, `/v1/wake/inbox`, `/v1/wake/poll`, `/v1/wake/status` |
-| /v1/workspace | `/v1/workspace/file`, `/v1/workspace/git`, `/v1/workspace/tree` |
-| /v1/worktrees | `/v1/worktrees/`, `/v1/worktrees/prune` |
 
 ## CLI & MCP Surface
 
@@ -164,7 +332,7 @@ clients’ `src/generated/v1-client.ts` and `src/generated/v1-contract.ts`. Use 
 
 `web/index.html` uses one-based line numbers below. Search by ID after local edits.
 
-Main tabs (first button) · `chats L15059`, `project L15060`, `constellation L15061`, `monitor L15070`, `fleet L15071`
+Tab IDs (first button, Orbis uses the constellation ID) · `chats L15059`, `project L15060`, `constellation L15061`, `monitor L15070`, `fleet L15071`
 
 ### Dashboard assets in document order
 
@@ -350,7 +518,8 @@ Direct assignments across all scripts, including anonymous blocks. Prefix each w
 - Desktop starts at `desktop/src/main.tsx` → `App.tsx`. Top-level directories include `__tests__`, `components`, `generated`, `panelWorkbench`, `styles`, `timeline`.
 - Native entry at `desktop/src-tauri/src/main.rs`. Follow `lib.rs` and `daemon_client.rs` for daemon calls.
 - Android APK build entrypoints include `android/build_apk.py`, `android/fw-app/build_fw_apk.py`. Each shell has its own AndroidManifest.xml.
-- Mobile starts at `mobile/index.ts` → `mobile/src/App.tsx`. Build profiles live in `mobile/eas.json`.
+- The iOS WebView shell starts at `ios/FleetWatchApp/Sources/FleetWatchApp.swift` and embeds the web UI in WKWebView.
+- Expo Mobile starts at `mobile/index.ts` → `mobile/src/App.tsx`. Build profiles live in `mobile/eas.json`.
 
 ## RAG & Storage Architecture
 
@@ -371,7 +540,8 @@ Direct assignments across all scripts, including anonymous blocks. Prefix each w
 | Scope | Discovery or command |
 | --- | --- |
 | Rust workspace | `cargo test --manifest-path rust/Cargo.toml --workspace --locked` |
-| Web | 69 files matching `tests/*.test.cjs` and `tests/*.test.mjs` |
+| Web | 69 files matching `tests/*.test.*` |
+| Android web settings | `tests/fw_android/phone_settings.test.js` is counted separately from Web. |
 | Live daemon E2E | `tests/test_live_daemon_regression.py` starts a built `fw-daemon` on a loopback port with a temporary state directory and checks the HTTP and dashboard contract |
 | Desktop | 161 files matching `desktop/src/**/*.test.*` |
 | OSS metadata and privacy | 2 files matching `tests/test_oss_*.py` |
