@@ -433,16 +433,6 @@
       "surface": "Desktop views",
       "status": "Partially Wired / Drifted",
       "items": [
-        "Safety"
-      ],
-      "source": "desktop/src/App.tsx",
-      "source_token": "onImport={(fields) => setImportedLicense(importedLicenseSnapshot(fields))}",
-      "note": "Check license persistence after a restart."
-    },
-    {
-      "surface": "Desktop views",
-      "status": "Partially Wired / Drifted",
-      "items": [
         "Fleet"
       ],
       "source": "desktop/src/components/dynamic-rag/DynamicRagSettingsCard.tsx",

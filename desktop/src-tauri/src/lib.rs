@@ -676,7 +676,6 @@ pub fn run() {
             release_ipc::get_daemon_license_status,
             release_ipc::import_license_json,
             release_ipc::get_token_economics,
-            release_ipc::send_harness_prompt,
             release_ipc::get_orbis_snapshot,
             updates::get_update_status,
             updates::check_update_manifest
