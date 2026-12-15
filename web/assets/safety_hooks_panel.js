@@ -42,12 +42,14 @@
     return "HTTP " + status;
   }
 
-  async function apiJson(fetchFn, method, url, body) {
+  async function apiJson(fetchFn, method, url, body, extraHeaders) {
     const opts = { method, credentials: "same-origin", redirect: "error", cache: "no-store" };
+    const headers = Object.assign({}, extraHeaders || {});
     if (body !== undefined) {
-      opts.headers = { "Content-Type": "application/json" };
+      headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(body);
     }
+    if (Object.keys(headers).length) opts.headers = headers;
     let res;
     try { res = await fetchFn(url, opts); }
     catch (err) { return { ok: false, status: 0, error: (err && err.message) || "network_error", data: null }; }
@@ -141,8 +143,33 @@
         : { ok: false, items: null, error: res.error || fallbackErr };
     }
 
+    let policyBearer = null;
+
+    async function acquirePolicyBearer() {
+      const s = await apiJson(fetchFn, "GET", "/v1/file-policy/session");
+      policyBearer = s.ok && s.data && typeof s.data.bearer === "string" && s.data.bearer ? s.data.bearer : null;
+      return policyBearer
+        ? { ok: true }
+        : { ok: false, status: s.status || 401, error: s.error || "file_policy_session_unavailable", data: null };
+    }
+
+    async function policyApi(method, url, body) {
+      if (!policyBearer) {
+        const s = await acquirePolicyBearer();
+        if (!s.ok) return s;
+      }
+      let res = await apiJson(fetchFn, method, url, body, { Authorization: "Bearer " + policyBearer });
+      if (res.status === 401) {
+        policyBearer = null;
+        const s = await acquirePolicyBearer();
+        if (!s.ok) return s;
+        res = await apiJson(fetchFn, method, url, body, { Authorization: "Bearer " + policyBearer });
+      }
+      return res;
+    }
+
     async function loadPolicy() {
-      const res = await apiJson(fetchFn, "GET", "/v1/file-policy");
+      const res = await policyApi("GET", "/v1/file-policy");
       const valid = res.ok && res.data && typeof res.data.mode === "string";
       state.policy = valid
         ? { ok: true, data: res.data, checkResult: state.policy.checkResult, error: null }
@@ -157,9 +184,16 @@
       requests: () => loadList("requests", "/v1/feature-requests", "items", "invalid_feature_requests_response"),
     };
 
-    async function mutate(key, method, url, body, okMsg, failPrefix) {
-      const r = await apiJson(fetchFn, method, url, body);
-      setStatus(r.ok ? (typeof okMsg === "function" ? okMsg(r.data) : okMsg) : (failPrefix + ": " + r.error));
+    async function mutate(key, method, url, body, okMsg, failPrefix, onSuccess) {
+      const r = key === "policy"
+        ? await policyApi(method, url, body)
+        : await apiJson(fetchFn, method, url, body);
+      if (!r.ok) {
+        setStatus(failPrefix + ": " + r.error);
+        return r;
+      }
+      if (typeof onSuccess === "function") onSuccess(r.data);
+      setStatus(typeof okMsg === "function" ? okMsg(r.data) : okMsg);
       await loaders[key]();
       updateSummaryTag();
       renderActive();
@@ -214,10 +248,9 @@
         const cadence = k === "cron" ? { kind: "cron", expression: valIn.value.trim() }
           : k === "once" ? { kind: "once", delay_secs: Number(valIn.value) }
           : { kind: "interval", interval_secs: Number(valIn.value) };
-        const r = await mutate("hooks", "POST", "/v1/hook-timers", {
+        await mutate("hooks", "POST", "/v1/hook-timers", {
           name: nameIn.value.trim(), command: cmdIn.value.trim(), args: splitArgs(argsIn.value), cadence,
         }, d => "Created hook timer " + (d && d.hook_timer ? d.hook_timer.id : ""), "Create timer failed");
-        if (r.ok) { nameIn.value = ""; cmdIn.value = ""; argsIn.value = ""; }
       });
       nodes.push(form);
       bodyEl.replaceChildren(...nodes);
@@ -254,10 +287,9 @@
       ]);
       form.addEventListener("submit", async (e) => {
         e.preventDefault();
-        const r = await mutate("scripts", "POST", "/v1/custom-scripts", {
+        await mutate("scripts", "POST", "/v1/custom-scripts", {
           name: nameIn.value.trim(), path: pathIn.value.trim(), invocation: invSel.value,
         }, d => "Registered script " + (d && d.script ? d.script.id : ""), "Register script failed");
-        if (r.ok) { nameIn.value = ""; pathIn.value = ""; }
       });
       nodes.push(form);
       bodyEl.replaceChildren(...nodes);
@@ -299,9 +331,10 @@
         const key = slotIn.value.trim();
         const payload = { content: contentIn.value };
         if (editingMemory && editingMemory.slot_key === key && editingMemory.sha256) payload.expected_sha256 = editingMemory.sha256;
-        const r = await mutate("memory", "PUT", "/v1/memory-files/" + encodeURIComponent(key), payload,
-          "Saved memory slot " + key, "Save memory failed");
-        if (r.ok && r.data && r.data.memory_file) editingMemory = r.data.memory_file;
+        await mutate("memory", "PUT", "/v1/memory-files/" + encodeURIComponent(key), payload,
+          "Saved memory slot " + key, "Save memory failed", (data) => {
+            if (data && data.memory_file) editingMemory = data.memory_file;
+          });
       });
       nodes.push(form);
       bodyEl.replaceChildren(...nodes);
@@ -352,7 +385,7 @@
         ]);
         checkForm.addEventListener("submit", async (e) => {
           e.preventDefault();
-          const r = await apiJson(fetchFn, "POST", "/v1/file-policy/check", { path: checkIn.value.trim() });
+          const r = await policyApi("POST", "/v1/file-policy/check", { path: checkIn.value.trim() });
           state.policy.checkResult = r.ok ? r.data : { error: r.error };
           renderActive();
         });
@@ -395,10 +428,9 @@
       ]);
       form.addEventListener("submit", async (e) => {
         e.preventDefault();
-        const r = await mutate("requests", "POST", "/v1/feature-requests", {
+        await mutate("requests", "POST", "/v1/feature-requests", {
           project_id: projIn.value.trim(), prompt: promptIn.value.trim(), priority: prioSel.value,
         }, d => "Added feature request " + (d && d.item ? d.item.id : ""), "Add request failed");
-        if (r.ok) promptIn.value = "";
       });
       nodes.push(form);
       bodyEl.replaceChildren(...nodes);
