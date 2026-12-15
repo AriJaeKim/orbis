@@ -1,4 +1,5 @@
-//! RFC 8594 `Sunset` and `Deprecation` response headers for the frozen legacy `/api/*` routes.
+//! RFC 8594 `Sunset` and RFC 9745 `Deprecation` response headers for the frozen legacy
+//! `/api/*` routes.
 //!
 //! `docs/api_sunset.json` is the single registry of legacy routes. It is compiled in, so the
 //! headers a daemon sends always match the registry its release was gated against
@@ -16,7 +17,9 @@ pub(super) const LEGACY_API_PREFIX: &str = "/api/";
 pub(super) const HEADER_DEPRECATION: &str = "Deprecation";
 pub(super) const HEADER_SUNSET: &str = "Sunset";
 pub(super) const HEADER_LINK: &str = "Link";
-const DEPRECATION_VALUE: &str = "true";
+/// When the legacy namespace was deprecated: 2026-12-15T00:00:00Z as Unix seconds.
+const DEPRECATED_AT_UNIX_SECONDS: i64 = 1_797_292_800;
+const CANONICAL_PREFIX: &str = "/v1/";
 const SUCCESSOR_REL: &str = "successor-version";
 const REGISTRY_JSON: &str = include_str!("../../../../../docs/api_sunset.json");
 const REGISTRY_DATE_FORMAT: &str = "%Y-%m-%d";
@@ -58,8 +61,14 @@ fn parse_registry(text: &str) -> Result<Registry, String> {
     let file: RegistryFile = serde_json::from_str(text).map_err(|e| e.to_string())?;
     let mut routes = Vec::with_capacity(file.routes.len());
     for entry in file.routes {
+        if !entry.path.starts_with(LEGACY_API_PREFIX) {
+            return Err(format!("{}: path is outside {LEGACY_API_PREFIX}", entry.path));
+        }
+        if !entry.alias_of.starts_with(CANONICAL_PREFIX) {
+            return Err(format!("{}: alias_of is outside {CANONICAL_PREFIX}", entry.path));
+        }
         let sunset = NaiveDate::parse_from_str(&entry.sunset_date, REGISTRY_DATE_FORMAT)
-            .map_err(|e| format!("{}: {e}", entry.path))?;
+            .map_err(|e| format!("{}: sunset_date {}: {e}", entry.path, entry.sunset_date))?;
         routes.push(Route {
             path: entry.path,
             alias_of: entry.alias_of,
@@ -71,15 +80,21 @@ fn parse_registry(text: &str) -> Result<Registry, String> {
     Ok(Registry { routes, last_sunset })
 }
 
+/// The compiled-in registry. An invalid one panics: serving `/api/*` without its
+/// deprecation headers would hide the sunset from clients.
+fn embedded_registry(text: &str) -> Registry {
+    parse_registry(text)
+        .unwrap_or_else(|e| panic!("embedded docs/api_sunset.json is invalid: {e}"))
+}
+
 fn registry() -> &'static Registry {
     static REGISTRY: OnceLock<Registry> = OnceLock::new();
-    // A registry that does not parse fails `registry_parses` in this module's tests.
-    REGISTRY.get_or_init(|| {
-        parse_registry(REGISTRY_JSON).unwrap_or(Registry {
-            routes: Vec::new(),
-            last_sunset: None,
-        })
-    })
+    REGISTRY.get_or_init(|| embedded_registry(REGISTRY_JSON))
+}
+
+/// RFC 9745 section 2: a structured-field Date, `@` then Unix seconds.
+fn deprecation_value() -> String {
+    format!("@{DEPRECATED_AT_UNIX_SECONDS}")
 }
 
 /// The entry for `path` and the part of `path` after the entry's own path. An exact entry
@@ -110,7 +125,7 @@ pub(super) fn headers_for(path: &str) -> Vec<(&'static str, String)> {
     }
     let registry = registry();
     let found = lookup(registry, path);
-    let mut headers = vec![(HEADER_DEPRECATION, DEPRECATION_VALUE.to_owned())];
+    let mut headers = vec![(HEADER_DEPRECATION, deprecation_value())];
     if let Some(day) = found.map(|(route, _)| route.sunset).or(registry.last_sunset) {
         headers.push((HEADER_SUNSET, day.format(HTTP_DATE_FORMAT).to_string()));
     }
@@ -159,6 +174,7 @@ mod tests {
     use super::*;
 
     const REGISTRY_SUNSET: &str = "Wed, 30 Jun 2027 00:00:00 GMT";
+    const DEPRECATION: &str = "@1797292800";
 
     fn routed(path: &str) -> Response {
         let empty = json!({});
@@ -191,9 +207,46 @@ mod tests {
     }
 
     #[test]
+    fn sunset_registry_rejects_malformed_entries() {
+        let entry = |path: &str, alias: &str, day: &str| {
+            format!(r#"{{"routes":[{{"path":"{path}","alias_of":"{alias}","sunset_date":"{day}"}}]}}"#)
+        };
+        assert!(parse_registry(&entry("/api/status", "/v1/status", "2027-06-30")).is_ok());
+        for bad in [
+            "not json".to_owned(),
+            r#"{"schema":1}"#.to_owned(),
+            r#"{"routes":[{"path":"/api/status"}]}"#.to_owned(),
+            entry("/api/status", "/v1/status", "2027-02-31"),
+            entry("/api/status", "/v1/status", "30 Jun 2027"),
+            entry("/v1/status", "/v1/status", "2027-06-30"),
+            entry("/api/status", "/api/status", "2027-06-30"),
+        ] {
+            assert!(parse_registry(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "embedded docs/api_sunset.json is invalid")]
+    fn sunset_registry_that_does_not_parse_panics_instead_of_dropping_headers() {
+        embedded_registry(r#"{"routes":[{"path":"/api/status","alias_of":"/v1/status","sunset_date":"2027-02-31"}]}"#);
+    }
+
+    #[test]
+    fn sunset_deprecation_header_is_an_rfc9745_date_before_every_sunset() {
+        let value = deprecation_value();
+        assert_eq!(value, DEPRECATION);
+        let seconds: i64 = value.strip_prefix('@').unwrap().parse().unwrap();
+        let deprecated = chrono::DateTime::from_timestamp(seconds, 0).unwrap();
+        assert_eq!(deprecated.to_rfc3339(), "2026-12-15T00:00:00+00:00");
+        for route in &embedded_registry(REGISTRY_JSON).routes {
+            assert!(deprecated.date_naive() < route.sunset, "{}", route.path);
+        }
+    }
+
+    #[test]
     fn api_responses_carry_sunset_and_deprecation_headers() {
         let legacy = routed("/api/status");
-        assert_eq!(legacy.header(HEADER_DEPRECATION), Some(DEPRECATION_VALUE));
+        assert_eq!(legacy.header(HEADER_DEPRECATION), Some(DEPRECATION));
         assert_eq!(legacy.header(HEADER_SUNSET), Some(REGISTRY_SUNSET));
         assert_eq!(
             legacy.header(HEADER_LINK),
@@ -239,7 +292,7 @@ mod tests {
     fn sunset_headers_without_a_served_successor_omit_the_link() {
         for path in ["/api/prompt", "/api/local-llm/status", "/api/not-a-route"] {
             let headers = headers_for(path);
-            assert_eq!(header(&headers, HEADER_DEPRECATION), Some(DEPRECATION_VALUE), "{path}");
+            assert_eq!(header(&headers, HEADER_DEPRECATION), Some(DEPRECATION), "{path}");
             assert_eq!(header(&headers, HEADER_SUNSET), Some(REGISTRY_SUNSET), "{path}");
             assert_eq!(header(&headers, HEADER_LINK), None, "{path}");
         }
@@ -273,7 +326,7 @@ mod tests {
         };
         let legacy = fetch("/api/status");
         let (head, _) = legacy.split_once("\r\n\r\n").unwrap();
-        assert!(head.contains("\r\nDeprecation: true"), "{head}");
+        assert!(head.contains(&format!("\r\nDeprecation: {DEPRECATION}\r\n")), "{head}");
         assert_eq!(head.matches(&format!("\r\nSunset: {REGISTRY_SUNSET}")).count(), 1, "{head}");
         assert!(head.contains("\r\nLink: </v1/status>; rel=\"successor-version\""), "{head}");
         // A rejected legacy request is still a legacy request.

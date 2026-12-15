@@ -144,8 +144,9 @@ def cmd_build(a):
             raise Stop('--from %s is not older than --version %s' % (v, version))
         if v not in froms:
             froms.append(v)
-    check_release(PKG, version, getattr(a, 'debt_baseline', None),
-                  getattr(a, 'allow_unchanged_debt_reason', None))
+    check_release(PKG, version, a.commit, getattr(a, 'debt_baseline', None),
+                  getattr(a, 'allow_unchanged_debt_reason', None),
+                  getattr(a, 'allow_bootstrap_debt_baseline', False))
     seed = read_seed(a.key)
     pub = ED.public_key(seed)
     try:

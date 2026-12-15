@@ -1,10 +1,12 @@
 """The legacy /api/* freeze, the sunset registry, and the release gates in tools/release.py."""
 
 import contextlib
+import datetime
 import importlib.util
 import io
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -86,7 +88,14 @@ class ApiFreezeTests(TempDirTest):
             ("sunset_version", "0.5", "sunset_version"),
             ("sunset_version", "v0.5.0", "sunset_version"),
             ("sunset_version", "0.5.0-rc.1", "sunset_version"),
+            ("sunset_version", "01.2.3", "sunset_version"),
+            ("sunset_version", "0.05.0", "sunset_version"),
+            ("sunset_version", "0.5.00", "sunset_version"),
             ("sunset_date", "30 Jun 2027", "sunset_date"),
+            ("sunset_date", "2027-02-31", "sunset_date"),
+            ("sunset_date", "2027-13-01", "sunset_date"),
+            ("sunset_date", "20270630", "sunset_date"),
+            ("sunset_date", "2027-06-30T00:00:00", "sunset_date"),
             ("path", "/v1/status", "path"),
             ("successor_live", "no", "successor_live"),
         ):
@@ -120,6 +129,20 @@ class ApiFreezeTests(TempDirTest):
             gates.legacy_routes(self.root), ["/api/after/", "/api/brand-new", "/api/status"])
         with self.assertRaisesRegex(release.Stop, r"frozen.*/api/after/, /api/brand-new$"):
             gates.check_sunset(registry(entry()), "0.1.0", gates.legacy_routes(self.root))
+
+
+class DeprecationHeaderTests(unittest.TestCase):
+    def test_deprecation_header_is_an_rfc9745_date_before_every_sunset(self):
+        source = (SOURCE / "http" / "api_sunset.rs").read_text(encoding="utf-8")
+        self.assertNotIn('"true"', source)
+        self.assertIn('format!("@{DEPRECATED_AT_UNIX_SECONDS}")', source)
+        seconds = int(re.search(
+            r"const DEPRECATED_AT_UNIX_SECONDS: i64 = ([0-9_]+);", source).group(1).replace("_", ""))
+        deprecated = datetime.datetime.fromtimestamp(seconds, datetime.timezone.utc)
+        self.assertEqual(deprecated.isoformat(), "2026-12-15T00:00:00+00:00")
+        for route in REGISTRY["routes"]:
+            with self.subTest(route["path"]):
+                self.assertLess(deprecated.date(), datetime.date.fromisoformat(route["sunset_date"]))
 
 
 class SunsetGateTests(unittest.TestCase):
@@ -187,7 +210,7 @@ class DebtGateTests(unittest.TestCase):
                     gates.debt_total(bad)
 
     def test_previous_release_tag_is_the_newest_older_release(self):
-        tags = ["preview", "v0.1.3", "v0.2.0", "v0.3.0", "v0.10.0", "v0.3.0-rc.1", "vnext"]
+        tags = ["preview", "v0.1.3", "v0.2.0", "v0.3.0", "v0.10.0", "v0.3.0-rc.1", "vnext", "v00.9.0"]
         self.assertEqual(gates.previous_release_tag(tags, "0.3.3"), "v0.3.0")
         self.assertEqual(gates.previous_release_tag(tags, "0.3.0"), "v0.2.0")
         self.assertEqual(gates.previous_release_tag(tags, "1.0.0"), "v0.10.0")
@@ -195,6 +218,17 @@ class DebtGateTests(unittest.TestCase):
 
 
 class ReleaseGateTests(TempDirTest):
+    """The sunset and debt gates. tests/test_release_gates.py covers the artifact commit
+    check and the freeze against the base registry, which are switched off here."""
+
+    def setUp(self):
+        super().setUp()
+        for name in ("check_checkout", "check_freeze"):
+            off = patch.object(gates, name)
+            off.start()
+            self.addCleanup(off.stop)
+        self.write(gates.DAEMON_SOURCE + "/lib.rs", "")
+
     def package(self, table, debt):
         self.write("docs/api_sunset.json", json.dumps(table))
         self.write("docs/feature_wiring_debt.json", json.dumps(debt))
@@ -202,7 +236,7 @@ class ReleaseGateTests(TempDirTest):
     def check(self, version, **kwargs):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            gates.check_release(str(self.root), version, **kwargs)
+            gates.check_release(str(self.root), version, "a" * 40, **kwargs)
         return out.getvalue()
 
     def git(self, *args):
@@ -270,7 +304,10 @@ class ReleaseGateTests(TempDirTest):
         self.write("docs/api_sunset.json", json.dumps(registry()))
         self.tagged("v0.1.0")
         self.write("docs/feature_wiring_debt.json", json.dumps(ledger("/v1/a")))
-        self.assertIn("v0.1.0 predates the ledger", self.check("0.2.0"))
+        with self.assertRaisesRegex(release.Stop, "--allow-bootstrap-debt-baseline"):
+            self.check("0.2.0")
+        self.assertIn("v0.1.0 predates the ledger",
+                      self.check("0.2.0", allow_bootstrap_debt_baseline=True))
 
     def test_without_an_older_release_tag_an_explicit_baseline_is_required(self):
         self.package(registry(), ledger("/v1/a"))

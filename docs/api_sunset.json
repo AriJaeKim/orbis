@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "description": "Frozen registry of legacy /api/* daemon routes. Each entry is an alias of a canonical /v1/* route and is removed at sunset_version. No new /api/* route may be added (tests/test_api_sunset.py); tools/release.py refuses to build a release at or past an entry's sunset_version. successor_live=false marks a canonical route that is designated but not served yet, so no successor Link header is sent for it.",
+  "description": "Frozen registry of legacy /api/* daemon routes. Each entry is an alias of a canonical /v1/* route and is removed at sunset_version. No new /api/* route may be added (tests/test_api_sunset.py); tools/release.py refuses to build a release at or past an entry's sunset_version. The registry only shrinks: tools/release_gates.py refuses an entry or sub-action its base commit does not list. sub_actions pins the actions a prefix-dispatched route serves beneath its path. successor_live=false marks a canonical route that is designated but not served yet, so no successor Link header is sent for it.",
   "routes": [
     {
       "path": "/api/adhoc",
@@ -452,7 +452,15 @@
       "path": "/api/threads/",
       "alias_of": "/v1/threads/",
       "sunset_version": "0.5.0",
-      "sunset_date": "2027-06-30"
+      "sunset_date": "2027-06-30",
+      "sub_actions": [
+        "import-handoff",
+        "{id}/archive",
+        "{id}/clear",
+        "{id}/handoff",
+        "{id}/interrupt",
+        "{id}/messages"
+      ]
     },
     {
       "path": "/api/toggles",
