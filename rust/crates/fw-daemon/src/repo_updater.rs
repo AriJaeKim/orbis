@@ -409,6 +409,8 @@ pub fn is_updater_schedule(record: &ScheduleRecord) -> bool {
     UPDATER_SCHEDULE_IDS.contains(&id.as_str())
 }
 
+const REFUSED_RELEASE_URL: &str = "refusing non-GitHub-API release URL";
+
 /// Default HTTPS transport invoking `curl` directly (zero shells, `CREATE_NO_WINDOW`
 /// on Windows, strict `https://` protocol enforcement, bounded output and timeout).
 #[derive(Debug, Clone)]
@@ -475,11 +477,10 @@ fn split_curl_status_trailer(raw: &[u8]) -> Result<TransportResponse, String> {
     })
 }
 
-impl GitHubReleaseTransport for CurlGitHubTransport {
-    fn get_latest_release(&self, url: &str) -> Result<TransportResponse, String> {
-        if !validate_github_release_url(url) {
-            return Err("refusing non-GitHub-API release URL".into());
-        }
+impl CurlGitHubTransport {
+    /// The exact `curl` invocation for `url`: HTTPS-only for the request and
+    /// every redirect. Callers validate `url` first.
+    fn command(&self, url: &str) -> Command {
         let user_agent = format!("fleet-watch-updater/{}", env!("CARGO_PKG_VERSION"));
         let timeout_arg = self.timeout_secs.to_string();
         let mut cmd = Command::new("curl");
@@ -514,8 +515,17 @@ impl GitHubReleaseTransport for CurlGitHubTransport {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
+        cmd
+    }
+}
 
-        let mut child = cmd
+impl GitHubReleaseTransport for CurlGitHubTransport {
+    fn get_latest_release(&self, url: &str) -> Result<TransportResponse, String> {
+        if !validate_github_release_url(url) {
+            return Err(REFUSED_RELEASE_URL.into());
+        }
+        let mut child = self
+            .command(url)
             .spawn()
             .map_err(|e| format!("failed to spawn curl: {e}"))?;
         let stdout_handle = child.stdout.take().map(|pipe| {
@@ -1169,6 +1179,9 @@ pub(crate) fn respond_updater(
         },
     }
 }
+
+#[cfg(test)]
+mod transport_tests;
 
 #[cfg(test)]
 mod tests {

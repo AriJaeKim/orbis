@@ -191,7 +191,9 @@ impl RagSqliteProbeRunner for NativeSqliteRagProber {
     }
 }
 
+mod project_scope;
 pub(crate) mod read_cache;
+use project_scope::ProjectScope;
 
 pub(crate) fn validate_sidecars_no_reparse(db_path: &Path) -> bool {
     for suffix in SQLITE_SIDECAR_SUFFIXES {
@@ -1181,16 +1183,6 @@ pub(crate) fn query_scoped_terms(
     Some(all_hits)
 }
 
-// Column expressions come from known schema names. Escape the scope as a SQL
-// string literal so adding a scope cannot change the shape of a search.
-fn project_predicate(source: Option<&str>, table: &str, project_id: Option<&str>) -> String {
-    match (source, project_id) {
-        (_, None) => "1".to_owned(),
-        (None, Some(_)) => "0".to_owned(),
-        (Some(source), Some(id)) => format!("{table}\"{source}\" COLLATE BINARY = '{}'", id.replace('\'', "''")),
-    }
-}
-
 fn excerpt(expr: &str, include: bool) -> String {
     if include {
         format!("SUBSTR({expr}, 1, {})", crate::rag_admin::MAX_INDEX_EXCERPT_CHARS)
@@ -1233,8 +1225,8 @@ fn probe_one_db(
         if let Some(pcol) = first_col(&scols, &["file", "path"]) {
             let scol = first_col(&scols, &["repo", "root", "source"]);
             let kcol = first_col(&scols, &["kind"]);
-            let scope = project_predicate(scol, "", project_id);
-            let joined_scope = project_predicate(scol, "s.", project_id);
+            let scope = ProjectScope::new(scol, "", project_id);
+            let joined_scope = ProjectScope::new(scol, "s.", project_id);
             let has_span = has_col(&scols, "start_line") && has_col(&scols, "end_line");
             let has_id = has_col(&scols, "id");
             let has_name = has_col(&scols, "name");
@@ -1337,7 +1329,7 @@ fn probe_one_db(
                             if has_repo_name_idx {
                                 for repo in &repos {
                                     if let Ok(rows) = estmt.query_map(
-                                        (repo.as_str(), term.as_str(), candidate_limit),
+                                        &*joined_scope.params(&[repo, term], &[&candidate_limit]),
                                         |r| {
                                             Ok((
                                                 r.get::<_, String>(0)?,
@@ -1401,7 +1393,7 @@ fn probe_one_db(
                                     }
                                 }
                             } else if let Ok(rows) =
-                                estmt.query_map((term.as_str(), candidate_limit), |r| {
+                                estmt.query_map(&*joined_scope.params(&[term], &[&candidate_limit]), |r| {
                                     Ok((
                                         r.get::<_, String>(0)?,
                                         r.get::<_, String>(1)?,
@@ -1482,12 +1474,7 @@ fn probe_one_db(
                             if has_repo_name_idx {
                                 for repo in &repos {
                                     if let Ok(rows) = pstmt.query_map(
-                                        (
-                                            repo.as_str(),
-                                            term.as_str(),
-                                            upper.as_str(),
-                                            candidate_limit,
-                                        ),
+                                        &*joined_scope.params(&[repo, term, &upper], &[&candidate_limit]),
                                         |r| {
                                             Ok((
                                                 r.get::<_, String>(0)?,
@@ -1551,7 +1538,7 @@ fn probe_one_db(
                                     }
                                 }
                             } else if let Ok(rows) = pstmt.query_map(
-                                (term.as_str(), upper.as_str(), candidate_limit),
+                                &*joined_scope.params(&[term, &upper], &[&candidate_limit]),
                                 |r| {
                                     Ok((
                                         r.get::<_, String>(0)?,
@@ -1637,7 +1624,7 @@ fn probe_one_db(
                 );
                 let mut run_fts = |query_expr: &str| -> Result<usize, rusqlite::Error> {
                     let mut stmt = conn.prepare(&fts_sql)?;
-                    let rows = stmt.query_map((query_expr, limit), |r| {
+                    let rows = stmt.query_map(&*joined_scope.params(&[&query_expr], &[&limit]), |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
@@ -1773,6 +1760,7 @@ fn probe_one_db(
                     for pat in &like_patterns {
                         params.push(SqlValue::Text(pat.clone()));
                     }
+                    scope.push_value(&mut params);
                     params.push(SqlValue::Integer(MAX_FALLBACK_SCAN_ROWS as i64));
                     for pat in &like_patterns {
                         params.push(SqlValue::Text(pat.clone()));
@@ -1862,7 +1850,7 @@ fn probe_one_db(
         if let Some(pcol) = first_col(&ftscols, &["path", "file"]) {
             let scol = first_col(&ftscols, &["repo", "root", "source"]);
             let kcol = first_col(&ftscols, &["kind"]);
-            let scope = project_predicate(scol, "", project_id);
+            let scope = ProjectScope::new(scol, "", project_id);
             let display_name = excerpt(if has_col(&ftscols, "name") { "COALESCE(name, '')" } else { "''" }, excerpts);
             let snippet = excerpt(if has_col(&ftscols, "doc_summary") { "COALESCE(doc_summary, '')" } else { "''" }, excerpts);
             let sel_src = scol.map_or_else(
@@ -1879,7 +1867,7 @@ fn probe_one_db(
             );
             let limit = (top_k * FTS_CANDIDATE_MULTIPLIER) as i64;
             if let Ok(mut stmt) = conn.prepare(&sql)
-                && let Ok(rows) = stmt.query_map((fts_q.as_str(), limit), |r| {
+                && let Ok(rows) = stmt.query_map(&*scope.params(&[fts_q], &[&limit]), |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
@@ -1962,8 +1950,8 @@ fn probe_one_db(
                 "0"
             };
             let sel_tok = tcol.map_or_else(|| "0".to_owned(), |c| format!("COALESCE(c.\"{c}\", 0)"));
-            let scope = project_predicate(scol, "", project_id);
-            let joined_scope = project_predicate(scol, "c.", project_id);
+            let scope = ProjectScope::new(scol, "", project_id);
+            let joined_scope = ProjectScope::new(scol, "c.", project_id);
             let chunk_text = bcol.map_or_else(|| "''".to_owned(), |col| format!("COALESCE(c.\"{col}\", '')"));
             let snippet = excerpt(&chunk_text, excerpts);
             let sel_blen = bcol.map_or_else(
@@ -1985,7 +1973,7 @@ fn probe_one_db(
                 );
                 let mut run_chunks_fts = |query_expr: &str| -> Result<usize, rusqlite::Error> {
                     let mut stmt = conn.prepare(&fts_sql)?;
-                    let rows = stmt.query_map((query_expr, candidate_limit), |r| {
+                    let rows = stmt.query_map(&*joined_scope.params(&[&query_expr], &[&candidate_limit]), |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
@@ -2106,6 +2094,7 @@ fn probe_one_db(
                     for pat in &like_patterns {
                         params.push(SqlValue::Text(pat.clone()));
                     }
+                    scope.push_value(&mut params);
                     params.push(SqlValue::Integer(MAX_FALLBACK_SCAN_ROWS as i64));
                     for pat in &like_patterns {
                         params.push(SqlValue::Text(pat.clone()));
@@ -2190,7 +2179,7 @@ fn probe_one_db(
         && let Some(pcol) = first_col(&fcols, &["file", "path"])
     {
         let scol = first_col(&fcols, &["repo", "root", "source"]);
-        let scope = project_predicate(scol, "", project_id);
+        let scope = ProjectScope::new(scol, "", project_id);
         let sel_src = scol.map_or_else(
             || format!("'{default_source}'"),
             |c| format!("COALESCE(f.\"{c}\", '')"),
@@ -2226,6 +2215,7 @@ fn probe_one_db(
         for pat in &like_patterns {
             params.push(SqlValue::Text(pat.clone()));
         }
+        scope.push_value(&mut params);
         params.push(SqlValue::Integer(MAX_FALLBACK_SCAN_ROWS as i64));
         for pat in &like_patterns {
             params.push(SqlValue::Text(pat.clone()));
