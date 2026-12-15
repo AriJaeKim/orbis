@@ -29,6 +29,8 @@ EXTERNAL_PROBE_PREFIXES = (
     "home/.gemini/",
     "home/GitHub CLI/",
     "home/.config/gh/",
+    "home/.local/state/gh/",
+    "home/.cache/gh/",
     "home/.claude/",
     "home/.codex/",
 )
