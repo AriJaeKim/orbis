@@ -213,7 +213,7 @@ fn scalar_products(a: &[i8], b: &[i8]) -> (i32, i32) {
 
 /// Returns (a . b, b . b). Equal lengths and MAX_DIMENSIONS bound every partial sum.
 /// Widen signed bytes before multiplying and sum adjacent products in i32.
-fn dot_and_norm_sq(arch: Arch, a: &[i8], b: &[i8]) -> (i32, i32) {
+pub(crate) fn dot_and_norm_sq(arch: Arch, a: &[i8], b: &[i8]) -> (i32, i32) {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     macro_rules! x86_products {
         ($simd:ident, $width:literal, $extend:ident, $madd:ident) => {
@@ -272,7 +272,7 @@ fn dot_and_norm_sq(arch: Arch, a: &[i8], b: &[i8]) -> (i32, i32) {
     }
 }
 
-fn cosine_from_parts(dot: i32, norm_sq_a: i32, norm_sq_b: i32) -> f32 {
+pub(crate) fn cosine_from_parts(dot: i32, norm_sq_a: i32, norm_sq_b: i32) -> f32 {
     // A zero norm implies a zero dot product.
     if dot == 0 {
         return 0.0;

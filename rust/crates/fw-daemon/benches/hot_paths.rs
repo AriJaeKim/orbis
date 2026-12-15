@@ -2,6 +2,9 @@
 //! All fixtures are synthetic. Only processing, not construction, is timed.
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use fw_core::rag_compact::{QuantizedIndex, QuantizedVector, cosine_f32};
+use fw_core::rag_mrl_funnel::{
+    DEFAULT_MRL_OVERSAMPLE_FACTOR, DEFAULT_MRL_PREFIX_DIMS, MrlPrefixFunnel,
+};
 use fw_daemon::{wake_router::body_mentions, web_host_routes::gzip_compress};
 use sha2::{Digest, Sha256};
 use std::{fmt::Write, hint::black_box};
@@ -133,6 +136,20 @@ fn rag(c: &mut Criterion) {
             b.iter(|| {
                 black_box(&index)
                     .search(black_box(&compact_query), 1)
+                    .unwrap()
+            })
+        });
+        let mrl_funnel = MrlPrefixFunnel::from_index(&index, DEFAULT_MRL_PREFIX_DIMS).unwrap();
+        group.throughput(Throughput::Bytes(mrl_funnel.byte_size()));
+        group.bench_function(BenchmarkId::new("mrl_prefix64_top1", rows), |b| {
+            b.iter(|| {
+                black_box(&mrl_funnel)
+                    .search(
+                        black_box(&index),
+                        black_box(&compact_query),
+                        1,
+                        DEFAULT_MRL_OVERSAMPLE_FACTOR,
+                    )
                     .unwrap()
             })
         });
