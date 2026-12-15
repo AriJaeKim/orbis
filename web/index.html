@@ -69226,14 +69226,14 @@ function fwRecentWork(host, work) {
         if (!(t.openRun || t.settled || (t.status && t.status !== "idle"))) return [];
         const st = t.settled && !t.openRun ? "settled" : t.status || "running";
         const meta = [st, model].filter(Boolean).join(" · ");
-        return [{ ...base, status: st, meta, text: outputClip(t.preview || st), ts: t.updated_at }];
+        return [{ ...base, status: st, meta, text: outputClip(t.preview || st), ts: t.updated_at, at: t.updated_at }];
       }
       return outs.map((o, i) => {
         const st = o?.streaming ? "running" : (t.settled ? "settled" : "completed");
         const meta = [st, model].filter(Boolean).join(" · ");
         const oid = "t3:" + t.id + ":" + (o?.id || i);
         return { ...base, outputId: oid, status: st, meta,
-          text: outputClip(o?.text || ""), ts: o?.created_at || t.updated_at };
+          text: outputClip(o?.text || ""), ts: o?.created_at || t.updated_at, at: o?.created_at };
       }).filter(x => x.text);
     });
   }
@@ -70180,12 +70180,13 @@ function fwRecentWork(host, work) {
 
   function collectOrchestratorOutputItems() {
     const ORCH_OUTPUTS_CAP = 24, NATIVE_OUTPUTS_PER_THREAD = 4, out = t3Outputs(), seen = new Set();
-    function add(kind, id, title, source, status, text, ts, outputId) {
+    // `at` is the record's own time, shown on the card; absent stays blank, never guessed.
+    function add(kind, id, title, source, status, text, ts, outputId, at = ts) {
       const key = outputId || (kind + ":" + id);
       if (!id || seen.has(key) || (!outputId && isRunningStatus(status))) return;
       seen.add(key);
       const meta = [source.provider, source.model, status].filter(Boolean).join(" · ");
-      out.push({ kind, id, outputId: key, title, status, ts, text: outputClip(text || status), meta });
+      out.push({ kind, id, outputId: key, title, status, ts, at, text: outputClip(text || status), meta });
     }
     const asstMsgs = (arr) => (Array.isArray(arr) ? arr : []).filter(m =>
       m && m.role === "assistant" && !(m.partial && !m.streaming) && String(m.content || m.text || "").trim());
@@ -70204,7 +70205,7 @@ function fwRecentWork(host, work) {
         const oid = "thread:" + tid + ":" + (m.id || m.message_id || (baseIdx + i));
         const st = m.streaming ? "running" : "completed";
         add("thread", tid, String(t.title || tid), m.model ? m : t, st,
-          m.content || m.text, m.created_at || t.updated_at, oid);
+          m.content || m.text, m.created_at || t.updated_at, oid, m.created_at ?? null);
       });
     }
     for (const s of allSchedules) {
@@ -70246,10 +70247,15 @@ function fwRecentWork(host, work) {
       if (seen.has(key)) return;
       seen.add(key);
       out.push({ id: "", outputId: key, kind: "collab", title: heading, status: "ok",
-        meta: String(c.author || "Orchestrator"), text: outputClip(body), ts: String(c.timestamp || c.ts || "") });
+        meta: String(c.author || "Orchestrator"), text: outputClip(body), ts: String(c.timestamp || c.ts || ""), at: c.timestamp || c.ts });
     });
     out.sort((a, b) => parseScheduledTimestampMs(b.ts) - parseScheduledTimestampMs(a.ts));
-    return out.slice(0, ORCH_OUTPUTS_CAP);
+    const MAX_VALID_EPOCH_MS = 8.64e15;
+    return out.slice(0, ORCH_OUTPUTS_CAP).map(it => {
+      const ms = parseScheduledTimestampMs(it.at);
+      const valid = ms && Number.isFinite(ms) && Math.abs(ms) <= MAX_VALID_EPOCH_MS;
+      return { ...it, meta: [it.meta, valid && formatTimestamp(new Date(ms).toISOString())].filter(Boolean).join(" \u00b7 ") };
+    });
   }
   const ORCH_OUTPUTS_COLLAPSED_KEY = "fw.orchOutputsCollapsed.v1";
   let orchOutputsCollapsed = false;
