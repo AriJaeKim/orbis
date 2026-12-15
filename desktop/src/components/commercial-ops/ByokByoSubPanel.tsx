@@ -26,6 +26,7 @@ export interface ByokByoSubPanelProps {
   initialByoSub?: ByoSubAccountConfig[];
   /** True only when initialByok comes from a verified host daemon snapshot. */
   hostVerifiedSnapshot?: boolean;
+  savedProfileOnly?: boolean;
   storage?: StorageLike | null;
   onStoreKeyInKeychain?: (providerId: ByokProviderId, rawKey: string) => Promise<void> | void;
   onClearKeyFromKeychain?: (providerId: ByokProviderId) => Promise<void> | void;
@@ -281,6 +282,7 @@ export function ByokByoSubPanel({
   initialByok,
   initialByoSub,
   hostVerifiedSnapshot = false,
+  savedProfileOnly = false,
   storage,
   onStoreKeyInKeychain,
   onClearKeyFromKeychain,
@@ -290,7 +292,7 @@ export function ByokByoSubPanel({
   const trustInitialKeyStatus = Boolean(
     hostVerifiedSnapshot || onStoreKeyInKeychain || onClearKeyFromKeychain,
   );
-  const trustInitialConnectionStatus = Boolean(hostVerifiedSnapshot || onTestConnection);
+  const trustInitialConnectionStatus = !savedProfileOnly && Boolean(hostVerifiedSnapshot || onTestConnection);
 
   const [initial] = useState(() => {
     const loaded = loadByokByoSubConfig(
@@ -307,7 +309,7 @@ export function ByokByoSubPanel({
         connectionStatus: trustInitialConnectionStatus ? provider.connectionStatus : ("unknown" as const),
         connectionMessage: trustInitialConnectionStatus
           ? provider.connectionMessage
-          : "Connection status unknown.",
+          : savedProfileOnly ? null : "Connection status unknown.",
       })),
     };
   });
@@ -377,13 +379,18 @@ export function ByokByoSubPanel({
       onTestConnection,
       () => {
         setByok((previous) => previous.map((p) => (p.id === id
-          ? { ...p, connectionStatus: "testing", connectionMessage: "Testing connection…" }
+          ? { ...p, connectionStatus: "testing", connectionMessage: savedProfileOnly ? "Checking saved profile…" : "Testing connection…" }
           : p)));
       },
       (result) => {
+        const message = savedProfileOnly
+          ? result.status === "ok"
+            ? "Saved Codex profile ready. CLI and key detected. Endpoint unverified."
+            : "Saved Codex profile readiness could not be confirmed."
+          : result.message;
         setByok((previous) => previous.map((p) => (
           p.id === id && p.baseUrl === baseUrl && p.connectionStatus === "testing"
-            ? { ...p, connectionStatus: result.status, connectionMessage: result.message }
+            ? { ...p, connectionStatus: savedProfileOnly ? "unknown" : result.status, connectionMessage: message }
             : p
         )));
       },
@@ -440,6 +447,7 @@ export function ByokByoSubPanel({
 
         <div className="co-provider-stack">
           {byok.map((provider) => {
+            const canCheckProfile = provider.id === "openai" && !provider.baseUrl.trim();
             const urlValid = isValidBaseUrl(provider.baseUrl);
             const baseUrlError = baseUrlErrors[provider.id] ?? (!urlValid ? BASE_URL_ERROR : null);
             const busy = inFlightProviderMutations.has(provider.id);
@@ -573,15 +581,17 @@ export function ByokByoSubPanel({
                 {baseUrlError && <p className="co-small" role="alert">{baseUrlError}</p>}
                 <div className="co-provider-foot">
                   <span className="co-small co-muted">
-                    {provider.connectionMessage ?? "Ready to verify endpoint connectivity."}
+                    {provider.connectionMessage ?? (savedProfileOnly
+                      ? canCheckProfile ? "Checks the saved Codex CLI and key only." : "Endpoint unverified. No readiness check available."
+                      : "Ready to verify endpoint connectivity.")}
                   </span>
                   <button
                     type="button"
                     className="co-btn"
-                    disabled={busy}
+                    disabled={busy || (savedProfileOnly && !canCheckProfile)}
                     onClick={() => void handleTestConnection(provider)}
                   >
-                    {provider.connectionStatus === "testing" ? "Testing…" : "Test Connection"}
+                    {savedProfileOnly ? "Check saved profile" : provider.connectionStatus === "testing" ? "Testing…" : "Test Connection"}
                   </button>
                 </div>
               </div>

@@ -19,6 +19,7 @@ export interface SweeperCandidate {
 export interface StorageSweeperTelemetry {
   diskFreeGb: number | null;
   staleMergedWorktreesCount: number | null;
+  idleWorktreesCount?: number | null;
   idleBuildCacheGb: number | null;
   candidates: SweeperCandidate[];
   asOfIso: string | null;
@@ -34,7 +35,7 @@ export interface SweeperDryRunPreview {
   protectedItems: SweeperCandidate[];
   safeToPruneItems: SweeperCandidate[];
   totalReclaimableGb: number | null;
-  junctionsSkipped: number;
+  junctionsSkipped: number | null;
   activeWorktreesProtected: number;
 }
 

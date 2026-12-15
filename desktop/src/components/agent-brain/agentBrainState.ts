@@ -735,6 +735,16 @@ export function loadAgentBrainState(storage: StorageLike | null = getBrowserStor
   }
 }
 
+// Demo entries may also be present in drafts saved before daemon integration.
+export const SAMPLE_MCP_IDS = new Set(createDefaultAgentBrainState().mcpServers.map(({ id }) => id));
+
+export function loadHostAgentBrainState(storage = getBrowserStorage()): AgentBrainState {
+  const state = loadAgentBrainState(storage);
+  const mcpServers = state.mcpServers.filter(({ id }) => !SAMPLE_MCP_IDS.has(id))
+    .map((server) => ({ ...server, enabled: false }));
+  return { ...state, mcpServers };
+}
+
 export function saveAgentBrainState(state: AgentBrainState, storage: StorageLike | null = getBrowserStorage()): boolean {
   if (!storage) return false;
   try {
