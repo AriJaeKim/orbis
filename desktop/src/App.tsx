@@ -1,6 +1,6 @@
 import { Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import {
-  api, importAndReloadLicense, importedLicenseSnapshot, isLiveTauri, isOfflineError, loadReleasePanels,
+  api, importAndReloadLicense, importedLicenseSnapshot, isLiveTauri, isOfflineError, keepSamePanels, loadReleasePanels,
   type LiveReleasePanels, type ReleasePanelsInput, type TokenEconomicsPayload,
 } from "./api";
 import { isBrowserDaemonActive, isBrowserHostedOrigin, probeBrowserDaemon } from "./browserDaemonTransport";
@@ -487,9 +487,10 @@ export function App(
     const id = window.setInterval(() => setNow(Date.now()), TICK_MS);
     return () => window.clearInterval(id);
   }, []);
-  useEffect(() => { // Re-read the daemon-fed release panels on every tick and refresh.
+  useEffect(() => { // Re-read the daemon-fed release panels on every tick; the commands are Tauri-only.
+    if (!isLiveTauri()) return undefined;
     let current = true;
-    void loadReleasePanels(releasePanels).then((next) => { if (current) setLivePanels(next); });
+    void loadReleasePanels(releasePanels).then((next) => { if (current) setLivePanels((prev) => keepSamePanels(prev, next)); });
     return () => { current = false; };
   }, [now, releasePanels.tokenEconomics, releasePanels.license, releasePanels.orbisSnapshot]);
 

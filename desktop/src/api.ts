@@ -177,6 +177,12 @@ export async function loadReleasePanels(given: ReleasePanelsInput): Promise<Live
   return { tokenEconomics, license, orbisSnapshot };
 }
 
+/// `prev` when `next` holds the same values (e.g. every call offline), so a reload does not re-render the shell.
+export function keepSamePanels(prev: LiveReleasePanels, next: LiveReleasePanels): LiveReleasePanels {
+  const keys = new Set([...Object.keys(prev), ...Object.keys(next)] as (keyof LiveReleasePanels)[]);
+  return [...keys].every((key) => prev[key] === next[key]) ? prev : next;
+}
+
 /// Persist a pasted license through the daemon, then re-read what the daemon now holds. Rejects when the
 /// daemon refuses the file or cannot be reached, so the caller keeps showing it as unverified.
 export async function importAndReloadLicense(licenseJson: string): Promise<LicenseSnapshot | null> {
