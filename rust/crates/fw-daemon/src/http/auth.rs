@@ -319,6 +319,19 @@ mod tests {
     }
 
     #[test]
+    fn sixth_login_failure_returns_locked_immediately() {
+        const SIXTH_FAILURE: usize = 6;
+        let root = crate::storage::tests::temp_root("login-threshold");
+        auth_store::init(&root, "owner", "test").unwrap();
+        let wrong = REMEMBER.replace("test", "wrong");
+        for _ in 1..SIXTH_FAILURE {
+            assert_eq!(post(&root, LOGIN, &wrong, "", true, START).status, 401);
+        }
+        assert_eq!(post(&root, LOGIN, &wrong, "", true, START).status, 429);
+        assert_eq!(post(&root, LOGIN, REMEMBER, "", true, START).status, 429);
+    }
+
+    #[test]
     fn login_defaults_to_browser_session_and_rejects_non_boolean() {
         let root = crate::storage::tests::temp_root("browser-session");
         auth_store::init(&root, "owner", "test").unwrap();
