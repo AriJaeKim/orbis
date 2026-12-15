@@ -85,7 +85,9 @@ fn blank(s: &str) -> bool {
 }
 
 const MAX_TITLE_BYTES: usize = crate::feature_requests::MAX_PROMPT_BYTES;
-const MAX_NOTES_BYTES: usize = 8192;
+const SCHEDULE_NOTES_HEADER_OVERHEAD_BYTES: usize = 512;
+const MAX_NOTES_BYTES: usize =
+    crate::schedules::MAX_PROMPT_BYTES + SCHEDULE_NOTES_HEADER_OVERHEAD_BYTES;
 const MAX_REPO_BYTES: usize = 256;
 const MAX_OWNER_BYTES: usize = 128;
 const MAX_SOURCE_BYTES: usize = 256;

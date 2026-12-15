@@ -47,10 +47,10 @@ fn prompt_fingerprint(prompt: &str) -> String {
     )
 }
 
-/// Occurrence metadata, the prompt fingerprint, then the prompt itself, bounded.
-fn schedule_notes(run: &DueScheduleRun, fingerprint: &str) -> String {
+/// Prompt fingerprint at byte 0, occurrence metadata, then the full prompt.
+fn schedule_notes(run: &DueScheduleRun, fingerprint_line: &str) -> String {
     let head = format!(
-        "Scheduled occurrence {} (run #{}).\n{fingerprint}\n\n",
+        "{fingerprint_line}Scheduled occurrence {} (run #{}).\n\n",
         run.occurrence_id, run.run_number
     );
     bounded(&format!("{head}{}", run.prompt.trim()), MAX_NOTES_BYTES)
@@ -75,20 +75,21 @@ impl Ledger {
             return Err(Error::Invalid);
         }
         let title = schedule_title(&run.name, &run.prompt);
-        let fingerprint = prompt_fingerprint(&run.prompt);
-        let notes = schedule_notes(run, &fingerprint);
+        let fingerprint_line = format!("{}\n", prompt_fingerprint(&run.prompt));
+        let notes = schedule_notes(run, &fingerprint_line);
         self.write(|tx| {
             let now = Utc::now().to_rfc3339();
-            // Another schedule's item matches only when the title and the full
-            // prompt fingerprint both agree, so prompts that share a long prefix
-            // never collapse into one item.
+            // Another schedule's item matches only when the title and the
+            // leading prompt-fingerprint header line both agree, so prompts
+            // that share a long prefix or mention another fingerprint never
+            // collapse into one item.
             let found: Option<(String, Option<String>)> = tx
                 .query_row(
                     "SELECT id,source FROM backlog_items
                      WHERE terminal_receipt_json IS NULL AND repo=?1
-                       AND (source=?2 OR (title=?3 AND instr(notes, ?4) > 0))
+                       AND (source=?2 OR (title=?3 AND substr(notes, 1, length(?4)) = ?4))
                      ORDER BY source IS ?2 DESC, seq DESC LIMIT 1",
-                    params![repo, source, title, fingerprint],
+                    params![repo, source, title, fingerprint_line],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
@@ -330,6 +331,40 @@ mod tests {
         assert_eq!(
             enqueue_scheduled(Some(&dir), &r).unwrap_err(),
             "backlog_repo_missing"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn max_prompt_is_not_truncated_and_body_fingerprint_does_not_collide() {
+        let dir = dir();
+        let max_len = crate::schedules::MAX_PROMPT_BYTES;
+        let tail = "-END-MARKER";
+        let full_prompt = format!("First line\n{}{tail}", "a".repeat(max_len - "First line\n".len() - tail.len()));
+        assert_eq!(full_prompt.len(), max_len);
+        assert_eq!(
+            enqueue_scheduled(Some(&dir), &run("sched-max", &full_prompt, "o1")).unwrap(),
+            "backlogged: BL-0001"
+        );
+        let ledger = Ledger::open(&dir).unwrap();
+        let notes: String = ledger
+            .0
+            .query_row("SELECT notes FROM backlog_items WHERE id='BL-0001'", [], |r| r.get(0))
+            .unwrap();
+        assert!(notes.ends_with(tail), "full 8 KiB prompt must not be truncated");
+
+        // A second schedule with the same title whose body mentions another prompt's fingerprint
+        // must not collapse onto an unrelated item.
+        let prompt_b = "Shared title\nRun audit B";
+        let fp_b = prompt_fingerprint(prompt_b);
+        let prompt_a = format!("Shared title\nMentioning {fp_b} in body");
+        assert_eq!(
+            enqueue_scheduled(Some(&dir), &run("sched-a", &prompt_a, "o2")).unwrap(),
+            "backlogged: BL-0002"
+        );
+        assert_eq!(
+            enqueue_scheduled(Some(&dir), &run("sched-b", prompt_b, "o3")).unwrap(),
+            "backlogged: BL-0003"
         );
         let _ = std::fs::remove_dir_all(dir);
     }
