@@ -301,13 +301,18 @@ fn observe_response(
             .get("item")
             .filter(|item| item.get("type").and_then(Value::as_str) == Some("agent_message"))
             .and_then(|item| item.get("text")),
-        // Claude replays streamed text in the assistant summary.
-        Some("assistant") if !*saw_text_delta => {
-            if let Some(blocks) = obj
-                .get("message")
-                .and_then(|m| m.get("content"))
-                .or_else(|| obj.get("content"))
-                .and_then(Value::as_array)
+        Some("message_start") => {
+            *saw_text_delta = false;
+            return;
+        }
+        // Claude replays streamed text in the assistant summary; scope dedup per message.
+        Some("assistant") => {
+            if !std::mem::take(saw_text_delta)
+                && let Some(blocks) = obj
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .or_else(|| obj.get("content"))
+                    .and_then(Value::as_array)
             {
                 for block in blocks {
                     if block.get("type").and_then(Value::as_str) == Some("text")
@@ -317,6 +322,14 @@ fn observe_response(
                     }
                 }
             }
+            return;
+        }
+        Some("message")
+            if obj
+                .get("role")
+                .and_then(Value::as_str)
+                .is_some_and(|role| !matches!(role, "assistant" | "model")) =>
+        {
             return;
         }
         Some("delta" | "text" | "message") => ["text", "content", "delta", "text_delta"]
@@ -687,10 +700,24 @@ mod tests {
             "type": "assistant",
             "message": {"content": [{"type": "text", "text": line.repeat(2)}]}
         });
-        // Two lines plus their replay would falsely reach the four-line threshold.
+        // Two lines plus their replay would falsely reach the four-line threshold,
+        // while a subsequent summary-only assistant turn after a streamed turn still counts.
+        let user_msg = serde_json::json!({
+            "type": "message",
+            "role": "user",
+            "text": line.repeat(4)
+        });
+        let assistant_msg = serde_json::json!({
+            "type": "message",
+            "role": "assistant",
+            "text": line.repeat(4)
+        });
         for (input, expected) in [
             (format!("{delta}\n{delta}\n{summary}"), false),
             (format!("{summary}\n{summary}"), true),
+            (format!("{delta}\n{delta}\n{summary}\n{summary}"), true),
+            (format!("{user_msg}"), false),
+            (format!("{assistant_msg}"), true),
         ] {
             let mut warned = false;
             let out = read_and_stream_stdout(

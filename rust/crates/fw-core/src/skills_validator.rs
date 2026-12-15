@@ -127,14 +127,14 @@ pub fn validate_skill(bytes: &[u8], parent_directory_name: Option<&str>) -> Skil
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut lines = text.lines();
     if lines.next().map(str::trim_end) != Some(FRONTMATTER_DELIMITER) {
-        return invalid(Issue::MissingFrontmatter);
+        return missing_frontmatter(text);
     }
     let mut frontmatter = Vec::new();
     loop {
         match lines.next() {
             Some(line) if line.trim_end() == FRONTMATTER_DELIMITER => break,
             Some(line) => frontmatter.push(line),
-            None => return invalid(Issue::MissingFrontmatter),
+            None => return missing_frontmatter(text),
         }
     }
 
@@ -175,17 +175,7 @@ pub fn validate_skill(bytes: &[u8], parent_directory_name: Option<&str>) -> Skil
     if body.trim().is_empty() {
         issues.push(Issue::EmptyBody);
     }
-    let mut offset = 0;
-    while let Some(start) = LINK_START.find_at(&body, offset) {
-        let target = body[start.end()..].trim_start();
-        let destination = link_destination(target);
-        // Continue beyond this token instead of rescanning nested parentheses.
-        let opener_bytes = usize::from(target.starts_with('<'));
-        offset = body.len() - target.len() + opener_bytes + destination.len();
-        if unsafe_reference(destination) {
-            issues.push(Issue::UnsafeReference(destination.to_owned()));
-        }
-    }
+    push_unsafe_references(&body, &mut issues);
 
     let mut result = SkillValidationResult {
         issues,
@@ -197,6 +187,31 @@ pub fn validate_skill(bytes: &[u8], parent_directory_name: Option<&str>) -> Skil
             .map(|(name, description)| SkillMetadata { name, description });
     }
     result
+}
+
+fn missing_frontmatter(text: &str) -> SkillValidationResult {
+    let mut issues = vec![SkillValidationIssue::MissingFrontmatter];
+    push_unsafe_references(text, &mut issues);
+    SkillValidationResult {
+        issues,
+        metadata: None,
+    }
+}
+
+fn push_unsafe_references(body: &str, issues: &mut Vec<SkillValidationIssue>) {
+    let mut offset = 0;
+    while let Some(start) = LINK_START.find_at(body, offset) {
+        let target = body[start.end()..].trim_start();
+        let destination = link_destination(target);
+        // Continue beyond this token instead of rescanning nested parentheses.
+        let opener_bytes = usize::from(target.starts_with('<'));
+        offset = body.len() - target.len() + opener_bytes + destination.len();
+        if unsafe_reference(destination) {
+            issues.push(SkillValidationIssue::UnsafeReference(
+                destination.to_owned(),
+            ));
+        }
+    }
 }
 
 fn fields(lines: &[&str]) -> Option<[Option<String>; FIELD_COUNT]> {
@@ -436,6 +451,13 @@ mod tests {
                 [Issue::MissingFrontmatter]
             );
         }
+        assert_eq!(
+            validate_skill(b"# Legacy\n[escape](../other)", None).issues,
+            [
+                Issue::MissingFrontmatter,
+                Issue::UnsafeReference("../other".to_owned()),
+            ]
+        );
     }
 
     #[test]
