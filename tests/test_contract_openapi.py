@@ -24,7 +24,9 @@ def route_constants(root, http):
     token_re = re.compile(
         r'\bconst\s+(\w+):\s*&str\s*=\s*"(' + ROUTE + r')"'
         r'|\bmod\s+(\w+)\s*\{'
+        r'|r(#*)"[\s\S]*?"\1'
         r'|"(?:\\.|[^"\\])*"'
+        r"|'(?:\\.|[^'\\])'"
         r'|(\{)|(\})'
     )
     for file in root.rglob("*.rs"):
@@ -35,7 +37,7 @@ def route_constants(root, http):
         depth = 0
         inline_mods = []
         for match in token_re.finditer(source):
-            name, path, mod_name, open_brace, close_brace = match.groups()
+            name, path, mod_name, _raw_hashes, open_brace, close_brace = match.groups()
             if name is not None:
                 qualified = "::".join(("crate", *module, *(m for m, _ in inline_mods), name))
                 if constants.setdefault(qualified, path) != path:
@@ -71,10 +73,42 @@ def dispatched_operations(http, constants):
     dispatch = http.split("fn resource(", 1)[1].split("\n}", 1)[0]
     allowed = http.split("fn method_allowed(", 1)[1].split("\n}", 1)[0]
     methods = {}
-    arm = (r"((?:Resource::\w+(?:\([^)]*\))?\s*\|\s*)*Resource::\w+(?:\([^)]*\))?)"
-           r'\s*=>\s*(?:\{\s*)?(matches!\(method,\s*"[A-Z]+"(?:\s*\|\s*"[A-Z]+")*\s*\)|method == "[A-Z]+")'
-           r"\s*(?:\}\s*)?(?:,|(?=\n\s*\}))")
-    for variants, expression in re.findall(arm, allowed):
+    body = allowed.split("{", 1)[1]
+    if "match " in body:
+        body = body.split("match ", 1)[1].split("{", 1)[1]
+    arm_re = re.compile(
+        r"((?:Resource::\w+(?:\([^)]*\))?\s*\|\s*)*Resource::\w+(?:\([^)]*\))?)"
+        r'\s*=>\s*(?:\{\s*)?(matches!\(method,\s*"[A-Z]+"(?:\s*\|\s*"[A-Z]+")*\s*\)|method == "[A-Z]+")'
+        r"\s*(?:\}\s*)?$"
+    )
+    # Split only top-level match arms (depth 0) so nested match/if expressions fail closed.
+    arm_chunks, buf, depth = [], [], 0
+    for i, ch in enumerate(body):
+        if ch in "{([":
+            depth += 1
+            buf.append(ch)
+        elif ch in "})]":
+            if depth == 0:
+                break
+            depth -= 1
+            buf.append(ch)
+            if ch == "}" and depth == 0 and "=>" in "".join(buf):
+                rest = body[i + 1:].lstrip()
+                if rest.startswith("Resource::") or rest.startswith("_") or rest.startswith("}"):
+                    arm_chunks.append("".join(buf).strip())
+                    buf = []
+        elif ch == "," and depth == 0:
+            arm_chunks.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    if "".join(buf).strip():
+        arm_chunks.append("".join(buf).strip())
+    for chunk in arm_chunks:
+        matched = arm_re.fullmatch(chunk)
+        if not matched:
+            continue
+        variants, expression = matched.groups()
         for variant in re.findall(r"Resource::(\w+)", variants):
             methods[variant] = re.findall(r'"([A-Z]+)"', expression)
 
@@ -175,7 +209,8 @@ fn method_allowed(res: Resource, method: &str) {
         with TemporaryDirectory() as folder:
             root = Path(folder)
             (root / "routes.rs").write_text(
-                'pub const PATH: &str = "/v1/other";\nmod nested { pub const PATH: &str = "/v1/ready"; }\n',
+                'pub const PATH: &str = "/v1/other";\n'
+                "mod nested { const B: char = '}'; pub const PATH: &str = \"/v1/ready\"; }\n",
                 encoding="utf-8",
             )
             self.assertEqual(dispatched_operations(http, route_constants(root, http)), {("GET", "/v1/other")})
@@ -184,9 +219,13 @@ fn method_allowed(res: Resource, method: &str) {
         source = """
 fn resource(path: &str) {
         "/v1/toggles" => Some(Resource::Toggles),
+        "/v1/nested" => Some(Resource::Nested),
 }
 fn method_allowed(res: Resource, method: &str) {
-        Resource::Toggles => matches!(method, "GET" | "PATCH") && method != "PATCH",
+        match res {
+            Resource::Toggles => matches!(method, "GET" | "PATCH") && method != "PATCH",
+            Resource::Nested => match res { Resource::Nested => method == "PATCH", _ => false } && method != "PATCH",
+        }
 }
 """
         self.assertEqual(dispatched_operations(source, {}), set())
