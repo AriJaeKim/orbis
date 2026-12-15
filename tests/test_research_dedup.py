@@ -15,96 +15,8 @@ sys.modules["research_dedup"] = research_dedup
 SPEC.loader.exec_module(research_dedup)
 
 
-REPRESENTATIVE_LOG = """# Fleet Watch Online Research Log
-
-## Run: 2026-11-29
-
-### 1. Deferred MCP Tool Discovery & Progressive Disclosure
-- **Focus:** Multi-agent orchestration & wake/handoff token efficiency (1, 4)
-- **Effort:** M
-- **Actionable next step:** Audit `tools/list` token counts across FW's `collab` and `fw` MCP servers; group rarely used admin/history tools behind a compact discovery or lazy-load surface and measure before/after live wake tokens.
-
-### 2. External Artifact Handles ("Evidence Envelopes") for Heavy Wake & Tool Payloads
-- **Focus:** Wake/handoff token efficiency (1)
-- **Effort:** S
-- **Actionable next step:** Enforce a byte/line cap on `collab_read`, `verify.py` summaries, and wake digest blocks; spill anything above the cap to a scratch receipt file and return `{summary, counts, receipt_path}`.
-
-### 3. Windows Lock Hardening Against TOCTOU & Symlink/Junction Attacks (CVE-2025-68146) + Explicit DACLs
-- **Focus:** Windows daemon/hook reliability & atomic file locking (3)
-- **Effort:** S
-- **Actionable next step:** Audit FW's lock helpers to ensure they pin patched `filelock` (or use `LockFileEx` with `O_CREAT|O_EXCL` / no-follow checks), reject symlink/junction lock targets, and store locks in a dedicated user-only directory.
-
-## Run: 2026-12-03 (01:04 PST — Overnight)
-
-### 1. `llama-server` Host-RAM Prefix Checkpointing (`--cache-ram`) & Windows WDDM Shared-VRAM Spill Guard
-- **Date:** 2026-12-03
-- **Focus:** `[Local LLM / Pacing]`
-- **Effort:** S
-- **Actionable next step:** Benchmark `--cache-ram 2048` alongside `-fa on -ctk q8_0 -ctv q8_0` on `bonsai_warm_server.py`, and add a lightweight WDDM shared-VRAM spill check to `bonsai_status` / pre-dispatch admission.
-
-### Orchestrator Handoff (Overnight — Ready to Scope for Neon)
-1. **Warm Bonsai `--cache-ram` + WDDM Shared-VRAM Spill Guard:** Should not be parsed as a numbered research item.
-
-## Run 2026-12-03 06:04 PST (Overnight)
-<!-- entry-id: fleet-watch-online-research-2026-12-03-0604-pst -->
-
-### 1. Make required Codex hook failures block tool execution
-
-- **Focus** `[Harness / Quota Watch]` · **Effort** `S`
-- **Action** For the Codex 0.173.0 registration preview, check whether Fleet Watch's existing mandatory synchronous `PreToolUse` guards can emit `onFailure: block`. Scope the setting to those guards and check CLI and T3 registration separately. In an isolated harness, use an inert tool and simulate a missing helper, timeout, unusable hook output, and a working check.
-- **Measure** Require zero tool executions across the three failed checks and one successful execution with the working check.
-
-### 2. Keep an interrupted Antigravity quota probe from refreshing the meter
-
-- **Focus** `[Harness / Quota Watch]` · **Effort** `S`
-- **Action** Replay `finished_reason` values `print_timeout`, `interrupted`, and `error` against the existing `gemini_meter.py` JSON parser. Treat a probe carrying one of those reasons as incomplete even if its payload has quota groups. Route it through the existing fallback or stale path and honor the current backoff.
-- **Measure** In an offline replay with three incomplete fixtures and two successful controls, require zero fresh meter updates from incomplete results.
-
-### 3. Surface Claude login expiry in the existing readiness check
-
-- **Focus** `[FW]` · **Effort** `S`
-- **Action** Read Claude Code's optional `loginExpiresAt` from Fleet Watch's existing `claude auth status --json` result. Show an advisory when the expected expiry falls within the next scheduled unattended window. Keep the reported sign-in status authoritative and show unknown for absent or malformed expiry values.
-
-### Orchestrator Handoff
-
-1. **Antigravity meter replay (`S`).** Not a numbered `###` entry.
-
-## Run 2026-12-03 07:04 PST (Overnight)
-<!-- entry-id: fleet-watch-online-research-2026-12-03-0704-pst -->
-
-### 1. Mark capped Bonsai results incomplete
-
-- **Focus** `Local LLM / Pacing` · **Effort** `S`
-- **Action** In `bonsai_mcp_server.py`, use the existing `finish_reason` when reporting completion to structured-result consumers. For `length`, preserve the partial text and usage for inspection and mark the result incomplete even when the text parses as JSON. Leave retry decisions with the caller under existing pacing.
-
-### 2. Preserve Claude error subtypes in worker telemetry
-
-- **Focus** `Harness / Quota Watch` · **Effort** `S`
-- **Action** In `usage_agent_events.py`, make terminal-event classification honor Claude’s explicit result subtype alongside `is_error`, using the strict Feature Lane receipt as the reference. Preserve the error subtype and any reported usage when an error payload has exit code zero or inconsistent flags. Treat missing subtype as unknown when success cannot be established.
-
-## Run 2026-12-03 16:04 PST
-<!-- entry-id: fleet-watch-online-research-2026-12-03-1604-pst -->
-
-### 1. Cap Antigravity probe output before buffering
-
-- **Focus** `[Harness / Quota Watch]` | **Effort** `M`
-- **Action** Apply the Antigravity meter’s existing 4 MiB stdout ceiling while reading the subprocess, and cap retained stderr separately. Drain both pipes concurrently. On overflow, use the existing tree teardown and return a distinct failure without refreshing the quota sample.
-
-### 2. Discard Codex quota samples that straddle an account switch
-
-- **Focus** `[Harness / Quota Watch]` | **Effort** `S`
-- **Action** Replay account changes between the meter’s `account/read` and `account/rateLimits/read` calls. Reject observations after an intervening auth-change notification. Test whether one final `account/read` with `refreshToken:false` is needed for same-mode switches, comparing any returned identity only in memory.
-
-### 3. Update Fleet Watch document search rows incrementally
-
-- **Focus** `[FW]` | **Effort** `M`
-- **Action** Pilot deleting and inserting only the affected `doc_index` FTS5 rows inside the existing chunk transaction. Cover root replacement as well as file changes. Keep a full rebuild for initial repair or schema migration. Today a changed file can trigger a rebuild of every FTS row.
-
-### 4. Isolate cache effects in Bonsai regression trials
-
-- **Focus** `[Local LLM / Pacing]` | **Effort** `S`
-- **Action** In one admitted 16K Bonsai benchmark, replay fixed-seed, temperature-zero review fixtures serially with request-level `cache_prompt:false` and with ordinary warm reuse on a controlled slot. Keep both trials on the same build, template, and context. Compare verdicts and parsed fields as well as generated text.
-"""
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "research_dedup"
+REPRESENTATIVE_LOG = (FIXTURES / "online-research-log.md").read_text(encoding="utf-8")
 
 
 class ResearchDedupTest(unittest.TestCase):
@@ -253,22 +165,40 @@ class ResearchDedupTest(unittest.TestCase):
             (
                 "dup",
                 "Cap Antigravity probe output before buffering",
-                "Apply the Antigravity meter's existing 4 MiB stdout ceiling while reading the subprocess, and cap retained stderr separately. Drain both pipes concurrently. On overflow, use the existing tree teardown and return a distinct failure without refreshing the quota sample.",
+                (
+                    "Apply the Antigravity meter's existing 4 MiB stdout ceiling while reading the "
+                    "subprocess, and cap retained stderr separately. Drain both pipes concurrently. On "
+                    "overflow, use the existing tree teardown and return a distinct failure without "
+                    "refreshing the quota sample."
+                ),
             ),
             (
                 "dup",
                 "Discard Codex quota samples that straddle an account switch",
-                "Replay account changes between the meter's account/read and account/rateLimits/read calls. Reject observations after an intervening auth-change notification. Test whether one final account/read with refreshToken:false is needed for same-mode switches, comparing any returned identity only in memory.",
+                (
+                    "Replay account changes between the meter's account/read and account/rateLimits/read "
+                    "calls. Reject observations after an intervening auth-change notification. Test "
+                    "whether one final account/read with refreshToken:false is needed for same-mode "
+                    "switches, comparing any returned identity only in memory."
+                ),
             ),
             (
                 "dup",
                 "Reworded title for Claude login expiry",
-                "Read Claude Code's optional loginExpiresAt from Fleet Watch's existing claude auth status --json result. Show an advisory when the expected expiry falls within the next scheduled unattended window. Keep the reported sign-in status authoritative and show unknown for absent or malformed expiry values.",
+                (
+                    "Read Claude Code's optional loginExpiresAt from Fleet Watch's existing claude auth "
+                    "status --json result. Show an advisory when the expected expiry falls within the "
+                    "next scheduled unattended window. Keep the reported sign-in status authoritative and"
+                    " show unknown for absent or malformed expiry values."
+                ),
             ),
             (
                 "dup",
                 "Preserve Claude error subtypes in worker telemetry",
-                "Make terminal event classification honor Claude explicit result subtype alongside is_error.",
+                (
+                    "Make terminal event classification honor Claude explicit result subtype alongside "
+                    "is_error."
+                ),
             ),
             (
                 "dup",
@@ -278,80 +208,131 @@ class ResearchDedupTest(unittest.TestCase):
             (
                 "dup",
                 "Reworded title for cache_prompt trial",
-                "In one admitted 16K Bonsai benchmark, replay fixed-seed, temperature-zero review fixtures serially with request-level cache_prompt:false and with ordinary warm reuse on a controlled slot. Keep both trials on the same build, template, and context. Compare verdicts and parsed fields as well as generated text.",
+                (
+                    "In one admitted 16K Bonsai benchmark, replay fixed-seed, temperature-zero review "
+                    "fixtures serially with request-level cache_prompt:false and with ordinary warm reuse"
+                    " on a controlled slot. Keep both trials on the same build, template, and context. "
+                    "Compare verdicts and parsed fields as well as generated text."
+                ),
             ),
             # High-overlap paraphrases (2)
             (
                 "dup",
                 "Block tool execution on mandatory Codex hook failures",
-                "For the Codex 0.173.0 registration preview, check whether Fleet Watch existing mandatory synchronous PreToolUse guards emit onFailure: block. Scope the setting to those guards and check CLI and T3 registration separately. In an isolated harness, use an inert tool to simulate a missing helper, timeout, unusable hook output, and a working check.",
+                (
+                    "For the Codex 0.173.0 registration preview, check whether Fleet Watch existing "
+                    "mandatory synchronous PreToolUse guards emit onFailure: block. Scope the setting to "
+                    "those guards and check CLI and T3 registration separately. In an isolated harness, "
+                    "use an inert tool to simulate a missing helper, timeout, unusable hook output, and a"
+                    " working check."
+                ),
             ),
             (
                 "dup",
                 "Spill heavy wake payloads to evidence envelope files",
-                "Enforce a byte/line cap on collab_read, verify.py summaries, and wake digest blocks; spill anything over the cap to a scratch receipt file and return {summary, counts, receipt_path}.",
+                (
+                    "Enforce a byte/line cap on collab_read, verify.py summaries, and wake digest blocks;"
+                    " spill anything over the cap to a scratch receipt file and return {summary, counts, "
+                    "receipt_path}."
+                ),
             ),
             # Ambiguous paraphrases / close-topic proposals (4)
             (
                 "ambig",
                 "Incremental FTS5 updates for doc_index edits",
-                "Update only affected doc_index FTS5 rows in the chunk transaction instead of rebuilding the whole FTS5 table on single-file edits.",
+                (
+                    "Update only affected doc_index FTS5 rows in the chunk transaction instead of "
+                    "rebuilding the whole FTS5 table on single-file edits."
+                ),
             ),
             (
                 "ambig",
                 "Treat length-capped Bonsai completions as partial",
-                "Check finish_reason in bonsai_mcp_server.py and mark length-truncated JSON responses incomplete while retaining partial text and usage.",
+                (
+                    "Check finish_reason in bonsai_mcp_server.py and mark length-truncated JSON responses"
+                    " incomplete while retaining partial text and usage."
+                ),
             ),
             (
                 "ambig",
                 "Detect WDDM shared VRAM spill in bonsai_warm_server.py",
-                "Add a WDDM shared-VRAM spill telemetry check to bonsai_status alongside --cache-ram benchmarking on bonsai_warm_server.py.",
+                (
+                    "Add a WDDM shared-VRAM spill telemetry check to bonsai_status alongside --cache-ram "
+                    "benchmarking on bonsai_warm_server.py."
+                ),
             ),
             (
                 "ambig",
                 "Verify Codex account identity across rate limit reads",
-                "Reject Codex quota meter readings when an account switch notification occurs between account/read and rateLimits/read.",
+                (
+                    "Reject Codex quota meter readings when an account switch notification occurs between"
+                    " account/read and rateLimits/read."
+                ),
             ),
             # Distinct new proposals (8)
             (
                 "distinct",
                 "Add zstd compression for archived JSONL telemetry logs",
-                "Compress rotated telemetry JSONL logs older than 14 days using zstd and verify checksums prior to cleanup.",
+                (
+                    "Compress rotated telemetry JSONL logs older than 14 days using zstd and verify "
+                    "checksums prior to cleanup."
+                ),
             ),
             (
                 "distinct",
                 "Pin GitHub workflow actions to immutable 40-char SHAs",
-                "Audit .github/workflows YAML files and replace floating major version tags with full commit SHAs.",
+                (
+                    "Audit .github/workflows YAML files and replace floating major version tags with full"
+                    " commit SHAs."
+                ),
             ),
             (
                 "distinct",
                 "Export Prometheus histograms for PR merge queue latency",
-                "Record time from PR draft-ready to merge completion in a local histogram file for weekly bottleneck charts.",
+                (
+                    "Record time from PR draft-ready to merge completion in a local histogram file for "
+                    "weekly bottleneck charts."
+                ),
             ),
             (
                 "distinct",
                 "Validate UTF-8 BOM absence in PowerShell generated scripts",
-                "Add a pre-commit check rejecting UTF-8 BOM prefixes in Python and JSON config files to prevent parser errors.",
+                (
+                    "Add a pre-commit check rejecting UTF-8 BOM prefixes in Python and JSON config files "
+                    "to prevent parser errors."
+                ),
             ),
             (
                 "distinct",
                 "Add dry-run diff preview to worktree hygiene pruner",
-                "Show candidate stale branches and disk savings before removing orphaned directories during hygiene runs.",
+                (
+                    "Show candidate stale branches and disk savings before removing orphaned directories "
+                    "during hygiene runs."
+                ),
             ),
             (
                 "distinct",
                 "Cache git merge-base lookups across multi-PR status sweeps",
-                "Memoize merge-base SHA queries within a single preflight invocation to cut redundant git subprocess spawns.",
+                (
+                    "Memoize merge-base SHA queries within a single preflight invocation to cut redundant"
+                    " git subprocess spawns."
+                ),
             ),
             (
                 "distinct",
                 "Verify Tailscale funnel exposure stays disabled on host",
-                "Run a periodic read-only tailscale status check confirming no local inference port is exposed publicly.",
+                (
+                    "Run a periodic read-only tailscale status check confirming no local inference port "
+                    "is exposed publicly."
+                ),
             ),
             (
                 "distinct",
                 "Track peak disk IOPS during parallel unittest execution",
-                "Sample Windows PerfMon disk queue length during CI runs to detect storage saturation on NVMe drives.",
+                (
+                    "Sample Windows PerfMon disk queue length during CI runs to detect storage saturation"
+                    " on NVMe drives."
+                ),
             ),
         ]
         self.assertEqual(len(labeled), 20)
