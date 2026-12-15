@@ -91,7 +91,6 @@ pub struct AutoRoutingRule {
 /// The dashboard's model chain and offload policy are saved verbatim. These
 /// rows must never participate in tier matching until dispatch supports them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ProRoutingRule {
     id: String,
     enabled: bool,

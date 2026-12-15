@@ -192,17 +192,9 @@ pub struct ToggleState {
     pub auto_delegation: Option<AutoDelegationSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_tempo: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub experience_level: Option<ExperienceLevel>,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_core: Option<CustomCore>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub provider_granularity: BTreeMap<String, ProviderGranularity>,
@@ -286,8 +278,9 @@ impl ToggleState {
         {
             return Err(ToggleError::InvalidInput("invalid_build_tempo"));
         }
+        let converted_core = self.custom_core.clone().map(CustomCore::from);
         validate_preferences(
-            self.custom_core.as_ref(),
+            converted_core.as_ref(),
             self.provider_granularity
                 .iter()
                 .map(|(key, value)| (key, Some(value))),
@@ -425,13 +418,13 @@ pub struct TogglePatch {
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
-    pub custom_core: Option<CustomCore>,
+    pub custom_core: Option<preferences::CustomCorePatch>,
     #[serde(
         default,
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
-    pub provider_granularity: Option<BTreeMap<String, Option<ProviderGranularity>>>,
+    pub provider_granularity: Option<BTreeMap<String, Option<preferences::ProviderGranularityPatch>>>,
     #[serde(
         default,
         deserialize_with = "present",
@@ -486,11 +479,19 @@ impl TogglePatch {
         {
             return Err(ToggleError::InvalidInput("invalid_build_tempo"));
         }
+        let converted_granularity: BTreeMap<String, Option<ProviderGranularity>> = self
+            .provider_granularity
+            .as_ref()
+            .map(|map| {
+                map.iter()
+                    .map(|(k, v)| (k.clone(), v.clone().map(ProviderGranularity::from)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let converted_core = self.custom_core.clone().map(CustomCore::from);
         validate_preferences(
-            self.custom_core.as_ref(),
-            self.provider_granularity
-                .as_ref()
-                .unwrap_or(&BTreeMap::new())
+            converted_core.as_ref(),
+            converted_granularity
                 .iter()
                 .map(|(key, value)| (key, value.as_ref())),
             self.quick_connect

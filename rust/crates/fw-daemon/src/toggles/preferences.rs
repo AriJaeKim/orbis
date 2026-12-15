@@ -34,40 +34,50 @@ pub enum ProviderEffort {
     Xhigh,
 }
 
+/// Strict inbound patch payload for `POST` / `PATCH /v1/toggles` (rejects unknown fields & explicit null).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderGranularityPatch {
+    #[serde(default, deserialize_with = "present")]
+    pub endpoint: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    pub model: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    pub effort: Option<ProviderEffort>,
+    #[serde(default, deserialize_with = "present")]
+    pub auth_mode: Option<ProviderAuth>,
+    #[serde(default, deserialize_with = "present")]
+    pub env_var_name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub stream_limit: Option<Option<NonZeroU64>>,
+}
+
+impl From<ProviderGranularityPatch> for ProviderGranularity {
+    fn from(p: ProviderGranularityPatch) -> Self {
+        Self {
+            endpoint: p.endpoint,
+            model: p.model,
+            effort: p.effort,
+            auth_mode: p.auth_mode,
+            env_var_name: p.env_var_name,
+            stream_limit: p.stream_limit,
+        }
+    }
+}
+
 /// Sparse per-provider overrides. Empty text restores the provider default.
 /// A missing stream limit keeps the previous value, null means unlimited.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ProviderGranularity {
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<ProviderEffort>,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_mode: Option<ProviderAuth>,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_var_name: Option<String>,
     #[serde(
         default,
@@ -133,9 +143,26 @@ pub enum CoreMode {
     Custom,
 }
 
-/// Store preferences only. A client cannot persist a claim that a core is verified.
+/// Strict inbound patch for custom core (rejects unknown fields such as `"verified": true`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct CustomCorePatch {
+    pub mode: CoreMode,
+    #[serde(default)]
+    pub endpoint: String,
+}
+
+impl From<CustomCorePatch> for CustomCore {
+    fn from(p: CustomCorePatch) -> Self {
+        Self {
+            mode: p.mode,
+            endpoint: p.endpoint,
+        }
+    }
+}
+
+/// Store preferences only. A client cannot persist a claim that a core is verified.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomCore {
     pub mode: CoreMode,
     #[serde(default)]

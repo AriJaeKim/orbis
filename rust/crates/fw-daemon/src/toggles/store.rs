@@ -215,8 +215,8 @@ impl ToggleStore {
         if let Some(level) = patch.experience_level {
             next.experience_level = Some(level);
         }
-        if patch.custom_core.is_some() {
-            next.custom_core.clone_from(&patch.custom_core);
+        if let Some(core) = &patch.custom_core {
+            next.custom_core = Some(core.clone().into());
         }
         if let Some(flags) = &patch.quick_connect {
             next.quick_connect.extend(flags.clone());
@@ -228,7 +228,7 @@ impl ToggleStore {
                         .provider_granularity
                         .entry(key.clone())
                         .or_default()
-                        .merge(prefs),
+                        .merge(&prefs.clone().into()),
                     None => {
                         next.provider_granularity.remove(key);
                     }
@@ -428,7 +428,7 @@ mod tests {
         assert_eq!(&rules[..native.len()], native.as_slice());
         assert_eq!(serde_json::to_value(rules.last().unwrap()).unwrap(), row);
         let mut bad = row.clone();
-        bad["extra_field"] = json!(true);
+        bad["name"] = json!("   ");
         let mut collision = row.clone();
         collision["id"] = json!("standard");
         for invalid in [json!([bad]), json!([row, row]), json!([collision])] {
