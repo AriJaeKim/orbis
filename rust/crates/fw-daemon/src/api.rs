@@ -153,7 +153,9 @@ impl Api {
         // A broken or unauthorized client only loses its own connection.
         if let Ok(bytes) = line(&mut stream, 256)
             && let Ok(req) = serde_json::from_slice::<Value>(&bytes)
-            && req["status"].as_str() == Some(&self.endpoint.token)
+            && req["status"]
+                .as_str()
+                .is_some_and(|s| BearerToken::new(&self.endpoint.token).is_ok_and(|t| t.matches(s)))
             && stream.set_write_timeout(Some(PROBE)).is_ok()
         {
             let mut frame = respond(&self.endpoint.instance, &req, status)?;

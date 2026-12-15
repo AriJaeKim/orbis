@@ -2382,6 +2382,7 @@ pub(crate) fn build_cli_command_spec_for_mode(
             for path in cli_image_paths(request)? {
                 args.extend(["--image".to_owned(), path.to_owned()]);
             }
+            args.push("--".to_owned());
             args.push(effective_prompt);
             Ok(("codex", args))
         }
@@ -8542,14 +8543,25 @@ pub(crate) mod tests {
             resp.header("Cache-Control"),
             Some(WEB_UI_INDEX_AUTH_CACHE_CONTROL)
         );
-        assert_eq!(
-            resp.header("Set-Cookie"),
-            Some("fw_session=0123456789abcdef0123456789abcdef; HttpOnly; SameSite=Strict; Path=/")
+        let expected_cookie = format!(
+            "fw_session={}; HttpOnly; SameSite=Strict; Path=/",
+            token.legacy_browser_cookie()
         );
+        assert_eq!(resp.header("Set-Cookie"), Some(expected_cookie.as_str()));
+        assert!(!expected_cookie.contains(token.raw_token()));
         assert_eq!(resp.header("X-Content-Type-Options"), Some("nosniff"));
+        assert_eq!(resp.header("X-Frame-Options"), Some("DENY"));
+        assert_eq!(resp.header("Referrer-Policy"), Some("no-referrer"));
+        assert!(resp.header("Content-Security-Policy").is_some_and(|v| v.contains("frame-ancestors 'none'")));
         assert_eq!(resp.header("Vary"), Some("Accept-Encoding"));
         assert_eq!(resp.header("Content-Encoding"), None);
         assert_eq!(String::from_utf8(resp.body).unwrap(), html);
+
+        // Non-loopback Tailscale Host must never auto-issue a legacy cookie when auth_store is off.
+        let ts_req = b"GET / HTTP/1.1\r\nHost: mybox.tail1234.ts.net:8444\r\n\r\n";
+        let ts_resp = route_with_web_host(ts_req, &snap, &cfg, Some(&token), fixed_now());
+        assert_eq!(ts_resp.status, 200);
+        assert_eq!(ts_resp.header("Set-Cookie"), None);
 
         // Without a configured BearerToken, GET / omits Set-Cookie and keeps no-cache.
         let resp_no_tok = route_with_web_host(&http_get("/", ""), &snap, &cfg, None, fixed_now());
@@ -8921,10 +8933,13 @@ pub(crate) mod tests {
             authed_304.header("Cache-Control"),
             Some(WEB_UI_INDEX_AUTH_CACHE_CONTROL)
         );
-        assert_eq!(
-            authed_304.header("Set-Cookie"),
-            Some("fw_session=0123456789abcdef0123456789abcdef; HttpOnly; SameSite=Strict; Path=/")
+        let expected_cookie = format!(
+            "fw_session={}; HttpOnly; SameSite=Strict; Path=/",
+            token.legacy_browser_cookie()
         );
+        assert_eq!(authed_304.header("Set-Cookie"), Some(expected_cookie.as_str()));
+        assert_eq!(authed_304.header("X-Frame-Options"), Some("DENY"));
+        assert_eq!(authed_304.header("Referrer-Policy"), Some("no-referrer"));
 
         // HEAD / with configured BearerToken returns 200 empty body + Set-Cookie + ETag + private, no-cache,
         // and HEAD / with matching If-None-Match returns 304 empty body + Set-Cookie.
@@ -8937,10 +8952,7 @@ pub(crate) mod tests {
             Some(WEB_UI_INDEX_AUTH_CACHE_CONTROL)
         );
         assert_eq!(head_200.header("ETag"), Some(tag.as_str()));
-        assert_eq!(
-            head_200.header("Set-Cookie"),
-            Some("fw_session=0123456789abcdef0123456789abcdef; HttpOnly; SameSite=Strict; Path=/")
-        );
+        assert_eq!(head_200.header("Set-Cookie"), Some(expected_cookie.as_str()));
 
         let head_304_req = format!(
             "HEAD / HTTP/1.1\r\nHost: 127.0.0.1\r\nIf-None-Match: {tag}\r\n\r\n"
@@ -8953,10 +8965,7 @@ pub(crate) mod tests {
             head_304.header("Cache-Control"),
             Some(WEB_UI_INDEX_AUTH_CACHE_CONTROL)
         );
-        assert_eq!(
-            head_304.header("Set-Cookie"),
-            Some("fw_session=0123456789abcdef0123456789abcdef; HttpOnly; SameSite=Strict; Path=/")
-        );
+        assert_eq!(head_304.header("Set-Cookie"), Some(expected_cookie.as_str()));
 
         // Non-matching ETag still returns 200 with full body.
         let miss = route_with_web_host(
@@ -9804,9 +9813,13 @@ pub(crate) mod tests {
         assert!(raw_root.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(raw_root.contains("Content-Type: text/html; charset=utf-8\r\n"));
         assert!(raw_root.contains("Cache-Control: private, no-cache\r\n"));
-        assert!(raw_root.contains(
-            "Set-Cookie: fw_session=0123456789abcdef0123456789abcdef; HttpOnly; SameSite=Strict; Path=/\r\n"
-        ));
+        let expected_cookie = BearerToken::new("0123456789abcdef0123456789abcdef")
+            .unwrap()
+            .legacy_browser_cookie();
+        assert!(raw_root.contains(&format!(
+            "Set-Cookie: fw_session={expected_cookie}; HttpOnly; SameSite=Strict; Path=/\r\n"
+        )));
+        assert!(!raw_root.contains("0123456789abcdef0123456789abcdef"));
         assert!(raw_root.ends_with("<h1>Stage 1 Rust Host</h1>"));
 
         // 2. GET /healthz over TCP without auth -> 200 JSON
@@ -11299,7 +11312,8 @@ pub(crate) mod tests {
         assert!(status("").contains(r#""enabled":false"#));
         let codes = crate::auth_store::init(&dir, "owner", "test").unwrap();
         assert!(!send(http_get("/", "")).contains("Set-Cookie:"));
-        let legacy = format!("Cookie: {name}={secret}\r\n");
+        let legacy_cookie = BearerToken::new(secret).unwrap().legacy_browser_cookie();
+        let legacy = format!("Cookie: {name}={legacy_cookie}\r\n");
         let bearer = format!("Authorization: Bearer {secret}\r\n");
         let api = |headers: &str| send(http_get("/v1/status", headers));
         assert!(api(&legacy).starts_with("HTTP/1.1 401"));
@@ -11395,18 +11409,20 @@ pub(crate) mod tests {
         let raw_root = send_loopback_request(&server, &snap, &http_get("/", ""));
         assert!(raw_root.starts_with("HTTP/1.1 200 OK\r\n"), "resp={raw_root}");
         assert!(raw_root.contains("Cache-Control: private, no-cache\r\n"));
+        let legacy_cookie = token.legacy_browser_cookie();
         let expected_set_cookie =
-            format!("Set-Cookie: fw_session={token_raw}; HttpOnly; SameSite=Strict; Path=/\r\n");
+            format!("Set-Cookie: fw_session={legacy_cookie}; HttpOnly; SameSite=Strict; Path=/\r\n");
         assert!(
             raw_root.contains(&expected_set_cookie),
             "missing expected Set-Cookie in {raw_root}"
         );
+        assert!(!raw_root.contains(token_raw));
         let cookie_pair = raw_root
             .split("\r\n")
             .find_map(|line| line.strip_prefix("Set-Cookie: "))
             .and_then(|val| val.split(';').next())
             .expect("Set-Cookie header present");
-        assert_eq!(cookie_pair, format!("fw_session={token_raw}"));
+        assert_eq!(cookie_pair, format!("fw_session={legacy_cookie}"));
 
         // 2. Subsequent /api/* requests authenticate with Cookie: fw_session=... (no Authorization header).
         let cookie_hdr = format!("Cookie: {cookie_pair}\r\nOrigin: http://127.0.0.1:7777\r\n");
@@ -12000,6 +12016,7 @@ pub(crate) mod tests {
                 "--skip-git-repo-check",
                 "--model",
                 "gpt-5.3-codex",
+                "--",
                 "summarize diff"
             ]
         );
