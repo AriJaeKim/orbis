@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { V1_CLIENT, V1_ROUTES } from "../generated/v1-client";
 import { isLiveTauri } from "../api";
 import { browserDaemonFetchJson, shouldUseBrowserDaemonTransport } from "../browserDaemonTransport";
 import type { ContextWindowConfig, AutoClearPolicy } from "../components/operator-controls/contextWindowState";
@@ -17,7 +18,7 @@ type Json = Record<string, unknown>;
 type Method = "GET" | "POST";
 
 /// Replies from these routes do not stamp `schema_version`.
-const UNSTAMPED = new Set(["/v1/rag/contents", "/v1/backlog"]);
+const UNSTAMPED = new Set(["/v1/rag/contents", V1_ROUTES.getBacklog]);
 
 export async function apiJson(method: Method, route: string, body?: Json): Promise<Json> {
   if (shouldUseBrowserDaemonTransport(isLiveTauri())) {
@@ -101,7 +102,7 @@ export function mapProviderAuth(reply: unknown, checkedAtMs: number): ProviderAu
   return { observations, checkedAtMs };
 }
 
-export const loadProviderAuth = async () => mapProviderAuth(await apiJson("GET", "/v1/providers/auth"), Date.now());
+export const loadProviderAuth = async () => mapProviderAuth(await V1_CLIENT.getProvidersAuth(apiJson), Date.now());
 
 // ---- Context policy (/v1/context-policy) ----
 
@@ -161,4 +162,4 @@ export function mapBacklog(reply: unknown): QueueItemView[] {
   });
 }
 
-export const loadBacklog = async () => mapBacklog(await apiJson("GET", "/v1/backlog"));
+export const loadBacklog = async () => mapBacklog(await V1_CLIENT.getBacklog(apiJson));

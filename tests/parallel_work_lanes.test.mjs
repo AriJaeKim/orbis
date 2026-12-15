@@ -5,6 +5,8 @@ import vm from "node:vm";
 
 const html = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
 const script = html.match(/<script id="fwParallelLanesScript">([\s\S]*?)<\/script>/)[1];
+const [loader, routesPath] = script.match(/import\("([^"]+)"\)/);
+const routes = await import(new URL("../web" + routesPath, import.meta.url));
 
 test("panel markup exposes the elements the lanes script binds to", () => {
   for (const id of ["overviewParallelLanesPanel", "parallelLanesList", "parallelLanesSummary", "parallelLanesWtTag", "parallelLanesHeadroom", "parallelLanesRefreshBtn", "parallelLanesLed"]) {
@@ -30,9 +32,9 @@ function mount(fetchImpl) {
       .map(id => [id, element()])
   );
   const window = {};
-  vm.runInNewContext(script, {
+  vm.runInNewContext(script.replace(loader, "Promise.resolve(routes)"), {
     document: { getElementById: id => ids[id] ?? null, createElement: element, hidden: false },
-    fetch: fetchImpl, window, fwVisibleInterval: () => 0, encodeURIComponent, String, Array, Promise,
+    fetch: fetchImpl, window, routes, fwVisibleInterval: () => 0, encodeURIComponent, String, Array, Promise,
   });
   return { ids, window };
 }

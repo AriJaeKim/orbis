@@ -422,6 +422,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../web/assets/backlog_panel.js"),
     ),
     (
+        "generated/v1-routes.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../web/assets/generated/v1-routes.js"),
+    ),
+    (
         "model_catalog_panel.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../web/assets/model_catalog_panel.js"),
