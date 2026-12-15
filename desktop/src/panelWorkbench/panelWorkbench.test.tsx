@@ -281,12 +281,37 @@ describe("live workbench writes", () => {
     const updated = await gates.save({ ...gates.value, storageGateFreeGb: 75 });
     expect(updated.value.storageGateFreeGb).toBe(75);
     const refill = await loadRefill();
-    await refill.save({ ...refill.value, enabled: false });
+    expect(refill.value).toEqual({ enabled: true, minActiveStreams: 2, maxActiveStreams: null, ramCeilingPct: 90 });
+    const next = { enabled: false, minActiveStreams: 3, maxActiveStreams: 6, ramCeilingPct: 72 };
+    expect((await refill.save(next)).value).toEqual(next);
     expect(patches[1]).toEqual({ engine_settings: {
-      ...engine, disk_free_gb: 75, slot_refill: { enabled: false, min_active_streams: 2 },
+      ...engine, disk_free_gb: 75, slot_refill: { enabled: false, min_active_streams: 3, max_active_streams: 6, max_ram_pct: 72 },
     } });
     await expect(gates.save({ ...gates.value, storageGateFreeGb: 100 })).rejects.toThrow();
     expect(patches).toHaveLength(2);
+  });
+
+  it("keeps refill limits on hardware edits and clears only the stream cap on Unlimited", async () => {
+    const slot = { ...engine.slot_refill, max_active_streams: 7, max_ram_pct: 81 };
+    const patches = daemon({ engine_settings: { ...engine, slot_refill: slot } });
+    const gates = await loadHardware();
+    await gates.save({ ...gates.value, storageGateFreeGb: 75 });
+    expect(patches[0]).toMatchObject({ engine_settings: { slot_refill: slot } });
+    const refill = await loadRefill();
+    expect(refill.value).toMatchObject({ maxActiveStreams: 7, ramCeilingPct: 81 });
+    const cleared = await refill.save({ ...refill.value, maxActiveStreams: null });
+    expect(cleared.value.maxActiveStreams).toBeNull();
+    expect(patches[1]).toMatchObject({ engine_settings: { slot_refill: { ...slot, max_active_streams: null } } });
+  });
+
+  it("rejects malformed refill limits before they can be replaced by defaults", async () => {
+    const slot = { ...engine.slot_refill, max_active_streams: 1, max_ram_pct: 80 };
+    const patches = daemon({ engine_settings: { ...engine, slot_refill: slot } });
+    await expect(loadRefill()).rejects.toThrow("Invalid engine settings");
+    slot.max_active_streams = 3;
+    slot.max_ram_pct = 96;
+    await expect(loadHardware()).rejects.toThrow("Invalid engine settings");
+    expect(patches).toHaveLength(0);
   });
 
   it("preserves task tier, effort and keywords on rule edits", async () => {

@@ -1,4 +1,5 @@
 use super::*;
+use fw_core::slot_refill::{MAX_ENGINE_COUNT, SlotRefill};
 
 #[path = "preferences.rs"]
 mod preferences;
@@ -134,13 +135,6 @@ pub struct EngineSettings {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SlotRefill {
-    pub enabled: bool,
-    pub min_active_streams: std::num::NonZeroU32,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct EngineLimits {
     pub max_concurrent_agents: Option<std::num::NonZeroU32>,
     pub max_open_prs: Option<std::num::NonZeroU32>,
@@ -151,12 +145,15 @@ impl EngineSettings {
     fn validate(&self) -> Result<(), ToggleError> {
         let counts = [
             self.parallel_streams,
-            Some(self.slot_refill.min_active_streams),
             self.limits.max_concurrent_agents,
             self.limits.max_open_prs,
             self.limits.max_backlog_items,
         ];
-        if counts.into_iter().flatten().any(|n| n.get() > 100_000)
+        if !self.slot_refill.valid()
+            || counts
+                .into_iter()
+                .flatten()
+                .any(|n| n.get() > MAX_ENGINE_COUNT)
             || self.disk_free_gb.is_some_and(|gb| !(5..=500).contains(&gb))
             || self.tailscale_hosts.len() > 240
             || self.tailscale_hosts.chars().any(char::is_control)

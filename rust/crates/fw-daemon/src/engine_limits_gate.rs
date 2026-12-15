@@ -5,7 +5,10 @@
 #![forbid(unsafe_code)]
 
 use crate::toggles::ToggleState;
-use fw_core::{policy_eval::CallerRole, slot_refill::ProviderGateDecision};
+use fw_core::{
+    policy_eval::CallerRole,
+    slot_refill::{ProviderGateDecision, SlotRefillPolicy},
+};
 use serde::Serialize;
 use std::num::NonZeroU32;
 
@@ -45,6 +48,44 @@ fn check(limit: Limit, cap: Option<NonZeroU32>, count: Option<usize>) -> Result<
             current,
             maximum,
         });
+    }
+    Ok(())
+}
+
+/// Refill-only ceilings must not restrict manually started work.
+pub(crate) fn refill_capacity(
+    state: &ToggleState,
+    policy: &SlotRefillPolicy,
+    burn_mode: bool,
+) -> usize {
+    let target = if burn_mode {
+        policy.target_slots_per_pool.max(policy.burn_mode_floor)
+    } else {
+        policy.target_slots_per_pool
+    };
+    let engine_cap = state
+        .engine_settings
+        .as_ref()
+        .and_then(|e| e.limits.max_concurrent_agents)
+        .map(|n| n.get() as usize);
+    [policy.max_active_streams, engine_cap]
+        .into_iter()
+        .flatten()
+        .fold(target, usize::min)
+}
+
+/// Check current host occupancy and memory again inside each backlog claim.
+pub(crate) fn admit_refill(
+    policy: &SlotRefillPolicy,
+    cap: usize,
+    active: Option<usize>,
+    ram_pct: Option<f64>,
+) -> Result<(), &'static str> {
+    if active.ok_or("occupancy_unavailable")? >= cap {
+        return Err("stream_limit");
+    }
+    if !policy.allows_ram(ram_pct) {
+        return Err("ram_guard");
     }
     Ok(())
 }

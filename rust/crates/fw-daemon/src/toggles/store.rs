@@ -528,6 +528,35 @@ mod tests {
         assert!(apply(&store, json!({"auto_clear":true})).is_ok());
     }
 
+    #[test]
+    fn managed_slot_refill_limits_survive_engine_replacement() {
+        let root = temp_root("managed-refill");
+        let mut store = ToggleStore::new(&root);
+        store.policy_path = root.join("policy.json");
+        let mut patch = json!({"engine_settings":{
+            "tailscale_enabled":false,"tailscale_hosts":"","phone_https_bridge":false,
+            "slot_refill":{"enabled":true,"min_active_streams":2},"limits":{}
+        }});
+        apply(&store, patch.clone()).unwrap();
+        std::fs::write(
+            &store.policy_path,
+            r#"{"schema_version":1,"organization":"Org","settings":{
+            "toggles.engine_settings.slot_refill.max_active_streams":{"locked":true,"value":3},
+            "toggles.engine_settings.slot_refill.max_ram_pct":{"locked":true,"value":70}}}"#,
+        )
+        .unwrap();
+        let engine = store.load().unwrap().engine_settings.unwrap();
+        assert_eq!(engine.slot_refill.max_ram_pct, Some(70));
+        assert_eq!(engine.slot_refill.max_active_streams.unwrap().get(), 3);
+        assert_eq!(
+            apply(&store, patch.clone()),
+            Err(ToggleError::ManagedSettingLocked)
+        );
+        patch["engine_settings"] = json!(engine);
+        patch["engine_settings"]["slot_refill"]["max_ram_pct"] = json!(71);
+        assert_eq!(apply(&store, patch), Err(ToggleError::ManagedSettingLocked));
+    }
+
     fn pro_rule() -> Value {
         json!({
             "id": "heavy-verify", "name": "Heavy verification", "enabled": true,

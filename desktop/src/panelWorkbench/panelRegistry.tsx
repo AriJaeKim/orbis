@@ -211,7 +211,7 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
           render={setting => setting && <Editor setting={setting} render={(config, save) =>
             <RefillHookPanel initialConfig={config} onApply={save} />} />} />,
       })),
-    "The daemon accepts the refill switch and minimum streams. Leave the maximum and RAM ceiling unchanged."),
+    "Refill stops at the stream maximum and pauses when RAM reaches the ceiling."),
   def("pro-routing", "Routing and limits", "operator", "Fleet limits, routing rules and a local dry-run.",
     () => import("../components/pro-routing/ProRoutingPanel")
       .then(({ ProRoutingPanel }) => ({
