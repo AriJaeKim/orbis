@@ -10,11 +10,11 @@ const css = [...html.matchAll(styles)]
   .map(([, inline, href]) => href ? readFileSync(path.join(web, href), "utf8") : inline)
   .join("\n");
 
-function section(start, end) {
-  const from = html.indexOf(start);
-  const to = html.indexOf(end, from);
+function section(start, end, source = html) {
+  const from = source.indexOf(start);
+  const to = source.indexOf(end, from);
   assert.ok(from >= 0 && to > from, start);
-  return html.slice(from, to);
+  return source.slice(from, to);
 }
 
 // ── tiny CSS helper: which selectors force `display:none !important`, and under which data-mode? ──
@@ -262,7 +262,9 @@ test("floating pill shows a compact 'N running' badge only while agents run", ()
   const els = {};
   const get = id => (els[id] = els[id] || { textContent: "", dataset: {}, title: "" });
   const ctx = vm.createContext({ document: { getElementById: get }, buildStageStates: () => null });
-  const sync = vm.runInContext(section("function syncFloatingAgentPill(", "function renderPipelineTracker") + "syncFloatingAgentPill", ctx);
+  const pipeline = readFileSync(path.join(web, "assets/orch_thinking_pipeline.js"), "utf8");
+  const source = section("function syncFloatingAgentPill(", "function renderPipelineTracker", pipeline);
+  const sync = vm.runInContext(source + "syncFloatingAgentPill", ctx);
   sync({ floatAgentsText: "Agents 2 run · 2 recent", floatQueueText: "CORE idle", agentSummary: null });
   assert.equal(els.orchFloatingBadge.textContent, "2 running");
   assert.equal(els.orchFloatingPill.dataset.active, "1");

@@ -51,13 +51,19 @@ test("BL-0015 wave 3 stylesheets (ui-polish-pass2 deferred: its removal makes th
   }
 });
 
-test("Waves 4 and 5 keep the original IDs, synchronous scripts and embedded dashboard assets", () => {
+test("Waves 4 through 6 keep the original IDs, synchronous scripts and embedded dashboard assets", () => {
   const assets = [
     ["paceGoalScript", "pace_goal.js"],
+    ["fwNotifyBubblePrefs", "notify_bubble_prefs.js"],
+    ["fwModelSheetAndMobileFixCss", "styles/model-sheet-and-mobile-fix.css"],
     ["fwPinnedBlocksScript", "pinned_blocks.js"],
     ["fwClarifyFlowScript", "clarify_flow.js"],
+    ["fwDefaultOverviewSpecScript", "default_overview.js"],
     ["fwOrbisUxFixesScript", "orbis_ux_fixes.js"],
+    ["fwSafeAttachMenuScript", "safe_attach_menu.js"],
     ["", "collapsible_bottom_nav.js"],
+    ["fwWebviewQuickWinsScript", "webview_quick_wins.js"],
+    ["fwOrchThinkingPipelineScript", "orch_thinking_pipeline.js"],
     ["fwPass4PhonePolishCss", "styles/pass4-phone-polish.css"],
     ["fwToolsMicAttach20261210Script", "tools_mic_attach.js"],
     ["fwHeaderAndGesturesPolish20261210Script", "header_and_gestures_polish.js"],
@@ -76,6 +82,10 @@ test("Waves 4 and 5 keep the original IDs, synchronous scripts and embedded dash
     if (id) assert.equal(html.split(attr).length, 2, id);
     assert.ok(embeddedAssetsRs.includes(`"${file}"`), file);
     const body = readFileSync(join(ROOT, "web", "assets", file), "utf8");
-    assert.ok(body.trim() && body.trimEnd().split(/\r?\n/).length <= 400, file);
+    assert.doesNotMatch(body, /(?<!\r)\n|\r(?!\n)/, file);
+    const lines = body.split("\r\n");
+    if (lines.at(-1) === "") lines.pop();
+    assert.ok(body.trim() && lines.length <= 400, file);
+    assert.ok(lines.every(line => line.length <= 200), file);
   }
 });

@@ -43,7 +43,7 @@ function setup() {
     between("async function ingestAttachedFiles(", "// Composer Ask Clarifying"),
     between("async function submitComposer(", "const onboardingDraft ="),
     between("const ovComp = ", "// Also mount matching toggle", asset("project_overview")),
-    page.getElementById("fwSafeAttachMenuScript")!.textContent,
+    asset("safe_attach_menu"),
     between("(function installPullToRefresh()", "  })();") + "})();",
     "return { attach: ingestAttachedFiles, send: submitComposer };",
   ].join("\n");

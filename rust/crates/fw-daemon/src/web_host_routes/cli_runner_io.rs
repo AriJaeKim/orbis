@@ -263,7 +263,11 @@ pub(super) type LineSink<'a> = dyn FnMut(&[u8]) + 'a;
 
 // Observe only response text from already parsed frames. Repeated envelopes,
 // tool events, heartbeats and the terminal replay are not generated tokens.
-fn observe_response(obj: &Map<String, Value>, mut observe: impl FnMut(&str)) {
+fn observe_response(
+    obj: &Map<String, Value>,
+    saw_text_delta: &mut bool,
+    mut observe: impl FnMut(&str),
+) {
     let mut obj = obj;
     for _ in 0..2 {
         if obj.get("type").and_then(Value::as_str) != Some("stream_event") {
@@ -297,7 +301,8 @@ fn observe_response(obj: &Map<String, Value>, mut observe: impl FnMut(&str)) {
             .get("item")
             .filter(|item| item.get("type").and_then(Value::as_str) == Some("agent_message"))
             .and_then(|item| item.get("text")),
-        Some("assistant") => {
+        // Claude replays streamed text in the assistant summary.
+        Some("assistant") if !*saw_text_delta => {
             if let Some(blocks) = obj
                 .get("message")
                 .and_then(|m| m.get("content"))
@@ -320,6 +325,9 @@ fn observe_response(obj: &Map<String, Value>, mut observe: impl FnMut(&str)) {
         _ => return,
     };
     if let Some(text) = text.and_then(Value::as_str) {
+        if kind == Some("content_block_delta") && !text.is_empty() {
+            *saw_text_delta = true;
+        }
         observe(text);
     }
 }
@@ -382,6 +390,7 @@ pub(super) fn read_and_stream_stdout(
     let mut overflowed = false;
     let mut reply = Vec::new();
     let mut trace_remaining = limit;
+    let mut saw_text_delta = false;
     let mut finish_line = |line: &[u8], overflowed: bool| {
         if overflowed {
             reply.clear();
@@ -399,7 +408,7 @@ pub(super) fn read_and_stream_stdout(
         }
         trace_remaining = trace_remaining.saturating_sub(line.len() + 1);
         if let Ok(Value::Object(obj)) = serde_json::from_slice(line) {
-            observe_response(&obj, &mut observe);
+            observe_response(&obj, &mut saw_text_delta, &mut observe);
             let kind = obj
                 .get("type")
                 .or_else(|| obj.get("event"))
@@ -665,6 +674,37 @@ mod tests {
             extract_cli_stream_reply(std::str::from_utf8(&out).unwrap()).unwrap(),
             "finished"
         );
+    }
+
+    #[test]
+    fn assistant_summary_counts_only_without_streamed_text() {
+        let line = "retry the same route\n";
+        let delta = serde_json::json!({
+            "type": "stream_event",
+            "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": line}}
+        });
+        let summary = serde_json::json!({
+            "type": "assistant",
+            "message": {"content": [{"type": "text", "text": line.repeat(2)}]}
+        });
+        // Two lines plus their replay would falsely reach the four-line threshold.
+        for (input, expected) in [
+            (format!("{delta}\n{delta}\n{summary}"), false),
+            (format!("{summary}\n{summary}"), true),
+        ] {
+            let mut warned = false;
+            let out = read_and_stream_stdout(
+                input.as_bytes(),
+                input.len(),
+                true,
+                None,
+                || warned = true,
+                Instant::now(),
+                &AtomicU64::new(0),
+            );
+            assert_eq!(warned, expected);
+            assert_eq!(out, input.as_bytes());
+        }
     }
 
     #[test]

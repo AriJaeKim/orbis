@@ -36,6 +36,7 @@ it("pairs backdrop filters with identical WebKit values, including resets", asyn
   const styles = Array.from(html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi), m => m[1]);
   styles.push(await readCss("components/theme-studio/theme-studio.css"),
     read("src/components/orbis-flowchart/orbisFlowchart.css"),
+    read("../web/assets/styles/model-sheet-and-mobile-fix.css"),
     read("../web/assets/styles/theme-surface-parity-20261211-a.css"),
     read("../web/assets/styles/theme-surface-parity-20261211-b.css"));
   let checked = 0;

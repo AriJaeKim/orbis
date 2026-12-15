@@ -1,13 +1,9 @@
 // @vitest-environment jsdom
-import { beforeAll, expect, it, vi } from "vitest";
+import { expect, it, vi } from "vitest";
+import { asset, html } from "./webDashboardFixture";
 
 const key = "fw.notifyBubblePrefs.v1";
-let html: string;
-beforeAll(async () => {
-  const moduleName = "node:fs";
-  const fs = await import(/* @vite-ignore */ moduleName);
-  html = fs.readFileSync("../web/index.html", "utf8");
-});
+const prefs = asset("notify_bubble_prefs");
 
 function mount(saved = "{}", blocked = false) {
   const document = window.document.implementation.createHTMLDocument();
@@ -26,7 +22,7 @@ function mount(saved = "{}", blocked = false) {
     FW_PROJECTS_API: { list: () => [{ id: "p", name: "Custom", threads: [{ id: "linked" }] }] },
   });
   function run(id: string) {
-    const source = html.split(`<script id="${id}">`)[1]?.split("</script>")[0];
+    const source = id === "fwNotifyBubblePrefs" ? prefs : html.split(`<script id="${id}">`)[1]?.split("</script>")[0];
     if (!source) throw new Error("Missing script " + id);
     new Function("window", "document", "localStorage", "setTimeout", source)(app, document, localStorage, vi.fn());
   }
