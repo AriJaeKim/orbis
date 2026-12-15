@@ -44,6 +44,7 @@ pub const STORES: &[StoreSpec] = &[
     store!("daemon_log", "daemon.log", LockOrLog, "runtime::daemon_loop", None),
     store!("threads", "sessions/threads/*", CanonicalJson, "threads::store", None),
     store!("ceilings", "sessions/permission-ceilings/*", CanonicalJson, "threads::store", None),
+    store!("team_collab", "team_collab.json", CanonicalJson, "team_collab", None),
     store!("config", "config.json", BootstrapOnly, "runtime::config", None),
 ];
 
