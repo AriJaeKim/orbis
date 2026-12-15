@@ -78,6 +78,14 @@ use settings_io::*;
 use stream_io::*;
 use verify_routes::*;
 
+fn write_json_object(path: &std::path::Path, object: &Map<String, Value>) -> io::Result<()> {
+    if crate::storage::regular_exists_no_follow(path)? {
+        crate::storage::verify_file_no_reparse(path)?;
+    }
+    let bytes = serde_json::to_vec_pretty(object)?;
+    crate::storage::atomic(path, &bytes, None)
+}
+
 const AUTH_STATUS: &str = "/v1/auth/status";
 const AUTH_LOGIN: &str = "/v1/auth/login";
 const AUTH_LOGOUT: &str = "/v1/auth/logout";

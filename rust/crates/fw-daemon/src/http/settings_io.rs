@@ -30,11 +30,3 @@ pub(super) fn read_existing_json_object(path: &std::path::Path) -> io::Result<Ma
         .cloned()
         .ok_or_else(|| crate::storage::invalid("expected object"))
 }
-
-pub(super) fn write_json_object(path: &std::path::Path, object: &Map<String, Value>) -> io::Result<()> {
-    if crate::storage::regular_exists_no_follow(path)? {
-        crate::storage::verify_file_no_reparse(path)?;
-    }
-    let bytes = serde_json::to_vec_pretty(object)?;
-    crate::storage::atomic(path, &bytes, None)
-}
