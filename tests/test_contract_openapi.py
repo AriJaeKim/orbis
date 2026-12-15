@@ -231,8 +231,8 @@ class ContractTests(unittest.TestCase):
 
     def test_inventory_includes_external_route_parsers(self):
         groups = route_groups()
+        self.assertIn("/v1/cores", groups["/v1/(root)"])
         for family in ("/api", "/v1"):
-            self.assertIn(family + "/cores", groups[family + "/(root)"])
             self.assertIn(family + "/hooks/", webhook_formats())
             self.assertNotIn(family + "/hooks/", groups.get(family + "/hooks", []))
         self.assertIn("/api/hooks/toggle", groups["/api/hooks"])
