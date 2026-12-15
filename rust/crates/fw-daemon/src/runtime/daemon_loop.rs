@@ -243,7 +243,7 @@ where
     let mut refill_web = None;
     let has_runner = runner.is_some();
     let mut schedule_web = None;
-    let http = http.map(|server| {
+    let mut http = http.map(|server| {
         let license = options
             .license
             .clone()
@@ -512,6 +512,9 @@ where
         Some(s) if s.is_object() => s,
         _ => empty_status(),
     };
+    if let Some(server) = &mut http {
+        server.capture_runtime(options, has_runner, pr_watcher.is_some(), hook_timer_worker.is_some());
+    }
     let http = http.map(Arc::new);
     // Publish immutable snapshots to HTTP workers. Start accepting before
     // even the first provider poll, which may block on external tools.

@@ -191,6 +191,8 @@ describe("exportDiagnosticsBundle", () => {
     const save = vi.fn();
     const partial = DIAGNOSTICS_ARTIFACTS.map((item, i) => ({ ...item, included: i > 0 }));
     expect(await exportDiagnosticsBundle(partial, fakeDaemon({}).read, save)).toHaveProperty("error");
+    const empty = await exportReply({ entries: [] });
+    expect(await exportDiagnosticsBundle(DIAGNOSTICS_ARTIFACTS, fakeDaemon({ [S4_ROUTES.diagnosticsExport]: [empty] }).read, save)).toHaveProperty("error");
     const tampered = await exportReply({ sha256: "0".repeat(64) });
     expect(await exportDiagnosticsBundle(DIAGNOSTICS_ARTIFACTS, fakeDaemon({ [S4_ROUTES.diagnosticsExport]: [tampered] }).read, save)).toHaveProperty("error");
     const truncated = await exportReply({ zip_bytes: zip.byteLength + 1 });

@@ -23,6 +23,48 @@
   },
   "openapi": "3.0.3",
   "paths": {
+    "/v1/approvals": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List pending approvals",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/approvals/{id}/decide": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Decide a pending approval",
+        "x-audience": "Operator"
+      }
+    },
     "/v1/attachments": {
       "post": {
         "responses": {
@@ -87,6 +129,36 @@
         ],
         "summary": "Submit a backlog item",
         "x-audience": "Ui"
+      }
+    },
+    "/v1/backlog/bookmarks": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read saved bookmarks",
+        "x-audience": "Ui"
+      },
+      "put": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Replace saved bookmarks",
+        "x-audience": "Operator"
       }
     },
     "/v1/backlog/status-summary": {
@@ -213,6 +285,22 @@
         ],
         "summary": "Register a custom script",
         "x-audience": "Ui"
+      }
+    },
+    "/v1/custom-scripts/config": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read custom script directory policy",
+        "x-audience": "Operator"
       }
     },
     "/v1/cutover/readiness": {
@@ -382,6 +470,22 @@
           }
         ],
         "summary": "Read fleet peers",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/glasses/hud": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read glasses HUD telemetry",
         "x-audience": "Ui"
       }
     },
@@ -649,36 +753,6 @@
         "x-audience": "Operator"
       }
     },
-    "/v1/operator-envelope": {
-      "get": {
-        "responses": {
-          "2XX": {
-            "description": "Successful operation"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "summary": "Read pro operator envelope settings",
-        "x-audience": "Ui"
-      },
-      "put": {
-        "responses": {
-          "2XX": {
-            "description": "Successful operation"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "summary": "Update pro operator envelope settings",
-        "x-audience": "Operator"
-      }
-    },
     "/v1/pacing": {
       "get": {
         "responses": {
@@ -789,6 +863,22 @@
         ],
         "summary": "Watch a pull request",
         "x-audience": "Operator"
+      }
+    },
+    "/v1/rag/contents": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read RAG index metadata and files",
+        "x-audience": "Ui"
       }
     },
     "/v1/rag/document": {
@@ -927,6 +1017,22 @@
         "x-audience": "Ui"
       }
     },
+    "/v1/rag/telemetry": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read recent local retrieval statistics",
+        "x-audience": "Ui"
+      }
+    },
     "/v1/ready": {
       "get": {
         "responses": {
@@ -1018,6 +1124,54 @@
           }
         ],
         "summary": "Read Tailscale mesh status",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/team/invite": {
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Create a team invitation",
+        "x-audience": "Operator"
+      }
+    },
+    "/v1/team/role": {
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Change a teammate role",
+        "x-audience": "Operator"
+      }
+    },
+    "/v1/team/roster": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read the team roster",
         "x-audience": "Ui"
       }
     },

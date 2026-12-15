@@ -1,3 +1,4 @@
+import { V1_ROUTES } from "./generated/v1-client";
 import { invoke } from "@tauri-apps/api/core";
 import { isLiveTauri } from "./api";
 import { browserDaemonFetchJson, shouldUseBrowserDaemonTransport } from "./browserDaemonTransport";
@@ -17,17 +18,18 @@ export type Json = Record<string, unknown>;
 type Method = "GET" | "POST";
 
 export const S4_ROUTES = {
-  mcp: "/v1/mcp",
-  mcpServers: "/v1/mcp/servers",
-  providersTest: "/v1/providers/test",
-  health: "/v1/health",
-  diagnosticsExport: "/v1/diagnostics/export",
-  tokenEconomics: "/v1/token-economics",
-  worktreesPrune: "/v1/worktrees/prune",
-  filePolicy: "/v1/file-policy",
-  grants: "/v1/grants",
-  hookTimers: "/v1/hook-timers",
-  customScripts: "/v1/custom-scripts",
+  mcp: V1_ROUTES.getMcp,
+  mcpServers: V1_ROUTES.postMcpServers,
+  providersTest: V1_ROUTES.postProvidersTest,
+  health: V1_ROUTES.getHealth,
+  diagnosticsExport: V1_ROUTES.postDiagnosticsExport,
+  tokenEconomics: V1_ROUTES.getTokenEconomics,
+  worktreesPrune: V1_ROUTES.postWorktreesPrune,
+  filePolicy: V1_ROUTES.getFilePolicy,
+  grants: V1_ROUTES.getGrants,
+  hookTimers: V1_ROUTES.getHookTimers,
+  customScripts: V1_ROUTES.getCustomScripts,
+  customScriptsConfig: V1_ROUTES.getCustomScriptsConfig,
 } as const;
 
 /// Replies from these routes carry no `schema_version`.
@@ -52,7 +54,7 @@ function requiredCount(value: unknown, what: string): number {
   return n;
 }
 
-// ---- Agent brain MCP inventory (/v1/mcp) ----
+// ---- Agent brain MCP inventory ----
 
 /// The harness configs an MCP draft is written to. Antigravity is read-only here.
 export const MCP_APPLY_TARGETS = ["claude", "codex"] as const;
@@ -102,7 +104,7 @@ export function mcpStatusesFor(servers: readonly McpServerEntry[], inventory: Mc
   return statuses;
 }
 
-/// The `POST /v1/mcp/servers` body for an enabled stdio draft, or null when the daemon cannot take it.
+/// The MCP server creation body for an enabled stdio draft, or null when the daemon cannot take it.
 /// Credential references are never sent: the env map stays empty.
 export function mcpAddBody(server: McpServerEntry): Json | null {
   if (!server.enabled || server.transport !== "stdio" || !MCP_NAME_PATTERN.test(server.id)) return null;
@@ -111,7 +113,7 @@ export function mcpAddBody(server: McpServerEntry): Json | null {
   return { name: server.id, command, args: server.args ?? [], env: {}, targets: [...MCP_APPLY_TARGETS] };
 }
 
-// ---- Safety hooks host state (/v1/hook-timers, /v1/custom-scripts, /v1/grants, /v1/file-policy) ----
+// ---- Safety hooks host state ----
 
 export type SummaryRow = readonly [label: string, value: string];
 
@@ -163,23 +165,26 @@ export function mapFilePolicy(reply: unknown): SummaryRow[] {
 }
 
 export async function loadSafetyHostFeed(read = s4Json): Promise<SummaryRow[]> {
-  const [timers, scripts, grants] = await Promise.all([
+  const [timers, scripts, grants, config] = await Promise.all([
     read("GET", S4_ROUTES.hookTimers), read("GET", S4_ROUTES.customScripts), read("GET", S4_ROUTES.grants),
+    read("GET", S4_ROUTES.customScriptsConfig),
   ]);
-  return [...mapHookTimers(timers), ...mapCustomScripts(scripts), ...mapGrants(grants)];
+  if (!Array.isArray(config.allowed_dirs)) throw new Error("Invalid script directory policy");
+  return [...mapHookTimers(timers), ...mapCustomScripts(scripts),
+    ["Allowed script directories", String(config.allowed_dirs.length)], ...mapGrants(grants)];
 }
 
 export async function loadFilePolicyFeed(read = s4Json): Promise<SummaryRow[]> {
   return mapFilePolicy(await read("GET", S4_ROUTES.filePolicy));
 }
 
-// ---- Token economics (/v1/token-economics) ----
+// ---- Token economics ----
 
 export async function loadTokenEconomics(read = s4Json): Promise<Json> {
   return asObject(await read("GET", S4_ROUTES.tokenEconomics), "token economics");
 }
 
-// ---- Pro power: worktree sweeper (/v1/worktrees/prune) ----
+// ---- Pro power: worktree sweeper ----
 
 export interface PruneSummary {
   lastRunMs: number | null;
@@ -307,7 +312,7 @@ export function orbitGraph(feed: FleetGraphFeed): { nodes: OrbitNode[]; routes: 
 
 export const ORBIT_POLL_INTERVAL_MS = 15_000;
 
-// ---- Project visualizer (/v1/projects + threads) ----
+// ---- Project visualizer ----
 
 /// The most threads drawn around one project, so the orbit stays readable.
 export const MAX_PROJECT_THREADS = 24;
@@ -325,7 +330,7 @@ export function projectVisualizerFeed(
   threads: readonly DaemonThreadRecord[],
   delegates: readonly DaemonDelegateRun[],
 ): ProjectVisualizerFeed | null {
-  const project = projects[0];
+  const project = projects[projects.length - 1];
   if (!project) return null;
   const busy = new Set(delegates.filter((run) => RUNNING_STATES.has(run.state)).map((run) => run.parent_thread_id));
   return {

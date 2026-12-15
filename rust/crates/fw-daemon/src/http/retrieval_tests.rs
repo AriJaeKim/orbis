@@ -159,6 +159,7 @@ fn rag_query_requires_auth_and_returns_scoped_read_only_results() {
     .unwrap();
     drop(db);
     let before = std::fs::read(&path).unwrap();
+    let choices = ModularChoicesStore::new(&dir);
     let policy = RagPolicyStore::new(&dir);
     let live = LiveServices::new().with_rag(std::sync::Arc::new(LocalRagBackend::new(&path)));
     let hdr = auth(&format!("Bearer {TOKEN}"));
@@ -171,6 +172,7 @@ fn rag_query_requires_auth_and_returns_scoped_read_only_results() {
             },
             RouteServices {
                 rag_policy,
+                modular_choices: Some(&choices),
                 live_services: Some(&live),
                 ..Default::default()
             },
@@ -196,6 +198,18 @@ fn rag_query_requires_auth_and_returns_scoped_read_only_results() {
             400
         );
     }
+    let select = |engine: &str| choices.set_rag_engine(
+        &crate::modular_choices::RagEngineUpdate { engine: engine.into(), external_url: None },
+        at(NOW).timestamp_millis(),
+    ).unwrap();
+    for (engine, reason) in [("off", "rag_disabled"), ("hybrid_bge_small", "rag_backend_unsupported")] {
+        select(engine);
+        let reply = send(&post(url, &hdr, query), Some(&bearer()));
+        assert_eq!(reply.status, 503);
+        assert_eq!(code(&reply), reason);
+    }
+    select("fts5_keyword_only");
+    let settings_before = std::fs::read(choices.rag_engine_path()).unwrap();
     check_wire("/v1/rag/query?q=route%5Fexample", &hdr, |raw| {
         send(raw, Some(&bearer()))
     });
@@ -208,6 +222,9 @@ fn rag_query_requires_auth_and_returns_scoped_read_only_results() {
     assert_eq!(response.status, 200, "{:?}", body(&response));
     let report = body(&response);
     assert_eq!(report["engine"], "sqlite");
+    let stats = send(&get("/v1/rag/telemetry", &hdr), Some(&token));
+    assert_eq!(stats.status, 200);
+    assert!(body(&stats)["lexical_ms"]["samples"].as_u64().unwrap() > 0);
     assert_eq!(report["hit_count"], 1);
     assert_eq!(report["hits"][0]["source"], "demo");
     assert_eq!(report["hits"][0]["path"], "src/demo.rs");
@@ -269,7 +286,8 @@ fn rag_query_requires_auth_and_returns_scoped_read_only_results() {
         assert_eq!(body(&response)["error"]["code"], "unknown_query_parameter");
     }
     assert_eq!(std::fs::read(&path).unwrap(), before);
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    assert_eq!(std::fs::read(choices.rag_engine_path()).unwrap(), settings_before);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
     let get_url = "/v1/rag/query?query=route_example&project_id=demo&limit=1";
     let hit = route(&get(get_url, &hdr), Some(&token), Some(&policy));
     assert_eq!(body(&hit)["hits"], report["hits"]);

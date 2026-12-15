@@ -58,7 +58,7 @@ fn topic(query: &str) -> &'static str {
 
 /// Record only local searches with a known result. Disabled retrieval returns
 /// synthetic empty hits, and a federated peer owns its own observations.
-pub fn record_query(
+pub fn record_retrieval(
     engine: RagEngineKind,
     query: &str,
     outcome: &RagRetrievalOutcome,
@@ -66,15 +66,19 @@ pub fn record_query(
     elapsed_ms: u64,
 ) {
     if let Some(hit) = observed_hit(engine, outcome) {
-        QUERIES.push(Sample {
-            topic: topic(query),
-            hit,
-            elapsed_ms,
-            lexical_ms: timings.lexical_ms,
-            vector_ms: timings.vector_ms,
-            fusion_ms: timings.fusion_ms,
-        });
+        record_query(query, hit, timings, elapsed_ms);
     }
+}
+
+pub(crate) fn record_query(query: &str, hit: bool, timings: &RagStageTimings, elapsed_ms: u64) {
+    QUERIES.push(Sample {
+        topic: topic(query),
+        hit,
+        elapsed_ms,
+        lexical_ms: timings.lexical_ms,
+        vector_ms: timings.vector_ms,
+        fusion_ms: timings.fusion_ms,
+    });
 }
 
 fn observed_hit(engine: RagEngineKind, outcome: &RagRetrievalOutcome) -> Option<bool> {

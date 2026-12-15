@@ -12,13 +12,13 @@ HEADER = """// GENERATED — DO NOT EDIT
 
 
 def method_name(verb, path):
-    return verb + "".join(part.capitalize() for part in re.split(r"[/_-]", path.removeprefix(V1_PREFIX)))
+    return verb + "".join(part.capitalize() for part in re.split(r"[/_-]", path.removeprefix(V1_PREFIX).replace("{id}", "id")))
 
 
 def operations(spec):
     result = {}
     for path, item in sorted(spec["paths"].items()):
-        if not re.fullmatch(V1_PREFIX + r"[a-z0-9_/-]+", path):
+        if not re.fullmatch(V1_PREFIX + r"[a-z0-9_-]+(?:/(?:[a-z0-9_-]+|\{id\}))*", path):
             raise ValueError(f"Unsupported route (check parameter encoding): {path}")
         for verb in sorted(item):
             if verb in {"parameters", "summary", "description", "servers", "$ref"} or verb.startswith("x-"):
@@ -39,9 +39,15 @@ def generate(root):
     shared = HEADER + "export const V1_ROUTES = Object.freeze({\n" + entries
     web = shared + """});
 
-/** @param {keyof typeof V1_ROUTES} operation */
-export function v1Route(operation) {
-  return V1_ROUTES[operation];
+/**
+ * @param {keyof typeof V1_ROUTES} operation
+ * @param {string} [id]
+ */
+export function v1Route(operation, id) {
+  const path = V1_ROUTES[operation];
+  if (!path.includes("{id}")) return path;
+  if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid resource identifier");
+  return path.replace("{id}", id);
 }
 """
     client = shared + """} as const);
@@ -51,7 +57,14 @@ type Request<M, P, T> = (method: M, path: P) => Promise<T>;
 
 export const V1_CLIENT = Object.freeze({
 """
-    for name, (verb, _) in routes.items():
+    for name, (verb, path) in routes.items():
+        if "{id}" in path:
+            client += f'''  async {name}<T>(request: Request<"{verb}", string, T>, id: string) {{
+    if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid resource identifier");
+    return request("{verb}", V1_ROUTES.{name}.replace("{{id}}", id));
+  }},
+'''
+            continue
         client += f'''  async {name}<T>(request: Request<"{verb}", typeof V1_ROUTES.{name}, T>) {{
     return request("{verb}", V1_ROUTES.{name});
   }},

@@ -238,10 +238,6 @@ struct ExchangeError {
 }
 
 /// Send one request and read the whole reply, tracking whether the request was already written to the socket.
-fn exchange_with_stage(api: &LocalApi, method: &str, path: &str, body: Option<&[u8]>) -> Result<Vec<u8>, ExchangeError> {
-    exchange_with_stage_deadline(api, method, path, body, IO_DEADLINE)
-}
-
 fn exchange_with_stage_deadline(
     api: &LocalApi,
     method: &str,
@@ -813,19 +809,20 @@ fn request_object_client(
     request_object_client_with(api, method, path, body, true)
 }
 
-/// `request_object_client`, optionally accepting replies without `schema_version` (the project, provider-pacing
-/// and balance-policy routes do not stamp one). Every other check is unchanged.
+/// Use the default deadline, optionally accepting replies without `schema_version`.
 pub(crate) fn request_object_client_with(
-    api: &LocalApi,
-    method: &str,
-    path: &str,
-    body: Option<&[u8]>,
-    require_schema: bool,
+    api: &LocalApi, method: &str, path: &str, body: Option<&[u8]>, require_schema: bool,
+) -> Result<serde_json::Map<String, Value>, DaemonClientError> {
+    request_object_client_deadline(api, method, path, body, require_schema, IO_DEADLINE)
+}
+
+pub(crate) fn request_object_client_deadline(
+    api: &LocalApi, method: &str, path: &str, body: Option<&[u8]>, require_schema: bool, deadline: Duration,
 ) -> Result<serde_json::Map<String, Value>, DaemonClientError> {
     if body.is_some_and(|b| b.len() > MAX_REQUEST_BODY_BYTES) || !valid_method(method) || !valid_path(path) {
         return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
     }
-    let reply = match exchange_with_stage(api, method, path, body) {
+    let reply = match exchange_with_stage_deadline(api, method, path, body, deadline) {
         Ok(bytes) => bytes,
         Err(ExchangeError { reason, after_send }) => {
             if after_send && method == "POST" && reason == DaemonFallbackReason::Unreachable {

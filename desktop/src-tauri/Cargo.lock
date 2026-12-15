@@ -1060,6 +1060,7 @@ dependencies = [
  "ed25519-dalek",
  "flate2",
  "fw-core",
+ "fw-hooks",
  "hex",
  "libc",
  "regex",
@@ -1087,6 +1088,22 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "fw-hooks"
+version = "0.3.2"
+dependencies = [
+ "caseless",
+ "chrono",
+ "fw-core",
+ "libc",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha1",
  "sha2 0.10.9",
  "windows-sys 0.61.2",
 ]
@@ -3059,6 +3076,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4eceb519ec34d8290aaf6e46f435102f2bfa63f22b05a144fb16ab266d3b198"
 dependencies = [
  "stable_deref_trait",
+]
+
+[[package]]
+name = "sha1"
+version = "0.10.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3bf829a2d51ab4a5ddf1352d8470c140cadc8301b2ae1789db023f01cedd6ba"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest 0.10.7",
 ]
 
 [[package]]

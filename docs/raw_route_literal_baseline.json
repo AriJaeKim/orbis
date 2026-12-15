@@ -157,9 +157,7 @@
     "/v1/status": 1
   },
   "desktop/src/panelWorkbench/panelFeeds.ts": {
-    "/v1/*": 1,
-    "/v1/context-policy": 1,
-    "/v1/rag/contents": 2
+    "/v1/context-policy": 1
   },
   "desktop/src/pqTls.test.ts": {
     "/api/toggles": 1

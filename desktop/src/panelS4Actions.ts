@@ -110,7 +110,7 @@ export async function runHealthProbe(read: Read = s4Json, now: () => number = Da
 }
 
 const SIZE_AFTER_EXPORT = "Size is known after export.";
-/// The files `POST /v1/diagnostics/export` always tries to add, by archive path.
+/// The files the diagnostics export always tries to add, by archive path.
 export const DIAGNOSTICS_ARTIFACTS: readonly SupportBundleArtifact[] = [
   ["config", "files/config.json", "Daemon configuration, secrets redacted"],
   ["daemon-status", "files/daemon/status.json", "Daemon status snapshot"],
@@ -167,6 +167,7 @@ export async function exportDiagnosticsBundle(
     id, filename, disposition: status.get(filename) === "included" ? "included" : "unavailable",
   }));
   const includedFiles = manifest.filter((item) => item.disposition === "included").map((item) => item.filename);
+  if (includedFiles.length === 0) return { error: "No diagnostics files were available to save." };
   const exportedAt = typeof reply.generated_at === "string" && Number.isFinite(Date.parse(reply.generated_at))
     ? reply.generated_at : new Date().toISOString();
   const bundleName = `fw-diagnostics-${exportedAt.replace(/[^0-9A-Za-z]/g, "")}.zip`;

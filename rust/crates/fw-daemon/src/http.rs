@@ -438,6 +438,14 @@ const DESIGN_DOC_SUFFIX: &str = "/design-doc";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Resource<'a> {
+    Approvals,
+    ApprovalDecide(&'a str),
+    Bookmarks,
+    RagTelemetry,
+    TeamRoster,
+    TeamInvite,
+    TeamRole,
+    GlassesHud,
     Health,
     Capabilities,
     WakeStatus,
@@ -645,7 +653,20 @@ fn resource(path: &str) -> Option<Resource<'_>> {
     if let Some(rest) = path.strip_prefix("/api/t3/threads/") {
         return Some(Resource::T3Read(crate::t3_chat::Target::Thread(rest)));
     }
+    if let Some(id) = path.strip_prefix(crate::approval_inbox::APPROVAL_INBOX_PATH)
+        .and_then(|s| s.strip_prefix('/')).and_then(|s| s.strip_suffix("/decide"))
+        .filter(|s| !s.is_empty() && !s.contains('/'))
+    {
+        return Some(Resource::ApprovalDecide(id));
+    }
     match path {
+        crate::approval_inbox::APPROVAL_INBOX_PATH => Some(Resource::Approvals),
+        "/v1/backlog/bookmarks" => Some(Resource::Bookmarks),
+        "/v1/rag/telemetry" => Some(Resource::RagTelemetry),
+        "/v1/team/roster" => Some(Resource::TeamRoster),
+        "/v1/team/invite" => Some(Resource::TeamInvite),
+        "/v1/team/role" => Some(Resource::TeamRole),
+        "/v1/glasses/hud" => Some(Resource::GlassesHud),
         "/api/t3/outputs" | "/v1/integrations/t3/outputs" => Some(Resource::T3Read(crate::t3_chat::Target::Outputs)),
         EXPERIMENTS_PATH => Some(Resource::Experiments(ExperimentRoute::Collection)),
         EXPERIMENTS_SETTINGS_PATH => Some(Resource::Experiments(ExperimentRoute::Settings)),
@@ -1064,6 +1085,9 @@ fn resource(path: &str) -> Option<Resource<'_>> {
 
 fn allowed_methods(res: Resource<'_>) -> &'static str {
     match res {
+        Resource::ApprovalDecide(_) | Resource::TeamInvite | Resource::TeamRole => "POST",
+        Resource::Bookmarks => "GET, HEAD, PUT",
+        Resource::Approvals | Resource::RagTelemetry | Resource::TeamRoster | Resource::GlassesHud => ALLOW,
         Resource::DelegationBalancePolicy => "PUT",
         Resource::Health
         | Resource::Capabilities
@@ -1245,6 +1269,9 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
 
 fn method_allowed(res: Resource<'_>, method: &str) -> bool {
     match res {
+        Resource::ApprovalDecide(_) | Resource::TeamInvite | Resource::TeamRole => method == "POST",
+        Resource::Bookmarks => matches!(method, "GET" | "HEAD" | "PUT"),
+        Resource::Approvals | Resource::RagTelemetry | Resource::TeamRoster | Resource::GlassesHud => matches!(method, "GET" | "HEAD"),
         Resource::DelegationBalancePolicy => method == "PUT",
         Resource::Health
         | Resource::Capabilities
@@ -1437,6 +1464,9 @@ fn method_carries_body(method: &str) -> bool {
 
 fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
     match res {
+        Resource::ApprovalDecide(_) => crate::approval_inbox::MAX_APPROVAL_DECIDE_BODY_BYTES,
+        Resource::TeamInvite | Resource::TeamRole => crate::team_collab::MAX_BODY_BYTES,
+        Resource::Bookmarks => crate::backlog_bookmarks::MAX_BODY_BYTES,
         Resource::DelegationBalancePolicy => crate::workload_balancer::MAX_POLICY_BYTES,
         Resource::ModelRefresh => crate::model_catalog_routes::MAX_MODEL_REFRESH_BODY_BYTES,
         Resource::DispatchEvaluate => MAX_DISPATCH_EVAL_BODY_BYTES,
@@ -1547,39 +1577,9 @@ pub(crate) use crate::http_guards::none_match;
 mod worktree_routes;
 use worktree_routes::respond_worktree;
 
-fn respond_dispatch_evaluate(
-    head: &Head<'_>,
-    snap: &Snapshot,
-    now: DateTime<Utc>,
-    host_memory: Option<MemorySnapshot>,
-) -> Response {
-    if head.method != "POST" {
-        return error_with_allow(
-            405,
-            "method_not_allowed",
-            Some(allowed_methods(Resource::DispatchEvaluate)),
-        );
-    }
-    let input: DispatchEvalRequest =
-        match parse_json_body_with_limit(head.body, MAX_DISPATCH_EVAL_BODY_BYTES) {
-            Ok(v) => v,
-            Err(r) => return r,
-        };
-    let decision = evaluate_at(&input, snap.status, snap.providers, host_memory, now);
-    let body = json!({
-        "schema_version": SCHEMA_VERSION,
-        "allowed": decision.allowed,
-        "provider": decision.provider,
-        "model": decision.model,
-        "effort": decision.effort,
-        "effective_risk": decision.effective_risk,
-        "escalated_risk": decision.escalated_risk,
-        "reason": decision.reason,
-        "considered_providers": decision.considered_providers,
-        "fallback": decision.fallback,
-    });
-    json_response(200, &body)
-}
+mod dispatch_evaluate;
+use dispatch_evaluate::respond_dispatch_evaluate;
+mod panels;
 
 /// Stored-schedule CRUD and run-now. Preflight has already enforced the bearer
 /// token, the method allow-list, and the per-route body cap. A run is recorded
@@ -1689,18 +1689,6 @@ enum DelegatePlacement {
         id: String,
         input: Box<CreateDelegateBody>,
     },
-}
-
-fn delegate_requirements(required: &[String], provider: &str) -> Result<Vec<String>, Response> {
-    let mut requirements = required.to_vec();
-    let capability = format!("provider:{provider}");
-    if !requirements.contains(&capability) {
-        requirements.push(capability);
-    }
-    if !crate::workload_balancer::valid_capabilities(&requirements) {
-        return Err(error(400, "invalid_delegate_placement"));
-    }
-    Ok(requirements)
 }
 
 include!("delegate_placement.rs");
@@ -2095,6 +2083,12 @@ fn respond_preflighted(
     let effective_daemon_dir = rw
         .map(|r| r.daemon_dir.as_path())
         .or_else(|| live_services.and_then(|s| s.daemon_dir.as_deref()));
+    if matches!(res, Resource::Approvals | Resource::ApprovalDecide(_) | Resource::Bookmarks | Resource::RagTelemetry
+        | Resource::TeamRoster | Resource::TeamInvite | Resource::TeamRole | Resource::GlassesHud) {
+        let dir = effective_daemon_dir.or_else(|| modular_choices.map(|s| s.state_dir()))
+            .or_else(|| rag_policy.map(RagPolicyStore::state_dir));
+        return panels::respond(res, head, dir, now, snap, sessions, live_services, resource_telemetry);
+    }
     if res == Resource::Cores {
         return crate::cores::respond(head, effective_daemon_dir);
     }
@@ -2278,7 +2272,7 @@ fn respond_preflighted(
     }
     if res == Resource::RagQuery {
         return crate::rag_admin::respond_query(
-            head,
+            head, modular_choices,
             live_services,
             rag_policy.map(RagPolicyStore::state_dir),
         );
@@ -2633,6 +2627,9 @@ fn respond_preflighted(
         return crate::sse::sse_handshake_response();
     }
     let (mut value, cache) = representation(res, snap, environment, now);
+    if res == Resource::Capabilities {
+        value["runtime"] = json!(live_services.and_then(|s| s.runtime_capabilities));
+    }
     if res == Resource::Status {
         value["tls_group"] = json!(head.tls_group);
         if let Some(store) = toggles && let Ok(state) = store.load() {
@@ -5980,6 +5977,7 @@ mod tests {
     }
 
     include!("http/retrieval_tests.rs");
+    include!("http/panel_tests.rs");
 
     #[test]
     fn rag_policy_post_saves_atomically_and_rejects_invalid_sources_without_changes() {

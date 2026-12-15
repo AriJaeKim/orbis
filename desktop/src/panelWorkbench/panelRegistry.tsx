@@ -3,7 +3,8 @@ import { loadHostAgentBrainState } from "../components/agent-brain/agentBrainSta
 import { lazyPanel } from "../lazyPanels";
 import { LiveFeed } from "./LiveFeed";
 import {
-  loadBacklog, loadContextPolicy, loadHardware, loadPacing, loadProviderAuth, loadRagFeed,
+  decideApproval, inviteTeammate, loadApprovals, loadHud, loadQueue, loadRagSnapshot, loadTeam, saveBookmarks, updateRole,
+  loadContextPolicy, loadHardware, loadPacing, loadProviderAuth, loadRagFeed,
   loadRefill, loadRouting, type Setting,
 } from "./panelFeeds";
 import { HostSummary } from "./HostSummary";
@@ -43,7 +44,7 @@ function Editor<T>({ setting, render }: {
 /// Every entry is lazy-loaded, so opening the shell does not pay for panels nobody opens. A panel gets only the
 /// host callbacks and data the daemon can actually back; everything else runs in the panel's documented
 /// fail-closed mode (local draft, "Unknown" or "unavailable"). Panels with a matching daemon read are wrapped in
-/// `LiveFeed`, which loads the real `/v1/*` reply through `panelFeeds` or `panelS4Feeds`.
+/// `LiveFeed`, which loads the daemon reply through `panelFeeds` or `panelS4Feeds`.
 
 export type WorkbenchGroupId = "operator" | "agents" | "providers" | "knowledge" | "visual" | "cloud";
 
@@ -68,8 +69,45 @@ export interface WorkbenchPanelDef {
   preload: () => void;
 }
 
-const NO_ITEMS: readonly never[] = [];
-const DRAFT_ONLY = "No host is connected to this panel, so changes stay as a local draft until a host confirms them.";
+function BookmarkEditor({ feed, children }: {
+  feed: Awaited<ReturnType<typeof loadQueue>>;
+  children: (bookmarks: typeof feed.bookmarks) => ReactNode;
+}) {
+  const [bookmarks, setBookmarks] = useState(feed.bookmarks);
+  const [status, setStatus] = useState<"ready" | "saving" | "failed" | "saved">("ready");
+  return <>
+    <form aria-label="Add bookmark" onSubmit={async (event) => {
+      event.preventDefault();
+      if (status === "saving") return;
+      const form = event.currentTarget;
+      const data = new FormData(form);
+      const field = (name: string) => String(data.get(name) ?? "").trim();
+      setStatus("saving");
+      try {
+        const next = await saveBookmarks([...bookmarks, {
+          id: crypto.randomUUID(), title: field("title"), track: field("track"), url: field("url"),
+          summary: "", tags: [], verdict: "bookmark", savedAtEpochS: Math.floor(Date.now() / 1000),
+        }]);
+        setBookmarks(next);
+        form.reset();
+        setStatus("saved");
+      } catch {
+        setStatus("failed");
+      }
+    }}>
+      <fieldset disabled={status === "saving"}>
+        <legend>Add bookmark</legend>
+        <label>Title <input name="title" required maxLength={320} /></label>
+        <label>Track <input name="track" required maxLength={64} /></label>
+        <label>URL <input name="url" type="url" required maxLength={2048} /></label>
+        <button type="submit">Save bookmark</button>
+      </fieldset>
+      {status === "failed" && <p role="alert">Save unconfirmed. Refresh before retrying.</p>}
+      {status === "saved" && <p role="status">Bookmark saved.</p>}
+    </form>
+    {children(bookmarks)}
+  </>;
+}
 
 /// Stable host handlers and props for the S4 panels. Each wrapper passes only the panel's own argument, so a
 /// handler's injectable transport parameter is never filled by accident.
@@ -156,11 +194,13 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
             initialSweeperTelemetry={telemetry ?? UNKNOWN_SWEEPER} initialTokenTelemetry={UNKNOWN_TOKEN_TELEMETRY} initialSnapshot={null}
             onHostSweeperScan={(candidates) => scanIdleWorktrees(candidates)} />} />,
       })),
-    "Idle worktrees come from a daemon dry run. Pruning is disabled. Disk space, cache sizes and token savings are not reported, so they read Unknown. Air-gap and rollback stay a labelled local preview."),
+    "Idle worktrees come from a daemon dry run. Pruning is disabled. Disk space and savings are unknown. Air-gap and rollback are local previews."),
   def("approval-inbox", "Approval inbox", "operator", "Pending tool and merge approvals awaiting a human decision.",
     () => import("../components/approval-inbox/ApprovalInboxPanel")
-      .then(({ ApprovalInboxPanel }) => ({ default: () => <ApprovalInboxPanel requests={null} /> })),
-    "No approval feed is connected, so the inbox reports unavailable and offers no actions."),
+      .then(({ ApprovalInboxPanel }) => ({
+        default: () => <LiveFeed source="Approval inbox" load={loadApprovals}
+          render={requests => <ApprovalInboxPanel requests={requests} onDecision={decideApproval} />} />,
+      }))),
 
   def("agent-brain", "Agent brain", "agents", "Agent rules, skills and MCP server drafts.",
     () => import("../components/agent-brain/AgentBrainPanel")
@@ -175,12 +215,12 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
   def("queue-bookmarks", "Queue and bookmarks", "agents", "Queued work and bookmarked verdicts by track.",
     () => import("../QueueBookmarksPanel")
       .then(({ QueueBookmarksPanel }) => ({
-        default: () => <LiveFeed source="Work queue" load={loadBacklog}
-          render={(items) => (items === null
-            ? <p className="muted" role="status" data-testid="queue-feed-unavailable">Work queue unavailable until the daemon backlog responds.</p>
-            : <QueueBookmarksPanel queueItems={items} bookmarks={NO_ITEMS} />)} />,
-      })),
-    "The queue is read from the daemon backlog. No bookmark feed exists yet, so bookmarks stay empty."),
+        default: () => <LiveFeed source="Work queue and bookmarks" load={loadQueue}
+          render={feed => feed === null
+            ? <p className="muted" role="status" data-testid="queue-feed-unavailable">Work queue or bookmarks unavailable.</p>
+            : <BookmarkEditor feed={feed}>{bookmarks =>
+              <QueueBookmarksPanel queueItems={feed.items} bookmarks={bookmarks} />}</BookmarkEditor>} />,
+      }))),
   def("connectors", "Connectors", "agents", "Outbound connector configuration with secret-free apply.",
     () => import("../components/connectors/ConnectorsPanel")
       .then(({ ConnectorsPanel }) => ({ default: () => <ConnectorsPanel /> })),
@@ -222,10 +262,9 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
   def("rag-visualizer", "RAG visualizer", "knowledge", "Retrieval pipeline stages for the last query.",
     () => import("../components/rag-visualizer/RagVisualizerPanel")
       .then(({ RagVisualizerPanel }) => ({
-        default: () => <LiveFeed source="RAG index" load={loadRagFeed}
-          render={(feed) => <RagVisualizerPanel snapshot={feed?.snapshot ?? null} />} />,
-      })),
-    "Index size and backend are read from the daemon. Query latency and hit rate are not reported, so they read Unknown."),
+        default: () => <LiveFeed source="RAG index and query telemetry" load={loadRagSnapshot}
+          render={snapshot => <RagVisualizerPanel snapshot={snapshot} />} />,
+      }))),
 
   def("visualizer", "Visualizer", "visual", "Interactive graph of the fleet with a live spectrum.",
     () => import("../components/visualizer/VisualizerPanel")
@@ -254,12 +293,19 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
 
   def("team-cloud", "Team cloud", "cloud", "Teammates, approval roles and pooled provider quotas.",
     () => import("../components/cloud-hud/TeamCloudCollaborationPanel")
-      .then(({ TeamCloudCollaborationPanel }) => ({ default: () => <TeamCloudCollaborationPanel /> })),
-    "Invites and role changes need an authenticated host and are unavailable here."),
+      .then(({ TeamCloudCollaborationPanel }) => ({
+        default: () => <LiveFeed source="Team roster" load={loadTeam}
+          render={team => team && <TeamCloudCollaborationPanel {...team} storage={null}
+            onHostInviteTeammate={inviteTeammate} onHostUpdateRole={updateRole} />} />,
+      })),
+    "Invites are recorded on this host. Share the invitation separately."),
   def("xreal-hud", "Xreal glasses HUD", "cloud", "Lens transparency, aspect and safe-area presets for the glasses HUD.",
     () => import("../components/cloud-hud/XrealGlassesHudPanel")
-      .then(({ XrealGlassesHudPanel }) => ({ default: () => <XrealGlassesHudPanel /> })),
-    "The preview strip reads Unknown until a host reports telemetry. Presets are stored on this device."),
+      .then(({ XrealGlassesHudPanel }) => ({
+        default: () => <LiveFeed source="Glasses telemetry" load={loadHud} pollMs={10000}
+          render={hud => <XrealGlassesHudPanel telemetry={hud ?? undefined} />} />,
+      })),
+    "Presets are stored on this device. Missing readings appear as Unknown."),
 ];
 
 /// Panels that are intentionally not separate entries, with the reason. Asserted by the reachability test.

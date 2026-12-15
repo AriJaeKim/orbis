@@ -113,6 +113,7 @@ pub(super) struct LiveSnapshotCacheState {
 /// Optional live/RAG/provider-test/export-import/service-probe/hardware/pr-snapshot/fleet backends wired into HTTP.
 #[derive(Clone)]
 pub struct LiveServices {
+    pub(crate) runtime_capabilities: Option<crate::runtime_capabilities::RuntimeCapabilities>,
     pub(crate) bridge_userdata: Option<PathBuf>,
     pub provider_tester: Option<Arc<dyn ProviderTestBackend>>,
     pub rag: Option<Arc<dyn RagBackend>>,
@@ -142,6 +143,7 @@ impl Default for LiveServices {
             provider_tester: None,
             rag: None,
             export_import: None,
+            runtime_capabilities: None,
             bridge_userdata: None,
             service_prober: None,
             hardware_prober: None,

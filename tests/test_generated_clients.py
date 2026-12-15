@@ -21,7 +21,7 @@ finally:
 CLIENTS = ("desktop/src/generated/v1-client.ts", "mobile/src/generated/v1-client.ts")
 WEB = "web/assets/generated/v1-routes.js"
 BASELINE = ROOT / "docs/raw_route_literal_baseline.json"
-INITIAL_SHA256 = "fc07a1117bb4867251ebd5876f345c85b10655eba3866dad6101f0a9accdffdb"
+INITIAL_SHA256 = "559d8f9fdb05503c49384e757bd5b50d313ea53c8109bb189fa1782bbb4ff3ed"
 # Count duplicates and interpolated templates too. Deliberately conservative in comments.
 LITERAL = re.compile(
     r"""(?P<quote>['"]|(?P<template>`))"""
@@ -32,6 +32,14 @@ LITERAL = re.compile(
 
 # Independent of the generated spec so a dropped operation cannot pass by regenerating all clients.
 AUDITED_ROUTES = {
+    "/v1/approvals": {"GET"},
+    "/v1/approvals/{id}/decide": {"POST"},
+    "/v1/backlog/bookmarks": {"GET", "PUT"},
+    "/v1/rag/telemetry": {"GET"},
+    "/v1/team/roster": {"GET"},
+    "/v1/team/invite": {"POST"},
+    "/v1/team/role": {"POST"},
+    "/v1/glasses/hud": {"GET"},
     "/v1/auth/logout": {"POST"},
     "/v1/rag/query": {"GET", "POST"},
     "/v1/custom-scripts": {"GET", "POST"},
@@ -106,10 +114,11 @@ class GeneratedClients(unittest.TestCase):
             const mod = await import('data:text/javascript;base64,' + readFileSync(0).toString('base64'));
             const routes = mod.V1_ROUTES;
             console.log(JSON.stringify([Object.keys(mod).sort(), Object.isFrozen(routes), routes,
-                Object.fromEntries(Object.keys(routes).map(k => [k, mod.v1Route(k)]))]));
+                Object.fromEntries(Object.keys(routes).map(k => [k, mod.v1Route(k, "apr-test")]))]));
         """, (ROOT / WEB).read_bytes())
         paths = {name: path for name, (_, path) in expected_routes().items()}
-        self.assertEqual(result, [["V1_ROUTES", "v1Route"], True, paths, paths])
+        self.assertEqual(result, [["V1_ROUTES", "v1Route"], True, paths,
+                                  {k: v.replace("{id}", "apr-test") for k, v in paths.items()}])
 
     def test_typescript_exports(self):
         expected = expected_routes()
@@ -142,11 +151,18 @@ class GeneratedClients(unittest.TestCase):
                     const mod = await import('data:text/javascript;base64,' + readFileSync(0).toString('base64'));
                     const calls = {};
                     for (const [key, method] of Object.entries(mod.V1_CLIENT)) {
-                        calls[key] = await method(async (verb, path) => [verb, path]);
+                        calls[key] = await method(async (verb, path) => [verb, path], "apr-test");
+                        if (mod.V1_ROUTES[key].includes("{id}")) {
+                            let rejected = false;
+                            try { await method(async () => null, "../other"); } catch { rejected = true; }
+                            if (!rejected) throw new Error("invalid path accepted");
+                        }
                     }
                     console.log(JSON.stringify([Object.keys(mod).sort(), calls]));
                 """, compiled.read_bytes())
-                self.assertEqual(result, [["V1_CLIENT", "V1_ROUTES"], expected_routes()])
+                dispatched = {key: [verb, route.replace("{id}", "apr-test")]
+                              for key, (verb, route) in expected_routes().items()}
+                self.assertEqual(result, [["V1_CLIENT", "V1_ROUTES"], dispatched])
 
     def test_raw_literal_inventory(self):
         baseline = json.loads(BASELINE.read_bytes())

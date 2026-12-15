@@ -70,15 +70,16 @@ describe("safety mappers", () => {
     expect(() => mapFilePolicy({ mode: "open", allowed_roots: [], blocked_paths: [], blocked_globs: [] })).toThrow();
   });
 
-  it("reads the three safety routes and fails if any reply is malformed", async () => {
+  it("reads the safety routes and fails if any reply is malformed", async () => {
     const replies: Record<string, unknown> = {
       [S4_ROUTES.hookTimers]: { counts: { total: 0, active: 0, paused: 0, failing: 0 } },
       [S4_ROUTES.customScripts]: { count: 4 },
+      [S4_ROUTES.customScriptsConfig]: { allowed_dirs: ["demo"] },
       [S4_ROUTES.grants]: { status: "verified" },
     };
     const read = vi.fn(async (_method: string, route: string) => replies[route] as Record<string, unknown>);
     const rows = await loadSafetyHostFeed(read);
-    expect(rows.map(([label]) => label)).toEqual(["Hook timers", "Custom scripts", "Standing grants"]);
+    expect(rows.map(([label]) => label)).toEqual(["Hook timers", "Custom scripts", "Allowed script directories", "Standing grants"]);
     expect(read.mock.calls.every(([method]) => method === "GET")).toBe(true);
     replies[S4_ROUTES.customScripts] = { count: "4" };
     await expect(loadSafetyHostFeed(read)).rejects.toThrow();
@@ -138,10 +139,10 @@ describe("projectVisualizerFeed", () => {
   const thread = (id: string, archived = false): DaemonThreadRecord => ({
     id, project_id: "p1", title: `Thread ${id}`, provider: "claude", model: "opus", created_at: "", updated_at: "", messages: [], archived,
   });
-  const project = { id: "p1", name: "Launch", goal: "", priority: "", orchestrator: "claude" } as never;
+  const project = { id: "p1", name: "Launch", goal: "", priority: "p2", orchestrator: "claude" } as const;
 
   it("draws open threads around the newest project and marks busy ones as working", () => {
-    const feed = projectVisualizerFeed([project], [thread("t1"), thread("t2"), thread("t3", true)], [delegate({ parent_thread_id: "t2" })]);
+    const feed = projectVisualizerFeed([{ ...project, id: "older", name: "Old" }, project], [thread("t1"), thread("t2"), thread("t3", true)], [delegate({ parent_thread_id: "t2" })]);
     expect(feed?.name).toBe("Launch");
     expect(feed?.threads).toEqual([
       { id: "t1", title: "Thread t1", status: "waiting" },

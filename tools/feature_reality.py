@@ -224,8 +224,12 @@ def web_tabs(tabs, script, page):
 
 def web_scripts(page):
     scripts = re.findall(r"<script\b[^>]*>(.*?)</script>", page, re.S)
-    scripts.extend(atlas.read(ROOT / "web" / path) for path in
-                   re.findall(r'<script\b[^>]*src="(assets/(?:[\w-]+/)*[\w.-]+\.js)"', page))
+    for path in re.findall(r'<script\b[^>]*src="(assets/(?:[\w-]+/)*[\w.-]+\.js)"', page):
+        source = atlas.read(ROOT / "web" / path)
+        # Resolve the generated module relative to the script that imports it.
+        if Path(path).parent == Path("assets"):
+            source = source.replace('import("./generated/v1-routes.js")', 'import("./assets/generated/v1-routes.js")')
+        scripts.append(source)
     return [code(block) for block in scripts]
 
 

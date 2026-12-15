@@ -5,9 +5,6 @@
   const AUTH_STATUS_PATH = "/v1/auth/status";
   const AUTH_LOGIN_PATH = "/v1/auth/login";
   const AUTH_RESET_PATH = "/v1/auth/reset";
-  // POST /v1/auth/logout (fw-daemon http/auth.rs) is served but absent from docs/openapi.v1.json; the raw-literal
-  // ratchet (tests/test_generated_clients.py) forbids another quoted v1 route, so derive it from its sibling route.
-  const AUTH_LOGOUT_PATH = AUTH_STATUS_PATH.replace(/status$/, "logout");
   const AUTH_HTTP_UNAUTHORIZED = 401;
   const AUTH_HTTP_CONFLICT = 409;
   const AUTH_HTTP_LOCKED = 429;
@@ -277,8 +274,9 @@
     if (logoutInFlight) return logoutInFlight;
     logoutInFlight = (async () => {
       setLogoutState(true, "");
-      const res = await fetch(AUTH_LOGOUT_PATH, { method: "POST", credentials: "same-origin", cache: "no-store" })
-        .catch(() => null);
+      const res = await import("./assets/generated/v1-routes.js").then(({ V1_ROUTES }) => {
+        return fetch(V1_ROUTES.postAuthLogout, { method: "POST", credentials: "same-origin", cache: "no-store" });
+      }).catch(() => null);
       if (res?.ok) {
         removeLogoutControls();
         resetMode = false;

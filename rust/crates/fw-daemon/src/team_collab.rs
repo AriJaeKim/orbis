@@ -362,6 +362,7 @@ struct InviteBody {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RoleBody {
+    id: Option<String>,
     role: String,
 }
 
@@ -387,7 +388,7 @@ pub(crate) fn respond_team_roster(
             .collect();
         let roster = store.roster(now);
         let body =
-            json!({ "schema_version": SCHEMA_VERSION, "roster": roster, "invites": invites });
+            json!({ "schema_version": SCHEMA_VERSION, "roster": roster, "invites": invites, "receipt": receipt(now) });
         Ok(json_response(200, &body))
     };
     run().unwrap_or_else(|resp| resp)
@@ -440,7 +441,12 @@ pub(crate) fn respond_team_role_update(
             return Err(error(400, "invalid_json"));
         }
         let body: RoleBody = parse_json_body_with_limit(head.body, MAX_BODY_BYTES)?;
-        let role = store.set_role(member_id, &body.role, now).map_err(reject)?;
+        let id = match (member_id, body.id.as_deref()) {
+            ("", Some(id)) if !id.is_empty() => id,
+            ("", _) | (_, Some(_)) => return Err(error(400, "invalid_member_id")),
+            (id, None) => id,
+        };
+        let role = store.set_role(id, &body.role, now).map_err(reject)?;
         let receipt = receipt(now);
         let body = json!({ "schema_version": SCHEMA_VERSION, "ok": true, "receipt": receipt, "role": role });
         Ok(json_response(200, &body))

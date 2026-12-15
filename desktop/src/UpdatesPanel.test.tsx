@@ -207,10 +207,7 @@ describe("Daemon auto-updater", () => {
     expect(await daemonUpdater()).toMatchObject({ removed: false, rollbackSha: "abc123", binarySha: "digest" });
     expect(await daemonUpdater("remove")).toMatchObject({ removed: true, cleared: 2 });
     expect(await daemonUpdater("restore")).toMatchObject({ removed: false });
-    for (const [action, route] of [
-      ["remove", V1_ROUTES.postUpdaterRemove],
-      ["restore", V1_ROUTES.postUpdaterRestore],
-    ] as const) {
+    for (const route of [V1_ROUTES.postUpdaterRemove, V1_ROUTES.postUpdaterRestore]) {
       expect(tauriMocks.invoke).toHaveBeenCalledWith("daemon_panel_request", {
         request: { method: "POST", route, body: {} },
       });

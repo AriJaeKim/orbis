@@ -17,6 +17,76 @@ impl FleetPeersBackend for Eligible {
     }
 }
 
+fn open_count(services: &LiveServices, now: DateTime<Utc>) -> Option<u32> {
+    services.pr_snapshot.as_ref().and_then(|p| {
+        let prs = p
+            .pr_snapshot(services.daemon_dir.as_deref(), now, false)
+            .open_prs;
+        let fetched = DateTime::parse_from_rfc3339(prs.fetched_at.as_deref()?).ok()?;
+        let age = now.signed_duration_since(fetched).to_std().ok()?;
+        if !prs.ok || age >= PR_CACHE_TTL || prs.count? != prs.items.len() {
+            return None;
+        }
+        u32::try_from(prs.count?).ok()
+    })
+}
+
+// Hold through the service's reservation so concurrent placements cannot take the last slot twice.
+pub(super) fn reserve(
+    store: Option<&crate::toggles::ToggleStore>,
+    svc: &SessionService,
+    live: Option<&LiveServices>,
+    status: &serde_json::Value,
+    provider: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<std::sync::MutexGuard<'static, ()>>, Response> {
+    use crate::engine_limits_gate::{Denial, admit_agent};
+    use fw_core::{policy_eval::CallerRole, slot_refill::ProviderGateDecision};
+    static PLACEMENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Some(store) = store else { return Ok(None) };
+    let state = store
+        .load()
+        .map_err(|_| error(503, "engine_settings_unavailable"))?;
+    let mut modes = serde_json::json!({"provider_pacing_modes":status["provider_pacing_modes"]});
+    crate::runtime::overlay_persisted_pacing_modes(
+        &mut modes,
+        &serde_json::Value::Null,
+        Some(&state),
+    );
+    let key = match provider {
+        "agy" | "antigravity" => "gemini",
+        _ => provider,
+    };
+    let pacing = match modes["provider_pacing_modes"][key].as_str() {
+        Some("hold") => ProviderGateDecision::Hold,
+        Some("slow" | "step_down") => ProviderGateDecision::StepDown,
+        _ => ProviderGateDecision::Allow,
+    };
+    let limits = state.engine_settings.as_ref().map(|s| &s.limits);
+    let prs = limits
+        .and_then(|l| l.max_open_prs)
+        .and_then(|_| open_count(live?, now))
+        .map(|n| n as usize);
+    let guard = limits
+        .and_then(|l| l.max_concurrent_agents)
+        .map(|_| PLACEMENT.lock().unwrap_or_else(|p| p.into_inner()));
+    let active = guard.as_ref().and_then(|_| {
+        let local = match &svc.loopback_executor {
+            Some(exec) => exec.provider_slot_snapshot()?.local_in_flight as usize,
+            None => 0,
+        };
+        svc.active_delegate_count()?.checked_add(local)
+    });
+    admit_agent(&state, active, prs, CallerRole::Worker, pacing).map_err(
+        |reason| match reason {
+            Denial::LimitReached { .. } => error(409, "engine_limit_reached"),
+            Denial::CountUnavailable { .. } => error(503, "engine_count_unavailable"),
+            Denial::ProviderPacing { .. } => error(503, "provider_pacing_denied"),
+        },
+    )?;
+    Ok(guard)
+}
+
 pub(super) fn admit(
     policy: &AutoPolicy,
     prompt: &str,
@@ -30,17 +100,7 @@ pub(super) fn admit(
         .as_ref()
         .map(|p| p.probe_hardware())
         .unwrap_or_default();
-    let open_prs_in_repo = services.pr_snapshot.as_ref().and_then(|p| {
-        let prs = p
-            .pr_snapshot(services.daemon_dir.as_deref(), now, false)
-            .open_prs;
-        let fetched = DateTime::parse_from_rfc3339(prs.fetched_at.as_deref()?).ok()?;
-        let age = now.signed_duration_since(fetched).to_std().ok()?;
-        if !prs.ok || age >= PR_CACHE_TTL || prs.count? != prs.items.len() {
-            return None;
-        }
-        u32::try_from(prs.count?).ok()
-    });
+    let open_prs_in_repo = open_count(&services, now);
     let resources = AutoDelegateResources {
         ram_pct: hw.ram.used_pct,
         disk_free_gb: hw.disk_c.free_gb,
@@ -107,9 +167,12 @@ pub(super) fn sample(ram: Option<f64>, disk: Option<f64>, count: Option<usize>) 
             snap.open_prs.fetched_at = Some(now.to_rfc3339());
             snap.open_prs.count = self.2;
             for number in 1..=self.2.unwrap_or_default() {
-                snap.open_prs.items.push(serde_json::from_value(serde_json::json!({
-                    "number": number, "title": "test"
-                })).unwrap());
+                snap.open_prs.items.push(
+                    serde_json::from_value(serde_json::json!({
+                        "number": number, "title": "test"
+                    }))
+                    .unwrap(),
+                );
             }
             snap
         }
@@ -136,7 +199,9 @@ fn admission_denied_during_merged_fetch_after_open_pr_failure() {
     }
     impl PrCommandRunner for Runner {
         fn fetch_open_prs_json(&self) -> Option<Vec<u8>> {
-            self.first_fetch.swap(false, Ordering::SeqCst).then(|| b"[]".to_vec())
+            self.first_fetch
+                .swap(false, Ordering::SeqCst)
+                .then(|| b"[]".to_vec())
         }
 
         fn fetch_merged_prs_json(&self) -> Option<Vec<u8>> {

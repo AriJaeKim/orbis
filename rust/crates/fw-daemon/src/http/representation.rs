@@ -34,7 +34,9 @@ pub(super) fn representation(
             json!({"schema_version":SCHEMA_VERSION,"providers":providers_view(snap)}),
             "no-cache",
         ),
-        Resource::DashboardSnapshot
+        Resource::Approvals | Resource::ApprovalDecide(_) | Resource::Bookmarks | Resource::RagTelemetry
+        | Resource::TeamRoster | Resource::TeamInvite | Resource::TeamRole | Resource::GlassesHud
+        | Resource::DashboardSnapshot
         | Resource::Ready
         | Resource::T3Quota
         | Resource::IntegrationStatus

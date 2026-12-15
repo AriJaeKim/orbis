@@ -34,7 +34,7 @@ def read(path):
 class WebCallers(unittest.TestCase):
     def test_auth_external_script_and_both_conditional_paths(self):
         self.assertEqual(web_callers(AUTH_TAG, []), {
-            "/v1/auth/status", "/v1/auth/login", "/v1/auth/reset"})
+            "/v1/auth/status", "/v1/auth/login", "/v1/auth/reset", "/v1/auth/logout"})
 
     def test_auth_needs_an_executable_local_script_reference(self):
         for page in ("", "<!--" + AUTH_TAG + "-->", '<link href="auth_gate.js">',

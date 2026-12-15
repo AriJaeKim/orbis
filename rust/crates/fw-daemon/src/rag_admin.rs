@@ -94,6 +94,7 @@ fn query_input(head: &Head<'_>) -> Result<QueryRequest, Response> {
 
 pub(crate) fn respond_query(
     head: &Head<'_>,
+    choices: Option<&crate::modular_choices::ModularChoicesStore>,
     services: Option<&LiveServices>,
     policy_dir: Option<&Path>,
 ) -> Response {
@@ -113,7 +114,15 @@ pub(crate) fn respond_query(
     if project_id.is_some_and(|id| !validate_rag_project_id(id)) {
         return error(400, "invalid_project_id");
     }
+    use crate::rag_backend_select::{RagBackendSelection, load_rag_backend};
+    let backend = match choices.map(load_rag_backend) {
+        Some(RagBackendSelection::Selected { backend, .. }) => backend,
+        Some(RagBackendSelection::Disabled { .. }) => return error(503, "rag_disabled"),
+        Some(RagBackendSelection::Unsupported { .. }) => return error(503, "rag_backend_unsupported"),
+        _ => return error(503, "rag_settings_unavailable"),
+    };
     let terms = extract_query_terms(query);
+    let search = Instant::now();
     let Some(raw) = services
         .and_then(|live| live.rag.as_deref())
         .and_then(|backend| backend.search_local(&terms, project_id, input.limit))
@@ -121,6 +130,7 @@ pub(crate) fn respond_query(
         return error(503, "rag_query_unavailable");
     };
 
+    let lexical_ms = search.elapsed().as_millis() as u64;
     let db = services
         .and_then(|s| s.rag.as_deref())
         .and_then(|b| b.sync_path());
@@ -150,15 +160,18 @@ pub(crate) fn respond_query(
             })
         })
         .collect();
+    let elapsed = started.elapsed().as_millis() as u64;
+    let timings = crate::dynamic_rag::RagStageTimings { lexical_ms: Some(lexical_ms), ..Default::default() };
+    crate::rag_telemetry::record_query(query, !hits.is_empty(), &timings, elapsed);
     let mut result = json!({
         "ok": true,
         "query": clean(query),
-        "engine": "sqlite",
+        "engine": backend,
         "hit_count": hits.len(),
         "hits": hits,
     });
     if head.method == "POST" {
-        result["total_ms"] = json!(started.elapsed().as_millis());
+        result["total_ms"] = json!(elapsed);
         return json_response(200, &result);
     }
     // Keep volatile timing out of the GET representation. Recheck policy and

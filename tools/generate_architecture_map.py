@@ -77,13 +77,19 @@ def route_groups():
     # Resolve imported route constants in their owning modules.
     for file in src.glob("*.rs"):
         for key, path in re.findall(ROUTE_CONSTANT, production(file)):
-            if key in names or (file.name == "webhook_triggers.rs" and key in WEBHOOK_PREFIXES):
+            if key in names:
                 paths.add(path)
     groups = defaultdict(list)
     for path in sorted(paths):
         _, family, topic, *tail = path.split("/")
         groups[f"/{family}/" + (topic if tail else "(root)")].append(path)
     return groups
+
+
+def webhook_formats():
+    """Prefixes consumed by the URL redactor, independent of HTTP dispatch."""
+    source = production(CRATES / "fw-daemon/src/webhook_triggers.rs")
+    return sorted(path for key, path in re.findall(ROUTE_CONSTANT, source) if key in WEBHOOK_PREFIXES)
 
 
 def routes():
@@ -215,8 +221,9 @@ Line counts include inline tests.
 
 Start at `fw-daemon/src/http.rs` for dispatch and `web_host_routes.rs` for web handlers.
 The table includes referenced constants and literal paths. Trailing slashes mark prefixes for
-dynamic resources. Core routes use the suffix parser in `cores.rs`. The webhook prefixes in
-`webhook_triggers.rs` describe URL formats and do not establish HTTP dispatch.
+dynamic resources. Core routes use the suffix parser in `cores.rs`.
+Webhook URL redaction in `webhook_triggers.rs` recognizes {", ".join(webhook_formats())}.
+These formats are listed separately from HTTP dispatch.
 Check the handler for verbs, suffixes and access rules.
 `GET /v1/events/stream` uses server-sent events (SSE). WebSocket references in the web host
 concern upstream connections.

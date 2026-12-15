@@ -409,16 +409,6 @@
       "note": "Distinguish locally saved rules from applied commands."
     },
     {
-      "surface": "Desktop panels",
-      "status": "Partially Wired / Drifted",
-      "items": [
-        "TimelinePanel"
-      ],
-      "source": "desktop/src/App.tsx",
-      "source_token": "<TimelinePanel snapshot={snap?.data} nowMs={now} />",
-      "note": "Supply timeline lanes."
-    },
-    {
       "surface": "Desktop views",
       "status": "Built / Unwired",
       "items": [
@@ -442,33 +432,51 @@
       "surface": "Desktop panels",
       "status": "Partially Wired / Drifted",
       "items": [
-        "ApprovalInboxPanel"
+        "ConnectorsPanel"
       ],
       "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
-      "source_token": "No approval feed is connected, so the inbox reports unavailable and offers no actions.",
-      "note": "Reachable in the Panels view, but the daemon has no approval queue endpoint yet, so the inbox reports unavailable."
+      "source_token": "The daemon has no outbound connector API yet",
+      "note": "Connector changes remain local drafts."
     },
     {
       "surface": "Desktop panels",
       "status": "Partially Wired / Drifted",
       "items": [
-        "AgentBrainPanel",
-        "ByokByoSubPanel",
-        "CommercialOpsPanel",
-        "ConnectorsPanel",
-        "LiveChatComposerPanel",
-        "OrbitConstellationPanel",
-        "PreToolSettingsPanel",
-        "ProSafetyHooksPanel",
-        "ProjectVisualizerPanel",
-        "RuleBuilderPanel",
-        "TeamCloudCollaborationPanel",
-        "VisualizerPanel",
-        "XrealGlassesHudPanel"
+        "RuleBuilderPanel"
       ],
       "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
-      "source_token": "No host is connected to this panel, so changes stay as a local draft until a host confirms them.",
-      "note": "Reachable in the Panels view as local drafts with no daemon feed or apply path yet."
+      "source_token": "The daemon has no guard evaluator",
+      "note": "No guard evaluator or save path is available."
+    },
+    {
+      "surface": "Desktop panels",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "PreToolSettingsPanel"
+      ],
+      "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
+      "source_token": "Rules drafted here are not sent",
+      "note": "File policy is live. Rule edits remain local drafts."
+    },
+    {
+      "surface": "Desktop panels",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "ProSafetyHooksPanel"
+      ],
+      "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
+      "source_token": "The daemon has no master hooks switch",
+      "note": "Hook timers and scripts are live. The master switch is a local draft."
+    },
+    {
+      "surface": "Desktop panels",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "AgentBrainPanel"
+      ],
+      "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
+      "source_token": "Agent files and skills cannot be applied yet.",
+      "note": "MCP server changes are live. File and skill edits remain local drafts."
     },
     {
       "surface": "Desktop panels",
@@ -477,8 +485,8 @@
         "ProPowerPanel"
       ],
       "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
-      "source_token": "Telemetry and rollback snapshot on this panel are simulated sample values, not live host data.",
-      "note": "Reachable in the Panels view, but its telemetry and rollback snapshot are labelled sample values until a host feed exists."
+      "source_token": "Idle worktrees come from a daemon dry run.",
+      "note": "Worktree scans are live. Pruning is disabled and rollback is a local preview."
     },
     {
       "surface": "Desktop panels",
@@ -489,26 +497,6 @@
       "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
       "source_token": "Connection status is read from the daemon provider auth check. Sign-in still runs in each provider CLI.",
       "note": "Reads /v1/providers/auth connection status, but in-app sign-in, Codex API key setup, and local provider probes are not wired in the workbench."
-    },
-    {
-      "surface": "Desktop panels",
-      "status": "Partially Wired / Drifted",
-      "items": [
-        "QueueBookmarksPanel"
-      ],
-      "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
-      "source_token": "No bookmark feed exists yet, so bookmarks stay empty.",
-      "note": "The queue reads the daemon backlog, but no bookmark endpoint exists yet."
-    },
-    {
-      "surface": "Desktop panels",
-      "status": "Partially Wired / Drifted",
-      "items": [
-        "RagVisualizerPanel"
-      ],
-      "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
-      "source_token": "Query latency and hit rate are not reported, so they read Unknown.",
-      "note": "Reads index size and backend from /v1/rag/contents, but query latency, hit rate, and recent retrieval traces are not reported by the daemon."
     }
   ]
 }

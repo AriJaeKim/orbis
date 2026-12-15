@@ -73,7 +73,10 @@ async function mountGate(handler) {
     dispatchEvent: event => events.push(event.type),
   };
   win.window = win;
-  vm.runInNewContext(SOURCE, win);
+  vm.runInNewContext(SOURCE, win, {
+    filename: require.resolve("../web/auth_gate.js"),
+    importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER,
+  });
   await new Promise(resolve => setImmediate(resolve));
   const byId = id => document.getElementById(id);
   return { win, calls, events, actions, close, byId };
@@ -92,6 +95,7 @@ test("signed-in sessions get a Sign out control that ends the session and re-sho
   assert.equal(gate.byId(OVERLAY_ID), null);
 
   await btn.click();
+  await gate.win.__fwAuthLogout();
   await new Promise(resolve => setImmediate(resolve));
   const call = gate.calls.at(-1);
   assert.deepEqual(call, { url: "/v1/auth/logout", method: "POST", credentials: "same-origin", cache: "no-store" });

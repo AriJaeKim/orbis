@@ -1,3 +1,15 @@
+fn delegate_requirements(required: &[String], provider: &str) -> Result<Vec<String>, Response> {
+    let mut requirements = required.to_vec();
+    let capability = format!("provider:{provider}");
+    if !requirements.contains(&capability) {
+        requirements.push(capability);
+    }
+    if !crate::workload_balancer::valid_capabilities(&requirements) {
+        return Err(error(400, "invalid_delegate_placement"));
+    }
+    Ok(requirements)
+}
+
 fn place_delegate(
     body: &[u8],
     svc: &SessionService,
@@ -201,6 +213,7 @@ fn place_delegate(
     ) {
         return Err(error(503, "project_provider_unavailable"));
     }
+    let _reservation = delegate_guards::reserve(toggles, svc, live, snap.status, &provider, now)?;
     // A retry must not run locally if the previous peer has gone offline.
     if (prefer || input.target_node.is_some()) && let Some(balancer) = balance.balancer
         && let Some(id) = &input.id

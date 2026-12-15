@@ -1,10 +1,14 @@
 // GENERATED — DO NOT EDIT
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
 export const V1_ROUTES = Object.freeze({
+  getApprovals: "/v1/approvals",
+  postApprovalsIdDecide: "/v1/approvals/{id}/decide",
   postAttachments: "/v1/attachments",
   postAuthLogout: "/v1/auth/logout",
   getBacklog: "/v1/backlog",
   postBacklog: "/v1/backlog",
+  getBacklogBookmarks: "/v1/backlog/bookmarks",
+  putBacklogBookmarks: "/v1/backlog/bookmarks",
   getBacklogStatusSummary: "/v1/backlog/status-summary",
   getCapabilities: "/v1/capabilities",
   getCoachLessons: "/v1/coach/lessons",
@@ -13,6 +17,7 @@ export const V1_ROUTES = Object.freeze({
   getColabStatus: "/v1/colab/status",
   getCustomScripts: "/v1/custom-scripts",
   postCustomScripts: "/v1/custom-scripts",
+  getCustomScriptsConfig: "/v1/custom-scripts/config",
   getCutoverReadiness: "/v1/cutover/readiness",
   getDashboardSnapshot: "/v1/dashboard/snapshot",
   getDelegates: "/v1/delegates",
@@ -24,6 +29,7 @@ export const V1_ROUTES = Object.freeze({
   getFilePolicy: "/v1/file-policy",
   postFilePolicy: "/v1/file-policy",
   getFleetPeers: "/v1/fleet/peers",
+  getGlassesHud: "/v1/glasses/hud",
   getGrants: "/v1/grants",
   getHarnesses: "/v1/harnesses",
   postHarnesses: "/v1/harnesses",
@@ -41,8 +47,6 @@ export const V1_ROUTES = Object.freeze({
   getMemoryFiles: "/v1/memory-files",
   getModelsCatalog: "/v1/models/catalog",
   getModelsRegistry: "/v1/models/registry",
-  getOperatorEnvelope: "/v1/operator-envelope",
-  putOperatorEnvelope: "/v1/operator-envelope",
   getPacing: "/v1/pacing",
   getProjects: "/v1/projects",
   getProviders: "/v1/providers",
@@ -50,6 +54,7 @@ export const V1_ROUTES = Object.freeze({
   postProvidersTest: "/v1/providers/test",
   getPrs: "/v1/prs",
   postPrsWatch: "/v1/prs/watch",
+  getRagContents: "/v1/rag/contents",
   postRagDocument: "/v1/rag/document",
   getRagPolicy: "/v1/rag/policy",
   postRagPolicy: "/v1/rag/policy",
@@ -59,12 +64,16 @@ export const V1_ROUTES = Object.freeze({
   postRagQuery: "/v1/rag/query",
   getRagRebuild: "/v1/rag/rebuild",
   postRagRebuild: "/v1/rag/rebuild",
+  getRagTelemetry: "/v1/rag/telemetry",
   getReady: "/v1/ready",
   getSchedules: "/v1/schedules",
   postSchedules: "/v1/schedules",
   getStandaloneCutover: "/v1/standalone/cutover",
   getStatus: "/v1/status",
   getTailscaleStatus: "/v1/tailscale/status",
+  postTeamInvite: "/v1/team/invite",
+  postTeamRole: "/v1/team/role",
+  getTeamRoster: "/v1/team/roster",
   getTelemetryResources: "/v1/telemetry/resources",
   getThreads: "/v1/threads",
   postThreads: "/v1/threads",
@@ -80,7 +89,13 @@ export const V1_ROUTES = Object.freeze({
   postWorktreesPrune: "/v1/worktrees/prune",
 });
 
-/** @param {keyof typeof V1_ROUTES} operation */
-export function v1Route(operation) {
-  return V1_ROUTES[operation];
+/**
+ * @param {keyof typeof V1_ROUTES} operation
+ * @param {string} [id]
+ */
+export function v1Route(operation, id) {
+  const path = V1_ROUTES[operation];
+  if (!path.includes("{id}")) return path;
+  if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid resource identifier");
+  return path.replace("{id}", id);
 }

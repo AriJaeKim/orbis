@@ -8,8 +8,26 @@
 use serde_json::Value;
 
 use crate::daemon_client::{
-    encode_json_body, request_object_client_with, DaemonClientError, DaemonErrorCode, LocalApi,
+    encode_json_body, request_object_client_deadline, DIAGNOSTICS_IO_DEADLINE, IO_DEADLINE, DaemonClientError, DaemonErrorCode, LocalApi,
 };
+
+const DECIDE: &str = "/v1/approvals/{id}/decide";
+
+fn panel_deadline(route: &str) -> std::time::Duration {
+    match route {
+        "/v1/diagnostics/export" => DIAGNOSTICS_IO_DEADLINE,
+        "/v1/worktrees/prune" => std::time::Duration::from_secs(60),
+        _ => IO_DEADLINE,
+    }
+}
+
+fn matches_route(pattern: &str, route: &str) -> bool {
+    if pattern != DECIDE {
+        return pattern == route;
+    }
+    route.strip_prefix("/v1/approvals/").and_then(|s| s.strip_suffix("/decide"))
+        .is_some_and(|id| id.starts_with("apr-") && id.len() > 4 && valid_identifier(id))
+}
 
 /// Every route a desktop panel may reach, with whether the reply stamps `schema_version`.
 pub const PANEL_ROUTES: &[(&str, &str, bool)] = &[
@@ -26,6 +44,15 @@ pub const PANEL_ROUTES: &[(&str, &str, bool)] = &[
     ("POST", "/v1/updater/restore", true),
     ("GET", "/v1/providers/auth", true),
     ("GET", "/v1/backlog", false),
+    ("GET", "/v1/approvals", true),
+    ("POST", DECIDE, true),
+    ("GET", "/v1/backlog/bookmarks", true),
+    ("PUT", "/v1/backlog/bookmarks", true),
+    ("GET", "/v1/rag/telemetry", true),
+    ("GET", "/v1/team/roster", true),
+    ("POST", "/v1/team/invite", true),
+    ("POST", "/v1/team/role", true),
+    ("GET", "/v1/glasses/hud", true),
     // Desktop Wiring Slice S4: agents, commercial ops, Pro power and safety reads. No PUT is allowed.
     ("GET", "/v1/mcp", true),
     ("POST", "/v1/mcp/servers", true),
@@ -38,6 +65,7 @@ pub const PANEL_ROUTES: &[(&str, &str, bool)] = &[
     ("GET", "/v1/grants", true),
     ("GET", "/v1/hook-timers", true),
     ("GET", "/v1/custom-scripts", true),
+    ("GET", "/v1/custom-scripts/config", true),
 ];
 
 #[derive(Debug, serde::Deserialize)]
@@ -122,7 +150,15 @@ fn valid_loop_change(body: &serde_json::Map<String, Value>) -> bool {
 
 fn valid_post(route: &str, payload: &Value) -> bool {
     let Some(body) = payload.as_object() else { return false };
+    let fields = |keys: &[&str]| body.len() == keys.len() && keys.iter().all(|key| {
+        payload[*key].as_str().is_some_and(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
+    });
     match route {
+        DECIDE => fields(&["decision", "revision", "attemptId", "actor"])
+            && matches!(payload["decision"].as_str(), Some("approve" | "reject"))
+            && payload["actor"] == "desktop",
+        "/v1/team/invite" => fields(&["name", "handle", "role"]),
+        "/v1/team/role" => fields(&["id", "role"]),
         "/v1/loops/toggle" => valid_loop_change(body),
         "/v1/mcp/servers" => valid_mcp_add(body),
         "/v1/providers/test" => payload == &serde_json::json!({"provider": "codex_api"}),
@@ -136,16 +172,19 @@ fn valid_post(route: &str, payload: &Value) -> bool {
 pub fn daemon_request(api: &LocalApi, request: PanelRequest) -> Result<Value, DaemonClientError> {
     let Some(&(method, route, schema)) = PANEL_ROUTES
         .iter()
-        .find(|(m, r, _)| *m == request.method && *r == request.route)
+        .find(|(m, r, _)| *m == request.method && matches_route(r, &request.route))
     else {
         return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
     };
     let body = match (method, request.body) {
         ("GET", None) => None,
+        ("PUT", Some(ref payload)) if route == "/v1/backlog/bookmarks"
+            && !payload.as_object().is_some_and(|o| o.len() == 1 && payload["bookmarks"].is_array()) =>
+            return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput)),
         ("PUT", Some(payload @ Value::Object(_))) => Some(encode_json_body(&payload)?),
         ("POST", Some(payload)) if valid_post(route, &payload) => {
             let encoded = encode_json_body(&payload)?;
-            let limit = if route == "/v1/loops/toggle" { 4096 } else { 64 * 1024 };
+            let limit = if matches!(route, "/v1/loops/toggle" | DECIDE | "/v1/team/invite" | "/v1/team/role") { 4096 } else { 64 * 1024 };
             if encoded.len() > limit {
                 return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
             }
@@ -153,7 +192,7 @@ pub fn daemon_request(api: &LocalApi, request: PanelRequest) -> Result<Value, Da
         }
         _ => return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput)),
     };
-    request_object_client_with(api, method, route, body.as_deref(), schema).map(Value::Object)
+    request_object_client_deadline(api, method, &request.route, body.as_deref(), schema, panel_deadline(route)).map(Value::Object)
 }
 
 #[cfg(test)]
@@ -183,6 +222,21 @@ mod tests {
 
     fn request(value: Value) -> PanelRequest {
         serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn routes_slow_operations_and_only_concrete_approval_ids() {
+        assert_eq!(panel_deadline("/v1/diagnostics/export").as_secs(), 15);
+        assert_eq!(panel_deadline("/v1/worktrees/prune").as_secs(), 60);
+        assert_eq!(panel_deadline("/v1/team/roster"), IO_DEADLINE);
+        for path in [DECIDE, "/v1/approvals/apr-a%2fb/decide", "/v1/approvals/apr-x/../decide"] {
+            assert!(!matches_route(DECIDE, path));
+        }
+        let (port, handle) = serve_once(ok_reply(r#"{"schema_version":1,"ok":true}"#));
+        let req = request(json!({"method":"POST","route":"/v1/approvals/apr-x/decide",
+            "body":{"actor":"desktop","decision":"approve","revision":"r1","attemptId":"a1"}}));
+        daemon_request(&api(port), req).unwrap();
+        assert!(handle.join().unwrap().starts_with("POST /v1/approvals/apr-x/decide HTTP/1.1"));
     }
 
     #[test]
@@ -316,7 +370,8 @@ mod tests {
             json!({"method":"POST","route":"/v1/loops/toggle"}),
             json!({"method":"POST","route":"/v1/loops/toggle","body":[1]}),
             json!({"method":"PUT","route":"/v1/grants","body":{"content":"x"}}),
-            json!({"method":"POST","route":"/v1/updater/restore","body":{}}),
+            json!({"method":"POST","route":"/v1/approvals/apr-x/../decide","body":{}}),
+            json!({"method":"PUT","route":"/v1/backlog/bookmarks","body":{}}),
             json!({"method":"POST","route":"/v1/worktrees/prune"}),
         ];
         for case in cases {

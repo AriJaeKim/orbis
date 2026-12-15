@@ -78,11 +78,15 @@ export function StorageSweeperCard({
           </span>
         </div>
         <div className="pp-metric" role="listitem">
-          <span className="pp-metric-label">{previewOnly ? "Idle Worktrees" : "Stale Merged Worktrees"}</span>
+          <span className="pp-metric-label">
+            {previewOnly ? "Idle Worktrees" : "Stale Merged Worktrees"}
+          </span>
           <span className="pp-metric-value" data-testid="sweeper-stale-worktrees">
             {formatCount(previewOnly ? telemetry.idleWorktreesCount ?? null : telemetry.staleMergedWorktreesCount)}
           </span>
-          <span className="pp-metric-hint">{previewOnly ? "Dry-run candidates" : "Merged branches ready to clean"}</span>
+          <span className="pp-metric-hint">
+            {previewOnly ? "Dry-run candidates" : "Merged branches ready to clean"}
+          </span>
         </div>
         <div className="pp-metric" role="listitem">
           <span className="pp-metric-label">Idle Build Cache</span>
@@ -151,7 +155,9 @@ export function StorageSweeperCard({
                 {previewOnly ? "Candidates" : "Safe to Prune"} ({dryRunPreview.safeToPruneItems.length})
               </h3>
               {dryRunPreview.safeToPruneItems.length === 0 ? (
-                <p className="muted small">{previewOnly ? "No idle candidates." : "No stale items eligible for pruning."}</p>
+                <p className="muted small">
+                  {previewOnly ? "No idle candidates." : "No stale items eligible for pruning."}
+                </p>
               ) : (
                 <ul className="pp-item-list" data-testid="sweeper-safe-list">
                   {dryRunPreview.safeToPruneItems.map((item) => (
@@ -172,7 +178,9 @@ export function StorageSweeperCard({
                 {previewOnly ? "Protected items" : <>Protected ({dryRunPreview.protectedItems.length})</>}
               </h3>
               {dryRunPreview.protectedItems.length === 0 ? (
-                <p className="muted small">{previewOnly ? "Individual protected items are not reported." : "No protected items detected."}</p>
+                <p className="muted small">
+                  {previewOnly ? "Individual protected items are not reported." : "No protected items detected."}
+                </p>
               ) : (
                 <ul className="pp-item-list" data-testid="sweeper-protected-list">
                   {dryRunPreview.protectedItems.map((item) => (

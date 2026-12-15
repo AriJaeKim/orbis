@@ -422,11 +422,15 @@ fn merge(tx: &Transaction, e: &Entry, now: &str, kind: &str) -> Result<String> {
         )?;
         id
     } else {
-        if tx
-            .prepare(
-                "SELECT 1 FROM backlog_items WHERE terminal_receipt_json IS NULL LIMIT 1 OFFSET ?",
-            )?
-            .exists([MAX_ACTIVE_BACKLOG_ITEMS - 1])?
+        // The immediate transaction serializes this count and the insert, including scheduled work.
+        let dir = tx.path().and_then(|path| Path::new(path).parent()).ok_or(Error::Unavailable)?;
+        let state = crate::toggles::ToggleStore::new(dir).load().map_err(|_| Error::Unavailable)?;
+        let queued: i64 = tx.query_row(
+            "SELECT count(*) FROM backlog_items WHERE terminal_receipt_json IS NULL",
+            [], |row| row.get(0),
+        )?;
+        if queued >= MAX_ACTIVE_BACKLOG_ITEMS
+            || crate::engine_limits_gate::admit_backlog_item(&state, queued.try_into().ok()).is_err()
         {
             return Err(Error::Conflict);
         }

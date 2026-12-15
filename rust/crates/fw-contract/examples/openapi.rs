@@ -45,6 +45,14 @@ fn main() {
             ("security", Value::Array(security)),
             ("responses", object([("2XX", response)])),
         ]);
+        if route.path.contains("{id}") {
+            operation.insert("parameters", Value::Array(vec![object([
+                ("name", "id".into()),
+                ("in", "path".into()),
+                ("required", true.into()),
+                ("schema", object([("type", "string".into())])),
+            ])]));
+        }
         if let Some(target) = route.alias_of {
             operation.insert("x-alias-of", target.into());
         }

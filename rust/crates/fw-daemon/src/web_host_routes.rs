@@ -32,7 +32,7 @@ use crate::{
     },
     dispatch_eval::{
         DispatchEvalRequest, EffortLevel, FORBIDDEN_MODELS, ProviderKind, RiskLevel, ScopeSize, TaskKind,
-        TierSelection, evaluate_at, evaluate_for_tier,
+        TierSelection, evaluate_for_tier,
     },
     dynamic_rag::{
         DeviceTier, DynamicRagStage, RAG_TAIL_MARKER_BEGIN, RAG_TAIL_MARKER_END,

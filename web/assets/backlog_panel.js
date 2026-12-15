@@ -11,7 +11,6 @@
   const DEGRADED_PREFIX = "**degraded** ";
   const URGENT_PRIORITY = "P0";
   const READ_OPTIONS = Object.freeze({method: "GET", credentials: "same-origin", redirect: "error", cache: "no-store"});
-  const summaryRoute = import("./generated/v1-routes.js").then(module => module.V1_ROUTES.getBacklogStatusSummary);
   let offset = 0;
   function element(tag, text = "", className = "") {
     const node = document.createElement(tag);
@@ -101,7 +100,8 @@
     const gen = ++summaryGen;
     summary.textContent = "Loading status summary…";
     try {
-      const response = await fetch(await summaryRoute, READ_OPTIONS);
+      const { V1_ROUTES } = await import("./generated/v1-routes.js");
+      const response = await fetch(V1_ROUTES.getBacklogStatusSummary, READ_OPTIONS);
       if (!response.ok) throw new Error(failure(response));
       const parsed = parseSummary(await response.text());
       if (gen !== summaryGen) return;

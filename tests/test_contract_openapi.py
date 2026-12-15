@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 try:
     from tools.feature_reality import DAEMON, ROUTE, rust
-    from tools.generate_architecture_map import route_groups
+    from tools.generate_architecture_map import route_groups, webhook_formats
 finally:
     sys.path.pop(0)
 
@@ -130,6 +130,17 @@ def dispatched_operations(http, constants):
                 path = constants.get(name) or constants.get("crate::http::" + name.removeprefix("self::"))
             if path:
                 operations.update((method, path) for method in methods.get(variant, ()))
+    # A decision path requires exactly one nonempty segment between its collection and suffix.
+    parameterized = (
+        r"if let Some\(id\) = path.strip_prefix\(([\w:]+)\)"
+        r"\s*.and_then\(\|s\| s.strip_prefix\('/'\)\).and_then\(\|s\| s.strip_suffix\(\"(/[a-z-]+)\"\)\)"
+        r"\s*.filter\(\|s\| !s.is_empty\(\) && !s.contains\('/'\)\)\s*\{"
+        r"\s*return Some\(Resource::(\w+)\(id\)\);"
+    )
+    for collection, suffix, variant in re.findall(parameterized, dispatch):
+        if collection in constants:
+            operations.update((method, constants[collection] + "/{id}" + suffix)
+                              for method in methods.get(variant, ()))
     # Static equality branches in the fallback arm bypass the main match table.
     equality = r'path == "(' + ROUTE + r')"'
     fallback = (
@@ -222,7 +233,8 @@ class ContractTests(unittest.TestCase):
         groups = route_groups()
         for family in ("/api", "/v1"):
             self.assertIn(family + "/cores", groups[family + "/(root)"])
-            self.assertIn(family + "/hooks/", groups[family + "/hooks"])
+            self.assertIn(family + "/hooks/", webhook_formats())
+            self.assertNotIn(family + "/hooks/", groups.get(family + "/hooks", []))
         self.assertIn("/api/hooks/toggle", groups["/api/hooks"])
 
     def test_nested_module_constants_are_scoped(self):
