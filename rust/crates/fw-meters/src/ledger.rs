@@ -486,9 +486,6 @@ impl LedgerReader {
     fn codex(&mut self, row: Row<'_>) -> Result<(), LedgerError> {
         if row.kind == "session_meta" {
             self.evidence.session_boundary();
-            self.context_model = None;
-            self.legacy_total = None;
-            self.clear_pending();
             return Ok(());
         }
         if row.kind == "compacted" {

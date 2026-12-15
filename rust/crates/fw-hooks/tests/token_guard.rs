@@ -324,3 +324,34 @@ fn redundant_reads_require_a_successful_unbounded_read_without_a_later_edit() {
         assert_eq!(check(&[different, result.clone()]), first);
     }
 }
+
+#[test]
+fn codex_null_session_id_untyped_rows_and_streamed_chunks_do_not_suppress_warnings() {
+    let session = Session::new("codex-review-fixes");
+    let event = json!({"hook_event_name":"UserPromptSubmit"});
+    let check = |rows: &[Value]| session.invoke(rows, event.clone());
+
+    let mut null_a = codex_reply("r1", 0);
+    let mut null_b = codex_reply("r2", 0);
+    null_a["payload"]["session_id"] = Value::Null;
+    null_b["payload"]["session_id"] = Value::Null;
+    let warn = check(&[null_a, null_b]);
+    assert!(warn["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .is_some_and(|s| s.contains("zero cache reads")));
+
+    let untyped = json!({"note": "metadata-without-type"});
+    assert_eq!(
+        check(&[untyped, codex_reply("u1", 0), codex_reply("u2", 0)]),
+        warn
+    );
+
+    let mut partial = reply("stream-1", 0);
+    partial["message"]["usage"]["input_tokens"] = json!(10);
+    let final_chunk = reply("stream-1", 0);
+    let second = reply("stream-2", 0);
+    let claude_warn = check(&[partial, final_chunk, second]);
+    assert!(claude_warn["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .is_some_and(|s| s.contains("zero cache reads")));
+}

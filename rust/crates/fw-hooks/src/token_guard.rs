@@ -71,7 +71,11 @@ impl<'a> History<'a> {
         let mut seen = HashMap::new();
         for row in rows.iter().rev() {
             let payload = &row["payload"];
-            let reply = match row["type"].as_str()? {
+            let Some(kind) = row["type"].as_str() else {
+                replies.clear();
+                continue;
+            };
+            let reply = match kind {
                 "assistant" | "system"
                     if row["sessionId"] == self.session && row["isSidechain"] != true =>
                 {
@@ -105,7 +109,10 @@ impl<'a> History<'a> {
                     continue;
                 }
                 "token_usage_record" => {
-                    let session = payload.get("session_id").unwrap_or(&payload["thread_id"]);
+                    let session = payload
+                        .get("session_id")
+                        .filter(|v| !v.is_null())
+                        .unwrap_or(&payload["thread_id"]);
                     if session != self.session {
                         replies.clear();
                         continue;
@@ -121,7 +128,16 @@ impl<'a> History<'a> {
             let key = (reply.thread, reply.id);
             if let Some(previous) = seen.insert(key, reply) {
                 if previous != reply {
-                    return None;
+                    if reply.thread.is_none() {
+                        if let Some(existing) = replies
+                            .iter_mut()
+                            .find(|r| (r.thread, r.id) == key)
+                        {
+                            *existing = reply;
+                        }
+                    } else {
+                        replies.clear();
+                    }
                 }
                 continue;
             }
