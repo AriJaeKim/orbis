@@ -11,7 +11,9 @@ from the research log and from ``link-triage-log.md`` beside it (or the file
 given with ``--watchlist``). A candidate naming one of them that would be
 dropped as a duplicate is returned with status ``recheck`` when a different
 release is observed, when ``WATCH_RECHECK_INTERVAL_DAYS`` have passed since
-``last_checked``, or when ``last_checked`` is missing or unusable.
+``last_checked``, or when ``last_checked`` is missing or unusable. A candidate's
+own ``release`` is used only when it names one watched repository. Give the
+release for each of several with ``--observed-release``.
 
 Example:
     python tools/research_dedup.py --log ~/.fleet-watch/online-research-log.md \
@@ -80,24 +82,56 @@ def _parse_observed_releases(pairs: Sequence[str]) -> dict[str, str]:
     return observed
 
 
-def _load_watchlist(args: argparse.Namespace) -> Watchlist | None:
+def _read_input(path: Path, label: str) -> str:
+    """Read a UTF-8 input file, raising ValueError for anything that is not one."""
+    if not path.exists():
+        raise ValueError(f"{label} not found: {path}")
+    if not path.is_file():
+        raise ValueError(f"{label} is not a file: {path}")
+    try:
+        return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{label} is not valid UTF-8: {path}") from exc
+    except OSError as exc:
+        raise ValueError(f"cannot read {label} {path}: {exc.strerror or exc}") from exc
+
+
+def _load_watchlist(
+    args: argparse.Namespace, log_text: str, observed: dict[str, str]
+) -> Watchlist | None:
     """Collect ``[WATCH]`` lines from the research log and the watchlist file."""
     if args.no_watchlist:
         return None
-    sources = [args.log]
+    texts = [log_text]
     if args.watchlist is not None:
-        if not args.watchlist.exists():
-            raise FileNotFoundError(f"watchlist not found: {args.watchlist}")
-        sources.append(args.watchlist)
+        texts.append(_read_input(args.watchlist, "watchlist"))
     else:
         sibling = args.log.parent / DEFAULT_WATCHLIST_NAME
-        if sibling.exists():
-            sources.append(sibling)
+        if sibling.is_file():
+            texts.append(_read_input(sibling, "watchlist"))
     entries: list[WatchEntry] = []
-    for source in sources:
-        entries.extend(parse_watchlist(source.read_text(encoding="utf-8")))
-    observed = _parse_observed_releases(args.observed_release)
+    for text in texts:
+        entries.extend(parse_watchlist(text))
     return Watchlist(entries, today=args.today, observed_releases=observed)
+
+
+def _load_candidates(args: argparse.Namespace) -> list[Candidate]:
+    candidates: list[Candidate] = []
+    if args.candidates:
+        if args.candidates == "-":
+            try:
+                raw = sys.stdin.read()
+            except UnicodeDecodeError as exc:
+                raise ValueError("candidates on stdin are not valid UTF-8") from exc
+        else:
+            raw = _read_input(Path(args.candidates), "candidates file")
+        try:
+            candidates.extend(parse_candidates(raw, fmt=args.format))
+        except ValueError as exc:  # Covers json.JSONDecodeError.
+            raise ValueError(f"failed to parse candidates: {exc}") from exc
+    for inline in args.candidate:
+        candidates.append(_candidate_from_line(len(candidates), inline))
+    return candidates
 
 
 def _format_watch_line(watch: WatchDecision) -> str:
@@ -231,40 +265,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not args.candidates and not args.candidate:
         parser.error("Provide --candidates <path|-> and/or at least one --candidate.")
 
-    if not args.log.exists():
-        print(f"error: research log not found: {args.log}", file=sys.stderr)
-        return 2
-
-    entries = load_research_log(args.log)
+    # Every bad argument or unreadable input ends here as "error: ..." with exit code 2.
     try:
-        watchlist = _load_watchlist(args)
-    except (FileNotFoundError, ValueError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
-    candidates: list[Candidate] = []
-
-    if args.candidates:
-        if args.candidates == "-":
-            raw = sys.stdin.read()
-        else:
-            cand_path = Path(args.candidates)
-            if not cand_path.exists():
-                print(f"error: candidates file not found: {cand_path}", file=sys.stderr)
-                return 2
-            raw = cand_path.read_text(encoding="utf-8")
-        try:
-            candidates.extend(parse_candidates(raw, fmt=args.format))
-        except (ValueError, json.JSONDecodeError) as exc:
-            print(f"error: failed to parse candidates: {exc}", file=sys.stderr)
-            return 2
-
-    for inline in args.candidate:
-        candidates.append(_candidate_from_line(len(candidates), inline))
-
-    try:
+        # Checked before any file is read, and also when --no-watchlist is given.
+        observed = _parse_observed_releases(args.observed_release)
+        log_text = _read_input(args.log, "research log")
+        watchlist = _load_watchlist(args, log_text, observed)
         report = prefilter_candidates(
-            entries,
-            candidates,
+            parse_research_log(log_text),
+            _load_candidates(args),
             top_k=args.top_k,
             duplicate_threshold=args.duplicate_threshold,
             ambiguous_threshold=args.ambiguous_threshold,

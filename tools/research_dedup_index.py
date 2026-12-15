@@ -13,8 +13,11 @@ from .research_dedup_model import (
     DEFAULT_DUPLICATE_THRESHOLD,
     DEFAULT_MIN_OVERLAP_TOKENS,
     DEFAULT_TOP_K,
+    HEADING_AMBIGUOUS_FLOOR,
+    HEADING_AMBIGUOUS_MARGIN,
     SEQUENCE_DUPLICATE_MIN_JACCARD,
     SEQUENCE_DUPLICATE_RATIO,
+    SEQUENCE_RATIO_MIN_ACTION_JACCARD,
     STATUS_RECHECK,
     Candidate,
     CandidateDecision,
@@ -208,7 +211,10 @@ class ResearchDedupIndex:
                 primary = max(heading_wj, combined_wj)
 
             seq_ratio = 0.0
-            if norm_a and entry.norm_action and (action_j >= 0.35 or primary >= self.ambiguous_threshold):
+            worth_comparing = (
+                action_j >= SEQUENCE_RATIO_MIN_ACTION_JACCARD or primary >= self.ambiguous_threshold
+            )
+            if norm_a and entry.norm_action and worth_comparing:
                 seq_ratio = SequenceMatcher(None, norm_a, entry.norm_action).ratio()
 
             shared = tuple(sorted(c_toks & entry.combined_tokens))
@@ -272,7 +278,9 @@ class ResearchDedupIndex:
                 closest_priors=top_matches,
             )
 
-        heading_ambig = max(self.ambiguous_threshold + 0.13, 0.35)
+        heading_ambig = max(
+            self.ambiguous_threshold + HEADING_AMBIGUOUS_MARGIN, HEADING_AMBIGUOUS_FLOOR
+        )
         is_ambiguous = (
             best.score >= self.ambiguous_threshold
             or best.action_jaccard >= self.ambiguous_threshold

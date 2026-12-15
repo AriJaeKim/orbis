@@ -96,6 +96,16 @@ class WatchRecheckRuleTest(unittest.TestCase):
         # The earlier entry is still reported so the reader can see what was known.
         self.assertEqual(dec.matched_entry.heading, WATCHED)
 
+    def test_longer_tag_that_starts_with_the_recorded_tag_is_a_new_release(self):
+        for recorded, seen in (("v20261208", "v202612081"), ("20261208", "202612081")):
+            with self.subTest(recorded=recorded):
+                line = f"- `[WATCH]` `google/ax` | last_checked: `2026-12-08` (`{recorded}`)"
+                dec = decide(WATCHED, WATCHED_ACTION, watch=watchlist(line, days=1), release=seen)
+                self.assertEqual((dec.status, dec.reason), ("recheck", "watch_new_release"))
+                self.assertEqual((dec.watch.last_release, dec.watch.observed_release), (recorded, seen))
+                held = decide(WATCHED, WATCHED_ACTION, watch=watchlist(line, days=1), release=recorded)
+                self.assertEqual((held.status, held.reason), ("duplicate", "exact_action"))
+
     def test_new_release_can_be_supplied_per_repository_on_the_watchlist(self):
         watch = watchlist(days=0, observed_releases={"Google/AX": "v1beta1"})
         dec = decide(WATCHED, WATCHED_ACTION, watch=watch)
@@ -150,6 +160,33 @@ class WatchRecheckRuleTest(unittest.TestCase):
                 dec = decide(WATCHED, WATCHED_ACTION, watch=watchlist(line), release="v1alpha1")
                 self.assertEqual((dec.status, dec.reason), ("recheck", "watch_last_checked_invalid"))
 
+    def test_date_later_in_the_note_is_not_the_date_of_the_check(self):
+        lines = (
+            "- `[WATCH]` `google/ax` | last_checked: unknown (next check 2026-12-08)",
+            "- `[WATCH]` `google/ax` | last_checked: `unknown` (`2026-12-08`, `v1alpha1`)",
+            "- `[WATCH]` `google/ax` | last_checked: due 2026-12-08 (`v1alpha1`)",
+            "- `[WATCH]` `google/ax` | last_checked: `2026-12-081` (`v1alpha1`)",
+        )
+        for line in lines:
+            with self.subTest(line=line):
+                self.assertIsNone(research_dedup.parse_watch_line(line).last_checked)
+                for release in ("", "v1alpha1"):
+                    dec = decide(WATCHED, WATCHED_ACTION, watch=watchlist(line), release=release)
+                    self.assertEqual((dec.status, dec.reason), ("recheck", "watch_last_checked_invalid"))
+                    self.assertEqual((dec.watch.last_checked, dec.watch.days_since_checked), ("", None))
+
+    def test_last_checked_may_carry_a_time_after_the_date(self):
+        stamps = ("2026-12-08T10:00Z", "`2026-12-08T10:00:00+00:00`", "2026-12-08 10:00", "'2026-12-08'")
+        for stamp in stamps:
+            with self.subTest(stamp=stamp):
+                line = f"- `[WATCH]` `google/ax` | last_checked: {stamp} (`v1alpha1`) | watch for: v1"
+                entry = research_dedup.parse_watch_line(line)
+                self.assertEqual((entry.last_checked, entry.last_release), (LAST_CHECKED, "v1alpha1"))
+                held = decide(WATCHED, WATCHED_ACTION, watch=watchlist(line, days=6), release="v1alpha1")
+                self.assertEqual((held.status, held.watch.reason), ("duplicate", "watch_recently_checked"))
+                due = decide(WATCHED, WATCHED_ACTION, watch=watchlist(line, days=7), release="v1alpha1")
+                self.assertEqual((due.status, due.reason), ("recheck", "watch_interval_elapsed"))
+
     def test_release_seen_for_a_repo_with_no_recorded_release_is_rechecked(self):
         line = "- `[WATCH]` `google/ax` | last_checked: `2026-12-08` (early MIT Rust MCP)"
         dec = decide(WATCHED, WATCHED_ACTION, watch=watchlist(line, days=1), release="v0.1.0")
@@ -186,6 +223,13 @@ class WatchRecheckRuleTest(unittest.TestCase):
             "Clone git@github.com:google/ax.git and diff the spec.",
             "Re-read Google/AX.",
             "Compare (google/ax) with the adapter.",
+            "Open HTTPS://www.GitHub.com/Google/AX.",
+            "Read github.com/google/ax/issues/12.",
+            "Fetch ssh://git@github.com/google/ax.git.",
+            "Poll https://api.github.com/repos/google/ax/releases/latest.",
+            "Diff https://raw.githubusercontent.com/google/ax/main/spec.md.",
+            "Read https://github.com/google/ax/blob/main/google/ax/spec.md.",
+            "Repos:google/ax, acme/other.",
         )
         for text in named:
             with self.subTest(text=text):
@@ -196,6 +240,15 @@ class WatchRecheckRuleTest(unittest.TestCase):
             "Evaluate google/ax.js bindings.",
             "Evaluate notgoogle/ax for routing.",
             "Evaluate google / ax for routing.",
+            # The name is only a path inside another repository or on another host.
+            "Read https://github.com/acme/mono/blob/main/google/ax/README.md.",
+            "Read https://github.com/acme/mono/tree/main/google/ax.",
+            "Vendored under third_party/google/ax/ in acme/mono.",
+            "Mirror at https://gitlab.com/google/ax.",
+            "Clone git@gitlab.com:google/ax.git.",
+            "See https://evil.example/github.com/google/ax.",
+            "See https://notgithub.com/google/ax.",
+            "See https://github.com.evil.example/google/ax.",
             "",
         )
         for text in other:
@@ -211,6 +264,39 @@ class WatchRecheckRuleTest(unittest.TestCase):
         dec = watch.decide("Compare google/ax with acme/router")
         self.assertEqual((dec.repo, dec.reason), ("acme/router", "watch_interval_elapsed"))
         self.assertEqual(watch.decide("Read google/ax").reason, "watch_recently_checked")
+
+    def test_candidate_release_is_not_applied_to_several_repositories(self):
+        lines = (
+            "- `[WATCH]` `google/ax` | last_checked: `2026-12-08` (`v1alpha1`)",
+            "- `[WATCH]` `acme/router` | last_checked: `2026-12-08` (`v0.3.0`)",
+        )
+        both = "Compare google/ax with acme/router"
+        for release in ("v0.3.0", "v1alpha1", "v9.9.9"):
+            with self.subTest(release=release):
+                # The release cannot be tied to either repository, so neither is judged by it.
+                dec = watchlist(*lines, days=1).decide(both, observed_release=release)
+                self.assertEqual(
+                    (dec.recheck, dec.reason, dec.observed_release), (False, "watch_recently_checked", "")
+                )
+                held = decide(both, WATCHED_ACTION, watch=watchlist(*lines, days=1), release=release)
+                self.assertEqual((held.status, held.reason), ("duplicate", "exact_action"))
+
+        # Named alone, the repository is judged by the candidate's release.
+        for text, repo, release in (("Read acme/router", "acme/router", "v0.4.0"), (WATCHED, "google/ax", "v1")):
+            with self.subTest(text=text):
+                one = watchlist(*lines, days=1).decide(text, observed_release=release)
+                self.assertEqual((one.repo, one.reason), (repo, "watch_new_release"))
+                self.assertEqual(one.observed_release, release)
+
+        # With several named, each is judged by the release given for it.
+        mapped = watchlist(*lines, days=1, observed_releases={"acme/router": "v0.4.0", "google/ax": "v1alpha1"})
+        dec = mapped.decide(both, observed_release="v1alpha1")
+        self.assertEqual(
+            (dec.repo, dec.reason, dec.last_release, dec.observed_release),
+            ("acme/router", "watch_new_release", "v0.3.0", "v0.4.0"),
+        )
+        unchanged = watchlist(*lines, days=1, observed_releases={"acme/router": "v0.3.0", "google/ax": "v1alpha1"})
+        self.assertFalse(unchanged.decide(both, observed_release="v0.4.0").recheck)
 
 
 class WatchlistParsingTest(unittest.TestCase):
@@ -254,6 +340,38 @@ class WatchlistParsingTest(unittest.TestCase):
         dec = watch.decide("google/ax", observed_release="v1alpha2")
         self.assertEqual((dec.recheck, dec.last_checked, dec.last_release), (False, "2026-12-08", "v1alpha2"))
 
+    def test_future_dated_record_does_not_replace_a_usable_one(self):
+        usable = "- `[WATCH]` `google/ax` | last_checked: `2026-12-08` (`v1alpha1`)"
+        typo = "- `[WATCH]` `google/ax` | last_checked: `2027-12-08` (`v1alpha2`)"
+        for lines in ((usable, typo), (typo, usable)):
+            with self.subTest(first=lines[0]):
+                dec = watchlist(*lines, days=2).decide("google/ax")
+                self.assertEqual(
+                    (dec.recheck, dec.last_checked, dec.last_release), (False, "2026-12-08", "v1alpha1")
+                )
+        # With no usable record the typo still forces a look.
+        only = watchlist(typo, "- `[WATCH]` `google/ax`", typo, days=2).decide("google/ax")
+        self.assertEqual((only.recheck, only.reason), (True, "watch_last_checked_invalid"))
+        # A record dated today is usable.
+        today = watchlist("- `[WATCH]` `google/ax` | last_checked: `2026-12-01`", usable, days=0)
+        self.assertEqual(today.decide("google/ax").days_since_checked, 0)
+
+    def test_explicit_release_field_drops_notes_and_quotes(self):
+        cases = {
+            "release: `v2.1.0` (79 commits)": "v2.1.0",
+            "release: v2.1.0 (stable)": "v2.1.0",
+            "tag: 'v2.1.0'": "v2.1.0",
+            'version: "v2.1.0"': "v2.1.0",
+            "release: alpha, `87cb54cd`": "87cb54cd",
+            "release: v2.1.0 rc1": "v2.1.0 rc1",
+            "release: (none yet)": "v1",
+            "release:": "v1",
+        }
+        for field, expected in cases.items():
+            with self.subTest(field=field):
+                line = f"- [WATCH] acme/plain | last_checked: `2026-12-04` (`v1`) | {field} | watch for: v3"
+                self.assertEqual(research_dedup.parse_watch_line(line).last_release, expected)
+
     def test_release_labels_compare_by_meaning(self):
         same = (
             ("v1.2.0", "1.2.0"),
@@ -261,6 +379,8 @@ class WatchlistParsingTest(unittest.TestCase):
             ("refs/tags/v1.2.0", "v1.2.0"),
             (" `v1.2.0` ", "v1.2.0"),
             ("87cb54cd", "87cb54cd9f0e1a2b3c4d5e6f708192a3b4c5d6e7"),
+            ("87CB54C", "`87cb54cd9f0e`"),
+            ("v20261208", "20261208"),
             ("", ""),
         )
         for left, right in same:
@@ -274,6 +394,15 @@ class WatchlistParsingTest(unittest.TestCase):
             ("abc", "abcdef0"),
             ("vault", "ault"),
             ("v1.2.0", ""),
+            # Only a commit id has a short form. A tag that starts with another tag is another tag.
+            ("v20261208", "v202612081"),
+            ("20261208", "202612081"),
+            ("v1234567", "v12345678"),
+            ("v87cb54cd", "87cb54cd9f0e1a2b3c4d5e6f708192a3b4c5d6e7"),
+            ("refs/tags/87cb54cd", "87cb54cd9f0e1a2b3c4d5e6f708192a3b4c5d6e7"),
+            ("87cb54c", "87cb54"),
+            # 41 hex digits are not a commit id.
+            ("87cb54cd9f0e1a2b3c4d5e6f708192a3b4c5d6e7", "87cb54cd9f0e1a2b3c4d5e6f708192a3b4c5d6e7a"),
         )
         for left, right in different:
             with self.subTest(left=left, right=right):
@@ -468,6 +597,47 @@ class WatchCliTest(unittest.TestCase):
         bad_date = self.run_tool("--today", "tomorrow")
         self.assertEqual(bad_date.returncode, 2)
         self.assertIn("--today", bad_date.stderr)
+
+    def assert_input_error(self, res, message):
+        self.assertEqual(res.returncode, 2, res.stderr)
+        self.assertEqual(res.stdout, "")
+        self.assertTrue(res.stderr.startswith("error: "), res.stderr)
+        self.assertIn(message, res.stderr)
+        self.assertNotIn("Traceback", res.stderr)
+        self.assertEqual(len(res.stderr.splitlines()), 1, res.stderr)
+
+    def test_observed_release_is_checked_even_when_the_watchlist_is_off(self):
+        for value in ("google/ax", "=v1", "google/ax="):
+            with self.subTest(value=value):
+                res = self.run_tool("--no-watchlist", "--observed-release", value)
+                self.assert_input_error(res, "--observed-release expects REPO=TAG")
+        ok = self.run_tool("--no-watchlist", "--observed-release", "google/ax=v1alpha2")
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+
+    def test_directory_or_undecodable_input_fails_with_exit_code_two(self):
+        folder = self.dir / "folder"
+        folder.mkdir()
+        binary = self.dir / "binary.md"
+        binary.write_bytes(b"- `[WATCH]` `google/ax` \xff\xfe\n")
+        for flag, label in (("--watchlist", "watchlist"), ("--log", "research log"), ("--candidates", "candidates file")):
+            with self.subTest(flag=flag):
+                self.assert_input_error(self.run_tool(flag, str(folder)), f"{label} is not a file")
+                self.assert_input_error(self.run_tool(flag, str(binary)), f"{label} is not valid UTF-8")
+                self.assert_input_error(self.run_tool(flag, str(self.dir / "absent.md")), f"{label} not found")
+        # The watchlist is not read at all when the rule is switched off.
+        off = self.run_tool("--no-watchlist", "--watchlist", str(folder))
+        self.assertEqual(off.returncode, 0, off.stderr)
+
+    def test_sibling_watchlist_must_be_a_readable_file(self):
+        sibling = self.dir / "link-triage-log.md"
+        sibling.write_bytes(b"\xff\xfe")
+        self.assert_input_error(self.run_tool(), "watchlist is not valid UTF-8")
+        sibling.unlink()
+        # A folder with the default name is not a watchlist, so there is nothing to watch.
+        sibling.mkdir()
+        statuses, payload = self.statuses()
+        self.assertEqual(statuses, ["duplicate", "duplicate"])
+        self.assertNotIn("watch_entries_count", payload)
 
 
 if __name__ == "__main__":

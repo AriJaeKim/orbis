@@ -17,6 +17,12 @@ DEFAULT_AMBIGUOUS_THRESHOLD = 0.18
 DEFAULT_MIN_OVERLAP_TOKENS = 5
 SEQUENCE_DUPLICATE_RATIO = 0.86
 SEQUENCE_DUPLICATE_MIN_JACCARD = 0.60
+# Plain action overlap from which the character-level comparison is worth running.
+SEQUENCE_RATIO_MIN_ACTION_JACCARD = 0.35
+# A shared heading alone asks for review only when it clears the ambiguous threshold
+# by this margin, and never below this floor.
+HEADING_AMBIGUOUS_MARGIN = 0.13
+HEADING_AMBIGUOUS_FLOOR = 0.35
 STATUS_RECHECK = "recheck"
 CANDIDATE_RELEASE_KEYS = ("release", "tag", "version")
 
@@ -299,7 +305,10 @@ def parse_candidates(text: str, fmt: str = "auto") -> list[Candidate]:
     if resolved_fmt == "json":
         payload = json.loads(stripped)
         if isinstance(payload, dict):
-            payload = payload.get("candidates", [])
+            if "candidates" not in payload:
+                # Another shape would otherwise pass as an empty batch.
+                raise ValueError("JSON candidates object must have a 'candidates' key")
+            payload = payload["candidates"]
         if not isinstance(payload, list):
             raise ValueError("JSON candidates input must be a list or {'candidates': [...]}")
         candidates: list[Candidate] = []

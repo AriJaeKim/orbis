@@ -395,6 +395,37 @@ class ResearchDedupTest(unittest.TestCase):
                 self.entries, ambiguous_threshold=0.8, duplicate_threshold=0.5
             )
 
+    def test_json_object_without_candidates_key_is_rejected(self):
+        for raw in ('{"items": ["Do x"]}', "{}", '{"heading": "h", "action": "a"}', '{"Candidates": []}'):
+            with self.subTest(raw=raw):
+                with self.assertRaisesRegex(ValueError, "must have a 'candidates' key"):
+                    research_dedup.parse_candidates(raw)
+                with self.assertRaisesRegex(ValueError, "must have a 'candidates' key"):
+                    research_dedup.parse_candidates(raw, fmt="json")
+        with self.assertRaisesRegex(ValueError, "must be a list"):
+            research_dedup.parse_candidates('{"candidates": null}')
+        self.assertEqual(research_dedup.parse_candidates('{"candidates": []}'), [])
+        parsed = research_dedup.parse_candidates('{"candidates": ["Heading :: Do x"], "run": "r1"}')
+        self.assertEqual([(c.heading, c.action) for c in parsed], [("Heading", "Do x")])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "online-research-log.md"
+            log_path.write_text(REPRESENTATIVE_LOG, encoding="utf-8")
+            cand_path = Path(tmp) / "candidates.json"
+            cand_path.write_text('{"items": [{"heading": "h", "action": "a"}]}', encoding="utf-8")
+            res = subprocess.run(
+                [sys.executable, "-I", "-X", "utf8", str(TOOL), "--log", str(log_path), "--candidates", str(cand_path)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(res.returncode, 2, res.stderr)
+            self.assertEqual(res.stdout, "")
+            self.assertIn("error: failed to parse candidates:", res.stderr)
+            self.assertIn("must have a 'candidates' key", res.stderr)
+            self.assertNotIn("Traceback", res.stderr)
+
     def test_cli_json_semantic_only_and_text_modes_and_error_handling(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
