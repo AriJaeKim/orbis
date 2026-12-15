@@ -6937,7 +6937,10 @@ pub(crate) mod tests {
         assert!(reply.contains(&format!("Set-Cookie: {name}=;")) && reply.contains("Max-Age=0"));
         let body: Value = serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(body["recovery_codes"].as_array().unwrap().len(), 10);
-        assert!(request().starts_with("HTTP/1.1 401"));
+        const SIXTH_FAILURE: usize = 6;
+        for _ in 1..SIXTH_FAILURE {
+            assert!(request().starts_with("HTTP/1.1 401"));
+        }
         assert!(request().starts_with("HTTP/1.1 429"));
         assert!(api(&second).starts_with("HTTP/1.1 401"));
         fs::write(dir.join("auth/auth.enc"), "broken").unwrap();

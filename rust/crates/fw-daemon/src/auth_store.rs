@@ -41,6 +41,7 @@ pub(crate) const DIGEST_BYTES: usize = 32;
 const PBKDF2_ITERATIONS: NonZeroU32 = NonZeroU32::new(600_000).unwrap();
 const SESSION_TOUCH_INTERVAL_SECS: u64 = 60;
 const VERIFIER_BYTES: usize = 64;
+const LOCKOUT_THRESHOLD: u8 = 6;
 const LOCKOUT_BASE_SECS: u64 = 30;
 const LOCKOUT_MAX_SECS: u64 = 900;
 const IDLE_SECS: u64 = 30 * 60;
@@ -118,6 +119,8 @@ struct Failure {
     source: Hash,
     until: u64,
     delay: u64,
+    #[serde(default)]
+    count: u8,
 }
 #[derive(Serialize, Deserialize)]
 struct State {
@@ -183,21 +186,33 @@ impl State {
             .find(|f| f.source == source)
             .map_or(0, |f| f.until.saturating_sub(now).min(LOCKOUT_MAX_SECS))
     }
-    fn fail(&mut self, source: Hash, now: u64) {
-        let delay = self
+    fn fail<T>(&mut self, source: Hash, now: u64) -> AuthResult<T> {
+        let previous = self
             .failures
             .iter()
-            .find(|f| f.source == source)
-            .map_or(LOCKOUT_BASE_SECS, |f| (f.delay * 2).min(LOCKOUT_MAX_SECS));
-        self.failures.retain(|f| f.source != source);
+            .position(|f| f.source == source)
+            .map(|i| self.failures.remove(i));
+        let count = previous.as_ref().map_or(1, |f| f.count.saturating_add(1));
+        let delay = match previous {
+            // Preserve backoff for existing stores that predate the counter.
+            Some(f) if f.delay > 0 => f.delay.saturating_mul(2).min(LOCKOUT_MAX_SECS),
+            _ if count >= LOCKOUT_THRESHOLD => LOCKOUT_BASE_SECS,
+            _ => 0,
+        };
         if self.failures.len() >= MAX_SOURCES {
             self.failures.remove(0);
         }
         self.failures.push(Failure {
             source,
-            until: now.saturating_add(delay),
+            until: if delay == 0 { 0 } else { now.saturating_add(delay) },
             delay,
+            count,
         });
+        if delay == 0 {
+            AuthResult::Denied
+        } else {
+            AuthResult::Locked
+        }
     }
     fn active(&self, s: &Session, now: u64) -> bool {
         if s.epoch != self.session_epoch || s.last < s.start || now < s.last {
@@ -398,9 +413,9 @@ pub(crate) fn login(
     .is_ok()
         & equal(&s.username, &digest(username)).is_ok();
     if !valid {
-        s.fail(source, now);
+        let result = s.fail(source, now);
         tx.save()?;
-        return Ok(AuthResult::Denied);
+        return Ok(result);
     }
     s.failures.retain(|f| f.source != source);
     let id = hex::encode(random::<SESSION_BYTES>()?);
@@ -443,9 +458,9 @@ pub(crate) fn recover(
         })
     };
     if !valid {
-        s.fail(source, now);
+        let result = s.fail(source, now);
         tx.save()?;
-        return Ok(AuthResult::Denied);
+        return Ok(result);
     }
     let codes = s.rotate(password)?;
     tx.save()?;
@@ -554,6 +569,12 @@ mod tests {
         fs::remove_file(path).unwrap();
         assert!(!enabled(&root).unwrap());
     }
+    fn lock_after_first_failure(root: &Path, source: &str, now: u64) {
+        for _ in 2..LOCKOUT_THRESHOLD {
+            assert!(matches!(recover(root, source, now, "bad", "new").unwrap(), AuthResult::Denied));
+        }
+        assert!(matches!(recover(root, source, now, "bad", "new").unwrap(), AuthResult::Locked));
+    }
     #[test]
     fn recovery_rotates_once_and_revokes() {
         let (root, codes) = fixture();
@@ -568,6 +589,7 @@ mod tests {
             login(&root, Production, "a", 3, "wrong", PASS, false).unwrap(),
             AuthResult::Denied
         ));
+        lock_after_first_failure(&root, "a", 4);
         assert!(matches!(
             recover(&root, "a", 4, &codes[0], "new").unwrap(),
             AuthResult::Locked
@@ -582,6 +604,7 @@ mod tests {
             recover(&root, "b", 4, &codes[0], "reuse").unwrap(),
             AuthResult::Denied
         ));
+        lock_after_first_failure(&root, "b", 5);
         assert!(matches!(
             recover(&root, "b", 5, &fresh[0], "new").unwrap(),
             AuthResult::Locked
@@ -602,10 +625,14 @@ mod tests {
     fn progressive_backoff_and_host_reset() {
         let (root, _) = fixture();
         let mut now = 1;
+        for _ in 1..LOCKOUT_THRESHOLD {
+            assert!(matches!(recover(&root, "a", now, "bad", "new").unwrap(), AuthResult::Denied));
+            assert_eq!(session(&root, Production, "a", now, None, false).unwrap().1, 0);
+        }
         for delay in [30, 60, 120, 240, 480, 900, 900] {
             assert!(matches!(
                 login(&root, Production, "a", now, USER, "wrong", false).unwrap(),
-                AuthResult::Denied
+                AuthResult::Locked
             ));
             assert!(matches!(
                 login(&root, Production, "a", now, USER, PASS, false).unwrap(),
