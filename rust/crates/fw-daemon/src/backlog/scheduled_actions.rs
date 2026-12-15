@@ -134,11 +134,11 @@ fn insert_actions(
             tx,
             &Entry {
                 repo,
-                title: action.title,
+                title: crate::harness_api::redact_text(&action.title),
                 priority: Some(format!("{priority:?}")),
                 status: Some(status.into()),
                 source: Some(source.to_owned()),
-                notes: Some(notes),
+                notes: Some(crate::harness_api::redact_text(&notes)),
                 ..Default::default()
             },
             &now,
@@ -168,6 +168,28 @@ mod tests {
             "```orbis-actions\n{}\n```",
             serde_json::json!({"version":1,"actions":actions})
         )
+    }
+
+    #[test]
+    fn credentials_are_redacted_in_sqlite() {
+        let dir = crate::storage::tests::temp_root("actions-redaction");
+        let key = ["sk-", "proj-", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].concat();
+        let payload = serde_json::json!({"version":1,"actions":[{"kind":"backlog_todo",
+            "title":format!("Check {key}"),"notes":format!("Inspect {key}")}]});
+        materialize_reply_actions(
+            Some(&dir),
+            &run(),
+            &format!("```orbis-actions\n{payload}\n```"),
+        );
+        let (title, notes): (String, String) = Ledger::open(&dir)
+            .unwrap()
+            .0
+            .query_row("SELECT title, notes FROM backlog_items", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert!(!title.contains(&key) && !notes.contains(&key));
+        assert!(title.starts_with("Check ") && notes.contains("Inspect "));
     }
 
     #[test]

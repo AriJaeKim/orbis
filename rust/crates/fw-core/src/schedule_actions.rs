@@ -82,6 +82,20 @@ pub struct ActionParseOutcome {
     pub warnings: Vec<&'static str>,
 }
 
+/// Check the owner and repository components of an action destination.
+pub fn valid_action_repo(repo: &str) -> bool {
+    let segment = |s: &str| {
+        !s.is_empty()
+            && s.len() <= MAX_REPO_SEGMENT_BYTES
+            && !matches!(s, "." | "..")
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    };
+    repo.split_once('/').is_some_and(|(owner, name)| {
+        segment(owner) && owner.starts_with(|c: char| c.is_ascii_alphanumeric()) && segment(name)
+    })
+}
+
 fn validate(action: &ProposedAction) -> Result<(), &'static str> {
     if action.title.len() > MAX_ACTION_TITLE_BYTES
         || action.title.trim().is_empty()
@@ -97,18 +111,7 @@ fn validate(action: &ProposedAction) -> Result<(), &'static str> {
         return Err("action notes too long");
     }
     if let Some(repo) = &action.repo {
-        let segment = |s: &str| {
-            !s.is_empty()
-                && s.len() <= MAX_REPO_SEGMENT_BYTES
-                && !matches!(s, "." | "..")
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        };
-        if !repo.split_once('/').is_some_and(|(owner, name)| {
-            segment(owner)
-                && owner.starts_with(|c: char| c.is_ascii_alphanumeric())
-                && segment(name)
-        }) {
+        if !valid_action_repo(repo) {
             return Err("invalid owner/repo");
         }
     }

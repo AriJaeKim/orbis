@@ -173,6 +173,7 @@ fn loop_polymath_investigation_schedule_follows_toggle_and_carries_enabled_packs
     assert!(!run.prompt.contains("curated default set"));
     assert!(run.prompt.contains("never edit files"));
     assert!(run.prompt.contains(BUILTIN_LOOP_PROMPT_GUARDRAIL));
+    assert!(!run.prompt.contains("orbis-actions"));
     assert!(
         run.prompt
             .contains(crate::modular_choices::POLYMATH_GUARDRAIL)
@@ -270,6 +271,7 @@ fn loop_polymath_oversized_custom_prompt_keeps_final_prompt_within_ceiling_and_g
     assert!(run.prompt.contains("read-only advisory"));
     assert!(run.prompt.contains("at most 3 proposals"));
     assert!(run.prompt.contains(BUILTIN_LOOP_PROMPT_GUARDRAIL));
+    assert!(!run.prompt.contains("orbis-actions"));
     let _ = fs::remove_dir_all(&dir);
 }
 

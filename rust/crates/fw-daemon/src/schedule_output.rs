@@ -336,8 +336,15 @@ impl ScheduleService {
                 Ok(Ok(detail)) => {
                     report.succeeded += 1;
                     outputs.push(Output::new(&detail));
-                    let receipt = crate::backlog::scheduled_actions::materialize_reply_actions(
-                        self.store.path.as_deref().and_then(Path::parent), run, &detail);
+                    let receipt = match self.live_actions_mode(run) {
+                        ActionsMode::Off => Default::default(),
+                        mode => {
+                            let mut current = run.clone();
+                            current.routing.actions_mode = mode;
+                            crate::backlog::scheduled_actions::materialize_reply_actions(
+                                self.store.path.as_deref().and_then(Path::parent), &current, &detail)
+                        }
+                    };
                     let detail = sanitize_outcome(&crate::harness_api::redact_text(&detail));
                     let text = if detail.is_empty() {
                         SCHEDULE_OUTCOME_OK.to_owned()

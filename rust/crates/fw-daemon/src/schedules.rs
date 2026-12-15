@@ -99,12 +99,30 @@ pub const BUILTIN_LOOP_SCHEDULE_PREFIX: &str = "loop:";
 /// Maximum built-in catalog loops dispatched in a single scheduler tick so loops
 /// cannot starve due user schedules.
 pub const MAX_BUILTIN_LOOPS_PER_TICK: usize = 2;
-const BUILTIN_LOOP_PROMPT_GUARDRAIL: &str = concat!(
+const ACTION_PROMPT: &str = concat!(
     "Optionally propose follow-ups in a fenced ```orbis-actions JSON block with version 1 ",
     "and an actions array of objects containing kind (backlog_todo), repo (owner/repo), ",
-    "title and optional notes. Report findings and proposed actions only; do not perform ",
+    "title and optional notes."
+);
+const BUILTIN_LOOP_PROMPT_GUARDRAIL: &str = concat!(
+    "Report findings and proposed actions only; do not perform ",
     "destructive deletes, force-pushes, or production deploys without explicit user approval."
 );
+fn loop_guardrail(mode: ActionsMode) -> String {
+    if mode.is_off() {
+        BUILTIN_LOOP_PROMPT_GUARDRAIL.to_owned()
+    } else {
+        format!("{BUILTIN_LOOP_PROMPT_GUARDRAIL} {ACTION_PROMPT}")
+    }
+}
+
+fn schedule_prompt(record: &ScheduleRecord) -> String {
+    if record.actions_mode.is_off() || record.route == RunRoute::Backlog {
+        return record.prompt.clone();
+    }
+    format!("{}\n{ACTION_PROMPT}", record.prompt)
+}
+
 const LOOP_PROVIDER_AUTO: &str = "auto";
 const MAX_TIMEZONE_LEN: usize = 128;
 const SCHEDULES_FILE_VERSION: u32 = 1;

@@ -256,6 +256,28 @@ impl ScheduleService {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(report);
     }
 
+    pub(super) fn live_actions_mode(&self, run: &DueScheduleRun) -> ActionsMode {
+        use ActionsMode::{Backlog, Off, Review};
+        let queued = run.routing.actions_mode;
+        if queued == Off {
+            return Off;
+        }
+        let live = if let Some(id) = run.schedule_id.strip_prefix(BUILTIN_LOOP_SCHEDULE_PREFIX) {
+            self.modular_choices.as_ref()
+                .and_then(|store| store.resolved_catalog(None).ok())
+                .and_then(|catalog| catalog.loops.into_iter().find(|entry| entry.id == id))
+                .map(|entry| entry.actions_mode)
+        } else {
+            self.store.get(&run.schedule_id).ok().flatten().map(|record| record.actions_mode)
+        };
+        // A queued run can lose permission, never gain it.
+        match (queued, live) {
+            (Backlog, Some(Backlog)) => Backlog,
+            (_, Some(Review | Backlog)) => Review,
+            _ => Off,
+        }
+    }
+
     // The backlog is plain data, so a poisoned lock still holds a usable queue.
     fn lock_pending(&self) -> MutexGuard<'_, VecDeque<DueScheduleRun>> {
         self.pending
@@ -436,7 +458,7 @@ impl ScheduleService {
                         // guardrails are never truncated; only variable content is cut.
                         let fixed = loop_prompt_header(&entry.name, &entry.id).len()
                             + crate::modular_choices::POLYMATH_GUARDRAIL.len()
-                            + BUILTIN_LOOP_PROMPT_GUARDRAIL.len()
+                            + loop_guardrail(entry.actions_mode).len()
                             + 2;
                         loop_prompt = crate::packs::polymath_investigation_prompt(
                             modular_choices.state_dir(),
@@ -470,7 +492,7 @@ impl ScheduleService {
                                 "{}{} {}",
                                 loop_prompt_header(&entry.name, &entry.id),
                                 loop_prompt,
-                                BUILTIN_LOOP_PROMPT_GUARDRAIL
+                                loop_guardrail(entry.actions_mode)
                             )
                         },
                         legacy_target: false,
@@ -703,11 +725,11 @@ fn loop_dispatch_prompt(entry: &crate::modular_choices::LoopCatalogEntry) -> Str
         return crate::oss_harvest::dispatch_prompt(
             &entry.name,
             body,
-            BUILTIN_LOOP_PROMPT_GUARDRAIL,
+            &loop_guardrail(entry.actions_mode),
         );
     }
     format!(
         "[Fleet Watch Loop: {} ({})] {} {}",
-        entry.name, entry.id, body, BUILTIN_LOOP_PROMPT_GUARDRAIL
+        entry.name, entry.id, body, loop_guardrail(entry.actions_mode)
     )
 }

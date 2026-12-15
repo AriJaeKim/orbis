@@ -193,6 +193,14 @@ pub(super) fn apply_routing(
     if let Some(repo) = backlog_repo {
         record.backlog_repo = (!repo.trim().is_empty()).then_some(repo);
     }
+    if !record.actions_mode.is_off()
+        && record
+            .backlog_repo
+            .as_deref()
+            .is_some_and(|repo| !fw_core::schedule_actions::valid_action_repo(repo))
+    {
+        return Err(ScheduleError::InvalidInput("invalid backlog_repo".into()));
+    }
     if record.route != RunRoute::Backlog {
         record.backlog_repo = if record.actions_mode.is_off() {
             None
