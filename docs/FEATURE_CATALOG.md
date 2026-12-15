@@ -25,7 +25,7 @@ Route families follow the architecture map. Each namespace groups single-segment
 
 These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. API families need dispatch and a client request for every literal or prefix. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Built includes external hooks and opt-in features. Legacy includes duplicate controls and aliases that may still serve callers.
 
-Found client requests for **102 of 234** cataloged routes and reachable mounts for **7 of 31** desktop panels before applying behavioral overrides. Static checks determine **190** entries. Manifest overrides determine **83** entries.
+Found client requests for **102 of 234** cataloged routes and reachable mounts for **7 of 31** desktop panels before applying behavioral overrides. Static checks determine **192** entries. Manifest overrides determine **81** entries.
 
 | Surface | Live & Wired | Built / Unwired | Partially Wired / Drifted | Dead / Legacy | Total |
 | --- | --- | --- | --- | --- | --- |
@@ -38,8 +38,8 @@ Found client requests for **102 of 234** cataloged routes and reachable mounts f
 | Desktop panels | 5 | 24 | 2 | 0 | 31 |
 | Hook modes | 0 | 12 | 0 | 0 | 12 |
 | Curated loops | 0 | 13 | 3 | 0 | 16 |
-| Mobile shells and screens | 4 | 1 | 1 | 0 | 6 |
-| **Total** | 103 | 107 | 42 | 21 | 273 |
+| Mobile shells and screens | 6 | 0 | 0 | 0 | 6 |
+| **Total** | 105 | 106 | 41 | 21 | 273 |
 
 <details><summary>Per-surface status matrix (API families omit the leading slash)</summary>
 
@@ -68,9 +68,7 @@ Found client requests for **102 of 234** cataloged routes and reachable mounts f
 | Hook modes | Built / Unwired | `auto_refill`, `dispatch_gate_hook`, `guard_commands`, `guard_paths`, `guard_protected_branches`, `handoff_snapshot`, `lesson_prompt_inject`, `prompt_cache_guard`, `rag_inject`, `surgical_read_guard`, `usage_hook`, `usage_statusline` |
 | Curated loops | Built / Unwired | `competitor_parity`, `design_cohesiveness_auditor`, `docs_links_hygiene`, `model-capability-calibration`, `morning_review_digest`, `online_research`, `oss_competitor_harvest`, `oss_privacy_security`, `polymath_investigation`, `rag_quality`, `smart_glasses_perf`, `ui_design_guide`, `worktree_cleanup` |
 | Curated loops | Partially Wired / Drifted | `daemon_meter_health`, `disk_grants_guard`, `dispatch_queue_tick` |
-| Mobile shells and screens | Live & Wired | `FleetScreen`, `MonitorScreen`, `SettingsScreen`, `com.fleetwatch.app` |
-| Mobile shells and screens | Built / Unwired | `cuw.companion` |
-| Mobile shells and screens | Partially Wired / Drifted | `ConsoleScreen` |
+| Mobile shells and screens | Live & Wired | `ConsoleScreen`, `FleetScreen`, `MonitorScreen`, `SettingsScreen`, `com.fleetwatch.app`, `cuw.companion` |
 
 </details>
 
@@ -117,8 +115,6 @@ The [classifier](../tools/feature_reality.py) checks client requests, command an
 | Desktop panels | `TimelinePanel` | [App.tsx](../desktop/src/App.tsx) · Supply timeline lanes. |
 | Desktop panels | `UpdatesPanel` | [UpdatesPanel.tsx](../desktop/src/UpdatesPanel.tsx) · Verify updater action parity. |
 | Desktop views | `Schedules` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Requires daemon scheduling to be enabled. |
-| Mobile shells and screens | `cuw.companion` | [MainActivity.java](../android/src/cuw/companion/MainActivity.java) · Standalone link launcher. |
-| Mobile shells and screens | `ConsoleScreen` | [daemonClient.ts](../mobile/src/api/daemonClient.ts) · Check prompt execution with the optional executor. |
 
 ## Core Platform & Control Plane
 

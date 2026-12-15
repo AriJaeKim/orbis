@@ -156,3 +156,108 @@ test('secure connection record saves, loads, rejects invalid data, and clears at
   await store.clear();
   assert.equal(await store.load(), null);
 });
+
+test('sendPrompt uses log_in_thread for ordinary chats, record_in_thread for role threads, and surfaces executor errors', async () => {
+  const seen: Record<string, unknown>[] = [];
+  const api = createDaemonClient(connection, async (url, init) => {
+    assert.equal(new URL(url).pathname, '/api/orchestrator/chat');
+    const body = JSON.parse(init.body!) as Record<string, unknown>;
+    seen.push(body);
+    if (body.prompt === 'fail-exec') {
+      return response({ ok: false, error: { code: 'executor_unavailable' } });
+    }
+    return response({ ok: true, reply: 'Logged reply' });
+  });
+  assert.equal(await api.sendPrompt('thr_chat_1', 'Hi', { role: null }), 'Logged reply');
+  assert.deepEqual(seen[0], { prompt: 'Hi', thread_id: 'thr_chat_1', log_in_thread: true, clarify: false });
+  assert.equal(await api.sendPrompt('proj_feed_1', 'Update', { role: 'project_feed' }), 'Logged reply');
+  assert.deepEqual(seen[1], { prompt: 'Update', thread_id: 'proj_feed_1', record_in_thread: true, clarify: false });
+  await assert.rejects(
+    api.sendPrompt('thr_chat_1', 'fail-exec'),
+    error => error instanceof DaemonError && /No prompt executor/.test(error.message),
+  );
+});
+
+test('backlog quick-view, approve, and close match canonical /v1/backlog routes and reject unkeyed upserts', async () => {
+  let called = 0;
+  const api = createDaemonClient(connection, async (url, init) => {
+    called += 1;
+    const parsed = new URL(url);
+    if (parsed.pathname === '/v1/backlog' && init.method === 'GET') {
+      assert.equal(parsed.searchParams.get('limit'), '20');
+      return response({
+        items: [{
+          id: 'BL-0001', repo: 'org/orbis', title: 'Ship console parity',
+          priority: 'P1', status: 'todo', branch: 'feat/console', pr_number: 42, notes: null,
+        }],
+        counts: { total: 1 },
+      });
+    }
+    if (parsed.pathname === '/v1/backlog' && init.method === 'POST') {
+      assert.deepEqual(JSON.parse(init.body!), {
+        repo: 'org/orbis', title: 'Ship console parity', status: 'in_progress',
+        priority: 'P1', branch: 'feat/console', pr_number: 42,
+      });
+      return response({ ok: true, backlogged: true, id: 'BL-0001' });
+    }
+    if (parsed.pathname === '/v1/backlog/BL-0001/close' && init.method === 'POST') {
+      const payload = JSON.parse(init.body!) as { status: string; receipt: { kind: string; note: string } };
+      assert.equal(payload.status, 'dropped');
+      assert.equal(payload.receipt.kind, 'dropped_by_ariel');
+      assert.equal(payload.receipt.note, 'Superseded');
+      return response({ ok: true, id: 'BL-0001' });
+    }
+    throw new Error('Unexpected backlog request: ' + parsed.pathname);
+  });
+
+  const snapshot = await api.fetchBacklog();
+  assert.equal(snapshot.total, 1);
+  assert.equal(snapshot.items[0].id, 'BL-0001');
+  assert.deepEqual(await api.approveBacklogItem(snapshot.items[0]), { id: 'BL-0001' });
+  assert.deepEqual(await api.closeBacklogItem('BL-0001', 'Superseded'), { id: 'BL-0001' });
+
+  const callsBefore = called;
+  await assert.rejects(
+    api.approveBacklogItem({ repo: 'org/orbis', title: 'Unkeyed todo', branch: null, prNumber: null }),
+    error => error instanceof DaemonError && /no branch or PR key/.test(error.message),
+  );
+  assert.equal(called, callsBefore);
+});
+
+test('schedules status and run-now preserve unknown counts and real error codes', async () => {
+  const api = createDaemonClient(connection, async (url, init) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === '/v1/schedules' && init.method === 'GET') {
+      assert.equal(parsed.searchParams.get('compact'), '1');
+      return response({
+        schema_version: 1,
+        compact: true,
+        schedules: [{
+          id: 'sched_1', name: 'Morning digest', status: 'active',
+          run_count: 0, next_run_at_ms: null, last_run_at_ms: null, last_outcome: null,
+        }],
+        counts: { total: 1, active: 1 },
+        scheduler: { mode: 'executing', executes: true, degraded: false, reason: null },
+      });
+    }
+    if (parsed.pathname === '/v1/schedules/sched_1/run' && init.method === 'POST') {
+      assert.deepEqual(JSON.parse(init.body!), {});
+      return response({ schema_version: 1, queued: true, schedule: { id: 'sched_1' } }, 202);
+    }
+    if (parsed.pathname === '/v1/schedules/sched_busy/run' && init.method === 'POST') {
+      return response({ error: { code: 'schedule_run_backlog_full' } }, 429);
+    }
+    throw new Error('Unexpected schedules request: ' + parsed.pathname);
+  });
+
+  const snapshot = await api.fetchSchedules();
+  assert.equal(snapshot.total, 1);
+  assert.equal(snapshot.active, 1);
+  assert.equal(snapshot.schedules[0].runCount, 0);
+  assert.equal(snapshot.scheduler.executes, true);
+  assert.deepEqual(await api.runSchedule('sched_1'), { id: 'sched_1', queued: true });
+  await assert.rejects(
+    api.runSchedule('sched_busy'),
+    error => error instanceof DaemonError && error.status === 429 && /queue is full/.test(error.message),
+  );
+});

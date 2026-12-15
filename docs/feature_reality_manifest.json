@@ -637,26 +637,6 @@
       "source": "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
       "source_token": "else if options.schedules.enabled && http.is_some()",
       "note": "Requires daemon scheduling to be enabled."
-    },
-    {
-      "surface": "Mobile shells and screens",
-      "status": "Built / Unwired",
-      "items": [
-        "cuw.companion"
-      ],
-      "source": "android/src/cuw/companion/MainActivity.java",
-      "source_token": "new Intent(Intent.ACTION_VIEW, Uri.parse(tap.uri))",
-      "note": "Standalone link launcher."
-    },
-    {
-      "surface": "Mobile shells and screens",
-      "status": "Partially Wired / Drifted",
-      "items": [
-        "ConsoleScreen"
-      ],
-      "source": "mobile/src/api/daemonClient.ts",
-      "route": "/api/orchestrator/chat",
-      "note": "Check prompt execution with the optional executor."
     }
   ]
 }
