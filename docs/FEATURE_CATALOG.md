@@ -23,9 +23,9 @@ Route families follow the architecture map. Each namespace groups single-segment
 
 ## Feature Reality Scorecard & Open Gaps
 
-These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. API families need dispatch and a client request for every literal or prefix. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Built includes external hooks and opt-in features. Legacy includes duplicate controls and aliases that may still serve callers.
+These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. Tauri commands need registration and a reachable literal call (including known bridges). Caller-only names indicate drift. API families need dispatch and a client request for every literal or prefix. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Built includes external hooks and opt-in features. Legacy includes duplicate controls and aliases that may still serve callers.
 
-Found client requests for **102 of 234** cataloged routes and reachable mounts for **7 of 31** desktop panels before applying behavioral overrides. Static checks determine **190** entries. Manifest overrides determine **83** entries.
+Found client requests for **102 of 234** cataloged routes and reachable mounts for **7 of 31** desktop panels before applying behavioral overrides. Static checks determine **230** entries. Manifest overrides determine **83** entries.
 
 | Surface | Live & Wired | Built / Unwired | Partially Wired / Drifted | Dead / Legacy | Total |
 | --- | --- | --- | --- | --- | --- |
@@ -34,12 +34,13 @@ Found client requests for **102 of 234** cataloged routes and reachable mounts f
 | CLI commands | 8 | 4 | 0 | 0 | 12 |
 | Web tabs | 3 | 0 | 2 | 0 | 5 |
 | Settings groups | 39 | 0 | 12 | 2 | 53 |
+| Tauri commands | 34 | 5 | 1 | 0 | 40 |
 | Desktop views | 5 | 1 | 2 | 0 | 8 |
 | Desktop panels | 5 | 24 | 2 | 0 | 31 |
 | Hook modes | 0 | 12 | 0 | 0 | 12 |
 | Curated loops | 0 | 13 | 3 | 0 | 16 |
 | Mobile shells and screens | 4 | 1 | 1 | 0 | 6 |
-| **Total** | 103 | 107 | 42 | 21 | 273 |
+| **Total** | 137 | 112 | 43 | 21 | 313 |
 
 <details><summary>Per-surface status matrix (API families omit the leading slash)</summary>
 
@@ -59,6 +60,9 @@ Found client requests for **102 of 234** cataloged routes and reachable mounts f
 | Settings groups | Live & Wired | `App & Connection`, `Auto Mode Policy & Routing Matrix`, `Auto Task Delegation`, `Backgrounds & Local Wallpaper`, `Built-in SVG Avatars (Zero External URLs)`, `Custom Color Pickers`, `Custom Harnesses`, `Default Text-Gen / Local Model`, `Diagnostics & Reset`, `Drawer Swipes`, `Experience Presets`, `FW Review Process`, `File Visibility & Access`, `Font Size`, `Guide & Help`, `Import & Export`, `Interface Style`, `Live Background & Wallpaper`, `Live Subsystem JSON Inspector`, `Main Console`, `Menu Size`, `Model + Effort Routing`, `Orbis Display & Nodes`, `Orbis Ring Order`, `Overview Blocks`, `Phone Settings`, `Polymath Packs`, `Provider & Compute Blocks`, `Quick Jump & Live Commands`, `Reply defaults`, `Reset Layout (Per Page)`, `Saved Themes`, `Subscription Optimization`, `T3 Code`, `Theme Presets`, `Theme studio`, `Universal Providers (+ Add Any Provider)`, `User Cores`, `Vibe a Theme` |
 | Settings groups | Partially Wired / Drifted | `Customizability Prompt`, `Engine Limits & Refill`, `Hook Timers & Custom Scripts`, `Improvement & 24/7 Autopilot Loops`, `Install / Connect Your Own Core`, `License & Build`, `Per-Provider Granularity`, `Pro Operator Envelope`, `Pro Routing Rules`, `Quick Connect`, `RAG Engine Type`, `Safety & Hooks` |
 | Settings groups | Dead / Legacy | `Experience Level`, `Providers & Models` |
+| Tauri commands | Live & Wired | `activate_license_token`, `check_update_manifest`, `daemon_append_thread_message`, `daemon_cancel_delegate`, `daemon_change_thread`, `daemon_create_delegate`, `daemon_create_thread`, `daemon_get_balance`, `daemon_get_delegate`, `daemon_get_thread`, `daemon_get_thread_page`, `daemon_get_toggles`, `daemon_harness_prompt`, `daemon_list_custom_providers`, `daemon_list_delegates`, `daemon_list_projects`, `daemon_list_threads`, `daemon_patch_toggles`, `daemon_poll_events`, `daemon_put_balance_policy`, `daemon_save_custom_provider`, `daemon_save_project`, `daemon_schedule`, `export_diagnostics_bundle`, `export_diagnostics_report`, `get_daemon_live_view`, `get_dashboard_snapshot`, `get_license_details`, `get_license_status`, `get_provider_config`, `get_providers_pacing`, `get_update_status`, `set_provider_pacing_mode`, `verify_license_token` |
+| Tauri commands | Built / Unwired | `get_daemon_license_status`, `get_orbis_snapshot`, `get_token_economics`, `import_license_json`, `send_harness_prompt` |
+| Tauri commands | Partially Wired / Drifted | `daemon_get_fleet_peers` |
 | Desktop views | Live & Wired | `Flowchart`, `Orbit`, `Overview`, `Panels`, `Timeline` |
 | Desktop views | Built / Unwired | `Schedules` |
 | Desktop views | Partially Wired / Drifted | `Fleet`, `Safety` |

@@ -28,6 +28,32 @@ def generate(*args):
 
 
 class FeatureCatalogTests(unittest.TestCase):
+    def test_tauri_commands_require_registration_and_reachable_calls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "lib.rs").write_text("""
+                #[tauri::command] fn unregistered() {}
+                #[tauri::command] fn unused() {}
+                tauri::generate_handler![unused, nested::ready]
+            """)
+            nested = root / "nested"
+            nested.mkdir()
+            (nested / "mod.rs").write_text("#[tauri::command] pub async fn ready() {}")
+            entry = root / "main.tsx"
+            entry.write_text('import { run } from "./bridge.js"; run();')
+            (root / "bridge.js").write_text("""
+                export function run() {
+                    invoke("unregistered");
+                    invoke("missing_cmd");
+                    invoke("ready");
+                }
+            """)
+            (root / "orphan.ts").write_text('invoke("unused")')
+            self.assertEqual(reality.tauri_commands(root, reality.mounted(entry)), {
+                "unregistered": reality.BUILT, "unused": reality.BUILT,
+                "missing_cmd": reality.PARTIAL, "ready": reality.LIVE,
+            })
+
     def test_checked_in(self):
         result = generate("--check")
         self.assertEqual(result.returncode, 0, result.stderr)
