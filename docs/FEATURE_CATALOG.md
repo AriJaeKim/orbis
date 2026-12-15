@@ -10,12 +10,12 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | API route families | 80 |
 | Route literals and prefixes | 237 |
 | MCP tools | 50 |
-| CLI commands | 12 |
+| CLI commands | 13 |
 | Web tabs | 5 |
 | Settings groups | 53 |
 | Desktop views | 8 |
 | Desktop panels | 31 |
-| Test suites (files) | 314 |
+| Test suites (files) | 315 |
 
 Workspace · `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
 
@@ -25,13 +25,13 @@ Route families follow the architecture map. Each namespace groups single-segment
 
 These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. Tauri commands need registration and a reachable literal call (including known bridges). Caller-only names indicate drift. API families need dispatch and a client request for every literal or prefix. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Built includes external hooks and opt-in features. Legacy includes duplicate controls and aliases that may still serve callers.
 
-Found client requests for **128 of 237** cataloged routes and reachable mounts for **31 of 31** desktop panels before applying behavioral overrides. Static checks determine **208** entries. Manifest overrides determine **106** entries.
+Found client requests for **128 of 237** cataloged routes and reachable mounts for **31 of 31** desktop panels before applying behavioral overrides. Static checks determine **242** entries. Manifest overrides determine **73** entries.
 
 | Surface | Live & Wired | Built / Unwired | Partially Wired / Drifted | Dead / Legacy | Total |
 | --- | --- | --- | --- | --- | --- |
 | API route families | 26 | 20 | 15 | 19 | 80 |
-| MCP tools | 21 | 26 | 3 | 0 | 50 |
-| CLI commands | 8 | 4 | 0 | 0 | 12 |
+| MCP tools | 50 | 0 | 0 | 0 | 50 |
+| CLI commands | 13 | 0 | 0 | 0 | 13 |
 | Web tabs | 3 | 0 | 2 | 0 | 5 |
 | Settings groups | 39 | 0 | 12 | 2 | 53 |
 | Tauri commands | 36 | 5 | 0 | 0 | 41 |
@@ -40,7 +40,7 @@ Found client requests for **128 of 237** cataloged routes and reachable mounts f
 | Hook modes | 0 | 12 | 0 | 0 | 12 |
 | Curated loops | 0 | 13 | 3 | 0 | 16 |
 | Mobile shells and screens | 4 | 1 | 1 | 0 | 6 |
-| **Total** | 148 | 82 | 63 | 21 | 314 |
+| **Total** | 182 | 52 | 60 | 21 | 315 |
 
 <details><summary>Per-surface status matrix (API families omit the leading slash)</summary>
 
@@ -50,11 +50,8 @@ Found client requests for **128 of 237** cataloged routes and reachable mounts f
 | API route families | Built / Unwired | `api/custom-scripts`, `api/fw-schedules`, `api/orchestrator`, `api/t3`, `v1/adhoc`, `v1/auth`, `v1/backlog`, `v1/coach`, `v1/custom-scripts`, `v1/cutover`, `v1/delegates`, `v1/dispatch`, `v1/feature-requests`, `v1/file-policy`, `v1/harness`, `v1/hook-timers`, `v1/integrations`, `v1/memory-files`, `v1/prs`, `v1/standalone` |
 | API route families | Partially Wired / Drifted | `api/(root)`, `api/auto`, `api/hooks`, `api/prompt`, `api/providers`, `api/rag`, `api/workspace`, `v1/(root)`, `v1/loops`, `v1/providers`, `v1/rag`, `v1/schedules`, `v1/updater`, `v1/workspace`, `v1/worktrees` |
 | API route families | Dead / Legacy | `api/colab`, `api/feature-requests`, `api/file-policy`, `api/loops`, `api/memory-files`, `api/models`, `api/projects`, `api/schedules`, `api/standalone`, `api/threads`, `v1/auto`, `v1/export`, `v1/fleet`, `v1/import`, `v1/prompt`, `v1/regression`, `v1/scripts`, `v1/t3`, `v1/tailscale` |
-| MCP tools | Live & Wired | `device_action`, `device_list`, `device_screenshot`, `orchestrator_capabilities`, `pace_status`, `preview_open`, `preview_screenshot`, `preview_status`, `project_rules`, `rag_search`, `request_secret`, `task_cancel`, `task_list`, `task_status`, `team_gate`, `thread_interrupt`, `thread_list`, `thread_organize`, `thread_read`, `usage_history`, `usage_status` |
-| MCP tools | Built / Unwired | `ci_logs`, `ci_rerun`, `collab_fetch`, `collab_headers`, `collab_post`, `collab_read`, `collab_status`, `delegate_task`, `lesson_get`, `lesson_list`, `lesson_match`, `lesson_propose`, `lesson_search`, `lesson_status`, `lesson_verify`, `mcp_server_update`, `pr_list`, `pr_unwatch`, `pr_watch`, `queue_status`, `roster_status`, `schedule_delete`, `schedule_list`, `worktree_create`, `worktree_list`, `worktree_remove` |
-| MCP tools | Partially Wired / Drifted | `schedule_task`, `thread_launch`, `thread_send` |
-| CLI commands | Live & Wired | `auth`, `diagnostics`, `doctor`, `license`, `pace`, `providers`, `status`, `watch` |
-| CLI commands | Built / Unwired | `compact-output`, `harness`, `update`, `version` |
+| MCP tools | Live & Wired | `ci_logs`, `ci_rerun`, `collab_fetch`, `collab_headers`, `collab_post`, `collab_read`, `collab_status`, `delegate_task`, `device_action`, `device_list`, `device_screenshot`, `lesson_get`, `lesson_list`, `lesson_match`, `lesson_propose`, `lesson_search`, `lesson_status`, `lesson_verify`, `mcp_server_update`, `orchestrator_capabilities`, `pace_status`, `pr_list`, `pr_unwatch`, `pr_watch`, `preview_open`, `preview_screenshot`, `preview_status`, `project_rules`, `queue_status`, `rag_search`, `request_secret`, `roster_status`, `schedule_delete`, `schedule_list`, `schedule_task`, `task_cancel`, `task_list`, `task_status`, `team_gate`, `thread_interrupt`, `thread_launch`, `thread_list`, `thread_organize`, `thread_read`, `thread_send`, `usage_history`, `usage_status`, `worktree_create`, `worktree_list`, `worktree_remove` |
+| CLI commands | Live & Wired | `auth`, `compact-output`, `diagnostics`, `doctor`, `harness`, `hooks`, `license`, `pace`, `providers`, `status`, `update`, `version`, `watch` |
 | Web tabs | Live & Wired | `constellation`, `fleet`, `project` |
 | Web tabs | Partially Wired / Drifted | `chats`, `monitor` |
 | Settings groups | Live & Wired | `App & Connection`, `Auto Mode Policy & Routing Matrix`, `Auto Task Delegation`, `Backgrounds & Local Wallpaper`, `Built-in SVG Avatars (Zero External URLs)`, `Custom Color Pickers`, `Custom Harnesses`, `Default Text-Gen / Local Model`, `Diagnostics & Reset`, `Drawer Swipes`, `Experience Presets`, `FW Review Process`, `File Visibility & Access`, `Font Size`, `Guide & Help`, `Import & Export`, `Interface Style`, `Live Background & Wallpaper`, `Live Subsystem JSON Inspector`, `Main Console`, `Menu Size`, `Model + Effort Routing`, `Orbis Display & Nodes`, `Orbis Ring Order`, `Overview Blocks`, `Phone Settings`, `Polymath Packs`, `Provider & Compute Blocks`, `Quick Jump & Live Commands`, `Reply defaults`, `Reset Layout (Per Page)`, `Saved Themes`, `Subscription Optimization`, `T3 Code`, `Theme Presets`, `Theme studio`, `Universal Providers (+ Add Any Provider)`, `User Cores`, `Vibe a Theme` |
@@ -89,16 +86,6 @@ The [classifier](../tools/feature_reality.py) checks client requests, command an
 | API route families | `v1/updater` | [UpdatesPanel.tsx](../desktop/src/UpdatesPanel.tsx) · Desktop rollback requires a separate command. |
 | API route families | 19 entries | [http.rs](../rust/crates/fw-daemon/src/http.rs) · Compatibility and duplicate paths. Check consumers before retiring aliases. |
 | API route families | `v1/schedules`, `v1/loops` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Distinguish enrollment, recording and actual execution. |
-| MCP tools | `collab_fetch`, `collab_headers`, `collab_post`, `collab_read`, `collab_status`, `roster_status` | [mod.rs](../rust/crates/fw-mcp/src/tools/mod.rs) · Configure a collaboration channel. |
-| MCP tools | 7 entries | [config.rs](../rust/crates/fw-mcp/src/tools/lesson_tools/config.rs) · Check lesson tooling and agent permissions. |
-| MCP tools | `mcp_server_update` | [mod.rs](../rust/crates/fw-mcp/src/tools/mod.rs) · Confirm server management is enabled. |
-| MCP tools | `ci_logs`, `ci_rerun`, `pr_list`, `pr_unwatch`, `pr_watch` | [mod.rs](../rust/crates/fw-mcp/src/tools/mod.rs) · Check PR and CI tool configuration. |
-| MCP tools | `queue_status` | [queue_status.rs](../rust/crates/fw-mcp/src/tools/queue_status.rs) · Configure the queue file. |
-| MCP tools | `delegate_task` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Confirm a delegate runner is configured. |
-| MCP tools | `worktree_create`, `worktree_list`, `worktree_remove` | [worktrees.rs](../rust/crates/fw-daemon/src/worktrees.rs) · Enable worktree management. |
-| MCP tools | `schedule_list`, `schedule_delete` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Enable daemon scheduling. |
-| MCP tools | `thread_launch`, `thread_send`, `schedule_task` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Verify execution with a configured runner after creating records. |
-| CLI commands | `version`, `compact-output`, `update`, `harness` | [lib.rs](../rust/crates/fw-cli/src/lib.rs) · Local utilities and separate release or opt-in harness workflows. |
 | Web tabs | `chats` | [index.html](../web/index.html) · Check the error fallback for delegate polling. |
 | Web tabs | `monitor` | [index.html](../web/index.html) · Check background polling when the Monitor tab is hidden. |
 | Settings groups | `Providers & Models`, `Experience Level` | [index.html](../web/index.html) · Consolidate duplicate controls after checking both entry points. |
@@ -235,7 +222,7 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 | --- | --- | --- |
 | Python | 51 | `tests/test_*.py` |
 | Web & shell scripts | 61 | `tests/**/*.test.*` |
-| Rust integration | 46 | `rust/crates/*/tests/*.rs` |
+| Rust integration | 47 | `rust/crates/*/tests/*.rs` |
 | Desktop | 147 | `desktop/src/**/*.test.*` |
 | Mobile | 1 | `mobile/tests/*.test.*` |
 | Android Java | 7 | `android/*/test/**/*Test.java` |
@@ -319,7 +306,7 @@ Panels are components whose names end in `Panel`. Paths are relative to `desktop
 
 ### `fleet-watch` commands
 
-`version`, `status`, `pace`, `watch`, `providers`, `license`, `update`, `diagnostics`, `auth`, `doctor`, `harness`, `compact-output`
+`version`, `status`, `pace`, `watch`, `providers`, `license`, `update`, `diagnostics`, `auth`, `doctor`, `hooks`, `harness`, `compact-output`
 
 ### `fw-mcp` tools by capability
 

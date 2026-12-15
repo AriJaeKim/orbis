@@ -10,7 +10,7 @@ pub(super) const NAMES: &[&str] = &["schedule_task", "schedule_list", "schedule_
 pub(super) fn tool(name: &str) -> Value {
     match name {
         "schedule_task" => descriptor(name,
-            "Schedule a prompt on a five-field UTC cron expression. Set once to run only at the next occurrence.",
+            "Save a five-field UTC cron schedule. Set once for one occurrence. A record-only daemon records ticks without executing prompts.",
             json!({
                 "name": string(96), "prompt": string(8192), "cron": string(256), "once": boolean(),
                 "target_thread_id": id(), "provider": string(128), "model": string(128),

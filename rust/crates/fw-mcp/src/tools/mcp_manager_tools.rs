@@ -22,8 +22,10 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 /// Whether `mcp_server_update` is explicitly enabled via `mcp_manager.mcp_tool: true` in `config.json`.
 /// Defaults to `false` (opt-in only) so write-capable CLI config mutation is never exposed by default.
 pub fn mcp_tool_enabled(skill_dir: &Path) -> bool {
-    let root = resolve_skill_root(skill_dir);
-    let read = read_json_object(&skill_dir.join(CONFIG_FILE), root.as_deref());
+    let Some(root) = resolve_skill_root(skill_dir) else {
+        return false;
+    };
+    let read = read_json_object(&root.join(CONFIG_FILE), Some(&root));
     let Some(cfg) = read.value.and_then(|v| v.as_object().cloned()) else {
         return false;
     };
