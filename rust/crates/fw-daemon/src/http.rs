@@ -864,7 +864,7 @@ enum Resource<'a> {
     T3Quota,
     IntegrationStatus,
     T3Threads,
-    T3Detail(&'a str),
+    T3Read(crate::t3_chat::Target<'a>),
     T3Send(&'a str),
     ColabPacing,
     ColabStatus,
@@ -1050,11 +1050,15 @@ enum Resource<'a> {
 fn resource(path: &str) -> Option<Resource<'_>> {
     if let Some(rest) = path.strip_prefix("/v1/integrations/t3/threads/") {
         return Some(match rest.strip_suffix("/send") {
-            Some(id) => Resource::T3Send(id),
-            None => Resource::T3Detail(rest),
+            Some(id) if !id.is_empty() && !id.contains('/') => Resource::T3Send(id),
+            _ => Resource::T3Read(crate::t3_chat::Target::Thread(rest)),
         });
     }
+    if let Some(rest) = path.strip_prefix("/api/t3/threads/") {
+        return Some(Resource::T3Read(crate::t3_chat::Target::Thread(rest)));
+    }
     match path {
+        "/api/t3/outputs" | "/v1/integrations/t3/outputs" => Some(Resource::T3Read(crate::t3_chat::Target::Outputs)),
         EXPERIMENTS_PATH => Some(Resource::Experiments(ExperimentRoute::Collection)),
         EXPERIMENTS_SETTINGS_PATH => Some(Resource::Experiments(ExperimentRoute::Settings)),
         p if p.starts_with(EXPERIMENTS_ITEM_PREFIX) => {
@@ -1635,7 +1639,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::MemoryFile(_) => MEMORY_SLOT_ALLOW,
         Resource::WakeStatus => "GET, HEAD",
         Resource::WakePoll | Resource::WakeDelivery => "POST",
-        Resource::T3Detail(_) => ALLOW,
+        Resource::T3Read(_) => ALLOW,
         Resource::T3Send(_) => "POST",
         Resource::T3Threads | Resource::Schedules => "GET, HEAD, POST",
         Resource::Schedule(_) => "GET, HEAD, PATCH, DELETE",
@@ -1817,7 +1821,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::MemoryFile(_) => matches!(method, "GET" | "HEAD" | "PUT"),
         Resource::WakeStatus => matches!(method, "GET" | "HEAD"),
         Resource::WakePoll | Resource::WakeDelivery => method == "POST",
-        Resource::T3Detail(_) => matches!(method, "GET" | "HEAD"),
+        Resource::T3Read(_) => matches!(method, "GET" | "HEAD"),
         Resource::T3Send(_) => method == "POST",
         Resource::T3Threads | Resource::Schedules => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::Schedule(_) => matches!(method, "GET" | "HEAD" | "PATCH" | "DELETE"),
@@ -2439,7 +2443,7 @@ fn representation(
         | Resource::Ready
         | Resource::T3Quota
         | Resource::IntegrationStatus
-        | Resource::T3Threads | Resource::T3Detail(_) | Resource::T3Send(_)
+        | Resource::T3Threads | Resource::T3Read(_) | Resource::T3Send(_)
         | Resource::ColabPacing
         | Resource::RegressionSummary
         | Resource::ColabStatus
@@ -2931,7 +2935,7 @@ fn preflight_head<'a>(
     )
         && (matches!(
             res,
-            Resource::T3Threads | Resource::T3Detail(_) | Resource::T3Send(_) | Resource::IntegrationStatus
+            Resource::T3Threads | Resource::T3Read(_) | Resource::T3Send(_) | Resource::IntegrationStatus
                 | Resource::TokenEconomics
                 | Resource::TelemetryResources
                 | Resource::DelegationBalance
@@ -6035,16 +6039,15 @@ fn respond_preflighted(
     if res == Resource::Ready {
         return ready_response(head.query, snap, now);
     }
-    if matches!(res, Resource::T3Threads | Resource::T3Detail(_) | Resource::T3Send(_)) {
-        let id = match res {
-            Resource::T3Detail(id) | Resource::T3Send(id) => match decode_query_component(id) {
-                Ok(decoded) => Some(decoded),
-                Err(_) => return error(400, "invalid_id"),
-            },
-            _ => None,
+    if matches!(res, Resource::T3Threads | Resource::T3Read(_) | Resource::T3Send(_)) {
+        use crate::t3_chat::Target;
+        let target = match res {
+            Resource::T3Read(target) => target,
+            Resource::T3Send(id) => Target::Thread(id),
+            _ => Target::Threads,
         };
         let uploads = web_host.and_then(|cfg| cfg.uploads_dir.as_deref());
-        return crate::t3_chat::respond(crate::t3_chat::deliver, head, id.as_deref(), live_services, uploads, |source| {
+        return crate::t3_chat::respond(crate::t3_chat::deliver, head, target, live_services, uploads, |source| {
             validate_id(source).map_err(|_| error(400, "invalid_id"))?;
             let svc = sessions.ok_or_else(|| error(503, "sessions_unavailable"))?;
             svc.get_thread(source).and_then(|thread| {
@@ -7703,6 +7706,7 @@ impl Drop for LoopbackServer {
 #[cfg(test)]
 mod tests {
     include!("backlog/http_tests.rs");
+    include!("t3_chat/http_tests.rs");
     use std::net::TcpStream;
     use super::*;
     use super::authority::{is_tailscale_ip_host, is_tailscale_magicdns_host};
