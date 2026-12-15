@@ -21,6 +21,25 @@ fn request() -> Request {
 }
 
 #[test]
+fn tree_search_fills_limit_despite_repeated_headings() {
+    use crate::{rag_sqlite::documents::tree_search, tree_index::MAX_TREE_HITS};
+
+    let fx = AutoFixture::new("doc-tree-dense");
+    let dense = format!("# {TERM}\n").repeat(MAX_TREE_HITS);
+    fs::write(fx.root.join(FILE), dense).unwrap();
+    for name in ["other.md", "third.md", "fourth.md"] {
+        fs::write(fx.root.join(name), format!("# {TERM} additional context\n")).unwrap();
+    }
+    fx.sync().unwrap();
+    let terms = [TERM.to_owned()];
+    let hits = tree_search(&fx.path, TERM, &terms, Some(PROJECT), 3).unwrap();
+    assert_eq!(hits.len(), 3);
+    assert_eq!(hits[0].path, FILE);
+    let paths: std::collections::HashSet<_> = hits.iter().map(|hit| &hit.path).collect();
+    assert_eq!(paths.len(), 3);
+}
+
+#[test]
 fn toc_first_scoped_search_and_byte_exact_section_pages() {
     let fx = AutoFixture::new("doc-toc");
     let text = format!(

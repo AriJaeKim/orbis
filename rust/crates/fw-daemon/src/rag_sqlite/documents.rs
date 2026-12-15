@@ -65,7 +65,10 @@ pub(crate) fn tree_search(
         return Some(Vec::new());
     };
     let headings = format!("breadcrumb : ({fts})");
-    let candidates = search(&tx, &headings, project, MAX_TREE_HITS, false).ok()?;
+    // FTS ranks chunks, so repeated headings can fill a page before file deduplication.
+    const MAX_TREE_CANDIDATE_HITS: usize = 32;
+    let limit = limit.min(MAX_TREE_HITS);
+    let candidates = search(&tx, &headings, project, MAX_TREE_CANDIDATE_HITS, false).ok()?;
     let mut body = tx
         .prepare(
             "SELECT CAST(body AS TEXT) FROM fw_doc_files
