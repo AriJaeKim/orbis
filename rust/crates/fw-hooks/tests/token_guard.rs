@@ -24,12 +24,16 @@ impl Session {
         Self(path)
     }
 
-    fn invoke(&self, rows: &[Value], mut event: Value) -> Value {
-        let transcript = self.0.join("session.jsonl");
+    fn invoke(&self, rows: &[Value], event: Value) -> Value {
         let body = rows
             .iter()
             .map(|row| format!("{row}\n"))
             .collect::<String>();
+        self.invoke_jsonl(&body, event)
+    }
+
+    fn invoke_jsonl(&self, body: &str, mut event: Value) -> Value {
+        let transcript = self.0.join("session.jsonl");
         fs::write(&transcript, body).unwrap();
         event["transcript_path"] = json!(transcript);
         event["session_id"] = json!("current");
@@ -98,6 +102,47 @@ fn measured_misses_and_possible_invalidation_are_advisory_even_when_strict() {
 }
 
 #[test]
+fn repeated_misses_and_idle_compaction_are_both_reported() {
+    let session = Session::new("idle-misses");
+    let output = session.invoke(
+        &[reply("first", 0), reply("last", 0)],
+        json!({"hook_event_name":"UserPromptSubmit","active_context_tokens":100_001,"idle_secs":301}),
+    );
+    let hint = output["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(hint.contains("consecutive") && hint.contains("Compact"));
+}
+
+#[test]
+fn unrelated_compactions_and_a_partial_tail_preserve_session_evidence() {
+    let session = Session::new("partial");
+    let event = json!({"hook_event_name":"UserPromptSubmit"});
+    let first = reply("first", 0);
+    let last = reply("last", 0);
+    let rows = format!("{first}\n{last}\n");
+    let expected = session.invoke_jsonl(&rows, event.clone());
+    assert_ne!(expected, json!({}));
+    for boundary in [
+        json!({"type":"system","subtype":"compact_boundary","sessionId":"other"}),
+        json!({"type":"system","subtype":"compact_boundary","sessionId":"current","isSidechain":true}),
+    ] {
+        assert_eq!(
+            session.invoke(&[first.clone(), boundary, last.clone()], event.clone()),
+            expected
+        );
+    }
+    assert_eq!(
+        session.invoke_jsonl(&format!("{rows}{{\"type\":"), event.clone()),
+        expected
+    );
+    assert_eq!(
+        session.invoke_jsonl(&format!("{rows}{{\"type\":\n"), event),
+        json!({})
+    );
+}
+
+#[test]
 fn evidence_does_not_cross_models_sessions_compaction_missing_counts_or_the_tail_budget() {
     let session = Session::new("boundaries");
     let check =
@@ -137,7 +182,7 @@ fn evidence_does_not_cross_models_sessions_compaction_missing_counts_or_the_tail
 }
 
 #[test]
-fn redundant_reads_require_a_successful_whole_read_of_this_file_without_a_later_edit() {
+fn redundant_reads_require_a_successful_unbounded_read_without_a_later_edit() {
     let session = Session::new("reread");
     let path = session.0.join("large.rs");
     fs::write(&path, vec![b'x'; SURGICAL_READ_BYTE_THRESHOLD + 1]).unwrap();
@@ -156,10 +201,16 @@ fn redundant_reads_require_a_successful_whole_read_of_this_file_without_a_later_
         .contains("outline"));
     assert_eq!(check(std::slice::from_ref(&prior)), first);
     let rows = [prior.clone(), result.clone()];
-    assert!(check(&rows)["hookSpecificOutput"]["additionalContext"]
+    let repeated = check(&rows);
+    let hint = repeated["hookSpecificOutput"]["additionalContext"]
         .as_str()
-        .unwrap()
-        .contains("already read"));
+        .unwrap();
+    assert!(hint.contains("already read") && !hint.contains("in full"));
+    for field in ["name", "id"] {
+        let mut malformed = prior.clone();
+        malformed["message"]["content"][0][field] = Value::Null;
+        assert_eq!(check(&[prior.clone(), result.clone(), malformed]), repeated);
+    }
     let mut range = event.clone();
     range["tool_input"]["limit"] = json!(10);
     assert_eq!(session.invoke(&rows, range), json!({}));

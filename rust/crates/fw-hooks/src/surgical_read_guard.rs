@@ -11,7 +11,7 @@ pub const MODULE_NAME: &str = "surgical_read_guard";
 pub const SURGICAL_READ_LINE_THRESHOLD: usize = 400;
 pub const SURGICAL_READ_BYTE_THRESHOLD: usize = 24_576;
 const READ_HINT: &str = "Large full-file read. Inspect the outline or search for a symbol first, then read a range with StartLine/EndLine or offset/limit.";
-const REPEAT_HINT: &str = "This large file was already read in full. Reuse that result or request only the needed range with StartLine/EndLine or offset/limit.";
+const REPEAT_HINT: &str = "This large file was already read, but the result may be truncated. Reuse what you have or request the missing range with StartLine/EndLine or offset/limit.";
 
 fn bounded(input: &Value) -> bool {
     [
@@ -66,7 +66,9 @@ fn already_read(event: &Value, path: &Path) -> Option<bool> {
             if row["type"] != "assistant" || block["type"] != "tool_use" {
                 continue;
             }
-            let tool = block["name"].as_str()?;
+            let (Some(tool), Some(id)) = (block["name"].as_str(), block["id"].as_str()) else {
+                continue;
+            };
             let input = &block["input"];
             let Ok(raw) = tool_path(tool, input) else {
                 continue;
@@ -80,7 +82,7 @@ fn already_read(event: &Value, path: &Path) -> Option<bool> {
             if !is_read(tool) {
                 return Some(false);
             }
-            if !bounded(input) && completed.contains(block["id"].as_str()?) {
+            if !bounded(input) && completed.contains(id) {
                 return Some(true);
             }
         }

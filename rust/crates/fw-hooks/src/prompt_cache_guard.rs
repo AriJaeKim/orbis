@@ -17,13 +17,11 @@ const PREFIX_FILES: &[&str] = &[
     "AGENTS.md",
     ".cursorrules",
     "user_global",
-    "SKILL.md",
-    "hooks.json",
-    "mcp_config.json",
     ".mcp.json",
     "copilot-instructions.md",
 ];
-const RULE_DIRS: &[&str] = &[".agents", ".gemini", ".claude", ".cursor"];
+const AGENT_DIRS: &[&str] = &[".agents", ".gemini", ".claude", ".cursor"];
+const SCOPED_FILES: &[&str] = &["SKILL.md", "hooks.json", "mcp_config.json"];
 const DRIVE_PREFIX_BYTES: usize = "C:".len();
 const EDIT_HINT: &str = "Editing prompt rules mid-session can invalidate the cached prefix. Defer the edit until a session boundary if possible.";
 const IDLE_HINT: &str = "Prompt cache may be cold after this idle gap. Compact the large context before continuing and keep the prompt prefix stable.";
@@ -63,12 +61,21 @@ fn observed_issue(event: &Value) -> Option<CacheIssue> {
     None
 }
 
-fn in_rules_dir(path: &str, cwd: Option<&str>) -> bool {
+fn strip_drive_prefix(path: &str) -> &str {
+    match path.as_bytes() {
+        [drive, b':', ..] if drive.is_ascii_alphabetic() => &path[DRIVE_PREFIX_BYTES..],
+        _ => path,
+    }
+}
+
+fn in_prefix_dir(path: &str, cwd: Option<&str>, leaf: &str) -> bool {
     let windows = cwd.is_none_or(windows_prefix);
+    // Classify ambiguous paths lexically. The workspace check still receives
+    // the original path so a drive-relative edit requires confirmation.
     let resolved = crate::guards::candidate(path, cwd, windows).ok().flatten();
     let path = resolved.unwrap_or_else(|| {
         if windows {
-            normalized_tail(&path.replace('\\', "/"), true)
+            normalized_tail(&strip_drive_prefix(path).replace('\\', "/"), true)
         } else {
             normalized_tail(path, false)
         }
@@ -76,13 +83,26 @@ fn in_rules_dir(path: &str, cwd: Option<&str>) -> bool {
     let Some((parent, _)) = path.rsplit_once('/') else {
         return false;
     };
-    let parts: Vec<_> = parent.split('/').collect();
-    parts.windows(2).any(|pair| {
-        pair[1].eq_ignore_ascii_case("rules")
-            && RULE_DIRS
-                .iter()
-                .any(|dir| pair[0].eq_ignore_ascii_case(dir))
-    })
+    let scoped = SCOPED_FILES
+        .iter()
+        .any(|file| leaf.eq_ignore_ascii_case(file));
+    let mut parts = parent.split('/').peekable();
+    while let Some(part) = parts.next() {
+        let agent = AGENT_DIRS.iter().any(|dir| part.eq_ignore_ascii_case(dir));
+        if agent
+            && parts
+                .peek()
+                .is_some_and(|next| next.eq_ignore_ascii_case("rules"))
+        {
+            return true;
+        }
+        if scoped
+            && (agent || part.eq_ignore_ascii_case("skills") || part.eq_ignore_ascii_case("hooks"))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn prefix_edit(event: &Value) -> Checked<bool> {
@@ -104,11 +124,8 @@ fn prefix_edit(event: &Value) -> Checked<bool> {
     let raw_path = tool_path(tool, &event["tool_input"])?;
     let cwd = event["cwd"].as_str().filter(|cwd| !cwd.is_empty());
     let leaf = if cwd.is_none_or(windows_prefix) {
-        let path = match raw_path.as_bytes() {
-            [drive, b':', ..] if drive.is_ascii_alphabetic() => &raw_path[DRIVE_PREFIX_BYTES..],
-            _ => raw_path,
-        };
-        path.rsplit(['/', '\\'])
+        strip_drive_prefix(raw_path)
+            .rsplit(['/', '\\'])
             .next()
             .unwrap_or_default()
             .trim_end_matches([' ', '.'])
@@ -118,7 +135,7 @@ fn prefix_edit(event: &Value) -> Checked<bool> {
     if !PREFIX_FILES
         .iter()
         .any(|file| leaf.eq_ignore_ascii_case(file))
-        && !in_rules_dir(raw_path, cwd)
+        && !in_prefix_dir(raw_path, cwd, leaf)
     {
         return Ok(false);
     }
@@ -178,24 +195,23 @@ pub(crate) fn evaluate(event: &Value, strict: bool) -> Checked<String> {
     if edit && strict {
         return Ok(envelope(MODULE_NAME, "deny", "prefix_edit", EDIT_HINT));
     }
-    if name == "UserPromptSubmit" {
-        if let Some(issue) = observed_issue(event) {
-            let hint = match issue {
-                CacheIssue::RepeatedMiss => MISSES_HINT,
-                CacheIssue::PossibleInvalidation => INVALIDATION_HINT,
-            };
-            return Ok(advisory(name, hint));
-        }
-    }
+    let hint = if name == "UserPromptSubmit" {
+        observed_issue(event).map(|issue| match issue {
+            CacheIssue::RepeatedMiss => MISSES_HINT,
+            CacheIssue::PossibleInvalidation => INVALIDATION_HINT,
+        })
+    } else {
+        edit.then_some(EDIT_HINT)
+    };
     let cold = tokens.is_some_and(|n| n > PROMPT_CACHE_WARM_CTX_TOKENS)
         && event["idle_secs"]
             .as_u64()
             .is_some_and(|s| s > PROMPT_CACHE_TTL_SECS);
-    Ok(match (edit, cold) {
-        (true, true) => advisory(name, &format!("{EDIT_HINT} {IDLE_HINT}")),
-        (true, false) => advisory(name, EDIT_HINT),
-        (false, true) => advisory(name, IDLE_HINT),
-        (false, false) => ALLOW.to_owned(),
+    Ok(match (hint, cold) {
+        (Some(hint), true) => advisory(name, &format!("{hint} {IDLE_HINT}")),
+        (Some(hint), false) => advisory(name, hint),
+        (None, true) => advisory(name, IDLE_HINT),
+        (None, false) => ALLOW.to_owned(),
     })
 }
 
@@ -306,6 +322,16 @@ mod tests {
     fn strict_checks_are_scoped_to_the_event_workspace() {
         let strict = json!({"enabled":true,"strict":true});
         for (cwd, path, denied) in [
+            ("/repo", "fixtures/hooks.json", false),
+            ("/repo", "fixtures/mcp_config.json", false),
+            ("/repo", "fixtures/SKILL.md", false),
+            ("/repo", "myskills/foo/SKILL.md", false),
+            ("/repo", ".claude/../fixtures/hooks.json", false),
+            ("/repo", ".claude/hooks.json", true),
+            ("/repo", ".agents/skills/foo/SKILL.md", true),
+            ("/repo", "skills/foo/SKILL.md", true),
+            ("/repo/.gemini", "mcp_config.json", true),
+            (r"C:\repo", r"Hooks\hooks.json", true),
             ("/work/app", "/work/app/sub/AGENTS.md", true),
             ("/work/other", "/work/app/sub/AGENTS.md", false),
             ("/work/app", "/work/app2/AGENTS.md", false),
@@ -338,6 +364,9 @@ mod tests {
     fn ambiguous_windows_prefix_edits_require_confirmation() {
         for path in [
             r"C:GEMINI.md",
+            r"C:.claude\rules\style.md",
+            r"C:.agents\rules\setup.md",
+            r"C:.claude\hooks.json",
             r"\\.\GEMINI.md",
             "//./GEMINI.md",
             "//?/GEMINI.md",

@@ -45,14 +45,13 @@ impl<'a> History<'a> {
     pub(crate) fn rows(&self) -> impl Iterator<Item = Value> + '_ {
         self.bytes[self.start..]
             .rsplit(|b| *b == b'\n')
+            // The last segment is empty or a row still being flushed.
+            .skip(1)
             .filter(|line| !line.is_empty())
             .take(MAX_HISTORY_ROWS)
             .map_while(|line| parse(line).ok())
+            .filter(|row| row["sessionId"] == self.session && row["isSidechain"] != true)
             .take_while(|row| row["subtype"] != "compact_boundary")
-            .filter(|row| {
-                row["sessionId"] == self.session
-                    && row["isSidechain"] != true
-                    && row["message"]["model"] != SYNTHETIC_MODEL
-            })
+            .filter(|row| row["message"]["model"] != SYNTHETIC_MODEL)
     }
 }
