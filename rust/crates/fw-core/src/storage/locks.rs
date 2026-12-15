@@ -474,7 +474,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir = TempDirGuard(std::env::temp_dir().join(format!(
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let dir = TempDirGuard(base.join(format!(
             "fw-sidecar-unlock-{}-{nanos}",
             std::process::id(),
         )));
