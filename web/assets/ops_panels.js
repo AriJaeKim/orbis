@@ -22,7 +22,7 @@
     pr_watch_unavailable: ["DISABLED", "PR watching is off. Set \"pr_watch\": {\"enabled\": true} in the fw-daemon config and restart it."],
     sessions_unavailable: ["UNCONFIGURED", "Delegates need the fw-daemon session service, which is not attached. Restart fw-daemon with sessions enabled."],
     runner_unconfigured: ["UNCONFIGURED", "No delegate runner is configured. Install and sign in to a provider CLI under Settings \u2192 Providers."],
-    harness_store_unavailable: ["UNCONFIGURED", "The custom harness registry is unavailable. Check that the fw-daemon state directory exists and is writable."]
+    harness_store_unavailable: ["UNAVAILABLE", "The custom harness registry is unavailable. Check that the fw-daemon state directory exists and is writable."]
   });
 
   function el(tag, props, children) {
@@ -32,10 +32,7 @@
     return node;
   }
   const note = text => el("div", { className: "live-empty-note", textContent: text });
-  const kv = (k, v) => el("div", { className: "list-row" }, [
-    el("span", { className: "mono", textContent: k }),
-    el("span", { className: "mono", textContent: v })
-  ]);
+  const kv = (k, v) => el("div", { className: "list-row" }, [el("span", { className: "mono", textContent: k }), el("span", { className: "mono", textContent: v })]);
   function btn(text, onClick, extra) {
     const node = el("button", Object.assign({ type: "button", className: "mini-btn", textContent: text }, extra));
     node.addEventListener("click", onClick);
@@ -61,9 +58,7 @@
       headers["Content-Type"] = "application/json";
       body = JSON.stringify(opts.body);
     }
-    const res = await fetch(url, {
-      method, credentials: "same-origin", redirect: "error", cache: "no-store", headers, body
-    });
+    const res = await fetch(url, { method, credentials: "same-origin", redirect: "error", cache: "no-store", headers, body });
     let data = null;
     try { data = await res.json(); } catch (_) { data = null; }
     if (!res.ok) {
@@ -97,17 +92,19 @@
     card.list = el("div", { id: card.id + "List" });
     card.body.replaceChildren(...before, card.status, card.list, ...(after ? [after] : []));
   }
-  function renderList(card, tagText, nodes, amber) {
+  function renderList(card, tagText, nodes, amber, gen) {
+    if (gen !== undefined && gen !== card.gen) return;
     card.loaded = true;
     card.tag.className = amber ? "tag amber mono" : "tag ok mono";
     card.tag.textContent = tagText;
     card.status.replaceChildren();
     card.list.replaceChildren(...nodes);
   }
-  function showFetchError(card, err, retry) {
+  function showFetchError(card, err, retry, gen) {
+    if (gen !== undefined && gen !== card.gen) return;
     const known = err && Object.prototype.hasOwnProperty.call(AVAILABILITY, err.code) ? AVAILABILITY[err.code] : null;
     card.tag.className = "tag amber mono";
-    card.tag.textContent = known ? known[0] : card.loaded ? "STALE" : "UNAVAILABLE";
+    card.tag.textContent = (known && known[0] !== "UNAVAILABLE") ? known[0] : (card.loaded ? "STALE" : "UNAVAILABLE");
     card.status.replaceChildren(el("div", { className: "list-row" }, [
       el("span", { className: "mono", textContent: formatErr(err) + (card.loaded ? " \u00b7 showing last-known data" : "") }),
       btn("Retry", () => retry(), { id: card.id + "Retry" })
@@ -220,9 +217,7 @@
     // 3. Watched PRs & CI (/v1/prs, /v1/prs/watch, /v1/prs/watch/{id}, /v1/prs/{id}/ci-logs, /v1/prs/{id}/ci-rerun)
     const prsCard = makeCard("fwOpsPrs", "Watched PRs & CI", () => loadPrs());
     const prDetail = el("pre", { className: "mono", id: "fwOpsPrDetail", hidden: true });
-    const urlInput = el("input", {
-      type: "url", placeholder: "https://github.com/owner/repo/pull/123", ariaLabel: "PR URL to watch"
-    });
+    const urlInput = el("input", { type: "url", placeholder: "https://github.com/owner/repo/pull/123", ariaLabel: "PR URL to watch" });
     listSlots(prsCard, [el("div", { className: "list-row" }, [
       urlInput,
       btn("Watch PR", () => {
@@ -236,6 +231,7 @@
       })
     ])], prDetail);
     async function loadPrs() {
+      const gen = (prsCard.gen = (prsCard.gen || 0) + 1);
       try {
         const data = await request("/v1/prs");
         const watches = Array.isArray(data && data.watches) ? data.watches : null;
@@ -253,8 +249,8 @@
               }))
             ])
           ]);
-        }) : [note(HINT_NO_PRS)]);
-      } catch (err) { showFetchError(prsCard, err, loadPrs); }
+        }) : [note(HINT_NO_PRS)], false, gen);
+      } catch (err) { showFetchError(prsCard, err, loadPrs, gen); }
     }
 
     // 4. Delegates (/v1/delegates, /v1/delegates/{id}, /v1/delegates/{id}/cancel)
@@ -262,6 +258,7 @@
     const delegateDetail = el("pre", { className: "mono", id: "fwOpsDelegateDetail", hidden: true });
     listSlots(delegatesCard, [], delegateDetail);
     async function loadDelegates() {
+      const gen = (delegatesCard.gen = (delegatesCard.gen || 0) + 1);
       try {
         const data = await request("/v1/delegates");
         const list = Array.isArray(data && data.delegates) ? data.delegates : null;
@@ -286,14 +283,15 @@
             el("span", {}, actions)
           ]));
         }
-        renderList(delegatesCard, active + " active / " + list.length, nodes, unknown);
-      } catch (err) { showFetchError(delegatesCard, err, loadDelegates); }
+        renderList(delegatesCard, active + " active / " + list.length, nodes, unknown, gen);
+      } catch (err) { showFetchError(delegatesCard, err, loadDelegates, gen); }
     }
 
     // 5. Custom harness registry (HARNESSES_PATH): enabled + installed means ready to run.
     const harnessCard = makeCard("fwOpsHarnesses", "Harnesses", () => loadHarnesses());
     listSlots(harnessCard, []);
     async function loadHarnesses() {
+      const gen = (harnessCard.gen = (harnessCard.gen || 0) + 1);
       try {
         const data = await request(HARNESSES_PATH);
         const rows = Array.isArray(data && data.harnesses) ? data.harnesses : null;
@@ -302,8 +300,8 @@
         const ready = known ? rows.filter(r => r.installed && r.harness.enabled).length : "?";
         const row = r => kv(fmtText(r?.harness?.id) + " · " + fmtText(r?.harness?.name),
           flag(r?.harness?.enabled, "enabled", "disabled") + " · " + flag(r?.installed, "installed", "not found"));
-        renderList(harnessCard, ready + " ready / " + rows.length, rows.length ? rows.map(row) : [note(HINT_NO_HARNESSES)], !known);
-      } catch (err) { showFetchError(harnessCard, err, loadHarnesses); }
+        renderList(harnessCard, ready + " ready / " + rows.length, rows.length ? rows.map(row) : [note(HINT_NO_HARNESSES)], !known, gen);
+      } catch (err) { showFetchError(harnessCard, err, loadHarnesses, gen); }
     }
 
     // 6. Experiments (/v1/experiments, /v1/experiments/settings, /v1/experiments/{id})

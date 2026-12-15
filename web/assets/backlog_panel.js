@@ -96,15 +96,19 @@
       + (degraded ? " · Degraded: " + degraded : "");
   }
 
+  let summaryGen = 0;
   async function loadSummary() {
+    const gen = ++summaryGen;
     summary.textContent = "Loading status summary…";
     try {
       const response = await fetch(await summaryRoute, READ_OPTIONS);
       if (!response.ok) throw new Error(failure(response));
       const parsed = parseSummary(await response.text());
+      if (gen !== summaryGen) return;
       summary.textContent = describe(parsed);
       summary.className = parsed.degraded ? "backlog-summary is-degraded" : "backlog-summary";
     } catch (error) {
+      if (gen !== summaryGen) return;
       summary.textContent = "Status summary unavailable. " + error.message;
       summary.className = "backlog-summary is-degraded";
     }

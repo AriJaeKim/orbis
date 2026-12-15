@@ -362,7 +362,7 @@ test("availability: setup hints for off/unconfigured services, retry, and last-k
   await api.refreshAll();
   assert.equal(tag("fwOpsPrs"), "DISABLED");
   assert.equal(tag("fwOpsDelegates"), "UNCONFIGURED");
-  assert.equal(tag("fwOpsHarnesses"), "UNCONFIGURED");
+  assert.equal(tag("fwOpsHarnesses"), "STALE");
   assert.match(text("fwOpsDelegates"), /503: sessions_unavailable.*Retry.*session service/);
   assert.match(text("fwOpsHarnesses"), /harness_store_unavailable.*state directory/);
 
