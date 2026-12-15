@@ -22,12 +22,28 @@ STORES = {
 }
 
 
+ROOT_FILES = {"config.json", "daemon.log"} | {f"state/{name}" for name in STORES}
+# External CLI binaries probed by the daemon (gh, agy, claude, codex) may initialize
+# their own caches under the isolated HOME; any Orbis/FW file outside state/ still fails.
+EXTERNAL_PROBE_PREFIXES = (
+    "home/.gemini/",
+    "home/GitHub CLI/",
+    "home/.config/gh/",
+    "home/.claude/",
+    "home/.codex/",
+)
+
+
 class DaemonSeams(LiveDaemonCase):
     def tearDown(self):
         self.stop()
-        files = {p.relative_to(self.state).as_posix() for p in self.state.rglob("*")
-                 if p.is_file() or p.is_symlink()}
-        self.assertFalse(files - STORES, f"Unregistered daemon files: {sorted(files - STORES)}")
+        files = {
+            p.relative_to(self.root).as_posix()
+            for p in self.root.rglob("*")
+            if (p.is_file() or p.is_symlink())
+            and not p.relative_to(self.root).as_posix().startswith(EXTERNAL_PROBE_PREFIXES)
+        }
+        self.assertFalse(files - ROOT_FILES, f"Unregistered daemon files: {sorted(files - ROOT_FILES)}")
 
     def test_canonical_routes(self):
         schemas = {

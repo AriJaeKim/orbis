@@ -3,6 +3,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -71,12 +72,21 @@ class LiveDaemonCase(unittest.TestCase):
         env = child_env(str(self.home))
         env.update(TEMP=str(self.root), TMP=str(self.root), TMPDIR=str(self.root))
         with self.log.open("ab") as log:
+            kwargs = {
+                "cwd": self.home,
+                "env": env,
+                "stdin": subprocess.DEVNULL,
+                "stdout": log,
+                "stderr": subprocess.STDOUT,
+            }
+            if os.name == "nt":
+                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            else:
+                kwargs["start_new_session"] = True
             self.process = subprocess.Popen(
                 [str(self.binary), "--run", "--staging", "--state-dir", str(self.state),
                  "--config", str(self.config), "--port", "0"],
-                cwd=self.home, env=env, stdin=subprocess.DEVNULL,
-                stdout=log, stderr=subprocess.STDOUT,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                **kwargs,
             )
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline and self.process.poll() is None:
@@ -96,10 +106,28 @@ class LiveDaemonCase(unittest.TestCase):
 
     def stop(self):
         if self.process and self.process.poll() is None:
-            self.process.terminate()
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/PID", str(self.process.pid), "/T", "/F"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    check=False,
+                )
+            else:
+                try:
+                    os.killpg(self.process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
             try:
                 self.process.wait(timeout=15)
             except subprocess.TimeoutExpired:
+                if os.name != "nt":
+                    try:
+                        os.killpg(self.process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
                 self.process.kill()
                 self.process.wait(timeout=15)
 
