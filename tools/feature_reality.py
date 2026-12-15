@@ -7,6 +7,13 @@ import re
 from tools import generate_architecture_map as atlas
 from tools.tauri_calls import invocations
 from tools.settings_bindings import has_binding, script_controls
+from tools.wiring_ratchet import (
+    DEBT_BASELINE,
+    check_base_debt,
+    check_shrink_only,
+    check_wiring,
+    wiring_debt,
+)
 
 ROOT, CRATES = atlas.ROOT, atlas.CRATES
 DAEMON = CRATES / "fw-daemon/src"

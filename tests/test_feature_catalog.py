@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CATALOG = ROOT / "docs/FEATURE_CATALOG.md"
 sys.path.insert(0, str(ROOT))
 try:
-    from tools import feature_reality as reality
+    from tools import feature_reality as reality, generate_feature_catalog as catalog
 finally:
     sys.path.pop(0)
 
@@ -53,6 +53,68 @@ class FeatureCatalogTests(unittest.TestCase):
                 "unregistered": reality.BUILT, "unused": reality.BUILT,
                 "missing_cmd": reality.PARTIAL, "ready": reality.LIVE,
             })
+
+    def test_wiring_ratchet(self):
+        atlas = catalog.atlas
+        tabs, settings, _, _ = atlas.web_inventory()
+        views, components = catalog.desktop()
+        panels = [n for group in components.values() for n in group if n.endswith("Panel")]
+        matrix, _, _ = reality.classify(atlas.route_groups(), atlas.tool_groups(),
+                                        atlas.cli_commands(), tabs, settings, views, panels)
+        baseline = json.loads(reality.DEBT_BASELINE.read_text(encoding="utf-8"))
+        reality.check_wiring(matrix, baseline)
+        reality.check_base_debt(baseline)
+
+    def test_cannot_self_grant_wiring_debt(self):
+        previous = reality.wiring_debt({"CLI commands": {}})
+        matrix = {"CLI commands": {"sync": reality.BUILT}}
+        candidate = reality.wiring_debt(matrix)
+        reality.check_wiring(matrix, candidate)
+        with self.assertRaisesRegex(ValueError, "Remove additions.*sync"):
+            reality.check_shrink_only(candidate, previous)
+        reality.check_shrink_only(previous, candidate)
+
+    def test_new_wiring_debt_fails_even_at_equal_counts(self):
+        for status in (reality.BUILT, reality.PARTIAL, reality.DEAD):
+            with self.subTest(status=status):
+                baseline = reality.wiring_debt({"API route families": {"old": status}})
+                matrix = {"API route families": {"old": reality.LIVE, "new": status}}
+                with self.assertRaisesRegex(ValueError, "API route families / new") as error:
+                    reality.check_wiring(matrix, baseline)
+                self.assertIn(status, str(error.exception))
+
+    def test_wiring_allowance_is_specific_to_surface_and_status(self):
+        baseline = reality.wiring_debt({"CLI commands": {"sync": reality.BUILT}})
+        for surface, status in (("MCP tools", reality.BUILT), ("CLI commands", reality.DEAD)):
+            with self.assertRaisesRegex(ValueError, f"{surface} / sync"):
+                reality.check_wiring({surface: {"sync": status}}, baseline)
+
+    def test_cleared_debt_requires_baseline_removal(self):
+        baseline = reality.wiring_debt({"CLI commands": {"sync": reality.BUILT}})
+        matrix = {"CLI commands": {"sync": reality.LIVE}}
+        with self.assertRaisesRegex(ValueError, "Remove cleared entries.*feature_wiring_debt"):
+            reality.check_wiring(matrix, baseline)
+        reality.check_wiring(matrix, reality.wiring_debt(matrix))
+
+    def test_unsorted_or_duplicate_baseline_rejected(self):
+        matrix = {"CLI commands": {"a": reality.BUILT, "b": reality.BUILT}}
+        for bad in (["b", "a"], ["a", "a", "b"]):
+            baseline = {"CLI commands": {reality.BUILT: bad, reality.PARTIAL: [], reality.DEAD: []}}
+            with self.assertRaisesRegex(ValueError, "sorted and unique"):
+                reality.check_wiring(matrix, baseline)
+
+    def test_check_base_debt_shallow_and_initial_sha_guard(self):
+        from unittest import mock
+        baseline = json.loads(reality.DEBT_BASELINE.read_text(encoding="utf-8"))
+        tampered = {**baseline, "CLI commands": {**baseline["CLI commands"], reality.BUILT: ["fake"]}}
+        env = {"GITHUB_BASE_REF": "nonexistent-branch-for-test", "WIRING_BASE_SHA": ""}
+        with mock.patch.dict("os.environ", env, clear=False):
+            reality.check_base_debt(baseline)
+            with self.assertRaisesRegex(ValueError, "unexpected wiring debt baseline"):
+                reality.check_base_debt(tampered)
+        with mock.patch.dict("os.environ", {"WIRING_BASE_SHA": "HEAD"}, clear=False):
+            with self.assertRaisesRegex(ValueError, "Remove additions.*fake"):
+                reality.check_base_debt(tampered)
 
     def test_checked_in(self):
         result = generate("--check")
