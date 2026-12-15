@@ -8,7 +8,12 @@ const fs = require("node:fs");
 
 const html = fs.readFileSync("web/index.html", "utf8").replace(/\r\n/g, "\n");
 const rust = (f) => fs.readFileSync("rust/crates/fw-daemon/src/" + f, "utf8");
-const httpRs = rust("http.rs");
+const httpRs = [
+  rust("http.rs"),
+  rust("http/resource_lookup.rs"),
+  rust("http/method_policy.rs"),
+  rust("http/route_pipeline.rs"),
+].join("\n");
 // modular_choices.rs re-exports its submodules; the RAG enum and API body live in modular_choices/.
 const ragRs = rust("modular_choices/rag.rs");
 const modular = [rust("modular_choices.rs"), ragRs, rust("modular_choices/api.rs")].join("\n");
