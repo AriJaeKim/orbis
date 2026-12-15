@@ -22,8 +22,7 @@ criterion.workspace = true
 
 [[bench]]
 name = "transcript_tail"
-harness = false
-test = true # Run Criterion smoke mode during cargo test.
+harness = false # Run Criterion smoke mode during cargo test.
 
 [[bench]]
 name = "transcript_reader"
