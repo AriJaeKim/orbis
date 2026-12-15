@@ -134,7 +134,9 @@ fn gain(grade: u32, rank: usize) -> f64 {
 }
 
 /// (Recall@k, reciprocal rank, NDCG@k) for one ranked list.
-fn metrics(q: &Query, ranked: &[String]) -> (f64, f64, f64) {
+type Scores = (f64, f64, f64);
+
+fn metrics(q: &Query, ranked: &[String]) -> Scores {
     let found = q
         .relevant
         .iter()
@@ -176,7 +178,7 @@ fn median_latency(fx: &Fixture, mode: Mode, text: &str) -> Duration {
 fn hybrid_ab_rrf_matches_or_beats_each_single_mode_on_three_queries() {
     let fx = eval_fixture();
     let qs = queries();
-    let mut table: Vec<(Mode, [(f64, f64, f64); 3], Duration)> = Vec::new();
+    let mut table: Vec<(Mode, [Scores; 3], Duration)> = Vec::new();
     for mode in [Mode::Lexical, Mode::Vector, Mode::Hybrid] {
         let mut per_query = [(0.0, 0.0, 0.0); 3];
         let mut latency = Duration::ZERO;
@@ -191,9 +193,8 @@ fn hybrid_ab_rrf_matches_or_beats_each_single_mode_on_three_queries() {
         }
         table.push((mode, per_query, latency / qs.len() as u32));
     }
-    let mean = |m: &[(f64, f64, f64); 3], f: fn(&(f64, f64, f64)) -> f64| {
-        m.iter().map(f).sum::<f64>() / m.len() as f64
-    };
+    let mean =
+        |m: &[Scores; 3], f: fn(&Scores) -> f64| m.iter().map(f).sum::<f64>() / m.len() as f64;
     for (mode, m, latency) in &table {
         println!(
             "hybrid-ab {mode:?}: recall@{RECALL_K}={:.3} mrr={:.3} ndcg@{RECALL_K}={:.3} \
@@ -225,7 +226,7 @@ fn hybrid_ab_rrf_matches_or_beats_each_single_mode_on_three_queries() {
     for i in 0..qs.len() {
         assert!(hyb[i].1 > 0.0, "{}: hybrid missed the answer", qs[i].label);
     }
-    let fields: [fn(&(f64, f64, f64)) -> f64; 3] = [|x| x.0, |x| x.1, |x| x.2];
+    let fields: [fn(&Scores) -> f64; 3] = [|x| x.0, |x| x.1, |x| x.2];
     for f in fields {
         assert!(mean(hyb, f) >= mean(lex, f).max(mean(vec, f)));
     }
