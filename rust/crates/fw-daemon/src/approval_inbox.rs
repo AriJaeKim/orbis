@@ -366,7 +366,9 @@ impl ApprovalInboxStore {
         if let Some(done) = &record.decided {
             let replay = done.attempt_id == input.attempt_id
                 && done.decision == input.decision
-                && record.revision == input.revision;
+                && record.revision == input.revision
+                && done.actor == input.actor
+                && done.note == input.note;
             return replay
                 .then(|| record.clone())
                 .ok_or(ApprovalError::AlreadyDecided);

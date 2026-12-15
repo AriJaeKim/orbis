@@ -82,6 +82,9 @@ pub fn respond_approval_decide(
     let Ok(value) = parse_strict(body, limits(MAX_APPROVAL_DECIDE_BODY_BYTES)) else {
         return error(HTTP_BAD_REQUEST, "invalid_json");
     };
+    if !value.is_object() {
+        return error(HTTP_BAD_REQUEST, "invalid_payload");
+    }
     let Ok(input) = serde_json::from_value::<DecisionInput>(value) else {
         return error(HTTP_BAD_REQUEST, "invalid_payload");
     };
