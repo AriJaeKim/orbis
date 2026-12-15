@@ -42,11 +42,7 @@ class FeatureCatalogTests(unittest.TestCase):
             entry = root / "main.tsx"
             entry.write_text('import { run } from "./bridge.js"; run();')
             (root / "bridge.js").write_text("""
-                export function run() {
-                    invoke("unregistered");
-                    invoke("missing_cmd");
-                    invoke("ready");
-                }
+                export function run() { invoke("unregistered"); invoke("missing_cmd"); invoke("ready"); }
             """)
             (root / "orphan.ts").write_text('invoke("unused")')
             self.assertEqual(reality.tauri_commands(root, reality.mounted(entry)), {
@@ -498,9 +494,7 @@ class FeatureCatalogTests(unittest.TestCase):
                        {"items": ["chats", "chats"]}, {"note": ""}, {"status": reality.LIVE}):
             with self.subTest(update=update), self.assertRaises(ValueError):
                 reality.apply_gaps(matrix, [dict(gap, **update)], registered)
-        matrix["Web tabs"]["chats"] = reality.LIVE
-        reality.apply_gaps(matrix, [gap], registered)
-        self.assertEqual(matrix["Web tabs"]["chats"], reality.PARTIAL)
-        matrix["Web tabs"]["chats"] = reality.BUILT
-        reality.apply_gaps(matrix, [gap], registered)
-        self.assertEqual(matrix["Web tabs"]["chats"], reality.BUILT)
+        for status, expected in ((reality.LIVE, reality.PARTIAL), (reality.BUILT, reality.BUILT)):
+            matrix["Web tabs"]["chats"] = status
+            reality.apply_gaps(matrix, [gap], registered)
+            self.assertEqual(matrix["Web tabs"]["chats"], expected)

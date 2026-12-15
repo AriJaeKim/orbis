@@ -1,9 +1,11 @@
 """Static wiring evidence for the feature catalog. No host state or network access."""
 from collections import Counter
+from functools import cache
 import json
 from pathlib import Path
 import re
 
+from tools import catalog_wiring
 from tools import generate_architecture_map as atlas
 from tools.tauri_calls import invocations
 from tools.settings_bindings import has_binding, script_controls
@@ -20,6 +22,8 @@ DAEMON = CRATES / "fw-daemon/src"
 MANIFEST = ROOT / "docs/feature_reality_manifest.json"
 LIVE, BUILT, PARTIAL, DEAD = STATUSES = (
     "Live & Wired", "Built / Unwired", "Partially Wired / Drifted", "Dead / Legacy")
+HOOK_SURFACE = "Hook modes"
+LOOP_SURFACE = "Curated loops"
 ROUTE = r"/(?:api|v1)/[a-z0-9_/-]+"
 
 
@@ -292,34 +296,40 @@ def cli(commands):
     return result
 
 
+def _proof(surface, page, scripts, rows, read):
+    if scripts is None:
+        page = atlas.read(ROOT / "web/index.html")
+        scripts = web_scripts(page)
+
+    @cache
+    def daemon(module):
+        return read(DAEMON / f"{module}.rs")
+
+    if surface == HOOK_SURFACE:
+        @cache
+        def hook(module):
+            path = CRATES / f"fw-hooks/src/{module}.rs"
+            return read(path) if path.is_file() else ""
+
+        installer = read(CRATES / "fw-cli/src/hooks.rs")
+        gaps, drift = catalog_wiring.hooks(hook, installer, daemon, page, scripts, cli(["hooks"])["hooks"] == LIVE)
+    else:
+        gaps, drift = catalog_wiring.loops(daemon, page, scripts)
+    grouped = {}
+    for name, reasons in gaps.items():
+        if reasons:
+            grouped.setdefault(tuple(reasons), []).append(name)
+    for reasons, names in grouped.items():
+        rows.append([surface, atlas.codes(sorted(names)), "Missing or inconsistent evidence for " + ", ".join(reasons) + "."])
+    return {name: PARTIAL if name in drift else BUILT if reasons else LIVE for name, reasons in gaps.items()}
+
+
 def hooks():
-    folder = CRATES / "fw-hooks/src"
-    modes = rust(folder / "main.rs").split("match module.as_str() {", 1)[1].split("_ =>", 1)[0]
-    guards = dict(re.findall(r'const (\w+): &str = "(\w+)"', rust(folder / "guards.rs")))
-    names = re.findall(r'"(\w+)" =>', modes)
-    names.extend(value for key, value in guards.items() if re.search(rf"\b{key}\b", modes))
-    for module in re.findall(r"(\w+)::MODULE_NAME\s*(?:\||=>)", modes):
-        names.append(re.search(r'const MODULE_NAME: &str = "(\w+)"', rust(folder / f"{module}.rs"))[1])
-    # The shim offers these modes. Registration belongs to an external host.
-    return dict.fromkeys(names, BUILT)
+    return _proof(HOOK_SURFACE, None, None, [], rust)
 
 
 def loops():
-    source = rust(DAEMON / "modular_choices.rs")
-    constants = dict(re.findall(r'const (\w+): &str = "([\w-]+)"', source))
-    for module in re.findall(r"use crate::(\w+)::", source):
-        path = DAEMON / f"{module}.rs"
-        if path.is_file():
-            constants.update(re.findall(r'const (\w+): &str = "([\w-]+)"', rust(path)))
-    catalog = source.split("const LOOP_CATALOG:", 1)[1].split("];", 1)[0]
-    enrolled = "!entry.opted_in" in rust(DAEMON / "schedules/service.rs")
-    result = {}
-    for spec in catalog.split("LoopCatalogSpec {")[1:]:
-        key = re.search(r'id: ("?[\w-]+"?),', spec)[1]
-        name = key.strip('"') if key.startswith('"') else constants[key]
-        enabled = "default_enabled: true" in spec
-        result[name] = (PARTIAL if enrolled else LIVE) if enabled else BUILT
-    return result
+    return _proof(LOOP_SURFACE, None, None, [], rust)
 
 
 def mobile():
@@ -392,6 +402,7 @@ def classify(families, modules, commands, tabs, settings, views, panels):
         called.update(requests(source))
     for source in native_callers():
         called.update(requests(source))
+    proof_rows = []
     matrix = {
         "API route families": {key: family_status(paths, registered, called) for key, paths in families.items()},
         "MCP tools": mcp(modules),
@@ -400,8 +411,8 @@ def classify(families, modules, commands, tabs, settings, views, panels):
         "Settings groups": settings_status(settings, page, scripts, registered & web, manifest["bindings"]),
         "Tauri commands": tauri_commands(ROOT / "desktop/src-tauri/src", graph),
         **desktop(views, panels, graph),
-        "Hook modes": hooks(),
-        "Curated loops": loops(),
+        HOOK_SURFACE: _proof(HOOK_SURFACE, page, scripts, proof_rows, rust),
+        LOOP_SURFACE: _proof(LOOP_SURFACE, page, scripts, proof_rows, rust),
         "Mobile shells and screens": mobile(),
     }
     mounted_count = sum(s == LIVE for s in matrix["Desktop panels"].values())
@@ -416,7 +427,7 @@ def classify(families, modules, commands, tabs, settings, views, panels):
     total = sum(map(len, matrix.values()))
     signals += (f" Static checks determine **{total - changed}** entries. "
                 f"Manifest overrides determine **{changed}** entries.")
-    return matrix, rows, signals
+    return matrix, rows + proof_rows, signals
 
 
 def scorecard(matrix, gaps, signals):
@@ -438,7 +449,10 @@ def scorecard(matrix, gaps, signals):
         "literal call (including known bridges). Caller-only names indicate drift. "
         "API families need dispatch and a client request for every literal or prefix. Mixed coverage is partial. "
         "A settings group needs a bound control, which can act locally. Dynamic calls can be missed. "
-        "Built includes external hooks and opt-in features. "
+        "Hook modes need shim dispatch, compatible CLI events, matching config consumption, "
+        "an authenticated handler, a mounted editor and custom creation. Curated loops need a resolved "
+        "Rust prompt, persisted opt-in, authenticated editing and custom creation, and a scheduler "
+        "that collects due work and executes prompts. Record-only dispatch cannot qualify. "
         "Legacy includes duplicate controls and aliases that may still serve callers.",
         signals,
         atlas.table(["Surface", *STATUSES, "Total"], counts),
@@ -447,7 +461,8 @@ def scorecard(matrix, gaps, signals):
         "</details>",
         "### Open gaps",
         "The [classifier](../tools/feature_reality.py) checks client requests, command and tool dispatch, "
-        "control bindings, app mounts and loop defaults. Review the [manifest](feature_reality_manifest.json) "
+        "control bindings and app mounts. [Hook and loop checks](../tools/catalog_wiring.py) report "
+        "missing links per item. Review the [manifest](feature_reality_manifest.json) "
         "when controls change or a behavioral gap closes. Each override requires a registered route or "
         "an exact source excerpt. Remove the override after verifying the fix.",
         atlas.table(["Surface", "Affected entries", "Evidence and follow-up"], gaps),
