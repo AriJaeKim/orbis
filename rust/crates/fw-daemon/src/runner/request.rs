@@ -162,6 +162,7 @@ pub enum ServiceError {
     Conflict(String),
     RunnerUnconfigured,
     RuntimeModeCeiling,
+    ManagedProviderDenied,
     Runner(RunnerError),
     Internal(String),
     /// A requested optional capability (such as worktree isolation) is not configured.
@@ -175,6 +176,7 @@ impl fmt::Display for ServiceError {
             Self::NotFound(msg) => write!(f, "not found: {msg}"),
             Self::Conflict(msg) => write!(f, "conflict: {msg}"),
             Self::RunnerUnconfigured => write!(f, "no delegate runner configured"),
+            Self::ManagedProviderDenied => f.write_str(crate::managed::DENIED),
             Self::RuntimeModeCeiling => f.write_str("managed runtime mode ceiling exceeded"),
             Self::Runner(err) => write!(f, "runner error: {err}"),
             Self::Internal(msg) => write!(f, "internal error: {msg}"),

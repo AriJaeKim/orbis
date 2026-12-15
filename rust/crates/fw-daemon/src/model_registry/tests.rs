@@ -436,7 +436,10 @@ fn production_catalog_probe_and_explicit_provider_dispatch() {
             ("GET /v1/models ", r#"{"data":[{"id":"tiny"}]}"#),
             (
                 "POST /v1/chat/completions ",
-                r#"{"choices":[{"message":{"content":"works"}}]}"#,
+                concat!(
+                    r#"{"choices":[{"message":{"content":"works"}}],"model":"tiny","#,
+                    r#""usage":{"prompt_tokens":1200,"prompt_tokens_details":{"cached_tokens":1000}}}"#
+                ),
             ),
         ] {
             let (mut socket, _) = listener.accept().unwrap();
@@ -462,6 +465,26 @@ fn production_catalog_probe_and_explicit_provider_dispatch() {
     assert_eq!(model["probe_status"], "observed");
     assert_eq!(model["efficiency_profile"]["sample_count"], 0);
     let target = crate::provider_ingest::runtime::candidate(s.state_dir(), "lab").unwrap();
+    use fw_core::cache_warming::CacheTtl;
+    let mut state = crate::toggles::ToggleState {
+        maximize_usage: Some(serde_json::from_value(json!({
+        "enabled":true, "modules":{"kickoff":false,"glidePath":false,"endBurn":false,"cacheBatch":true,"spillover":false},
+        "cache_quote":{"provider":"lab","model":"tiny","next_turn_probability":0.9,"refresh_output_tokens":1,
+            "input_usd_per_token":0.00001,"cache_read_usd_per_token":0.000001,"output_usd_per_token":0.00002}
+    })).unwrap()),
+        ..Default::default()
+    };
+    let monitor = crate::cache_advice::Monitor::default();
+    assert!(
+        monitor
+            .tick(std::time::Instant::now(), || panic!("no observation"))
+            .is_none()
+    );
+    let target = crate::provider_ingest::runtime::CustomPrompt {
+        record: target,
+        quote: crate::cache_advice::armed(&state).cloned(),
+        monitor: Some(&monitor),
+    };
     let output = target
         .execute(&ResolvedPromptRequest {
             prompt: "hello".into(),
@@ -476,5 +499,14 @@ fn production_catalog_probe_and_explicit_provider_dispatch() {
         })
         .unwrap();
     assert_eq!(output.reply, "works");
+    let now = std::time::Instant::now();
+    let due = now + CacheTtl::FiveMinutes.refresh_after();
+    let advice = monitor.tick(due, || Some(state.clone())).unwrap();
+    assert_eq!(advice["decision"], "warm");
+    assert_eq!(advice["advisory_only"], true);
+    assert!(advice["expected_net_savings_usd"].as_f64().unwrap() > 0.0);
+    state.maximize_usage.as_mut().unwrap().enabled = false;
+    assert!(monitor.tick(due, || Some(state)).is_none());
+    assert!(monitor.tick(due, || panic!("disarmed")).is_none());
     server.join().unwrap();
 }

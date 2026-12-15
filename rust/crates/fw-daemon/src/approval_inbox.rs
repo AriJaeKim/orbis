@@ -318,12 +318,52 @@ impl ApprovalInboxStore {
         new: NewApproval,
         now_ms: i64,
     ) -> Result<ApprovalRecord, ApprovalError> {
+        self.enqueue(new, now_ms, false)
+    }
+
+    /// Repeated guard denials for the same turn share one pending request. A
+    /// recorded decision never grants permission to execute a subsequent turn.
+    pub(crate) fn request_delegate_review(
+        &self,
+        session: &str,
+        prompt: &str,
+        now_ms: i64,
+    ) -> Result<ApprovalRecord, ApprovalError> {
+        use sha2::{Digest, Sha256};
+        let fingerprint = hex::encode(Sha256::digest(prompt.as_bytes()));
+        let request = NewApproval {
+            category: ApprovalCategory::PolicyChange,
+            risk: ApprovalRisk::High,
+            title: "Review automatic delegation policy exception".into(),
+            summary: format!(
+                "Blocked in thread {session}. Review the original request before retrying. Prompt SHA-256 {fingerprint}"
+            ),
+            requested_by: "auto_delegate".into(),
+        };
+        self.enqueue(request, now_ms, true)
+    }
+
+    fn enqueue(
+        &self,
+        new: NewApproval,
+        now_ms: i64,
+        deduplicate: bool,
+    ) -> Result<ApprovalRecord, ApprovalError> {
         validate_new_fields(&new.title, &new.summary, &new.requested_by)?;
         if now_ms < 0 {
             return Err(ApprovalError::InvalidInput("invalid_timestamp"));
         }
         let _guard = write_lock();
         let mut items = self.load()?;
+        if deduplicate
+            && let Some(existing) = items.iter().find(|r| {
+                r.decided.is_none()
+                    && r.requested_by == new.requested_by
+                    && r.summary == new.summary
+            })
+        {
+            return Ok(existing.clone());
+        }
         if items.iter().filter(|r| r.decided.is_none()).count() >= MAX_PENDING_APPROVALS {
             return Err(ApprovalError::QueueFull);
         }

@@ -645,6 +645,7 @@ impl HarnessService {
             .targets
             .get(&input.target)
             .ok_or_else(|| error(400, "unknown_target"))?;
+        crate::managed::check(&input.target).map_err(|(status, code)| error(status, code))?;
         if !valid_harness_model(&input.model) || validate_model(&input.model).is_err() {
             return Err(error(400, "invalid_model"));
         }

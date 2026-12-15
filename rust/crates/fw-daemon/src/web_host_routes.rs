@@ -73,7 +73,7 @@ use crate::{
 use chrono::{DateTime, Utc};
 use fw_core::{
     json::{Limits, parse_strict},
-    managed_policy::{PolicyPlatform, RuntimeMode, managed_policy_path, read_managed_policy_file},
+    managed_policy::{PolicyPlatform, RuntimeMode, managed_policy_path},
     redact::scrub_for_export,
     secrets,
 };
@@ -391,24 +391,14 @@ enum ClaudeModeCeiling {
     Allowed(Option<ClaudePermissionMode>),
     /// An explicit request mode above the ceiling.
     Refused,
-    /// The managed policy cannot be read (fail closed).
-    PolicyUnavailable,
 }
 
-/// Apply the administrator's `limits.max_runtime_mode` ceiling to the resolved mode. A mode from
-/// the daemon-wide env default is dropped to `None` (no flag); an explicit request is refused.
+/// Clamp environment defaults but refuse explicit requests over the managed ceiling.
 fn enforce_claude_mode_ceiling(
     mode: Option<ClaudePermissionMode>,
     explicit: bool,
-    policy_path: &Path,
+    ceiling: Option<RuntimeMode>,
 ) -> ClaudeModeCeiling {
-    if mode.is_none() {
-        return ClaudeModeCeiling::Allowed(None);
-    }
-    let ceiling = match read_managed_policy_file(policy_path) {
-        Ok(policy) => policy.and_then(|p| p.limits.max_runtime_mode),
-        Err(_) => return ClaudeModeCeiling::PolicyUnavailable,
-    };
     if !claude_permission_runtime_mode(mode).is_above(ceiling) {
         ClaudeModeCeiling::Allowed(mode)
     } else if explicit {
@@ -1602,11 +1592,12 @@ pub struct WebHostConfig {
     pub(crate) frozen_context: Option<Arc<crate::frozen_context::Store>>,
     pub(crate) t3_quota: crate::t3_quota::T3QuotaConfig,
     pub(crate) task_routing_toggles: Option<ToggleStore>,
+    pub(crate) cache_monitor: Arc<crate::cache_advice::Monitor>,
     pub(crate) local_llm: Arc<crate::local_llm::LocalLlm>,
     index_cache: Arc<Mutex<WebUiIndexCacheState>>,
     /// Managed policy file read for the `limits.max_runtime_mode` ceiling on Claude permission
     /// modes; injectable for tests.
-    managed_policy_path: PathBuf,
+    pub(crate) managed_policy_path: PathBuf,
 }
 
 const PROMPT_RUNNING: u8 = 0;
@@ -1860,6 +1851,7 @@ impl WebHostConfig {
             frozen_context: None,
             t3_quota: Default::default(),
             task_routing_toggles: None,
+            cache_monitor: Arc::default(),
             local_llm: Arc::default(),
             index_cache: Arc::new(Mutex::new(WebUiIndexCacheState::default())),
             managed_policy_path: managed_policy_path(PolicyPlatform::current()),
@@ -2897,13 +2889,9 @@ fn respond_api_prompt_inner<'a>(
         .permission_mode
         .as_deref()
         .is_some_and(|raw| !raw.trim().is_empty());
-    let default_policy_path;
-    let policy_path = match config {
-        Some(cfg) => cfg.managed_policy_path.as_path(),
-        None => {
-            default_policy_path = managed_policy_path(PolicyPlatform::current());
-            default_policy_path.as_path()
-        }
+    let managed = match crate::managed::load(config) {
+        Ok(policy) => policy,
+        Err(_) => return error(503, crate::managed::UNAVAILABLE),
     };
     let raw_provider = req
         .provider
@@ -2921,7 +2909,12 @@ fn respond_api_prompt_inner<'a>(
     };
     let custom = config.and_then(|cfg| cfg.harness_dir.as_deref())
         .zip(raw_provider.as_deref())
-        .and_then(|(dir, id)| crate::provider_ingest::runtime::candidate(dir, id));
+        .and_then(|(dir, id)| crate::provider_ingest::runtime::candidate(dir, id))
+        .map(|record| crate::provider_ingest::runtime::CustomPrompt {
+            record,
+            quote: toggle_state.as_ref().and_then(crate::cache_advice::armed).cloned(),
+            monitor: config.map(|cfg| cfg.cache_monitor.as_ref()),
+        });
     let executor_opt = harness.as_ref().map(|h| h as &dyn PromptExecutor)
         .or_else(|| custom.as_ref().map(|p| p as &dyn PromptExecutor))
         .or_else(|| config.and_then(|cfg| cfg.prompt_executor.as_deref()));
@@ -2957,6 +2950,7 @@ fn respond_api_prompt_inner<'a>(
             &req.touched_paths,
             now,
         );
+        policy.managed = managed.clone();
         if !orchestrator {
             apply_pacing_holds_to_policy(&mut policy, snap.status, snap.providers, toggle_state.as_ref());
         }
@@ -3121,15 +3115,14 @@ fn respond_api_prompt_inner<'a>(
         return error(400, "forbidden_model");
     }
 
-    // Permission modes are Claude-only: apply the managed-policy ceiling only once the provider is
-    // resolved to Claude, and drop the mode for every other provider so they never see a 403.
+    if provider != "auto" && !crate::managed::allows(managed.as_ref(), &provider) {
+        return error(403, crate::managed::DENIED);
+    }
     let permission_mode = if provider == "claude" {
-        match enforce_claude_mode_ceiling(permission_mode, explicit_permission_mode, policy_path) {
+        let ceiling = managed.as_ref().and_then(|p| p.limits.max_runtime_mode);
+        match enforce_claude_mode_ceiling(permission_mode, explicit_permission_mode, ceiling) {
             ClaudeModeCeiling::Allowed(mode) => mode,
             ClaudeModeCeiling::Refused => return error(403, "runtime_mode_ceiling"),
-            ClaudeModeCeiling::PolicyUnavailable => {
-                return error(503, "managed_policy_unavailable");
-            }
         }
     } else {
         None
@@ -3337,7 +3330,7 @@ fn respond_api_prompt_inner<'a>(
         };
         if retry && !thread_prompt_interrupted() && let Some(route) = fallback {
             let name = route.provider.as_str();
-            if toggle_unavailable || !orchestrator && endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), name)
+            if !crate::managed::allows(managed.as_ref(), name) || toggle_unavailable || !orchestrator && endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), name)
                 || assignment.as_ref().is_some_and(|ids| !crate::threads::project_assignment::permits(ids, name))
             {
                 (Err(PromptError::Unavailable("project_provider_unavailable".into())), Vec::new())
@@ -4952,33 +4945,17 @@ pub(crate) mod tests {
         assert_eq!(claude_permission_runtime_mode(Some(DontAsk)), RuntimeMode::Auto);
         assert_eq!(claude_permission_runtime_mode(Some(BypassPermissions)), RuntimeMode::FullAccess);
 
-        let path = unique_temp_policy_path("clamp");
-        // No policy file: nothing is clamped.
         assert_eq!(
-            enforce_claude_mode_ceiling(Some(BypassPermissions), true, &path),
+            enforce_claude_mode_ceiling(Some(BypassPermissions), true, None),
             ClaudeModeCeiling::Allowed(Some(BypassPermissions))
         );
-        write_ceiling_policy(&path, "auto-accept-edits");
+        let ceiling = Some(RuntimeMode::AutoAcceptEdits);
         assert_eq!(
-            enforce_claude_mode_ceiling(Some(AcceptEdits), true, &path),
+            enforce_claude_mode_ceiling(Some(AcceptEdits), true, ceiling),
             ClaudeModeCeiling::Allowed(Some(AcceptEdits))
         );
-        // An env default above the ceiling is dropped (no flag); an explicit one is refused.
-        assert_eq!(
-            enforce_claude_mode_ceiling(Some(DontAsk), false, &path),
-            ClaudeModeCeiling::Allowed(None)
-        );
-        assert_eq!(
-            enforce_claude_mode_ceiling(Some(DontAsk), true, &path),
-            ClaudeModeCeiling::Refused
-        );
-        // No mode needs no policy read, even when the policy is unreadable.
-        fs::write(&path, "{bad policy").unwrap();
-        assert_eq!(enforce_claude_mode_ceiling(None, false, &path), ClaudeModeCeiling::Allowed(None));
-        assert_eq!(
-            enforce_claude_mode_ceiling(Some(AcceptEdits), true, &path),
-            ClaudeModeCeiling::PolicyUnavailable
-        );
+        assert_eq!(enforce_claude_mode_ceiling(Some(DontAsk), false, ceiling), ClaudeModeCeiling::Allowed(None));
+        assert_eq!(enforce_claude_mode_ceiling(Some(DontAsk), true, ceiling), ClaudeModeCeiling::Refused);
     }
 
     #[test]
@@ -5031,8 +5008,10 @@ pub(crate) mod tests {
         let resp = post(Some("acceptEdits"));
         assert_eq!(resp.status, 503);
         assert_eq!(parse_json_body(&resp)["error"]["code"], "managed_policy_unavailable");
-        assert_eq!(post(None).status, 200, "no mode needs no policy");
-        assert_eq!(executor.recorded.lock().unwrap().len(), before + 1);
+        assert_eq!(post(None).status, 503);
+        fs::write(&policy, r#"{"schema_version":1,"organization":"Org","limits":{"denied_providers":["anthropic"]}}"#).unwrap();
+        assert_eq!(post(None).status, 403);
+        assert_eq!(executor.recorded.lock().unwrap().len(), before);
     }
 
     #[test]
@@ -5135,6 +5114,31 @@ pub(crate) mod tests {
         assert_eq!(parse_json_body(&resp)["error"]["code"], "invalid_permission_mode");
         // Rejected requests never reach the executor.
         assert_eq!(executor.recorded.lock().unwrap().len(), accepted);
+    }
+
+    #[test]
+    fn managed_and_per_model_burn_filter_auto_candidates_before_execution() {
+        let status = quota_status_with_meters(10.0, 10.0, 20.0, 20.0, 30.0, 30.0, json!({}));
+        let providers = json!({"bonsai":{"enabled":false}});
+        let snap = Snapshot { status:&status, providers:&providers };
+        let executor = Arc::new(StubPromptExecutor::new("ok"));
+        let policy = unique_temp_policy_path("auto-provider");
+        let mut cfg = WebHostConfig::new()
+            .with_managed_policy_path(policy.clone())
+            .with_prompt_executor(executor.clone());
+        let store = ToggleStore::new(policy.parent().unwrap());
+        let patch = serde_json::from_value(json!({
+            "burn_mode":{"claude":true},
+            "burn_mode_models":{"claude-sonnet-5-5":false,"gpt-6.2-sol":true}
+        })).unwrap();
+        store.apply_patch(&patch, 1).unwrap();
+        cfg.task_routing_toggles = Some(store);
+        let send = || route_with_web_host(&http_post("/v1/prompt", br#"{"prompt":"Summarize this","provider":"auto"}"#, ""), &snap, &cfg, None, fixed_now());
+        assert_eq!(send().status, 200);
+        assert_eq!(executor.recorded.lock().unwrap()[0].provider, "codex");
+        fs::write(&policy, r#"{"schema_version":1,"organization":"Org","limits":{"allowed_providers":["claude"]}}"#).unwrap();
+        assert_eq!(send().status, 200);
+        assert_eq!(executor.recorded.lock().unwrap()[1].provider, "claude");
     }
 
     #[test]
@@ -10870,6 +10874,14 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
 
         let store_dir = crate::storage::tests::temp_root("fw-prompt-adhoc");
         let store = crate::ad_hoc::AdHocStore::new(&store_dir);
+        let policy = unique_temp_policy_path("detached");
+        fs::write(&policy, r#"{"schema_version":1,"organization":"Org","limits":{"denied_providers":["claude"]}}"#).unwrap();
+        let denied = cfg.clone().with_managed_policy_path(policy);
+        let refused = respond_api_prompt_with_all_stores(
+            None, &payload, &snap, Some(&denied), None, None, Some(&store), None, fixed_now(),
+        );
+        assert_eq!(refused.status, 403);
+        assert_eq!(parse_json_body(&refused)["error"]["code"], crate::managed::DENIED);
         let resp = respond_api_prompt_with_all_stores(
             None,
             &payload,

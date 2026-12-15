@@ -745,6 +745,14 @@ impl AutoPolicyStore {
             })
         {
             breaker.record_denial(session, AUTO_DELEGATE_ACTOR);
+            drop(breaker);
+            use crate::approval_inbox::{ApprovalError, ApprovalInboxStore};
+            ApprovalInboxStore::new(&self.state_dir)
+                .request_delegate_review(session, prompt, Utc::now().timestamp_millis())
+                .map_err(|err| match err {
+                    ApprovalError::QueueFull => (429, "approval_inbox_full"),
+                    _ => (503, "approval_inbox_unavailable"),
+                })?;
             return Err((409, "auto_delegate_requires_confirmation"));
         }
         breaker.record_allow(session, AUTO_DELEGATE_ACTOR);
@@ -1434,6 +1442,28 @@ mod tests {
         );
         breaker.reset_session("latched");
         assert!(breaker.check("untracked", "actor").is_ok());
+    }
+
+    #[test]
+    fn managed_confirmation_is_durable_deduplicated_and_fails_closed() {
+        use crate::approval_inbox::ApprovalInboxStore;
+        let root = temp_root("auto-confirm");
+        let store = AutoPolicyStore::new(&root);
+        let inbox = ApprovalInboxStore::new(&root);
+        let risky = "Review authentication with confidential context";
+        let request = || store.authorize_auto_delegate("thread", risky, || Ok(()));
+        assert!(store.authorize_auto_delegate("thread", "Adjust the palette", || Ok(())).is_ok());
+        assert!(!inbox.path().exists());
+        for _ in 0..2 {
+            assert_eq!(request(), Err((409, "auto_delegate_requires_confirmation")));
+        }
+        let pending = ApprovalInboxStore::new(&root).list_pending().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].summary.contains("thread"));
+        assert!(!std::fs::read_to_string(inbox.path()).unwrap().contains("confidential"));
+        std::fs::write(inbox.path(), "{bad").unwrap();
+        assert_eq!(request(), Err((503, "approval_inbox_unavailable")));
+        assert_eq!(std::fs::read_to_string(inbox.path()).unwrap(), "{bad");
     }
 
     #[test]

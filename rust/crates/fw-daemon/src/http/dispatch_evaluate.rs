@@ -18,7 +18,18 @@ pub(super) fn respond_dispatch_evaluate(
             Ok(v) => v,
             Err(r) => return r,
         };
-    let decision = evaluate_at(&input, snap.status, snap.providers, host_memory, now);
+    let Ok(policy) = fw_core::managed_policy::read_system_managed_policy() else {
+        return error(503, crate::managed::UNAVAILABLE);
+    };
+    let decision = crate::dispatch_eval::evaluate_for_tier(
+        &input,
+        snap.status,
+        snap.providers,
+        host_memory,
+        now,
+        Default::default(),
+        |kind| crate::managed::allows(policy.as_ref(), kind.as_str()),
+    );
     let body = json!({
         "schema_version": SCHEMA_VERSION,
         "allowed": decision.allowed,

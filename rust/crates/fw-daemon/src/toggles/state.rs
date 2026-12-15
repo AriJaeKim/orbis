@@ -21,6 +21,9 @@ pub struct MaximizeUsageModules {
 pub struct MaximizeUsageSettings {
     pub enabled: bool,
     pub modules: MaximizeUsageModules,
+    /// Explicit estimate for one five-minute OpenAI-compatible cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_quote: Option<crate::cache_advice::Quote>,
 }
 
 const MAX_GOAL_PROFILES: usize = 32;
@@ -264,6 +267,9 @@ impl Default for ToggleState {
 impl ToggleState {
     /// Validate schema version, provider count/keys, and per-provider settings.
     pub fn validate(&self) -> Result<(), ToggleError> {
+        if let Some(quote) = self.maximize_usage.as_ref().and_then(|m| m.cache_quote.as_ref()) {
+            quote.validate()?;
+        }
         if let Some(settings) = &self.engine_settings {
             settings.validate()?;
         }
@@ -464,6 +470,9 @@ where
 impl TogglePatch {
     /// Validate provider keys, provider patch count, fleet sharing keys, and numeric CU cap bounds.
     pub fn validate(&self) -> Result<(), ToggleError> {
+        if let Some(quote) = self.maximize_usage.as_ref().and_then(|m| m.cache_quote.as_ref()) {
+            quote.validate()?;
+        }
         if let Some(settings) = &self.engine_settings {
             settings.validate()?;
         }

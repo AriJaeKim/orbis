@@ -78,10 +78,10 @@ fn place_delegate(
             // Resolve the parent through its persisted grant before admitting its
             // identity to the breaker. The runner rechecks before dispatch.
             input.permission_mode = svc
-                .authorized_delegate_mode(&input.parent_thread_id, Some(input.permission_mode))
+                .authorized_delegate_mode(&input.parent_thread_id, Some(input.permission_mode), None)
                 .map_err(map_service_error)?;
         }
-        let (route_policy, admitted) = policy
+        let (mut route_policy, admitted) = policy
             .authorize_auto_delegate(&input.parent_thread_id, &input.prompt, || {
                 let parent = svc
                     .get_thread(&input.parent_thread_id)
@@ -95,6 +95,8 @@ fn place_delegate(
                 Ok(())
             })
             .map_err(|(status, code)| error(status, code))?;
+        route_policy.managed = fw_core::managed_policy::read_system_managed_policy()
+            .map_err(|_| error(503, crate::managed::UNAVAILABLE))?;
         guarded = delegate_guards::admit(&admitted, &input.prompt, svc, live, now)?;
         live = Some(&guarded);
         local_limit = Some(route_policy.max_concurrent_local_requests);
@@ -261,7 +263,7 @@ fn place_delegate(
                 };
                 crate::runner::validate_delegate_fields(&provider, &model, &input.prompt)
                     .map_err(map_service_error)?;
-                match svc.authorized_delegate_mode(&input.parent_thread_id, Some(input.permission_mode)) {
+                match svc.authorized_delegate_mode(&input.parent_thread_id, Some(input.permission_mode), Some(&provider)) {
                     Ok(mode) => input.permission_mode = mode,
                     Err(err) => return Err(map_service_error(err)),
                 }

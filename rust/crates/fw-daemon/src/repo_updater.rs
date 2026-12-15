@@ -235,6 +235,7 @@ pub trait GitHubReleaseTransport: Send + Sync {
 pub enum RepoUpdaterError {
     /// Auto-updater was removed by the user (`410 Gone`, `updater_removed`).
     Removed,
+    Managed,
     /// State directory, tombstone, or state file is corrupt, redirected, or unreadable.
     StoreUnavailable(String),
     /// Invalid configuration or caller input (e.g. malformed rollback SHA).
@@ -254,6 +255,7 @@ pub enum RepoUpdaterError {
 impl fmt::Display for RepoUpdaterError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Managed => write!(f, "updates restricted by managed policy"),
             Self::Removed => write!(f, "auto-updater has been removed"),
             Self::StoreUnavailable(msg) => write!(f, "updater store unavailable: {msg}"),
             Self::InvalidInput(msg) => write!(f, "invalid updater input: {msg}"),
@@ -602,6 +604,7 @@ pub struct RepoUpdater {
     transport: Arc<dyn GitHubReleaseTransport>,
     lock: Mutex<()>,
     background_disabled: AtomicBool,
+    policy_path: PathBuf,
 }
 
 impl fmt::Debug for RepoUpdater {
@@ -646,6 +649,7 @@ impl RepoUpdater {
             transport,
             lock: Mutex::new(()),
             background_disabled: AtomicBool::new(initially_disabled),
+            policy_path: fw_core::managed_policy::managed_policy_path(fw_core::managed_policy::PolicyPlatform::current()),
         }
     }
 
@@ -713,7 +717,20 @@ impl RepoUpdater {
     /// Return `true` only when background update checks are explicitly allowed.
     #[must_use]
     pub fn background_checks_enabled(&self) -> bool {
-        !self.is_removed()
+        !self.is_removed() && self.ensure_managed_updates().is_ok()
+    }
+
+    fn ensure_managed_updates(&self) -> Result<(), RepoUpdaterError> {
+        let policy = fw_core::managed_policy::read_managed_policy_file(&self.policy_path)
+            .map_err(|_| RepoUpdaterError::StoreUnavailable(crate::managed::UNAVAILABLE.into()))?;
+        // This transport supports only the configured GitHub latest-release feed.
+        if let Some(policy) = policy
+            && (policy.updates_denial().is_some() || policy.limits.updates.as_ref()
+                .and_then(|u| u.feed_url.as_ref()).is_some_and(|url| *url != self.releases_latest_url()))
+        {
+            return Err(RepoUpdaterError::Managed);
+        }
+        Ok(())
     }
 
     /// Read current status without making any network calls.
@@ -739,6 +756,7 @@ impl RepoUpdater {
         let url = {
             let _guard = self.lock_guard();
             self.ensure_not_removed_locked()?;
+            self.ensure_managed_updates()?;
             let url = self.releases_latest_url();
             if !validate_github_release_url(&url) {
                 return Err(RepoUpdaterError::InvalidInput("invalid repository slug".into()));
@@ -803,7 +821,7 @@ impl RepoUpdater {
         }
         match self.check(now) {
             Ok(status) => Ok(Some(status)),
-            Err(RepoUpdaterError::Removed) => Ok(None),
+            Err(RepoUpdaterError::Removed | RepoUpdaterError::Managed) => Ok(None),
             Err(err) => Err(err),
         }
     }
@@ -935,7 +953,7 @@ impl RepoUpdater {
             .and_then(|latest| compute_update_available(&self.current_version, latest));
         UpdaterStatus {
             schema_version: SCHEMA_VERSION,
-            enabled: !removed,
+            enabled: !removed && self.ensure_managed_updates().is_ok(),
             removed,
             repo: self.repo.clone(),
             current_version: self.current_version.clone(),
@@ -1101,6 +1119,7 @@ fn require_empty_or_empty_object_body(body: &[u8]) -> Result<(), Response> {
 
 fn map_updater_error(err: RepoUpdaterError) -> Response {
     match err {
+        RepoUpdaterError::Managed => error(403, "managed_updates_disabled"),
         RepoUpdaterError::Removed => error(HTTP_STATUS_GONE, "updater_removed"),
         RepoUpdaterError::StoreUnavailable(_) => {
             error(HTTP_STATUS_SERVICE_UNAVAILABLE, "updater_store_unavailable")
@@ -1363,6 +1382,21 @@ mod tests {
         assert!(!updater.tombstone_path().exists());
         assert!(!updater.state_path().exists());
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn managed_updater_rejects_off_and_unavailable_before_transport() {
+        let root = temp_root("managed-updater");
+        let transport = CountingTransport::ok_release("v0.4.2");
+        let mut updater = RepoUpdater::with_transport(&root, transport.clone());
+        updater.policy_path = root.join("policy.json");
+        std::fs::write(&updater.policy_path, r#"{"schema_version":1,"organization":"Org","limits":{"updates":{"mode":"off"}}}"#).unwrap();
+        assert!(!updater.background_checks_enabled());
+        assert!(updater.background_check(at_now()).unwrap().is_none());
+        assert!(matches!(updater.check(at_now()), Err(RepoUpdaterError::Managed)));
+        std::fs::write(&updater.policy_path, "{bad").unwrap();
+        assert!(matches!(updater.check(at_now()), Err(RepoUpdaterError::StoreUnavailable(_))));
+        assert_eq!(transport.call_count(), 0);
     }
 
     #[test]

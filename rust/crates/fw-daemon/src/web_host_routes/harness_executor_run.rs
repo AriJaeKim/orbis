@@ -22,6 +22,10 @@ impl HarnessPromptExecutor {
             return Err(PromptError::InvalidInput("prompt_too_large".into()));
         }
 
+        if request.provider != "auto" {
+            crate::managed::check(&request.provider)
+                .map_err(|(_, code)| PromptError::Unavailable(code.into()))?;
+        }
         // An explicit API profile must never fall through to an OAuth or
         // similarly named native-harness target, even if no key is available.
         if fw_core::providers::codex_api_id(&request.provider).is_some() {

@@ -1,6 +1,6 @@
 use super::*;
 
-fn pace_models() -> Vec<serde_json::Value> {
+pub(crate) fn pace_models(toggles: &ToggleState) -> Vec<serde_json::Value> {
     use crate::dispatch_eval::{ModelTier, ProviderKind, model_for};
     let mut rows = Vec::new();
     for provider in [
@@ -15,7 +15,10 @@ fn pace_models() -> Vec<serde_json::Value> {
             ("complex", ModelTier::Flagship),
         ] {
             if let Some((model, _)) = model_for(provider, kind) {
-                rows.push(json!({"provider":provider.as_str(), "model":model, "tier":tier}));
+                rows.push(json!({
+                    "provider":provider.as_str(), "model":model, "tier":tier,
+                    "burn_mode":toggles.is_model_burn_enabled(provider.as_str(), model),
+                }));
             }
         }
     }
@@ -48,6 +51,7 @@ pub(super) fn parse_toggle_patch(body: &[u8]) -> Result<TogglePatch, Response> {
 
 fn map_toggle_error(err: ToggleError) -> Response {
     match err {
+        ToggleError::ManagedSettingLocked => error(403, "managed_setting_locked"),
         ToggleError::StoreUnavailable => error(503, "store_unavailable"),
         ToggleError::InvalidInput(code) => error(400, code),
         ToggleError::TooManyProviders => error(400, "too_many_providers"),
@@ -77,7 +81,7 @@ pub(crate) fn respond_toggles(
                     "schema_version": SCHEMA_VERSION,
                     "tls_group": head.tls_group,
                     "toggles": toggles,
-                    "pace_models": pace_models(),
+                    "pace_models": pace_models(&toggles),
                     "provider_pacing": toggles.provider_pacing,
                     "auto_routing_models": model_choices(),
                 }),

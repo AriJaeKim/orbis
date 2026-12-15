@@ -5,6 +5,7 @@ use super::*;
 pub enum ToggleError {
     /// Persisted store is corrupt, redirected, unreadable, or unwritable (HTTP 503).
     StoreUnavailable,
+    ManagedSettingLocked,
     /// Caller supplied an invalid toggle patch or field value (HTTP 400).
     InvalidInput(&'static str),
     /// Resulting provider count exceeds [`MAX_TOGGLE_PROVIDERS`] (HTTP 400).
@@ -14,6 +15,7 @@ pub enum ToggleError {
 impl fmt::Display for ToggleError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ManagedSettingLocked => f.write_str("managed setting locked"),
             Self::StoreUnavailable => f.write_str("toggle store unavailable"),
             Self::InvalidInput(code) => f.write_str(code),
             Self::TooManyProviders => f.write_str("too_many_providers"),
@@ -27,6 +29,7 @@ impl std::error::Error for ToggleError {}
 #[derive(Debug, Clone)]
 pub struct ToggleStore {
     state_dir: PathBuf,
+    policy_path: PathBuf,
 }
 
 // Assume one daemon process per state directory. This mutex is process-local.
@@ -40,6 +43,9 @@ impl ToggleStore {
     pub fn new(state_dir: impl Into<PathBuf>) -> Self {
         Self {
             state_dir: state_dir.into(),
+            policy_path: fw_core::managed_policy::managed_policy_path(
+                fw_core::managed_policy::PolicyPlatform::current(),
+            ),
         }
     }
 
@@ -58,10 +64,23 @@ impl ToggleStore {
     /// Load persisted toggles, or defaults when `toggles.json` does not yet exist.
     /// Fails closed on corrupt or redirected stores without overwriting anything.
     pub fn load(&self) -> Result<ToggleState, ToggleError> {
+        let policy = self.policy()?;
+        self.load_with_policy(policy.as_ref())
+    }
+
+    fn policy(&self) -> Result<Option<fw_core::managed_policy::ManagedPolicy>, ToggleError> {
+        fw_core::managed_policy::read_managed_policy_file(&self.policy_path)
+            .map_err(|_| ToggleError::StoreUnavailable)
+    }
+
+    fn load_with_policy(
+        &self,
+        policy: Option<&fw_core::managed_policy::ManagedPolicy>,
+    ) -> Result<ToggleState, ToggleError> {
         verify_dir_no_reparse(&self.state_dir).map_err(|_| ToggleError::StoreUnavailable)?;
         let path = self.path();
         if !regular_exists_no_follow(&path).map_err(|_| ToggleError::StoreUnavailable)? {
-            return Ok(ToggleState::default());
+            return managed_settings(ToggleState::default(), policy, true, false);
         }
         let bytes =
             read(&path, MAX_TOGGLES_FILE_BYTES).map_err(|_| ToggleError::StoreUnavailable)?;
@@ -79,7 +98,7 @@ impl ToggleStore {
         state
             .validate()
             .map_err(|_| ToggleError::StoreUnavailable)?;
-        Ok(state)
+        managed_settings(state, policy, false, false)
     }
 
     /// Validate and merge `patch` into the persisted [`ToggleState`], writing atomically.
@@ -93,7 +112,8 @@ impl ToggleStore {
         let _guard = WRITE_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut next = self.load()?;
+        let policy = self.policy()?;
+        let mut next = self.load_with_policy(policy.as_ref())?;
         if let Some(settings) = &patch.maximize_usage {
             next.maximize_usage = Some(settings.clone());
         }
@@ -339,6 +359,7 @@ impl ToggleStore {
             .ok_or(ToggleError::StoreUnavailable)?;
         next.updated_at_ms = now_ms;
         next.validate()?;
+        let next = managed_settings(next, policy.as_ref(), false, true)?;
 
         ensure_dir_no_reparse(&self.state_dir).map_err(|_| ToggleError::StoreUnavailable)?;
         let path = self.path();
@@ -350,6 +371,77 @@ impl ToggleStore {
         atomic(&path, &bytes, None).map_err(|_| ToggleError::StoreUnavailable)?;
         Ok(next)
     }
+}
+
+// Managed paths use the serialized toggle schema. Compare the merged state so
+// legacy aliases, map removal and whole-object replacement cannot bypass a lock.
+fn managed_settings(
+    state: ToggleState,
+    policy: Option<&fw_core::managed_policy::ManagedPolicy>,
+    defaults: bool,
+    writing: bool,
+) -> Result<ToggleState, ToggleError> {
+    let Some(policy) = policy.filter(|p| !p.settings.is_empty()) else {
+        return Ok(state);
+    };
+    let mut value = serde_json::to_value(state).map_err(|_| ToggleError::StoreUnavailable)?;
+    for (key, setting) in &policy.settings {
+        let Some(path) = key.strip_prefix("toggles.") else {
+            continue;
+        };
+        if !setting.locked && !defaults {
+            continue;
+        }
+        let mut slot = &mut value;
+        let mut path = path;
+        if matches!(
+            path.split('.').next(),
+            Some("persisted_revision" | "schema_version" | "updated_at_ms")
+        ) {
+            return Err(ToggleError::StoreUnavailable);
+        }
+        while let Some((key, rest)) = path.split_once('.') {
+            slot = slot
+                .as_object_mut()
+                .ok_or(ToggleError::StoreUnavailable)?
+                .entry(key)
+                .or_insert_with(|| json!({}));
+            path = rest;
+            if key == "burn_mode_models" {
+                break;
+            } // Model IDs may contain dots.
+            if matches!(key, "providers" | "provider_pacing")
+                && let Some((name, _)) = rest.split_once('.')
+                && !writing
+            {
+                slot.as_object_mut()
+                    .ok_or(ToggleError::StoreUnavailable)?
+                    .entry(name)
+                    .or_insert_with(|| {
+                        if key == "providers" {
+                            json!(ProviderToggleSettings::default())
+                        } else {
+                            json!(ProviderPacingSettings::default())
+                        }
+                    });
+            }
+        }
+        let slot = slot
+            .as_object_mut()
+            .ok_or(ToggleError::StoreUnavailable)?
+            .entry(path)
+            .or_insert(serde_json::Value::Null);
+        if writing && *slot != setting.value {
+            return Err(ToggleError::ManagedSettingLocked);
+        }
+        *slot = setting.value.clone();
+    }
+    let state: ToggleState =
+        serde_json::from_value(value).map_err(|_| ToggleError::StoreUnavailable)?;
+    state
+        .validate()
+        .map_err(|_| ToggleError::StoreUnavailable)?;
+    Ok(state)
 }
 
 #[cfg(test)]
@@ -366,6 +458,30 @@ mod tests {
         let patch = serde_json::from_value(value)
             .map_err(|_| ToggleError::InvalidInput("invalid_request"))?;
         store.apply_patch(&patch, Utc::now().timestamp_millis())
+    }
+
+    #[test]
+    fn managed_toggle_locks_apply_on_read_and_after_alias_merge() {
+        let root = temp_root("managed-toggle");
+        let mut store = ToggleStore::new(&root);
+        store.policy_path = root.join("policy.json");
+        apply(&store, json!({"burn_mode":{"claude":true}})).unwrap();
+        std::fs::write(
+            &store.policy_path,
+            r#"{"schema_version":1,"organization":"Org",
+            "settings":{"toggles.providers.claude.burn_mode":{"locked":true,"value":false},
+            "toggles.providers.codex.burn_mode":{"locked":true,"value":true}}}"#,
+        )
+        .unwrap();
+        assert!(!store.load().unwrap().is_model_burn_enabled("claude", ""));
+        assert!(store.load().unwrap().is_model_burn_enabled("codex", ""));
+        let before = std::fs::read(store.path()).unwrap();
+        assert_eq!(
+            apply(&store, json!({"burn_mode":{"claude":true}})),
+            Err(ToggleError::ManagedSettingLocked)
+        );
+        assert_eq!(std::fs::read(store.path()).unwrap(), before);
+        assert!(apply(&store, json!({"auto_clear":true})).is_ok());
     }
 
     fn pro_rule() -> Value {

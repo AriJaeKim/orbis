@@ -29,6 +29,8 @@ pub mod db_maintenance;
 pub mod decision_model;
 pub mod design_docs;
 pub mod device_routes;
+mod managed;
+pub mod cache_advice;
 pub mod dispatch_eval;
 pub mod dispatch_ledger;
 pub mod dispatch_mode_limit;

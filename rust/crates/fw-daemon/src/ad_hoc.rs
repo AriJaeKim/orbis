@@ -194,6 +194,7 @@ pub struct AdHocCreateRequest {
 pub enum AdHocError {
     InvalidInput(&'static str),
     ForbiddenModel,
+    ManagedPolicy(u16, &'static str),
     NotFound,
     StillRunning,
     ConcurrencyLimit,
@@ -209,6 +210,7 @@ impl fmt::Display for AdHocError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidInput(code) => write!(f, "invalid input: {code}"),
+            Self::ManagedPolicy(_, code) => f.write_str(code),
             Self::ForbiddenModel => f.write_str("forbidden model"),
             Self::NotFound => f.write_str("ad-hoc thread not found"),
             Self::StillRunning => f.write_str("ad-hoc thread is still running"),
@@ -746,6 +748,8 @@ impl AdHocStore {
         let toggle_state = config
             .and_then(|cfg| cfg.task_routing_toggles.as_ref())
             .and_then(|store| store.load().ok());
+        let managed = crate::managed::load(config)
+            .map_err(|_| AdHocError::ManagedPolicy(503, crate::managed::UNAVAILABLE))?;
         let mut auto_route_policy = if is_auto {
             let mut policy = AutoRoutePolicy::from_stores(
                 auto_policy,
@@ -754,6 +758,7 @@ impl AdHocStore {
                 &req.touched_paths,
                 now,
             );
+            policy.managed = managed.clone();
             apply_pacing_holds_to_policy(
                 &mut policy,
                 snap.status,
@@ -865,6 +870,9 @@ impl AdHocStore {
             return Err(AdHocError::ForbiddenModel);
         }
 
+        if provider != "auto" && !crate::managed::allows(managed.as_ref(), &provider) {
+            return Err(AdHocError::ManagedPolicy(403, crate::managed::DENIED));
+        }
         if has_image && !is_vision_provider(&provider) {
             return Err(AdHocError::Vision(vision_unavailable()));
         }
@@ -1090,6 +1098,7 @@ fn parse_list_query(query: Option<&str>) -> Result<(Option<String>, Option<AdHoc
 fn map_adhoc_error(err: AdHocError) -> Response {
     match err {
         AdHocError::InvalidInput(code) => error(400, code),
+        AdHocError::ManagedPolicy(status, code) => error(status, code),
         AdHocError::ForbiddenModel => error(400, "forbidden_model"),
         AdHocError::NotFound => error(404, "not_found"),
         AdHocError::StillRunning => error(409, "adhoc_still_running"),

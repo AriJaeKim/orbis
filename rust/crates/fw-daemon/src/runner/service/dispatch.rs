@@ -22,6 +22,7 @@ impl SessionService {
         &self,
         parent_thread_id: &str,
         requested_mode: Option<PermissionMode>,
+        provider: Option<&str>,
     ) -> Result<PermissionMode, ServiceError> {
         let parent_ceiling = {
             let store = self
@@ -50,6 +51,9 @@ impl SessionService {
 
         let policy = read_managed_policy_file(&self.managed_policy_path)
             .map_err(|_| ServiceError::Unavailable("managed_policy_unavailable"))?;
+        if provider.is_some_and(|id| !crate::managed::allows(policy.as_ref(), id)) {
+            return Err(ServiceError::ManagedProviderDenied);
+        }
         if let Some(policy) = policy
             && let Some(ceiling) = policy.limits.max_runtime_mode
         {
@@ -131,7 +135,7 @@ impl SessionService {
                 "invalid text-only delegate".into(),
             ));
         }
-        self.authorized_delegate_mode(&input.parent_thread_id, Some(PermissionMode::ReadOnly))?;
+        self.authorized_delegate_mode(&input.parent_thread_id, Some(PermissionMode::ReadOnly), Some(&input.provider))?;
         let (executor, default_model) = pinned
             .or_else(|| {
                 self.loopback_executor
@@ -325,7 +329,7 @@ impl SessionService {
             None => None,
         };
         let permission_mode =
-            self.authorized_delegate_mode(&input.parent_thread_id, input.permission_mode)?;
+            self.authorized_delegate_mode(&input.parent_thread_id, input.permission_mode, Some(provider.as_str()))?;
 
         // Reserve runner capacity BEFORE persisting the delegate record so a 503
         // AtCapacity rejection never consumes the delegate ID or emits a failure wake.

@@ -85,6 +85,8 @@ pub(crate) fn execute_auto_with_fallback(
             && AutoRouteTier::from_provider(&current_req.provider) == AutoRouteTier::Cloud;
         let raw_res = if thread_prompt_interrupted() {
             Err(PromptError::InvalidInput("prompt_interrupted".into()))
+        } else if current_req.provider != "auto" && !crate::managed::allows(ctx.policy.managed.as_ref(), &current_req.provider) {
+            Err(PromptError::Unavailable(crate::managed::DENIED.into()))
         } else {
             executor.execute_auto_with_context(&current_req, trace_store, &ctx.policy)
         };
