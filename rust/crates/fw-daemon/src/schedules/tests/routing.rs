@@ -11,7 +11,9 @@ fn routed(name: &str, route: RunRoute) -> CreateScheduleRequest {
 
 #[test]
 fn legacy_records_default_to_thread_and_reserialize_without_route_keys() {
-    let legacy = r#"{"id":"sched-legacy1","name":"legacy","prompt":"check","cadence":{"kind":"interval","interval_secs":300},"status":"active","run_count":0,"created_at_ms":1000,"next_run_at_ms":301000}"#;
+    let legacy = r#"{"id":"sched-legacy1","name":"legacy","prompt":"check",
+        "cadence":{"kind":"interval","interval_secs":300},"status":"active",
+        "run_count":0,"created_at_ms":1000,"next_run_at_ms":301000}"#;
     let parsed: ScheduleRecord = serde_json::from_str(legacy).unwrap();
     assert_eq!(parsed.route, RunRoute::Thread);
     assert_eq!(parsed.backlog_repo, None);
