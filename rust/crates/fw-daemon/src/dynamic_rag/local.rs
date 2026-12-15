@@ -312,6 +312,7 @@ impl RagRetriever for CompositeLocalRagRetriever {
         {
             times.lexical_ms = Some(elapsed_ms(started));
         }
+        crate::rag_telemetry::record_query(engine, query, &outcome, &times, elapsed_ms(started));
         (outcome, times)
     }
 }

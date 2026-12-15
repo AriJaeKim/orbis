@@ -87,6 +87,7 @@ mod rag_chunks_rank;
 mod rag_indexer;
 mod rag_rebuild;
 pub mod rag_sqlite;
+pub mod rag_telemetry;
 pub mod rag_vector_provider;
 #[cfg(test)]
 mod rag_golden_eval;
