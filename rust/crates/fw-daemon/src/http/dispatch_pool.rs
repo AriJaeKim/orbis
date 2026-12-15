@@ -9,7 +9,7 @@ use std::{
 };
 
 const DEFAULT_HTTP_DISPATCH_POOL_MAX_WORKERS: usize = 64;
-const PENDING_REQUESTS: usize = 32;
+const PENDING_REQUESTS: usize = 64;
 const ACCEPT_MIN_WAIT: Duration = Duration::from_millis(1);
 const ACCEPT_MAX_WAIT: Duration = Duration::from_millis(20);
 const OVERFLOW_READERS: usize = 4;
