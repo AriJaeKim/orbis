@@ -15,6 +15,7 @@ STORES = {
     "approval_inbox.json", "balance_input.json", "daemon.lock", "daemon.log", "local-api.json",
     "schedules.json", "schedules.json.lock", "schedules.worker.lock",
     "status.json", "team_collab.json", "toggles.json",
+    "rag-engine.json", "loops-config.json", "custom-hooks.json", "hooks_toggles.json",
     "sessions/permission-ceilings/main-console.json",
     "sessions/threads/.threads.lock",
     "sessions/threads/main-console.json",

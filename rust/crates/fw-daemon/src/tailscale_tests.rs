@@ -419,13 +419,14 @@ fn http_routes_enforce_auth_and_methods() {
         assert_eq!(parsed["self_dns_name"], "fw-host.tailnet.ts.net");
         assert_eq!(parsed["tailnet_name"], "tailnet.ts.net");
         assert_eq!(parsed["serve_ports"], json!([]));
-        assert_eq!(parsed["share_tailscale_local_llms"], true);
-        assert_eq!(parsed["fleet_sharing"]["local_llms"], true);
-        assert_eq!(parsed["fleet_sharing"]["rag"], true);
-        assert_eq!(parsed["fleet_sharing"]["skills"], true);
-        assert_eq!(parsed["fleet_sharing"]["services"], true);
-        assert_eq!(parsed["fleet_sharing"]["schedules"], true);
-        assert_eq!(parsed["fleet_sharing"]["updates"], true);
+        // This probe has no toggle store, so every sharing capability fails closed.
+        assert_eq!(parsed["share_tailscale_local_llms"], false);
+        assert_eq!(parsed["fleet_sharing"]["local_llms"], false);
+        assert_eq!(parsed["fleet_sharing"]["rag"], false);
+        assert_eq!(parsed["fleet_sharing"]["skills"], false);
+        assert_eq!(parsed["fleet_sharing"]["services"], false);
+        assert_eq!(parsed["fleet_sharing"]["schedules"], false);
+        assert_eq!(parsed["fleet_sharing"]["updates"], false);
         assert_eq!(parsed["fleet_sharing"]["peers"], json!({}));
 
         // 5. Valid HEAD -> 200 with empty body

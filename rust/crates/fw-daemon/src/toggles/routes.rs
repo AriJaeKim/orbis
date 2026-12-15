@@ -43,6 +43,22 @@ pub(super) fn parse_toggle_patch(body: &[u8]) -> Result<TogglePatch, Response> {
     if value.get("pq_tls").is_some_and(serde_json::Value::is_null) {
         return Err(error(400, "invalid_request"));
     }
+    // Stored values tolerate future fields. Reject typos on the wire before deserializing.
+    let refill = ["enabled", "min_active_streams", "max_active_streams", "max_ram_pct"];
+    let quote = [
+        "provider", "model", "next_turn_probability", "refresh_output_tokens",
+        "input_usd_per_token", "cache_read_usd_per_token", "output_usd_per_token",
+    ];
+    for (path, fields) in [
+        ("/engine_settings/slot_refill", refill.as_slice()),
+        ("/maximize_usage/cache_quote", quote.as_slice()),
+    ] {
+        if let Some(serde_json::Value::Object(obj)) = value.pointer(path)
+            && obj.keys().any(|key| !fields.contains(&key.as_str()))
+        {
+            return Err(error(400, "invalid_request"));
+        }
+    }
     let patch: TogglePatch =
         serde_json::from_value(value).map_err(|_| error(400, "invalid_request"))?;
     patch.validate().map_err(map_toggle_error)?;

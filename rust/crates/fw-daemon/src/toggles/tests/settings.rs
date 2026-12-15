@@ -43,6 +43,7 @@ fn dashboard_engine_apply_round_trips_and_rejects_form_data() {
         assert_eq!(store.load().unwrap(), saved);
     }
     for (key, value) in [
+        ("future_option", json!(true)),
         ("max_active_streams", json!(1)),
         ("max_active_streams", json!(100_001)),
         ("max_ram_pct", json!(9)),
@@ -70,6 +71,29 @@ fn dashboard_engine_apply_round_trips_and_rejects_form_data() {
         store.load().unwrap().engine_settings.unwrap().disk_free_gb,
         None
     );
+}
+
+#[test]
+fn future_toggle_fields_are_tolerated_only_on_disk() {
+    let mut state = json!(ToggleState::default());
+    state["engine_settings"] = json!(super::super::state::EngineSettings::default());
+    state["maximize_usage"] = json!({
+        "enabled": true, "modules": MaximizeUsageModules::default(),
+        "cache_quote": {"provider":"lab","model":"tiny","next_turn_probability":0.9,
+            "refresh_output_tokens":1,"input_usd_per_token":0.01,
+            "cache_read_usd_per_token":0.001,"output_usd_per_token":0.02}
+    });
+    let patch = |settings: &Value| {
+        let body = json!({"maximize_usage": settings});
+        parse_toggle_patch(body.to_string().as_bytes())
+    };
+    assert!(patch(&state["maximize_usage"]).is_ok());
+    state["engine_settings"]["slot_refill"]["future_option"] = json!(true);
+    state["maximize_usage"]["cache_quote"]["future_rate"] = json!(1);
+    assert!(patch(&state["maximize_usage"]).is_err());
+    let loaded: ToggleState = serde_json::from_value(state).unwrap();
+    assert_eq!(loaded.maximize_usage.unwrap().cache_quote.unwrap().model, "tiny");
+    assert_eq!(loaded.engine_settings.unwrap().slot_refill.min_active_streams.get(), 1);
 }
 
 #[test]

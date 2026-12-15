@@ -5,6 +5,8 @@ pub enum Authority {
     CanonicalSqlite,
     CanonicalJson,
     BootstrapOnly,
+    /// Operator-managed paths outside the daemon state directory.
+    ExternalJson,
     LockOrLog,
     ProjectionReadOnly,
 }
@@ -46,6 +48,14 @@ pub const STORES: &[StoreSpec] = &[
     store!("threads", "sessions/threads/*", CanonicalJson, "threads::store", None),
     store!("ceilings", "sessions/permission-ceilings/*", CanonicalJson, "threads::store", None),
     store!("team_collab", "team_collab.json", CanonicalJson, "team_collab", None),
+    store!("rag_engine", "rag-engine.json", CanonicalJson, "modular_choices::store", None),
+    store!("loops_config", "loops-config.json", CanonicalJson, "modular_choices::store", None),
+    store!("custom_hooks", "custom-hooks.json", CanonicalJson, "web_host_routes::hooks_custom", None),
+    store!("hook_toggles", "hooks_toggles.json", CanonicalJson, "web_host_routes::hooks_toggle", None),
+    store!("hook_config", "<fw>/hooks-config.json", ExternalJson, "web_host_routes::hooks_toggle", None),
+    store!("skill_config", "<skill>/config.json", ExternalJson, "web_host_routes::hooks_toggle", None),
+    store!("warm_budget", "<fw>/<warm-profile>/budget.json", ExternalJson, "colab_clear_lock", None),
+    store!("warm_result", "<fw>/<warm-profile>/last-result.json", ExternalJson, "colab_clear_lock", None),
     store!("config", "config.json", BootstrapOnly, "runtime::config", None),
 ];
 

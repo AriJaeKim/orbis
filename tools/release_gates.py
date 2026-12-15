@@ -377,7 +377,8 @@ def load_freeze_base(pkg, version):
     if ref is None:
         return None, None
     if not _try_git(pkg, 'ls-tree', ref, '--', SUNSET_REGISTRY):
-        commits = _try_git(pkg, 'log', '--format=%H', 'HEAD~1', '--', SUNSET_REGISTRY)
+        # On a PR merge checkout HEAD~1 is the target branch, missing the adoption commit.
+        commits = _try_git(pkg, 'log', '--format=%H', 'HEAD', '--', SUNSET_REGISTRY)
         for commit in (commits or '').splitlines():
             commit = commit.strip()
             raw = commit and _try_git(pkg, 'show', '%s:%s' % (commit, SUNSET_REGISTRY))

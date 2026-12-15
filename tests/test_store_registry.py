@@ -11,6 +11,11 @@ import subprocess
 import tomllib
 import unittest
 
+if __package__:
+    from .test_tauri_commercial_invariants import rust_non_test_spans, strip_source
+else:
+    from test_tauri_commercial_invariants import rust_non_test_spans, strip_source
+
 ROOT = Path(__file__).resolve().parents[1]
 RUST = ROOT / "rust"
 DAEMON = RUST / "crates/fw-daemon/src"
@@ -72,6 +77,19 @@ def inventory():
     return result
 
 
+@cache
+def fixture_lines(name):
+    """Fixture setup is not a store. Production Clippy also verifies these exclusions."""
+    path = RUST / name
+    source = path.read_text(encoding="utf-8")
+    if "tests" in path.relative_to(RUST).parts or path.name == "tests.rs" or path.name.endswith("_tests.rs"):
+        return range(1, len(source.splitlines()) + 1)
+    _, code = strip_source(source, rust=True)
+    spans = rust_non_test_spans(code)
+    return {line for (_, start), (end, _) in zip(spans, spans[1:])
+            for line in range(code.count("\n", 0, start) + 1, code.count("\n", 0, end) + 2)}
+
+
 def base_inventory():
     def git(*args):
         return subprocess.check_output(["git", *args], cwd=ROOT, encoding="utf-8").strip()
@@ -89,13 +107,22 @@ def base_inventory():
     path = LEGACY.relative_to(ROOT).as_posix()
     if git("ls-tree", base, "--", path):
         return json.loads(git("show", f"{base}:{path}"))
+    # A rollup may adopt and shrink the inventory in the same PR.
+    for commit in git("log", "--format=%H", "HEAD", "--", path).splitlines():
+        if git("ls-tree", commit, "--", path):
+            initial = json.loads(git("show", f"{commit}:{path}"))
+            if inventory_digest(initial) == INITIAL_SHA256:
+                return initial
     return None
+
+
+def inventory_digest(current):
+    return hashlib.sha256(json.dumps(current, sort_keys=True).encode()).hexdigest()
 
 
 def check_shrink_only(current, previous):
     if previous is None:
-        digest = hashlib.sha256(json.dumps(current, sort_keys=True).encode()).hexdigest()
-        if digest != INITIAL_SHA256:
+        if inventory_digest(current) != INITIAL_SHA256:
             raise AssertionError("Unexpected initial store inventory. Fetch the base for reductions.")
         return
     for name, keys in current.items():
@@ -109,7 +136,7 @@ class StoreRegistry(unittest.TestCase):
         tree = ast.parse((ROOT / "tests/e2e/test_daemon_seams.py").read_text(encoding="utf-8"))
         expected = next(ast.literal_eval(node.value) for node in tree.body
                         if isinstance(node, ast.Assign) and node.targets[0].id == "STORES")
-        paths = {path for _, path, authority, _ in stores() if authority != "BootstrapOnly"}
+        paths = {path for _, path, authority, _ in stores() if authority not in {"BootstrapOnly", "ExternalJson"}}
         # The harness observes transient companions and a single built-in console.
         paths.remove("sessions/threads/*")
         paths.remove("sessions/permission-ceilings/*")
@@ -130,7 +157,7 @@ class StoreRegistry(unittest.TestCase):
             for number, _, key in actual.get(name, []):
                 if allowed[key]:
                     allowed[key] -= 1
-                else:
+                elif number not in fixture_lines(name):
                     changes.append(f"unregistered store access at {name}:{number}")
             if +allowed:
                 changes.append(f"remove obsolete entries for {name}: {list(+allowed)}")
@@ -141,9 +168,14 @@ class StoreRegistry(unittest.TestCase):
         # Every resolved call must also be accounted for by the static inventory.
         config = tomllib.loads((POLICY / "clippy.toml").read_text(encoding="utf-8"))
         self.assertEqual(set(config["disallowed-methods"]), METHODS)
+        self.check_clippy(["--all-targets"])
+        # A module with a test-like name that ships in a binary still has to pass.
+        self.check_clippy(["--lib", "--bins"])
+
+    def check_clippy(self, targets):
         check = subprocess.run(
             ["cargo", "clippy", "--manifest-path", "rust/Cargo.toml", "--workspace",
-             "--all-targets", "--message-format=json", "--", "--force-warn",
+             *targets, "--message-format=json", "--", "--force-warn",
              "clippy::disallowed_methods"],
             cwd=ROOT, env={**os.environ, "CLIPPY_CONF_DIR": str(POLICY)},
             capture_output=True, text=True, encoding="utf-8", check=False,
@@ -171,6 +203,8 @@ class StoreRegistry(unittest.TestCase):
             self.assertLess(match.start() + 1, line["highlight_end"], location)
             key = (name, span["line_start"], match.start() + 1)
             self.assertTrue(key in known, location)
+            if "--all-targets" not in targets:
+                self.assertNotIn(span["line_start"], fixture_lines(name), location)
         if known:
             self.assertTrue(seen, "Clippy policy did not run on legacy calls")
 

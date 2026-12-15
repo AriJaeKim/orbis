@@ -209,6 +209,11 @@ pub struct Ledger(Connection);
 mod slot_refill_dispatch;
 impl Ledger {
     fn open_validated(path: &Path) -> Result<Self> {
+        // Concurrent first opens can race the journal-mode switch before WAL is active.
+        // Serialize initialization per database without holding the shared cache lock.
+        static OPENS: OnceLock<crate::concurrency::FileMutationQueue> = OnceLock::new();
+        let _guard = OPENS.get_or_init(Default::default).lock_file(path)
+            .map_err(|_| Error::Unavailable)?;
         let conn = Connection::open_with_flags(
             path,
             rusqlite::OpenFlags::default() | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,

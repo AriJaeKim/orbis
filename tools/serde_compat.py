@@ -398,6 +398,17 @@ def base_policy(root=ROOT, ref=None):
     if code != 0:
         raise AuditError("cannot read the tree of %s" % base.strip())
     if not listed.strip():
+        # A rollup can adopt and then shrink the policy before it lands on the base.
+        # Only the original digest may establish a baseline from the PR history.
+        code, commits = git("log", "--format=%H", "HEAD", "--", POLICY_PATH)
+        if code:
+            raise AuditError("cannot read policy history")
+        for commit in commits.splitlines():
+            code, text = git("show", "%s:%s" % (commit, POLICY_PATH))
+            if not code:
+                initial = _policy(text)
+                if allowlist_sha256(initial) == INITIAL_SHA256:
+                    return initial
         return None
     code, text = git("show", "%s:%s" % (base.strip(), POLICY_PATH))
     if code != 0:

@@ -155,6 +155,23 @@ class FreezeTests(RepoTest):
         with self.assertRaisesRegex(release.Stop, r"lists entries that .* does not.*/api/brand-new"):
             self.check("0.4.0")
 
+    def test_merge_checkout_finds_pinned_registry_on_second_parent(self):
+        self.commit("before adoption")
+        self.git("checkout", "-q", "-b", "feature")
+        initial = registry(entry(), entry("/api/old", "/v1/old"))
+        self.pinned(initial)
+        self.package(initial, ledger())
+        adopted = self.commit("adopt")
+        self.package(registry(entry()))
+        self.commit("shrink")
+        self.git("checkout", "-q", "-b", "ci", "main")
+        self.git("merge", "--no-ff", "-m", "PR merge", "feature")
+        base = gates.load_freeze_base(str(self.root), "0.4.0")
+        self.assertEqual(base, (initial, adopted))
+        gates.check_freeze(registry(entry()), *base)
+        with self.assertRaisesRegex(release.Stop, "brand-new"):
+            gates.check_freeze(registry(entry("/api/brand-new", "/v1/brand-new")), *base)
+
     def test_outside_git_only_the_pinned_initial_registry_passes(self):
         outside = tempfile.TemporaryDirectory()
         self.addCleanup(outside.cleanup)

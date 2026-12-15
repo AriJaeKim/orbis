@@ -12,7 +12,6 @@ const FULL_RAM_PCT: f64 = 100.0;
 
 /// Shared wire format for the engine toggle store and the standalone hook.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SlotRefill {
     pub enabled: bool,
     pub min_active_streams: NonZeroU32,

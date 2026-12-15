@@ -375,11 +375,7 @@ function daemonAuthorityOk(authority: string): boolean {
   if (authority.startsWith("[")) {
     const close = authority.indexOf("]");
     if (close < 0 || !/^[0-9A-Fa-f:.]+$/.test(authority.slice(1, close))) return false;
-    try {
-      new URL(`http://${authority.slice(0, close + 1)}`);
-    } catch {
-      return false;
-    }
+    // validateEndpointUrl parses the complete URL next, including the IPv6 literal.
     rest = authority.slice(close + 1);
   } else {
     const colon = authority.indexOf(":");

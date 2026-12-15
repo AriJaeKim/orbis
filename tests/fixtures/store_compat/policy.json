@@ -39,7 +39,6 @@
     {"store": "toggles.json", "file": "rust/crates/fw-daemon/src/toggles/state.rs", "type": "MaximizeUsageModules"},
     {"store": "toggles.json", "file": "rust/crates/fw-daemon/src/toggles/state.rs", "type": "MaximizeUsageSettings"},
     {"store": "toggles.json", "file": "rust/crates/fw-daemon/src/toggles/state.rs", "type": "PaceGoal"},
-    {"store": "toggles.json", "file": "rust/crates/fw-daemon/src/toggles/state.rs", "type": "SlotRefill"},
     {"store": "toggles.json", "file": "rust/crates/fw-daemon/src/toggles/state.rs", "type": "ToggleState"}
   ],
   "strict_request_dtos": [

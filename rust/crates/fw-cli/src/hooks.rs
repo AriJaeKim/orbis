@@ -312,7 +312,7 @@ fn commit(
             if fs::read(path)? != original {
                 return Err("client file changed".into());
             }
-            fs::rename(&temp, path)?;
+            crate::diagnostics::replace_file_atomic(&temp, path)?;
         } else {
             fs::hard_link(&temp, path)?;
         }

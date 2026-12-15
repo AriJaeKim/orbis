@@ -14,7 +14,6 @@ use serde_json::{Value, json};
 use std::{sync::Mutex, time::Instant};
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct Quote {
     pub provider: String,
     pub model: String,
