@@ -35935,7 +35935,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       };
       setStatus("Running", "running", $("composerFamily")?.value || "Auto", "live");
       if (attachments.length) removeAttachments(attachments);
-      return Promise.resolve(submitComposer(undefined, { promptId, skipNlRoute: true, skipEnsureThread: true, livePrompt: promptText, receipt, sideChat: opts?.sideChat, afterSendPaint, project: createdProject, targetThreadId: stayTargetId || undefined, attachments })).then((result) => {
+      return Promise.resolve(submitComposer(undefined, {
+        promptId, skipNlRoute: true, skipEnsureThread: true, livePrompt: promptText, receipt,
+        sideChat: opts?.sideChat, afterSendPaint, project: createdProject,
+        targetThreadId: stayTargetId || undefined, attachments,
+      })).then((result) => {
         if (result?.ok || result?.aborted) receipt.textContent = result.aborted ? "Stopped" : "Sent";
         if (result && result.aborted) {
           if (onOrigin()) {
