@@ -1,0 +1,308 @@
+//! Allowed methods and request body limits by resource.
+
+use super::*;
+
+pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
+    match res {
+        Resource::ApprovalDecide(_) | Resource::TeamInvite | Resource::TeamRole => "POST",
+        Resource::Bookmarks | Resource::Skills => "GET, HEAD, PUT",
+        Resource::Approvals | Resource::RagTelemetry | Resource::TeamRoster | Resource::GlassesHud => ALLOW,
+        Resource::DelegationBalancePolicy => "PUT",
+        Resource::Health
+        | Resource::Capabilities
+        | Resource::Status
+        | Resource::Pacing
+        | Resource::Providers
+        | Resource::DashboardSnapshot
+        | Resource::Ready
+        | Resource::T3Quota
+        | Resource::IntegrationStatus
+        | Resource::ColabPacing
+        | Resource::RegressionSummary
+        | Resource::ColabStatus
+        | Resource::TokenEconomics
+        | Resource::TelemetryResources
+        | Resource::DelegationBalance
+        | Resource::TailscaleStatus
+        | Resource::StandaloneCutover
+        | Resource::CoachLessons
+        | Resource::ModelCatalog
+        | Resource::License
+        | Resource::CutoverReadiness
+        | Resource::ProviderAuth
+        | Resource::EventsStream
+        | Resource::Delegate(_)
+        | Resource::DelegateLogs(_)
+        | Resource::WorktreeDiff(_)
+        | Resource::WebUiIndex
+        | Resource::WebUiSpaFallback
+        | Resource::WebUiAsset(_)
+        | Resource::ApkDownload
+        | Resource::ApkDownloadNamed(_)
+        | Resource::ApkManifest
+        | Resource::Healthz
+        | Resource::PromptHistory
+        | Resource::PromptTrace
+        | Resource::ThreadOutput
+        | Resource::ThreadTail(_)
+        | Resource::LocalLlmStatus
+        | Resource::WorkspaceTree
+        | Resource::WorkspaceFile
+        | Resource::WorkspaceGit
+        | Resource::Live
+        | Resource::FleetPeers
+        | Resource::RagContents
+        | Resource::RagProbe
+        | Resource::LoopsCatalog
+        | Resource::ProviderCapabilities
+        | Resource::LegacyThreadDetail
+        | Resource::UpdaterStatus
+        | Resource::SecretsPending
+        | Resource::Devices
+        | Resource::BacklogSummary | Resource::PreviewStatus => ALLOW,
+        Resource::Threads
+        | Resource::Delegates
+        | Resource::RagThreadsSearch
+        | Resource::RagQuery
+        | Resource::RagEngine
+        | Resource::RagCollections
+        | Resource::RagRebuild
+        | Resource::RagSync
+        | Resource::Worktrees => "GET, HEAD, POST",
+        Resource::WorktreePrune => "POST",
+        Resource::Backlog | Resource::FeatureRequests => "GET, HEAD, POST",
+        Resource::AdHocThreads => "GET, HEAD, POST",
+        Resource::Thread(_) => "GET, HEAD, PATCH, DELETE",
+        Resource::AdHocThread(_) => "GET, HEAD, DELETE",
+        Resource::CustomScripts => "GET, HEAD, POST",
+        Resource::CustomScriptsConfig => "GET, HEAD, PUT",
+        Resource::CustomScript(_) => "GET, HEAD, PUT, PATCH, DELETE",
+        Resource::CustomScriptRun(_) => "POST",
+        Resource::CoreVerify => "POST",
+        Resource::Cores => "GET, POST, PATCH, DELETE",
+        Resource::Packs => "GET, POST",
+        Resource::Pack(_) => "PUT, DELETE",
+        Resource::PackExport(_) => "POST",
+        Resource::ReviewProcess(target) => target.allowed_methods(),
+        Resource::Experiments(route) => route.allow(),
+        Resource::CustomHarnesses => "GET, POST, DELETE",
+        Resource::ModelRegistry => "GET, HEAD, POST",
+        Resource::RegistryItem => "PUT, DELETE",
+        Resource::RegistryProbe => "POST",
+        Resource::CustomProviders => "GET, HEAD, POST",
+        Resource::CustomProvider(_) => "DELETE",
+        Resource::ProviderIngest => "POST",
+        Resource::PromptSteer => "GET, HEAD, POST",
+        Resource::Toggles => "GET, HEAD, POST, PATCH",
+        Resource::LocalLlmConfig => "PUT",
+        Resource::McpConfigs => "GET",
+        Resource::McpServers => "POST",
+        Resource::McpServer(_) => "DELETE",
+        Resource::DispatchLedger => DISPATCH_LEDGER_ALLOW,
+        Resource::FilePolicy => "GET, POST",
+        Resource::FileSession => "GET",
+        Resource::FileCheck
+        | Resource::CodexApiSettings
+        | Resource::ProviderPacingMode
+        | Resource::BacklogClose | Resource::RagDocument | Resource::RagSyncConfig => "POST",
+        Resource::RagPolicy => "GET, HEAD, PUT, POST",
+        Resource::ContextPolicy | Resource::AutoPolicy | Resource::Grants => {
+            "GET, HEAD, PUT"
+        }
+        Resource::ThreadMessages(_)
+        | Resource::LicenseImport
+        | Resource::ThreadHandoff(_)
+        | Resource::ImportHandoff
+        | Resource::ThreadClear(_)
+        | Resource::ThreadArchive(_)
+        | Resource::ThreadInterrupt(_)
+        | Resource::DelegateCancel(_)
+        | Resource::Verify
+        | Resource::Reviews
+        | Resource::ModelRefresh
+        | Resource::DispatchEvaluate
+        | Resource::SafeConsoleCheck
+        | Resource::SchedulePreview
+        | Resource::HarnessPrompt
+        | Resource::ColabStart
+        | Resource::ColabStop
+        | Resource::ColabClearLock
+        | Resource::WebPrompt
+        | Resource::HooksToggle
+        | Resource::LocalLlmStart
+        | Resource::LocalLlmStop
+        | Resource::HooksConfig
+        | Resource::Clarify
+        | Resource::Attachments
+        | Resource::Transcribe
+        | Resource::ProvidersTest
+        | Resource::ProvidersScript
+        | Resource::ExportConfigsMd
+        | Resource::ExportInfo
+        | Resource::ImportService
+        | Resource::DiagnosticsExport
+        | Resource::LoopsToggle
+        | Resource::AutoClassify
+        | Resource::ProviderEval
+        | Resource::ProviderOutcome
+        | Resource::UpdaterCheck
+        | Resource::UpdaterRemove
+        | Resource::UpdaterRestore
+        | Resource::CoachLessonsPropose
+        | Resource::CoachTick
+        | Resource::CoachLessonsVerify
+        | Resource::SecretsRequest
+        | Resource::SecretsSubmit(_)
+        | Resource::SecretsCancel(_)
+        | Resource::SecretsConsume(_)
+        | Resource::DeviceScreenshot(_)
+        | Resource::DeviceAction(_)
+        | Resource::PreviewOpen
+        | Resource::PreviewScreenshot
+        | Resource::PreviewHtmlValidate => "POST",
+        Resource::ColabSettings => "PATCH",
+        Resource::ModelDrift(route) => route.allow(),
+        Resource::FeatureRequest(_) => "PATCH, DELETE",
+        Resource::Review(_) => "GET",
+        Resource::Worktree(_) => "DELETE",
+        Resource::Projects => "GET, HEAD, POST",
+        Resource::ProjectRules(_) => "GET, HEAD",
+        Resource::Project(_) => "GET, HEAD, PATCH, DELETE",
+        Resource::ProjectDesignDoc(_) => DESIGN_DOC_ALLOW,
+        Resource::MemoryFiles => MEMORY_LIST_ALLOW,
+        Resource::MemoryFile(_) => MEMORY_SLOT_ALLOW,
+        Resource::WakeStatus => "GET, HEAD",
+        Resource::WakePoll | Resource::WakeDelivery => "POST",
+        Resource::T3Read(_) => ALLOW,
+        Resource::T3Send(_) => "POST",
+        Resource::T3Threads | Resource::Schedules => "GET, HEAD, POST",
+        Resource::Schedule(_) => "GET, HEAD, PATCH, DELETE",
+        Resource::ScheduleRun(_) => "POST",
+        Resource::Desktop(route) => route.methods(),
+        Resource::HookTimers | Resource::HooksCustom => "GET, HEAD, POST",
+        Resource::HookTimer(_) => "GET, HEAD, PATCH, DELETE",
+        Resource::HookTimerRun(_) => "POST",
+        Resource::HookTimerLogs(_) | Resource::ScheduleArtifact(..) => ALLOW,
+        Resource::WakeInbox | Resource::PrWatches | Resource::PrCiLogs(_) => ALLOW,
+        Resource::PrWatchCreate | Resource::PrCiRerun(_) => "POST",
+        Resource::PrUnwatch(_) => "DELETE",
+    }
+}
+
+/// Methods whose request may carry a body. Every other method is rejected with
+/// `request_body_not_allowed` when bytes follow the head.
+pub(super) fn method_carries_body(method: &str) -> bool {
+    matches!(method, "POST" | "PUT" | "PATCH")
+}
+
+pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
+    match res {
+        Resource::ApprovalDecide(_) => crate::approval_inbox::MAX_APPROVAL_DECIDE_BODY_BYTES,
+        Resource::TeamInvite | Resource::TeamRole => crate::team_collab::MAX_BODY_BYTES,
+        Resource::Bookmarks => crate::backlog_bookmarks::MAX_BODY_BYTES,
+        Resource::DelegationBalancePolicy => crate::workload_balancer::MAX_POLICY_BYTES,
+        Resource::ModelRefresh => crate::model_catalog_routes::MAX_MODEL_REFRESH_BODY_BYTES,
+        Resource::DispatchEvaluate => MAX_DISPATCH_EVAL_BODY_BYTES,
+        Resource::DispatchLedger => MAX_DISPATCH_LEDGER_BODY_BYTES,
+        Resource::Thread(_) => MAX_THREAD_PATCH_BODY_BYTES,
+        Resource::SafeConsoleCheck | Resource::WakePoll => 0,
+        Resource::WakeDelivery => crate::wake_router::MAX_WAKE_DELIVERY_BODY_BYTES,
+        Resource::SchedulePreview => MAX_SCHEDULE_PREVIEW_BODY_BYTES,
+        Resource::Schedules | Resource::Schedule(_) => MAX_SCHEDULE_WRITE_BODY_BYTES,
+        Resource::ScheduleRun(_) | Resource::CoachTick => MAX_SCHEDULE_RUN_BODY_BYTES,
+        Resource::HookTimers | Resource::HookTimer(_) => MAX_HOOK_TIMER_WRITE_BODY_BYTES,
+        Resource::HookTimerRun(_) => MAX_HOOK_TIMER_RUN_BODY_BYTES,
+        Resource::LicenseImport => MAX_LICENSE_BYTES,
+        Resource::HarnessPrompt => MAX_HARNESS_BODY_BYTES,
+        Resource::ColabStart
+        | Resource::ColabStop
+        | Resource::ColabClearLock
+        | Resource::ColabSettings => {
+            MAX_COLAB_BODY_BYTES
+        }
+        Resource::UpdaterCheck | Resource::UpdaterRemove | Resource::UpdaterRestore => {
+            MAX_UPDATER_BODY_BYTES
+        }
+        Resource::CoachLessonsPropose | Resource::CoachLessonsVerify => MAX_COACH_WRITE_BODY_BYTES,
+        Resource::SecretsRequest => MAX_SECRET_REQUEST_BODY_BYTES,
+        Resource::SecretsSubmit(_) => MAX_SECRET_SUBMIT_BODY_BYTES,
+        Resource::SecretsCancel(_) | Resource::SecretsConsume(_) => MAX_SECRET_ACTION_BODY_BYTES,
+        Resource::Toggles => MAX_TOGGLES_BODY_BYTES,
+        Resource::T3Threads | Resource::T3Send(_) => crate::t3_chat::MAX_BODY,
+        Resource::ThreadHandoff(_) => MAX_HANDOFF_EXPORT_BODY_BYTES,
+        Resource::ImportHandoff => crate::handoff_budget::HANDOFF_BYTE_CAP as usize,
+        Resource::McpServers => crate::mcp_manager::MAX_BODY_BYTES,
+        Resource::LocalLlmConfig => crate::local_llm::MAX_CONFIG_BYTES,
+        Resource::LocalLlmStatus | Resource::LocalLlmStart | Resource::LocalLlmStop => 0,
+        Resource::WebPrompt => {
+            if web_host_uploads {
+                MAX_PROMPT_WITH_IMAGES_BODY_BYTES
+            } else {
+                MAX_PROMPT_BODY_BYTES
+            }
+        }
+        Resource::PromptSteer => MAX_PROMPT_STEER_BODY_BYTES,
+        Resource::Desktop(route) => route.body_limit(),
+        Resource::HooksToggle => MAX_HOOKS_TOGGLE_BODY_BYTES,
+        Resource::HooksConfig | Resource::HooksCustom => MAX_HOOKS_EDIT_BODY_BYTES,
+        Resource::Clarify => crate::clarify::MAX_CLARIFY_BODY_BYTES,
+        Resource::Attachments | Resource::Transcribe => {
+            if web_host_uploads {
+                MAX_PROMPT_WITH_IMAGES_BODY_BYTES
+            } else {
+                MAX_PROMPT_BODY_BYTES
+            }
+        }
+        Resource::ProvidersTest | Resource::ProvidersScript => {
+            crate::live_routes::MAX_PROVIDER_TEST_BODY_BYTES
+        }
+        Resource::ExportConfigsMd => {
+            crate::export_import_routes::MAX_EXPORT_CONFIGS_BODY_BYTES
+        }
+        Resource::ExportInfo | Resource::ImportService => {
+            crate::export_import_routes::MAX_EXPORT_BODY_BYTES
+        }
+        Resource::DiagnosticsExport => {
+            crate::export_import_routes::MAX_DIAGNOSTICS_EXPORT_BODY_BYTES
+        }
+        Resource::Backlog | Resource::BacklogClose | Resource::FeatureRequests | Resource::FeatureRequest(_) => MAX_FEATURE_REQUEST_BODY_BYTES,
+        Resource::CodexApiSettings => crate::codex_api::MAX_BODY_BYTES,
+        Resource::Packs | Resource::Pack(_) | Resource::PackExport(_) => crate::packs::MAX_BODY_BYTES,
+        Resource::ReviewProcess(_) => crate::review_process_routes::MAX_BODY_BYTES,
+        Resource::Experiments(_) => crate::experiment_routes::MAX_EXPERIMENT_BODY_BYTES,
+        Resource::CustomHarnesses => crate::custom_harnesses::MAX_BODY_BYTES,
+        Resource::ModelRegistry | Resource::RegistryItem | Resource::RegistryProbe => MAX_CUSTOM_PROVIDER_BODY_BYTES,
+        Resource::CustomProviders => MAX_CUSTOM_PROVIDER_BODY_BYTES,
+        Resource::ProviderIngest => MAX_PROVIDER_INGEST_BODY_BYTES,
+        Resource::RagThreadsSearch => crate::thread_rag::MAX_THREAD_RAG_BODY_BYTES,
+        Resource::RagRebuild | Resource::RagSync => crate::rag_rebuild::MAX_BODY_BYTES,
+        Resource::RagCollections => crate::rag_collections::MAX_BODY_BYTES,
+        Resource::RagEngine => MAX_RAG_ENGINE_BODY_BYTES,
+        Resource::FilePolicy | Resource::FileCheck => crate::file_policy::MAX_BODY_BYTES,
+        Resource::RagPolicy => crate::rag_admin::MAX_SOURCE_BODY_BYTES.max(MAX_RAG_POLICY_BODY_BYTES),
+        Resource::RagQuery | Resource::RagDocument => crate::rag_admin::MAX_QUERY_BODY_BYTES,
+        Resource::RagSyncConfig => crate::rag_indexer::MAX_CONFIG_BODY_BYTES,
+        Resource::CoreVerify => crate::cores::VERIFY_LIMIT,
+        Resource::Cores => crate::cores::LIMIT,
+        Resource::Grants => crate::grants::MAX_BODY_BYTES,
+        Resource::LoopsToggle => MAX_LOOPS_TOGGLE_BODY_BYTES,
+        Resource::AutoPolicy => MAX_AUTO_POLICY_BODY_BYTES,
+        Resource::AutoClassify => MAX_AUTO_CLASSIFY_BODY_BYTES,
+        Resource::AdHocThreads => MAX_ADHOC_BODY_BYTES,
+        Resource::CustomScripts
+        | Resource::CustomScriptsConfig
+        | Resource::CustomScript(_) => MAX_SCRIPT_BODY_BYTES,
+        Resource::CustomScriptRun(_) => MAX_SCRIPT_RUN_BODY_BYTES,
+        Resource::ProviderEval => MAX_EVAL_BODY_BYTES,
+        Resource::ProviderOutcome => MAX_OUTCOME_BODY_BYTES,
+        Resource::ModelDrift(route) => route.max_body_bytes(),
+        Resource::Projects | Resource::Project(_) => projects::LIMIT,
+        Resource::ProjectDesignDoc(_) => MAX_DESIGN_DOC_BODY_BYTES,
+        Resource::MemoryFile(_) => MAX_MEMORY_FILE_BODY_BYTES,
+        Resource::DeviceScreenshot(_) | Resource::DeviceAction(_) => MAX_DEVICE_BODY_BYTES,
+        Resource::PreviewOpen | Resource::PreviewScreenshot => MAX_PREVIEW_BODY_BYTES,
+        Resource::PreviewHtmlValidate => crate::html_render_safety::MAX_PAGE_BYTES as usize,
+        Resource::PrWatchCreate | Resource::PrCiRerun(_) => MAX_PR_WATCH_BODY_BYTES,
+        _ => MAX_BODY_BYTES,
+    }
+}
