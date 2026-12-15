@@ -35,6 +35,7 @@ OTHER = "b" * 40
 NOW = datetime(2026, 12, 15, 12, 0, 0, tzinfo=timezone.utc)
 SEED = bytes(range(32))
 PASSED = {"provider": "passed", "colab": "passed"}
+UNSIGNED = "--allow-unsigned-live-lane-receipt"
 
 
 class ReceiptCase(unittest.TestCase):
@@ -91,6 +92,19 @@ class FreshReceipt(ReceiptCase):
         self.assertEqual(written, self.path)
         self.assertEqual(os.listdir(self.tmp.name), ["live-lane.json"])
         self.assertTrue(self.check()["ok"])
+
+    def test_a_taken_temporary_name_is_left_alone(self):
+        taken = self.path.with_name(self.path.name + ".tmp-%d" % os.getpid())
+        taken.write_bytes(b"someone else's file")
+        with self.assertRaises(FileExistsError):
+            lane.write_receipt(self.path, self.receipt())
+        self.assertEqual(taken.read_bytes(), b"someone else's file")
+        self.assertFalse(self.path.exists())
+
+    def test_a_failed_write_removes_only_its_own_temporary_file(self):
+        with patch.object(lane.os, "replace", side_effect=OSError("disk")), self.assertRaises(OSError):
+            lane.write_receipt(self.path, self.receipt())
+        self.assertEqual(os.listdir(self.tmp.name), [])
 
     def test_exactly_at_the_limit_passes_and_one_second_over_is_stale(self):
         receipt = self.receipt(age_hours=36)
@@ -356,27 +370,78 @@ class ReleaseGate(ReceiptCase):
                                  self.tmp.name, "--commit", HEAD, "--out", self.tmp.name, *extra])
         return code, stdout.getvalue() + stderr.getvalue()
 
-    def test_release_build_stops_on_a_missing_receipt(self):
-        code, log = self.build("--live-lane-receipt", str(self.path))
+    def refused(self, reason, *extra):
+        code, log = self.build(*extra)
         self.assertEqual(code, 1)
-        self.assertIn("live-lane receipt refused: receipt_missing", log)
+        self.assertIn("live-lane receipt refused: " + reason, log)
         self.assertNotIn("reached the signing key", log)
 
-    def test_release_build_stops_on_a_stale_or_wrong_head_receipt(self):
-        self.save(lane.build_receipt(HEAD, PASSED, now=datetime.now(timezone.utc) - timedelta(hours=37)))
-        self.assertIn("receipt_stale", self.build("--live-lane-receipt", str(self.path))[1])
-        self.save(lane.build_receipt(OTHER, PASSED))
-        code, log = self.build("--live-lane-receipt", str(self.path))
-        self.assertEqual(code, 1)
-        self.assertIn("head_mismatch", log)
-        self.assertNotIn("reached the signing key", log)
-
-    def test_release_build_continues_past_a_fresh_receipt(self):
-        self.save(lane.build_receipt(HEAD, PASSED))
-        code, log = self.build("--live-lane-receipt", str(self.path))
+    def passed(self, *extra):
+        code, log = self.build(*extra)
         self.assertEqual(code, 1)
         self.assertNotIn("live-lane", log)
         self.assertIn("reached the signing key", log)
+
+    def key_file(self, seed=SEED, name="lane.pub"):
+        path = Path(self.tmp.name) / name
+        path.write_text(lane.ED.public_key(seed).hex() + "\n", encoding="ascii")
+        return str(path)
+
+    def test_release_build_stops_on_a_missing_receipt(self):
+        self.refused("receipt_missing", "--live-lane-receipt", str(self.path), UNSIGNED)
+        self.refused("receipt_missing", "--live-lane-receipt", str(self.path), "--live-lane-pubkey", self.key_file())
+
+    def test_release_build_treats_an_empty_receipt_path_as_missing(self):
+        self.refused("receipt_missing", "--live-lane-receipt", "", UNSIGNED)
+        self.refused("receipt_missing", "--live-lane-receipt=", "--live-lane-pubkey", self.key_file())
+        self.refused("no public key", "--live-lane-receipt", "")
+
+    def test_release_build_stops_on_a_stale_or_wrong_head_receipt(self):
+        self.save(lane.build_receipt(HEAD, PASSED, now=datetime.now(timezone.utc) - timedelta(hours=37)))
+        self.refused("receipt_stale", "--live-lane-receipt", str(self.path), UNSIGNED)
+        self.save(lane.build_receipt(OTHER, PASSED))
+        self.refused("head_mismatch", "--live-lane-receipt", str(self.path), UNSIGNED)
+
+    def test_release_build_continues_past_a_fresh_receipt(self):
+        self.save(lane.build_receipt(HEAD, PASSED))
+        self.passed("--live-lane-receipt", str(self.path), UNSIGNED)
+
+    def test_release_build_refuses_an_unverified_receipt_unless_told_to_accept_it(self):
+        self.save(lane.build_receipt(HEAD, PASSED, seed=SEED))
+        self.refused("no public key to verify its signature", "--live-lane-receipt", str(self.path))
+
+    def test_release_build_verifies_the_signature_with_the_given_key(self):
+        receipt, key = ["--live-lane-receipt", str(self.path)], ["--live-lane-pubkey", self.key_file()]
+        stale = lane.build_receipt(HEAD, PASSED, now=datetime.now(timezone.utc) - timedelta(hours=40), seed=SEED)
+        self.save(lane.build_receipt(HEAD, PASSED, seed=SEED))
+        self.passed(*receipt, *key)
+        self.refused("invalid_signature", *receipt, "--live-lane-pubkey", self.key_file(bytes(range(1, 33)), "b.pub"))
+        self.refused("--allow-unsigned-live-lane-receipt cannot be used with the public key", *receipt, *key, UNSIGNED)
+        self.save(lane.build_receipt(HEAD, PASSED))
+        self.refused("receipt_unsigned", *receipt, *key)
+        # A stale receipt re-dated by someone without the seed: the hash is right, the signature is not.
+        self.save(self.resealed(stale, timestamp_utc=lane.build_receipt(HEAD, PASSED)["timestamp_utc"]))
+        self.passed(*receipt, UNSIGNED)
+        self.refused("invalid_signature", *receipt, *key)
+
+    def test_release_build_uses_the_configured_key_by_default(self):
+        receipt = ["--live-lane-receipt", str(self.path)]
+        with patch.object(release, "LIVE_LANE_PUBKEY_FILE", self.key_file()):
+            self.save(lane.build_receipt(HEAD, PASSED))
+            self.refused("receipt_unsigned", *receipt)
+            self.refused("--allow-unsigned-live-lane-receipt cannot be used with the public key", *receipt, UNSIGNED)
+            self.save(lane.build_receipt(HEAD, PASSED, seed=SEED))
+            self.passed(*receipt)
+            self.refused("invalid_signature", *receipt, "--live-lane-pubkey", self.key_file(bytes(32), "b.pub"))
+        self.assertFalse(os.path.lexists(release.LIVE_LANE_PUBKEY_FILE), "no key is configured in this checkout")
+
+    def test_release_build_refuses_an_unusable_key_or_options_without_a_receipt(self):
+        self.save(lane.build_receipt(HEAD, PASSED, seed=SEED))
+        for key in ("", str(self.path), str(Path(self.tmp.name) / "absent.pub"), self.tmp.name):
+            with self.subTest(key=key):
+                self.refused("public key", "--live-lane-receipt", str(self.path), "--live-lane-pubkey", key)
+        self.refused("--live-lane-pubkey and", "--live-lane-pubkey", self.key_file())
+        self.refused("--live-lane-pubkey and", UNSIGNED)
 
     def test_release_build_without_the_flag_is_unchanged(self):
         code, log = self.build()

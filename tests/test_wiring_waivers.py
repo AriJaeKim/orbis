@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import warnings
 
 sys.dont_write_bytecode = True
 
@@ -112,6 +113,20 @@ class DocumentChecks(unittest.TestCase):
             "code": "waiver_expiring", "id": "ui-export-button", "days_left": 7, "owner": "panel-team",
             "issue": "#412", "expires_at": (TODAY + timedelta(days=7)).isoformat()}])
         self.assertEqual(result["active"], 1)
+
+    def test_expiring_waivers_are_raised_as_python_warnings(self):
+        result = self.check(waiver(days=7), waiver(id="sooner", days=2), waiver(id="later", days=8))
+        self.assertEqual([(row["code"], row["id"], row["days_left"]) for row in result["warnings"]],
+                         [("waiver_expiring", "ui-export-button", 7), ("waiver_expiring", "sooner", 2)])
+        expected = ["wiring waiver sooner expires in 2 day(s) on 2026-12-17 (owner panel-team, issue #412)",
+                    "wiring waiver ui-export-button expires in 7 day(s) on 2026-12-22 (owner panel-team, issue #412)"]
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            self.assertEqual(waivers.warn_expiring(result), expected)
+            self.assertEqual(waivers.warn_expiring(self.check(waiver(days=8))), [])
+        self.assertEqual([(entry.category, str(entry.message)) for entry in caught],
+                         [(waivers.WaiverExpiringWarning, message) for message in expected])
+        self.assertEqual(caught[0].filename, __file__)
 
     def test_no_warning_outside_the_window(self):
         self.assertEqual(self.check(waiver(days=8))["warnings"], [])
@@ -235,6 +250,22 @@ class CommittedFile(unittest.TestCase):
         result = waivers.check_file()
         self.assertEqual(result["errors"], [])
         self.assertTrue(result["ok"])
+        # A waiver in its last days still passes, so it is printed and raised as a warning, not dropped.
+        waivers.report(result)
+        self.assertEqual(len(waivers.warn_expiring(result)), len(result["warnings"]))
+        self.assertEqual([row for row in result["warnings"]
+                          if row["code"] != "waiver_expiring" or not 1 <= row["days_left"] <= 7], [])
+
+    def test_committed_waivers_warn_through_their_last_seven_days(self):
+        doc = json.loads(waivers.DEFAULT_FILE.read_text(encoding="utf-8"))
+        rows = doc["waivers"] or [waiver()]
+        for row in rows:
+            expires = date.fromisoformat(row["expires_at"])
+            for days, warned in ((8, []), (7, [row["id"]]), (1, [row["id"]])):
+                with self.subTest(id=row["id"], days=days):
+                    result = waivers.check_document(dict(doc, waivers=[row]), expires - timedelta(days=days))
+                    self.assertEqual([found["id"] for found in result["warnings"]], warned)
+                    self.assertEqual(result["errors"], [])
 
     def test_committed_file_declares_the_policy(self):
         doc = json.loads(waivers.DEFAULT_FILE.read_text(encoding="utf-8"))

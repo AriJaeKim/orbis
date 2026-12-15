@@ -7,11 +7,13 @@ real stores. Here the sources are read without compiling them.
 import functools
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 
@@ -26,9 +28,7 @@ RELEASE = FIXTURES / "v0.3.2"
 RUST_TEST = ROOT / "rust" / "crates" / "fw-daemon" / "tests" / "store_compat.rs"
 UNKNOWN_FIELD = "future_v040_flag"
 PERSISTED_STORES = {"toggles.json", "schedules.json", "config.json", "balance_input.json"}
-# Strict persisted types that existed when the policy was adopted. Lower this as they are relaxed; a new
-# persisted type must never need it raised.
-ALLOWLIST_CEILING = 16
+ROWS = "rust/crates/demo/src/rows.rs"
 
 STORE = "rust/crates/demo/src/store.rs"
 API = "rust/crates/demo/src/api.rs"
@@ -108,7 +108,7 @@ class Parsing(unittest.TestCase):
             /// Docs may say deny_unknown_fields too.
             struct Quiet { a: u8 }
             const NOTE: &str = "#[serde(deny_unknown_fields)] struct Fake { a: u8 }";
-            const RAW: &[u8] = br#"{"a": "#[serde(deny_unknown_fields)]"}"#;
+            const RAW: &[u8] = br##"{"a": "#[serde(deny_unknown_fields)]"}"##;
         '''))
         self.assertFalse(items["Quiet"]["strict"])
         self.assertNotIn("Fake", items)
@@ -125,8 +125,15 @@ class Parsing(unittest.TestCase):
         self.assertEqual(serde.used_names(items["After"]), ["Inner"])
         self.assertIn("matches!", items["noisy"]["body"])
 
+    def test_whitespace_inside_an_attribute_does_not_hide_it(self):
+        items = by_name(parse("# [serde(deny_unknown_fields)]\nstruct Spaced { a: u8 }\n"
+                              "#\n  [ serde ( deny_unknown_fields ) ]\npub struct Split { a: u8 }\n"
+                              "# [derive(Debug)]\nstruct Loose { a: u8 }\n"))
+        self.assertEqual([items[name]["strict"] for name in ("Spaced", "Split", "Loose")], [True, True, False])
+
     def test_an_attribute_that_attaches_to_nothing_parsed_is_an_error(self):
         for source in ("#[serde(deny_unknown_fields)]\nimpl Thing {}\n",
+                       "macro_rules! strict { () => { deny_unknown_fields }; }\n",
                        "#[serde(deny_unknown_fields)]\nfn build() {}\n",
                        "struct Holder {\n    #[serde(deny_unknown_fields)]\n    inner: u8,\n}\n"):
             with self.subTest(source=source), self.assertRaises(serde.AuditError):
@@ -242,6 +249,20 @@ class Audit(unittest.TestCase):
         self.assertEqual(types(result["new_strict"]), ["State"])
         self.assertEqual(result["strict_roots"], {"state.json": True})
 
+    def test_a_strict_type_persisted_through_an_import_alias_fails(self):
+        strict = parse("#[serde(deny_unknown_fields)]\npub struct Row { v: u8 }\n", ROWS)
+        export = parse("pub use crate::rows::Row as Kept;\n", "rust/crates/demo/src/lib.rs")
+        for use, field in (("use crate::rows::Row as Stored;", "Stored"),
+                           ("use crate::{api::Patch, rows::{self as R, Row as Stored}};", "Stored"),
+                           ("pub(crate) use crate::rows::Row::{self as Stored};", "Stored"),
+                           ("use crate::rows as R;", "R::Row"), ("", "crate::rows::Row"), ("", "Kept")):
+            with self.subTest(use=use, field=field):
+                store = parse("%s\nstruct Row { v: u8 }\nstruct State { rows: Vec<%s> }\n" % (use, field))
+                result = serde.audit(policy(), store + strict + export)
+                self.assertEqual([(row["file"], row["type"]) for row in result["new_strict"]], [(ROWS, "Row")])
+        plain = parse("use crate::rows::Row as Stored;\nstruct Row { v: u8 }\nstruct State { rows: Vec<Row> }\n")
+        self.assertTrue(serde.audit(policy(), plain + strict + export)["ok"])
+
     def test_a_baselined_strict_type_passes(self):
         result = run(self.STRICT_NESTED, allow=["Row"])
         self.assertTrue(result["ok"])
@@ -312,6 +333,28 @@ class Audit(unittest.TestCase):
                 serde.load_policy(Path(tmp) / "absent.json")
 
 
+class AllowlistGuard(unittest.TestCase):
+    def test_replacing_an_exception_at_equal_cardinality_fails(self):
+        base, swapped = policy(allow=["Row", "Old"]), policy(allow=["New", "Row"])
+        self.assertEqual(len(swapped["strict_persisted_allowlist"]), len(base["strict_persisted_allowlist"]))
+        self.assertEqual(serde.allowlist_growth(swapped, base), [("state.json", STORE, "New")])
+        self.assertEqual(serde.allowlist_growth(policy(allow=["Old"]), base), [])
+        self.assertEqual(serde.allowlist_growth(base, base), [])
+
+    def test_without_a_base_policy_only_the_adopted_allowlist_passes(self):
+        base, swapped = policy(allow=["Row", "Old"]), policy(allow=["New", "Row"])
+        with patch.object(serde, "INITIAL_SHA256", serde.allowlist_sha256(base)):
+            self.assertEqual(serde.allowlist_growth(base, None), [])
+            for other in (swapped, policy(allow=["Row"]), policy()):
+                with self.assertRaises(serde.AuditError):
+                    serde.allowlist_growth(other, None)
+
+    def test_a_base_ref_that_does_not_resolve_is_an_error_not_a_pass(self):
+        for ref in ("no-such/ref", "--all"):
+            with self.subTest(ref=ref), self.assertRaises(serde.AuditError):
+                serde.base_policy(ref=ref)
+
+
 class Repository(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -328,11 +371,18 @@ class Repository(unittest.TestCase):
 
     def test_the_allowlist_only_shrinks(self):
         rows = self.policy["strict_persisted_allowlist"]
-        self.assertLessEqual(len(rows), ALLOWLIST_CEILING, "the allowlist may only shrink")
         keys = [(row["store"], row["file"], row["type"]) for row in rows]
         self.assertEqual(keys, sorted(set(keys)), "keep the allowlist sorted and free of repeats")
         for row in rows:
             self.assertEqual(set(row), {"store", "file", "type"})
+        try:
+            base = serde.base_policy()
+        except serde.AuditError as error:
+            if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
+                self.fail("the allowlist cannot be compared with its base: %s" % error)
+            self.skipTest("no base to compare the allowlist with: %s" % error)
+        self.assertEqual(serde.allowlist_growth(self.policy, base), [],
+                         "the allowlist may only lose rows; relax the new type instead of listing it")
 
     def test_stores_read_as_json_values_stay_free_of_strict_types(self):
         strict_stores = {row["store"] for row in self.result["found"]}

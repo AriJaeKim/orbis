@@ -3,7 +3,8 @@
 A waiver lets one unwired surface ship for a bounded time. The file fails closed when it is missing or
 malformed, when a waiver lacks a required field, when it expires today or earlier (UTC), or when it expires
 more than max_waiver_days from today. A waiver within warn_before_days of expiry passes with a structured
-warning. max_waiver_days in the file may lower the term but never raise it above MAX_WAIVER_DAYS.
+warning, which report() prints and warn_expiring() raises as a WaiverExpiringWarning so a test run shows it.
+max_waiver_days in the file may lower the term but never raise it above MAX_WAIVER_DAYS.
 
     python -I -X utf8 -m tools.check_wiring_waivers [--file PATH] [--today YYYY-MM-DD] [--json]
 
@@ -18,6 +19,7 @@ from datetime import date, datetime, timezone
 import json
 from pathlib import Path
 import re
+import warnings
 
 SCHEMA_VERSION = 1
 MAX_WAIVER_DAYS = 60
@@ -32,6 +34,10 @@ ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,79}", re.ASCII)
 DATE = re.compile(r"\d{4}-\d{2}-\d{2}", re.ASCII)
 # An issue is a tracker reference someone can open: #12, owner/repo#12 or an https link.
 ISSUE = re.compile(r"(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#[1-9]\d{0,8}|https://[^\s]{4,300}", re.ASCII)
+
+
+class WaiverExpiringWarning(UserWarning):
+    """A wiring waiver is within warn_before_days of its expiry."""
 
 
 def _unique(pairs):
@@ -178,6 +184,16 @@ def report(result, stream=None):
     for level, rows in (("warning", result["warnings"]), ("error", result["errors"])):
         for row in rows:
             print(json.dumps({"level": level, "check": "wiring_waivers", **row}, sort_keys=True), file=stream)
+
+
+def warn_expiring(result, stacklevel=2):
+    """Raise one WaiverExpiringWarning per expiring waiver and return the messages, soonest first."""
+    messages = ["wiring waiver %s expires in %d day(s) on %s (owner %s, issue %s)" % (
+        row["id"], row["days_left"], row["expires_at"], row["owner"], row["issue"])
+        for row in sorted(result["warnings"], key=lambda row: (row["days_left"], row["id"]))]
+    for message in messages:
+        warnings.warn(message, WaiverExpiringWarning, stacklevel=stacklevel)
+    return messages
 
 
 def main(argv=None):

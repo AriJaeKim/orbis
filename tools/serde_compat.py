@@ -7,8 +7,9 @@ and after a downgrade the older reader would refuse the whole file and fail to s
 The audit reads the Rust sources without compiling them. From each store's declared roots (the type the file
 deserializes into, or the function that reads it) it follows every type name used in a body and reports each
 reachable type that denies unknown fields. tests/fixtures/store_compat/policy.json lists the ones that already
-existed; that list may only shrink. A name that several types share resolves to the same file first, then the
-same crate, then every crate, so the audit over-reports rather than misses.
+existed; that list may only shrink, row by row, against the merge base (allowlist_growth). A name that several
+types share resolves to the same file first, then the same crate, then every crate, and `use path::Row as Stored`
+makes Stored lead to every Row, so the audit over-reports rather than misses.
 
     python -I -X utf8 tools/serde_compat.py [--json]
 
@@ -19,12 +20,21 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
+import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
-POLICY_FILE = ROOT / "tests" / "fixtures" / "store_compat" / "policy.json"
+POLICY_PATH = "tests/fixtures/store_compat/policy.json"
+POLICY_FILE = ROOT / POLICY_PATH
+# SHA-256 of the allowlist the policy was adopted with (allowlist_sha256). It stands in for the base only on
+# the branch that adds the policy file; afterwards the merge base holds the list to compare with.
+INITIAL_SHA256 = "98bb45ae54bfe0679c26e86d492d58d79218bf5540218e129cbe53ac77412b9c"
+BASE_REFS = ("origin/dev", "origin/main", "dev", "main")
+REF = re.compile(r"[A-Za-z0-9_][\w./-]{0,199}", re.ASCII)
 SOURCE_ROOTS = ("rust/crates", "desktop/src-tauri/src")
 DENY = "deny_unknown_fields"
 ITEM = re.compile(r"\b(struct|enum|type|fn)\s+([A-Za-z_]\w*)")
@@ -32,6 +42,10 @@ NAME = re.compile(r"\b[A-Z]\w*")
 OWNER = re.compile(r"([A-Za-z_]\w*)\s*::\s*$")
 # Visibility and qualifiers between an item's attributes and its keyword (literals are blank by then).
 PREFIX = re.compile(r"(?:\bpub(?:\([^)]*\))?\s+)?(?:\b(?:const|async|unsafe|extern)\s+)*\Z")
+# Rust allows whitespace between the tokens of an attribute: `# [serde(deny_unknown_fields)]`.
+ATTRIBUTE = re.compile(r"#\s*\[")
+USE = re.compile(r"\buse\s+(?=[\w:{*])([^;]*);")
+RENAME = re.compile(r"\b(?:r#)?([A-Za-z_]\w*)\s+as\s+(?:r#)?([A-Za-z_]\w*)")
 FIELD = re.compile(r"(?:^|[{,])\s*(?:pub(?:\([^)]*\))?\s+)?(?:r#)?([a-z_]\w*)\s*:(?!:)")
 
 
@@ -103,12 +117,29 @@ def _attributes(text):
     """Every outer attribute as (start, end), in order."""
     spans, i = [], 0
     while True:
-        i = text.find("#[", i)
-        if i < 0:
+        found = ATTRIBUTE.search(text, i)
+        if not found:
             return spans
-        end = _matching(text, i + 1, "[", "]")
-        spans.append((i, end))
-        i = end
+        i = _matching(text, found.end() - 1, "[", "]")
+        spans.append((found.start(), i))
+
+
+def _renames(text):
+    """Every `use path::Name as Alias;` as (alias, name, offset). `Name::{self as Alias}` names Name."""
+    for clause in USE.finditer(text):
+        tree = clause.group(1)
+        for match in RENAME.finditer(tree):
+            name, alias = match.groups()
+            if name == "self":
+                depth, i, name = 0, match.start(), None
+                while i and name is None:
+                    i -= 1
+                    depth += {"}": 1, "{": -1}.get(tree[i], 0)
+                    if depth < 0:
+                        owner = OWNER.search(tree, 0, i)
+                        name = owner.group(1) if owner else ""
+            if name and alias != "_":
+                yield alias, name, clause.start(1) + match.start()
 
 
 def _body(text, kind, after):
@@ -134,8 +165,9 @@ def _body(text, kind, after):
 
 
 def parse_source(path, text):
-    """Items of one file: {"file", "crate", "kind", "name", "strict", "body", "line"}. Raises AuditError when a
-    deny_unknown_fields attribute is not attached to a struct or enum, so a parsing gap cannot hide one."""
+    """Items of one file: {"file", "crate", "kind", "name", "strict", "body", "line", "modules"}. A renamed
+    import is an item of kind "use" whose body is the imported name. Raises AuditError when a
+    deny_unknown_fields is not in an attribute attached to a struct or enum, so a parsing gap cannot hide one."""
     text = strip_comments(text)
     try:
         return _parse(path, text)
@@ -146,8 +178,12 @@ def parse_source(path, text):
 def _parse(path, text):
     attrs = _attributes(text)
     strict_attrs = {span for span in attrs if DENY in text[span[0]:span[1]]}
-    used, items = set(), []
-    by_end = {}
+    used, by_end = set(), {}
+    renames = list(_renames(text))
+    # Aliases of a module: `Alias::Row` names a type, where `Enum::Variant` does not.
+    modules = frozenset(alias for alias, name, _ in renames if not name[0].isupper())
+    items = [{"file": path, "crate": _crate(path), "kind": "use", "name": alias, "strict": False, "body": name,
+              "line": text.count("\n", 0, at) + 1, "modules": modules} for alias, name, at in renames]
     for span in attrs:
         by_end[span[1]] = span
     for match in ITEM.finditer(text):
@@ -170,10 +206,13 @@ def _parse(path, text):
         if strict and kind not in ("struct", "enum"):
             raise AuditError("deny_unknown_fields on %s %s" % (kind, name))
         items.append({"file": path, "crate": _crate(path), "kind": kind, "name": name, "strict": strict,
-                      "body": _body(text, kind, match.end()), "line": text.count("\n", 0, head) + 1})
-    stray = strict_attrs - used
+                      "body": _body(text, kind, match.end()), "line": text.count("\n", 0, head) + 1,
+                      "modules": modules})
+    stray = [span[0] for span in strict_attrs - used]
+    stray += [at.start() for at in re.finditer(DENY, text)
+              if not any(start <= at.start() < end for start, end in strict_attrs)]
     if stray:
-        line = text.count("\n", 0, min(stray)[0]) + 1
+        line = text.count("\n", 0, min(stray)) + 1
         raise AuditError("line %d: deny_unknown_fields is not attached to a struct or enum" % line)
     return items
 
@@ -201,7 +240,10 @@ def load_index(root=ROOT):
 
 
 def _resolve(name, origin, by_name):
-    found = [item for item in by_name.get(name, ()) if item["kind"] != "fn"]
+    found = [item for item in by_name.get(name.lstrip(":"), ()) if item["kind"] != "fn"]
+    if origin["kind"] == "use" or name.startswith("::"):
+        # An import or a path names a type in another module, so the file it is used in gets no preference.
+        return [item for item in found if item is not origin]
     for same in (lambda item: item["file"] == origin["file"], lambda item: item["crate"] == origin["crate"]):
         near = [item for item in found if same(item)]
         if near:
@@ -235,8 +277,9 @@ def _without_variants(body):
 
 def used_names(item):
     """Capitalised names an item's body uses as types. Attributes, an enum's own variant names and the
-    `Variant` in `Enum::Variant` are left out, since none of them names a type that is deserialized."""
-    body = item["body"]
+    `Variant` in `Enum::Variant` are left out, since none of them names a type that is deserialized. A name
+    reached through a module path (`rows::Row`) comes back as `::Row`."""
+    body, modules = item["body"], item.get("modules", ())
     for start, end in reversed(_attributes(body)):
         body = body[:start] + " " * (end - start) + body[end:]
     if item["kind"] == "enum":
@@ -244,14 +287,14 @@ def used_names(item):
     names = set()
     for match in NAME.finditer(body):
         owner = OWNER.search(body, max(0, match.start() - 80), match.start())
-        if not (owner and owner.group(1)[0].isupper()):
-            names.add(match.group())
+        if not (owner and owner.group(1)[0].isupper() and owner.group(1) not in modules):
+            names.add(("::" if owner and owner.group(1) != "self" else "") + match.group())
     return sorted(names)
 
 
 def reachable(roots, index):
-    """Types reachable from roots through the names their bodies use (roots included when they are types).
-    Each returned item carries "via", the chain of names that led to it."""
+    """Types reachable from roots through the names their bodies use (roots included when they are types),
+    following renamed imports. Each returned item carries "via", the chain of names that led to it."""
     by_name = {}
     for item in index:
         by_name.setdefault(item["name"], []).append(item)
@@ -262,10 +305,10 @@ def reachable(roots, index):
         if key in seen:
             continue
         seen.add(key)
-        if item["kind"] != "fn":
+        if item["kind"] not in ("fn", "use"):
             order.append(dict(item, via=via))
         for name in used_names(item):
-            queue.extend((found, via + " > " + name) for found in _resolve(name, item, by_name))
+            queue.extend((found, via + " > " + name.lstrip(":")) for found in _resolve(name, item, by_name))
     return order
 
 
@@ -288,8 +331,15 @@ def field_names(item):
 
 def load_policy(path=POLICY_FILE):
     try:
-        policy = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
+        return _policy(Path(path).read_text(encoding="utf-8"))
+    except OSError as error:
+        raise AuditError("policy unreadable: %s" % error) from None
+
+
+def _policy(text):
+    try:
+        policy = json.loads(text)
+    except ValueError as error:
         raise AuditError("policy unreadable: %s" % error) from None
     if not isinstance(policy, dict) or policy.get("schema_version") != 1 \
             or not isinstance(policy.get("stores"), dict) or not policy["stores"] \
@@ -297,6 +347,62 @@ def load_policy(path=POLICY_FILE):
             or not isinstance(policy.get("strict_request_dtos"), list):
         raise AuditError("policy has an unexpected shape")
     return policy
+
+
+def allowlist_keys(policy):
+    return sorted({(str(row.get("store")), str(row.get("file")), str(row.get("type")))
+                   for row in policy["strict_persisted_allowlist"] if isinstance(row, dict)})
+
+
+def allowlist_sha256(policy):
+    return hashlib.sha256(json.dumps(allowlist_keys(policy), separators=(",", ":")).encode("ascii")).hexdigest()
+
+
+def allowlist_growth(policy, base):
+    """Allowlist rows of policy that the base policy lacks; any makes the list grow. Membership is compared,
+    not the count, so swapping one exception for another is growth too. base None means the base has no policy
+    file: then the list must be the adopted one (INITIAL_SHA256) and anything else raises AuditError."""
+    keys = allowlist_keys(policy)
+    if base is None:
+        if allowlist_sha256(policy) != INITIAL_SHA256:
+            raise AuditError("the base has no policy and the allowlist is not the adopted one")
+        return []
+    old = set(allowlist_keys(base))
+    return [key for key in keys if key not in old]
+
+
+def base_policy(root=ROOT, ref=None):
+    """The policy at the merge base of HEAD and the target branch, or None when that commit has no policy file.
+    The branch is ref, else SERDE_POLICY_BASE_REF, else origin/GITHUB_BASE_REF, else the first of BASE_REFS
+    that exists. AuditError when git or every candidate ref is missing, which CI must treat as a failure."""
+    ref = ref or os.environ.get("SERDE_POLICY_BASE_REF")
+    target = os.environ.get("GITHUB_BASE_REF")
+    refs = [ref] if ref else ["origin/" + target] if target else list(BASE_REFS)
+
+    def git(*args):
+        try:
+            done = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True,
+                                  encoding="utf-8", timeout=60)
+        except (OSError, subprocess.SubprocessError) as error:
+            raise AuditError("git unavailable: %s" % error) from None
+        return done.returncode, done.stdout
+
+    for ref in refs:
+        code, base = git("merge-base", "HEAD", ref) if REF.fullmatch(ref) else (1, "")
+        if code == 0 and base.strip():
+            break
+    else:
+        raise AuditError("no merge base with %s; fetch the base branch or set SERDE_POLICY_BASE_REF"
+                         % " or ".join(refs))
+    code, listed = git("ls-tree", base.strip(), "--", POLICY_PATH)
+    if code != 0:
+        raise AuditError("cannot read the tree of %s" % base.strip())
+    if not listed.strip():
+        return None
+    code, text = git("show", "%s:%s" % (base.strip(), POLICY_PATH))
+    if code != 0:
+        raise AuditError("cannot read the policy at %s" % base.strip())
+    return _policy(text)
 
 
 def _key(store, item):

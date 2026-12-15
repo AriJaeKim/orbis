@@ -10,7 +10,8 @@ passed on the commit being released. The receipt is one JSON object:
 
 receipt_sha256 covers every other field except signature, so an edited timestamp, head or lane no longer
 matches. The hash alone shows the file is intact, not who wrote it: pass public_key to also require an
-Ed25519 signature over the same bytes.
+Ed25519 signature over the same bytes. A release build always requires one (release_gate_problem) unless it
+is told to accept an unsigned receipt.
 
 check_live_lane_receipt never raises and fails closed: a missing, unreadable, linked, oversized, malformed,
 edited, unsigned (when a key is required), wrong-head, future-dated or stale receipt, and one where a required
@@ -130,14 +131,18 @@ def write_receipt(path, receipt):
     path = Path(path)
     data = (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode("ascii")
     partial = path.with_name(path.name + ".tmp-%d" % os.getpid())
+    # Only a file this call created is removed: when the name is already taken, that file is someone else's.
+    created_tmp = False
     try:
         with open(partial, "xb") as stream:
+            created_tmp = True
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(partial, path)
+        created_tmp = False
     finally:
-        if partial.exists():
+        if created_tmp and partial.exists():
             partial.unlink()
     return path
 
@@ -240,8 +245,35 @@ def live_lane_problem(receipt_file, expect_head, **options):
 
 
 def _read_public_key(path):
-    with open(path, encoding="ascii") as stream:
-        return ED.from_hex(stream.read(4096), ED.PUBLIC_KEY_LEN)
+    return ED.from_hex(_read_file(path, 4096).decode("ascii"), ED.PUBLIC_KEY_LEN)
+
+
+def release_gate_problem(receipt_file, expect_head, *, pubkey_file=None, trusted_pubkey_file=None,
+                         allow_unsigned=False, **options):
+    """What stops a release build of expect_head, or None. receipt_file None means the build did not ask for
+    the gate; an empty path is a missing receipt. The signature is checked against pubkey_file, or against
+    trusted_pubkey_file when that file exists. With neither, only allow_unsigned lets a receipt through, since
+    anyone can recompute the hash of an edited one; allow_unsigned never overrides a key."""
+    refused = "live-lane receipt refused: "
+    if receipt_file is None:
+        if pubkey_file is not None or allow_unsigned:
+            return refused + "--live-lane-pubkey and --allow-unsigned-live-lane-receipt need --live-lane-receipt"
+        return None
+    key_file = pubkey_file
+    if key_file is None and trusted_pubkey_file is not None and os.path.lexists(trusted_pubkey_file):
+        key_file = trusted_pubkey_file
+    if key_file is None:
+        if not allow_unsigned:
+            return refused + ("no public key to verify its signature; pass --live-lane-pubkey KEYFILE, or "
+                              "--allow-unsigned-live-lane-receipt to accept a receipt nobody signed")
+        return live_lane_problem(receipt_file, expect_head, **options)
+    if allow_unsigned:
+        return refused + "--allow-unsigned-live-lane-receipt cannot be used with the public key %s" % key_file
+    try:
+        key = _read_public_key(key_file)
+    except (InputError, OSError, ValueError):
+        return refused + "public key %s is missing, linked or not a hex Ed25519 key" % key_file
+    return live_lane_problem(receipt_file, expect_head, public_key=key, **options)
 
 
 def main(argv=None):
