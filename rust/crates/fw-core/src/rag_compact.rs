@@ -360,13 +360,25 @@ pub struct SearchHit {
 ///
 /// Rows live in two arenas (levels and step sizes) rather than one heap allocation per vector, so
 /// the per-row cost is exactly [`QuantizedIndex::row_byte_size`] with no allocator overhead.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct QuantizedIndex {
     id: u64,
     version: u64,
     dimensions: usize,
     scales: Vec<f32>,
     codes: Vec<i8>,
+}
+
+impl Clone for QuantizedIndex {
+    fn clone(&self) -> Self {
+        Self {
+            id: NEXT_INDEX_ID.fetch_add(1, AtomicOrdering::Relaxed),
+            version: 0,
+            dimensions: self.dimensions,
+            scales: self.scales.clone(),
+            codes: self.codes.clone(),
+        }
+    }
 }
 
 impl PartialEq for QuantizedIndex {

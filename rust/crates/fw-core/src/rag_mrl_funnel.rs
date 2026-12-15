@@ -161,18 +161,20 @@ impl MrlPrefixFunnel {
             return Ok((0..limit).collect());
         }
 
-        let mut heap: BinaryHeap<ShortlistEntry> = BinaryHeap::with_capacity(limit + 1);
+        let mut heap: BinaryHeap<ShortlistEntry> = BinaryHeap::with_capacity(limit);
         for (row, row_prefix) in self.prefix_codes.chunks_exact(self.prefix_dims).enumerate() {
             let (dot, row_norm_sq) = dot_and_norm_sq(arch, query_prefix, row_prefix);
+            let full = heap.len() == limit;
+            if full && dot < 0 && heap.peek().is_some_and(|worst| worst.score >= 0.0) {
+                continue;
+            }
             let score = cosine_from_parts(dot, query_prefix_norm_sq, row_norm_sq);
-            let entry = ShortlistEntry { score, row };
-            if heap.len() < limit {
-                heap.push(entry);
-            } else if let Some(&worst) = heap.peek()
-                && (score > worst.score || (score == worst.score && row < worst.row))
+            if !full {
+                heap.push(ShortlistEntry { score, row });
+            } else if let Some(mut worst) = heap.peek_mut()
+                && score > worst.score
             {
-                heap.pop();
-                heap.push(entry);
+                *worst = ShortlistEntry { score, row };
             }
         }
 
@@ -321,12 +323,18 @@ mod tests {
 
         let query = QuantizedVector::quantize(&deterministic_mrl_vector(4, 64)).unwrap();
 
-        // Stale after clear() + repopulation with identical row count.
-        let mut cleared = index.clone();
-        cleared.clear();
-        cleared.push(&deterministic_mrl_vector(9, 64)).unwrap();
+        // Cloned index gets a fresh identity so independent mutations cannot collide.
+        let cloned = index.clone();
         assert_eq!(
-            funnel.search(&cleared, &query, 1, 4),
+            funnel.search(&cloned, &query, 1, 4),
+            Err(RagCompactError::StaleSidecar)
+        );
+
+        // Stale after in-place clear() + repopulation with identical row count.
+        index.clear();
+        index.push(&deterministic_mrl_vector(9, 64)).unwrap();
+        assert_eq!(
+            funnel.search(&index, &query, 1, 4),
             Err(RagCompactError::StaleSidecar)
         );
 
