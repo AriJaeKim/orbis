@@ -319,9 +319,21 @@
           opt("exclusions", "exclusions", p.mode === "exclusions"),
           opt("full_access", "full_access", p.mode === "full_access"),
         ]);
-        const rootsIn = el("textarea", { rows: 2, value: (p.allowed_roots || []).join("\n"), placeholder: "Allowed roots (one per line)", ariaLabel: "Allowed roots", dataset: { shField: "policyRoots" } });
-        const pathsIn = el("textarea", { rows: 2, value: (p.blocked_paths || []).join("\n"), placeholder: "Blocked paths (one per line)", ariaLabel: "Blocked paths", dataset: { shField: "policyBlockedPaths" } });
-        const globsIn = el("textarea", { rows: 2, value: (p.blocked_globs || []).join("\n"), placeholder: "Blocked globs (one per line)", ariaLabel: "Blocked globs", dataset: { shField: "policyBlockedGlobs" } });
+        const rootsIn = el("textarea", {
+          rows: 2, value: (p.allowed_roots || []).join("\n"),
+          placeholder: "Allowed roots (one per line)", ariaLabel: "Allowed roots",
+          dataset: { shField: "policyRoots" },
+        });
+        const pathsIn = el("textarea", {
+          rows: 2, value: (p.blocked_paths || []).join("\n"),
+          placeholder: "Blocked paths (one per line)", ariaLabel: "Blocked paths",
+          dataset: { shField: "policyBlockedPaths" },
+        });
+        const globsIn = el("textarea", {
+          rows: 2, value: (p.blocked_globs || []).join("\n"),
+          placeholder: "Blocked globs (one per line)", ariaLabel: "Blocked globs",
+          dataset: { shField: "policyBlockedGlobs" },
+        });
         const form = el("form", { className: "stack", style: "gap:6px;", dataset: { shForm: "policySave" } }, [
           row([el("span", { textContent: "Mode" }), modeSel, el("button", { type: "submit", className: "mini-btn is-accent", textContent: "Save File Policy" })]),
           rootsIn, pathsIn, globsIn,
