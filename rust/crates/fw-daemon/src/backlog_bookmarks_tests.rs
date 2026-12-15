@@ -137,9 +137,14 @@ fn malformed_or_invalid_input_is_400() {
         "https:///x",
         "ftp://h",
         "https://h/ x",
+        "https://?q",
+        "https://user:pass@example.com",
+        "https://example.com:99999",
+        "https://example.com:0",
     ] {
         bad_field(dir, "url", json!(url), "invalid_bookmark_url");
     }
+    bad(raw(dir, b"[[]]"), 400, "invalid_request");
     assert!(!dir.join(BOOKMARKS_FILE_NAME).exists());
 }
 

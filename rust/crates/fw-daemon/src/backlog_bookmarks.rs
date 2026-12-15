@@ -123,12 +123,64 @@ fn valid_url(url: &str) -> bool {
     if url.len() > MAX_URL_LEN || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return false;
     }
-    ALLOWED_URL_SCHEMES.iter().any(|scheme| {
-        let has_scheme = url
-            .get(..scheme.len())
-            .is_some_and(|p| p.eq_ignore_ascii_case(scheme));
-        has_scheme && url[scheme.len()..].chars().next().is_some_and(|c| c != '/')
-    })
+    let Some(rest) = ALLOWED_URL_SCHEMES.iter().find_map(|scheme| {
+        url.get(..scheme.len())
+            .filter(|p| p.eq_ignore_ascii_case(scheme))
+            .map(|_| &url[scheme.len()..])
+    }) else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let (host, port, is_ipv6) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_open.split_once(']') else {
+            return false;
+        };
+        if ipv6.is_empty()
+            || !ipv6
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
+            return false;
+        }
+        let port = match tail {
+            "" => None,
+            t => match t.strip_prefix(':') {
+                Some(p) => Some(p),
+                None => return false,
+            },
+        };
+        (ipv6, port, true)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        (h, Some(p), false)
+    } else {
+        (authority, None, false)
+    };
+    if !is_ipv6
+        && (host.is_empty()
+            || host.starts_with('.')
+            || host.ends_with('.')
+            || host.contains("..")
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.'))
+    {
+        return false;
+    }
+    match port {
+        None => true,
+        Some(p) => !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|n| n > 0),
+    }
+}
+
+fn require_object_envelope(value: &serde_json::Value) -> bool {
+    value.is_object()
+        && value
+            .get("bookmarks")
+            .and_then(|v| v.as_array())
+            .is_some_and(|items| items.iter().all(|item| item.is_object()))
 }
 
 fn validate_bookmark(bookmark: &Bookmark) -> Result<(), BookmarkError> {
@@ -194,6 +246,9 @@ pub fn parse_put_body(body: &[u8]) -> Result<Vec<Bookmark>, BookmarkError> {
     }
     let value = parse_strict(body, limits(MAX_BODY_BYTES))
         .map_err(|_| BookmarkError::Invalid("invalid_json"))?;
+    if !require_object_envelope(&value) {
+        return Err(BookmarkError::Invalid("invalid_request"));
+    }
     let parsed: PutBody =
         serde_json::from_value(value).map_err(|_| BookmarkError::Invalid("invalid_request"))?;
     validate_bookmarks(&parsed.bookmarks)?;
@@ -228,6 +283,9 @@ impl BookmarkStore {
             storage::read(&path, MAX_STORE_BYTES).map_err(|_| BookmarkError::Unavailable)?;
         let value =
             parse_strict(&bytes, limits(MAX_STORE_BYTES)).map_err(|_| BookmarkError::Corrupt)?;
+        if !require_object_envelope(&value) {
+            return Err(BookmarkError::Corrupt);
+        }
         let file: StoreFile = serde_json::from_value(value).map_err(|_| BookmarkError::Corrupt)?;
         if file.version != STORE_VERSION || validate_bookmarks(&file.bookmarks).is_err() {
             return Err(BookmarkError::Corrupt);
