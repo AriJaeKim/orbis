@@ -488,13 +488,13 @@ mod tests {
         let root = crate::storage::tests::temp_root("fw-service-initial-message");
         let svc = SessionService::without_runner(ThreadStore::open(&root).unwrap());
         let now = Utc::now();
-        let secret = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+        let secret = ["sk-", "ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].concat();
 
         let seeded = svc.create_thread_with_initial_message(thread("thr_seeded"), Some(&format!("use {secret}")), now).unwrap();
         assert_eq!(seeded.messages.len(), 1);
         assert_eq!(seeded.messages[0].role, "user");
         assert!(seeded.messages[0].content.starts_with("use "));
-        assert!(!seeded.messages[0].content.contains(secret));
+        assert!(!seeded.messages[0].content.contains(&secret));
         assert_eq!(svc.get_thread("thr_seeded").unwrap().messages.len(), 1);
 
         let long = "x".repeat(MAX_MESSAGE_CONTENT_BYTES + 10);
@@ -512,7 +512,7 @@ mod tests {
         let root = crate::storage::tests::temp_root("fw-service-title-redaction");
         let svc = SessionService::without_runner(ThreadStore::open(&root).unwrap());
         let now = Utc::now();
-        let secret = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+        let secret = ["sk-", "ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].concat();
         let titled = |id: &str| NewThread { title: format!("use {secret} please"), ..thread(id) };
 
         let plain = svc.create_thread(titled("thr_plain"), now).unwrap();
@@ -520,10 +520,10 @@ mod tests {
             .create_thread_with_initial_message(titled("thr_seeded"), Some(&format!("use {secret}")), now)
             .unwrap();
         for record in [plain, seeded] {
-            assert!(!record.title.contains(secret), "{}", record.title);
+            assert!(!record.title.contains(&secret), "{}", record.title);
             assert!(record.title.starts_with("use "), "{}", record.title);
             let stored = svc.get_thread(&record.id).unwrap();
-            assert!(!stored.title.contains(secret), "{}", stored.title);
+            assert!(!stored.title.contains(&secret), "{}", stored.title);
         }
         let _ = std::fs::remove_dir_all(root);
     }

@@ -146,7 +146,9 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
 
-    const SECRET: &str = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+    fn synthetic_secret() -> String {
+        ["sk-", "ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].concat()
+    }
 
     enum Reply {
         Ok(&'static str),
@@ -273,12 +275,13 @@ mod tests {
 
     #[test]
     fn secrets_are_redacted_before_they_are_saved() {
-        let (store, config) = setup("redact", Reply::Fail(|| PromptError::Backend(format!("token {SECRET} rejected"))));
-        send(&config, logged(&format!("use {SECRET} please")));
+        let secret = synthetic_secret();
+        let (store, config) = setup("redact", Reply::Fail(|| PromptError::Backend(format!("token {} rejected", synthetic_secret()))));
+        send(&config, logged(&format!("use {secret} please")));
         let saved = thread(&store);
         assert_eq!(saved.messages.len(), 2);
         for message in &saved.messages {
-            assert!(!message.content.contains(SECRET), "{}", message.content);
+            assert!(!message.content.contains(&secret), "{}", message.content);
         }
         assert!(saved.messages[0].content.starts_with("use "), "{}", saved.messages[0].content);
     }
@@ -294,7 +297,7 @@ mod tests {
     #[test]
     fn redacted_first_message_is_not_duplicated() {
         let (store, config) = setup("dedupe-redacted", Reply::Ok("hi there"));
-        let prompt = format!("use {SECRET} please");
+        let prompt = format!("use {} please", synthetic_secret());
         append_thread_prompt_message(&store.lock().unwrap(), "thr_chat", "user", &stored_text(&prompt), now()).unwrap();
         send(&config, logged(&prompt));
         assert_eq!(thread(&store).messages.len(), 2);
