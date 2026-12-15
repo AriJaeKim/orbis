@@ -102,10 +102,13 @@ function fwOnReconnect(recover) {
     const signal = init?.signal ?? input?.signal;
     const refreshed = await refreshSessionCookie(signal);
     if (signal?.aborted) throw signal.reason || new DOMException("Aborted", "AbortError");
-    return refreshed ? origFetch(input, init) : res;
+    const retry = refreshed ? await origFetch(input, init) : res;
+    if (retry.status === 401 && typeof window.__fwCheckAuthGate === "function") window.__fwCheckAuthGate();
+    return retry;
   };
 })();
 </script>
+<script src="auth_gate.js" defer></script>
 <script id="fwVisibleTimers">
 const { fwVisibleInterval, fwStopInterval, fwOnResume } = (() => {
   const RESUME_DEBOUNCE_MS = 100;
