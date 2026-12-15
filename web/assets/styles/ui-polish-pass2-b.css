@@ -1,0 +1,505 @@
+/* Smooth pill power toggle in Orbis Inspector (replaces boxy retro switch) */
+#tab-constellation .orb-power-toggle {
+  height: 30px !important;
+  padding: 0 11px !important;
+  border-radius: 999px !important;
+  background: var(--gem-surface-2, #282a2c) !important;
+  border: 1px solid var(--gem-line-strong, rgba(255, 255, 255, 0.14)) !important;
+  font-family: var(--font-sans) !important;
+  font-size: 11.5px !important;
+  font-weight: 600 !important;
+  letter-spacing: 0 !important;
+  text-transform: none !important;
+}
+#tab-constellation .orb-power-switch-track {
+  width: 26px !important;
+  height: 14px !important;
+  border-radius: 999px !important;
+  border: 1px solid currentColor !important;
+}
+#tab-constellation .orb-power-switch-knob {
+  top: 2px !important;
+  left: 2px !important;
+  width: 8px !important;
+  height: 8px !important;
+  border-radius: 999px !important;
+}
+#tab-constellation .orb-power-toggle.is-on .orb-power-switch-knob {
+  transform: translateX(12px) !important;
+}
+
+/* Shell tabs & node list unified */
+#tab-constellation .orb-shell-tabs {
+  display: flex !important;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 14px !important;
+  background: transparent !important;
+  border-bottom: 1px solid var(--gem-line, rgba(255, 255, 255, 0.07)) !important;
+}
+#tab-constellation .orb-shell-tab {
+  height: 28px !important;
+  padding: 0 12px !important;
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08)) !important;
+  border-radius: 999px !important;
+  background: transparent !important;
+  font-family: var(--font-sans) !important;
+  font-size: 12px !important;
+  font-weight: 500 !important;
+  letter-spacing: 0 !important;
+  text-transform: none !important;
+  color: var(--gem-ink-2, #c4c7c5) !important;
+}
+#tab-constellation .orb-shell-tab.is-active {
+  background: var(--gem-accent-soft, rgba(138, 180, 248, 0.15)) !important;
+  border-color: var(--gem-accent-line, rgba(138, 180, 248, 0.34)) !important;
+  color: var(--gem-accent, #8ab4f8) !important;
+  box-shadow: none !important;
+}
+#tab-constellation .orb-node-row {
+  padding: 9px 12px !important;
+  border-color: var(--gem-line, rgba(255, 255, 255, 0.06)) !important;
+}
+#tab-constellation .orb-node-row-name {
+  font-family: var(--font-sans) !important;
+  font-size: 12.5px !important;
+  font-weight: 500 !important;
+}
+#tab-constellation .orb-node-row-stat {
+  font-variant-numeric: tabular-nums !important;
+  font-size: 11px !important;
+}
+
+/* Orbis Prompter & W5 Duplicate Tiles + Project Mini Orbis Stage unified */
+#tab-constellation .orbit-prompter,
+#tab-constellation .fw5-tile,
+.fw-proj-orbis-stage {
+  border-radius: 22px !important;
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.09)) !important;
+  background: var(--gem-surface, #1e1f20) !important;
+}
+#fwOrbPrompterDetails .orbit-prompter {
+  border: none !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  padding: 2px 0 0 !important;
+}
+#fwOrbPrompterDetails .orbit-prompter-title,
+#fwOrbPrompterDetails .orbit-prompter-top > .fw-head-right {
+  display: none !important;
+}
+#fwOrbPrompterDetails .orbit-prompter-top {
+  padding: 0 !important;
+  gap: 8px;
+}
+@media (max-width: 859px) {
+  #tab-constellation .orb-bezel-top {
+    padding-right: 44px !important;
+  }
+  .panel-head {
+    flex-wrap: wrap !important;
+    gap: 8px !important;
+  }
+  .panel-head > .fw-head-right {
+    flex-wrap: wrap !important;
+    max-width: 100% !important;
+    min-width: 0 !important;
+    gap: 6px !important;
+  }
+  .panel-head > .fw-head-right > .mini-btn,
+  .panel-head > .fw-head-right > .fw-backing-file-info {
+    max-width: 100%;
+  }
+}
+.fw-proj-orbis-stage {
+  background-color: var(--gem-bg, #131314) !important;
+  background-image: radial-gradient(circle at 50% 48%, color-mix(in srgb, var(--gem-accent, #8ab4f8) 8%, transparent) 0%, transparent 72%) !important;
+}
+.fw-proj-orbis-stage .orb-reticle {
+  display: none !important;
+}
+
+/* ── 3. COLLAPSIBLE SECONDARY DISCLOSURE PRIMITIVE (.fw-declutter-details) ── */
+details.fw-declutter-details {
+  border-radius: 22px !important;
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08)) !important;
+  background: var(--gem-surface, #1e1f20) !important;
+  overflow: hidden;
+  transition: border-color 110ms ease;
+}
+details.fw-declutter-details:hover {
+  border-color: var(--gem-line-strong, rgba(255, 255, 255, 0.14)) !important;
+}
+details.fw-declutter-details > summary.fw-declutter-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 13px 18px;
+  cursor: pointer;
+  user-select: none;
+  font-family: var(--font-sans);
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--gem-ink, #e8eaed);
+  transition: background 100ms ease;
+}
+details.fw-declutter-details > summary.fw-declutter-summary::-webkit-details-marker {
+  display: none;
+}
+details.fw-declutter-details > summary.fw-declutter-summary:hover {
+  background: color-mix(in srgb, var(--gem-surface-2, #282a2c) 56%, transparent);
+}
+details.fw-declutter-details > summary.fw-declutter-summary:focus-visible {
+  outline: 2px solid var(--gem-accent, #8ab4f8);
+  outline-offset: -2px;
+}
+.fw-declutter-summary-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.fw-declutter-chev {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--gem-surface-2, #282a2c) 65%, transparent);
+  color: var(--gem-ink-2, #c4c7c5);
+  font-size: 12px;
+  flex: 0 0 auto;
+  transition: transform 110ms ease, color 110ms ease;
+}
+details.fw-declutter-details[open] > summary.fw-declutter-summary .fw-declutter-chev {
+  transform: rotate(180deg);
+  color: var(--gem-accent, #8ab4f8);
+}
+details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary {
+  padding: 10px 16px;
+  font-size: 13px;
+}
+.fw-declutter-body {
+  padding: 0 16px 16px;
+  border-top: 1px solid var(--gem-line, rgba(255, 255, 255, 0.07));
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+/* Strip nested card-inside-card borders when a panel lives inside .fw-declutter-details */
+.fw-declutter-body > .panel,
+.fw-declutter-body > .guidance-strip,
+.fw-declutter-body > .orbit-prompter,
+.fw-declutter-body > .orb-panel {
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  padding: 12px 0 0 !important;
+  margin: 0 !important;
+}
+.fw-declutter-body > .panel > .panel-head,
+.fw-declutter-body > .orb-panel > .orb-panel-head {
+  padding: 0 0 10px !important;
+  margin-bottom: 10px !important;
+  border-bottom: 1px solid var(--gem-line, rgba(255, 255, 255, 0.07)) !important;
+}
+.fw-declutter-body > .panel > .panel-head .panel-title > span:not(.tag):not(.led):not(.fw-min-summary) {
+  color: var(--gem-ink-3, #8e918f) !important;
+  font-size: 12.5px !important;
+  font-weight: 500 !important;
+}
+.fw-declutter-body .fw-json-bar {
+  margin: 12px 0 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+}
+
+/* ── 4. NON-CHATS VISUAL BREATHING ROOM, HAIRLINES & ANTI-CLUTTER ── */
+#tab-quotas .timeline-stack,
+#tab-quotas .overview-live-work-stack,
+#tab-monitor .stack,
+#tab-monitor .simple-shell,
+#tab-fleet .stack,
+#tab-fleet .simple-shell {
+  gap: 18px !important;
+}
+
+#tab-quotas .panel,
+#tab-monitor .panel,
+#tab-fleet .panel,
+#tab-monitor .kpi-box {
+  padding: 18px 20px !important;
+}
+@media (max-width: 767px) {
+  #tab-quotas .panel,
+  #tab-monitor .panel,
+  #tab-fleet .panel,
+  #tab-monitor .kpi-box {
+    padding: 15px 16px !important;
+  }
+}
+
+/* Desktop 2-column primary signal grid on Project (Open PRs + CORE Gate Queue) */
+.fw-proj-primary-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 18px;
+}
+@media (min-width: 1024px) {
+  .fw-proj-primary-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start;
+  }
+}
+
+/* Flatten redundant nested card-inside-card boxes into calm 1px hairlines */
+#tab-quotas .rag-query-bar,
+#tab-monitor .rag-query-bar,
+#tab-fleet .rag-query-bar {
+  background: transparent !important;
+  border: 0 !important;
+  border-bottom: 1px solid var(--gem-line, rgba(255, 255, 255, 0.07)) !important;
+  border-radius: 0 !important;
+  padding: 0 0 10px !important;
+  margin-bottom: 12px !important;
+}
+#tab-quotas .rag-stage,
+#tab-monitor .dfh-col,
+#tab-monitor .kpi-cell {
+  background: color-mix(in srgb, var(--gem-surface-2, #282a2c) 42%, transparent) !important;
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.07)) !important;
+  border-radius: 14px !important;
+  box-shadow: none !important;
+}
+#tab-quotas .fw-proj-card,
+#tab-quotas .fw-proj-detail-card,
+#tab-quotas .fw-proj-detail-top {
+  border-radius: 22px !important;
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08)) !important;
+  background: var(--gem-surface, #1e1f20) !important;
+  padding: 16px 18px !important;
+}
+#tab-quotas .fw-proj-row,
+#tab-fleet .switch-row,
+#tab-monitor .maxu-mod-row {
+  background: color-mix(in srgb, var(--gem-surface-2, #282a2c) 46%, transparent) !important;
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.07)) !important;
+  border-radius: 16px !important;
+  padding: 12px 14px !important;
+}
+#tab-fleet .fleet-delegate-strip {
+  padding: 14px 18px !important;
+  border-radius: 22px !important;
+}
+
+/* Sub-tabs unified as calm Gemini pill rail */
+#tab-fleet .sub-tabs,
+#tab-monitor .sub-tabs {
+  gap: 6px !important;
+  padding: 4px 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+}
+#tab-fleet .sub-tab,
+#tab-monitor .sub-tab {
+  border-radius: 999px !important;
+  padding: 6px 14px !important;
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08)) !important;
+  background: color-mix(in srgb, var(--gem-surface, #1e1f20) 72%, transparent) !important;
+  color: var(--gem-ink-2, #c4c7c5) !important;
+  font-weight: 500 !important;
+  transition: background 110ms ease, border-color 110ms ease, color 110ms ease !important;
+}
+#tab-fleet .sub-tab.is-active,
+#tab-monitor .sub-tab.is-active {
+  background: var(--gem-accent-soft, rgba(138, 180, 248, 0.15)) !important;
+  border-color: var(--gem-accent-line, rgba(138, 180, 248, 0.34)) !important;
+  color: var(--gem-accent, #8ab4f8) !important;
+  font-weight: 600 !important;
+}
+
+/* Hide noisy unavailable backing-path strings & redundant preview/pro micro-badges */
+.fw-backing-file-info.is-unavailable {
+  display: none !important;
+}
+#tab-quotas .preview-pill,
+#tab-fleet .preview-pill,
+#tab-constellation .preview-pill {
+  opacity: 0.72;
+  font-size: 10px !important;
+}
+
+/* Tabular numerals across all telemetry metrics */
+#tab-quotas .tag,
+#tab-monitor .tag,
+#tab-monitor .kpi-val,
+#tab-fleet .tag,
+#tab-constellation .orb-kpi-val,
+#tab-constellation .orb-insp-stat-val,
+#tab-constellation .orb-node-row-stat {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Keep .timeline-quota-details consistent with .fw-declutter-details */
+#tab-monitor details.timeline-quota-details {
+  border-radius: 22px !important;
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08)) !important;
+}
+#tab-monitor details.timeline-quota-details > summary {
+  padding: 14px 18px !important;
+}
+
+/* Simple mode Fleet Safety Guardrails header declutter */
+#fleetSafetySimpleSection .fw-head-right {
+  gap: 6px;
+}
+
+/* ═══ HOLISTIC UI ALIGNMENT / ANTI-COLLISION PASS (20261210) ═══ */
+/* One collapse/expand control everywhere: circular 26px pill, subtle border + fill, centered glyph.
+   Covers the square .fw-min-btn (Auto-Delegate, Fleet, Monitor, Orbis) and the round .fw-declutter-chev. */
+.fw-min-btn,
+.fw-declutter-chev {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  min-width: 26px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--gem-line, var(--line, rgba(255, 255, 255, 0.12)));
+  background: color-mix(in srgb, var(--gem-surface-2, var(--bg-shell, #282a2c)) 65%, transparent);
+  color: var(--gem-ink-2, var(--ink-2, #c4c7c5));
+  font-size: 12px;
+  line-height: 1;
+  flex: 0 0 auto;
+  cursor: pointer;
+}
+.fw-min-btn { font-size: 0; }
+.fw-min-btn::after {
+  font-size: 12px;
+  line-height: 1;
+  display: block;
+  margin: 0;
+}
+.fw-min-btn:hover { color: var(--gem-ink, var(--ink)); border-color: var(--gem-line-strong, var(--line-focus)); }
+/* "open" state reads the same on both: accent glyph, neutral pill */
+.fw-min-btn[aria-expanded="true"],
+.fw-min-btn[aria-expanded="false"] {
+  background: color-mix(in srgb, var(--gem-surface-2, var(--bg-shell, #282a2c)) 65%, transparent);
+  border-color: var(--gem-line, var(--line, rgba(255, 255, 255, 0.12)));
+}
+.fw-min-btn[aria-expanded="true"] { color: var(--gem-accent, var(--accent)); }
+.fw-min-btn[aria-expanded="false"] { color: var(--gem-ink-2, var(--ink-2)); }
+.fw-declutter-chev { cursor: inherit; pointer-events: none; }
+
+/* Rows / cards: border-box, shrinkable text column, right-aligned never-clipped tags + toggles */
+.panel, .panel-head, .list-row, .switch-row, .fleet-head-row, .orb-bezel-top,
+.fw-chats-sb-head, .fw-chats-sb-footer, .fw-rdrawer-top, .fw-ti-head, .settings-sheet {
+  box-sizing: border-box;
+  max-width: 100%;
+}
+.list-row,
+.switch-row,
+.fleet-head-row,
+.panel-head,
+.fw-chats-sb-head,
+.fw-chats-sb-footer,
+.fw-rdrawer-top,
+.fw-ti-head,
+.orb-bezel-top { min-width: 0; }
+.list-row-main,
+.list-row-title,
+.list-row-sub,
+.panel-title,
+.switch-row > :first-child,
+.fleet-head-row > :first-child { min-width: 0; }
+.list-row-title > span,
+.list-row-sub { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.list-row > .tag,
+.list-row > .fw-infra-ctl,
+.list-row > .mini-btn,
+.list-row > .hw-toggle,
+.switch-row > .tag,
+.switch-row > .switch,
+.switch-row > .hw-toggle { flex: 0 0 auto; align-self: center; margin-left: auto; white-space: nowrap; }
+.fw-infra-ctl { max-width: 100%; justify-content: flex-end; }
+
+/* Section-header rows: title never squished by the right-hand button cluster; wraps instead of clipping */
+.fw-head-right { min-width: 0; max-width: 100%; flex-shrink: 1; flex-wrap: wrap; box-sizing: border-box; }
+.list-row.fw-section-head { flex-wrap: wrap; row-gap: 8px; align-items: center; }
+.list-row.fw-section-head > .list-row-main { flex: 1 1 140px; min-width: 140px; }
+.list-row.fw-section-head > .fw-head-right { flex: 0 1 auto; margin-left: auto; justify-content: flex-end; }
+.list-row.fw-section-head > .fw-head-right > .mini-btn { max-width: 100%; white-space: nowrap; }
+.list-row.fw-section-head > .fw-infra-ctl { display: none !important; }
+.list-row.fw-section-head.fw-infra-off { border-style: solid; }
+.list-row.fw-section-head.fw-infra-off > * { opacity: 1; filter: none; }
+@media (max-width: 640px) {
+  .list-row.fw-section-head > .list-row-main { flex: 1 1 100%; min-width: 140px; }
+  .list-row.fw-section-head > .fw-head-right {
+    flex: 1 1 100%;
+    margin-left: 0;
+    justify-content: flex-start;
+    flex-wrap: wrap;
+    min-width: 0;
+    max-width: 100%;
+  }
+}
+
+/* Remaining square / accent-tinted disclosure carets join the same circular pill */
+.timeline-quota-chevron,
+.timeline-quota-details[open] .timeline-quota-chevron,
+.new-advanced-chevron,
+.fwx-routing-chev {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  min-width: 26px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--gem-line, var(--line, rgba(255, 255, 255, 0.12)));
+  background: color-mix(in srgb, var(--gem-surface-2, var(--bg-shell, #282a2c)) 65%, transparent);
+  color: var(--gem-ink-2, var(--ink-2, #c4c7c5));
+  font-size: 12px;
+  line-height: 1;
+  flex: 0 0 auto;
+}
+.timeline-quota-details[open] .timeline-quota-chevron,
+.new-advanced-menu[open] .new-advanced-chevron,
+.fwx-routing-details[open] .fwx-routing-chev {
+  color: var(--gem-accent, var(--accent));
+}
+.fw-min-btn::after,
+.fw-declutter-chev,
+.timeline-quota-chevron { font-family: var(--font-sans, system-ui, sans-serif); }
+
+/* Status pills / tags inside cards never outgrow the card's content box */
+.panel .tag,
+.list-row .tag,
+.fleet-subpanel .tag { max-width: 100%; box-sizing: border-box; }
+.panel .tag.mono.amber,
+.panel .tag.amber { white-space: normal; overflow-wrap: anywhere; line-height: 1.35; }
+.list-row > .tag { max-width: 46%; overflow: hidden; text-overflow: ellipsis; }
+
+/* Floating draggable nav orb: on non-Chats tabs there is no composer, so park it low instead of
+   mid-screen where it covers header buttons (user-dragged positions are untouched). */
+@media (max-width: 1023px) {
+  body:has(#tab-overview:not(.is-active)) .bottom-nav:not(.has-custom-pos):not(.is-pill-open) {
+    bottom: calc(env(safe-area-inset-bottom, 0px) + 22px) !important;
+  }
+}
