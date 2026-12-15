@@ -20,7 +20,7 @@ def has(source, *parts):
 
 def http_bundle(daemon):
     source = daemon("http")
-    for module in ("preflight", "head", "hook_timer_routes"):
+    for module in ("preflight", "head", "hook_timer_routes", "resource", "server", "service_routes"):
         if f"mod {module};" in source:
             source += "\n" + daemon("http/" + module)
     return source
@@ -101,7 +101,7 @@ def scheduler(daemon):
     worker, service = daemon("schedules/service/worker"), daemon("schedules/service")
     opener = fn(worker, "open_with_limits")
     attached = (has(runtime, ".with_rw_options(dir.to_path_buf(), skill_dir)", ".with_schedules(schedule_access.clone())")
-                and "self.modular_choices = Some(ModularChoicesStore::new(&daemon_dir))" in fn(daemon("http"), "with_rw_options")
+                and "self.modular_choices = Some(ModularChoicesStore::new(&daemon_dir))" in fn(http_bundle(daemon), "with_rw_options")
                 and has(opener, "ScheduleService::new(store, dispatcher)",
                     ".with_modular_choices(crate::modular_choices::ModularChoicesStore::new(")
                 and "Self { store, dispatcher," in fn(service, "new")
