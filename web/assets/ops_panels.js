@@ -6,7 +6,9 @@
   "use strict";
 
   const UNKNOWN = "\u2014";
-  const ACTIVE_STATES = new Set(["queued", "running", "working", "pending", "in_progress"]);
+  const ACTIVE_STATES = new Set(["starting", "queued", "running", "working", "pending", "in_progress"]);
+  const TERMINAL_STATES = new Set(["completed", "failed", "cancelled"]);
+  const flag = (value, yes, no) => typeof value === "boolean" ? (value ? yes : no) : "Unknown";
   const REFRESH_INTERVAL_MS = 30000;
 
   function el(tag, props, children) {
@@ -148,7 +150,7 @@
       const rows = [el("div", { className: "list-row" }, [
         el("span", {
           className: "mono",
-          textContent: st ? ("Router: " + (st.running ? "running" : "idle") + " · seq " + fmtNum(st.latest_sequence))
+          textContent: st ? ("Router: " + flag(st.running, "running", "idle") + " · seq " + fmtNum(st.latest_sequence))
             : ("Router: " + formatErr(statusRes.reason))
         }),
         btn("Poll now", async () => {
@@ -177,14 +179,30 @@
       } else if (inboxRes.status === "rejected") {
         rows.push(note("Inbox: " + formatErr(inboxRes.reason)));
       }
-      wakeCard.tag.className = "tag " + (st ? "ok" : "amber") + " mono";
-      wakeCard.tag.textContent = st ? (st.running ? "RUNNING" : "IDLE") : "PARTIAL";
+      wakeCard.tag.className = "tag " + (typeof st?.running === "boolean" ? "ok" : "amber") + " mono";
+      wakeCard.tag.textContent = st ? flag(st.running, "RUNNING", "IDLE") : "PARTIAL";
       wakeCard.body.replaceChildren(...rows);
     }
 
     // 3. Watched PRs & CI (/v1/prs, /v1/prs/watch, /v1/prs/watch/{id}, /v1/prs/{id}/ci-logs, /v1/prs/{id}/ci-rerun)
     const prsCard = makeCard("fwOpsPrs", "Watched PRs & CI", () => loadPrs());
     const prDetail = el("pre", { className: "mono", id: "fwOpsPrDetail", hidden: true });
+    const urlInput = el("input", {
+      type: "url", placeholder: "https://github.com/owner/repo/pull/123", ariaLabel: "PR URL to watch"
+    });
+    const prList = el("div");
+    prsCard.body.replaceChildren(el("div", { className: "list-row" }, [
+      urlInput,
+      btn("Watch PR", () => {
+        const url = String(urlInput.value || "").trim();
+        if (!url) return;
+        return showDetail(prDetail, async () => {
+          await request("/v1/prs/watch", { method: "POST", body: { url } });
+          if (urlInput.value.trim() === url) urlInput.value = "";
+          await loadPrs();
+        });
+      })
+    ]), prList);
     async function loadPrs() {
       try {
         const data = await request("/v1/prs");
@@ -192,20 +210,7 @@
         if (!watches) throw new Error("invalid_prs_payload");
         prsCard.tag.className = "tag ok mono";
         prsCard.tag.textContent = watches.length + " watched";
-        const urlInput = el("input", {
-          type: "url", placeholder: "https://github.com/owner/repo/pull/123", ariaLabel: "PR URL to watch"
-        });
-        const nodes = [el("div", { className: "list-row" }, [
-          urlInput,
-          btn("Watch PR", () => {
-            const url = String(urlInput.value || "").trim();
-            if (!url) return;
-            return showDetail(prDetail, async () => {
-              await request("/v1/prs/watch", { method: "POST", body: { url } });
-              await loadPrs();
-            });
-          })
-        ])];
+        const nodes = [];
         if (!watches.length) nodes.push(note("No pull requests currently watched."));
         for (const w of watches) {
           const label = fmtText(w.repository) + " #" + fmtNum(w.number) + " (" + fmtText(w.last_event || "watching") + ")";
@@ -222,8 +227,8 @@
           ]));
         }
         nodes.push(prDetail);
-        prsCard.body.replaceChildren(...nodes);
-      } catch (err) { showUnavailable(prsCard, err); }
+        prList.replaceChildren(...nodes);
+      } catch (err) { showUnavailable({ tag: prsCard.tag, body: prList }, err); }
     }
 
     // 4. Delegates (/v1/delegates, /v1/delegates/{id}, /v1/delegates/{id}/cancel)
@@ -234,8 +239,10 @@
         const data = await request("/v1/delegates");
         const list = Array.isArray(data && data.delegates) ? data.delegates : null;
         if (!list) throw new Error("invalid_delegates_payload");
-        const active = list.filter(d => ACTIVE_STATES.has(String(d && d.state || "").toLowerCase())).length;
-        delegatesCard.tag.className = "tag ok mono";
+        const states = list.map(d => String(d?.state || "").toLowerCase());
+        const unknown = states.some(s => !ACTIVE_STATES.has(s) && !TERMINAL_STATES.has(s));
+        const active = unknown ? "?" : states.filter(s => ACTIVE_STATES.has(s)).length;
+        delegatesCard.tag.className = unknown ? "tag amber mono" : "tag ok mono";
         delegatesCard.tag.textContent = active + " active / " + list.length;
         const nodes = list.length ? [] : [note("No delegates recorded.")];
         for (const d of list.slice(0, 12)) {
@@ -270,10 +277,10 @@
         if (!list || !settings) throw new Error("invalid_experiments_payload");
         state.expSettings = settings;
         experimentsCard.tag.className = "tag " + (settings.enabled ? "ok" : "amber") + " mono";
-        experimentsCard.tag.textContent = (settings.enabled ? "ENABLED" : "OFF") + " · " + list.length;
+        experimentsCard.tag.textContent = flag(settings.enabled, "ENABLED", "OFF") + " · " + list.length;
         const nodes = [el("div", { className: "list-row" }, [
           el("span", { className: "mono", textContent: "Global rev " + fmtNum(settings.revision) }),
-          btn(settings.enabled ? "Disable globally" : "Enable globally", () => {
+          typeof settings.enabled !== "boolean" ? null : btn(settings.enabled ? "Disable globally" : "Enable globally", () => {
             if (!state.expSettings || !Number.isSafeInteger(state.expSettings.revision)) return;
             return showDetail(expDetail, async () => {
               await request("/v1/experiments/settings", {
@@ -288,7 +295,7 @@
           nodes.push(el("div", { className: "list-row" }, [
             el("span", {
               className: "mono",
-              textContent: fmtText(exp.id) + " · " + (exp.enabled ? "on" : "off") + " · epochs " + epochs + " · $" + fmtNum(exp.spent_usd, 2)
+              textContent: fmtText(exp.id) + " · " + flag(exp.enabled, "on", "off") + " · epochs " + epochs + " · $" + fmtNum(exp.spent_usd, 2)
             }),
             btn("Inspect", () => showDetail(expDetail, async () => {
               const res = await request("/v1/experiments/" + encodeURIComponent(exp.id));

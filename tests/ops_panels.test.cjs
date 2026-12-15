@@ -304,3 +304,24 @@ test("error and unavailable states never render unknown as 0", async () => {
   assert.match(allText(findNode(monitor, n => n.id === "fwOpsReviews")), /UNAVAILABLE.*501: reviews_disabled/);
   assert.match(allText(findNode(monitor, n => n.id === "fwOpsDiagnostics")), /UNAVAILABLE.*503: diagnostics_unavailable/);
 });
+
+test("refresh preserves drafts and distinguishes missing states from false", async () => {
+  const delegates = [{ id: "d", state: "starting" }];
+  const { monitor, api } = mountPanels(() => ({
+    status: 200, body: { delegates, watches: [], settings: { revision: 1 }, experiments: [{ id: "trial" }] }
+  }));
+  await api.refreshAll();
+  const input = findNode(monitor, n => n.type === "url");
+  input.value = "https://github.com/unfinished";
+  assert.match(allText(monitor), /1 active .*1/);
+  assert.ok(findNode(monitor, n => n.textContent === "Cancel"));
+  assert.match(allText(monitor), /Router: Unknown/);
+  assert.match(allText(monitor), /trial .*Unknown/);
+  assert.doesNotMatch(allText(monitor), /IDLE|OFF|globally/);
+  delegates[0].state = "future";
+  await api.refreshAll();
+  assert.match(allText(monitor), /\? active/);
+  assert.doesNotMatch(allText(monitor), /Cancel/);
+  assert.equal(findNode(monitor, n => n.type === "url"), input);
+  assert.equal(input.value, "https://github.com/unfinished");
+});
