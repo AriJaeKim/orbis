@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CATALOG = ROOT / "docs/FEATURE_CATALOG.md"
 sys.path.insert(0, str(ROOT))
 try:
-    from tools import feature_reality as reality
+    from tools import feature_reality as reality, generate_feature_catalog as catalog
 finally:
     sys.path.pop(0)
 
@@ -28,6 +28,42 @@ def generate(*args):
 
 
 class FeatureCatalogTests(unittest.TestCase):
+    def test_wiring_ratchet(self):
+        atlas = catalog.atlas
+        tabs, settings, _, _ = atlas.web_inventory()
+        views, components = catalog.desktop()
+        panels = [n for group in components.values() for n in group if n.endswith("Panel")]
+        matrix, _, _ = reality.classify(atlas.route_groups(), atlas.tool_groups(),
+                                        atlas.cli_commands(), tabs, settings, views, panels)
+        baseline = json.loads(reality.DEBT_BASELINE.read_text(encoding="utf-8"))
+        reality.check_wiring(matrix, baseline)
+        current = reality.wiring_debt(matrix)
+        for surface, groups in baseline.items():
+            for status, names in groups.items():
+                cleared = set(names) - set(current.get(surface, {}).get(status, []))
+                if cleared:
+                    print(f"Remove cleared entries from {reality.DEBT_BASELINE.name}: "
+                          f"{surface} / {status} / {sorted(cleared)}")
+
+    def test_new_wiring_debt_fails_even_at_equal_counts(self):
+        for status in (reality.BUILT, reality.PARTIAL, reality.DEAD):
+            with self.subTest(status=status):
+                baseline = reality.wiring_debt({"API route families": {"old": status}})
+                matrix = {"API route families": {"old": reality.LIVE, "new": status}}
+                with self.assertRaisesRegex(ValueError, "API route families / new") as error:
+                    reality.check_wiring(matrix, baseline)
+                self.assertIn(status, str(error.exception))
+
+    def test_wiring_allowance_is_specific_to_surface_and_status(self):
+        baseline = reality.wiring_debt({"CLI commands": {"sync": reality.BUILT}})
+        for surface, status in (("MCP tools", reality.BUILT), ("CLI commands", reality.DEAD)):
+            with self.assertRaisesRegex(ValueError, f"{surface} / sync"):
+                reality.check_wiring({surface: {"sync": status}}, baseline)
+
+    def test_clearing_wiring_debt_passes(self):
+        baseline = reality.wiring_debt({"CLI commands": {"sync": reality.BUILT}})
+        reality.check_wiring({"CLI commands": {"sync": reality.LIVE}}, baseline)
+
     def test_checked_in(self):
         result = generate("--check")
         self.assertEqual(result.returncode, 0, result.stderr)

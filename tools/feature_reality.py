@@ -391,6 +391,39 @@ def classify(families, modules, commands, tabs, settings, views, panels):
     return matrix, rows, signals
 
 
+DEBT_BASELINE = ROOT / "docs/feature_wiring_debt.json"
+
+
+def wiring_debt(matrix):
+    """Each sorted list is the exact allowance. Its length is the count ceiling."""
+    debt = {}
+    for surface, items in matrix.items():
+        groups = {status: [] for status in STATUSES if status != LIVE}
+        for name, status in sorted(items.items()):
+            if status == LIVE:
+                continue
+            if status not in groups:
+                raise ValueError(f"Unknown wiring status for {surface} / {name}: {status}")
+            groups[status].append(name)
+        debt[surface] = groups
+    return debt
+
+
+def check_wiring(matrix, baseline):
+    """Allow removals, but never trade a cleared item for another gap."""
+    errors = []
+    for surface, groups in wiring_debt(matrix).items():
+        for status, names in groups.items():
+            allowed = baseline.get(surface, {}).get(status, [])
+            if not isinstance(allowed, list) or not all(isinstance(n, str) for n in allowed):
+                raise ValueError(f"Invalid wiring baseline for {surface} / {status}")
+            for name in sorted(set(names) - set(allowed)):
+                errors.append(f"{surface} / {name} ({status})")
+    if errors:
+        raise ValueError("New wiring debt. Wire these entries end to end or remove them:\n"
+                         + "\n".join(errors))
+
+
 def scorecard(matrix, gaps, signals):
     totals = Counter()
     counts, groups = [], []
