@@ -89,7 +89,7 @@ pub(crate) fn respond(
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Mutation {
-    Create(Entry),
+    Create(Box<Entry>),
     Transition(Transition),
 }
 
@@ -127,7 +127,7 @@ fn handle(
         }
         let e = parse_json_body_with_limit(head.body, limit).map_err(|_| Error::Invalid)?;
         let change = match e {
-            Mutation::Create(entry) => return add(store, entry, 200),
+            Mutation::Create(entry) => return add(store, *entry, 200),
             Mutation::Transition(change) => change,
         };
         let (from, to) = match change.action.as_str() {
