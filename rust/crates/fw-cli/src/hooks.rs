@@ -1,4 +1,5 @@
 use crate::{default_skill_dir, invalid_args, json_strict, ok_out, path_safety, CliOutput};
+use fw_hooks::registry::{self, Client, HookMode, ShimArg, SHIM_BINARY, STATUS_LINE};
 use serde_json::{json, Value};
 use std::{
     env, fs,
@@ -9,8 +10,15 @@ use std::{
 const HELP: &str = concat!(
     "Usage: fleet-watch hooks install --client claude|codex|antigravity ",
     "[--dry-run] [--module NAME] [--skill-dir DIR] [--host-home DIR]\n",
-    "Defaults to usage_hook. Install fw-hook-shim on PATH before enabling."
+    "Defaults to usage_hook. Registers every event the module and client support.\n",
+    "Guards read <skill-dir>/hooks-config.json; legacy hooks.json registrations are migrated.\n",
+    "Install fw-hook-shim on PATH before enabling."
 );
+const DEFAULT_MODULE: &str = "usage_hook";
+/// Upper bound on an existing client hook file read before editing (2 MB).
+const MAX_CLIENT_FILE_BYTES: usize = 2_000_000;
+/// Characters a command path may not contain inside the quoted shim argument.
+const UNSAFE_PATH_CHARS: &str = "\"$\u{60}%!";
 
 pub(crate) fn run(args: &[String]) -> CliOutput {
     if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
@@ -35,16 +43,22 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.sync_all()
 }
 
-fn install(args: &[String]) -> Result<String, Box<dyn std::error::Error>> {
+type BoxResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+struct Request {
+    client: Client,
+    mode: &'static HookMode,
+    home: Option<PathBuf>,
+    skill: PathBuf,
+    dry: bool,
+}
+
+fn parse(args: &[String]) -> BoxResult<Request> {
     let mut args = args.iter().map(String::as_str);
     if args.next() != Some("install") {
         return Err(HELP.into());
     }
-    let mut client = None;
-    let mut home = None;
-    let mut skill = None;
-    let mut module = None;
-    let mut dry = false;
+    let (mut client, mut home, mut skill, mut module, mut dry) = (None, None, None, None, false);
     while let Some(flag) = args.next() {
         match flag {
             "--client" if client.is_none() => client = Some(args.next().ok_or(HELP)?),
@@ -57,16 +71,118 @@ fn install(args: &[String]) -> Result<String, Box<dyn std::error::Error>> {
             _ => return Err(HELP.into()),
         }
     }
-    let client = client.ok_or(HELP)?;
-    let skill = skill.unwrap_or_else(default_skill_dir);
-    let module = module.unwrap_or("usage_hook");
-    let (dir, file, key) = match client {
-        "claude" => (".claude", "settings.json", Some("CLAUDE_CONFIG_DIR")),
-        "codex" => (".codex", "hooks.json", Some("CODEX_HOME")),
-        "antigravity" => (".gemini/config", "hooks.json", None),
-        _ => return Err(HELP.into()),
-    };
-    let root = match home {
+    let client = Client::parse(client.ok_or(HELP)?).ok_or(HELP)?;
+    let mode = registry::find(module.unwrap_or(DEFAULT_MODULE))
+        .filter(|m| m.supports(client))
+        .ok_or("unsupported module or client")?;
+    Ok(Request {
+        client,
+        mode,
+        home,
+        skill: skill.unwrap_or_else(default_skill_dir),
+        dry,
+    })
+}
+
+fn client_file(client: Client) -> (&'static str, &'static str, Option<&'static str>) {
+    match client {
+        Client::Claude => (".claude", "settings.json", Some("CLAUDE_CONFIG_DIR")),
+        Client::Codex => (".codex", "hooks.json", Some("CODEX_HOME")),
+        Client::Antigravity => (".gemini/config", "hooks.json", None),
+    }
+}
+
+fn quoted_command(module: &str, flag: &str, target: &Path) -> BoxResult<String> {
+    let target = std::path::absolute(target)?;
+    let target = target.to_str().ok_or("non-UTF8 path")?;
+    if target
+        .chars()
+        .any(|c| c.is_control() || UNSAFE_PATH_CHARS.contains(c))
+        || target.ends_with('\\')
+    {
+        return Err("unsafe command path".into());
+    }
+    Ok(format!(
+        "{SHIM_BINARY} --module {module} {flag} \"{target}\""
+    ))
+}
+
+/// True when a hook group is an earlier installer's `--config .../hooks.json` guard entry.
+fn is_legacy_group(group: &Value, module: &str) -> bool {
+    let prefix = format!(
+        "{SHIM_BINARY} --module {module} {} \"",
+        ShimArg::Config.flag()
+    );
+    let entries = group["hooks"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    entries.len() == 1
+        && entries[0]["command"].as_str().is_some_and(|cmd| {
+            cmd.strip_prefix(&prefix)
+                .and_then(|rest| rest.strip_suffix('"'))
+                .is_some_and(|target| registry::is_legacy_config(Path::new(target)))
+        })
+}
+
+/// Result of registering one event: `true` when a legacy group was migrated.
+fn register_event(list: &mut Vec<Value>, group: &Value, module: &str) -> BoxResult<bool> {
+    let marker = format!("--module {module} ");
+    let mut migrated = false;
+    let mut kept = Vec::with_capacity(list.len());
+    for existing in list.drain(..) {
+        if is_legacy_group(&existing, module) {
+            migrated = true;
+            if !kept.contains(group) {
+                kept.push(group.clone());
+            }
+        } else {
+            kept.push(existing);
+        }
+    }
+    *list = kept;
+    if !list.contains(group) {
+        if list.iter().any(|v| v.to_string().contains(&marker)) {
+            return Err("conflicting module registration".into());
+        }
+        list.push(group.clone());
+    }
+    Ok(migrated)
+}
+
+fn apply(doc: &mut Value, req: &Request, entry: &Value) -> BoxResult<(Vec<&'static str>, usize)> {
+    let events = req.mode.supported_events(req.client);
+    if events == [STATUS_LINE] {
+        if doc.get(STATUS_LINE).is_some() && doc[STATUS_LINE] != *entry {
+            return Err("statusLine already configured".into());
+        }
+        doc[STATUS_LINE] = entry.clone();
+        return Ok((events, 0));
+    }
+    let hooks = doc
+        .as_object_mut()
+        .ok_or("invalid client JSON")?
+        .entry("hooks")
+        .or_insert(json!({}))
+        .as_object_mut()
+        .ok_or("invalid hooks")?;
+    let mut entry = entry.clone();
+    if req.client == Client::Antigravity {
+        entry["name"] = json!(format!("fw-{}", req.mode.name));
+    }
+    let group = json!({"hooks":[entry]});
+    let mut migrated = 0;
+    for event in &events {
+        let list = hooks
+            .entry(*event)
+            .or_insert(json!([]))
+            .as_array_mut()
+            .ok_or("invalid event")?;
+        migrated += usize::from(register_event(list, &group, req.mode.name)?);
+    }
+    Ok((events, migrated))
+}
+
+fn host_root(req: &Request) -> BoxResult<PathBuf> {
+    let (dir, _, key) = client_file(req.client);
+    let root = match &req.home {
         Some(h) => h.join(dir),
         None => key
             .and_then(env::var_os)
@@ -77,104 +193,69 @@ fn install(args: &[String]) -> Result<String, Box<dyn std::error::Error>> {
     if !root.is_absolute() {
         return Err("expected absolute host directory".into());
     }
+    Ok(root)
+}
+
+fn install(args: &[String]) -> BoxResult<String> {
+    let req = parse(args)?;
+    let root = host_root(&req)?;
     let (path, exists) =
-        path_safety::prepare_safe_path(&root.join(file), false).map_err(|e| e.as_code())?;
+        path_safety::prepare_safe_path(&root.join(client_file(req.client).1), false)
+            .map_err(|e| e.as_code())?;
     let original = if exists {
-        path_safety::read_bytes_safe(&path, None, 2_000_000).map_err(|e| e.as_code())?
+        path_safety::read_bytes_safe(&path, None, MAX_CLIENT_FILE_BYTES).map_err(|e| e.as_code())?
     } else {
         b"{}".to_vec()
     };
     let mut doc = Value::Object(
         json_strict::parse_object_strict(&original).map_err(|_| "invalid client JSON")?,
     );
-    let (event, guard) = match module {
-        "usage_hook" | "lesson_prompt_inject" | "rag_inject" => ("UserPromptSubmit", false),
-        "dispatch_gate_hook" | "auto_refill" => ("PreToolUse", false),
-        "guard_commands"
-        | "guard_paths"
-        | "guard_protected_branches"
-        | "prompt_cache_guard"
-        | "surgical_read_guard" => ("PreToolUse", true),
-        "handoff_snapshot" => ("Stop", false),
-        "usage_statusline" if client == "claude" => ("statusLine", false),
-        _ => return Err("unsupported module or client".into()),
-    };
-    let (flag, target) = if guard {
-        ("--config", skill.join("hooks.json"))
-    } else {
-        ("--skill-dir", skill)
-    };
-    let target = std::path::absolute(target)?;
-    let target = target.to_str().ok_or("non-UTF8 path")?;
-    if target
-        .chars()
-        .any(|c| c.is_control() || "\"$\u{60}%!".contains(c))
-        || target.ends_with('\\')
-    {
-        return Err("unsafe command path".into());
+    let target = req.mode.shim_target(&req.skill);
+    let command = quoted_command(req.mode.name, req.mode.shim_arg.flag(), &target)?;
+    let entry = json!({"type":"command","command":command});
+    let (events, migrated) = apply(&mut doc, &req, &entry)?;
+    let mut plan = format!("{} {} {command}", path.display(), events.join(","));
+    if migrated > 0 {
+        plan.push_str(&format!(" migrated {migrated} legacy registration(s)"));
     }
-    let command = format!("fw-hook-shim --module {module} {flag} \"{target}\"");
-    let mut entry = json!({"type":"command","command":command});
-    if event == "statusLine" {
-        if doc.get(event).is_some() && doc[event] != entry {
-            return Err("statusLine already configured".into());
-        }
-        doc[event] = entry;
-    } else {
-        let hooks = doc
-            .as_object_mut()
-            .unwrap()
-            .entry("hooks")
-            .or_insert(json!({}))
-            .as_object_mut()
-            .ok_or("invalid hooks")?;
-        let list = hooks
-            .entry(event)
-            .or_insert(json!([]))
-            .as_array_mut()
-            .ok_or("invalid event")?;
-        if client == "antigravity" {
-            entry["name"] = json!(format!("fw-{module}"));
-        }
-        let group = json!({"hooks":[entry]});
-        if !list.contains(&group) {
-            if list
-                .iter()
-                .any(|v| v.to_string().contains(&format!("--module {module} ")))
-            {
-                return Err("conflicting module registration".into());
-            }
-            list.push(group);
-        }
-    }
-    let plan = format!("{} {event} {command}", path.display());
-    if dry {
+    if req.dry {
         return Ok(format!("Preview {plan}"));
     }
     if json_strict::parse_strict(&original).ok().as_ref() == Some(&doc) {
         return Ok(format!("Already installed {plan}"));
     }
-    fs::create_dir_all(&root)?;
+    commit(&root, &path, exists, &original, &doc, &plan)
+}
+
+fn commit(
+    root: &Path,
+    path: &Path,
+    exists: bool,
+    original: &[u8],
+    doc: &Value,
+    plan: &str,
+) -> BoxResult<String> {
+    fs::create_dir_all(root)?;
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos();
     let backup = path.with_extension(format!("json.{nonce}.bak"));
     if exists {
-        write_private(&backup, &original)?;
+        write_private(&backup, original)?;
     }
     let temp = path.with_extension(format!("json.{nonce}.tmp"));
-    let bytes = serde_json::to_vec_pretty(&doc)?;
+    let bytes = serde_json::to_vec_pretty(doc)?;
     write_private(&temp, &bytes)?;
-    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+    let result = (|| -> BoxResult<()> {
         if exists {
-            if fs::read(&path)? != original {
+            if fs::read(path)? != original {
                 return Err("client file changed".into());
             }
-            fs::rename(&temp, &path)?;
+            fs::rename(&temp, path)?;
         } else {
-            fs::hard_link(&temp, &path)?;
+            fs::hard_link(&temp, path)?;
         }
-        if fs::read(&path)? != bytes {
+        if fs::read(path)? != bytes {
             return Err("verification failed".into());
         }
         Ok(())
