@@ -67,7 +67,7 @@ function mountViews() {
   const section = (start: string, end: string) => html.slice(html.indexOf(start), html.indexOf(end, html.indexOf(start)));
   const refresh = new Function("fetch", "listEl", "orchStream", "t3Open", "loadThread", `
     const activeFilter = "running", searchInput = { value: "" }, isDockedOrch = true, activeThreadId = null;
-    const collectRunningItems = () => [], collectOrchestratorOutputItems = () => [];
+    const collectRunningItems = () => [], allDelegates = [], allSchedules = [];
     const updateFloatingPill = () => renderMainConsoleLiveFeed();
     ${section("function esc(s) {", "\n  }")}
     }
@@ -75,7 +75,8 @@ function mountViews() {
     ${section("function isScheduledThreadRecord(t)", "const SCHEDULED_SORT_STORAGE_KEY")}
     ${section("const T3_ROOT =", "  t3Monitor();")}
     ${section("function t3Button(", "function t3Render()")}
-    ${section("const ORCH_OUTPUTS_COLLAPSED_KEY", 'window.addEventListener("fw:orch-prompt-finished"')}
+    ${section("function parseScheduledTimestampMs(", "function firstScheduledTimestampMs(")}
+    ${section("function collectOrchestratorOutputItems()", 'window.addEventListener("fw:orch-prompt-finished"')}
     return t3Monitor;
   `)(request, list, stream, open, (tid: string, _b: unknown, thread: unknown) => open(thread || { id: tid }));
   return { list, stream, open, refresh };
@@ -87,10 +88,13 @@ it("keeps display choices independent and restores them across reloads", async (
     ? { t3_leases: [] } : { threads: [thread, { id: "b", status: "idle" }] }));
   const { list, stream, open, refresh } = mountViews();
   await refresh();
-  // Running T3 threads default on; console outputs default off.
+  // Both views default on. Either can be disabled independently.
   expect(list.children).toHaveLength(1);
   expect(stream.textContent).toContain("Running now (1)");
+  expect(stream.querySelectorAll("article")).toHaveLength(1);
+  document.getElementById("t3Console")!.click();
   expect(stream.querySelectorAll("article")).toHaveLength(0);
+  expect(list.children).toHaveLength(1);
   document.getElementById("t3Running")!.click();
   expect(list.children).toHaveLength(0);
   expect(stream.children).toHaveLength(0);
@@ -144,4 +148,53 @@ it("merges leases by thread, updates replies and clears stale activity", async (
   request.mockRejectedValue(Error());
   await refresh();
   expect(stream.children).toHaveLength(0);
+});
+
+it("surfaces all recent intermediate and final assistant outputs for a T3 thread in Main Console", async () => {
+  localStorage.setItem("fw.t3Console.v1", "1");
+  localStorage.setItem("fw.t3Running.v1", "1");
+  const { stream, open, refresh } = mountViews();
+  request.mockResolvedValueOnce(reply({ t3_leases: [{ thread_id: "orch", status: "running" }] }))
+    .mockResolvedValueOnce(reply({
+      threads: [{
+        id: "orch",
+        title: "Main Orchestrator",
+        model: "4 Neon",
+        status: "running",
+        preview: "Restored",
+        recent_outputs: [
+          { id: "m3", text: "Restored from checkpoint", created_at: "2026-12-14T21:56:37Z", streaming: 0 },
+          { id: "m2", text: "Saved checkpoint", created_at: "2026-12-14T21:55:47Z", streaming: 0 },
+          { id: "m1", text: "file-size-gate passed", created_at: "2026-12-14T21:54:40Z", streaming: 0 },
+        ],
+      }],
+    }));
+  await refresh();
+  const cards = stream.querySelectorAll("article.orch-feed-output");
+  expect(cards).toHaveLength(3);
+  expect(stream.textContent).toContain("file-size-gate passed");
+  expect(stream.textContent).toContain("Saved checkpoint");
+  expect(stream.textContent).toContain("Restored from checkpoint");
+  (cards[1].querySelector("button") as HTMLButtonElement).click();
+  expect(open.mock.calls.map(([t]) => t.id)).toEqual(["orch"]);
+  expect(cards[0].textContent).toContain("completed");
+});
+
+it("does not leak user prompt preview when recent_outputs is an empty array", async () => {
+  localStorage.setItem("fw.t3Console.v1", "1");
+  const { stream, refresh } = mountViews();
+  request.mockResolvedValueOnce(reply({ t3_leases: [{ thread_id: "u1", status: "running" }] }))
+    .mockResolvedValueOnce(reply({
+      threads: [{
+        id: "u1",
+        title: "User Prompt Only",
+        status: "running",
+        preview: "Secret user prompt",
+        recent_outputs: [],
+      }],
+    }));
+  await refresh();
+  expect(stream.querySelectorAll("article.orch-feed-output")).toHaveLength(0);
+  expect(stream.querySelector(".orch-feed-body")).toBeNull();
+  expect(stream.textContent).not.toContain("Secret user prompt");
 });

@@ -164,6 +164,14 @@ pub(super) fn try_lock(file: &File) -> io::Result<()> {
         Ok(())
     }
 }
+pub(super) fn unlock(file: &File) -> io::Result<()> {
+    // Must match the exact 1-byte range at offset 0 locked by try_lock().
+    if unsafe { UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &mut Default::default()) } == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
 pub(super) fn host() -> Option<String> {
     let mut guid = [0u16; 128];
     let mut size = size_of_val(&guid) as u32;

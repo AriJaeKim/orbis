@@ -58,6 +58,8 @@ beforeAll(async () => {
 
 // Run the inline feed with synthetic schedules, without starting the console's pollers.
 function mountFeed(stream: HTMLElement, storage: Pick<Storage, "getItem" | "setItem">) {
+  const tsStart = html.indexOf("function parseScheduledTimestampMs(");
+  const tsEnd = html.indexOf("function firstScheduledTimestampMs(", tsStart);
   const start = html.indexOf("function collectOrchestratorOutputItems()");
   const end = html.indexOf('window.addEventListener("fw:orch-prompt-finished"', start);
   const schedules = [{ id: "first", last_summary: "First output" }];
@@ -67,6 +69,8 @@ function mountFeed(stream: HTMLElement, storage: Pick<Storage, "getItem" | "setI
     const t3Outputs = () => [];
     const collectRunningItems = () => [{ title: "In progress" }];
     const isRunningStatus = status => status === "running";
+    const scheduleActivity = () => null;
+    ${html.slice(tsStart, tsEnd)}
     ${html.slice(start, end)}
     return renderMainConsoleLiveFeed;
   `)(stream, storage, schedules, loadThread);

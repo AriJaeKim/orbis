@@ -1350,7 +1350,8 @@ mod tests {
         };
         let tok_str = "workspace-secret-token-1234567890abcdef";
         let tok = BearerToken::new(tok_str).unwrap();
-        let cookie_req = get_req_cookie("/api/workspace/tree?root=alpha", tok_str);
+        let legacy = tok.legacy_browser_cookie();
+        let cookie_req = get_req_cookie("/api/workspace/tree?root=alpha", &legacy);
         let without_wh = route_with_workspace_roots_and_web_host(
             &cookie_req,
             &snap,

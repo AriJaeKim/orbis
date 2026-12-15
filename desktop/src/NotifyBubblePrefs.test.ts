@@ -242,3 +242,19 @@ it("uses the original composer route for alerts even if another chat becomes act
   await send("Second");
   expect(app.showToast).toHaveBeenCalledWith("Reply from Example (ok)");
 });
+
+it("consolidates automatic replies into the single main-console bubble while keeping manual pop-out per chat", () => {
+  const { document, finish, notifyMessageBubble } = chat("{}");
+  finish("t", "m1");
+  finish("other", "m2");
+  expect(notifyMessageBubble).toHaveBeenCalledTimes(2);
+  for (const [raw] of notifyMessageBubble.mock.calls) {
+    const payload = JSON.parse(raw);
+    expect(payload.threadId).toBe("main-console");
+    expect(payload.title).toBe("Main Console");
+  }
+  document.getElementById("orchMessageBubble")!.click();
+  const manualPayload = JSON.parse(notifyMessageBubble.mock.calls.at(-1)![0]);
+  expect(manualPayload.manual).toBe(true);
+  expect(manualPayload.threadId).toBe("other");
+});

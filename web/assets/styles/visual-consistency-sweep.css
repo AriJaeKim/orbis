@@ -77,7 +77,7 @@ body,
   background: var(--gem-accent-soft, rgba(26, 115, 232, 0.12)) !important;
   color: var(--gem-accent, #1a73e8) !important;
 }
-:root[data-theme="light"] #orchPage.is-docked-main .orch-entry[data-kind="user"] {
+:root[data-theme="light"] #orchPage.is-docked-main .orch-entry {
   background: var(--gem-surface, #f0f4f9) !important;
   border-color: var(--gem-line, rgba(31, 31, 31, 0.09)) !important;
   color: var(--gem-ink, #1f1f1f) !important;

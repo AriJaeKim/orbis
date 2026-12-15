@@ -39,10 +39,19 @@ pub(super) fn scoped(
     source: &str,
     now: u64,
 ) -> Option<BearerToken> {
-    let root = root?;
-    if matches!(auth_store::enabled(root), Ok(false)) {
+    let auth_disabled = match root {
+        None => true,
+        Some(r) => matches!(auth_store::enabled(r), Ok(false)),
+    };
+    if auth_disabled {
+        if !super::is_strict_loopback_host(head.host) {
+            let mut scoped = token.clone();
+            scoped.browser = Browser::Denied;
+            return Some(scoped);
+        }
         return None;
     }
+    let root = root?;
     let mut scoped = token.clone();
     scoped.browser = Browser::Denied;
     if !token.authorizes(head.authorization)
