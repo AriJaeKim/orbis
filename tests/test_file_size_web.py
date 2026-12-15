@@ -301,7 +301,8 @@ class Web(unittest.TestCase):
           <link rel="stylesheet" href="./tests/a.css"><script src="/tests/b.js"></script>
         """, "web/tests/controls/OrbitControls.js": "", "web/tests/impl.js": "",
                  "tests/b.js": "", "web/tests/a.css": '@import "./b.css";', "web/tests/b.css": ""}
-        self.assertEqual(graph(files).seen, set(files))
+        # Without a declared site root or a package, absolute URLs use the repository root.
+        self.assertEqual(graph(files, site_roots=[]).seen, set(files))
         files["web/package.json"] = "{}"
         files["web/tests/b.js"] = files.pop("tests/b.js")
         self.assertEqual(graph(files).seen, set(files) - {"web/package.json"})

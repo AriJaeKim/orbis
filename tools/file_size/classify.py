@@ -21,7 +21,7 @@ def production_roots(blobs, policy):
     return roots
 
 
-def classify(tree, policy, rust_tests):
+def classify(tree, policy, rust_tests, vendored=frozenset()):
     roots = production_roots(tree.blobs, policy)
     caps = {}
     code = {}
@@ -32,6 +32,11 @@ def classify(tree, policy, rust_tests):
             continue
         ext = splitext(name)[1]
         cap = policy["caps"].get(ext)
+        if name in vendored:
+            # Pinned by digest. Still code, so its imports are followed when reached.
+            if cap:
+                code[name] = cap
+            continue
         excluded = any_match(name, policy["exclusions"])
         require(cap or excluded, f"{name}: unknown extension")
         raw = any_match(name, policy["raw_roots"])
