@@ -1001,8 +1001,10 @@ mod tests {
             "running"
         );
         fixture.join().unwrap();
+        // Another test can claim the port as soon as the fixture drops its listener.
+        let state = llm.state.lock().unwrap();
         assert_eq!(
-            llm.handle(Action::Status, &root, b"").unwrap()["status"],
+            status(&root, &state, config, Some(Probe::Closed), false)["status"],
             "stopped"
         );
         fs::remove_dir_all(root).unwrap();

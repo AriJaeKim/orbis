@@ -1,0 +1,329 @@
+//! Prompt validation, request preparation, and thread history.
+
+use super::*;
+
+pub(super) fn valid_prompt_meta_field(raw: &str, max_len: usize) -> bool {
+    !raw.is_empty() && raw.len() <= max_len && !raw.bytes().any(|b| b.is_ascii_control())
+}
+
+pub(super) fn parse_delegate_mode(
+    raw: Option<&str>,
+) -> Result<Option<&'static str>, (u16, &'static str)> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    match trimmed.to_ascii_lowercase().as_str() {
+        "off" => Ok(Some("off")),
+        "smart" => Ok(Some("smart")),
+        "full" => Ok(Some("full")),
+        _ => Err((400, "invalid_delegate_mode")),
+    }
+}
+
+pub(super) fn parse_max_agents(raw: Option<&str>) -> Result<Option<String>, (u16, &'static str)> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "auto" | "unlimited") {
+        return Ok(Some(lower));
+    }
+    if let Ok(n) = trimmed.parse::<u16>()
+        && (1..=256).contains(&n)
+    {
+        return Ok(Some(n.to_string()));
+    }
+    Err((400, "invalid_max_agents"))
+}
+
+pub(crate) fn prepend_orbis_delegation_context(
+    prompt: &mut String,
+    delegate_mode: Option<&str>,
+    max_agents: Option<&str>,
+) {
+    let mode = match delegate_mode
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("smart") => "smart",
+        Some("full") => "full",
+        _ => return,
+    };
+    let agents = max_agents
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unlimited");
+    let prefix = format!(
+        "[Orbis Auto-Delegate: mode={mode}, max_agents={agents}. Parallel independent subtasks can be delegated via fw-mcp `delegate_task` or `POST /v1/delegates`.]\n\n"
+    );
+    prompt.insert_str(0, &prefix);
+}
+
+pub(super) fn valid_prompt_mode(raw: &str) -> bool {
+    (1..=64).contains(&raw.len())
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+pub(super) fn validate_and_extract_prompt_history(
+    raw_history: Option<Vec<Value>>,
+) -> Result<Vec<ChatMessage>, (u16, &'static str)> {
+    let Some(items) = raw_history else {
+        return Ok(Vec::new());
+    };
+    if items.len() > MAX_PROMPT_HISTORY_ITEMS {
+        return Err((400, "too_many_history_items"));
+    }
+    let mut total_bytes = 0usize;
+    let mut messages = Vec::new();
+    for item in items {
+        let Value::Object(map) = item else {
+            return Err((400, "invalid_history"));
+        };
+        let serialized_len = serde_json::to_vec(&map).map(|v| v.len()).unwrap_or(0);
+        total_bytes = total_bytes.saturating_add(serialized_len);
+        if total_bytes > MAX_PROMPT_BODY_BYTES {
+            return Err((413, "payload_too_large"));
+        }
+        let Some(role_str) = map.get("role").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(content) = map.get("content").and_then(Value::as_str) else {
+            continue;
+        };
+        if content.trim().is_empty() || content.bytes().any(|b| b == 0) {
+            continue;
+        }
+        let role = match role_str.trim().to_ascii_lowercase().as_str() {
+            "user" => ChatRole::User,
+            "assistant" => ChatRole::Assistant,
+            "system" if crate::frozen_context::reserved(content) => {
+                return Err((400, "invalid_history"));
+            }
+            "system" => ChatRole::System,
+            _ => continue,
+        };
+        messages.push(ChatMessage {
+            role,
+            content: content.to_owned(),
+        });
+    }
+    Ok(messages)
+}
+
+/// Handle `POST /v1/prompt`.
+pub fn respond_api_prompt(
+    query: Option<&str>,
+    body: &[u8],
+    snap: &Snapshot<'_>,
+    config: Option<&WebHostConfig>,
+    now: DateTime<Utc>,
+) -> Response {
+    respond_api_prompt_with_stores(query, body, snap, config, None, None, now)
+}
+
+pub(crate) fn prepare_prompt_attachments(
+    attachments: Vec<Value>,
+    uploads_dir: Option<&Path>,
+    now: DateTime<Utc>,
+) -> Result<(Vec<Value>, Vec<PathBuf>), Response> {
+    if attachments.len() > MAX_PROMPT_ATTACHMENTS {
+        return Err(error(400, "too_many_attachments"));
+    }
+    if attachments.iter().any(Value::is_null) {
+        return Err(error(400, "invalid_attachment"));
+    }
+    let mut processed_attachments = Vec::with_capacity(attachments.len());
+    let mut saved_paths = Vec::new();
+    let mut extra_attachment_paths: Vec<PathBuf> = Vec::new();
+    for att in attachments {
+        match att {
+            Value::Object(mut map)
+                if map.get("data_url").is_some_and(|v| v.as_str() != Some("")) =>
+            {
+                let Some(data_url) = map
+                    .get("data_url")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                else {
+                    cleanup_saved_uploads(&saved_paths);
+                    return Err(error(400, "invalid_attachment"));
+                };
+                let Some(dir) = uploads_dir else {
+                    let resp = match decode_attachment_data_url(&data_url) {
+                        Ok(_) => error(503, "uploads_unavailable"),
+                        Err(ImageAttachmentError::TooLarge) => error(413, "payload_too_large"),
+                        Err(_) => error(400, "invalid_attachment"),
+                    };
+                    cleanup_saved_uploads(&saved_paths);
+                    return Err(resp);
+                };
+                match save_attachment(dir, &data_url, now) {
+                    Ok(saved_path) => {
+                        let path_str = saved_path.display().to_string();
+                        map.remove("data_url");
+                        map.insert("saved_path".to_owned(), Value::String(path_str));
+                        saved_paths.push(saved_path);
+                        processed_attachments.push(Value::Object(map));
+                    }
+                    Err(err) => {
+                        cleanup_saved_uploads(&saved_paths);
+                        return Err(match err {
+                            ImageAttachmentError::TooLarge => error(413, "payload_too_large"),
+                            ImageAttachmentError::UnsafePath(_) => error(403, "uploads_forbidden"),
+                            ImageAttachmentError::Io(_) => error(500, "upload_write_failed"),
+                            ImageAttachmentError::InvalidDataUrl(_)
+                            | ImageAttachmentError::UnsupportedMime(_)
+                            | ImageAttachmentError::InvalidBase64(_)
+                            | ImageAttachmentError::Empty => error(400, "invalid_attachment"),
+                        });
+                    }
+                }
+            }
+            Value::Object(mut map) if map.contains_key("upload_id") => {
+                let resolved = match (uploads_dir, map.get("upload_id").and_then(Value::as_str)) {
+                    (Some(dir), Some(id)) => crate::attachments_routes::resolve_upload_id(dir, id),
+                    (None, Some(_)) => Err(error(503, "uploads_unavailable")),
+                    _ => Err(error(400, "invalid_attachment")),
+                };
+                match resolved {
+                    Ok(saved_path) => {
+                        map.remove("upload_id");
+                        map.insert(
+                            "saved_path".to_owned(),
+                            Value::String(saved_path.display().to_string()),
+                        );
+                        // Pre-uploaded files stay on disk (not cleaned up on a later failure).
+                        extra_attachment_paths.push(saved_path);
+                        processed_attachments.push(Value::Object(map));
+                    }
+                    Err(resp) => {
+                        cleanup_saved_uploads(&saved_paths);
+                        return Err(resp);
+                    }
+                }
+            }
+            Value::Object(mut map) => {
+                // Only the daemon may turn a client attachment into a filesystem reference.
+                map.remove("saved_path");
+                processed_attachments.push(Value::Object(map));
+            }
+            other => processed_attachments.push(other),
+        }
+    }
+    saved_paths.extend(extra_attachment_paths);
+
+    Ok((processed_attachments, saved_paths))
+}
+
+/// Handle `POST /v1/prompt` with optional [`AutoPolicyStore`] and [`ProviderEvalStore`]
+/// backing risk-aware, category-tiered, capability-filtered `"auto"` routing.
+pub fn respond_api_prompt_with_stores(
+    query: Option<&str>,
+    body: &[u8],
+    snap: &Snapshot<'_>,
+    config: Option<&WebHostConfig>,
+    auto_policy: Option<&AutoPolicyStore>,
+    provider_eval: Option<&ProviderEvalStore>,
+    now: DateTime<Utc>,
+) -> Response {
+    respond_api_prompt_with_all_stores(
+        query,
+        body,
+        snap,
+        config,
+        auto_policy,
+        provider_eval,
+        None,
+        None,
+        now,
+    )
+}
+
+pub(super) fn recent_thread_history(thread: &ThreadRecord) -> Vec<Value> {
+    const MAX_HISTORY_BYTES: usize = 12 * 1024;
+    const ITEM_ENVELOPE_RESERVE: usize = 128;
+    let mut history = Vec::new();
+    let mut bytes = 0;
+    for message in thread.post_clear_messages().0.iter().rev() {
+        if !matches!(message.role.as_str(), "user" | "assistant" | "system") {
+            continue;
+        }
+        let item = json!({"role":message.role,"content":message.content});
+        let item_len = item.to_string().len() + 1;
+        if history.len() == MAX_PROMPT_HISTORY_ITEMS {
+            break;
+        }
+        if bytes + item_len > MAX_HISTORY_BYTES {
+            if history.is_empty() {
+                let bounded = truncate_utf8_bytes(
+                    &message.content,
+                    MAX_HISTORY_BYTES.saturating_sub(ITEM_ENVELOPE_RESERVE),
+                );
+                history.push(json!({"role":message.role,"content":bounded}));
+            }
+            break;
+        }
+        bytes += item_len;
+        history.push(item);
+    }
+    history.reverse();
+    history
+}
+
+pub(super) fn append_thread_prompt_message(
+    threads: &ThreadStore,
+    id: &str,
+    role: &str,
+    content: &str,
+    now: DateTime<Utc>,
+) -> Result<ThreadMessage, StoreError> {
+    let bounded = truncate_utf8_bytes(content, MAX_MESSAGE_CONTENT_BYTES);
+    let partial = bounded.len() != content.len();
+    let (message, _) = threads.append_message(
+        id,
+        NewMessage {
+            id: None,
+            role: role.to_owned(),
+            content: bounded.to_owned(),
+            finish_reason: None,
+            partial,
+        },
+        now,
+    )?;
+    Ok(message)
+}
+
+/// Handle `POST /v1/prompt` with optional [`AutoPolicyStore`], [`ProviderEvalStore`],
+/// [`crate::ad_hoc::AdHocStore`], and [`crate::feature_requests::FeatureRequestStore`]
+/// backing decoupled Ad-Hoc detached background threads and Backlog saves.
+#[allow(clippy::too_many_arguments)]
+pub fn respond_api_prompt_with_all_stores(
+    query: Option<&str>,
+    body: &[u8],
+    snap: &Snapshot<'_>,
+    config: Option<&WebHostConfig>,
+    auto_policy: Option<&AutoPolicyStore>,
+    provider_eval: Option<&ProviderEvalStore>,
+    ad_hoc_store: Option<&crate::ad_hoc::AdHocStore>,
+    feature_requests: Option<&crate::feature_requests::FeatureRequestStore>,
+    now: DateTime<Utc>,
+) -> Response {
+    let mut turn = PromptTurn::default();
+    let response = respond_api_prompt_inner(
+        query,
+        body,
+        snap,
+        config,
+        auto_policy,
+        provider_eval,
+        ad_hoc_store,
+        feature_requests,
+        now,
+        None,
+        &mut turn,
+    );
+    turn.finish(&response);
+    response
+}

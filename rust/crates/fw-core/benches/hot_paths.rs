@@ -4,6 +4,7 @@
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use fw_core::rag_compact::{cosine_f32, simd_backend};
 use fw_core::redact::scrub_for_export_cow;
+use fw_core::repetition_guard::{REPEATED_BLOCK_COUNT, RepetitionGuard, TEXT_WINDOW_BYTES};
 use std::hint::black_box;
 
 #[path = "support/paths.rs"]
@@ -60,5 +61,25 @@ fn hot_paths(c: &mut Criterion) {
     reader.finish();
 }
 
-criterion_group!(benches, hot_paths);
+fn repetition_guard(c: &mut Criterion) {
+    let mut group = c.benchmark_group("repetition_guard");
+    let single_line: String = (0..TEXT_WINDOW_BYTES)
+        .map(|id| format!("item-{id} "))
+        .collect();
+    let miss = single_line[..TEXT_WINDOW_BYTES].trim_end();
+    let hit = "try the same route again".repeat(REPEATED_BLOCK_COUNT);
+    for (name, input) in [
+        ("single_line_miss", miss),
+        ("ascii_fallback", &format!("{hit} \t")),
+        ("unicode_fallback", &format!("{hit}\u{2003}")),
+        ("phrase_hit", &hit),
+    ] {
+        group.bench_function(name, |b| {
+            b.iter(|| RepetitionGuard::default().push_text(black_box(input)))
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, hot_paths, repetition_guard);
 criterion_main!(benches);

@@ -3,11 +3,17 @@ import { afterEach, beforeAll, expect, it, vi } from "vitest";
 
 let page: Document;
 let html: string;
+const styles = new Map<string, string>();
 beforeAll(async () => {
   const moduleName = "node:fs";
   const fs = await import(/* @vite-ignore */ moduleName);
   html = fs.readFileSync("../web/index.html", "utf8");
   page = new DOMParser().parseFromString(html, "text/html");
+  for (const id of ["fwGeminiDesignSystem", "fwUnifiedDesignSystem"]) {
+    const links = page.querySelectorAll(`link#${id}, link#${id}B`);
+    expect(links).toHaveLength(2);
+    styles.set(id, Array.from(links, link => fs.readFileSync("../web/" + link.getAttribute("href"), "utf8")).join(""));
+  }
 });
 
 afterEach(() => document.body.replaceChildren());
@@ -73,7 +79,7 @@ function openMenu(inChats = true) {
 function applyStyles(doc: Document, width: number, ...ids: string[]) {
   // jsdom does not evaluate width queries. Flatten matching mobile rules in source order.
   const style = doc.head.appendChild(doc.createElement("style"));
-  style.textContent = ids.map(id => page.getElementById(id)!.textContent).join("\n");
+  style.textContent = ids.map(id => styles.get(id)).join("\n");
   function matchingRules(rules: CSSRuleList): string {
     return Array.from(rules, rule => {
       if (!(rule instanceof doc.defaultView!.CSSMediaRule)) return rule.cssText;

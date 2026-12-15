@@ -155,7 +155,11 @@ fn detect_tail(text: &str, starts_mid_line: bool) -> Option<TextLoop<'_>> {
         found.tail_start += first_line;
         return Some(found);
     }
-    repeated_phrase(text).or_else(|| repeated_phrase(text_without_trailing_space))
+    let found = repeated_phrase(text);
+    if found.is_some() || text_without_trailing_space.len() == text.len() {
+        return found;
+    }
+    repeated_phrase(text_without_trailing_space)
 }
 
 fn non_whitespace_bytes(text: &str) -> usize {
@@ -281,6 +285,30 @@ fn repeated_phrase(text: &str) -> Option<TextLoop<'_>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn ignores_non_repeating_single_line() {
+        let text = "The first step loads the settings and the next one checks the output.";
+        assert!(detect_tail(text, false).is_none());
+    }
+
+    #[test]
+    fn preserves_phrase_bytes_before_and_after_whitespace_fallback() {
+        let prefix = "開始: ";
+        let phrase = "try the same route again";
+        for (block, suffix) in [
+            (phrase, ""),
+            (phrase, " \t"),
+            (phrase, "\u{2003}"),
+            ("try the same route again ", ""),
+        ] {
+            let text = format!("{prefix}{}{suffix}", block.repeat(REPEATED_BLOCK_COUNT));
+            let found = detect_tail(&text, false).unwrap();
+            assert_eq!(found.kind, Repetition::TailPhrase);
+            assert_eq!(found.tail_start, prefix.len());
+            assert_eq!(found.block, block);
+        }
+    }
 
     #[test]
     fn leaves_normal_code_and_prose_intact() {
