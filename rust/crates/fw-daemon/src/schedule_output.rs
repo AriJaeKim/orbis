@@ -605,7 +605,7 @@ impl ScheduleStore {
         &self,
         run: &DueScheduleRun,
         now_ms: i64,
-    ) -> Result<Option<std::fs::File>, ScheduleError> {
+    ) -> Result<Option<crate::storage::FileLock>, ScheduleError> {
         let Some(path) = self.path.as_deref() else {
             return Ok(None);
         };

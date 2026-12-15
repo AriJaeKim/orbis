@@ -157,7 +157,7 @@ impl DispatchLedgerStore {
         PathBuf::from(os)
     }
 
-    fn acquire_os_lock(&self) -> Result<std::fs::File, DispatchLedgerError> {
+    fn acquire_os_lock(&self) -> Result<crate::storage::FileLock, DispatchLedgerError> {
         let lock_path = self.lock_path();
         if let Some(parent) = lock_path.parent()
             && !parent.as_os_str().is_empty()

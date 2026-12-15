@@ -38,7 +38,7 @@ pub struct ScheduleService {
     ram_probe: Option<RamProbe>,
     last_deferred_reason: Mutex<Option<String>>,
     retries: Mutex<RetryState>,
-    worker_lock: Mutex<Option<std::fs::File>>,
+    worker_lock: Mutex<Option<crate::storage::FileLock>>,
 }
 
 /// Deferred Console admissions and one-shot CLI retries waiting for backoff.

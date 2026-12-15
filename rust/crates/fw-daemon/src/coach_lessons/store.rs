@@ -12,7 +12,6 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -136,7 +135,7 @@ pub(super) fn acquire_store_lock(
     lock_path: &Path,
     wait: Duration,
     poll: Duration,
-) -> Result<File, CoachWriteError> {
+) -> Result<crate::storage::FileLock, CoachWriteError> {
     let deadline = Instant::now() + wait;
     loop {
         match lock(lock_path) {

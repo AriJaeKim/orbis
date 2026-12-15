@@ -50,6 +50,9 @@ impl SidecarLock {
 }
 impl Drop for SidecarLock {
     fn drop(&mut self) {
+        // Explicit platform unlock releases the OS lock immediately even if a
+        // concurrent fork() in another thread briefly duplicated this fd before execve().
+        let _ = platform::unlock(&self._file);
         HELD.with(|held| held.borrow_mut().remove(&self.id));
     }
 }
@@ -457,5 +460,38 @@ mod tests {
             platform::dead,
             process_start_time_s
         ));
+    }
+
+    #[test]
+    fn sidecar_lock_unlocks_on_drop_even_with_duplicated_handle() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let dir = TempDirGuard(base.join(format!(
+            "fw-sidecar-unlock-{}-{nanos}",
+            std::process::id(),
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let lock_path = dir.0.join("state.lock");
+        let guard = lock_sidecar(&lock_path, Duration::ZERO, Duration::ZERO)
+            .expect("initial sidecar lock should succeed");
+        let dup = guard._file.try_clone().unwrap();
+        assert!(
+            lock_sidecar(&lock_path, Duration::ZERO, Duration::ZERO).is_err(),
+            "second sidecar lock must fail while held"
+        );
+        drop(guard);
+        let reacquired = lock_sidecar(&lock_path, Duration::ZERO, Duration::ZERO)
+            .expect("platform::unlock on drop must release sidecar lock despite duplicated handle");
+        drop(reacquired);
+        drop(dup);
     }
 }
