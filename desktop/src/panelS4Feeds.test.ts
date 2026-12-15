@@ -1,11 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import type { McpServerEntry } from "./components/agent-brain/agentBrainState";
-import type { OrbitSseEvent } from "./components/orbit/types";
 import type { DaemonDelegateRun, DaemonThreadRecord, FleetPeer } from "./daemonApi";
 import {
-  createOrbitPollBridge, FLEET_HUB_ID, loadSafetyHostFeed, mapFilePolicy, mapGrants, mapHookTimers, mapMcpInventory,
-  mapPruneSummary, MAX_PROJECT_THREADS, mcpAddBody, mcpStatusesFor, orbitEventsFor, orbitGraph, projectVisualizerFeed,
-  S4_ROUTES, sweeperTelemetry, visualizerSeed, visualizerTelemetry, type FleetGraphFeed, type PollTimers,
+  FLEET_HUB_ID, loadSafetyHostFeed, mapFilePolicy, mapGrants, mapHookTimers, mapMcpInventory,
+  mapPruneSummary, MAX_PROJECT_THREADS, mcpAddBody, mcpStatusesFor, orbitGraph, projectVisualizerFeed,
+  S4_ROUTES, sweeperTelemetry, visualizerSeed, visualizerTelemetry, type FleetGraphFeed,
 } from "./panelS4Feeds";
 
 const mcp = (overrides: Partial<McpServerEntry>): McpServerEntry => ({
@@ -29,18 +28,20 @@ const PRUNE = {
 };
 
 describe("MCP mappers", () => {
-  it("collects server names configured for an apply target only", () => {
-    const names = mapMcpInventory({ servers: [
-      { target: "claude", name: "fs" }, { target: "antigravity", name: "web" }, { target: "codex", name: " " },
-    ] });
-    expect([...names]).toEqual(["fs"]);
-    expect(() => mapMcpInventory({ servers: "nope" })).toThrow();
+  it("requires transport evidence for both targets and no target errors", () => {
+    const claude = { name: "fs", transport: "stdio", target: "claude" };
+    const codex = { ...claude, target: "codex" };
+    const statuses = (servers: unknown[], errors: unknown[] = []) =>
+      mcpStatusesFor([mcp({}), mcp({ id: "off", enabled: false })], mapMcpInventory({ servers, errors }));
+    expect(statuses([claude, codex], [{ target: "antigravity" }])).toEqual({ fs: "standby", off: "disabled" });
+    expect(statuses([claude, codex], [{ target: "claude" }])).toEqual({});
+    for (const incomplete of [[claude], [codex], [claude, { ...codex, transport: "remote" }],
+      [claude, { ...codex, transport: undefined }], [claude, codex, codex]]) {
+      expect(statuses(incomplete)).toEqual({ off: "disabled" });
+    }
+    expect(() => mapMcpInventory({ servers: [claude, codex] })).toThrow();
+    expect(() => mapMcpInventory({ servers: "nope", errors: [] })).toThrow();
     expect(() => mapMcpInventory(null)).toThrow();
-  });
-
-  it("only reports statuses the daemon inventory backs", () => {
-    const servers = [mcp({ id: "on" }), mcp({ id: "missing" }), mcp({ id: "off", enabled: false }), mcp({ id: "stale", enabled: false })];
-    expect(mcpStatusesFor(servers, new Set(["on", "stale"]))).toEqual({ on: "standby", off: "disabled" });
   });
 
   it("builds an add body for an enabled stdio draft without credentials", () => {
@@ -93,7 +94,8 @@ describe("prune mappers", () => {
     const telemetry = sweeperTelemetry(summary, 0);
     expect(telemetry.diskFreeGb).toBeNull();
     expect(telemetry.idleBuildCacheGb).toBeNull();
-    expect(telemetry.staleMergedWorktreesCount).toBe(2);
+    expect(telemetry.staleMergedWorktreesCount).toBeNull();
+    expect(telemetry.idleWorktreesCount).toBe(2);
     expect(telemetry.candidates.every((item) => item.reclaimableGb === null && !item.protected)).toBe(true);
     expect(telemetry.asOfIso).toBe(new Date(PRUNE.last_run_ms).toISOString());
   });
@@ -130,39 +132,11 @@ describe("fleet graph mappers", () => {
     expect(routes.find((route) => route.to === "peer:h2")?.state).toBe("idle");
   });
 
-  it("replays node and route states as events, ending with a heartbeat", () => {
-    const events = orbitEventsFor(feed, "2026-12-15T12:00:00Z");
-    expect(events[events.length - 1]?.type).toBe("heartbeat");
-    expect(events.filter((event) => event.type === "node_status")).toHaveLength(5);
-    expect(events.filter((event) => event.type === "route_state")).toHaveLength(4);
-  });
-
-  it("polls on a stable subscription, skips failed polls and stops on unsubscribe", async () => {
-    const poll = { tick: () => undefined as void };
-    const timers: PollTimers = { setInterval: vi.fn((fn: () => void) => { poll.tick = fn; return 7; }), clearInterval: vi.fn() };
-    const load = vi.fn<() => Promise<FleetGraphFeed>>().mockRejectedValueOnce(new Error("offline")).mockResolvedValue(feed);
-    const subscribe = createOrbitPollBridge(load, 1000, timers);
-    const events: OrbitSseEvent[] = [];
-    const stop = subscribe((event) => events.push(event));
-    poll.tick();
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(events).toHaveLength(0);
-    poll.tick();
-    await vi.waitFor(() => expect(events.length).toBeGreaterThan(0));
-    stop();
-    expect(timers.clearInterval).toHaveBeenCalledWith(7);
-    const before = events.length;
-    poll.tick();
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(events).toHaveLength(before);
-  });
 });
 
 describe("projectVisualizerFeed", () => {
   const thread = (id: string, archived = false): DaemonThreadRecord => ({
-    id, title: `Thread ${id}`, provider: "claude", model: "opus", created_at: "", updated_at: "", messages: [], archived,
+    id, project_id: "p1", title: `Thread ${id}`, provider: "claude", model: "opus", created_at: "", updated_at: "", messages: [], archived,
   });
   const project = { id: "p1", name: "Launch", goal: "", priority: "", orchestrator: "claude" } as never;
 
@@ -179,6 +153,10 @@ describe("projectVisualizerFeed", () => {
   it("returns null without a project and caps the thread count", () => {
     expect(projectVisualizerFeed([], [thread("t1")], [])).toBeNull();
     const many = Array.from({ length: MAX_PROJECT_THREADS + 5 }, (_, i) => thread(`t${i}`));
-    expect(projectVisualizerFeed([project], many, [])?.threads).toHaveLength(MAX_PROJECT_THREADS);
+    const unrelated = many.map((item) => ({ ...item, project_id: "p2" }));
+    const feed = projectVisualizerFeed([project], [...unrelated, { ...thread("none"), project_id: undefined }, ...many], []);
+    expect(feed?.threads).toHaveLength(MAX_PROJECT_THREADS);
+    expect(feed?.threads[0]?.id).toBe("t0");
+    expect(projectVisualizerFeed([project], unrelated, [])?.threads).toEqual([]);
   });
 });

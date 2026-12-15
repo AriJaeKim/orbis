@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { isLiveTauri } from "./api";
 import { browserDaemonFetchJson, shouldUseBrowserDaemonTransport } from "./browserDaemonTransport";
 import type { McpServerEntry, McpStatusById } from "./components/agent-brain/agentBrainState";
-import type { OrbitNode, OrbitRoute, OrbitSseEvent } from "./components/orbit/types";
+import type { OrbitNode, OrbitRoute } from "./components/orbit/types";
 import type { StorageSweeperTelemetry, SweeperCandidate, TokenEfficiencyTelemetry } from "./components/pro-power/types";
 import type { VisualizerSeed, VisualizerTelemetry } from "./components/visualizer/visualizerModel";
 import type { DaemonDelegateRun, DaemonThreadRecord, FleetPeersResponse } from "./daemonApi";
@@ -44,7 +44,7 @@ export function asObject(value: unknown, what: string): Json {
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error(`Invalid ${what}`);
   return value as Json;
 }
-const count = (value: unknown) => (typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null);
+export const count = (value: unknown) => (typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null);
 const text = (value: unknown) => (typeof value === "string" && value.trim() ? value : null);
 function requiredCount(value: unknown, what: string): number {
   const n = count(value);
@@ -59,27 +59,45 @@ export const MCP_APPLY_TARGETS = ["claude", "codex"] as const;
 /// The daemon's server-name rule.
 export const MCP_NAME_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
 
-/// Names configured for at least one apply target.
-export function mapMcpInventory(reply: unknown): Set<string> {
-  const raw = asObject(reply, "MCP inventory");
-  if (!Array.isArray(raw.servers)) throw new Error("Invalid MCP inventory");
-  const targets: readonly string[] = MCP_APPLY_TARGETS;
-  const names = new Set<string>();
-  for (const value of raw.servers) {
-    const server = asObject(value, "MCP server");
-    const name = text(server.name);
-    if (name && typeof server.target === "string" && targets.includes(server.target)) names.add(name);
-  }
-  return names;
+interface McpInventory {
+  complete: boolean;
+  servers: Map<string, Map<string, string>>;
 }
 
-/// Statuses the host can back: an enabled server present in a harness config is on standby (configured, no live
-/// handshake was observed); a disabled server absent from every config is disabled. Anything else stays unconfirmed.
-export function mcpStatusesFor(servers: readonly McpServerEntry[], configured: ReadonlySet<string>): McpStatusById {
+export function mapMcpInventory(reply: unknown): McpInventory {
+  const raw = asObject(reply, "MCP inventory");
+  if (!Array.isArray(raw.servers) || !Array.isArray(raw.errors)) throw new Error("Invalid MCP inventory");
+  const targets: readonly string[] = MCP_APPLY_TARGETS;
+  const complete = raw.errors.every((value) => {
+    const target = text(asObject(value, "MCP error").target);
+    return target !== null && !targets.includes(target);
+  });
+  const servers: McpInventory["servers"] = new Map();
+  for (const value of raw.servers) {
+    const server = asObject(value, "MCP server");
+    const target = text(server.target);
+    if (!target) throw new Error("Invalid MCP target");
+    if (!targets.includes(target)) continue;
+    const name = text(server.name);
+    if (!name) throw new Error("Invalid MCP name");
+    const transports = servers.get(name) ?? new Map<string, string>();
+    // An ambiguous or unknown transport blocks both confirmation and overwrite.
+    transports.set(target, transports.has(target) ? "ambiguous" : text(server.transport) ?? "unknown");
+    servers.set(name, transports);
+  }
+  return { complete, servers };
+}
+
+export function mcpStatusesFor(servers: readonly McpServerEntry[], inventory: McpInventory): McpStatusById {
   const statuses: Record<string, "standby" | "disabled"> = {};
+  if (!inventory.complete) return statuses;
   for (const server of servers) {
-    if (server.enabled && configured.has(server.id)) statuses[server.id] = "standby";
-    if (!server.enabled && !configured.has(server.id)) statuses[server.id] = "disabled";
+    const transports = inventory.servers.get(server.id);
+    if (server.enabled && server.transport === "stdio" &&
+        MCP_APPLY_TARGETS.every((target) => transports?.get(target) === "stdio")) {
+      statuses[server.id] = "standby";
+    }
+    if (!server.enabled && !transports) statuses[server.id] = "disabled";
   }
   return statuses;
 }
@@ -201,7 +219,8 @@ export function pruneCandidate(id: string): SweeperCandidate {
 export function sweeperTelemetry(summary: PruneSummary, nowMs: number): StorageSweeperTelemetry {
   return {
     diskFreeGb: null,
-    staleMergedWorktreesCount: summary.candidates.length,
+    staleMergedWorktreesCount: null,
+    idleWorktreesCount: summary.candidates.length,
     idleBuildCacheGb: null,
     candidates: summary.candidates.map(pruneCandidate),
     asOfIso: new Date(summary.lastRunMs ?? nowMs).toISOString(),
@@ -286,44 +305,7 @@ export function orbitGraph(feed: FleetGraphFeed): { nodes: OrbitNode[]; routes: 
   return { nodes, routes };
 }
 
-/// Orbit has no daemon SSE topic, so the bridge polls the same feed and replays node and route states as events.
 export const ORBIT_POLL_INTERVAL_MS = 15_000;
-
-export interface PollTimers {
-  setInterval: (fn: () => void, ms: number) => unknown;
-  clearInterval: (handle: unknown) => void;
-}
-const DEFAULT_TIMERS: PollTimers = {
-  setInterval: (fn, ms) => globalThis.setInterval(fn, ms),
-  clearInterval: (handle) => globalThis.clearInterval(handle as ReturnType<typeof globalThis.setInterval>),
-};
-
-export function orbitEventsFor(feed: FleetGraphFeed, timestamp: string): OrbitSseEvent[] {
-  const { nodes, routes } = orbitGraph(feed);
-  return [
-    ...nodes.map((node): OrbitSseEvent => ({ type: "node_status", nodeId: node.id, status: node.status, timestamp })),
-    ...routes.map((route): OrbitSseEvent => ({ type: "route_state", routeId: route.id, routeState: route.state, timestamp })),
-    { type: "heartbeat", timestamp },
-  ];
-}
-
-/// Returns a stable `subscribeEvents` function. A failed poll emits nothing, so stale states are never refreshed
-/// with invented values; the next successful poll catches up.
-export function createOrbitPollBridge(load: () => Promise<FleetGraphFeed>, intervalMs = ORBIT_POLL_INTERVAL_MS, timers = DEFAULT_TIMERS) {
-  return (listener: (event: OrbitSseEvent) => void) => {
-    let stopped = false;
-    const tick = () => {
-      load().then((feed) => {
-        if (!stopped) orbitEventsFor(feed, new Date().toISOString()).forEach(listener);
-      }, () => undefined);
-    };
-    const handle = timers.setInterval(tick, intervalMs);
-    return () => {
-      stopped = true;
-      timers.clearInterval(handle);
-    };
-  };
-}
 
 // ---- Project visualizer (/v1/projects + threads) ----
 
@@ -337,8 +319,7 @@ export interface ProjectVisualizerFeed {
   queue: never[];
 }
 
-/// The newest daemon project with the live, unarchived threads. Threads carry no project id yet, so every live
-/// thread is drawn; a thread with a running delegate is working, any other is waiting.
+/// Draw only open threads belonging to the newest project.
 export function projectVisualizerFeed(
   projects: readonly CreatedProjectPayload[],
   threads: readonly DaemonThreadRecord[],
@@ -351,7 +332,7 @@ export function projectVisualizerFeed(
     name: project.name,
     orchestrator: project.orchestrator,
     threads: threads
-      .filter((thread) => !thread.archived)
+      .filter((thread) => !thread.archived && thread.project_id === project.id)
       .slice(0, MAX_PROJECT_THREADS)
       .map((thread) => ({ id: thread.id, title: thread.title, status: busy.has(thread.id) ? "working" : "waiting" })),
     queue: [],

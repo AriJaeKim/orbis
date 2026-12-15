@@ -52,6 +52,7 @@ export interface ProPowerPanelViewProps {
   sweeperError?: string | null;
   sweeperPrunePending?: boolean;
   hasHostSweeper?: boolean;
+  scanOnly?: boolean;
   hasHostRollbackVerifier?: boolean;
   hasHostSnapshotCreator?: boolean;
   tokenTelemetry: TokenEfficiencyTelemetry;
@@ -131,6 +132,7 @@ export function ProPowerPanelView(props: ProPowerPanelViewProps) {
           error={props.sweeperError}
           prunePending={props.sweeperPrunePending}
           hasHostSweeper={props.hasHostSweeper ?? false}
+          previewOnly={props.scanOnly}
           onDryRunScan={props.onDryRunScan}
           onConfirmPreview={props.onConfirmPreview}
           onSafePrune={props.onSafePrune}
@@ -586,6 +588,7 @@ export function ProPowerPanel({
       sweeperError={sweeperError}
       sweeperPrunePending={sweeperPrunePending}
       hasHostSweeper={hasHostSweeper}
+      scanOnly={Boolean(onHostSweeperScan && !onHostSweeperPrune)}
       hasHostRollbackVerifier={hasHostRollbackVerifier}
       hasHostSnapshotCreator={Boolean(onHostCreateSnapshot)}
       tokenTelemetry={initialTokenTelemetry}

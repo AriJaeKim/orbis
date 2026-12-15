@@ -1,15 +1,16 @@
+import { loadHostAgentBrainState } from "../components/agent-brain/agentBrainState";
 import type { ComponentType } from "react";
 import { lazyPanel } from "../lazyPanels";
 import { LiveFeed } from "./LiveFeed";
 import { loadBacklog, loadContextPolicy, loadProviderAuth, loadRagFeed } from "./panelFeeds";
 import { HostSummary } from "./HostSummary";
 import {
-  createOrbitPollBridge, loadFilePolicyFeed, loadSafetyHostFeed, loadSweeperTelemetry, loadTokenEconomics, orbitGraph,
+  ORBIT_POLL_INTERVAL_MS, loadFilePolicyFeed, loadSafetyHostFeed, loadSweeperTelemetry, loadTokenEconomics, orbitGraph,
   UNKNOWN_TOKEN_TELEMETRY, visualizerSeed, visualizerTelemetry,
 } from "../panelS4Feeds";
 import {
   applyAgentBrainDraft, DIAGNOSTICS_ARTIFACTS, exportDiagnosticsBundle, loadFleetGraph, loadProjectVisualizer,
-  pruneIdleWorktrees, runHealthProbe, scanIdleWorktrees, sendLiveChatTurn, testByokConnection,
+  runHealthProbe, scanIdleWorktrees, sendLiveChatTurn, testByokConnection,
 } from "../panelS4Actions";
 import type { HealthProbeAndSupportCardProps } from "../components/commercial-ops/HealthProbeAndSupportCard";
 import type { ByokByoSubPanelProps } from "../components/commercial-ops/ByokByoSubPanel";
@@ -55,11 +56,10 @@ const HEALTH_SUPPORT: HealthProbeAndSupportCardProps = {
   onRunHealthProbe: () => runHealthProbe(),
   onExportSupportBundle: (artifacts) => exportDiagnosticsBundle(artifacts),
 };
-const BYOK: ByokByoSubPanelProps = { onTestConnection: (provider) => testByokConnection(provider) };
+const BYOK: ByokByoSubPanelProps = { savedProfileOnly: true, onTestConnection: (provider) => testByokConnection(provider) };
 const UNKNOWN_SWEEPER: StorageSweeperTelemetry = {
-  diskFreeGb: null, staleMergedWorktreesCount: null, idleBuildCacheGb: null, candidates: [], asOfIso: null,
+  diskFreeGb: null, idleWorktreesCount: null, staleMergedWorktreesCount: null, idleBuildCacheGb: null, candidates: [], asOfIso: null,
 };
-const orbitSubscribe = createOrbitPollBridge(loadFleetGraph);
 
 function def(
   id: string,
@@ -116,9 +116,9 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
         default: () => <LiveFeed source="Idle worktrees" load={loadSweeperTelemetry}
           render={(telemetry) => <ProPowerPanel key={telemetry?.asOfIso ?? "unknown"} storage={null}
             initialSweeperTelemetry={telemetry ?? UNKNOWN_SWEEPER} initialTokenTelemetry={UNKNOWN_TOKEN_TELEMETRY} initialSnapshot={null}
-            onHostSweeperScan={(candidates) => scanIdleWorktrees(candidates)} onHostSweeperPrune={(request) => pruneIdleWorktrees(request)} />} />,
+            onHostSweeperScan={(candidates) => scanIdleWorktrees(candidates)} />} />,
       })),
-    "Idle worktrees come from a daemon dry-run prune. Disk space, cache sizes and token savings are not reported, so they read Unknown. Air-gap and rollback stay a labelled local preview."),
+    "Idle worktrees come from a daemon dry run. Pruning is disabled. Disk space, cache sizes and token savings are not reported, so they read Unknown. Air-gap and rollback stay a labelled local preview."),
   def("approval-inbox", "Approval inbox", "operator", "Pending tool and merge approvals awaiting a human decision.",
     () => import("../components/approval-inbox/ApprovalInboxPanel")
       .then(({ ApprovalInboxPanel }) => ({ default: () => <ApprovalInboxPanel requests={null} /> })),
@@ -126,14 +126,14 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
 
   def("agent-brain", "Agent brain", "agents", "Agent rules, skills and MCP server drafts.",
     () => import("../components/agent-brain/AgentBrainPanel")
-      .then(({ AgentBrainPanel }) => ({ default: () => <AgentBrainPanel onApplyDraft={(request) => applyAgentBrainDraft(request)} /> })),
-    "Applying MCP drafts adds enabled stdio servers to the Claude and Codex configs through the daemon. Agent files and skills cannot be applied yet."),
+      .then(({ AgentBrainPanel }) => ({ default: () => <AgentBrainPanel initialState={loadHostAgentBrainState()} onApplyDraft={(request) => applyAgentBrainDraft(request)} /> })),
+    "Add a server or enable a saved draft before applying. Apply adds selected stdio servers to the Claude and Codex configs through the daemon. Agent files and skills cannot be applied yet."),
   def("live-chat", "Chat composer", "agents", "Draft a prompt with attachments, voice and context controls.",
     () => import("../components/live-chat/LiveChatComposerPanel")
       .then(({ LiveChatComposerPanel }) => ({
         default: () => <LiveChatComposerPanel threadId="workbench-draft" onSend={(request) => sendLiveChatTurn(request)} />,
       })),
-    "Messages go to the daemon's native harness. A provider works only when it is configured as a harness target; others are rejected."),
+    "Messages go to the daemon's native harness. Choose a configured provider and model. Effort and delegation must stay on Auto. Clarify and Save to Backlog must stay off."),
   def("queue-bookmarks", "Queue and bookmarks", "agents", "Queued work and bookmarked verdicts by track.",
     () => import("../QueueBookmarksPanel")
       .then(({ QueueBookmarksPanel }) => ({
@@ -169,7 +169,7 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
         </>,
       })),
     "Token economics, the health probe and the diagnostics bundle come from the daemon. Keys are never shown or stored here; " +
-      "only the OpenAI entry can test, against the daemon's saved Codex API profile."),
+      "OpenAI checks only the saved Codex CLI and key. Custom URLs remain unverified."),
 
   def("rag-directory", "RAG directory", "knowledge", "Indexed documents grouped by folder.",
     () => import("../components/rag-directory/RagDirectoryPanel")
@@ -199,14 +199,14 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
         default: () => <LiveFeed source="Projects and threads" load={loadProjectVisualizer}
           render={(project) => <ProjectVisualizerPanel project={project} />} />,
       })),
-    "Shows the newest daemon project. Threads are not linked to projects yet, so every open thread is drawn and the queue stays empty."),
+    "Shows the newest daemon project. Only open threads linked to that project appear. The queue stays empty."),
   def("orbit-constellation", "Constellation", "visual", "Routes between orchestrators and providers. The Orbit view shows the live fleet graph.",
     () => import("../components/orbit/OrbitConstellationPanel")
       .then(({ OrbitConstellationPanel }) => ({
-        default: () => <LiveFeed source="Fleet peers and delegates" load={loadFleetGraph}
+        default: () => <LiveFeed source="Fleet peers and delegates" load={loadFleetGraph} pollMs={ORBIT_POLL_INTERVAL_MS}
           render={(feed) => {
             const graph = feed && orbitGraph(feed);
-            return <OrbitConstellationPanel nodes={graph?.nodes} routes={graph?.routes} subscribeEvents={orbitSubscribe} />;
+            return <OrbitConstellationPanel nodes={graph?.nodes} routes={graph?.routes} />;
           }} />,
       })),
     "Machines come from fleet peers and providers from delegate runs, refreshed by polling. Utilization is not reported, so it reads Unknown."),

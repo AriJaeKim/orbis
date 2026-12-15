@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import type { McpServerEntry } from "./components/agent-brain/agentBrainState";
+import { createDefaultAgentBrainState, loadHostAgentBrainState, type McpServerEntry } from "./components/agent-brain/agentBrainState";
+import { isValidHostSweeperPreview } from "./components/pro-power/proPowerState";
 import type { ByokProviderConfig } from "./components/commercial-ops/types";
 import { ChatSubmissionRejectedError, type ChatSendRequest, type ChatStreamEvent } from "./components/live-chat/types";
 import type { HarnessPromptResponse } from "./daemonApi";
@@ -27,9 +28,35 @@ const server = (id: string, overrides: Partial<McpServerEntry> = {}): McpServerE
   id, name: id, category: "filesystem" as McpServerEntry["category"], transport: "stdio", endpoint: "npx", args: ["x"], tools: [],
   enabled: true, ...overrides,
 });
-const inventory = (...names: string[]) => ({ servers: names.map((name) => ({ target: "claude", name })) });
+const inventory = (...names: string[]) => ({
+  servers: names.flatMap((name) => ["claude", "codex"].map((target) => ({ target, name, transport: "stdio" }))),
+  errors: [],
+});
 
 describe("applyAgentBrainDraft", () => {
+  it("leaves demo entries and saved drafts out of an untouched apply", async () => {
+    const samples = createDefaultAgentBrainState().mcpServers;
+    expect(loadHostAgentBrainState(null).mcpServers).toEqual([]);
+    const saved = { version: 1, mcpServers: [...samples, server("saved", { category: "custom" })] };
+    const restored = loadHostAgentBrainState({ getItem: () => JSON.stringify(saved), setItem: vi.fn() });
+    expect(restored.mcpServers.map(({ id, enabled }) => [id, enabled])).toEqual([["saved", false]]);
+    const { read, calls } = fakeDaemon({ [S4_ROUTES.mcp]: [inventory()] });
+    await applyAgentBrainDraft({ section: "mcp", servers: [...samples, ...restored.mcpServers] }, read);
+    expect(calls.every(([method]) => method === "GET")).toBe(true);
+  });
+
+  it("does not upsert when a target is unreadable or already holds a partial configuration", async () => {
+    for (const before of [
+      { servers: [], errors: [{ target: "codex", code: "invalid_provider_config" }] },
+      { servers: [{ target: "claude", name: "new", transport: "remote" }], errors: [] },
+    ]) {
+      const { read, calls } = fakeDaemon({ [S4_ROUTES.mcp]: [before] });
+      expect(await applyAgentBrainDraft({ section: "mcp", servers: [server("new")] }, read))
+        .toEqual({ ok: true, mcpStatuses: {} });
+      expect(calls.every(([method]) => method === "GET")).toBe(true);
+    }
+  });
+
   it("adds only new stdio servers and reports statuses from the re-read inventory", async () => {
     const { read, calls } = fakeDaemon({
       [S4_ROUTES.mcp]: [inventory("old"), inventory("old", "new")],
@@ -57,7 +84,7 @@ describe("sendLiveChatTurn", () => {
     const events: ChatStreamEvent[] = [];
     const base: ChatSendRequest = {
       threadId: "t", runId: "r", messageId: "m", prompt: "hi",
-      config: { family: "claude", model: "small", effort: "medium", autoDelegate: false, clarify: false, saveToBacklog: false } as unknown as ChatSendRequest["config"],
+      config: { family: "claude", model: "small", effort: "auto", autoDelegate: "auto", clarify: "off", saveToBacklog: false },
       attachments: [], signal: new AbortController().signal, onStreamEvent: (event) => events.push(event), ...overrides,
     };
     return { base, events };
@@ -72,7 +99,7 @@ describe("sendLiveChatTurn", () => {
     expect(events.map((event) => event.type)).toEqual(["accepted", "chunk", "complete"]);
   });
 
-  it("rejects auto routing, attachments and daemon errors before accepting", async () => {
+  it("rejects auto routing, attachments and confirmed refusals before accepting", async () => {
     const send = vi.fn(async () => reply("x"));
     const auto = request({ config: { ...request().base.config, family: "auto" } as ChatSendRequest["config"] });
     await expect(sendLiveChatTurn(auto.base, send)).rejects.toBeInstanceOf(ChatSubmissionRejectedError);
@@ -80,9 +107,34 @@ describe("sendLiveChatTurn", () => {
     await expect(sendLiveChatTurn(files.base, send)).rejects.toBeInstanceOf(ChatSubmissionRejectedError);
     expect(send).not.toHaveBeenCalled();
     const failing = request();
-    await expect(sendLiveChatTurn(failing.base, async () => { throw new Error("unknown harness target"); }))
-      .rejects.toThrow("unknown harness target");
+    await expect(sendLiveChatTurn(failing.base, async () => { throw { code: "http_error", daemon_code: "invalid_request", next_action: "configure" }; }))
+      .rejects.toBeInstanceOf(ChatSubmissionRejectedError);
     expect(failing.events).toEqual([]);
+  });
+
+  it("keeps delivery unknown after transport errors and timeouts", async () => {
+    for (const error of [
+      { code: "unreachable", next_action: "verify_outcome" },
+      { code: "http_error", daemon_code: "upstream_timeout" },
+      { code: "invalid_input", next_action: "verify_outcome" },
+      new Error("lost reply"),
+    ]) {
+      const { base, events } = request();
+      const outcome = sendLiveChatTurn(base, async () => { throw error; });
+      await expect(outcome).rejects.not.toBeInstanceOf(ChatSubmissionRejectedError);
+      await expect(outcome).rejects.toThrow(/check the thread/i);
+      expect(events).toEqual([]);
+    }
+  });
+
+  it("rejects unsupported composer options before dispatch", async () => {
+    const send = vi.fn(async () => reply("x"));
+    for (const patch of [{ effort: "high" }, { autoDelegate: 2 }, { clarify: "deep" }, { saveToBacklog: true }] as const) {
+      const { base } = request();
+      await expect(sendLiveChatTurn({ ...base, config: { ...base.config, ...patch } }, send))
+        .rejects.toBeInstanceOf(ChatSubmissionRejectedError);
+    }
+    expect(send).not.toHaveBeenCalled();
   });
 
   it("emits nothing after an abort and an error for a reply without text", async () => {
@@ -113,7 +165,7 @@ describe("exportDiagnosticsBundle", () => {
   const zip = Uint8Array.from([80, 75, 3, 4, 1, 2, 3]);
   const base64 = btoa(String.fromCharCode(...zip));
   const exportReply = async (overrides: Json = {}) => ({
-    ok: true, sha256: await sha256Hex(zip), zip_base64: base64, zip_bytes: zip.byteLength, redactions: [],
+    ok: true, sha256: await sha256Hex(zip), zip_base64: base64, zip_bytes: zip.byteLength, redactions: 2,
     generated_at: "2026-12-15T12:00:00Z",
     entries: [{ archive_path: "files/config.json", status: "included" }, { archive_path: "files/VERSION", status: "missing" }],
     ...overrides,
@@ -124,6 +176,15 @@ describe("exportDiagnosticsBundle", () => {
     const result = await exportDiagnosticsBundle(DIAGNOSTICS_ARTIFACTS, fakeDaemon({ [S4_ROUTES.diagnosticsExport]: [await exportReply()] }).read, save);
     expect(result).toMatchObject({ bundleName: "fw-diagnostics-20261215T120000Z.zip", sha256Verified: true, status: "partial", includedFiles: ["files/config.json"] });
     expect(save).toHaveBeenCalledWith("fw-diagnostics-20261215T120000Z.zip", zip);
+  });
+
+  it("requires a nonnegative integer redaction count", async () => {
+    const save = vi.fn();
+    for (const redactions of [[], -1, 0.5, "0", undefined, 0]) {
+      const { read } = fakeDaemon({ [S4_ROUTES.diagnosticsExport]: [await exportReply({ redactions })] });
+      await exportDiagnosticsBundle(DIAGNOSTICS_ARTIFACTS, read, save);
+    }
+    expect(save).toHaveBeenCalledTimes(1);
   });
 
   it("refuses a partial selection and never saves an archive that fails its checks", async () => {
@@ -144,7 +205,10 @@ describe("testByokConnection", () => {
 
   it("tests only the daemon's Codex API profile for OpenAI", async () => {
     const { read, calls } = fakeDaemon({ [S4_ROUTES.providersTest]: [{ ok: true, message: "reachable" }] });
-    expect(await testByokConnection(provider("openai"), read)).toEqual({ ok: true, message: "Daemon Codex API profile: reachable" });
+    expect(await testByokConnection(provider("openai"), read)).toEqual({ ok: true, message: expect.stringMatching(/saved codex profile ready.*endpoint unverified/i) });
+    expect(await testByokConnection({ ...provider("openai"), baseUrl: "https://custom.test" }, read))
+      .toMatchObject({ ok: false, message: expect.stringMatching(/unverified/i) });
+    expect(calls).toHaveLength(1);
     expect(calls[0][2]).toEqual({ provider: "codex_api" });
     expect((await testByokConnection(provider("anthropic"), read)).ok).toBe(false);
     expect(await testByokConnection(provider("openai"), fakeDaemon({}).read)).toMatchObject({ ok: false });
@@ -161,29 +225,17 @@ describe("idle worktree sweeper", () => {
   it("previews the daemon's dry run and refuses worktrees the panel never showed", async () => {
     const { read, calls } = fakeDaemon({ [S4_ROUTES.worktreesPrune]: [dryRun(["b", "a"])] });
     const preview = await scanIdleWorktrees([{ id: "a" }, { id: "b" }], read, () => 0);
-    expect(preview).toMatchObject({ previewHash: "a\nb", activeWorktreesProtected: 1, totalReclaimableGb: null });
+    expect(preview).toMatchObject({ previewHash: candidateSetHash(["a", "b"]), junctionsSkipped: null, activeWorktreesProtected: 1, totalReclaimableGb: null });
     expect(calls[0][2]).toEqual({ dry_run: true });
     await expect(scanIdleWorktrees([{ id: "a" }], read, () => 0)).rejects.toThrow(/New idle worktrees/);
   });
 
-  it("prunes only when the fresh dry run and the result match the approved set", async () => {
-    const { read, calls } = fakeDaemon({ [S4_ROUTES.worktreesPrune]: (body) => (body?.dry_run === false
-      ? dryRun(["a", "b"], { dry_run: false, removed_count: 2 })
-      : dryRun(calls.some(([, , b]) => b?.dry_run === false) ? [] : ["a", "b"])) });
-    const { outcome, nextTelemetry } = await pruneIdleWorktrees(approved, read, () => 0);
-    expect(outcome).toMatchObject({ prunedCount: 2, prunedIds: ["a", "b"], junctionGuardPassed: true, protectedPreservedCount: 2 });
-    expect(nextTelemetry.candidates).toEqual([]);
-    expect(calls.map(([, , body]) => body?.dry_run)).toEqual([true, false, true]);
-  });
-
-  it("does not prune when the set changed, and rejects a result that removed something else", async () => {
-    const changed = fakeDaemon({ [S4_ROUTES.worktreesPrune]: [dryRun(["a", "b", "c"])] });
-    await expect(pruneIdleWorktrees(approved, changed.read)).rejects.toThrow(/changed/);
-    expect(changed.calls).toHaveLength(1);
-    await expect(pruneIdleWorktrees({ ...approved, previewHash: "stale" }, fakeDaemon({ [S4_ROUTES.worktreesPrune]: [dryRun(["a", "b"])] }).read))
-      .rejects.toThrow(/changed/);
-    const wrong = fakeDaemon({ [S4_ROUTES.worktreesPrune]: (body) => (body?.dry_run === false
-      ? dryRun(["a"], { dry_run: false, removed_count: 1 }) : dryRun(["a", "b"])) });
-    await expect(pruneIdleWorktrees(approved, wrong.read)).rejects.toThrow(/does not match/);
+  it("accepts an empty host scan and never sends a destructive request", async () => {
+    const { read, calls } = fakeDaemon({ [S4_ROUTES.worktreesPrune]: [dryRun([])] });
+    const preview = await scanIdleWorktrees([], read);
+    expect(isValidHostSweeperPreview(preview, [])).toBe(true);
+    expect(preview.safeToPruneItems).toEqual([]);
+    await expect(pruneIdleWorktrees(approved, read)).rejects.toThrow(/disabled/);
+    expect(calls).toEqual([["POST", S4_ROUTES.worktreesPrune, { dry_run: true }]]);
   });
 });

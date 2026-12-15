@@ -377,7 +377,7 @@ export function isValidHostSweeperPreview(
 ): boolean {
   if (
     preview.executionMode !== "host" ||
-    !isNonNegativeCount(preview.junctionsSkipped) || !isNonNegativeCount(preview.activeWorktreesProtected) ||
+    (preview.junctionsSkipped !== null && !isNonNegativeCount(preview.junctionsSkipped)) || !isNonNegativeCount(preview.activeWorktreesProtected) ||
     typeof preview.previewId !== "string" || !preview.previewId.trim() ||
     typeof preview.previewHash !== "string" || !preview.previewHash.trim() ||
     !Array.isArray(preview.safeToPruneItems) || !Array.isArray(preview.protectedItems)
@@ -452,7 +452,7 @@ export function isPruneConfirmationValid(
   preview: SweeperDryRunPreview | null,
   confirmedPreviewHash: string | null,
 ): boolean {
-  if (!preview || preview.safeToPruneItems.length === 0) return false;
+  if (!preview || preview.junctionsSkipped === null || preview.safeToPruneItems.length === 0) return false;
   if (typeof preview.previewId !== "string" || preview.previewId.trim().length === 0) return false;
   if (typeof confirmedPreviewHash !== "string" || confirmedPreviewHash.length === 0) return false;
   return confirmedPreviewHash === preview.previewHash;
