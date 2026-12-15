@@ -6587,15 +6587,15 @@ pub(crate) mod tests {
     #[test]
     fn guard_selections_are_neither_global_enablement_nor_host_activity() {
         let dir = temp_dir("guard-status");
-        let status = || read_hooks_status(Some(&dir), Some(&dir));
-        assert_eq!(status(), HooksStatusReport::unavailable());
+        let status = || read_hooks_status_with(Some(&dir), Some(&dir), &HookSignals::default());
+        assert!(!status().available && status().modules.is_empty());
         let overlay = dir.join(HOOKS_TOGGLES_FILE_NAME);
         fs::write(&overlay, br#"{"schema_version":1,"hooks":{
             "guard_commands":true,"handoff_snapshot":true,"lesson_prompt_inject":true}}"#).unwrap();
         assert_eq!(status().enabled, None);
         assert_eq!(status().selected_count, Some(1));
-        fs::write(dir.join("hooks-config.json"), br#"{"enabled":true}"#).unwrap();
-        let config = dir.join("hooks-guard-config.json");
+        fs::write(dir.join("hooks-guard-config.json"), br#"{"enabled":true}"#).unwrap();
+        let config = dir.join("hooks-config.json");
         for enabled in [false, true] {
             fs::write(&config, json!({"enabled":enabled,"modules":{
                 "guard_commands":{"enabled":false},"guard_paths":{"enabled":true}
@@ -6613,7 +6613,7 @@ pub(crate) mod tests {
             assert_eq!(report.last_invocation, None);
         }
         fs::write(&overlay, b"{").unwrap();
-        assert_eq!(status(), HooksStatusReport::unavailable());
+        assert!(!status().available && status().registry.iter().any(|m| m.configured.is_none()));
     }
 
     #[test]

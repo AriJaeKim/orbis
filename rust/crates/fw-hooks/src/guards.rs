@@ -3,7 +3,7 @@
 use crate::core_compat::json::{
     parse_strict, to_python_json_string_literal, JsonLimits, NonFinitePolicy,
 };
-use crate::{prompt_cache_guard, surgical_read_guard};
+use crate::{prompt_cache_guard, registry, surgical_read_guard};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::fs::File;
@@ -542,22 +542,22 @@ pub fn evaluate(module: &str, cfg: &Config, event: &Value) -> Checked<String> {
     }
 }
 
-// The Safety tab overlays the two installed config files. Standalone --config files
+/// Upper bound on the daemon guard overlay store read by the shim (64 KiB).
+const MAX_TOGGLES_BYTES: usize = 65_536;
+
+// The Safety tab overlays the two installed config files (see `registry`). Standalone --config files
 // retain their own settings, even if their parent contains unrelated daemon data.
 fn installed_switch(path: &Path, module: &str) -> Checked<Option<bool>> {
-    if !matches!(
-        path.file_name().and_then(|s| s.to_str()),
-        Some("hooks-config.json" | "hooks-guard-config.json")
-    ) {
+    if !registry::is_overlay_config(path) {
         return Ok(None);
     }
     let daemon = std::path::absolute(path)
         .map_err(|_| Invalid)?
         .parent()
         .ok_or(Invalid)?
-        .join("daemon");
+        .join(registry::DAEMON_DIR_NAME);
     let bytes = match fw_core::storage::open_verified_dir(&daemon)
-        .and_then(|dir| dir.bounded_read("hooks_toggles.json", 65_536))
+        .and_then(|dir| dir.bounded_read(registry::TOGGLES_FILE_NAME, MAX_TOGGLES_BYTES))
     {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
