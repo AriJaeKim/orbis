@@ -21,7 +21,11 @@ impl Receipt {
         } else {
             format!(" | actions: +{} todo, +{} approval", self.todo, self.review)
         };
-        text.truncate(text.floor_char_boundary(MAX_OUTCOME_LEN - suffix.len()));
+        let mut end = text.len().min(MAX_OUTCOME_LEN.saturating_sub(suffix.len()));
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
         text.push_str(&suffix);
         text
     }
