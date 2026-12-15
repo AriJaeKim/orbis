@@ -73,6 +73,104 @@ fn reply(id: &str, read: u64) -> Value {
     }})
 }
 
+fn codex_reply(id: &str, read: u64) -> Value {
+    json!({"type":"token_usage_record","payload":{
+        "thread_id":"current","response_id":id,"model":"model",
+        "usage":{"input_tokens":LARGE_PROMPT_TOKENS,"cached_input_tokens":read},
+        "thread_token_usage":{"input_tokens":LARGE_PROMPT_TOKENS,"cached_input_tokens":0}
+    }})
+}
+
+#[test]
+fn codex_and_claude_warn_on_the_same_distinct_replies_and_clear_on_recovery() {
+    let session = Session::new("providers");
+    let check =
+        |rows: &[Value]| session.invoke(rows, json!({"hook_event_name":"UserPromptSubmit"}));
+    for cached in [0, LARGE_PROMPT_TOKENS] {
+        let prior = codex_reply("a", cached);
+        let last = codex_reply("b", 0);
+        let expected = check(&[reply("a", cached), reply("b", 0)]);
+        assert_ne!(expected, json!({}));
+        assert_eq!(
+            check(&[prior.clone(), last.clone(), prior, last.clone()]),
+            expected
+        );
+        assert_eq!(check(&[last.clone(), last.clone()]), json!({}));
+        let mut recovery = codex_reply("c", LARGE_PROMPT_TOKENS);
+        recovery["payload"]["session_id"] = json!("current");
+        assert_eq!(
+            check(&[codex_reply("a", cached), last, recovery]),
+            json!({})
+        );
+    }
+}
+
+#[test]
+fn codex_legacy_echoes_neither_create_nor_revive_advisories() {
+    let session = Session::new("codex-echo");
+    let check =
+        |rows: &[Value]| session.invoke(rows, json!({"hook_event_name":"UserPromptSubmit"}));
+    let snapshot = |cached| {
+        json!({"type":"event_msg","payload":{"type":"token_count",
+        "info":{"last_token_usage":{"input_tokens":LARGE_PROMPT_TOKENS,"cached_input_tokens":cached}}}})
+    };
+    let mut rows = vec![codex_reply("a", 0), snapshot(0), snapshot(0)];
+    assert_eq!(check(&rows), json!({}));
+    rows.extend([codex_reply("b", 0), snapshot(0)]);
+    assert_ne!(check(&rows), json!({}));
+    rows.push(snapshot(LARGE_PROMPT_TOKENS));
+    assert_eq!(check(&rows), json!({}));
+}
+
+#[test]
+fn codex_requires_verified_session_model_counts_and_uncompacted_bounded_history() {
+    let session = Session::new("codex-history");
+    let check =
+        |rows: &[Value]| session.invoke(rows, json!({"hook_event_name":"UserPromptSubmit"}));
+    let first = codex_reply("a", 0);
+    let last = codex_reply("b", 0);
+    for field in ["response_id", "thread_id", "model", "usage"] {
+        let mut invalid = last.clone();
+        invalid["payload"][field] = Value::Null;
+        assert_eq!(check(&[first.clone(), invalid]), json!({}));
+    }
+    for field in ["session_id", "thread_id", "model"] {
+        let mut different = last.clone();
+        different["payload"][field] = json!("other");
+        assert_eq!(check(&[first.clone(), different]), json!({}));
+    }
+    let mut unknown = codex_reply("unknown", 0);
+    unknown["payload"]["usage"]
+        .as_object_mut()
+        .unwrap()
+        .remove("cached_input_tokens");
+    for boundary in [
+        unknown,
+        json!({"type":"compacted","payload":{}}),
+        json!({"type":"event_msg","payload":{"type":"context_compacted"}}),
+        json!({"type":"session_meta","payload":{"id":"current"}}),
+        json!({"type":"response_item","padding":"x".repeat(TAIL_BYTES as usize)}),
+    ] {
+        assert_eq!(check(&[first.clone(), boundary, last.clone()]), json!({}));
+    }
+    assert_eq!(check(&[reply("a", 0), last.clone()]), json!({}));
+    let mut rows = vec![first.clone()];
+    const HISTORY_ROWS: usize = 128;
+    rows.extend(vec![json!({"type":"response_item"}); HISTORY_ROWS - 1]);
+    rows.push(last.clone());
+    assert_eq!(check(&rows), json!({}));
+    let body = format!("{first}\n{last}\n");
+    let event = json!({"hook_event_name":"UserPromptSubmit"});
+    assert_ne!(
+        session.invoke_jsonl(&format!("{body}{{"), event.clone()),
+        json!({})
+    );
+    assert_eq!(
+        session.invoke_jsonl(&format!("{body}{{\n"), event),
+        json!({})
+    );
+}
+
 #[test]
 fn measured_misses_and_possible_invalidation_are_advisory_even_when_strict() {
     let session = Session::new("misses");

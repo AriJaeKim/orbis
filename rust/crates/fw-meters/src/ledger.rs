@@ -11,6 +11,11 @@ use serde_json::value::RawValue;
 use crate::io::read_line;
 use crate::meter::iso_time;
 
+mod prompt;
+use prompt::Evidence;
+pub use prompt::PromptCacheSummary;
+
+const MAX_ID_BYTES: usize = 512;
 pub(crate) const MAX_RECORD_BYTES: usize = 4_000_000;
 /// Read buffer capacity for streaming JSONL ledger files (128 KiB).
 pub(crate) const LEDGER_READ_BUFFER_BYTES: usize = 128 * 1024;
@@ -22,7 +27,8 @@ const JSON_MIN_UNESCAPED_BYTE: u8 = b' ';
 const JSON_UNICODE_ESCAPE_MARKER: &str = "\\u";
 
 const CLAUDE_ASSISTANT_MARKER: &str = "\"assistant\"";
-const CLAUDE_USAGE_MARKER: &str = "\"usage\"";
+const CLAUDE_COMPACTION: &str = "\"compact_boundary\"";
+const CODEX_BOUNDARIES: [&str; 3] = ["\"session_meta\"", "\"compacted\"", "\"context_compacted\""];
 
 const CODEX_TOKEN_PREFIX: &str = "\"token_";
 const CODEX_TURN_PREFIX: &str = "\"turn_";
@@ -120,6 +126,8 @@ pub struct UsageEntry {
 pub struct Ledger {
     entries: Vec<UsageEntry>,
     tokens: TokenCounts,
+    #[serde(skip)]
+    prompt_cache: Option<PromptCacheSummary>,
 }
 
 impl Ledger {
@@ -129,6 +137,12 @@ impl Ledger {
 
     pub fn tokens(&self) -> TokenCounts {
         self.tokens
+    }
+
+    /// None until two consecutive responses have comparable, explicit counts.
+    /// Separate from the serialized ledger to preserve its wire format.
+    pub fn prompt_cache(&self) -> Option<PromptCacheSummary> {
+        self.prompt_cache
     }
 
     /// Estimates USD using an exact model lookup supplied by the caller.
@@ -228,6 +242,11 @@ struct Row<'a> {
     message: Option<&'a RawValue>,
     #[serde(rename = "requestId")]
     request_id: Option<String>,
+    #[serde(rename = "sessionId")]
+    session: Option<String>,
+    #[serde(rename = "isSidechain", default)]
+    sidechain: bool,
+    subtype: Option<String>,
     #[serde(borrow)]
     timestamp: Option<&'a RawValue>,
 }
@@ -260,11 +279,17 @@ fn model_label(value: Option<String>) -> Option<String> {
     })
 }
 
+// Preserve the ledger's zero default for absent categories, but never use an
+// omitted count as measured evidence. Present values must still be integers.
+fn reported<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    u64::deserialize(d).map(Some)
+}
+
 #[derive(Deserialize)]
 struct CodexUsage {
     input_tokens: u64,
-    #[serde(default)]
-    cached_input_tokens: u64,
+    #[serde(default, deserialize_with = "reported")]
+    cached_input_tokens: Option<u64>,
     #[serde(default)]
     cache_write_input_tokens: u64,
     output_tokens: u64,
@@ -279,7 +304,7 @@ impl CodexUsage {
     fn tokens(self) -> Result<TokenCounts, LedgerError> {
         let input = self
             .input_tokens
-            .checked_sub(self.cached_input_tokens)
+            .checked_sub(self.cached_input_tokens.unwrap_or_default())
             .and_then(|value| value.checked_sub(self.cache_write_input_tokens))
             .ok_or(LedgerError::InvalidRecord)?;
         let output = self
@@ -288,7 +313,7 @@ impl CodexUsage {
             .ok_or(LedgerError::InvalidRecord)?;
         Ok(TokenCounts {
             input,
-            cache_read: self.cached_input_tokens,
+            cache_read: self.cached_input_tokens.unwrap_or_default(),
             cache_write: self.cache_write_input_tokens,
             output,
             reasoning: self.reasoning_output_tokens,
@@ -299,6 +324,7 @@ impl CodexUsage {
 #[derive(Deserialize)]
 struct CodexResponse {
     thread_id: String,
+    session_id: Option<String>,
     response_id: String,
     model: Option<String>,
     usage: CodexUsage,
@@ -333,16 +359,18 @@ struct ClaudeMessage {
 #[derive(Deserialize)]
 struct ClaudeUsage {
     input_tokens: u64,
-    #[serde(default)]
-    cache_read_input_tokens: u64,
-    #[serde(default)]
-    cache_creation_input_tokens: u64,
+    #[serde(default, deserialize_with = "reported")]
+    cache_read_input_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "reported")]
+    cache_creation_input_tokens: Option<u64>,
     output_tokens: u64,
 }
 
 /// Serializable form of [`LedgerReader`], persisted by the incremental scan cache.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ReaderSnapshot {
+    #[serde(default)]
+    evidence: Evidence,
     entries: Vec<UsageEntry>,
     identities: Vec<(String, String, usize)>,
     context_model: Option<String>,
@@ -355,6 +383,7 @@ pub(crate) struct ReaderSnapshot {
 /// yields the same ledger, whether in one pass or resumed from a snapshot.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LedgerReader {
+    evidence: Evidence,
     entries: Vec<UsageEntry>,
     by_identity: HashMap<(String, String), usize>,
     context_model: Option<String>,
@@ -387,6 +416,7 @@ impl LedgerReader {
     pub(crate) fn ledger(&self) -> Result<Ledger, LedgerError> {
         Ok(Ledger {
             tokens: total_tokens(&self.entries)?,
+            prompt_cache: self.evidence.summary(&self.entries),
             entries: self.entries.clone(),
         })
     }
@@ -394,6 +424,7 @@ impl LedgerReader {
     fn into_ledger(self) -> Result<Ledger, LedgerError> {
         Ok(Ledger {
             tokens: total_tokens(&self.entries)?,
+            prompt_cache: self.evidence.summary(&self.entries),
             entries: self.entries,
         })
     }
@@ -406,6 +437,7 @@ impl LedgerReader {
             .collect();
         identities.sort_by_key(|entry| entry.2);
         ReaderSnapshot {
+            evidence: self.evidence.clone(),
             entries: self.entries.clone(),
             identities,
             context_model: self.context_model.clone(),
@@ -423,7 +455,11 @@ impl LedgerReader {
             .entries
             .iter()
             .all(|entry| valid_label(&entry.model) && entry.observed_at.is_none_or(f64::is_finite));
-        if !entries_ok || !valid_label(&snapshot.context_model) {
+        // Pre-evidence snapshots require a rescan to recover omitted counts.
+        if !entries_ok
+            || !valid_label(&snapshot.context_model)
+            || !snapshot.evidence.valid(snapshot.entries.len())
+        {
             return None;
         }
         total_tokens(&snapshot.entries).ok()?;
@@ -437,6 +473,7 @@ impl LedgerReader {
             }
         }
         Some(Self {
+            evidence: snapshot.evidence,
             entries: snapshot.entries,
             by_identity,
             context_model: snapshot.context_model,
@@ -447,6 +484,17 @@ impl LedgerReader {
     }
 
     fn codex(&mut self, row: Row<'_>) -> Result<(), LedgerError> {
+        if row.kind == "session_meta" {
+            self.evidence.session_boundary();
+            self.context_model = None;
+            self.legacy_total = None;
+            self.clear_pending();
+            return Ok(());
+        }
+        if row.kind == "compacted" {
+            self.evidence.interrupt();
+            return Ok(());
+        }
         let Some(payload) = row.payload else {
             return if matches!(
                 row.kind,
@@ -461,13 +509,21 @@ impl LedgerReader {
             "token_usage_record" => self.codex_response(parse(payload)?, row.timestamp()?),
             "turn_context" => {
                 let context: CodexContext = parse(payload)?;
-                self.context_model = model_label(context.model);
+                let model = model_label(context.model);
+                if self.context_model.is_some() && self.context_model != model {
+                    self.evidence.interrupt();
+                }
+                self.context_model = model;
                 self.clear_pending();
                 Ok(())
             }
             "event_msg" => {
                 let event: CodexEvent<'_> = parse(payload)?;
                 match (event.kind, event.info) {
+                    ("context_compacted", _) => {
+                        self.evidence.interrupt();
+                        Ok(())
+                    }
                     ("token_count", Some(info)) => {
                         self.codex_legacy(parse(info)?, row.timestamp()?)
                     }
@@ -493,6 +549,7 @@ impl LedgerReader {
     ) -> Result<(), LedgerError> {
         let id = identity(response.thread_id, response.response_id)?;
         let model = model_label(response.model);
+        let known = response.usage.cached_input_tokens.is_some();
         let tokens = response.usage.tokens()?;
         if let Some(&index) = self.by_identity.get(&id) {
             let existing = &mut self.entries[index];
@@ -504,11 +561,15 @@ impl LedgerReader {
             if existing.model.is_none() {
                 existing.model = model;
             }
+            self.evidence.merge(index, known);
             return Ok(());
         }
         if tokens == TokenCounts::default() {
+            self.evidence.interrupt();
             return Ok(());
         }
+        self.evidence
+            .record(Some(&id.0), response.session_id, known);
         self.by_identity.insert(id, self.entries.len());
         self.pending_responses = self
             .pending_responses
@@ -529,6 +590,7 @@ impl LedgerReader {
         legacy: LegacyUsage,
         observed_at: Option<f64>,
     ) -> Result<(), LedgerError> {
+        let known = legacy.last_token_usage.cached_input_tokens.is_some();
         let total = legacy.total_token_usage.tokens()?;
         let last = legacy.last_token_usage.tokens()?;
         let previous = self.legacy_total.replace(total);
@@ -546,7 +608,16 @@ impl LedgerReader {
                 || last == self.pending_responses
                 || self.last_response == Some(last));
         self.clear_pending();
-        if !covered && last != TokenCounts::default() {
+        if !covered {
+            // A reset or a gap in cumulative usage cannot prove adjacency.
+            if previous.is_some() && delta != Some(last) {
+                self.evidence.interrupt();
+            }
+            if last == TokenCounts::default() {
+                self.evidence.interrupt();
+                return Ok(());
+            }
+            self.evidence.record_current(known);
             self.entries.push(UsageEntry {
                 source: UsageSource::CodexLegacy,
                 model: self.context_model.clone(),
@@ -563,21 +634,31 @@ impl LedgerReader {
     }
 
     fn claude(&mut self, row: Row<'_>) -> Result<(), LedgerError> {
+        if !row.sidechain && row.subtype.as_deref() == Some("compact_boundary") {
+            self.evidence.interrupt();
+        }
         let Some(message) = row.message.filter(|_| row.kind == "assistant") else {
             return Ok(());
         };
         let message: ClaudeMessage = parse(message)?;
         let Some(usage) = message.usage else {
+            if !row.sidechain {
+                self.evidence.interrupt();
+            }
             return Ok(());
         };
+        let known = !row.sidechain
+            && usage.cache_read_input_tokens.is_some()
+            && usage.cache_creation_input_tokens.is_some();
         let tokens = TokenCounts {
             input: usage.input_tokens,
-            cache_read: usage.cache_read_input_tokens,
-            cache_write: usage.cache_creation_input_tokens,
+            cache_read: usage.cache_read_input_tokens.unwrap_or_default(),
+            cache_write: usage.cache_creation_input_tokens.unwrap_or_default(),
             output: usage.output_tokens,
             reasoning: 0,
         };
         if tokens == TokenCounts::default() {
+            self.evidence.interrupt();
             return Ok(());
         }
         let observed_at = row.timestamp()?;
@@ -599,7 +680,9 @@ impl LedgerReader {
             if entry.model.is_none() {
                 entry.model = model;
             }
+            self.evidence.merge(index, known);
         } else {
+            self.evidence.record(None, row.session, known);
             self.by_identity.insert(id, self.entries.len());
             self.entries.push(UsageEntry {
                 source: UsageSource::ClaudeMessage,
@@ -654,7 +737,8 @@ pub(crate) fn can_skip_line(bytes: &[u8], format: LedgerFormat) -> bool {
 fn may_be_relevant_row(text: &str, format: LedgerFormat) -> bool {
     match format {
         LedgerFormat::Claude => {
-            (text.contains(CLAUDE_USAGE_MARKER) && text.contains(CLAUDE_ASSISTANT_MARKER))
+            text.contains(CLAUDE_ASSISTANT_MARKER)
+                || text.contains(CLAUDE_COMPACTION)
                 || text.contains(JSON_UNICODE_ESCAPE_MARKER)
         }
         LedgerFormat::Codex => {
@@ -664,16 +748,18 @@ fn may_be_relevant_row(text: &str, format: LedgerFormat) -> bool {
                     && CODEX_TURN_MARKERS.iter().any(|m| text.contains(m)))
                 || (text.contains(CODEX_TASK_PREFIX)
                     && CODEX_TASK_MARKERS.iter().any(|m| text.contains(m)))
+                || CODEX_BOUNDARIES.iter().any(|m| text.contains(m))
                 || text.contains(JSON_UNICODE_ESCAPE_MARKER)
         }
     }
 }
 
+fn valid_id(id: &str) -> bool {
+    !id.trim().is_empty() && id.len() <= MAX_ID_BYTES
+}
+
 fn identity(first: String, second: String) -> Result<(String, String), LedgerError> {
-    if [first.as_str(), second.as_str()]
-        .iter()
-        .any(|s| s.trim().is_empty() || s.len() > 512)
-    {
+    if !valid_id(&first) || !valid_id(&second) {
         return Err(LedgerError::InvalidRecord);
     }
     Ok((first, second))
