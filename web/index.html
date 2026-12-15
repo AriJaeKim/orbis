@@ -70205,7 +70205,7 @@ function fwRecentWork(host, work) {
         const oid = "thread:" + tid + ":" + (m.id || m.message_id || (baseIdx + i));
         const st = m.streaming ? "running" : "completed";
         add("thread", tid, String(t.title || tid), m.model ? m : t, st,
-          m.content || m.text, m.created_at || t.updated_at, oid, m.created_at);
+          m.content || m.text, m.created_at || t.updated_at, oid, m.created_at ?? null);
       });
     }
     for (const s of allSchedules) {
@@ -70250,9 +70250,11 @@ function fwRecentWork(host, work) {
         meta: String(c.author || "Orchestrator"), text: outputClip(body), ts: String(c.timestamp || c.ts || ""), at: c.timestamp || c.ts });
     });
     out.sort((a, b) => parseScheduledTimestampMs(b.ts) - parseScheduledTimestampMs(a.ts));
+    const MAX_VALID_EPOCH_MS = 8.64e15;
     return out.slice(0, ORCH_OUTPUTS_CAP).map(it => {
       const ms = parseScheduledTimestampMs(it.at);
-      return { ...it, meta: [it.meta, ms && formatTimestamp(new Date(ms).toISOString())].filter(Boolean).join(" \u00b7 ") };
+      const valid = ms && Number.isFinite(ms) && Math.abs(ms) <= MAX_VALID_EPOCH_MS;
+      return { ...it, meta: [it.meta, valid && formatTimestamp(new Date(ms).toISOString())].filter(Boolean).join(" \u00b7 ") };
     });
   }
   const ORCH_OUTPUTS_COLLAPSED_KEY = "fw.orchOutputsCollapsed.v1";
