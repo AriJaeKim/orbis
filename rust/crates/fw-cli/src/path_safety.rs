@@ -178,6 +178,35 @@ fn reject_raw_path(raw: &Path) -> Result<PathBuf, ReadErrorKind> {
     Ok(abs)
 }
 
+/// Resolve only the installed ledger link for implicit status and pace reads.
+/// The resulting root and every file below it still undergo normal path checks.
+pub(crate) fn default_dashboard_dir() -> PathBuf {
+    let dir = crate::default_skill_dir();
+    if !dir.is_absolute()
+        || !dir.ends_with(PathBuf::from_iter(fw_core::skill_dir::SKILL_SUBDIR))
+        || is_reparse_or_symlink(&dir) != Ok(true)
+        || fw_core::skill_dir::skill_dir_from_env().is_some()
+        || fw_core::skill_dir::default_skill_dir().as_ref() != Some(&dir)
+        || dir.parent().is_none_or(|p| prepare_safe_path(p, true).is_err())
+    {
+        return dir;
+    }
+    let Ok(resolved) = fs::canonicalize(&dir) else {
+        return dir;
+    };
+    // Windows canonicalization returns a verbatim path. Convert local drives only.
+    #[cfg(windows)]
+    if matches!(
+        resolved.components().next(),
+        Some(Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::VerbatimDisk(_))
+    ) {
+        if let Some(local) = resolved.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+            return PathBuf::from(local);
+        }
+    }
+    resolved
+}
+
 /// Inspect every ancestor and the target itself without following symlinks or reparse points.
 /// Returns `(abs_path, exists)` or `Err(ReadErrorKind)`.
 pub fn prepare_safe_path(raw: &Path, require_dir: bool) -> Result<(PathBuf, bool), ReadErrorKind> {

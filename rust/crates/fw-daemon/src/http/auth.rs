@@ -62,11 +62,12 @@ pub(super) fn scoped(
     }
     Some(scoped)
 }
+const GATE_JS: &str = "/auth_gate.js";
 pub(super) fn is_route(path: &str) -> bool {
-    matches!(path, STATUS | LOGIN | LOGOUT | RESET)
+    matches!(path, STATUS | LOGIN | LOGOUT | RESET | GATE_JS)
 }
 pub(super) fn preflight(head: &Head<'_>) -> Result<usize, Response> {
-    let expected = if head.path == STATUS { "GET" } else { "POST" };
+    let expected = if matches!(head.path, STATUS | GATE_JS) { "GET" } else { "POST" };
     if head.method != expected {
         return Err(super::error_with_allow(
             405,
@@ -78,7 +79,7 @@ pub(super) fn preflight(head: &Head<'_>) -> Result<usize, Response> {
         return Err(error(400, "unexpected_query"));
     }
     let n = head.content_length.unwrap_or_default();
-    if n > MAX_BODY || (head.path == STATUS && n != 0) {
+    if n > MAX_BODY || (matches!(head.path, STATUS | GATE_JS) && n != 0) {
         return Err(error(413, "payload_too_large"));
     }
     if head.body.len() as u64 > n {
@@ -158,6 +159,20 @@ pub(super) fn respond(
         && !json_type.is_some_and(|v| v.eq_ignore_ascii_case("application/json"))
     {
         return error(400, "expected_json");
+    }
+    if head.path == GATE_JS {
+        let body = include_bytes!("../../../../../web/auth_gate.js").to_vec();
+        return Response {
+            status: 200,
+            headers: vec![
+                ("Content-Type", "application/javascript; charset=utf-8".into()),
+                ("Cache-Control", "no-cache".into()),
+                ("X-Content-Type-Options", "nosniff".into()),
+                ("Connection", "close".into()),
+                ("Content-Length", body.len().to_string()),
+            ],
+            body,
+        };
     }
     handle(&head, root, source, now, head.secure_cookie, environment)
         .unwrap_or_else(|_| error(503, "auth_unavailable"))

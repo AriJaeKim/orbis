@@ -5,7 +5,7 @@ use fw_meters::{
     ChildGuard, MAX_QUOTA_RESPONSE_BYTES, Meter, MeterError, MeterLimits, MeterSource,
 };
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::{
     env,
     ffi::OsString,
@@ -22,6 +22,7 @@ use std::{
 const CLI_CADENCE_S: f64 = 600.0;
 /// Slightly above the CLI's own print timeout, so it ends cleanly first.
 const CLI_TIMEOUT: Duration = Duration::from_secs(65);
+const QUOTA_MAX_AGE: Duration = Duration::from_secs(60);
 const HELP_TIMEOUT: Duration = Duration::from_secs(5);
 const HELP_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Consecutive failed runs before the probe backs off.
@@ -191,7 +192,8 @@ fn supports_usage_subcommand(help: &str) -> bool {
 /// Normalized quota and optional account identifier from official `agy usage --output-format json`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct UsageReport {
-    pub(crate) meter: Meter,
+    gemini: Option<Meter>,
+    claude: Option<Meter>,
     pub(crate) account: Option<String>,
 }
 
@@ -536,17 +538,27 @@ fn parse_usage_json(bytes: &[u8], observed_at: f64) -> Result<UsageReport, Meter
     ) {
         return Err(MeterError::InvalidData);
     }
-    let meter = fw_meters::poll(
-        MeterSource::AntigravityBuckets {
-            json: trimmed,
+    // Both selectors read the same validated response, without another CLI call.
+    let pool = |claude| {
+        fw_meters::poll(
+            MeterSource::AntigravityBuckets {
+                json: trimmed,
+                observed_at,
+                claude,
+            },
             observed_at,
-            claude: false,
-        },
-        observed_at,
-        Duration::from_secs(60),
-    )?;
+            QUOTA_MAX_AGE,
+        )
+    };
+    let claude = pool(true).ok();
+    let gemini = match pool(false) {
+        Ok(meter) => Some(meter),
+        Err(MeterError::Unavailable) if claude.is_some() => None,
+        Err(err) => return Err(err),
+    };
     Ok(UsageReport {
-        meter,
+        gemini,
+        claude,
         account: reported_account(&payload),
     })
 }
@@ -562,32 +574,47 @@ fn window(minutes: u32, w: &fw_meters::Window) -> Option<Value> {
     )
 }
 
-/// A normalized `/usage` answer as the `gemini_meter` object.
-fn meter_value(meter: &Meter, account_verified: bool) -> Value {
+fn pool_value(meter: &Meter) -> Option<Value> {
     let MeterLimits::Subscription { five_hour, weekly } = &meter.limits else {
-        return reason("missing_buckets");
+        return None;
     };
     let primary = five_hour.as_ref().and_then(|w| window(300, w));
     let secondary = weekly.as_ref().and_then(|w| window(10_080, w));
     if primary.is_none() && secondary.is_none() {
-        return reason("missing_buckets");
+        return None;
     }
-    let at = meter.observed_at.trunc() as i64;
-    let mut out = Map::new();
-    out.insert("reason".into(), json!("ok"));
-    out.insert("ok".into(), json!(true));
-    out.insert("stale".into(), json!(false));
-    out.insert("source".into(), json!("agy_cli"));
-    out.insert("as_of".into(), json!(at));
-    out.insert("checked_at".into(), json!(at));
-    out.insert("account_verified".into(), json!(account_verified));
+    let mut out = json!({"as_of": meter.observed_at.trunc() as i64, "source": "agy_cli"});
     if let Some(primary) = primary {
-        out.insert("primary".into(), primary);
+        out["primary"] = primary;
     }
     if let Some(secondary) = secondary {
-        out.insert("secondary".into(), secondary);
+        out["secondary"] = secondary;
     }
-    Value::Object(out)
+    Some(out)
+}
+
+/// Both pools share one observation clock and account verification.
+fn meter_value(report: &UsageReport, account_verified: bool) -> Value {
+    let gemini = report.gemini.as_ref().and_then(pool_value);
+    let claude = report.claude.as_ref().and_then(pool_value);
+    let mut out = match (gemini, &claude) {
+        (Some(mut value), _) => {
+            value["reason"] = json!("ok");
+            value
+        }
+        (None, Some(pool)) => json!({
+            "reason": "missing_buckets", "source": "agy_cli", "as_of": pool["as_of"]
+        }),
+        (None, None) => return reason("missing_buckets"),
+    };
+    out["ok"] = json!(true);
+    out["stale"] = json!(false);
+    out["checked_at"] = out["as_of"].clone();
+    out["account_verified"] = json!(account_verified);
+    if let Some(claude) = claude {
+        out["antigravity_claude"] = claude;
+    }
+    out
 }
 
 /// Decides when `/usage` may run and remembers what earlier runs showed.
@@ -679,9 +706,9 @@ impl<C: Cli> Prober<C> {
                     if !account_matches(report.account.as_deref(), expected) {
                         return reason("account_unverified");
                     }
-                    return meter_value(&report.meter, true);
+                    return meter_value(&report, true);
                 }
-                meter_value(&report.meter, false)
+                meter_value(&report, false)
             }
             Err(MeterError::Timeout) => self.failed("cli_timeout", now),
             Err(MeterError::NotSlashCommand) => {
@@ -750,6 +777,7 @@ mod tests {
     use super::*;
     use crate::storage::tests::temp_root;
     use fw_meters::{Provider, Window};
+    use serde_json::Map;
 
     const NOW: f64 = 1_796_421_600.0; // 2026-12-04T22:00:00Z
     const GOOD_HELP: &str = "Usage: agy [options]\n  --output-format <f>\n\nAvailable subcommands:\n  usage  Show quota\n";
@@ -785,7 +813,8 @@ mod tests {
 
     fn report(meter: Meter, account: Option<&str>) -> UsageReport {
         UsageReport {
-            meter,
+            gemini: Some(meter),
+            claude: None,
             account: account.map(str::to_owned),
         }
     }
@@ -1466,7 +1495,7 @@ mod tests {
     }
 
     #[test]
-    fn text_table_response_uses_structured_quota_and_account() {
+    fn text_table_response_saves_both_pools_from_one_verified_usage_call() {
         let mut payload = json!({
             "status": "SUCCESS",
             "num_turns": 0,
@@ -1493,6 +1522,14 @@ mod tests {
                             "remaining_fraction": 0.93,
                             "reset_time": "2026-12-04T23:03:53Z"
                         }]
+                    }, {
+                        "buckets": [{
+                            "id": "3p-weekly", "window": "weekly",
+                            "remaining_fraction": 0.67, "reset_time": "2026-12-09T22:00:00Z"
+                        }, {
+                            "id": "3p-5h", "window": "5h",
+                            "remaining_fraction": 0.88, "reset_time": "2026-12-04T23:00:00Z"
+                        }]
                     }]
                 }
             }
@@ -1509,11 +1546,36 @@ mod tests {
         assert_eq!(reading["account_verified"], true);
         assert_eq!(reading["primary"]["pct"], 7.0);
         assert_eq!(reading["secondary"]["pct"], 19.0);
+        assert_eq!(prober.cli.usage_calls, 1);
+        let saved = status_value(Some(&reading), NOW + 30.0, 30.0);
+        let claude = &saved["antigravity_claude"];
+        assert_eq!(claude["as_of"], NOW as i64);
+        assert_eq!(claude["primary"]["pct"], 12.0);
+        assert_eq!(claude["secondary"]["pct"], 33.0);
+        assert_eq!(claude["primary"]["resets_at_epoch"], 1_796_425_200_i64);
+        assert_eq!(claude["secondary"]["resets_at_epoch"], 1_796_853_600_i64);
         assert_eq!(
             prober.collect(Some(&exe), NOW + CLI_CADENCE_S, Some("alice@example.com")),
             json!({"reason": "account_unverified"})
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_only_response_does_not_invent_gemini_windows() {
+        let payload = json!({
+            "status": "SUCCESS", "num_turns": 0, "usage": {"total_tokens": 0},
+            "command": {"name": "usage", "data": {"groups": [{"buckets": [{
+                "id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.75,
+                "reset_time": "2026-12-09T22:00:00Z"
+            }]}]}}
+        });
+        let report = parse_usage_json(payload.to_string().as_bytes(), NOW).unwrap();
+        let result = meter_value(&report, false);
+        assert_eq!(result["reason"], "missing_buckets");
+        assert!(result.get("secondary").is_none());
+        assert_eq!(result["antigravity_claude"]["secondary"]["pct"], 25.0);
+        assert_eq!(result["as_of"], result["antigravity_claude"]["as_of"]);
     }
 
     #[test]

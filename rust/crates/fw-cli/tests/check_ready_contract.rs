@@ -236,6 +236,54 @@ impl Drop for LinkHolder {
 }
 
 #[test]
+fn status_and_pace_follow_only_the_default_ledger_link() {
+    let real = fresh_skill();
+    let mut home = LinkHolder::new();
+    #[cfg(unix)]
+    {
+        home.path = home.path.canonicalize().unwrap();
+    }
+    let link = home.path.join(".claude").join("skills").join("usage-ledger");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    home.create_dir_link(&link, &real.path);
+    let now = contract()["now"].as_str().unwrap().to_owned();
+    let written = chrono::DateTime::parse_from_rfc3339(&now).unwrap().timestamp();
+    fs::write(
+        real.path.join("daemon/balance_input.json"),
+        serde_json::json!({"written_at": written, "candidates": []}).to_string(),
+    )
+    .unwrap();
+
+    for command in ["status", "pace"] {
+        let mut cmd = Command::new(BIN);
+        cmd.current_dir(&home.path)
+            .env(fw_core::skill_dir::HOME_ENV, &home.path)
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("FW_SKILL_DIR")
+            .env_remove("FLEET_WATCH_SKILL_DIR")
+            .args([command, "--json", "--now", &now]);
+        if command == "status" {
+            cmd.arg("--check-health");
+        }
+        let read = |cmd: &mut Command| -> Value {
+            serde_json::from_slice(&cmd.output().unwrap().stdout).unwrap()
+        };
+        let implicit = read(&mut cmd);
+        let error = if command == "status" { "error_code" } else { "error" };
+        assert!(implicit[error].is_null(), "{command}: {implicit}");
+        if command == "status" {
+            assert_eq!(implicit["snapshot_age_s"], 30.0);
+        } else {
+            assert_eq!(implicit["ok"], true);
+        }
+        let override_dir = read(cmd.env("FW_SKILL_DIR", &link));
+        assert_eq!(override_dir[error], "skill_dir_unsafe_path");
+        let explicit = read(cmd.env_remove("FW_SKILL_DIR").arg("--skill-dir").arg(&link));
+        assert_eq!(explicit[error], "skill_dir_unsafe_path");
+    }
+}
+
+#[test]
 fn rejects_linked_or_junction_skill_dir() {
     let contract = contract();
     let now = contract["now"].as_str().unwrap();
