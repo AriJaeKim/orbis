@@ -130,6 +130,27 @@ struct LedgerCache {
     tick: u64,
 }
 
+impl LedgerCache {
+    fn lock(cache: &Mutex<Self>) -> std::sync::MutexGuard<'_, Self> {
+        cache.lock().unwrap_or_else(|poisoned| {
+            let mut guard = poisoned.into_inner();
+            guard.entries.clear();
+            cache.clear_poison();
+            guard
+        })
+    }
+
+    fn lookup(&mut self, key: &Path, identity: Option<FileIdentity>) -> Option<Arc<Mutex<Ledger>>> {
+        let entry = self.entries.get_mut(key)?;
+        if Some(entry.identity) != identity || entry.ledger.is_poisoned() {
+            return None;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        entry.last_used = self.tick;
+        Some(Arc::clone(&entry.ledger))
+    }
+}
+
 static SHARED_LEDGERS: OnceLock<Mutex<LedgerCache>> = OnceLock::new();
 
 fn validate_ledger_dir(dir: &Path) -> Result<PathBuf> {
@@ -204,28 +225,37 @@ impl Ledger {
         Self::open_validated(&path)
     }
     pub fn shared(dir: &Path) -> Result<Arc<Mutex<Self>>> {
+        Self::shared_in(
+            dir,
+            SHARED_LEDGERS.get_or_init(Mutex::default),
+            Self::open_validated,
+        )
+    }
+    fn shared_in(
+        dir: &Path,
+        cache_lock: &Mutex<LedgerCache>,
+        open: impl FnOnce(&Path) -> Result<Self>,
+    ) -> Result<Arc<Mutex<Self>>> {
         let path = validate_ledger_dir(dir)?;
         let key = std::path::absolute(dir).map_err(|_| Error::Unavailable)?;
         let current_identity = file_identity(&path)?;
-        let cache_lock = SHARED_LEDGERS.get_or_init(|| Mutex::new(LedgerCache::default()));
-        let mut cache_guard = cache_lock.lock().unwrap_or_else(|poisoned| {
-            let mut guard = poisoned.into_inner();
-            guard.entries.clear();
-            guard
-        });
-        let cache = &mut *cache_guard;
-        if let Some(identity) = current_identity
-            && let Some(entry) = cache.entries.get_mut(&key)
-            && entry.identity == identity
-            && !entry.ledger.is_poisoned()
-        {
-            cache.tick = cache.tick.wrapping_add(1);
-            entry.last_used = cache.tick;
-            return Ok(Arc::clone(&entry.ledger));
+        let stale = {
+            let mut cache = LedgerCache::lock(cache_lock);
+            if let Some(hit) = cache.lookup(&key, current_identity) {
+                return Ok(hit);
+            }
+            cache.entries.remove(&key)
+        };
+        drop(stale);
+
+        // SQLite can wait for a writer during initialization. Keep other paths available.
+        let ledger = open(&path)?;
+        let identity = file_identity(&path)?.ok_or(Error::Unavailable)?;
+        let mut cache = LedgerCache::lock(cache_lock);
+        if let Some(winner) = cache.lookup(&key, Some(identity)) {
+            return Ok(winner);
         }
         cache.entries.remove(&key);
-        let ledger = Self::open_validated(&path)?;
-        let identity = file_identity(&path)?.ok_or(Error::Unavailable)?;
         while cache.entries.len() >= MAX_CACHED_LEDGERS {
             let Some(oldest_key) = cache
                 .entries

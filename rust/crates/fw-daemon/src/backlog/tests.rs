@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::tests::TempDir;
 
 fn ledger() -> Ledger {
     Ledger::open(&crate::storage::tests::temp_root("fw-ledger")).unwrap()
@@ -340,75 +341,91 @@ fn summary_escapes_fields_and_counts_byte_overflow() {
 }
 
 #[test]
+fn racing_open_reuses_the_winner_without_holding_the_cache_lock() {
+    let root = TempDir::new("backlog-racing-open");
+    let cache = Mutex::default();
+    let mut winner = None;
+    let shared = Ledger::shared_in(root.path(), &cache, |path| {
+        assert!(cache.try_lock().is_ok());
+        // Simulate a second caller finishing between lookup and insertion.
+        winner = Some(Ledger::shared_in(
+            root.path(),
+            &cache,
+            Ledger::open_validated,
+        )?);
+        Ledger::open_validated(path)
+    })
+    .unwrap();
+    assert!(Arc::ptr_eq(&shared, &winner.unwrap()));
+}
+
+#[test]
 fn shared_connection_reuses_and_bounds_cache() {
-    let dir = crate::storage::tests::temp_root("backlog-shared-reuse");
-    let first = Ledger::shared(&dir).unwrap();
-    let second = Ledger::shared(&dir).unwrap();
+    let root = TempDir::new("backlog-shared-reuse");
+    let dir = root.path();
+    let cache = Mutex::default();
+    let first = Ledger::shared_in(dir, &cache, Ledger::open_validated).unwrap();
+    let second = Ledger::shared_in(dir, &cache, Ledger::open_validated).unwrap();
     assert!(Arc::ptr_eq(&first, &second));
     let id = first.lock().unwrap().upsert(&entry("cached")).unwrap();
     assert!(second.lock().unwrap().summary().unwrap().contains(&id));
 
     for i in 0..MAX_CACHED_LEDGERS {
-        let extra = crate::storage::tests::temp_root(&format!("backlog-shared-evict-{i}"));
-        let _ = Ledger::shared(&extra).unwrap();
+        Ledger::shared_in(&dir.join(i.to_string()), &cache, Ledger::open_validated).unwrap();
     }
-    let cache_len = SHARED_LEDGERS
-        .get()
-        .unwrap()
-        .lock()
-        .unwrap()
-        .entries
-        .len();
+    let cache_len = cache.lock().unwrap().entries.len();
     assert!(cache_len <= MAX_CACHED_LEDGERS);
 
-    let reopened = Ledger::shared(&dir).unwrap();
+    let reopened = Ledger::shared_in(dir, &cache, Ledger::open_validated).unwrap();
     assert!(!Arc::ptr_eq(&first, &reopened));
     assert!(reopened.lock().unwrap().summary().unwrap().contains(&id));
 }
 
 #[test]
 fn shared_connection_handles_concurrent_reads_and_writes() {
-    let dir = crate::storage::tests::temp_root("backlog-shared-concurrent");
+    let root = TempDir::new("backlog-shared-concurrent");
+    let dir = root.path();
+    let cache = Mutex::default();
     let writer_count = 4usize;
     let reader_count = 4usize;
     let ops_per_thread = 10usize;
-    let mut handles = Vec::with_capacity(writer_count + reader_count);
-
-    for w in 0..writer_count {
-        let dir = dir.clone();
-        handles.push(std::thread::spawn(move || {
-            for i in 0..ops_per_thread {
-                let shared = Ledger::shared(&dir).unwrap();
-                let mut db = shared.lock().unwrap();
-                db.upsert(&entry(&format!("w{w}-i{i}"))).unwrap();
-            }
-        }));
-    }
-    for _ in 0..reader_count {
-        let dir = dir.clone();
-        handles.push(std::thread::spawn(move || {
-            for _ in 0..ops_per_thread {
-                let shared = Ledger::shared(&dir).unwrap();
-                let mut db = shared.lock().unwrap();
-                let _ = db.summary().unwrap();
-                let _ = snapshot::list(&mut db.0, Default::default()).unwrap();
-            }
-        }));
-    }
-    for handle in handles {
-        handle.join().unwrap();
-    }
-
-    let shared = Ledger::shared(&dir).unwrap();
+    std::thread::scope(|scope| {
+        for w in 0..writer_count {
+            let cache = &cache;
+            scope.spawn(move || {
+                for i in 0..ops_per_thread {
+                    let shared = Ledger::shared_in(dir, cache, Ledger::open_validated).unwrap();
+                    let mut db = shared.lock().unwrap();
+                    db.upsert(&entry(&format!("w{w}-i{i}"))).unwrap();
+                }
+            });
+        }
+        for _ in 0..reader_count {
+            let cache = &cache;
+            scope.spawn(move || {
+                for _ in 0..ops_per_thread {
+                    let shared = Ledger::shared_in(dir, cache, Ledger::open_validated).unwrap();
+                    let mut db = shared.lock().unwrap();
+                    let _ = db.summary().unwrap();
+                    let _ = snapshot::list(&mut db.0, Default::default()).unwrap();
+                }
+            });
+        }
+    });
+    let shared = Ledger::shared_in(dir, &cache, Ledger::open_validated).unwrap();
     let mut db = shared.lock().unwrap();
     let listed = snapshot::list(&mut db.0, Default::default()).unwrap();
-    assert_eq!(listed["counts"]["total"], (writer_count * ops_per_thread) as i64);
+    assert_eq!(
+        listed["counts"]["total"],
+        (writer_count * ops_per_thread) as i64
+    );
     assert_eq!(events(&db), (writer_count * ops_per_thread) as i64);
 }
 
 #[test]
 fn composite_indexes_exist_in_sqlite_master() {
-    let db = ledger();
+    let root = TempDir::new("backlog-indexes");
+    let db = Ledger::open(root.path()).unwrap();
     let mut stmt = db
         .0
         .prepare("SELECT name FROM sqlite_master WHERE type='index' AND name LIKE 'idx_backlog_%'")
@@ -429,9 +446,15 @@ fn composite_indexes_exist_in_sqlite_master() {
 
 #[test]
 fn shared_connection_recovers_from_poison_and_recreated_dir() {
-    let poison_dir = crate::storage::tests::temp_root("backlog-shared-poison");
-    let poisoned = Ledger::shared(&poison_dir).unwrap();
-    let first_id = poisoned.lock().unwrap().upsert(&entry("before-panic")).unwrap();
+    let poison_dir = TempDir::new("backlog-shared-poison");
+    let root = TempDir::new("backlog-shared-recreate");
+    let cache = Mutex::default();
+    let poisoned = Ledger::shared_in(poison_dir.path(), &cache, Ledger::open_validated).unwrap();
+    let first_id = poisoned
+        .lock()
+        .unwrap()
+        .upsert(&entry("before-panic"))
+        .unwrap();
     let poison_clone = Arc::clone(&poisoned);
     let _ = std::thread::spawn(move || {
         let _guard = poison_clone.lock().unwrap();
@@ -439,7 +462,7 @@ fn shared_connection_recovers_from_poison_and_recreated_dir() {
     })
     .join();
     assert!(poisoned.is_poisoned());
-    let recovered = Ledger::shared(&poison_dir).unwrap();
+    let recovered = Ledger::shared_in(poison_dir.path(), &cache, Ledger::open_validated).unwrap();
     assert!(!Arc::ptr_eq(&poisoned, &recovered));
     assert!(
         recovered
@@ -450,23 +473,45 @@ fn shared_connection_recovers_from_poison_and_recreated_dir() {
             .contains(&first_id)
     );
 
-    let recreate_dir = crate::storage::tests::temp_root("backlog-shared-recreate");
-    {
-        let initial = Ledger::shared(&recreate_dir).unwrap();
-        assert_eq!(
-            initial.lock().unwrap().upsert(&entry("old-dir")).unwrap(),
-            "BL-0001"
-        );
-    }
+    let recreate_dir = root.path();
+    let initial = Ledger::shared_in(recreate_dir, &cache, Ledger::open_validated).unwrap();
+    assert_eq!(
+        initial.lock().unwrap().upsert(&entry("old-dir")).unwrap(),
+        "BL-0001"
+    );
+    let weak = Arc::downgrade(&initial);
+    drop(initial);
+    assert!(weak.upgrade().is_some());
+    // Windows requires SQLite to close its handles before removing the directory.
     #[cfg(windows)]
-    for i in 0..MAX_CACHED_LEDGERS {
-        let filler = crate::storage::tests::temp_root(&format!("backlog-recreate-evict-{i}"));
-        let _ = Ledger::shared(&filler).unwrap();
+    {
+        cache.lock().unwrap().entries.remove(recreate_dir).unwrap();
+        assert!(weak.upgrade().is_none());
     }
-    std::fs::remove_dir_all(&recreate_dir).unwrap();
-    std::fs::create_dir_all(&recreate_dir).unwrap();
-    let fresh = Ledger::shared(&recreate_dir).unwrap();
+    std::fs::remove_dir_all(recreate_dir).unwrap();
+    std::fs::create_dir_all(recreate_dir).unwrap();
+    let fresh = Ledger::shared_in(recreate_dir, &cache, Ledger::open_validated).unwrap();
+    assert!(weak.upgrade().is_none());
     let mut fresh_db = fresh.lock().unwrap();
     assert_eq!(fresh_db.upsert(&entry("new-dir")).unwrap(), "BL-0001");
     assert_eq!(events(&fresh_db), 1);
+}
+
+#[test]
+fn poisoned_cache_is_cleared_only_once() {
+    let root = TempDir::new("backlog-cache-poison");
+    let cache = Mutex::default();
+    let first = Ledger::shared_in(root.path(), &cache, Ledger::open_validated).unwrap();
+    assert!(
+        std::panic::catch_unwind(|| {
+            let _guard = cache.lock().unwrap();
+            panic!("poison cache");
+        })
+        .is_err()
+    );
+    let recovered = Ledger::shared_in(root.path(), &cache, Ledger::open_validated).unwrap();
+    assert!(!cache.is_poisoned());
+    assert!(!Arc::ptr_eq(&first, &recovered));
+    let reused = Ledger::shared_in(root.path(), &cache, Ledger::open_validated).unwrap();
+    assert!(Arc::ptr_eq(&recovered, &reused));
 }
