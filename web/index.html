@@ -41014,8 +41014,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const cm = m.claude || {};
       const xm = m.codex || {};
       const gm = m.gemini || {};
-      const topColab = (data.colab && typeof data.colab === "object" && (data.colab.ok || data.colab.remaining_cu != null || data.colab.banked_cu != null))
-        ? Object.assign({ ok: true, total_cu: data.colab.total_cu != null ? data.colab.total_cu : (data.colab.banked_cu != null ? data.colab.banked_cu : data.colab.remaining_cu) }, data.colab)
+      const topColab = (data.colab && typeof data.colab === "object" && (data.colab.ok || data.colab.total_cu != null || data.colab.remaining_cu != null || data.colab.banked_cu != null))
+        ? Object.assign({ ok: true }, data.colab)
         : null;
       data.providers = Object.assign({}, existingProvs, {
         status_available: true,
@@ -41448,8 +41448,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         const clbColor = !clbOk ? "amber"
           : (clbLevel === "at_cap" ? "danger"
           : (clbLevel === "over_pace" ? "amber" : "ok"));
-        const clbTotal = clbOk
-          ? ("Total CUs: " + Math.round(Number(clb.total_cu != null ? clb.total_cu : (clb.remaining_cu || 0))).toLocaleString() + " / " + Math.round(Number(clb.banked_cu || 0)).toLocaleString())
+        const clbTotal = clb.ok && clb.coverage_complete !== false
+          ? ("Remaining CUs: " + (clb.remaining_cu ?? clb.banked_cu ?? "?") + " / Total CUs: " + (clb.total_cu ?? "?"))
           : "Total CUs: unknown";
         const clbDaily = clbOk
           ? ("~" + Math.round(Number(clb.daily_target_cu || 0)) + " CU/day · " + Math.round(Number(clb.days_remaining || 0)) + "d left")
@@ -59389,7 +59389,7 @@ function subsCardPreview(item) {
           const row = document.createElement("div");
           row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border-radius:10px;background:var(--bg-shell);border:1px solid var(--line-subtle);";
           const st = String(info.status || "unknown");
-          const effCap = Number.isFinite(savedCapCu) && savedCapCu > 0 ? savedCapCu : (info.cap_cu ?? "unknown");
+          const effCap = Number.isFinite(savedCapCu) && savedCapCu > 0 ? savedCapCu : "unknown";
           const detail = [
             info.model,
             info.gen_tok_s != null ? (info.gen_tok_s + " tok/s") : null,
@@ -59477,7 +59477,7 @@ function subsCardPreview(item) {
 
       // Show the daily cap confirmed by the daemon.
       if (pid === "colab" || pid === "colab-t4") {
-        const serverCu = window.__fwColabRuntime?.daily_cu_cap ?? togData?.provider_pacing?.colab?.daily_cu_cap;
+        const serverCu = window.__fwColabRuntime?.daily_cu_cap;
         let curCu = Number.isFinite(serverCu) ? serverCu : "";
         window.__fwRefreshColabStatus?.(true).then(status => {
           if (Number.isFinite(status?.daily_cu_cap) && cuInput.value === String(curCu))
@@ -59500,6 +59500,7 @@ function subsCardPreview(item) {
         cuInputWrap.style.cssText = "display:flex;align-items:center;gap:6px;flex:none;";
         const cuInput = document.createElement("input");
         cuInput.type = "number";
+        cuInput.placeholder = "?";
         cuInput.inputMode = "numeric";
         cuInput.autocomplete = "off";
         cuInput.min = "1";

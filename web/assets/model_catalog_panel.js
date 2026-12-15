@@ -20,8 +20,8 @@
   }
   function pacing(report) {
     if (!report || report.coverage_complete === false) return null;
-    if (!Number.isFinite(report.remaining_cu) && !Number.isFinite(report.used_cu)) return null;
-    return {...report, ok: true, total_cu: report.banked_cu ?? report.total_cu ?? null,
+    if (![report.remaining_cu, report.banked_cu, report.total_cu, report.used_cu].some(Number.isFinite)) return null;
+    return {...report, ok: true, total_cu: report.total_cu ?? null,
       daily_used_pct: report.daily_used_pct ?? null};
   }
   function summary(status, report, local) {
@@ -32,8 +32,9 @@
         " · " + (status?.model || "model unknown"),
       "Runtime endpoint · " + (status?.endpoint_url || "unknown") +
         " · " + (status?.endpoint_health || "not probed"),
-      "Planning balance · " + amount(budget?.remaining_cu) + " · today " +
+      "Planning balance · " + amount(budget?.remaining_cu ?? budget?.banked_cu) + " · today " +
         amount(status?.daily_settled_cu) + " / " + amount(status?.daily_cu_cap),
+      "Total allocation " + amount(budget?.total_cu),
       "Pacing · " + (budget?.pace_level || "unknown") + " · " +
         (report?.coverage_complete === false ? "incomplete ledger" : report?.recommended_action || ""),
       status?.last_error,
@@ -69,7 +70,8 @@
     return request("/v1/models/registry/" + modelItem(payload.provider_id, payload.model_id), "PUT", payload);
   }
   function probeModel({provider_id, model_id}) {
-    return request("/v1/models/registry/probe", "POST", {provider_id, model_id});
+    if (!model_id) return request("/v1/models/registry/probe", "POST", {provider_id});
+    return request("/v1/models/probe", "POST", {provider_id, model_id});
   }
 
   // Keep discovery availability separate from editable registry metadata.

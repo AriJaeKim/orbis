@@ -77,7 +77,7 @@ test("mounted editor creates, updates and probes a provider-scoped tagged model"
     return store.models[0];
   };
   routes["PUT /v1/models/registry/qwen4:latest?provider_id=ollama"] = routes["POST /v1/models/registry"];
-  routes["POST /v1/models/registry/probe"] = {error:{code:"model_probe_unavailable"}};
+  routes["POST /v1/models/probe"] = {error:{code:"model_probe_unavailable"}};
   const calls = server(t, routes);
   const {root, get, elements} = dom();
   const snapshots = [];
@@ -200,4 +200,18 @@ test("local runtime sends the scoped bearer only for managed actions", async () 
   await settle();
   assert.deepEqual(calls.at(-2), ["/api/local-llm/config", "PUT", "Bearer scoped"]);
   assert.deepEqual(calls.at(-1), ["/api/local-llm/status", undefined, undefined]);
+});
+
+test("Colab balances and allocations stay independent", () => {
+  assert.equal(panel.pacing({banked_cu:7, total_cu:100}).total_cu, 100);
+  assert.equal(panel.pacing({banked_cu:7}).total_cu, null);
+  assert.match(panel.summary({}, {total_cu:100}, {}).toString(), /Planning balance .*unknown/);
+  assert.match(panel.summary({}, {remaining_cu:0, banked_cu:7}, {}).toString(), /Planning balance .*0 CU/);
+});
+test("daily cap uses only confirmed Colab runtime settings", () => {
+  const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
+  assert.match(html, /const serverCu = window\.__fwColabRuntime\?\.daily_cu_cap;/);
+  assert.doesNotMatch(html, /savedCapCu : .*info\.cap_cu/);
+  assert.match(html, /cuInput\.placeholder = "\?"/);
+  assert.doesNotMatch(html, /togData\?\.provider_pacing\?\.colab\?\.daily_cu_cap/);
 });

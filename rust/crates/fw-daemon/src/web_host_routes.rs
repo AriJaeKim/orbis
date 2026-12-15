@@ -7016,7 +7016,11 @@ fn respond_api_prompt_inner<'a>(
         Ok(harness) => harness,
         Err(response) => return response,
     };
+    let custom = config.and_then(|cfg| cfg.harness_dir.as_deref())
+        .zip(raw_provider.as_deref())
+        .and_then(|(dir, id)| crate::provider_ingest::runtime::candidate(dir, id));
     let executor_opt = harness.as_ref().map(|h| h as &dyn PromptExecutor)
+        .or_else(|| custom.as_ref().map(|p| p as &dyn PromptExecutor))
         .or_else(|| config.and_then(|cfg| cfg.prompt_executor.as_deref()));
     let local_auto_fallback = executor_opt.is_some_and(PromptExecutor::supports_local_auto_fallback);
     let is_auto = matches!(raw_provider.as_deref(), None | Some("auto"));

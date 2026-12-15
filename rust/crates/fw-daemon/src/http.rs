@@ -1184,7 +1184,7 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         }
         "/v1/harnesses" | "/api/harnesses" => Some(Resource::CustomHarnesses),
         "/v1/models/registry" => Some(Resource::ModelRegistry),
-        "/v1/models/registry/probe" => Some(Resource::RegistryProbe),
+        "/v1/models/probe" | "/v1/models/registry/probe" => Some(Resource::RegistryProbe),
         p if p.starts_with("/v1/models/registry/") => Some(Resource::RegistryItem),
         CUSTOM_PROVIDERS_PATH => Some(Resource::CustomProviders),
         PROVIDER_INGEST_PATH => Some(Resource::ProviderIngest),

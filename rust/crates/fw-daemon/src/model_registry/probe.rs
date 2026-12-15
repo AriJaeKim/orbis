@@ -13,6 +13,10 @@ pub struct Budget {
 /// Implementations must enforce both limits at the transport, including prompt
 /// tokens. The registry also limits caller wait and rejects over-budget reports.
 pub trait ModelProbeRunner: Send + Sync + std::fmt::Debug {
+    /// True only for runners verifying an exact model ID without inference.
+    fn catalog_only(&self) -> bool {
+        false
+    }
     fn run(&self, provider: &str, id: &str, budget: Budget) -> Result<Observation>;
 }
 impl ModelRegistry {
@@ -47,6 +51,7 @@ impl ModelRegistry {
             Ok(m.clone())
         })?;
         let (tx, rx) = mpsc::sync_channel(1);
+        let catalog_only = runner.catalog_only();
         let name = target.model_id.clone();
         let provider = target.provider_id.clone();
         std::thread::Builder::new()
@@ -73,7 +78,9 @@ impl ModelRegistry {
         if total > MAX_PROBE_TOKENS {
             return Err(Error::Budget);
         }
-        if !obs.valid() {
+        if (catalog_only && (total != 0 || !obs.capabilities.valid()))
+            || (!catalog_only && !obs.valid())
+        {
             return Err(Error::Failed);
         }
         self.edit(|doc| {
@@ -82,7 +89,12 @@ impl ModelRegistry {
             if m.discovered_at != target.discovered_at {
                 return Err(Error::Conflict);
             }
-            m.observe(obs);
+            if catalog_only {
+                m.capabilities.fill(obs.capabilities);
+                m.probe_status = Status::Observed;
+            } else {
+                m.observe(obs);
+            }
             Ok(m.clone())
         })
     }

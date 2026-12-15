@@ -120,6 +120,7 @@ fn discovery_is_idempotent_scoped_and_conservative() {
 fn injected_probe_requires_evidence_and_refreshes_recommendations() {
     let mut s = store();
     seed_astra(&s.registry);
+    s.registry.runner = None;
     request(&s, "POST", PROBE, SELECT, 503);
     assert_eq!(s.registry.list().unwrap()[0].probe_status, Status::Pending);
     s.registry = s.registry.with_runner(Arc::new(Runner(sample())));
@@ -409,4 +410,71 @@ fn model_catalog_panel_scopes_tagged_model_edits_by_provider() {
     let other = request(&store, "GET", &format!("{ROOT}?provider_id=lab"), "", 200);
     assert_eq!(other["models"].as_array().unwrap().len(), 1);
     assert!(other["models"][0]["capabilities"]["supports_tools"].is_null());
+}
+
+#[test]
+fn production_catalog_probe_and_explicit_provider_dispatch() {
+    use crate::web_host_routes::{PromptExecutor, ResolvedPromptRequest};
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let s = store();
+    s.upsert(
+        serde_json::from_value(json!({
+            "id":"lab","display_name":"Lab","base_url":url,
+            "kind":"openai_compatible","default_model":"tiny"
+        }))
+        .unwrap(),
+        now(),
+    )
+    .unwrap();
+    s.registry
+        .ingest_discovered_models("lab", [("tiny", Capabilities::default())], now())
+        .unwrap();
+    let server = std::thread::spawn(move || {
+        for (path, body) in [
+            ("GET /v1/models ", r#"{"data":[{"id":"tiny"}]}"#),
+            (
+                "POST /v1/chat/completions ",
+                r#"{"choices":[{"message":{"content":"works"}}]}"#,
+            ),
+        ] {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut buf = [0; 4096];
+            let n = socket.read(&mut buf).unwrap();
+            assert!(buf[..n].starts_with(path.as_bytes()));
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        }
+    });
+    let model = request(
+        &s,
+        "POST",
+        "/v1/models/probe",
+        r#"{"provider_id":"lab","model_id":"tiny"}"#,
+        200,
+    );
+    assert_eq!(model["probe_status"], "observed");
+    assert_eq!(model["efficiency_profile"]["sample_count"], 0);
+    let target = crate::provider_ingest::runtime::candidate(s.state_dir(), "lab").unwrap();
+    let output = target
+        .execute(&ResolvedPromptRequest {
+            prompt: "hello".into(),
+            provider: "lab".into(),
+            model: None,
+            effort: None,
+            project: None,
+            attachments: vec![],
+            history: vec![],
+            prompt_id: None,
+            permission_mode: None,
+        })
+        .unwrap();
+    assert_eq!(output.reply, "works");
+    server.join().unwrap();
 }
