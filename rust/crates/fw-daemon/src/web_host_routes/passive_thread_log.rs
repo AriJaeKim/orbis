@@ -3,23 +3,21 @@
 //! `record_in_thread` replaces the request's provider, model and history with
 //! the stored thread's. Ordinary chat sends keep their own routing, but still
 //! need the turn saved on the server, or a failed or interrupted send leaves
-//! the thread showing no messages. This logger saves the user's prompt before
-//! the provider runs, then saves either the reply or a short failure note.
+//! the thread showing no messages. The prompt route starts this logger only
+//! after the request passed validation and owns the thread's prompt slot; it
+//! saves the user's prompt before the provider runs, then saves either the
+//! reply or a short note, before the slot is released.
 
-use super::{
-    PromptRequest, Response, ThreadStore, WebHostConfig, append_thread_prompt_message,
-    is_valid_thread_output_id,
-};
-use crate::threads::StoreError;
+use super::{Response, ThreadStore, WebHostConfig, append_thread_prompt_message};
+use crate::dynamic_rag::truncate_utf8_bytes;
+use crate::harness_api::redact_text;
+use crate::threads::{MAX_MESSAGE_CONTENT_BYTES, ThreadRecord};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::sync::Mutex;
 
-/// Thread message role used for failure notes.
-const FAILURE_ROLE: &str = "system";
-/// Error code the route returns when another prompt already owns the thread;
-/// that request never ran, so nothing more is logged for it.
-const ALREADY_RUNNING_CODE: &str = "thread_prompt_already_running";
+/// Thread message role used for failure and stop notes.
+const NOTE_ROLE: &str = "system";
 /// Error code for a prompt the user stopped.
 const INTERRUPTED_CODE: &str = "prompt_interrupted";
 
@@ -27,90 +25,86 @@ const INTERRUPTED_CODE: &str = "prompt_interrupted";
 pub(super) struct PassiveThreadLog<'a> {
     store: &'a Mutex<ThreadStore>,
     thread_id: String,
-    prompt: String,
-    user_logged: bool,
+    /// Creation stamp of the thread the prompt was saved in, so the outcome is
+    /// never written into a thread deleted and recreated under the same id.
+    created_at: String,
+}
+
+/// Text as it is stored in the thread: credentials redacted, then bounded.
+pub(crate) fn stored_text(text: &str) -> String {
+    truncate_utf8_bytes(&redact_text(text), MAX_MESSAGE_CONTENT_BYTES).to_owned()
+}
+
+/// Only ordinary chats are logged: not archived, not a role thread (Main
+/// Console, project feeds) and not the Main Console id.
+fn is_ordinary_chat(thread: &ThreadRecord) -> bool {
+    !thread.archived && thread.role.is_none() && !crate::threads::is_main_console_id(&thread.id)
 }
 
 impl<'a> PassiveThreadLog<'a> {
-    /// Starts logging when `body` opts in and names an ordinary chat thread
-    /// that no other prompt is using. Saves the user's prompt right away.
+    /// Saves the user's prompt in `thread_id` and starts logging, when the
+    /// thread is an ordinary chat. The caller has already validated the
+    /// request and holds the thread's prompt slot.
     pub(super) fn begin(
-        body: &[u8],
+        thread_id: Option<&str>,
+        prompt: &str,
         config: Option<&'a WebHostConfig>,
         now: DateTime<Utc>,
     ) -> Option<Self> {
-        let req: PromptRequest = serde_json::from_slice(body).ok()?;
-        if !req.log_in_thread
-            || req.record_in_thread
-            || req.ad_hoc == Some(true)
-            || req.save_to_backlog == Some(true)
-            || req.prompt.trim().is_empty()
-        {
-            return None;
-        }
-        let thread_id = req.thread_id.as_deref().map(str::trim).filter(|id| !id.is_empty())?;
-        if !is_valid_thread_output_id(thread_id) || crate::threads::is_main_console_id(thread_id) {
+        let thread_id = thread_id?;
+        if crate::threads::is_main_console_id(thread_id) {
             return None;
         }
         let config = config?;
-        if config.scheduled_turn || config.is_thread_prompt_active(thread_id) {
+        if config.scheduled_turn {
             return None;
         }
         let store = config.prompt_threads.as_deref()?;
-        let mut log = Self {
-            store,
-            thread_id: thread_id.to_owned(),
-            prompt: req.prompt,
-            user_logged: false,
-        };
-        match log.log_user(now) {
-            Ok(()) | Err(StoreError::NotFound(_)) => Some(log),
-            Err(_) => None,
+        let prompt = stored_text(prompt);
+        if prompt.trim().is_empty() {
+            return None;
         }
+        let threads = store.lock().ok()?;
+        let thread = threads.get_thread(thread_id).ok()?;
+        if !is_ordinary_chat(&thread) {
+            return None;
+        }
+        // The thread may already hold this prompt (saved as its first message).
+        let already_saved = thread.messages.last()
+            .is_some_and(|m| m.role == "user" && m.content.trim() == prompt.trim());
+        if !already_saved {
+            append_thread_prompt_message(&threads, thread_id, "user", &prompt, now).ok()?;
+        }
+        Some(Self { store, thread_id: thread_id.to_owned(), created_at: thread.created_at })
     }
 
-    /// Saves the outcome of the prompt.
-    pub(super) fn finish(mut self, response: &Response, now: DateTime<Utc>) {
+    /// Saves the outcome of the prompt, stamped with the completion time.
+    pub(super) fn finish(self, response: &Response) {
         let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
         let code = body["error"]["code"].as_str().unwrap_or_default();
-        if code == ALREADY_RUNNING_CODE {
-            return;
-        }
-        // A thread created just before the prompt may only now be visible.
-        if !self.user_logged && self.log_user(now).is_err() {
-            return;
-        }
         let (role, content) = if (200..300).contains(&response.status) {
             match body["reply"].as_str().filter(|r| !r.trim().is_empty()) {
                 Some(reply) => ("assistant", reply.to_owned()),
                 None => return,
             }
         } else if code == INTERRUPTED_CODE {
-            (FAILURE_ROLE, "Prompt stopped.".to_owned())
+            (NOTE_ROLE, "Prompt stopped.".to_owned())
         } else {
-            (FAILURE_ROLE, failure_note(&body, code, response.status))
+            (NOTE_ROLE, failure_note(&body, code, response.status))
         };
-        self.append(role, &content, now);
-    }
-
-    fn log_user(&mut self, now: DateTime<Utc>) -> Result<(), StoreError> {
-        let threads = self.store.lock().map_err(|_| StoreError::Io(std::io::Error::other("thread store lock poisoned")))?;
-        let thread = threads.get_thread(&self.thread_id)?;
-        if thread.archived || thread.role.is_some() {
-            return Err(StoreError::InvalidInput("thread is not an ordinary chat".into()));
-        }
-        // The thread may already hold this prompt (sent as its first message).
-        let already_saved = thread.messages.last()
-            .is_some_and(|m| m.role == "user" && m.content.trim() == self.prompt.trim());
-        if !already_saved {
-            append_thread_prompt_message(&threads, &self.thread_id, "user", &self.prompt, now)?;
-        }
-        self.user_logged = true;
-        Ok(())
+        self.append(role, &stored_text(&content), Utc::now());
     }
 
     fn append(&self, role: &str, content: &str, now: DateTime<Utc>) {
+        if content.trim().is_empty() {
+            return;
+        }
         let Ok(threads) = self.store.lock() else { return };
+        // The thread may have been archived, deleted or replaced while the provider ran.
+        match threads.get_thread(&self.thread_id) {
+            Ok(thread) if thread.created_at == self.created_at && is_ordinary_chat(&thread) => {}
+            _ => return,
+        }
         if let Err(error) = append_thread_prompt_message(&threads, &self.thread_id, role, content, now) {
             eprintln!("warning: failed to save prompt outcome in thread: {error}");
         }
@@ -130,21 +124,38 @@ fn failure_note(body: &Value, code: &str, status: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        PromptError, PromptExecutionOutput, PromptExecutor, ResolvedPromptRequest, Snapshot,
-        respond_api_prompt_with_all_stores,
+        PROMPT_INTERRUPT, PROMPT_INTERRUPTED, PromptError, PromptExecutionOutput, PromptExecutor,
+        ResolvedPromptRequest, Snapshot, respond_api_prompt_with_all_stores,
     };
     use super::*;
-    use crate::threads::{NewThread, ThreadRecord};
+    use crate::threads::{NewThread, ThreadPatch};
     use serde_json::json;
     use std::sync::Arc;
+    use std::sync::atomic::Ordering;
 
-    struct Reply(Result<&'static str, fn() -> PromptError>);
+    const SECRET: &str = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+
+    enum Reply {
+        Ok(&'static str),
+        Fail(fn() -> PromptError),
+        /// The user stops the prompt while the provider is running.
+        Stopped,
+    }
 
     impl PromptExecutor for Reply {
         fn execute(&self, request: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
-            let reply = self.0.map_err(|make| make())?;
+            let reply = match self {
+                Self::Ok(reply) => reply.to_string(),
+                Self::Fail(make) => return Err(make()),
+                Self::Stopped => {
+                    PROMPT_INTERRUPT.with_borrow(|signal| {
+                        signal.as_ref().unwrap().store(PROMPT_INTERRUPTED, Ordering::Release);
+                    });
+                    "late reply".to_owned()
+                }
+            };
             Ok(PromptExecutionOutput {
-                reply: reply.to_owned(),
+                reply,
                 provider: request.provider.clone(),
                 model: request.model.clone().unwrap_or_default(),
                 latency_ms: Some(1),
@@ -172,12 +183,19 @@ mod tests {
         (store, config)
     }
 
-    fn send(config: &WebHostConfig, body: Value) -> Response {
+    fn send_raw(config: &WebHostConfig, body: &[u8]) -> Response {
         let status = json!({});
         let providers = json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}});
         let snap = Snapshot { status: &status, providers: &providers };
-        let body = serde_json::to_vec(&body).unwrap();
-        respond_api_prompt_with_all_stores(None, &body, &snap, Some(config), None, None, None, None, now())
+        respond_api_prompt_with_all_stores(None, body, &snap, Some(config), None, None, None, None, now())
+    }
+
+    fn send(config: &WebHostConfig, body: Value) -> Response {
+        send_raw(config, &serde_json::to_vec(&body).unwrap())
+    }
+
+    fn logged(prompt: &str) -> Value {
+        json!({"prompt":prompt,"thread_id":"thr_chat","log_in_thread":true,"provider":"claude"})
     }
 
     fn thread(store: &Mutex<ThreadStore>) -> ThreadRecord {
@@ -194,16 +212,16 @@ mod tests {
 
     #[test]
     fn successful_prompt_saves_user_and_reply() {
-        let (store, config) = setup("ok", Reply(Ok("hi there")));
-        let response = send(&config, json!({"prompt":"hello","thread_id":"thr_chat","log_in_thread":true,"provider":"claude"}));
+        let (store, config) = setup("ok", Reply::Ok("hi there"));
+        let response = send(&config, logged("hello"));
         assert_eq!(response.status, 200);
         assert_eq!(turns(&thread(&store)), vec![pair("user", "hello"), pair("assistant", "hi there")]);
     }
 
     #[test]
     fn failed_prompt_keeps_user_prompt_and_saves_failure() {
-        let (store, config) = setup("fail", Reply(Err(|| PromptError::Unavailable("provider offline".into()))));
-        let response = send(&config, json!({"prompt":"hello","thread_id":"thr_chat","log_in_thread":true,"provider":"claude"}));
+        let (store, config) = setup("fail", Reply::Fail(|| PromptError::Unavailable("provider offline".into())));
+        let response = send(&config, logged("hello"));
         assert!(response.status >= 400);
         let saved = turns(&thread(&store));
         assert_eq!(saved.len(), 2);
@@ -214,16 +232,64 @@ mod tests {
     }
 
     #[test]
+    fn stopped_prompt_saves_a_stop_note() {
+        let (store, config) = setup("stopped", Reply::Stopped);
+        let response = send(&config, logged("hello"));
+        assert_eq!(response.status, 409);
+        assert_eq!(turns(&thread(&store)), vec![pair("user", "hello"), pair("system", "Prompt stopped.")]);
+        assert!(!config.is_thread_prompt_active("thr_chat"), "the prompt slot is released afterwards");
+    }
+
+    #[test]
+    fn rejected_requests_leave_the_thread_untouched() {
+        let (store, config) = setup("rejected", Reply::Ok("hi there"));
+        // Malformed JSON, an unknown field and a bad permission mode are all 400s.
+        let bad_json = br#"{"prompt":"hello","thread_id":"thr_chat","log_in_thread":true"#;
+        assert_eq!(send_raw(&config, bad_json).status, 400);
+        let mut unknown = logged("hello");
+        unknown["not_a_field"] = json!(1);
+        assert_eq!(send(&config, unknown).status, 400);
+        let mut bad_mode = logged("hello");
+        bad_mode["permission_mode"] = json!("nope");
+        assert_eq!(send(&config, bad_mode).status, 400);
+        // A body over the size limit is a 413.
+        let huge = logged(&"x".repeat(super::super::MAX_PROMPT_BODY_BYTES + 1));
+        assert_eq!(send(&config, huge).status, 413);
+        assert!(thread(&store).messages.is_empty());
+    }
+
+    #[test]
+    fn secrets_are_redacted_before_they_are_saved() {
+        let (store, config) = setup("redact", Reply::Fail(|| PromptError::Backend(format!("token {SECRET} rejected"))));
+        send(&config, logged(&format!("use {SECRET} please")));
+        let saved = thread(&store);
+        assert_eq!(saved.messages.len(), 2);
+        for message in &saved.messages {
+            assert!(!message.content.contains(SECRET), "{}", message.content);
+        }
+        assert!(saved.messages[0].content.starts_with("use "), "{}", saved.messages[0].content);
+    }
+
+    #[test]
     fn prompt_already_saved_as_first_message_is_not_duplicated() {
-        let (store, config) = setup("dedupe", Reply(Ok("hi there")));
+        let (store, config) = setup("dedupe", Reply::Ok("hi there"));
         append_thread_prompt_message(&store.lock().unwrap(), "thr_chat", "user", "hello", now()).unwrap();
-        send(&config, json!({"prompt":"hello","thread_id":"thr_chat","log_in_thread":true,"provider":"claude"}));
+        send(&config, logged("hello"));
         assert_eq!(turns(&thread(&store)), vec![pair("user", "hello"), pair("assistant", "hi there")]);
     }
 
     #[test]
+    fn redacted_first_message_is_not_duplicated() {
+        let (store, config) = setup("dedupe-redacted", Reply::Ok("hi there"));
+        let prompt = format!("use {SECRET} please");
+        append_thread_prompt_message(&store.lock().unwrap(), "thr_chat", "user", &stored_text(&prompt), now()).unwrap();
+        send(&config, logged(&prompt));
+        assert_eq!(thread(&store).messages.len(), 2);
+    }
+
+    #[test]
     fn prompt_without_opt_in_is_not_logged() {
-        let (store, config) = setup("optout", Reply(Ok("hi there")));
+        let (store, config) = setup("optout", Reply::Ok("hi there"));
         let response = send(&config, json!({"prompt":"hello","thread_id":"thr_chat","provider":"claude"}));
         assert_eq!(response.status, 200);
         assert!(thread(&store).messages.is_empty());
@@ -231,11 +297,44 @@ mod tests {
 
     #[test]
     fn busy_thread_is_not_logged_twice() {
-        let (store, config) = setup("busy", Reply(Ok("hi there")));
+        let (store, config) = setup("busy", Reply::Ok("hi there"));
         let _active = config.begin_thread_prompt("thr_chat").unwrap();
-        let response = send(&config, json!({"prompt":"hello","thread_id":"thr_chat","log_in_thread":true,"provider":"claude"}));
+        let response = send(&config, logged("hello"));
         assert_eq!(response.status, 409);
         assert!(thread(&store).messages.is_empty());
+    }
+
+    #[test]
+    fn archived_thread_is_not_logged() {
+        let (store, config) = setup("archived", Reply::Ok("hi there"));
+        store.lock().unwrap().patch_thread("thr_chat", ThreadPatch {
+            title: None, pinned: None, starred: None, archived: Some(true),
+        }).unwrap();
+        send(&config, logged("hello"));
+        assert!(thread(&store).messages.is_empty());
+    }
+
+    #[test]
+    fn role_threads_and_main_console_are_not_logged() {
+        let (store, config) = setup("roles", Reply::Ok("hi there"));
+        let feed = store.lock().unwrap().ensure_project_thread("proj-a", None).unwrap();
+        assert!(feed.role.is_some());
+        send(&config, json!({"prompt":"hello","thread_id":feed.id,"log_in_thread":true,"provider":"claude"}));
+        assert!(store.lock().unwrap().get_thread(&feed.id).unwrap().messages.is_empty());
+
+        let main = crate::threads::MAIN_CONSOLE_THREAD_ID;
+        assert!(PassiveThreadLog::begin(Some(main), "hello", Some(&config), now()).is_none());
+    }
+
+    #[test]
+    fn outcome_is_dropped_when_the_thread_was_archived_meanwhile() {
+        let (store, config) = setup("archived-later", Reply::Ok("hi there"));
+        let log = PassiveThreadLog::begin(Some("thr_chat"), "hello", Some(&config), now()).unwrap();
+        store.lock().unwrap().patch_thread("thr_chat", ThreadPatch {
+            title: None, pinned: None, starred: None, archived: Some(true),
+        }).unwrap();
+        log.finish(&Response { status: 200, headers: Vec::new(), body: br#"{"reply":"hi there"}"#.to_vec() });
+        assert_eq!(turns(&thread(&store)), vec![pair("user", "hello")]);
     }
 
     #[test]

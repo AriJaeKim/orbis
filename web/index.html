@@ -37257,6 +37257,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           const turns = [];
           for (const el of rows) {
             if (el.querySelector(".orch-send-state button")) continue;
+            // Only real turns go back to the model: system rows (failure/stop notes) never do.
             const k = el.dataset && el.dataset.kind;
             if (k !== "user" && k !== "assistant") continue;
             const raw = (el.dataset && el.dataset.rawMessage) || el.querySelector(".fw-md")?.textContent || "";
@@ -69907,6 +69908,25 @@ function fwRecentWork(host, work) {
     };
 
   const localThreadsCache = new Map();
+  // Daemon notes (role "system", e.g. "Prompt failed: …" or "Prompt stopped.") render as
+  // system rows, so they are never mistaken for replies or sent back to the model as history.
+  function fwThreadMessageKind(role) {
+    const r = String(role || "assistant").toLowerCase();
+    return r === "user" ? "user" : r === "system" ? "system" : "assistant";
+  }
+  // Server state wins. The browser copy is used only when the server holds no turns and the
+  // thread was never cleared, or when it extends the server's turns exactly (a reply the daemon
+  // is still saving). It never brings back turns the server no longer holds.
+  function fwPickThreadMessages(serverMsgs, cachedMsgs, thread) {
+    const server = Array.isArray(serverMsgs) ? serverMsgs : [];
+    const cached = Array.isArray(cachedMsgs) ? cachedMsgs : [];
+    const cleared = Array.isArray(thread?.clear_events) && thread.clear_events.length > 0;
+    if (cleared || cached.length <= server.length) return server;
+    if (!server.length) return cached;
+    const same = (a, b) => String(a?.role || "") === String(b?.role || "")
+      && String(a?.content ?? "").trim() === String(b?.content ?? "").trim();
+    return server.every((m, i) => same(m, cached[i])) ? cached : server;
+  }
   window.__fwRecordLocalThreadMessage = function recordLocalThreadMessage(tid, role, content, label, ragTrace) {
     if (!tid || tid === MAIN_CONSOLE_ID || tid === "subs-console") return;
     const key = String(tid);
@@ -70877,8 +70897,7 @@ function fwRecentWork(host, work) {
       const serverMsgs = Array.isArray(data.messages) ? data.messages : (Array.isArray(thread.messages) ? thread.messages : []);
       window.chatContext?.refresh(thread);
       const cachedMsgs = localThreadsCache.get(String(tid)) || [];
-      // The local copy can be ahead while the daemon is still saving a turn.
-      const msgs = serverMsgs.length >= cachedMsgs.length ? serverMsgs : cachedMsgs;
+      const msgs = fwPickThreadMessages(serverMsgs, cachedMsgs, thread);
       const delegates = Array.isArray(data.delegates) ? data.delegates : [];
       work = { ...(thread.status || thread.state ? thread : work), messages: msgs };
       last = msgs.at(-1);
@@ -70896,12 +70915,12 @@ function fwRecentWork(host, work) {
         if (ts) {
           ts.innerHTML = "";
           localMsgs.forEach((m) => {
-            const kind = m.role === "user" ? "user" : "assistant";
+            const kind = fwThreadMessageKind(m.role);
             const row = document.createElement("article");
             row.className = "orch-entry";
             row.dataset.kind = kind;
             const heading = document.createElement("strong");
-            heading.textContent = kind === "user" ? "You" : (m.model || "Fleet Watch");
+            heading.textContent = kind === "user" ? "You" : kind === "system" ? "Fleet Watch" : (m.model || "Fleet Watch");
             const body = document.createElement("div");
             body.className = "fw-md";
             if (typeof window.fwRenderRichText === "function") window.fwRenderRichText(body, m.content);
@@ -71013,13 +71032,13 @@ function fwRecentWork(host, work) {
         orchStream.innerHTML = "";
         msgs.forEach((m) => {
           const role = String(m.role || "assistant").toLowerCase();
-          const kind = role === "user" ? "user" : "assistant";
+          const kind = fwThreadMessageKind(role);
           const content = String(m.content || m.text || "");
           const row = document.createElement("article");
           row.className = "orch-entry";
           row.dataset.kind = kind;
           const heading = document.createElement("strong");
-          heading.textContent = kind === "user" ? "You" : (m.model || m.provider || "Fleet Watch");
+          heading.textContent = kind === "user" ? "You" : kind === "system" ? "Fleet Watch" : (m.model || m.provider || "Fleet Watch");
           const body = document.createElement("div");
           body.className = "fw-md";
           const wake = isT3 && t3WakeMarkup(content);

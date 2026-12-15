@@ -24,6 +24,11 @@ test("mobile floating pill row reserves the Orbit bubble's footprint", () => {
   assert.match(rule, /justify-content:\s*safe center\s*!important/);
 });
 
+test("mobile pills keep their size so the row scrolls instead of squeezing them", () => {
+  const rule = mobileBlockContaining("html body #orchPage .orch-compose .orch-floating-bar > *");
+  assert.match(rule, /flex-shrink:\s*0\s*!important/);
+});
+
 test("clearance is derived from the bubble's size, edge inset and gap, scaled with the menu", () => {
   assert.match(css, /--fw-nav-orb-clearance:\s*calc\(\s*\(var\(--fw-nav-orb-size\) \+ var\(--fw-nav-orb-inset\) \+ var\(--fw-nav-orb-gap\)\) \* var\(--fw-menu-scale, 1\)\s*\)/);
 });

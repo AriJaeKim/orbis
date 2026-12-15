@@ -284,4 +284,8 @@ html body #fwChatsBackdrop.is-closing:not(.is-dragging) {
     padding-inline-end: var(--fw-nav-orb-clearance) !important;
     scroll-padding-inline-end: var(--fw-nav-orb-clearance);
   }
+  /* Pills keep their size and the row scrolls, instead of squeezing the Pipeline pill. */
+  html body #orchPage .orch-compose .orch-floating-bar > * {
+    flex-shrink: 0 !important;
+  }
 }
