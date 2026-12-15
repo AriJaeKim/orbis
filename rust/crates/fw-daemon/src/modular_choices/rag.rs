@@ -23,6 +23,12 @@ pub enum RagEngineType {
     /// Custom HTTP RAG endpoint with validated `http`/`https` URL.
     #[serde(rename = "external_http")]
     ExternalHttp,
+    /// Markdown outline retrieval from indexed documents.
+    #[serde(rename = "tree_index")]
+    TreeIndex,
+    /// Local outline plus keyword retrieval.
+    #[serde(rename = "hybrid")]
+    Hybrid,
     /// Disabled.
     #[serde(rename = "off")]
     Off,
@@ -30,11 +36,13 @@ pub enum RagEngineType {
 
 impl RagEngineType {
     /// All supported RAG engine variants in presentation order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::HybridBgeSmall,
         Self::BinaryCompact1Bit,
         Self::Fts5KeywordOnly,
         Self::ExternalHttp,
+        Self::TreeIndex,
+        Self::Hybrid,
         Self::Off,
     ];
 
@@ -46,6 +54,8 @@ impl RagEngineType {
             Self::BinaryCompact1Bit => "binary_compact_1bit",
             Self::Fts5KeywordOnly => "fts5_keyword_only",
             Self::ExternalHttp => "external_http",
+            Self::TreeIndex => "tree_index",
+            Self::Hybrid => "hybrid",
             Self::Off => "off",
         }
     }
@@ -58,6 +68,8 @@ impl RagEngineType {
             "binary_compact_1bit" => Some(Self::BinaryCompact1Bit),
             "fts5_keyword_only" => Some(Self::Fts5KeywordOnly),
             "external_http" => Some(Self::ExternalHttp),
+            "tree_index" => Some(Self::TreeIndex),
+            "hybrid" => Some(Self::Hybrid),
             "off" => Some(Self::Off),
             _ => None,
         }
@@ -93,6 +105,20 @@ impl RagEngineType {
                 label: "External HTTP RAG",
                 description: "Custom HTTP RAG endpoint with validated http/https URL",
                 requires_url: true,
+                is_default: false,
+            },
+            Self::TreeIndex => RagEngineOption {
+                id: self,
+                label: "Markdown Tree Index",
+                description: "Retrieve indexed Markdown sections by heading",
+                requires_url: false,
+                is_default: false,
+            },
+            Self::Hybrid => RagEngineOption {
+                id: self,
+                label: "Hybrid Tree + Keyword",
+                description: "Combine Markdown sections and local search",
+                requires_url: false,
                 is_default: false,
             },
             Self::Off => RagEngineOption {

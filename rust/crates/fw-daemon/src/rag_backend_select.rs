@@ -10,6 +10,8 @@ use serde::Serialize;
 #[serde(rename_all = "snake_case")]
 pub enum RagQueryBackend {
     Sqlite,
+    TreeIndex,
+    Hybrid,
 }
 
 /// Only a selected backend may run a query. Never expose the configured URL.
@@ -36,6 +38,14 @@ pub const fn select_rag_backend(requested_engine: RagEngineType) -> RagBackendSe
         RagEngineType::Fts5KeywordOnly => RagBackendSelection::Selected {
             requested_engine,
             backend: RagQueryBackend::Sqlite,
+        },
+        RagEngineType::TreeIndex => RagBackendSelection::Selected {
+            requested_engine,
+            backend: RagQueryBackend::TreeIndex,
+        },
+        RagEngineType::Hybrid => RagBackendSelection::Selected {
+            requested_engine,
+            backend: RagQueryBackend::Hybrid,
         },
         RagEngineType::Off => RagBackendSelection::Disabled { requested_engine },
         RagEngineType::HybridBgeSmall

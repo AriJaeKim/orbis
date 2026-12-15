@@ -23,6 +23,14 @@ const SEP: &str = "<<SEP>>";
 /// name a trusted absolute ORT 1.24+ library. Failure leaves an abstaining backend.
 pub struct OnnxGliClassClassifier(Option<Model>);
 
+impl std::fmt::Debug for OnnxGliClassClassifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OnnxGliClassClassifier")
+            .field("loaded", &self.0.is_some())
+            .finish()
+    }
+}
+
 struct Model {
     tokenizer: Tokenizer,
     session: Mutex<Session>,
@@ -110,6 +118,14 @@ fn artifact(path: &Path, limit: usize, pin: Option<[u8; 32]>) -> Option<Vec<u8>>
 }
 
 impl OnnxGliClassClassifier {
+    /// Opt in with FW_DECISION_MODEL_DIR and ORT_DYLIB_PATH at daemon startup.
+    pub(crate) fn configured() -> Self {
+        match std::env::var_os("FW_DECISION_MODEL_DIR") {
+            Some(dir) => Self::load(Path::new(&dir), None, None),
+            None => Self(None),
+        }
+    }
+
     pub fn load(
         root: &Path,
         model_sha256: Option<[u8; 32]>,

@@ -180,12 +180,13 @@ impl LocalColabController {
         self
     }
 
-    /// Construct a controller using `<fw_dir>/personal-live/toggles.json` and the default
+    /// Construct a controller using `<fw_dir>/daemon/toggles.json` and the default
     /// [`StdColabProcessRunner`].
     #[must_use]
     pub fn with_fw_dir(fw_dir: impl Into<PathBuf>) -> Self {
         let fw_dir = fw_dir.into();
-        let toggles_path = fw_dir.join("personal-live").join("toggles.json");
+        let toggles_path =
+            ToggleStore::new(fw_dir.join(fw_core::skill_dir::DAEMON_STATE_SUBDIR)).path();
         Self::new(fw_dir, toggles_path, Arc::new(StdColabProcessRunner))
     }
 
@@ -195,7 +196,11 @@ impl LocalColabController {
     pub fn from_home() -> Option<Self> {
         let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
             .or_else(|| std::env::var_os("HOME"))?;
-        Some(Self::with_fw_dir(PathBuf::from(home).join(".fleet-watch")))
+        Some(Self::new(
+            PathBuf::from(home).join(".fleet-watch"),
+            ToggleStore::new(fw_core::skill_dir::default_daemon_state_dir()?).path(),
+            Arc::new(StdColabProcessRunner),
+        ))
     }
 
     /// Override the allowlisted Python executable name or path passed to [`ColabProcessRunner`].
@@ -213,6 +218,20 @@ impl LocalColabController {
     #[must_use]
     pub fn toggles_path(&self) -> &Path {
         &self.toggles_path
+    }
+
+    fn toggle_store(&self) -> Result<ToggleStore, ColabError> {
+        let invalid = || ColabError::Unavailable("invalid toggles path".into());
+        let dir = self
+            .toggles_path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .ok_or_else(invalid)?;
+        let store = ToggleStore::new(dir);
+        if store.path() != self.toggles_path {
+            return Err(invalid());
+        }
+        Ok(store)
     }
 
     fn build_command_spec(
@@ -531,60 +550,17 @@ impl ColabController for LocalColabController {
             .lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let parent = self
-            .toggles_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .ok_or_else(|| ColabError::Unavailable("invalid toggles path".into()))?;
-        verify_dir_no_reparse(parent)
-            .map_err(|_| ColabError::Unavailable("toggles directory redirected".into()))?;
-
-        let mut root = match read_strict_json_object(&self.toggles_path) {
-            Ok(Some((obj, _))) => obj,
-            Ok(None) => Map::new(),
-            Err(_) => {
-                return Err(ColabError::Unavailable(
-                    "toggles.json corrupt or redirected".into(),
-                ));
-            }
+        let pacing = ProviderPacingPatch {
+            always_active: req.always_active,
+            daily_cu_cap: req.daily_cu_cap.map(Some),
+            ..Default::default()
         };
-
-        let mut pacing = match root.remove("provider_pacing") {
-            None | Some(Value::Null) => Map::new(),
-            Some(Value::Object(map)) => map,
-            Some(_) => {
-                return Err(ColabError::Unavailable(
-                    "corrupt provider_pacing in toggles.json".into(),
-                ));
-            }
+        let patch = TogglePatch {
+            provider_pacing: Some([("colab".into(), Some(pacing))].into()),
+            ..Default::default()
         };
-
-        let mut colab = match pacing.remove("colab") {
-            None | Some(Value::Null) => Map::new(),
-            Some(Value::Object(map)) => map,
-            Some(_) => {
-                return Err(ColabError::Unavailable(
-                    "corrupt provider_pacing.colab in toggles.json".into(),
-                ));
-            }
-        };
-
-        if let Some(always_active) = req.always_active {
-            colab.insert("always_active".to_owned(), Value::Bool(always_active));
-        }
-        if let Some(daily_cu_cap) = req.daily_cu_cap {
-            colab.insert("daily_cu_cap".to_owned(), json!(daily_cu_cap));
-        }
-
-        pacing.insert("colab".to_owned(), Value::Object(colab));
-        root.insert("provider_pacing".to_owned(), Value::Object(pacing));
-
-        ensure_dir_no_reparse(parent)
-            .map_err(|_| ColabError::Unavailable("failed to prepare toggles directory".into()))?;
-        let mut encoded = serde_json::to_vec_pretty(&Value::Object(root))
-            .map_err(|e| ColabError::Internal(e.to_string()))?;
-        encoded.push(b'\n');
-        atomic(&self.toggles_path, &encoded, None)
+        self.toggle_store()?
+            .apply_patch(&patch, chrono::Utc::now().timestamp_millis())
             .map_err(|_| ColabError::Unavailable("failed to persist toggles.json".into()))?;
         drop(_guard);
 

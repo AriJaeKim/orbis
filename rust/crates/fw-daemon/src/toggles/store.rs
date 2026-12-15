@@ -34,6 +34,16 @@ pub struct ToggleStore {
 // Atomic replacement already gives readers a complete old or new snapshot.
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
+// Legacy provider fields are a projection only. In particular, an old
+// providers.colab.always_active value cannot turn keep-warm back on.
+fn project_colab(state: &mut ToggleState) {
+    if let Some(legacy) = state.providers.get_mut("colab") {
+        let pacing = state.provider_pacing.get("colab");
+        legacy.always_active = pacing.is_some_and(|p| p.always_active);
+        legacy.daily_cu_cap = pacing.and_then(|p| p.daily_cu_cap);
+    }
+}
+
 impl ToggleStore {
     /// Construct a store rooted at `state_dir`.
     #[must_use]
@@ -70,6 +80,24 @@ impl ToggleStore {
             ..Limits::default()
         };
         let value = parse_strict(&bytes, limits).map_err(|_| ToggleError::StoreUnavailable)?;
+        // Older Colab-only writes contained just the pacing map and optional
+        // layout. Accept only that shape, never a partial versioned store.
+        let value = if value
+            .get("provider_pacing")
+            .and_then(|p| p.get("colab"))
+            .is_some()
+            && value.as_object().is_some_and(|obj| {
+                obj.keys()
+                    .all(|k| matches!(k.as_str(), "provider_pacing" | "grid_layout"))
+            }) {
+            let mut full = serde_json::to_value(ToggleState::default())
+                .map_err(|_| ToggleError::StoreUnavailable)?;
+            full["provider_pacing"] = value["provider_pacing"].clone();
+            full["grid_layout"] = value["grid_layout"].clone();
+            full
+        } else {
+            value
+        };
         let has_fleet_sharing = value.get("fleet_sharing").is_some();
         let mut state: ToggleState =
             serde_json::from_value(value).map_err(|_| ToggleError::StoreUnavailable)?;
@@ -79,6 +107,7 @@ impl ToggleStore {
         state
             .validate()
             .map_err(|_| ToggleError::StoreUnavailable)?;
+        project_colab(&mut state);
         Ok(state)
     }
 
@@ -195,6 +224,19 @@ impl ToggleStore {
                         }
                     }
                 }
+            }
+        }
+        // Route legacy updates through the same pacing entry. An explicit
+        // provider_pacing patch below takes priority, including a reset.
+        if let Some(Some(legacy)) = patch.providers.as_ref().and_then(|p| p.get("colab"))
+            && (legacy.always_active.is_some() || legacy.daily_cu_cap.is_some())
+        {
+            let pacing = next.provider_pacing.entry("colab".into()).or_default();
+            if let Some(active) = legacy.always_active {
+                pacing.always_active = active;
+            }
+            if let Some(cap) = legacy.daily_cu_cap {
+                pacing.daily_cu_cap = cap;
             }
         }
         if let Some(settings) = &patch.engine_settings {
@@ -338,6 +380,7 @@ impl ToggleStore {
             .checked_add(1)
             .ok_or(ToggleError::StoreUnavailable)?;
         next.updated_at_ms = now_ms;
+        project_colab(&mut next);
         next.validate()?;
 
         ensure_dir_no_reparse(&self.state_dir).map_err(|_| ToggleError::StoreUnavailable)?;

@@ -48,21 +48,18 @@ pub struct BacklogReport {
     pub queue_items: Vec<BacklogTodoItem>,
 }
 
-pub(super) fn live_backlog(daemon: Option<&Path>, skill: Option<&Path>) -> Value {
-    match daemon.map(sqlite_backlog).transpose() {
-        Ok(Some(Some(report))) => report,
-        Ok(_) => json!(markdown_backlog(skill)),
-        Err(_) => Value::Null,
-    }
+// Markdown is an independent, read-only export. It cannot establish queue state.
+pub(super) fn live_backlog(daemon: Option<&Path>) -> Value {
+    daemon
+        .and_then(|dir| sqlite_backlog(dir).ok())
+        .unwrap_or(Value::Null)
 }
 
-// Only absence or a genuinely empty ledger permits legacy fallback. Terminal
-// history is authoritative even when there are no active rows left.
-fn sqlite_backlog(dir: &Path) -> Result<Option<Value>, Box<dyn std::error::Error>> {
+fn sqlite_backlog(dir: &Path) -> Result<Value, Box<dyn std::error::Error>> {
     use rusqlite::{Connection, OpenFlags};
     let path = dir.join("backlog.sqlite3");
     if !regular_exists_no_follow(&path)? {
-        return Ok(None);
+        return Ok(Value::Null);
     }
     verify_dir_no_reparse(dir)?;
     for suffix in ["-wal", "-shm", "-journal"] {
@@ -74,11 +71,6 @@ fn sqlite_backlog(dir: &Path) -> Result<Option<Value>, Box<dyn std::error::Error
     )?;
     db.busy_timeout(std::time::Duration::ZERO)?;
     let tx = db.transaction()?;
-    if !tx.query_row("SELECT EXISTS(SELECT 1 FROM backlog_items)", [], |r| {
-        r.get::<_, bool>(0)
-    })? {
-        return Ok(None);
-    }
     let count: i64 = tx.query_row(
         "SELECT count(*) FROM backlog_items WHERE terminal_receipt_json IS NULL",
         [],
@@ -98,10 +90,10 @@ fn sqlite_backlog(dir: &Path) -> Result<Option<Value>, Box<dyn std::error::Error
             "repo":repo, "tag":repo, "source":source
         }))
     })?.collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(Some(
+    Ok(
         json!({"count":count,"queue_count":count,"staged_count":null,
         "staged_branches":[],"todo_items":items,"queue_items":items}),
-    ))
+    )
 }
 
 fn extract_backlog_status(line: &str) -> String {

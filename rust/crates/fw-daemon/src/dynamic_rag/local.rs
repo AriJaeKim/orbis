@@ -150,6 +150,38 @@ impl CompositeLocalRagRetriever {
         Some(hits)
     }
 
+    fn query_tree(
+        &self,
+        query: &str,
+        project: Option<&str>,
+        max_hits: usize,
+        metadata_only: bool,
+    ) -> Option<Vec<RagHitItem>> {
+        let db = self.rag_backend.as_deref()?.symbol_rebuild_path()?;
+        let hits = crate::rag_sqlite::documents::tree_search(
+            db,
+            query,
+            &extract_query_terms(query),
+            project,
+            max_hits,
+        )?;
+        Some(
+            hits.into_iter()
+                .map(|hit| RagHitItem {
+                    source: hit.source,
+                    path_or_id: hit.path,
+                    kind: hit.kind,
+                    score: hit.score.unwrap_or(SCORE_FALLBACK_PROBE),
+                    snippet: if metadata_only {
+                        String::new()
+                    } else {
+                        hit.snippet
+                    },
+                })
+                .collect(),
+        )
+    }
+
     fn query_index_probe(
         &self,
         query: &str,
@@ -229,8 +261,12 @@ impl RagRetriever for CompositeLocalRagRetriever {
         let mut times = RagStageTimings::default();
         let started = Instant::now();
         let outcome = match engine {
-            // No collection file is bound to this generic retriever. Never fall back to vectors.
-            RagEngineKind::TreeIndex => RagRetrievalOutcome::Unavailable,
+            RagEngineKind::TreeIndex => {
+                let hits = self.query_tree(query, project, max_hits, metadata_only);
+                times.lexical_ms = Some(elapsed_ms(started));
+                times.retrieval.indexed_present = hits.as_ref().is_some_and(|h| !h.is_empty());
+                hits.map_or(RagRetrievalOutcome::Unavailable, RagRetrievalOutcome::Hits)
+            }
             RagEngineKind::None => RagRetrievalOutcome::Hits(Vec::new()),
             RagEngineKind::SymbolAst => {
                 match self.query_index_probe(query, max_hits, true, project) {
@@ -247,8 +283,18 @@ impl RagRetriever for CompositeLocalRagRetriever {
             RagEngineKind::Hybrid => {
                 let probe = self.query_index_probe(query, max_hits, false, project);
                 let threads = self.query_threads(query, project, max_hits, metadata_only);
-                let available = probe.is_some() || threads.is_some();
-                let mut hits = probe.unwrap_or_default();
+                let tree = self.query_tree(query, project, max_hits, metadata_only);
+                let available = probe.is_some() || threads.is_some() || tree.is_some();
+                let mut hits = tree.unwrap_or_default();
+                for hit in probe.unwrap_or_default() {
+                    if !hits.iter().any(|h| {
+                        h.kind == "tree_index"
+                            && h.source == hit.source
+                            && h.path_or_id == hit.path_or_id
+                    }) {
+                        hits.push(hit);
+                    }
+                }
                 times.retrieval.indexed_present = !hits.is_empty();
                 hits.extend(threads.unwrap_or_default());
                 rank_hits(&mut hits);

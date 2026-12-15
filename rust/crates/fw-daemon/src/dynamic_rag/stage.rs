@@ -186,7 +186,20 @@ impl DynamicRagStage {
         };
 
         let router = DynamicRagRouter::new(config);
-        let decision = router.route(input);
+        let selection = match &self.policy {
+            PolicySource::Static(_) => None,
+            PolicySource::Store(store) => {
+                use crate::modular_choices::{ModularChoicesStore, RagEngineType};
+                let choices = ModularChoicesStore::new(store.state_dir());
+                match choices.load_rag_engine().map(|cfg| cfg.engine) {
+                    Ok(RagEngineType::Off) | Err(_) => Some(RagEngineKind::None),
+                    Ok(RagEngineType::TreeIndex) => Some(RagEngineKind::TreeIndex),
+                    Ok(RagEngineType::Hybrid) => Some(RagEngineKind::Hybrid),
+                    _ => None,
+                }
+            }
+        };
+        let decision = router.route_with_selection(input, selection);
 
         if !decision.engine.is_active() {
             let status = if decision.reason == "rag_auto_inject_disabled" {

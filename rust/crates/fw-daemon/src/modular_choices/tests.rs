@@ -64,6 +64,8 @@ fn rag_engine_wire_ids_and_choices_match_spec() {
             "binary_compact_1bit",
             "fts5_keyword_only",
             "external_http",
+            "tree_index",
+            "hybrid",
             "off",
         ]
     );
@@ -495,7 +497,10 @@ fn http_rag_engine_routes_enforce_auth_validation_and_persistence() {
     let body = parsed_body(&get_default);
     assert_eq!(body["schema_version"], SCHEMA_VERSION);
     assert_eq!(body["engine"], "hybrid_bge_small");
-    assert_eq!(body["choices"].as_array().unwrap().len(), 5);
+    assert_eq!(
+        body["choices"].as_array().unwrap().len(),
+        RagEngineType::ALL.len()
+    );
 
     // HEAD returns 200 with empty body.
     let head_resp = route_with_modular_choices(

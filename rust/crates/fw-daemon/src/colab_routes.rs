@@ -15,10 +15,10 @@
 pub use crate::colab_clear_lock::ColabClearLockRequest;
 use crate::http::{Head, Response, SCHEMA_VERSION, error, error_with_allow, json_response};
 use crate::storage::{
-    atomic, ensure_dir_no_reparse, is_reparse_or_symlink, read as storage_read,
-    regular_exists_no_follow, verify_dir_no_reparse, verify_file_no_reparse,
-    verify_parent_no_reparse,
+    is_reparse_or_symlink, read as storage_read, regular_exists_no_follow, verify_dir_no_reparse,
+    verify_file_no_reparse, verify_parent_no_reparse,
 };
+use crate::toggles::{ProviderPacingPatch, TogglePatch, ToggleStore};
 use fw_core::json::{Limits, parse_strict};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -31,6 +31,17 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime},
 };
+
+/// Shared interpretation of persisted settings for status, keep-warm and live.
+pub(crate) fn colab_settings(state: &crate::toggles::ToggleState) -> (bool, f64) {
+    let pacing = state.provider_pacing.get("colab");
+    (
+        pacing.is_some_and(|p| p.always_active),
+        pacing
+            .and_then(|p| p.daily_cu_cap)
+            .unwrap_or(DEFAULT_COLAB_DAILY_CU_CAP),
+    )
+}
 
 pub const COLAB_STATUS_PATH: &str = "/v1/colab/status";
 pub const COLAB_PROBE_PATH: &str = "/v1/colab/probe";

@@ -206,6 +206,9 @@ pub struct ToggleState {
     pub engine_settings: Option<EngineSettings>,
     #[serde(default)]
     pub provider_pacing: BTreeMap<String, ProviderPacingSettings>,
+    /// Preserve legacy dashboard layout across typed settings updates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_layout: Option<Vec<String>>,
     #[serde(default)]
     pub burn_mode_models: BTreeMap<String, bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -248,6 +251,7 @@ impl Default for ToggleState {
             pq_tls: Default::default(),
             engine_settings: None,
             provider_pacing: BTreeMap::new(),
+            grid_layout: None,
             burn_mode_models: BTreeMap::new(),
             maximize_usage: None,
             prefer_local_colab_mesh_delegates: false,
@@ -264,6 +268,13 @@ impl Default for ToggleState {
 impl ToggleState {
     /// Validate schema version, provider count/keys, and per-provider settings.
     pub fn validate(&self) -> Result<(), ToggleError> {
+        if self
+            .grid_layout
+            .as_ref()
+            .is_some_and(|ids| ids.iter().any(|id| !validate_provider_key(id)))
+        {
+            return Err(ToggleError::InvalidInput("invalid_grid_layout"));
+        }
         if let Some(settings) = &self.engine_settings {
             settings.validate()?;
         }
