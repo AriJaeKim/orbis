@@ -256,7 +256,7 @@ fn run_status_cmd(args: &[String]) -> CliOutput {
         Ok(dt) => dt,
         Err(e) => return invalid_args(&e, as_json),
     };
-    let dir = skill_dir.unwrap_or_else(default_skill_dir);
+    let dir = skill_dir.unwrap_or_else(path_safety::default_dashboard_dir);
     if check_ready {
         let max_age = max_snapshot_age.unwrap_or(ready::READY_DEFAULT_MAX_AGE_S);
         let outcome = ready::run_ready(&dir, now_dt, max_age);
@@ -343,7 +343,7 @@ fn run_pace_cmd(args: &[String]) -> CliOutput {
         Ok(dt) => dt,
         Err(e) => return invalid_args(&e, as_json),
     };
-    let dir = skill_dir.unwrap_or_else(default_skill_dir);
+    let dir = skill_dir.unwrap_or_else(path_safety::default_dashboard_dir);
     let mut outcome = pace::run_pace(&dir, now_dt);
     let compact = compact::requested(compact_flag);
     if compact {

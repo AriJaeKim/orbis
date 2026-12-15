@@ -16,5 +16,6 @@ fn pace_status_reads_daemon_balance_input() {
             .as_str()
             .unwrap()
             .starts_with("codex: wk 37% (max 38%) | even 49.8%"));
+        assert!(lines[2].as_str().unwrap().contains("five_hour=not_applicable"));
     });
 }
