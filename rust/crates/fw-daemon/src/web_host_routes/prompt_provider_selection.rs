@@ -1,0 +1,337 @@
+//! Validate model preferences and resolve an explicit, configured or automatic provider.
+
+use super::*;
+
+use fw_core::managed_policy::ManagedPolicy;
+
+pub(super) struct ModelPreferences {
+    requested_model: Option<String>,
+    effort: Option<String>,
+    permission_mode: Option<ClaudePermissionMode>,
+    explicit_permission_mode: bool,
+}
+
+pub(super) fn model_preferences(req: &PromptRequest) -> Result<ModelPreferences, Response> {
+    let req_resolved_model = match req
+        .resolved_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            if !valid_prompt_meta_field(raw, MAX_PROMPT_META_FIELD_LEN) {
+                return Err(error(400, "invalid_model"));
+            }
+            if is_forbidden_model(raw) {
+                return Err(error(400, "forbidden_model"));
+            }
+            // `resolved_model` is a UI display hint (e.g. "Claude Sonnet 5.5"); only a
+            // dispatchable model id may become the requested model, otherwise the CLI
+            // model check rejects the whole prompt as `invalid_request`.
+            validate_model(raw).is_ok().then(|| raw.to_owned())
+        }
+        None => None,
+    };
+
+    let requested_model = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or(req_resolved_model)
+        .filter(|model| !model.eq_ignore_ascii_case("auto"));
+    if let Some(ref model) = requested_model
+        && is_forbidden_model(model)
+    {
+        return Err(error(400, "forbidden_model"));
+    }
+
+    let effort = match req
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let norm = raw.to_ascii_lowercase();
+            if !valid_effort(&norm) {
+                return Err(error(400, "invalid_effort"));
+            }
+            if norm == "auto" { None } else { Some(norm) }
+        }
+        None => None,
+    };
+
+    let permission_mode = match resolve_claude_permission_mode(
+        req.permission_mode.as_deref(),
+        std::env::var(CLAUDE_PERMISSION_MODE_ENV).ok().as_deref(),
+    ) {
+        Ok(mode) => mode,
+        Err(()) => return Err(error(400, INVALID_PERMISSION_MODE_ERROR)),
+    };
+    let explicit_permission_mode = req
+        .permission_mode
+        .as_deref()
+        .is_some_and(|raw| !raw.trim().is_empty());
+    Ok(ModelPreferences {
+        requested_model,
+        effort,
+        permission_mode,
+        explicit_permission_mode,
+    })
+}
+
+pub(super) struct PromptTarget {
+    pub provider: String,
+    pub resolved_model: Option<String>,
+    pub effort: Option<String>,
+    pub permission_mode: Option<ClaudePermissionMode>,
+}
+
+pub(super) struct SelectedProvider {
+    pub target: PromptTarget,
+    pub requested_model: Option<String>,
+    pub auto_route_policy: Option<AutoRoutePolicy>,
+    pub cloud_risk: RiskLevel,
+    pub configured_rule: Option<AutoRoutingRule>,
+}
+
+pub(super) struct ProviderContext<'a> {
+    pub snap: &'a Snapshot<'a>,
+    pub managed: Option<&'a ManagedPolicy>,
+    pub toggle_state: Option<&'a ToggleState>,
+    pub raw_provider: Option<&'a str>,
+    pub executor: Option<&'a dyn PromptExecutor>,
+    pub has_harness: bool,
+    pub has_image: bool,
+    pub local_auto_fallback: bool,
+    pub orchestrator: bool,
+}
+
+pub(super) fn select_provider(
+    req: &PromptRequest,
+    preferences: ModelPreferences,
+    services: PromptServices<'_>,
+    context: ProviderContext<'_>,
+) -> Result<SelectedProvider, Response> {
+    let ProviderContext {
+        snap,
+        managed,
+        toggle_state,
+        raw_provider,
+        executor: executor_opt,
+        has_harness,
+        has_image,
+        local_auto_fallback,
+        orchestrator,
+    } = context;
+    let PromptServices {
+        config,
+        auto_policy,
+        provider_eval,
+        now,
+    } = services;
+    let ModelPreferences {
+        requested_model,
+        effort,
+        permission_mode,
+        explicit_permission_mode,
+    } = preferences;
+    let is_auto = matches!(raw_provider, None | Some("auto"));
+    let mut auto_route_policy = if is_auto {
+        let mut policy = AutoRoutePolicy::from_stores(
+            auto_policy,
+            provider_eval,
+            &req.prompt,
+            &req.touched_paths,
+            now,
+        );
+        policy.managed = managed.cloned();
+        if !orchestrator {
+            apply_pacing_holds_to_policy(&mut policy, snap.status, snap.providers, toggle_state);
+        }
+        Some(policy)
+    } else {
+        None
+    };
+
+    let cloud_risk = if auto_route_policy.as_ref().is_some_and(|p| p.is_high_risk) {
+        RiskLevel::High
+    } else {
+        RiskLevel::Medium
+    };
+
+    let (configured_route, configured_rule) = if let Some(policy) = auto_route_policy.as_mut()
+        && requested_model.is_none()
+        && !has_image
+    {
+        match configured_task_route_with_rule(
+            config,
+            policy,
+            &req.prompt,
+            &req.touched_paths,
+            snap,
+            now,
+        ) {
+            Ok(Some((route, rule))) => {
+                policy.task_routing_applied = true;
+                (Some(route), Some(rule))
+            }
+            Ok(None) => (None, None),
+            Err(code) => return Err(error(503, code)),
+        }
+    } else {
+        (None, None)
+    };
+    let effort = configured_route
+        .as_ref()
+        .map(|route| route.effort.as_str().to_owned())
+        .or(effort);
+    let (provider, resolved_model) = match raw_provider {
+        None | Some("auto") if has_image => {
+            match select_vision_candidate_from_map(
+                snap.status,
+                snap.providers,
+                executor_opt,
+                cloud_risk,
+                toggle_state,
+                now,
+            ) {
+                Ok(route) => route,
+                Err(err) => return Err(vision_error_response(&err)),
+            }
+        }
+        None | Some("auto") if configured_route.is_some() => {
+            let route = configured_route.as_ref().expect("configured route");
+            (route.provider.clone(), Some(route.model.clone()))
+        }
+        None | Some("auto") => {
+            let policy = auto_route_policy
+                .as_ref()
+                .expect("auto_route_policy initialized for auto");
+            let inferred_opt = requested_model
+                .as_deref()
+                .and_then(infer_provider_from_model);
+
+            if policy.is_high_risk {
+                let cloud_inferred = inferred_opt.filter(|p| {
+                    !is_local_provider(p)
+                        && *p != "colab"
+                        && !endpoint_is_held(snap.status, snap.providers, toggle_state, p)
+                });
+                if let Some(inferred) = cloud_inferred {
+                    (inferred.to_owned(), requested_model.clone())
+                } else {
+                    match select_cloud_candidate(
+                        snap.status,
+                        snap.providers,
+                        RiskLevel::High,
+                        Some(policy),
+                        toggle_state,
+                        true,
+                        now,
+                    ) {
+                        Ok((selected_provider, selected_model)) => {
+                            (selected_provider, selected_model)
+                        }
+                        Err("forbidden_model") => return Err(error(400, "forbidden_model")),
+                        Err(_) => return Err(error(503, "no_eligible_provider")),
+                    }
+                }
+            } else {
+                let inferred_allowed = inferred_opt.filter(|inferred| {
+                    policy.allows_endpoint(inferred)
+                        && !endpoint_is_held(snap.status, snap.providers, toggle_state, inferred)
+                        && ((!is_local_provider(inferred) && *inferred != "colab")
+                            || policy.is_candidate_capable(
+                                inferred,
+                                requested_model.as_deref().unwrap_or_default(),
+                            ))
+                });
+                if let Some(inferred) = inferred_allowed {
+                    (inferred.to_owned(), requested_model.clone())
+                } else if local_auto_fallback
+                    && (policy.allows_tier(AutoRouteTier::Local)
+                        || policy.allows_tier(AutoRouteTier::Colab))
+                {
+                    let model_for_auto = if inferred_opt.is_some() {
+                        None
+                    } else {
+                        requested_model.clone()
+                    };
+                    ("auto".to_owned(), model_for_auto)
+                } else if policy.allows_tier(AutoRouteTier::Cloud) {
+                    match select_cloud_candidate(
+                        snap.status,
+                        snap.providers,
+                        RiskLevel::Medium,
+                        Some(policy),
+                        toggle_state,
+                        false,
+                        now,
+                    ) {
+                        Ok((selected_provider, selected_model)) => {
+                            let fallback_model = if inferred_opt.is_some() {
+                                selected_model
+                            } else {
+                                requested_model.clone().or(selected_model)
+                            };
+                            (selected_provider, fallback_model)
+                        }
+                        Err("forbidden_model") => return Err(error(400, "forbidden_model")),
+                        Err(_) => return Err(error(503, "no_eligible_provider")),
+                    }
+                } else {
+                    return Err(error(503, "no_eligible_provider"));
+                }
+            }
+        }
+        Some(explicit) => {
+            let id = config
+                .and_then(|cfg| cfg.t3_quota.codex_api_id(explicit))
+                .unwrap_or(explicit);
+            if !has_harness && !valid_provider_name(id) {
+                return Err(error(400, "invalid_provider"));
+            }
+            (id.to_owned(), requested_model.clone())
+        }
+    };
+
+    if let Some(ref model) = resolved_model
+        && is_forbidden_model(model)
+    {
+        return Err(error(400, "forbidden_model"));
+    }
+
+    if provider != "auto" && !crate::managed::allows(managed, &provider) {
+        return Err(error(403, crate::managed::DENIED));
+    }
+    if config.is_some_and(|cfg| cfg.scheduled_turn)
+        && let Err(code) = schedule_runner::admission::check_scheduled_mode(&provider, managed)
+    {
+        return Err(error(403, code));
+    }
+    let permission_mode = if provider == "claude" {
+        let ceiling = managed.and_then(|p| p.limits.max_runtime_mode);
+        match enforce_claude_mode_ceiling(permission_mode, explicit_permission_mode, ceiling) {
+            ClaudeModeCeiling::Allowed(mode) => mode,
+            ClaudeModeCeiling::Refused => return Err(error(403, "runtime_mode_ceiling")),
+        }
+    } else {
+        None
+    };
+
+    Ok(SelectedProvider {
+        target: PromptTarget {
+            provider,
+            resolved_model,
+            effort,
+            permission_mode,
+        },
+        requested_model,
+        auto_route_policy,
+        cloud_risk,
+        configured_rule,
+    })
+}

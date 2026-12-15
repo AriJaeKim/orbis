@@ -41,9 +41,13 @@ def rust(path):
     return code(source)
 
 
+def routing_source():
+    return atlas.routing_source(lambda name: rust(DAEMON / f"{name}.rs"))
+
+
 def handlers():
     """Require a dispatch arm, not just a path declared in a route module."""
-    http = rust(DAEMON / "http.rs")
+    http = routing_source()
     dispatch = http.split("fn resource(", 1)[1].split("\n}", 1)[0]
     paths = set(re.findall(f'"({ROUTE})"', dispatch))
     keys = set(re.findall(r"\b[A-Z][A-Z_0-9]+\b", dispatch))

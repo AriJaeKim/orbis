@@ -3,23 +3,26 @@ import { fireEvent } from "@testing-library/react";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
 
 let html: string;
+let polish: string;
 let page: Document;
 beforeAll(async () => {
   const moduleName = "node:fs";
   const fs = await import(/* @vite-ignore */ moduleName);
   html = fs.readFileSync("../web/index.html", "utf8");
   page = new DOMParser().parseFromString(html, "text/html");
+  const script = page.getElementById("fwEightItemPolish20261210Script")!;
+  polish = fs.readFileSync("../web/" + script.getAttribute("src"), "utf8");
 });
 afterEach(() => {
   document.body.replaceChildren();
   vi.useRealTimers();
 });
 
-function section(start: string, end: string) {
-  const from = html.indexOf(start);
-  const to = html.indexOf(end, from);
+function section(start: string, end: string, source = html) {
+  const from = source.indexOf(start);
+  const to = source.indexOf(end, from);
   if (from < 0 || to < 0) throw new Error("Missing web section " + start);
-  return html.slice(from, to);
+  return source.slice(from, to);
 }
 
 // Let real touch events bubble through the sheet to the window, with navigation stubbed.
@@ -144,7 +147,7 @@ it("opens Configure on Engine and highlights Auto-Delegate after layout", () => 
   ].join("\n"));
   run([
     'const localStorage = { getItem: () => JSON.stringify(["settingsDelegationGroup"]), setItem() {} };',
-    section('const COLLAPSED_KEY = "fw.settingsCollapsed.v1"', "function enhanceAllSettingsGroups()"),
+    section('const COLLAPSED_KEY = "fw.settingsCollapsed.v1"', "function enhanceAllSettingsGroups()", polish),
     'enhanceSettingGroup($("settingsDelegationGroup"));',
   ].join("\n"));
   const toggle = group.querySelector(".fw-sg-chevron-btn")!;

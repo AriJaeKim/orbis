@@ -6,6 +6,31 @@ use super::{WEB_UI_CONTENT_TYPE_CSS, WEB_UI_CONTENT_TYPE_JS};
 /// Every entry must remain strictly allowlisted and pass [`super::parse_safe_asset_segments`].
 pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
     (
+        "tools_mic_attach.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/tools_mic_attach.js"),
+    ),
+    (
+        "eight_item_polish.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/eight_item_polish.js"),
+    ),
+    (
+        "collapsible_bottom_nav.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/collapsible_bottom_nav.js"),
+    ),
+    (
+        "clarify_flow.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/clarify_flow.js"),
+    ),
+    (
+        "styles/pass4-phone-polish.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/pass4-phone-polish.css"),
+    ),
+    (
         "oss_onboarding.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/oss_onboarding.js"),

@@ -2,6 +2,8 @@
 from functools import lru_cache
 import re
 
+from tools.generate_architecture_map import routing_source
+
 
 FUNCTION_CACHE_SIZE = 96
 
@@ -19,7 +21,7 @@ def has(source, *parts):
 
 
 def http_bundle(daemon):
-    source = daemon("http")
+    source = routing_source(daemon)
     for module in ("preflight", "head", "hook_timer_routes", "resource", "server", "service_routes"):
         if f"mod {module};" in source:
             source += "\n" + daemon("http/" + module)

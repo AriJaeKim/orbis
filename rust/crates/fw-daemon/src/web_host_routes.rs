@@ -573,6 +573,24 @@ impl PromptTurn<'_> {
     }
 }
 
+mod prompt_request_validation;
+mod prompt_provider_selection;
+mod prompt_preparation;
+mod prompt_execution_response;
+
+use prompt_request_validation::{PromptOptions, ValidatedPrompt, validate_prompt};
+use prompt_provider_selection::{ProviderContext, SelectedProvider, model_preferences, select_provider};
+use prompt_preparation::prepare_prompt;
+use prompt_execution_response::{PromptExecution, execution_response};
+
+#[derive(Clone, Copy)]
+struct PromptServices<'a> {
+    config: Option<&'a WebHostConfig>,
+    auto_policy: Option<&'a AutoPolicyStore>,
+    provider_eval: Option<&'a ProviderEvalStore>,
+    now: DateTime<Utc>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn respond_api_prompt_inner<'a>(
     query: Option<&str>,
@@ -587,218 +605,14 @@ fn respond_api_prompt_inner<'a>(
     recovery: Option<&HeldPrompt>,
     turn: &mut PromptTurn<'a>,
 ) -> Response {
-    if query.is_some_and(|q| !q.is_empty()) {
-        return error(400, "unknown_query_parameter");
-    }
-    if body.is_empty() {
-        return error(400, "empty_body");
-    }
-    let uploads_dir = config.and_then(|cfg| cfg.uploads_dir.as_deref());
-    let max_body_bytes = if uploads_dir.is_some() {
-        MAX_PROMPT_WITH_IMAGES_BODY_BYTES
-    } else {
-        MAX_PROMPT_BODY_BYTES
+    let services = PromptServices { config, auto_policy, provider_eval, now };
+    let ValidatedPrompt { mut req, options } = match validate_prompt(
+        query, body, snap, services, ad_hoc_store, feature_requests, recovery, turn,
+    ) {
+        std::ops::ControlFlow::Continue(validated) => validated,
+        std::ops::ControlFlow::Break(response) => return response,
     };
-    if body.len() > max_body_bytes {
-        return error(413, "payload_too_large");
-    }
-    let limits = Limits {
-        max_bytes: max_body_bytes,
-        ..Limits::default()
-    };
-    let mut parsed_value = match parse_strict(body, limits) {
-        Ok(v) => v,
-        Err(_) => return error(400, "invalid_json"),
-    };
-    if let Some(Value::String(id)) = parsed_value.get_mut("thread_id") {
-        *id = id.trim().to_owned();
-    }
-    let fingerprint = parsed_value.get("client_request_id")
-        .map(|_| crate::execution_journal::digest(&parsed_value));
-    let mut req: PromptRequest = match serde_json::from_value(parsed_value) {
-        Ok(v) => v,
-        Err(_) => return error(400, "invalid_request"),
-    };
-    normalize_request_project(&mut req.project);
-    if req.prompt.trim().is_empty() {
-        return error(400, "empty_prompt");
-    }
-    if req.prompt.len() > MAX_PROMPT_BODY_BYTES {
-        return error(413, "payload_too_large");
-    }
-    if req.core_id.is_some() && (req.ad_hoc == Some(true) || req.save_to_backlog == Some(true)) {
-        return error(400, "core_requires_direct_dispatch");
-    }
-    if recovery.is_none() && let Some(key) = req.client_request_id.as_deref() {
-        use crate::execution_journal::{Admission, Ticket};
-        let dir = config.and_then(|c| c.prompt_threads.as_ref())
-            .and_then(|threads| threads.lock().ok().map(|store| store.state_dir().to_owned()))
-            .or_else(|| config.and_then(|c| c.core_dir.clone()));
-        let (Some(dir), Some(Ok(hash)), Ok(root)) = (dir, fingerprint, crate::threads::generate_id("prompt")) else {
-            return error(503, "execution_journal_unavailable");
-        };
-        let scope = format!("prompt/{}", req.thread_id.as_deref().unwrap_or_default());
-        match Ticket::begin_submitted(&dir, &scope, key, &hash, &root, None) {
-            Ok(Admission::New(t)) => {
-                req.prompt_id.get_or_insert(root);
-                turn.receipt = Some(t);
-            }
-            Ok(Admission::Replay(r)) => return json_response(r.status.unwrap_or(202), &json!({
-                "schema_version": SCHEMA_VERSION, "prompt_id": req.prompt_id.unwrap_or(r.root),
-                "phase":r.phase, "replayed": true
-            })),
-            Ok(Admission::Conflict) => return error(409, "client_request_id_conflict"),
-            _ => return error(503, "execution_journal_unavailable"),
-        }
-    }
-    let wants_adhoc = req.ad_hoc == Some(true);
-    let wants_backlog = req.save_to_backlog == Some(true);
-    // Validate the explicit request mode before any branch so ad-hoc and backlog sends cannot
-    // smuggle an invalid value. Ad-hoc runs have no permission-mode plumbing, so a non-default
-    // mode there is refused instead of silently ignored.
-    match resolve_claude_permission_mode(req.permission_mode.as_deref(), None) {
-        Err(()) => return error(400, INVALID_PERMISSION_MODE_ERROR),
-        Ok(Some(_)) if wants_adhoc => {
-            return error(400, "permission_mode_unsupported_for_ad_hoc");
-        }
-        Ok(_) => {}
-    }
-    if wants_adhoc && wants_backlog {
-        return error(400, "invalid_request");
-    }
-    if req.record_in_thread && wants_backlog {
-        return error(400, "invalid_request");
-    }
-    // Ad-Hoc always dispatches to a new detached thread, so it supersedes `record_in_thread`
-    // (recording into an existing thread) instead of rejecting the send.
-    if wants_backlog {
-        let Some(fr_store) = feature_requests else {
-            return error(503, "feature_requests_unavailable");
-        };
-        let project_id = req
-            .project
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("default")
-            .to_owned();
-        turn.dispatched = true;
-        return crate::backlog::save_prompt(fr_store, project_id, req.prompt, req.thread_id);
-    }
-    if wants_adhoc {
-        let adhoc_req = crate::ad_hoc::AdHocCreateRequest {
-            prompt: req.prompt,
-            provider: req.provider,
-            model: req.model.or(req.resolved_model),
-            effort: req.effort,
-            project: req.project,
-            attachments: req.attachments,
-            touched_paths: req.touched_paths,
-            prompt_id: req.prompt_id,
-            rag_auto_inject: req.rag_auto_inject,
-            mode: req.mode,
-            device_tier: req.device_tier,
-        };
-        turn.dispatched = true;
-        return crate::ad_hoc::spawn_adhoc_from_prompt(
-            ad_hoc_store,
-            adhoc_req,
-            snap,
-            config,
-            auto_policy,
-            provider_eval,
-            now,
-        );
-    }
-    if req.attachments.len() > MAX_PROMPT_ATTACHMENTS {
-        return error(400, "too_many_attachments");
-    }
-    if req.attachments.iter().any(Value::is_null) {
-        return error(400, "invalid_attachment");
-    }
-    if req.touched_paths.len() > MAX_CLASSIFY_TOUCHED_PATHS {
-        return error(400, "too_many_touched_paths");
-    }
-    if req
-        .touched_paths
-        .iter()
-        .any(|p| p.len() > MAX_TOUCHED_PATH_LEN || p.bytes().any(|b| b.is_ascii_control()))
-    {
-        return error(400, "invalid_touched_path");
-    }
-
-    if let Some(env_val) = req
-        .env
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        && !valid_prompt_meta_field(env_val, MAX_PROMPT_META_FIELD_LEN)
-    {
-        return error(400, "invalid_env");
-    }
-
-    if let Some(mode_val) = req
-        .mode
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        && !valid_prompt_mode(mode_val)
-    {
-        return error(400, "invalid_mode");
-    }
-
-    let delegate_mode = match parse_delegate_mode(req.delegate_mode.as_deref()) {
-        Ok(mode) => mode,
-        Err((status, code)) => return error(status, code),
-    };
-    let max_agents = match parse_max_agents(req.max_agents.as_deref()) {
-        Ok(agents) => agents,
-        Err((status, code)) => return error(status, code),
-    };
-
-    let device_tier_override = match req
-        .device_tier
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(raw) => match DeviceTier::parse(raw) {
-            Some(tier) => Some(tier),
-            None => return error(400, "invalid_device_tier"),
-        },
-        None => None,
-    };
-
-    let prompt_id = match req
-        .prompt_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(raw) => {
-            if !is_valid_thread_output_id(raw) {
-                return error(400, "invalid_prompt_id");
-            }
-            Some(raw.to_owned())
-        }
-        None => None,
-    };
-
-    let thread_id = match req
-        .thread_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(raw) => {
-            if !is_valid_thread_output_id(raw) {
-                return error(400, "invalid_thread_id");
-            }
-            Some(raw.to_owned())
-        }
-        None => None,
-    };
-
+    let thread_id = &options.thread_id;
     turn.active = match thread_id.as_deref().zip(config) {
         Some((id, config)) => match config.begin_thread_prompt(id) {
             Some(active) => Some(active),
@@ -915,7 +729,7 @@ fn respond_api_prompt_inner<'a>(
     if req.prompt.len() > MAX_PROMPT_BODY_BYTES {
         return error(413, "payload_too_large");
     }
-    let history_messages = match validate_and_extract_prompt_history(req.history) {
+    let history_messages = match validate_and_extract_prompt_history(req.history.take()) {
         Ok(msgs) => msgs,
         Err((status, code)) => return error(status, code),
     };
@@ -948,68 +762,10 @@ fn respond_api_prompt_inner<'a>(
         }
         req.provider = Some(provider);
     }
-    let req_resolved_model = match req
-        .resolved_model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(raw) => {
-            if !valid_prompt_meta_field(raw, MAX_PROMPT_META_FIELD_LEN) {
-                return error(400, "invalid_model");
-            }
-            if is_forbidden_model(raw) {
-                return error(400, "forbidden_model");
-            }
-            // `resolved_model` is a UI display hint (e.g. "Claude Sonnet 5.5"); only a
-            // dispatchable model id may become the requested model, otherwise the CLI
-            // model check rejects the whole prompt as `invalid_request`.
-            validate_model(raw).is_ok().then(|| raw.to_owned())
-        }
-        None => None,
+    let preferences = match model_preferences(&req) {
+        Ok(preferences) => preferences,
+        Err(response) => return response,
     };
-
-    let requested_model = req
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or(req_resolved_model)
-        .filter(|model| !model.eq_ignore_ascii_case("auto"));
-    if let Some(ref model) = requested_model
-        && is_forbidden_model(model)
-    {
-        return error(400, "forbidden_model");
-    }
-
-    let effort = match req
-        .effort
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(raw) => {
-            let norm = raw.to_ascii_lowercase();
-            if !valid_effort(&norm) {
-                return error(400, "invalid_effort");
-            }
-            if norm == "auto" { None } else { Some(norm) }
-        }
-        None => None,
-    };
-
-    let permission_mode = match resolve_claude_permission_mode(
-        req.permission_mode.as_deref(),
-        std::env::var(CLAUDE_PERMISSION_MODE_ENV).ok().as_deref(),
-    ) {
-        Ok(mode) => mode,
-        Err(()) => return error(400, INVALID_PERMISSION_MODE_ERROR),
-    };
-    let explicit_permission_mode = req
-        .permission_mode
-        .as_deref()
-        .is_some_and(|raw| !raw.trim().is_empty());
     let managed = match crate::managed::load(config) {
         Ok(policy) => policy,
         Err(_) => return error(503, crate::managed::UNAVAILABLE),
@@ -1063,308 +819,48 @@ fn respond_api_prompt_inner<'a>(
         endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), raw_provider.as_deref().unwrap_or_default())) {
         return error(503, "project_provider_unavailable");
     }
-    let mut auto_route_policy = if is_auto {
-        let mut policy = AutoRoutePolicy::from_stores(
-            auto_policy,
-            provider_eval,
-            &req.prompt,
-            &req.touched_paths,
-            now,
-        );
-        policy.managed = managed.clone();
-        if !orchestrator {
-            apply_pacing_holds_to_policy(&mut policy, snap.status, snap.providers, toggle_state.as_ref());
-        }
-        Some(policy)
-    } else {
-        None
+    let context = ProviderContext {
+        snap,
+        managed: managed.as_ref(),
+        toggle_state: toggle_state.as_ref(),
+        raw_provider: raw_provider.as_deref(),
+        executor: executor_opt,
+        has_harness: harness.is_some(),
+        has_image,
+        local_auto_fallback,
+        orchestrator,
     };
-
-    let cloud_risk = if auto_route_policy
-        .as_ref()
-        .is_some_and(|p| p.is_high_risk)
-    {
-        RiskLevel::High
-    } else {
-        RiskLevel::Medium
-    };
-
-    let (configured_route, configured_rule) = if let Some(policy) = auto_route_policy.as_mut()
-        && requested_model.is_none()
-        && !has_image
-    {
-        match configured_task_route_with_rule(
-            config,
-            policy,
-            &req.prompt,
-            &req.touched_paths,
-            snap,
-            now,
-        ) {
-            Ok(Some((route, rule))) => {
-                policy.task_routing_applied = true;
-                (Some(route), Some(rule))
-            }
-            Ok(None) => (None, None),
-            Err(code) => return error(503, code),
-        }
-    } else {
-        (None, None)
-    };
-    let effort = configured_route
-        .as_ref()
-        .map(|route| route.effort.as_str().to_owned())
-        .or(effort);
-    let (provider, resolved_model) = match raw_provider.as_deref() {
-        None | Some("auto") if has_image => {
-            match select_vision_candidate_from_map(
-                snap.status,
-                snap.providers,
-                executor_opt,
-                cloud_risk,
-                toggle_state.as_ref(),
-                now,
-            ) {
-                Ok(route) => route,
-                Err(err) => return vision_error_response(&err),
-            }
-        }
-        None | Some("auto") if configured_route.is_some() => {
-            let route = configured_route.as_ref().expect("configured route");
-            (route.provider.clone(), Some(route.model.clone()))
-        }
-        None | Some("auto") => {
-            let policy = auto_route_policy
-                .as_ref()
-                .expect("auto_route_policy initialized for auto");
-            let inferred_opt = requested_model
-                .as_deref()
-                .and_then(infer_provider_from_model);
-
-            if policy.is_high_risk {
-                let cloud_inferred = inferred_opt.filter(|p| {
-                    !is_local_provider(p)
-                        && *p != "colab"
-                        && !endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), p)
-                });
-                if let Some(inferred) = cloud_inferred {
-                    (inferred.to_owned(), requested_model.clone())
-                } else {
-                    match select_cloud_candidate(
-                        snap.status,
-                        snap.providers,
-                        RiskLevel::High,
-                        Some(policy),
-                        toggle_state.as_ref(),
-                        true,
-                        now,
-                    ) {
-                        Ok((selected_provider, selected_model)) => {
-                            (selected_provider, selected_model)
-                        }
-                        Err("forbidden_model") => return error(400, "forbidden_model"),
-                        Err(_) => return error(503, "no_eligible_provider"),
-                    }
-                }
-            } else {
-                let inferred_allowed = inferred_opt.filter(|inferred| {
-                    policy.allows_endpoint(inferred)
-                        && !endpoint_is_held(
-                            snap.status,
-                            snap.providers,
-                            toggle_state.as_ref(),
-                            inferred,
-                        )
-                        && ((!is_local_provider(inferred) && *inferred != "colab")
-                            || policy.is_candidate_capable(
-                                inferred,
-                                requested_model.as_deref().unwrap_or_default(),
-                            ))
-                });
-                if let Some(inferred) = inferred_allowed {
-                    (inferred.to_owned(), requested_model.clone())
-                } else if local_auto_fallback
-                    && (policy.allows_tier(AutoRouteTier::Local)
-                        || policy.allows_tier(AutoRouteTier::Colab))
-                {
-                    let model_for_auto = if inferred_opt.is_some() {
-                        None
-                    } else {
-                        requested_model.clone()
-                    };
-                    ("auto".to_owned(), model_for_auto)
-                } else if policy.allows_tier(AutoRouteTier::Cloud) {
-                    match select_cloud_candidate(
-                        snap.status,
-                        snap.providers,
-                        RiskLevel::Medium,
-                        Some(policy),
-                        toggle_state.as_ref(),
-                        false,
-                        now,
-                    ) {
-                        Ok((selected_provider, selected_model)) => {
-                            let fallback_model = if inferred_opt.is_some() {
-                                selected_model
-                            } else {
-                                requested_model.clone().or(selected_model)
-                            };
-                            (selected_provider, fallback_model)
-                        }
-                        Err("forbidden_model") => return error(400, "forbidden_model"),
-                        Err(_) => return error(503, "no_eligible_provider"),
-                    }
-                } else {
-                    return error(503, "no_eligible_provider");
-                }
-            }
-        }
-        Some(explicit) => {
-            let id = config
-                .and_then(|cfg| cfg.t3_quota.codex_api_id(explicit))
-                .unwrap_or(explicit);
-            if harness.is_none() && !valid_provider_name(id) {
-                return error(400, "invalid_provider");
-            }
-            (id.to_owned(), requested_model.clone())
-        }
-    };
-
-    if let Some(ref model) = resolved_model
-        && is_forbidden_model(model)
-    {
-        return error(400, "forbidden_model");
-    }
-
-    if provider != "auto" && !crate::managed::allows(managed.as_ref(), &provider) {
-        return error(403, crate::managed::DENIED);
-    }
-    if config.is_some_and(|cfg| cfg.scheduled_turn)
-        && let Err(code) = schedule_runner::admission::check_scheduled_mode(&provider, managed.as_ref())
-    {
-        return error(403, code);
-    }
-    let permission_mode = if provider == "claude" {
-        let ceiling = managed.as_ref().and_then(|p| p.limits.max_runtime_mode);
-        match enforce_claude_mode_ceiling(permission_mode, explicit_permission_mode, ceiling) {
-            ClaudeModeCeiling::Allowed(mode) => mode,
-            ClaudeModeCeiling::Refused => return error(403, "runtime_mode_ceiling"),
-        }
-    } else {
-        None
+    let SelectedProvider {
+        target,
+        requested_model,
+        auto_route_policy,
+        cloud_risk,
+        configured_rule,
+    } = match select_provider(&req, preferences, services, context) {
+        Ok(selection) => selection,
+        Err(response) => return response,
     };
 
     let Some(executor) = executor_opt else {
         return error(503, "prompt_executor_unavailable");
     };
 
-    if has_image && !is_vision_provider(&provider) {
+    if has_image && !is_vision_provider(&target.provider) {
         return vision_error_response(&vision_unavailable());
     }
 
-    let (processed_attachments, saved_paths) =
-        match prepare_prompt_attachments(req.attachments, uploads_dir, now) {
-            Ok(attachments) => attachments,
-            Err(response) => return response,
-        };
-
-    let mut prompt_text = req.prompt;
-    if core.len() > 0 { prompt_text.truncate(original_len); }
-    prepend_orbis_delegation_context(&mut prompt_text, delegate_mode, max_agents.as_deref());
-    if !saved_paths.is_empty() {
-        prompt_text.push_str("\n\nAttached files:\n");
-        for path in &saved_paths {
-            // Reference by daemon-issued file name only; never embed the host's absolute path.
-            let label = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            prompt_text.push_str("- uploads/");
-            prompt_text.push_str(&label);
-            prompt_text.push('\n');
-        }
-    }
-
-    let mut applied_steers = Vec::new();
-    let mut applied_wakes = std::collections::HashSet::new();
-    if let (Some(tid), Some(cfg)) = (thread_id.as_deref(), config) {
-        let (drained, wakes) = cfg.prompt_steer_queue.apply_to_prompt(
-            tid,
-            &cfg.prompt_wake_inbox,
-            &mut prompt_text,
-        );
-        applied_wakes = wakes;
-        if !drained.is_empty() {
-            if let Some(pid) = prompt_id.as_deref() {
-                let summary = drained
-                    .iter()
-                    .map(|s| s.message.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                cfg.prompt_trace_store.push_event(
-                    pid,
-                    PromptTraceEvent::new(
-                        "status",
-                        &format!("Applied {} queued steer(s)", drained.len()),
-                        &summary,
-                        "running",
-                        0,
-                    ),
-                );
-            }
-            applied_steers = drained;
-        }
-    }
-
-    let resolved_project = req.project;
-
-    // Pre-execution Dynamic RAG stage: runs right after AutoPolicy classification and before
-    // provider dispatch. KV-cache safe: never mutates static system prompts in `history_messages`,
-    // attaching bounded retrieved context (<= 6144 bytes, <= 1500ms) ONLY at the user-turn tail.
-    let rag_category = match auto_route_policy.as_ref() {
-        Some(policy) => policy.category.clone(),
-        None => auto_policy
-            .and_then(|store| store.load().ok())
-            .unwrap_or_default()
-            .classify_prompt(&prompt_text, &req.touched_paths)
-            .suggested_category,
-    };
-    let has_inline_file_context = !saved_paths.is_empty() || !processed_attachments.is_empty();
-    let rag_input = RagRouteInput {
-        prompt: &raw_prompt,
-        category: Some(rag_category.as_str()),
-        touched_paths: &req.touched_paths,
-        project: resolved_project.as_deref(),
-        mode: req.mode.as_deref(),
-        device_tier_override,
-        rag_auto_inject_override: req.rag_auto_inject,
-        has_inline_file_context,
-    };
-    let rag_stage = config.and_then(|cfg| cfg.dynamic_rag.clone()).unwrap_or_default();
-    append_workspace_grounding(&mut prompt_text, resolved_project.as_deref());
-    let pre_rag_prompt_len = prompt_text.len();
-    let rag_result = rag_stage.execute(&rag_input, &prompt_text);
-    let rag_trace_payload =
-        build_rag_trace_payload(&rag_result.trace, pre_rag_prompt_len, &rag_result.prompt);
-    prompt_text = rag_result.prompt;
-    if let (Some(pid), Some(cfg)) = (prompt_id.as_deref(), config) {
-        cfg.prompt_trace_store.record_rag_stage_with_trace(
-            pid,
-            rag_result.trace.clone(),
-            rag_trace_payload.clone(),
-        );
-    }
-
-    let mut resolved = ResolvedPromptRequest {
-        prompt: prompt_text,
-        provider,
-        model: resolved_model,
-        effort,
-        project: resolved_project,
-        attachments: processed_attachments,
-        history: history_messages,
-        prompt_id: prompt_id.clone(),
-        permission_mode,
+    let (mut resolved, augmentation) = match prepare_prompt(
+        req,
+        services,
+        &raw_prompt,
+        (core.len() > 0).then_some(original_len),
+        &options,
+        auto_route_policy.as_ref(),
+        target,
+        history_messages,
+    ) {
+        Ok(prepared) => prepared,
+        Err(response) => return response,
     };
 
     let mut generation = String::new();
@@ -1429,7 +925,7 @@ fn respond_api_prompt_inner<'a>(
             cloud_risk,
             has_image,
             local_auto_fallback,
-            requested_model: requested_model.clone(),
+            requested_model,
             task_rule: configured_rule,
             toggles: toggle_state,
             now,
@@ -1475,235 +971,19 @@ fn respond_api_prompt_inner<'a>(
     } else {
         (executor.execute_with_trace(&resolved, trace_store), Vec::new())
     };
-    // Steers posted against this prompt_id mid-turn were never read by the CLI. Never drop them:
-    // carry them to the thread queue (applied by the next turn, on every outcome) or, without a
-    // thread, return them as `drained_steers` on success and otherwise leave them queued for
-    // `GET /v1/prompt/steer?id=<prompt_id>&drain=1`.
-    let carried_steers = match (prompt_id.as_deref(), thread_id.as_deref(), config) {
-        (Some(pid), Some(tid), Some(cfg)) => {
-            let carried = cfg.prompt_steer_queue.carry_over(pid, tid);
-            if carried > 0 {
-                cfg.prompt_trace_store.push_event(pid, PromptTraceEvent::new(
-                    "status",
-                    &format!("Carried {carried} steer(s) to the next turn"),
-                    "",
-                    "running",
-                    elapsed_millis_u64(started),
-                ));
-            }
-            carried
-        }
-        _ => 0,
-    };
-    if turn.active.as_ref().is_some_and(|prompt| !prompt.finish()) {
-        if let (Some(pid), Some(store)) = (prompt_id.as_deref(), trace_store) {
-            store.push_event(pid, PromptTraceEvent::new(
-                "error", "Interrupted", "prompt_interrupted", "error", elapsed_millis_u64(started),
-            ));
-        }
-        return error(409, "prompt_interrupted");
-    }
-    match exec_result {
-        Ok(out) if evidence && !crate::cores::verified(&out.reply) => {
-            error(422, "core_evidence_missing")
-        }
-        Ok(out) => {
-            if is_forbidden_model(&out.model) {
-                return error(502, "forbidden_model");
-            }
-            if let Some(cfg) = config
-                && !applied_wakes.is_empty()
-            {
-                cfg.prompt_wake_inbox.mark_applied_to_prompt(&applied_wakes);
-            }
-            let thread_reply_truncated = match recording {
-                Some((store, id)) => {
-                    let Ok(store) = store.lock() else {
-                        return error(500, "thread_reply_save_failed");
-                    };
-                    let Ok(message) = append_thread_prompt_message(&store, id, "assistant", &out.reply, Utc::now()) else {
-                        return error(500, "thread_reply_save_failed");
-                    };
-                    drop(store);
-                    if let Some(config) = config {
-                        match config.finish_recorded_prompt(
-                            id, crate::restart_continuation::RunStatus::Completed,
-                        ) {
-                            Ok(()) => {
-                                if let Some(active_prompt) = turn.active.as_ref() {
-                                    active_prompt.clear_recorded();
-                                }
-                            }
-                            Err(error) => {
-                                eprintln!("warning: failed to settle completed prompt: {error}");
-                            }
-                        }
-                    }
-                    message.partial
-                }
-                None => false,
-            };
-            let latency_ms = out
-                .latency_ms
-                .unwrap_or_else(|| u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
-            if let Some(history_path) = config.and_then(|cfg| cfg.prompt_history_path.as_deref()) {
-                let entry = PromptHistoryItem {
-                    ts: now.to_rfc3339(),
-                    prompt: bound_redacted_text(&resolved.prompt, MAX_PROMPT_HISTORY_TEXT_CHARS),
-                    reply: bound_redacted_text(&out.reply, MAX_PROMPT_HISTORY_TEXT_CHARS),
-                    provider: out.provider.clone(),
-                    model: out.model.clone(),
-                    project: resolved.project.clone(),
-                    effort: resolved.effort.clone(),
-                    latency_ms: Some(latency_ms),
-                    rag_trace: Some(rag_trace_payload.clone()),
-                };
-                let _ = append_prompt_history(history_path, entry);
-            }
-            let routed_tier = AutoRouteTier::from_provider(&out.provider).as_str();
-            let mut body_obj = Map::new();
-            body_obj.insert("ok".to_owned(), Value::Bool(true));
-            body_obj.insert("reply".to_owned(), Value::String(out.reply));
-            body_obj.insert("provider".to_owned(), Value::String(out.provider));
-            body_obj.insert("model".to_owned(), Value::String(out.model));
-            if let Some((_, id)) = recording {
-                body_obj.insert("thread_id".to_owned(), json!(id));
-                body_obj.insert("thread_reply_truncated".to_owned(), json!(thread_reply_truncated));
-            }
-            body_obj.insert("latency_ms".to_owned(), Value::Number(latency_ms.into()));
-            if let Some(pid) = prompt_id.as_deref() {
-                body_obj.insert("prompt_id".to_owned(), Value::String(pid.to_owned()));
-            }
-            if !exec_attempts.is_empty()
-                && let Ok(val) = serde_json::to_value(&exec_attempts)
-            {
-                body_obj.insert("attempts".to_owned(), val);
-            }
-            if !applied_steers.is_empty()
-                && let Ok(val) = serde_json::to_value(&applied_steers)
-            {
-                body_obj.insert("applied_steers".to_owned(), val);
-            }
-            let drained_prompt_steers = match (prompt_id.as_deref(), thread_id.as_deref(), config) {
-                (Some(pid), None, Some(cfg)) => cfg.prompt_steer_queue.drain(pid),
-                _ => Vec::new(),
-            };
-            if !drained_prompt_steers.is_empty()
-                && let Ok(val) = serde_json::to_value(&drained_prompt_steers)
-            {
-                body_obj.insert("drained_steers".to_owned(), val);
-            }
-            if carried_steers > 0 {
-                body_obj.insert("carried_steers".to_owned(), json!(carried_steers));
-            }
-            if let (Some(tid), Some(cfg)) = (thread_id.as_deref(), config) {
-                let pending = cfg.prompt_steer_queue.list(tid).len();
-                if pending > 0 {
-                    body_obj.insert("pending_steers".to_owned(), json!(pending));
-                }
-            }
-            if let Some(ref policy) = auto_route_policy {
-                body_obj.insert(
-                    "auto_classification".to_owned(),
-                    json!({
-                        "category": policy.category,
-                        "is_high_risk": policy.is_high_risk,
-                        "requires_action_confirmation": policy.requires_action_confirmation,
-                        "matched_rules": policy.matched_rules,
-                        "routed_tier": routed_tier,
-                    }),
-                );
-            }
-            if let Ok(rag_val) = serde_json::to_value(&rag_result.trace) {
-                body_obj.insert("rag".to_owned(), rag_val);
-            }
-            if let Ok(rag_trace_val) = serde_json::to_value(&rag_trace_payload) {
-                body_obj.insert("rag_trace".to_owned(), rag_trace_val);
-            }
-            if let Some(ref preview) = rag_trace_payload.retrieved_context {
-                body_obj.insert(
-                    "rag_context_preview".to_owned(),
-                    Value::String(preview.clone()),
-                );
-            }
-            json_response(200, &Value::Object(body_obj))
-        }
-        Err(PromptError::InvalidInput(_)) => error(400, "invalid_request"),
-        Err(PromptError::ForbiddenModel(_)) => error(400, "forbidden_model"),
-        Err(PromptError::QuotaExhausted(_)) => {
-            use crate::usage_limit_recovery::{
-                LimitRecoveryCandidate, LimitRecoveryCommand, LimitRecoveryState,
-                USAGE_LIMIT_ERROR_CLASS, limit_recovery_command,
-            };
 
-            let failed_at = now + chrono::Duration::from_std(started.elapsed()).unwrap_or_default();
-            if recovery.is_none()
-                && let Some(cfg) = config.filter(|cfg| cfg.held_prompts.is_some())
-                && let Some((_, id)) = recording
-                && let Some(message) = user_message
-                && let Some(model) = resolved.model
-                && let Some(reset_at_ms) = crate::dispatch_eval::exhausted_reset_ms(
-                    snap.status, &resolved.provider, failed_at,
-                )
-            {
-                let failed_ms = failed_at.timestamp_millis();
-                let mut candidate = LimitRecoveryCandidate {
-                    id: id.to_owned(),
-                    status: "failed".into(),
-                    last_error_class: Some(USAGE_LIMIT_ERROR_CLASS.into()),
-                    usage_limit_reset_at_ms: Some(reset_at_ms),
-                    latest_run_id: Some(message.id),
-                    latest_run_completed_at_ms: Some(failed_ms),
-                    updated_at_ms: failed_ms,
-                    archived: false,
-                    settled_override: None,
-                    has_pending_runtime_request: false,
-                    limit_recovery: None,
-                    snoozed_until_ms: None,
-                };
-                if let Some(LimitRecoveryCommand::Arm { limit_recovery, .. }) =
-                    limit_recovery_command(&candidate, true, failed_ms, false)
-                {
-                    candidate.limit_recovery = Some(LimitRecoveryState {
-                        run_id: limit_recovery.run_id,
-                        reset_at_ms: limit_recovery.reset_at_ms,
-                        auto_resume: limit_recovery.auto_resume,
-                        snooze: limit_recovery.snooze,
-                        request_id: None,
-                    });
-                    cfg.restore_held_prompt(HeldPrompt {
-                        candidate,
-                        provider: resolved.provider,
-                        model,
-                        project: resolved.project,
-                        effort: resolved.effort,
-                        delegate_mode,
-                        max_agents,
-                    });
-                }
-            }
-            error(503, "quota_exhausted")
-        }
-        Err(PromptError::Busy(msg)) => {
-            let safe_msg = if msg == LOCAL_PROVIDER_BUSY_MESSAGE {
-                LOCAL_PROVIDER_BUSY_MESSAGE
-            } else if msg == COLAB_PROVIDER_BUSY_MESSAGE {
-                COLAB_PROVIDER_BUSY_MESSAGE
-            } else {
-                GENERIC_PROVIDER_BUSY_MESSAGE
-            };
-            error_with_retry_after(
-                429,
-                PROVIDER_BUSY_ERROR_CODE,
-                safe_msg,
-                PROVIDER_BUSY_RETRY_AFTER_SECS,
-            )
-        }
-        Err(ref err @ PromptError::Unavailable(_)) if has_image => vision_error_response(err),
-        Err(PromptError::Unavailable(_)) => error(503, "prompt_executor_unavailable"),
-        Err(PromptError::Timeout(_)) => error(504, "prompt_timeout"),
-        Err(PromptError::Backend(raw)) => prompt_backend_error_response(&raw),
-    }
+    let execution = PromptExecution {
+        result: exec_result,
+        attempts: exec_attempts,
+        resolved,
+        augmentation,
+        auto_route_policy,
+        started,
+        evidence,
+        has_image,
+        user_message,
+    };
+    execution_response(execution, &options, services, snap, recording, recovery, turn)
 }
 
 mod trace_steer_output;

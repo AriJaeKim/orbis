@@ -1,0 +1,300 @@
+//! Finish the turn, persist the result and build the prompt response.
+
+use super::*;
+
+use super::prompt_preparation::PromptAugmentation;
+
+pub(super) struct PromptExecution {
+    pub result: Result<PromptExecutionOutput, PromptError>,
+    pub attempts: Vec<PromptAttemptRecord>,
+    pub resolved: ResolvedPromptRequest,
+    pub augmentation: PromptAugmentation,
+    pub auto_route_policy: Option<AutoRoutePolicy>,
+    pub started: Instant,
+    pub evidence: bool,
+    pub has_image: bool,
+    pub user_message: Option<ThreadMessage>,
+}
+
+pub(super) fn execution_response(
+    execution: PromptExecution,
+    options: &PromptOptions,
+    services: PromptServices<'_>,
+    snap: &Snapshot<'_>,
+    recording: Option<(&Mutex<ThreadStore>, &str)>,
+    recovery: Option<&HeldPrompt>,
+    turn: &PromptTurn<'_>,
+) -> Response {
+    let PromptServices { config, now, .. } = services;
+    let PromptExecution {
+        result: exec_result,
+        attempts: exec_attempts,
+        resolved,
+        augmentation,
+        auto_route_policy,
+        started,
+        evidence,
+        has_image,
+        user_message,
+    } = execution;
+    let PromptAugmentation {
+        applied_steers,
+        applied_wakes,
+        rag_trace,
+        rag_trace_payload,
+    } = augmentation;
+    let prompt_id = &options.prompt_id;
+    let thread_id = &options.thread_id;
+    let trace_store = config.map(|cfg| cfg.prompt_trace_store.as_ref());
+    // Steers posted against this prompt_id mid-turn were never read by the CLI. Never drop them:
+    // carry them to the thread queue (applied by the next turn, on every outcome) or, without a
+    // thread, return them as `drained_steers` on success and otherwise leave them queued for
+    // `GET /v1/prompt/steer?id=<prompt_id>&drain=1`.
+    let carried_steers = match (prompt_id.as_deref(), thread_id.as_deref(), config) {
+        (Some(pid), Some(tid), Some(cfg)) => {
+            let carried = cfg.prompt_steer_queue.carry_over(pid, tid);
+            if carried > 0 {
+                cfg.prompt_trace_store.push_event(
+                    pid,
+                    PromptTraceEvent::new(
+                        "status",
+                        &format!("Carried {carried} steer(s) to the next turn"),
+                        "",
+                        "running",
+                        elapsed_millis_u64(started),
+                    ),
+                );
+            }
+            carried
+        }
+        _ => 0,
+    };
+    if turn.active.as_ref().is_some_and(|prompt| !prompt.finish()) {
+        if let (Some(pid), Some(store)) = (prompt_id.as_deref(), trace_store) {
+            store.push_event(
+                pid,
+                PromptTraceEvent::new(
+                    "error",
+                    "Interrupted",
+                    "prompt_interrupted",
+                    "error",
+                    elapsed_millis_u64(started),
+                ),
+            );
+        }
+        return error(409, "prompt_interrupted");
+    }
+    match exec_result {
+        Ok(out) if evidence && !crate::cores::verified(&out.reply) => {
+            error(422, "core_evidence_missing")
+        }
+        Ok(out) => {
+            if is_forbidden_model(&out.model) {
+                return error(502, "forbidden_model");
+            }
+            if let Some(cfg) = config
+                && !applied_wakes.is_empty()
+            {
+                cfg.prompt_wake_inbox.mark_applied_to_prompt(&applied_wakes);
+            }
+            let thread_reply_truncated = match recording {
+                Some((store, id)) => {
+                    let Ok(store) = store.lock() else {
+                        return error(500, "thread_reply_save_failed");
+                    };
+                    let Ok(message) = append_thread_prompt_message(
+                        &store,
+                        id,
+                        "assistant",
+                        &out.reply,
+                        Utc::now(),
+                    ) else {
+                        return error(500, "thread_reply_save_failed");
+                    };
+                    drop(store);
+                    if let Some(config) = config {
+                        match config.finish_recorded_prompt(
+                            id,
+                            crate::restart_continuation::RunStatus::Completed,
+                        ) {
+                            Ok(()) => {
+                                if let Some(active_prompt) = turn.active.as_ref() {
+                                    active_prompt.clear_recorded();
+                                }
+                            }
+                            Err(error) => {
+                                eprintln!("warning: failed to settle completed prompt: {error}");
+                            }
+                        }
+                    }
+                    message.partial
+                }
+                None => false,
+            };
+            let latency_ms = out.latency_ms.unwrap_or_else(|| {
+                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+            });
+            if let Some(history_path) = config.and_then(|cfg| cfg.prompt_history_path.as_deref()) {
+                let entry = PromptHistoryItem {
+                    ts: now.to_rfc3339(),
+                    prompt: bound_redacted_text(&resolved.prompt, MAX_PROMPT_HISTORY_TEXT_CHARS),
+                    reply: bound_redacted_text(&out.reply, MAX_PROMPT_HISTORY_TEXT_CHARS),
+                    provider: out.provider.clone(),
+                    model: out.model.clone(),
+                    project: resolved.project.clone(),
+                    effort: resolved.effort.clone(),
+                    latency_ms: Some(latency_ms),
+                    rag_trace: Some(rag_trace_payload.clone()),
+                };
+                let _ = append_prompt_history(history_path, entry);
+            }
+            let routed_tier = AutoRouteTier::from_provider(&out.provider).as_str();
+            let mut body_obj = Map::new();
+            body_obj.insert("ok".to_owned(), Value::Bool(true));
+            body_obj.insert("reply".to_owned(), Value::String(out.reply));
+            body_obj.insert("provider".to_owned(), Value::String(out.provider));
+            body_obj.insert("model".to_owned(), Value::String(out.model));
+            if let Some((_, id)) = recording {
+                body_obj.insert("thread_id".to_owned(), json!(id));
+                body_obj.insert(
+                    "thread_reply_truncated".to_owned(),
+                    json!(thread_reply_truncated),
+                );
+            }
+            body_obj.insert("latency_ms".to_owned(), Value::Number(latency_ms.into()));
+            if let Some(pid) = prompt_id.as_deref() {
+                body_obj.insert("prompt_id".to_owned(), Value::String(pid.to_owned()));
+            }
+            if !exec_attempts.is_empty()
+                && let Ok(val) = serde_json::to_value(&exec_attempts)
+            {
+                body_obj.insert("attempts".to_owned(), val);
+            }
+            if !applied_steers.is_empty()
+                && let Ok(val) = serde_json::to_value(&applied_steers)
+            {
+                body_obj.insert("applied_steers".to_owned(), val);
+            }
+            let drained_prompt_steers = match (prompt_id.as_deref(), thread_id.as_deref(), config) {
+                (Some(pid), None, Some(cfg)) => cfg.prompt_steer_queue.drain(pid),
+                _ => Vec::new(),
+            };
+            if !drained_prompt_steers.is_empty()
+                && let Ok(val) = serde_json::to_value(&drained_prompt_steers)
+            {
+                body_obj.insert("drained_steers".to_owned(), val);
+            }
+            if carried_steers > 0 {
+                body_obj.insert("carried_steers".to_owned(), json!(carried_steers));
+            }
+            if let (Some(tid), Some(cfg)) = (thread_id.as_deref(), config) {
+                let pending = cfg.prompt_steer_queue.list(tid).len();
+                if pending > 0 {
+                    body_obj.insert("pending_steers".to_owned(), json!(pending));
+                }
+            }
+            if let Some(ref policy) = auto_route_policy {
+                body_obj.insert(
+                    "auto_classification".to_owned(),
+                    json!({
+                        "category": policy.category,
+                        "is_high_risk": policy.is_high_risk,
+                        "requires_action_confirmation": policy.requires_action_confirmation,
+                        "matched_rules": policy.matched_rules,
+                        "routed_tier": routed_tier,
+                    }),
+                );
+            }
+            if let Ok(rag_val) = serde_json::to_value(&rag_trace) {
+                body_obj.insert("rag".to_owned(), rag_val);
+            }
+            if let Ok(rag_trace_val) = serde_json::to_value(&rag_trace_payload) {
+                body_obj.insert("rag_trace".to_owned(), rag_trace_val);
+            }
+            if let Some(ref preview) = rag_trace_payload.retrieved_context {
+                body_obj.insert(
+                    "rag_context_preview".to_owned(),
+                    Value::String(preview.clone()),
+                );
+            }
+            json_response(200, &Value::Object(body_obj))
+        }
+        Err(PromptError::InvalidInput(_)) => error(400, "invalid_request"),
+        Err(PromptError::ForbiddenModel(_)) => error(400, "forbidden_model"),
+        Err(PromptError::QuotaExhausted(_)) => {
+            use crate::usage_limit_recovery::{
+                LimitRecoveryCandidate, LimitRecoveryCommand, LimitRecoveryState,
+                USAGE_LIMIT_ERROR_CLASS, limit_recovery_command,
+            };
+
+            let failed_at = now + chrono::Duration::from_std(started.elapsed()).unwrap_or_default();
+            if recovery.is_none()
+                && let Some(cfg) = config.filter(|cfg| cfg.held_prompts.is_some())
+                && let Some((_, id)) = recording
+                && let Some(message) = user_message
+                && let Some(model) = resolved.model
+                && let Some(reset_at_ms) = crate::dispatch_eval::exhausted_reset_ms(
+                    snap.status,
+                    &resolved.provider,
+                    failed_at,
+                )
+            {
+                let failed_ms = failed_at.timestamp_millis();
+                let mut candidate = LimitRecoveryCandidate {
+                    id: id.to_owned(),
+                    status: "failed".into(),
+                    last_error_class: Some(USAGE_LIMIT_ERROR_CLASS.into()),
+                    usage_limit_reset_at_ms: Some(reset_at_ms),
+                    latest_run_id: Some(message.id),
+                    latest_run_completed_at_ms: Some(failed_ms),
+                    updated_at_ms: failed_ms,
+                    archived: false,
+                    settled_override: None,
+                    has_pending_runtime_request: false,
+                    limit_recovery: None,
+                    snoozed_until_ms: None,
+                };
+                if let Some(LimitRecoveryCommand::Arm { limit_recovery, .. }) =
+                    limit_recovery_command(&candidate, true, failed_ms, false)
+                {
+                    candidate.limit_recovery = Some(LimitRecoveryState {
+                        run_id: limit_recovery.run_id,
+                        reset_at_ms: limit_recovery.reset_at_ms,
+                        auto_resume: limit_recovery.auto_resume,
+                        snooze: limit_recovery.snooze,
+                        request_id: None,
+                    });
+                    cfg.restore_held_prompt(HeldPrompt {
+                        candidate,
+                        provider: resolved.provider,
+                        model,
+                        project: resolved.project,
+                        effort: resolved.effort,
+                        delegate_mode: options.delegate_mode,
+                        max_agents: options.max_agents.clone(),
+                    });
+                }
+            }
+            error(503, "quota_exhausted")
+        }
+        Err(PromptError::Busy(msg)) => {
+            let safe_msg = if msg == LOCAL_PROVIDER_BUSY_MESSAGE {
+                LOCAL_PROVIDER_BUSY_MESSAGE
+            } else if msg == COLAB_PROVIDER_BUSY_MESSAGE {
+                COLAB_PROVIDER_BUSY_MESSAGE
+            } else {
+                GENERIC_PROVIDER_BUSY_MESSAGE
+            };
+            error_with_retry_after(
+                429,
+                PROVIDER_BUSY_ERROR_CODE,
+                safe_msg,
+                PROVIDER_BUSY_RETRY_AFTER_SECS,
+            )
+        }
+        Err(ref err @ PromptError::Unavailable(_)) if has_image => vision_error_response(err),
+        Err(PromptError::Unavailable(_)) => error(503, "prompt_executor_unavailable"),
+        Err(PromptError::Timeout(_)) => error(504, "prompt_timeout"),
+        Err(PromptError::Backend(raw)) => prompt_backend_error_response(&raw),
+    }
+}
