@@ -521,6 +521,34 @@ class WatchCliTest(unittest.TestCase):
         disabled = self.run_tool("--today", "2027-01-01", "--no-watchlist")
         self.assertEqual(disabled.stdout, baseline.stdout)
 
+    def test_observed_tag_against_stored_tag(self):
+        for checked, tag, status, age in (
+            ("2026-12-08", "v1", "duplicate", 1),
+            ("2026-12-08", "v2", "recheck", 1),
+            ("2026-12-02", "v1", "recheck", 7),
+            ("bad", "v1", "recheck", None),
+            (None, "v1", "recheck", None),
+        ):
+            with self.subTest(checked=checked, tag=tag):
+                line = "- [WATCH] google/ax | last_tag: v1"
+                if checked:
+                    line += f" | last_checked: {checked}"
+                self.write_watchlist(line=line)
+                statuses, report = self.statuses("--today", "2026-12-09", "--observed-tag", f"google/ax={tag}")
+                self.assertEqual(statuses, [status, "duplicate"])
+                watch = report["decisions"][0]["watch"]
+                self.assertEqual(watch["last_release"], "v1")
+                self.assertEqual(watch["days_since_checked"], age)
+
+    def test_colab_watch_smoke_schedule(self):
+        path = TOOL.parents[1] / "examples/starter-config/schedules.example.json"
+        schedules = json.loads(path.read_text(encoding="utf-8"))["schedules"]
+        schedule, = [s for s in schedules if s["name"] == "Tier-0 watch dedup smoke check"]
+        self.assertEqual([schedule[k] for k in ("provider", "execution_mode", "status")],
+                         ["colab", "direct", "paused"])
+        self.assertEqual(schedule["cadence"], {"kind": "interval", "interval_secs": 86400})
+        self.assertIn(f">= {research_dedup.WATCH_RECHECK_INTERVAL_DAYS} days", schedule["prompt"])
+
     def test_sibling_watchlist_is_found_and_applied(self):
         self.write_watchlist()
         statuses, payload = self.statuses("--today", "2026-12-10")
