@@ -1,13 +1,14 @@
 // @vitest-environment jsdom
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-const AUTH_GATE_JS_PATH = resolve(__dirname, "../../web/auth_gate.js");
+const fsMod = "node:fs";
+const fs = await import(/* @vite-ignore */ fsMod);
+const authGateSource = fs.readFileSync("../web/auth_gate.js", "utf8") as string;
+
 const OVERLAY_ID = "fwAuthLoginOverlay";
 
 function loadAuthGateScript(): string {
-  return readFileSync(AUTH_GATE_JS_PATH, "utf8");
+  return authGateSource;
 }
 
 async function flushMicrotasks(): Promise<void> {
