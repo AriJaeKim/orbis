@@ -4,8 +4,8 @@ use super::{
 };
 use crate::context_policy::ContextPolicy;
 use crate::threads::{
-    DelegateRun, DelegateState, NewMessage, NewThread, ThreadMessage, ThreadPatch, ThreadRecord,
-    ThreadStore,
+    DelegateRun, DelegateState, MAX_MESSAGE_CONTENT_BYTES, NewMessage, NewThread, ThreadMessage,
+    ThreadPatch, ThreadRecord, ThreadStore,
 };
 use crate::wake_inbox::WakeInbox;
 use chrono::{DateTime, Utc};
@@ -330,6 +330,41 @@ impl SessionService {
             .lock()
             .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
         Ok(store.create_thread(input, now)?)
+    }
+
+    /// Create a thread and, when `initial_message` is non-empty, record it as
+    /// the first user message under the same store lock, so a thread created
+    /// for a first prompt never exists without that prompt. If the message
+    /// cannot be recorded the new thread is removed again.
+    pub fn create_thread_with_initial_message(
+        &self,
+        input: NewThread,
+        initial_message: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<ThreadRecord, ServiceError> {
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
+        let thread = store.create_thread(input, now)?;
+        let Some(text) = initial_message.filter(|t| !t.trim().is_empty()) else {
+            return Ok(thread);
+        };
+        let bounded = crate::dynamic_rag::truncate_utf8_bytes(text, MAX_MESSAGE_CONTENT_BYTES);
+        let message = NewMessage {
+            id: None,
+            role: "user".to_owned(),
+            content: bounded.to_owned(),
+            finish_reason: None,
+            partial: bounded.len() != text.len(),
+        };
+        match store.append_message(&thread.id, message, now) {
+            Ok((_, updated)) => Ok(updated),
+            Err(e) => {
+                let _ = store.delete_thread(&thread.id);
+                Err(e.into())
+            }
+        }
     }
 
     pub fn get_thread(&self, id: &str) -> Result<ThreadRecord, ServiceError> {

@@ -37368,6 +37368,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           })()),
           ...(project?.mainThreadId ? { project: project.ragProjectId || project.id, thread_id: project.mainThreadId,
             record_in_thread: true, rag_auto_inject: true, ad_hoc: false } : {}),
+          // Ordinary chats: the daemon saves the prompt and its reply or error in the thread.
+          ...(submitOpts?.livePrompt && replyThreadId && !project?.mainThreadId && !submitOpts?.sideChat
+            ? { log_in_thread: true } : {}),
           ...(submitOpts?.sideChat ? { ad_hoc: false, save_to_backlog: false } : {}),
           attachments: attachmentsPayload,
         };
@@ -69989,6 +69992,9 @@ function fwRecentWork(host, work) {
     const threadModel = String(document.getElementById("composerModel")?.value || "").trim() || DEFAULT_THREAD_MODEL;
     const createBody = { title: autoTitle, provider: threadProvider, model: threadModel };
     if (project_id) createBody.project_id = project_id;
+    // Saved with the thread, so a send that fails next cannot leave it empty.
+    const initialMessage = String(promptText || "").trim();
+    if (initialMessage) createBody.initial_message = initialMessage;
     let createdThread = null;
     const isSlowLink = typeof window.__fwIsSlowConnection === "function" && window.__fwIsSlowConnection();
     const requestThreadCreate = (clientId) => {
@@ -70871,7 +70877,8 @@ function fwRecentWork(host, work) {
       const serverMsgs = Array.isArray(data.messages) ? data.messages : (Array.isArray(thread.messages) ? thread.messages : []);
       window.chatContext?.refresh(thread);
       const cachedMsgs = localThreadsCache.get(String(tid)) || [];
-      const msgs = serverMsgs.length > 0 ? serverMsgs : cachedMsgs;
+      // The local copy can be ahead while the daemon is still saving a turn.
+      const msgs = serverMsgs.length >= cachedMsgs.length ? serverMsgs : cachedMsgs;
       const delegates = Array.isArray(data.delegates) ? data.delegates : [];
       work = { ...(thread.status || thread.state ? thread : work), messages: msgs };
       last = msgs.at(-1);
@@ -72469,11 +72476,11 @@ details.new-advanced-menu > summary:hover {
     position: fixed !important;
     top: auto !important;
     left: auto !important;
-    right: 14px !important;
+    right: var(--fw-nav-orb-inset, 14px) !important;
     bottom: calc(var(--fw-composer-h, 156px) + 76px) !important;
-    width: 50px !important;
-    height: 50px !important;
-    min-height: 50px !important;
+    width: var(--fw-nav-orb-size, 50px) !important;
+    height: var(--fw-nav-orb-size, 50px) !important;
+    min-height: var(--fw-nav-orb-size, 50px) !important;
     padding: 0 !important;
     border-radius: 999px !important;
     border: 1px solid color-mix(in srgb, var(--gem-accent, #8ab4f8) 46%, var(--gem-line-strong)) !important;

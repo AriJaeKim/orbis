@@ -486,6 +486,9 @@ pub struct PromptRequest {
     /// Dispatch using the stored thread's settings/history and save the turn there.
     #[serde(default)]
     pub record_in_thread: bool,
+    /// Keep the request's own routing but save the prompt and its outcome in the thread.
+    #[serde(default)]
+    pub log_in_thread: bool,
     #[serde(default)]
     pub touched_paths: Vec<String>,
     #[serde(default)]
@@ -5845,6 +5848,7 @@ pub fn respond_healthz(query: Option<&str>, environment: RuntimeEnvironment) -> 
 }
 
 mod attachments;
+mod passive_thread_log;
 pub use attachments::*;
 
 fn valid_prompt_meta_field(raw: &str, max_len: usize) -> bool {
@@ -6570,10 +6574,15 @@ pub fn respond_api_prompt_with_all_stores(
     feature_requests: Option<&crate::feature_requests::FeatureRequestStore>,
     now: DateTime<Utc>,
 ) -> Response {
-    respond_api_prompt_inner(
+    let thread_log = passive_thread_log::PassiveThreadLog::begin(body, config, now);
+    let response = respond_api_prompt_inner(
         query, body, snap, config, auto_policy, provider_eval, ad_hoc_store, feature_requests,
         now, None,
-    )
+    );
+    if let Some(log) = thread_log {
+        log.finish(&response, now);
+    }
+    response
 }
 
 #[allow(clippy::too_many_arguments)]
