@@ -13,6 +13,22 @@
   },
   "openapi": "3.0.3",
   "paths": {
+    "/v1/attachments": {
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Upload a prompt attachment",
+        "x-audience": "Ui"
+      }
+    },
     "/v1/backlog": {
       "get": {
         "responses": {
@@ -151,6 +167,22 @@
         ],
         "summary": "Start a delegated task",
         "x-audience": "Internal"
+      }
+    },
+    "/v1/fleet/peers": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List fleet peers and sharing settings",
+        "x-audience": "Ui"
       }
     },
     "/v1/health": {
@@ -475,6 +507,22 @@
         ],
         "summary": "Read token economics",
         "x-audience": "Operator"
+      }
+    },
+    "/v1/transcribe": {
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Transcribe an audio clip",
+        "x-audience": "Ui"
       }
     },
     "/v1/wake/inbox": {

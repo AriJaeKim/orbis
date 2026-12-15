@@ -9,6 +9,7 @@ import {
   type FleetPeersResponse,
   type FleetSharingConfig,
 } from "../daemonApi";
+import { V1_ROUTES } from "../generated/v1-client";
 import { CAPABILITY_COLUMNS, FleetMeshSharingCard } from "./FleetMeshSharingCard";
 
 afterEach(() => {
@@ -102,10 +103,10 @@ describe("FleetMeshSharingCard", () => {
     const sample = makeSampleResponse();
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
-      if (url === "/api/fleet/peers") {
+      if (url === V1_ROUTES.getFleetPeers) {
         return new Response(JSON.stringify(sample), { status: 200 });
       }
-      if (url === "/api/toggles" && init?.method === "PATCH") {
+      if (url === V1_ROUTES.patchToggles && init?.method === "PATCH") {
         const body = JSON.parse(String(init.body)) as { fleet_sharing: Record<string, unknown> };
         const nextConfig: FleetSharingConfig = {
           ...sample.fleet_sharing,
@@ -136,7 +137,7 @@ describe("FleetMeshSharingCard", () => {
     fireEvent.click(defaultLlms);
 
     await waitFor(() => {
-      const patchCall = fetchMock.mock.calls.find(([url, init]) => url === "/api/toggles" && init?.method === "PATCH");
+      const patchCall = fetchMock.mock.calls.find(([url, init]) => url === V1_ROUTES.patchToggles && init?.method === "PATCH");
       expect(patchCall).toBeTruthy();
       const sent = JSON.parse(String(patchCall?.[1]?.body));
       expect(sent).toEqual({
@@ -149,7 +150,7 @@ describe("FleetMeshSharingCard", () => {
     fireEvent.click(alphaSkills);
 
     await waitFor(() => {
-      const patchCalls = fetchMock.mock.calls.filter(([url, init]) => url === "/api/toggles" && init?.method === "PATCH");
+      const patchCalls = fetchMock.mock.calls.filter(([url, init]) => url === V1_ROUTES.patchToggles && init?.method === "PATCH");
       const lastSent = JSON.parse(String(patchCalls[patchCalls.length - 1]?.[1]?.body));
       expect(lastSent).toEqual({
         fleet_sharing: {
@@ -166,7 +167,7 @@ describe("FleetMeshSharingCard", () => {
     fireEvent.click(resetBtn);
 
     await waitFor(() => {
-      const patchCalls = fetchMock.mock.calls.filter(([url, init]) => url === "/api/toggles" && init?.method === "PATCH");
+      const patchCalls = fetchMock.mock.calls.filter(([url, init]) => url === V1_ROUTES.patchToggles && init?.method === "PATCH");
       const lastSent = JSON.parse(String(patchCalls[patchCalls.length - 1]?.[1]?.body));
       expect(lastSent).toEqual({
         fleet_sharing: {
@@ -202,7 +203,7 @@ describe("FleetMeshSharingCard", () => {
     expect(defaultRag.checked).toBe(true);
   });
 
-  it("handles missing /api/fleet/peers endpoint and normalizes payloads safely", async () => {
+  it("handles a missing fleet peers endpoint and normalizes payloads safely", async () => {
     const fetchMock = vi.fn(async () => new Response("Not Found", { status: 404 }));
     vi.stubGlobal("fetch", fetchMock);
 

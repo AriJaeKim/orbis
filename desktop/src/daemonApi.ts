@@ -25,6 +25,7 @@ import {
   type WebPromptRequest,
 } from "./browserDaemonTransport";
 import type { FailureKind } from "./connectionRuntime";
+import { V1_ROUTES } from "./generated/v1-client";
 import type { DashboardSnapshot, Health, MeterRow, WatcherState } from "./types";
 
 export type LiveSource = "live" | "snapshot";
@@ -1210,7 +1211,7 @@ export function startDaemonEventStream(options: DaemonEventStreamOptions): Daemo
 }
 
 // ---------------------------------------------------------------------------
-// Fleet Mesh Sharing (`GET /api/fleet/peers` & `PATCH /api/toggles`)
+// Fleet Mesh Sharing (GET FLEET_PEERS_ENDPOINT & PATCH TOGGLES_ENDPOINT)
 // ---------------------------------------------------------------------------
 
 export type FleetCapability = "local_llms" | "rag" | "skills" | "services" | "schedules" | "updates";
@@ -1283,8 +1284,8 @@ export interface FleetPeersResponse {
   legacy: boolean;
 }
 
-const FLEET_PEERS_ENDPOINT = "/api/fleet/peers";
-const TOGGLES_ENDPOINT = "/api/toggles";
+export const FLEET_PEERS_ENDPOINT = V1_ROUTES.getFleetPeers;
+export const TOGGLES_ENDPOINT = V1_ROUTES.getToggles;
 
 export function createDefaultFleetSharingConfig(localLlmsDefault = true): FleetSharingConfig {
   return {
@@ -1502,7 +1503,7 @@ export async function patchFleetSharing(patch: FleetSharingPatch): Promise<Fleet
 }
 
 // ---------------------------------------------------------------------------
-// Per-Model Burn Mode Overrides (`GET /api/toggles` & `PATCH /api/toggles`)
+// Per-Model Burn Mode Overrides (GET & PATCH TOGGLES_ENDPOINT)
 // ---------------------------------------------------------------------------
 
 export type BurnModeModelsMap = Record<string, boolean>;

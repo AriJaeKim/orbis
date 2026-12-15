@@ -19,6 +19,7 @@ import type {
   HarnessPromptResponse,
   ThreadChange,
 } from "./daemonApi";
+import { V1_ROUTES } from "./generated/v1-client";
 import { sanitizeRegistry, sanitizeView } from "./registry";
 import {
   PROVIDERS_SCHEMA_VERSION,
@@ -55,8 +56,8 @@ export const ROUTE_PROVIDERS = "/v1/providers";
 export const ROUTE_THREADS = "/v1/threads";
 export const ROUTE_DELEGATES = "/v1/delegates";
 export const ROUTE_WEB_PROMPT = "/api/prompt";
-export const ROUTE_ATTACHMENTS = "/api/attachments";
-export const ROUTE_TRANSCRIBE = "/api/transcribe";
+export const ROUTE_ATTACHMENTS = V1_ROUTES.postAttachments;
+export const ROUTE_TRANSCRIBE = V1_ROUTES.postTranscribe;
 export const ROUTE_HARNESS_PROMPT = "/v1/harness/prompt";
 export const ROUTE_SCHEDULES = "/v1/schedules";
 export const ROUTE_SCHEDULES_PREVIEW = "/v1/schedules/preview";
@@ -659,7 +660,7 @@ export interface UploadedAttachment {
   size: number;
 }
 
-/** `POST /api/attachments` -> saves a base64 `data_url` and returns an `upload_id` for `/api/prompt`. */
+/** POST ROUTE_ATTACHMENTS -> saves a base64 `data_url` and returns an `upload_id` for ROUTE_WEB_PROMPT. */
 export async function browserUploadAttachment(dataUrl: string, name?: string): Promise<UploadedAttachment> {
   const obj = await browserDaemonFetchJson({
     method: "POST",
@@ -674,7 +675,7 @@ export async function browserUploadAttachment(dataUrl: string, name?: string): P
   return obj as unknown as UploadedAttachment;
 }
 
-/** `POST /api/transcribe` -> transcript text; rejects with the daemon error when no backend is configured. */
+/** POST ROUTE_TRANSCRIBE -> transcript text; rejects with the daemon error when no backend is configured. */
 export async function browserTranscribeAudio(dataUrl: string): Promise<string> {
   const obj = await browserDaemonFetchJson({
     method: "POST",

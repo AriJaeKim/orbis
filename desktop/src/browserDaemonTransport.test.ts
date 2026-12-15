@@ -37,6 +37,7 @@ import {
   ROUTE_WEB_PROMPT,
 } from "./browserDaemonTransport";
 import { scheduleClient } from "./components/scheduled-tasks/scheduleClient";
+import { V1_ROUTES } from "./generated/v1-client";
 import { connectionOutcome, fetchSourcedDashboard, getDaemonThread, listDaemonThreads } from "./daemonApi";
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -100,8 +101,8 @@ describe("browserDaemonTransport", () => {
     expect(up.upload_id).toBe("20261210T000000Z_abc.png");
     expect(await browserTranscribeAudio("data:audio/webm;base64,AAAA")).toBe("hello world");
     expect(fetchMock.mock.calls.map(([url, init]) => [url, init?.method])).toEqual([
-      ["/api/attachments", "POST"],
-      ["/api/transcribe", "POST"],
+      [V1_ROUTES.postAttachments, "POST"],
+      [V1_ROUTES.postTranscribe, "POST"],
     ]);
   });
 
