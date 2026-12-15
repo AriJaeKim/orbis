@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { ScheduleForm } from "./ScheduleForm";
-import { type ScheduleClient, type ScheduleInput, type ScheduleList, type SchedulePatch } from "./scheduleClient";
+import { schedulePatch, type ScheduleClient, type ScheduleInput, type ScheduleList } from "./scheduleClient";
 import {
   filterScheduledTasks, readScheduledTasksSnapshot, scheduledTaskFilters, scheduledTaskStatusLabels,
   type ScheduledTask, type ScheduledTaskFilter,
@@ -83,10 +83,7 @@ export function ScheduledTasksPanel(props: ScheduledTasksPanelProps) {
     if (editor.kind === "create") {
       void mutate("save", () => client.create(input), "Schedule created.");
     } else {
-      const patch: SchedulePatch = {};
-      if (input.name !== editor.initial.name) patch.name = input.name;
-      if (input.prompt !== editor.initial.prompt) patch.prompt = input.prompt;
-      if (JSON.stringify(input.cadence) !== JSON.stringify(editor.initial.cadence)) patch.cadence = input.cadence;
+      const patch = schedulePatch(editor.initial, input);
       if (!Object.keys(patch).length) { closeEditor(); return; }
       void mutate("save", () => client.edit(editor.id, patch), "Schedule updated.");
     }

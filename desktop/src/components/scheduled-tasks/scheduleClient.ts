@@ -4,8 +4,25 @@ import { browserScheduleRequest, shouldUseBrowserDaemonTransport } from "../../b
 import { readScheduledTasksSnapshot, type ScheduledTaskStatus } from "./scheduledTasksModel";
 
 export type Cadence = { kind: "interval"; interval_secs: number } | { kind: "cron"; expression: string };
-export interface ScheduleInput { name: string; prompt: string; cadence: Cadence }
-export type SchedulePatch = Partial<ScheduleInput> & { status?: "active" | "paused" };
+/// How a run is delivered: posted to a console thread, handed to a delegate agent, or sent straight to a provider.
+export type ScheduleRoute = "console" | "delegate" | "direct";
+export const SCHEDULE_ROUTES: readonly ScheduleRoute[] = ["console", "delegate", "direct"];
+export interface ScheduleInput {
+  name: string;
+  prompt: string;
+  cadence: Cadence;
+  /// Provider and model ids. Empty or absent means the daemon default.
+  provider?: string;
+  model?: string;
+  /// Sent to the daemon as `execution_mode`.
+  route?: ScheduleRoute;
+}
+export type SchedulePatch = Partial<Omit<ScheduleInput, "route">> & { status?: "active" | "paused"; execution_mode?: ScheduleRoute };
+
+/// Daemon rule for provider and model ids: up to 128 of `A-Z a-z 0-9 - _ : .`.
+export const SCHEDULE_ID_PATTERN = /^[A-Za-z0-9_:.-]{1,128}$/;
+/// Local providers cannot take a delegate run (the daemon rejects them).
+export const NON_DELEGATE_PROVIDERS = new Set(["bonsai", "ollama", "freehand"]);
 
 function object(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -40,7 +57,13 @@ export function parseScheduleList(response: unknown) {
     if (typeof id !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(id) || id === "preview" ||
         typeof name !== "string" || !name.trim() || typeof prompt !== "string" || !prompt.trim() ||
         !cadence || (status !== "active" && status !== "paused" && status !== "completed")) return { id };
-    editors.set(id, { name, prompt, cadence });
+    const editor: ScheduleInput = { name, prompt, cadence };
+    if (typeof row.provider === "string" && row.provider) editor.provider = row.provider;
+    if (typeof row.model === "string" && row.model) editor.model = row.model;
+    if (row.execution_mode === "console" || row.execution_mode === "delegate" || row.execution_mode === "direct") {
+      editor.route = row.execution_mode;
+    }
+    editors.set(id, editor);
     return { id, title: name, enabled: status === "active", completed: status === "completed",
       nextRun: status === "active" ? row.next_run_at_ms : null,
       lastRun: row.last_run_at_ms ?? null, runCount: row.run_count,
@@ -55,10 +78,34 @@ export function parseScheduleList(response: unknown) {
 
 type ScheduleRequest =
   | { operation: "list" }
-  | { operation: "create"; payload: ScheduleInput }
+  | { operation: "create"; payload: CreatePayload }
   | { operation: "edit"; id: string; payload: SchedulePatch }
   | { operation: "delete" | "run"; id: string }
   | { operation: "preview"; payload: { cadence: Cadence; time_zone: string; count: number } };
+
+type CreatePayload = Omit<ScheduleInput, "route"> & { execution_mode?: ScheduleRoute };
+
+/// Builds the create body: blank provider and model are left out so the daemon applies its defaults.
+export function createPayload({ route, provider, model, ...rest }: ScheduleInput): CreatePayload {
+  const payload: CreatePayload = { ...rest };
+  if (provider?.trim()) payload.provider = provider.trim();
+  if (model?.trim()) payload.model = model.trim();
+  if (route) payload.execution_mode = route;
+  return payload;
+}
+
+/// Builds the edit body from the fields that changed. A cleared provider or model is sent as "", which the
+/// daemon stores as "use the default".
+export function schedulePatch(before: ScheduleInput, after: ScheduleInput): SchedulePatch {
+  const patch: SchedulePatch = {};
+  if (after.name !== before.name) patch.name = after.name;
+  if (after.prompt !== before.prompt) patch.prompt = after.prompt;
+  if (JSON.stringify(after.cadence) !== JSON.stringify(before.cadence)) patch.cadence = after.cadence;
+  if ((after.provider ?? "") !== (before.provider ?? "")) patch.provider = after.provider ?? "";
+  if ((after.model ?? "") !== (before.model ?? "")) patch.model = after.model ?? "";
+  if ((after.route ?? "console") !== (before.route ?? "console")) patch.execution_mode = after.route ?? "console";
+  return patch;
+}
 
 const request = (req: ScheduleRequest): Promise<unknown> => {
   if (shouldUseBrowserDaemonTransport(isLiveTauri())) {
@@ -69,7 +116,7 @@ const request = (req: ScheduleRequest): Promise<unknown> => {
 
 export const scheduleClient = {
   list: async () => parseScheduleList(await request({ operation: "list" })),
-  create: (payload: ScheduleInput) => request({ operation: "create", payload }),
+  create: (input: ScheduleInput) => request({ operation: "create", payload: createPayload(input) }),
   edit: (id: string, payload: SchedulePatch) => request({ operation: "edit", id, payload }),
   remove: (id: string) => request({ operation: "delete", id }),
   run: (id: string) => request({ operation: "run", id }),

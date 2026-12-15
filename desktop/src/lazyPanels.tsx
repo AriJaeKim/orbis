@@ -23,6 +23,9 @@ export const { Panel: FleetGraphPanel, preload: preloadGraph } = lazyPanel(
 export const { Panel: ScheduledTasksPanel, preload: preloadSchedules } = lazyPanel(
   () => import("./components/scheduled-tasks/ScheduledTasksPanel").then((module) => ({ default: module.ScheduledTasksPanel })),
 );
+export const { Panel: ImprovementLoops, preload: preloadLoops } = lazyPanel(
+  () => import("./components/scheduled-tasks/ImprovementLoops").then((module) => ({ default: module.ImprovementLoops })),
+);
 export const { Panel: OrbisFlowchartView, preload: preloadFlowchart } = lazyPanel(
   () => import("./components/orbis-flowchart/OrbisFlowchartView").then((module) => ({ default: module.OrbisFlowchartView })),
 );

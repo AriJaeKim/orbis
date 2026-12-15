@@ -23,10 +23,11 @@ import "./operator-controls.css";
 export interface ContextWindowPanelViewProps {
   config: ContextWindowConfig;
   hostConfirmed?: boolean;
+  readOnly?: boolean;
   dispatch: (action: ContextWindowAction) => void;
 }
 
-export function ContextWindowPanelView({ config, hostConfirmed = false, dispatch }: ContextWindowPanelViewProps) {
+export function ContextWindowPanelView({ config, hostConfirmed = false, readOnly = false, dispatch }: ContextWindowPanelViewProps) {
   const baseId = useId();
   const impact = computeContextImpact(config);
   const compactInputId = `${baseId}-compact-pct`;
@@ -43,8 +44,19 @@ export function ContextWindowPanelView({ config, hostConfirmed = false, dispatch
             Control automatic compaction, safe context clearing, and token window sizing.
           </p>
           <p className="op-control-hint" role="status">
-            {hostConfirmed ? "Host confirmed" : "Draft · Pending host confirmation"}
+            {readOnly
+              ? hostConfirmed
+                ? "Host confirmed · Read-only (apply to daemon not wired)"
+                : "Local draft only · Apply to daemon unavailable (read-only)"
+              : hostConfirmed
+                ? "Host confirmed"
+                : "Draft · Pending host confirmation"}
           </p>
+          {readOnly && (
+            <button type="button" className="btn" disabled data-testid="context-window-apply-btn">
+              Apply to daemon (unavailable — read-only)
+            </button>
+          )}
         </div>
         <span className="op-pill op-pill-info" data-testid="context-window-summary">
           {config.contextWindowMode === "auto"
@@ -235,11 +247,13 @@ export interface ContextWindowPanelProps {
   storage?: StorageLike | null;
   /** Effective settings read from the host. */
   effectiveConfig?: ContextWindowConfig;
+  /** True when the daemon policy can be read but applying edits is not wired yet. */
+  readOnly?: boolean;
   /** Reports edits to the local draft. */
   onChange?: (config: ContextWindowConfig) => void;
 }
 
-export function ContextWindowPanel({ initialConfig, storage, effectiveConfig, onChange }: ContextWindowPanelProps) {
+export function ContextWindowPanel({ initialConfig, storage, effectiveConfig, readOnly = false, onChange }: ContextWindowPanelProps) {
   const [config, setConfig] = useState<ContextWindowConfig>(() =>
     initialConfig ? normalizeContextWindowConfig(initialConfig) : loadContextWindowConfig(storage),
   );
@@ -259,6 +273,7 @@ export function ContextWindowPanel({ initialConfig, storage, effectiveConfig, on
     <ContextWindowPanelView
       config={config}
       hostConfirmed={hostConfirmed}
+      readOnly={readOnly}
       dispatch={(action) => setConfig((prev) => reduceContextWindowConfig(prev, action))}
     />
   );
