@@ -110,10 +110,12 @@ fn validate(action: &ProposedAction) -> Result<(), &'static str> {
     {
         return Err("action notes too long");
     }
-    if let Some(repo) = &action.repo {
-        if !valid_action_repo(repo) {
-            return Err("invalid owner/repo");
-        }
+    if action
+        .repo
+        .as_deref()
+        .is_some_and(|repo| !valid_action_repo(repo))
+    {
+        return Err("invalid owner/repo");
     }
     Ok(())
 }
