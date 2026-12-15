@@ -12,7 +12,6 @@ import re
 import subprocess
 
 from .release_profiles import UU, Stop
-from .wiring_ratchet import check_shrink_only
 
 SUNSET_REGISTRY = 'docs/api_sunset.json'
 DEBT_LEDGER = 'docs/feature_wiring_debt.json'
@@ -147,10 +146,12 @@ def debt_total(ledger):
 def check_debt(current, previous, allow_unchanged_reason=None):
     """Refuse new wiring debt, and unreduced debt unless a reason is given. Returns (before, after)."""
     after, before = debt_total(current), debt_total(previous)
-    try:
-        check_shrink_only(current, previous)
-    except ValueError as e:
-        raise Stop('wiring debt grew since the previous release. %s' % e)
+    for surface, groups in current.items():
+        for status, names in groups.items():
+            added = sorted(set(names) - set(previous.get(surface, {}).get(status, [])))
+            if added:
+                raise Stop('wiring debt grew since the previous release. Remove additions to %s: '
+                           '%s / %s / %s' % (DEBT_LEDGER, surface, status, added))
     if after and after >= before:
         reason = (allow_unchanged_reason or '').strip()
         if not reason:

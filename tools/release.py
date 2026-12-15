@@ -29,7 +29,7 @@ RELEASE_DOCS = ('LICENSE', 'NOTICE', 'README.md', 'AGENTS.md', 'CONTRIBUTING.md'
 _sibling_imports = _run_path(str(Path(__file__).resolve().parent / "checkout_imports.py"))["sibling_imports"]
 with _sibling_imports(globals(),
                       'release_profiles', 'release_manifest', 'release_archives', 'release_license', 'release_cli',
-                      'release_gates', 'wiring_ratchet'):
+                      'release_gates'):
     from .release_profiles import (MANIFEST, UU, ED, TOP, BINARIES, PROFILE_ORDER,
         DEFAULT_PROFILE, RELEASE_PROFILES, Stop, get_profile, profiles_manifest, manifest_filename,
         archive_filename, patch_filename, _patch_matches_profile, cmd_profiles)
