@@ -2,6 +2,23 @@
 
 All notable changes to Orbis are recorded here. Versions follow the `VERSION` file.
 
+## 0.3.2
+
+Reliability, session persistence, token-guard, RAG evaluation, and compute-routing release for **Orbis** (7 merged PRs on `dev` since `v0.3.1` / `74a11dc2`, bumping workspace manifests to `0.3.2`).
+
+### Added
+
+- **Leave-and-Return Thread Turn Persistence & Mobile Orbit Clearance (`#352`):** Persists user prompts and replies on the daemon for ordinary chats (`log_in_thread`) with credential redaction and clear-generation guards, and clears the mobile Orbit button from floating action pills.
+- **Stay Logged In Persistent Sessions (`#346`):** Adds 30-day persistent `HttpOnly`/`SameSite=Strict` session cookies with daemon TTL enforcement and clock-rollback logout revocation.
+- **Output Timestamps (`#347`):** Displays local timestamps on thread/output messages.
+- **Token Guard Hooks & Meter Patterns (`#343`, `BL-0034`):** Ports prompt-cache cold-miss detection, mid-session rule-edit guard, bounded command-output filtering, and surgical read guard into Rust hooks and meters.
+- **3-Tier Compute Escalation for Auto Schedules (`#351`, `BL-0035`):** Routes `provider: auto` schedules across Tier 0 local/Colab, Tier 1 fast cloud, and Tier 2 targeted escalation by compute needs and provider availability.
+- **FTS5 Incremental Merge & Hybrid RAG RRF Eval (`#345`, `BL-0016`/`BL-0017`):** Adds FTS5 incremental merge benchmark and 3-query hybrid RAG lexical-vs-vector RRF evaluation.
+
+### Changed & Improved
+
+- **SQLite Memory Bounding (`#350`):** Configures SQLite `soft_heap_limit` to bound daemon database memory growth under sustained load.
+
 ## 0.3.1
 
 Feature, efficiency, security hardening, and modularity release for **Orbis** (6 merged PRs on `dev` since `v0.3.0` / `2cc1ec5b`, bumping workspace manifests to `0.3.1`).
