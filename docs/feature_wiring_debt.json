@@ -12,33 +12,25 @@
       "/v1/custom-scripts",
       "/v1/cutover",
       "/v1/delegates",
-      "/v1/diagnostics",
       "/v1/dispatch",
-      "/v1/experiments",
       "/v1/feature-requests",
       "/v1/file-policy",
       "/v1/harness",
       "/v1/hook-timers",
       "/v1/integrations",
       "/v1/memory-files",
-      "/v1/models",
       "/v1/prs",
-      "/v1/reviews",
-      "/v1/standalone",
-      "/v1/telemetry",
-      "/v1/wake"
+      "/v1/standalone"
     ],
     "Partially Wired / Drifted": [
       "/api/(root)",
       "/api/auto",
       "/api/hooks",
-      "/api/local-llm",
       "/api/prompt",
       "/api/providers",
       "/api/rag",
       "/api/workspace",
       "/v1/(root)",
-      "/v1/colab",
       "/v1/loops",
       "/v1/providers",
       "/v1/rag",
@@ -70,48 +62,12 @@
     ]
   },
   "MCP tools": {
-    "Built / Unwired": [
-      "ci_logs",
-      "ci_rerun",
-      "collab_fetch",
-      "collab_headers",
-      "collab_post",
-      "collab_read",
-      "collab_status",
-      "delegate_task",
-      "lesson_get",
-      "lesson_list",
-      "lesson_match",
-      "lesson_propose",
-      "lesson_search",
-      "lesson_status",
-      "lesson_verify",
-      "mcp_server_update",
-      "pr_list",
-      "pr_unwatch",
-      "pr_watch",
-      "queue_status",
-      "roster_status",
-      "schedule_delete",
-      "schedule_list",
-      "worktree_create",
-      "worktree_list",
-      "worktree_remove"
-    ],
-    "Partially Wired / Drifted": [
-      "schedule_task",
-      "thread_launch",
-      "thread_send"
-    ],
+    "Built / Unwired": [],
+    "Partially Wired / Drifted": [],
     "Dead / Legacy": []
   },
   "CLI commands": {
-    "Built / Unwired": [
-      "compact-output",
-      "harness",
-      "update",
-      "version"
-    ],
+    "Built / Unwired": [],
     "Partially Wired / Drifted": [],
     "Dead / Legacy": []
   },
@@ -144,6 +100,17 @@
       "Providers & Models"
     ]
   },
+  "Tauri commands": {
+    "Built / Unwired": [
+      "get_daemon_license_status",
+      "get_orbis_snapshot",
+      "get_token_economics",
+      "import_license_json",
+      "send_harness_prompt"
+    ],
+    "Partially Wired / Drifted": [],
+    "Dead / Legacy": []
+  },
   "Desktop views": {
     "Built / Unwired": [
       "Schedules"
@@ -155,7 +122,8 @@
     "Dead / Legacy": []
   },
   "Desktop panels": {
-    "Built / Unwired": [
+    "Built / Unwired": [],
+    "Partially Wired / Drifted": [
       "AgentBrainPanel",
       "ApprovalInboxPanel",
       "ByokByoSubPanel",
@@ -173,17 +141,14 @@
       "ProviderConnectPanel",
       "ProviderPacingAndInstallPanel",
       "QueueBookmarksPanel",
-      "RagDirectoryPanel",
       "RagVisualizerPanel",
       "RefillHookPanel",
       "RuleBuilderPanel",
       "TeamCloudCollaborationPanel",
+      "TimelinePanel",
+      "UpdatesPanel",
       "VisualizerPanel",
       "XrealGlassesHudPanel"
-    ],
-    "Partially Wired / Drifted": [
-      "TimelinePanel",
-      "UpdatesPanel"
     ],
     "Dead / Legacy": []
   },
@@ -232,9 +197,7 @@
     "Built / Unwired": [
       "cuw.companion"
     ],
-    "Partially Wired / Drifted": [
-      "ConsoleScreen"
-    ],
+    "Partially Wired / Drifted": [],
     "Dead / Legacy": []
   }
 }

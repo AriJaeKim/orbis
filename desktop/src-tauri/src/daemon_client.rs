@@ -2280,7 +2280,8 @@ mod tests {
         assert_eq!(got["peers"][0]["host"], Value::String("alpha-node".into()));
 
         // Honest unavailable / empty peer list passes through with ok: false.
-        const EMPTY_BODY: &[u8] = br#"{"schema_version":1,"ok":false,"share_tailscale_local_llms":false,"fleet_sharing":{"local_llms":false,"rag":true,"skills":true,"services":true,"schedules":true,"updates":true,"peers":{}},"nodes":[],"peers":[]}"#;
+        const EMPTY_BODY: &[u8] = br#"{"schema_version":1,"ok":false,"share_tailscale_local_llms":false,
+            "fleet_sharing":{"local_llms":false,"rag":true,"skills":true,"services":true,"schedules":true,"updates":true,"peers":{}},"nodes":[],"peers":[]}"#;
         let (port_empty, _) = serve(1, |_| http("200 OK", EMPTY_BODY));
         let empty = get_fleet_peers(&api(port_empty)).unwrap();
         assert_eq!(empty["ok"], Value::Bool(false));

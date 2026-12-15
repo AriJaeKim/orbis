@@ -142,15 +142,19 @@ fn handle(
             "approve" => ("todo", "in_progress"),
             _ => return Err(Error::Invalid),
         };
-        open(store)?.write(|tx| {
-            let now = Utc::now().to_rfc3339();
-            if tx.execute(
-                "UPDATE backlog_items SET status=?,updated_at=? WHERE id=? AND status=? AND terminal_receipt_json IS NULL",
-                params![to, now, change.id, from],
-            )? != 1 {
-                return Err(Error::Conflict);
-            }
-            event(tx, &change.id, &now, &change.action)
+        with_ledger(store, |db| {
+            db.write(|tx| {
+                let now = Utc::now().to_rfc3339();
+                if tx.execute(
+                    "UPDATE backlog_items SET status=?,updated_at=? \
+                     WHERE id=? AND status=? AND terminal_receipt_json IS NULL",
+                    params![to, now, change.id, from],
+                )? != 1
+                {
+                    return Err(Error::Conflict);
+                }
+                event(tx, &change.id, &now, &change.action)
+            })
         })?;
         return Ok(json_response(200, &json!({"ok":true,"id":change.id})));
     }

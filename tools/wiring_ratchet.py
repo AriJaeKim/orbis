@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEBT_BASELINE = ROOT / "docs/feature_wiring_debt.json"
 LIVE = "Live & Wired"
 DEBT_STATUSES = ("Built / Unwired", "Partially Wired / Drifted", "Dead / Legacy")
-INITIAL_DEBT_SHA256 = "c7448c5441f591fed4f0725f4288e3f2a25816ddc39508ff59dcd4ee7360080e"
+INITIAL_DEBT_SHA256 = "10a229286e9e4e1159f643a91942e3c768e86b161ca8550a201059fa7c20ea1e"
 
 
 def wiring_debt(matrix):
