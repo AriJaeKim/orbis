@@ -1,0 +1,449 @@
+/* ==========================================================================
+   Fleet Watch — Orbis 3D Trace-Follow Request Orbit
+   Zero-conflict standalone stylesheet (.fw-oto-*) driven by live CSS theme
+   variables (--gem-bg, --gem-surface, --gem-accent, --gem-ink, --ok,
+   --amber, --danger). Zero emojis; monochrome SVG icons only.
+   ========================================================================== */
+
+.fw-oto-root {
+  --oto-bg: var(--gem-bg, var(--bg, #131314));
+  --oto-surface: var(--gem-surface, var(--bg-card, #1e1f20));
+  --oto-surface-2: var(--gem-surface-2, var(--bg-raised, #282a2c));
+  --oto-accent: var(--gem-accent, var(--accent, #8ab4f8));
+  --oto-ink: var(--gem-ink, var(--ink, #e3e3e3));
+  --oto-ink-2: var(--gem-ink-2, var(--ink-2, #c4c7c5));
+  --oto-ink-3: var(--gem-ink-3, var(--ink-3, #8e918f));
+  --oto-ok: var(--ok, #34b37e);
+  --oto-amber: var(--amber, #e89b3c);
+  --oto-danger: var(--danger, #e05252);
+
+  --oto-border: color-mix(in srgb, var(--oto-ink) 12%, transparent);
+  --oto-border-strong: color-mix(in srgb, var(--oto-accent) 42%, transparent);
+  --oto-glass-bg: color-mix(in srgb, var(--oto-surface) 82%, transparent);
+  --oto-panel-bg: color-mix(in srgb, var(--oto-bg) 88%, var(--oto-surface) 12%);
+  --oto-accent-soft: color-mix(in srgb, var(--oto-accent) 16%, transparent);
+  --oto-ok-soft: color-mix(in srgb, var(--oto-ok) 16%, transparent);
+  --oto-amber-soft: color-mix(in srgb, var(--oto-amber) 18%, transparent);
+  --oto-danger-soft: color-mix(in srgb, var(--oto-danger) 18%, transparent);
+  --oto-shadow: 0 14px 36px color-mix(in srgb, var(--oto-bg) 72%, transparent);
+
+  --oto-radius-lg: 18px;
+  --oto-radius-md: 12px;
+  --oto-radius-sm: 9px;
+  --oto-radius-pill: 999px;
+  --oto-viewport-h: 360px;
+  --oto-font-sans: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+  --oto-font-mono: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  box-sizing: border-box;
+  border-radius: var(--oto-radius-lg);
+  border: 1px solid var(--oto-border);
+  background:
+    radial-gradient(
+      120% 90% at 50% 0%,
+      color-mix(in srgb, var(--oto-accent) 10%, transparent),
+      transparent 65%
+    ),
+    var(--oto-panel-bg);
+  color: var(--oto-ink);
+  font-family: var(--oto-font-sans);
+  overflow: hidden;
+  box-shadow: var(--oto-shadow);
+  isolation: isolate;
+}
+
+.fw-oto-root *,
+.fw-oto-root *::before,
+.fw-oto-root *::after {
+  box-sizing: border-box;
+}
+
+.fw-oto-root [hidden] {
+  display: none !important;
+}
+
+/* ── Header Bar ─────────────────────────────────────────────────────────── */
+
+.fw-oto-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--oto-border);
+  background: color-mix(in srgb, var(--oto-surface) 76%, transparent);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+.fw-oto-title-group {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.fw-oto-beacon {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--oto-ink-3);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--oto-ink-3) 20%, transparent);
+  transition: background-color 180ms ease, box-shadow 180ms ease;
+}
+
+.fw-oto-beacon[data-status="active"] {
+  background: var(--oto-accent);
+  box-shadow: 0 0 0 4px var(--oto-accent-soft);
+  animation: fw-oto-pulse 1.8s ease-in-out infinite;
+}
+
+.fw-oto-beacon[data-status="completed"] {
+  background: var(--oto-ok);
+  box-shadow: 0 0 0 3px var(--oto-ok-soft);
+}
+
+.fw-oto-beacon[data-status="needs_input"],
+.fw-oto-beacon[data-status="pending_connection"] {
+  background: var(--oto-amber);
+  box-shadow: 0 0 0 4px var(--oto-amber-soft);
+  animation: fw-oto-pulse 1.8s ease-in-out infinite;
+}
+
+.fw-oto-beacon[data-status="failed"] {
+  background: var(--oto-danger);
+  box-shadow: 0 0 0 4px var(--oto-danger-soft);
+}
+
+.fw-oto-title-stack {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
+
+.fw-oto-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.fw-oto-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--oto-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fw-oto-elapsed {
+  font-family: var(--oto-font-mono);
+  font-size: 11px;
+  color: var(--oto-ink-2);
+  padding: 1px 7px;
+  border-radius: var(--oto-radius-pill);
+  border: 1px solid var(--oto-border);
+  background: color-mix(in srgb, var(--oto-surface-2) 72%, transparent);
+  white-space: nowrap;
+}
+
+.fw-oto-subtitle {
+  font-size: 11.5px;
+  color: var(--oto-ink-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fw-oto-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.fw-oto-zoom-group {
+  display: inline-flex;
+  align-items: center;
+  border-radius: var(--oto-radius-pill);
+  border: 1px solid var(--oto-border);
+  background: color-mix(in srgb, var(--oto-surface-2) 64%, transparent);
+  overflow: hidden;
+}
+
+.fw-oto-zoom-readout {
+  font-family: var(--oto-font-mono);
+  font-size: 10.5px;
+  color: var(--oto-ink-2);
+  min-width: 38px;
+  text-align: center;
+  padding: 0 4px;
+  user-select: none;
+}
+
+.fw-oto-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 5px 10px;
+  border-radius: var(--oto-radius-pill);
+  border: 1px solid var(--oto-border);
+  background: color-mix(in srgb, var(--oto-surface-2) 72%, transparent);
+  color: var(--oto-ink);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.fw-oto-btn:hover {
+  background: color-mix(in srgb, var(--oto-surface-2) 96%, var(--oto-accent) 8%);
+  border-color: color-mix(in srgb, var(--oto-ink) 24%, transparent);
+}
+
+.fw-oto-btn:focus-visible {
+  outline: 2px solid var(--oto-accent);
+  outline-offset: 2px;
+}
+
+.fw-oto-btn.is-active {
+  background: var(--oto-accent-soft);
+  border-color: var(--oto-border-strong);
+  color: var(--oto-accent);
+}
+
+.fw-oto-btn--icon {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 4px 7px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+}
+
+.fw-oto-btn--icon:hover {
+  background: color-mix(in srgb, var(--oto-ink) 10%, transparent);
+}
+
+.fw-oto-icon {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  display: inline-block;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* ── Stage Quick-Focus Rail ─────────────────────────────────────────────── */
+
+.fw-oto-stage-rail {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  border-bottom: 1px solid var(--oto-border);
+  background: color-mix(in srgb, var(--oto-surface) 48%, transparent);
+}
+
+.fw-oto-stage-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  min-height: 26px;
+  padding: 4px 9px;
+  border-radius: var(--oto-radius-pill);
+  border: 1px solid var(--oto-border);
+  background: color-mix(in srgb, var(--oto-surface-2) 55%, transparent);
+  color: var(--oto-ink-2);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.fw-oto-stage-pill:hover {
+  border-color: color-mix(in srgb, var(--oto-accent) 44%, transparent);
+  color: var(--oto-ink);
+}
+
+.fw-oto-stage-pill:focus-visible {
+  outline: 2px solid var(--oto-accent);
+  outline-offset: 2px;
+}
+
+.fw-oto-stage-pill.is-selected {
+  border-color: var(--oto-accent);
+  background: var(--oto-accent-soft);
+  color: var(--oto-ink);
+}
+
+.fw-oto-stage-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--oto-ink-3);
+  flex-shrink: 0;
+}
+
+.fw-oto-stage-pill[data-status="active"] {
+  border-color: var(--oto-border-strong);
+  background: var(--oto-accent-soft);
+  color: var(--oto-ink);
+}
+
+.fw-oto-stage-pill[data-status="active"] .fw-oto-stage-dot {
+  background: var(--oto-accent);
+  box-shadow: 0 0 0 3px var(--oto-accent-soft);
+}
+
+.fw-oto-stage-pill[data-status="completed"] .fw-oto-stage-dot {
+  background: var(--oto-ok);
+}
+
+.fw-oto-stage-pill[data-status="needs_input"] .fw-oto-stage-dot {
+  background: var(--oto-amber);
+}
+
+.fw-oto-stage-pill[data-status="pending_connection"] {
+  border-color: color-mix(in srgb, var(--oto-amber) 56%, transparent);
+  background: var(--oto-amber-soft);
+  color: var(--oto-ink);
+}
+
+.fw-oto-stage-pill[data-status="pending_connection"] .fw-oto-stage-dot {
+  background: var(--oto-amber);
+  box-shadow: 0 0 0 3px var(--oto-amber-soft);
+  animation: fw-oto-pulse 1.8s ease-in-out infinite;
+}
+
+.fw-oto-stage-pill[data-status="failed"] .fw-oto-stage-dot {
+  background: var(--oto-danger);
+}
+
+.fw-oto-stage-pill[data-status="skipped"] .fw-oto-stage-dot,
+.fw-oto-stage-pill[data-status="unknown"] .fw-oto-stage-dot,
+.fw-oto-stage-pill[data-status="pending"] .fw-oto-stage-dot {
+  background: color-mix(in srgb, var(--oto-ink-3) 65%, transparent);
+}
+
+.fw-oto-stage-badge {
+  font-family: var(--oto-font-mono);
+  font-size: 10px;
+  color: var(--oto-ink-3);
+}
+
+/* ── Main Viewport ──────────────────────────────────────────────────────── */
+
+.fw-oto-viewport {
+  position: relative;
+  width: 100%;
+  min-height: var(--oto-viewport-h);
+  background:
+    radial-gradient(
+      circle at 50% 48%,
+      color-mix(in srgb, var(--oto-accent) 9%, transparent) 0%,
+      transparent 62%
+    ),
+    var(--oto-bg);
+}
+
+/* ── 3D Canvas Stage ────────────────────────────────────────────────────── */
+
+.fw-oto-canvas-wrap {
+  position: relative;
+  width: 100%;
+  height: var(--oto-viewport-h);
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.fw-oto-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  cursor: grab;
+  touch-action: none;
+}
+
+.fw-oto-canvas.is-dragging {
+  cursor: grabbing;
+}
+
+.fw-oto-canvas.is-hovering-node {
+  cursor: pointer;
+}
+
+.fw-oto-hud {
+  position: absolute;
+  left: 12px;
+  bottom: 12px;
+  z-index: 2;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  max-width: calc(100% - 24px);
+  pointer-events: none;
+}
+
+.fw-oto-hud-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: var(--oto-radius-pill);
+  border: 1px solid var(--oto-border);
+  background: var(--oto-glass-bg);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  color: var(--oto-ink-2);
+  font-size: 11px;
+  line-height: 1.2;
+}
+
+.fw-oto-hud-pill strong {
+  color: var(--oto-ink);
+  font-weight: 600;
+}
+
+.fw-oto-empty-hint {
+  position: absolute;
+  left: 50%;
+  bottom: 48px;
+  transform: translateX(-50%);
+  z-index: 2;
+  padding: 6px 12px;
+  border-radius: var(--oto-radius-pill);
+  border: 1px solid var(--oto-border);
+  background: var(--oto-glass-bg);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  color: var(--oto-ink-3);
+  font-size: 11.5px;
+  white-space: nowrap;
+  pointer-events: none;
+}

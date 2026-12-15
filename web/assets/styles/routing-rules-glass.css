@@ -1,0 +1,84 @@
+/* Glass Dark Card Design Parity for Routing Rules (#fwW4SafetyRules) */
+#fwW4SafetyRules.fw4-safety-section {
+  margin-top: 0;
+  padding: 14px 16px;
+  border-radius: var(--radius-md, 14px);
+  border: 1px solid var(--line-strong, rgba(148, 163, 184, 0.24));
+  background: linear-gradient(165deg, rgba(18, 25, 40, 0.86), rgba(11, 16, 27, 0.82));
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+}
+#fwW4SafetyRules > .panel-head {
+  padding-bottom: 10px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--line, rgba(148, 163, 184, 0.16));
+  align-items: center;
+  gap: 10px;
+}
+#fwW4SafetyRules.is-minimized > .panel-head {
+  padding-bottom: 0;
+  margin-bottom: 0;
+  border-bottom: 0;
+}
+#fwW4SafetyRules > .panel-head .panel-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--ink, #f1f5f9);
+}
+#fwW4SafetyRules [data-min-target="safety-routing"] {
+  min-width: 34px;
+  min-height: 34px;
+  border-radius: 8px;
+  transition: transform 0.18s ease, border-color 0.15s ease;
+}
+#fwW4SafetyRules #fwSafetyNewRuleBtn {
+  min-height: 34px;
+  padding: 0 12px;
+  border-radius: 9px;
+  font-weight: 650;
+}
+#fwW4SafetyRules .fw4-safety-cols {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 12px;
+  align-items: stretch;
+}
+#fwW4SafetyRules .fw4-safety-cols > .setting-group,
+#fwW4SafetyRules .fwx-rule-card,
+#fwW4SafetyRules .fwx-rule-row {
+  border-radius: 12px;
+  border: 1px solid var(--line, rgba(148, 163, 184, 0.2));
+  background: rgba(15, 23, 42, 0.62);
+  padding: 12px 14px;
+  color: var(--ink, #f1f5f9);
+}
+#fwW4SafetyRules .setting-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink, #f1f5f9);
+  letter-spacing: 0.01em;
+}
+#fwW4SafetyRules .setting-desc {
+  font-size: 12px;
+  color: var(--ink-3, #94a3b8);
+  line-height: 1.45;
+}
+#fwW4SafetyRules button,
+#fwW4SafetyRules select,
+#fwW4SafetyRules input[type="text"],
+#fwW4SafetyRules input[type="number"] {
+  min-height: 40px;
+  border-radius: 9px;
+}
+#fwW4SafetyRules .tag,
+#fwW4SafetyRules .badge {
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong, rgba(148, 163, 184, 0.26));
+  background: rgba(15, 23, 42, 0.72);
+}
