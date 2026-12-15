@@ -437,6 +437,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../web/assets/review_process_ui.js"),
     ),
     (
+        "safety_hooks_panel.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../web/assets/safety_hooks_panel.js"),
+    ),
+    (
         "styles/projects-overhaul.css",
         WEB_UI_CONTENT_TYPE_CSS,
         include_bytes!("../../../../../web/assets/styles/projects-overhaul.css"),
