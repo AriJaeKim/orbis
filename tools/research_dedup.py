@@ -120,8 +120,13 @@ def _load_candidates(args: argparse.Namespace) -> list[Candidate]:
     if args.candidates:
         if args.candidates == "-":
             try:
-                raw = sys.stdin.read()
-            except UnicodeDecodeError as exc:
+                raw = (
+                    sys.stdin.buffer.read().decode("utf-8")
+                    if hasattr(sys.stdin, "buffer")
+                    else sys.stdin.read()
+                )
+                raw.encode("utf-8")
+            except (UnicodeDecodeError, UnicodeEncodeError) as exc:
                 raise ValueError("candidates on stdin are not valid UTF-8") from exc
         else:
             raw = _read_input(Path(args.candidates), "candidates file")

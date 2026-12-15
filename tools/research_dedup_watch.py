@@ -48,8 +48,8 @@ BACKTICKED_RE = re.compile(r"`([^`]+)`")
 COMMIT_ID_RE = re.compile(r"(?=[0-9]*[a-f])[0-9a-f]{%d,%d}" % (MIN_COMMIT_ID_LENGTH, MAX_COMMIT_ID_LENGTH))
 TAG_REF_PREFIX = "refs/tags/"
 QUOTE_CHARS = "`'\""
-_NAME_START = r"(?<![A-Za-z0-9_.-])"
-_NAME_END = r"(?:\.git)?(?![A-Za-z0-9_-]|\.[A-Za-z0-9])"
+_NAME_START = r"(?<![A-Za-z0-9_.\-@])"
+_NAME_END = r"(?:\.git)?(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])"
 GITHUB_HOSTS = frozenset({"github.com", "www.github.com"})
 # What may stand directly before ``owner/repo`` when a slash precedes it.
 GITHUB_ROOT_RE = re.compile(
