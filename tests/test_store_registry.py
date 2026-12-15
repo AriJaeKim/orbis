@@ -80,6 +80,10 @@ def base_inventory():
     if not base:
         ref = "refs/remotes/origin/" + (os.environ.get("GITHUB_BASE_REF") or "dev")
         if not (ROOT / ".git").exists() or not git("for-each-ref", "--format=%(refname)", ref):
+            if os.environ.get("CI") or os.environ.get("GITHUB_BASE_REF"):
+                raise AssertionError(
+                    f"CI requires WIRING_BASE_SHA or fetched {ref} for shrink-only store baseline check."
+                )
             return None
         base = git("merge-base", "HEAD", ref)
     path = LEGACY.relative_to(ROOT).as_posix()
