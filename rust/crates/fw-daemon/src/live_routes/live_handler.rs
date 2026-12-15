@@ -38,10 +38,7 @@ pub(crate) fn respond_fleet_peers(
     if head.query.is_some_and(|q| !q.is_empty()) {
         return error(400, "unknown_query_parameter");
     }
-    let fleet_sharing = toggles
-        .and_then(|store| store.load().ok())
-        .map(|state| state.fleet_sharing)
-        .unwrap_or_default();
+    let fleet_sharing = crate::toggles::FleetSharingConfig::from_store(toggles);
     let share_tailscale_local_llms = fleet_sharing.local_llms;
     let mut nodes = live
         .and_then(|s| s.fleet_peers.as_ref())

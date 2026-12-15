@@ -523,6 +523,7 @@ where
     if let Some(server) = &mut http {
         let workers = crate::runtime_capabilities::RuntimeWiring {
             runner_attached: has_runner,
+            refill_web_attached: refill_web.is_some(),
             pr_watcher_attached: pr_watcher.is_some(),
             hook_timer_worker_running: hook_timer_worker.is_some(),
             schedule_executor_attached: schedules_execute,

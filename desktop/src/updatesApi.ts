@@ -293,11 +293,12 @@ export async function daemonUpdater(action?: UpdaterAction) {
   const reply = action
     ? await apiJson("POST", UPDATER_ACTIONS[action], {})
     : await apiJson("GET", UPDATER_STATUS);
-  if (typeof reply.removed !== "boolean" || reply.enabled !== !reply.removed ||
+  if (typeof reply.removed !== "boolean" || typeof reply.enabled !== "boolean" || (reply.removed && reply.enabled) ||
       (action && (reply.ok !== true || reply.removed !== (action === "remove")))) {
     throw new Error("Unconfirmed updater status");
   }
   return {
+    enabled: reply.enabled,
     removed: reply.removed,
     rollbackSha: typeof reply.rollback_sha === "string" ? reply.rollback_sha : null,
     binarySha: typeof reply.rollback_binary_sha256 === "string" ? reply.rollback_binary_sha256 : null,

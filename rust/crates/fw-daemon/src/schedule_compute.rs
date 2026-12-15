@@ -63,7 +63,7 @@ impl PromptExecutorScheduleDispatcher {
         loop {
             let enabled = |name: &str| {
                 crate::threads::project_assignment::permits(&assigned, name)
-                    && admission::available(&status, &providers, name, is_orchestrator)
+                    && admission::scheduled_available(&status, &providers, name, is_orchestrator)
             };
             let local = match &self.executor {
                 SchedulePromptExecutor::Harness(exec)

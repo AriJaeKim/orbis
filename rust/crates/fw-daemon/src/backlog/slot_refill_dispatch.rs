@@ -42,6 +42,13 @@ impl Ledger {
         provider: &str,
         model: &str,
     ) -> Result<&'static str> {
+        // The delegate rechecks policy at dispatch. Avoid durable claims and
+        // parent threads for providers already known to be ineligible.
+        match svc.delegate_policy(Some(provider)) {
+            Ok(_) => {}
+            Err(ServiceError::ManagedProviderDenied) => return Ok(crate::managed::DENIED),
+            Err(_) => return Ok(crate::managed::UNAVAILABLE),
+        }
         let now = Utc::now();
         let stamp = now.to_rfc3339();
         let mut denied = "conflict";

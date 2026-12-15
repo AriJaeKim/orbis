@@ -362,12 +362,7 @@ impl TailscalePeersBackend {
             cache: Arc::new(Mutex::new(TailscaleCache::default())),
             ttl: TAILSCALE_CACHE_TTL,
             probe: Arc::new(run_tailscale_status_command),
-            fleet_sharing: Arc::new(move || {
-                toggle_store
-                    .load()
-                    .map(|state| state.fleet_sharing)
-                    .unwrap_or_default()
-            }),
+            fleet_sharing: Arc::new(move || FleetSharingConfig::from_store(Some(&toggle_store))),
             local_llm_ports: DEFAULT_LOCAL_LLM_PORTS.to_vec(),
             tcp_probe: Arc::new(default_local_llm_tcp_probe),
         }

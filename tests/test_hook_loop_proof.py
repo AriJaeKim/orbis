@@ -98,7 +98,7 @@ class HookLoopProofTests(unittest.TestCase):
             (toggle, "fw_hooks::guards::COMMANDS,", "mode handler", True),
             (toggle, "(fw_dir.or(skill_dir), hook_registry::CANONICAL_CONFIG_FILE)", "mode handler", False),
             ("http", "return respond_hooks_toggle(", "mode handler", False),
-            ("web", 'fetch("/api/hooks/toggle"', "mounted hook editor", False),
+            ("web", 'fetch(V1_ROUTES.postHookModulesToggle', "mounted hook editor", False),
             ("web", 'apiJson("/v1/hooks/config"', "mounted hook editor", False),
             ("http", "return respond_hooks_config(", "mode handler", False),
             ("web", 'apiJson("/v1/hooks/custom"', "custom hook creation", False),

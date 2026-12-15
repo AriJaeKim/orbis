@@ -21,6 +21,8 @@ const ENABLE_SCHEDULES: &str = "Set daemon_schedules.enabled to true and restart
 const SCHEDULES_RECORD_ONLY: &str =
     "Schedules are recorded but not run. Enable native_harness and restart the daemon.";
 const CHECK_SCHEDULER: &str = "Check access to schedules.json and scheduler startup errors.";
+const REFILL_NEEDS_WEB: &str =
+    "Enable daemon_web_host and restart the daemon to track active prompts.";
 const REFILL_NEEDS_RUNNER: &str =
     "Slot refill only records targets. Enable delegate_runner and restart the daemon.";
 
@@ -31,6 +33,8 @@ pub struct RuntimeWiring {
     pub harness_attached: bool,
     /// Includes an explicit runner passed to run_with_options_and_runner.
     pub runner_attached: bool,
+    /// Provides prompt occupancy for refill admission.
+    pub refill_web_attached: bool,
     pub pr_watcher_attached: bool,
     /// Whether the daemon can use the GitHub CLI for PR polling.
     pub gh_available: bool,
@@ -127,6 +131,8 @@ pub fn snapshot(options: &Options, wiring: RuntimeWiring) -> RuntimeCapabilities
         },
         slot_refill: if options.shared_state {
             Unavailable(USE_PRIMARY)
+        } else if !wiring.refill_web_attached {
+            Unavailable(REFILL_NEEDS_WEB)
         } else if !wiring.runner_attached {
             Unconfigured(REFILL_NEEDS_RUNNER)
         } else {
@@ -143,6 +149,7 @@ mod tests {
     const READY: RuntimeWiring = RuntimeWiring {
         harness_attached: true,
         runner_attached: true,
+        refill_web_attached: true,
         pr_watcher_attached: true,
         gh_available: true,
         hook_timer_worker_running: true,
@@ -190,7 +197,9 @@ mod tests {
         assert_eq!(caps.prs, Disabled(ENABLE_PRS));
         assert_eq!(caps.hook_timers, Disabled(ENABLE_TIMERS));
         assert_eq!(caps.schedules, Disabled(ENABLE_SCHEDULES));
-        assert_eq!(caps.slot_refill, Unconfigured(REFILL_NEEDS_RUNNER));
+        assert_eq!(caps.slot_refill, Unavailable(REFILL_NEEDS_WEB));
+        let web = RuntimeWiring { refill_web_attached: true, ..Default::default() };
+        assert_eq!(snapshot(&options, web).slot_refill, Unconfigured(REFILL_NEEDS_RUNNER));
     }
 
     #[test]

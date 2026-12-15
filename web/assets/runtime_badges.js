@@ -6,8 +6,6 @@
 (function () {
   "use strict";
 
-  const CAPS_URL = "/v1/capabilities";
-  const LIVE_URL = "/v1/live";
   const HOLDER_CLASS = "fw-runtime-badges";
   // Each group lists the daemon workers whose state decides whether its settings take effect.
   const GROUPS = [
@@ -111,7 +109,12 @@
     let inflight = null;
     function refresh() {
       if (inflight) return inflight;
-      inflight = Promise.all([getJson(fetchFn, CAPS_URL), getJson(fetchFn, LIVE_URL)])
+      inflight = import("./generated/v1-routes.js")
+        .then(({ V1_ROUTES }) => Promise.all([
+          getJson(fetchFn, V1_ROUTES.getCapabilities),
+          getJson(fetchFn, V1_ROUTES.getLive),
+        ]))
+        .catch(() => [null, null])
         .then(([caps, live]) => { render(doc, badgesFor(caps, live)); })
         .finally(() => { inflight = null; });
       return inflight;
@@ -124,7 +127,7 @@
     return { refresh, start };
   }
 
-  const exported = { createRuntimeBadges, badgesFor, render, GROUPS, CAPS_URL, LIVE_URL };
+  const exported = { createRuntimeBadges, badgesFor, render, GROUPS };
   if (typeof module !== "undefined" && module.exports) module.exports = exported;
   if (typeof window !== "undefined" && typeof document !== "undefined" && typeof fetch === "function") {
     const badges = createRuntimeBadges(document, (url, opts) => fetch(url, opts));

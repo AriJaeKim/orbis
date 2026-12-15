@@ -15,6 +15,7 @@ export const V1_ROUTES = Object.freeze({
   postCoachTick: "/v1/coach/tick",
   getColabPacing: "/v1/colab/pacing",
   getColabStatus: "/v1/colab/status",
+  postCoresVerify: "/v1/cores/verify",
   getCustomScripts: "/v1/custom-scripts",
   postCustomScripts: "/v1/custom-scripts",
   getCustomScriptsConfig: "/v1/custom-scripts/config",
@@ -143,6 +144,9 @@ export const V1_CLIENT = Object.freeze({
   },
   async getColabStatus<T>(request: Request<"GET", typeof V1_ROUTES.getColabStatus, T>) {
     return request("GET", V1_ROUTES.getColabStatus);
+  },
+  async postCoresVerify<T>(request: Request<"POST", typeof V1_ROUTES.postCoresVerify, T>) {
+    return request("POST", V1_ROUTES.postCoresVerify);
   },
   async getCustomScripts<T>(request: Request<"GET", typeof V1_ROUTES.getCustomScripts, T>) {
     return request("GET", V1_ROUTES.getCustomScripts);

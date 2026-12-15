@@ -880,7 +880,7 @@ impl RepoUpdater {
     }
 
     /// Explicit opt-in restore: removes `<state_dir>/updater-removed.json` and
-    /// re-enables update checks. Performs zero network calls itself.
+    /// allows checks subject to managed policy. Performs zero network calls itself.
     pub fn restore(&self) -> Result<UpdaterRestoreResult, RepoUpdaterError> {
         let _guard = self.lock_guard();
         verify_dir_no_reparse(&self.state_dir)
@@ -901,7 +901,7 @@ impl RepoUpdater {
         Ok(UpdaterRestoreResult {
             schema_version: SCHEMA_VERSION,
             ok: true,
-            enabled: true,
+            enabled: self.background_checks_enabled(),
             removed: false,
             repo: self.repo.clone(),
             current_version: self.current_version.clone(),
@@ -1394,6 +1394,11 @@ mod tests {
         assert!(!updater.background_checks_enabled());
         assert!(updater.background_check(at_now()).unwrap().is_none());
         assert!(matches!(updater.check(at_now()), Err(RepoUpdaterError::Managed)));
+        updater.remove(None, at_now()).unwrap();
+        let restored = updater.restore().unwrap();
+        assert!(!restored.removed && !restored.enabled);
+        let status = updater.status().unwrap();
+        assert!(!status.removed && !status.enabled);
         std::fs::write(&updater.policy_path, "{bad").unwrap();
         assert!(matches!(updater.check(at_now()), Err(RepoUpdaterError::StoreUnavailable(_))));
         assert_eq!(transport.call_count(), 0);

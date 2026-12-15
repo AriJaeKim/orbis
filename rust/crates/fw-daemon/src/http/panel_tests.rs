@@ -107,8 +107,10 @@ fn panel_routes_auth_and_persisted_round_trips() {
     let file = dir.join("skills.json");
     std::fs::write(&file, b"corrupt").unwrap();
     assert_eq!(send(get(skills, &hdr)).status, 503);
-    assert_eq!(send(json_request("PUT", skills, &hdr, list.to_string().as_bytes())).status, 503);
+    assert_eq!(send(json_request("PUT", skills, &hdr, b"{}")).status, 400);
     assert_eq!(std::fs::read(&file).unwrap(), b"corrupt");
+    assert_eq!(write("PUT", skills, list), saved);
+    assert_eq!(read(skills), saved);
     let invite = write(
         "POST",
         "/v1/team/invite",
@@ -236,6 +238,6 @@ fn panel_capabilities_reflect_the_attached_runner() {
     assert_eq!(reply.status, 200);
     assert_eq!(body(&reply)["runtime"]["delegates"]["status"], "active");
     assert_eq!(body(&reply)["runtime"]["harness"]["status"], "disabled");
-    assert_eq!(body(&reply)["runtime"]["slot_refill"]["status"], "active");
+    assert_eq!(body(&reply)["runtime"]["slot_refill"]["status"], "unavailable");
     assert_eq!(body(&reply)["runtime"]["schedules"]["status"], "disabled");
 }

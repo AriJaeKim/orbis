@@ -638,7 +638,10 @@ function coreHarness(fetchImpl) {
     $: (id) => (id === "coreCustomStatus" ? statusEl : (id === "customCoreEndpoint" ? input : null)),
     ENCRYPTION_META: {}
   };
-  const verify = vm.runInNewContext(src + "\nverifyCustomCoreEndpoint", ctx);
+  const verify = vm.runInNewContext(src + "\nverifyCustomCoreEndpoint", ctx, {
+    filename: require.resolve("../web/index.html"),
+    importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER
+  });
   return { verify, state, toasts, statusEl, input };
 }
 

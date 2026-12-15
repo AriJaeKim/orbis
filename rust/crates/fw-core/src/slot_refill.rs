@@ -22,6 +22,17 @@ pub struct SlotRefill {
     pub max_ram_pct: Option<u8>,
 }
 
+impl Default for SlotRefill {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_active_streams: NonZeroU32::MIN,
+            max_active_streams: None,
+            max_ram_pct: None,
+        }
+    }
+}
+
 impl SlotRefill {
     pub fn valid(&self) -> bool {
         self.min_active_streams.get() <= MAX_ENGINE_COUNT

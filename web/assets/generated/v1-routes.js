@@ -15,6 +15,7 @@ export const V1_ROUTES = Object.freeze({
   postCoachTick: "/v1/coach/tick",
   getColabPacing: "/v1/colab/pacing",
   getColabStatus: "/v1/colab/status",
+  postCoresVerify: "/v1/cores/verify",
   getCustomScripts: "/v1/custom-scripts",
   postCustomScripts: "/v1/custom-scripts",
   getCustomScriptsConfig: "/v1/custom-scripts/config",

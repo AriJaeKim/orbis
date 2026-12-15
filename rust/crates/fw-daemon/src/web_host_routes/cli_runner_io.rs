@@ -113,6 +113,7 @@ pub struct StdCliPromptRunner {
     pub(super) path_override: Option<OsString>,
     pub(super) workspace_dir_override: Option<PathBuf>,
     pub(super) scheduled: bool,
+    pub(super) managed_policy_path: PathBuf,
     pub(super) codex_api_dir: Option<PathBuf>,
     pub(super) trace_store: Option<Arc<PromptTraceStore>>,
 }
@@ -133,6 +134,7 @@ impl StdCliPromptRunner {
             path_override: None,
             workspace_dir_override: None,
             scheduled: false,
+            managed_policy_path: managed_policy_path(PolicyPlatform::current()),
             codex_api_dir: None,
             trace_store: None,
         }
@@ -154,6 +156,7 @@ impl StdCliPromptRunner {
             path_override: None,
             workspace_dir_override: None,
             scheduled: true,
+            managed_policy_path: managed_policy_path(PolicyPlatform::current()),
             codex_api_dir: None,
             trace_store: None,
         }

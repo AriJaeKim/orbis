@@ -567,6 +567,23 @@ fn fleet_peers_route_exposes_share_toggle_and_enforces_auth_and_methods() {
     assert_eq!(disabled_body["nodes"][0]["local_llms"], json!([]));
     assert_eq!(disabled_body["peers"][0]["local_llms"], json!([]));
 
+    std::fs::write(store.path(), b"corrupt").unwrap();
+    for toggles in [Some(&store), None] {
+        let res = crate::http::route_with_toggles_and_live(
+            &http_get(FLEET_PEERS_PATH, &auth_hdr()),
+            &snap,
+            toggles,
+            Some(&services),
+            Some(&token),
+            Utc::now(),
+        );
+        let body: Value = serde_json::from_slice(&res.body).unwrap();
+        assert_eq!(body["share_tailscale_local_llms"], false);
+        assert_eq!(body["fleet_sharing"]["local_llms"], false);
+        assert_eq!(body["nodes"][0]["local_llms"], json!([]));
+        assert_eq!(body["peers"][0]["local_llms"], json!([]));
+    }
+
     let _ = std::fs::remove_dir_all(&root);
 }
 

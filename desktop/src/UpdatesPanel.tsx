@@ -96,7 +96,7 @@ function AutoUpdater() {
       {failed && <p role="alert">Could not confirm the updater state. Refresh before retrying.</p>}
       {!busy && status && <>
         <dl className="facts">
-          <dt>Auto-updater</dt><dd>{status.removed ? "Removed" : "Enabled"}</dd>
+          <dt>Auto-updater</dt><dd>{status.removed ? "Removed" : status.enabled ? "Enabled" : "Disabled by policy"}</dd>
           <dt>Rollback SHA</dt><dd><code>{text(status.rollbackSha)}</code></dd>
           <dt>Rollback binary SHA-256</dt><dd><code>{text(status.binarySha)}</code></dd>
           {status.cleared !== null && <><dt>Schedules cleared</dt><dd>{status.cleared}</dd></>}

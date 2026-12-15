@@ -591,6 +591,7 @@ enum Resource<'a> {
     RagSyncConfig,
     RagPolicy,
     Cores,
+    CoreVerify,
     Grants,
     LoopsCatalog,
     LoopsToggle,
@@ -727,6 +728,7 @@ fn resource(path: &str) -> Option<Resource<'_>> {
         "/v1/rag/collections" => Some(Resource::RagCollections),
         RAG_ENGINE_PATH => Some(Resource::RagEngine),
         DYNAMIC_RAG_POLICY_PATH => Some(Resource::RagPolicy),
+        "/v1/cores/verify" => Some(Resource::CoreVerify),
         p if crate::cores::suffix(p).is_some() => Some(Resource::Cores),
         crate::grants::PATH => Some(Resource::Grants),
         LOOPS_CATALOG_PATH => Some(Resource::LoopsCatalog),
@@ -1118,6 +1120,7 @@ fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::CustomScriptsConfig => "GET, HEAD, PUT",
         Resource::CustomScript(_) => "GET, HEAD, PUT, PATCH, DELETE",
         Resource::CustomScriptRun(_) => "POST",
+        Resource::CoreVerify => "POST",
         Resource::Cores => "GET, POST, PATCH, DELETE",
         Resource::Packs => "GET, POST",
         Resource::Pack(_) => "PUT, DELETE",
@@ -1305,6 +1308,7 @@ fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::CustomScriptsConfig => matches!(method, "GET" | "HEAD" | "PUT"),
         Resource::CustomScript(_) => matches!(method, "GET" | "HEAD" | "PUT" | "PATCH" | "DELETE"),
         Resource::WorktreePrune | Resource::CustomScriptRun(_) => method == "POST",
+        Resource::CoreVerify => method == "POST",
         Resource::Cores => matches!(method, "GET" | "POST" | "PATCH" | "DELETE"),
         Resource::Packs => matches!(method, "GET" | "POST"),
         Resource::Pack(_) => matches!(method, "PUT" | "DELETE"),
@@ -1514,6 +1518,7 @@ fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
         Resource::RagPolicy => crate::rag_admin::MAX_SOURCE_BODY_BYTES.max(MAX_RAG_POLICY_BODY_BYTES),
         Resource::RagQuery | Resource::RagDocument => crate::rag_admin::MAX_QUERY_BODY_BYTES,
         Resource::RagSyncConfig => crate::rag_indexer::MAX_CONFIG_BODY_BYTES,
+        Resource::CoreVerify => crate::cores::VERIFY_LIMIT,
         Resource::Cores => crate::cores::LIMIT,
         Resource::Grants => crate::grants::MAX_BODY_BYTES,
         Resource::LoopsToggle => MAX_LOOPS_TOGGLE_BODY_BYTES,
@@ -2060,7 +2065,7 @@ fn respond_preflighted(
         | Resource::RagTelemetry | Resource::TeamRoster | Resource::TeamInvite | Resource::TeamRole | Resource::GlassesHud) {
         return panels::respond(res, head, panel_dir(), now, snap, sessions, live_services, resource_telemetry);
     }
-    if res == Resource::Cores {
+    if matches!(res, Resource::Cores | Resource::CoreVerify) {
         return crate::cores::respond(head, effective_daemon_dir);
     }
     if res == Resource::Grants {
@@ -2583,10 +2588,7 @@ fn respond_preflighted(
     }
     if res == Resource::TailscaleStatus {
         let default_probe = crate::tailscale::SystemTailscaleProbe;
-        let fleet_sharing = toggles
-            .and_then(|store| store.load().ok())
-            .map(|state| state.fleet_sharing)
-            .unwrap_or_default();
+        let fleet_sharing = crate::toggles::FleetSharingConfig::from_store(toggles);
         return crate::tailscale::respond(
             head,
             tailscale_probe.unwrap_or(&default_probe),
@@ -9098,6 +9100,11 @@ mod tests {
             (code, serde_json::from_str::<Value>(body).unwrap())
         };
 
+        let verify = "/v1/cores/verify";
+        let unc = br#"{"endpoint":"\\\\host\\share\\core.exe"}"#;
+        assert_eq!(request(verify, "POST", false, unc).0, 401);
+        assert_eq!(request(verify, "GET", true, b"").0, 405);
+        assert_eq!(request(verify, "POST", true, unc).0, 400);
         assert_eq!(request("/v1/cores", "GET", false, b"").0, 401);
         let (code, spec) = request("/v1/cores/template", "GET", true, b"");
         assert_eq!(code, 200);

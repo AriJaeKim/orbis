@@ -6,7 +6,7 @@ mod preferences;
 use preferences::{CustomCore, ExperienceLevel, ProviderGranularity, validate_preferences};
 
 /// Individual Maximize Token Mode levers as named by the web controls.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MaximizeUsageModules {
     pub kickoff: bool,
@@ -17,7 +17,7 @@ pub struct MaximizeUsageModules {
 }
 
 /// Saved Maximize Token Mode master switch and its armed levers.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MaximizeUsageSettings {
     pub enabled: bool,
@@ -121,7 +121,7 @@ impl PaceGoal {
 
 /// Dashboard preferences only. Never persist a raw form snapshot (scripts,
 /// provider credentials, and other independent controls share the Engine tab).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EngineSettings {
     pub disk_free_gb: Option<u16>,
@@ -133,7 +133,7 @@ pub struct EngineSettings {
     pub limits: EngineLimits,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EngineLimits {
     pub max_concurrent_agents: Option<std::num::NonZeroU32>,

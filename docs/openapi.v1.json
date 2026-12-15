@@ -257,6 +257,22 @@
         "x-audience": "Ui"
       }
     },
+    "/v1/cores/verify": {
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Verify a local core endpoint without executing it",
+        "x-audience": "Ui"
+      }
+    },
     "/v1/custom-scripts": {
       "get": {
         "responses": {

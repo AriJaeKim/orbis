@@ -24502,13 +24502,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     state.coreConfig.mode = "custom";
     state.coreConfig.endpoint = check.value;
     state.coreConfig.verified = false;
-    let verified = false;
-    let note = "";
+    let verified = false, note = "";
     const isUrl = /^(https?|wss?):/i.test(check.value);
     if (!isUrl) {
       statusEls.forEach((el) => { el.className = "core-status-msg"; el.textContent = "Asking the daemon to check " + check.value + " …"; });
       try {
-        const res = await fetch("/v1/cores/verify", { method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" },
+        const { V1_ROUTES } = await import("./assets/generated/v1-routes.js");
+        const res = await fetch(V1_ROUTES.postCoresVerify, { method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ endpoint: check.value }), signal: AbortSignal.timeout(4000) });
         const body = res.ok ? await res.json().catch(() => null) : null;
         const checks = body && Array.isArray(body.checks) ? body.checks : [];

@@ -5,8 +5,8 @@ import { DaemonUpdaterCard, type DaemonUpdaterStatus } from "./DaemonUpdaterCard
 
 afterEach(cleanup);
 
-const enabled: DaemonUpdaterStatus = { removed: false, rollbackSha: "abc123", binarySha: "digest", cleared: null };
-const removed: DaemonUpdaterStatus = { ...enabled, removed: true };
+const enabled: DaemonUpdaterStatus = { enabled: true, removed: false, rollbackSha: "abc123", binarySha: "digest", cleared: null };
+const removed: DaemonUpdaterStatus = { ...enabled, enabled: false, removed: true };
 
 function facts() {
   return within(screen.getByTestId("daemon-updater-facts")).getAllByRole("definition").map(node => node.textContent);
@@ -29,6 +29,14 @@ describe("DaemonUpdaterCard", () => {
     expect((await screen.findByTestId("daemon-updater-notice")).textContent).toContain("restored");
     expect(load).toHaveBeenLastCalledWith("restore");
     expect(facts()[0]).toBe("Enabled");
+    expect(screen.queryByRole("button", { name: "Restore auto-updater" })).toBeNull();
+  });
+
+  it("shows that managed policy still disables checks after restore", async () => {
+    const load = vi.fn(async (action?: "restore") => action ? { ...enabled, enabled: false } : removed);
+    render(<DaemonUpdaterCard load={load} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Restore auto-updater" }));
+    expect(await screen.findByText("Disabled by policy")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Restore auto-updater" })).toBeNull();
   });
 

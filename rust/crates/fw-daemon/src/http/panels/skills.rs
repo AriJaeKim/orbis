@@ -73,9 +73,6 @@ pub(super) fn respond(dir: Option<&Path>, head: &Head) -> Response {
     };
     let path = dir.join("skills.json");
     let unavailable = || error(503, "skills_store_unavailable");
-    let Ok(saved) = load(&path) else {
-        return unavailable();
-    };
     let settings = if head.method == "PUT" {
         let Some(next) = parse(head.body) else {
             return error(400, "invalid_skills");
@@ -91,7 +88,10 @@ pub(super) fn respond(dir: Option<&Path>, head: &Head) -> Response {
         }
         Some(next)
     } else {
-        saved
+        match load(&path) {
+            Ok(saved) => saved,
+            Err(_) => return unavailable(),
+        }
     };
     json_response(
         200,

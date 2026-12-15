@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 
+const { V1_ROUTES } = require("../web/assets/generated/v1-routes.js");
 const mod = require(path.join(__dirname, "../web/assets/runtime_badges.js"));
 const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
 
@@ -64,7 +65,7 @@ test("badges show daemon runtime state, not saved enabled flags", async () => {
   const h = fakeDoc();
   const api = mod.createRuntimeBadges(h.doc, async (url, opts) => {
     calls.push([url, opts.cache, opts.credentials]);
-    if (url === mod.CAPS_URL) return json(200, { runtime: RUNTIME });
+    if (url === V1_ROUTES.getCapabilities) return json(200, { runtime: RUNTIME });
     return json(200, { hooks: { available: true, host_registered: true, selected_count: 2, last_invocation: "2026-12-15T10:00:00Z" } });
   });
   await api.refresh();
@@ -86,7 +87,7 @@ test("badges show daemon runtime state, not saved enabled flags", async () => {
 test("an unreachable daemon or unknown hook registration never shows as running", async () => {
   const h = fakeDoc();
   const api = mod.createRuntimeBadges(h.doc, async (url) => {
-    if (url === mod.CAPS_URL) throw new Error("offline");
+    if (url === V1_ROUTES.getCapabilities) throw new Error("offline");
     return json(200, { hooks: { available: true, host_registered: null } });
   });
   await api.refresh();

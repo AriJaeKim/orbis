@@ -198,6 +198,17 @@ function view(overrides: Partial<UpdatesViewProps> = {}): string {
 }
 
 describe("Daemon auto-updater", () => {
+  it("keeps managed checks disabled after restore and rejects contradictory state", async () => {
+    tauriMocks.isTauri.mockReturnValue(true);
+    const disabled = { enabled: false, removed: false };
+    tauriMocks.invoke.mockResolvedValueOnce(disabled)
+      .mockResolvedValueOnce({ ...disabled, ok: true })
+      .mockResolvedValueOnce({ enabled: true, removed: true });
+    expect(await daemonUpdater()).toMatchObject(disabled);
+    expect(await daemonUpdater("restore")).toMatchObject(disabled);
+    await expect(daemonUpdater()).rejects.toThrow();
+  });
+
   it("uses empty action bodies and displays only acknowledged rollback state", async () => {
     tauriMocks.isTauri.mockReturnValue(true);
     const state = { enabled: true, removed: false, rollback_sha: "abc123", rollback_binary_sha256: "digest" };

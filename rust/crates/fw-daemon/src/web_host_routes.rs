@@ -1104,6 +1104,11 @@ impl CliPromptRunner for StdCliPromptRunner {
             program = provider_program;
             let scheduled_claude = self.scheduled && program == "claude";
             if scheduled_claude {
+                // Check once before selecting direct, Node, or Windows stdin shim arguments.
+                let policy = fw_core::managed_policy::read_managed_policy_file(&self.managed_policy_path)
+                    .map_err(|_| PromptError::Unavailable(crate::managed::UNAVAILABLE.into()))?;
+                schedule_runner::admission::check_scheduled_mode(program, policy.as_ref())
+                    .map_err(|code| PromptError::Unavailable(code.into()))?;
                 direct_args.splice(..0, SCHEDULED_CLAUDE_ARGS.map(str::to_owned));
             }
             let Some(target) = resolve_cli_target(program, path_var.as_deref()) else {
@@ -3121,6 +3126,11 @@ fn respond_api_prompt_inner<'a>(
 
     if provider != "auto" && !crate::managed::allows(managed.as_ref(), &provider) {
         return error(403, crate::managed::DENIED);
+    }
+    if config.is_some_and(|cfg| cfg.scheduled_turn)
+        && let Err(code) = schedule_runner::admission::check_scheduled_mode(&provider, managed.as_ref())
+    {
+        return error(403, code);
     }
     let permission_mode = if provider == "claude" {
         let ceiling = managed.as_ref().and_then(|p| p.limits.max_runtime_mode);
@@ -8682,9 +8692,10 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             fs::set_permissions(script, fs::Permissions::from_mode(0o700)).unwrap();
         }
 
-        let runner = StdCliPromptRunner::for_scheduled()
+        let mut runner = StdCliPromptRunner::for_scheduled()
             .with_path_override(bin.into_os_string())
             .with_workspace_dir(&workspace);
+        runner.managed_policy_path = root.join("policy.json");
         let req = ResolvedPromptRequest {
             prompt: "check workspace".into(),
             provider: "claude".into(),
@@ -8696,6 +8707,12 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             prompt_id: None,
             permission_mode: None,
         };
+        for ceiling in ["approval-required", "auto-accept-edits"] {
+            write_ceiling_policy(&runner.managed_policy_path, ceiling);
+            assert!(matches!(runner.run_prompt(&req),
+                Err(PromptError::Unavailable(code)) if code == "runtime_mode_ceiling"));
+        }
+        write_ceiling_policy(&runner.managed_policy_path, "auto");
         let reply = runner.run_prompt(&req).unwrap().reply;
         assert_eq!(fs::canonicalize(reply.trim()).unwrap(), fs::canonicalize(&workspace).unwrap());
         fs::remove_dir_all(root).unwrap();

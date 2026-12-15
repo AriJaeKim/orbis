@@ -3,7 +3,7 @@ import { daemonUpdater } from "../../updatesApi";
 
 /// Pro power reads and restores updater state through daemonUpdater.
 /// It fails closed: until the daemon confirms a status, the rollback SHA is unknown and restore is off.
-/// Restore only re-enables a removed auto-updater. The daemon has no route that rolls a build back.
+/// Restore clears removal while preserving managed policy. The daemon has no route that rolls a build back.
 
 export type DaemonUpdaterStatus = Awaited<ReturnType<typeof daemonUpdater>>;
 export type DaemonUpdaterLoad = (action?: "restore") => Promise<DaemonUpdaterStatus>;
@@ -43,7 +43,7 @@ export function DaemonUpdaterCard({ load = daemonUpdater }: { load?: DaemonUpdat
         <div>
           <h2 id="pp-updater-heading">Daemon updater &amp; rollback</h2>
           <p className="muted small">
-            Read from the daemon. Restore re-enables a removed auto-updater. It does not roll a build back.
+            Read from the daemon. Restore allows checks when policy permits. It does not roll a build back.
           </p>
         </div>
       </div>
@@ -51,7 +51,7 @@ export function DaemonUpdaterCard({ load = daemonUpdater }: { load?: DaemonUpdat
       {failure && <p role="alert" data-testid="daemon-updater-failure">{failure}</p>}
       {notice && <p role="status" data-testid="daemon-updater-notice">{notice}</p>}
       <dl className="facts" data-testid="daemon-updater-facts">
-        <dt>Auto-updater</dt><dd>{status ? (status.removed ? "Removed" : "Enabled") : UNKNOWN}</dd>
+        <dt>Auto-updater</dt><dd>{status ? (status.removed ? "Removed" : status.enabled ? "Enabled" : "Disabled by policy") : UNKNOWN}</dd>
         <dt>Last-known-good SHA</dt><dd><code>{status?.rollbackSha ?? UNKNOWN}</code></dd>
         <dt>Rollback binary SHA-256</dt><dd><code>{status?.binarySha ?? UNKNOWN}</code></dd>
       </dl>

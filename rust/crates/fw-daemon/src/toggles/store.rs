@@ -420,76 +420,9 @@ impl ToggleStore {
     }
 }
 
-// Managed paths use the serialized toggle schema. Compare the merged state so
-// legacy aliases, map removal and whole-object replacement cannot bypass a lock.
-fn managed_settings(
-    state: ToggleState,
-    policy: Option<&fw_core::managed_policy::ManagedPolicy>,
-    defaults: bool,
-    writing: bool,
-) -> Result<ToggleState, ToggleError> {
-    let Some(policy) = policy.filter(|p| !p.settings.is_empty()) else {
-        return Ok(state);
-    };
-    let mut value = serde_json::to_value(state).map_err(|_| ToggleError::StoreUnavailable)?;
-    for (key, setting) in &policy.settings {
-        let Some(path) = key.strip_prefix("toggles.") else {
-            continue;
-        };
-        if !setting.locked && !defaults {
-            continue;
-        }
-        let mut slot = &mut value;
-        let mut path = path;
-        if matches!(
-            path.split('.').next(),
-            Some("persisted_revision" | "schema_version" | "updated_at_ms")
-        ) {
-            return Err(ToggleError::StoreUnavailable);
-        }
-        while let Some((key, rest)) = path.split_once('.') {
-            slot = slot
-                .as_object_mut()
-                .ok_or(ToggleError::StoreUnavailable)?
-                .entry(key)
-                .or_insert_with(|| json!({}));
-            path = rest;
-            if key == "burn_mode_models" {
-                break;
-            } // Model IDs may contain dots.
-            if matches!(key, "providers" | "provider_pacing")
-                && let Some((name, _)) = rest.split_once('.')
-                && !writing
-            {
-                slot.as_object_mut()
-                    .ok_or(ToggleError::StoreUnavailable)?
-                    .entry(name)
-                    .or_insert_with(|| {
-                        if key == "providers" {
-                            json!(ProviderToggleSettings::default())
-                        } else {
-                            json!(ProviderPacingSettings::default())
-                        }
-                    });
-            }
-        }
-        let slot = slot
-            .as_object_mut()
-            .ok_or(ToggleError::StoreUnavailable)?
-            .entry(path)
-            .or_insert(serde_json::Value::Null);
-        if writing && *slot != setting.value {
-            return Err(ToggleError::ManagedSettingLocked);
-        }
-        *slot = setting.value.clone();
-    }
-    let state: ToggleState =
-        serde_json::from_value(value).map_err(|_| ToggleError::StoreUnavailable)?;
-    state
-        .validate()
-        .map_err(|_| ToggleError::StoreUnavailable)?;
-    Ok(state)
-}
+#[path = "managed.rs"]
+mod managed;
+use managed::managed_settings;
 
 #[cfg(test)]
 mod tests {
@@ -529,6 +462,51 @@ mod tests {
         );
         assert_eq!(std::fs::read(store.path()).unwrap(), before);
         assert!(apply(&store, json!({"auto_clear":true})).is_ok());
+    }
+
+    #[test]
+    fn managed_sharing_aliases_control_both_fields_and_block_peer_bypass() {
+        for (key, alias) in [
+            ("share_tailscale_local_llms", json!({"fleet_sharing":{"local_llms":true}})),
+            ("fleet_sharing.local_llms", json!({"share_tailscale_local_llms":true})),
+        ] {
+            let root = temp_root("managed-sharing");
+            let mut store = ToggleStore::new(&root);
+            store.policy_path = root.join("policy.json");
+            let peer = json!({"fleet_sharing":{"peers":{"peer":{"local_llms":true}}}});
+            apply(&store, peer.clone()).unwrap();
+            let policy = json!({"schema_version":1,"organization":"Org","settings":{
+                (format!("toggles.{key}")):{"locked":true,"value":false}
+            }});
+            std::fs::write(&store.policy_path, policy.to_string()).unwrap();
+            let state = store.load().unwrap();
+            assert!(!state.share_tailscale_local_llms && !state.fleet_sharing.local_llms);
+            assert!(!state.fleet_sharing.effective_local_llms_for_peer("peer"));
+            assert_eq!(apply(&store, alias), Err(ToggleError::ManagedSettingLocked));
+            assert_eq!(apply(&store, peer), Err(ToggleError::ManagedSettingLocked));
+            assert!(apply(&store, json!({"auto_clear":true})).is_ok());
+        }
+    }
+
+    #[test]
+    fn managed_nested_settings_seed_valid_defaults_without_a_toggle_file() {
+        let root = temp_root("managed-fresh");
+        let mut store = ToggleStore::new(&root);
+        store.policy_path = root.join("policy.json");
+        std::fs::write(
+            &store.policy_path,
+            r#"{"schema_version":1,"organization":"Org","settings":{
+            "toggles.engine_settings.slot_refill.max_ram_pct":{"locked":true,"value":70},
+            "toggles.maximize_usage.modules.kickoff":{"locked":true,"value":true}}}"#,
+        ).unwrap();
+        let state = store.load().unwrap();
+        let refill = state.engine_settings.unwrap().slot_refill;
+        assert_eq!(refill.max_ram_pct, Some(70));
+        assert!(!refill.enabled);
+        assert!(state.maximize_usage.unwrap().modules.kickoff);
+        assert!(!store.path().exists());
+        apply(&store, json!({"auto_clear":true})).unwrap();
+        assert_eq!(store.load().unwrap().engine_settings.unwrap().slot_refill, refill);
     }
 
     #[test]

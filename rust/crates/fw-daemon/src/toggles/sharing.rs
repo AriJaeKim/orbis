@@ -90,6 +90,22 @@ impl Default for FleetSharingConfig {
 }
 
 impl FleetSharingConfig {
+    /// A missing file uses the store's defaults. An absent or failed store never grants sharing.
+    pub(crate) fn from_store(store: Option<&ToggleStore>) -> Self {
+        store
+            .and_then(|s| s.load().ok())
+            .map(|state| state.fleet_sharing)
+            .unwrap_or_else(|| Self {
+                local_llms: false,
+                rag: false,
+                skills: false,
+                services: false,
+                schedules: false,
+                updates: false,
+                peers: Default::default(),
+            })
+    }
+
     /// Validate peer override count and peer keys.
     pub fn validate(&self) -> Result<(), ToggleError> {
         if self.peers.len() > MAX_FLEET_SHARING_PEERS {

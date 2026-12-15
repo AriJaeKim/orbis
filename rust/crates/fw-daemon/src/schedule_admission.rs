@@ -5,9 +5,39 @@ use crate::dispatch_eval::{self, ModelTier};
 use crate::host::{MemoryPressure, MemorySnapshot};
 use fw_core::policy_eval::compute::{ComputeContext, LOCAL_RAM_CEILING_PCT};
 
+// Scheduled Claude uses dontAsk even when no permission mode was requested.
+// Interactive selection shares endpoint checks but does not inject this flag.
+pub(in crate::web_host_routes) fn check_scheduled_mode(
+    name: &str,
+    policy: Option<&fw_core::managed_policy::ManagedPolicy>,
+) -> Result<(), &'static str> {
+    if cloud_kind(name) == Some(ProviderKind::Claude)
+        && RuntimeMode::Auto.is_above(policy.and_then(|p| p.limits.max_runtime_mode))
+    {
+        return Err("runtime_mode_ceiling");
+    }
+    Ok(())
+}
+
+pub(super) fn scheduled_available(
+    status: &Value,
+    providers: &Value,
+    name: &str,
+    orchestrator: bool,
+) -> bool {
+    crate::managed::load(None).is_ok_and(|policy| {
+        check_scheduled_mode(name, policy.as_ref()).is_ok()
+            && crate::managed::allows(policy.as_ref(), name)
+            && endpoint_available(status, providers, name, orchestrator)
+    })
+}
+
 pub(crate) fn available(status: &Value, providers: &Value, name: &str, orchestrator: bool) -> bool {
-    crate::managed::check(name).is_ok()
-        && (orchestrator || !endpoint_is_held(status, providers, None, name))
+    crate::managed::check(name).is_ok() && endpoint_available(status, providers, name, orchestrator)
+}
+
+fn endpoint_available(status: &Value, providers: &Value, name: &str, orchestrator: bool) -> bool {
+    (orchestrator || !endpoint_is_held(status, providers, None, name))
         && provider_name_aliases(name)
             .iter()
             .copied()
@@ -98,7 +128,7 @@ pub(crate) fn admit_pin(
     if model.is_some_and(is_forbidden_model) || (name == "bonsai" && is_qwen_model(model)) {
         return Err("forbidden_model".into());
     }
-    if !available(snap.status, snap.providers, name, is_orchestrator) {
+    if !scheduled_available(snap.status, snap.providers, name, is_orchestrator) {
         return Err("scheduled_thread_provider_unavailable".into());
     }
     if let Some(kind) = cloud_kind(name) {
@@ -162,7 +192,7 @@ pub(in crate::web_host_routes) fn auto_cli(
         },
         |kind| {
             SCHEDULE_TOOL_CAPABLE_PROVIDERS.contains(&kind)
-                && available(status, providers, kind.as_str(), is_orchestrator)
+                && scheduled_available(status, providers, kind.as_str(), is_orchestrator)
         },
     );
     if !decision.allowed || decision.model.as_deref().is_some_and(is_forbidden_model) {

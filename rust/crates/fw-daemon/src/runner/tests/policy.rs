@@ -1,6 +1,42 @@
 use super::*;
 
 #[test]
+fn refill_denial_precedes_claim_and_parent_creation() {
+    let root = temp_root("refill-denied");
+    let stub = Arc::new(StubAgentRunner::new());
+    let mut svc = SessionService::new(ThreadStore::open(&root).unwrap(), stub.clone());
+    svc.managed_policy_path = root.join("policy.json");
+    let mut ledger = crate::backlog::Ledger::open(&root).unwrap();
+    let id = ledger
+        .upsert(&crate::backlog::Entry {
+            repo: "repo".into(),
+            title: "task".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let before = svc.list_threads().unwrap();
+    for (policy, expected) in [
+        (
+            r#"{"schema_version":1,"organization":"Org","limits":{"denied_providers":["claude"]}}"#,
+            crate::managed::DENIED,
+        ),
+        ("{bad", crate::managed::UNAVAILABLE),
+    ] {
+        fs::write(&svc.managed_policy_path, policy).unwrap();
+        let outcome = ledger.refill(
+            &id,
+            |_| panic!("unexpected claim"),
+            &svc,
+            "claude",
+            "sonnet",
+        );
+        assert_eq!(outcome.unwrap(), expected);
+        assert_eq!(svc.list_threads().unwrap(), before);
+        assert!(stub.recorded_runs().is_empty());
+    }
+}
+
+#[test]
 fn live_delegate_dispatch_checks_managed_and_parent_modes_before_starting() {
     let root = temp_root("fw-runner-managed-ceiling");
     let stub = Arc::new(StubAgentRunner::new());

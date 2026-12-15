@@ -170,6 +170,7 @@ pub(super) fn representation(
         | Resource::FileCheck
         | Resource::RagPolicy
         | Resource::Cores
+        | Resource::CoreVerify
         | Resource::Grants
         | Resource::LoopsCatalog
         | Resource::LoopsToggle

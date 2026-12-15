@@ -62,11 +62,17 @@ fn effective_policy(
             if path == "toggles.engine_settings" {
                 engine = Some(setting.value.clone());
             } else if let Some(key) = path.strip_prefix("toggles.engine_settings.") {
+                let engine = engine.get_or_insert_with(|| {
+                    json!({"slot_refill": SlotRefill::default(), "limits": {}})
+                });
                 let (parent, field) = match key.split_once('.') {
                     Some((group @ ("slot_refill" | "limits"), field)) => {
-                        (engine.as_mut()?.get_mut(group)?, field)
+                        let section = engine.as_object_mut()?.entry(group).or_insert_with(|| {
+                            if group == "slot_refill" { json!(SlotRefill::default()) } else { json!({}) }
+                        });
+                        (section, field)
                     }
-                    None if matches!(key, "slot_refill" | "limits") => (engine.as_mut()?, key),
+                    None if matches!(key, "slot_refill" | "limits") => (engine, key),
                     _ => continue,
                 };
                 parent
@@ -248,6 +254,22 @@ mod tests {
         assert!(advise(&toggles).is_some());
         toggles["engine_settings"]["limits"] = json!({"max_concurrent_agents":2});
         assert!(advise(&toggles).is_none());
+    }
+
+    #[test]
+    fn locked_refill_fields_work_without_persisted_engine_settings() {
+        let managed = fw_core::managed_policy::ManagedPolicy::parse(
+            r#"{"schema_version":1,"organization":"Org","settings":{
+                "toggles.engine_settings.slot_refill.enabled":{"locked":true,"value":true},
+                "toggles.engine_settings.slot_refill.max_ram_pct":{"locked":true,"value":70}
+            }}"#,
+        ).unwrap();
+        for toggles in [Value::Null, json!({}), json!({"engine_settings":{"limits":{}}})] {
+            let policy = effective_policy(&json!({}), &toggles, Some(&managed)).unwrap();
+            assert!(policy.enabled);
+            assert_eq!(policy.target_slots_per_pool, 1);
+            assert_eq!(policy.max_ram_pct, 70.0);
+        }
     }
 
     #[test]

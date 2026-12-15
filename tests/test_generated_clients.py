@@ -50,6 +50,7 @@ AUDITED_ROUTES = {
     "/v1/feature-requests": {"GET", "POST"},
     "/v1/backlog": {"GET", "POST"},
     "/v1/worktrees/prune": {"POST"},
+    "/v1/cores/verify": {"POST"},
     "/v1/coach/tick": {"POST"},
     "/v1/coach/lessons": {"GET"},
     "/v1/dispatch/evaluate": {"POST"},

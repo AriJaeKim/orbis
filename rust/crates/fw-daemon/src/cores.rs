@@ -8,6 +8,7 @@ use crate::{
 use serde_json::{Value, json};
 use std::{path::Path, sync::LazyLock};
 pub(crate) const LIMIT: usize = 65536;
+pub(crate) const VERIFY_LIMIT: usize = 4096;
 const MAX: usize = 64;
 static SCHEMA: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../../../../docs/custom-core.schema.json")).unwrap()
@@ -158,11 +159,25 @@ pub(crate) fn respond(h: &Head<'_>, dir: Option<&Path>) -> Response {
     }
     json_response(200, &json!({"core":result}))
 }
+fn local_endpoint(path: &Path) -> bool {
+    if !path.is_absolute()
+        || path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    // drive_type rejects non-disk prefixes before calling Windows. Exclude mapped drives.
+    #[cfg(windows)]
+    if !matches!(crate::volume::drive_type(path), 2 | 3 | 5 | 6) {
+        return false;
+    }
+    crate::storage::verify_parent_no_reparse(path).is_ok()
+}
+
 /// Checks a local core endpoint without running it: an absolute binary path must be an
 /// executable regular file, and a `unix://` socket must accept a connection.
 fn verify_endpoint(body: &[u8]) -> Response {
     let bad = || error(400, "invalid_endpoint");
-    let patch: Value = match parse_json_body_with_limit(body, 4096) {
+    let patch: Value = match parse_json_body_with_limit(body, VERIFY_LIMIT) {
         Ok(v) => v,
         Err(e) => return e,
     };
@@ -186,6 +201,11 @@ fn verify_endpoint(body: &[u8]) -> Response {
         Some(rest) => ("unix_socket", rest),
         None => ("binary", endpoint),
     };
+    if raw.starts_with("//")
+        || (raw.starts_with(r"\\") && !raw.starts_with(r"\\?\"))
+        || raw.ends_with(['/', '\\']) {
+        return bad();
+    }
     let path = Path::new(raw);
     let mut checks = Vec::new();
     let mut step = |name: &str, ok: bool| {
@@ -193,14 +213,16 @@ fn verify_endpoint(body: &[u8]) -> Response {
         ok
     };
     if kind == "unix_socket" && !cfg!(unix) {
+        if !raw.starts_with('/') {
+            return bad();
+        }
         step("platform_supports_unix_sockets", false);
-    } else if !path.is_absolute()
-        || path
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
+    } else if !local_endpoint(path) {
         return bad();
-    } else if let Ok(meta) = std::fs::metadata(path).map_err(|_| step("exists", false)) {
+    } else if let Ok(meta) = std::fs::symlink_metadata(path).map_err(|_| step("exists", false)) {
+        if crate::storage::is_reparse_or_symlink(&meta) {
+            return bad();
+        }
         step("exists", true);
         if kind == "binary" {
             let _ =
@@ -393,9 +415,26 @@ mod tests {
         serde_json::from_slice(&res.body).unwrap()
     }
     #[test]
+    fn verify_refuses_network_device_and_redirected_paths() {
+        let fixture = crate::storage::tests::RedirectFixture::new("core-redirect");
+        for endpoint in [
+            r"\\host\share\core.exe",
+            r"\\?\UNC\host\share\core.exe",
+            r"\\.\pipe\core",
+            r"\\?\GLOBALROOT\Device\core",
+            "//host/share/core",
+            "unix:////host/share/socket",
+            fixture.link.to_str().unwrap(),
+            fixture.link.join("core.exe").to_str().unwrap(),
+        ] {
+            let body = serde_json::to_vec(&json!({ "endpoint": endpoint })).unwrap();
+            assert_eq!(verify_endpoint(&body).status, 400, "{endpoint}");
+        }
+    }
+
+    #[test]
     fn verify_checks_local_binaries_without_running_them() {
-        let dir = std::env::temp_dir().join(format!("fw-core-verify-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::storage::tests::temp_root("fw-core-verify");
         let name = if cfg!(unix) { "fw-core" } else { "fw-core.exe" };
         let bin = dir.join(name);
         std::fs::write(&bin, b"#!/bin/sh\nexit 0\n").unwrap();
