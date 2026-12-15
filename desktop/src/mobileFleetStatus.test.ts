@@ -31,9 +31,9 @@ function mountCoach() {
   document.body.append(page.getElementById("fwFleetCoachPanel")!.cloneNode(true));
   const fetch = vi.fn();
   const initial = vi.fn();
-  new Function("fetch", "window", "setTimeout", "setInterval", "fwVisibleInterval", "fwStopInterval",
+  new Function("fwPanelRead", "window", "setTimeout", "setInterval", "fwVisibleInterval", "fwStopInterval",
     between("(function initFleetCoachLoopCard()", "// Project Milestones widget")
-  )(fetch, {}, initial, vi.fn(), vi.fn(), vi.fn());
+  )(async (url: string) => ({ data: await (await fetch(url)).json() }), {}, initial, vi.fn(), vi.fn(), vi.fn());
   const poll = initial.mock.calls[0][0] as () => Promise<void>;
   return { fetch, poll };
 }
@@ -82,6 +82,7 @@ it("retains verified L3 and L2 totals on disconnect until Coach recovers", async
 it("expands all six devices in one tap and preserves expansion on live updates", () => {
   document.body.append(page.getElementById("dfhDevicesList")!.closest(".dfh-col")!.cloneNode(true));
   const render = new Function("$", "escapeHtml",
+    between("const STALE_PR_WINDOW_MS", "function buildCompanionLocalReply") +
     between("let activeTipTrigger", "function syncPlainEnglishLabels") + "return renderDefaultFleetHubLive;"
   )(byId, String);
   const nodes = Array.from({ length: 6 }, (_, i) => ({ host: "peer-" + i, online: true }));

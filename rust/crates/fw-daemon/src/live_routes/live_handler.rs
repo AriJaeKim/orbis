@@ -135,9 +135,10 @@ pub(crate) fn respond_live(
                 && cached.snap_status == *snap.status
                 && cached.snap_providers == *snap.providers
             {
-                let body = cached.body.to_vec();
+                let body = Arc::clone(&cached.body);
                 guard.hits = guard.hits.saturating_add(1);
-                return respond(body);
+                drop(guard);
+                return respond(body.to_vec());
             }
             guard.misses = guard.misses.saturating_add(1);
             Some(guard.generation)
@@ -402,19 +403,22 @@ pub(crate) fn respond_live(
         && let (Some(services), Some(fingerprint), Some(observed_gen)) =
             (live, cache_fingerprint, cache_generation)
     {
+        let entry = CachedLiveSnapshot {
+            cached_at: Instant::now(),
+            generation: observed_gen,
+            fingerprint,
+            snap_status: snap.status.clone(),
+            snap_providers: snap.providers.clone(),
+            body: Arc::from(body.as_slice()),
+        };
         let mut guard = services
             .snapshot_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.generation == observed_gen {
-            guard.entry = Some(CachedLiveSnapshot {
-                cached_at: Instant::now(),
-                generation: observed_gen,
-                fingerprint,
-                snap_status: snap.status.clone(),
-                snap_providers: snap.providers.clone(),
-                body: Arc::from(body.as_slice()),
-            });
+            let previous = guard.entry.replace(entry);
+            drop(guard);
+            drop(previous);
         }
     }
     respond(body)

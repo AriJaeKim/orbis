@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 /// Maximum request body size for `POST /v1/providers/test` (4 KiB).
@@ -74,10 +75,107 @@ impl LocalServiceProber {
     }
 }
 
-impl ServiceProbeBackend for LocalServiceProber {
-    fn probe_services(&self) -> BTreeMap<String, LocalServiceStatus> {
-        Self::probe_ports(LOCAL_SERVICE_PORTS, SERVICE_PROBE_TIMEOUT)
+type ServiceMap = BTreeMap<String, LocalServiceStatus>;
+const PROBE_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct ServiceCache {
+    last: Option<(Instant, ServiceMap)>,
+    pending: Option<mpsc::Receiver<(Instant, ServiceMap)>>,
+}
+
+impl ServiceCache {
+    // Seed once under the cache lock. Subsequent reads never wait for a socket.
+    fn snapshot(&mut self, probe: impl FnOnce() -> ServiceMap + Send + 'static) -> ServiceMap {
+        if let Some(rx) = &self.pending {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.last = Some(result);
+                    self.pending = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.pending = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let Some((at, services)) = &self.last else {
+            let services = probe();
+            self.last = Some((Instant::now(), services.clone()));
+            return services;
+        };
+        if self.pending.is_none() && at.elapsed() >= PROBE_REFRESH_INTERVAL {
+            let (tx, rx) = mpsc::channel();
+            match std::thread::Builder::new()
+                .name("fw-service-probe".into())
+                .spawn(move || {
+                    let result = probe();
+                    let _ = tx.send((Instant::now(), result));
+                }) {
+                Ok(_) => self.pending = Some(rx),
+                Err(err) => {
+                    static WARN: std::sync::Once = std::sync::Once::new();
+                    WARN.call_once(|| eprintln!("fw-daemon: service probe spawn failed: {err}"));
+                }
+            }
+        }
+        services.clone()
     }
+}
+
+impl ServiceProbeBackend for LocalServiceProber {
+    fn probe_services(&self) -> ServiceMap {
+        // These fixed loopback targets are identical across all live route aliases.
+        static CACHE: LazyLock<Mutex<ServiceCache>> = LazyLock::new(Mutex::default);
+        CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot(|| Self::probe_ports(LOCAL_SERVICE_PORTS, SERVICE_PROBE_TIMEOUT))
+    }
+}
+
+#[test]
+fn live_service_snapshot_seeds_once_and_serves_stale_during_resume() {
+    const WAIT: Duration = Duration::from_secs(5);
+    const RESUME_AFTER: Duration = Duration::from_secs(31);
+    let mut cache = ServiceCache::default();
+    let measured = cache.snapshot(|| {
+        ServiceMap::from([(
+            "ollama".into(),
+            LocalServiceStatus {
+                up: true,
+                port: DEFAULT_OLLAMA_PORT,
+                latency_ms: Some(1.0),
+            },
+        )])
+    });
+    assert!(measured["ollama"].up);
+    assert!(cache.pending.is_none());
+    assert_eq!(cache.snapshot(|| panic!("still fresh")), measured);
+
+    cache.last.as_mut().unwrap().0 -= RESUME_AFTER;
+    let (release, blocked) = mpsc::channel();
+    let (entered, started) = mpsc::channel();
+    let mut refreshed = measured.clone();
+    refreshed.get_mut("ollama").unwrap().up = false;
+    let stale = cache.snapshot(move || {
+        entered.send(()).unwrap();
+        blocked.recv_timeout(WAIT).unwrap();
+        refreshed
+    });
+    assert_eq!(stale, measured);
+    started.recv_timeout(WAIT).unwrap();
+    assert_eq!(cache.snapshot(|| panic!("duplicate refresh")), measured);
+    release.send(()).unwrap();
+    const CHECK_INTERVAL: Duration = Duration::from_millis(5);
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let result = cache.snapshot(|| panic!("unexpected refresh"));
+        if !result["ollama"].up {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::park_timeout(CHECK_INTERVAL);
+    }
+    assert!(cache.pending.is_none());
 }
 
 /// Result of a single provider connection probe (`POST /v1/providers/test`).

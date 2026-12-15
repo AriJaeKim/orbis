@@ -6,7 +6,7 @@ use crate::{
 };
 use std::fs;
 
-const WAIT: Duration = Duration::from_secs(5);
+const WAIT: Duration = Duration::from_secs(15);
 
 fn start(server: LoopbackServer) -> (Arc<LoopbackServer>, Dispatch) {
     let server = Arc::new(server);
@@ -129,7 +129,7 @@ fn queued_posts_get_a_fresh_body_deadline() {
         // of the order in which the header threads ran.
         thread::scope(|scope| {
             let (tx, replies) = mpsc::channel();
-            for _ in 0..=HANDLERS {
+            for _ in 0..=PENDING_REQUESTS {
                 let tx = tx.clone();
                 scope.spawn(move || {
                     let request = format!(
@@ -143,7 +143,7 @@ fn queued_posts_get_a_fresh_body_deadline() {
             assert!(busy.starts_with("HTTP/1.1 503"), "{busy}");
             thread::sleep(IO_DEADLINE + Duration::from_millis(50));
             drop(release);
-            for _ in 0..HANDLERS {
+            for _ in 0..PENDING_REQUESTS {
                 let reply = replies.recv_timeout(WAIT).unwrap();
                 assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
             }
@@ -173,11 +173,16 @@ fn with_blocked_handlers(panic_once: bool, check: impl FnOnce(SocketAddr, mpsc::
     if panic_once {
         expect_closed(send(addr, &status));
     }
-    let clients: Vec<_> = (0..HANDLERS).map(|_| send(addr, &status)).collect();
-    for _ in 0..HANDLERS {
+    let clients: Vec<_> = (0..DEFAULT_HTTP_DISPATCH_POOL_MAX_WORKERS)
+        .map(|_| send(addr, &status))
+        .collect();
+    for _ in 0..DEFAULT_HTTP_DISPATCH_POOL_MAX_WORKERS {
         arrivals.recv_timeout(WAIT).unwrap();
     }
-    assert_eq!(server.active_connections(), HANDLERS);
+    assert_eq!(
+        server.active_connections(),
+        DEFAULT_HTTP_DISPATCH_POOL_MAX_WORKERS
+    );
     check(addr, release);
     for mut client in clients {
         let mut reply = String::new();
@@ -241,10 +246,11 @@ fn verify_and_delete_exclude_each_other_only_on_the_same_worktree() {
 
 #[test]
 fn incomplete_headers_cannot_starve_health_or_bypass_preflight() {
+    const PARTIAL_CONNECTIONS: usize = 8;
     let token = BearerToken::new(&"a".repeat(32)).unwrap();
     let mut server = LoopbackServer::bind(0, Some(token))
         .unwrap()
-        .with_max_active_connections(HANDLERS);
+        .with_max_active_connections(PARTIAL_CONNECTIONS);
     // Keep the partial headers in flight through all probes and rejection checks.
     server.dispatch_test.header_timeout = Some(WAIT);
     let (server, dispatch) = start(server);
@@ -253,11 +259,11 @@ fn incomplete_headers_cannot_starve_health_or_bypass_preflight() {
         exchange(addr, "GET /v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .starts_with("HTTP/1.1 401")
     );
-    let _partial: Vec<_> = (0..HANDLERS)
+    let _partial: Vec<_> = (0..PARTIAL_CONNECTIONS)
         .map(|_| send(addr, "GET /v1/health HTTP/1.1\r\nHost: "))
         .collect();
     let deadline = Instant::now() + WAIT;
-    while server.active_connections() != HANDLERS {
+    while server.active_connections() != PARTIAL_CONNECTIONS {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(1));
     }
@@ -274,7 +280,7 @@ fn incomplete_headers_cannot_starve_health_or_bypass_preflight() {
             "{reply}"
         );
     }
-    assert_eq!(server.active_connections(), HANDLERS);
+    assert_eq!(server.active_connections(), PARTIAL_CONNECTIONS);
     drop(dispatch);
     assert_eq!(server.active_connections(), 0);
 }

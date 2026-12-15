@@ -142,6 +142,26 @@ describe("OrchestratorPage rich-text integration", () => {
     expect(systemEntry?.querySelector(".fw-rt-em")?.textContent).toBe("daemon");
   });
 
+  it("skips unchanged rows while typing and updates streamed text and disclosure state", () => {
+    const readText = vi.fn(() => "**start**");
+    const entry: StreamEntry = { seq: 1, kind: "orchestrator", streaming: true, get text() { return readText(); } };
+    const view = (e: StreamEntry, draft = "") => <OrchestratorPageView {...baseProps} draft={draft} entries={[e]} />;
+    const { container, rerender } = render(view(entry));
+    const toggle = container.querySelector<HTMLButtonElement>("li .reply-toggle")!;
+    expect(toggle.disabled).toBe(true);
+    expect(readText).toHaveBeenCalled();
+    readText.mockClear();
+    rerender(view(entry, "next"));
+    expect(readText).not.toHaveBeenCalled();
+    rerender(view({ ...entry, streaming: false, text: "**done**" }));
+    expect(container.querySelector(".orch-entry strong")?.textContent).toBe("done");
+    expect(toggle.disabled).toBe(false);
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  });
+
   it("copies assistant reply text when Copy button is clicked", () => {
     const writeText = vi.fn(async () => undefined);
     Object.defineProperty(navigator, "clipboard", {

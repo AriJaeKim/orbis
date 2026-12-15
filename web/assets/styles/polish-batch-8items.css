@@ -177,8 +177,8 @@ html body #settingsSheetBody .fw-sg-chevron-btn[aria-expanded="false"] svg {
     border-radius: 999px !important;
     border: 1px solid color-mix(in srgb, var(--gem-accent, #8ab4f8) 40%, var(--u-line-strong, rgba(255, 255, 255, 0.18))) !important;
     background: color-mix(in srgb, var(--u-surface, var(--gem-surface-2, #161822)) 92%, transparent) !important;
-    backdrop-filter: blur(22px) saturate(160%) !important;
-    -webkit-backdrop-filter: blur(22px) saturate(160%) !important;
+    backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(160%)) !important;
+    -webkit-backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(160%)) !important;
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.36) !important;
     color: var(--u-ink, var(--ink)) !important;
     font-family: var(--u-font-ui, inherit) !important;

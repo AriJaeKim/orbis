@@ -34,13 +34,39 @@ async function fwTimedRequest(timeoutMs, run) {
   }
 }
 
+const HTTP_UNAUTHORIZED = 401;
+const HTTP_UNAVAILABLE = 503;
+const LIVE_READ_DELAYS_MS = [0, 750, 1500];
+const LIVE_READ_JITTER_MS = 250;
+function fwAbortError(signal) {
+  return signal?.reason || new DOMException("Aborted", "AbortError");
+}
+async function fwRetryRead(read, signal) {
+  let res;
+  for (const delay of LIVE_READ_DELAYS_MS) {
+    if (delay) {
+      await new Promise((resolve, reject) => {
+        if (signal?.aborted) return reject(fwAbortError(signal));
+        const onAbort = () => { clearTimeout(t); reject(fwAbortError(signal)); };
+        const t = setTimeout(() => { signal?.removeEventListener?.("abort", onAbort); resolve(); }, delay + Math.floor(Math.random() * LIVE_READ_JITTER_MS));
+        signal?.addEventListener?.("abort", onAbort, { once: true });
+      });
+    }
+    if (signal?.aborted) throw fwAbortError(signal);
+    if (globalThis.document?.getElementById?.("fwAuthLoginOverlay")) return { ok: false, status: HTTP_UNAUTHORIZED };
+    res = await read();
+    if (res.status !== HTTP_UNAVAILABLE && res.status !== 0) return res;
+    res.body?.cancel().catch(() => {});
+  }
+  return res;
+}
 // Share parsed reads only while in flight. Never retain a failed response.
 const fwPanelReads = new Map();
 function fwPanelRead(url) {
   if (fwPanelReads.has(url)) return fwPanelReads.get(url);
   const pending = fwTimedRequest(12000, async signal => {
     const cache = url.startsWith("/api/threads?") || url.startsWith("/v1/delegates?") ? "no-cache" : "no-store";
-    const res = await fetch(url, { credentials: "same-origin", cache, signal });
+    const res = await fwRetryRead(() => fetch(url, { credentials: "same-origin", cache, signal }), signal);
     if (!res.ok) throw new Error("HTTP " + res.status);
     return { data: await res.json(), tag: res.headers?.get("ETag") };
   }).finally(() => { if (fwPanelReads.get(url) === pending) fwPanelReads.delete(url); });
@@ -51,11 +77,9 @@ function fwPanelRead(url) {
 function fwPanelReadsInvalidate(prefix) {
   for (const url of [...fwPanelReads.keys()]) if (!prefix || url.startsWith(prefix)) fwPanelReads.delete(url);
 }
-
 function fwAfterPaint(work) {
   window.requestAnimationFrame(() => setTimeout(work, 0));
 }
-
 function fwOnReconnect(recover) {
   const visible = () => { if (!document.hidden) recover(); };
   window.addEventListener("online", visible);
@@ -63,7 +87,6 @@ function fwOnReconnect(recover) {
   document.addEventListener("visibilitychange", visible);
   document.addEventListener("resume", visible);
 }
-
 // Install before startup polls. Only a definite 401 can trigger a single retry.
 (function installSessionRefresh() {
   if (typeof window.fetch !== "function" || window.__fwSessionAutoRefreshInstalled) return;
@@ -71,7 +94,6 @@ function fwOnReconnect(recover) {
   const AUTH_REFRESH_TIMEOUT_MS = 5000;
   const origFetch = window.fetch.bind(window);
   let refreshPromise = null;
-
   async function refreshSessionCookie(signal) {
     if (signal?.aborted) throw signal.reason || new DOMException("Aborted", "AbortError");
     if (!refreshPromise) {
@@ -92,10 +114,9 @@ function fwOnReconnect(recover) {
       signal.removeEventListener("abort", abort);
     }
   }
-
   window.fetch = async function (input, init) {
     const res = await origFetch(input, init);
-    if (res.status !== 401) return res;
+    if (res.status !== 401 || document.getElementById?.("fwAuthLoginOverlay")) return res;
     const url = new URL(input?.url ?? input, document.baseURI || location.origin);
     // A failed login or reset consumes a credential attempt. Never replay it.
     if (url.origin !== location.origin || !/^\/(api|v1)\//.test(url.pathname) || url.pathname.startsWith("/v1/auth/")) return res;
@@ -13407,8 +13428,8 @@ window.__fwCreatePressHold = fwCreatePressHold;
     background: color-mix(in srgb, var(--bg, #140f19) 94%, var(--ink, #ffffff) 6%) !important;
     border: 1px solid var(--line-strong, rgba(255, 255, 255, 0.18)) !important;
     box-shadow: 0 18px 44px rgba(0, 0, 0, 0.65) !important;
-    backdrop-filter: blur(22px) saturate(150%) !important;
-    -webkit-backdrop-filter: blur(22px) saturate(150%) !important;
+    backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(150%)) !important;
+    -webkit-backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(150%)) !important;
   }
   .orch-t3-quick-bar[hidden] { display: none !important; }
   .orch-t3-quick-bar .orch-starter-chip {
@@ -13599,8 +13620,8 @@ window.__fwCreatePressHold = fwCreatePressHold;
     background: color-mix(in srgb, var(--bg, #140f19) 94%, var(--ink, #ffffff) 6%) !important;
     border: 1px solid var(--line-strong, rgba(255, 255, 255, 0.18)) !important;
     box-shadow: 0 18px 44px rgba(0, 0, 0, 0.65) !important;
-    backdrop-filter: blur(22px) saturate(150%) !important;
-    -webkit-backdrop-filter: blur(22px) saturate(150%) !important;
+    backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(150%)) !important;
+    -webkit-backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(150%)) !important;
   }
   #promptComposer.fw-t3-pill-composer .fw-ov-tools-menu #composerDelegateWrap {
     width: 100% !important;
@@ -13718,8 +13739,8 @@ window.__fwCreatePressHold = fwCreatePressHold;
   :root[data-fw-surface="ultra_clear"]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) .orch-t3-quick-bar {
     background: color-mix(in srgb, var(--bg-card, var(--gem-surface, #1e1f20)) 18%, transparent) !important;
     border-color: var(--line, rgba(255, 255, 255, 0.10)) !important;
-    backdrop-filter: blur(22px) saturate(140%) !important;
-    -webkit-backdrop-filter: blur(22px) saturate(140%) !important;
+    backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(140%)) !important;
+    -webkit-backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(140%)) !important;
   }
   .orch-t3-quick-bar {
     padding: 0 2px;
@@ -27656,7 +27677,24 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       logEl.scrollTop = logEl.scrollHeight;
     }
   }
-
+  const STALE_PR_WINDOW_MS = 24 * 60 * 60 * 1000;
+  function openPrView(snapshot) {
+    const items = Array.isArray(snapshot) ? snapshot : snapshot?.items;
+    const cutoff = Date.now() - STALE_PR_WINDOW_MS;
+    const recent = [], conflicts = [], clean = [];
+    for (const pr of Array.isArray(items) ? items : []) {
+      if (!pr) continue;
+      const updated = Date.parse(pr.updatedAt ?? pr.updated_at);
+      const active = !Number.isFinite(updated) || updated >= cutoff;
+      if (active) recent.push(pr);
+      if (String(pr.mergeable).toUpperCase() === "CONFLICTING") conflicts.push(pr);
+      else if (active) clean.push(pr);
+    }
+    const label = recent.length + " recent (24h)";
+    const conflictLabel = conflicts.length + (conflicts.length === 1 ? " conflict" : " conflicts");
+    const summary = label + (conflicts.length ? " · " + conflictLabel : "");
+    return { recent, conflicts, visible: conflicts.concat(clean), label, conflictLabel, summary };
+  }
   function buildCompanionLocalReply(userText) {
     const low = String(userText || "").trim().toLowerCase();
     const d = liveData || {};
@@ -27666,7 +27704,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const gemini = provs.gemini || {};
     const hw = d.hardware || {};
     const gq = d.gate_queue || {};
-    const prs = Array.isArray(d.open_prs) ? d.open_prs : [];
+    const { summary } = openPrView(d.open_prs);
     const moodInfo = computeCompanionMood(d);
 
     if (/quota|claude|codex|gemini|pace|token/.test(low)) {
@@ -27679,7 +27717,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const run = Array.isArray(gq.running) ? gq.running : [];
       const q = Array.isArray(gq.queued) ? gq.queued : [];
       const runTxt = run.length ? ("Running PR #" + run[0].pr) : "CORE idle";
-      return runTxt + " · " + q.length + " queued · " + prs.length + " open FW PRs.";
+      return runTxt + " · " + q.length + " queued · FW PRs · " + summary + ".";
     }
     if (/ram|cpu|disk|host|memory|health|status|fleet/.test(low)) {
       const ramStr = hw.ram ? (hw.ram.used_pct + "% RAM (" + hw.ram.avail_gb + " GB free)") : "RAM unknown";
@@ -27904,13 +27942,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       applyOverviewBlockVisibility();
       return;
     }
+    const prView = openPrView(liveData.open_prs);
     const overviewFp = state.mode + "|" + state.simpleTempo + "|" + fwSliceFingerprint({
       overviewBlocks: state.overviewBlocks,
       providers: liveData.providers,
       hardware: liveData.hardware,
       gate_queue: liveData.gate_queue,
       services: liveData.services,
-      open_prs: liveData.open_prs,
+      open_prs: [liveData.open_prs?.ok, prView.visible, prView.label],
       timeline_estimates: liveData.timeline_estimates,
       stateProviders: state.providers
     });
@@ -27925,9 +27964,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const hw = liveData.hardware || {};
     const gq = liveData.gate_queue || {};
     const svcs = liveData.services || {};
-    const prs = (liveData.open_prs && Array.isArray(liveData.open_prs.items)) ? liveData.open_prs.items : [];
-    const conflicts = prs.filter((p) => String(p.mergeable || "").toUpperCase() === "CONFLICTING").length;
-    const drafts = prs.filter((p) => !!p.isDraft).length;
+    const conflicts = prView.conflicts.length;
+    const drafts = prView.recent.filter((p) => !!p.isDraft).length;
     const level = String(provs.level || "unknown").toUpperCase();
 
     let sentence = "";
@@ -27944,7 +27982,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     } else if (state.mode === "default") {
       badge = "Live & Ready";
       ledClass = "led ok";
-      sentence = "Claude is at " + fmtPctOrUnknown(claude.session_pct) + " (5h) and Codex at " + fmtPctOrUnknown(codex.weekly_pct) + " (7d). " + (gq.running || []).length + " gate running, " + prs.length + " open PRs.";
+      sentence = "Claude is at " + fmtPctOrUnknown(claude.session_pct) + " (5h) and Codex at " + fmtPctOrUnknown(codex.weekly_pct) + " (7d). " + (gq.running || []).length + " gate running, " + prView.label + " PRs.";
     } else {
       badge = level === "OK" ? "Live · Healthy" : ("Live · " + level);
       ledClass = level === "WARN" ? "led amber" : "led ok";
@@ -28025,8 +28063,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     if ($("kpiStreamsLed")) $("kpiStreamsLed").className = "led " + (runArr.length > 0 ? "accent" : "ok");
 
     const prOk = !!(liveData.open_prs && liveData.open_prs.ok);
-    if ($("kpiPrsVal")) $("kpiPrsVal").textContent = prOk ? (prs.length + " open") : "Unknown";
-    if ($("kpiPrsSub")) $("kpiPrsSub").textContent = prOk ? (conflicts + " conflicts · " + drafts + " draft") : "gh unavailable";
+    if ($("kpiPrsVal")) $("kpiPrsVal").textContent = prOk ? prView.label : "Unknown";
+    if ($("kpiPrsSub")) $("kpiPrsSub").textContent = prOk ? (conflicts + " conflicts · " + drafts + " recent drafts") : "gh unavailable";
     if ($("kpiPrsLed")) $("kpiPrsLed").className = "led " + (!prOk ? "" : (conflicts > 0 ? "danger" : "ok"));
 
     const bUp = !!(svcs.bonsai && svcs.bonsai.up);
@@ -28184,18 +28222,16 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       $("pipelineGateTag").textContent = rLen > 0 ? ("RUNNING · " + qLen + " Q") : ("IDLE · " + qLen + " Q");
       $("pipelineGateTag").className = "tag " + (rLen > 0 ? "accent" : "ok");
     }
-
-    // Open PRs list
     const prHost = $("fleetOpenPrsList");
-    const prs = (liveData && liveData.open_prs && Array.isArray(liveData.open_prs.items)) ? liveData.open_prs.items : [];
-    const prOk = !!(liveData && liveData.open_prs && liveData.open_prs.ok);
-    if ($("pipelinePrCountTag")) $("pipelinePrCountTag").textContent = prOk ? (prs.length + " open") : "Unknown";
+    const { visible: prs, summary } = openPrView(liveData?.open_prs);
+    const prOk = !!liveData?.open_prs?.ok;
+    if ($("pipelinePrCountTag")) $("pipelinePrCountTag").textContent = prOk ? summary : "Unknown";
     if (prHost) {
       prHost.innerHTML = "";
       if (!prOk) {
         prHost.innerHTML = '<div class="live-empty-note">Open PRs unavailable (gh CLI pending or offline).</div>';
       } else if (prs.length === 0) {
-        prHost.innerHTML = '<div class="live-empty-note">0 open PRs in connected repository.</div>';
+        prHost.innerHTML = '<div class="live-empty-note">No open PRs with activity in the last 24 hours.</div>';
       } else {
         prs.forEach((pr) => {
           const m = String(pr.mergeable || "UNKNOWN").toUpperCase();
@@ -28209,7 +28245,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               '" target="_blank" rel="noopener noreferrer">#' + escapeHtml(pr.number) + ' ' + escapeHtml(pr.title || "") + '</a></div>' +
               '<div class="list-row-sub mono">HEAD ' + escapeHtml(pr.head_short || "—") + (pr.isDraft ? " · Draft" : " · Ready") + '</div>' +
             '</div>' +
-            '<span class="tag ' + cls + '">' + escapeHtml(pr.isDraft ? "DRAFT" : m) + '</span>';
+            '<span class="tag ' + cls + '">' + escapeHtml(pr.isDraft && m !== "CONFLICTING" ? "DRAFT" : m) + '</span>';
           prHost.appendChild(row);
         });
       }
@@ -28321,7 +28357,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         '<div class="step-card">' +
           '<span class="step-num">3</span>' +
           '<div>' +
-            '<div class="switch-label">' + qArr.length + ' Queued · ' + (prOk ? (prs.length + ' Open FW PRs') : 'PRs Unknown') + '</div>' +
+            '<div class="switch-label">' + qArr.length + ' Queued · ' + (prOk ? ('FW PRs · ' + summary) : 'PRs Unknown') + '</div>' +
             '<div class="switch-sub">' + (qArr.length > 0 ? ("Next up: " + qArr.slice(0, 3).map((x) => "#" + x.pr).join(", ")) : "Queue clear") + '</div>' +
           '</div>' +
         '</div>';
@@ -41566,7 +41602,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const gemini = provs.gemini || {};
     const gq = (data && data.gate_queue) || {};
     const tg = (data && data.team_gate) || {};
-    const prs = (data && data.open_prs && Array.isArray(data.open_prs.items)) ? data.open_prs.items : [];
     const hw = (data && data.hardware) || {};
     const nowTime = fmtClockShort(data && data.generated_at);
 
@@ -41583,7 +41618,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       });
     }
 
-    const conflicts = prs.filter((p) => String(p.mergeable || "").toUpperCase() === "CONFLICTING");
+    const { conflicts } = openPrView(data?.open_prs);
     if (conflicts.length > 0) {
       items.push({
         id: "live-pr-conflicts",
@@ -41773,34 +41808,21 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
 
   function renderLiveOverviewStream(data) {
-    const prs = (data && data.open_prs && Array.isArray(data.open_prs.items)) ? data.open_prs.items : [];
-    const prOk = !!(data && data.open_prs && data.open_prs.ok);
-    const conflicts = prs.filter((p) => String(p.mergeable || "").toUpperCase() === "CONFLICTING");
-    const gq = (data && data.gate_queue) || {};
-    const hw = (data && data.hardware) || {};
+    const { visible: prs, conflicts, label, conflictLabel, summary } = openPrView(data?.open_prs);
+    const prOk = !!data?.open_prs?.ok;
+    const gq = data?.gate_queue || {}, hw = data?.hardware || {};
     const running = Array.isArray(gq.running) ? gq.running : [];
     const queued = Array.isArray(gq.queued) ? gq.queued : [];
-
-    // 1. Open PRs panel
-    if ($("openPrsMinSummary")) {
-      $("openPrsMinSummary").textContent = prOk
-        ? (prs.length + " open" + (conflicts.length > 0 ? (" · " + conflicts.length + " conflict") : ""))
-        : "Loading…";
-    }
-    if ($("openPrsLed")) {
-      $("openPrsLed").className = "led " + (conflicts.length > 0 ? "danger" : (prOk ? "ok" : "amber"));
-    }
-    if ($("ragQueryText")) {
-      $("ragQueryText").textContent = prOk
-        ? ("Connected Repo · " + prs.length + " open PRs · " + conflicts.length + " conflicts")
-        : "Open PRs loading or gh unavailable";
-    }
+    const count = conflicts.length;
+    if ($("openPrsMinSummary")) $("openPrsMinSummary").textContent = prOk ? summary : "Loading…";
+    if ($("openPrsLed")) $("openPrsLed").className = "led " + (count ? "danger" : (prOk ? "ok" : "amber"));
+    if ($("ragQueryText")) $("ragQueryText").textContent = prOk ? "Connected Repo · " + summary : "Open PRs unavailable";
     if ($("ragLatencyTag")) {
-      $("ragLatencyTag").textContent = conflicts.length > 0 ? (conflicts.length + " CONFLICT") : (prOk ? "LIVE" : "WAIT");
-      $("ragLatencyTag").className = "tag " + (conflicts.length > 0 ? "danger" : "ok");
+      $("ragLatencyTag").textContent = count ? count + " CONFLICT" : (prOk ? "LIVE" : "WAIT");
+      $("ragLatencyTag").className = "tag " + (count ? "danger" : "ok");
     }
-    if ($("ragStage1Stat")) $("ragStage1Stat").textContent = prOk ? (prs.length + " open") : "Unknown";
-    if ($("ragStage2Stat")) $("ragStage2Stat").textContent = conflicts.length + " conflicts";
+    if ($("ragStage1Stat")) $("ragStage1Stat").textContent = prOk ? label : "Unknown";
+    if ($("ragStage2Stat")) $("ragStage2Stat").textContent = prOk ? conflictLabel : "Unknown";
 
     const list = $("ragChunksList");
     if (list) {
@@ -41808,15 +41830,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       if (!prOk) {
         list.innerHTML = '<div class="live-empty-note">Fetching open PRs from GitHub…</div>';
       } else if (prs.length === 0) {
-        list.innerHTML = '<div class="live-empty-note">0 open PRs in connected repository.</div>';
+        list.innerHTML = '<div class="live-empty-note">No open PRs with activity in the last 24 hours.</div>';
       } else {
-        const runSet = {};
-        const qSet = {};
-        running.forEach((r) => { runSet[String(r.pr)] = r; });
-        queued.forEach((q) => { qSet[String(q.pr)] = q; });
-        prs.slice(0, 6).forEach((pr) => {
-          const m = String(pr.mergeable || "UNKNOWN").toUpperCase();
-          const gateLbl = runSet[String(pr.number)] ? "CORE RUN" : (qSet[String(pr.number)] ? "QUEUED" : (pr.isDraft ? "DRAFT" : m));
+        const runningPrs = new Set(running.map(r => String(r.pr)));
+        const queuedPrs = new Set(queued.map(q => String(q.pr)));
+        prs.slice(0, Math.max(count, 6)).forEach(pr => {
+          const m = String(pr.mergeable || "UNKNOWN").toUpperCase(), key = String(pr.number);
+          const gateLbl = m === "CONFLICTING" ? m : runningPrs.has(key) ? "CORE RUN" : queuedPrs.has(key) ? "QUEUED" : pr.isDraft ? "DRAFT" : m;
           const row = document.createElement("div");
           row.className = "rag-chunk";
           const prHref = escapeHtml(safeHttpUrl(pr.url));
@@ -41828,7 +41848,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         });
       }
     }
-
     // 2. CORE Gate Queue panel (independent from Open PRs)
     const queueActive = running.length > 0 || queued.length > 0;
     if ($("gateQueueLed")) {
@@ -42391,7 +42410,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
 
   function updateLivePrioritizationItems(data) {
-    const prs = (data && data.open_prs && Array.isArray(data.open_prs.items)) ? data.open_prs.items : [];
+    const prs = openPrView(data?.open_prs).visible;
     const gq = (data && data.gate_queue) || {};
     const runMap = {};
     const qMap = {};
@@ -42643,20 +42662,20 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     }
 
     const gqSnap = (data && data.gate_queue) || {};
-    const prItemsSnap = (data && data.open_prs && Array.isArray(data.open_prs.items)) ? data.open_prs.items : [];
+    const prItemsSnap = openPrView(data?.open_prs);
     const promptCountSnap = (data && Array.isArray(data.active_prompts)) ? data.active_prompts.length : 0;
     const snapFp = [
       String((data && (data.generated_at || data.ts)) || ""),
       "p" + promptCountSnap,
       "r" + (gqSnap.running || []).length,
       "q" + (gqSnap.queued || []).length,
-      "pr" + prItemsSnap.length,
+      "pr" + prItemsSnap.recent.length,
       state.mode,
       fwSliceFingerprint({
         providers: data && data.providers,
         hardware: data && data.hardware,
         gate_queue: gqSnap,
-        open_prs: data && data.open_prs,
+        open_prs: [data?.open_prs?.ok, prItemsSnap.visible],
         services: data && data.services,
         fleet: data && data.fleet,
         local_stores: data && data.local_stores,
@@ -42826,7 +42845,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
     const overviewStreamFp = fwSliceFingerprint({
       gq: data && data.gate_queue,
-      prs: data && data.open_prs,
+      prs: [data?.open_prs?.ok, prItemsSnap],
       merged: data && data.merged_prs,
       audit: data && data.audit_log,
       traces: data && data.thinking_traces
@@ -42851,8 +42870,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
     renderPrioritizationPanel();
     renderMaximizeUsage();
-
     const pipelineFp = fwSliceFingerprint({
+      prs: [data?.open_prs?.ok, prItemsSnap],
       loops: state.loops,
       gq: data && data.gate_queue,
       te: data && data.timeline_estimates
@@ -42903,20 +42922,20 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       restorePollUiState(uiSnap);
     }
   }
-
   async function fetchLive(force) {
-    if (liveInFlight) return;
-    if (!force && typeof window.__fwOrchIsRunning === "function" && window.__fwOrchIsRunning() && isSlowNetworkConnection() && (Date.now() - liveLastFetchOkMs < LIVE_POLL_INFLIGHT_PROMPT_MS)) {
-      return;
-    }
-    liveInFlight = true;
+    if (liveInFlight && !force) return;
+    if (!force && typeof window.__fwOrchIsRunning === "function" && window.__fwOrchIsRunning()
+        && isSlowNetworkConnection() && Date.now() - liveLastFetchOkMs < LIVE_POLL_INFLIGHT_PROMPT_MS) return;
+    const request = {};
+    liveInFlight = request;
     const reqEpoch = window.__fwLivePollEpoch;
     const fetchStartedAt = Date.now();
     const btn = $("liveRefreshBtn");
     if (btn) btn.classList.add("is-loading");
     try {
-      const url = "/api/live" + (force ? ("?refresh=1&t=" + Date.now()) : "");
-      const { data } = await fwPanelRead(url);
+      if (force) fwPanelReadsInvalidate("/api/live");
+      const { data } = await fwPanelRead(force ? "/api/live?refresh=1" : "/api/live");
+      if (request !== liveInFlight) return;
       liveLastDurationMs = Date.now() - fetchStartedAt;
       liveLastFetchOkMs = Date.now();
       liveConsecutiveErrors = 0;
@@ -42960,6 +42979,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
       if (force) showToast("Live telemetry refreshed (" + fmtClockShort(data.generated_at) + ")");
     } catch (err) {
+      if (request !== liveInFlight) return;
       liveLastDurationMs = Date.now() - fetchStartedAt;
       liveConsecutiveErrors += 1;
       liveFetchErr = String(err && err.message ? err.message : err);
@@ -42978,8 +42998,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
       if (force) showToast("Reconnecting to Tailscale (" + liveFetchErr + ")");
     } finally {
-      liveInFlight = false;
-      if (btn) btn.classList.remove("is-loading");
+      if (request === liveInFlight) {
+        liveInFlight = false;
+        if (btn) btn.classList.remove("is-loading");
+      }
     }
   }
 
@@ -43457,8 +43479,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const running = Array.isArray(gq.running) ? gq.running : [];
     const queued = Array.isArray(gq.queued) ? gq.queued : [];
     const worktrees = Array.isArray(data.worktrees) ? data.worktrees : [];
-    const prs = (data.open_prs && Array.isArray(data.open_prs.items)) ? data.open_prs.items : [];
-    const prOk = !!(data.open_prs && data.open_prs.ok);
+    const { visible: prs, summary, conflicts } = openPrView(data.open_prs);
+    const prOk = !!data.open_prs?.ok;
 
     // Build live Active Agents & Sessions items
     const agentRows = [];
@@ -43504,12 +43526,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       running.length;
 
     const devCount = onlineNodes.length;
-    const revCount = prs.length;
     const devWord = devCount === 1 ? "device" : "devices";
     const agentWord = activeAgentsCount === 1 ? "active agent" : "active agents";
-    const revWord = revCount === 1 ? "review" : "reviews";
-    const summaryFull = devCount + " " + devWord + " · " + activeAgentsCount + " " + agentWord + " · " + (prOk ? (revCount + " " + revWord) : "reviews loading");
-    const summaryCompact = devCount + " " + devWord + " · " + activeAgentsCount + " active · " + (prOk ? (revCount + " " + revWord) : "—");
+    const reviews = prOk ? "PRs · " + summary : "reviews loading";
+    const summaryFull = devCount + " " + devWord + " · " + activeAgentsCount + " " + agentWord + " · " + reviews;
+    const summaryCompact = devCount + " " + devWord + " · " + activeAgentsCount + " active · " + reviews;
 
     if ($("orbCalmSummaryText")) $("orbCalmSummaryText").textContent = summaryFull;
     if ($("dfhSummaryTag")) $("dfhSummaryTag").textContent = summaryCompact;
@@ -43523,12 +43544,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       $("dfhAgentsCountTag").className = "tag mono " + (activeAgentsCount > 0 ? "accent" : "");
     }
     if ($("dfhPendingCountTag")) {
-      $("dfhPendingCountTag").textContent = prOk ? (revCount + " open") : "—";
-      $("dfhPendingCountTag").className = "tag mono " + (revCount > 0 ? "amber" : "ok");
+      $("dfhPendingCountTag").textContent = prOk ? summary : "—";
+      $("dfhPendingCountTag").className = "tag mono " + (conflicts.length ? "danger" : prs.length ? "amber" : "ok");
     }
     if ($("obPillarDevicesTag")) $("obPillarDevicesTag").textContent = devCount + " online";
     if ($("obPillarAgentsTag")) $("obPillarAgentsTag").textContent = activeAgentsCount + " active";
-    if ($("obPillarReviewsTag")) $("obPillarReviewsTag").textContent = prOk ? (revCount + " open") : "Live";
+    if ($("obPillarReviewsTag")) $("obPillarReviewsTag").textContent = prOk ? summary : "Live";
 
     // Render Connected Devices column
     const devList = $("dfhDevicesList");
@@ -43595,15 +43616,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       if (!prOk) {
         revList.innerHTML = '<div class="live-empty-note">Fetching open PRs from GitHub…</div>';
       } else if (prs.length === 0) {
-        revList.innerHTML = '<div class="live-empty-note">All clear · 0 open PRs.</div>';
+        revList.innerHTML = '<div class="live-empty-note">No open PRs with activity in the last 24 hours.</div>';
       } else {
         const runSet = {};
         running.forEach((r) => { runSet[String(r.pr)] = true; });
-        revList.innerHTML = prs.slice(0, 4).map((pr) => {
+        revList.innerHTML = prs.slice(0, Math.max(conflicts.length, 4)).map((pr) => {
           const m = String(pr.mergeable || "UNKNOWN").toUpperCase();
-          const statusSub = runSet[String(pr.number)]
-            ? "Auto-Tests running"
-            : (m === "CONFLICTING" ? "Needs rebase (conflict)" : (pr.isDraft ? "Draft PR · " + m : m));
+          const statusSub = m === "CONFLICTING" ? "Needs rebase (conflict)" : runSet[String(pr.number)]
+            ? "Auto-Tests running" : pr.isDraft ? "Draft PR · " + m : m;
           const href = safeHttpUrl(pr.url);
           return '<div class="dfh-item">' +
             '<div class="dfh-item-main">' +
@@ -51083,8 +51103,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
   :root[data-design-theme="glass"] .settings-sheet {
     background: var(--fw-surface-shell);
-    backdrop-filter: blur(22px);
-    -webkit-backdrop-filter: blur(22px);
+    backdrop-filter: var(--fw-touch-filter, blur(22px));
+    -webkit-backdrop-filter: var(--fw-touch-filter, blur(22px));
     border-radius: 18px 18px 0 0;
     box-shadow: var(--fw-glass-edge), 0 -14px 40px -10px rgba(0, 0, 0, 0.45);
   }
@@ -58654,7 +58674,6 @@ function subsCardPreview(item) {
     const COACH_MS_PER_SECOND = 1000;
     const COACH_POLL_INITIAL_DELAY_MS = 700;
     const COACH_POLL_INTERVAL_MS = 15000;
-    const COACH_TIMEOUT_MS = 10000;
     const isCount = (v) => Number.isSafeInteger(v) && v >= 0;
     const tag = document.getElementById("fwCoachModeTag");
     const led = document.getElementById("fwCoachLed");
@@ -58662,7 +58681,7 @@ function subsCardPreview(item) {
     const result = document.getElementById("fwCoachTickResult");
     const summary = document.getElementById("fwCoachSummary");
     let hasCounts = false;
-    let generation = 0;
+    let generation = 0, lastManualMs = null;
     function reconnecting() {
       if (summary) summary.textContent = "Ticker status unavailable. Reconnecting…";
       if (led) led.className = "led amber";
@@ -58698,26 +58717,28 @@ function subsCardPreview(item) {
         result.textContent = "Couldn’t confirm refresh: " + (controller.signal.aborted ? "request timed out" : err.message);
       } finally {
         clearTimeout(timer);
-        run.disabled = false;
-        await pollCoach(true);
+        try { await pollCoach(true); } finally { run.disabled = false; }
       }
     });
     async function pollCoach(refresh = false) {
-      if (run && run.disabled) return;
+      if (!refresh && run && run.disabled) return;
       const request = ++generation;
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), COACH_TIMEOUT_MS);
       try {
-        const r = await fetch(refresh ? "/api/live?refresh=1" : "/api/live", { cache: "no-store", signal: controller.signal });
-        const d = r.ok && await r.json();
-        if (request !== generation) return;
-        const cl = d && d.coach_loop;
+        const cached = window.liveData, generated = Date.parse(cached?.generated_at);
+        const age = Date.now() - generated;
+        const fresh = !refresh && cached?.coach_loop && generated >= lastManualMs && age >= 0 && age < COACH_POLL_INTERVAL_MS;
+        if (refresh) fwPanelReadsInvalidate("/api/live");
+        const d = fresh ? cached : (await fwPanelRead(refresh ? "/api/live?refresh=1" : "/api/live")).data;
+        const measured = Date.parse(d?.generated_at);
+        if (request !== generation || (!refresh && lastManualMs !== null && !(measured >= lastManualMs))) return;
+        const cl = d?.coach_loop;
         if (!cl) return reconnecting();
         window.__fwLastCoachLoop = cl;
         // An unavailable lesson store also sends empty arrays. Only the counts are authoritative.
         if (cl.lessons_available === false || ![cl.active_count, cl.approved_count, cl.pending_l2_count].every(isCount)) {
           return reconnecting();
         }
+        if (refresh) lastManualMs = Number.isFinite(measured) ? measured : Date.now();
         hasCounts = true;
         const manual = cl.tick_source === "manual" || cl.tick_state === "manual";
         const active = !manual && cl.enabled && cl.closed_loop && cl.tick_state === "active" && cl.last_outcome === "success";
@@ -58855,14 +58876,10 @@ function subsCardPreview(item) {
         }
       } catch (_) {
         if (request === generation) reconnecting();
-      } finally {
-        clearTimeout(timer);
       }
     }
     setTimeout(pollCoach, COACH_POLL_INITIAL_DELAY_MS);
-    fwVisibleInterval(() => {
-      if (!document.hidden) pollCoach();
-    }, COACH_POLL_INTERVAL_MS);
+    fwVisibleInterval(() => pollCoach(), COACH_POLL_INTERVAL_MS);
   })();
 
   // Project Milestones widget (per-project persisted milestones with progress bar, toggle done, add & delete)
@@ -59038,7 +59055,9 @@ function subsCardPreview(item) {
     crudDlg = document.createElement("dialog");
     crudDlg.id = "fwCrudSheetDialog";
     crudDlg.className = "fw-ti-dialog";
-    crudDlg.style.cssText = "background:var(--bg-shell);color:var(--ink);border:1px solid var(--line-strong);border-radius:18px;padding:0;overflow:hidden;box-shadow:0 24px 64px rgba(0,0,0,0.45);backdrop-filter:blur(22px);-webkit-backdrop-filter:blur(22px);max-width:min(520px,92vw);width:92vw;";
+    crudDlg.style.cssText = "background:var(--bg-shell);color:var(--ink);border:1px solid var(--line-strong);border-radius:18px;padding:0;overflow:hidden;" +
+      "box-shadow:0 24px 64px rgba(0,0,0,0.45);backdrop-filter:var(--fw-touch-filter, blur(22px));" +
+      "-webkit-backdrop-filter:var(--fw-touch-filter, blur(22px));max-width:min(520px,92vw);width:92vw;";
     crudDlg.innerHTML = '<div class="fw-ti-head" style="background:var(--bg-raised);color:var(--ink);border-bottom:1px solid var(--line);padding:14px 16px;"><div class="fw-ti-title-wrap"><span class="led accent"></span><strong id="fwCrudTitle" style="color:var(--ink);">Edit Item</strong><span class="tag mono" id="fwCrudKindTag">Guardrail</span></div><button type="button" class="mini-btn" id="fwCrudClose">Close</button></div><div class="fw-ti-body" id="fwCrudBody" style="background:var(--bg-shell);color:var(--ink);padding:16px;"></div>';
     document.body.appendChild(crudDlg);
     crudDlg.querySelector("#fwCrudClose").addEventListener("click", () => crudDlg.close());
@@ -66088,8 +66107,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
 }
 :root[data-fw-surface="transparent"] .fw-attach-popover {
   background: rgba(18, 22, 34, 0.62) !important;
-  backdrop-filter: blur(22px) saturate(1.25) !important;
-  -webkit-backdrop-filter: blur(22px) saturate(1.25) !important;
+  backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(1.25)) !important;
+  -webkit-backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(1.25)) !important;
   border-color: rgba(255, 255, 255, 0.14) !important;
 }
 :root[data-fw-surface="ultra_clear"] .fw-attach-popover {
@@ -72047,8 +72066,8 @@ body {
 /* ── 2. BOTTOM 5-TAB BAR (Keep all 5 pages, Material-3 / Gemini pill indicator + scroll auto-hide) ── */
 .bottom-nav {
   background: color-mix(in srgb, var(--bg-shell) 90%, transparent) !important;
-  backdrop-filter: blur(22px) saturate(145%) !important;
-  -webkit-backdrop-filter: blur(22px) saturate(145%) !important;
+  backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(145%)) !important;
+  -webkit-backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(145%)) !important;
   border-top: 1px solid var(--gem-line) !important;
   box-shadow: none !important;
   transition: transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1), opacity 180ms ease !important;
@@ -72453,8 +72472,8 @@ details.new-advanced-menu > summary:hover {
     border-radius: 999px !important;
     border: 1px solid color-mix(in srgb, var(--gem-accent, #8ab4f8) 46%, var(--gem-line-strong)) !important;
     background: color-mix(in srgb, var(--gem-surface-2) 92%, transparent) !important;
-    backdrop-filter: blur(22px) saturate(160%) !important;
-    -webkit-backdrop-filter: blur(22px) saturate(160%) !important;
+    backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(160%)) !important;
+    -webkit-backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(160%)) !important;
     box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48), 0 0 0 1px color-mix(in srgb, var(--gem-accent, #8ab4f8) 32%, transparent) !important;
     display: inline-flex !important;
     align-items: center !important;
@@ -74713,8 +74732,8 @@ details.new-advanced-menu > summary:hover {
 :root[data-fw-surface="ultra_clear"] .fw-reply-activity,
 :root[data-fw-surface="ultra_clear"] .orch-side-chat-pill {
   background: rgba(255, 255, 255, 0.03) !important;
-  backdrop-filter: blur(22px) saturate(140%) !important;
-  -webkit-backdrop-filter: blur(22px) saturate(140%) !important;
+  backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(140%)) !important;
+  -webkit-backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(140%)) !important;
 }
 
 /* ============================================================================
@@ -76779,11 +76798,6 @@ function openServerOrigin(raw) {
   }
 
   const WAVE_API_TIMEOUT_MS = 8000;
-  // Startup hydration fires many requests at once; over Tailscale a GET can time out or drop
-  // (status 0), which left Settings stuck on "HTTP offline" because loads ran only once.
-  const WAVE_API_TRANSIENT_RETRIES = 2;
-  const WAVE_API_RETRY_BASE_MS = 750;
-
   async function apiJson(url, opts) {
     try {
       const req = Object.assign({ cache: "no-store", credentials: "same-origin" }, opts || {});
@@ -76799,17 +76813,7 @@ function openServerOrigin(raw) {
       return { ok: false, status: 0, error: String(err && err.message ? err.message : err) };
     }
   }
-
-  // GET that retries transport failures (status 0) with linear backoff; HTTP errors return as-is.
-  async function apiJsonLive(url) {
-    let res = await apiJson(url);
-    for (let attempt = 1; res.status === 0 && attempt <= WAVE_API_TRANSIENT_RETRIES; attempt += 1) {
-      await new Promise((resolve) => window.setTimeout(resolve, WAVE_API_RETRY_BASE_MS * attempt));
-      res = await apiJson(url);
-    }
-    return res;
-  }
-
+  const apiJsonLive = url => fwRetryRead(() => apiJson(url));
   function setStatus(el, msg, tone) {
     if (!el) return;
     el.textContent = msg;
@@ -82071,8 +82075,8 @@ dialog[open] {
 :root[data-fw-surface="ultra_clear"][data-theme="dark"] #tab-constellation .fw5-tile {
   background: color-mix(in srgb, var(--gem-surface, #1e1f20) 58%, transparent) !important;
   border-color: var(--gem-line, rgba(255, 255, 255, 0.09)) !important;
-  backdrop-filter: blur(22px) saturate(140%) !important;
-  -webkit-backdrop-filter: blur(22px) saturate(140%) !important;
+  backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(140%)) !important;
+  -webkit-backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(140%)) !important;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 8px 24px rgba(0, 0, 0, 0.2) !important;
 }
 
@@ -82089,8 +82093,8 @@ dialog[open] {
 :root[data-fw-surface="ultra_clear"][data-theme="light"] #tab-constellation .fw5-tile {
   background: color-mix(in srgb, var(--gem-surface, #f0f4f9) 72%, transparent) !important;
   border-color: var(--gem-line, rgba(31, 31, 31, 0.1)) !important;
-  backdrop-filter: blur(22px) saturate(140%) !important;
-  -webkit-backdrop-filter: blur(22px) saturate(140%) !important;
+  backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(140%)) !important;
+  -webkit-backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(140%)) !important;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.72), 0 6px 20px rgba(31, 31, 31, 0.06) !important;
 }
 
@@ -89269,8 +89273,8 @@ dialog[open] > .orbis-flow__drawer {
 #orchToolsMenu.orch-t3-quick-bar,
 #composerToolsMenu.fw-ov-tools-menu {
   background: rgba(14, 14, 22, 0.94) !important;
-  backdrop-filter: blur(22px) saturate(140%) !important;
-  -webkit-backdrop-filter: blur(22px) saturate(140%) !important;
+  backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(140%)) !important;
+  -webkit-backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(140%)) !important;
   isolation: isolate;
 }
 /* (d) Keep + / Tools on the left and push Model | Mic | Send flush right,
@@ -93450,7 +93454,7 @@ html body #composerToolsMenu.fw-ov-tools-menu {
   --u-card: color-mix(in srgb, var(--bg-card, var(--gem-surface, #1e1f20)) 18%, transparent);
   --u-recess: color-mix(in srgb, var(--bg-raised, var(--gem-surface-2, #282a2c)) 16%, transparent);
   --u-thumb: color-mix(in srgb, var(--bg-raised, var(--gem-surface-2, #2f3236)) 34%, transparent);
-  --u-surface-blur: blur(22px) saturate(145%);
+  --u-surface-blur: var(--fw-touch-filter, blur(22px) saturate(145%));
 }
 :root[data-fw-surface="ultra_clear"][data-theme="light"] {
   --u-overlay: rgba(255, 255, 255, 0.90);
@@ -93793,9 +93797,10 @@ html body #composerToolsMenu.fw-ov-tools-menu {
    unlayered theme and layout overrides, including ID-specific drawer fills.
    Keep the scrims outside the glass so live backgrounds remain visible. */
 @layer mobile-cards {
-  /* Keep glass on the surrounding chrome. Reuse measured heights after
+  /* Disable backdrop blur on touch devices. Reuse measured heights after
      first paint to stabilize the scroll range as rows leave the viewport. */
   @media (pointer: coarse) {
+    :root { --fw-touch-filter: none; }
     .fw-chats-thread-item { --estimated-row-height: 5rem; }
     .fw-subs-card { --estimated-row-height: 12rem; }
     .fw-proj-card { --estimated-row-height: 18rem; }
