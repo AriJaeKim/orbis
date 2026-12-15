@@ -37,6 +37,7 @@ pub const STORES: &[StoreSpec] = &[
     store!("backlog", "backlog.sqlite3", CanonicalSqlite, "backlog", None),
     store!("toggles", "toggles.json", CanonicalJson, "toggles::store", None),
     store!("schedules", "schedules.json", CanonicalJson, "schedules::store", None),
+    store!("approval_inbox", "approval_inbox.json", CanonicalJson, "approval_inbox", None),
     store!("balance_input", "balance_input.json", ProjectionReadOnly, "balance_input", None),
     store!("local_api", "local-api.json", ProjectionReadOnly, "api", None),
     store!("status", "status.json", ProjectionReadOnly, "runtime::daemon_loop", None),

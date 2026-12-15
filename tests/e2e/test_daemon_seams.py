@@ -12,7 +12,7 @@ else:
 # Exact paths, including the built-in console and SQLite's transient sidecars.
 STORES = {
     "backlog.sqlite3", "backlog.sqlite3-wal", "backlog.sqlite3-shm", "backlog.sqlite3-journal",
-    "balance_input.json", "daemon.lock", "daemon.log", "local-api.json",
+    "approval_inbox.json", "balance_input.json", "daemon.lock", "daemon.log", "local-api.json",
     "schedules.json", "schedules.json.lock", "schedules.worker.lock",
     "status.json", "toggles.json",
     "sessions/permission-ceilings/main-console.json",
