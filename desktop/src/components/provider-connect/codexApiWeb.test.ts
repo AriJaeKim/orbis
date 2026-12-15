@@ -1,13 +1,8 @@
 // @vitest-environment jsdom
-import { afterEach, beforeAll, expect, it, vi } from "vitest";
+import { asset, html } from "../../webDashboardFixture";
+import { afterEach, expect, it, vi } from "vitest";
 
-// Exercise the shipping inline Providers and picker code with the rest of the dashboard inert.
-let html: string;
-beforeAll(async () => {
-  const mod = "node:fs";
-  const fs = (await import(/* @vite-ignore */ mod)) as { readFileSync(path: string, enc: string): string };
-  html = fs.readFileSync("../web/index.html", "utf8");
-});
+// Exercise the shipping Providers and picker code with the rest of the dashboard inert.
 
 function section(start: string, end: string) {
   const a = html.indexOf(start);
@@ -35,7 +30,8 @@ function mount() {
     function fwVisibleInterval() { return 0; }
     window.FW_T3_MODEL_CATALOG = [{provider: "Codex", id: "shared-model"}];
     ${section("const apiProfiles = new Map();", "const COMPOSER_EFFORTS")}
-    ${section("function isProviderGroupEnabled(group)", "function fmtEff(raw)")}
+    ${asset("model_sheet_catalog")}
+    const { getCatalog } = fwSheetCatalog;
     ${setup.slice(0, setup.lastIndexOf("/*"))}
     initProviders();
     return { getActiveComposerProviders, getModelsForProvider, getCatalog,

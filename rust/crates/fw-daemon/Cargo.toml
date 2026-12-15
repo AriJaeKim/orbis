@@ -23,6 +23,7 @@ path = "src/bin/fw-golden-worker.rs"
 onnx-decision = ["dep:ort", "dep:tokenizers"]
 
 [dependencies]
+fw-contract = { path = "../fw-contract" }
 ort = { version = "=2.0.0-rc.12", optional = true, default-features = false, features = ["load-dynamic", "api-24"] }
 tokenizers = { version = "=0.22.2", optional = true, default-features = false, features = ["fancy-regex"] }
 blake3 = "=1.8.9"

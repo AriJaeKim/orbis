@@ -10314,7 +10314,8 @@ mod tests {
         assert!(text.starts_with("HTTP/1.1 200"));
         let body: Value = serde_json::from_str(text.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(body["ok"], true);
-        assert_eq!(body["providers"]["claude"]["auth_method"], "cli_oauth");
+        let auth: fw_contract::payload::ProviderAuthResponse = serde_json::from_value(body.clone()).unwrap();
+        assert_eq!(auth.providers["claude"].auth_method.as_deref(), Some("cli_oauth"));
         assert!(matches!(
             body["claude"]["status"].as_str(),
             Some("connected" | "not_installed")

@@ -73,15 +73,7 @@ pub enum ApprovalRisk {
     Critical,
 }
 
-/// Terminal decision. `deny` is accepted as an alias of `reject`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ApprovalDecision {
-    Approve,
-    #[serde(alias = "deny")]
-    Reject,
-    Expire,
-}
+pub use fw_contract::payload::{ApprovalDecision, DecisionInput};
 
 /// Fail-closed errors: 503 store, 400 input, 404, 409 decided/stale, 429 queue full.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,19 +95,6 @@ pub struct NewApproval {
     pub title: String,
     pub summary: String,
     pub requested_by: String,
-}
-
-/// An operator's decision submission (`POST` body).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DecisionInput {
-    pub decision: ApprovalDecision,
-    pub revision: String,
-    #[serde(rename = "attemptId")]
-    pub attempt_id: String,
-    pub actor: String,
-    #[serde(default)]
-    pub note: Option<String>,
 }
 
 /// Recorded outcome of a decided request.

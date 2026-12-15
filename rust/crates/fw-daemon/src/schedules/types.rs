@@ -40,33 +40,9 @@ impl From<io::Error> for ScheduleError {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ScheduleCadence {
-    Interval { interval_secs: u64 },
-    Cron { expression: String },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ScheduleStatus {
-    Active,
-    Paused,
-    Completed,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ScheduleCategory {
-    Autopilot,
-    // Dedicated wire values preserve both the editor origin and the loop group
-    // in persisted, full and compact records without inferring either from a name.
-    CustomLoopImprovement,
-    CustomLoopAutopilot,
-    ModelCalibration,
-    #[default]
-    Custom,
-}
+pub use fw_contract::work::{
+    ActionsMode, ExecutionMode, RunRoute, ScheduleCadence, ScheduleCategory, ScheduleStatus,
+};
 
 /// Request metadata belongs to the create call, never the recurring schedule.
 /// Reject unmatched keys at the outer boundary after extracting schedule fields.
@@ -433,50 +409,6 @@ pub struct DueScheduleRun {
     /// Stable token binding this firing to its later outcome report; pass it
     /// back to [`ScheduleStore::record_occurrence_outcome`].
     pub occurrence_id: String,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExecutionMode {
-    #[default]
-    Console,
-    Delegate,
-    Direct,
-}
-
-/// Where a schedule occurrence goes, independent of [`ExecutionMode`] (how it runs).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RunRoute {
-    /// Legacy behavior: `target_thread_id`, which defaults to `main-console`.
-    #[default]
-    Thread,
-    /// A daemon-owned thread per schedule. Never falls back to `main-console`.
-    WorkThread,
-    /// No AI run: create or refresh one durable `todo` backlog item.
-    Backlog,
-}
-
-impl RunRoute {
-    #[must_use]
-    pub fn is_default(&self) -> bool {
-        *self == Self::Thread
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ActionsMode {
-    #[default]
-    Off,
-    Backlog,
-    Review,
-}
-
-impl ActionsMode {
-    pub(crate) fn is_off(&self) -> bool {
-        *self == Self::Off
-    }
 }
 
 /// Routing carried from a [`ScheduleRecord`] onto each [`DueScheduleRun`].

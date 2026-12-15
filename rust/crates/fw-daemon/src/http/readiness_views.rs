@@ -107,12 +107,12 @@ pub(super) fn ready_response(query: Option<&str>, snap: &Snapshot, now: DateTime
         Err(code) => return error(400, code),
     };
     let (ready, reason, age) = readiness(snap.status, now, max_age);
-    let body = serde_json::to_vec(&json!({
-        "schema_version": SCHEMA_VERSION,
-        "ready": ready,
-        "ready_reason": reason,
-        "snapshot_age_s": age,
-        "max_snapshot_age_s": max_age,
+    let body = serde_json::to_vec(&json!(fw_contract::payload::ReadyResponse {
+        schema_version: SCHEMA_VERSION,
+        ready,
+        ready_reason: reason.into(),
+        snapshot_age_s: age,
+        max_snapshot_age_s: max_age,
     }))
     .expect("finite JSON numbers");
     let mut headers = base_headers("no-store");
@@ -209,11 +209,11 @@ pub(super) fn dashboard_snapshot_response(
 }
 
 pub(super) fn health_value(environment: RuntimeEnvironment) -> Value {
-    json!({
-        "schema_version": SCHEMA_VERSION,
-        "ok": true,
-        "service": "fw-daemon",
-        "version": env!("CARGO_PKG_VERSION"),
-        "environment": environment.as_str(),
+    json!(fw_contract::payload::HealthResponse {
+        schema_version: SCHEMA_VERSION,
+        ok: true,
+        service: "fw-daemon".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        environment: environment.as_str().into(),
     })
 }

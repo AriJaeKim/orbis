@@ -58,12 +58,9 @@ pub(super) fn validate_prompt(raw: &str) -> Result<String, ScheduleError> {
 /// `active` and `paused` are the only statuses a caller may set; `completed`
 /// is reached only by exhausting `max_iterations`.
 pub(super) fn validate_requested_status(status: &ScheduleStatus) -> Result<(), ScheduleError> {
-    match status {
-        ScheduleStatus::Active | ScheduleStatus::Paused => Ok(()),
-        ScheduleStatus::Completed => Err(ScheduleError::InvalidInput(
-            "status must be active or paused".into(),
-        )),
-    }
+    fw_contract::work::InitialScheduleStatus::try_from(status)
+        .map(|_| ())
+        .map_err(|message| ScheduleError::InvalidInput(message.into()))
 }
 
 /// Validate a display-only time zone and return its canonical label. An absent

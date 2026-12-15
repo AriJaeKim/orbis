@@ -1,0 +1,493 @@
+//! Scheduler, backlog and delegation wire types. Store validation stays in the daemon.
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ScheduleCadence {
+    Interval { interval_secs: u64 },
+    Cron { expression: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleStatus {
+    Active,
+    Paused,
+    Completed,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum InitialScheduleStatus {
+    Active,
+    Paused,
+}
+
+impl TryFrom<&ScheduleStatus> for InitialScheduleStatus {
+    type Error = &'static str;
+
+    fn try_from(status: &ScheduleStatus) -> Result<Self, Self::Error> {
+        match status {
+            ScheduleStatus::Active => Ok(Self::Active),
+            ScheduleStatus::Paused => Ok(Self::Paused),
+            ScheduleStatus::Completed => Err("status must be active or paused"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionMode {
+    #[default]
+    Console,
+    Delegate,
+    Direct,
+}
+
+/// Where a schedule occurrence goes, independent of [`ExecutionMode`] (how it runs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RunRoute {
+    /// Legacy behavior: `target_thread_id`, which defaults to `main-console`.
+    #[default]
+    Thread,
+    /// A daemon-owned thread per schedule. Never falls back to `main-console`.
+    WorkThread,
+    /// No AI run: create or refresh one durable `todo` backlog item.
+    Backlog,
+}
+
+impl RunRoute {
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::Thread
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionsMode {
+    #[default]
+    Off,
+    Backlog,
+    Review,
+}
+
+impl ActionsMode {
+    #[must_use]
+    pub fn is_off(&self) -> bool {
+        *self == Self::Off
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleCategory {
+    Autopilot,
+    // Dedicated wire values preserve both the editor origin and the loop group
+    // in persisted, full and compact records without inferring either from a name.
+    CustomLoopImprovement,
+    CustomLoopAutopilot,
+    ModelCalibration,
+    #[default]
+    Custom,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateScheduleRequest {
+    pub name: String,
+    pub prompt: String,
+    pub cadence: ScheduleCadence,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<ScheduleCategory>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<InitialScheduleStatus>,
+    #[serde(
+        default,
+        deserialize_with = "crate::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "String")]
+    pub client_request_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_thread_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_iterations: Option<u64>,
+    #[serde(alias = "time_zone")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "ExecutionMode")]
+    pub execution_mode: Option<ExecutionMode>,
+    #[serde(
+        default,
+        deserialize_with = "crate::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "RunRoute")]
+    pub route: Option<RunRoute>,
+    #[serde(
+        default,
+        deserialize_with = "crate::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "ActionsMode")]
+    pub actions_mode: Option<ActionsMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compute: Option<BTreeMap<String, Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backlog_repo: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "bool")]
+    pub use_schedule_provider: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub core_id: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct Schedule {
+    pub id: String,
+    pub name: String,
+    pub cadence: ScheduleCadence,
+    pub category: ScheduleCategory,
+    pub status: ScheduleStatus,
+    pub execution_mode: ExecutionMode,
+    pub run_count: u64,
+    pub created_at_ms: i64,
+    pub next_run_at_ms: Option<i64>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    /// Compact lists replace the full prompt with its length and preview.
+    pub prompt: Option<String>,
+    pub prompt_len: Option<usize>,
+    pub prompt_preview: Option<String>,
+    #[serde(flatten)]
+    pub details: BTreeMap<String, Value>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct Scheduler {
+    pub mode: String,
+    pub executes: bool,
+    pub degraded: bool,
+    pub reason: Option<String>,
+    pub last_tick: Option<Value>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct ScheduleCounts {
+    pub total: usize,
+    pub active: usize,
+    pub paused: usize,
+    pub completed: usize,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct SchedulesResponse {
+    pub schema_version: u8,
+    pub schedules: Vec<Schedule>,
+    pub compact: Option<bool>,
+    pub counts: ScheduleCounts,
+    pub scheduler: Scheduler,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct ScheduleResponse {
+    pub schema_version: u8,
+    pub schedule: Schedule,
+}
+
+/// Clean grouping of Fleet Watch modular loops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum LoopCategory {
+    #[serde(rename = "improvement")]
+    Improvement,
+    #[serde(rename = "autopilot")]
+    Autopilot,
+}
+
+impl LoopCategory {
+    /// Parse a query parameter category filter.
+    #[must_use]
+    pub fn from_str_filter(value: &str) -> Option<Self> {
+        match value {
+            "improvement" => Some(Self::Improvement),
+            "autopilot" => Some(Self::Autopilot),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct LoopEntry {
+    pub id: String,
+    pub name: String,
+    pub category: String,
+    pub enabled: bool,
+    pub opted_in: bool,
+    pub effective_active: bool,
+    pub cadence: String,
+    pub provider: String,
+    pub prompt: String,
+    pub updated_at_ms: i64,
+    #[serde(flatten)]
+    pub details: BTreeMap<String, Value>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct LoopGroups {
+    pub improvement: Vec<LoopEntry>,
+    pub autopilot: Vec<LoopEntry>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct LoopCatalogResponse {
+    pub schema_version: u8,
+    pub loops: Vec<LoopEntry>,
+    pub groups: LoopGroups,
+    pub scheduler: Scheduler,
+    pub calibration: Value,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum LoopRequest {
+    Run { id: String, run_now: bool },
+    Reset { id: String, reset: bool },
+    Edit(Box<LoopEdit>),
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LoopEdit {
+    pub id: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "bool")]
+    pub enabled: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cadence: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub provider: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub compute: Option<Option<BTreeMap<String, Value>>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "ActionsMode")]
+    pub actions_mode: Option<ActionsMode>,
+    #[serde(
+        default,
+        deserialize_with = "crate::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "String")]
+    pub name: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "String")]
+    pub prompt: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "LoopCategory")]
+    pub category: Option<LoopCategory>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum LoopResponse {
+    Queued {
+        schema_version: u8,
+        ok: bool,
+        queued: bool,
+        id: String,
+        occurrence_id: String,
+    },
+    Updated {
+        schema_version: u8,
+        ok: bool,
+        r#loop: Box<LoopEntry>,
+        groups: LoopGroups,
+        scheduler: Scheduler,
+        updated_at_ms: i64,
+    },
+}
+
+#[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BacklogEntry {
+    #[serde(alias = "project_id")]
+    pub repo: String,
+    #[serde(alias = "prompt")]
+    pub title: String,
+    pub priority: Option<String>,
+    pub status: Option<String>,
+    pub owner: Option<String>,
+    pub source: Option<String>,
+    pub branch: Option<String>,
+    pub worktree: Option<String>,
+    pub pr_number: Option<i64>,
+    pub head_sha: Option<String>,
+    pub notes: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum BacklogRequest {
+    Create(Box<BacklogEntry>),
+    Transition { id: String, action: String },
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct BacklogItem {
+    pub id: String,
+    #[serde(flatten)]
+    pub entry: BacklogEntry,
+    pub created_at: String,
+    pub updated_at: String,
+    pub terminal_receipt_json: Option<Value>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct BacklogCounts {
+    pub total: i64,
+    pub by_status: BTreeMap<String, i64>,
+    pub by_priority: BTreeMap<String, i64>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct BacklogResponse {
+    pub items: Vec<BacklogItem>,
+    pub counts: BacklogCounts,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct BacklogMutationResponse {
+    pub ok: bool,
+    pub id: String,
+    pub backlogged: Option<bool>,
+    pub item: Option<BacklogItem>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionMode {
+    ReadOnly,
+    Supervised,
+    AutoAcceptEdits,
+    Auto,
+    FullAccess,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DelegateRequest {
+    pub parent_thread_id: String,
+    pub provider: String,
+    pub prompt: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "String")]
+    pub client_request_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_group_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_size: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo_path: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "PermissionMode")]
+    pub permission_mode: Option<PermissionMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_node: Option<String>,
+    #[serde(default)]
+    pub required_capabilities: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct Delegate {
+    pub id: String,
+    pub parent_thread_id: String,
+    pub provider: String,
+    pub model: String,
+    pub state: String,
+    pub updated_at: String,
+    pub worktree: Option<String>,
+    pub summary: Option<String>,
+    pub restart_continuation: Option<Value>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct DelegatesResponse {
+    pub schema_version: u8,
+    pub delegates: Vec<Delegate>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct DelegateResponse {
+    pub schema_version: u8,
+    pub delegate: Delegate,
+    pub command_plan: Option<Value>,
+    pub isolation: Option<Value>,
+    pub target_node: Option<String>,
+    pub routing_reason: Option<String>,
+}

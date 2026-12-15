@@ -4,7 +4,9 @@ export const V1_ROUTES = Object.freeze({
   getApprovals: "/v1/approvals",
   postApprovalsIdDecide: "/v1/approvals/{id}/decide",
   postAttachments: "/v1/attachments",
+  postAuthLogin: "/v1/auth/login",
   postAuthLogout: "/v1/auth/logout",
+  getAuthStatus: "/v1/auth/status",
   getBacklog: "/v1/backlog",
   postBacklog: "/v1/backlog",
   getBacklogBookmarks: "/v1/backlog/bookmarks",
@@ -98,7 +100,8 @@ export const V1_ROUTES = Object.freeze({
   postWorktreesPrune: "/v1/worktrees/prune",
 } as const);
 
-// The contract has no payload schemas. Callers own auth, body encoding and response validation.
+// Callers own authentication, body encoding and runtime validation.
+export type { V1Requests, V1Responses, ErrorEnvelope } from "./v1-contract";
 type Request<M, P, T> = (method: M, path: P) => Promise<T>;
 
 export const V1_CLIENT = Object.freeze({
@@ -112,8 +115,14 @@ export const V1_CLIENT = Object.freeze({
   async postAttachments<T>(request: Request<"POST", typeof V1_ROUTES.postAttachments, T>) {
     return request("POST", V1_ROUTES.postAttachments);
   },
+  async postAuthLogin<T>(request: Request<"POST", typeof V1_ROUTES.postAuthLogin, T>) {
+    return request("POST", V1_ROUTES.postAuthLogin);
+  },
   async postAuthLogout<T>(request: Request<"POST", typeof V1_ROUTES.postAuthLogout, T>) {
     return request("POST", V1_ROUTES.postAuthLogout);
+  },
+  async getAuthStatus<T>(request: Request<"GET", typeof V1_ROUTES.getAuthStatus, T>) {
+    return request("GET", V1_ROUTES.getAuthStatus);
   },
   async getBacklog<T>(request: Request<"GET", typeof V1_ROUTES.getBacklog, T>) {
     return request("GET", V1_ROUTES.getBacklog);

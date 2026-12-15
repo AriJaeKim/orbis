@@ -32,9 +32,71 @@ def operations(spec):
     return result
 
 
+def ts_type(schema):
+    """Translate the JSON Schema subset emitted by fw-contract, failing on new constructs."""
+    if schema is True or schema == {}:
+        return "unknown"
+    if schema is False:
+        return "never"
+    if "$ref" in schema:
+        prefix = "#/components/schemas/"
+        if not schema["$ref"].startswith(prefix):
+            raise ValueError(f"Unsupported reference: {schema}")
+        return schema["$ref"][len(prefix):]
+    if "const" in schema:
+        return json.dumps(schema["const"])
+    if "enum" in schema:
+        return " | ".join(map(json.dumps, schema["enum"]))
+    for union in ("oneOf", "anyOf"):
+        if union in schema:
+            return " | ".join(ts_type(item) for item in schema[union])
+    kind = schema.get("type")
+    if isinstance(kind, list):
+        return " | ".join(ts_type(dict(schema, type=part)) for part in kind)
+    if kind == "array":
+        return f'Array<{ts_type(schema["items"])}>'
+    if kind == "object":
+        required = schema.get("required", [])
+        fields = []
+        for name, field in sorted(schema.get("properties", {}).items()):
+            key = name if name.isidentifier() else json.dumps(name)
+            optional = "" if name in required else "?"
+            fields.append(f"  {key}{optional}: {ts_type(field)};\n")
+        extra = schema.get("additionalProperties", False)
+        if not fields:
+            return f"Record<string, {ts_type(extra)}>"
+        if extra is not False:
+            fields.append(f"  [key: string]: {ts_type(extra)};\n")
+        return "{\n" + "".join(fields) + "}"
+    if kind in ("integer", "number"):
+        return "number"
+    if kind in ("null", "string", "boolean"):
+        return kind
+    raise ValueError(f"Unsupported contract schema: {schema}")
+
+
+def contract_types(spec, routes):
+    output = HEADER
+    for name, schema in sorted(spec["components"]["schemas"].items()):
+        output += f"export type {name} = {ts_type(schema)};\n"
+    requests, responses = {}, {}
+    for name, (verb, path) in routes.items():
+        operation = spec["paths"][path][verb.lower()]
+        for table, part in ((requests, operation.get("requestBody", {})),
+                            (responses, operation["responses"]["2XX"])):
+            if "content" in part:
+                table[name] = ts_type(part["content"]["application/json"]["schema"])
+    for name, table in (("V1Requests", requests), ("V1Responses", responses)):
+        output += f"\nexport type {name} = {{\n"
+        output += "".join(f"  {op}: {value};\n" for op, value in table.items())
+        output += "};\n"
+    return output
+
+
 def generate(root):
     spec = json.loads((ROOT / "docs/openapi.v1.json").read_bytes())
     routes = operations(spec)
+    payloads = contract_types(spec, routes)
     entries = "".join(f'  {name}: "{path}",\n' for name, (_, path) in routes.items())
     shared = HEADER + "export const V1_ROUTES = Object.freeze({\n" + entries
     web = shared + """});
@@ -52,7 +114,8 @@ export function v1Route(operation, id) {
 """
     client = shared + """} as const);
 
-// The contract has no payload schemas. Callers own auth, body encoding and response validation.
+// Callers own authentication, body encoding and runtime validation.
+export type { V1Requests, V1Responses, ErrorEnvelope } from "./v1-contract";
 type Request<M, P, T> = (method: M, path: P) => Promise<T>;
 
 export const V1_CLIENT = Object.freeze({
@@ -71,6 +134,8 @@ export const V1_CLIENT = Object.freeze({
 '''
     client += "});\n"
     for target, content in (
+        ("desktop/src/generated/v1-contract.ts", payloads),
+        ("mobile/src/generated/v1-contract.ts", payloads),
         ("desktop/src/generated/v1-client.ts", client),
         ("mobile/src/generated/v1-client.ts", client),
         ("web/assets/generated/v1-routes.js", web),

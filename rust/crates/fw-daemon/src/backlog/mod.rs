@@ -38,23 +38,8 @@ impl From<rusqlite::Error> for Error {
 }
 type Result<T> = std::result::Result<T, Error>;
 
-#[derive(Debug, Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Entry {
-    #[serde(alias = "project_id")]
-    pub repo: String,
-    #[serde(alias = "prompt")]
-    pub title: String,
-    pub priority: Option<String>,
-    pub status: Option<String>,
-    pub owner: Option<String>,
-    pub source: Option<String>,
-    pub branch: Option<String>,
-    pub worktree: Option<String>,
-    pub pr_number: Option<i64>,
-    pub head_sha: Option<String>,
-    pub notes: Option<String>,
-}
+pub use fw_contract::work::BacklogEntry as Entry;
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TerminalReceipt {

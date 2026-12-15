@@ -402,7 +402,7 @@ pub(super) fn parse_safe_asset_segments(rel_path: &str) -> Option<Vec<&str>> {
 /// Enforces strict relative path validation, allowlisted MIME types (`.js`, `.css`,
 /// `.svg`, `.png`, `.woff2`, `.json`, `.ico`), zero symlinks/reparse points, canonical
 /// path containment inside `ui_dir/assets`, bounded file size, and
-/// `Cache-Control: public, max-age=31536000, immutable`.
+/// revalidation for stable filenames. Only Vite fingerprinted bundles are immutable.
 pub fn respond_web_ui_asset(
     rel_path: &str,
     query: Option<&str>,
@@ -564,11 +564,26 @@ pub(crate) fn respond_web_ui_asset_conditional(
         (raw, None)
     };
     let tag = etag(&body);
+    // Vite emits name-<8 character hash>.ext. Stable dashboard assets can
+    // change in place on upgrade, including when served from a UI directory.
+    let fingerprinted = candidate.file_stem().and_then(|stem| stem.to_str())
+        .and_then(|stem| stem.rsplit_once('-'))
+        .is_some_and(|(_, hash)| {
+            hash.len() == 8
+                && hash.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && hash.bytes().any(|b| b.is_ascii_digit())
+                && hash.bytes().any(|b| b.is_ascii_alphabetic())
+        });
+    let cache_control = if fingerprinted {
+        WEB_UI_ASSET_CACHE_CONTROL
+    } else {
+        WEB_UI_INDEX_CACHE_CONTROL
+    };
     let modified = metadata.modified().ok().map(chrono::DateTime::<chrono::Utc>::from);
     let last_modified = modified.map(|m| m.format(crate::http_guards::HTTP_DATE).to_string());
     if crate::http_guards::not_modified(&tag, modified, if_none_match, if_modified_since, chrono::Utc::now()) {
         let mut headers = vec![
-            ("Cache-Control", WEB_UI_ASSET_CACHE_CONTROL.into()),
+            ("Cache-Control", cache_control.into()),
             ("X-Content-Type-Options", "nosniff".into()),
             ("Connection", "close".into()),
             ("ETag", tag),
@@ -586,7 +601,7 @@ pub(crate) fn respond_web_ui_asset_conditional(
         };
     }
     let mut headers = vec![
-        ("Cache-Control", WEB_UI_ASSET_CACHE_CONTROL.into()),
+        ("Cache-Control", cache_control.into()),
         ("X-Content-Type-Options", "nosniff".into()),
         ("Connection", "close".into()),
         ("Content-Type", content_type.into()),

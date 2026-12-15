@@ -19,6 +19,7 @@ finally:
     sys.path.pop(0)
 
 CLIENTS = ("desktop/src/generated/v1-client.ts", "mobile/src/generated/v1-client.ts")
+CONTRACTS = tuple(path.replace("v1-client", "v1-contract") for path in CLIENTS)
 WEB = "web/assets/generated/v1-routes.js"
 BASELINE = ROOT / "docs/raw_route_literal_baseline.json"
 INITIAL_SHA256 = "6bd13acd7c7e3e5d9254d034298fd7cfabafc27b67dd661665de8156a45cf7b4"
@@ -104,7 +105,7 @@ class GeneratedClients(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             subprocess.run([sys.executable, "-I", "tools/generate_v1_clients.py", "--output-root", tmp],
                            check=True, cwd=ROOT)
-            for path in (*CLIENTS, WEB):
+            for path in (*CLIENTS, *CONTRACTS, WEB):
                 with self.subTest(path=path):
                     self.assertEqual((ROOT / path).read_bytes(), (Path(tmp) / path).read_bytes())
 
@@ -142,6 +143,35 @@ class GeneratedClients(unittest.TestCase):
                 self.skipTest("TypeScript compiler unavailable")
             compiler = [tsc]
         with TemporaryDirectory() as tmp:
+            # Compile positive and negative request examples against each generated client.
+            for contract in CONTRACTS:
+                examples = Path(tmp) / "requests.ts"
+                module = (ROOT / contract).with_suffix("").as_posix()
+                examples.write_text(f'import type * as API from "{module}";\n' + """
+                    const patch: API.TogglePatch = {providers: {codex: {daily_cu_cap: null}}};
+                    const loop: API.LoopEdit = {id: "test", provider: null, compute: null, cadence: null};
+                    const schedule: API.CreateScheduleRequest = {
+                        name: "test", prompt: "go", cadence: {kind: "interval", interval_secs: 60}
+                    };
+                    const delegate: API.DelegateRequest = {parent_thread_id: "t", provider: "codex", prompt: "go"};
+                    // @ts-expect-error completed is a result, never an initial status
+                    schedule.status = "completed";
+                    // @ts-expect-error unknown permission mode
+                    delegate.permission_mode = "invalid";
+                    // @ts-expect-error engine settings require the complete core fields
+                    patch.engine_settings = {};
+                """ + "".join(
+                    f"// @ts-expect-error optional but non-nullable\n{target}.{field} = null;\n"
+                    for target, fields in (
+                        ("patch", "pq_tls air_gap_mode custom_core experience_level provider_granularity "
+                                  "quick_connect auto_routing_rules"),
+                        ("loop", "name prompt enabled actions_mode category"),
+                        ("schedule", "execution_mode route actions_mode use_schedule_provider client_request_id"),
+                        ("delegate", "permission_mode client_request_id"),
+                    ) for field in fields.split()
+                ), encoding="utf-8")
+                subprocess.run([*compiler, "--strict", "--noEmit", "--target", "ES2020", str(examples)],
+                               cwd=ROOT, check=True)
             subprocess.run([*compiler, "--strict", "--noUnusedLocals", "--noUnusedParameters",
                             "--target", "ES2020", "--module", "ESNext", "--allowJs", "--checkJs",
                             "--outDir", tmp, *CLIENTS, WEB], cwd=ROOT, check=True)

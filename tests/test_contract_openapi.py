@@ -183,6 +183,7 @@ class ContractTests(unittest.TestCase):
     def setUpClass(cls):
         cls.generated = subprocess.check_output([*COMMAND, "--", "--stdout"], cwd=ROOT)
         doc = json.loads(cls.generated)
+        cls.schemas = doc["components"]["schemas"]
         cls.paths = doc["paths"]
         cls.schemes = doc["components"]["securitySchemes"]
 
@@ -200,12 +201,75 @@ class ContractTests(unittest.TestCase):
             for verb, operation in operations.items():
                 with self.subTest(path=path, verb=verb):
                     self.assertIn(operation["x-audience"], {"Ui", "Operator", "Internal"})
-                    security = [] if path == "/v1/health" else [{"bearerAuth": []}]
+                    security = [] if path in ("/v1/health", "/v1/auth/status", "/v1/auth/login") else [{"bearerAuth": []}]
                     if path == LOGOUT:
                         security = [{name: []} for name in SESSION_SCHEMES] + [{}]
                     self.assertEqual(operation["security"], security)
                     self.assertTrue(operation["summary"])
                     self.assertTrue(operation["responses"])
+
+    def test_core_payload_references(self):
+        # A regeneration must not silently drop a request, response or nested definition.
+        reads = ("health", "ready", "status", "auth/status", "schedules", "loops/catalog",
+                 "backlog", "delegates", "providers", "providers/auth", "toggles", "approvals")
+        writes = ("auth/login", "schedules", "loops/toggle", "backlog", "delegates",
+                  "toggles", "approvals/{id}/decide")
+        methods = [("get", path) for path in reads] + [("post", path) for path in writes]
+        for verb, path in [*methods, ("patch", "toggles"), ("post", "auth/logout")]:
+            with self.subTest(verb=verb, path=path):
+                operation = self.paths["/v1/" + path][verb]
+                responses = operation["responses"]
+                parts = [responses["2XX"], responses["default"]]
+                if path == "ready":
+                    self.assertEqual(responses["503"]["content"], responses["2XX"]["content"])
+                if verb != "get" and path != "auth/logout":
+                    self.assertTrue(operation["requestBody"]["required"])
+                    parts.append(operation["requestBody"])
+                for part in parts:
+                    ref = part["content"]["application/json"]["schema"]["$ref"]
+                    self.assertIn(ref.removeprefix("#/components/schemas/"), self.schemas)
+        for ref in re.findall(r'"\$ref": "([^"]+)"', json.dumps(self.schemas)):
+            self.assertIn(ref.removeprefix("#/components/schemas/"), self.schemas)
+
+    def test_request_fields_follow_daemon_inputs(self):
+        def definition(path, kind, name):
+            source = rust(DAEMON / path)
+            body = re.search(rf"(?ms)\b{kind} {name}\s*\{{(.*?)^}}", source)
+            self.assertIsNotNone(body, name)
+            return body[1]
+
+        def fields(path, name):
+            body = definition(path, "struct", name)
+            return set(re.findall(r"(?m)^\s*(?:pub(?:\(\w+\))?\s+)?(\w+)\s*:", body))
+
+        # The schedule HTTP wrapper flattens its inner request beside client_request_id.
+        schedules = "schedules/types.rs"
+        wrapper = fields(schedules, "CreateScheduleBody")
+        wrapper.remove("schedule")
+        for schema, expected in (
+            ("TogglePatch", fields("toggles/state.rs", "TogglePatch")),
+            ("EngineSettings", fields("toggles/state.rs", "EngineSettings")),
+            ("ProviderSettings", fields("toggles/providers.rs", "ProviderTogglePatch")),
+            ("CreateScheduleRequest", wrapper | fields(schedules, "CreateScheduleRequest")),
+            ("DelegateRequest", fields("http/bodies.rs", "CreateDelegateBody")),
+            ("LoopEdit", fields("modular_choices.rs", "LoopToggleRequest")),
+        ):
+            with self.subTest(schema=schema):
+                self.assertEqual(set(self.schemas[schema]["properties"]), expected)
+
+        commands = definition("modular_choices/api.rs", "enum", "LoopCommand")
+        variants = re.findall(r"\w+\s*\{([^}]+)\}", commands)
+        expected = [set(re.findall(r"(\w+)\s*:", variant)) for variant in variants]
+        union = self.schemas["LoopRequest"]["anyOf"]
+        self.assertIn({"$ref": "#/components/schemas/LoopEdit"}, union)
+        self.assertEqual(len(union), len(expected) + 1)
+        self.assertCountEqual([set(item["properties"]) for item in union if "properties" in item], expected)
+
+    def test_conditional_reads_have_bodyless_not_modified_responses(self):
+        for resource in ("status", "providers", "delegates"):
+            responses = self.paths["/v1/" + resource]["get"]["responses"]
+            self.assertNotIn("content", responses["304"])
+            self.assertIn("content", responses["default"])
 
     def test_operations_are_dispatched(self):
         http = rust(DAEMON / "http.rs")

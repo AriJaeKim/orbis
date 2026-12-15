@@ -61,7 +61,7 @@ impl fmt::Display for AgentProvider {
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
 )]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", from = "fw_contract::work::PermissionMode")]
 pub enum PermissionMode {
     ReadOnly,
     #[default]
@@ -69,6 +69,19 @@ pub enum PermissionMode {
     AutoAcceptEdits,
     Auto,
     FullAccess,
+}
+
+impl From<fw_contract::work::PermissionMode> for PermissionMode {
+    fn from(mode: fw_contract::work::PermissionMode) -> Self {
+        use fw_contract::work::PermissionMode as Wire;
+        match mode {
+            Wire::ReadOnly => Self::ReadOnly,
+            Wire::Supervised => Self::Supervised,
+            Wire::AutoAcceptEdits => Self::AutoAcceptEdits,
+            Wire::Auto => Self::Auto,
+            Wire::FullAccess => Self::FullAccess,
+        }
+    }
 }
 
 impl PermissionMode {
