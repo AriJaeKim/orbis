@@ -41569,6 +41569,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }
     ];
 
+    const refillStatus = document.getElementById("fwxRefillStatus"), refillState = data?.slot_refill;
+    if (refillStatus && refillState) refillStatus.textContent = refillState.enabled
+      ? (refillState.source === "external_input" ? "External input" : "Daemon") + " | " +
+        (refillState.active_slots ?? "unknown") + " active / " + refillState.min_active_streams + " target | " +
+        (refillState.open_slots ?? "unknown") + " open | " + (refillState.planned_refills ?? "unknown") + " planned"
+      : "Refill disabled";
+
     // Apply explicit persisted provider_pacing overrides from /api/toggles
     const savedPacing = (data && data.toggles && data.toggles.provider_pacing && typeof data.toggles.provider_pacing === "object")
       ? data.toggles.provider_pacing
@@ -47892,9 +47899,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       '<button class="fwx-unl" id="' + spec.id + 'Unl" type="button" role="switch" aria-checked="true" aria-label="' + spec.name + ' unlimited">∞ Unlimited</button></div></div>').join("");
     limitsGroup.innerHTML =
       '<div class="setting-group-label">Engine Limits &amp; Refill</div>' + rows +
-      '<div class="setting-row"><div><div class="setting-name">Enable Refill Hook</div><div class="setting-desc">slot_refill: start queued work as soon as a slot frees up</div></div>' +
+      '<div class="setting-row"><div><div class="setting-name">Enable Refill Hook</div><div class="setting-desc">' +
+      'Suggest queued work when a slot frees up</div></div>' +
       '<button class="hw-toggle" id="fwxRefillToggle" type="button" role="switch" aria-checked="' + (CFG.refillDefault ? "true" : "false") + '" aria-label="Enable Refill Hook"></button></div>' +
-      '<div class="setting-row"><div><div class="setting-name">Min Active Streams</div><div class="fwx-refill-copy">Keeps at least N active streams running by auto-refilling freed slots when RAM &lt; 90%</div></div>' +
+      '<div class="setting-row"><div><div class="setting-name">Min Active Streams</div><div class="fwx-refill-copy">' +
+      'Target for refill advisories when RAM &lt; 90%<div id="fwxRefillStatus" role="status"></div></div></div>' +
       '<div class="fwx-limit-ctl"><input class="num-stepper-input mono" id="fwxMinStreams" type="number" min="1" step="1" inputmode="numeric" value="' + CFG.minStreamsDefault + '" aria-label="Min Active Streams"></div></div>';
     const routing = document.createElement("div");
     routing.className = "setting-group";

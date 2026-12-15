@@ -238,6 +238,8 @@ where
         && options.environment == super::RuntimeEnvironment::Production)
         .then(|| Arc::new(super::coach::Runner::new(dir, &skill_dir)));
     let mut rag_auto_sync_plan = None;
+    let mut refill_web = None;
+    let has_runner = runner.is_some();
     let mut schedule_web = None;
     let http = http.map(|server| {
         let license = options
@@ -344,6 +346,7 @@ where
                 web
             }
         });
+        refill_web = web_host_config.as_ref().or(schedule_web.as_ref()).cloned();
         let wake_router =
             match crate::wake_router::WakeRouter::open(options.wake_router.clone(), dir) {
                 Ok(router) => router,
@@ -533,7 +536,7 @@ where
         .transpose()?;
     let mut poll = start_poll();
     let mut telemetry = crate::telemetry_sqlite::Store::from_env(dir);
-    if !options.shared_state && !options.slot_refill {
+    if !options.shared_state && !slot_refill_publisher::live::enabled(dir) {
         // Feature off: never leave an old observation for the hook to read.
         let _ = slot_refill_publisher::clear(dir);
     }
@@ -602,7 +605,14 @@ where
             // Run every tick regardless of the startup flag: `tick` re-reads the
             // config, so enabling publishes and disabling clears, both live.
             if !options.shared_state {
-                let _ = slot_refill_publisher::tick(dir);
+                let _ = slot_refill_publisher::live::tick(
+                    dir,
+                    &status,
+                    slot_refill_publisher::live::occupancy(
+                        refill_web.as_ref(), sessions.as_deref(), has_runner,
+                    ),
+                    || crate::host::sample_memory().map(|m| m.used_percent),
+                );
             }
             next = Instant::now() + interval;
         }

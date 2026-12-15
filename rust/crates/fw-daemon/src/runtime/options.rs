@@ -187,10 +187,18 @@ impl Options {
             HookTimerConfig::default()
         };
         let delegate_runner = DelegateRunnerConfig::from_config(&config)?;
-        let slot_refill = if args.config.is_some() {
-            slot_refill_publisher::enabled_in_config(&config)
-        } else {
-            slot_refill_publisher::load_enabled(skill)
+        let slot_refill = match crate::toggles::ToggleStore::new(dir).load() {
+            Err(_) => false,
+            Ok(t) => t.engine_settings.map_or_else(
+                || {
+                    if args.config.is_some() {
+                        slot_refill_publisher::enabled_in_config(&config)
+                    } else {
+                        slot_refill_publisher::load_enabled(skill)
+                    }
+                },
+                |engine| engine.slot_refill.enabled,
+            ),
         };
         let harness = HarnessConfig::from_config(&config)?;
         let web_host = WebHostRuntimeConfig::from_config_with_env(
