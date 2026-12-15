@@ -157,14 +157,14 @@ fn validate_name(raw: &str) -> TeamResult<String> {
 
 fn validate_handle(raw: &str) -> TeamResult<String> {
     let handle = raw.trim().to_lowercase();
+    let valid_part = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b));
     let shaped = match handle.strip_prefix(TAILSCALE_HANDLE_PREFIX) {
-        Some(rest) => !rest.is_empty(),
-        None => handle
-            .split_once('@')
-            .is_some_and(|(u, d)| !u.is_empty() && !d.is_empty()),
+        Some(rest) => valid_part(rest),
+        None => handle.split_once('@').is_some_and(|(u, d)| {
+            !d.contains('@') && valid_part(u) && valid_part(d) && d.contains('.') && !d.starts_with('.') && !d.ends_with('.')
+        }),
     };
-    let clean = !handle.chars().any(|c| c.is_whitespace() || c.is_control());
-    if !shaped || !clean || handle.chars().count() > MAX_HANDLE_CHARS {
+    if !shaped || handle.chars().count() > MAX_HANDLE_CHARS {
         return Err(INVALID_HANDLE);
     }
     Ok(handle)
@@ -405,6 +405,9 @@ pub(crate) fn respond_team_invite(
         let store = guard(head, &["POST", "DELETE"], INVITE_ALLOW, store)?;
         let invite = match (head.method, invite_id) {
             ("POST", None) => {
+                if !head.body.trim_ascii_start().starts_with(b"{") {
+                    return Err(error(400, "invalid_json"));
+                }
                 let b: InviteBody = parse_json_body_with_limit(head.body, MAX_BODY_BYTES)?;
                 store.invite(&b.name, &b.handle, &b.role, b.ttl_hours, now)
             }
@@ -433,6 +436,9 @@ pub(crate) fn respond_team_role_update(
 ) -> Response {
     let run = || -> Result<Response, Response> {
         let store = guard(head, &["PUT", "PATCH", "POST"], ROLE_ALLOW, store)?;
+        if !head.body.trim_ascii_start().starts_with(b"{") {
+            return Err(error(400, "invalid_json"));
+        }
         let body: RoleBody = parse_json_body_with_limit(head.body, MAX_BODY_BYTES)?;
         let role = store.set_role(member_id, &body.role, now).map_err(reject)?;
         let receipt = receipt(now);
