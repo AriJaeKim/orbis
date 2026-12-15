@@ -10,8 +10,8 @@ const vm = require("node:vm");
 const rootDir = path.join(__dirname, "..");
 const source = readFileSync(path.join(rootDir, "web", "assets", "ops_panels.js"), "utf8");
 const indexHtml = readFileSync(path.join(rootDir, "web", "index.html"), "utf8");
-const webUiRs = readFileSync(
-  path.join(rootDir, "rust", "crates", "fw-daemon", "src", "web_host_routes", "web_ui.rs"),
+const embeddedAssetsRs = readFileSync(
+  path.join(rootDir, "rust", "crates", "fw-daemon", "src", "web_host_routes", "web_ui", "embedded_assets.rs"),
   "utf8"
 );
 
@@ -118,14 +118,14 @@ function mountPanels(handler) {
   return { monitor, api, calls, doc };
 }
 
-test("module hygiene: under 450 lines, zero innerHTML, registered in web_ui.rs and index.html", () => {
+test("module hygiene: under 450 lines, zero innerHTML, registered in web_ui/embedded_assets.rs and index.html", () => {
   const lines = source.split("\n").length;
   assert.ok(lines < 450, `expected < 450 lines, got ${lines}`);
   assert.doesNotMatch(source, /\b(innerHTML|outerHTML|insertAdjacentHTML|document\.write)\b/);
   assert.doesNotMatch(source, /\bsetInterval\s*\(/);
   assert.match(indexHtml, /<script\s+defer\s+src="assets\/ops_panels\.js"><\/script>/);
-  assert.match(webUiRs, /"ops_panels\.js"/);
-  assert.match(webUiRs, /web\/assets\/ops_panels\.js/);
+  assert.match(embeddedAssetsRs, /"ops_panels\.js"/);
+  assert.match(embeddedAssetsRs, /web\/assets\/ops_panels\.js/);
 });
 
 test("renders live telemetry, wake, prs, delegates, experiments, reviews, and diagnostics", async () => {
