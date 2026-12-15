@@ -110,10 +110,7 @@ struct Recovery {
 
 pub(super) fn check_origin(head: &Head<'_>) -> Result<(), Response> {
     let scheme = if head.secure_cookie { "https" } else { "http" };
-    if let Some((protocol, authority)) = head.origin.and_then(|o| o.split_once("://"))
-        && protocol.eq_ignore_ascii_case(scheme)
-        && head.host.is_some_and(|host| authority.eq_ignore_ascii_case(host))
-    {
+    if super::authority::origin_matches_host(head.origin, scheme, head.host) {
         return Ok(());
     }
     Err(error(403, "origin_mismatch"))
