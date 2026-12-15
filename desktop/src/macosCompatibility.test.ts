@@ -35,7 +35,9 @@ it.each(["sc", "mount"])("zooms %s with Command or Control and leaves ordinary s
 it("pairs backdrop filters with identical WebKit values, including resets", async () => {
   const styles = Array.from(html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi), m => m[1]);
   styles.push(await readCss("components/theme-studio/theme-studio.css"),
-    read("src/components/orbis-flowchart/orbisFlowchart.css"));
+    read("src/components/orbis-flowchart/orbisFlowchart.css"),
+    read("../web/assets/styles/theme-surface-parity-20261211-a.css"),
+    read("../web/assets/styles/theme-surface-parity-20261211-b.css"));
   let checked = 0;
   for (const css of styles) {
     for (const [, block] of css.matchAll(/\{([^{}]+)\}/g)) {
@@ -55,7 +57,9 @@ it("includes a native macOS icon in the desktop bundle", () => {
 });
 
 it("uses the same paired glass recipe for Ultra Clear cards and overlays", () => {
-  const layer = html.split("@layer ultra-clear {")[1].split("</style>")[0];
+  const themeParityCss = read("../web/assets/styles/theme-surface-parity-20261211-a.css")
+    + "\n" + read("../web/assets/styles/theme-surface-parity-20261211-b.css");
+  const layer = themeParityCss.split("@layer ultra-clear {")[1];
   const [selectors, declarations] = layer.split("}", 1)[0].split("{");
   const scope = ':root[data-fw-surface="ultra_clear"] body :where(';
   expect(selectors.trim().startsWith(scope)).toBe(true);

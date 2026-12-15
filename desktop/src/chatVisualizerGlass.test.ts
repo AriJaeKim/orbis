@@ -4,7 +4,9 @@ import { expect, it } from "vitest";
 const fsMod = "node:fs";
 const fs = await import(/* @vite-ignore */ fsMod);
 const html = fs.readFileSync("../web/index.html", "utf8") as string;
-const layer = html.split("@layer ultra-clear {")[1].split("</style>")[0];
+const themeParityCss = (fs.readFileSync("../web/assets/styles/theme-surface-parity-20261211-a.css", "utf8") as string)
+  + "\n" + (fs.readFileSync("../web/assets/styles/theme-surface-parity-20261211-b.css", "utf8") as string);
+const layer = themeParityCss.split("@layer ultra-clear {")[1];
 
 it.each(["ultra_clear", "transparent"])("keeps Chats and Visualizer glass on %s", mode => {
   const root = document.documentElement;

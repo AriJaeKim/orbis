@@ -2,8 +2,9 @@ import { expect, it } from "vitest";
 
 const fsMod = "node:fs";
 const fs = await import(/* @vite-ignore */ fsMod);
-const html = fs.readFileSync("../web/index.html", "utf8");
-const [beforeGlass] = html.split("@layer ultra-clear {");
+const themeParityCss = fs.readFileSync("../web/assets/styles/theme-surface-parity-20261211-a.css", "utf8")
+  + "\n" + fs.readFileSync("../web/assets/styles/theme-surface-parity-20261211-b.css", "utf8");
+const [beforeGlass] = themeParityCss.split("@layer ultra-clear {");
 const menus = beforeGlass.split("@layer menu-surfaces {")[1];
 
 function luminance(hex: string) {
