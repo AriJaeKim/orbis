@@ -70,10 +70,11 @@ fn curl_invocation_never_connects_over_cleartext() {
     let transport = CurlGitHubTransport::with_timeout_secs(TEST_TIMEOUT_SECS);
 
     let (cleartext, authority) = local_listener();
-    let refused = transport
-        .command(&format!("http://{authority}{RELEASE_PATH}"))
-        .output()
-        .unwrap();
+    let mut refused_cmd = transport.command(&format!("http://{authority}{RELEASE_PATH}"));
+    for var in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+        refused_cmd.env_remove(var);
+    }
+    let refused = refused_cmd.env("NO_PROXY", "*").env("no_proxy", "*").output().unwrap();
     assert_eq!(refused.status.code(), Some(CURLE_UNSUPPORTED_PROTOCOL));
     assert!(
         !received_connection(&cleartext),
@@ -81,10 +82,11 @@ fn curl_invocation_never_connects_over_cleartext() {
     );
 
     let (tls, authority) = local_listener();
-    let attempted = transport
-        .command(&format!("https://{authority}{RELEASE_PATH}"))
-        .output()
-        .unwrap();
+    let mut attempted_cmd = transport.command(&format!("https://{authority}{RELEASE_PATH}"));
+    for var in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+        attempted_cmd.env_remove(var);
+    }
+    let attempted = attempted_cmd.env("NO_PROXY", "*").env("no_proxy", "*").output().unwrap();
     assert!(!attempted.status.success(), "no TLS server is listening");
     assert!(
         received_connection(&tls),

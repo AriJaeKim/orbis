@@ -392,27 +392,32 @@ fn replace_with<T>(
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(DEFAULT_NEW_FILE_MODE);
     }
-    let mut f = match owner_only {
+    let f = match owner_only {
         Some(policy) => policy.create_new(&mut options, &name)?,
         None => options.open(&name)?,
     };
     let temp = Temp(name);
-    let out = write_fn(&mut f)?;
-    if let Some(mode) = perms {
-        f.set_permissions(mode)?;
-    } else {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = match fs::symlink_metadata(path) {
-                Ok(meta) if !is_reparse_or_symlink(&meta) => meta.permissions().mode() & UNIX_PERM_MASK,
-                _ => DEFAULT_NEW_FILE_MODE,
-            };
-            f.set_permissions(Permissions::from_mode(mode))?;
+    let out = {
+        let mut f = f;
+        let out = write_fn(&mut f)?;
+        if let Some(mode) = perms {
+            f.set_permissions(mode)?;
+        } else {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = match fs::symlink_metadata(path) {
+                    Ok(meta) if !is_reparse_or_symlink(&meta) => {
+                        meta.permissions().mode() & UNIX_PERM_MASK
+                    }
+                    _ => DEFAULT_NEW_FILE_MODE,
+                };
+                f.set_permissions(Permissions::from_mode(mode))?;
+            }
         }
-    }
-    f.sync_all()?;
-    drop(f);
+        f.sync_all()?;
+        out
+    };
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
