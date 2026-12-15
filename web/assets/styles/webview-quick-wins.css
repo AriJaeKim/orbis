@@ -1,0 +1,219 @@
+/* === WEBVIEW QUICK WINS: Mobile Keyboard/Touch/Overscroll + Desktop Rail/Wide/Scrollbars + Ctrl+K === */
+html, body {
+  overscroll-behavior-y: none;
+}
+#orchStream,
+.fw-chats-thread-list,
+.app-main {
+  overscroll-behavior-y: contain;
+}
+#orchStream,
+.fw-chats-main,
+.app-main {
+  touch-action: pan-y;
+}
+.orch-side-chats-bar,
+.orch-side-chats-pills,
+.fw-chats-sb-filters[hidden],
+.fw-chats-sb-search[hidden],
+#fwChatsSearchWrap[hidden],
+.fw-chats-search-wrap[hidden],
+.fw-sb-workers-pane[hidden] { display: none !important; }
+.fw-chats-sb-filters {
+  touch-action: pan-x;
+}
+#fwChatsSidebar,
+.inbox-drawer {
+  will-change: transform;
+}
+
+/* Thin Gemini custom scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(138, 180, 248, 0.22) transparent;
+}
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(138, 180, 248, 0.22);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(138, 180, 248, 0.42);
+}
+
+/* Mobile: 44px touch targets + visualViewport soft-keyboard docking */
+@media (max-width: 1023px) {
+  #orchPage.is-docked-main .orch-tools-pill,
+  #orchPage.is-docked-main .orch-pill-icon,
+  #orchPage.is-docked-main .orch-send-circle,
+  .fw-mobile-corner-btn,
+  #orchDockedThreadsBtn,
+  #orchDockedSettingsBtn {
+    min-width: 42px !important;
+    min-height: 42px !important;
+    width: 42px;
+    height: 42px;
+  }
+  #orchPage.is-docked-main .orch-tools-pill:active,
+  #orchPage.is-docked-main .orch-pill-icon:active,
+  #orchPage.is-docked-main .orch-send-circle:active,
+  .fw-mobile-corner-btn:active {
+    transform: scale(0.94);
+  }
+  body.fw-kb-open #tab-overview .fw-chats-shell,
+  body.fw-kb-open #tab-overview .fw-chats-main {
+    min-height: var(--fw-mobile-vh, 100dvh) !important;
+    max-height: var(--fw-mobile-vh, 100dvh) !important;
+    height: var(--fw-mobile-vh, 100dvh) !important;
+  }
+}
+
+/* Desktop: collapsible Threads sidebar (Ctrl+B) + wide-screen Monitor/Fleet density */
+@media (min-width: 1024px) {
+  #tab-overview .fw-chats-shell {
+    transition: grid-template-columns 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  #tab-overview .fw-chats-shell > .fw-chats-main {
+    grid-column: -2 / -1;
+    width: 100%;
+    min-width: 0;
+  }
+  #tab-overview .fw-chats-shell.is-sidebar-collapsed {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+  #tab-overview .fw-chats-shell.is-sidebar-collapsed > .fw-chats-main {
+    grid-column: 1 / -1 !important;
+    width: 100% !important;
+  }
+  #tab-overview .fw-chats-shell.is-sidebar-collapsed .fw-chats-sidebar,
+  html body.fw-left-sb-collapsed #fwChatsSidebar {
+    display: none !important;
+    opacity: 0;
+    pointer-events: none;
+    overflow: hidden;
+    border-right-color: transparent;
+  }
+  .orch-desk-rail-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 34px;
+    height: 34px;
+    border-radius: 999px;
+    border: 1px solid var(--gem-line);
+    background: transparent;
+    color: var(--ink-2);
+    cursor: pointer;
+    transition: background 130ms ease, color 130ms ease;
+  }
+  .orch-desk-rail-btn:hover {
+    background: var(--gem-surface-2);
+    color: var(--ink);
+  }
+}
+@media (max-width: 1023px) {
+  .orch-desk-rail-btn {
+    display: none !important;
+  }
+}
+@media (min-width: 1280px) {
+  #tab-monitor > .pro-only,
+  #tab-monitor > .simple-only,
+  #tab-fleet > .pro-only,
+  #tab-fleet > .simple-only {
+    max-width: 1320px;
+    margin-inline: auto;
+  }
+  #fleet-pipeline {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+    align-items: start;
+  }
+  #fleet-pipeline:not(.is-active) {
+    display: none !important;
+  }
+  #fleet-pipeline > .pipeline-head,
+  #fleet-pipeline > #fleetPatchPanel {
+    grid-column: 1 / -1;
+  }
+}
+
+/* Gemini Ctrl+K Command Palette */
+.fw-cmd-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  background: rgba(0, 0, 0, 0.52);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: min(14vh, 110px) 16px 24px;
+}
+.fw-cmd-backdrop[hidden] {
+  display: none !important;
+}
+.fw-cmd-modal {
+  width: min(560px, 100%);
+  border-radius: 24px;
+  background: color-mix(in srgb, var(--gem-surface) 97%, transparent);
+  border: 1px solid var(--gem-line-strong);
+  box-shadow: var(--gem-shadow-lg);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.fw-cmd-input {
+  width: 100%;
+  box-sizing: border-box;
+  border: none !important;
+  border-bottom: 1px solid var(--gem-line) !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  color: var(--ink) !important;
+  font-size: 15px;
+  padding: 16px 20px;
+  outline: none !important;
+  box-shadow: none !important;
+}
+.fw-cmd-list {
+  max-height: 320px;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.fw-cmd-item {
+  width: 100%;
+  text-align: left;
+  border: none;
+  border-radius: 14px;
+  background: transparent;
+  color: var(--ink);
+  padding: 10px 14px;
+  font-size: 13.5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+}
+.fw-cmd-item:hover,
+.fw-cmd-item.is-selected {
+  background: var(--gem-accent-soft);
+  color: var(--gem-accent);
+}
+.fw-cmd-kbd {
+  font-size: 11px;
+  opacity: 0.7;
+  font-family: var(--font-mono, monospace);
+}

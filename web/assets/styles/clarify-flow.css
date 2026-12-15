@@ -1,0 +1,125 @@
+.fw-clarify-depth-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  vertical-align: middle;
+}
+.fw-clarify-depth-sel, .fw-clarify-depth-num {
+  min-height: 28px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong, rgba(148,163,184,0.3));
+  background: var(--bg-shell, #12161f);
+  color: var(--ink, #f1f5f9);
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  font-weight: 600;
+}
+.fw-clarify-depth-num {
+  width: 54px;
+  text-align: center;
+}
+.fw-clarify-depth-num[hidden] { display: none !important; }
+.fw-clarify-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  margin: 8px 0;
+  border-radius: 12px;
+  border: 1px solid var(--accent-line, rgba(56, 189, 248, 0.4));
+  background: linear-gradient(160deg, rgba(15, 23, 42, 0.9), rgba(11, 16, 27, 0.88));
+  color: var(--ink, #f1f5f9);
+}
+.fw-clarify-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.fw-clarify-card-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--accent, #38bdf8);
+}
+.fw-clarify-card-meta {
+  font-family: var(--font-mono, monospace);
+  font-size: 10.5px;
+  color: var(--ink-3, #94a3b8);
+}
+.fw-clarify-q-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.fw-clarify-q-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.fw-clarify-q-label {
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--ink, #f1f5f9);
+}
+.fw-clarify-q-input {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 36px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line-strong, rgba(148,163,184,0.28));
+  background: rgba(2, 6, 23, 0.65);
+  color: var(--ink, #f1f5f9);
+  font: inherit;
+  font-size: 12.5px;
+}
+.fw-clarify-q-input:focus {
+  outline: 2px solid var(--accent, #38bdf8);
+  outline-offset: 1px;
+}
+.fw-clarify-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+  margin-top: 2px;
+}
+.fw-clarify-actions button {
+  min-height: 36px;
+  padding: 0 14px;
+  border-radius: 9px;
+  font-size: 12px;
+  font-weight: 650;
+  cursor: pointer;
+}
+.fw-clarify-seg {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin-top: 8px;
+}
+.fw-clarify-seg button {
+  min-height: 40px;
+  padding: 6px 8px;
+  border-radius: 9px;
+  border: 1px solid var(--line-strong, rgba(148,163,184,0.28));
+  background: var(--bg-shell, #12161f);
+  color: var(--ink-2, #cbd5e1);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.fw-clarify-seg button.is-active {
+  border-color: var(--accent, #38bdf8);
+  background: var(--accent-soft, rgba(56, 189, 248, 0.16));
+  color: var(--ink, #f1f5f9);
+}
+@media (max-width: 859px) {
+  .fw-clarify-actions button, .fw-clarify-depth-sel, .fw-clarify-depth-num {
+    min-height: 40px;
+  }
+}

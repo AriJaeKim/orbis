@@ -1,0 +1,115 @@
+.fw-pin-dock {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md, 14px);
+  border: 1px solid var(--accent-line, rgba(56, 189, 248, 0.35));
+  background: linear-gradient(180deg, rgba(15, 23, 42, 0.84), rgba(11, 16, 27, 0.78));
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+}
+.fw-pin-dock[hidden] {
+  display: none !important;
+}
+.fw-pin-dock-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.fw-pin-dock-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--accent, #38bdf8);
+}
+.fw-pin-dock-count {
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-line, rgba(56, 189, 248, 0.35));
+  background: var(--accent-soft, rgba(56, 189, 248, 0.14));
+  color: var(--ink, #f1f5f9);
+}
+.fw-pin-dock-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.fw-pin-dock-btn {
+  min-height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line-strong, rgba(148, 163, 184, 0.28));
+  background: var(--bg-shell, #12161f);
+  color: var(--ink-2, #cbd5e1);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.fw-pin-dock-btn:hover {
+  border-color: var(--accent, #38bdf8);
+  color: var(--ink, #f1f5f9);
+}
+.fw-pin-dock-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 10px;
+  margin-top: 10px;
+  min-width: 0;
+}
+.fw-pin-dock.is-collapsed .fw-pin-dock-grid {
+  display: none !important;
+}
+.fw-pin-dock-grid > [data-fw-pinned="1"] {
+  margin: 0 !important;
+  min-width: 0 !important;
+  max-height: 420px;
+  overflow: auto;
+  grid-column: auto !important;
+  grid-row: auto !important;
+  height: auto !important;
+}
+.fw-pin-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 7px;
+  border: 1px solid var(--line-strong, rgba(148, 163, 184, 0.26));
+  background: var(--bg-shell, #12161f);
+  color: var(--ink-3, #94a3b8);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+.fw-pin-btn:hover {
+  border-color: var(--accent, #38bdf8);
+  color: var(--accent, #38bdf8);
+}
+.fw-pin-btn.is-pinned {
+  border-color: var(--accent, #38bdf8);
+  background: var(--accent-soft, rgba(56, 189, 248, 0.16));
+  color: var(--accent, #38bdf8);
+}
+.fw-pin-btn svg {
+  display: block;
+  pointer-events: none;
+}
+@media (max-width: 859px) {
+  .fw-pin-dock-btn, .fw-pin-btn {
+    min-height: 40px;
+    min-width: 40px;
+  }
+  .fw-pin-dock-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
