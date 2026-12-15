@@ -14,6 +14,7 @@ mod auth;
 pub mod doctor;
 mod harness;
 mod hooks;
+mod ops;
 pub mod json_strict;
 pub mod license;
 pub mod pace;
@@ -155,6 +156,7 @@ fn global_help() -> String {
            hooks        Install or preview client hook registrations\n\
            update       Inspect update state or verify an update\n\
            harness      Check native harness status or submit a prompt\n\
+           ops          Query or trigger daemon operational routes (cutover, dispatch, t3, local-llm, thread-output)\n\
            compact-output  Wrap a command or filter output with deterministic compaction\n\
            version     Print Fleet Watch version and runtime metadata\n\
          \n\
@@ -768,9 +770,10 @@ pub fn run_args(args: &[String]) -> CliOutput {
         "doctor" => run_doctor_cmd(&args[1..]),
         "hooks" => hooks::run(&args[1..]),
         "harness" => harness::run(&args[1..]),
+        "ops" => ops::run(&args[1..]),
         "compact-output" => compact_output::run(&args[1..]),
         other => invalid_args(
-            &format!("unknown subcommand '{other}' (expected: status, pace, watch, providers, license, update, diagnostics, auth, doctor, hooks, harness, compact-output, version)"),
+            &format!("unknown subcommand '{other}' (expected: status, pace, watch, providers, license, update, diagnostics, auth, doctor, hooks, harness, ops, compact-output, version)"),
             has_json_flag(args),
         ),
     }

@@ -34,12 +34,17 @@ export const V1_ROUTES = Object.freeze({
   getHarnesses: "/v1/harnesses",
   postHarnesses: "/v1/harnesses",
   getHealth: "/v1/health",
+  postHookModulesToggle: "/v1/hook-modules/toggle",
   getHookTimers: "/v1/hook-timers",
   postHookTimers: "/v1/hook-timers",
   getIntegrationsT3: "/v1/integrations/t3",
   getLicense: "/v1/license",
   postLicenseImport: "/v1/license/import",
   getLive: "/v1/live",
+  putLocalLlmConfig: "/v1/local-llm/config",
+  postLocalLlmStart: "/v1/local-llm/start",
+  getLocalLlmStatus: "/v1/local-llm/status",
+  postLocalLlmStop: "/v1/local-llm/stop",
   getLoopsCatalog: "/v1/loops/catalog",
   postLoopsToggle: "/v1/loops/toggle",
   getMcp: "/v1/mcp",
@@ -75,6 +80,7 @@ export const V1_ROUTES = Object.freeze({
   postTeamRole: "/v1/team/role",
   getTeamRoster: "/v1/team/roster",
   getTelemetryResources: "/v1/telemetry/resources",
+  getThreadOutput: "/v1/thread-output",
   getThreads: "/v1/threads",
   postThreads: "/v1/threads",
   getToggles: "/v1/toggles",
@@ -193,6 +199,9 @@ export const V1_CLIENT = Object.freeze({
   async getHealth<T>(request: Request<"GET", typeof V1_ROUTES.getHealth, T>) {
     return request("GET", V1_ROUTES.getHealth);
   },
+  async postHookModulesToggle<T>(request: Request<"POST", typeof V1_ROUTES.postHookModulesToggle, T>) {
+    return request("POST", V1_ROUTES.postHookModulesToggle);
+  },
   async getHookTimers<T>(request: Request<"GET", typeof V1_ROUTES.getHookTimers, T>) {
     return request("GET", V1_ROUTES.getHookTimers);
   },
@@ -210,6 +219,18 @@ export const V1_CLIENT = Object.freeze({
   },
   async getLive<T>(request: Request<"GET", typeof V1_ROUTES.getLive, T>) {
     return request("GET", V1_ROUTES.getLive);
+  },
+  async putLocalLlmConfig<T>(request: Request<"PUT", typeof V1_ROUTES.putLocalLlmConfig, T>) {
+    return request("PUT", V1_ROUTES.putLocalLlmConfig);
+  },
+  async postLocalLlmStart<T>(request: Request<"POST", typeof V1_ROUTES.postLocalLlmStart, T>) {
+    return request("POST", V1_ROUTES.postLocalLlmStart);
+  },
+  async getLocalLlmStatus<T>(request: Request<"GET", typeof V1_ROUTES.getLocalLlmStatus, T>) {
+    return request("GET", V1_ROUTES.getLocalLlmStatus);
+  },
+  async postLocalLlmStop<T>(request: Request<"POST", typeof V1_ROUTES.postLocalLlmStop, T>) {
+    return request("POST", V1_ROUTES.postLocalLlmStop);
   },
   async getLoopsCatalog<T>(request: Request<"GET", typeof V1_ROUTES.getLoopsCatalog, T>) {
     return request("GET", V1_ROUTES.getLoopsCatalog);
@@ -315,6 +336,9 @@ export const V1_CLIENT = Object.freeze({
   },
   async getTelemetryResources<T>(request: Request<"GET", typeof V1_ROUTES.getTelemetryResources, T>) {
     return request("GET", V1_ROUTES.getTelemetryResources);
+  },
+  async getThreadOutput<T>(request: Request<"GET", typeof V1_ROUTES.getThreadOutput, T>) {
+    return request("GET", V1_ROUTES.getThreadOutput);
   },
   async getThreads<T>(request: Request<"GET", typeof V1_ROUTES.getThreads, T>) {
     return request("GET", V1_ROUTES.getThreads);

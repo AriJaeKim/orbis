@@ -303,7 +303,7 @@
     "/v1/auth/status": 1
   },
   "web/index.html": {
-    "/api/hooks/toggle": 3,
+    "/api/hooks/toggle": 2,
     "/api/local-llm/": 1,
     "/api/thread-output?id=": 3,
     "/api/thread?id=": 2,

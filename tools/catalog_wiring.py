@@ -307,7 +307,7 @@ def hook_editor(page, scripts):
             and has(fn(script, "renderGuardSettings"), "guardModules(hooks)", "data-hook-key=", "escapeHtml(m.key)")
             and has(script, 'granularHooksHost.addEventListener("click"', 'btn.getAttribute("data-hook-key")',
                     "toggleLiveHook(hookKey, nextEnabled, btn)")
-            and has(fn(script, "toggleLiveHook"), 'fetch("/api/hooks/toggle"', 'method: "POST"',
+            and has(fn(script, "toggleLiveHook"), "fetch(V1_ROUTES.postHookModulesToggle", 'method: "POST"',
                     "JSON.stringify({ key: hookKey, enabled: !!nextEnabled })")):
         return set()
     modules = fn(script, "guardModules")
@@ -375,8 +375,8 @@ def hooks(hook, cli, daemon, page, scripts, cli_connected):
     allowed = toggle.partition("const ALLOWED_HOOK_NAMES:")[2].partition("];")[0]
     tokens = re.findall(r'(?:fw_hooks::)?(guards::\w+|\w+::MODULE_NAME|"\w+")', allowed)
     names = {aliases.get(token, token.strip('"')) for token in tokens}
-    api = (authenticated(http_bundle(daemon), "API_HOOKS_TOGGLE_PATH", "HooksToggle", "POST", "respond_hooks_toggle")
-           and has(daemon("web_host_routes"), 'API_HOOKS_TOGGLE_PATH: &str = "/api/hooks/toggle"',
+    api = (authenticated(http_bundle(daemon), "V1_HOOK_MODULES_TOGGLE_PATH", "HooksToggle", "POST", "respond_hooks_toggle")
+           and has(daemon("web_host_routes"), 'V1_HOOK_MODULES_TOGGLE_PATH: &str = "/v1/hook-modules/toggle"',
                    f'HOOKS_TOGGLES_FILE_NAME: &str = "{TOGGLES_FILE}"')
            and "ALLOWED_HOOK_NAMES.contains(&hook)" in fn(toggle, "is_valid_hook_name")
            and has(fn(toggle, "respond_hooks_toggle"), "is_valid_hook_name(&req.hook)", "dir.join(HOOKS_TOGGLES_FILE_NAME)",

@@ -12,36 +12,31 @@
       "path": "/api/hooks/toggle",
       "alias_of": "/v1/hook-modules/toggle",
       "sunset_version": "0.5.0",
-      "sunset_date": "2027-06-30",
-      "successor_live": false
+      "sunset_date": "2027-06-30"
     },
     {
       "path": "/api/local-llm/config",
       "alias_of": "/v1/local-llm/config",
       "sunset_version": "0.5.0",
-      "sunset_date": "2027-06-30",
-      "successor_live": false
+      "sunset_date": "2027-06-30"
     },
     {
       "path": "/api/local-llm/start",
       "alias_of": "/v1/local-llm/start",
       "sunset_version": "0.5.0",
-      "sunset_date": "2027-06-30",
-      "successor_live": false
+      "sunset_date": "2027-06-30"
     },
     {
       "path": "/api/local-llm/status",
       "alias_of": "/v1/local-llm/status",
       "sunset_version": "0.5.0",
-      "sunset_date": "2027-06-30",
-      "successor_live": false
+      "sunset_date": "2027-06-30"
     },
     {
       "path": "/api/local-llm/stop",
       "alias_of": "/v1/local-llm/stop",
       "sunset_version": "0.5.0",
-      "sunset_date": "2027-06-30",
-      "successor_live": false
+      "sunset_date": "2027-06-30"
     },
     {
       "path": "/api/thread",
@@ -53,8 +48,7 @@
       "path": "/api/thread-output",
       "alias_of": "/v1/thread-output",
       "sunset_version": "0.5.0",
-      "sunset_date": "2027-06-30",
-      "successor_live": false
+      "sunset_date": "2027-06-30"
     }
   ]
 }

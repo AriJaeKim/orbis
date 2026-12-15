@@ -1,0 +1,209 @@
+//! Loopback daemon operations CLI (`fleet-watch ops <action>`).
+//!
+//! Covers cutover readiness, dispatch evaluation/ledger, T3 bridge inspection,
+//! local LLM lifecycle, and bounded thread output/tail reads over `daemon/local-api.json`.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde_json::Value;
+
+use crate::harness::{credentials, parse_endpoint, render, request, Failure};
+use crate::{
+    default_skill_dir, has_json_flag, invalid_args, json_strict, ok_out, take_value, CliOutput,
+};
+
+const T3_THREADS_BASE: &str = "/v1/integrations/t3/threads";
+const MAX_BODY: usize = 256 * 1024;
+
+const HELP: &str = "\
+Usage:
+  fleet-watch ops <action> [options]
+
+Actions:
+  cutover-readiness    GET  /v1/cutover/readiness
+  safe-console-check   POST /v1/cutover/safe-console-check
+  standalone-cutover   GET  /v1/standalone/cutover
+  dispatch-evaluate    POST /v1/dispatch/evaluate (--body JSON)
+  dispatch-ledger      GET  /v1/dispatch/ledger
+  t3-status            GET  /v1/integrations/t3
+  t3-outputs           GET  /v1/integrations/t3/outputs
+  t3-quota             GET  /v1/integrations/t3/quota-source
+  t3-threads           GET  /v1/integrations/t3/threads
+  t3-thread            GET  /v1/integrations/t3/threads/<id> (--id ID)
+  local-llm-status     GET  /v1/local-llm/status
+  local-llm-start      POST /v1/local-llm/start
+  local-llm-stop       POST /v1/local-llm/stop
+  local-llm-config     PUT  /v1/local-llm/config (--body JSON)
+  thread-output        GET  /v1/thread-output?id=<id> (--id ID)
+  thread-tail          GET  /v1/threads/<id>/tail (--id ID)
+
+Options:
+  --id ID              Resource identifier (for t3-thread, thread-output, thread-tail)
+  --body JSON          JSON request payload (for POST/PUT actions)
+  --skill-dir DIR      Fleet Watch data directory
+  --endpoint URL       Loopback daemon URL override
+  --json               Emit pretty-printed JSON";
+
+fn daemon_request(
+    method: &str,
+    route: impl AsRef<str>,
+    port: u16,
+    token: &str,
+    body: &str,
+    timeout: Duration,
+) -> Result<Value, Failure> {
+    request(port, token, method, route.as_ref(), body, timeout)
+}
+
+fn valid_segment(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.contains("..")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.'))
+}
+
+pub(crate) fn run(args: &[String]) -> CliOutput {
+    let json_hint = has_json_flag(args);
+    let action = match args.first().map(String::as_str) {
+        Some("-h" | "--help") => return ok_out(HELP.into()),
+        Some(other) => other,
+        None => return invalid_args("ops requires an action (try --help)", json_hint),
+    };
+    let mut as_json = false;
+    let mut id: Option<&str> = None;
+    let mut body_raw: Option<&str> = None;
+    let mut endpoint: Option<&str> = None;
+    let mut skill_dir: Option<&str> = None;
+    let mut i = 1;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let slot = match flag {
+            "--json" => {
+                as_json = true;
+                i += 1;
+                continue;
+            }
+            "-h" | "--help" => return ok_out(HELP.into()),
+            "--id" => &mut id,
+            "--body" => &mut body_raw,
+            "--endpoint" => &mut endpoint,
+            "--skill-dir" => &mut skill_dir,
+            _ => return invalid_args("unknown ops option", json_hint),
+        };
+        if slot.is_some() {
+            return invalid_args(&format!("duplicate {flag}"), json_hint);
+        }
+        match take_value(args, &mut i, flag) {
+            Ok(val) if !val.trim().is_empty() => *slot = Some(val),
+            _ => return invalid_args(&format!("missing or empty value for {flag}"), json_hint),
+        }
+        i += 1;
+    }
+
+    let body = match body_raw {
+        Some(raw) => {
+            if raw.len() > MAX_BODY {
+                return invalid_args("--body exceeds 256 KiB", as_json);
+            }
+            if json_strict::parse_strict(raw.as_bytes()).is_err() {
+                return invalid_args("--body must be valid JSON", as_json);
+            }
+            raw.to_owned()
+        }
+        None => String::new(),
+    };
+
+    let port_override = match endpoint.map(parse_endpoint).transpose() {
+        Ok(port) => port,
+        Err(()) => return invalid_args("--endpoint must be an HTTP loopback origin", as_json),
+    };
+    let validated_id = match action {
+        "t3-thread" | "thread-output" | "thread-tail" => match id.filter(|s| valid_segment(s)) {
+            Some(tid) => Some(tid),
+            None => return invalid_args(&format!("{action} requires a valid --id"), as_json),
+        },
+        "cutover-readiness"
+        | "safe-console-check"
+        | "standalone-cutover"
+        | "dispatch-evaluate"
+        | "dispatch-ledger"
+        | "t3-status"
+        | "t3-outputs"
+        | "t3-quota"
+        | "t3-threads"
+        | "local-llm-status"
+        | "local-llm-start"
+        | "local-llm-stop"
+        | "local-llm-config" => None,
+        _ => return invalid_args(&format!("unknown ops action '{action}'"), as_json),
+    };
+
+    let dir = skill_dir.map(PathBuf::from).unwrap_or_else(default_skill_dir);
+    let timeout = Duration::from_secs(15);
+
+    let (port, token) = match credentials(&dir, port_override) {
+        Ok(creds) => creds,
+        Err(err) => return err.output(as_json),
+    };
+
+    let result = match action {
+        "cutover-readiness" => daemon_request("GET", "/v1/cutover/readiness", port, &token, "", timeout),
+        "safe-console-check" => daemon_request("POST", "/v1/cutover/safe-console-check", port, &token, &body, timeout),
+        "standalone-cutover" => daemon_request("GET", "/v1/standalone/cutover", port, &token, "", timeout),
+        "dispatch-evaluate" => daemon_request("POST", "/v1/dispatch/evaluate", port, &token, &body, timeout),
+        "dispatch-ledger" => daemon_request("GET", "/v1/dispatch/ledger", port, &token, "", timeout),
+        "t3-status" => daemon_request("GET", "/v1/integrations/t3", port, &token, "", timeout),
+        "t3-outputs" => daemon_request("GET", "/v1/integrations/t3/outputs", port, &token, "", timeout),
+        "t3-quota" => daemon_request("GET", "/v1/integrations/t3/quota-source", port, &token, "", timeout),
+        "t3-threads" => daemon_request("GET", "/v1/integrations/t3/threads", port, &token, "", timeout),
+        "t3-thread" => {
+            let tid = validated_id.unwrap_or_default();
+            let thread_route = format!("{T3_THREADS_BASE}/{tid}");
+            daemon_request("GET", thread_route, port, &token, "", timeout)
+        }
+        "local-llm-status" => daemon_request("GET", "/v1/local-llm/status", port, &token, "", timeout),
+        "local-llm-start" => daemon_request("POST", "/v1/local-llm/start", port, &token, "", timeout),
+        "local-llm-stop" => daemon_request("POST", "/v1/local-llm/stop", port, &token, "", timeout),
+        "local-llm-config" => daemon_request("PUT", "/v1/local-llm/config", port, &token, &body, timeout),
+        "thread-output" => {
+            let tid = validated_id.unwrap_or_default();
+            let output_route = format!("/v1/thread-output?id={tid}");
+            daemon_request("GET", output_route, port, &token, "", timeout)
+        }
+        "thread-tail" => {
+            let tid = validated_id.unwrap_or_default();
+            let tail_route = format!("/v1/threads/{tid}/tail");
+            daemon_request("GET", tail_route, port, &token, "", timeout)
+        }
+        _ => unreachable!("validated above"),
+    };
+
+    match result {
+        Ok(value) => ok_out(render(&value)),
+        Err(err) => err.output(as_json),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ops_help_and_validation() {
+        let help = run(&["--help".into()]);
+        assert_eq!(help.exit_code, crate::EXIT_OK);
+        assert!(help.stdout.contains("cutover-readiness"));
+
+        let missing = run(&[]);
+        assert_eq!(missing.exit_code, crate::EXIT_INVALID_ARGS);
+
+        let bad_id = run(&["thread-output".into(), "--id".into(), "../etc".into()]);
+        assert_eq!(bad_id.exit_code, crate::EXIT_INVALID_ARGS);
+
+        let bad_json = run(&["dispatch-evaluate".into(), "--body".into(), "{bad".into()]);
+        assert_eq!(bad_json.exit_code, crate::EXIT_INVALID_ARGS);
+    }
+}

@@ -40871,7 +40871,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       triggerBtn.setAttribute("aria-checked", String(!!nextEnabled));
     }
     try {
-      const resp = await fetch("/api/hooks/toggle", {
+      const { V1_ROUTES } = await import("./assets/generated/v1-routes.js");
+      const resp = await fetch(V1_ROUTES.postHookModulesToggle, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         cache: "no-store",

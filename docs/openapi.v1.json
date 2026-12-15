@@ -547,6 +547,22 @@
         "x-audience": "Operator"
       }
     },
+    "/v1/hook-modules/toggle": {
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Toggle a hook guard module",
+        "x-audience": "Operator"
+      }
+    },
     "/v1/hook-timers": {
       "get": {
         "responses": {
@@ -639,6 +655,70 @@
         ],
         "summary": "Read live fleet state",
         "x-audience": "Ui"
+      }
+    },
+    "/v1/local-llm/config": {
+      "put": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Update local LLM runtime configuration",
+        "x-audience": "Operator"
+      }
+    },
+    "/v1/local-llm/start": {
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Start the local LLM runtime",
+        "x-audience": "Operator"
+      }
+    },
+    "/v1/local-llm/status": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read local LLM runtime status",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/local-llm/stop": {
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Stop the local LLM runtime",
+        "x-audience": "Operator"
       }
     },
     "/v1/loops/catalog": {
@@ -1189,6 +1269,22 @@
         ],
         "summary": "Read resource telemetry",
         "x-audience": "Operator"
+      }
+    },
+    "/v1/thread-output": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read bounded redacted thread output",
+        "x-audience": "Ui"
       }
     },
     "/v1/threads": {

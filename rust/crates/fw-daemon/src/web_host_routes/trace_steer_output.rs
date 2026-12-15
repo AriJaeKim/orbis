@@ -423,34 +423,58 @@ pub(super) fn redact_and_bound_messages(
     kept
 }
 
-/// Handle `GET /api/thread-output?id=<thread_id>` (or `HEAD`).
-pub fn respond_thread_output(query: Option<&str>, config: Option<&WebHostConfig>) -> Response {
+/// Handle `GET /v1/thread-output?id=<thread_id>` and legacy `/api/thread-output` (or `HEAD`).
+pub fn respond_thread_output(
+    query: Option<&str>,
+    config: Option<&WebHostConfig>,
+    sessions: Option<&crate::runner::SessionService>,
+) -> Response {
     let thread_id = match parse_thread_output_query(query) {
         Ok(id) => id,
         Err(code) => return error(400, code),
     };
-    let Some(reader) = config.and_then(|cfg| cfg.thread_output_reader.as_deref()) else {
+    let messages = if let Some(reader) = config.and_then(|cfg| cfg.thread_output_reader.as_deref()) {
+        match reader.read_thread_output(
+            thread_id,
+            MAX_THREAD_OUTPUT_MESSAGES,
+            MAX_THREAD_OUTPUT_BYTES,
+        ) {
+            Ok(messages) => messages,
+            Err(ThreadOutputError::NotFound) => return error(404, "not_found"),
+            Err(ThreadOutputError::InvalidInput(_)) => return error(400, "invalid_thread_id"),
+            Err(ThreadOutputError::Unavailable(_)) => return error(503, "thread_output_unavailable"),
+            Err(ThreadOutputError::Internal(_)) => return error(500, "internal_error"),
+        }
+    } else if let Some(svc) = sessions {
+        match svc.get_thread_tail_page(thread_id, MAX_THREAD_OUTPUT_BYTES, None) {
+            Ok(page) => page
+                .thread
+                .messages
+                .into_iter()
+                .map(|m| ThreadOutputMessage {
+                    role: m.role,
+                    content: m.content,
+                    timestamp: Some(m.created_at),
+                })
+                .collect(),
+            Err(crate::runner::ServiceError::NotFound(_)) => {
+                return error(404, "not_found");
+            }
+            Err(crate::runner::ServiceError::InvalidInput(_)) => {
+                return error(400, "invalid_thread_id");
+            }
+            Err(_) => return error(500, "internal_error"),
+        }
+    } else {
         return error(503, "thread_output_unavailable");
     };
-    match reader.read_thread_output(
-        thread_id,
-        MAX_THREAD_OUTPUT_MESSAGES,
-        MAX_THREAD_OUTPUT_BYTES,
-    ) {
-        Ok(messages) => {
-            let bounded = redact_and_bound_messages(messages);
-            json_response(
-                200,
-                &json!({
-                    "ok": true,
-                    "thread_id": thread_id,
-                    "messages": bounded,
-                }),
-            )
-        }
-        Err(ThreadOutputError::NotFound) => error(404, "not_found"),
-        Err(ThreadOutputError::InvalidInput(_)) => error(400, "invalid_thread_id"),
-        Err(ThreadOutputError::Unavailable(_)) => error(503, "thread_output_unavailable"),
-        Err(ThreadOutputError::Internal(_)) => error(500, "internal_error"),
-    }
+    let bounded = redact_and_bound_messages(messages);
+    json_response(
+        200,
+        &json!({
+            "ok": true,
+            "thread_id": thread_id,
+            "messages": bounded,
+        }),
+    )
 }
