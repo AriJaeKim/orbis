@@ -417,6 +417,11 @@ pub fn respond_web_ui_asset(
 /// Every entry must remain strictly allowlisted and pass [`parse_safe_asset_segments`].
 pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
     (
+        "backlog_panel.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../web/assets/backlog_panel.js"),
+    ),
+    (
         "review_process_ui.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../web/assets/review_process_ui.js"),

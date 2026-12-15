@@ -1,5 +1,5 @@
 //! HTTP handlers for `/v1/live` and `/v1/fleet/peers` (and legacy `/api/*` aliases).
-use super::backlog_schedules::{read_backlog_summary, read_scheduled_tasks};
+use super::backlog_schedules::{live_backlog, read_scheduled_tasks};
 use super::coach_stores::{build_coach_loop_projection, read_local_stores};
 use super::colab::{build_live_colab_pacing, scan_colab_profiles};
 use super::fleet_peers::effective_peer_local_llms;
@@ -258,7 +258,7 @@ pub(crate) fn respond_live(
             .and_then(|dir| read_pr_snapshots_from_cache_files(dir, now))
             .unwrap_or_else(PrSnapshots::unavailable),
     };
-    let backlog = read_backlog_summary(effective_skill_dir);
+    let backlog = live_backlog(effective_daemon_dir, effective_skill_dir);
     let coach_loop = build_coach_loop_projection(
         now,
         effective_daemon_dir,
@@ -369,10 +369,7 @@ pub(crate) fn respond_live(
         "merged_prs".into(),
         serde_json::to_value(&pr_snapshots.merged_prs).unwrap_or(Value::Null),
     );
-    payload.insert(
-        "backlog".into(),
-        serde_json::to_value(backlog).unwrap_or(Value::Null),
-    );
+    payload.insert("backlog".into(), backlog);
     payload.insert(
         "hardware".into(),
         serde_json::to_value(hardware).unwrap_or(Value::Null),
