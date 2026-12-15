@@ -53,6 +53,7 @@ pub(super) fn load_or_cache_web_ui_index(
             && entry.path == path
             && entry.mtime == mtime
             && entry.len == disk_len
+            && entry.raw_bytes.len() <= max_bytes
         {
             let hit = Arc::clone(entry);
             guard.hits = guard.hits.saturating_add(1);
