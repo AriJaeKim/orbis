@@ -2,7 +2,7 @@
 
 use crate::pacing::{
     evaluate_pacing, format_one_decimal_trimmed, format_span, json_finite, round_ties_even,
-    PacingMeterInput, RESERVE_CEILING, SPEND_FLOOR_PP, SPEND_SHARE,
+    PacingMeterInput, RESERVE_CEILING, SPEND_FLOOR_PP, SPEND_SHARE, WINDOWS,
 };
 use crate::sources::{read_json_object, resolve_skill_root, SourceState};
 use crate::tools::team_gate::{burn_providers, load_config};
@@ -65,16 +65,14 @@ fn plan_windows(
     plan: &str,
     five_hour: Option<bool>,
 ) -> Option<&'static [(&'static str, f64)]> {
+    const WEEKLY_ONLY: &[(&str, f64)] = &[("weekly", fw_core::maximize_usage::WEEKLY_WINDOW_MINUTES)];
     match (provider, plan) {
-        ("anthropic", "pro") | ("anthropic", "team-premium") => {
-            Some(&[("five_hour", 300.0), ("weekly", 10080.0)])
-        }
-        ("openai", "pro") if five_hour == Some(false) => Some(&[("weekly", 10080.0)]),
-        ("openai", "plus" | "pro") => Some(&[("five_hour", 300.0), ("weekly", 10080.0)]),
-        ("openai", "prolite") => Some(&[("weekly", 10080.0)]),
-        ("gemini", "antigravity") | ("antigravity_claude", "antigravity") => {
-            Some(&[("five_hour", 300.0), ("weekly", 10080.0)])
-        }
+        ("openai", "pro" | "prolite") if five_hour == Some(false) => Some(WEEKLY_ONLY),
+        ("openai", _) if five_hour == Some(false) => None,
+        ("openai", "prolite") if five_hour.is_none() => Some(WEEKLY_ONLY),
+        ("anthropic", "pro" | "team-premium")
+        | ("openai", "plus" | "pro")
+        | ("gemini" | "antigravity_claude", "antigravity") => Some(&WINDOWS),
         _ => None,
     }
 }
@@ -350,7 +348,7 @@ fn render_line(
     }
 
     let gap = round_ties_even(got.used - got.even, 1);
-    let line = format!(
+    let mut line = format!(
         "{head} wk {used_text} | even {}% | gap {:+.1} | {}, band {} | reset {reset_text} ({}) | age {}",
         format_one_decimal_trimmed(got.even),
         gap,
@@ -359,6 +357,9 @@ fn render_line(
         format_span(got.reset_in),
         format_age(age_s)
     );
+    if spec.provider == "openai" && cand.get("five_hour_applicable") == Some(&Value::Bool(false)) {
+        line.push_str(" | five_hour=not_applicable");
+    }
     (line, true)
 }
 
