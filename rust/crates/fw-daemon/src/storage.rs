@@ -294,7 +294,18 @@ pub(crate) fn regular(path: &Path, options: &mut OpenOptions) -> io::Result<(Fil
     }
     Ok((f, meta))
 }
-pub(crate) fn lock(path: &Path) -> io::Result<Option<File>> {
+/// Exclusive OS file lock guard that explicitly unlocks on drop so Unix
+/// `flock(2)` releases immediately even when a sibling thread is mid-`fork()`.
+#[must_use = "keep this lock guard alive for the duration of the critical section"]
+pub(crate) struct FileLock(File);
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+pub(crate) fn lock(path: &Path) -> io::Result<Option<FileLock>> {
     let (file, _) = regular(
         path,
         OpenOptions::new()
@@ -304,7 +315,7 @@ pub(crate) fn lock(path: &Path) -> io::Result<Option<File>> {
             .truncate(false),
     )?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => Ok(Some(FileLock(file))),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(e)) => Err(e),
     }
@@ -663,5 +674,28 @@ pub(crate) mod tests {
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(rename_calls, 1);
         assert_eq!(probe_calls, 2);
+    }
+
+    #[test]
+    fn file_lock_unlocks_on_drop_even_with_duplicated_handle() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = TempDirGuard(temp_root("fw-storage-flock"));
+        let path = root.0.join("test.lock");
+        let guard = lock(&path).unwrap().expect("initial lock should succeed");
+        // Duplicate the underlying handle to simulate a forked child briefly holding
+        // the open file description before execve() closes O_CLOEXEC descriptors.
+        let dup = guard.0.try_clone().unwrap();
+        assert!(lock(&path).unwrap().is_none(), "second lock must see busy while held");
+        drop(guard);
+        let reacquired = lock(&path)
+            .unwrap()
+            .expect("explicit unlock on drop must release lock despite duplicated handle");
+        drop(reacquired);
+        drop(dup);
     }
 }

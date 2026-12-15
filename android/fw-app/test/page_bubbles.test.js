@@ -162,7 +162,7 @@ for (const bad of [{ ok: false }, { partial: true }, { handled: true }, { reply:
 }
 finish(reply);
 finish(reply);
-assert.deepEqual(sent, [{ threadId: "chat1", title: "First", sender: "Agent", text: "Hello", autoExpand: false }]);
+assert.deepEqual(sent, [{ threadId: "main-console", title: "Main Console", sender: "First · Agent", text: "Hello", autoExpand: false }]);
 pop.emit("click");
 assert.equal(sent.at(-1).threadId, "chat2");
 assert.equal(sent.at(-1).manual, true);

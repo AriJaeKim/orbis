@@ -188,13 +188,13 @@ const RUN = [
   { id: "r3", title: "Lint", model: "opus", source: "T3", snippet: "step 3" }
 ];
 
-test("live feed starts collapsed with a one-line summary, expands on tap, and remembers the choice", () => {
-  const { stream, render, store, win } = feed({ running: RUN });
+test("a saved collapsed feed shows a one-line summary, expands on tap, and remembers the choice", () => {
+  const { stream, render, store, win } = feed({ running: RUN, saved: "0" });
   render();
   const box = stream.children[0];
   const summary = box.querySelector(".orch-feed-summary");
   assert.ok(summary, "summary bar rendered");
-  assert.equal(box.attrs["data-collapsed"], "1", "collapsed by default");
+  assert.equal(box.attrs["data-collapsed"], "1", "saved collapse restored");
   assert.equal(summary.attrs["aria-expanded"], "false");
   assert.equal(summary.querySelector(".orch-feed-summary-text").textContent, "3 running");
   assert.equal(summary.querySelector(".orch-feed-summary-action").textContent, "Show ▸");
@@ -219,8 +219,8 @@ test("live feed starts collapsed with a one-line summary, expands on tap, and re
   assert.equal(store["fw.mainFeedExpanded.v1"], "0");
 });
 
-test("a saved expanded choice survives reload", () => {
-  const { stream, render } = feed({ running: RUN, saved: "1" });
+for (const saved of [null, "1"]) test("feed expands by default and after saving open " + saved, () => {
+  const { stream, render } = feed({ running: RUN, saved });
   render();
   assert.equal(stream.children[0].attrs["data-collapsed"], "0");
 });

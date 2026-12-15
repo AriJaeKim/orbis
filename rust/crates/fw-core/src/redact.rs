@@ -84,32 +84,147 @@ fn scan_signals(bytes: &[u8]) -> u16 {
     mask
 }
 
-fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
-    let Some((&first, rest)) = needle_lower.split_first() else {
-        return true;
+#[inline]
+fn is_path_sep(b: u8) -> bool {
+    b == b'/' || b == b'\\'
+}
+
+fn find_ascii_ci_from(haystack: &[u8], start: usize, needle: &[u8]) -> Option<usize> {
+    let Some((&first, rest)) = needle.split_first() else {
+        return (start <= haystack.len()).then_some(start);
     };
-    if haystack.len() < needle_lower.len() {
-        return false;
+    let end = haystack.len().checked_sub(rest.len())?;
+    if start >= end {
+        return None;
     }
+    let first_lower = first.to_ascii_lowercase();
     let first_upper = first.to_ascii_uppercase();
-    let end = haystack.len() - rest.len();
-    let mut idx = 0;
+    let mut idx = start;
     while idx < end {
         let b = haystack[idx];
-        if (b == first || b == first_upper)
-            && haystack[idx + 1..idx + needle_lower.len()].eq_ignore_ascii_case(rest)
+        if (b == first_lower || b == first_upper)
+            && haystack[idx + 1..idx + needle.len()].eq_ignore_ascii_case(rest)
         {
-            return true;
+            return Some(idx);
         }
         idx += 1;
     }
-    false
+    None
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    find_ascii_ci_from(haystack, 0, needle_lower).is_some()
 }
 
 fn contains_any_ascii_ci(haystack: &[u8], needles_lower: &[&[u8]]) -> bool {
     needles_lower
         .iter()
         .any(|needle| contains_ascii_ci(haystack, needle))
+}
+
+fn longest_path_segment(bytes: &[u8]) -> &[u8] {
+    let mut best: &[u8] = &[];
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && is_path_sep(bytes[i]) {
+            i += 1;
+        }
+        let seg_start = i;
+        while i < bytes.len() && !is_path_sep(bytes[i]) {
+            i += 1;
+        }
+        let seg = &bytes[seg_start..i];
+        if seg.len() > best.len() {
+            best = seg;
+        }
+    }
+    best
+}
+
+fn match_home_tail(haystack: &[u8], mut h_pos: usize, tail_pattern: &[u8]) -> Option<usize> {
+    let mut p_pos = 0;
+    while p_pos < tail_pattern.len() {
+        let sep_start = p_pos;
+        while p_pos < tail_pattern.len() && is_path_sep(tail_pattern[p_pos]) {
+            p_pos += 1;
+        }
+        let min_seps = p_pos - sep_start;
+        let h_sep_start = h_pos;
+        while h_pos < haystack.len() && is_path_sep(haystack[h_pos]) {
+            h_pos += 1;
+        }
+        if h_pos - h_sep_start < min_seps {
+            return None;
+        }
+        let seg_start = p_pos;
+        while p_pos < tail_pattern.len() && !is_path_sep(tail_pattern[p_pos]) {
+            p_pos += 1;
+        }
+        let seg = &tail_pattern[seg_start..p_pos];
+        let seg_end = h_pos.checked_add(seg.len())?;
+        if seg_end > haystack.len() || !haystack[h_pos..seg_end].eq_ignore_ascii_case(seg) {
+            return None;
+        }
+        h_pos = seg_end;
+    }
+    Some(h_pos)
+}
+
+/// Zero-regex, allocation-free-on-miss equivalent of compiling
+/// `RegexBuilder::new(&parts.join(r"[\\/]+")).case_insensitive(true)` when both
+/// `out` and `home` are pure ASCII. Because `/` and `\` are disjoint from literal
+/// path segments, every separator run consumes greedily with no backtracking.
+fn replace_ascii_home_cow<'a>(out: &mut Cow<'a, str>, home: &str) {
+    let home_bytes = home.as_bytes();
+    let haystack = out.as_bytes();
+    if haystack.len() < home_bytes.len() {
+        return;
+    }
+    let longest = longest_path_segment(home_bytes);
+    if longest.is_empty() || !contains_ascii_ci(haystack, longest) {
+        return;
+    }
+
+    let mut leading_seps = 0;
+    while leading_seps < home_bytes.len() && is_path_sep(home_bytes[leading_seps]) {
+        leading_seps += 1;
+    }
+    let mut first_end = leading_seps;
+    while first_end < home_bytes.len() && !is_path_sep(home_bytes[first_end]) {
+        first_end += 1;
+    }
+    let first_seg = &home_bytes[leading_seps..first_end];
+    let tail_pattern = &home_bytes[first_end..];
+
+    let mut replaced: Option<String> = None;
+    let mut copied_until = 0usize;
+    let mut search_from = leading_seps;
+    while let Some(lit_pos) = find_ascii_ci_from(haystack, search_from, first_seg) {
+        let mut match_start = lit_pos;
+        if leading_seps > 0 {
+            while match_start > copied_until && is_path_sep(haystack[match_start - 1]) {
+                match_start -= 1;
+            }
+            if lit_pos - match_start < leading_seps {
+                search_from = lit_pos + 1;
+                continue;
+            }
+        }
+        if let Some(match_end) = match_home_tail(haystack, lit_pos + first_seg.len(), tail_pattern)
+        {
+            let buf = replaced.get_or_insert_with(|| String::with_capacity(haystack.len()));
+            buf.push_str(&out[copied_until..match_start]);
+            buf.push_str("%USERPROFILE%");
+            copied_until = match_end;
+            search_from = match_end.saturating_add(leading_seps);
+        } else {
+            search_from = lit_pos + 1;
+        }
+    }
+    if let Some(mut buf) = replaced {
+        buf.push_str(&out[copied_until..]);
+        *out = Cow::Owned(buf);
+    }
 }
 
 fn may_contain_token(text: &str, sig: u16) -> bool {
@@ -292,12 +407,16 @@ pub fn scrub_for_export_cow<'a>(text: &'a str, home: Option<&str>) -> Cow<'a, st
     {
         let needs_sep = h.contains(['\\', '/']);
         if !needs_sep || (sig & SIG_PATH_SEP) != 0 {
-            let parts = h.split(['\\', '/']).map(regex::escape).collect::<Vec<_>>();
-            if let Ok(re) = RegexBuilder::new(&parts.join(r"[\\/]+"))
-                .case_insensitive(true)
-                .build()
-            {
-                apply_regex(&mut out, &re, "%USERPROFILE%");
+            if (sig & SIG_NON_ASCII) == 0 && h.is_ascii() {
+                replace_ascii_home_cow(&mut out, h);
+            } else {
+                let parts = h.split(['\\', '/']).map(regex::escape).collect::<Vec<_>>();
+                if let Ok(re) = RegexBuilder::new(&parts.join(r"[\\/]+"))
+                    .case_insensitive(true)
+                    .build()
+                {
+                    apply_regex(&mut out, &re, "%USERPROFILE%");
+                }
             }
         }
     }
@@ -459,5 +578,54 @@ mod tests {
         let scrubbed = scrub_for_export_cow(&dirty, None);
         assert!(matches!(scrubbed, Cow::Owned(_)));
         assert_eq!(scrubbed.as_ref(), scrub_for_export(&dirty, None));
+
+        let clean_path = "rust/crates/fw-core/src/redact.rs:289";
+        let home = ["C:\\", "Users\\", "example"].concat();
+        assert!(
+            matches!(scrub_for_export_cow(clean_path, Some(&home)), Cow::Borrowed(s) if s == clean_path)
+        );
+    }
+
+    #[test]
+    fn ascii_home_fast_path_matches_regex_across_edge_cases() {
+        let homes = [
+            ["C:\\", "Users\\", "example"].concat(),
+            ["C:\\", "Users\\", "example\\"].concat(),
+            ["/", "srv/", "CanaryHome"].concat(),
+            ["/", "srv//", "CanaryHome"].concat(),
+            ["//", "srv/", "CanaryHome"].concat(),
+            ["/", "a/", "b"].concat(),
+            ["/", "aa/", "b"].concat(),
+            ["a//", "b"].concat(),
+            ["/", "home/", "home"].concat(),
+            ["C:\\", "Users\\", "a.b+c(1)[x]$^"].concat(),
+            "myhome".to_owned(),
+            ["C:\\", "Users\\", "sky"].concat(),
+            ["C:\\", "Users\\", "caf\u{00E9}"].concat(),
+        ];
+        let texts = [
+            "rust/crates/fw-core/src/redact.rs".to_owned(),
+            ["C:\\", "Users\\", "example\\Documents\\a.rs"].concat(),
+            ["c:/", "users//", "EXAMPLE\\Docs and C:\\USERS\\example"].concat(),
+            ["////", "srv//", "canaryhome/file.log"].concat(),
+            ["/", "srv/", "canaryhome and //srv//CANARYHOME/x"].concat(),
+            ["/", "a/", "a/b /a/b/a/b /aa/b /aaa/b"].concat(),
+            ["a/b a//b a///b"].concat(),
+            ["/", "home/", "home/home"].concat(),
+            ["C:\\", "Users\\", "a.b+c(1)[x]$^/sub"].concat(),
+            "prefix myHOME MYhome suffix".to_owned(),
+            ["C:\\", "Users\\", "\u{017F}\u{212A}y\\file.log"].concat(),
+            ["C:\\", "Users\\", "CAF\u{00C9}\\file.log"].concat(),
+        ];
+
+        for home in &homes {
+            for text in &texts {
+                assert_eq!(
+                    scrub_for_export(text, Some(home)),
+                    scrub_unfiltered(text, Some(home)),
+                    "home={home:?} text={text:?}"
+                );
+            }
+        }
     }
 }

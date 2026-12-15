@@ -102,10 +102,13 @@ function fwOnReconnect(recover) {
     const signal = init?.signal ?? input?.signal;
     const refreshed = await refreshSessionCookie(signal);
     if (signal?.aborted) throw signal.reason || new DOMException("Aborted", "AbortError");
-    return refreshed ? origFetch(input, init) : res;
+    const retry = refreshed ? await origFetch(input, init) : res;
+    if (retry.status === 401 && typeof window.__fwCheckAuthGate === "function") window.__fwCheckAuthGate();
+    return retry;
   };
 })();
 </script>
+<script src="auth_gate.js" defer></script>
 <script id="fwVisibleTimers">
 const { fwVisibleInterval, fwStopInterval, fwOnResume } = (() => {
   const RESUME_DEBOUNCE_MS = 100;
@@ -116,7 +119,6 @@ const { fwVisibleInterval, fwStopInterval, fwOnResume } = (() => {
     clearTimeout(task.resume);
     clearInterval(task.interval);
   }
-
   function start(task) {
     if (task.period != null) {
       task.interval = setInterval(() => {
@@ -124,7 +126,6 @@ const { fwVisibleInterval, fwStopInterval, fwOnResume } = (() => {
       }, task.period);
     }
   }
-
   document.addEventListener("visibilitychange", () => {
     let delay = RESUME_DEBOUNCE_MS;
     for (const task of tasks) {
@@ -145,16 +146,13 @@ const { fwVisibleInterval, fwStopInterval, fwOnResume } = (() => {
     if (!document.hidden) start(task);
     return task;
   }
-
   function fwStopInterval(task) {
     if (tasks.delete(task)) pause(task);
   }
-
   // Adaptive pollers schedule their own next tick after the request completes.
   function fwOnResume(run) {
     tasks.add({ run });
   }
-
   return { fwVisibleInterval, fwStopInterval, fwOnResume };
 })();
 </script>
@@ -319,7 +317,6 @@ window.__fwCreatePressHold = fwCreatePressHold;
     if (raw === "safety" || raw === "fleet") return "fleet";
     return "overview";
   }
-
   var prefs = null;
   try {
     prefs = parseSafe(window.localStorage.getItem(PREFS_KEY));
@@ -327,7 +324,6 @@ window.__fwCreatePressHold = fwCreatePressHold;
   if (!prefs) {
     prefs = parseSafe(readCookie(PREFS_KEY));
   }
-
   var m = normalizeMode(prefs && prefs.mode);
   if (!m) {
     try {
@@ -338,7 +334,6 @@ window.__fwCreatePressHold = fwCreatePressHold;
   if (m) {
     root.setAttribute("data-mode", m);
   }
-
   if (prefs) {
     var th = prefs.theme;
     var thId = prefs.themeId || "";
@@ -364,31 +359,20 @@ window.__fwCreatePressHold = fwCreatePressHold;
     }
     window.__fwBootPrefs = prefs;
   }
-
   try {
     var dt = window.localStorage.getItem("fw.designTheme") || "";
     if (dt === "gallery" || dt === "instrument" || dt === "glass") {
       root.setAttribute("data-design-theme", dt);
     }
   } catch (_) {}
-
   try {
     var surf = window.localStorage.getItem("fw_surface_style_v1") || "ultra_clear";
     if (surf === "transparent" || surf === "ultra_clear") {
       root.dataset.fwSurface = surf;
     }
   } catch (_) {}
-
   window.__fwBootTab = normalizeTab(prefs && prefs.tab);
 })();
-</script>
-<script type="importmap">
-{
-  "imports": {
-    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
-    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
-  }
-}
 </script>
 <style>
   html.fw-booting {
@@ -477,7 +461,6 @@ window.__fwCreatePressHold = fwCreatePressHold;
     --radius-lg: 10px;
     --t-fast: 130ms cubic-bezier(0.2, 0, 0, 1);
   }
-
   [data-theme="light"] {
     /* Swiss Light */
     --bg: #ECECE7;
@@ -525,7 +508,6 @@ window.__fwCreatePressHold = fwCreatePressHold;
     --orbit-accent-line: rgba(226, 68, 0, 0.36);
     --orbit-glow: rgba(226, 68, 0, 0.24);
   }
-
   [data-theme="high-contrast"] {
     /* High-Contrast Instrument */
     --bg: #000000;
@@ -573,16 +555,13 @@ window.__fwCreatePressHold = fwCreatePressHold;
     --orbit-accent-line: rgba(255, 138, 31, 0.85);
     --orbit-glow: rgba(255, 138, 31, 0.45);
   }
-
   :root {
     --orbit-accent: #FF5500;
     --orbit-accent-soft: rgba(255, 85, 0, 0.14);
     --orbit-accent-line: rgba(255, 85, 0, 0.42);
     --orbit-glow: rgba(255, 85, 0, 0.34);
   }
-
   *, *::before, *::after { box-sizing: border-box; }
-
   html, body {
     margin: 0;
     padding: 0;
@@ -595,24 +574,20 @@ window.__fwCreatePressHold = fwCreatePressHold;
     text-rendering: optimizeLegibility;
     overflow-x: clip;
   }
-
   button, select, input, textarea {
     font: inherit;
     color: inherit;
   }
-
   button {
     cursor: pointer;
     background: none;
     border: none;
     padding: 0;
   }
-
   button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-visible {
     outline: 1.5px solid var(--accent);
     outline-offset: 1px;
   }
-
   .mono {
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;
@@ -14154,10 +14129,12 @@ window.__fwCreatePressHold = fwCreatePressHold;
   display: none;
 }
 #orchPage.is-docked-main .orch-entry:not([data-kind="user"]) {
-  background: transparent;
-  border: none;
-  padding: 4px 2px;
-  max-width: 100%;
+  align-self: flex-start;
+  max-width: min(86%, 680px);
+  background: color-mix(in srgb, var(--bg-card, #1d1f24) 90%, #ffffff 4%);
+  border: 1px solid var(--line, rgba(255, 255, 255, 0.08));
+  border-radius: 22px 22px 22px 6px;
+  padding: 12px 16px;
 }
 #orchPage.is-docked-main .orch-entry:not([data-kind="user"]) > strong {
   display: inline-flex;
@@ -26388,9 +26365,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     if (detailBar && selectedItem) {
       const selInMvp = !!plan.inMvpIds[selectedItem.id];
       const selPinned = !!plan.pinnedSet[selectedItem.id];
+      const selHref = escapeHtml(safeHttpUrl(selectedItem.url));
+      const selTitle = escapeHtml(selectedItem.fullTitle || selectedItem.title);
       detailBar.innerHTML =
         '<div>' +
-          '<strong>' + (selectedItem.url ? ('<a class="live-pr-link" href="' + escapeHtml(selectedItem.url) + '" target="_blank" rel="noopener">' + escapeHtml(selectedItem.fullTitle || selectedItem.title) + '</a>') : escapeHtml(selectedItem.title)) + '</strong>' +
+          '<strong>' + (selectedItem.url
+            ? ('<a class="live-pr-link" href="' + selHref + '" target="_blank" rel="noopener noreferrer">' + selTitle + '</a>')
+            : escapeHtml(selectedItem.title)) + '</strong>' +
           ' <span class="mono" style="color:var(--ink-3);">(' + escapeHtml(selectedItem.category) + ' · ' + selectedItem.cost + 'd · Impact ' + selectedItem.impact + ')</span>' +
           '<div style="color:var(--ink-2);margin-top:2px;">' + escapeHtml(selectedItem.summary) + '</div>' +
         '</div>' +
@@ -28000,12 +27981,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   // ── OPT-IN COMPANION WIDGET (Zero external URLs, live /api/live mood, local chat) ──
   const companionChatHistory = [];
 
+  function safeHttpUrl(raw) { try { const u = new URL(String(raw || "").trim()); return (u.protocol === "http:" || u.protocol === "https:") ? u.href : "#"; } catch (_) { return "#"; } }
   function readCustomCompanionAvatarUrl() {
-    try {
-      return window.localStorage.getItem(COMPANION_AVATAR_STORAGE_KEY) || "";
-    } catch (_) {
-      return "";
-    }
+    try { const url = window.localStorage.getItem(COMPANION_AVATAR_STORAGE_KEY) || ""; return isLocalImage(url) ? url : ""; } catch (_) { return ""; }
   }
 
   function getCompanionAvatarSvg(avatarId, mood) {
@@ -28763,9 +28741,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           const cls = m === "CONFLICTING" ? "danger" : (pr.isDraft ? "amber" : (m === "MERGEABLE" ? "ok" : ""));
           const row = document.createElement("div");
           row.className = "list-row";
+          const prHref = escapeHtml(safeHttpUrl(pr.url));
           row.innerHTML =
             '<div class="list-row-main">' +
-              '<div class="list-row-title"><a class="live-pr-link" href="' + escapeHtml(pr.url || "#") + '" target="_blank" rel="noopener">#' + escapeHtml(pr.number) + ' ' + escapeHtml(pr.title || "") + '</a></div>' +
+              '<div class="list-row-title"><a class="live-pr-link" href="' + prHref +
+              '" target="_blank" rel="noopener noreferrer">#' + escapeHtml(pr.number) + ' ' + escapeHtml(pr.title || "") + '</a></div>' +
               '<div class="list-row-sub mono">HEAD ' + escapeHtml(pr.head_short || "—") + (pr.isDraft ? " · Draft" : " · Ready") + '</div>' +
             '</div>' +
             '<span class="tag ' + cls + '">' + escapeHtml(pr.isDraft ? "DRAFT" : m) + '</span>';
@@ -29303,8 +29283,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const row = document.createElement("div");
       row.className = "rag-chunk";
       row.innerHTML =
-        '<span class="rag-chunk-path">' + ch.path + '</span>' +
-        '<span class="rag-chunk-meta"><span>' + ch.kind + '</span><span class="rag-score">' + ch.score + '</span><span>' + ch.tok + '</span></span>';
+        '<span class="rag-chunk-path">' + escapeHtml(ch.path) + '</span>' +
+        '<span class="rag-chunk-meta"><span>' + escapeHtml(ch.kind) + '</span>' +
+        '<span class="rag-score">' + escapeHtml(ch.score) + '</span><span>' + escapeHtml(ch.tok) + '</span></span>';
       list.appendChild(row);
     });
   }
@@ -32197,16 +32178,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           return false;
         }
 
-        const loadTimeout = new Promise((_, reject) =>
-          setTimeout(() => reject(new Error("Three.js CDN load timeout")), 10000)
-        );
-        const mods = await Promise.race([
-          Promise.all([import("three"), import("three/addons/controls/OrbitControls.js")]),
-          loadTimeout
-        ]);
-
-        THREE = mods[0];
-        OrbitControls = mods[1].OrbitControls;
+        showFallback("Local 2D SVG visualizer active (unverified external 3D CDN disabled).");
+        return false;
 
         if (!sceneBuilt) {
           buildThreeScene();
@@ -35487,6 +35460,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         }
 
         traceFeed.hidden = traceEvents.length === 0;
+        fwRecentWork(wrap, { traceEvents });
         if (traceEvents.length > 0 && !thinkDetails.dataset.userToggled) {
           thinkDetails.open = false;
         }
@@ -35895,6 +35869,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           }
 
           thinkBody.textContent = thinkingLines.join("\n");
+          if (!traceEvents.length && threadOut?.ok) fwRecentWork(wrap, threadOut);
 
           // Build real Tasks & Tools checklist
           const tasks = [];
@@ -36103,7 +36078,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       heading.textContent = label;
       let activityEl = null;
       let ragTraceEl = null;
-      if (kind === "assistant") {
+      const inMainConsole = !window.__fwActiveChatThreadId || window.__fwActiveChatThreadId === "main-console";
+      if (kind === "assistant" && !inMainConsole) {
         const turnSnapshot = meta?.snapshot || null;
         const snapRag = turnSnapshot && turnSnapshot.ragTrace ? turnSnapshot.ragTrace : null;
         const snapRagCtx = turnSnapshot && turnSnapshot.ragContextPreview ? turnSnapshot.ragContextPreview : null;
@@ -36190,8 +36166,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         row.appendChild(pendRow);
       }
       const workingEl = document.getElementById("fwOrchWorkingBubble");
+      const liveFeedEl = stream.querySelector("#fwMainConsoleLiveFeed");
       if (meta && meta.insertBeforeWorking && workingEl && workingEl.parentNode === stream) {
         stream.insertBefore(row, workingEl);
+      } else if (liveFeedEl && liveFeedEl.parentNode === stream) {
+        stream.insertBefore(row, liveFeedEl);
       } else {
         stream.append(row);
       }
@@ -36637,8 +36616,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       // dispatch lock so Main Console (e.g. Stay in Console) is never blocked for the full turn.
       opts?.onDispatched?.();
       const liveTurn = window.__fwWorkingTurns?.get(_fwTurnKey(originThreadId)) || null;
-      // This turn may finish while another thread is on screen; only the origin thread's view is touched then.
-      const onOrigin = () => !originThreadId || String(window.__fwActiveChatThreadId || "") === originThreadId;
+      const onOrigin = () => {
+        const v = String(window.__fwActiveChatThreadId || "");
+        return !originThreadId || v === originThreadId || (Boolean(stayTargetId) && (!v || v === "main-console"));
+      };
       setStatus("Running", "running", $("composerFamily")?.value || "Auto", "live");
       return Promise.resolve(submitComposer(undefined, { promptId, skipNlRoute: true, skipEnsureThread: true, livePrompt: promptText, receipt, sideChat: opts?.sideChat, afterSendPaint, project: createdProject, targetThreadId: stayTargetId || undefined })).then((result) => {
         if (result?.ok || result?.aborted) receipt.textContent = result.aborted ? "Stopped" : "Sent";
@@ -40455,7 +40436,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         const reader = new FileReader();
         reader.onload = () => {
           const dataUrl = String(reader.result || "");
-          if (!dataUrl.startsWith("data:image/")) return;
+          if (!isLocalImage(dataUrl)) return;
           try {
             window.localStorage.setItem(COMPANION_AVATAR_STORAGE_KEY, dataUrl);
           } catch (_) {
@@ -42377,8 +42358,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           const gateLbl = runSet[String(pr.number)] ? "CORE RUN" : (qSet[String(pr.number)] ? "QUEUED" : (pr.isDraft ? "DRAFT" : m));
           const row = document.createElement("div");
           row.className = "rag-chunk";
+          const prHref = escapeHtml(safeHttpUrl(pr.url));
           row.innerHTML =
-            '<span class="rag-chunk-path"><a class="live-pr-link" href="' + escapeHtml(pr.url || "#") + '" target="_blank" rel="noopener">#' + escapeHtml(pr.number) + ' ' + escapeHtml(pr.title || "") + '</a></span>' +
+            '<span class="rag-chunk-path"><a class="live-pr-link" href="' + prHref +
+            '" target="_blank" rel="noopener noreferrer">#' + escapeHtml(pr.number) + ' ' + escapeHtml(pr.title || "") + '</a></span>' +
             '<span class="rag-chunk-meta"><span>' + escapeHtml(pr.head_short || "—") + '</span><span class="rag-score">' + escapeHtml(gateLbl) + '</span></span>';
           list.appendChild(row);
         });
@@ -44160,14 +44143,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           const statusSub = runSet[String(pr.number)]
             ? "Auto-Tests running"
             : (m === "CONFLICTING" ? "Needs rebase (conflict)" : (pr.isDraft ? "Draft PR · " + m : m));
-          const href = pr.url || "#";
+          const href = safeHttpUrl(pr.url);
           return '<div class="dfh-item">' +
             '<div class="dfh-item-main">' +
               '<span class="dfh-item-title">#' + escapeHtml(pr.number) + ' ' + escapeHtml(pr.title || "") + '</span>' +
               '<span class="dfh-item-sub">' + escapeHtml(statusSub) + '</span>' +
             '</div>' +
             '<div class="dfh-item-actions">' +
-              '<a class="mini-btn is-accent" href="' + escapeHtml(href) + '" target="_blank" rel="noopener">View</a>' +
+              '<a class="mini-btn is-accent" href="' + escapeHtml(href) + '" target="_blank" rel="noopener noreferrer">View</a>' +
             '</div>' +
           '</div>';
         }).join("");
@@ -57559,18 +57542,23 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   const PREVIEW_FRAGMENT_TAG_RE = /^<[a-z][a-z0-9-]*(?:[\s/>]|$)/i;
 
   function buildSandboxedSrcdoc(rawHtml) {
-    const cspMeta =
-      '<meta http-equiv="Content-Security-Policy" content="' +
+    const sandboxCsp =
       "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; " +
       "img-src data:; font-src data:; connect-src 'none'; frame-src 'none'; " +
-      "object-src 'none'; base-uri 'none'; form-action 'none';" +
-      '">';
+      "object-src 'none'; base-uri 'none'; form-action 'none';";
+    const cspMeta = '<meta http-equiv="Content-Security-Policy" content="' + sandboxCsp + '">';
     const cleaned = String(rawHtml || "").replace(PREVIEW_MARKER_PREFIX_RE, "");
     if (PREVIEW_FULL_DOC_RE.test(cleaned)) {
-      if (/<head\b[^>]*>/i.test(cleaned)) {
-        return cleaned.replace(/<head\b[^>]*>/i, (m) => m + cspMeta);
+      if (typeof DOMParser === "function") {
+        const doc = new DOMParser().parseFromString(cleaned, "text/html");
+        doc.querySelectorAll('meta[http-equiv="Content-Security-Policy" i]').forEach((m) => m.remove());
+        const meta = doc.createElement("meta");
+        meta.setAttribute("http-equiv", "Content-Security-Policy");
+        meta.setAttribute("content", sandboxCsp);
+        (doc.head || doc.documentElement).prepend(meta);
+        return "<!doctype html>" + doc.documentElement.outerHTML;
       }
-      return cleaned.replace(/<html\b[^>]*>/i, (m) => m + "<head>" + cspMeta + "</head>");
+      return "<!doctype html><html><head>" + cspMeta + "</head><body></body></html>";
     }
     return (
       "<!doctype html><html><head><meta charset=\"utf-8\">" +
@@ -58675,7 +58663,7 @@ function subsCardPreview(item) {
       .replace(/(\b[A-Za-z0-9_-]*(?:api[_-]?key|token|secret|password)["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s&;,)"'}\]]+)/gi, "$1[REDACTED]")
       .replace(/\b(?:eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{8,}|gh[pours]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|AIza[0-9A-Za-z_-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{12,}|dp\.[a-z0-9_-]+\.[A-Za-z0-9._-]{8,})\b/g, "[REDACTED]");
   }
-
+  window.redactAgentPreview = redactAgentPreview;
   function renderAgentRow(node, status, timers) {
     const row = document.createElement("li");
     row.className = "fw-agent-row fw-agent-row--" + status;
@@ -70492,6 +70480,34 @@ html[data-mode="default"] .fw-inline-traces.is-active {
 </script>
 
 <script>
+function fwRecentWork(host, work) {
+  const events = [work.messages, work.work_items, work.traceEvents].find(list => Array.isArray(list) && list.length);
+  const items = events || [
+    { role: "Prompt", content: work.prompt || work.prompt_preview || work.task },
+    { role: "Update", content: work.reply || work.summary || work.preview || work.snippet || work.output }
+  ];
+  const lines = [];
+  for (let i = items.length - 1; i >= 0 && lines.length < 5; i--) {
+    const m = items[i];
+    const value = typeof m === "string" ? m : m?.content || m?.text || m?.detail || m?.summary || m?.title || m?.label;
+    if (typeof value !== "string" || !value.trim()) continue;
+    const label = String(m.role || m.kind || m.step || "Step").replace(/\s+/g, " ").slice(0, 24);
+    const tail = m.kind === "delta";
+    const text = (tail ? value.slice(-512) : value.slice(0, 512)).trim().replace(/\s+/g, " ");
+    const clipped = tail ? "…" + text.slice(-179) : text.slice(0, 179) + "…";
+    lines.unshift(label + " · " + (value.length > 512 || text.length > 180 ? clipped : text));
+  }
+  let log = host.querySelector(".fw-recent-work");
+  if (!lines.length) { log?.remove(); return; }
+  if (!log) {
+    log = document.createElement("div");
+    log.className = "fw-recent-work";
+    log.style.cssText = "white-space:pre-line;overflow-wrap:anywhere;font-size:12px;line-height:1.5";
+    host.appendChild(log);
+  }
+  const text = lines.join("\n");
+  if (log.textContent !== text) log.textContent = text;
+}
 (function initFwChatsWorkspace() {
   const sidebar = document.getElementById("fwChatsSidebar");
   const backdrop = document.getElementById("fwChatsBackdrop");
@@ -71166,33 +71182,22 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       }
     }
 
-    // 2. Running /v1/delegates items
-    (allDelegates || []).forEach((d) => {
-      if (!d || typeof d !== "object") return;
-      if (!isRunningStatus(normStatus(d))) return;
+    for (const d of collectSubagentEntries()) {
+      if (!isRunningStatus(normStatus(d))) continue;
       const item = buildDelegateItem(d, "running");
-      const k1 = item._delegateThreadId ? ("id:" + item._delegateThreadId) : "";
-      const k2 = item._delegateId ? ("id:" + item._delegateId) : "";
-      if ((k1 && seen.has(k1)) || (k2 && seen.has(k2))) return;
-      if (k1) seen.add(k1);
-      if (k2) seen.add(k2);
+      const keys = [item._delegateThreadId, item._delegateId].filter(Boolean).map(id => "id:" + id);
+      if (keys.some(key => seen.has(key))) continue;
+      keys.forEach(key => seen.add(key));
       out.push(item);
-    });
-
-    // 3. Running window.__fwOrchSubagents.subs items
-    const subSnap = window.__fwOrchSubagents;
-    const subs = subSnap && Array.isArray(subSnap.subs) ? subSnap.subs : [];
-    subs.forEach((s) => {
-      if (!s || typeof s !== "object") return;
-      if (!isRunningStatus(normStatus(s))) return;
-      const item = buildDelegateItem(s, "running");
-      const k1 = item._delegateThreadId ? ("id:" + item._delegateThreadId) : "";
-      const k2 = item._delegateId ? ("id:" + item._delegateId) : "";
-      if ((k1 && seen.has(k1)) || (k2 && seen.has(k2))) return;
-      if (k1) seen.add(k1);
-      if (k2) seen.add(k2);
-      out.push(item);
-    });
+    }
+    for (const s of allSchedules) {
+      const work = scheduleActivity(s), sid = s && (s.id || s.schedule_id || s.name);
+      if (!work || !sid || seen.has("id:schedule:" + sid)) continue;
+      seen.add("id:schedule:" + sid);
+      out.push({ id: "schedule:" + sid, title: s.name || s.title || sid, status: "running",
+        source: "Schedule", model: s.model || s.provider, startedMs: work.started_at_ms,
+        snippet: String(work.run?.summary || s.prompt_preview || s.prompt || "").slice(0, 120) });
+    }
 
     // 4. Threads with explicit running status
     (allThreads || []).forEach((t) => {
@@ -71467,9 +71472,13 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   };
 
   function scheduleActivity(s) {
-    const last = (Array.isArray(s?.run_history) && s.run_history.at(-1)) || s?.lastRun;
-    return s?.running || ["pending", "running", "streaming"].includes(last?.status || s?.last_run_status || s?.status)
-      ? { status: "running", started_at_ms: last?.fired_at_ms || last?.started_at_ms || s.last_run_at_ms } : null;
+    const active = status => ["pending", "running", "streaming"].includes(status);
+    const hist = Array.isArray(s?.run_history) ? s.run_history : [];
+    const run = hist.length ? hist.findLast(r => active(r?.status)) : s?.lastRun;
+    if (hist.length ? !run : !(s?.running || active(run?.status || s?.last_run_status || s?.status))) return null;
+    const started_at_ms = run?.fired_at_ms || run?.started_at_ms || s.last_run_at_ms;
+    return { status: "running", run, started_at_ms, messages: run?.messages || s.messages,
+      work_items: run?.work_items || s.work_items, prompt: s.prompt || s.prompt_preview, summary: run?.output || run?.summary };
   }
   function collectScheduledItems() {
     const out = [];
@@ -71592,7 +71601,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     };
     return input;
   }
-  const t3Console = t3Option("t3Console");
+  const t3Console = t3Option("t3Console", true);
   const t3Running = t3Option("t3Running", true);
   let t3Connected = false, t3PublishedSig = "";
   // Publish live T3 running threads so the agent pill and Orbit "T3 Agents" node share one count.
@@ -71625,11 +71634,24 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   }
   function t3Outputs() {
     if (!t3Console.checked) return [];
-    return t3Snapshot.filter(t => t.preview || t.openRun || (t.status && t.status !== "idle")).map(t => ({
-      kind: "t3", id: t.id, thread: t, title: "T3 · " + (t.title || t.id),
-      status: t.status, meta: [t.status, t.model].filter(Boolean).join(" · "),
-      text: t.preview || "", ts: t.updated_at
-    }));
+    return t3Snapshot.flatMap(t => {
+      const hasRecent = Array.isArray(t.recent_outputs), outs = hasRecent ? t.recent_outputs : [];
+      const title = "T3 · " + (t.title || t.id), model = t.model || t.provider;
+      const base = { kind: "t3", id: t.id, thread: t, title };
+      if (!hasRecent) {
+        if (!(t.openRun || t.settled || (t.status && t.status !== "idle"))) return [];
+        const st = t.settled && !t.openRun ? "settled" : t.status || "running";
+        const meta = [st, model].filter(Boolean).join(" · ");
+        return [{ ...base, status: st, meta, text: outputClip(t.preview || st), ts: t.updated_at }];
+      }
+      return outs.map((o, i) => {
+        const st = o?.streaming ? "running" : (t.settled ? "settled" : "completed");
+        const meta = [st, model].filter(Boolean).join(" · ");
+        const oid = "t3:" + t.id + ":" + (o?.id || i);
+        return { ...base, outputId: oid, status: st, meta,
+          text: outputClip(o?.text || ""), ts: o?.created_at || t.updated_at };
+      }).filter(x => x.text);
+    });
   }
   let t3Pending;
   async function t3Monitor() {
@@ -71675,7 +71697,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       const chat = typeof currentT3 === "function" ? currentT3() : null, live = chat && snapshot.get(chat.id);
       if (chat && (live || Array.isArray(leases))) {
         chat.work = live || {};
-        syncRemoteWork(chat.work);
+        syncRemoteWork({ ...chat.work, messages: chat.messages });
       }
       t3Connected = bridge?.up === true || Array.isArray(leases) || Array.isArray(page?.threads);
       t3PublishAgents();
@@ -72103,7 +72125,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       const needle = String(tid);
       const bare = needle.replace(/^delegate:/, "");
       return collectSubagentEntries().find((s) => {
-        const vals = [s.thread_id, s.id, s.delegate_id, s.subagent_id].map((v) => String(v || ""));
+        const vals = [s.thread_id, s.id, s.delegate_id, s.subagent_id, s.task_id].map((v) => String(v || ""));
         return vals.includes(needle) || (bare && vals.includes(bare));
       }) || null;
     }
@@ -72131,7 +72153,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         uRow.append(uHead, uBody);
         targetStream.appendChild(uRow);
       }
-      const outText = String(sub.output || sub.summary || sub.snippet || sub.error || "").trim() || ("Status: " + stInfo.label);
+      const outText = delegatePreview(sub.output || sub.summary || sub.result || sub.text || sub.snippet || sub.error) || ("Status: " + stInfo.label);
       const aRow = document.createElement("article");
       aRow.className = "orch-entry";
       aRow.dataset.kind = "assistant";
@@ -72155,6 +72177,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         aRow.appendChild(openParentBtn);
       }
       targetStream.appendChild(aRow);
+      targetStream._fwDelegate = activeThreadId;
+      if (isRunningStatus(normStatus(sub))) reattachWorkingTurn(targetStream, sub);
       targetStream.scrollTop = targetStream.scrollHeight;
       if (typeof window.__fwSyncScrollBottomBtn === "function") window.__fwSyncScrollBottomBtn();
       return true;
@@ -72287,9 +72311,12 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     }
     const subsSnapshots = new WeakMap();
     window.__fwRefreshSubsConsole = () => {
-      if (activeThreadId !== "subs-console") return;
-      const targetStream = (isDockedOrch && orchStream) ? orchStream : streamEl;
-      if (targetStream) renderSubsConsoleStream(targetStream);
+      const target = isDockedOrch && orchStream ? orchStream : streamEl;
+      if (activeThreadId === "subs-console") return renderSubsConsoleStream(target);
+      if (!activeThreadId || target?._fwDelegate !== activeThreadId) return;
+      const sub = findSubagentById(activeThreadId);
+      if (sub && isRunningStatus(normStatus(sub))) syncRemoteWork(sub);
+      else if (sub && target.querySelector(".fw-remote-work")) renderSubagentThreadFallback(sub, target);
     };
 
   const localThreadsCache = new Map();
@@ -72511,6 +72538,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     const tsView = (isDockedOrch && orchStream) ? orchStream : streamEl;
     const rec = list.find((a) => a && a.id === activeThreadId);
     if (rec && tsView && tsView.dataset.adhocKey !== adhocViewKey(rec)) renderAdhocThread(tsView, rec);
+    else if (rec && isRunningStatus(rec.status)) syncRemoteWork(rec);
   }
   window.__fwSyncAdhocThreads = syncAdhocThreads;
   function adhocThreadEntry(ahThread) {
@@ -72567,70 +72595,57 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   }
 
   function collectOrchestratorOutputItems() {
-    const MAIN_ORCH_OUTPUT_CAP = 8;
-    const out = [];
-    const seen = new Set();
-
-    (allSchedules || []).forEach((s) => {
-      if (!s) return;
-      const sid = String(s.id || s.schedule_id || s.name || "").trim();
-      const summary = String(s.last_summary || s.last_output || s.last_reply || s.last_error || "").trim();
-      const ts = String(s.last_run_at || s.updated_at || "");
-      if (!sid || (!summary && !ts)) return;
-      const key = "sched:" + sid;
-      if (seen.has(key)) return;
+    const ORCH_OUTPUTS_CAP = 24, NATIVE_OUTPUTS_PER_THREAD = 4, out = t3Outputs(), seen = new Set();
+    function add(kind, id, title, source, status, text, ts, outputId) {
+      const key = outputId || (kind + ":" + id);
+      if (!id || seen.has(key) || (!outputId && isRunningStatus(status))) return;
       seen.add(key);
-      const st = String(s.last_status || "ok").toLowerCase();
-      out.push({
-        id: "schedule:" + sid,
-        kind: "schedule",
-        title: String(s.name || s.title || sid),
-        status: st,
-        meta: [s.provider, s.model, st].filter(Boolean).join(" · "),
-        text: summary || ("Last run: " + st),
-        ts
+      const meta = [source.provider, source.model, status].filter(Boolean).join(" · ");
+      out.push({ kind, id, outputId: key, title, status, ts, text: outputClip(text || status), meta });
+    }
+    const asstMsgs = (arr) => (Array.isArray(arr) ? arr : []).filter(m =>
+      m && m.role === "assistant" && !(m.partial && !m.streaming) && String(m.content || m.text || "").trim());
+    for (const t of (typeof allThreads !== "undefined" ? (allThreads || []) : [])) {
+      const tid = String(t && (t.thread_id || t.id) || "");
+      const skip = !tid || tid === MAIN_CONSOLE_ID || tid === "subs-console" || t.archived || t.ad_hoc;
+      if (skip || String(t.source || "").toLowerCase() === "t3") continue;
+      const merged = [], msgSeen = new Set();
+      const cached = typeof localThreadsCache !== "undefined" && localThreadsCache?.get(tid);
+      for (const m of [...asstMsgs(t.messages), ...asstMsgs(cached)]) {
+        const mk = String(m.content || m.text || "").trim();
+        if (!msgSeen.has(mk)) { msgSeen.add(mk); merged.push(m); }
+      }
+      const baseIdx = Math.max(0, merged.length - NATIVE_OUTPUTS_PER_THREAD);
+      merged.slice(baseIdx).forEach((m, i) => {
+        const oid = "thread:" + tid + ":" + (m.id || m.message_id || (baseIdx + i));
+        const st = m.streaming ? "running" : "completed";
+        add("thread", tid, String(t.title || tid), m.model ? m : t, st,
+          m.content || m.text, m.created_at || t.updated_at, oid);
       });
-    });
-
-    const adhocList = Array.isArray(window.__fwAllAdhocThreads) ? window.__fwAllAdhocThreads : [];
-    adhocList.forEach((a) => {
-      if (!a || !a.id) return;
-      const st = String(a.status || "").toLowerCase();
-      if (st === "running") return;
-      const key = "adhoc:" + a.id;
-      if (seen.has(key)) return;
-      seen.add(key);
-      const txt = String(a.reply || a.error || a.prompt_preview || "").trim();
-      out.push({
-        id: String(a.id),
-        kind: "adhoc",
-        title: "Ad-Hoc: " + String(a.prompt_preview || a.id).slice(0, 60),
-        status: st || "completed",
-        meta: [a.provider, a.model, st || "completed"].filter(Boolean).join(" · "),
-        text: txt.slice(0, 220),
-        ts: adhocIso(a)
-      });
-    });
-
-    (allDelegates || []).forEach((d) => {
-      if (!d) return;
-      const st = String(d.status || "").toLowerCase();
-      if (isRunningStatus(st)) return;
-      const did = String(d.id || d.task_id || d.thread_id || "");
-      if (!did || seen.has("del:" + did)) return;
-      seen.add("del:" + did);
-      const txt = delegatePreview(d.summary || d.result || d.text || d.error);
-      if (!txt) return;
-      out.push({
-        id: did,
-        kind: "delegate",
-        title: String(d.role || d.title || did),
-        status: st || "done",
-        meta: [d.model, st || "done"].filter(Boolean).join(" · "),
-        text: txt.slice(0, 220),
-        ts: String(d.completed_at || d.updated_at || "")
-      });
-    });
+    }
+    for (const s of allSchedules) {
+      const sid = s && (s.id || s.schedule_id || s.name);
+      if (!sid) continue;
+      const hist = Array.isArray(s.run_history) ? s.run_history : [];
+      const run = hist.length ? hist.findLast(r => r?.status && !isRunningStatus(r.status)) : s.lastRun;
+      const summary = run?.summary || run?.output || run?.error || s.last_summary || s.last_output || s.last_reply || s.last_error || s.last_outcome;
+      const ts = run?.finished_at_ms || run?.fired_at_ms || s.last_run_at_ms || s.last_run_at;
+      if (!run && (hist.length || scheduleActivity(s) || (!summary && !ts))) continue;
+      add("schedule", "schedule:" + sid, s.name || s.title || sid, s,
+        run?.status || s.last_run_status || s.last_status || "completed", summary, ts);
+    }
+    for (const a of window.__fwAllAdhocThreads || []) {
+      if (a?.id) add("adhoc", a.id, "Ad-Hoc: " + String(a.prompt_preview || a.id).slice(0, 60),
+        a, a.status || "completed", a.reply || a.error, adhocIso(a));
+    }
+    for (const d of allDelegates) {
+      const did = d?.id || d?.delegate_id || d?.task_id || d?.subagent_id;
+      const id = d?.thread_id || (did && "delegate:" + did);
+      const status = String(d?.status || d?.state || "").toLowerCase();
+      if (!id || isRunningStatus(status)) continue;
+      const text = delegatePreview(d.summary || d.result || d.output || d.text || d.error);
+      if (text || status) add("delegate", id, d.role || d.title || did || id, d, status || "done", text, d.completed_at || d.updated_at);
+    }
 
     const rawCollabFeed = window.liveData && window.liveData.collab;
     const collab = Array.isArray(rawCollabFeed)
@@ -72646,52 +72661,31 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       const key = "collab:" + (c.id || idx) + ":" + heading.slice(0, 32);
       if (seen.has(key)) return;
       seen.add(key);
-      out.push({
-        id: "",
-        outputId: key,
-        kind: "collab",
-        title: heading,
-        status: "ok",
-        meta: String(c.author || "Orchestrator"),
-        text: body.slice(0, 220),
-        ts: String(c.timestamp || c.ts || "")
-      });
+      out.push({ id: "", outputId: key, kind: "collab", title: heading, status: "ok",
+        meta: String(c.author || "Orchestrator"), text: outputClip(body), ts: String(c.timestamp || c.ts || "") });
     });
-
-    const parseTsMs = (raw) => {
-      if (typeof raw === "number" && Number.isFinite(raw)) return raw > 1e12 ? raw : raw * 1000;
-      const s = String(raw || "").trim();
-      if (!s) return 0;
-      if (/^\d+(\.\d+)?$/.test(s)) {
-        const n = Number(s);
-        return n > 1e12 ? n : n * 1000;
-      }
-      const ms = Date.parse(s);
-      return Number.isNaN(ms) ? 0 : ms;
-    };
-    out.sort((a, b) => parseTsMs(b.ts) - parseTsMs(a.ts));
-    return out.slice(0, MAIN_ORCH_OUTPUT_CAP);
+    out.sort((a, b) => parseScheduledTimestampMs(b.ts) - parseScheduledTimestampMs(a.ts));
+    return out.slice(0, ORCH_OUTPUTS_CAP);
   }
-
   const ORCH_OUTPUTS_COLLAPSED_KEY = "fw.orchOutputsCollapsed.v1";
   let orchOutputsCollapsed = false;
   try { orchOutputsCollapsed = localStorage.getItem(ORCH_OUTPUTS_COLLAPSED_KEY) === "1"; } catch (_) {}
-
-  let lastMainFeedSig = "";
-  let lastMainFeedStructSig = "";
-  // Default/Vibe start with the live feed folded to a one-line summary (CSS-gated); Engineer/Complex always show it open.
+  let lastMainFeedSig = "", lastMainFeedStructSig = "", mainFeedExpanded = true;
   const MAIN_FEED_EXPANDED_KEY = "fw.mainFeedExpanded.v1";
-  let mainFeedExpanded = false;
-  try { mainFeedExpanded = localStorage.getItem(MAIN_FEED_EXPANDED_KEY) === "1"; } catch (_) {}
-  const FINISHED_THREADS_CAP = 12;
-  const FINISHED_RENDER_CAP = 6;
-  const FINISHED_RECENT_MS = 15 * 60 * 1000;
-  const FINISHED_PREVIEW_CHARS = 400;
-  const finishedThreads = [];
+  try { mainFeedExpanded = localStorage.getItem(MAIN_FEED_EXPANDED_KEY) !== "0"; } catch (_) {}
+  const FINISHED_THREADS_CAP = 12, FINISHED_RENDER_CAP = 6, FINISHED_RECENT_MS = 15 * 60 * 1000;
+  const FINISHED_PREVIEW_CHARS = 400, OUTPUT_PREVIEW_CHARS = 1200, finishedThreads = [];
   const finishedClip = (value) => {
-    const raw = typeof redactAgentPreview === "function" ? redactAgentPreview(value) : String(value == null ? "" : value);
-    const text = String(raw == null ? "" : raw).replace(/\r\n/g, "\n").trim();
-    return text.length > FINISHED_PREVIEW_CHARS ? text.slice(0, FINISHED_PREVIEW_CHARS - 1).trimEnd() + "\u2026" : text;
+    const fn = typeof redactAgentPreview === "function" ? redactAgentPreview
+      : (typeof window !== "undefined" && window.redactAgentPreview);
+    const s = String((typeof fn === "function" ? fn(value) : value) ?? "").replace(/\r\n/g, "\n").trim();
+    return s.length > FINISHED_PREVIEW_CHARS ? s.slice(0, FINISHED_PREVIEW_CHARS - 1).trimEnd() + "\u2026" : s;
+  };
+  const outputClip = (value) => {
+    const fn = typeof redactAgentPreview === "function" ? redactAgentPreview
+      : (typeof window !== "undefined" && window.redactAgentPreview);
+    const s = String((typeof fn === "function" ? fn(value) : value) ?? "").replace(/\r\n/g, "\n").trim();
+    return s.length > OUTPUT_PREVIEW_CHARS ? s.slice(0, OUTPUT_PREVIEW_CHARS - 1).trimEnd() + "\u2026" : s;
   };
   const finishedAgo = (ms) => {
     const sec = Math.max(0, Math.round((Date.now() - ms) / 1000));
@@ -72738,9 +72732,10 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       if (isRunningStatus(st) || st === "failed" || st === "error" || st === "errored") return;
       const finishedAt = Date.parse(t.updated_at || t.completed_at || "") || 0;
       if (!finishedAt || now - finishedAt > FINISHED_RECENT_MS) return;
-      const msgs = (cache && cache.get(threadId)) || [];
-      const last = msgs.slice().reverse().find((m) => m && m.role === "assistant" && m.content);
-      const reply = finishedClip(last ? last.content : (t.reply || t.last_reply || ""));
+      const msgs = Array.isArray(t.messages) && t.messages.length ? t.messages : cache?.get(threadId);
+      const last = msgs?.at(-1);
+      if (last && (last.role !== "assistant" || last.partial || last.streaming || isRunningStatus(last.status))) return;
+      const reply = finishedClip(last?.content || last?.text || t.reply || t.last_reply);
       if (!reply) return;
       add({ threadId, title: String(t.title || threadId), model: String(t.model || ""), provider: String(t.provider || ""), reply, finishedAt });
     });
@@ -72767,16 +72762,18 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         existingRun._t3Thread = thread;
         continue;
       }
+      const snip = (Array.isArray(thread.recent_outputs) ? thread.recent_outputs[0]?.text : thread.preview) || thread.status;
       const row = {
         id: thread.id, title: thread.title, model: thread.model, source: "T3",
-        snippet: thread.preview || thread.status, _t3Thread: thread
+        snippet: outputClip(snip), _t3Thread: thread
       };
       runningById.set(thread.id, row);
       runningItems.push(row);
     }
-    const orchItems = collectOrchestratorOutputItems().concat(t3Outputs());
-    const finishedItems = collectFinishedItems(runningById);
-    const finMeta = (it) => [it.provider, it.model, finishedAgo(it.finishedAt)].filter(Boolean).join(" \u00b7 ");
+    const orchItems = collectOrchestratorOutputItems();
+    const finishedItems = collectFinishedItems(runningById).filter(it => !orchItems.some(out =>
+      (out.kind === "t3" ? "t3:" + out.id : out.id) === it.threadId && finishedClip(out.text) === it.reply));
+    const finMeta = (it) => ["completed", it.provider, it.model, finishedAgo(it.finishedAt)].filter(Boolean).join(" \u00b7 ");
     if (!runningItems.length && !orchItems.length && !finishedItems.length) {
       if (existing) existing.remove();
       lastMainFeedSig = "";
@@ -72784,8 +72781,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     }
     const runMeta = (it) => [it.model, it.source].filter(Boolean).join(" \u00b7 ");
     const sig = JSON.stringify([
-      runningItems.map((it) => [it._t3Thread?.id, it.id || it.thread_id || "", it.title || "", it.model || "", it.source || "", it.snippet || ""]),
-      orchItems.map((it) => [it.id || "", it.title || "", it.status || "", it.meta || "", it.text || ""]),
+      runningItems.map((it) => [it._t3Thread?.id, it.startedMs, it.id || it.thread_id || "", it.title || "", it.model || "", it.source || "", it.snippet || ""]),
+      orchItems.map((it) => [it.kind, it.outputId || it.id, it.title, it.status, it.meta, it.text, it.ts]),
       finishedItems.map((it) => [it.threadId, it.title, finMeta(it), it.reply])
     ]);
     if (existing && sig === lastMainFeedSig) {
@@ -72795,8 +72792,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     // Only text changed (streaming snippet/output): patch the same nodes so the pulsing dots,
     // rows and focus are never destroyed and recreated while a turn is working.
     const structSig = JSON.stringify([
-      runningItems.map((it) => [it._t3Thread?.id, it.id || it.thread_id || "", it.title || ""]),
-      orchItems.map((it) => [it.id || "", it.title || "", it.status || ""]),
+      runningItems.map((it) => [it._t3Thread?.id, it.startedMs, it.id || it.thread_id || "", it.title || ""]),
+      orchItems.map((it) => [it.kind, it.outputId || it.id, it.title, it.status]),
       finishedItems.map((it) => [it.threadId, it.title])
     ]);
     if (existing && structSig === lastMainFeedStructSig) {
@@ -72810,6 +72807,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
           setText(runRows[i].querySelector(".orch-feed-run-snip"), it.snippet ? ("\u2014 " + String(it.snippet)) : "");
         });
         orchItems.forEach((it, i) => {
+          outRows[i].dataset.replyId = JSON.stringify([it.kind, it.outputId || it.id, it.ts]);
           setText(outRows[i].querySelector(".orch-feed-meta"), it.meta);
           setText(outRows[i].querySelector(".orch-feed-body"), it.text);
         });
@@ -72889,12 +72887,12 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         snipSpan.style.cssText = "color:var(--muted,#9aa4b2);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1;";
         snipSpan.className = "orch-feed-run-snip";
         snipSpan.textContent = it.snippet ? ("— " + String(it.snippet)) : "";
-        row.append(dot, titleSpan, metaSpan, snipSpan);
+        row.append(dot, titleSpan, metaSpan);
+        if (it.startedMs) appendWorkClock(row, it.startedMs, "");
+        row.appendChild(snipSpan);
         row.addEventListener("click", () => {
           if (it._t3Thread) {
             loadThread("t3:" + it._t3Thread.id, null, it._t3Thread);
-          } else if (it._isDelegate && typeof window.__fwOpenSubagentInspector === "function") {
-            window.__fwOpenSubagentInspector(it.id || null);
           } else if (it.thread_id || it.id) {
             const targetId = String(it.thread_id || it.id);
             if (targetId && targetId !== "active-prompt") loadThread(targetId);
@@ -72904,6 +72902,35 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       });
     }
 
+    function outputCard(finished, title, meta, body, warning, open) {
+      const item = document.createElement("article");
+      item.className = finished ? "orch-feed-finished" : "orch-feed-output";
+      const row = document.createElement(open ? "button" : "div");
+      if (open) { row.type = "button"; row.addEventListener("click", open); }
+      row.style.cssText = "display:flex;flex-direction:column;gap:2px;min-width:0;width:100%;flex:1;text-align:left;"
+        + "padding:5px 6px;border:0;border-radius:6px;background:transparent;color:var(--ink,#e6ebf5);"
+        + "font-size:12.5px;line-height:1.4;cursor:" + (open ? "pointer" : "default");
+      const top = document.createElement("div");
+      top.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap;overflow-wrap:anywhere;";
+      const dot = document.createElement("span");
+      dot.className = "fw-gem-dot " + (warning ? "is-warn" : "is-idle");
+      dot.setAttribute("aria-hidden", "true");
+      const label = document.createElement("span");
+      label.style.fontWeight = "600";
+      label.textContent = title;
+      const info = document.createElement("span");
+      info.className = finished ? "mono orch-feed-fin-meta" : "mono orch-feed-meta";
+      info.style.cssText = "font-size:11px;color:var(--muted,#9aa4b2);";
+      info.textContent = meta;
+      top.append(dot, label, info);
+      const text = document.createElement("div");
+      text.className = finished ? "orch-feed-fin-body" : "orch-feed-body";
+      text.style.cssText = "color:var(--muted,#cbd5e1);font-size:12px;white-space:pre-wrap;word-break:break-word;";
+      text.textContent = body;
+      row.append(top, text);
+      item.appendChild(row);
+      return item;
+    }
     if (finishedItems.length) {
       const finHead = document.createElement("div");
       finHead.style.cssText = "display:flex;align-items:center;justify-content:space-between;font-size:11px;font-weight:600;letter-spacing:0.02em;color:var(--muted,#9aa4b2);text-transform:uppercase;" + (runningItems.length ? "padding-top:6px;border-top:1px solid var(--line,rgba(148,163,184,0.12));" : "");
@@ -72911,32 +72938,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       finHead.textContent = "Recently finished (" + finishedItems.length + ")";
       box.appendChild(finHead);
       finishedItems.forEach((it) => {
-        const item = document.createElement("article");
-        item.className = "orch-feed-finished";
+        const item = outputCard(true, it.title, finMeta(it), it.reply, false, () => loadThread(it.threadId));
         item.dataset.threadId = it.threadId;
-        const row = document.createElement("button");
-        row.type = "button";
-        row.style.cssText = "display:flex;flex-direction:column;gap:2px;min-width:0;width:100%;text-align:left;padding:5px 6px;border:0;border-radius:6px;background:transparent;color:var(--ink,#e6ebf5);font-size:12.5px;line-height:1.4;cursor:pointer;";
-        const topLine = document.createElement("div");
-        topLine.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap;";
-        const dot = document.createElement("span");
-        dot.className = "fw-gem-dot is-idle";
-        dot.setAttribute("aria-hidden", "true");
-        const titleSpan = document.createElement("span");
-        titleSpan.style.fontWeight = "600";
-        titleSpan.textContent = it.title;
-        const metaSpan = document.createElement("span");
-        metaSpan.className = "mono orch-feed-fin-meta";
-        metaSpan.style.cssText = "font-size:11px;color:var(--muted,#9aa4b2);";
-        metaSpan.textContent = finMeta(it);
-        topLine.append(dot, titleSpan, metaSpan);
-        const bodyLine = document.createElement("div");
-        bodyLine.className = "orch-feed-fin-body";
-        bodyLine.style.cssText = "color:var(--muted,#cbd5e1);font-size:12px;white-space:pre-wrap;word-break:break-word;";
-        bodyLine.textContent = it.reply;
-        row.append(topLine, bodyLine);
-        row.addEventListener("click", () => { loadThread(it.threadId); });
-        item.appendChild(row);
         box.appendChild(item);
       });
     }
@@ -72968,46 +72971,11 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       box.append(orchHead, outputs);
       if (restoreToggleFocus) toggle.focus({ preventScroll: true });
       orchItems.forEach((it) => {
-        const item = document.createElement("article");
-        item.className = "orch-feed-output";
+        const open = it.kind === "t3" ? () => loadThread("t3:" + it.id, null, t3Snapshot.find(t => t.id === it.id) || it.thread) : () => loadThread(it.id);
+        const item = outputCard(false, it.title, it.meta, it.text, ["failed", "error"].includes(it.status), it.id && open);
         item.dataset.replyThread = "main-feed";
-        item.dataset.replyId = JSON.stringify([it.kind, it.id || it.outputId, it.ts]);
+        item.dataset.replyId = JSON.stringify([it.kind, it.outputId || it.id, it.ts]);
         item.dataset.streaming = String(isRunningStatus(it.status));
-        const row = document.createElement(it.id ? "button" : "div");
-        if (it.id) row.type = "button";
-        row.style.cssText = "display:flex;flex-direction:column;gap:2px;min-width:0;flex:1;text-align:left;padding:5px 6px;border:0;border-radius:6px;background:transparent;color:var(--ink,#e6ebf5);font-size:12.5px;line-height:1.4;cursor:" + (it.id ? "pointer" : "default") + ";";
-        const topLine = document.createElement("div");
-        topLine.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap;overflow-wrap:anywhere;";
-        const dot = document.createElement("span");
-        const isErr = it.status === "failed" || it.status === "error";
-        dot.className = "fw-gem-dot " + (isErr ? "is-warn" : "is-idle");
-        dot.setAttribute("aria-hidden", "true");
-        const titleSpan = document.createElement("span");
-        titleSpan.style.fontWeight = "600";
-        titleSpan.textContent = it.title;
-        const metaSpan = document.createElement("span");
-        metaSpan.className = "mono";
-        metaSpan.style.cssText = "font-size:11px;color:var(--muted,#9aa4b2);";
-        metaSpan.className += " orch-feed-meta";
-        metaSpan.textContent = it.meta;
-        topLine.append(dot, titleSpan, metaSpan);
-        const bodyLine = document.createElement("div");
-        bodyLine.style.cssText = "color:var(--muted,#cbd5e1);font-size:12px;white-space:pre-wrap;word-break:break-word;";
-        bodyLine.className = "orch-feed-body";
-        bodyLine.textContent = it.text;
-        row.append(topLine, bodyLine);
-        if (it.id) {
-          row.addEventListener("click", () => {
-            if (it.kind === "t3") {
-              loadThread("t3:" + it.thread.id, null, it.thread);
-            } else if (it.kind === "delegate" && typeof window.__fwOpenSubagentInspector === "function") {
-              window.__fwOpenSubagentInspector(it.id);
-            } else {
-              loadThread(it.id);
-            }
-          });
-        }
-        item.appendChild(row);
         outputs.appendChild(item);
       });
     }
@@ -73101,18 +73069,25 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       const data = await t3Request(chat.path);
       if (currentT3() !== chat) return;
       if (!Array.isArray(data.messages)) throw new Error("Missing T3 transcript");
-      const snapshot = JSON.stringify(data.messages);
+      const snapshot = JSON.stringify([data.messages, data.traces || []]);
       if (srcTagEl) srcTagEl.textContent = "T3";
       if (chat.snapshot === snapshot) return;
       const stream = isDockedOrch && orchStream ? orchStream : streamEl;
       const top = stream.scrollTop;
       const follow = !chat.snapshot || top + stream.clientHeight >= stream.scrollHeight;
-      const messages = data.messages.map(m => ({
-        ...m, model: chat.thread.model || "T3",
-        content: String(m.content ?? "") + (m.truncated ? " [truncated]" : "")
-      }));
+      const messages = data.messages.map(m => ({ ...m, model: chat.thread.model || "T3", content: String(m.content ?? "") + (m.truncated ? " [truncated]" : "") }));
+      const wasTracesOpen = Boolean(stream?.querySelector("details[data-t3-traces]")?.open);
       renderConversation(chat.tid, chat.thread, messages, [], true);
-      reattachWorkingTurn(stream, chat.work, messages.at(-1));
+      if (Array.isArray(data.traces) && data.traces.length && stream) {
+        const d = document.createElement("details"), s = document.createElement("summary"), pre = document.createElement("pre");
+        d.className = "fw-t3-wake"; d.dataset.t3Traces = "1"; d.open = wasTracesOpen;
+        s.textContent = "Thinking & tool calls (" + data.traces.length + ")";
+        pre.style.cssText = "margin:6px 0 0;white-space:pre-wrap;font-size:11.5px;";
+        pre.textContent = data.traces.map(tr => "[" + (tr.type || "trace") + (tr.status ? " · " + tr.status : "") + "] " + (tr.summary || "")).join("\n");
+        d.append(s, pre); stream.appendChild(d);
+      }
+      chat.messages = messages;
+      reattachWorkingTurn(stream, { ...chat.work, messages }, messages.at(-1));
       if (!follow) stream.scrollTop = top;
       chat.snapshot = snapshot;
     } catch {
@@ -73185,6 +73160,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     const rRow = row("assistant", "Ad-Hoc · " + (aThr.model || aThr.provider || aThr.status || "Assistant"), rText, aThr.status !== "failed");
     rRow.dataset.streaming = String(aThr.status === "running");
     rRow.dataset.rawMessage = rText;
+    if (aThr.status === "running") reattachWorkingTurn(tsDirect, aThr);
     tsDirect.scrollTop = tsDirect.scrollHeight;
   }
 
@@ -73210,7 +73186,16 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       tid = "t3:" + id;
     }
 
-    if (tid === MAIN_CONSOLE_ID && prevTid === MAIN_CONSOLE_ID) return;
+    const showBubble = (items) => {
+      if (!Array.isArray(items) || !items.length || typeof window.__fwOrchAddEntry !== "function") return;
+      const ts = (isDockedOrch && orchStream) ? orchStream : streamEl;
+      const shown = new Set(Array.from(ts?.querySelectorAll('.orch-entry[data-kind="assistant"]') || []).map(el => el.dataset.rawMessage || ""));
+      for (const [s, c] of items) {
+        const t = String(c || "").trim();
+        if (t && t !== "Tap to open Orbis" && !shown.has(t)) { shown.add(t); window.__fwOrchAddEntry("assistant", String(s || "Orbis"), t); }
+      }
+    };
+    if (tid === MAIN_CONSOLE_ID && prevTid === MAIN_CONSOLE_ID) return showBubble(bubbleReplies);
     if (tid !== MAIN_CONSOLE_ID && (prevTid === MAIN_CONSOLE_ID || !prevTid)) {
       saveMainConsoleSnapshot();
     }
@@ -73239,11 +73224,13 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     try { window.__fwRefreshSideChats?.(); } catch (_) {}
     if (tid === MAIN_CONSOLE_ID) {
       restoreMainConsoleView();
+      showBubble(bubbleReplies);
       reattachWorkingTurn((isDockedOrch && orchStream) ? orchStream : streamEl);
       return;
     }
     if (String(tid).startsWith("schedule:")) return openScheduleAsThread(tid.slice(9), opts?.schedule);
     const tsDirect = (isDockedOrch && orchStream) ? orchStream : streamEl;
+    if (tsDirect) tsDirect._fwDelegate = null;
     if (t3Thread) {
       const title = t3Thread.title || t3Thread.id;
       nativeT3 = { tid, id: t3Thread.id, work: t3Thread, thread: { title, source: "T3", model: t3Thread.model },
@@ -73296,7 +73283,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       const cachedMsgs = localThreadsCache.get(String(tid)) || [];
       const msgs = serverMsgs.length > 0 ? serverMsgs : cachedMsgs;
       const delegates = Array.isArray(data.delegates) ? data.delegates : [];
-      work = thread.status || thread.state ? thread : work;
+      work = { ...(thread.status || thread.state ? thread : work), messages: msgs };
       last = msgs.at(-1);
       renderConversation(tid, thread, msgs, delegates);
     } catch (e) {
@@ -73338,7 +73325,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         return;
       }
       const subMatch = typeof findSubagentById === "function" ? findSubagentById(tid) : null;
-      if (subMatch && renderSubagentThreadFallback(subMatch, ts)) return;
+      if (subMatch && renderSubagentThreadFallback(subMatch, ts)) { work = subMatch; last = null; return; }
       const schedMatch = (allSchedules || []).find((s) => s && (String(s.thread_id || "") === String(tid) || String(s.output_thread_id || "") === String(tid) || String(s.target_thread_id || "") === String(tid) || String(s.id || "") === String(tid)));
       if (schedMatch) {
         return loadThread("schedule:" + (schedMatch.id || schedMatch.schedule_id || schedMatch.name || tid));
@@ -73377,6 +73364,18 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     const stream = isDockedOrch && orchStream ? orchStream : streamEl;
     if (!window.__fwWorkingTurn && activeThreadId !== MAIN_CONSOLE_ID) reattachWorkingTurn(stream, work);
   }
+  function appendWorkClock(row, start, prefix) {
+    const clock = document.createElement("span");
+    clock.className = "fw-work-timer mono";
+    row.appendChild(clock);
+    if (!start) { clock.textContent = "Working…"; return; }
+    const tick = () => {
+      const sec = Math.max(0, Math.floor((Date.now() - start) / 1000));
+      clock.textContent = prefix + Math.floor(sec / 60) + "m " + sec % 60 + "s";
+    };
+    tick();
+    const timer = fwVisibleInterval(() => clock.isConnected ? tick() : fwStopInterval(timer), 1000);
+  }
   function reattachWorkingTurn(targetStream, work, last) {
     if (!targetStream) return;
     const turn = window.__fwWorkingTurn, old = targetStream.querySelector?.(".fw-remote-work");
@@ -73385,22 +73384,18 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       targetStream.appendChild(turn.wrap);
       window.__fwAdoptWorkingTurn?.(turn);
     } else {
-      const active = item => item?.openRun || item?.streaming || ["pending", "starting", "running", "working", "streaming"].includes(item?.status || item?.state);
+      const active = item => item?.openRun || item?.streaming || isRunningStatus(normStatus(item));
       if (!active(work) && !active(last)) { old?.remove(); return; }
-      if (old) return;
+      const start = Number(work?.started_at_ms || work?.created_at_ms) || Date.parse(work?.started_at || last?.started_at) || 0;
+      if (old && old._start === start) { fwRecentWork(old, work || { messages: [last] }); return; }
+      old?.remove();
       const row = document.createElement("div");
       row.className = "fw-working-bubble fw-remote-work";
       row.setAttribute("role", "status");
-      const start = Number(work?.started_at_ms) || Date.parse(work?.started_at || last?.started_at);
-      const tick = () => {
-        const sec = Math.max(0, Math.floor((Date.now() - start) / 1000));
-        row.textContent = Number.isFinite(sec) ? "Working · " + Math.floor(sec / 60) + "m " + sec % 60 + "s" : "Working…";
-      };
-      tick();
+      row._start = start;
+      appendWorkClock(row, start, "Working · ");
+      fwRecentWork(row, work || { messages: [last] });
       targetStream.appendChild(row);
-      if (start) {
-        const timer = fwVisibleInterval(() => row.isConnected ? tick() : fwStopInterval(timer), 1000);
-      }
     }
     targetStream.scrollTop = targetStream.scrollHeight;
   }
@@ -73651,15 +73646,17 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       allSchedules = Array.isArray(data.items)
         ? data.items
         : (Array.isArray(data.schedules) ? data.schedules : (Array.isArray(data) ? data : []));
-      const current = allSchedules.find(s => s && "schedule:" + s.id === activeThreadId);
+      const current = allSchedules.find(s => s && "schedule:" + (s.id || s.schedule_id || s.name) === activeThreadId);
       if (current) {
         const stream = isDockedOrch && orchStream ? orchStream : streamEl;
-        const last = current.run_history?.at(-1), shown = stream?._fwScheduleRun;
+        const last = current.run_history?.at(-1), shown = stream?._fwScheduleRun, work = scheduleActivity(current);
         if (last?.occurrence_id !== shown?.occurrence_id || last?.status !== shown?.status ||
-            Boolean(scheduleActivity(current)) !== Boolean(stream?.querySelector(".fw-remote-work")))
-          openScheduleAsThread(current.id, current);
+            Boolean(work) !== Boolean(stream?.querySelector(".fw-remote-work")))
+          openScheduleAsThread(activeThreadId.slice(9), current);
+        else if (work) syncRemoteWork(work);
       }
-      if (activeFilter === "scheduled" && (!searchInput || !searchInput.value.trim())) {
+      updateFloatingPill();
+      if (["scheduled", "running"].includes(activeFilter) && (!searchInput || !searchInput.value.trim())) {
         const uiSnap = typeof window.__fwCapturePollUiState === "function" ? window.__fwCapturePollUiState() : null;
         try {
           renderThreadList(allThreads, false);
@@ -74275,7 +74272,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   fetchAdhocWorkers();
   fwVisibleInterval(() => {
     fetchThreads();
-    const adhocLive = String(activeThreadId).startsWith("adhoc_")
+    const adhocLive = activeThreadId === MAIN_CONSOLE_ID || String(activeThreadId).startsWith("adhoc_")
       || (window.__fwAllAdhocThreads || []).some((a) => a && a.status === "running");
     if (adhocLive || window.__fwMessageBubblePoll?.active || activeSidebarTab === "workers" || (sidebar && sidebar.classList.contains("is-open"))) {
       fetchAdhocWorkers();
@@ -76919,18 +76916,15 @@ html, body {
       cmdList.innerHTML = '<div class="live-empty-note" style="padding:12px;">No matching commands or threads.</div>';
       return;
     }
-    cmdList.innerHTML = currentItems.map((it, idx) =>
-      '<button type="button" class="fw-cmd-item' + (idx === selIdx ? ' is-selected' : '') + '" data-cmd-idx="' + idx + '">' +
-      '<span>' + it.label.replace(/</g, "&lt;") + '</span>' +
-      '<span class="fw-cmd-kbd">' + it.kbd + '</span>' +
-      '</button>'
-    ).join("");
-    cmdList.querySelectorAll("[data-cmd-idx]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const i = Number(btn.getAttribute("data-cmd-idx"));
-        closeCmd();
-        currentItems[i]?.run();
-      });
+    cmdList.replaceChildren();
+    currentItems.forEach((it, idx) => {
+      const btn = document.createElement("button");
+      btn.type = "button"; btn.className = "fw-cmd-item" + (idx === selIdx ? " is-selected" : "");
+      btn.setAttribute("data-cmd-idx", String(idx));
+      const lbl = document.createElement("span"); lbl.textContent = String(it.label || "");
+      const kbd = document.createElement("span"); kbd.className = "fw-cmd-kbd"; kbd.textContent = String(it.kbd || "");
+      btn.append(lbl, kbd); btn.addEventListener("click", () => { closeCmd(); it.run(); });
+      cmdList.appendChild(btn);
     });
   }
 
@@ -84138,7 +84132,7 @@ body,
   background: var(--gem-accent-soft, rgba(26, 115, 232, 0.12)) !important;
   color: var(--gem-accent, #1a73e8) !important;
 }
-:root[data-theme="light"] #orchPage.is-docked-main .orch-entry[data-kind="user"] {
+:root[data-theme="light"] #orchPage.is-docked-main .orch-entry {
   background: var(--gem-surface, #f0f4f9) !important;
   border-color: var(--gem-line, rgba(31, 31, 31, 0.09)) !important;
   color: var(--gem-ink, #1f1f1f) !important;
@@ -94098,9 +94092,10 @@ html.fw-pip-mode body { font-size: 13px; }
     }
     if (!canUse()) return false;
     try {
+      const bubbleSender = manual ? String(sender || "Orbis") : [label && label !== threadId ? label : "", sender || "Orbis"].filter(Boolean).join(" · ");
       const accepted = window.FleetWatchAndroid.notifyMessageBubble(JSON.stringify({
-        threadId, title: String(label || threadId).slice(0, maxLabelChars),
-        sender: String(sender || "Orbis").slice(0, maxLabelChars), text: text.trim().slice(0, maxTextChars),
+        threadId: manual ? threadId : "main-console", title: (manual ? String(label || threadId) : "Main Console").slice(0, maxLabelChars),
+        sender: bubbleSender.slice(0, maxLabelChars), text: text.trim().slice(0, maxTextChars),
         autoExpand: manual || document.hidden || autoFloat, ...(manual ? { manual: true } : {})
       }));
       if (!manual && accepted) remember(key);
@@ -98616,7 +98611,7 @@ html body #composerToolsMenu.fw-ov-tools-menu {
 :root[data-fw-surface="transparent"] body .orch-compose-card,
 :root[data-fw-surface="transparent"] body #orchPage .orch-compose-card,
 :root[data-fw-surface="transparent"] body #orchPage.is-docked-main .orch-compose-card,
-:root[data-fw-surface="transparent"] body #orchPage.is-docked-main .orch-entry[data-kind="user"],
+:root[data-fw-surface="transparent"] body #orchPage.is-docked-main .orch-entry,
 :root[data-fw-surface="transparent"] body #orchPageDialog .orch-compose-card,
 :root[data-fw-surface="transparent"] body #orchPageDialog .orch-page-head,
 :root[data-fw-surface="transparent"] body #orchPageDialog .orch-msg,
@@ -98931,7 +98926,7 @@ html body #composerToolsMenu.fw-ov-tools-menu {
     .machine-swipe-card, .fw-loops-panel, .fw-panel, .fw-declutter-details,
     .timeline-quota-details, details, .fw-gem-activity-card, .orch-pipeline-card,
     .fw-subs-card, .orch-compose-card, #orchPage .orch-compose-card, #orchPage.is-docked-main .orch-compose-card,
-    #orchPage.is-docked-main .orch-entry[data-kind="user"], #orchPageDialog .orch-compose-card, #orchPageDialog .orch-page-head, #orchPageDialog .orch-msg,
+    #orchPage.is-docked-main .orch-entry, #orchPageDialog .orch-compose-card, #orchPageDialog .orch-page-head, #orchPageDialog .orch-msg,
     #orchPageDialog .orch-floating-pill, #orchPageDialog .fw-working-bubble, .orch-floating-pill, .fw-chats-floating-pill,
     #sideChat, .orch-side-chat-pill, .fw-ov-pill-bar, .fw-gemini-chip, .fw-p3-row,
     .list-row, .switch-row, .fw-loop-card, .fw-loop-mini-row,

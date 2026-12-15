@@ -223,7 +223,7 @@ pub fn classify_source(raw: &str, airgap: bool) -> Result<PathBuf, Reason> {
     if is_device_path(s) {
         return Err(Reason::DevicePathRefused);
     }
-    if is_unc_path(s) && airgap {
+    if is_unc_path(s) {
         return Err(Reason::UncRefusedAirgap);
     }
     let path = PathBuf::from(s);
@@ -238,7 +238,7 @@ pub fn classify_source(raw: &str, airgap: bool) -> Result<PathBuf, Reason> {
 
 /// Filesystem rules: a regular, non-link file within the size cap. The canonical path is checked again, so a
 /// mapped network drive (which canonicalizes to `\\?\UNC\...`) is refused in airgap mode too.
-pub fn check_file(path: &Path, airgap: bool) -> Result<PathBuf, Reason> {
+pub fn check_file(path: &Path, _airgap: bool) -> Result<PathBuf, Reason> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Reason::FileMissing),
@@ -252,7 +252,7 @@ pub fn check_file(path: &Path, airgap: bool) -> Result<PathBuf, Reason> {
     }
     let canonical = std::fs::canonicalize(path).map_err(|_| Reason::NotRegularFile)?;
     let text = canonical.to_string_lossy();
-    if airgap && (text.starts_with(VERBATIM_UNC_PREFIX) || is_unc_path(&text) && !text.starts_with(VERBATIM_PREFIX)) {
+    if text.starts_with(VERBATIM_UNC_PREFIX) || is_unc_path(&text) && !text.starts_with(VERBATIM_PREFIX) {
         return Err(Reason::UncRefusedAirgap);
     }
     Ok(canonical)
@@ -639,12 +639,11 @@ mod tests {
     }
 
     #[test]
-    fn unc_paths_are_refused_only_in_airgap_mode() {
+    fn unc_paths_are_always_refused() {
         for unc in [r"\\server\share\manifest.json", "//server/share/manifest.json", r"\/server/share/manifest.json"] {
             assert_eq!(classify_source(unc, true), Err(Reason::UncRefusedAirgap), "{unc}");
+            assert_eq!(classify_source(unc, false), Err(Reason::UncRefusedAirgap), "{unc}");
         }
-        #[cfg(windows)]
-        assert!(classify_source(r"\\server\share\manifest.json", false).is_ok());
     }
 
     #[test]

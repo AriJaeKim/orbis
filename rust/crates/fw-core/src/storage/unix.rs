@@ -79,6 +79,9 @@ pub(super) fn remove(parent: &File, src: &str, _: &File) -> io::Result<()> {
 pub(super) fn try_lock(file: &File) -> io::Result<()> {
     ok(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) })
 }
+pub(super) fn unlock(file: &File) -> io::Result<()> {
+    ok(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) })
+}
 /// `/proc/<pid>/stat` field 22 (starttime) counted from field 3, the first after `comm`.
 #[cfg(target_os = "linux")]
 const STAT_STARTTIME_AFTER_COMM: usize = 19;

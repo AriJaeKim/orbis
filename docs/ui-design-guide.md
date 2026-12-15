@@ -6,6 +6,11 @@
 
 ## Mobile release workflows
 
+Main Console opens with live activity expanded. Running now includes scheduled runs and their elapsed time.
+Select an output to open its conversation or schedule history.
+T3 outputs are on by default and can be turned off independently of running threads.
+The working bubble shows up to five recent updates in chronological order.
+
 Keep Main Console and Subs easy to switch between. Use the First-Glance Agents sheet for a compact status view, expose long-press thread actions through an accessible control, and keep microphone and attachment actions adjacent to the composer. Show the selected Auto-mode route and allow editing supported task categories.
 
 ## 2. Design Tokens & Visual System

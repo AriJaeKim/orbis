@@ -579,6 +579,80 @@ fn test_usage_status_fresh_filtered_compact_and_corrupt() {
 }
 
 #[test]
+fn usage_status_distinguishes_weekly_only_codex_from_missing_or_stale_data() {
+    use fw_mcp::tools::usage_status::handle_call;
+
+    let tmp = TempDir::new("weekly_only");
+    let mut status = json!({
+        "updated_at": FIXED_NOW,
+        "meters": {"codex": {
+            "ok": true, "stale": false, "as_of": FIXED_NOW, "checked_at": FIXED_NOW,
+            "plan_type": "pro", "five_hour_applicable": false,
+            "primary": {"window_min": 10080, "pct": 37, "resets_at_epoch": FIXED_NOW + 86400.0}
+        }}
+    });
+    let read = |status: &Value, compact| {
+        tmp.write("daemon/status.json", &status.to_string());
+        let args = json!({"provider": "openai", "compact": compact});
+        handle_call(&tmp.path, args.as_object().unwrap(), FIXED_NOW).unwrap().payload
+    };
+    let full = read(&status, false);
+    let five = &full["windows"][0];
+    assert_eq!(five["window"], "five_hour");
+    assert_eq!(five["five_hour_applicable"], false);
+    assert_eq!(five["freshness"], "not_applicable");
+    assert_eq!(five["pacing"], "not_applicable");
+    assert_eq!(five["pace"]["level"], "not_applicable");
+    for key in ["usage_percent", "reset_at", "allowance_pct_per_hour"] {
+        assert_eq!(five.get(key), Some(&Value::Null));
+    }
+    assert_eq!(full["windows"][1]["usage_percent"], 37.0);
+    assert_eq!(full["providers"][0]["pacing"], "normal");
+    assert_eq!(full["providers"][0]["unknown_windows"], json!([]));
+    assert_eq!(read(&status, true)["lines"][0], "openai/five_hour: not_applicable");
+    let args = json!({"provider": "openai", "window": "five_hour"});
+    let filtered = handle_call(&tmp.path, args.as_object().unwrap(), FIXED_NOW).unwrap();
+    assert_eq!(filtered.payload["reason"], "not_applicable");
+    assert_eq!(filtered.payload["available"], false);
+
+    status["meters"]["codex"]["stale"] = json!(true);
+    assert_eq!(read(&status, false)["windows"][0]["pacing"], "unknown");
+    status["meters"]["codex"]["stale"] = json!(false);
+    for flag in [Value::Null, json!(true), json!("false")] {
+        status["meters"]["codex"]["five_hour_applicable"] = flag;
+        let result = read(&status, false);
+        assert_eq!(result["windows"][0]["pacing"], "unknown");
+        assert_eq!(result["providers"][0]["unknown_windows"], json!(["five_hour"]));
+    }
+}
+
+#[test]
+fn usage_status_reads_the_claude_pool_at_its_own_observation_time() {
+    let tmp = TempDir::new("agy_both");
+    let observed = FIXED_NOW - 60.0;
+    let status = json!({
+        "updated_at": FIXED_NOW, "gemini_meter": {
+            "ok": true, "reason": "ok", "stale": false, "source": "agy_cli",
+            "as_of": observed, "checked_at": FIXED_NOW,
+            "primary": {"window_min": 300, "pct": 7, "resets_at_epoch": FIXED_NOW + 3600.0},
+            "antigravity_claude": {
+                "as_of": observed, "source": "agy_cli",
+                "primary": {"window_min": 300, "pct": 12, "resets_at_epoch": FIXED_NOW + 3600.0},
+                "secondary": {"window_min": 10080, "pct": 33, "resets_at_epoch": FIXED_NOW + 86400.0}
+            }
+        }
+    });
+    tmp.write("daemon/status.json", &status.to_string());
+    let args = json!({"provider": "antigravity_claude", "verbose": true});
+    let result = fw_mcp::tools::usage_status::handle_call(&tmp.path, args.as_object().unwrap(), FIXED_NOW)
+        .unwrap().payload;
+    assert_eq!(result["sources"]["antigravity_claude_meter"], "ok");
+    assert_eq!(result["windows"][0]["observed_at"], observed);
+    assert_eq!(result["windows"][0]["usage_percent"], 12.0);
+    assert_eq!(result["windows"][1]["usage_percent"], 33.0);
+}
+
+#[test]
 fn test_pace_status_neutral_labels_and_corrupt_fail_closed() {
     let tmp = TempDir::new("pace_status");
     let mut cfg = ServerConfig::new(tmp.path.clone());
