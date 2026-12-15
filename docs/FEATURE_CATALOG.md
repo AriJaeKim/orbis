@@ -128,6 +128,8 @@ Source · [auth_store](../rust/crates/fw-daemon/src/auth_store.rs), [tailscale](
 | Threads & output | `/api/thread`, `/api/thread-output`, `/v1/thread-output`, `/v1/threads`, `/v1/threads/` |
 | Wake delivery | `/v1/wake/delivery`, `/v1/wake/inbox`, `/v1/wake/poll`, `/v1/wake/status` |
 
+The [research pre-filter](../tools/research_dedup.py) rechecks `[WATCH]` duplicates on a changed tag (`--observed-tag` or `--observed-release`), an unusable date or seven elapsed days. The [Tier-0 starter](../examples/starter-config/schedules.example.json) is a paused daily Colab check on synthetic cases. See [setup and activation](../examples/starter-config/README.md) for `POST /v1/schedules` and the required native harness.
+
 Built-in harness adapters · `ClaudeCode`, `CodexCli`, `GeminiCli`, `Antigravity`, `Freehand`, `OpenCode`, `Pi`
 
 Starter packs · `music`, `math`, `science`, `racing`, `video_games`

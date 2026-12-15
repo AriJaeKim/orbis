@@ -115,6 +115,13 @@ def evidence(settings, tools):
     details = defaultdict(list)
     if {"ci_logs", "ci_rerun"} <= tools:
         details[PLATFORM].append("Use `ci_logs` and `ci_rerun` for watched pull requests.")
+    details[ROUTING].append(
+        "The [research pre-filter](../tools/research_dedup.py) rechecks `[WATCH]` duplicates on a changed "
+        "tag (`--observed-tag` or `--observed-release`), an unusable date or seven elapsed days. "
+        "The [Tier-0 starter](../examples/starter-config/schedules.example.json) is a paused daily "
+        "Colab check on synthetic cases. See [setup and activation](../examples/starter-config/README.md) "
+        "for `POST /v1/schedules` and the required native harness."
+    )
     for label, values in declarations().items():
         if not values:
             raise ValueError(f"Missing source declarations for {label}")

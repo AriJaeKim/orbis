@@ -548,6 +548,21 @@ class WatchCliTest(unittest.TestCase):
                          ["colab", "direct", "paused"])
         self.assertEqual(schedule["cadence"], {"kind": "interval", "interval_secs": 86400})
         self.assertIn(f">= {research_dedup.WATCH_RECHECK_INTERVAL_DAYS} days", schedule["prompt"])
+        cases = json.loads(schedule["prompt"].rsplit(": ", 1)[1])
+        today = date(2026, 12, 9)
+        decisions = []
+        for age, stored, observed in cases:
+            line = f"- [WATCH] google/ax | last_tag: {stored}"
+            if age is not None:
+                line += f" | last_checked: {today - timedelta(days=age)}"
+            self.write_watchlist(line=line)
+            args = ("--today", today.isoformat())
+            tag = f"google/ax={observed}"
+            statuses, report = self.statuses(*args, "--observed-tag", tag)
+            self.assertEqual(self.statuses(*args, "--observed-release", tag)[1], report)
+            self.assertEqual(statuses[1], "duplicate")
+            decisions.append("skip" if statuses[0] == "duplicate" else statuses[0])
+        self.assertEqual(decisions, ["skip", "recheck", "recheck", "recheck"])
 
     def test_sibling_watchlist_is_found_and_applied(self):
         self.write_watchlist()
