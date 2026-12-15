@@ -21,15 +21,34 @@ COMMAND = ["cargo", "run", "--locked", "--quiet", "--manifest-path", "rust/Cargo
 def route_constants(root, http):
     """Index file modules by Rust path and bind names visible in http.rs."""
     constants = {}
+    token_re = re.compile(
+        r'\bconst\s+(\w+):\s*&str\s*=\s*"(' + ROUTE + r')"'
+        r'|\bmod\s+(\w+)\s*\{'
+        r'|"(?:\\.|[^"\\])*"'
+        r'|(\{)|(\})'
+    )
     for file in root.rglob("*.rs"):
         module = file.relative_to(root).with_suffix("").parts
         if module[-1] in {"mod", "lib", "main"}:
             module = module[:-1]
         source = http if file == root / "http.rs" else rust(file)
-        for name, path in re.findall(r'\bconst\s+(\w+):\s*&str\s*=\s*"(' + ROUTE + ')"', source):
-            qualified = "::".join(("crate", *module, name))
-            if constants.setdefault(qualified, path) != path:
-                raise ValueError(f"Ambiguous route constant {qualified}")
+        depth = 0
+        inline_mods = []
+        for match in token_re.finditer(source):
+            name, path, mod_name, open_brace, close_brace = match.groups()
+            if name is not None:
+                qualified = "::".join(("crate", *module, *(m for m, _ in inline_mods), name))
+                if constants.setdefault(qualified, path) != path:
+                    raise ValueError(f"Ambiguous route constant {qualified}")
+            elif mod_name is not None:
+                depth += 1
+                inline_mods.append((mod_name, depth))
+            elif open_brace is not None:
+                depth += 1
+            elif close_brace is not None:
+                if inline_mods and inline_mods[-1][1] == depth:
+                    inline_mods.pop()
+                depth = max(0, depth - 1)
 
     # Follow direct and grouped crate imports, including nested groups and aliases.
     for group in re.findall(r"(?m)^use crate::([^;]+);", http):
@@ -53,7 +72,8 @@ def dispatched_operations(http, constants):
     allowed = http.split("fn method_allowed(", 1)[1].split("\n}", 1)[0]
     methods = {}
     arm = (r"((?:Resource::\w+(?:\([^)]*\))?\s*\|\s*)*Resource::\w+(?:\([^)]*\))?)"
-           r'\s*=>\s*\{?\s*(matches!\(method,[^)]*\)|method == "[A-Z]+")')
+           r'\s*=>\s*(?:\{\s*)?(matches!\(method,\s*"[A-Z]+"(?:\s*\|\s*"[A-Z]+")*\s*\)|method == "[A-Z]+")'
+           r"\s*(?:\}\s*)?(?:,|(?=\n\s*\}))")
     for variants, expression in re.findall(arm, allowed):
         for variant in re.findall(r"Resource::(\w+)", variants):
             methods[variant] = re.findall(r'"([A-Z]+)"', expression)
@@ -141,3 +161,32 @@ fn method_allowed(res: Resource, method: &str) {
         self.assertNotIn(("POST", "/v1/live"), operations)
         self.assertNotIn(("GET", "/v1/removed"), operations)
         self.assertNotIn(("GET", "/v1/unused"), operations)
+
+    def test_inline_module_constants_are_scoped(self):
+        http = """
+use crate::routes::PATH;
+fn resource(path: &str) {
+        PATH => Some(Resource::Live),
+}
+fn method_allowed(res: Resource, method: &str) {
+        Resource::Live => method == "GET",
+}
+"""
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "routes.rs").write_text(
+                'pub const PATH: &str = "/v1/other";\nmod nested { pub const PATH: &str = "/v1/ready"; }\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(dispatched_operations(http, route_constants(root, http)), {("GET", "/v1/other")})
+
+    def test_compound_method_guard_fails_closed(self):
+        source = """
+fn resource(path: &str) {
+        "/v1/toggles" => Some(Resource::Toggles),
+}
+fn method_allowed(res: Resource, method: &str) {
+        Resource::Toggles => matches!(method, "GET" | "PATCH") && method != "PATCH",
+}
+"""
+        self.assertEqual(dispatched_operations(source, {}), set())
