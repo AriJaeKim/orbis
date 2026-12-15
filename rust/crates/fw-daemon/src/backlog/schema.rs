@@ -25,10 +25,17 @@ CREATE UNIQUE INDEX IF NOT EXISTS active_pr ON backlog_items(repo,pr_number)
  WHERE terminal_receipt_json IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS active_branch ON backlog_items(repo,branch)
  WHERE terminal_receipt_json IS NULL;
+CREATE INDEX IF NOT EXISTS idx_backlog_active_repo_status_priority
+ ON backlog_items(repo,status,priority,seq)
+ WHERE terminal_receipt_json IS NULL;
+CREATE INDEX IF NOT EXISTS idx_backlog_active_source
+ ON backlog_items(repo,source)
+ WHERE terminal_receipt_json IS NULL;
 CREATE TABLE IF NOT EXISTS backlog_events (
  event_id INTEGER PRIMARY KEY AUTOINCREMENT, item_id TEXT NOT NULL REFERENCES backlog_items(id),
  at TEXT NOT NULL, event_kind TEXT NOT NULL, detail_json TEXT NOT NULL CHECK(json_valid(detail_json))
 );
+CREATE INDEX IF NOT EXISTS idx_backlog_events_item_at ON backlog_events(item_id,at);
 CREATE TRIGGER IF NOT EXISTS keep_items BEFORE DELETE ON backlog_items
  BEGIN SELECT RAISE(ABORT,'cannot delete backlog items'); END;
 CREATE TRIGGER IF NOT EXISTS keep_terminal BEFORE UPDATE ON backlog_items

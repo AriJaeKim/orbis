@@ -48,9 +48,14 @@ fn failure(err: Error) -> Response {
         Error::Unavailable => error(503, "backlog_unavailable"),
     }
 }
-fn open(store: Option<&crate::feature_requests::FeatureRequestStore>) -> Result<Ledger> {
+fn with_ledger<T>(
+    store: Option<&crate::feature_requests::FeatureRequestStore>,
+    action: impl FnOnce(&mut Ledger) -> Result<T>,
+) -> Result<T> {
     let path = store.ok_or(Error::Unavailable)?.path();
-    Ledger::open(path.parent().ok_or(Error::Unavailable)?)
+    let shared = Ledger::shared(path.parent().ok_or(Error::Unavailable)?)?;
+    let mut db = shared.lock().map_err(|_| Error::Unavailable)?;
+    action(&mut db)
 }
 pub(crate) fn save_prompt(
     store: &crate::feature_requests::FeatureRequestStore,
@@ -72,9 +77,11 @@ fn add(
     e: Entry,
     status: u16,
 ) -> Result<Response> {
-    let mut db = open(store)?;
-    let id = db.upsert(&e)?;
-    let item = snapshot::item(&db.0, &id)?;
+    let (id, item) = with_ledger(store, |db| {
+        let id = db.upsert(&e)?;
+        let item = snapshot::item(&db.0, &id)?;
+        Ok((id, item))
+    })?;
     Ok(json_response(
         status,
         &json!({"ok":true,"backlogged":true,"item":item,"id":id}),
@@ -91,7 +98,7 @@ fn handle(
     store: Option<&crate::feature_requests::FeatureRequestStore>,
 ) -> Result<Response> {
     if head.path.ends_with("/status-summary") {
-        let body = open(store)?.summary()?.into_bytes();
+        let body = with_ledger(store, Ledger::summary)?.into_bytes();
         return Ok(Response {
             status: 200,
             headers: vec![
@@ -108,12 +115,13 @@ fn handle(
         if let Some(path) = head.path.strip_suffix("/close") {
             let id = path.rsplit('/').next().ok_or(Error::Invalid)?;
             let c = parse_json_body_with_limit(head.body, limit).map_err(|_| Error::Invalid)?;
-            open(store)?.close(id, c)?;
+            with_ledger(store, |db| db.close(id, c))?;
             return Ok(json_response(200, &json!({"ok":true,"id":id})));
         }
         let e = parse_json_body_with_limit(head.body, limit).map_err(|_| Error::Invalid)?;
         return add(store, e, 200);
     }
     let f = filter(head.query)?;
-    Ok(json_response(200, &snapshot::list(&mut open(store)?.0, f)?))
+    let listed = with_ledger(store, |db| snapshot::list(&mut db.0, f))?;
+    Ok(json_response(200, &listed))
 }
