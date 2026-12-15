@@ -108,3 +108,129 @@ pub(super) fn validate_core_id(id: Option<&str>) -> Result<(), ScheduleError> {
     }
     Ok(())
 }
+
+/// Why a stored route is inconsistent, or `None` when it is valid. This is the
+/// invariant [`apply_routing`] enforces on writes, rechecked on load and at
+/// dispatch so a hand-edited `schedules.json` fails closed.
+fn routing_violation(
+    route: RunRoute,
+    execution_mode: ExecutionMode,
+    core_id: Option<&str>,
+    category: ScheduleCategory,
+    target: Option<&str>,
+    backlog_repo: Option<&str>,
+) -> Option<&'static str> {
+    match route {
+        RunRoute::Thread => None,
+        _ if core_id.is_some() || category == ScheduleCategory::ModelCalibration => {
+            Some("route is not available for calibration or core schedules")
+        }
+        _ if explicit_target(target) => Some("route cannot carry target_thread_id"),
+        RunRoute::WorkThread if execution_mode == ExecutionMode::Direct => {
+            Some("route work_thread needs execution_mode console or delegate")
+        }
+        RunRoute::WorkThread => None,
+        RunRoute::Backlog => match backlog_repo.map(crate::backlog::normalize_repo) {
+            Some(Ok(_)) => None,
+            _ => Some("route backlog requires a valid backlog_repo"),
+        },
+    }
+}
+
+impl ScheduleRecord {
+    /// See [`routing_violation`].
+    #[must_use]
+    pub fn routing_violation(&self) -> Option<&'static str> {
+        routing_violation(
+            self.route,
+            self.execution_mode,
+            self.core_id.as_deref(),
+            self.category,
+            self.target_thread_id.as_deref(),
+            self.backlog_repo.as_deref(),
+        )
+    }
+}
+
+impl DueScheduleRun {
+    /// See [`routing_violation`].
+    #[must_use]
+    pub fn routing_violation(&self) -> Option<&'static str> {
+        routing_violation(
+            self.routing.route,
+            self.execution_mode,
+            self.core_id.as_deref(),
+            self.category,
+            self.target_thread_id.as_deref(),
+            self.routing.backlog_repo.as_deref(),
+        )
+    }
+}
+
+/// Reject an explicit `target_thread_id` on routes that never use one. A blank
+/// value counts as absent.
+pub(super) fn explicit_target(raw: Option<&str>) -> bool {
+    raw.is_some_and(|t| !t.trim().is_empty())
+}
+
+/// Apply a route patch, then check and normalize the record's routing.
+///
+/// `thread` keeps legacy `target_thread_id` behavior. `work_thread` and
+/// `backlog` never carry a target, so neither can resolve to `main-console`.
+/// `backlog` requires a repo that `/v1/backlog` would accept.
+pub(super) fn apply_routing(
+    record: &mut ScheduleRecord,
+    route: Option<RunRoute>,
+    backlog_repo: Option<String>,
+    target_given: bool,
+) -> Result<(), ScheduleError> {
+    if let Some(route) = route {
+        if route != record.route {
+            record.legacy_target = false;
+        }
+        record.route = route;
+    }
+    if let Some(repo) = backlog_repo {
+        record.backlog_repo = (!repo.trim().is_empty()).then_some(repo);
+    }
+    let label = match record.route {
+        RunRoute::Thread => {
+            record.backlog_repo = None;
+            if record.execution_mode != ExecutionMode::Direct && record.target_thread_id.is_none() {
+                record.target_thread_id = Some(crate::threads::MAIN_CONSOLE_THREAD_ID.into());
+            }
+            return Ok(());
+        }
+        RunRoute::WorkThread => "work_thread",
+        RunRoute::Backlog => "backlog",
+    };
+    if target_given {
+        return Err(ScheduleError::InvalidInput(format!(
+            "target_thread_id cannot be set when route is {label}"
+        )));
+    }
+    if record.category == ScheduleCategory::ModelCalibration || record.core_id.is_some() {
+        return Err(ScheduleError::InvalidInput(format!(
+            "route {label} is not available for calibration or core schedules"
+        )));
+    }
+    record.target_thread_id = None;
+    record.legacy_target = false;
+    if record.route == RunRoute::WorkThread {
+        if record.execution_mode == ExecutionMode::Direct {
+            return Err(ScheduleError::InvalidInput(
+                "route work_thread needs execution_mode console or delegate".into(),
+            ));
+        }
+        record.backlog_repo = None;
+        return Ok(());
+    }
+    let repo = record
+        .backlog_repo
+        .as_deref()
+        .ok_or_else(|| ScheduleError::InvalidInput("route backlog requires backlog_repo".into()))?;
+    let repo = crate::backlog::normalize_repo(repo)
+        .map_err(|_| ScheduleError::InvalidInput("invalid backlog_repo".into()))?;
+    record.backlog_repo = Some(repo);
+    Ok(())
+}

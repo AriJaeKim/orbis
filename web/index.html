@@ -50311,6 +50311,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     return ["ok", "ACTIVE"];
   }
   function fwsOutputLabel(s) {
+    if (s.route === "backlog") return "Backlog · " + (s.backlog_repo || "?");
+    if (s.route === "work_thread") return (s.execution_mode === "delegate" ? "Delegate · " : "") + "Dedicated Work Thread";
     if (s.execution_mode) return s.execution_mode === "direct" ? "Direct CLI" : (s.execution_mode === "delegate" ? "Delegate · " : "") + (s.target_thread_id || "main-console");
     if (s.output_thread) return s.output_thread;
     const p = String(s.prompt || "");
@@ -50606,6 +50608,23 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const targetThread = el("input", "fws-input");
     targetThread.placeholder = "main-console";
     targetThread.maxLength = 64;
+    // Where each run goes; new schedules get their own thread so they never take over main-console.
+    const route = el("select", "fws-input");
+    for (const [value, label] of [["work_thread", "Dedicated Work Thread"], ["backlog", "Backlog (No AI run)"], ["thread", "Specific Thread (Legacy)"]]) {
+      const option = el("option", "", label);
+      option.value = value;
+      route.appendChild(option);
+    }
+    const backlogRepo = el("input", "fws-input");
+    backlogRepo.placeholder = "owner/repo";
+    backlogRepo.maxLength = 256;
+    const targetField = fwsField("Target Thread", targetThread);
+    const repoField = fwsField("Backlog Repo", backlogRepo, el("span", "fws-hint", "Each run files or refreshes one todo in this repo's backlog."));
+    function syncRoute() {
+      targetField.hidden = route.value !== "thread";
+      repoField.hidden = route.value !== "backlog";
+    }
+    route.addEventListener("change", syncRoute);
     const enabled = el("input");
     enabled.type = "checkbox"; enabled.checked = true;
     const enWrap = el("label", "fws-check");
@@ -50626,7 +50645,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       fwsField("Prompt", prompt, promptHint),
       fwsField("Provider", provider),
       fwsField("Model", modelSel),
-      fwsField("Execution Mode", mode, el("span", "fws-hint", "Console uses the target thread's provider and model.")), fwsField("Target Thread", targetThread),
+      fwsField("Route", route),
+      fwsField("Execution Mode", mode, el("span", "fws-hint", "Console uses the target thread's provider and model.")), targetField, repoField,
       enWrap, err, foot);
     dlg.appendChild(form);
     document.body.appendChild(dlg);
@@ -50679,8 +50699,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       ev.preventDefault();
       err.textContent = "";
       const payload = { name: name.value.trim(), prompt: prompt.value.trim(), provider: provider.value, model: modelSel.value,
-        execution_mode: mode.value, target_thread_id: targetThread.value.trim() || "main-console",
+        execution_mode: mode.value, route: route.value,
         status: enabled.checked ? "active" : "paused", cadence: cadencePayload() };
+      if (route.value === "thread") payload.target_thread_id = targetThread.value.trim() || "main-console";
+      if (route.value === "backlog") payload.backlog_repo = backlogRepo.value.trim();
+      if (route.value === "backlog" && !payload.backlog_repo) { err.textContent = "Backlog repo is required."; backlogRepo.focus(); return; }
+      if (route.value === "work_thread" && mode.value === "direct") { err.textContent = "A Dedicated Work Thread needs Main Console or Delegate mode."; mode.focus(); return; }
       if (!payload.name) { err.textContent = "Title is required."; name.focus(); return; }
       if (!payload.prompt) { err.textContent = "Prompt is required."; prompt.focus(); return; }
       if (new TextEncoder().encode(payload.prompt).length > FWS.promptMaxBytes) { err.textContent = "Prompt is over 8192 bytes."; prompt.focus(); return; }
@@ -50722,6 +50746,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       mode.value = s?.execution_mode || "console";
       syncDelegateProviders();
       targetThread.value = s?.target_thread_id || "main-console";
+      route.value = s ? (s.route || "thread") : "work_thread";
+      backlogRepo.value = s?.backlog_repo || "";
+      syncRoute();
       enabled.checked = s ? fwsEnabled(s) : true;
       cron.value = s?.cadence?.expression || s?.cron || "0 9 * * *";
       const secs = Number(s?.cadence?.interval_secs || s?.every_secs) || 3600;
@@ -80225,7 +80252,10 @@ function openServerOrigin(raw) {
         { key: "provider", label: "Provider", type: "provider_select", required: true, half: true, defaultVal: "auto" },
         { key: "execution_mode", label: "Execution Mode", type: "select", half: true, defaultVal: "console", options: ["console", "delegate", "direct"],
           labels: { console: "Main Console (uses target thread's provider and model)", delegate: "Subagent (Delegate)", direct: "Direct CLI" } },
-        { key: "target_thread_id", label: "Target Thread", type: "text", half: true, defaultVal: "main-console" },
+        { key: "route", label: "Route", type: "select", half: true, defaultVal: "work_thread", options: ["work_thread", "backlog", "thread"],
+          labels: { work_thread: "Dedicated Work Thread", backlog: "Backlog (No AI run)", thread: "Specific Thread (Legacy)" } },
+        { key: "target_thread_id", label: "Target Thread (Specific Thread route)", type: "text", half: true, defaultVal: "main-console" },
+        { key: "backlog_repo", label: "Backlog Repo (Backlog route)", type: "text", half: true, placeholder: "owner/repo" },
         { key: "prompt", label: "Prompt", type: "textarea", required: true, mono: true, placeholder: "Exact prompt executed on each scheduled run…" }
       ],
       titleOf: (e) => e.name || "Untitled Schedule",
@@ -80444,6 +80474,7 @@ function openServerOrigin(raw) {
 
       const initialVal = (entry && entry[f.key] != null)
         ? String(entry[f.key])
+        : (entry && f.key === "route") ? "thread" // saved before routes existed
         : (f.defaultVal != null ? String(f.defaultVal) : "");
 
       let ctrl;
@@ -80639,8 +80670,10 @@ function openServerOrigin(raw) {
         const body = {
           name: values.name, provider: values.provider || "auto", prompt: values.prompt,
           cadence: cadenceObj, category: "custom", status: enabled ? "active" : "paused",
-          execution_mode: values.execution_mode, target_thread_id: values.target_thread_id || "main-console"
+          execution_mode: values.execution_mode, route: values.route || "thread"
         };
+        if (body.route === "thread") body.target_thread_id = values.target_thread_id || "main-console";
+        if (body.route === "backlog") body.backlog_repo = values.backlog_repo || "";
 
         if (values.core_id || hasDaemonId) body.core_id = values.core_id;
         const res = hasDaemonId

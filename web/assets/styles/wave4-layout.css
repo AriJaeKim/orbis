@@ -151,6 +151,7 @@
   .fws-dlg-foot { justify-content: flex-end; padding-top: 4px; }
   .fws-dlg-title, .fws-menu-meta { overflow-wrap: anywhere; } .fws-dlg-title { font-size: 1.05rem; }
   .fws-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+  .fws-field[hidden] { display: none; }
   .fws-label { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--ink-3, #9097A1); }
   .fws-label-inline { font-size: 13px; color: var(--ink-2, #C9CDD3); }
   .fws-input {

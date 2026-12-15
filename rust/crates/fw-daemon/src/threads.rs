@@ -18,6 +18,7 @@ mod handoff;
 mod log_io;
 mod model;
 mod restart;
+mod scheduled;
 mod store;
 mod tail;
 mod validation;
@@ -41,6 +42,10 @@ pub use model::{
     PROJECT_FEED_MODEL, PROJECT_FEED_ROLE, SETTLED_PREVIEW_MAX_CHARS, STORE_SCHEMA_VERSION,
     StoreError, TAIL_SEEK_CHUNK_BYTES, ThreadClearEvent, ThreadMessage, ThreadPatch, ThreadRecord,
     ThreadTailPage, VALID_MESSAGE_ROLES, is_main_console, is_main_console_id,
+};
+pub use scheduled::{
+    SCHEDULED_WORK_ROLE, ensure_scheduled_work_thread, is_reserved_scheduled_id,
+    scheduled_work_thread_id,
 };
 pub use store::ThreadStore;
 pub(crate) use validation::generate_id;

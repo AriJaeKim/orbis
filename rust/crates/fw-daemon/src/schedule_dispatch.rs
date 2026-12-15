@@ -227,7 +227,21 @@ fn scheduled_prompt(run: &DueScheduleRun, prompt: &str) -> String {
 }
 
 impl ScheduleRoutes {
-    fn target_thread<'a>(&self, run: &'a DueScheduleRun) -> Result<&'a str, String> {
+    fn target_thread(&self, run: &DueScheduleRun) -> Result<String, String> {
+        if run.routing.route == crate::schedules::RunRoute::WorkThread {
+            // A work-thread schedule owns its thread; it never borrows main-console.
+            let threads = self.sessions.thread_store();
+            let store = threads.lock().map_err(|_| "work_thread_unavailable")?;
+            return crate::threads::ensure_scheduled_work_thread(
+                &store,
+                &run.schedule_id,
+                &run.name,
+                run.provider.as_deref(),
+                run.model.as_deref(),
+                chrono::Utc::now(),
+            )
+            .map_err(|_| "work_thread_unavailable".to_owned());
+        }
         let mut thread = run
             .target_thread_id
             .as_deref()
@@ -242,7 +256,7 @@ impl ScheduleRoutes {
             thread = crate::threads::MAIN_CONSOLE_THREAD_ID;
         }
         crate::threads::validate_id(thread).map_err(|_| "invalid_target_thread")?;
-        Ok(thread)
+        Ok(thread.to_owned())
     }
 
     /// Freeze the actual project rules before choosing a tier or probing a provider.
@@ -252,6 +266,7 @@ impl ScheduleRoutes {
         req: &mut ResolvedPromptRequest,
     ) -> Result<Vec<String>, String> {
         let thread = self.target_thread(run)?;
+        let thread = thread.as_str();
         req.project = self
             .sessions
             .get_thread(thread)
@@ -292,6 +307,7 @@ impl ScheduleRoutes {
     ) -> Result<String, String> {
         let computed = requested_auto && run.compute.is_some() && req.provider != "auto";
         let thread = self.target_thread(run)?;
+        let thread = thread.as_str();
         let prompt = if computed {
             req.prompt.clone()
         } else {
