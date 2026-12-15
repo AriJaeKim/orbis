@@ -13,7 +13,12 @@ pub use snapshot::{Document, backlog_documents};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use std::{path::Path, time::Duration};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
+};
 
 #[derive(Debug, PartialEq)]
 pub enum Error {
@@ -99,6 +104,73 @@ const MAX_RECEIPT_NOTE_BYTES: usize = 2048;
 const MAX_RECEIPT_REFERENCE_BYTES: usize = 1024;
 const MAX_ACTIVE_BACKLOG_ITEMS: i64 = 10_000;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CACHED_LEDGERS: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(windows)]
+    creation_time: u64,
+    #[cfg(not(any(unix, windows)))]
+    len: u64,
+}
+
+struct CachedLedger {
+    ledger: Arc<Mutex<Ledger>>,
+    identity: FileIdentity,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct LedgerCache {
+    entries: HashMap<PathBuf, CachedLedger>,
+    tick: u64,
+}
+
+static SHARED_LEDGERS: OnceLock<Mutex<LedgerCache>> = OnceLock::new();
+
+fn validate_ledger_dir(dir: &Path) -> Result<PathBuf> {
+    crate::storage::ensure_dir_no_reparse(dir).map_err(|_| Error::Unavailable)?;
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        crate::storage::regular_exists_no_follow(&dir.join(format!("backlog.sqlite3{suffix}")))
+            .map_err(|_| Error::Unavailable)?;
+    }
+    Ok(dir.join("backlog.sqlite3"))
+}
+
+fn file_identity(path: &Path) -> Result<Option<FileIdentity>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if crate::storage::is_reparse_or_symlink(&meta) || !meta.is_file() {
+                return Err(Error::Unavailable);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                Ok(Some(FileIdentity {
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                }))
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                Ok(Some(FileIdentity {
+                    creation_time: meta.creation_time(),
+                }))
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                Ok(Some(FileIdentity { len: meta.len() }))
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(Error::Unavailable),
+    }
+}
 
 pub(crate) fn normalize_repo(repo: &str) -> Result<String> {
     if repo.len() > MAX_REPO_BYTES {
@@ -115,13 +187,7 @@ pub(crate) fn normalize_repo(repo: &str) -> Result<String> {
 pub struct Ledger(Connection);
 mod slot_refill_dispatch;
 impl Ledger {
-    pub fn open(dir: &Path) -> Result<Self> {
-        crate::storage::ensure_dir_no_reparse(dir).map_err(|_| Error::Unavailable)?;
-        let path = dir.join("backlog.sqlite3");
-        for suffix in ["", "-wal", "-shm", "-journal"] {
-            crate::storage::regular_exists_no_follow(&dir.join(format!("backlog.sqlite3{suffix}")))
-                .map_err(|_| Error::Unavailable)?;
-        }
+    fn open_validated(path: &Path) -> Result<Self> {
         let conn = Connection::open_with_flags(
             path,
             rusqlite::OpenFlags::default() | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -132,6 +198,57 @@ impl Ledger {
         )?;
         conn.execute_batch(schema::SCHEMA)?;
         Ok(Self(conn))
+    }
+    pub fn open(dir: &Path) -> Result<Self> {
+        let path = validate_ledger_dir(dir)?;
+        Self::open_validated(&path)
+    }
+    pub fn shared(dir: &Path) -> Result<Arc<Mutex<Self>>> {
+        let path = validate_ledger_dir(dir)?;
+        let key = std::path::absolute(dir).map_err(|_| Error::Unavailable)?;
+        let current_identity = file_identity(&path)?;
+        let cache_lock = SHARED_LEDGERS.get_or_init(|| Mutex::new(LedgerCache::default()));
+        let mut cache_guard = cache_lock.lock().unwrap_or_else(|poisoned| {
+            let mut guard = poisoned.into_inner();
+            guard.entries.clear();
+            guard
+        });
+        let cache = &mut *cache_guard;
+        if let Some(identity) = current_identity
+            && let Some(entry) = cache.entries.get_mut(&key)
+            && entry.identity == identity
+            && !entry.ledger.is_poisoned()
+        {
+            cache.tick = cache.tick.wrapping_add(1);
+            entry.last_used = cache.tick;
+            return Ok(Arc::clone(&entry.ledger));
+        }
+        cache.entries.remove(&key);
+        let ledger = Self::open_validated(&path)?;
+        let identity = file_identity(&path)?.ok_or(Error::Unavailable)?;
+        while cache.entries.len() >= MAX_CACHED_LEDGERS {
+            let Some(oldest_key) = cache
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(dir_key, _)| dir_key.clone())
+            else {
+                break;
+            };
+            cache.entries.remove(&oldest_key);
+        }
+        cache.tick = cache.tick.wrapping_add(1);
+        let last_used = cache.tick;
+        let shared = Arc::new(Mutex::new(ledger));
+        cache.entries.insert(
+            key,
+            CachedLedger {
+                ledger: Arc::clone(&shared),
+                identity,
+                last_used,
+            },
+        );
+        Ok(shared)
     }
     fn write<T>(&mut self, action: impl FnOnce(&Transaction) -> Result<T>) -> Result<T> {
         let tx = self

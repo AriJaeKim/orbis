@@ -338,3 +338,135 @@ fn summary_escapes_fields_and_counts_byte_overflow() {
     assert!(shown < snapshot::MAX_SUMMARY_P0_ITEMS as usize);
     assert!(out.contains(&format!("+{} more P0\n", rows.len() - shown)));
 }
+
+#[test]
+fn shared_connection_reuses_and_bounds_cache() {
+    let dir = crate::storage::tests::temp_root("backlog-shared-reuse");
+    let first = Ledger::shared(&dir).unwrap();
+    let second = Ledger::shared(&dir).unwrap();
+    assert!(Arc::ptr_eq(&first, &second));
+    let id = first.lock().unwrap().upsert(&entry("cached")).unwrap();
+    assert!(second.lock().unwrap().summary().unwrap().contains(&id));
+
+    for i in 0..MAX_CACHED_LEDGERS {
+        let extra = crate::storage::tests::temp_root(&format!("backlog-shared-evict-{i}"));
+        let _ = Ledger::shared(&extra).unwrap();
+    }
+    let cache_len = SHARED_LEDGERS
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .entries
+        .len();
+    assert!(cache_len <= MAX_CACHED_LEDGERS);
+
+    let reopened = Ledger::shared(&dir).unwrap();
+    assert!(!Arc::ptr_eq(&first, &reopened));
+    assert!(reopened.lock().unwrap().summary().unwrap().contains(&id));
+}
+
+#[test]
+fn shared_connection_handles_concurrent_reads_and_writes() {
+    let dir = crate::storage::tests::temp_root("backlog-shared-concurrent");
+    let writer_count = 4usize;
+    let reader_count = 4usize;
+    let ops_per_thread = 10usize;
+    let mut handles = Vec::with_capacity(writer_count + reader_count);
+
+    for w in 0..writer_count {
+        let dir = dir.clone();
+        handles.push(std::thread::spawn(move || {
+            for i in 0..ops_per_thread {
+                let shared = Ledger::shared(&dir).unwrap();
+                let mut db = shared.lock().unwrap();
+                db.upsert(&entry(&format!("w{w}-i{i}"))).unwrap();
+            }
+        }));
+    }
+    for _ in 0..reader_count {
+        let dir = dir.clone();
+        handles.push(std::thread::spawn(move || {
+            for _ in 0..ops_per_thread {
+                let shared = Ledger::shared(&dir).unwrap();
+                let mut db = shared.lock().unwrap();
+                let _ = db.summary().unwrap();
+                let _ = snapshot::list(&mut db.0, Default::default()).unwrap();
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+
+    let shared = Ledger::shared(&dir).unwrap();
+    let mut db = shared.lock().unwrap();
+    let listed = snapshot::list(&mut db.0, Default::default()).unwrap();
+    assert_eq!(listed["counts"]["total"], (writer_count * ops_per_thread) as i64);
+    assert_eq!(events(&db), (writer_count * ops_per_thread) as i64);
+}
+
+#[test]
+fn composite_indexes_exist_in_sqlite_master() {
+    let db = ledger();
+    let mut stmt = db
+        .0
+        .prepare("SELECT name FROM sqlite_master WHERE type='index' AND name LIKE 'idx_backlog_%'")
+        .unwrap();
+    let names: std::collections::HashSet<String> = stmt
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    for expected in [
+        "idx_backlog_active_repo_status_priority",
+        "idx_backlog_active_source",
+        "idx_backlog_events_item_at",
+    ] {
+        assert!(names.contains(expected), "missing index {expected}");
+    }
+}
+
+#[test]
+fn shared_connection_recovers_from_poison_and_recreated_dir() {
+    let poison_dir = crate::storage::tests::temp_root("backlog-shared-poison");
+    let poisoned = Ledger::shared(&poison_dir).unwrap();
+    let first_id = poisoned.lock().unwrap().upsert(&entry("before-panic")).unwrap();
+    let poison_clone = Arc::clone(&poisoned);
+    let _ = std::thread::spawn(move || {
+        let _guard = poison_clone.lock().unwrap();
+        panic!("intentional poison test");
+    })
+    .join();
+    assert!(poisoned.is_poisoned());
+    let recovered = Ledger::shared(&poison_dir).unwrap();
+    assert!(!Arc::ptr_eq(&poisoned, &recovered));
+    assert!(
+        recovered
+            .lock()
+            .unwrap()
+            .summary()
+            .unwrap()
+            .contains(&first_id)
+    );
+
+    let recreate_dir = crate::storage::tests::temp_root("backlog-shared-recreate");
+    {
+        let initial = Ledger::shared(&recreate_dir).unwrap();
+        assert_eq!(
+            initial.lock().unwrap().upsert(&entry("old-dir")).unwrap(),
+            "BL-0001"
+        );
+    }
+    #[cfg(windows)]
+    for i in 0..MAX_CACHED_LEDGERS {
+        let filler = crate::storage::tests::temp_root(&format!("backlog-recreate-evict-{i}"));
+        let _ = Ledger::shared(&filler).unwrap();
+    }
+    std::fs::remove_dir_all(&recreate_dir).unwrap();
+    std::fs::create_dir_all(&recreate_dir).unwrap();
+    let fresh = Ledger::shared(&recreate_dir).unwrap();
+    let mut fresh_db = fresh.lock().unwrap();
+    assert_eq!(fresh_db.upsert(&entry("new-dir")).unwrap(), "BL-0001");
+    assert_eq!(events(&fresh_db), 1);
+}
