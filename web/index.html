@@ -66340,12 +66340,25 @@ function fwRecentWork(host, work) {
     el.__fwT3WakeBound = true;
     el.addEventListener("click", (event) => {
       const link = event.target && event.target.closest && event.target.closest(".fw-t3-wake-link");
-      if (!link) return;
-      event.preventDefault();
-      event.stopPropagation();
-      const id = link.getAttribute("data-t3-thread-id");
-      if (!id) return;
-      loadThread("t3:" + id, null, { id, title: link.getAttribute("data-t3-thread-title") || id, model: "T3" });
+      if (link) {
+        event.preventDefault();
+        event.stopPropagation();
+        const id = link.getAttribute("data-t3-thread-id");
+        if (!id) return;
+        loadThread("t3:" + id, null, { id, title: link.getAttribute("data-t3-thread-title") || id, model: "T3" });
+        return;
+      }
+      const copyBtn = event.target && event.target.closest && event.target.closest(".fw-md-copy");
+      if (copyBtn && typeof copyBtn.closest === "function" && (!el.contains || el.contains(copyBtn))) {
+        const entry = copyBtn.closest(".orch-entry");
+        const raw = entry && entry.dataset && typeof entry.dataset.rawMessage === "string" ? entry.dataset.rawMessage : "";
+        if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          navigator.clipboard.writeText(raw).then(() => {
+            copyBtn.textContent = "Copied";
+            setTimeout(() => { copyBtn.textContent = "Copy"; }, 1400);
+          }).catch(() => {});
+        }
+      }
     });
   }
 
@@ -66707,19 +66720,6 @@ function fwRecentWork(host, work) {
       }
       if (isDockedOrch && orchStream) {
         bindT3WakeLinks(orchStream);
-        if (!orchStream.__fwDelegatedCopyBound) {
-          orchStream.__fwDelegatedCopyBound = true;
-          orchStream.addEventListener("click", (ev) => {
-            const btn = ev.target && ev.target.closest ? ev.target.closest(".fw-md-copy") : null;
-            if (!btn || !orchStream.contains(btn)) return;
-            const entry = btn.closest(".orch-entry");
-            const raw = entry && typeof entry.dataset.rawMessage === "string" ? entry.dataset.rawMessage : "";
-            navigator.clipboard?.writeText(raw).then(() => {
-              btn.textContent = "Copied";
-              setTimeout(() => { btn.textContent = "Copy"; }, 1400);
-            }).catch(() => {});
-          });
-        }
         orchStream.innerHTML = "";
         msgs.forEach((m) => {
           const role = String(m.role || "assistant").toLowerCase();
