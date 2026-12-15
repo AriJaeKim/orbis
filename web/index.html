@@ -65860,7 +65860,7 @@ function fwRecentWork(host, work) {
     const ts = (isDockedOrch && orchStream) ? orchStream : streamEl;
     if (!ts) return;
     const clone = ts.cloneNode(true);
-    clone.querySelectorAll("#fwOrchWorkingBubble, #fwMainConsoleLiveFeed").forEach((n) => n.remove());
+    clone.querySelectorAll("#fwOrchWorkingBubble, #fwMainConsoleLiveFeed, .reply-toggle, .reply-preview").forEach((n) => n.remove());
     const hasContent = !!clone.querySelector('.orch-entry, .fw-chat-msg, .fw-chat-subagent-card');
     if (hasContent) {
       try { window.__fwSavedMainConsoleHtml = clone.innerHTML; } catch (_) {}
@@ -66707,6 +66707,19 @@ function fwRecentWork(host, work) {
       }
       if (isDockedOrch && orchStream) {
         bindT3WakeLinks(orchStream);
+        if (!orchStream.__fwDelegatedCopyBound) {
+          orchStream.__fwDelegatedCopyBound = true;
+          orchStream.addEventListener("click", (ev) => {
+            const btn = ev.target && ev.target.closest ? ev.target.closest(".fw-md-copy") : null;
+            if (!btn || !orchStream.contains(btn)) return;
+            const entry = btn.closest(".orch-entry");
+            const raw = entry && typeof entry.dataset.rawMessage === "string" ? entry.dataset.rawMessage : "";
+            navigator.clipboard?.writeText(raw).then(() => {
+              btn.textContent = "Copied";
+              setTimeout(() => { btn.textContent = "Copy"; }, 1400);
+            }).catch(() => {});
+          });
+        }
         orchStream.innerHTML = "";
         msgs.forEach((m) => {
           const role = String(m.role || "assistant").toLowerCase();
@@ -66757,6 +66770,14 @@ function fwRecentWork(host, work) {
                 ? new Date(parsed).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
                 : String(rawTs);
               f.appendChild(tsEl);
+            }
+            const histProvModel = [m.provider, m.model].filter(Boolean).join(" · ");
+            if (histProvModel) {
+              const badge = document.createElement("span");
+              badge.className = "tag mono";
+              badge.style.cssText = "font-size:10.5px;padding:1px 7px;margin-left:4px;opacity:0.9;";
+              badge.textContent = histProvModel;
+              f.appendChild(badge);
             }
             return f;
           })() : null;

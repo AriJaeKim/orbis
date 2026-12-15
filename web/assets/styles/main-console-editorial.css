@@ -1,16 +1,16 @@
 /* Main Console T3-style editorial typography inside bordered assistant messages. */
 #orchPage.is-docked-main #orchStream .orch-entry[data-kind="assistant"]:not(.fw-subs-card) {
-  border: 1px solid var(--line, rgba(148, 163, 184, 0.22));
-  border-radius: 14px;
-  padding: 13px 16px;
-  background: var(--bg-card, rgba(17, 20, 28, 0.72));
+  border: 1px solid var(--line, rgba(148, 163, 184, 0.24)) !important;
+  border-radius: 14px !important;
+  padding: 13px 16px !important;
+  background: var(--bg-card, rgba(17, 20, 28, 0.72)) !important;
   box-shadow: none;
   gap: 6px;
 }
 
 :root[data-theme="light"] #orchPage.is-docked-main #orchStream .orch-entry[data-kind="assistant"]:not(.fw-subs-card) {
-  border-color: var(--line, rgba(15, 23, 42, 0.14));
-  background: var(--bg-card, rgba(255, 255, 255, 0.92));
+  border-color: var(--line, rgba(15, 23, 42, 0.16)) !important;
+  background: var(--bg-card, rgba(255, 255, 255, 0.92)) !important;
 }
 
 :root[data-fw-surface="transparent"] #orchPage.is-docked-main #orchStream .orch-entry[data-kind="assistant"]:not(.fw-subs-card),
@@ -25,17 +25,18 @@
 }
 
 #orchPage.is-docked-main #orchStream .orch-entry[data-kind="assistant"]:not(.fw-subs-card) .fw-md {
-  font-family: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
-  font-size: 15px;
-  line-height: 1.56;
+  font-family: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif) !important;
+  font-size: 15px !important;
+  line-height: 1.56 !important;
   letter-spacing: -0.005em;
   color: var(--ink, #f1f5f9);
   word-break: break-word;
 }
 
 #orchPage.is-docked-main #orchStream .orch-entry[data-kind="assistant"]:not(.fw-subs-card) .fw-md p {
-  font-size: 15px;
-  line-height: 1.56;
+  font-family: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif) !important;
+  font-size: 15px !important;
+  line-height: 1.56 !important;
   margin: 0 0 10px 0;
   color: var(--ink, #f1f5f9);
 }
@@ -82,6 +83,10 @@
 #orchPage.is-docked-main #orchStream .orch-entry[data-kind="assistant"]:not(.fw-subs-card) details.fw-reply-activity > summary {
   display: flex;
   align-items: center;
+  flex-wrap: nowrap !important;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   gap: 6px;
   padding: 2px 0;
   margin: 0;
@@ -93,6 +98,13 @@
   line-height: 1.35;
   cursor: pointer;
   list-style: none;
+}
+
+#orchPage.is-docked-main #orchStream .orch-entry[data-kind="assistant"]:not(.fw-subs-card) details.fw-reply-activity > summary .fw-reply-activity-meta {
+  flex-wrap: nowrap !important;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 #orchPage.is-docked-main #orchStream .orch-entry[data-kind="assistant"]:not(.fw-subs-card) details.fw-reply-activity > summary::-webkit-details-marker {
