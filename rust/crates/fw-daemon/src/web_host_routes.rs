@@ -4950,9 +4950,8 @@ fn is_cli_quota_exhausted_message(lower: &str) -> bool {
 
 /// [`crate::schedules::ScheduleDispatcher`] backed by a [`PromptExecutor`] (such as
 /// [`HarnessPromptExecutor`]). Routes due schedules through the configured provider,
-/// defaulting to `"auto"` when no provider is pinned. Scheduled `"auto"` runs go only to
-/// tool-capable agent CLIs (see [`SCHEDULE_TOOL_CAPABLE_PROVIDERS`]); an explicit pin,
-/// including a local one such as `qwen4`, is honored as given.
+/// defaulting to `"auto"` when no provider is pinned. Direct auto runs require a tool-capable
+/// CLI unless the compute phase declares text-only work. Explicit pins are honored.
 enum SchedulePromptExecutor {
     Custom(Arc<dyn PromptExecutor>),
     Harness(HarnessPromptExecutor),
@@ -4978,9 +4977,10 @@ pub struct PromptExecutorScheduleDispatcher {
     toggles: Option<crate::toggles::ToggleStore>,
     cloud_snapshot: Option<Arc<ScheduleCloudSnapshot>>,
     now_fn: fn() -> DateTime<Utc>,
+    memory_fn: fn() -> Option<crate::host::MemorySnapshot>,
 }
 
-/// Agent CLIs that can run shell, filesystem, git and `gh` tools. Scheduled `"auto"` runs are
+/// Agent CLIs that can run shell, filesystem, git and `gh` tools. Unclassified schedules are
 /// autonomous loops that need those tools, so they route only to these providers and never to
 /// a toolless loopback chat endpoint (`qwen4`, `local`, `bonsai`, `colab`), which would reply
 /// with invented command output instead of doing the work.
@@ -5004,6 +5004,7 @@ impl PromptExecutorScheduleDispatcher {
             routes: Default::default(),
             cloud_snapshot: None,
             now_fn: Utc::now,
+            memory_fn: crate::host::sample_memory,
         }
     }
 
@@ -5068,6 +5069,7 @@ impl PromptExecutorScheduleDispatcher {
             routes: Default::default(),
             cloud_snapshot: None,
             now_fn: Utc::now,
+            memory_fn: crate::host::sample_memory,
         }
     }
 
@@ -6775,6 +6777,9 @@ fn respond_api_prompt_inner(
         },
         None => None,
     };
+    // Only the private scheduler supplies a pre-admitted compute target. Keep
+    // recording in the requested thread without replacing that target.
+    let scheduled_target = config.is_some_and(|cfg| cfg.scheduled_turn) && req.provider.is_some();
     let recording = if req.record_in_thread {
         let Some(id) = thread_id.as_deref() else {
             return error(400, "missing_thread_id");
@@ -6802,7 +6807,7 @@ fn respond_api_prompt_inner(
         req.history = Some(recent_thread_history(&thread));
         // Project feeds carry a role and a placeholder model. Use the selected
         // project target, subject to the normal prompt validation below.
-        if thread.role.as_deref() != Some(crate::threads::PROJECT_FEED_ROLE) {
+        if !scheduled_target && thread.role.as_deref() != Some(crate::threads::PROJECT_FEED_ROLE) {
             if config.is_some_and(|cfg| cfg.scheduled_turn)
                 && schedule_runner::check_provider(snap.status, snap.providers, &thread.provider, now).is_err()
             {
@@ -6871,7 +6876,13 @@ fn respond_api_prompt_inner(
             Ok(id) => id,
             Err(code) => return error(503, code),
         };
-        if provider == "auto" || !req.provider.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&provider)) {
+        if scheduled_target {
+            let target = req.provider.as_deref()
+                .and_then(|p| crate::threads::project_assignment::canonical(p).ok());
+            if target.as_ref() != Some(&provider) {
+                return error(503, "project_provider_unavailable");
+            }
+        } else if provider == "auto" || !req.provider.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&provider)) {
             req.model = None;
             req.resolved_model = None;
         }
@@ -12709,6 +12720,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             legacy_target: false, execution_mode: crate::schedules::ExecutionMode::Direct, target_thread_id: None,
             provider: None,
             model: None,
+            compute: None,
             reasoning_effort: Some("low".into()),
             scheduled_for_ms: 1_000,
             run_number: 1,
@@ -12861,6 +12873,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             legacy_target: false, execution_mode: crate::schedules::ExecutionMode::Direct, target_thread_id: None,
             provider: provider.map(str::to_owned),
             model: model.map(str::to_owned),
+            compute: None,
             reasoning_effort: None,
             scheduled_for_ms: 1_000,
             run_number: 1,
@@ -14671,6 +14684,8 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         }
     }
 
+    include!("schedule_compute_tests.rs");
+
     fn schedule_run_for_fallback_test() -> crate::schedules::DueScheduleRun {
         crate::schedules::DueScheduleRun {
             core_id: None,
@@ -14681,6 +14696,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             legacy_target: false, execution_mode: crate::schedules::ExecutionMode::Direct, target_thread_id: None,
             provider: Some("auto".into()),
             model: None,
+            compute: None,
             reasoning_effort: None,
             scheduled_for_ms: 1_000,
             run_number: 1,
@@ -16690,6 +16706,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             legacy_target: false, execution_mode: crate::schedules::ExecutionMode::Direct, target_thread_id: None,
             provider: Some("local".into()),
             model: None,
+            compute: None,
             reasoning_effort: None,
             scheduled_for_ms: 1_000,
             run_number: 1,

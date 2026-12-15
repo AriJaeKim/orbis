@@ -119,6 +119,10 @@ fn place_delegate(
         if !text_only {
             return Err(error(400, "loopback_delegate_read_only"));
         }
+        if let Some(exec) = balance.schedule_loopback {
+            pinned = Some((exec, input.model.clone().ok_or_else(|| error(400, "invalid_request"))?));
+            local_limit = Some(crate::auto_router::MAX_CONCURRENT_LOCAL_REQUESTS);
+        }
         (provider.to_owned(), input.model.clone().unwrap_or_else(|| "auto".into()), None)
     } else if let Some(route_policy) = routing.filter(|_| input.provider == "auto") {
         let rules = match toggles.map(ToggleStore::load).transpose() {
@@ -182,7 +186,7 @@ fn place_delegate(
         let Some(model) = input.model.clone() else {
             return Err(error(400, "invalid_request"));
         };
-        (input.provider.clone(), model, None)
+        (input.provider.clone(), model, balance.schedule_effort)
     };
     if !permitted(&provider) {
         return Err(error(403, "project_provider_not_assigned"));

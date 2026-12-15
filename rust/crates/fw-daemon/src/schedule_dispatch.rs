@@ -136,9 +136,9 @@ pub(crate) type Routes = Arc<OnceLock<ScheduleRoutes>>;
 pub(crate) struct ScheduleRoutes {
     sessions: Arc<SessionService>,
     web: WebHostConfig,
-    policy: Option<AutoPolicyStore>,
+    pub(crate) policy: Option<AutoPolicyStore>,
     live: Option<crate::live_routes::LiveServices>,
-    eval: Option<ProviderEvalStore>,
+    pub(crate) eval: Option<ProviderEvalStore>,
     toggles: Option<ToggleStore>,
     slots: Arc<AtomicUsize>,
     completions: Arc<Completions>,
@@ -215,8 +215,10 @@ impl ScheduleRoutes {
         req: &ResolvedPromptRequest,
         requested_auto: bool,
         is_orchestrator: bool,
+        loopback: Option<crate::web_host_routes::HarnessPromptExecutor>,
         snap: &Snapshot<'_>,
     ) -> Result<String, String> {
+        let computed = requested_auto && run.compute.is_some() && req.provider != "auto";
         let mut thread = run
             .target_thread_id
             .as_deref()
@@ -243,13 +245,24 @@ impl ScheduleRoutes {
             ExecutionMode::Console => {
                 let _slot = try_acquire_slot(&self.slots, MAX_CONCURRENT_WEB_PROMPTS)
                     .ok_or(crate::schedules::CONSOLE_BUSY)?;
-                let body = json!({"thread_id":thread,"prompt":prompt,"record_in_thread":true,
+                let mut body = json!({"thread_id":thread,"prompt":prompt,"record_in_thread":true,
                     "prompt_id":id,"rag_auto_inject":true,"ad_hoc":false,"effort":req.effort});
+                if computed {
+                    body["provider"] = json!(req.provider);
+                    body["model"] = json!(req.model);
+                }
+                let pinned;
+                let web = if let Some(exec) = loopback {
+                    pinned = self.web.clone().with_prompt_executor(Arc::new(exec));
+                    &pinned
+                } else {
+                    &self.web
+                };
                 let response = crate::web_host_routes::respond_api_prompt_with_stores(
                     None,
                     body.to_string().as_bytes(),
                     snap,
-                    Some(&self.web),
+                    Some(web),
                     self.policy.as_ref(),
                     self.eval.as_ref(),
                     Utc::now(),
@@ -274,6 +287,9 @@ impl ScheduleRoutes {
                 let body = json!({"id":id,"parent_thread_id":thread,"prompt":prompt,"provider":req.provider,"model":req.model});
                 self.delegate(&id, body, snap, BalanceContext {
                     live: self.live.as_ref(),
+                    schedule_loopback: loopback,
+                    schedule_effort: req.effort.as_deref().filter(|_| computed)
+                        .and_then(crate::dispatch_eval::EffortLevel::parse),
                     inherited_auto: requested_auto && req.provider != "auto",
                     is_orchestrator,
                     ..Default::default()

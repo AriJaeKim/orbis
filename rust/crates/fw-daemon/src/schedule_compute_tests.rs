@@ -1,0 +1,134 @@
+mod schedule_compute_tests {
+    use super::*;
+    use crate::schedules::ScheduleDispatcher;
+    use fw_core::policy_eval::compute::{ComputeContext, Phase};
+
+    fn dispatcher(exec: Arc<dyn PromptExecutor>) -> PromptExecutorScheduleDispatcher {
+        let mut d = PromptExecutorScheduleDispatcher::new(exec)
+            .with_cloud_fallback_snapshot(cloud_snapshot_for_test())
+            .with_now_fn(fixed_now);
+        d.memory_fn = || crate::host::snapshot_from_bytes(100, 30);
+        d
+    }
+
+    #[test]
+    fn observe_uses_real_slot_checks_then_colab_then_cloud() {
+        let cli = Arc::new(MockCliPromptRunner::new("cloud"));
+        let harness = (*delegate_executor(true, true))
+            .clone()
+            .with_cli_runner(cli.clone());
+        let tracker = harness.local_concurrency.clone();
+        let mut d = dispatcher(Arc::new(harness.clone()));
+        d.executor = SchedulePromptExecutor::Harness(harness);
+        let mut run = schedule_run_for_fallback_test();
+        run.prompt = "Summarize the supplied text".into();
+        run.compute = Some(ComputeContext {
+            phase: Phase::Observe,
+            ..Default::default()
+        });
+        assert!(d.dispatch(&run).unwrap().starts_with("[qwen4/"));
+        let _busy = tracker
+            .try_acquire(DEFAULT_QWEN4_ABLITERATED_BASE_URL)
+            .unwrap();
+        assert!(d.dispatch(&run).unwrap().starts_with("[colab/"));
+        assert!(cli.recorded.lock().unwrap().is_empty());
+        let _colab_busy = tracker.try_acquire_colab().unwrap();
+        assert!(d.dispatch(&run).unwrap().ends_with("] cloud"));
+        let calls = cli.recorded.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].provider, "claude");
+        assert_eq!(calls[0].effort.as_deref(), Some("medium"));
+    }
+
+    #[test]
+    fn unknown_ram_skips_local_and_risk_classification_overrides_observe() {
+        let cli = Arc::new(MockCliPromptRunner::new("answer"));
+        let harness = (*delegate_executor(true, true))
+            .clone()
+            .with_cli_runner(cli);
+        let mut d = dispatcher(Arc::new(harness.clone()));
+        d.executor = SchedulePromptExecutor::Harness(harness);
+        d.memory_fn = || None;
+        let mut run = schedule_run_for_fallback_test();
+        run.compute = Some(ComputeContext {
+            phase: Phase::Observe,
+            ..Default::default()
+        });
+        run.prompt = "Summarize the supplied text".into();
+        assert!(d.dispatch(&run).unwrap().starts_with("[colab/"));
+        run.prompt = "Review auth changes".into();
+        assert_eq!(d.dispatch(&run).unwrap(), "[codex/gpt-6.3-astra] answer");
+    }
+
+    #[test]
+    fn targeted_astra_bypasses_healthy_local_and_stops_after_one_stall() {
+        let cli = Arc::new(MockCliPromptRunner::new("answer"));
+        let harness = (*delegate_executor(true, true))
+            .clone()
+            .with_cli_runner(cli.clone());
+        let mut d = dispatcher(Arc::new(harness.clone()));
+        d.executor = SchedulePromptExecutor::Harness(harness);
+        let mut run = schedule_run_for_fallback_test();
+        run.model = Some("stale-model".into());
+        for (context, effort) in [
+            (json!({"phase":"build"}), "high"),
+            (json!({"phase":"observe","stall_count":1}), "low"),
+            (json!({"phase":"audit","merge_conflict":true}), "high"),
+        ] {
+            run.compute = Some(serde_json::from_value(context).unwrap());
+            assert_eq!(d.dispatch(&run).unwrap(), "[codex/gpt-6.3-astra] answer");
+            let call = cli.recorded.lock().unwrap().pop().unwrap();
+            assert_eq!(call.effort.as_deref(), Some(effort));
+        }
+        run.compute.as_mut().unwrap().stall_count = 2;
+        assert_eq!(d.dispatch(&run).unwrap_err(), "replan_required");
+        assert!(cli.recorded.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn astra_cannot_use_unknown_exhausted_disabled_or_held_codex() {
+        for case in ["unknown", "capped", "disabled", "held", "stale"] {
+            let exec = Arc::new(StubPromptExecutor::new("unexpected"));
+            let (mut status, mut providers) = cloud_snapshot_for_test()().unwrap();
+            match case {
+                "unknown" => status["meters"]["codex"]["weekly"] = Value::Null,
+                "capped" => status["meters"]["codex"]["weekly"]["pct"] = json!(100),
+                "disabled" => providers["codex"]["enabled"] = json!(false),
+                "held" => status["provider_pacing_modes"]["codex"] = json!("hold"),
+                _ => status["meters"]["codex"]["stale"] = json!(true),
+            }
+            let d = dispatcher(exec.clone()).with_cloud_fallback_snapshot(Arc::new(move || {
+                Some((status.clone(), providers.clone()))
+            }));
+            let mut run = schedule_run_for_fallback_test();
+            run.compute = Some(ComputeContext {
+                phase: Phase::Build,
+                ..Default::default()
+            });
+            assert_eq!(d.dispatch(&run).unwrap_err(), "astra_unavailable", "{case}");
+            assert!(exec.recorded.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn missing_fast_cli_reselects_and_explicit_pins_stay_pinned() {
+        let exec = Arc::new(ModelRecordingExecutor {
+            calls: Mutex::new(vec![]),
+            missing: vec!["claude"],
+        });
+        let d = dispatcher(exec.clone());
+        let mut run = schedule_run_for_fallback_test();
+        run.compute = Some(ComputeContext::default());
+        d.dispatch(&run).unwrap();
+        run.provider = Some("codex".into());
+        run.model = Some("pinned".into());
+        run.compute.as_mut().unwrap().phase = Phase::Build;
+        d.dispatch(&run).unwrap();
+        let calls = exec.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].0, "claude");
+        assert_ne!(calls[1].0, "claude");
+        assert_ne!(calls[1].1.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(calls[2], ("codex".into(), Some("pinned".into())));
+    }
+}

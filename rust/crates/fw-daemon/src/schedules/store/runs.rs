@@ -55,6 +55,7 @@ impl ScheduleStore {
                 target_thread_id: record.target_thread_id.clone(),
                 provider: record.provider.clone(),
                 model: record.model.clone(),
+                compute: record.compute,
                 reasoning_effort: record.reasoning_effort.clone(),
                 scheduled_for_ms: now_ms,
                 run_number: record.run_count,
@@ -204,11 +205,7 @@ impl ScheduleStore {
                     &record.cadence,
                     scheduled_for_ms,
                     now_ms,
-                    if record.execution_mode == ExecutionMode::Console && record.core_id.is_none() {
-                        None
-                    } else {
-                        quota_windows.reset_at_ms(record.provider.as_deref())
-                    },
+                    quota_windows.schedule_reset_ms(record),
                     is_orchestrator(&record.name, record.target_thread_id.as_deref()),
                 ) {
                     record.next_run_at_ms = Some(recovery_ms);
@@ -265,6 +262,7 @@ impl ScheduleStore {
                     target_thread_id: record.target_thread_id.clone(),
                     provider: record.provider.clone(),
                     model: record.model.clone(),
+                    compute: record.compute,
                     reasoning_effort: record.reasoning_effort.clone(),
                     scheduled_for_ms,
                     run_number: record.run_count,

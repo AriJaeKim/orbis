@@ -77,6 +77,57 @@ mod schedule_routes {
     include!("schedule_busy_tests.rs");
 
     #[test]
+    fn schedule_compute_survives_storage_and_controls_console_delegate_and_direct() {
+        struct Echo;
+        impl PromptExecutor for Echo {
+            fn execute(&self, req: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
+                let model = req.model.clone().unwrap_or_default();
+                Ok(PromptExecutionOutput {
+                    reply: format!("{} {model} {}", req.provider, req.effort.as_deref().unwrap_or_default()),
+                    provider: req.provider.clone(), model, latency_ms: None,
+                })
+            }
+        }
+        let (dir, svc, stub) = session_harness();
+        let svc = Arc::new(svc);
+        stub.set_behavior(crate::runner::StubBehavior::CompleteImmediately { summary: "done".into() });
+        let server = LoopbackServer::bind(0, Some(bearer())).unwrap()
+            .with_prompt_executor(Arc::new(Echo))
+            .with_live_services(delegate_guards::healthy())
+            .with_auto_policy(AutoPolicyStore::new(&dir));
+        let dispatcher = PromptExecutorScheduleDispatcher::new(Arc::new(Echo))
+            .with_cloud_fallback_snapshot(Arc::new(delegate_snapshot));
+        server.attach_schedule_routes(&dispatcher.routes, svc.clone(), None);
+        let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
+        let service = access.service().unwrap();
+        let mut input: Value = serde_json::from_slice(&hourly_schedule("tiered")).unwrap();
+        input["provider"] = json!("auto");
+        input["compute"] = json!({"phase":"build"});
+        let item = create_schedule(&access, input.to_string().as_bytes());
+        let id = item["id"].as_str().unwrap();
+        assert_eq!(item["compute"]["phase"], "build");
+        for bad in [json!({"phase":"unknown"}), json!({"stall_count":-1}), json!({"astra_ready":true})] {
+            assert_eq!(patch(&access, id, json!({"compute": bad})).status, 400);
+        }
+        let run = || {
+            service.request_run(id, 1).unwrap();
+            let report = service.drain_pending(1);
+            let result = service.store().get(id).unwrap().unwrap().last_outcome.unwrap();
+            assert_eq!(report.succeeded, 1, "{result}");
+            result
+        };
+        assert!(run().contains("codex gpt-6.3-astra high"));
+        assert_eq!(svc.get_thread("main-console").unwrap().messages.len(), 2);
+        assert_eq!(patch(&access, id, json!({"execution_mode":"delegate","compute":{"merge_conflict":true}})).status, 200);
+        run();
+        assert_eq!(stub.recorded_runs()[0].model, "gpt-6.3-astra");
+        assert_eq!(patch(&access, id, json!({"execution_mode":"direct","compute":{"stall_count":1}})).status, 200);
+        assert!(run().contains("codex gpt-6.3-astra low"));
+        assert_eq!(patch(&access, id, json!({"compute":null})).status, 200);
+        assert!(service.store().get(id).unwrap().unwrap().compute.is_none());
+    }
+
+    #[test]
     fn schedule_legacy_foreign_targets_survive_store_writes_and_use_console() {
         let (dir, svc, _) = session_harness();
         let svc = Arc::new(svc);

@@ -20,7 +20,7 @@ const MAX_BYTES: usize = 128 * 1024;
 const MAX_AGE_DAYS: i64 = 7;
 const MAX_OUTCOMES: u32 = 200;
 const MIN_RANKED_OUTCOMES: u32 = 5;
-const STALL_LIMIT: u32 = 2;
+use fw_core::policy_eval::compute::REPLAN_STALL_COUNT as STALL_LIMIT;
 const INVALID_REPORT: &str = "invalid_calibration_report";
 const STORE_ERROR: &str = "calibration_store_unavailable";
 
