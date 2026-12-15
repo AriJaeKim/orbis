@@ -27,7 +27,7 @@ def route_constants(root, http):
     """Index file modules by Rust path and bind names visible in http.rs."""
     constants = {}
     token_re = re.compile(
-        r'\bconst\s+(\w+):\s*&str\s*=\s*"(' + ROUTE + r')"'
+        r'\bconst\s+(\w+):\s*&str\s*=\s*"(' + ROUTE + r'|/[a-z-]+)"'
         r'|\bmod\s+(\w+)\s*\{'
         r'|r(?P<raw_hashes>#*)"[\s\S]*?"(?P=raw_hashes)'
         r'|"(?:\\.|[^"\\])*"'
@@ -141,6 +141,18 @@ def dispatched_operations(http, constants):
         if collection in constants:
             operations.update((method, constants[collection] + "/{id}" + suffix)
                               for method in methods.get(variant, ()))
+    # Item routes with a shared prefix and named action suffixes.
+    items = r"(?m)^( +)if let Some\(rest\) = path\.strip_prefix\((\w+)\) \{(.*?)^\1\}"
+    action = (
+        r"if let Some\(id\) = rest\.strip_suffix\((\w+)\) \{\s*"
+        r"return \(!id\.is_empty\(\) && !id\.contains\('/'\)\)\s*"
+        r"\.then_some\(Resource::(\w+)\(id\)\);"
+    )
+    for _, prefix, block in re.findall(items, dispatch, re.S):
+        for suffix, variant in re.findall(action, block):
+            if prefix in constants and suffix in constants:
+                operations.update((method, constants[prefix] + "{id}" + constants[suffix])
+                                  for method in methods.get(variant, ()))
     # Static equality branches in the fallback arm bypass the main match table.
     equality = r'path == "(' + ROUTE + r')"'
     fallback = (

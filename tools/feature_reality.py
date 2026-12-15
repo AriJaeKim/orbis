@@ -112,6 +112,12 @@ def web_requests(script):
         for key in re.findall(CALL + r"V1_ROUTES\.(\w+)(?=\s*[,)+])", script):
             if key in routes:
                 paths.add(routes[key])
+        # Substituting an encoded ID proves use of the item prefix, not a static route.
+        items = dict(re.findall(r'^  (\w+): "(' + ROUTE + r')\{id\}/[a-z0-9_-]+",$', exports, re.M))
+        replace_id = r'V1_ROUTES\.(\w+)\.replace\("\{id\}",\s*encodeURIComponent\(\w+\)\)(?=\s*[,)])'
+        for key in re.findall(CALL + replace_id, script):
+            if key in items:
+                paths.add(items[key])
     # Resolve the page's local request helpers within their own script. A
     # suffix argument is evidence only when the helper passes it to fetch.
     for match in re.finditer(r"function request\(([^)]*)\)\s*\{", script):

@@ -77,6 +77,9 @@ export const V1_ROUTES = Object.freeze({
   getReady: "/v1/ready",
   getSchedules: "/v1/schedules",
   postSchedules: "/v1/schedules",
+  getSecretsPending: "/v1/secrets/pending",
+  postSecretsIdCancel: "/v1/secrets/{id}/cancel",
+  postSecretsIdSubmit: "/v1/secrets/{id}/submit",
   getSkills: "/v1/skills",
   putSkills: "/v1/skills",
   getStandaloneCutover: "/v1/standalone/cutover",
@@ -334,6 +337,17 @@ export const V1_CLIENT = Object.freeze({
   },
   async postSchedules<T>(request: Request<"POST", typeof V1_ROUTES.postSchedules, T>) {
     return request("POST", V1_ROUTES.postSchedules);
+  },
+  async getSecretsPending<T>(request: Request<"GET", typeof V1_ROUTES.getSecretsPending, T>) {
+    return request("GET", V1_ROUTES.getSecretsPending);
+  },
+  async postSecretsIdCancel<T>(request: Request<"POST", string, T>, id: string) {
+    if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid resource identifier");
+    return request("POST", V1_ROUTES.postSecretsIdCancel.replace("{id}", id));
+  },
+  async postSecretsIdSubmit<T>(request: Request<"POST", string, T>, id: string) {
+    if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid resource identifier");
+    return request("POST", V1_ROUTES.postSecretsIdSubmit.replace("{id}", id));
   },
   async getSkills<T>(request: Request<"GET", typeof V1_ROUTES.getSkills, T>) {
     return request("GET", V1_ROUTES.getSkills);
