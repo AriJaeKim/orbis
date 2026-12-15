@@ -50,6 +50,9 @@ impl SidecarLock {
 }
 impl Drop for SidecarLock {
     fn drop(&mut self) {
+        // Explicit LOCK_UN releases flock(2) immediately even if a concurrent
+        // fork() in another thread briefly duplicated this fd before execve().
+        let _ = self._file.unlock();
         HELD.with(|held| held.borrow_mut().remove(&self.id));
     }
 }

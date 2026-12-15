@@ -48,7 +48,7 @@ impl Start {
         Self::new(Outcome::Failed, None, Some(e.to_string()))
     }
 }
-fn control(dir: &Path) -> io::Result<fs::File> {
+fn control(dir: &Path) -> io::Result<crate::storage::FileLock> {
     ensure_dir_no_reparse(dir)?;
     lock(&dir.join("service-control.lock"))?.ok_or_else(|| {
         io::Error::new(
