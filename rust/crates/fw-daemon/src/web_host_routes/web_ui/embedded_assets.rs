@@ -246,16 +246,6 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/styles/gemini-design-system-b.css"),
     ),
     (
-        "styles/ui-polish-pass2-a.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../../web/assets/styles/ui-polish-pass2-a.css"),
-    ),
-    (
-        "styles/ui-polish-pass2-b.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../../web/assets/styles/ui-polish-pass2-b.css"),
-    ),
-    (
         "styles/unified-design-system-a.css",
         WEB_UI_CONTENT_TYPE_CSS,
         include_bytes!("../../../../../../web/assets/styles/unified-design-system-a.css"),

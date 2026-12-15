@@ -5,7 +5,7 @@ const { join } = require("node:path");
 
 const ROOT = join(__dirname, "..");
 const css = readFileSync(join(ROOT, "web", "assets", "styles", "header-gestures-polish.css"), "utf8");
-const orbBubbleCss = readFileSync(join(ROOT, "web", "assets", "styles", "gemini-design-system-b.css"), "utf8");
+const html = readFileSync(join(ROOT, "web", "index.html"), "utf8");
 
 function mobileBlockContaining(selector) {
   const at = css.indexOf(`${selector} {`);
@@ -34,9 +34,9 @@ test("clearance is derived from the bubble's size, edge inset and gap, scaled wi
 });
 
 test("the Orbit bubble is sized and placed from the same tokens", () => {
-  const start = orbBubbleCss.indexOf("/* Draggable floating Orbit bubble");
+  const start = html.indexOf("/* Draggable floating Orbit bubble");
   assert.notEqual(start, -1);
-  const block = orbBubbleCss.slice(start, orbBubbleCss.indexOf("z-index: 48", start));
+  const block = html.slice(start, html.indexOf("z-index: 48", start));
   assert.match(block, /right:\s*var\(--fw-nav-orb-inset, 14px\)\s*!important/);
   assert.match(block, /width:\s*var\(--fw-nav-orb-size, 50px\)\s*!important/);
   assert.match(block, /height:\s*var\(--fw-nav-orb-size, 50px\)\s*!important/);
