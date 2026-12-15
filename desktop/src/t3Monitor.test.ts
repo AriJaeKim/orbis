@@ -77,7 +77,7 @@ function mountViews() {
     ${section("function t3Button(", "function t3Render()")}
     ${section("function parseScheduledTimestampMs(", "function firstScheduledTimestampMs(")}
     ${section("function formatTimestamp(raw)", "function sanitizeRelativePath(")}
-    ${section("function collectOrchestratorOutputItems()", 'window.addEventListener("fw:orch-prompt-finished"')}
+    ${section("function formatOutputTime(ms)", 'window.addEventListener("fw:orch-prompt-finished"')}
     return t3Monitor;
   `)(request, list, stream, open, (tid: string, _b: unknown, thread: unknown) => open(thread || { id: tid }));
   return { list, stream, open, refresh };
