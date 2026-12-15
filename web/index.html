@@ -13772,7 +13772,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
   .orch-t3-quick-bar {
     padding: 0 2px;
   }
-  .orch-t3-quick-bar::-webkit-scrollbar { display: none; }
+
   .orch-t3-quick-bar > button { flex: none; }
 
   .orch-starters {
@@ -80018,6 +80018,21 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
 .fw-claude-perm { display: flex; flex-direction: column; align-items: stretch; gap: 4px; }
 .fw-claude-perm .fw-claude-perm-hint { font-size: 11px; line-height: 1.35; opacity: 0.7; white-space: normal; }
 #orchToolsMenu.orch-t3-quick-bar:not([hidden]) { display: flex; flex-direction: column; align-items: stretch; }
+#orchToolsMenu.orch-t3-quick-bar {
+  --menu-fill: var(--menu-paper);
+  box-sizing: border-box;
+  max-height: var(--orch-tools-max-height, 60vh);
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+}
+#orchToolsMenu.orch-t3-quick-bar > * { flex-shrink: 0; }
+@media (max-width: 640px) {
+  #orchToolsMenu.orch-t3-quick-bar {
+    max-width: calc(100% - 24px);
+    gap: 6px !important;
+    padding: 8px !important;
+  }
+}
 /* Suggest: cleanly separated action row, not a toggle chip */
 .fw-tools-suggest {
   width: 100% !important;

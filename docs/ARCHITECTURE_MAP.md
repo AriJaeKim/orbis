@@ -226,25 +226,25 @@ Main tabs (first button) · `chats L15059`, `project L15060`, `constellation L15
 | fwPass3OrbitTimelineScript | 78481–79782 | `__fwFlushOfflinePrompts`, `__fwIsConnectionOffline`, `__fwPass3OrbitTimelineWired`, `__fwPendingOfflinePrompts`, `__fwQueueOfflinePrompt`, `__fwTailscaleOffline` |
 | fwPass4PhonePolishScript | 79784–79892 | — |
 | fwFinalBootRevealScript | 79893–79917 | — |
-| fwToolsMicAttach20261210Script | 80061–80061 | `__fwSaveBacklogOn` |
-| fwMessageBubbles | 80221–80355 | `__fwMessageBubblePoll` |
-| pqTlsSettings | 80356–80396 | — |
-| fwPhoneSettings20261210 | 80397–80514 | — |
-| fwDesktopDrawersResizerScript | 80573–80742 | `__fwResetDrawerWidths` |
-| fwPolishBatch10Items20261210Script | 80745–80811 | `__fwSyncScrollBottomBtn` |
-| fwHeaderAndGesturesPolish20261210Script | 80814–80814 | — |
-| fwFourItemMicropass20261210Script | 80923–80989 | — |
-| fwOrbisKpiCompactObserver20261210 | 80992–81012 | — |
-| fwEightItemPolish20261210Script | 81015–81015 | `__fwSyncCompactChatsBubble` |
-| studioWallpaperControls | 81247–81271 | — |
-| fwLiveWallpaper20261210Script | 81272–82017 | — |
-| fwAutoReloadWatcher | 82018–82089 | — |
-| fwT3VisualsAndSecretsScript | 82090–82090 | `__fwPollPendingSecrets` |
-| orchReplyDisclosure | 82135–82248 | — |
-| userCoreEditor | 82249–82374 | — |
-| environmentProfiles | 82603–82722 | — |
-| fwSettingsSearchScript | 82724–82754 | — |
-| fwParallelLanesScript | 82756–82881 | — |
+| fwToolsMicAttach20261210Script | 80076–80076 | `__fwSaveBacklogOn` |
+| fwMessageBubbles | 80236–80370 | `__fwMessageBubblePoll` |
+| pqTlsSettings | 80371–80411 | — |
+| fwPhoneSettings20261210 | 80412–80529 | — |
+| fwDesktopDrawersResizerScript | 80588–80757 | `__fwResetDrawerWidths` |
+| fwPolishBatch10Items20261210Script | 80760–80826 | `__fwSyncScrollBottomBtn` |
+| fwHeaderAndGesturesPolish20261210Script | 80829–80829 | — |
+| fwFourItemMicropass20261210Script | 80938–81004 | — |
+| fwOrbisKpiCompactObserver20261210 | 81007–81027 | — |
+| fwEightItemPolish20261210Script | 81030–81030 | `__fwSyncCompactChatsBubble` |
+| studioWallpaperControls | 81262–81286 | — |
+| fwLiveWallpaper20261210Script | 81287–82032 | — |
+| fwAutoReloadWatcher | 82033–82104 | — |
+| fwT3VisualsAndSecretsScript | 82105–82105 | `__fwPollPendingSecrets` |
+| orchReplyDisclosure | 82150–82263 | — |
+| userCoreEditor | 82264–82389 | — |
+| environmentProfiles | 82618–82737 | — |
+| fwSettingsSearchScript | 82739–82769 | — |
+| fwParallelLanesScript | 82771–82896 | — |
 
 ### Settings groups
 
