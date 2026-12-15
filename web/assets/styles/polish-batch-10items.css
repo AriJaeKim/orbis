@@ -1,0 +1,367 @@
+/* === 10-ITEM UI POLISH BATCH (2026-12-10) === */
+
+/* (1) Desktop left sidebar opener (>= 1024px) when collapsed: visibly larger, >= 36px hit target, cursor: pointer */
+@media (min-width: 1024px) {
+  html body #orchDeskRailBtn.orch-desk-rail-btn {
+    min-width: 36px !important;
+    height: 36px !important;
+    min-height: 36px !important;
+    padding: 0 8px !important;
+    border-radius: var(--u-r-pill, 999px) !important;
+    border: 1px solid var(--u-line-strong) !important;
+    background: var(--u-card) !important;
+    color: var(--u-ink) !important;
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    gap: 6px !important;
+    font-family: var(--u-font-ui) !important;
+    font-size: 12.5px !important;
+    font-weight: 600 !important;
+    cursor: pointer !important;
+    flex-shrink: 0 !important;
+  }
+  html body #orchDeskRailBtn.orch-desk-rail-btn:hover {
+    background: var(--u-thumb) !important;
+    border-color: var(--u-accent) !important;
+  }
+  html body #orchDeskRailBtn.orch-desk-rail-btn.is-collapsed,
+  html body #tab-overview .fw-chats-shell.is-sidebar-collapsed #orchDeskRailBtn.orch-desk-rail-btn {
+    min-width: 96px !important;
+    height: 38px !important;
+    min-height: 38px !important;
+    padding: 0 13px !important;
+    background: var(--u-accent-soft) !important;
+    border-color: var(--u-accent) !important;
+    color: var(--u-ink) !important;
+    box-shadow: var(--u-shadow-thumb) !important;
+  }
+  /* Hide left edge handle when desktop sidebar is expanded; enlarge into clear >=38px tab when collapsed */
+  html body.fw-on-chats-tab:not(.fw-left-sb-collapsed) #fwLeftDrawerEdgeHandle {
+    display: none !important;
+  }
+  html body.fw-on-chats-tab.fw-left-sb-collapsed #fwLeftDrawerEdgeHandle {
+    display: inline-flex !important;
+    width: 40px !important;
+    height: 68px !important;
+    cursor: pointer !important;
+  }
+  html body.fw-on-chats-tab.fw-left-sb-collapsed #fwLeftDrawerEdgeHandle .fw-drawer-edge-pill {
+    width: 30px !important;
+    height: 54px !important;
+    background: var(--u-card) !important;
+    border-color: var(--u-line-strong) !important;
+    color: var(--u-ink) !important;
+    opacity: 1 !important;
+  }
+  /* Keep mobile 3-line hamburger strictly hidden on desktop */
+  html body #orchPage.is-docked-main #orchDockedThreadsBtn,
+  html body #orchDockedThreadsBtn,
+  html body #orchPage .orch-dock-threads-btn,
+  html body .orch-dock-threads-btn,
+  html body .fw-chats-sb-toggle,
+  html body #chatsToggleSidebarBtn {
+    display: none !important;
+  }
+}
+
+/* (2) Right drawer opener button (desktop + mobile) */
+html body #orchPage.is-docked-main #orchRightDrawerBtn.fw-right-drawer-btn {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  width: 36px !important;
+  height: 36px !important;
+  min-width: 36px !important;
+  min-height: 36px !important;
+  padding: 0 !important;
+  border-radius: var(--u-r-pill, 999px) !important;
+  border: 1px solid var(--u-line-strong) !important;
+  background: var(--u-card) !important;
+  color: var(--u-ink) !important;
+  cursor: pointer !important;
+  flex: 0 0 auto !important;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease !important;
+}
+html body #orchPage.is-docked-main #orchRightDrawerBtn.fw-right-drawer-btn:hover,
+html body #orchPage.is-docked-main #orchRightDrawerBtn.fw-right-drawer-btn.is-active {
+  background: var(--u-accent-soft) !important;
+  border-color: var(--u-accent) !important;
+  color: var(--u-ink) !important;
+}
+html body.fw-right-drawer-open #fwRightDrawerEdgeHandle {
+  display: none !important;
+}
+html body #fwRightDrawerEdgeHandle {
+  width: 36px !important;
+  height: 72px !important;
+  cursor: pointer !important;
+}
+html body #fwRightDrawerEdgeHandle .fw-drawer-edge-pill {
+  width: 18px !important;
+  height: 54px !important;
+  border-radius: 999px 0 0 999px !important;
+  background: var(--u-card) !important;
+  border-color: var(--u-line-strong) !important;
+  color: var(--u-ink) !important;
+  opacity: 0.96 !important;
+}
+
+/* (3) Subs thread upgrades: 3 grouped sections + clickable cards */
+.fw-subs-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.fw-subs-section-list[hidden] { display: none !important; }
+.fw-subs-section-head {
+  width: 100%;
+  min-height: 44px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 4px 6px;
+  border-bottom: 1px solid var(--u-line);
+}
+.fw-subs-section-title {
+  margin-right: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-family: var(--u-font-ui);
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--u-ink-2);
+}
+.fw-subs-section-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+#orchPage.is-docked-main .orch-entry.fw-subs-card,
+.fw-subs-card {
+  cursor: pointer !important;
+  border-radius: var(--u-r-card, 16px) !important;
+  background: var(--u-card) !important;
+  border: 1px solid var(--u-line) !important;
+  box-shadow: var(--u-shadow) !important;
+  padding: 12px 14px !important;
+  transition: border-color 140ms ease, background 140ms ease, transform 120ms ease !important;
+  width: 100%;
+  box-sizing: border-box;
+}
+#orchPage.is-docked-main .orch-entry.fw-subs-card:hover,
+#orchPage.is-docked-main .orch-entry.fw-subs-card:focus-visible,
+.fw-subs-card:hover,
+.fw-subs-card:focus-visible {
+  border-color: var(--u-accent) !important;
+  background: var(--u-thumb) !important;
+  transform: translateY(-1px);
+  outline: none;
+}
+.fw-subs-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.fw-subs-card-head strong {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--u-ink);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fw-subs-card-meta {
+  font-size: 11.5px;
+  color: var(--u-ink-3);
+  margin: 4px 0 6px;
+}
+.fw-subs-card-body {
+  font-size: 13px;
+  color: var(--u-ink-2);
+}
+.fw-subs-card-foot {
+  margin-top: 8px;
+  font-size: 11px;
+  color: var(--u-accent);
+  font-weight: 600;
+}
+
+/* (4) & (5) Pinned Projects Quick-Jump dismiss + Archived projects */
+.fw-proj-quickjump-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+html body .fw-quickjump-dismiss-btn.mini-btn {
+  width: 26px !important;
+  min-width: 26px !important;
+  height: 26px !important;
+  min-height: 26px !important;
+  padding: 0 !important;
+  font-size: 15px !important;
+  line-height: 1 !important;
+  border-radius: 999px !important;
+}
+.fw-proj-card.is-archived {
+  opacity: 0.86;
+}
+
+/* (6) Overview button in Settings/drawers: visible, wrap cleanly, never clipped */
+#settingsLayoutResetGroup,
+#settingsLayoutResetGroup > div {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  overflow: visible !important;
+}
+#settingsLayoutResetGroup [data-settings-reset="overview"] {
+  display: inline-flex !important;
+  flex: 0 0 auto !important;
+}
+html body #fwChatsSbFooter .mini-btn,
+html body #fwChatsSbFooter button,
+html body #fwChatsSbFooter a {
+  min-height: 32px !important;
+}
+
+/* (7) Desktop thread filter chips (>= 1024px): all 5 visible at once, zero horizontal scrollbar */
+@media (min-width: 1024px) {
+  html body #chatsFilterChips.fw-chats-sb-filters {
+    flex-wrap: wrap !important;
+    overflow-x: visible !important;
+    overflow-y: visible !important;
+    -webkit-mask-image: none !important;
+    mask-image: none !important;
+    border-radius: var(--u-r-card, 16px) !important;
+    gap: 4px !important;
+    padding: 4px !important;
+  }
+  html body #chatsFilterChips.fw-chats-sb-filters > .fw-chats-chip {
+    flex: 1 1 auto !important;
+    min-width: 0 !important;
+    padding: 4px 10px !important;
+    min-height: 28px !important;
+    font-size: 11.5px !important;
+  }
+}
+
+/* (8) Mobile Chats top header (< 1024px): zero empty gap above Main Console, centered with left hamburger & right drawer button */
+@media (max-width: 1023px) {
+  body.fw-on-chats-tab .app-main,
+  .app-main:has(#tab-overview.is-active) {
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+  body.fw-on-chats-tab #tab-overview.is-active {
+    height: 100dvh !important;
+    max-height: 100dvh !important;
+    overflow: hidden !important;
+  }
+  #tab-overview .fw-chats-shell,
+  #tab-overview .fw-chats-main {
+    height: 100dvh !important;
+    min-height: 100dvh !important;
+    max-height: 100dvh !important;
+  }
+  #orchPage.is-docked-main .orch-top {
+    display: flex !important;
+    align-items: center !important;
+    justify-content: space-between !important;
+    gap: 10px !important;
+    min-height: 56px !important;
+    margin: 0 !important;
+    padding: calc(env(safe-area-inset-top, 0px) + 8px) 12px 8px !important;
+  }
+  #orchPage.is-docked-main .orch-top-left {
+    display: flex !important;
+    align-items: center !important;
+    gap: 10px !important;
+    min-width: 0 !important;
+    flex: 1 1 auto !important;
+  }
+  #orchPage.is-docked-main .orch-title-stack {
+    display: flex !important;
+    flex-direction: column !important;
+    justify-content: center !important;
+    gap: 1px !important;
+    min-width: 0 !important;
+  }
+  #orchPage.is-docked-main #orchPageTitle {
+    font-size: 16.5px !important;
+    line-height: 1.2 !important;
+    margin: 0 !important;
+  }
+  #orchPage.is-docked-main .orch-subtitle {
+    font-size: 12px !important;
+    line-height: 1.2 !important;
+    margin: 0 !important;
+  }
+  #orchPage.is-docked-main .orch-top-actions {
+    display: flex !important;
+    align-items: center !important;
+    gap: 6px !important;
+    flex: 0 0 auto !important;
+  }
+  #orchPage.is-docked-main .orch-top-actions > :not(#orchRightDrawerBtn):not(#orchDevicesBtn) {
+    display: none !important;
+  }
+  #orchPage.is-docked-main #orchDockedThreadsBtn,
+  #orchPage.is-docked-main #orchRightDrawerBtn.fw-right-drawer-btn {
+    width: 40px !important;
+    height: 40px !important;
+    min-width: 40px !important;
+    min-height: 40px !important;
+    flex: 0 0 40px !important;
+  }
+}
+
+/* Stream navigation above the composer */
+html body :is(#fwScrollBottomBtn, #fwSubsScrollTopBtn).fw-scroll-bottom-btn {
+  --stream-tap-size: 44px;
+  position: absolute !important;
+  left: 50% !important;
+  transform: translateX(-50%) !important;
+  bottom: 12px !important;
+  z-index: 20 !important;
+  width: var(--stream-tap-size) !important;
+  min-width: var(--stream-tap-size) !important;
+  height: var(--stream-tap-size) !important;
+  min-height: var(--stream-tap-size) !important;
+  padding: 0 !important;
+  border-radius: 999px !important;
+  border: 1px solid var(--u-line-strong) !important;
+  background: var(--u-card) !important;
+  color: var(--u-ink) !important;
+  box-shadow: var(--u-shadow) !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  cursor: pointer !important;
+  transition: transform 140ms ease, background 140ms ease, border-color 140ms ease, color 140ms ease !important;
+}
+html body :is(#fwScrollBottomBtn, #fwSubsScrollTopBtn).fw-scroll-bottom-btn:hover {
+  background: var(--u-thumb) !important;
+  border-color: var(--u-accent) !important;
+  color: var(--u-accent) !important;
+  transform: translateX(-50%) translateY(-1px) !important;
+}
+html body :is(#fwScrollBottomBtn, #fwSubsScrollTopBtn).fw-scroll-bottom-btn[hidden] {
+  display: none !important;
+}
+html body #fwSubsScrollTopBtn.fw-scroll-bottom-btn {
+  --stream-button-gap: 8px;
+  left: calc(50% - var(--stream-tap-size) - var(--stream-button-gap)) !important;
+  font-size: 22px;
+}

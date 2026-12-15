@@ -1,0 +1,221 @@
+@media (max-width: 1023px) {
+  #fwFullEdit,
+  .fw-grid-drag-handle,
+  .fw-resize-edge,
+  .fw-size-readout,
+  .fw-grid-drop-preview {
+    display: none !important;
+  }
+  html[data-mode] body .fw-size-grid:not([hidden]) {
+    grid-template-columns: minmax(0, 1fr) !important;
+    grid-auto-rows: auto !important;
+    column-gap: 0 !important;
+    background-image: none !important;
+  }
+  html[data-mode] body .fw-size-grid > [data-size-card] {
+    grid-column: 1 / -1 !important;
+    grid-row: auto !important;
+    min-height: 0 !important;
+    height: auto !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    min-width: 0 !important;
+    outline: none !important;
+  }
+}
+@media (min-width: 1024px) {
+  #fwFullEdit { display: inline-flex !important; align-items: center; gap: 5px; }
+  html[data-mode] body .fw-size-grid:not([hidden]),
+  html[data-mode] body #tab-overview #overviewLiveWorkStack.fw-size-grid,
+  html[data-mode] body #tab-quotas #overviewLiveWorkStack.fw-size-grid,
+  html[data-mode] body #tab-quotas .fw-proj-primary-grid.fw-size-grid,
+  html[data-mode] body #settingsSheet .settings-page.is-active.fw-size-grid,
+  html[data-mode] body .fleet-subpanel.is-active.fw-size-grid,
+  html[data-mode] body #fwLegacyFleetTimelineDetails .timeline-quota-body.fw-size-grid {
+    position: relative !important;
+    display: grid !important;
+    grid-template-columns: repeat(24, minmax(0, 1fr)) !important;
+    grid-auto-rows: minmax(16px, auto) !important;
+    row-gap: 8px !important;
+    column-gap: 8px !important;
+    grid-auto-flow: row !important;
+    column-count: unset !important;
+    align-items: start !important;
+    box-sizing: border-box !important;
+    max-width: 100% !important;
+    min-width: 0 !important;
+  }
+  html[data-mode] body #tab-constellation .orb-console.fw-size-grid {
+    column-gap: 4px !important;
+    row-gap: 10px !important;
+  }
+  html[data-mode] body.fw-full-edit .fw-size-grid:not([hidden]) {
+    background-image:
+      linear-gradient(to right, color-mix(in srgb, var(--accent, var(--gem-accent, #60a5fa)) 16%, transparent) 1px, transparent 1px),
+      linear-gradient(to bottom, color-mix(in srgb, var(--accent, var(--gem-accent, #60a5fa)) 16%, transparent) 1px, transparent 1px),
+      radial-gradient(circle, color-mix(in srgb, var(--ink, var(--gem-ink, #e3e3e3)) 20%, transparent) 1px, transparent 1.2px) !important;
+    background-size: calc((100% + 8px) / 24) 24px, calc((100% + 8px) / 24) 24px, calc((100% + 8px) / 24) 24px !important;
+    background-position: 0 0, 0 0, calc(((100% + 8px) / 24) / 2) 12px !important;
+    border-radius: 16px;
+  }
+  html[data-mode] body.fw-full-edit #tab-constellation .orb-console.fw-size-grid {
+    background-size: calc((100% + 4px) / 24) 24px, calc((100% + 4px) / 24) 24px, calc((100% + 4px) / 24) 24px !important;
+    background-position: 0 0, 0 0, calc(((100% + 4px) / 24) / 2) 12px !important;
+  }
+  html[data-mode] body.fw-full-edit details[data-size-card] > summary {
+    position: relative !important;
+  }
+  html[data-mode="default"] body .pro-only.fw-size-grid,
+  html[data-mode="vibe"] body .pro-only.fw-size-grid,
+  html[data-mode="engineer"] body .simple-only.fw-size-grid,
+  html[data-mode="complex"] body .simple-only.fw-size-grid,
+  html[data-mode] body .fleet-subpanel.fw-size-grid:not(.is-active),
+  html[data-mode] body .settings-page.fw-size-grid:not(.is-active),
+  html[data-mode] body .fw-size-grid[hidden] {
+    display: none !important;
+  }
+  html[data-mode] body .fw-size-grid > :not([data-size-card]):not(.fw-grid-drop-preview) {
+    grid-column: 1 / -1 !important;
+    grid-row: auto !important;
+  }
+  html[data-mode] body .fw-size-grid > [data-size-card] {
+    position: relative !important;
+    grid-column: var(--fw-col, auto) / span var(--fw-columns, 24) !important;
+    grid-row: var(--fw-row, auto) / span var(--fw-rows, 4) !important;
+    align-self: start !important;
+    min-width: 0 !important;
+    max-width: 100% !important;
+    min-height: 0 !important;
+    width: auto !important;
+    height: auto !important;
+    max-height: none !important;
+    margin: 0 !important;
+    box-sizing: border-box !important;
+    overflow-x: clip !important;
+    overflow-y: visible !important;
+    break-inside: auto !important;
+  }
+  html[data-mode] body .fw-size-grid > [data-size-card][data-fw-custom-h="1"] {
+    align-self: stretch !important;
+    min-height: calc(var(--fw-rows, 4) * 24px - 8px) !important;
+  }
+  html[data-mode] body [data-size-card] :is(.card-body, .panel-body, .list-row) {
+    overflow-x: clip !important;
+    overflow-y: visible !important;
+    max-height: none !important;
+  }
+  html[data-mode] body.fw-full-edit .fw-size-grid > [data-size-card] {
+    outline: 1.5px dashed rgba(96, 165, 250, 0.55) !important;
+    outline-offset: -1px;
+  }
+  html[data-mode] body .fw-grid-drag-handle {
+    display: none;
+  }
+  html[data-mode] body.fw-full-edit [data-size-card] > .fw-grid-drag-handle,
+  html[data-mode] body.fw-full-edit details[data-size-card] > summary > .fw-grid-drag-handle {
+    position: absolute;
+    top: 4px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 9;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 34px;
+    height: 14px;
+    min-width: 0;
+    min-height: 0;
+    padding: 0;
+    margin: 0;
+    border-radius: 999px;
+    border: 1px solid var(--gem-line-strong, rgba(255, 255, 255, 0.16));
+    background: color-mix(in srgb, var(--gem-surface-2, #282a2c) 88%, transparent);
+    color: var(--gem-ink-2, #c4c7c5);
+    cursor: grab;
+    touch-action: none;
+    opacity: 0.72;
+    transition: opacity 120ms ease, border-color 120ms ease, color 120ms ease;
+  }
+  html[data-mode] body.fw-full-edit [data-size-card] > .fw-grid-drag-handle:hover,
+  html[data-mode] body.fw-full-edit [data-size-card].is-grid-dragging > .fw-grid-drag-handle {
+    opacity: 1;
+    color: var(--gem-accent, #60a5fa);
+    border-color: var(--gem-accent, #60a5fa);
+  }
+  html[data-mode] body [data-size-card] > .fw-grid-drag-handle svg {
+    pointer-events: none;
+  }
+  html[data-mode] body.fw-full-edit [data-size-card].is-grid-dragging {
+    z-index: 60 !important;
+    opacity: 0.9 !important;
+    pointer-events: none !important;
+    transform: translate(var(--fw-drag-dx, 0px), var(--fw-drag-dy, 0px)) scale(1.01) !important;
+    box-shadow: 0 18px 42px rgba(0, 0, 0, 0.42), 0 0 0 2px var(--gem-accent, #60a5fa) !important;
+    outline: 2px solid var(--gem-accent, #60a5fa) !important;
+  }
+  html[data-mode] body .fw-grid-drop-preview {
+    pointer-events: none !important;
+    z-index: 4 !important;
+    border-radius: 16px;
+    border: 2px dashed var(--gem-accent, #60a5fa);
+    background: color-mix(in srgb, var(--gem-accent, #60a5fa) 16%, transparent);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--gem-accent, #60a5fa) 22%, transparent);
+    min-height: 36px;
+  }
+  html[data-mode] body.fw-full-edit .fw-resize-edge::after {
+    opacity: 0.7 !important;
+  }
+  html[data-mode] body.fw-full-edit [data-fw-inner-item] {
+    cursor: grab !important;
+    outline: 1px dashed rgba(148, 163, 184, 0.35);
+    outline-offset: -1px;
+    border-radius: 6px;
+  }
+  html[data-mode] body.fw-full-edit [data-fw-inner-item].is-inner-dragging {
+    opacity: 0.5;
+    cursor: grabbing !important;
+  }
+  html[data-mode] body.fw-full-edit [data-fw-inner-item].fw-inner-drop-over {
+    outline: 2px solid var(--accent, #60a5fa) !important;
+    background: color-mix(in srgb, var(--accent, #60a5fa) 10%, transparent);
+  }
+  html[data-mode] body .fw-size-grid > [data-size-card].is-resizing {
+    outline: 2px solid var(--accent, #60a5fa) !important;
+    outline-offset: 1px;
+    z-index: 8;
+  }
+  html[data-mode] body button.fw-resize-edge[data-axis="x"] { width: 10px !important; max-width: 10px !important; }
+  html[data-mode] body button.fw-resize-edge[data-axis="y"] { height: 10px !important; max-height: 10px !important; bottom: -3px !important; }
+  html[data-mode] body button.fw-resize-edge[data-axis="xy"] { width: 22px !important; height: 22px !important; }
+  html[data-mode] body .fw-size-tools {
+    display: none !important;
+  }
+  html[data-mode] body [data-size-card] > .fw-size-readout {
+    position: absolute;
+    right: 24px;
+    bottom: 5px;
+    z-index: 6;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 140ms ease;
+    font-family: var(--u-font-num, var(--font-mono, monospace));
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--u-ink-2, var(--ink-2, #9aa7bd));
+    background: var(--u-surface, var(--bg-shell, #12161f));
+    border: 1px solid var(--u-line-strong, var(--line, rgba(255,255,255,0.12)));
+    border-radius: 6px;
+    padding: 1px 6px;
+    line-height: 16px;
+  }
+  html[data-mode] body.fw-full-edit [data-size-card] > .fw-size-readout,
+  html[data-mode] body [data-size-card].is-resizing > .fw-size-readout,
+  html[data-mode] body [data-size-card].is-grid-dragging > .fw-size-readout {
+    opacity: 0.92;
+  }
+  html[data-mode] body.fw-full-edit #fwRightDrawerEdgeHandle,
+  html[data-mode] body.fw-full-edit #fwLeftDrawerEdgeHandle {
+    pointer-events: none !important;
+    opacity: 0.25 !important;
+  }
+}
