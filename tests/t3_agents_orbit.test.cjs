@@ -1,7 +1,9 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
-const html = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/index.html"), "utf8");
+const { readFileSync } = require("node:fs");
+const html = readFileSync(require.resolve("../web/index.html"), "utf8");
+const pipeline = readFileSync(require.resolve("../web/assets/orch_thinking_pipeline.js"), "utf8");
 
 function element() {
   return {
@@ -11,11 +13,11 @@ function element() {
   };
 }
 
-function slice(start, end) {
-  const i = html.indexOf(start);
-  const j = html.indexOf(end, i + start.length);
+function slice(start, end, source = html) {
+  const i = source.indexOf(start);
+  const j = source.indexOf(end, i + start.length);
   assert.ok(i >= 0 && j > i, "missing section: " + start);
-  return html.slice(i, j);
+  return source.slice(i, j);
 }
 
 function setup(saved = null) {
@@ -29,9 +31,7 @@ function setup(saved = null) {
   window.__fwRefreshOrchPipeline = () => { ctx.refreshCalls++; };
   window.__fwOrbit = { setT3Agents: info => ctx.orbitCalls.push(info) };
   vm.runInContext(slice("let t3Snapshot = [];", "let t3Pending;"), ctx);
-  vm.runInContext(slice("function isLiveRunningState(", "function parseGateQueueCounts("), ctx);
-  vm.runInContext(slice("function parseGateQueueCounts(", "function buildStageStates("), ctx);
-  vm.runInContext(slice("function buildStageStates(", "function syncFloatingAgentPill("), ctx);
+  vm.runInContext(slice("function isLiveRunningState(", "function syncFloatingAgentPill(", pipeline), ctx);
   return ctx;
 }
 const publish = (ctx, snapshot, connected = true) => {

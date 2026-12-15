@@ -503,7 +503,7 @@ mod vision;
 pub(crate) use vision::*;
 
 mod auto_select;
-pub use auto_select::*;
+pub(crate) use auto_select::*;
 
 mod compression;
 pub use compression::*;
@@ -6003,6 +6003,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 limit,
                 true,
                 None,
+                || panic!("non-response frames must not trigger repetition"),
                 Instant::now(),
                 &activity,
             );
@@ -6019,6 +6020,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             limit,
             true,
             None,
+            || panic!("non-response frames must not trigger repetition"),
             Instant::now(),
             &activity,
         );
@@ -6033,6 +6035,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             limit,
             true,
             Some(&mut |line| traced.extend_from_slice(line)),
+            || panic!("non-response frames must not trigger repetition"),
             Instant::now(),
             &activity,
         );
@@ -6040,7 +6043,9 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         assert_eq!(traced, event.trim().as_bytes());
 
         let mut plain = noise.as_bytes();
-        let out = read_and_stream_stdout(&mut plain, limit, false, None, Instant::now(), &activity);
+        let out = read_and_stream_stdout(
+            &mut plain, limit, false, None, || {}, Instant::now(), &activity,
+        );
         assert_eq!(out.len(), limit + 1);
         assert!(plain.is_empty());
     }

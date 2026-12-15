@@ -44,6 +44,29 @@ test("every dashboard <script> parses", () => {
   assert.ok(count > 5);
 });
 
+test("default overview registers synchronously and loads the live route only on a cache miss", async () => {
+  const filename = require.resolve("../web/assets/default_overview.js");
+  const calls = [];
+  const window = { liveData: { thinking_traces: [] }, setTimeout() {} };
+  let refresh;
+  vm.runInNewContext(fs.readFileSync(filename, "utf8"), {
+    window,
+    document: {
+      documentElement: { getAttribute: () => "default" },
+      getElementById: () => null, querySelector: () => null, querySelectorAll: () => [], addEventListener() {},
+    },
+    MutationObserver: class { observe() {} },
+    fwVisibleInterval(fn) { refresh = fn; },
+    fetch(url, options) { calls.push([url, options.cache]); return jsonRes(200, { thinking_traces: [] }); },
+  }, { filename, importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER });
+  assert.equal(typeof refresh, "function");
+  await refresh();
+  assert.deepEqual(calls, []);
+  window.liveData = null;
+  await refresh();
+  assert.deepEqual(calls, [["/v1/live", "no-store"]]);
+});
+
 // ───────────── Gap #1: Engine settings never claim "Applied" on rejection ─────────────
 const toggleSrc = between("  async function postToggles(update) {\n    if (FWX_DEMO)", "  function queueToggles");
 function runToggles(fetchImpl) {

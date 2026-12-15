@@ -1,6 +1,7 @@
 //! Provider CLI runner I/O, timeouts and output collection.
 
 use super::*;
+use fw_core::repetition_guard::RepetitionGuard;
 
 /// Detect when a provider CLI exited non-zero due to its own internal timeout
 /// (for example `agy --print-timeout`), so the caller sees `PromptError::Timeout`
@@ -260,6 +261,90 @@ pub(super) fn emit_stream_line_to_trace(
 
 pub(super) type LineSink<'a> = dyn FnMut(&[u8]) + 'a;
 
+// Observe only response text from already parsed frames. Repeated envelopes,
+// tool events, heartbeats and the terminal replay are not generated tokens.
+fn observe_response(
+    obj: &Map<String, Value>,
+    saw_text_delta: &mut bool,
+    mut observe: impl FnMut(&str),
+) {
+    let mut obj = obj;
+    for _ in 0..2 {
+        if obj.get("type").and_then(Value::as_str) != Some("stream_event") {
+            break;
+        }
+        let Some(inner) = obj.get("event").and_then(Value::as_object) else {
+            return;
+        };
+        obj = inner;
+    }
+    let kind = obj
+        .get("type")
+        .or_else(|| obj.get("event"))
+        .and_then(Value::as_str);
+    let text = match kind {
+        Some("content_block_delta") => obj
+            .get("delta")
+            .filter(|delta| delta.get("type").and_then(Value::as_str) == Some("text_delta"))
+            .and_then(|delta| delta.get("text")),
+        Some("step_update") => {
+            let step = obj
+                .get("step_update")
+                .and_then(Value::as_object)
+                .unwrap_or(obj);
+            if step.get("step_type").and_then(Value::as_str) != Some("agent_response") {
+                return;
+            }
+            step.get("text_delta").or_else(|| step.get("delta"))
+        }
+        Some("item.completed") => obj
+            .get("item")
+            .filter(|item| item.get("type").and_then(Value::as_str) == Some("agent_message"))
+            .and_then(|item| item.get("text")),
+        Some("message_start") => {
+            *saw_text_delta = false;
+            return;
+        }
+        // Claude replays streamed text in the assistant summary; scope dedup per message.
+        Some("assistant") => {
+            if !std::mem::take(saw_text_delta)
+                && let Some(blocks) = obj
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .or_else(|| obj.get("content"))
+                    .and_then(Value::as_array)
+            {
+                for block in blocks {
+                    if block.get("type").and_then(Value::as_str) == Some("text")
+                        && let Some(text) = block.get("text").and_then(Value::as_str)
+                    {
+                        observe(text);
+                    }
+                }
+            }
+            return;
+        }
+        Some("message")
+            if obj
+                .get("role")
+                .and_then(Value::as_str)
+                .is_some_and(|role| !matches!(role, "assistant" | "model")) =>
+        {
+            return;
+        }
+        Some("delta" | "text" | "message") => ["text", "content", "delta", "text_delta"]
+            .iter()
+            .find_map(|key| obj.get(*key).filter(|v| v.is_string())),
+        _ => return,
+    };
+    if let Some(text) = text.and_then(Value::as_str) {
+        if kind == Some("content_block_delta") && !text.is_empty() {
+            *saw_text_delta = true;
+        }
+        observe(text);
+    }
+}
+
 // Keep the normal parser and overflow sentinel for short streams and plain
 // output. For verbose NDJSON, retain one complete reply frame independently
 // of the trace budget. Never parse the suffix of an oversized line.
@@ -268,12 +353,49 @@ pub(super) fn read_and_stream_stdout(
     limit: usize,
     stream_json: bool,
     mut on_line: Option<&mut LineSink<'_>>,
+    on_repetition: impl FnOnce(),
     started: Instant,
     last_activity_ms: &std::sync::atomic::AtomicU64,
 ) -> Vec<u8> {
     let hard_cap = limit.saturating_add(1);
+    let mut guard = RepetitionGuard::default();
+    let mut advisory = Some(on_repetition);
+    let mut observe = |text: &str| {
+        if !text.is_empty()
+            && advisory.is_some()
+            && guard.push_text(text).is_some()
+            && let Some(report) = advisory.take()
+        {
+            report();
+        }
+    };
     if !stream_json {
-        return read_bounded_pipe_with_activity(reader, hard_cap, started, last_activity_ms);
+        let mut out = Vec::with_capacity(hard_cap.min(MAX_CLI_STDERR_BYTES));
+        let mut observed = 0;
+        drain_cli_pipe(reader, started, last_activity_ms, |bytes| {
+            out.extend_from_slice(&bytes[..bytes.len().min(hard_cap - out.len())]);
+            // Borrow the capture buffer so a split UTF-8 scalar waits for its next byte.
+            while observed < out.len() {
+                let pending = &out[observed..];
+                match std::str::from_utf8(pending) {
+                    Ok(text) => {
+                        observe(text);
+                        observed = out.len();
+                    }
+                    Err(err) => {
+                        if let Ok(prefix) = std::str::from_utf8(&pending[..err.valid_up_to()]) {
+                            observe(prefix);
+                        }
+                        observed += err.valid_up_to();
+                        let Some(invalid) = err.error_len() else {
+                            break;
+                        };
+                        observed += invalid;
+                    }
+                }
+            }
+        });
+        return out;
     }
 
     let mut out = Vec::new();
@@ -281,6 +403,7 @@ pub(super) fn read_and_stream_stdout(
     let mut overflowed = false;
     let mut reply = Vec::new();
     let mut trace_remaining = limit;
+    let mut saw_text_delta = false;
     let mut finish_line = |line: &[u8], overflowed: bool| {
         if overflowed {
             reply.clear();
@@ -298,6 +421,7 @@ pub(super) fn read_and_stream_stdout(
         }
         trace_remaining = trace_remaining.saturating_sub(line.len() + 1);
         if let Ok(Value::Object(obj)) = serde_json::from_slice(line) {
+            observe_response(&obj, &mut saw_text_delta, &mut observe);
             let kind = obj
                 .get("type")
                 .or_else(|| obj.get("event"))
@@ -350,6 +474,7 @@ pub(super) fn read_and_stream_stdout(
 }
 
 pub(super) enum StdoutMsg {
+    Repetition,
     Line(Vec<u8>),
     Done(Vec<u8>),
 }
@@ -495,4 +620,138 @@ pub(super) fn extract_cli_stream_reply(raw_out: &str) -> Result<String, PromptEr
     }
     // Plain text is already collected as deltas. A lifecycle-only stream has no reply.
     Err(PromptError::Backend(CLI_EMPTY_OUTPUT.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn normal_chunks_and_repeated_status_frames_are_quiet() {
+        let status = "{\"type\":\"status\",\"message\":\"still working\"}\n".repeat(10);
+        let text = "Checking the first file.\nPreparing a summary.\nThe final check passed.\n";
+        let stream = format!(
+            "{status}{{\"type\":\"delta\",\"text\":\"{0}\"}}\n{status}",
+            text.trim().replace('\n', " ")
+        );
+        for (input, json) in [(text, false), (&stream, true)] {
+            let (a, b) = input.as_bytes().split_at(input.len() / 2);
+            let out = read_and_stream_stdout(
+                a.chain(b),
+                input.len(),
+                json,
+                None,
+                || panic!("unexpected repetition advisory"),
+                Instant::now(),
+                &AtomicU64::new(0),
+            );
+            assert_eq!(out, input.as_bytes());
+        }
+    }
+
+    #[test]
+    fn repeated_deltas_warn_once_and_preserve_trace_and_final_reply() {
+        let event = concat!(
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","#,
+            r#""delta":{"type":"text_delta","text":"retry the same route\n"}}}"#,
+            "\n"
+        );
+        let first = event.repeat(3);
+        let rest = format!(
+            "{}{}",
+            event.repeat(6),
+            r#"{"type":"result","result":"finished"}"#
+        );
+        let input = format!("{first}{rest}");
+        let mut traces = Vec::new();
+        let mut warned = false;
+        let out = read_and_stream_stdout(
+            first.as_bytes().chain(rest.as_bytes()),
+            input.len(),
+            true,
+            Some(&mut |line| traces.push(line.to_vec())),
+            || warned = true,
+            Instant::now(),
+            &AtomicU64::new(0),
+        );
+        assert!(warned);
+        assert_eq!(out, input.as_bytes());
+        assert!(
+            traces
+                .iter()
+                .map(Vec::as_slice)
+                .eq(input.lines().map(str::as_bytes))
+        );
+        assert_eq!(
+            extract_cli_stream_reply(std::str::from_utf8(&out).unwrap()).unwrap(),
+            "finished"
+        );
+    }
+
+    #[test]
+    fn assistant_summary_counts_only_without_streamed_text() {
+        let line = "retry the same route\n";
+        let delta = serde_json::json!({
+            "type": "stream_event",
+            "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": line}}
+        });
+        let summary = serde_json::json!({
+            "type": "assistant",
+            "message": {"content": [{"type": "text", "text": line.repeat(2)}]}
+        });
+        // Two lines plus their replay would falsely reach the four-line threshold,
+        // while a subsequent summary-only assistant turn after a streamed turn still counts.
+        let user_msg = serde_json::json!({
+            "type": "message",
+            "role": "user",
+            "text": line.repeat(4)
+        });
+        let assistant_msg = serde_json::json!({
+            "type": "message",
+            "role": "assistant",
+            "text": line.repeat(4)
+        });
+        for (input, expected) in [
+            (format!("{delta}\n{delta}\n{summary}"), false),
+            (format!("{summary}\n{summary}"), true),
+            (format!("{delta}\n{delta}\n{summary}\n{summary}"), true),
+            (format!("{user_msg}"), false),
+            (format!("{assistant_msg}"), true),
+        ] {
+            let mut warned = false;
+            let out = read_and_stream_stdout(
+                input.as_bytes(),
+                input.len(),
+                true,
+                None,
+                || warned = true,
+                Instant::now(),
+                &AtomicU64::new(0),
+            );
+            assert_eq!(warned, expected);
+            assert_eq!(out, input.as_bytes());
+        }
+    }
+
+    #[test]
+    fn plain_loop_crosses_a_split_utf8_character_and_still_drains() {
+        let phrase = "try the same route \u{2603}\n";
+        let input = phrase.repeat(4);
+        let (a, b) = input.as_bytes().split_at(phrase.len() - 2);
+        let mut reader = a.chain(b).chain(&b"extra bytes past the capture limit"[..]);
+        let mut warned = false;
+        let out = read_and_stream_stdout(
+            &mut reader,
+            input.len() - 1,
+            false,
+            None,
+            || warned = true,
+            Instant::now(),
+            &AtomicU64::new(0),
+        );
+        assert!(warned);
+        assert_eq!(out, input.as_bytes());
+        assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+    }
 }

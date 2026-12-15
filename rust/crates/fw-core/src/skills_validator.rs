@@ -81,7 +81,15 @@ impl fmt::Display for SkillValidationIssue {
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SkillMetadata {
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SkillValidationResult {
+    /// Only populated for valid skills. Consumers need not reinterpret the YAML.
+    pub metadata: Option<SkillMetadata>,
     pub issues: Vec<SkillValidationIssue>,
 }
 
@@ -101,6 +109,7 @@ pub fn validate_skill(bytes: &[u8], parent_directory_name: Option<&str>) -> Skil
 
     let invalid = |issue| SkillValidationResult {
         issues: vec![issue],
+        metadata: None,
     };
     if bytes.len() > MAX_SKILL_FILE_BYTES {
         return invalid(Issue::FileTooLarge);
@@ -118,14 +127,14 @@ pub fn validate_skill(bytes: &[u8], parent_directory_name: Option<&str>) -> Skil
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut lines = text.lines();
     if lines.next().map(str::trim_end) != Some(FRONTMATTER_DELIMITER) {
-        return invalid(Issue::MissingFrontmatter);
+        return missing_frontmatter(text);
     }
     let mut frontmatter = Vec::new();
     loop {
         match lines.next() {
             Some(line) if line.trim_end() == FRONTMATTER_DELIMITER => break,
             Some(line) => frontmatter.push(line),
-            None => return invalid(Issue::MissingFrontmatter),
+            None => return missing_frontmatter(text),
         }
     }
 
@@ -133,7 +142,7 @@ pub fn validate_skill(bytes: &[u8], parent_directory_name: Option<&str>) -> Skil
     let Some([name, description]) = fields(&frontmatter) else {
         return invalid(Issue::InvalidFrontmatter);
     };
-    match name {
+    match name.as_deref() {
         None => issues.push(Issue::MissingName),
         Some(name)
             if name.is_empty()
@@ -149,7 +158,7 @@ pub fn validate_skill(bytes: &[u8], parent_directory_name: Option<&str>) -> Skil
         }
         Some(_) => {}
     }
-    match description {
+    match description.as_deref() {
         None => issues.push(Issue::MissingDescription),
         Some(description)
             if description.trim().is_empty()
@@ -166,19 +175,43 @@ pub fn validate_skill(bytes: &[u8], parent_directory_name: Option<&str>) -> Skil
     if body.trim().is_empty() {
         issues.push(Issue::EmptyBody);
     }
+    push_unsafe_references(&body, &mut issues);
+
+    let mut result = SkillValidationResult {
+        issues,
+        metadata: None,
+    };
+    if result.is_valid() {
+        result.metadata = name
+            .zip(description)
+            .map(|(name, description)| SkillMetadata { name, description });
+    }
+    result
+}
+
+fn missing_frontmatter(text: &str) -> SkillValidationResult {
+    let mut issues = vec![SkillValidationIssue::MissingFrontmatter];
+    push_unsafe_references(text, &mut issues);
+    SkillValidationResult {
+        issues,
+        metadata: None,
+    }
+}
+
+fn push_unsafe_references(body: &str, issues: &mut Vec<SkillValidationIssue>) {
     let mut offset = 0;
-    while let Some(start) = LINK_START.find_at(&body, offset) {
+    while let Some(start) = LINK_START.find_at(body, offset) {
         let target = body[start.end()..].trim_start();
         let destination = link_destination(target);
         // Continue beyond this token instead of rescanning nested parentheses.
         let opener_bytes = usize::from(target.starts_with('<'));
         offset = body.len() - target.len() + opener_bytes + destination.len();
         if unsafe_reference(destination) {
-            issues.push(Issue::UnsafeReference(destination.to_owned()));
+            issues.push(SkillValidationIssue::UnsafeReference(
+                destination.to_owned(),
+            ));
         }
     }
-
-    SkillValidationResult { issues }
 }
 
 fn fields(lines: &[&str]) -> Option<[Option<String>; FIELD_COUNT]> {
@@ -403,9 +436,11 @@ mod tests {
     #[test]
     fn supports_crlf_quoted_fields_and_block_descriptions() {
         let text = "---\r\n\"name\": 'docs_2' # comment\r\ndescription: >-\r\n  Write docs.\r\n  Review drafts.\r\nmetadata:\r\n  author: team\r\n---\r\n# Docs\r\n";
-        assert!(validate_skill(text.as_bytes(), Some("docs_2"))
-            .issues
-            .is_empty());
+        let result = validate_skill(text.as_bytes(), Some("docs_2"));
+        assert!(result.issues.is_empty());
+        let metadata = result.metadata.unwrap();
+        assert_eq!(metadata.name, "docs_2");
+        assert_eq!(metadata.description, "Write docs. Review drafts.");
     }
 
     #[test]
@@ -416,6 +451,13 @@ mod tests {
                 [Issue::MissingFrontmatter]
             );
         }
+        assert_eq!(
+            validate_skill(b"# Legacy\n[escape](../other)", None).issues,
+            [
+                Issue::MissingFrontmatter,
+                Issue::UnsafeReference("../other".to_owned()),
+            ]
+        );
     }
 
     #[test]

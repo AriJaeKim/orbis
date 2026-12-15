@@ -6,6 +6,36 @@ use super::{WEB_UI_CONTENT_TYPE_CSS, WEB_UI_CONTENT_TYPE_JS};
 /// Every entry must remain strictly allowlisted and pass [`super::parse_safe_asset_segments`].
 pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
     (
+        "notify_bubble_prefs.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/notify_bubble_prefs.js"),
+    ),
+    (
+        "styles/model-sheet-and-mobile-fix.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/model-sheet-and-mobile-fix.css"),
+    ),
+    (
+        "default_overview.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/default_overview.js"),
+    ),
+    (
+        "safe_attach_menu.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/safe_attach_menu.js"),
+    ),
+    (
+        "webview_quick_wins.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/webview_quick_wins.js"),
+    ),
+    (
+        "orch_thinking_pipeline.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/orch_thinking_pipeline.js"),
+    ),
+    (
         "pace_goal.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/pace_goal.js"),

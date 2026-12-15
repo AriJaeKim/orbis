@@ -355,7 +355,7 @@
     "/v1/integrations/t3": 1,
     "/v1/license": 1,
     "/v1/license/import": 1,
-    "/v1/live": 11,
+    "/v1/live": 10,
     "/v1/live ": 1,
     "/v1/live (": 1,
     "/v1/live activity \u2014 unknown values stay unknown, never coerced to 0.": 1,

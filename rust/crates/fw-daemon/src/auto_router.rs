@@ -411,7 +411,7 @@ pub trait CloudAutoSelector: Send + Sync {
     fn select_cloud(&self) -> Result<(String, Option<String>), &'static str>;
 }
 
-/// Endpoint candidate descriptor used by [`resolve_auto_route`].
+/// Endpoint candidate descriptor used by [`resolve_auto_route_with_policy`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutoRouteEndpoint {
     pub provider: String,
@@ -419,7 +419,7 @@ pub struct AutoRouteEndpoint {
     pub model: String,
 }
 
-/// Resolved target selected by [`resolve_auto_route`].
+/// Resolved target selected by [`resolve_auto_route_with_policy`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AutoRouteTarget {
     Local {
@@ -763,25 +763,7 @@ impl AutoRoutePolicy {
 /// 1. Healthy, non-saturated local endpoint (`qwen4` / `bonsai` / `local`)
 /// 2. Active, healthy Colab endpoint within CU budget
 /// 3. Cloud auto-selection (`gemini` / `claude` / `codex`)
-pub fn resolve_auto_route(
-    endpoints: &[AutoRouteEndpoint],
-    probe: &CachedLoopbackHealthProbe,
-    concurrency: &LocalConcurrencyTracker,
-    colab_checker: &dyn ColabAvailabilityChecker,
-    cloud_selector: &dyn CloudAutoSelector,
-    now: Instant,
-) -> Result<AutoRouteTarget, &'static str> {
-    resolve_auto_route_with_policy(
-        endpoints,
-        probe,
-        concurrency,
-        colab_checker,
-        cloud_selector,
-        &AutoRoutePolicy::default(),
-        now,
-    )
-}
-
+///
 /// Resolve `"auto"` routing honoring [`AutoRoutePolicy`] (`is_high_risk`, category
 /// `allowed_providers`, dynamic `max_concurrent_local_requests`, and
 /// [`MIN_AUTO_CAPABILITY_SCORE`] capability filtering/ranking).
@@ -1143,12 +1125,13 @@ mod tests {
             "http://127.0.0.1:8099",
         ])));
         let concurrency = Arc::new(LocalConcurrencyTracker::default());
-        let target = resolve_auto_route(
+        let target = resolve_auto_route_with_policy(
             &sample_endpoints(),
             &probe,
             &concurrency,
             &MockColab(true),
             &MockCloud(Ok(("gemini".into(), None))),
+            &AutoRoutePolicy::default(),
             Instant::now(),
         )
         .unwrap();
@@ -1175,12 +1158,13 @@ mod tests {
             "http://127.0.0.1:8089",
             "http://127.0.0.1:8099",
         ])));
-        let target = resolve_auto_route(
+        let target = resolve_auto_route_with_policy(
             &endpoints,
             &probe,
             &concurrency,
             &MockColab(true),
             &MockCloud(Ok(("gemini".into(), None))),
+            &AutoRoutePolicy::default(),
             Instant::now(),
         )
         .unwrap();
@@ -1197,12 +1181,13 @@ mod tests {
             vec!["http://127.0.0.1:8099"],
         )));
         let idle = Arc::new(LocalConcurrencyTracker::default());
-        let target2 = resolve_auto_route(
+        let target2 = resolve_auto_route_with_policy(
             &endpoints,
             &offline_probe,
             &idle,
             &MockColab(true),
             &MockCloud(Ok(("gemini".into(), None))),
+            &AutoRoutePolicy::default(),
             Instant::now(),
         )
         .unwrap();
@@ -1219,12 +1204,13 @@ mod tests {
     fn auto_falls_back_to_cloud_when_local_and_colab_unavailable() {
         let probe = CachedLoopbackHealthProbe::with_defaults(Arc::new(MockProbe::new(vec![])));
         let concurrency = Arc::new(LocalConcurrencyTracker::default());
-        let target = resolve_auto_route(
+        let target = resolve_auto_route_with_policy(
             &sample_endpoints(),
             &probe,
             &concurrency,
             &MockColab(false),
             &MockCloud(Ok(("gemini".into(), Some("gemini-4-neon".into())))),
+            &AutoRoutePolicy::default(),
             Instant::now(),
         )
         .unwrap();
@@ -1604,12 +1590,13 @@ mod tests {
             "http://127.0.0.1:8089",
             "http://127.0.0.1:8099",
         ])));
-        let target = resolve_auto_route(
+        let target = resolve_auto_route_with_policy(
             &sample_endpoints(),
             &probe,
             &tracker,
             &MockColab(true),
             &MockCloud(Ok(("gemini".into(), Some("gemini-2.5-pro".into())))),
+            &AutoRoutePolicy::default(),
             Instant::now(),
         )
         .unwrap();
