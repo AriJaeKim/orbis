@@ -178,7 +178,10 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
     () => import("../components/operator-controls/ProSafetyHooksPanel")
       .then(({ ProSafetyHooksPanel }) => ({
         default: () => <LiveFeed source="Hook timers, custom scripts and grants" load={loadSafetyHostFeed}
-          render={(rows) => <><HostSummary label="Daemon safety state" rows={rows} /><ProSafetyHooksPanel onAuthorizeSafetyChange={(draft) => authorizeSafetyChange(draft)} /></>} />,
+          render={(rows) => <>
+            <HostSummary label="Daemon safety state" rows={rows} />
+            <ProSafetyHooksPanel onAuthorizeSafetyChange={(draft) => authorizeSafetyChange(draft)} />
+          </>} />,
       })),
     "Hook timers, custom scripts and grant status are read from the daemon. Apply sends the switches to the daemon's hooks safety route."),
   def("pretool-settings", "Pre-tool rules", "operator", "Rules evaluated before an agent tool call runs.",
@@ -195,7 +198,11 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
     "The file-access policy is read from the daemon. Rules load from and save to the daemon's pre-tool rules route. Until they load, editing and Apply stay off."),
   def("rule-builder", "Rule builder", "operator", "Draft safety rules, hooks and skills with a read-only guard preview.",
     () => import("../components/rule-builder/RuleBuilderPanel")
-      .then(({ RuleBuilderPanel }) => ({ default: () => <RuleBuilderPanel guardPreviewEvaluator={daemonGuardPreview()} onApprove={(draft) => approveGuardRule(draft)} /> })),
+      .then(({ RuleBuilderPanel }) => ({
+        default: () => <RuleBuilderPanel
+          guardPreviewEvaluator={daemonGuardPreview()}
+          onApprove={(draft) => approveGuardRule(draft)} />,
+      })),
     "The guard preview is evaluated read-only by the daemon's guard preview route. Approve saves the rule through the daemon's guard rule route."),
   def("refill-hook", "Refill hook", "operator", "Keep a minimum number of agent streams active.",
     () => import("../components/refill-hook/RefillHookPanel")
@@ -222,7 +229,9 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
             onHostSweeperScan={(candidates) => scanIdleWorktrees(candidates)}
             onHostSweeperPrune={(request) => pruneApprovedWorktrees(request)} />} />,
       })),
-    "Idle worktrees come from a daemon dry run. Prune removes only the approved worktrees, after a fresh scan matches the preview. Disk space and savings are unknown. Air-gap and rollback are local previews."),
+    "Idle worktrees come from a daemon dry run. Prune removes only the approved worktrees, "
+      + "after a fresh scan matches the preview. Disk space and savings are unknown. "
+      + "Air-gap and rollback are local previews."),
   def("approval-inbox", "Approval inbox", "operator", "Pending tool and merge approvals awaiting a human decision.",
     () => import("../components/approval-inbox/ApprovalInboxPanel")
       .then(({ ApprovalInboxPanel }) => ({
@@ -232,8 +241,15 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
 
   def("agent-brain", "Agent brain", "agents", "Agent rules, skills and MCP server drafts.",
     () => import("../components/agent-brain/AgentBrainPanel")
-      .then(({ AgentBrainPanel }) => ({ default: () => <AgentBrainPanel initialState={loadHostAgentBrainState()} onApplyDraft={(request) => request.section === "agents" ? applyAgentFiles(request.files) : applyAgentBrainDraft(request)} /> })),
-    "Add a server or enable a saved draft before applying. Apply adds selected stdio servers to the Claude and Codex configs and saves enabled agent files to daemon agent memory. Skills cannot be applied yet."),
+      .then(({ AgentBrainPanel }) => ({
+        default: () => <AgentBrainPanel
+          initialState={loadHostAgentBrainState()}
+          onApplyDraft={(request) => request.section === "agents"
+            ? applyAgentFiles(request.files)
+            : applyAgentBrainDraft(request)} />,
+      })),
+    "Add a server or enable a saved draft before applying. Apply adds selected stdio servers to the Claude "
+      + "and Codex configs and saves enabled agent files to daemon agent memory. Skills cannot be applied yet."),
   def("live-chat", "Chat composer", "agents", "Draft a prompt with attachments, voice and context controls.",
     () => import("../components/live-chat/LiveChatComposerPanel")
       .then(({ LiveChatComposerPanel }) => ({
@@ -259,7 +275,8 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
             <ConnectorsPanel key="local" storage={null} onApply={refuseUnloadedSave("Connectors")} />
           </UnloadedSettings>} />,
       })),
-    "Connectors load from and save to the daemon's connectors route. Until they load, editing and Apply stay off. Test checks the saved config and credential env var on the daemon; it does not contact the connector."),
+    "Connectors load from and save to the daemon's connectors route. Until they load, editing and Apply stay off. "
+      + "Test checks the saved config and credential env var on the daemon; it does not contact the connector."),
 
   def("provider-connect", "Connect providers", "providers", "Quick connect and per-provider granularity for CLI sign-in.",
     () => import("../components/provider-connect/ProviderConnectPanel")
