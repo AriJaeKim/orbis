@@ -34,15 +34,26 @@ async function fwTimedRequest(timeoutMs, run) {
   }
 }
 
+const HTTP_UNAUTHORIZED = 401;
 const HTTP_UNAVAILABLE = 503;
 const LIVE_READ_DELAYS_MS = [0, 750, 1500];
 const LIVE_READ_JITTER_MS = 250;
+function fwAbortError(signal) {
+  return signal?.reason || new DOMException("Aborted", "AbortError");
+}
 async function fwRetryRead(read, signal) {
   let res;
   for (const delay of LIVE_READ_DELAYS_MS) {
-    if (delay) await new Promise(resolve => setTimeout(resolve, delay + Math.floor(Math.random() * LIVE_READ_JITTER_MS)));
-    if (signal?.aborted) throw signal.reason;
-    if (globalThis.document?.getElementById?.("fwAuthLoginOverlay")) return { ok: false, status: 401 };
+    if (delay) {
+      await new Promise((resolve, reject) => {
+        if (signal?.aborted) return reject(fwAbortError(signal));
+        const onAbort = () => { clearTimeout(t); reject(fwAbortError(signal)); };
+        const t = setTimeout(() => { signal?.removeEventListener?.("abort", onAbort); resolve(); }, delay + Math.floor(Math.random() * LIVE_READ_JITTER_MS));
+        signal?.addEventListener?.("abort", onAbort, { once: true });
+      });
+    }
+    if (signal?.aborted) throw fwAbortError(signal);
+    if (globalThis.document?.getElementById?.("fwAuthLoginOverlay")) return { ok: false, status: HTTP_UNAUTHORIZED };
     res = await read();
     if (res.status !== HTTP_UNAVAILABLE && res.status !== 0) return res;
     res.body?.cancel().catch(() => {});

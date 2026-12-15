@@ -88,7 +88,9 @@ impl LoopbackServer {
                 let (tx, rx) = mpsc::sync_channel::<(Request, Arc<TcpStream>)>(PENDING_REQUESTS);
                 let rx = Mutex::new(rx);
                 thread::scope(|scope| {
-                    for _ in 0..DEFAULT_HTTP_DISPATCH_POOL_MAX_WORKERS {
+                    let worker_count = DEFAULT_HTTP_DISPATCH_POOL_MAX_WORKERS
+                        .min(server.max_active_connections.max(1));
+                    for _ in 0..worker_count {
                         thread::Builder::new()
                             .name("fw-http-handler".into())
                             .spawn_scoped(scope, || {
