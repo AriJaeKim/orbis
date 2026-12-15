@@ -3,6 +3,7 @@ import test from 'node:test';
 import { type Connection, validateConnection, validateServerUrl } from '../src/api/connection';
 import { createDaemonClient, DaemonError, type DaemonFetch } from '../src/api/daemonClient';
 import { formatMemory, formatPercent, formatReset } from '../src/api/formatters';
+import { approvalDraft, editDraft } from '../src/screens/consoleDrafts';
 import { createConnectionStore } from '../src/storage/connectionStore';
 
 const tailnetOrigin = 'https://' + 'orbis.synthetic.ts.net';
@@ -218,7 +219,7 @@ test('backlog quick-view, approve, and close match canonical /v1/backlog routes 
 
   const callsBefore = called;
   await assert.rejects(
-    api.approveBacklogItem({ repo: 'org/orbis', title: 'Unkeyed todo', branch: null, prNumber: null }),
+    api.approveBacklogItem({ id: 'BL-0002', repo: 'org/orbis', title: 'Unkeyed todo', branch: null, prNumber: null }),
     error => error instanceof DaemonError && /no branch or PR key/.test(error.message),
   );
   assert.equal(called, callsBefore);
@@ -260,4 +261,49 @@ test('schedules status and run-now preserve unknown counts and real error codes'
     api.runSchedule('sched_busy'),
     error => error instanceof DaemonError && error.status === 429 && /queue is full/.test(error.message),
   );
+});
+
+test('approval refuses to report success when upsert updates another item', async () => {
+  const api = createDaemonClient(connection, async () => response({ ok: true, id: 'BL-0002' }));
+  await assert.rejects(api.approveBacklogItem({
+    id: 'BL-0001', repo: 'org/orbis', title: 'Fix', branch: 'fix',
+  }), error => error instanceof DaemonError && /BL-0002 instead of BL-0001/.test(error.message));
+});
+
+test('thread drafts survive switching, console approval and clearing a sent prompt', () => {
+  const threads = [{ id: 'chat' }, { id: 'main-console' }];
+  const item = { id: 'BL-0001', repo: 'org/orbis', title: 'Fix' };
+  const drafts = editDraft(new Map(), 'chat', 'private draft');
+  assert.equal(drafts.get('main-console'), undefined);
+  assert.match(approvalDraft(drafts, [threads[0]], item).error ?? '', /unavailable/);
+  const draft = approvalDraft(drafts, threads, item);
+  assert.equal(draft.target, 'main-console');
+  assert.equal(draft.text, 'Approve backlog item BL-0001 (org/orbis): Fix');
+  const prepared = editDraft(drafts, draft.target, draft.text);
+  const blocked = approvalDraft(prepared, threads, { ...item, id: 'BL-0002' });
+  assert.equal(blocked.text, undefined);
+  assert.match(blocked.error ?? '', /clear/);
+  assert.equal(prepared.get('main-console'), draft.text);
+  const sent = editDraft(prepared, 'main-console', '');
+  assert.equal(sent.has('main-console'), false);
+  assert.equal(sent.get('chat'), 'private draft');
+});
+
+test('prompt HTTP failures preserve daemon codes and safely fall back without JSON', async () => {
+  for (const [status, code, message] of [
+    [503, 'prompt_executor_unavailable', /No prompt executor/],
+    [503, 'executor_unavailable', /No prompt executor/],
+    [409, 'thread_prompt_already_running', /already running/],
+    [409, 'other_conflict', /conflicted/],
+  ] as const) {
+    const error = code === 'executor_unavailable' ? code : { code };
+    const api = createDaemonClient(connection, async () => response({ error }, status));
+    await assert.rejects(api.sendPrompt('chat', 'Hello'), failure =>
+      failure instanceof DaemonError && failure.status === status && failure.code === code
+      && message.test(failure.message));
+  }
+  const api = createDaemonClient(connection, async () => ({
+    ...response(null, 503), json: async () => { throw new SyntaxError(); },
+  }));
+  await assert.rejects(api.sendPrompt('chat', 'Hello'), /temporarily unavailable/);
 });

@@ -4,6 +4,7 @@ import type { BacklogItem, ThreadSummary } from '../api/contracts';
 import type { DaemonClient } from '../api/daemonClient';
 import { UNKNOWN } from '../api/formatters';
 import { Button, Card, Copy, Field, Metric, Page, errorText, styles, useReading } from '../ui';
+import { approvalDraft, editDraft, type Drafts } from './consoleDrafts';
 
 const SCHEDULER_LABELS: Record<string, string> = {
   executing: 'Executing',
@@ -22,10 +23,20 @@ export function ConsoleScreen({ client, active = true }: { client: DaemonClient;
   const schedules = useReading(client.fetchSchedules);
   const [selected, setSelected] = useState<string>();
   const [sending, setSending] = useState(false);
-  const [draftPrompt, setDraftPrompt] = useState('');
+  const [drafts, setDrafts] = useState<Drafts>(() => new Map());
+  const [approvalError, setApprovalError] = useState('');
   const activeThread = threads.data?.find(thread => thread.id === selected) ?? threads.data?.[0];
   const refreshThread = useRef<() => void>(undefined);
   const wasActive = useRef(active);
+
+  function prepareApproval(item: BacklogItem) {
+    const draft = approvalDraft(drafts, threads.data ?? [], item);
+    if (draft.target) setSelected(draft.target);
+    setApprovalError(draft.error ?? '');
+    if (draft.text) {
+      setDrafts(current => current.has(draft.target) ? current : editDraft(current, draft.target, draft.text));
+    }
+  }
 
   const refreshAll = () => {
     if (sending) return;
@@ -56,9 +67,13 @@ export function ConsoleScreen({ client, active = true }: { client: DaemonClient;
     </Card>}
     {activeThread && <Conversation key={activeThread.id} client={client} thread={activeThread}
       refreshThread={refreshThread} sending={sending} setSending={setSending}
-      prompt={draftPrompt} setPrompt={setDraftPrompt} />}
+      prompt={drafts.get(activeThread.id) ?? ''} setPrompt={text => {
+        setApprovalError('');
+        setDrafts(current => editDraft(current, activeThread.id, text));
+      }} />}
+    {!!approvalError && <Copy tone="error">{approvalError}</Copy>}
     <BacklogCard client={client} backlog={backlog} disabled={sending}
-      onApproveInConsole={item => setDraftPrompt('Approve backlog item ' + item.id + ' (' + item.repo + '): ' + item.title)} />
+      onApproveInConsole={prepareApproval} />
     <SchedulesCard client={client} schedules={schedules} />
   </Page>;
 }

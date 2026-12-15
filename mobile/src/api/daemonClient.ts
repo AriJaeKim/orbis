@@ -1,6 +1,6 @@
 import { type Connection, validateConnection } from './connection';
 import {
-  InvalidDaemonResponse, parseBacklog, parseBacklogMutation, parseBalance, parseGrants,
+  daemonErrorCode, InvalidDaemonResponse, parseBacklog, parseBacklogMutation, parseBalance, parseGrants,
   parsePrompt, parseResources, parseScheduleRun, parseSchedules, parseStatus, parseThread,
   parseThreads,
 } from './contracts';
@@ -10,7 +10,7 @@ const DAEMON_PROMPT_TIMEOUT_MS = 180_000;
 const THREAD_LIST_LIMIT = 30;
 const BACKLOG_LIST_LIMIT = 20;
 const THREAD_TAIL_BYTES = 768 * 1024;
-const MAIN_CONSOLE_THREAD_ID = 'main-console';
+export const MAIN_CONSOLE_THREAD_ID = 'main-console';
 
 function httpErrorMessage(status: number): string {
   if (status === 401) return 'The daemon rejected the bearer token.';
@@ -21,15 +21,15 @@ function httpErrorMessage(status: number): string {
   return 'The daemon rejected the request (HTTP ' + status + ').';
 }
 
-function promptFailureMessage(code: string | null): string {
-  if (code === 'executor_unavailable' || code === 'no_eligible_provider') {
+function promptFailureMessage(code: string | null, fallback = 'The daemon could not complete this prompt.'): string {
+  if (code === 'prompt_executor_unavailable' || code === 'executor_unavailable' || code === 'no_eligible_provider') {
     return 'No prompt executor is currently available on this daemon.';
   }
   if (code === 'thread_prompt_already_running') {
     return 'A prompt is already running in this thread.';
   }
   if (code === 'prompt_interrupted') return 'Prompt was interrupted.';
-  return 'The daemon could not complete this prompt.';
+  return fallback;
 }
 
 export type DaemonFetch = (url: string, init: {
@@ -42,7 +42,7 @@ export type DaemonFetch = (url: string, init: {
 }) => Promise<{ status: number; ok: boolean; json(): Promise<unknown> }>;
 
 export class DaemonError extends Error {
-  constructor(message: string, readonly status?: number) { super(message); }
+  constructor(message: string, readonly status?: number, readonly code: string | null = null) { super(message); }
 }
 
 export function createDaemonClient(connection: Connection, transport: DaemonFetch,
@@ -68,7 +68,13 @@ export function createDaemonClient(connection: Connection, transport: DaemonFetc
         signal: controller.signal, redirect: 'error', credentials: 'omit',
       });
       if (!response.ok) {
-        throw new DaemonError(httpErrorMessage(response.status), response.status);
+        let code: string | null = null;
+        try { code = daemonErrorCode(await response.json()); }
+        catch { /* A proxy may return an empty or non-JSON error body. */ }
+        const fallback = httpErrorMessage(response.status);
+        const message = response.status === 409 || response.status === 503
+          ? promptFailureMessage(code, fallback) : fallback;
+        throw new DaemonError(message, response.status, code);
       }
       let data: unknown;
       try { data = await response.json(); }
@@ -99,19 +105,19 @@ export function createDaemonClient(connection: Connection, transport: DaemonFetc
       const result = await request('/api/orchestrator/chat', parsePrompt, {
         method: 'POST', body, timeoutMs: DAEMON_PROMPT_TIMEOUT_MS,
       });
-      if (!result.ok) throw new DaemonError(promptFailureMessage(result.code));
+      if (!result.ok) throw new DaemonError(promptFailureMessage(result.code), undefined, result.code);
       return result.reply;
     },
     fetchBacklog: (limit = BACKLOG_LIST_LIMIT) =>
       request('/v1/backlog?limit=' + limit, parseBacklog),
-    approveBacklogItem: (item: {
-      repo: string; title: string; priority?: string | null;
+    approveBacklogItem: async (item: {
+      id: string; repo: string; title: string; priority?: string | null;
       branch?: string | null; prNumber?: number | null;
     }) => {
       if (item.branch == null && item.prNumber == null) {
-        return Promise.reject(new DaemonError(
+        throw new DaemonError(
           'This backlog item has no branch or PR key yet; approve it via the console thread.',
-        ));
+        );
       }
       const body: Record<string, unknown> = {
         repo: item.repo, title: item.title, status: 'in_progress',
@@ -119,7 +125,12 @@ export function createDaemonClient(connection: Connection, transport: DaemonFetc
       if (item.priority) body.priority = item.priority;
       if (item.branch != null) body.branch = item.branch;
       if (item.prNumber != null) body.pr_number = item.prNumber;
-      return request('/v1/backlog', parseBacklogMutation, { method: 'POST', body });
+      const result = await request('/v1/backlog', parseBacklogMutation, { method: 'POST', body });
+      if (result.id !== item.id) {
+        throw new DaemonError('The daemon updated ' + result.id + ' instead of ' + item.id
+          + '. Refresh the backlog before retrying.');
+      }
+      return result;
     },
     closeBacklogItem: (id: string, note: string) => request(
       '/v1/backlog/' + encodeURIComponent(id) + '/close',

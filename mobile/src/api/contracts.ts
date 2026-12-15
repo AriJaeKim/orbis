@@ -142,17 +142,18 @@ export type PromptResult =
   | { ok: true; reply: string }
   | { ok: false; code: string | null };
 
+export function daemonErrorCode(value: unknown): string | null {
+  if (!value || typeof value !== 'object' || !('error' in value)) return null;
+  const error = value.error;
+  if (typeof error === 'string') return error;
+  return error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
+    ? error.code : null;
+}
+
 export function parsePrompt(value: unknown): PromptResult {
   const data = object(value);
   if (data.ok === true) return { ok: true, reply: string(data.reply) };
-  if (data.ok === false) {
-    const raw = data.error;
-    const code = typeof raw === 'string' ? raw
-      : raw && typeof raw === 'object' && !Array.isArray(raw)
-        && typeof (raw as JsonObject).code === 'string' ? (raw as JsonObject).code as string
-      : null;
-    return { ok: false, code };
-  }
+  if (data.ok === false) return { ok: false, code: daemonErrorCode(data) };
   throw new InvalidDaemonResponse();
 }
 
