@@ -33,6 +33,10 @@ pub(super) fn respond(
             head.if_none_match,
             head.if_modified_since,
         ),
+        Resource::WebUiVendorThree(name) => {
+            let (encoding, tag) = (head.accept_encoding.as_deref(), head.if_none_match);
+            respond_vendor_three(name, head.query, web_host, encoding, tag)
+        }
         Resource::ApkDownload => respond_apk_download(head.query, web_host),
         Resource::ApkDownloadNamed(filename) => {
             respond_apk_download_for_filename(Some(filename), head.query, web_host)

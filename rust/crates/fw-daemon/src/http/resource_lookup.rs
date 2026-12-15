@@ -398,6 +398,9 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
             if let Some(asset_rel) = path.strip_prefix(WEB_UI_ASSETS_PREFIX) {
                 return (!asset_rel.is_empty()).then_some(Resource::WebUiAsset(asset_rel));
             }
+            if let Some(name) = path.strip_prefix(WEB_UI_VENDOR_THREE_PREFIX) {
+                return (!name.is_empty()).then_some(Resource::WebUiVendorThree(name));
+            }
             None
         }
     }

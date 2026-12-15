@@ -78,6 +78,7 @@ pub(super) fn preflight_head<'a>(
             | Resource::WebUiIndex
             | Resource::WebUiSpaFallback
             | Resource::WebUiAsset(_)
+            | Resource::WebUiVendorThree(_)
             | Resource::ApkDownload
             | Resource::ApkDownloadNamed(_)
             | Resource::ApkManifest

@@ -37,6 +37,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::WebUiIndex
         | Resource::WebUiSpaFallback
         | Resource::WebUiAsset(_)
+        | Resource::WebUiVendorThree(_)
         | Resource::ApkDownload
         | Resource::ApkDownloadNamed(_)
         | Resource::ApkManifest

@@ -514,6 +514,9 @@ pub use web_ui::*;
 mod apk;
 pub use apk::*;
 
+mod vendor_three;
+pub use vendor_three::*;
+
 /// Handle `GET /healthz` (or `HEAD /healthz`).
 pub fn respond_healthz(query: Option<&str>, environment: RuntimeEnvironment) -> Response {
     if query.is_some_and(|q| !q.is_empty()) {
@@ -8878,6 +8881,78 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         assert_eq!(response.header("Cache-Control"), Some(WEB_UI_INDEX_CACHE_CONTROL));
         assert_eq!(serve(&WebHostConfig::new()).status, 404);
         assert_eq!(serve(&cfg.with_max_web_ui_asset_bytes(1)).status, 503);
+    }
+
+    #[test]
+    fn vendor_three_route_serves_only_pinned_embedded_modules() {
+        use sha2::Digest;
+        use std::io::Read;
+        let (status, providers) = (json!({}), json!({}));
+        let snap = Snapshot { status: &status, providers: &providers };
+        // A configured bearer token must not gate these: the page imports them as same-origin modules.
+        let token = BearerToken::new("0123456789abcdef0123456789abcdef").unwrap();
+        let send = |cfg: &WebHostConfig, method: &str, name: &str, extra: &str| {
+            let head = format!("{method} {WEB_UI_VENDOR_THREE_PREFIX}{name} HTTP/1.1\r\nHost: 127.0.0.1:7777\r\n{extra}\r\n");
+            route_with_web_host(head.as_bytes(), &snap, cfg, Some(&token), fixed_now())
+        };
+        let manifest: Value = serde_json::from_str(include_str!("../../../../web/vendor/three/MANIFEST.json")).unwrap();
+        assert_eq!((&manifest["package"], &manifest["version"], &manifest["license"]), (&json!("three"), &json!("0.170.0"), &json!("MIT")));
+        let listed: Vec<&Value> = manifest["files"].as_array().unwrap().iter().filter(|f| f["served"] == true).collect();
+        assert_eq!(listed.len(), VENDORED_THREE_FILES.len());
+
+        // Both hosting modes. The paths do not exist: the modules never come from the disk.
+        let web_index = WebHostConfig::new().with_web_ui_index_path("no-such-index.html");
+        let ui_dir = WebHostConfig::new().with_ui_dir("no-such-ui-dir");
+        for cfg in [&web_index, &ui_dir] {
+            for file in &VENDORED_THREE_FILES {
+                let resp = send(cfg, "GET", file.name, "");
+                assert_eq!(resp.status, 200, "{}", file.name);
+                assert!(resp.body == file.bytes, "{} body differs from the embedded bytes", file.name);
+                assert_eq!(hex::encode(sha2::Sha256::digest(&resp.body)), file.sha256, "{}", file.name);
+                let entry = listed.iter().find(|f| f["name"] == file.name).expect("file listed in MANIFEST.json");
+                assert_eq!((&entry["sha256"], &entry["bytes"]), (&json!(file.sha256), &json!(file.bytes.len())));
+                assert_eq!(resp.header("Content-Type"), Some("application/javascript; charset=utf-8"));
+                assert_eq!(resp.header("X-Content-Type-Options"), Some("nosniff"));
+                assert_eq!(resp.header("Cache-Control"), Some("public, max-age=31536000, immutable"));
+                assert_eq!(resp.header("Content-Length"), Some(file.bytes.len().to_string().as_str()));
+                assert_eq!(resp.header("Content-Encoding"), None);
+
+                let tag = resp.header("ETag").expect("etag").to_string();
+                let cached = send(cfg, "GET", file.name, &format!("If-None-Match: {tag}\r\n"));
+                assert_eq!((cached.status, cached.body.len()), (304, 0));
+                assert_eq!(cached.header("Cache-Control"), Some("public, max-age=31536000, immutable"));
+
+                let head = send(cfg, "HEAD", file.name, "");
+                assert_eq!((head.status, head.body.len()), (200, 0));
+                assert_eq!(head.header("Content-Length"), Some(file.bytes.len().to_string().as_str()));
+
+                let gz = send(cfg, "GET", file.name, "Accept-Encoding: gzip\r\n");
+                assert_eq!((gz.status, gz.header("Content-Encoding")), (200, Some("gzip")));
+                assert_eq!(gz.header("Content-Type"), Some("application/javascript; charset=utf-8"));
+                assert_eq!(gz.header("Vary"), Some("Accept-Encoding"));
+                assert_ne!(gz.header("ETag"), Some(tag.as_str()));
+                let mut plain = Vec::new();
+                flate2::read::GzDecoder::new(gz.body.as_slice()).read_to_end(&mut plain).unwrap();
+                assert!(plain == file.bytes, "{} gzip body does not round-trip", file.name);
+
+                assert_eq!(send(cfg, "GET", &format!("{}?v=1", file.name), "").status, 400);
+                assert_eq!(send(cfg, "POST", file.name, "Content-Length: 0\r\n").status, 405);
+            }
+            // Exact names only: no other upstream file, no manifest or license, no case folding, no nesting.
+            let absent = [
+                "three.module.js", "three.core.min.js", "LICENSE", "MANIFEST.json", "OrbitControls.js.map",
+                "THREE.MODULE.MIN.JS", "orbitcontrols.js", "OrbitControls.js/", "controls/OrbitControls.js",
+                "x/../OrbitControls.js", "..%2fOrbitControls.js", "%2e%2e/assets/review_process_ui.js",
+            ];
+            for name in absent {
+                let resp = send(cfg, "GET", name, "");
+                assert!(matches!(resp.status, 400 | 404), "{name} -> {}", resp.status);
+                assert_ne!(resp.header("Content-Type"), Some("application/javascript; charset=utf-8"), "{name}");
+            }
+        }
+        // No web UI configured: nothing is exposed.
+        assert_eq!(send(&WebHostConfig::new(), "GET", "three.module.min.js", "").status, 404);
+        assert_eq!(send(&web_index.clone().with_max_web_ui_asset_bytes(1), "GET", "OrbitControls.js", "").status, 503);
     }
 
     #[test]
