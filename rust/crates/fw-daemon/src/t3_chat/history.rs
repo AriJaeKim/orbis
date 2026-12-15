@@ -281,7 +281,7 @@ fn message(row: &rusqlite::Row<'_>, limit: Option<usize>) -> rusqlite::Result<Va
 // Fetch JSON for a bounded batch afterwards, skipping user/blank rows until
 // we have one more output than requested, or exhaust the active threads.
 const OUTPUT_SCAN_ROWS: usize = MAX_PAGE_ROWS * 2;
-fn outputs(
+pub(super) fn outputs(
     db: &Connection,
     page: &Page,
     mut after: Option<(Value, String)>,

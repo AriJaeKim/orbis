@@ -76,6 +76,7 @@ function mountViews() {
     ${section("const T3_ROOT =", "  t3Monitor();")}
     ${section("function t3Button(", "function t3Render()")}
     ${section("function parseScheduledTimestampMs(", "function firstScheduledTimestampMs(")}
+    ${section("function formatTimestamp(raw)", "function sanitizeRelativePath(")}
     ${section("function collectOrchestratorOutputItems()", 'window.addEventListener("fw:orch-prompt-finished"')}
     return t3Monitor;
   `)(request, list, stream, open, (tid: string, _b: unknown, thread: unknown) => open(thread || { id: tid }));
@@ -178,6 +179,28 @@ it("surfaces all recent intermediate and final assistant outputs for a T3 thread
   (cards[1].querySelector("button") as HTMLButtonElement).click();
   expect(open.mock.calls.map(([t]) => t.id)).toEqual(["orch"]);
   expect(cards[0].textContent).toContain("completed");
+});
+
+it("stamps each output card with its own local time and never invents one", async () => {
+  localStorage.setItem("fw.t3Console.v1", "1");
+  const { stream, refresh } = mountViews();
+  const local = (iso: string) => new Date(iso).toLocaleString(undefined,
+    { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  request.mockResolvedValueOnce(reply({ t3_leases: [] }))
+    .mockResolvedValueOnce(reply({
+      threads: [{
+        id: "orch", title: "Main", model: "4 Neon", updated_at: "2026-12-14T23:00:00Z",
+        recent_outputs: [
+          { id: "m2", text: "Second", created_at: "2026-12-14T21:56:37Z", streaming: 0 },
+          { id: "m1", text: "Undated", streaming: 0 },
+        ],
+      }],
+    }));
+  await refresh();
+  const metas = [...stream.querySelectorAll("article.orch-feed-output .orch-feed-meta")].map(m => m.textContent);
+  // The undated output still sorts by thread time, but shows no borrowed stamp.
+  expect(metas).toEqual(["completed · 4 Neon", "completed · 4 Neon · " + local("2026-12-14T21:56:37Z")]);
+  expect(stream.textContent).not.toContain(local("2026-12-14T23:00:00Z"));
 });
 
 it("does not leak user prompt preview when recent_outputs is an empty array", async () => {
