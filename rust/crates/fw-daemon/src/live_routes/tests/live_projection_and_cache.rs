@@ -34,18 +34,23 @@ fn live_route_projects_fleet_usage_daemon_team_gate_coach_loop_rag_and_scheduled
         r#"{"outcome":"ready","ts":"2026-12-08T19:00:00Z"}"#,
     )
     .unwrap();
-    std::fs::write(
-        daemon_dir.join("coach-lessons.json"),
-        r#"{
-            "schema_version": 1,
-            "available": true,
-            "lessons": [
-                {"id":"les-1","state":"active","claim":"Always run cargo clippy","category":"rust","tier":"L1"},
-                {"id":"les-2","state":"l2_pending","claim":"Pin dependency versions","category":"security","tier":"L2"}
-            ]
-        }"#,
-    )
-    .unwrap();
+    // A stale JSON snapshot must not mask the runtime's SQLite events.
+    std::fs::write(daemon_dir.join("coach-lessons.json"), r#"{"lessons":[]}"#).unwrap();
+    let lessons = fw_dir.join("lessons");
+    std::fs::create_dir_all(&lessons).unwrap();
+    rusqlite::Connection::open(lessons.join("lessons.sqlite3"))
+        .unwrap()
+        .execute_batch(
+            r#"CREATE TABLE events(id INTEGER PRIMARY KEY, lesson_id, seq, kind, actor, payload, created_at);
+               INSERT INTO events VALUES
+               (1,'L000001',1,'proposed','N','{"claim":"Always run cargo clippy","category":"rust"}',1.0),
+               (2,'L000001',2,'verified','TC','{}',2.0),
+               (3,'L000001',3,'active','coach','{}',3.0),
+               (4,'L000002',1,'proposed','N','{"claim":"Pin dependency versions","category":"security"}',4.0),
+               (5,'L000002',2,'verified','TC','{}',5.0),
+               (6,'L000002',3,'l2_pending','coach','{}',6.0);"#,
+        )
+        .unwrap();
     std::fs::write(
         daemon_dir.join("team_gate.json"),
         r#"{

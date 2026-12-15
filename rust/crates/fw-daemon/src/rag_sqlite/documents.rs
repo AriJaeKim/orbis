@@ -48,6 +48,61 @@ pub(super) fn search(
     rows.collect()
 }
 
+/// Find candidate headings in the scoped FTS index, then rank and cite whole
+/// sections from the same transaction. Never walk filesystem roots on a query.
+pub(crate) fn tree_search(
+    db: &Path,
+    query: &str,
+    terms: &[String],
+    project: Option<&str>,
+    limit: usize,
+) -> Option<Vec<RawRagProbeHit>> {
+    use crate::tree_index::{MAX_TREE_BYTES, MAX_TREE_HITS, TreeIndex};
+    let deadline = Instant::now() + Duration::from_millis(SQLITE_QUERY_DEADLINE_MS);
+    let mut conn = open_readonly_sqlite(db, deadline)?;
+    let tx = conn.transaction().ok()?;
+    let Some(fts) = build_fts_queries(terms).1 else {
+        return Some(Vec::new());
+    };
+    let headings = format!("breadcrumb : ({fts})");
+    let candidates = search(&tx, &headings, project, MAX_TREE_HITS, false).ok()?;
+    let mut body = tx
+        .prepare(
+            "SELECT CAST(body AS TEXT) FROM fw_doc_files
+         WHERE repo=? AND file=? AND version=? AND length(body)<=?",
+        )
+        .ok()?;
+    let mut seen = HashSet::new();
+    let mut hits = Vec::new();
+    for mut hit in candidates {
+        if hits.len() >= limit || Instant::now() >= deadline {
+            break;
+        }
+        if !seen.insert((hit.source.clone(), hit.path.clone())) {
+            continue;
+        }
+        let Some(text) = body
+            .query_row(
+                params![hit.source, hit.path, VERSION, MAX_TREE_BYTES as i64],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .ok()?
+        else {
+            continue;
+        };
+        let Ok(section) = TreeIndex::query_indexed(&hit.path, &text, query) else {
+            continue;
+        };
+        if !section.is_empty() {
+            hit.kind = "tree_index".into();
+            hit.snippet = section;
+            hits.push(hit);
+        }
+    }
+    Some(hits)
+}
+
 #[derive(serde::Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {

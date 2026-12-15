@@ -123,6 +123,7 @@ pub fn scan_colab_profiles(fw_dir: &Path) -> BTreeMap<String, ColabProfileSummar
 pub(super) fn build_live_colab_pacing(
     fw_dir: Option<&Path>,
     daemon_dir: Option<&Path>,
+    toggles: Option<&crate::toggles::ToggleState>,
     now: DateTime<Utc>,
 ) -> Value {
     let mut verified_paths = Vec::new();
@@ -174,6 +175,12 @@ pub(super) fn build_live_colab_pacing(
     let mut val = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
     if let Some(obj) = val.as_object_mut() {
         obj.insert("ok".into(), json!(true));
+        let settings = toggles.map(crate::colab_routes::colab_settings);
+        obj.insert(
+            "always_active".into(),
+            json!(settings.map(|(active, _)| active)),
+        );
+        obj.insert("daily_cu_cap".into(), json!(settings.map(|(_, cap)| cap)));
         obj.insert("total_cu".into(), Value::Null);
         obj.insert("day_elapsed_pct".into(), json!(day_elapsed_pct));
         obj.insert("daily_used_cu".into(), json!(daily_used_cu));

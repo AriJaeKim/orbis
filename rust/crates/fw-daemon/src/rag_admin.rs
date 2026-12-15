@@ -126,17 +126,42 @@ pub(crate) fn respond_query(
     };
     let terms = extract_query_terms(query);
     let search = Instant::now();
-    let Some(raw) = services
-        .and_then(|live| live.rag.as_deref())
-        .and_then(|backend| backend.search_local(&terms, project_id, input.limit))
-    else {
+    let Some(index) = services.and_then(|live| live.rag.as_deref()) else {
+        return error(503, "rag_query_unavailable");
+    };
+    let lexical = || index.search_local(&terms, project_id, input.limit);
+    let tree = || {
+        crate::rag_sqlite::documents::tree_search(
+            index.symbol_rebuild_path()?,
+            query,
+            &terms,
+            project_id,
+            input.limit,
+        )
+    };
+    let raw = match backend {
+        RagQueryBackend::Sqlite => lexical(),
+        RagQueryBackend::TreeIndex => tree(),
+        RagQueryBackend::Hybrid => match (tree(), lexical()) {
+            (Some(mut sections), Some(hits)) => {
+                for hit in hits {
+                    if !sections.iter().any(|s| {
+                        s.kind == "tree_index" && s.source == hit.source && s.path == hit.path
+                    }) {
+                        sections.push(hit);
+                    }
+                }
+                Some(sections)
+            }
+            (sections, hits) => sections.or(hits),
+        },
+    };
+    let Some(raw) = raw else {
         return error(503, "rag_query_unavailable");
     };
 
     let lexical_ms = search.elapsed().as_millis() as u64;
-    let db = services
-        .and_then(|s| s.rag.as_deref())
-        .and_then(|b| b.sync_path());
+    let db = index.sync_path();
     let Some(policy) = crate::file_policy::Disclosure::current(policy_dir, db) else {
         return error(503, "rag_query_unavailable");
     };

@@ -5,9 +5,7 @@ use super::helpers::{
 };
 use crate::runtime::coach::{AUTO_DETAIL_FILE, AUTO_FILE, MANUAL_FILE, TICK_VERSION, TickError};
 use crate::{
-    coach_lessons::{
-        CoachLessonView, CoachLessonsSnapshot, load_snapshot_for_dirs, load_snapshot_from_path,
-    },
+    coach_lessons::{CoachLessonView, CoachLessonsSnapshot, load_canonical_snapshot},
     http::{Response, error, json_response},
     storage::{regular_exists_no_follow, verify_dir_no_reparse, verify_parent_no_reparse},
 };
@@ -22,12 +20,6 @@ const MAX_COACH_TICK_FILE_BYTES: usize = 64 * KIB_BYTES;
 const MAX_COACH_CONFIG_FILE_BYTES: usize = 256 * KIB_BYTES;
 pub(super) const MAX_COACH_LIVE_LESSONS: usize = 100;
 const MAX_COACH_LIVE_PENDING_L2: usize = 20;
-
-fn read_coach_lessons_sqlite(fw_dir: &Path) -> Option<CoachLessonsSnapshot> {
-    crate::coach_lessons::load_sqlite_snapshot_in_dir(fw_dir, None)
-        .ok()
-        .flatten()
-}
 
 fn project_coach_lesson_live(view: &CoachLessonView) -> Value {
     let label = if view.category.is_empty() {
@@ -213,16 +205,13 @@ pub(super) fn build_coach_loop_projection(
     );
     let tick_state = coach_tick_state(&tick, now, mode != "off" && tick_enabled && refresh_enabled);
 
-    let lessons_snap = if let Some(path) = explicit_lessons_path {
-        load_snapshot_from_path(path, None).unwrap_or_else(|_| CoachLessonsSnapshot::unavailable())
-    } else if let Some(snap) = fw_dir.and_then(read_coach_lessons_sqlite) {
-        snap
-    } else if let (Some(ddir), Some(sdir)) = (daemon_dir, effective_skill_dir.as_deref()) {
-        load_snapshot_for_dirs(ddir, sdir, None)
-            .unwrap_or_else(|_| CoachLessonsSnapshot::unavailable())
-    } else {
-        CoachLessonsSnapshot::unavailable()
-    };
+    let lessons_snap = load_canonical_snapshot(
+        daemon_dir.zip(effective_skill_dir.as_deref()),
+        fw_dir,
+        explicit_lessons_path,
+        None,
+    )
+    .unwrap_or_else(|_| CoachLessonsSnapshot::unavailable());
 
     if lessons_snap.available && !lessons_enabled {
         lessons_enabled = true;

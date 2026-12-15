@@ -161,3 +161,85 @@ fn heading_pages_keep_duplicate_sections_ordered_and_scrub_secrets() {
     assert_eq!(result["text"], fw_core::secrets::REDACTED);
     assert!(!result.to_string().contains("synthetic-secret-value"));
 }
+
+#[test]
+fn tree_and_hybrid_selection_reach_query_and_prompt_with_project_scope() {
+    use crate::{
+        dynamic_rag::{CompositeLocalRagRetriever, DynamicRagStage, RagRouteInput},
+        http::parse_head,
+        live_routes::LiveServices,
+        modular_choices::{ModularChoicesStore, respond_rag_engine},
+        rag_admin::respond_query,
+    };
+    use std::sync::Arc;
+    let fx = AutoFixture::new("tree-engine-selection");
+    fs::write(
+        fx.root.join(FILE),
+        "# Quasaranchor\nsection sentinel\n# Unrelated\nother text",
+    )
+    .unwrap();
+    fs::write(
+        fx.root.join("lexical.md"),
+        "# Separate\nQuasaranchor in body only",
+    )
+    .unwrap();
+    fx.sync().unwrap();
+    let dir = fx.store.state_dir();
+    let choices = ModularChoicesStore::new(dir);
+    let index = Arc::new(LocalRagBackend::new(&fx.path));
+    let live = LiveServices::new().with_rag(index.clone());
+    let stage = DynamicRagStage::with_policy_store(
+        fx.store.clone(),
+        Some(Arc::new(
+            CompositeLocalRagRetriever::new().with_rag_backend(index),
+        )),
+    );
+    let query = |project: &str| {
+        let raw = format!(
+            "GET /v1/rag/query?q={TERM}&project_id={project} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        );
+        let head = parse_head(raw.as_bytes()).unwrap();
+        let reply = respond_query(&head, Some(&choices), Some(&live), Some(dir));
+        assert_eq!(reply.status, 200);
+        serde_json::from_slice::<serde_json::Value>(&reply.body).unwrap()
+    };
+    let prompt = "Search documentation for Quasaranchor";
+    let mut input = RagRouteInput::for_prompt(prompt);
+    input.project = Some(PROJECT);
+    input.rag_auto_inject_override = Some(true);
+    for engine in ["tree_index", "hybrid"] {
+        let body = serde_json::json!({"engine": engine});
+        let raw = format!("POST /v1/rag/engine HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n{body}");
+        let head = parse_head(raw.as_bytes()).unwrap();
+        assert_eq!(
+            respond_rag_engine(&head, Some(&choices), chrono::Utc::now()).status,
+            200
+        );
+        let result = query(PROJECT);
+        assert_eq!(result["engine"], engine);
+        if engine == "hybrid" {
+            assert_eq!(result["hit_count"], 2);
+            assert_eq!(result["hits"][1]["path"], "lexical.md");
+        } else {
+            assert_eq!(result["hit_count"], 1);
+        }
+        let hit = &result["hits"][0];
+        assert_eq!(hit["kind"], "tree_index");
+        assert!(hit["snippet"].as_str().unwrap().contains("guide.md:1-2"));
+        assert!(!hit["snippet"].as_str().unwrap().contains("other text"));
+        assert_eq!(query("other")["hit_count"], 0);
+        let injected = stage.execute(&input, prompt);
+        assert_eq!(injected.trace.rag_engine, engine);
+        assert!(injected.prompt.contains("section sentinel"), "{injected:?}");
+    }
+    fs::write(
+        fx.store.policy_path(),
+        serde_json::json!({
+            "schema_version":1, "excluded_paths":[fx.root.join(FILE), fx.root.join("lexical.md")]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(query(PROJECT)["hit_count"], 0);
+    assert_eq!(stage.execute(&input, prompt).prompt, prompt);
+}

@@ -159,8 +159,9 @@ pub(crate) fn respond_live(
         crate::dispatch_eval::pre_reset_burn_status(&status, snap.providers, now)
     });
     let toggles_val = toggle_state
+        .as_ref()
         .ok()
-        .flatten()
+        .and_then(Option::as_ref)
         .map(|state| serde_json::to_value(state).unwrap_or(Value::Null))
         .unwrap_or(Value::Null);
 
@@ -245,7 +246,12 @@ pub(crate) fn respond_live(
     let colab_profiles = effective_fw_dir
         .map(scan_colab_profiles)
         .unwrap_or_default();
-    let colab_pacing = build_live_colab_pacing(effective_fw_dir, effective_daemon_dir, now);
+    let colab_pacing = build_live_colab_pacing(
+        effective_fw_dir,
+        effective_daemon_dir,
+        toggle_state.as_ref().ok().and_then(Option::as_ref),
+        now,
+    );
     let mut providers_val = snap.providers.clone();
     if let Some(map) = providers_val.as_object_mut()
         && (!map.contains_key("colab") || map.get("colab").is_some_and(Value::is_null))
@@ -258,12 +264,12 @@ pub(crate) fn respond_live(
             .and_then(|dir| read_pr_snapshots_from_cache_files(dir, now))
             .unwrap_or_else(PrSnapshots::unavailable),
     };
-    let backlog = live_backlog(effective_daemon_dir, effective_skill_dir);
+    let backlog = live_backlog(effective_daemon_dir);
     let coach_loop = build_coach_loop_projection(
         now,
         effective_daemon_dir,
         effective_skill_dir,
-        effective_fw_dir,
+        live.and_then(|s| s.fw_dir.as_deref()),
         effective_lessons_path,
         colab_profiles,
     );

@@ -173,3 +173,37 @@ fn runtime_routes_by_label_order_and_enforces_floor() {
     assert!(decide(&c, &["high", "<<SEP>>"], 0.).escalated);
     assert!(decide(&c, &["high", "low", "mid"], 0.).escalated);
 }
+
+#[test]
+fn auto_classify_dispatches_to_gliclass_and_abstains_on_low_confidence() {
+    use crate::auto_policy::{AutoPolicy, AutoPolicyStore, respond_auto_classify};
+    let f = RedirectFixture::new("gli-http");
+    fs::write(f.target.join("tokenizer.json"), JSON).unwrap();
+    fs::write(f.target.join("model.onnx"), hex::decode(GRAPH).unwrap()).unwrap();
+    let store = AutoPolicyStore::new(&f.target);
+    store
+        .model
+        .set(OnnxGliClassClassifier::load(&f.target, None, None))
+        .unwrap();
+    let classify = |label: &str| {
+        let mut policy = AutoPolicy::default();
+        policy.categories.truncate(2);
+        policy.categories[0].id = "low".into();
+        policy.categories[1].id = label.into();
+        fs::write(store.policy_path(), serde_json::to_vec(&policy).unwrap()).unwrap();
+        let raw =
+            b"POST /v1/auto/classify HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n{\"prompt\":\"notes\"}";
+        let head = crate::http::parse_head(raw).unwrap();
+        let response = respond_auto_classify(&head, Some(&store));
+        assert_eq!(response.status, 200);
+        serde_json::from_slice::<serde_json::Value>(&response.body).unwrap()
+    };
+    let result = classify("high");
+    if std::env::var_os("ORT_DYLIB_PATH").is_some() {
+        assert_eq!(result["backend"], "local_onnx");
+        assert_eq!(result["suggested_category"], "high");
+    } else {
+        assert_eq!(result["backend"], "deterministic_heuristic");
+    }
+    assert_eq!(classify("mid")["backend"], "deterministic_heuristic");
+}

@@ -372,10 +372,16 @@ fn live_route_includes_colab_pacing_under_providers_and_top_level() {
 
     {
 
-        let path = LIVE_PATH;
-        let resp = route_with_live_services(
-            &http_get(path, &auth_hdr()),
+        let store = crate::toggles::ToggleStore::new(fw_dir.join("daemon"));
+        let patch = serde_json::from_value(json!({
+            "provider_pacing": {"colab": {"daily_cu_cap": 123.0, "always_active": true}}
+        }))
+        .unwrap();
+        store.apply_patch(&patch, now.timestamp_millis()).unwrap();
+        let resp = crate::http::route_with_toggles_and_live(
+            &http_get(LIVE_PATH, &auth_hdr()),
             &snap,
+            Some(&store),
             Some(&services),
             Some(&token),
             now,
@@ -386,6 +392,8 @@ fn live_route_includes_colab_pacing_under_providers_and_top_level() {
         assert_eq!(p_colab["ok"], true);
         assert_eq!(p_colab["provider"], "colab");
         assert_eq!(p_colab["used_cu"], 24.5);
+        assert_eq!(p_colab["daily_cu_cap"], 123.0);
+        assert_eq!(p_colab["always_active"], true);
         assert_eq!(p_colab["active_runtimes"], 1);
         assert!(p_colab["total_cu"].is_null());
         assert!(p_colab["remaining_cu"].as_f64().is_some());
@@ -500,7 +508,8 @@ fn backlog_projection_reads_markdown_fail_closed_and_bounds_size() {
     );
     assert_eq!(resp.status, 200);
     let body: Value = serde_json::from_slice(&resp.body).unwrap();
-    let bl = &body["backlog"];
+    assert!(body["backlog"].is_null());
+    let bl = json!(read_backlog_summary(Some(&skill_dir)));
     assert_eq!(bl["staged_branches"], json!([]));
     assert_eq!(bl["count"], 2);
     assert_eq!(bl["todo_items"].as_array().unwrap().len(), 2);
@@ -523,7 +532,9 @@ fn backlog_projection_reads_markdown_fail_closed_and_bounds_size() {
         );
         serde_json::from_slice::<Value>(&resp.body).unwrap()["backlog"].clone()
     };
-    assert_eq!(read()["count"], 2);
+    assert_eq!(read()["count"], 0);
+    assert_eq!(read()["queue_items"], json!([]));
+    assert_eq!(read_backlog_summary(Some(&skill_dir)).count, 2);
     let id = ledger.upsert(&crate::backlog::Entry {
         repo: "org/repo".into(), title: "Review queue".into(),
         status: Some("blocked".into()), priority: Some("P1".into()),

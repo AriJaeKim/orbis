@@ -40,7 +40,7 @@ pub enum RagEngineKind {
     Hybrid,
     /// Federated Tailscale Peer RAG (preferred for thin/wearable devices when peer available).
     Federated,
-    /// Local Markdown outline, explicitly bound to a collection.
+    /// Local Markdown outlines from scoped native document snapshots.
     TreeIndex,
     /// Skip retrieval completely (zero extra tokens/latency).
     None,
