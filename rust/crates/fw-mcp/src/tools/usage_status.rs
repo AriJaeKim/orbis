@@ -231,17 +231,21 @@ fn quota_rows(
                     };
             }
             // An absent window alone is never evidence of a weekly-only plan.
-            let weekly_only = current
-                && provider == "openai"
+            let says_not_applicable = provider == "openai"
                 && window == "five_hour"
-                && candidates.is_empty()
-                && entry.is_some_and(|e| {
-                    e.get("five_hour_applicable") == Some(&Value::Bool(false))
-                        && e.get("five_hour").is_none_or(Value::is_null)
-                });
+                && entry.is_some_and(|e| e.get("five_hour_applicable") == Some(&Value::Bool(false)));
+            let contradictory_not_applicable = says_not_applicable
+                && (!candidates.is_empty()
+                    || entry.is_some_and(|e| !e.get("five_hour").is_none_or(Value::is_null)));
+            let weekly_only = current && says_not_applicable && !contradictory_not_applicable;
+            let (pct, observed, reset) = if contradictory_not_applicable {
+                (None, None, None)
+            } else {
+                (pct, observed, reset)
+            };
             let freshness = if weekly_only {
                 NOT_APPLICABLE
-            } else if current && !expired && !malformed {
+            } else if current && !expired && !malformed && !contradictory_not_applicable {
                 "fresh"
             } else {
                 "unknown"
