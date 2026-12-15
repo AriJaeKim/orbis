@@ -37,6 +37,7 @@ pub use approval::{
     AdversarialReviewSignOff, MultiFamilyApprovalConfig, MultiFamilyApprovalDecision,
     MultiFamilyApprovalPatch, canonical_agent_family, evaluate_multi_family_approval,
 };
+pub(crate) use providers::validate_pacing_mode;
 pub use providers::{
     ProviderPacingPatch, ProviderPacingSettings, ProviderTogglePatch, ProviderToggleSettings,
 };

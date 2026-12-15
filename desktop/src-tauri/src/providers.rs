@@ -6,8 +6,7 @@
 //! *values* are never read into it, only `api_key_env` names and a presence flag. Any invalid entry blocks the
 //! whole registry (`ok: false`, `providers: {}`), exactly like the Python reference.
 //!
-//! Pacing modes are window-session overrides held by the Rust host. Schema v1 persists only `enabled` and
-//! `burn_mode`, so the configured mode is derived from those and an override is never written back to config.json.
+//! The daemon persists pacing overrides separately from the registry defaults.
 
 use std::collections::BTreeMap;
 
@@ -927,19 +926,20 @@ pub fn parse_strict_config(bytes: &[u8]) -> Result<Value, ShellError> {
 
 // ---------------------------------------------------------------------------------------------- pacing
 
-/// How the balancer may spend a provider: follow even pace, spend faster to get back to it, bypass over-pace holds
-/// (the hard cap still applies), or start no new work.
+/// Pacing modes accepted by the daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PacingMode {
+    Auto,
     Normal,
     CatchUp,
+    Slow,
     Burn,
     Hold,
 }
 
 /// The mode config.json implies under schema v1: a disabled provider holds, `burn_mode: true` burns, anything else
-/// is normal. Catch-up has no v1 field, so it exists only as a session override.
+/// is normal. Persisted pacing overrides take precedence.
 pub fn configured_mode(provider: &NormalizedProviderV1) -> PacingMode {
     if !provider.enabled {
         PacingMode::Hold
@@ -976,7 +976,7 @@ pub struct ProvidersPacingView {
     pub effective_verified: bool,
 }
 
-/// Parse a `provider_pacing_modes` object (`{ provider_id: "normal"|"catch_up"|"burn"|"hold" }`); ids and modes that
+/// Parse a `provider_pacing_modes` object. IDs and modes that
 /// are not valid are skipped.
 pub fn modes_from_value(value: &Value) -> BTreeMap<String, PacingMode> {
     value
@@ -1358,9 +1358,9 @@ mod tests {
 
     #[test]
     fn pacing_modes_serialize_snake_case() {
-        let modes = [PacingMode::Normal, PacingMode::CatchUp, PacingMode::Burn, PacingMode::Hold];
-        assert_eq!(serde_json::to_value(modes).unwrap(), json!(["normal", "catch_up", "burn", "hold"]));
-        assert_eq!(serde_json::from_value::<PacingMode>(json!("catch_up")).unwrap(), PacingMode::CatchUp);
+        let modes = [PacingMode::Auto, PacingMode::Normal, PacingMode::CatchUp, PacingMode::Slow, PacingMode::Burn, PacingMode::Hold];
+        assert_eq!(serde_json::to_value(modes).unwrap(), json!(["auto", "normal", "catch_up", "slow", "burn", "hold"]));
+        assert_eq!(serde_json::from_value::<[PacingMode; 6]>(json!(["auto", "normal", "catch_up", "slow", "burn", "hold"])).unwrap(), modes);
         assert!(serde_json::from_value::<PacingMode>(json!("turbo")).is_err());
     }
 

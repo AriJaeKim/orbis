@@ -148,6 +148,7 @@ pub(super) enum Resource<'a> {
     FileCheck,
     FileSession,
     WorkspaceTree,
+    LocalMedia,
     WorkspaceFile,
     WorkspaceGit,
     Live,

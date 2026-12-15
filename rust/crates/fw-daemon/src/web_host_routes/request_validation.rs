@@ -114,11 +114,3 @@ pub(super) fn infer_provider_from_model(model: &str) -> Option<&'static str> {
         None
     }
 }
-
-pub(super) fn is_cli_quota_exhausted_message(lower: &str) -> bool {
-    lower.contains("hit your usage limit")
-        || lower.contains("usage limit")
-        || lower.contains("quota exceeded")
-        || lower.contains("rate limit")
-        || lower.contains("hit your limit")
-}

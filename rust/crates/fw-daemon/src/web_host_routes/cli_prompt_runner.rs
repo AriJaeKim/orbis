@@ -439,20 +439,9 @@ impl CliPromptRunner for StdCliPromptRunner {
                 }
             };
 
-            if out_bytes.len() > self.max_output_bytes {
-                push_trace(PromptTraceEvent::new(
-                    "error",
-                    "Output too large",
-                    "cli_output_too_large",
-                    "error",
-                    elapsed_millis_u64(started),
-                ));
-                return Err(PromptError::Backend("cli_output_too_large".into()));
-            }
-
             if !status.success() {
                 let error = cli_exit_failure(
-                    program, status.code(), &err_bytes, &out_bytes, self.scheduled,
+                    program, status.code(), &err_bytes, &out_bytes,
                 );
                 push_trace(PromptTraceEvent::new(
                     "error",
@@ -462,6 +451,17 @@ impl CliPromptRunner for StdCliPromptRunner {
                     elapsed_millis_u64(started),
                 ));
                 return Err(error);
+            }
+
+            if out_bytes.len() > self.max_output_bytes {
+                push_trace(PromptTraceEvent::new(
+                    "error",
+                    "Output too large",
+                    "cli_output_too_large",
+                    "error",
+                    elapsed_millis_u64(started),
+                ));
+                return Err(PromptError::Backend("cli_output_too_large".into()));
             }
 
             Ok(out_bytes)

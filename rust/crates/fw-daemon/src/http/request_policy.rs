@@ -47,6 +47,7 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::ThreadTail(_)
         | Resource::LocalLlmStatus
         | Resource::WorkspaceTree
+        | Resource::LocalMedia
         | Resource::WorkspaceFile
         | Resource::WorkspaceGit
         | Resource::Live

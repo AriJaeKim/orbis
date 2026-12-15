@@ -689,6 +689,8 @@ mod schedule_routes {
         }
     }
 
+    include!("schedule_tests/cli_exit.rs");
+
     #[test]
     fn schedule_console_delegate_direct_output_and_replay() {
         let (dir, svc, stub) = session_harness();

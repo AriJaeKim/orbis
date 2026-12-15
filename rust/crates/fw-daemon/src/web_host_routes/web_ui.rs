@@ -661,7 +661,9 @@ mod embedded_tests {
             assert_eq!(not_mod.status, 304, "304 ETag check failed for {rel_path}");
             assert!(not_mod.body.is_empty());
         }
-        assert!(seen.contains("oss_onboarding.js"));
+        for asset in ["oss_onboarding.js", "schedule-compute.js", "thread_media.js", "styles/thread_media.css"] {
+            assert!(seen.contains(asset), "missing embedded asset {asset}");
+        }
         let css = "styles/projects-overhaul.css";
         assert_eq!(respond_web_ui_asset(css, None, Some(&WebHostConfig::new()), None, None).status, 404);
         let tiny = single_file.clone().with_max_web_ui_asset_bytes(1);

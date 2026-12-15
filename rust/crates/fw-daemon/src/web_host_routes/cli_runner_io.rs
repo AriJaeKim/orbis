@@ -3,65 +3,8 @@
 use super::*;
 use fw_core::repetition_guard::RepetitionGuard;
 
-/// Detect when a provider CLI exited non-zero due to its own internal timeout
-/// (for example `agy --print-timeout`), so the caller sees `PromptError::Timeout`
-/// instead of a misleading `cli_failed` ("updating or signed out") error.
-pub(super) fn is_cli_timeout_message(lower: &str) -> bool {
-    const CLI_TIMEOUT_MARKERS: &[&str] = &[
-        "timed out",
-        "print-timeout",
-        "print timeout",
-        "deadline exceeded",
-        "context deadline exceeded",
-        "etimedout",
-        "operation timed out",
-    ];
-    CLI_TIMEOUT_MARKERS.iter().any(|m| lower.contains(m))
-}
-
-/// Summarize a failed child with fixed labels only. Neither stderr nor stdout
-/// can safely be stored in a schedule outcome, even after secret-pattern scrubbing.
-pub(super) fn cli_exit_failure(
-    program: &'static str,
-    code: Option<i32>,
-    stderr: &[u8],
-    stdout: &[u8],
-    scheduled: bool,
-) -> PromptError {
-    let stderr = String::from_utf8_lossy(stderr).to_ascii_lowercase();
-    let stdout = String::from_utf8_lossy(stdout).to_ascii_lowercase();
-    let contains = |markers: &[&str]| {
-        markers
-            .iter()
-            .any(|marker| stderr.contains(marker) || stdout.contains(marker))
-    };
-    let quota = is_cli_quota_exhausted_message(&stderr) || is_cli_quota_exhausted_message(&stdout);
-    let timeout = is_cli_timeout_message(&stderr);
-    let category = if quota {
-        "quota_exhausted"
-    } else if timeout {
-        "timeout"
-    } else if contains(&["permission denied", "access denied", "not permitted", "eacces", "eperm"]) {
-        "permission_denied"
-    } else if contains(&["unauthorized", "authentication failed", "not logged in", "signed out", "not authenticated"]) {
-        "authentication"
-    } else if contains(&["unknown option", "unrecognized argument", "unexpected argument", "invalid argument"]) {
-        "invalid_arguments"
-    } else if code.is_none() {
-        "terminated"
-    } else {
-        "process_error"
-    };
-    let code = code.map_or_else(|| "unknown".to_owned(), |code| code.to_string());
-    let summary = format!("cli_failed ({program}, exit {code}, {category})");
-    if quota {
-        PromptError::QuotaExhausted(summary)
-    } else if timeout {
-        PromptError::Timeout(if scheduled { summary } else { "cli_timeout".into() })
-    } else {
-        PromptError::Backend(summary)
-    }
-}
+mod exit;
+pub(crate) use exit::{CliExit, cli_exit_failure};
 
 pub(super) const SCHEDULED_CLAUDE_ARGS: [&str; 2] = ["--permission-mode", "dontAsk"];
 

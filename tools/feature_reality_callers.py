@@ -300,8 +300,8 @@ def web_callers(page, scripts, web=WEB):
     tables = _generated(generated.read_text(encoding="utf-8")) if generated.is_file() else ({}, {})
     scan = _Scan(tables, ROUTES)
     for block in blocks:
-        if any(key in block for key in ("/api/", "/v1/", "V1_ROUTES")):
-            scan.walk(_parse(block), {"fetch": FETCH, "fwPanelRead": FETCH})
+        if any(key in block for key in ("/api/", "/v1/", "V1_ROUTES", "fwPrivateFetch")):
+            scan.walk(_parse(block), {"fetch": FETCH, "fwPanelRead": FETCH, "fwPrivateFetch": FETCH})
     return scan.paths
 
 

@@ -151,6 +151,21 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/monitor_visibility_gate.js"),
     ),
     (
+        "schedule-compute.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/schedule-compute.js"),
+    ),
+    (
+        "thread_media.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/thread_media.js"),
+    ),
+    (
+        "styles/thread_media.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/thread_media.css"),
+    ),
+    (
         "ops_panels.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/ops_panels.js"),

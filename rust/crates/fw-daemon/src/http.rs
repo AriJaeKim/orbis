@@ -41,6 +41,7 @@ mod interaction_routes;
 mod live_rag_routes;
 mod prompt_routes;
 mod web_delivery;
+mod local_media;
 mod workspace_routes;
 mod list_queries;
 mod method_policy;
@@ -776,6 +777,9 @@ fn respond_preflighted(
         return respond_updater(UpdaterRoute::Restore, head, repo_updater, schedules, now);
     }
     let policy_dir = rag_policy.map(RagPolicyStore::state_dir);
+    if res == Resource::LocalMedia {
+        return local_media::respond(head, workspace_roots, web_host, effective_daemon_dir, policy_dir);
+    }
     if let Some(response) = workspace_routes::respond(
         res, head, design_docs, sessions, workspace_roots, policy_dir, token, now,
     ) {
@@ -7019,19 +7023,15 @@ mod tests {
 
         let config_json = br#"{"existing":7,"provider_pacing_modes":{"old":"hold"},"credential_note":"sk-test-secret-value","providers":{"anthropic":{"auth_mode":"subscription","protocol":"anthropic"}}}"#;
         std::fs::write(skill.join("config.json"), config_json).unwrap();
-        let pacing_body = br#"{"provider_id":"anthropic","mode":"catch_up"}"#;
-        let mut pacing_req = format!("POST /v1/providers/pacing-mode HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\nContent-Length: {}\r\n\r\n", pacing_body.len()).into_bytes();
-        pacing_req.extend_from_slice(pacing_body);
-        assert!(
-            String::from_utf8(exchange(pacing_req))
-                .unwrap()
-                .starts_with("HTTP/1.1 200")
-        );
-        let saved: Value =
-            serde_json::from_slice(&std::fs::read(skill.join("config.json")).unwrap()).unwrap();
-        assert_eq!(saved["existing"], 7);
-        assert_eq!(saved["credential_note"], "sk-test-secret-value");
-        assert_eq!(saved["provider_pacing_modes"]["anthropic"], "catch_up");
+        for mode in ["auto", "normal", "catch_up", "slow", "burn", "hold"] {
+            let body = json!({"provider_id":"anthropic","mode":mode}).to_string();
+            let req = format!("POST /v1/providers/pacing-mode HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            assert!(exchange(req.into_bytes()).starts_with(b"HTTP/1.1 200"), "{mode}");
+            let saved: Value = serde_json::from_slice(&std::fs::read(skill.join("config.json")).unwrap()).unwrap();
+            assert_eq!(saved["existing"], 7);
+            assert_eq!(saved["credential_note"], "sk-test-secret-value");
+            assert_eq!(saved["provider_pacing_modes"]["anthropic"], mode);
+        }
 
         let auth_req = b"GET /v1/providers/auth HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\n\r\n".to_vec();
         let text = String::from_utf8(exchange(auth_req)).unwrap();

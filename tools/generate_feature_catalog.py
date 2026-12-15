@@ -40,6 +40,7 @@ DOMAINS = {
         "Standalone cutover": "standalone cutover",
         "Preview": "preview",
         "Attachments & transcription": "attachments transcribe",
+        "Local thread images": "media",
         "Feature requests & backlog": "feature-requests backlog",
         "Runtime switches & capabilities": "toggles capabilities",
     },
@@ -105,8 +106,8 @@ def declarations():
     harness = atlas.production(atlas.CRATES / "fw-core/src/harness_adapter.rs")
     kinds = harness.split("pub enum HarnessKind {", 1)[1].split("}", 1)[0]
     packs = atlas.production(DAEMON / "packs.rs").split("const STARTERS:", 1)[1].split("];", 1)[0]
-    writer = atlas.production(DAEMON / "http/rw_options.rs")
-    choices = re.search(r'!\[([^\]]+)\]\.contains\(&body\.mode\.as_str\(\)\)', writer)[1]
+    pacing = atlas.production(DAEMON / "toggles/providers.rs")
+    choices = re.search(r'fn validate_pacing_mode\b[^\{]*\{\s*matches!\(\s*mode,([^)]*)\)', pacing)[1]
     modes = re.findall(r'"([a-z_]+)"', choices)
     desktop = re.search(r'const PACING_MODES: PacingMode\[\] = \[([^\]]+)\]', atlas.read(DESKTOP / "registry.ts"))[1]
     if set(modes) != set(re.findall(r'"([a-z_]+)"', desktop)):

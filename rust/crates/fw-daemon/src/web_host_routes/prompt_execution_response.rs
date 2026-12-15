@@ -221,7 +221,7 @@ pub(super) fn execution_response(
         }
         Err(PromptError::InvalidInput(_)) => error(400, "invalid_request"),
         Err(PromptError::ForbiddenModel(_)) => error(400, "forbidden_model"),
-        Err(PromptError::QuotaExhausted(_)) => {
+        Err(PromptError::QuotaExhausted(raw)) => {
             use crate::usage_limit_recovery::{
                 LimitRecoveryCandidate, LimitRecoveryCommand, LimitRecoveryState,
                 USAGE_LIMIT_ERROR_CLASS, limit_recovery_command,
@@ -275,7 +275,7 @@ pub(super) fn execution_response(
                     });
                 }
             }
-            error(503, "quota_exhausted")
+            cli_error_response(503, json!({"code":"quota_exhausted"}), &raw)
         }
         Err(PromptError::Busy(msg)) => {
             let safe_msg = if msg == LOCAL_PROVIDER_BUSY_MESSAGE {
@@ -294,7 +294,7 @@ pub(super) fn execution_response(
         }
         Err(ref err @ PromptError::Unavailable(_)) if has_image => vision_error_response(err),
         Err(PromptError::Unavailable(_)) => error(503, "prompt_executor_unavailable"),
-        Err(PromptError::Timeout(_)) => error(504, "prompt_timeout"),
+        Err(PromptError::Timeout(raw)) => cli_error_response(504, json!({"code":"prompt_timeout"}), &raw),
         Err(PromptError::Backend(raw)) => prompt_backend_error_response(&raw),
     }
 }

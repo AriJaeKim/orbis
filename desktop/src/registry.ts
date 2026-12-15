@@ -17,7 +17,7 @@ import {
   type ValidationErrorV1,
 } from "./types";
 
-export const PACING_MODES: PacingMode[] = ["normal", "catch_up", "burn", "hold"];
+export const PACING_MODES: PacingMode[] = ["auto", "normal", "catch_up", "slow", "burn", "hold"];
 const AUTH_MODES: RegistryAuthMode[] = ["subscription", "api_key", "local"];
 const PROTOCOLS: RegistryProtocol[] = ["anthropic", "openai", "gemini", "cli", "custom"];
 const BURN_MODEL_POLICIES: BurnModelPolicy[] = ["task_aligned", "higher_effort", "highest"];

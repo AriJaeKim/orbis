@@ -128,6 +128,7 @@ pub(super) fn preflight_head<'a>(
                 | Resource::MemoryFiles
                 | Resource::MemoryFile(_)
                 | Resource::WorkspaceTree
+                | Resource::LocalMedia
                 | Resource::WorkspaceFile
                 | Resource::WorkspaceGit
                 | Resource::Live

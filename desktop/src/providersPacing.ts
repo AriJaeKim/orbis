@@ -28,6 +28,8 @@ export const UNKNOWN_PROVIDER: ShellError = {
 };
 
 export const PACING_LABEL: Record<PacingMode, string> = {
+  auto: "Auto",
+  slow: "Slow",
   normal: "Normal",
   catch_up: "Catch-up",
   burn: "Burn",
@@ -35,6 +37,8 @@ export const PACING_LABEL: Record<PacingMode, string> = {
 };
 
 export const PACING_HINT: Record<PacingMode, string> = {
+  auto: "Let the daemon choose the pace.",
+  slow: "Reduce spending to conserve quota.",
   normal: "Follow even pace for the week.",
   catch_up: "Spend faster until usage is back on pace.",
   burn: "Ignore over-pace holds under the hard cap.",

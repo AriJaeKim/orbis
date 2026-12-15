@@ -192,7 +192,7 @@ impl WorkspaceRoots {
         self.roots.insert(key, path);
     }
 
-    fn is_blocked_segment(&self, name: &str) -> bool {
+    pub(crate) fn is_blocked_segment(&self, name: &str) -> bool {
         let low = name.to_ascii_lowercase();
         BLOCKED_DIRS.iter().any(|b| *b == low) || self.protected_dirs.contains(&low)
     }

@@ -1,0 +1,24 @@
+.fw-media-thumb, .fw-media-zoom {
+  border: 1px solid var(--line, #ffffff35);
+  background: var(--glass, #151921cc);
+  border-radius: 14px;
+  padding: .4rem;
+  color: inherit;
+}
+.fw-media-thumb {
+  display: inline-block;
+  max-width: 100%;
+  vertical-align: middle;
+  cursor: zoom-in;
+}
+.fw-media-thumb:is(:hover, :focus-visible) { outline: 2px solid var(--accent, #9ccfff); }
+.fw-media-thumb img, .fw-media-zoom img {
+  display: block;
+  border-radius: 10px;
+  object-fit: contain;
+}
+.fw-media-thumb img { max-width: min(100%, 28rem); max-height: 17rem; }
+.fw-media-zoom { padding: 1rem; box-shadow: 0 1rem 4rem #0007; }
+.fw-media-zoom::backdrop { background: #080d17b8; backdrop-filter: blur(12px); }
+.fw-media-zoom button { display: block; margin: 0 0 .6rem auto; }
+.fw-media-zoom img { max-width: 86vw; max-height: 78dvh; }

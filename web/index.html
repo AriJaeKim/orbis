@@ -21412,6 +21412,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 <script src="assets/backlog_panel.js" defer></script>
 <script src="/assets/oss_onboarding.js" defer></script>
 <script src="assets/schedule-compute.js"></script>
+<link rel="stylesheet" href="assets/styles/thread_media.css">
+<script src="assets/thread_media.js"></script>
 <script src="assets/model_catalog_panel.js"></script>
 <script id="fwReviewProcessScript" src="assets/review_process_ui.js"></script>
 <script>
@@ -21658,6 +21660,16 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   function harnessHeaders() {
     return { "Content-Type": "application/json", Authorization: "Bearer " + harnessBearer };
   }
+  // Keep the connected private bearer inside this closure. Never follow redirects.
+  window.fwPrivateFetch = (path, options = {}) => {
+    const url = new URL(path, location.origin);
+    if (url.origin !== location.origin || !/^\/v1\/(?:wake\/(?:status|inbox|poll|delivery)|harnesses|experiments(?:\/[^/]+)?|media\/local)$/.test(url.pathname)) {
+      throw new Error("Unexpected private API route");
+    }
+    const headers = new Headers(options.headers);
+    if (harnessBearer) headers.set("Authorization", harnessHeaders().Authorization);
+    return fetch(url.pathname + url.search, { ...options, headers, credentials: "same-origin", redirect: "error" });
+  };
   window.sendProjectPrompt = body => fetch("/v1/prompt", {
     method: "POST", credentials: "same-origin", redirect: "error",
     headers: window.userCores?.needsBearer?.(body) ? harnessHeaders() : { "Content-Type": "application/json" },
@@ -21996,6 +22008,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       }).catch(() => {});
     $("harnessConnect").onclick = () => {
       harnessBearer = $("harnessBearer").value.trim();
+      window.fwOpsPanels?.refreshPrivate();
       $("harnessBearer").value = "";
       add.disabled = true;
       form.hidden = true;
@@ -56051,8 +56064,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   function appendInlineRich(parent, text) {
     const src = String(text || "");
     const pattern = new RegExp("(" + [
-      /`[^`\n]+?`|!\[([^\]\n]*)\]\(([^)\s]+)\)/.source,
-      /\[([^\]\n]+)\]\((orbis-thread:\/\/([A-Za-z0-9][\w.:-]{0,95})|https?:\/\/[^\s)]+|file:\/\/\/[^)\n]+)\)/.source,
+      /`[^`\n]+?`|!\[([^\]\n]*)\]\(([^)\n]+)\)/.source,
+      /\[([^\]\n]+)\]\((orbis-thread:\/\/([A-Za-z0-9][\w.:-]{0,95})|https?:\/\/[^\s)]+|(?:file:\/\/\/|[A-Za-z]:[\\/]|\/(?!\/))[^)\n]+)\)/.source,
       /\*\*[^*\n]+?\*\*|\*[^*\n]+?\*|\bthread:([A-Za-z0-9][\w.:-]{1,95})/.source
     ].join("|") + ")", "g");
     let last = 0, match;
@@ -56066,6 +56079,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       } else if (token.startsWith("![")) {
         const alt = match[2] || "";
         const imgUrl = match[3] || "";
+        if (window.fwThreadMedia?.append(parent, imgUrl, alt)) { last = pattern.lastIndex; continue; }
         if (isSafeMediaUrl(imgUrl)) {
           const fig = document.createElement("span");
           fig.className = "fw-md-media";
@@ -56093,7 +56107,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           a.textContent = label;
           parent.appendChild(a);
         } else {
-          // Local paths are display-only, never navigation targets.
+          if (window.fwThreadMedia?.append(parent, href, label)) { last = pattern.lastIndex; continue; }
+          // Other local paths remain display-only.
           const path = document.createElement("code");
           path.textContent = label; path.title = href;
           parent.appendChild(path);
@@ -71015,7 +71030,7 @@ function openServerOrigin(raw) {
       const live = liveCombined[id] || null;
       const custom = customMap[id] || null;
       const ov = overrides[id] || null;
-      const isCustom = Boolean(custom && !curated && !live);
+      const isCustom = Boolean(custom && !curated);
 
       const candidateSchedId = String(
         (ov && ov.schedule_id)
@@ -71077,17 +71092,11 @@ function openServerOrigin(raw) {
         || "auto"
       );
 
-      let enabled = null;
-      if (live && typeof live.enabled === "boolean" && !(ov && ov.pending_sync)) {
-        enabled = live.enabled;
-      } else if (ov && typeof ov.enabled === "boolean") enabled = ov.enabled;
-      else if (custom && typeof custom.enabled === "boolean") enabled = custom.enabled;
-      else if (nativeSched) {
-        const st = String(nativeSched.status || "").toLowerCase();
-        enabled = typeof nativeSched.enabled === "boolean" ? nativeSched.enabled : (st !== "paused" && nativeSched.paused !== true);
-      } else if (live && typeof live.enabled === "boolean") {
-        enabled = live.enabled;
-      }
+      const pending = ov?.pending_sync ? ov : custom?.pending_sync ? custom : null;
+      const nativeEnabled = nativeSched?.status
+        ? String(nativeSched.status).toLowerCase() === "active"
+        : nativeSched?.enabled;
+      const enabled = pending?.enabled ?? nativeEnabled ?? live?.enabled ?? ov?.enabled ?? custom?.enabled ?? null;
 
       const item = {
         id,
@@ -71100,7 +71109,7 @@ function openServerOrigin(raw) {
         cadence,
         provider,
         enabled,
-        opted_in: Boolean(live && live.opted_in),
+        opted_in: isCustom || effectiveSchedId ? enabled === true : Boolean(live && live.opted_in),
         runs: live && typeof live.effective_active === "boolean" ? live.effective_active : null,
         whyOff: (live && live.inactive_reason) || "",
         isCustom,
@@ -71154,7 +71163,7 @@ function openServerOrigin(raw) {
       loopEditRunNowBtn.disabled = false;
       loopEditRunNowBtn.title = hasSched
         ? ("Trigger immediate run via POST /v1/schedules/" + item.schedule_id + "/run")
-        : "Register this loop in the daemon and trigger an immediate run";
+        : "Run once without enabling a recurring schedule";
     }
 
     if (loopEditDeleteBtn) {
@@ -71499,9 +71508,6 @@ function openServerOrigin(raw) {
     const cadenceRaw = String((loopEditCadence && loopEditCadence.value) || activeEditingLoop.cadence || "hourly").trim() || "hourly";
     const provider = normalizeProviderValue((loopEditProvider && loopEditProvider.value) || activeEditingLoop.provider);
     const prompt = String((loopEditPrompt && loopEditPrompt.value) || activeEditingLoop.prompt || activeEditingLoop.desc || "").trim();
-    const enabled = loopEditStatusToggle
-      ? (loopEditStatusToggle.getAttribute("aria-checked") === "true")
-      : (activeEditingLoop.enabled !== false);
     const label = name || loopId;
 
     if (loopEditRunNowBtn) loopEditRunNowBtn.disabled = true;
@@ -71514,17 +71520,13 @@ function openServerOrigin(raw) {
         }
         setStatus(loopEditStatusBanner, "Registering \"" + label + "\" in daemon via POST /v1/schedules…", "");
         if (loopCompute && !loopCompute.valid()) return;
-        const { payload: createSchedulePayload, parsedCadence } = buildDaemonCreateSchedulePayload({
-          name, category, cadenceRaw, provider, prompt, enabled
+        const { payload: createSchedulePayload } = buildDaemonCreateSchedulePayload({
+          name: "[run-now] " + loopId, category, cadenceRaw, provider, prompt, enabled: false
         });
         loopCompute?.apply(createSchedulePayload, false);
-        // Recurrence stays in the catalog. Run Now must not create a second recurring job.
-        const manualOnly = loopId === DESIGN_AUDITOR_LOOP_ID || loopId === CALIBRATION_LOOP_ID;
+        // Manual runs must never enroll the loop or replace its saved schedule.
+        createSchedulePayload.max_iterations = LOOP_SINGLE_RUN;
         if (loopId === CALIBRATION_LOOP_ID) createSchedulePayload.category = "model_calibration";
-        if (manualOnly) {
-          createSchedulePayload.status = "paused";
-          createSchedulePayload.max_iterations = LOOP_SINGLE_RUN;
-        }
         const regRes = await apiJson("/v1/schedules", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -71543,55 +71545,6 @@ function openServerOrigin(raw) {
           return;
         }
         schedId = createdId;
-        if (!manualOnly) {
-          activeEditingLoop.schedule_id = schedId;
-          const desc = deriveShortDesc(prompt, activeEditingLoop.desc || "");
-          const savedLive = Object.assign({}, loopsLiveMap[loopId] || {}, {
-            id: loopId,
-            schedule_id: schedId, compute: loopCompute?.read(),
-            name,
-            category,
-            cadence: parsedCadence.label,
-            provider,
-            prompt,
-            desc,
-            enabled
-          });
-          loopsLiveMap[loopId] = savedLive;
-          [catalogImprovement, catalogAutopilot].forEach((arr) => {
-            for (let i = 0; i < arr.length; i++) {
-              if (arr[i] && String(arr[i].id) === String(loopId)) {
-                arr[i] = Object.assign({}, arr[i], savedLive);
-              }
-            }
-          });
-          nativeSchedulesById[schedId] = Object.assign({}, nativeSchedulesById[schedId] || {}, createSchedulePayload, { id: schedId });
-          const store = readLoopOverrides();
-          const record = {
-            id: loopId,
-            schedule_id: schedId, compute: loopCompute?.read(),
-            name,
-            category,
-            cadence: parsedCadence.label,
-            provider,
-            prompt,
-            desc,
-            enabled,
-            is_custom: Boolean(activeEditingLoop.isCustom),
-            pending_sync: false,
-            updated_at: new Date().toISOString()
-          };
-          if (record.is_custom) {
-            store.custom[loopId] = record;
-            delete store.overrides[loopId];
-          } else {
-            store.overrides[loopId] = record;
-          }
-          writeLoopOverrides(store);
-          if (loopEditModeTag) loopEditModeTag.textContent = schedId;
-          if (loopEditRunNowBtn) loopEditRunNowBtn.title = "Trigger immediate run via POST /v1/schedules/" + schedId + "/run";
-          renderAllLoops();
-        }
       }
 
       setStatus(loopEditStatusBanner, "Triggering POST /v1/schedules/" + schedId + "/run…", "");
@@ -71619,12 +71572,35 @@ function openServerOrigin(raw) {
     }
   }
 
-  function deleteOrResetLoopFromEditor() {
-    if (!activeEditingLoop) return;
-    const loopId = activeEditingLoop.id;
-    const label = activeEditingLoop.name || loopId;
+  async function deleteOrResetLoopFromEditor() {
+    const item = activeEditingLoop;
+    if (!item || loopEditDeleteBtn?.disabled) return;
+    const loopId = item.id;
+    const label = item.name || loopId;
+    if (item.isCustom && item.schedule_id) {
+      const id = item.schedule_id;
+      if (!isScheduleBackedId(id)) {
+        setStatus(loopEditStatusBanner, "Invalid schedule ID. Refresh before deleting.", "is-err");
+        return;
+      }
+      if (loopEditDeleteBtn) loopEditDeleteBtn.disabled = true;
+      try {
+        const res = await apiJson("/v1/schedules/" + encodeURIComponent(id), { method: "DELETE" });
+        if (!res.ok || res.data?.deleted !== true || res.data.id !== id) {
+          const detail = res.ok ? "Daemon did not confirm deletion" : formatLoopApiError(res);
+          setStatus(loopEditStatusBanner, "Delete failed: " + detail, "is-err");
+          toast("Delete failed: " + detail);
+          return;
+        }
+        delete nativeSchedulesById[id];
+        delete nativeSchedulesById[loopId];
+      } finally {
+        if (loopEditDeleteBtn) loopEditDeleteBtn.disabled = false;
+      }
+    }
     const store = readLoopOverrides();
-    if (activeEditingLoop.isCustom) {
+    if (item.isCustom) {
+      delete loopsLiveMap[loopId];
       delete store.custom[loopId];
       delete store.overrides[loopId];
       writeLoopOverrides(store);
@@ -71637,7 +71613,7 @@ function openServerOrigin(raw) {
       toast("Reset loop override");
     }
     renderAllLoops();
-    closeLoopEditor();
+    if (activeEditingLoop === item) closeLoopEditor();
   }
 
   function buildLoopCard(item) {
