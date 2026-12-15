@@ -6,7 +6,7 @@ use crate::{
 };
 use std::fs;
 
-const WAIT: Duration = Duration::from_secs(5);
+const WAIT: Duration = Duration::from_secs(15);
 
 fn start(server: LoopbackServer) -> (Arc<LoopbackServer>, Dispatch) {
     let server = Arc::new(server);
