@@ -56,6 +56,7 @@
     const startInterval = opts.setInterval || ((fn, ms) => setInterval(fn, ms));
     const stopInterval = opts.clearInterval || (id => clearInterval(id));
     const consumers = new Map();
+    const holds = new Map(); // name -> outstanding acquire() count
     const stats = { ticks: 0, skippedHidden: 0, listLoads: 0, chatRefreshes: 0, monitors: 0 };
     let timer = null;
     let started = false;
@@ -65,7 +66,8 @@
 
     function consumerCount() {
       let count = 0;
-      for (const active of consumers.values()) if (active) count += 1;
+      const names = new Set([...consumers.keys(), ...holds.keys()]);
+      for (const name of names) if (consumers.get(name) || holds.get(name) > 0) count += 1;
       return count;
     }
 
@@ -133,10 +135,18 @@
       consumers.set(String(name), !!active);
     }
 
+    // Reference-counted: each acquire returns its own one-shot release, so two holders of the
+    // same name keep monitoring alive until both have released.
     function acquire(name) {
       const key = String(name);
-      setConsumer(key, true);
-      return () => setConsumer(key, false);
+      holds.set(key, (holds.get(key) || 0) + 1);
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        const left = (holds.get(key) || 0) - 1;
+        if (left > 0) holds.set(key, left); else holds.delete(key);
+      };
     }
 
     const api = {

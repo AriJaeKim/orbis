@@ -51,7 +51,7 @@ test("delegate recovery keeps stale results, backs off, and clears the banner on
   assert.deepEqual(s.items, [{ id: "old" }], "last-known list survives failure");
   assert.equal(banner.hidden, false);
   assert.equal(banner.dataset.stale, "true");
-  assert.equal(message.textContent, "HTTP 502" + recovery.DELEGATE_STALE_SUFFIX);
+  assert.equal(message.textContent, "Delegate list unavailable (HTTP 502)" + recovery.DELEGATE_STALE_SUFFIX);
   assert.equal(button.textContent, recovery.DELEGATE_RETRY_LABEL);
   assert.equal(timers.pending()[0].ms, recovery.DELEGATE_RETRY_BASE_MS);
 
@@ -60,7 +60,7 @@ test("delegate recovery keeps stale results, backs off, and clears the banner on
   assert.equal(s.failures, 2);
   assert.equal(timers.pending().length, 1, "only one backoff timer at a time");
   assert.equal(timers.pending()[0].ms, recovery.DELEGATE_RETRY_BASE_MS * recovery.DELEGATE_RETRY_FACTOR);
-  assert.equal(message.textContent, "HTTP 503" + recovery.DELEGATE_STALE_SUFFIX);
+  assert.equal(message.textContent, "Delegate list unavailable (HTTP 503)" + recovery.DELEGATE_STALE_SUFFIX);
 
   fail = false;
   button.handlers.click();
@@ -171,6 +171,58 @@ test("monitor gate pauses timers while hidden, catches up on return, and tracks 
   g.stop();
   assert.equal(g.isRunning(), false);
   assert.equal(doc.listeners[gate.VISIBILITY_EVENT], undefined);
+});
+
+test("delegate banner never shows raw exception text, only a generic message and HTTP status", () => {
+  const leak = "GET https://host/v1/delegates?token=sekret123&key=abc failed: Bearer sekret123";
+  const r = recovery.createDelegateRecovery({ fetchDelegates: () => [], autoRetry: false });
+  const banner = new FakeEl(), message = new FakeEl(), button = new FakeEl();
+  r.bindBanner({ banner, message, button });
+  r.recordFailure(Object.assign(new Error(leak), { status: 503 }));
+  assert.equal(message.textContent, "Delegate list unavailable (HTTP 503)");
+  assert.equal(r.getState().error, "Delegate list unavailable (HTTP 503)");
+  for (const e of [new Error("HTTP 401 " + leak), { response: { status: 401 }, message: leak }])
+    assert.equal(recovery.errorText(e), "Delegate list unavailable (HTTP 401)");
+  for (const e of [new Error(leak), "token=abc", null, { status: 42, message: leak }])
+    assert.equal(recovery.errorText(e), "Delegate list unavailable");
+  assert.doesNotMatch(message.textContent + r.bannerState().text, /token|sekret|Bearer|https?:/);
+  r.dispose();
+});
+
+test("nested-array delegate items are malformed and never replace stale data or signal recovery", () => {
+  const r = recovery.createDelegateRecovery({ fetchDelegates: () => [], autoRetry: false });
+  const events = [];
+  r.subscribe((_, ev) => events.push(ev));
+  r.recordSuccess([{ id: "good" }]);
+  r.recordFailure(new Error("boom"));
+  for (const bad of [[[]], { delegates: [[{ id: "x" }]] }, [{ id: "a" }, []], [1], ["s"]]) {
+    assert.throws(() => recovery.normalizeDelegateItems(bad), /Invalid delegate list/);
+    const s = r.recordSuccess(bad);
+    assert.deepEqual(s.items, [{ id: "good" }], "stale list kept");
+    assert.equal(s.stale, true);
+    assert.equal(s.error, "Invalid delegate list");
+  }
+  assert.ok(!events.includes(recovery.STATE_EVENT_RECOVERED), "malformed payload never signals recovery");
+  assert.equal(r.recordSuccess([{ id: "new" }]).failures, 0);
+  assert.equal(events.at(-1), recovery.STATE_EVENT_RECOVERED);
+  r.dispose();
+});
+
+test("monitor consumers are reference-counted per acquisition", () => {
+  const g = gate.createMonitorVisibilityGate({ document: { hidden: false }, setInterval: () => 1, clearInterval() {} });
+  const a = g.acquire(gate.CONSUMER_CONSOLE), b = g.acquire(gate.CONSUMER_CONSOLE);
+  assert.equal(g.consumerCount(), 1);
+  a();
+  a();
+  assert.equal(g.consumerCount(), 1, "second holder (and a double release) keeps monitoring on");
+  assert.equal(g.tick().reason, gate.REASON_CONSUMER);
+  b();
+  assert.equal(g.consumerCount(), 0);
+  assert.equal(g.tick().reason, gate.REASON_IDLE);
+  g.setConsumer(gate.CONSUMER_RUNNING, true);
+  const c = g.acquire(gate.CONSUMER_RUNNING);
+  c();
+  assert.equal(g.consumerCount(), 1, "release does not clear an explicit setConsumer flag");
 });
 
 test("both modules load as browser scripts and stay within the wiring budget", () => {

@@ -28,7 +28,8 @@
   // Same unwrapping as pollChatList in web/index.html for the delegates key.
   function normalizeDelegateItems(data) {
     const items = data?.delegates ?? data?.items ?? data;
-    if (!Array.isArray(items) || items.some(item => !item || typeof item !== "object")) {
+    // Each delegate must be a plain object: nulls, primitives and nested arrays ([[]]) are malformed.
+    if (!Array.isArray(items) || items.some(item => !item || typeof item !== "object" || Array.isArray(item))) {
       throw new Error(INVALID_LIST_MESSAGE);
     }
     return items;
@@ -39,9 +40,20 @@
     return Math.min(maxMs, baseMs * Math.pow(DELEGATE_RETRY_FACTOR, exponent));
   }
 
+  // Raw exception text can echo request URLs with token=... query params, so the banner
+  // only ever shows a fixed message plus the HTTP status code when one is known.
+  function httpStatus(error) {
+    const raw = error && (error.status ?? error.statusCode ?? error.response?.status);
+    const n = Number(raw);
+    if (Number.isInteger(n) && n >= 100 && n <= 599) return n;
+    const m = error && typeof error.message === "string" ? /\bHTTP\s+(\d{3})\b/i.exec(error.message) : null;
+    return m ? Number(m[1]) : 0;
+  }
+
   function errorText(error) {
-    const message = error && typeof error.message === "string" ? error.message.trim() : "";
-    return message || DELEGATE_ERROR_FALLBACK;
+    if (error && error.message === INVALID_LIST_MESSAGE) return INVALID_LIST_MESSAGE;
+    const status = httpStatus(error);
+    return status ? DELEGATE_ERROR_FALLBACK + " (HTTP " + status + ")" : DELEGATE_ERROR_FALLBACK;
   }
 
   function createDelegateRecovery(options) {
@@ -212,6 +224,7 @@
     STATE_EVENT_RECOVERED,
     STATE_EVENT_RETRY,
     normalizeDelegateItems,
+    errorText,
     retryDelayMs,
     createDelegateRecovery
   };
