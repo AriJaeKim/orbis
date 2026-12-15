@@ -40,13 +40,13 @@ NON_ROUTE_LITERALS = frozenset(('/api', '/api/', '/api/tags'))
 # How a sub-action is written when one path segment (an id) precedes its suffix.
 ID_SEGMENT = '{id}'
 
-_SEMVER_CORE = r'(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)'
+_SEMVER_CORE = r'(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})'
 _RELEASE_VERSION = re.compile(_SEMVER_CORE + r'\Z')
-_ISO_DATE = re.compile(r'\d{4}-\d{2}-\d{2}\Z')
+_ISO_DATE = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}\Z')
 _COMMIT = re.compile(r'[0-9a-f]{40}\Z')
 _TEST_MODULE = re.compile(r'#\[cfg\(test\)\]\s*(?:pub(?:\([a-z]+\))? )?mod \w+\s*\{')
 _PREFIX_DISPATCH = re.compile(r'strip_prefix\(\s*"(/api/[^"\\\s]*/)"\s*\)')
-_SUB_ACTION = re.compile(r'(?:==\s*|strip_suffix\(\s*)"([^"\\\s]+)"')
+_SUB_ACTION = re.compile(r'(?:==\s*|(?:strip_suffix|ends_with)\(\s*)"([^"\\\s]+)"')
 
 
 def _route_literal(namespace):
@@ -262,6 +262,7 @@ def debt_total(ledger):
     for surface, groups in ledger.items():
         if not isinstance(groups, dict):
             raise Stop('%s: %s must be an object' % (DEBT_LEDGER, surface))
+        seen_in_surface = set()
         for status, names in groups.items():
             if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
                 raise Stop('%s: %s / %s must be a list of names' % (DEBT_LEDGER, surface, status))
@@ -269,6 +270,11 @@ def debt_total(ledger):
             if repeated:
                 raise Stop('%s: %s / %s lists entries twice: %s'
                            % (DEBT_LEDGER, surface, status, ', '.join(repeated)))
+            cross_dup = sorted(seen_in_surface.intersection(names))
+            if cross_dup:
+                raise Stop('%s: %s lists entries under multiple statuses: %s'
+                           % (DEBT_LEDGER, surface, ', '.join(cross_dup)))
+            seen_in_surface.update(names)
             total += len(names)
     return total
 
