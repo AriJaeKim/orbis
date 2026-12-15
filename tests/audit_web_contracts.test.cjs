@@ -192,7 +192,7 @@ function engineHarness(data = new Map(), reply = jsonRes(200, {ok:true})) {
 
 function serverEngine(disk = 10) {
   return {engine_settings:{disk_free_gb:disk, tailscale_hosts:"server", tailscale_enabled:true, phone_https_bridge:false,
-    parallel_streams:6, slot_refill:{enabled:true, min_active_streams:3}, limits:{max_open_prs:7}}};
+    parallel_streams:6, slot_refill:{enabled:true, min_active_streams:3, max_active_streams:8, max_ram_pct:72}, limits:{max_open_prs:7}}};
 }
 
 test("disk-only Apply waits for saved streams, hosts and phone bridge before posting", async () => {
@@ -213,6 +213,42 @@ test("disk-only Apply waits for saved streams, hosts and phone bridge before pos
   assert.equal(h.disk.value, "50");
   assert.equal(h.state.proEnv.gates.diskFreeGateGb, 50);
   assert.equal(h.ap.disabled, true);
+});
+
+test("Engine refill limits hydrate, reject invalid drafts and save a cleared cap", async () => {
+  const h = engineHarness();
+  await h.hydrate(serverEngine());
+  const max = h.$("fwxMaxStreams"), ram = h.$("fwxMaxRamPct");
+  assert.equal(max.value, "8");
+  assert.equal(ram.value, "72");
+  for (const [streams, pct] of [["2", "72"], ["4", "96"], ["", "9"], ["3.5", "80"]]) {
+    max.edit(streams);
+    ram.edit(pct);
+    h.ap.click();
+    await flush();
+    assert.deepEqual(h.posts, []);
+  }
+  h.rs.click();
+  assert.equal(max.value, "8");
+  assert.equal(ram.value, "72");
+  max.edit("");
+  ram.edit("85");
+  h.ap.click();
+  await flush();
+  assert.deepEqual(h.posts[0].engine_settings.slot_refill, {
+    enabled:true, min_active_streams:3, max_active_streams:null, max_ram_pct:85
+  });
+});
+
+test("unrelated Engine saves preserve legacy refill policy inheritance", async () => {
+  const h = engineHarness();
+  const saved = serverEngine();
+  saved.engine_settings.slot_refill = {enabled:true, min_active_streams:3};
+  await h.hydrate(saved);
+  h.disk.edit("50");
+  h.ap.click();
+  await flush();
+  assert.deepEqual(h.posts[0].engine_settings.slot_refill, saved.engine_settings.slot_refill);
 });
 
 test("a failed settings load keeps Engine and routing writes blocked", async () => {

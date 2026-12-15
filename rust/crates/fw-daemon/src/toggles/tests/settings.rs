@@ -22,7 +22,7 @@ fn dashboard_engine_apply_round_trips_and_rejects_form_data() {
     let mut body = json!({"pq_tls":"hybrid_preferred", "engine_settings":{
         "disk_free_gb":50, "tailscale_enabled":true, "tailscale_hosts":"pc.tail.ts.net",
         "phone_https_bridge":false, "parallel_streams":null,
-        "slot_refill":{"enabled":true,"min_active_streams":2},
+        "slot_refill":{"enabled":true,"min_active_streams":2,"max_active_streams":4,"max_ram_pct":80},
         "limits":{"max_concurrent_agents":null,"max_open_prs":5,"max_backlog_items":null}
     }});
     assert_eq!(send(&body).status, 200);
@@ -41,6 +41,28 @@ fn dashboard_engine_apply_round_trips_and_rejects_form_data() {
         bad["engine_settings"][key] = value;
         assert_eq!(send(&bad).status, 400);
         assert_eq!(store.load().unwrap(), saved);
+    }
+    for (key, value) in [
+        ("max_active_streams", json!(1)),
+        ("max_active_streams", json!(100_001)),
+        ("max_ram_pct", json!(9)),
+        ("max_ram_pct", json!(96)),
+        ("max_ram_pct", json!(80.5)),
+        ("max_ram_pct", json!("80")),
+    ] {
+        let mut bad = body.clone();
+        bad["engine_settings"]["slot_refill"][key] = value;
+        assert_eq!(send(&bad).status, 400);
+        assert_eq!(store.load().unwrap(), saved);
+    }
+    for (max, ram) in [(json!(2), 10), (json!(100_000), 95), (Value::Null, 90)] {
+        let refill = &mut body["engine_settings"]["slot_refill"];
+        refill["max_active_streams"] = max.clone();
+        refill["max_ram_pct"] = json!(ram);
+        assert_eq!(send(&body).status, 200);
+        let loaded = json!(store.load().unwrap().engine_settings.unwrap().slot_refill);
+        assert_eq!(loaded["max_active_streams"], max);
+        assert_eq!(loaded["max_ram_pct"], ram);
     }
     body["engine_settings"]["disk_free_gb"] = Value::Null;
     assert_eq!(send(&body).status, 200);

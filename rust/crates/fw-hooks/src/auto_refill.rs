@@ -6,7 +6,7 @@ use crate::dispatch_gate_hook::EVENT;
 use crate::team_gate::{CONFIG_FILE, DAEMON_DIR};
 use fw_core::secrets::looks_like_raw_secret;
 use fw_core::slot_refill::{
-    plan_refills, RefillCandidate, RefillPlacement, SlotRefillPolicy, SlotSnapshot,
+    plan_refills, RefillCandidate, RefillPlacement, SlotRefill, SlotRefillPolicy, SlotSnapshot,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -45,6 +45,54 @@ pub fn policy(config: &Value) -> Option<SlotRefillPolicy> {
         .then_some(policy)
 }
 
+// The standalone hook reads the persisted file before ToggleStore's managed
+// overlay. Apply locked parents before their individual fields, as the store does.
+fn effective_policy(
+    config: &Value,
+    toggles: &Value,
+    managed: Option<&fw_core::managed_policy::ManagedPolicy>,
+) -> Option<SlotRefillPolicy> {
+    let mut policy = policy(config)?;
+    let mut engine = toggles.get("engine_settings").cloned();
+    if let Some(managed) = managed {
+        for (path, setting) in &managed.settings {
+            if !setting.locked && !toggles.is_null() {
+                continue;
+            }
+            if path == "toggles.engine_settings" {
+                engine = Some(setting.value.clone());
+            } else if let Some(key) = path.strip_prefix("toggles.engine_settings.") {
+                let (parent, field) = match key.split_once('.') {
+                    Some((group @ ("slot_refill" | "limits"), field)) => {
+                        (engine.as_mut()?.get_mut(group)?, field)
+                    }
+                    None if matches!(key, "slot_refill" | "limits") => (engine.as_mut()?, key),
+                    _ => continue,
+                };
+                parent
+                    .as_object_mut()?
+                    .insert(field.into(), setting.value.clone());
+            }
+        }
+    }
+    if let Some(engine) = engine {
+        let ui: SlotRefill = serde_json::from_value(engine.get("slot_refill")?.clone()).ok()?;
+        ui.apply_to(&mut policy);
+        if let Some(limit) = engine
+            .pointer("/limits/max_concurrent_agents")
+            .filter(|v| !v.is_null())
+        {
+            let limit = usize::try_from(limit.as_u64()?).ok()?;
+            policy.max_active_streams = Some(
+                policy
+                    .max_active_streams
+                    .map_or(limit, |max| max.min(limit)),
+            );
+        }
+    }
+    Some(policy)
+}
+
 /// This module is registered only for PreToolUse. It needs no tool input.
 pub fn advisory(skill_dir: &Path) -> Option<Value> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
@@ -64,11 +112,8 @@ fn advisory_at(skill_dir: &Path, now: u64) -> Option<Value> {
     } else {
         json!({})
     };
-    let mut policy = policy(&config)?;
-    if let Some(ui) = toggles.pointer("/engine_settings/slot_refill") {
-        policy.enabled = ui["enabled"].as_bool()?;
-        policy.target_slots_per_pool = ui["min_active_streams"].as_u64()?.try_into().ok()?;
-    }
+    let managed = fw_core::managed_policy::read_system_managed_policy().ok()?;
+    let policy = effective_policy(&config, &toggles, managed.as_ref())?;
     if !policy.enabled {
         return None;
     }
@@ -166,6 +211,43 @@ mod tests {
                 conflict_key: Some("C:/private/worktree".into()),
             }],
         }
+    }
+
+    #[test]
+    fn engine_limits_override_config_and_gate_burn_mode_advice() {
+        let config = json!({"slot_refill":{"burn_mode_floor":3,"max_ram_pct":40}});
+        let mut toggles = json!({"engine_settings":{"slot_refill":{
+            "enabled":true,"min_active_streams":2,"max_active_streams":3,"max_ram_pct":51
+        }}});
+        let advise = |t: &Value| render(&effective_policy(&config, t, None)?, observation());
+        assert!(advise(&toggles).is_some());
+        let managed = fw_core::managed_policy::ManagedPolicy::parse(
+            r#"{
+            "schema_version":1,"organization":"Org","settings":{
+                "toggles.engine_settings.slot_refill.max_ram_pct":{"locked":true,"value":50}
+            }}"#,
+        )
+        .unwrap();
+        assert!(render(
+            &effective_policy(&config, &toggles, Some(&managed)).unwrap(),
+            observation()
+        )
+        .is_none());
+        for (field, value) in [
+            ("max_active_streams", json!(2)),
+            ("max_active_streams", json!(1)),
+            ("max_ram_pct", json!(50)),
+            ("max_ram_pct", json!(96)),
+            ("max_ram_pct", json!("80")),
+        ] {
+            let mut updated = toggles.clone();
+            updated["engine_settings"]["slot_refill"][field] = value;
+            assert!(advise(&updated).is_none());
+        }
+        toggles["engine_settings"]["slot_refill"]["max_active_streams"] = Value::Null;
+        assert!(advise(&toggles).is_some());
+        toggles["engine_settings"]["limits"] = json!({"max_concurrent_agents":2});
+        assert!(advise(&toggles).is_none());
     }
 
     #[test]

@@ -13,7 +13,10 @@ import type { BookmarkItemView } from "../queueBookmarksModel";
 import { bookmarkList, count, mapBacklog, mapProviderAuth, mapRagContents, object, receipt, teammate, text } from "./panelFeedModels";
 export { mapBacklog, mapProviderAuth, mapRagContents, type ProviderAuthFeed, type RagFeed } from "./panelFeedModels";
 import { createDefaultEngineMap, type DynamicRagConfig, type RagEngineId } from "../components/dynamic-rag/dynamicRagModel";
-import { DEFAULT_REFILL_HOOK_CONFIG, fromSlotRefillConfig } from "../components/refill-hook/refillHookModel";
+import {
+  DEFAULT_REFILL_HOOK_CONFIG, fromSlotRefillConfig, toSlotRefillConfig,
+  validateMaxActiveStreams, validateRamCeilingPct, type SlotRefillWireConfig,
+} from "../components/refill-hook/refillHookModel";
 import { normalizeHardwareGatesConfig, type HardwareGatesConfig } from "../components/operator-controls/hardwareGatesState";
 import { taskTiers, type RoutingRule } from "../components/auto-task-routing/autoTaskRoutingClient";
 import { DEFAULT_FLEET_LIMITS, sortRulesByPriority, type ProRoutingConfig } from "../components/pro-routing/proRoutingModel";
@@ -141,7 +144,11 @@ function engineSettings(state: Json) {
     limits.max_open_prs, limits.max_concurrent_agents, limits.max_backlog_items];
   if (typeof engine.tailscale_enabled !== "boolean" || typeof engine.tailscale_hosts !== "string" ||
       typeof engine.phone_https_bridge !== "boolean" || typeof slot.enabled !== "boolean" ||
-      !count(slot.min_active_streams) || optional.some((v) => v !== null && !count(v))) {
+      !count(slot.min_active_streams) ||
+      (slot.max_active_streams != null && (typeof slot.max_active_streams !== "number" ||
+        !validateMaxActiveStreams(slot.max_active_streams, Number(slot.min_active_streams)).valid)) ||
+      (slot.max_ram_pct !== undefined && (typeof slot.max_ram_pct !== "number" || !validateRamCeilingPct(slot.max_ram_pct).valid)) ||
+      optional.some((v) => v !== null && !count(v))) {
     throw new Error("Invalid engine settings");
   }
   return engine as unknown as Engine;
@@ -153,7 +160,7 @@ type Engine = {
   tailscale_hosts: string;
   phone_https_bridge: boolean;
   parallel_streams: number | null;
-  slot_refill: { enabled: boolean; min_active_streams: number };
+  slot_refill: Pick<SlotRefillWireConfig, "enabled" | "min_active_streams"> & Partial<SlotRefillWireConfig>;
   limits: Record<keyof typeof EMPTY_ENGINE.limits, number | null>;
 };
 
@@ -176,12 +183,7 @@ function refillSetting(state: Json): Setting<Refill> {
   return {
     value,
     async save(next) {
-      if (next.ramCeilingPct !== value.ramCeilingPct || next.maxActiveStreams !== value.maxActiveStreams) {
-        throw new Error("Unsupported refill controls");
-      }
-      return refillSetting(await patchEngine(state, {
-        ...engine, slot_refill: { enabled: next.enabled, min_active_streams: next.minActiveStreams },
-      }));
+      return refillSetting(await patchEngine(state, { ...engine, slot_refill: toSlotRefillConfig(next) }));
     },
   };
 }

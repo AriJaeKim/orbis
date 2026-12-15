@@ -5,7 +5,6 @@ use fw_core::slot_refill::{ProviderGateDecision, SlotRefillPolicy, plan_refills}
 use rusqlite::{Connection, OpenFlags};
 
 const LOCAL_POOL: &str = "local";
-const DISPATCH_RAM_CEILING_PCT: f64 = 90.0;
 
 fn settings(dir: &Path) -> Option<(ToggleState, SlotRefillPolicy, Value)> {
     let t = ToggleStore::new(dir).load().ok()?;
@@ -19,8 +18,7 @@ fn settings(dir: &Path) -> Option<(ToggleState, SlotRefillPolicy, Value)> {
     };
     let mut policy = fw_hooks::auto_refill::policy(&config)?;
     if let Some(engine) = &t.engine_settings {
-        policy.enabled = engine.slot_refill.enabled;
-        policy.target_slots_per_pool = engine.slot_refill.min_active_streams.get() as usize;
+        engine.slot_refill.apply_to(&mut policy);
     }
     Some((t, policy, config))
 }
@@ -123,6 +121,13 @@ fn pacing_gate(status: &Value, modes: &Value, provider: &str) -> ProviderGateDec
     decision
 }
 
+fn refill_provider(t: &ToggleState) -> &str {
+    t.default_schedule_provider
+        .as_deref()
+        .filter(|p| *p != "auto")
+        .unwrap_or("codex")
+}
+
 fn local(
     dir: &Path,
     t: &ToggleState,
@@ -131,11 +136,7 @@ fn local(
     active: Option<usize>,
     ram: Option<f64>,
 ) -> Option<Input> {
-    let provider = t
-        .default_schedule_provider
-        .as_deref()
-        .filter(|p| *p != "auto")
-        .unwrap_or("codex");
+    let provider = refill_provider(t);
     let mut modes = json!({"provider_pacing_modes":status["provider_pacing_modes"]});
     crate::runtime::overlay_persisted_pacing_modes(&mut modes, config, Some(t));
     let mut gates = BTreeMap::new();
@@ -176,17 +177,17 @@ pub(crate) fn tick(
     dir: &Path,
     status: &Value,
     status_observed_at: Option<f64>,
-    prompts: Option<usize>,
+    mut sample_prompts: impl FnMut() -> Option<usize>,
     sessions: Option<&crate::runner::SessionService>,
-    ram: impl FnOnce() -> Option<f64>,
+    mut sample_ram: impl FnMut() -> Option<f64>,
 ) -> io::Result<Outcome> {
     let now = epoch_now();
     let Some((t, policy, config)) = settings(dir).filter(|(_, p, _)| p.enabled) else {
         clear(dir)?;
         return Ok(Outcome::Cleared);
     };
-    let ram = ram();
-    let active = prompts.and_then(|count| match sessions {
+    let mut ram = sample_ram();
+    let active = sample_prompts().and_then(|count| match sessions {
         Some(svc) => count.checked_add(svc.refill_delegate_count(None)?),
         None => Some(count),
     });
@@ -219,18 +220,16 @@ pub(crate) fn tick(
     let target = policy.target_slots_per_pool;
     let assignments = plan_refills(&policy, &snapshot, &candidates).assignments;
 
-    let cap = t
-        .engine_settings
-        .as_ref()
-        .and_then(|e| e.limits.max_concurrent_agents)
-        .map_or(target, |n| target.min(n.get() as usize));
+    let burn_mode = snapshot.burn_mode_providers.contains(refill_provider(&t));
+    let cap = crate::engine_limits_gate::refill_capacity(&t, &policy, automatic && burn_mode);
     let planned = active.map_or(0, |n| assignments.len().min(cap.saturating_sub(n)));
+    let mut current = active;
     let mut launched = 0;
     let dispatch_status = match (automatic, sessions, active) {
         (false, _, _) => "advisory",
         (_, _, None) => "occupancy_unavailable",
         (_, None, _) => "executor_unavailable",
-        _ if !ram.is_some_and(|r| (0.0..DISPATCH_RAM_CEILING_PCT).contains(&r)) => "ram_guard",
+        _ if !policy.allows_ram(ram) => "ram_guard",
         (_, Some(svc), Some(n)) if n < cap && planned > 0 => {
             let mut outcome = "idle";
             if let Ok(mut db) = crate::backlog::Ledger::open(dir) {
@@ -239,7 +238,7 @@ pub(crate) fn tick(
                 let mut queue: Vec<_> = candidates.iter().collect();
                 queue.sort_by_key(|c| (std::cmp::Reverse(c.priority), &c.task_id));
                 for candidate in queue {
-                    if launched >= cap - n {
+                    if launched >= planned {
                         break;
                     }
                     if plan_refills(&policy, &snapshot, std::slice::from_ref(candidate))
@@ -251,7 +250,11 @@ pub(crate) fn tick(
                     outcome = db
                         .refill(
                             &candidate.task_id,
-                            cap.saturating_sub(prompts.unwrap_or_default()),
+                            |delegates| {
+                                current = sample_prompts().and_then(|n| n.checked_add(delegates));
+                                ram = sample_ram();
+                                crate::engine_limits_gate::admit_refill(&policy, cap, current, ram)
+                            },
                             svc,
                             &candidate.provider,
                             t.default_schedule_model.as_deref().unwrap_or(
@@ -264,7 +267,8 @@ pub(crate) fn tick(
                         )
                         .unwrap_or("ledger_error");
                     if outcome == "launched" {
-                        launched += 1
+                        launched += 1;
+                        current = current.map(|n| n.saturating_add(1));
                     } else if outcome != "conflict" {
                         break;
                     }
@@ -280,10 +284,12 @@ pub(crate) fn tick(
         }
         _ => "idle",
     };
-    let active = active.map(|n| n.saturating_add(launched));
+    let refresh =
+        automatic && (launched > 0 || current != active || ram != snapshot.current_ram_pct);
+    let active = current;
     // Re-read the queue after claims so the hook sees the new occupancy and
     // conflict keys, and only work that is still queued.
-    let (snapshot, candidates) = if launched > 0 {
+    let (snapshot, candidates) = if refresh {
         let Some(updated) = local(dir, &t, &config, status, active, ram).and_then(sanitize) else {
             clear(dir)?;
             return Ok(Outcome::Cleared);
@@ -293,6 +299,7 @@ pub(crate) fn tick(
         (snapshot, candidates)
     };
     let summary = json!({"dispatch_status":dispatch_status,"launched":launched,"enabled":true,"min_active_streams":target,"active_slots":active,
+        "max_active_streams":policy.max_active_streams,"max_ram_pct":policy.max_ram_pct,
         "open_slots":active.map(|n|cap.saturating_sub(n)),"planned_refills":planned,"source":source});
     let doc = json!({"observed_at":at.floor() as u64,"snapshot":snapshot,"candidates":candidates,"summary":summary});
     atomic(&dir.join(OUTPUT_FILE), &serde_json::to_vec(&doc)?, None)?;
@@ -308,10 +315,13 @@ pub(crate) fn summary(dir: &Path) -> Value {
         && let Some(at) = doc["observed_at"].as_f64()
         && (0.0..=MAX_INPUT_AGE_S).contains(&(epoch_now() - at))
         && doc["summary"]["min_active_streams"] == target
+        && doc["summary"]["max_active_streams"] == json!(policy.max_active_streams)
+        && doc["summary"]["max_ram_pct"].as_f64() == Some(policy.max_ram_pct)
     {
         let s = &doc["summary"];
         return json!({
             "enabled": true, "min_active_streams": target,
+            "max_active_streams": policy.max_active_streams, "max_ram_pct": policy.max_ram_pct,
             "dispatch_status":s["dispatch_status"],"launched":s["launched"].as_u64(),
             "active_slots": s["active_slots"].as_u64(),
             "open_slots": s["open_slots"].as_u64(),
@@ -320,6 +330,7 @@ pub(crate) fn summary(dir: &Path) -> Value {
         });
     }
     json!({"enabled":policy.enabled,"min_active_streams":target,"active_slots":null,"open_slots":null,
+        "max_active_streams":policy.max_active_streams,"max_ram_pct":policy.max_ram_pct,
         "planned_refills":null,"source":if policy.enabled {"daemon_live"}else{"disabled"}})
 }
 
@@ -339,7 +350,8 @@ mod tests {
             pacing_gate(&json!({}), &normal(), "codex"),
             ProviderGateDecision::Hold
         );
-        let run = |status: &Value, at| tick(&dir, status, at, Some(0), None, || Some(40.)).unwrap();
+        let run =
+            |status: &Value, at| tick(&dir, status, at, || Some(0), None, || Some(40.)).unwrap();
         let now = epoch_now();
         assert_eq!(run(&json!({}), Some(now)), Outcome::Published);
         let doc: Value = serde_json::from_slice(&fs::read(dir.join(OUTPUT_FILE)).unwrap()).unwrap();
@@ -402,7 +414,7 @@ mod tests {
                 &dir,
                 &normal(),
                 Some(epoch_now()),
-                Some(prompts),
+                || Some(prompts),
                 Some(svc),
                 || Some(40.),
             )
@@ -455,7 +467,7 @@ mod tests {
             &dir,
             &normal(),
             Some(epoch_now()),
-            Some(1),
+            || Some(1),
             Some(&svc),
             || Some(40.),
         )
@@ -482,7 +494,8 @@ mod tests {
             })
             .unwrap();
         set(&dir, true);
-        let run = |n, ram| tick(&dir, &normal(), Some(epoch_now()), Some(n), None, || ram).unwrap();
+        let run =
+            |n, ram| tick(&dir, &normal(), Some(epoch_now()), || Some(n), None, || ram).unwrap();
         assert_eq!(run(1, Some(40.)), Outcome::Published);
         let s = summary(&dir);
         assert_eq!(s["source"], "daemon_live");
@@ -498,9 +511,14 @@ mod tests {
         );
         let status =
             json!({"provider_pacing_modes":{"openai":"slow","claude":"hold","gemini":"normal"}});
-        tick(&dir, &status, Some(epoch_now()), Some(1), None, || {
-            Some(42.5)
-        })
+        tick(
+            &dir,
+            &status,
+            Some(epoch_now()),
+            || Some(1),
+            None,
+            || Some(42.5),
+        )
         .unwrap();
         let published: Value =
             serde_json::from_slice(&fs::read(dir.join(OUTPUT_FILE)).unwrap()).unwrap();
@@ -521,16 +539,26 @@ mod tests {
         assert_eq!(published["candidates"][0]["task_id"], id);
         assert!(fw_hooks::auto_refill::advisory(&root).is_none());
         let status = json!({"meters":{"openai":{"hold":true}}});
-        tick(&dir, &status, Some(epoch_now()), Some(1), None, || {
-            Some(40.)
-        })
+        tick(
+            &dir,
+            &status,
+            Some(epoch_now()),
+            || Some(1),
+            None,
+            || Some(40.),
+        )
         .unwrap();
         assert_eq!(summary(&dir)["planned_refills"], 0);
         for mode in ["hold", "slow"] {
             let status = json!({"provider_pacing_modes":{"codex":mode}});
-            tick(&dir, &status, Some(epoch_now()), Some(1), None, || {
-                Some(40.)
-            })
+            tick(
+                &dir,
+                &status,
+                Some(epoch_now()),
+                || Some(1),
+                None,
+                || Some(40.),
+            )
             .unwrap();
             assert_eq!(summary(&dir)["planned_refills"], 0);
         }
@@ -547,6 +575,79 @@ mod tests {
         assert_eq!(run(1, None), Outcome::Cleared);
         assert!(!dir.join(OUTPUT_FILE).exists());
         assert_eq!(summary(&dir)["source"], "disabled");
+    }
+
+    #[test]
+    fn slot_refill_caps_burn_and_stops_claims_when_ram_rises() {
+        use crate::runner::{SessionService, StubAgentRunner};
+        use crate::threads::ThreadStore;
+        use std::sync::Arc;
+        let root = crate::storage::tests::temp_root("refill-ceilings");
+        let dir = root.join("daemon");
+        let mut ledger = crate::backlog::Ledger::open(&dir).unwrap();
+        for repo in ["one", "two", "three"] {
+            ledger
+                .upsert(&crate::backlog::Entry {
+                    repo: repo.into(),
+                    title: repo.into(),
+                    branch: Some("queue".into()),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        fs::write(
+            root.join("config.json"),
+            r#"{"slot_refill":{"burn_mode_floor":4}}"#,
+        )
+        .unwrap();
+        set(&dir, true);
+        let store = ToggleStore::new(&dir);
+        let mut engine = json!(store.load().unwrap().engine_settings);
+        engine["slot_refill"] =
+            json!({"enabled":true,"min_active_streams":1,"max_active_streams":2,"max_ram_pct":75});
+        let patch = serde_json::from_value(json!({"engine_settings":engine})).unwrap();
+        store.apply_patch(&patch, 456).unwrap();
+        let runner = Arc::new(StubAgentRunner::new());
+        let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
+        let status = json!({"provider_pacing_modes":{"codex":"burn"}});
+        let run = |samples: &[f64]| {
+            let mut samples = samples.iter().copied();
+            tick(
+                &dir,
+                &status,
+                Some(epoch_now()),
+                || Some(0),
+                Some(&svc),
+                || samples.next(),
+            )
+            .unwrap();
+            summary(&dir)
+        };
+        let mut prompts = [0, 2].into_iter();
+        tick(
+            &dir,
+            &status,
+            Some(epoch_now()),
+            || prompts.next(),
+            Some(&svc),
+            || Some(74.0),
+        )
+        .unwrap();
+        assert_eq!(summary(&dir)["dispatch_status"], "stream_limit");
+        assert_eq!(summary(&dir)["active_slots"], 2);
+        assert!(fw_hooks::auto_refill::advisory(&root).is_none());
+        assert_eq!(run(&[75.0])["dispatch_status"], "ram_guard");
+        assert_eq!(run(&[74.0])["dispatch_status"], "ram_guard");
+        assert!(runner.recorded_runs().is_empty());
+        let result = run(&[74.0, 74.0, 75.0]);
+        assert_eq!(result["planned_refills"], 2);
+        assert_eq!(result["launched"], 1);
+        assert_eq!(result["dispatch_status"], "ram_guard");
+        assert!(fw_hooks::auto_refill::advisory(&root).is_none());
+        assert_eq!(run(&[74.0, 74.0])["launched"], 1);
+        assert_eq!(run(&[74.0])["open_slots"], 0);
+        assert_eq!(runner.recorded_runs().len(), 2);
+        assert!(fw_hooks::auto_refill::advisory(&root).is_none());
     }
 
     #[test]
@@ -570,9 +671,14 @@ mod tests {
         let runner = Arc::new(StubAgentRunner::new());
         let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
         let run = |n, ram| {
-            tick(&dir, &normal(), Some(epoch_now()), n, Some(&svc), || {
-                Some(ram)
-            })
+            tick(
+                &dir,
+                &normal(),
+                Some(epoch_now()),
+                || n,
+                Some(&svc),
+                || Some(ram),
+            )
             .unwrap()
         };
         let db = Connection::open(dir.join("backlog.sqlite3")).unwrap();
@@ -594,7 +700,7 @@ mod tests {
             &dir,
             &normal(),
             Some(epoch_now()),
-            prompt_count(None),
+            || prompt_count(None),
             None,
             || Some(40.),
         )

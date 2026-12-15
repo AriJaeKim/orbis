@@ -648,7 +648,7 @@ where
                 dir,
                 &status,
                 status_observed_at,
-                slot_refill_publisher::live::prompt_count(refill_web.as_ref()),
+                || slot_refill_publisher::live::prompt_count(refill_web.as_ref()),
                 sessions.as_deref().filter(|_| has_runner),
                 || crate::host::sample_memory().map(|m| m.used_percent),
             );

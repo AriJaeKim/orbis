@@ -46222,6 +46222,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     fallbacksMax: 8,
     priorityMax: 1000,
     minStreamsDefault: 4,
+    ramMinPct: 10,
+    ramMaxPct: 95,
+    ramDefaultPct: 90,
     refillDefault: false,
     finiteDefaults: { parallel_streams: 4, max_concurrent_agents: 8, max_open_prs: 10, max_backlog_items: 50 }
   };
@@ -47672,6 +47675,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   /* ---------- (2) Engine limits, refill hook, routing ---------- */
   let rules = DEFAULT_RULES.map((r) => JSON.parse(JSON.stringify(r)));
   let routingSaved = false;
+  let savedRefill = {};
   function setSwitch(el, on) { el.setAttribute("aria-checked", on ? "true" : "false"); }
   function isOn(el) { return el && el.getAttribute("aria-checked") === "true"; }
   function parsePositive(value) {
@@ -47830,6 +47834,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       if (typeof refill.enabled === "boolean" && $("fwxRefillToggle") && accept({fwxRefillToggle: refill.enabled})) setSwitch($("fwxRefillToggle"), refill.enabled);
       const min = parsePositive(refill.min_active_streams);
       if (min != null && $("fwxMinStreams") && accept({fwxMinStreams: String(min)})) $("fwxMinStreams").value = String(min);
+      savedRefill = refill;
+      const max = String(refill.max_active_streams ?? "");
+      const ram = String(refill.max_ram_pct ?? CFG.ramDefaultPct);
+      if (accept({fwxMaxStreams: max})) $("fwxMaxStreams").value = max;
+      if (accept({fwxMaxRamPct: ram})) $("fwxMaxRamPct").value = ram;
     }
     const r = sanitizeRules(state.routing_rules);
     if (r && accept({fwxRoutingJson: JSON.stringify(r)})) { rules = r; writeRulesHidden(); renderRules(); }
@@ -47852,15 +47861,26 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   function collectEngine() {
     const limits = {};
     LIMITS.forEach((spec) => { if (spec.key !== "parallel_streams") limits[spec.key] = limitValue(spec); });
-    const minStreams = parsePositive($("fwxMinStreams") ? $("fwxMinStreams").value : "") || CFG.minStreamsDefault;
+    const minStreams = parsePositive($("fwxMinStreams").value);
+    const maxInput = $("fwxMaxStreams"), maxStreams = parsePositive(maxInput.value);
+    const ram = parsePositive($("fwxMaxRamPct").value);
+    const refillInvalid = minStreams == null || maxInput.validity?.badInput ||
+      (maxInput.value !== "" && (maxStreams == null || maxStreams < minStreams)) ||
+      ram == null || ram < CFG.ramMinPct || ram > CFG.ramMaxPct;
+    const slot_refill = {
+      enabled: isOn($("fwxRefillToggle")), min_active_streams: minStreams,
+      ...(maxStreams !== null || savedRefill.max_active_streams != null ? {max_active_streams: maxStreams} : {}),
+      ...(ram !== CFG.ramDefaultPct || savedRefill.max_ram_pct != null ? {max_ram_pct: ram} : {})
+    };
     return {
-      engine_settings: { parallel_streams: limitValue(LIMITS[0]), slot_refill: { enabled: isOn($("fwxRefillToggle")), min_active_streams: minStreams } },
+      engine_settings: { parallel_streams: limitValue(LIMITS[0]), slot_refill }, refillInvalid,
       limits, routing_rules: wireRules(), routingInvalid: !validRules()
     };
   }
   // Routing rules are saved by the daemon only. The local copy keeps engine settings for a fast first paint.
   function onApplied(result, c = collectEngine(), routeSaved = false) {
     if (routeSaved && result?.ok) { routingSaved = c.routing_rules.length > 0; renderRules(); }
+    if (result?.ok) savedRefill = c.engine_settings.slot_refill;
     const settings = result?.ok ? { ...c.engine_settings, limits: c.limits } : store.get(CFG.engineKey);
     return store.set(CFG.engineKey, { ...settings, saved_at: new Date().toISOString() });
   }
@@ -47880,8 +47900,17 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       'Start queued work as soon as a slot frees up</div></div>' +
       '<button class="hw-toggle" id="fwxRefillToggle" type="button" role="switch" aria-checked="' + (CFG.refillDefault ? "true" : "false") + '" aria-label="Enable Refill Hook"></button></div>' +
       '<div class="setting-row"><div><div class="setting-name">Min Active Streams</div><div class="fwx-refill-copy">' +
-      'Target for automatic refill when RAM &lt; 90%<div id="fwxRefillStatus" role="status"></div></div></div>' +
-      '<div class="fwx-limit-ctl"><input class="num-stepper-input mono" id="fwxMinStreams" type="number" min="1" step="1" inputmode="numeric" value="' + CFG.minStreamsDefault + '" aria-label="Min Active Streams"></div></div>';
+      'Target for automatic refill<div id="fwxRefillStatus" role="status"></div></div></div>' +
+      '<div class="fwx-limit-ctl"><input class="num-stepper-input mono" id="fwxMinStreams" type="number" min="1" step="1" inputmode="numeric" ' +
+      'value="' + CFG.minStreamsDefault + '" aria-label="Min Active Streams"></div></div>' +
+      '<div class="setting-row"><div><div class="setting-name">Max Active Streams</div>' +
+      '<div class="setting-desc">Leave blank for unlimited streams. The maximum must be at least the minimum.</div></div>' +
+      '<div class="fwx-limit-ctl"><input class="num-stepper-input mono" id="fwxMaxStreams" type="number" min="1" max="' + CFG.limitMax + '" ' +
+      'step="1" inputmode="numeric" placeholder="Unlimited" value="" aria-label="Max Active Streams"></div></div>' +
+      '<div class="setting-row"><div><div class="setting-name">RAM Ceiling (%)</div>' +
+      '<div class="setting-desc">Refill pauses at or above this percentage of host RAM.</div></div>' +
+      '<div class="fwx-limit-ctl"><input class="num-stepper-input mono" id="fwxMaxRamPct" type="number" step="1" inputmode="numeric" ' +
+      'min="' + CFG.ramMinPct + '" max="' + CFG.ramMaxPct + '" value="' + CFG.ramDefaultPct + '" aria-label="RAM Ceiling (%)"></div></div>';
     const routing = document.createElement("div");
     routing.className = "setting-group";
     routing.id = "fwxRoutingGroup";
@@ -48585,6 +48614,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         return refresh("✓ Routing rules saved to the daemon", "ok");
       }
       if (!hydrated || $("settingsDiskGateInput")?.reportValidity?.() === false) return;
+      if (draft.refillInvalid) return refresh("Check the stream minimum, maximum and RAM ceiling before applying.", "bad");
       const now = snapshot(), w2 = window.fwUxW2.collectEngine();
       const payload = { engine_settings: {
         disk_free_gb: now["#settingsDiskGateInput"] ? Number(now["#settingsDiskGateInput"]) : null,
