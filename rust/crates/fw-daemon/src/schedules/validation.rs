@@ -213,6 +213,14 @@ pub(super) fn apply_routing(
                 .map_err(|_| ScheduleError::InvalidInput("invalid backlog_repo".into()))?
         };
     }
+    if !record.actions_mode.is_off()
+        && record
+            .backlog_repo
+            .as_deref()
+            .is_some_and(|repo| !fw_core::schedule_actions::valid_action_repo(repo))
+    {
+        return Err(ScheduleError::InvalidInput("invalid backlog_repo".into()));
+    }
     let label = match record.route {
         RunRoute::Thread => {
             if record.execution_mode != ExecutionMode::Direct && record.target_thread_id.is_none() {
