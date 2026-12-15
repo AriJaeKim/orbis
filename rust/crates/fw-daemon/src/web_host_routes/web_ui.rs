@@ -53,7 +53,6 @@ pub(super) fn load_or_cache_web_ui_index(
             && entry.path == path
             && entry.mtime == mtime
             && entry.len == disk_len
-            && entry.raw_bytes.len() <= max_bytes
         {
             let hit = Arc::clone(entry);
             guard.hits = guard.hits.saturating_add(1);
@@ -102,27 +101,6 @@ pub(super) fn load_or_cache_web_ui_index(
         }
         let insert_at = start + end + 1;
         raw.splice(insert_at..insert_at, panel.iter().copied());
-    }
-    if let Ok(html) = std::str::from_utf8(&raw)
-        && !html.contains("__fwAuthLoginGateInstalled")
-        && let Some(head_close) = html.find("</head>")
-    {
-        const AUTH_GATE_OPEN: &[u8] = b"<script id=\"fwAuthLoginGate\">\n";
-        const AUTH_GATE_CLOSE: &[u8] = b"\n</script>\n";
-        let gate_js = include_bytes!("../../../../../web/auth_gate.js");
-        let added = AUTH_GATE_OPEN.len() + gate_js.len() + AUTH_GATE_CLOSE.len();
-        if raw.len().saturating_add(added) > max_bytes {
-            clear_web_ui_index_cache(cfg);
-            return Err(error(503, "web_ui_too_large"));
-        }
-        raw.splice(
-            head_close..head_close,
-            AUTH_GATE_OPEN
-                .iter()
-                .chain(gate_js.iter())
-                .chain(AUTH_GATE_CLOSE.iter())
-                .copied(),
-        );
     }
 
     let tag = etag(&raw);
