@@ -146,3 +146,35 @@ fn quota_hold_bypasses_orchestrators_and_unmetered_providers() {
     assert_eq!(runs.len(), 5);
     assert!(runs.iter().all(|run| run.name != "worker"));
 }
+
+#[test]
+fn compute_ticks_wait_only_for_the_quota_they_need() {
+    use fw_core::policy_eval::compute::{ComputeContext, Phase};
+    let store = ScheduleStore::in_memory();
+    let cadence = ScheduleCadence::Interval { interval_secs: 600 };
+    let mut due_ms = 0;
+    for phase in [Phase::Observe, Phase::Triage, Phase::Build] {
+        let mut req = sample_req(cadence.clone());
+        req.target_thread_id = None;
+        req.provider = Some("auto".into());
+        req.compute = Some(ComputeContext { phase, ..Default::default() });
+        due_ms = store.create(req, 0).unwrap().next_run_at_ms.unwrap();
+    }
+    let quota = ScheduleQuotaWindows {
+        default_provider: Some("claude".into()),
+        reset_by_provider_ms: BTreeMap::from([
+            ("codex".into(), due_ms + 60_000),
+            ("auto".into(), due_ms + 30_000),
+        ]),
+    };
+    let runs = store.tick_due_with_quota(due_ms, || &quota).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].compute.unwrap().phase, Phase::Observe);
+    for record in store.list().unwrap() {
+        match record.compute.unwrap().phase {
+            Phase::Build => assert_eq!(record.next_run_at_ms, Some(due_ms + 360_000)),
+            Phase::Triage => assert_eq!(record.next_run_at_ms, Some(due_ms + 330_000)),
+            _ => assert_eq!(record.run_count, 1),
+        }
+    }
+}

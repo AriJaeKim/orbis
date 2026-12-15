@@ -35,9 +35,6 @@ pub const SQLITE_STATS_DEADLINE_MS: u64 = 1_500;
 pub const SQLITE_VECTOR_COUNT_DEADLINE_MS: u64 = 250;
 /// SQLite VM instruction interval between deadline checks in `progress_handler`.
 pub(crate) const SQLITE_PROGRESS_VM_STEPS: c_int = 2_000;
-/// Bounded SQLite page cache size in KiB (negative = KiB) for short-lived read-only RAG queries.
-/// Quadruples the 2 MiB default to accelerate FTS5 ranking on large indexes without bloating RSS.
-const SQLITE_READ_CACHE_SIZE_KIB: i64 = -8_000;
 
 /// Maximum query terms forwarded to a single SQLite probe.
 pub const MAX_PROBE_TERMS: usize = 12;
@@ -191,6 +188,7 @@ impl RagSqliteProbeRunner for NativeSqliteRagProber {
     }
 }
 
+pub(crate) mod memory_profile;
 mod project_scope;
 pub(crate) mod read_cache;
 use project_scope::ProjectScope;
@@ -238,14 +236,10 @@ pub(crate) fn open_readonly_sqlite(path: &Path, deadline: Instant) -> Option<Con
         .ok()?;
     // The index owner chooses journal_mode. Never switch a read-only index to WAL.
     conn.pragma_update(None, "trusted_schema", false).ok()?;
-    // Windows mapped-file locks can block a concurrent WAL checkpoint/truncate by the index owner.
-    #[cfg(not(windows))]
-    conn.pragma_update(None, "mmap_size", 16 * 1024 * 1024).ok()?;
-    #[cfg(windows)]
-    conn.pragma_update(None, "mmap_size", 0).ok()?;
     conn.pragma_update(None, "query_only", "ON").ok()?;
-    conn.pragma_update(None, "temp_store", "MEMORY").ok()?;
-    conn.pragma_update(None, "cache_size", SQLITE_READ_CACHE_SIZE_KIB)
+    // Device-tier mmap_size / temp_store / cache_size (desktop keeps the original values).
+    memory_profile::active_profile()
+        .apply_to_connection(&conn)
         .ok()?;
     conn.progress_handler(
         SQLITE_PROGRESS_VM_STEPS,
@@ -2372,7 +2366,7 @@ pub(crate) mod tests {
     #[cfg(not(debug_assertions))]
     const WARM_LATENCY_BUDGET_MS: f64 = 50.0;
 
-    fn build_realistic_symbols_db(path: &Path, total_rows: usize, root: &Path) {
+    pub(crate) fn build_realistic_symbols_db(path: &Path, total_rows: usize, root: &Path) {
         let conn = Connection::open(path).expect("create temp symbols.sqlite3");
         conn.execute_batch(
             "
@@ -2901,41 +2895,6 @@ pub(crate) mod tests {
         assert!(escaped.available);
         assert!(escaped.hits.is_empty());
 
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn open_readonly_sqlite_sets_memory_temp_store_and_bounded_cache() {
-        let dir = crate::storage::tests::temp_root("fw-native-rag-sqlite-pragmas");
-        let db_path = dir.join("pragma_check.sqlite3");
-        let rw = Connection::open(&db_path).expect("create db");
-        rw.execute_batch("CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT);")
-            .expect("schema");
-        drop(rw);
-
-        let deadline = Instant::now() + Duration::from_millis(SQLITE_QUERY_DEADLINE_MS);
-        let ro = open_readonly_sqlite(&db_path, deadline).expect("open readonly");
-        let query_only: i64 = ro
-            .pragma_query_value(None, "query_only", |r| r.get(0))
-            .expect("query_only");
-        let temp_store: i64 = ro
-            .pragma_query_value(None, "temp_store", |r| r.get(0))
-            .expect("temp_store");
-        let cache_size: i64 = ro
-            .pragma_query_value(None, "cache_size", |r| r.get(0))
-            .expect("cache_size");
-
-        let trusted: bool = ro.pragma_query_value(None, "trusted_schema", |r| r.get(0)).unwrap();
-        assert!(!trusted);
-        assert_eq!(query_only, 1);
-        assert_eq!(temp_store, 2); // SQLite MEMORY temp_store
-        assert_eq!(cache_size, SQLITE_READ_CACHE_SIZE_KIB);
-        let mmap: i64 = ro.pragma_query_value(None, "mmap_size", |r| r.get(0)).unwrap();
-        assert!((0..=16 * 1024 * 1024).contains(&mmap));
-        #[cfg(windows)]
-        assert_eq!(mmap, 0);
-
-        drop(ro);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

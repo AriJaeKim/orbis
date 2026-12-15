@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "schedule_compute.rs"]
+mod compute;
+
 impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
     fn durable_claim(&self) -> bool {
         true
@@ -67,14 +70,17 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        // Calibration must never inherit a toolless default from unrelated schedules.
+        let requested_auto = explicit_provider.is_none();
+        let compute = run
+            .compute
+            .filter(|_| requested_auto && !calibration && run.core_id.is_none());
+        // Calibration and classified auto ticks choose their own model and provider.
         let toggle_defaults =
-            if !calibration && (explicit_provider.is_none() || explicit_model.is_none()) {
+            if !calibration && compute.is_none() && (requested_auto || explicit_model.is_none()) {
                 self.toggles.as_ref().and_then(|store| store.load().ok())
             } else {
                 None
             };
-        let requested_auto = explicit_provider.is_none();
         let provider = explicit_provider
             .or_else(|| {
                 toggle_defaults
@@ -140,6 +146,9 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
         }
         let is_orchestrator = !calibration
             && crate::schedules::is_orchestrator(&run.name, run.target_thread_id.as_deref());
+        if let Some(context) = compute {
+            return self.dispatch_compute(run, req, context, is_orchestrator);
+        }
         let force_direct = calibration || run.core_id.is_some();
         let snapshot = if !is_auto
             || (!force_direct && run.execution_mode != crate::schedules::ExecutionMode::Direct)
@@ -163,6 +172,7 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
                 &req,
                 requested_auto,
                 is_orchestrator,
+                None,
                 &Snapshot {
                     status: &status,
                     providers: &providers,

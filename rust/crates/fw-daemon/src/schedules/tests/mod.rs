@@ -33,6 +33,7 @@ fn sample_req(cadence: ScheduleCadence) -> CreateScheduleRequest {
         target_thread_id: Some("neon-main".into()),
         provider: Some("gemini".into()),
         model: Some("gemini-4-neon".into()),
+        compute: None,
         reasoning_effort: None,
         max_iterations: None,
         status: None,

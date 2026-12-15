@@ -110,7 +110,7 @@ impl SessionService {
         batch: Option<DelegateBatch>,
         now: DateTime<Utc>,
     ) -> Result<DelegateRun, ServiceError> {
-        use crate::web_host_routes::{ResolvedPromptRequest, is_forbidden_model};
+        use crate::web_host_routes::{PromptError, ResolvedPromptRequest, is_forbidden_model};
         let unavailable = match input.provider.as_str() {
             "qwen4" => "qwen4_unavailable",
             "colab" => "colab_unavailable",
@@ -188,7 +188,11 @@ impl SessionService {
                     executor.execute_via_loopback_with_policy(&request, None, reserved)
                 }));
                 let mut reply = None;
-                if let Ok(Ok(output)) = result
+                if matches!(result, Ok(Err(PromptError::InvalidInput(_) | PromptError::ForbiddenModel(_)))) {
+                    event.summary = Some("loopback_request_rejected".into());
+                } else if result.is_err() {
+                    event.summary = Some("loopback_worker_failed".into());
+                } else if let Ok(Ok(output)) = result
                     && !output.reply.trim().is_empty()
                 {
                     event.state = DelegateState::Completed;

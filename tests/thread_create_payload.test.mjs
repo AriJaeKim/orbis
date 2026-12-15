@@ -73,7 +73,8 @@ test("ensureConversationThread posts CreateThreadBody-compatible payload without
   const result = await sandbox.__fn("Continue work across all projects", pendingRow);
 
   assert.equal(capturedUrl, "/v1/threads");
-  assert.deepEqual(Object.keys(capturedBody).sort(), ["model", "provider", "title"]);
+  assert.deepEqual(Object.keys(capturedBody).sort(), ["initial_message", "model", "provider", "title"]);
+  assert.equal(capturedBody.initial_message, "Continue work across all projects");
   assert.equal(capturedBody.title, "Continue work across all projects");
   assert.equal(capturedBody.provider, "bonsai");
   assert.equal(capturedBody.model, "auto");
@@ -134,6 +135,7 @@ test("ensureConversationThread maps provider aliases and includes project_id onl
     title: "Ship fix",
     provider: "agy",
     model: "gemini-4-neon",
-    project_id: "proj-fleet-watch"
+    project_id: "proj-fleet-watch",
+    initial_message: "Ship fix"
   });
 });

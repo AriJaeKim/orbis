@@ -21,6 +21,10 @@ pub(crate) fn canonical(raw: &str) -> Result<String, &'static str> {
     })
 }
 
+pub(crate) fn permits(ids: &[String], provider: &str) -> bool {
+    ids.is_empty() || canonical(provider).is_ok_and(|id| ids.contains(&id))
+}
+
 pub(crate) fn assignment(row: &Value) -> Result<Vec<String>, &'static str> {
     let mut ids = Vec::new();
     for key in ["providers", "assigned_providers"] {

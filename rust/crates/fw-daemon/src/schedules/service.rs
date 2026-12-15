@@ -478,6 +478,7 @@ impl ScheduleService {
                         target_thread_id: None,
                         provider,
                         model: None,
+                        compute: None,
                         reasoning_effort: None,
                         scheduled_for_ms,
                         run_number: state.run_count,

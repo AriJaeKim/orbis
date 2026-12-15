@@ -99,6 +99,15 @@
     });
     passInput.setAttribute("aria-label", "Password");
 
+    const stayLabel = makeEl("label", { fontSize: "14px", cursor: "pointer", padding: "4px 0" });
+    const stayInput = makeEl("input", {
+      margin: "0 8px 0 0",
+      verticalAlign: "middle",
+      accentColor: "#c084fc",
+    });
+    Object.assign(stayInput, { type: "checkbox", name: "stay_logged_in", autocomplete: "off", checked: false });
+    stayLabel.append(stayInput, "Stay logged in for 30 days");
+
     const statusMsg = makeEl(
       "div",
       { fontSize: "13px", minHeight: "18px", color: "#ff8da1", whiteSpace: "pre-wrap", userSelect: "text" },
@@ -154,6 +163,8 @@
         autocomplete: resetMode ? "new-password" : "current-password",
       });
       passInput.setAttribute("aria-label", passInput.placeholder);
+      stayLabel.hidden = resetMode;
+      stayInput.checked = false;
       submitBtn.textContent = resetMode ? "Reset password" : "Sign in";
       toggleBtn.textContent = resetMode ? "Back to sign in" : "Use a recovery code";
       statusMsg.textContent = "";
@@ -173,6 +184,7 @@
       if (submitBtn.disabled) return;
       const submittingReset = resetMode;
       submitBtn.disabled = true;
+      stayInput.disabled = true;
       toggleBtn.disabled = true;
       statusMsg.style.color = "#ff8da1";
       statusMsg.textContent = submittingReset ? "Resetting..." : "Signing in...";
@@ -180,7 +192,11 @@
         const path = submittingReset ? AUTH_RESET_PATH : AUTH_LOGIN_PATH;
         const payload = submittingReset
           ? { recovery_code: firstInput.value.trim(), new_password: passInput.value }
-          : { username: firstInput.value.trim(), password: passInput.value };
+          : {
+              username: firstInput.value.trim(),
+              password: passInput.value,
+              stay_logged_in: Boolean(stayInput.checked),
+            };
         const res = await fetch(path, {
           method: "POST",
           credentials: "same-origin",
@@ -194,6 +210,7 @@
             resetMode = false;
             firstInput.value = "";
             passInput.value = "";
+            stayInput.disabled = false;
             syncMode();
             statusMsg.style.color = "#86efac";
             statusMsg.textContent = codes
@@ -223,10 +240,11 @@
         statusMsg.textContent = "Could not reach Orbis daemon.";
       }
       submitBtn.disabled = false;
+      stayInput.disabled = false;
       toggleBtn.disabled = false;
     });
 
-    form.append(firstInput, passInput, statusMsg, submitBtn, toggleBtn);
+    form.append(firstInput, passInput, stayLabel, statusMsg, submitBtn, toggleBtn);
     card.append(title, subtitle, form);
     backdrop.append(card);
     (document.body || document.documentElement).append(backdrop);

@@ -476,6 +476,25 @@ pub(crate) mod tests {
         dir
     }
 
+    /// Scoped temp directory, removed on drop (including during a panic unwind).
+    pub(crate) struct TempDir(PathBuf);
+
+    impl TempDir {
+        pub(crate) fn new(prefix: &str) -> Self {
+            Self(temp_root(prefix))
+        }
+
+        pub(crate) fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     pub(crate) fn create_dir_redirect(link: &Path, target: &Path) -> io::Result<()> {
         #[cfg(windows)]
         {

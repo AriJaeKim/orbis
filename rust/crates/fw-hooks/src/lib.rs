@@ -12,6 +12,7 @@ pub mod rag_inject;
 pub mod saved_view;
 pub mod surgical_read_guard;
 pub mod team_gate;
+mod token_guard;
 pub mod usage_hook;
 pub mod usage_statusline;
 

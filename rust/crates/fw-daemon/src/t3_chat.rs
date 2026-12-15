@@ -584,6 +584,20 @@ mod tests {
         let outputs = listed["threads"][0]["recent_outputs"].as_array().unwrap();
         let texts: Vec<&str> = outputs.iter().map(|v| v["text"].as_str().unwrap()).collect();
         assert_eq!(texts, vec!["Restored", "Saved checkpoint", "Step 1 passed"]);
+        // Each output carries its own message time, not the thread's update time.
+        let stamps: Vec<&str> = outputs.iter().map(|v| v["created_at"].as_str().unwrap()).collect();
+        assert_eq!(
+            stamps,
+            vec!["2026-12-14T21:56:37Z", "2026-12-14T21:55:47Z", "2026-12-14T21:54:40Z"]
+        );
+        let paged = history::outputs(&db, &Default::default(), None).unwrap();
+        let ms: Vec<i64> = paged["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["created_at_ms"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ms, vec![1_797_285_397_000, 1_797_285_347_000, 1_797_285_280_000]);
         let det = history::detail(&db, "mcp:launch:2", &Default::default()).unwrap();
         assert_eq!(det["messages"].as_array().unwrap().len(), 7);
         let traces = det["traces"].as_array().unwrap();

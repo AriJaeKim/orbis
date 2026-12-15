@@ -20,6 +20,10 @@ packages when constructed by maintainers:
 Original bundled visual assets:
 Bundled icons and documentation screenshots are original project assets.
 
+The prompt cache, rule edit, command output and surgical read guards draw
+on zackruce/antigravity-token-guard (https://github.com/zackruce/antigravity-token-guard)
+under the MIT License below.
+
 Portions derived from pingdotgg/t3code (https://github.com/pingdotgg/t3code):
 Orbis adapts selected runtime, orchestration, telemetry, and UI patterns from
 pingdotgg/t3code under the MIT License (marked with per-file headers where
@@ -50,6 +54,7 @@ MIT License
 Copyright (c) 2026 T3 Tools Inc.
 Copyright (c) 2026 Earendil Inc.
 Copyright (c) 2025 Nous Research
+Copyright (c) 2026 zackruce
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

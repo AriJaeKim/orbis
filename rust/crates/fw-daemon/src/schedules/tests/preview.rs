@@ -410,6 +410,7 @@ fn preview_saved_reports_halt_reason_when_cadence_would_pause_the_schedule() {
             target_thread_id: None,
             provider: None,
             model: None,
+            compute: None,
             reasoning_effort: None,
             max_iterations: None,
             timezone: None,

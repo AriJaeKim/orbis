@@ -127,8 +127,19 @@ pub(super) fn respond_schedules(
     }
 }
 
+use crate::dispatch_eval::FallbackRoute;
 use crate::runner::{CompletionEvent, CompletionSink};
-use crate::web_host_routes::ResolvedPromptRequest;
+use crate::web_host_routes::{HarnessPromptExecutor, ResolvedPromptRequest};
+
+type LoopbackAttempt = (HarnessPromptExecutor, Option<FallbackRoute>);
+
+#[derive(Clone)]
+pub(crate) struct ScheduledConsole {
+    pub project: Option<String>,
+    pub prompt: String,
+    pub loopback: Option<LoopbackAttempt>,
+}
+
 use std::sync::{OnceLock, mpsc};
 
 pub(crate) type Routes = Arc<OnceLock<ScheduleRoutes>>;
@@ -136,9 +147,9 @@ pub(crate) type Routes = Arc<OnceLock<ScheduleRoutes>>;
 pub(crate) struct ScheduleRoutes {
     sessions: Arc<SessionService>,
     web: WebHostConfig,
-    policy: Option<AutoPolicyStore>,
+    pub(crate) policy: Option<AutoPolicyStore>,
     live: Option<crate::live_routes::LiveServices>,
-    eval: Option<ProviderEvalStore>,
+    pub(crate) eval: Option<ProviderEvalStore>,
     toggles: Option<ToggleStore>,
     slots: Arc<AtomicUsize>,
     completions: Arc<Completions>,
@@ -208,15 +219,15 @@ impl LoopbackServer {
     }
 }
 
+fn scheduled_prompt(run: &DueScheduleRun, prompt: &str) -> String {
+    format!(
+        "[Scheduled: {} | {}]\n{}",
+        run.name, run.occurrence_id, prompt
+    )
+}
+
 impl ScheduleRoutes {
-    pub(crate) fn dispatch(
-        &self,
-        run: &DueScheduleRun,
-        req: &ResolvedPromptRequest,
-        requested_auto: bool,
-        is_orchestrator: bool,
-        snap: &Snapshot<'_>,
-    ) -> Result<String, String> {
+    fn target_thread<'a>(&self, run: &'a DueScheduleRun) -> Result<&'a str, String> {
         let mut thread = run
             .target_thread_id
             .as_deref()
@@ -231,10 +242,61 @@ impl ScheduleRoutes {
             thread = crate::threads::MAIN_CONSOLE_THREAD_ID;
         }
         crate::threads::validate_id(thread).map_err(|_| "invalid_target_thread")?;
-        let prompt = format!(
-            "[Scheduled: {} | {}]\n{}",
-            run.name, run.occurrence_id, req.prompt
-        );
+        Ok(thread)
+    }
+
+    /// Freeze the actual project rules before choosing a tier or probing a provider.
+    pub(crate) fn prepare_compute(
+        &self,
+        run: &DueScheduleRun,
+        req: &mut ResolvedPromptRequest,
+    ) -> Result<Vec<String>, String> {
+        let thread = self.target_thread(run)?;
+        req.project = self
+            .sessions
+            .get_thread(thread)
+            .map_err(|_| "thread_read_failed")?
+            .project_id;
+        crate::web_host_routes::normalize_request_project(&mut req.project);
+        let assigned = self
+            .sessions
+            .thread_store()
+            .lock()
+            .map_err(|_| "threads_unavailable")?
+            .project_assignment(req.project.as_deref())?
+            .unwrap_or_default();
+        req.prompt = scheduled_prompt(run, &req.prompt);
+        match run.execution_mode {
+            ExecutionMode::Console => {
+                if let Some(exec) = &self.web.prompt_executor {
+                    exec.append_project_rules(req.project.as_deref(), &mut req.prompt);
+                }
+            }
+            ExecutionMode::Delegate => self
+                .sessions
+                .prepare_delegate_prompt(thread, None, None, &mut req.prompt)
+                .map_err(|_| "delegate_prompt_unavailable")?,
+            ExecutionMode::Direct => unreachable!(),
+        }
+        Ok(assigned)
+    }
+
+    pub(crate) fn dispatch(
+        &self,
+        run: &DueScheduleRun,
+        req: &ResolvedPromptRequest,
+        requested_auto: bool,
+        is_orchestrator: bool,
+        loopback: Option<LoopbackAttempt>,
+        snap: &Snapshot<'_>,
+    ) -> Result<String, String> {
+        let computed = requested_auto && run.compute.is_some() && req.provider != "auto";
+        let thread = self.target_thread(run)?;
+        let prompt = if computed {
+            req.prompt.clone()
+        } else {
+            scheduled_prompt(run, &req.prompt)
+        };
         let id = format!(
             "sched-{}",
             hex::encode(&Sha256::digest(run.occurrence_id.as_bytes())[..24])
@@ -243,13 +305,33 @@ impl ScheduleRoutes {
             ExecutionMode::Console => {
                 let _slot = try_acquire_slot(&self.slots, MAX_CONCURRENT_WEB_PROMPTS)
                     .ok_or(crate::schedules::CONSOLE_BUSY)?;
-                let body = json!({"thread_id":thread,"prompt":prompt,"record_in_thread":true,
+                // Record the user's text only. The executor receives the classified rule snapshot.
+                let raw = if computed {
+                    scheduled_prompt(run, &run.prompt)
+                } else {
+                    prompt.clone()
+                };
+                let mut body = json!({"thread_id":thread,"prompt":raw,"record_in_thread":true,
                     "prompt_id":id,"rag_auto_inject":true,"ad_hoc":false,"effort":req.effort});
+                let mut configured;
+                let web = if computed {
+                    body["provider"] = json!(req.provider);
+                    body["model"] = json!(req.model);
+                    configured = self.web.clone();
+                    configured.scheduled_compute = Some(Arc::new(ScheduledConsole {
+                        project: req.project.clone(),
+                        prompt,
+                        loopback,
+                    }));
+                    &configured
+                } else {
+                    &self.web
+                };
                 let response = crate::web_host_routes::respond_api_prompt_with_stores(
                     None,
                     body.to_string().as_bytes(),
                     snap,
-                    Some(&self.web),
+                    Some(web),
                     self.policy.as_ref(),
                     self.eval.as_ref(),
                     Utc::now(),
@@ -271,19 +353,71 @@ impl ScheduleRoutes {
                     .ok_or_else(|| "missing_console_reply".into())
             }
             ExecutionMode::Delegate => {
-                let body = json!({"id":id,"parent_thread_id":thread,"prompt":prompt,"provider":req.provider,"model":req.model});
-                self.delegate(&id, body, snap, BalanceContext {
-                    live: self.live.as_ref(),
-                    inherited_auto: requested_auto && req.provider != "auto",
-                    is_orchestrator,
-                    ..Default::default()
-                })
+                let (exec, fallback) = match loopback {
+                    Some((exec, fallback)) => (Some(exec), fallback),
+                    None => (None, None),
+                };
+                let attempt = |id: &str, provider: &str, model: Option<&str>, effort, exec| {
+                    let body = json!({"id":id,"parent_thread_id":thread,"prompt":prompt,
+                        "provider":provider,"model":model});
+                    self.delegate(
+                        id,
+                        body,
+                        snap,
+                        BalanceContext {
+                            live: self.live.as_ref(),
+                            schedule_loopback: exec,
+                            schedule_effort: effort,
+                            prepared_project: computed.then_some(req.project.as_deref()),
+                            inherited_auto: requested_auto && provider != "auto",
+                            is_orchestrator,
+                            ..Default::default()
+                        },
+                    )
+                };
+                let effort = req
+                    .effort
+                    .as_deref()
+                    .filter(|_| computed)
+                    .and_then(crate::dispatch_eval::EffortLevel::parse);
+                let mut event = attempt(&id, &req.provider, req.model.as_deref(), effort, exec)?;
+                // Only a terminal loopback failure may start a second, independently admitted
+                // delegate. Never replay a cancellation, placement refusal or ambiguous timeout.
+                if event.state == crate::threads::DelegateState::Failed
+                    && matches!(
+                        event.summary.as_deref(),
+                        Some("qwen4_unavailable" | "colab_unavailable")
+                    )
+                    && let Some(route) = fallback
+                {
+                    event = attempt(
+                        &format!("{id}-cloud"),
+                        route.provider.as_str(),
+                        Some(&route.model),
+                        Some(route.effort),
+                        None,
+                    )?;
+                }
+                let text = event.summary.unwrap_or_else(|| {
+                    format!("delegate {}: {}", event.run_id, event.state.as_str())
+                });
+                if event.state == crate::threads::DelegateState::Completed {
+                    Ok(text)
+                } else {
+                    Err(text)
+                }
             }
             ExecutionMode::Direct => unreachable!("direct CLI is handled before console routing"),
         }
     }
 
-    fn delegate(&self, id: &str, body: Value, snap: &Snapshot<'_>, balance: BalanceContext<'_>) -> Result<String, String> {
+    fn delegate(
+        &self,
+        id: &str,
+        body: Value,
+        snap: &Snapshot<'_>,
+        balance: BalanceContext<'_>,
+    ) -> Result<CompletionEvent, String> {
         // Register before placement because a runner may complete synchronously.
         let (tx, rx) = mpsc::channel();
         self.completions
@@ -303,16 +437,7 @@ impl ScheduleRoutes {
         let result = match placement {
             Ok(DelegatePlacement::Local(_)) => {
                 match rx.recv_timeout(crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT) {
-                    Ok(event) => {
-                        let text = event
-                            .summary
-                            .unwrap_or_else(|| format!("delegate {id}: {}", event.state.as_str()));
-                        if event.state == crate::threads::DelegateState::Completed {
-                            Ok(text)
-                        } else {
-                            Err(text)
-                        }
-                    }
+                    Ok(event) => Ok(event),
                     Err(_) => {
                         let _ = self.sessions.cancel_delegate(
                             id,

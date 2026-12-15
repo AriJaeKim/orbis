@@ -3134,6 +3134,10 @@ struct CreateThreadBody {
     model: String,
     #[serde(default)]
     project_id: Option<String>,
+    /// First user prompt, recorded atomically with the new thread so a send
+    /// that fails afterwards cannot leave an empty thread behind.
+    #[serde(default)]
+    initial_message: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -3912,6 +3916,9 @@ fn legacy_thread_id_query(query: Option<&str>) -> Result<String, &'static str> {
 struct BalanceContext<'a> {
     // Trusted scheduler metadata only. HTTP input cannot opt out of admission.
     inherited_auto: bool,
+    prepared_project: Option<Option<&'a str>>,
+    schedule_loopback: Option<crate::web_host_routes::HarnessPromptExecutor>,
+    schedule_effort: Option<crate::dispatch_eval::EffortLevel>,
     is_orchestrator: bool,
     balancer: Option<&'a crate::workload_balancer::WorkloadBalancer>,
     live: Option<&'a crate::live_routes::LiveServices>,
@@ -4076,7 +4083,7 @@ fn respond_session(
                 Ok(v) => v,
                 Err(r) => return r,
             };
-            match svc.create_thread(
+            match svc.create_thread_with_initial_message(
                 NewThread {
                     id: input.id,
                     title: input.title,
@@ -4084,6 +4091,7 @@ fn respond_session(
                     model: input.model,
                     project_id: input.project_id,
                 },
+                input.initial_message.as_deref(),
                 now,
             ) {
                 Ok(thread) => json_response(
@@ -10428,6 +10436,17 @@ mod tests {
         assert_eq!(send_session(Some(&svc), &post("/v1/threads", &auth, create)).status, 201);
         assert!(get_json(path)["thread"]["messages"].as_array().unwrap().is_empty());
         assert_eq!(get_json(path)["thread"]["title"], "Fresh");
+
+        // A thread created for a first prompt holds that prompt from the start.
+        let seeded = br#"{"id":"thread_seeded","title":"Hi","provider":"bonsai","model":"Auto","initial_message":"Hi there"}"#;
+        assert_eq!(send_session(Some(&svc), &post("/v1/threads", &auth, seeded)).status, 201);
+        let messages = get_json("/v1/threads/thread_seeded")["thread"]["messages"].clone();
+        assert_eq!(messages.as_array().unwrap().len(), 1);
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(messages[0]["content"], "Hi there");
+        let blank = br#"{"id":"thread_blank","title":"Blank","provider":"bonsai","model":"Auto","initial_message":"  "}"#;
+        assert_eq!(send_session(Some(&svc), &post("/v1/threads", &auth, blank)).status, 201);
+        assert!(get_json("/v1/threads/thread_blank")["thread"]["messages"].as_array().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -16288,6 +16307,7 @@ mod tests {
                     execution_mode: crate::schedules::ExecutionMode::Direct, target_thread_id: None,
                     provider: None,
                     model: None,
+                    compute: None,
                     reasoning_effort: None,
                     max_iterations: None,
                     status: None,

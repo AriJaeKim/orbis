@@ -38,12 +38,14 @@ fn place_delegate(
     if input.prompt.trim().is_empty() || input.prompt.contains('\0') {
         return Err(error(400, "invalid_prompt"));
     }
-    svc.prepare_delegate_prompt(
-        &input.parent_thread_id,
-        isolation.as_ref(),
-        input.worktree.as_deref(),
-        &mut input.prompt,
-    ).map_err(map_service_error)?;
+    if balance.prepared_project.is_none() {
+        svc.prepare_delegate_prompt(
+            &input.parent_thread_id,
+            isolation.as_ref(),
+            input.worktree.as_deref(),
+            &mut input.prompt,
+        ).map_err(map_service_error)?;
+    }
     if input.prompt.len() > crate::runner::MAX_PROMPT_BYTES {
         return Err(error(400, "invalid_prompt"));
     }
@@ -91,11 +93,13 @@ fn place_delegate(
         None
     };
     let parent = svc.get_thread(&input.parent_thread_id).map_err(map_service_error)?;
+    if balance.prepared_project.is_some_and(|project| project != parent.project_id.as_deref()) {
+        return Err(error(409, "schedule_project_changed"));
+    }
     let assigned = svc.thread_store().lock().map_err(|_| error(503, "threads_unavailable"))?
         .project_assignment(parent.project_id.as_deref()).map_err(|code| error(503, code))?
         .unwrap_or_default();
-    let permitted = |name: &str| assigned.is_empty() ||
-        crate::threads::project_assignment::canonical(name).is_ok_and(|id| assigned.contains(&id));
+    let permitted = |name: &str| crate::threads::project_assignment::permits(&assigned, name);
     let mut restricted;
     let snap = if assigned.is_empty() {
         snap
@@ -118,6 +122,10 @@ fn place_delegate(
     let (provider, model, effort) = if let Some(provider) = loopback {
         if !text_only {
             return Err(error(400, "loopback_delegate_read_only"));
+        }
+        if let Some(exec) = balance.schedule_loopback {
+            pinned = Some((exec, input.model.clone().ok_or_else(|| error(400, "invalid_request"))?));
+            local_limit = Some(crate::auto_router::MAX_CONCURRENT_LOCAL_REQUESTS);
         }
         (provider.to_owned(), input.model.clone().unwrap_or_else(|| "auto".into()), None)
     } else if let Some(route_policy) = routing.filter(|_| input.provider == "auto") {
@@ -182,7 +190,7 @@ fn place_delegate(
         let Some(model) = input.model.clone() else {
             return Err(error(400, "invalid_request"));
         };
-        (input.provider.clone(), model, None)
+        (input.provider.clone(), model, balance.schedule_effort)
     };
     if !permitted(&provider) {
         return Err(error(403, "project_provider_not_assigned"));

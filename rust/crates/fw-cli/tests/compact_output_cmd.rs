@@ -103,6 +103,27 @@ fn wrap_mode_preserves_raw_log_and_propagates_nonzero_exit_code() {
 }
 
 #[test]
+fn token_budget_limits_wrapped_text_without_changing_the_raw_log_or_exit_code() {
+    let dir = TempDir::new("wrap-token-limit");
+    let path = dir.path().join("raw.log");
+    let mut args = vec![
+        "compact-output", "--json", "--max-tokens", "4", "--log", path.to_str().unwrap(), "--",
+    ];
+    args.extend(shell_cmd(if cfg!(windows) {
+        "echo complete-output& exit 7"
+    } else {
+        "echo complete-output; exit 7"
+    }));
+    let out = run_cli(&args);
+    assert_eq!(out.status.code(), Some(7));
+    let doc = assert_pure_ascii_json(&String::from_utf8_lossy(&out.stdout));
+    assert_eq!(doc["exit_code"], 7);
+    assert_eq!(doc["was_truncated"], true);
+    assert!(doc["text"].as_str().unwrap().len() <= 4);
+    assert!(fs::read_to_string(path).unwrap().contains("complete-output"));
+}
+
+#[test]
 fn wrap_mode_existing_log_fails_closed_with_exit_one_without_running_child() {
     let dir = TempDir::new("existing-log");
     let log_path = dir.path().join("existing.log");

@@ -25,7 +25,11 @@ use crate::{
     take_value, CliOutput, BINARY_NAME, CLI_SCHEMA_VERSION, EXIT_ERROR, EXIT_OK,
 };
 
-pub const DEFAULT_WRAP_MAX_BYTES: usize = 8192;
+// For byte-level BPE, even unmergeable input costs at most one token per
+// byte. A conservative bound avoids relying on average prose token density.
+const MIN_BYTES_PER_TOKEN: usize = 1;
+const DEFAULT_WRAP_TOKEN_BUDGET: usize = 8_192;
+pub const DEFAULT_WRAP_MAX_BYTES: usize = DEFAULT_WRAP_TOKEN_BUDGET * MIN_BYTES_PER_TOKEN;
 pub const DEFAULT_FILTER_MAX_BYTES: usize = DEFAULT_MAX_BYTES;
 pub const DEFAULT_TAIL_LINES: usize = 8;
 pub const MAX_TAIL_LINES: usize = 100;
@@ -54,8 +58,8 @@ struct FilterJsonEnvelope {
 fn help_text() -> String {
     format!(
         "Usage:\n  \
-         {BINARY_NAME} compact-output [--log PATH] [--lines N] [--max-bytes N] [--error-context N] [--no-strip-ansi] [--min-collapse-run N] [--json] -- <command...>\n  \
-         {BINARY_NAME} compact-output (--stdin | --input PATH) [--lines N] [--max-bytes N] [--error-context N] [--no-strip-ansi] [--min-collapse-run N] [--json]\n\n\
+         {BINARY_NAME} compact-output [--log PATH] [--lines N] [--max-bytes N] [--max-tokens N] [--error-context N] [--no-strip-ansi] [--min-collapse-run N] [--json] -- <command...>\n  \
+         {BINARY_NAME} compact-output (--stdin | --input PATH) [--lines N] [--max-bytes N] [--max-tokens N] [--error-context N] [--no-strip-ansi] [--min-collapse-run N] [--json]\n\n\
          Compact noisy CLI, test, and build output using fw-core's deterministic output compactor.\n\n\
          Options:\n  \
          --log PATH              Write combined command output to a new file at PATH (command-wrap mode)\n  \
@@ -63,6 +67,7 @@ fn help_text() -> String {
          --input PATH            Read input text from PATH (filter mode)\n  \
          --lines N               Optional final tail cap 0..=100 lines of compacted output (omit for full compacted output)\n  \
          --max-bytes N           Hard UTF-8 byte cap (default {DEFAULT_WRAP_MAX_BYTES} wrap, {DEFAULT_FILTER_MAX_BYTES} filter)\n  \
+         --max-tokens N          Further cap command text at N byte-level tokens (conservative, one byte per token)\n  \
          --error-context N       Lines around middle errors (default {DEFAULT_ERROR_CONTEXT_LINES}, max {MAX_ERROR_CONTEXT_LINES})\n  \
          --no-strip-ansi         Preserve ANSI escape sequences\n  \
          --min-collapse-run N    Minimum consecutive collapsible lines (default {DEFAULT_MIN_COLLAPSE_RUN})\n  \
@@ -180,6 +185,7 @@ fn run_with_stdin(args: &[String], stdin_override: Option<&[u8]>) -> CliOutput {
     let mut use_stdin = false;
     let mut tail_lines: Option<usize> = None;
     let mut max_bytes: Option<usize> = None;
+    let mut token_cap_bytes = usize::MAX;
     let mut strip_ansi = true;
     let mut min_collapse_run = DEFAULT_MIN_COLLAPSE_RUN;
     let mut error_context_lines = DEFAULT_ERROR_CONTEXT_LINES;
@@ -219,6 +225,13 @@ fn run_with_stdin(args: &[String], stdin_override: Option<&[u8]>) -> CliOutput {
                         &format!("--error-context must be an integer between 0 and {MAX_ERROR_CONTEXT_LINES}"),
                         json_hint,
                     ),
+                },
+                Err(e) => return invalid_args(&e, json_hint),
+            },
+            "--max-tokens" => match take_value(args, &mut i, "--max-tokens") {
+                Ok(v) => match v.parse::<usize>() {
+                    Ok(n) if n > 0 => token_cap_bytes = n.saturating_mul(MIN_BYTES_PER_TOKEN),
+                    _ => return invalid_args("--max-tokens must be a positive integer", json_hint),
                 },
                 Err(e) => return invalid_args(&e, json_hint),
             },
@@ -280,25 +293,23 @@ fn run_with_stdin(args: &[String], stdin_override: Option<&[u8]>) -> CliOutput {
         );
     }
 
-    if let Some(cmd_args) = command {
-        if cmd_args.is_empty() {
-            return invalid_args("missing command after --", json_hint);
-        }
-        let config = CompactorConfig {
-            max_bytes: Some(max_bytes.unwrap_or(DEFAULT_WRAP_MAX_BYTES)),
-            strip_ansi,
-            min_collapse_run,
-            error_context_lines,
-        };
-        return run_wrap_mode(cmd_args, log_path.as_deref(), config, tail_lines, as_json);
-    }
-
+    let default_bytes = if filter_mode {
+        DEFAULT_FILTER_MAX_BYTES
+    } else {
+        DEFAULT_WRAP_MAX_BYTES
+    };
     let config = CompactorConfig {
-        max_bytes: Some(max_bytes.unwrap_or(DEFAULT_FILTER_MAX_BYTES)),
+        max_bytes: Some(max_bytes.unwrap_or(default_bytes).min(token_cap_bytes)),
         strip_ansi,
         min_collapse_run,
         error_context_lines,
     };
+    if let Some(cmd_args) = command {
+        if cmd_args.is_empty() {
+            return invalid_args("missing command after --", json_hint);
+        }
+        return run_wrap_mode(cmd_args, log_path.as_deref(), config, tail_lines, as_json);
+    }
     run_filter_mode(input_path.as_deref(), stdin_override, config, tail_lines, as_json)
 }
 
@@ -519,6 +530,25 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&json_err.stdout).unwrap();
         assert_eq!(parsed["ok"], false);
         assert_eq!(parsed["error"]["code"], "invalid_arguments");
+    }
+
+    #[test]
+    fn token_budget_caps_multibyte_output_and_respects_stricter_byte_limits() {
+        let noisy = "🐾診断🧪\n".repeat(1_000);
+        for (tokens, bytes, cap) in [("1", "128", 1), ("81", "128", 81), ("128", "64", 64)] {
+            let flags = args(&["--stdin", "--max-tokens", tokens, "--max-bytes", bytes]);
+            let result = run_with_stdin(&flags, Some(noisy.as_bytes()));
+            assert_eq!(result.exit_code, EXIT_OK);
+            assert!(result.stdout.len() <= cap);
+            assert!(!result.stdout.contains('\u{fffd}'));
+            if cap > 1 {
+                assert!(result.stdout.contains("truncated"));
+            }
+        }
+        for value in ["0", "-1", "1.5", "NaN", "18446744073709551616"] {
+            let result = run_with_stdin(&args(&["--stdin", "--max-tokens", value]), Some(b"x"));
+            assert_eq!(result.exit_code, EXIT_INVALID_ARGS);
+        }
     }
 
     #[test]

@@ -157,6 +157,7 @@ fn open_rejects_more_than_max_schedules_without_truncating() {
                 target_thread_id: None,
                 provider: None,
                 model: None,
+                compute: None,
                 reasoning_effort: None,
                 max_iterations: None,
                 timezone: None,
