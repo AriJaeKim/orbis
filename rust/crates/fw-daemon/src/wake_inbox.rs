@@ -142,13 +142,8 @@ impl InboxState {
         completed_batch_runs: Vec<String>,
     ) -> u64 {
         self.sequence = self.sequence.saturating_add(1);
-        if self.events.len() >= MAX_INBOX_EVENTS
-            && let Some(evicted) = self.events.pop_front()
-        {
-            self.discarded_through = evicted.event.sequence;
-            for id in evicted.completed_batch_runs {
-                self.completed_batch_runs.remove(&id);
-            }
+        if self.events.len() >= MAX_INBOX_EVENTS {
+            self.evict_oldest();
         }
         self.events.push_back(RetainedEvent {
             event: InboxEvent {
@@ -162,6 +157,15 @@ impl InboxState {
             completed_batch_runs,
         });
         self.sequence
+    }
+
+    fn evict_oldest(&mut self) {
+        if let Some(evicted) = self.events.pop_front() {
+            self.discarded_through = evicted.event.sequence;
+            for id in evicted.completed_batch_runs {
+                self.completed_batch_runs.remove(&id);
+            }
+        }
     }
 
     fn publish_batch(&mut self, key: (String, String), group: BatchGroup, timed_out: bool) {
@@ -234,20 +238,21 @@ impl WakeInbox {
 
     // Wake consumers pull from this inbox. Materialize expired batches before any
     // consumer observes a cursor and before admitting or recording a completion.
+    fn lock_state(&self) -> MutexGuard<'_, InboxState> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn ready_state(&self) -> MutexGuard<'_, InboxState> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let before = state.sequence;
-        state.flush_expired(Instant::now());
-        if before != state.sequence && let Err(e) = self.persist(&state) {
+        let mut state = self.lock_state();
+        let now = Instant::now();
+        if state.batches.values().any(|group| group.deadline.is_some_and(|at| at <= now))
+            && let Err(e) = self.update(&mut state, |_| ()) {
             eprintln!("completion batch persistence failed: {e}");
         }
         state
     }
 
-    /// Append a wake event for `thread_id` and return its sequence.
+    /// Append a wake event and return its sequence, or zero if storage failed.
     pub fn push(
         &self,
         thread_id: &str,
@@ -255,8 +260,12 @@ impl WakeInbox {
         payload: Value,
         emitted_at: impl Into<String>,
     ) -> u64 {
-        self.ready_state()
-            .push(thread_id, kind, payload, emitted_at.into(), Vec::new())
+        self.update(&mut self.lock_state(), |state| {
+            state.push(thread_id, kind, payload, emitted_at.into(), Vec::new())
+        }).unwrap_or_else(|e| {
+            eprintln!("wake persistence failed: {e}");
+            0
+        })
     }
 
     // Admit and persist under the same inbox lock so a timeout cannot publish a
@@ -333,54 +342,54 @@ impl WakeInbox {
         payload: Value,
         emitted_at: String,
     ) -> std::io::Result<()> {
-        let mut state = self.ready_state();
-        if state.completed_batch_runs.contains(run_id) {
-            return self.persist(&state);
-        }
-        let Some((key, group, index)) = state.batches.iter_mut().find_map(|(key, group)| {
-            if key.0 != thread_id {
-                return None;
+        self.update(&mut self.lock_state(), |state| {
+            if state.completed_batch_runs.contains(run_id) {
+                return;
             }
-            let index = group
-                .members
-                .iter()
-                .position(|member| member.id == run_id)?;
-            Some((key, group, index))
-        }) else {
-            // Ungrouped children and children that finish after their group's
-            // timeout both deliver immediately.
-            state.completed_batch_runs.insert(run_id.to_owned());
-            state.push(
-                thread_id,
-                KIND_DELEGATE_COMPLETION,
-                payload,
-                emitted_at,
-                vec![run_id.to_owned()],
-            );
-            return self.persist(&state);
-        };
-        if group.members[index].completion.is_some() {
-            return self.persist(&state);
-        }
-        group.members[index].completion = Some(payload);
-        if group.members.len() == group.size
-            && group
-                .members
-                .iter()
-                .all(|member| member.completion.is_some())
-        {
-            let key = key.clone();
-            let group = state
-                .batches
-                .remove(&key)
-                .expect("completed group is still present");
-            state.publish_batch(key, group, false);
-        } else {
-            group.deadline.get_or_insert_with(|| {
-                Instant::now() + Duration::from_secs(BATCH_WAIT_TIMEOUT_SECS)
-            });
-        }
-        self.persist(&state)
+            let Some((key, group, index)) = state.batches.iter_mut().find_map(|(key, group)| {
+                if key.0 != thread_id {
+                    return None;
+                }
+                let index = group
+                    .members
+                    .iter()
+                    .position(|member| member.id == run_id)?;
+                Some((key, group, index))
+            }) else {
+                // Ungrouped children and children that finish after their group's
+                // timeout both deliver immediately.
+                state.completed_batch_runs.insert(run_id.to_owned());
+                state.push(
+                    thread_id,
+                    KIND_DELEGATE_COMPLETION,
+                    payload,
+                    emitted_at,
+                    vec![run_id.to_owned()],
+                );
+                return;
+            };
+            if group.members[index].completion.is_some() {
+                return;
+            }
+            group.members[index].completion = Some(payload);
+            if group.members.len() == group.size
+                && group
+                    .members
+                    .iter()
+                    .all(|member| member.completion.is_some())
+            {
+                let key = key.clone();
+                let group = state
+                    .batches
+                    .remove(&key)
+                    .expect("completed group is still present");
+                state.publish_batch(key, group, false);
+            } else {
+                group.deadline.get_or_insert_with(|| {
+                    Instant::now() + Duration::from_secs(BATCH_WAIT_TIMEOUT_SECS)
+                });
+            }
+        })
     }
 
     /// Return up to `limit` events with `sequence > since`, optionally for one thread.
@@ -414,16 +423,16 @@ impl WakeInbox {
     }
 
     pub(crate) fn mark_applied_to_prompt(&self, sequences: &HashSet<u64>) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for record in &mut state.events {
-            if sequences.contains(&record.event.sequence) {
-                record.applied_to_prompt = true;
-            }
+        if sequences.is_empty() {
+            return;
         }
-        if !sequences.is_empty() && let Err(e) = self.persist(&state) {
+        if let Err(e) = self.update(&mut self.lock_state(), |state| {
+            for record in &mut state.events {
+                if sequences.contains(&record.event.sequence) {
+                    record.applied_to_prompt = true;
+                }
+            }
+        }) {
             eprintln!("completion acknowledgement persistence failed: {e}");
         }
     }

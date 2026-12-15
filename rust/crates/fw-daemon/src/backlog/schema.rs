@@ -37,6 +37,9 @@ CREATE TABLE IF NOT EXISTS refill_claims (
  owner_start INTEGER, epoch TEXT NOT NULL UNIQUE, heartbeat_ms INTEGER NOT NULL,
  worker_pid INTEGER CHECK(worker_pid>0), worker_start INTEGER, dead_since_ms INTEGER
 );
+CREATE TABLE IF NOT EXISTS refill_launching (
+ run_id TEXT PRIMARY KEY REFERENCES refill_claims(run_id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS backlog_events (
  event_id INTEGER PRIMARY KEY AUTOINCREMENT, item_id TEXT NOT NULL REFERENCES backlog_items(id),
  at TEXT NOT NULL, event_kind TEXT NOT NULL, detail_json TEXT NOT NULL CHECK(json_valid(detail_json))

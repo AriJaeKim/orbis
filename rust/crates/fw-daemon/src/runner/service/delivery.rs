@@ -1,10 +1,16 @@
 use super::*;
 use crate::threads::StoreError;
 
+pub(super) enum Delivery {
+    Duplicate,
+    Saved,
+    Pending(StoreError),
+}
+
 impl CoordinatedSink {
     /// Persist terminal state + pending bit before either delivery. The parent
     /// and inbox each have stable identities across both crash boundaries.
-    pub(super) fn deliver(&self, event: &mut CompletionEvent) -> Result<bool, StoreError> {
+    pub(super) fn deliver(&self, event: &mut CompletionEvent) -> Result<Delivery, StoreError> {
         let store = self
             .store
             .lock()
@@ -20,7 +26,7 @@ impl CoordinatedSink {
             run = store.transition_delegate(&run.id, event.state, event.summary.clone(), at)?;
         }
         if !store.delivery_pending(&run.id)? {
-            return Ok(false);
+            return Ok(Delivery::Duplicate);
         }
         *event = from_run(&run);
         let at = DateTime::parse_from_rfc3339(&run.updated_at)
@@ -52,14 +58,20 @@ impl CoordinatedSink {
             Err(StoreError::NotFound(_)) => None,
             Err(e) => return Err(e),
         };
-        self.inbox.complete_delegate(
-            &run.parent_thread_id,
-            &run.id,
-            completion_payload(event, run.worktree.as_deref(), message_id.as_deref()),
-            run.updated_at.clone(),
-        )?;
-        store.acknowledge_delivery(&run)?;
-        Ok(true)
+        let saved = self
+            .inbox
+            .complete_delegate(
+                &run.parent_thread_id,
+                &run.id,
+                completion_payload(event, run.worktree.as_deref(), message_id.as_deref()),
+                run.updated_at.clone(),
+            )
+            .map_err(StoreError::from)
+            .and_then(|()| store.acknowledge_delivery(&run));
+        Ok(match saved {
+            Ok(()) => Delivery::Saved,
+            Err(e) => Delivery::Pending(e),
+        })
     }
 }
 
@@ -88,9 +100,9 @@ impl SessionService {
         store.pending_completions(|run| {
             let mut event = from_run(&run);
             match sink.deliver(&mut event) {
-                Ok(true) => sink.remember(event),
-                Ok(false) => {}
-                Err(e) => failure = Some(e),
+                Ok(Delivery::Saved) => sink.remember(event),
+                Ok(Delivery::Duplicate) => {}
+                Ok(Delivery::Pending(e)) | Err(e) => failure = Some(e),
             }
         })?;
         failure.map_or(Ok(()), Err)

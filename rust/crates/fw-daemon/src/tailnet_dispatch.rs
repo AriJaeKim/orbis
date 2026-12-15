@@ -33,7 +33,7 @@ pub(crate) fn probe(
     endpoint: &PeerEndpoint,
 ) -> Option<Capacity> {
     let (status, body) =
-        request::<()>(store, endpoint, "/v1/delegation/balance?scope=local", None)?;
+        request::<()>(store, endpoint, "/v1/delegation/balance?scope=local", None, || Some(()))?;
     parse_probe_response(status, &body)
 }
 
@@ -55,12 +55,18 @@ pub(crate) fn dispatch(
     endpoint: &PeerEndpoint,
     id: &str,
     input: &impl serde::Serialize,
+    before_send: impl FnOnce() -> Result<(), Response>,
 ) -> Response {
-    map_dispatch_response(
-        request(store, endpoint, "/v1/delegates", Some(input)),
-        endpoint,
-        id,
-    )
+    let mut admission = None;
+    let result = request(store, endpoint, "/v1/delegates", Some(input), || {
+        admission = Some(before_send());
+        admission.as_ref()?.as_ref().ok().copied()
+    });
+    match admission {
+        None => dispatch_error(503, "peer_dispatch_unavailable", endpoint, id),
+        Some(Err(response)) => response,
+        Some(Ok(())) => map_dispatch_response(result, endpoint, id),
+    }
 }
 
 fn map_dispatch_response(
@@ -115,6 +121,7 @@ fn request<T: serde::Serialize>(
     endpoint: &PeerEndpoint,
     path: &str,
     payload: Option<&T>,
+    before_send: impl FnOnce() -> Option<()>,
 ) -> Option<(u16, Vec<u8>)> {
     let token = BearerToken::new(
         &std::env::var(credential_env(&endpoint.name, endpoint.config.port)).ok()?,
@@ -153,6 +160,7 @@ fn request<T: serde::Serialize>(
         ));
     }
     request.push_str("\r\n");
+    before_send()?;
     stream.write_all(request.as_bytes()).ok()?;
     stream.write_all(&body).ok()?;
     stream.flush().ok()?;

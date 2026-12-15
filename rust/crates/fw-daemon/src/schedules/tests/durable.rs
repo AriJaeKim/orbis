@@ -73,3 +73,74 @@ fn durable_catalog_restart_suppresses_same_occurrence_but_allows_next_tick() {
     assert_ne!(run(OUTCOME_TEST_START_MS + OUTCOME_TEST_INTERVAL_MS), id);
     assert_eq!(dispatcher.0.load(Ordering::SeqCst), 2);
 }
+
+#[test]
+fn durable_schedule_key_is_scoped_to_original_target() {
+    let dir = crate::storage::tests::temp_root("target-scope");
+    let store = ScheduleStore::open(dir.join(SCHEDULES_FILE_NAME)).unwrap();
+    let submit = |target: &str| {
+        let mut schedule = interval_req("test", 60);
+        schedule.target_thread_id = Some(target.into());
+        schedule.prompt = format!("private {target}");
+        store.submit(
+            CreateScheduleBody {
+                client_request_id: Some("key".into()),
+                schedule,
+            },
+            OUTCOME_TEST_START_MS,
+        )
+    };
+    let a = submit("a").unwrap();
+    let b = submit("b").unwrap();
+    assert_ne!(a.id, b.id);
+    assert_eq!(submit("b").unwrap(), b);
+    store
+        .mutate_and_persist(|rows| {
+            rows.get_mut(&a.id).unwrap().target_thread_id = Some("b".into());
+            Ok((true, ()))
+        })
+        .unwrap();
+    assert!(matches!(submit("a"), Err(ScheduleError::RequestConflict)));
+}
+
+#[test]
+fn durable_builtin_console_busy_releases_only_its_receipt() {
+    struct Busy;
+    impl ScheduleDispatcher for Busy {
+        fn durable_claim(&self) -> bool {
+            true
+        }
+        fn dispatch(&self, run: &DueScheduleRun) -> Result<String, String> {
+            if run.execution_mode == ExecutionMode::Console {
+                Err(CONSOLE_BUSY.into())
+            } else {
+                Err("cli_failed: exit 101".into())
+            }
+        }
+    }
+    let dir = crate::storage::tests::temp_root("builtin-busy");
+    let store = ScheduleStore::open(dir.join(SCHEDULES_FILE_NAME)).unwrap();
+    let now = OUTCOME_TEST_START_MS;
+    let id = store.create(interval_req("demo", 60), now).unwrap().id;
+    let (_, mut run) = store.run_now(&id, now).unwrap();
+    run.schedule_id = format!("{BUILTIN_LOOP_SCHEDULE_PREFIX}{CALIBRATION_ID}");
+    run.execution_mode = ExecutionMode::Console;
+    let svc = ScheduleService::new(store, Box::new(Busy));
+    let dispatch = |run| {
+        svc.dispatch_runs(
+            vec![run],
+            now,
+            std::time::Instant::now(),
+            ScheduleTickReport::default(),
+        )
+    };
+    let report = dispatch(run.clone());
+    assert_eq!(report.deferred_busy, 1);
+    assert!(report.store_error.is_none());
+    let ticket = svc.store().reserve_execution(&run).unwrap().unwrap();
+    ticket.release().unwrap();
+    run.execution_mode = ExecutionMode::Direct;
+    let report = dispatch(run.clone());
+    assert_eq!((report.failed, report.retried), (1, 0));
+    assert!(svc.store().reserve_execution(&run).unwrap().is_none());
+}

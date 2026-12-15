@@ -74,6 +74,15 @@ pub(super) struct CoordinatedSink {
 }
 
 impl CompletionSink for CoordinatedSink {
+    fn worker_launching(&self, id: &str) -> std::io::Result<()> {
+        if id.starts_with("refill-BL-") {
+            let dir = self.store.lock().map_err(|_| std::io::Error::other("store poisoned"))?
+                .state_dir().to_owned();
+            crate::backlog::begin_refill_launch(&dir, id)?;
+        }
+        Ok(())
+    }
+
     fn worker_started(&self, id: &str, pid: u32) -> std::io::Result<()> {
         if id.starts_with("refill-BL-") {
             let dir = self.store.lock().map_err(|_| std::io::Error::other("store poisoned"))?
@@ -95,8 +104,10 @@ impl CompletionSink for CoordinatedSink {
             event.summary = Some(reason);
         }
         match self.deliver(&mut event) {
-            Ok(true) => self.remember(event.clone()),
-            Ok(false) => return,
+            Ok(delivery::Delivery::Saved) => self.remember(event.clone()),
+            Ok(delivery::Delivery::Duplicate) => return,
+            // A verified terminal run can still wake its live waiters.
+            Ok(delivery::Delivery::Pending(e)) => eprintln!("completion pending retry: {e}"),
             Err(e) => {
                 eprintln!("delegate completion delivery failed: {e}");
                 return;

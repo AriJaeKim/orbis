@@ -33,7 +33,7 @@ fn place_delegate(
             .state_dir().to_owned();
         let scope = format!("delegate/{}", input.parent_thread_id);
         let unavailable = |_| error(503, "execution_journal_unavailable");
-        match Ticket::begin(&dir, &scope, key, &input, &root, None).map_err(unavailable)? {
+        match Ticket::begin_submitted(&dir, &scope, key, &input, &root, None).map_err(unavailable)? {
             Admission::Conflict => return Err(error(409, "client_request_id_conflict")),
             Admission::Busy => return Err(error(503, "execution_journal_full")),
             Admission::Replay(receipt) => {
@@ -56,17 +56,19 @@ fn place_delegate(
                         return Err(result.err().map(map_service_error).unwrap_or_else(|| error(409,"delegate_id_already_exists")));
                     }
                 }
-                t.submit().map_err(unavailable)?;
                 input.id = Some(root.clone());
                 ticket = Some((t, root));
             }
         }
     }
-    let result = place_admitted_delegate(input, svc, snap, toggles, auto_policy, balance, now);
+    let mut result = place_admitted_delegate(input, svc, snap, toggles, auto_policy, balance, now);
     if let Some((t, root)) = ticket {
-        let write = match &result {
+        let write = match &mut result {
             Ok(DelegatePlacement::Local(response)) => t.confirm(response.status),
-            Ok(DelegatePlacement::Remote { .. }) => t.unknown(),
+            Ok(DelegatePlacement::Remote { pending, .. }) => {
+                pending.0 = Some(t);
+                Ok(())
+            }
             Err(_) if matches!(svc.get_delegate(&root), Err(ServiceError::NotFound(_))) => t.release(),
             Err(_) => t.unknown(),
         };
@@ -352,6 +354,7 @@ fn place_admitted_delegate(
                     endpoint: endpoint.clone(),
                     id,
                     input: Box::new(input),
+                    pending: PendingPeer::default(),
                 });
             }
             BalanceDecision::Selected { .. } => {}
@@ -427,5 +430,24 @@ fn place_admitted_delegate(
             Ok(DelegatePlacement::Local(json_response(201, &payload)))
         }
         Err(e) => Err(map_service_error(e)),
+    }
+}
+
+// Dropping an unstarted dispatch (including a failed thread spawn) must
+// release the reservation. Disarm just before the first possible wire write.
+#[derive(Default)]
+struct PendingPeer(Option<crate::execution_journal::Ticket>);
+
+impl Drop for PendingPeer {
+    fn drop(&mut self) {
+        if let Some(ticket) = self.0.take() && let Err(err) = ticket.release() {
+            eprintln!("peer receipt release failed: {err}");
+        }
+    }
+}
+
+impl PendingPeer {
+    fn start(&mut self) -> Option<crate::execution_journal::Ticket> {
+        self.0.take()
     }
 }

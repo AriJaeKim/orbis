@@ -705,3 +705,35 @@ fn monitor_drop_guard_marks_done_even_when_sink_panics() {
         CancelOutcome::AlreadyTerminal(DelegateState::Completed)
     );
 }
+
+#[test]
+fn durable_subprocess_launch_is_fenced_and_registration_failure_kills_child() {
+    struct Reject(std::sync::atomic::AtomicU32);
+    impl CompletionSink for Reject {
+        fn emit(&self, _: CompletionEvent) {
+            panic!("failed launch completed");
+        }
+        fn worker_launching(&self, _: &str) -> std::io::Result<()> {
+            self.0.store(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        fn worker_started(&self, _: &str, pid: u32) -> std::io::Result<()> {
+            assert_eq!(self.0.swap(pid, std::sync::atomic::Ordering::SeqCst), 1);
+            Err(std::io::Error::other("registration failed"))
+        }
+    }
+    let runner = SubprocessAgentRunner::with_config(
+        SubprocessRunnerConfig::default().allow_executable_path(helper_exe()),
+    );
+    let sink = Arc::new(Reject(std::sync::atomic::AtomicU32::new(0)));
+    let result = runner.start(
+        &sample_request("launch-fence", "x"),
+        &helper_plan("hang", "x"),
+        sink.clone(),
+    );
+    assert!(result.is_err());
+    let pid = sink.0.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(pid > 1);
+    assert!(fw_core::storage::process_dead(pid));
+    assert_eq!(runner.retained_count(), 0);
+}

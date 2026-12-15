@@ -144,3 +144,48 @@ fn durable_refill_terminal_receipt_never_requeues_success() {
         .unwrap();
     assert_eq!(count, 0);
 }
+
+#[test]
+fn durable_refill_argv_launch_gap_never_requeues_after_owner_death() {
+    let f = Fixture::claim();
+    f.delegate();
+    begin_refill_launch(f.store.state_dir(), &f.run).unwrap();
+    assert!(begin_refill_launch(f.store.state_dir(), &f.run).is_err());
+    reconcile_refills(&f.store).unwrap();
+    assert_eq!(f.status(), "blocked");
+    assert_eq!(
+        f.store.get_delegate(&f.run).unwrap().state,
+        DelegateState::Failed
+    );
+    assert!(record_refill_worker(f.store.state_dir(), &f.run, std::process::id()).is_err());
+}
+
+#[test]
+fn durable_refill_live_owner_cannot_renew_missing_worker() {
+    let mut f = Fixture::claim();
+    f.delegate();
+    let now = Utc::now();
+    f.ledger
+        .0
+        .execute(
+            "UPDATE refill_claims SET owner_start=NULL,heartbeat_ms=?",
+            [now.timestamp_millis()],
+        )
+        .unwrap();
+    for elapsed in [
+        1,
+        UNSTARTED_CLAIM_TIMEOUT_MS - 1,
+        UNSTARTED_CLAIM_TIMEOUT_MS,
+    ] {
+        let recovered = f
+            .ledger
+            .write(|tx| reconcile(tx, &f.store, now + chrono::Duration::milliseconds(elapsed)))
+            .unwrap();
+        assert_eq!(
+            recovered.live.contains(&f.run),
+            elapsed < UNSTARTED_CLAIM_TIMEOUT_MS
+        );
+    }
+    assert_eq!(f.status(), "todo");
+    assert!(begin_refill_launch(f.store.state_dir(), &f.run).is_err());
+}

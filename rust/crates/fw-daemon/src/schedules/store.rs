@@ -248,9 +248,10 @@ impl ScheduleStore {
             crate::execution_journal::POLL,
         )?;
         let id = generate_schedule_id(&BTreeMap::new())?;
-        match Ticket::begin(dir, "schedule", &key, &body.schedule, &id, None)? {
+        let target = schedule_target(&body.schedule)?;
+        let scope = format!("schedule/{}", target.as_deref().unwrap_or_default());
+        match Ticket::begin_submitted(dir, &scope, &key, &body.schedule, &id, None)? {
             Admission::New(ticket) => {
-                ticket.submit()?;
                 let result = self.create_reserved(body.schedule, now_ms, Some(id));
                 match &result {
                     Ok(_) => ticket.confirm(201)?,
@@ -262,6 +263,7 @@ impl ScheduleStore {
             Admission::Replay(r) => self
                 .snapshot(true)?
                 .get(&r.root)
+                .filter(|record| record.target_thread_id == target)
                 .cloned()
                 .ok_or(ScheduleError::RequestConflict),
             Admission::Busy => Err(ScheduleError::Backlogged),
@@ -278,6 +280,7 @@ impl ScheduleStore {
         validate_core_id(req.core_id.as_deref())?;
         let name = validate_short_label(&req.name, "name", MAX_NAME_LEN)?;
         let prompt = validate_prompt(&req.prompt)?;
+        let target_thread_id = schedule_target(&req)?;
         let status = req.status.unwrap_or(ScheduleStatus::Active);
         validate_requested_status(&status)?;
         let category = req.category.unwrap_or_default();
@@ -288,13 +291,6 @@ impl ScheduleStore {
             ));
         }
         let target_given = explicit_target(req.target_thread_id.as_deref());
-        let target_thread_id = if req.route == RunRoute::Thread {
-            Some(schedule_output::target(
-                req.target_thread_id.unwrap_or_default(),
-            )?)
-        } else {
-            None
-        };
         let provider = validate_optional_id(req.provider, "provider")?;
         let model = validate_optional_id(req.model, "model")?;
         let reasoning_effort = validate_reasoning_effort(req.reasoning_effort)?;
@@ -563,4 +559,10 @@ impl ScheduleStore {
             Ok((*record != before, record.clone()))
         })
     }
+}
+
+fn schedule_target(req: &CreateScheduleRequest) -> Result<Option<String>, ScheduleError> {
+    (req.route == RunRoute::Thread)
+        .then(|| schedule_output::target(req.target_thread_id.clone().unwrap_or_default()))
+        .transpose()
 }

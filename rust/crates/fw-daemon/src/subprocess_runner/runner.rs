@@ -183,6 +183,10 @@ impl AgentRunner for SubprocessAgentRunner {
             plan_env.as_ref(),
             request.permission_mode,
         );
+        if let Err(e) = sink.worker_launching(&request.run_id) {
+            abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
+            return Err(RunnerError::ExecutionFailed(format!("worker launch: {e}")));
+        }
         let mut child_guard = match ChildGuard::spawn_in_tree(&mut cmd) {
             Ok(guard) => guard,
             Err(err) => {

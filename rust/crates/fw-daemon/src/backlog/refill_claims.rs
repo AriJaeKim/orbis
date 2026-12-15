@@ -5,7 +5,7 @@ use crate::{
     execution_journal::Owner,
     threads::{DelegateState, StoreError, ThreadStore},
 };
-use fw_core::storage::{LOCK_STALE, process_dead, process_start_time_s, start_time_mismatch};
+use fw_core::storage::{process_dead, process_start_time_s, start_time_mismatch};
 use std::{collections::HashSet, io};
 
 fn start_time(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Option<u64>> {
@@ -19,7 +19,11 @@ fn start_time(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Option<
 #[cfg(test)]
 mod tests;
 
+const UNSTARTED_CLAIM_TIMEOUT_MS: i64 = 120_000;
+const WORKER_EXIT_GRACE_MS: i64 = 30_000;
+
 struct Claim {
+    launching: bool,
     item: String,
     run: String,
     stamp: String,
@@ -27,6 +31,26 @@ struct Claim {
     worker: Option<u32>,
     worker_start: Option<u64>,
     dead_since: Option<i64>,
+}
+
+// Persist before spawn, including for CLIs like agy that receive the prompt
+// in argv. A crash before the PID write is an ambiguous submission.
+pub(crate) fn begin_refill_launch(dir: &Path, id: &str) -> io::Result<()> {
+    let changed = Ledger::open(dir)
+        .and_then(|mut ledger| {
+            ledger.write(|tx| {
+                Ok(tx.execute(
+                    "INSERT INTO refill_launching(run_id) SELECT run_id FROM refill_claims
+                 WHERE run_id=? AND owner_pid=? AND worker_pid IS NULL",
+                    params![id, std::process::id()],
+                )?)
+            })
+        })
+        .map_err(|_| io::Error::other("refill launch reservation failed"))?;
+    if changed != 1 {
+        return Err(io::Error::other("refill ownership lost"));
+    }
+    Ok(())
 }
 
 pub(crate) fn record_refill_worker(dir: &Path, id: &str, pid: u32) -> io::Result<()> {
@@ -76,7 +100,8 @@ fn reconcile(tx: &Transaction, store: &ThreadStore, now: DateTime<Utc>) -> Resul
     let mut recovery = Recovery::default();
     let mut statement = tx.prepare(
         "SELECT item_id,run_id,claimed_at,owner_pid,owner_start,epoch,heartbeat_ms,
-        worker_pid,worker_start,dead_since_ms FROM refill_claims",
+        worker_pid,worker_start,dead_since_ms,
+        run_id IN (SELECT run_id FROM refill_launching) FROM refill_claims",
     )?;
     let claims = statement
         .query_map([], |row| {
@@ -93,6 +118,7 @@ fn reconcile(tx: &Transaction, store: &ThreadStore, now: DateTime<Utc>) -> Resul
                 worker: row.get(7)?,
                 worker_start: start_time(row, 8)?,
                 dead_since: row.get(9)?,
+                launching: row.get(10)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -120,11 +146,18 @@ fn reconcile(tx: &Transaction, store: &ThreadStore, now: DateTime<Utc>) -> Resul
         // The normal waiter needs time to commit the result after process exit.
         let grace = claim
             .dead_since
-            .is_none_or(|at| time.saturating_sub(at) < LOCK_STALE.as_millis() as i64);
+            .is_none_or(|at| time.saturating_sub(at) < WORKER_EXIT_GRACE_MS);
+        let unstarted = worker_dead.is_none()
+            && time.saturating_sub(claim.owner.heartbeat_ms) < UNSTARTED_CLAIM_TIMEOUT_MS;
         if worker_dead == Some(false)
-            || terminal.is_none() && !owner_dead && (worker_dead.is_none() || grace)
+            || terminal.is_none()
+                && !owner_dead
+                && (unstarted || worker_dead == Some(true) && grace)
         {
             recovery.live.insert(claim.run.clone());
+            if worker_dead.is_none() {
+                continue; // Only a registered worker can renew a claim.
+            }
             let dead_since =
                 (worker_dead == Some(true)).then_some(claim.dead_since.unwrap_or(time));
             tx.execute(
@@ -148,10 +181,20 @@ fn reconcile(tx: &Transaction, store: &ThreadStore, now: DateTime<Utc>) -> Resul
         // changed stamp means the operator or another workflow owns the row.
         let retry = terminal.is_none_or(|r| r.state == DelegateState::Failed);
         let at = now.to_rfc3339();
-        if retry && tx.execute(
-            "UPDATE backlog_items SET status='todo',updated_at=? WHERE id=? AND status='in_progress'
-             AND updated_at=? AND terminal_receipt_json IS NULL",params![at,claim.item,claim.stamp])?==1 {
-            event(tx,&claim.item,&at,"auto_refill_recovered")?;
+        let ambiguous = claim.launching && claim.worker.is_none();
+        let (status, kind) = if ambiguous {
+            ("blocked", "auto_refill_uncertain")
+        } else {
+            ("todo", "auto_refill_recovered")
+        };
+        if retry
+            && tx.execute(
+                "UPDATE backlog_items SET status=?,updated_at=? WHERE id=? AND status='in_progress'
+             AND updated_at=? AND terminal_receipt_json IS NULL",
+                params![status, at, claim.item, claim.stamp],
+            )? == 1
+        {
+            event(tx, &claim.item, &at, kind)?;
         }
         tx.execute(
             "DELETE FROM refill_claims WHERE run_id=? AND epoch=?",

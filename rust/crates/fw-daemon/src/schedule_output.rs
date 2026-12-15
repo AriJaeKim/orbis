@@ -268,9 +268,9 @@ impl ScheduleService {
                 run.execution_mode
             };
             // A provider can acknowledge a direct run before the batch commits.
-            let must_claim = self.dispatcher.durable_claim();
-            let durable = must_claim && self.store.path.is_some();
-            if durable && !run.schedule_id.starts_with(BUILTIN_LOOP_SCHEDULE_PREFIX) {
+            let durable = self.dispatcher.durable_claim() && self.store.path.is_some();
+            let has_file_claim = durable && !run.schedule_id.starts_with(BUILTIN_LOOP_SCHEDULE_PREFIX);
+            if has_file_claim {
                 match self.store.claim(run, now_ms) {
                     Ok(Some(lock)) => claims.push(lock),
                     Ok(None) => {
@@ -398,7 +398,7 @@ impl ScheduleService {
                         // Admission failed before recording or submitting a turn.
                         let mut release_ok = true;
                         let mut settled_in_place = false;
-                        if must_claim && let Some(path) = self.store.path.as_deref() {
+                        if has_file_claim && let Some(path) = self.store.path.as_deref() {
                             let lock = claims.pop().expect("claimed before dispatch");
                             let released = self.store.mutate_and_persist(|staged| {
                                 let marker =
@@ -466,7 +466,7 @@ impl ScheduleService {
                     }
                     if effective_mode == ExecutionMode::Direct
                         // A provider error cannot establish that submission never happened.
-                        && !must_claim
+                        && !durable
                         && self.schedule_transient_retry(run, &reason, now_ms)
                     {
                         report.retried += 1;

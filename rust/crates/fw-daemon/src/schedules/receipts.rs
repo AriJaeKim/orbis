@@ -13,7 +13,7 @@ impl ScheduleStore {
             .ok_or_else(|| ScheduleError::Io("missing schedule directory".into()))?;
         let builtin = run.schedule_id.starts_with(BUILTIN_LOOP_SCHEDULE_PREFIX);
         let root = schedule_root(&run.occurrence_id);
-        match Ticket::begin(
+        match Ticket::begin_submitted(
             dir,
             "occurrence",
             &run.occurrence_id,
@@ -21,10 +21,7 @@ impl ScheduleStore {
             &root,
             builtin.then_some(&run.schedule_id),
         )? {
-            Admission::New(t) => {
-                t.submit()?;
-                Ok(Some(t))
-            }
+            Admission::New(t) => Ok(Some(t)),
             Admission::Replay(_) => Ok(None),
             Admission::Busy => Err(ScheduleError::Backlogged),
             Admission::Conflict => Err(ScheduleError::RequestConflict),

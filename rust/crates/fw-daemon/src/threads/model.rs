@@ -392,7 +392,6 @@ pub(super) struct StoredClearEvents {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct StoredDelegate {
     #[serde(default, skip_serializing_if = "is_false")]
     pub(super) pending_delivery: bool,

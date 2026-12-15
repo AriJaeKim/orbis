@@ -86,6 +86,9 @@ pub(crate) struct Receipt {
     submitted_ms: Option<i64>,
     finished_ms: Option<i64>,
     loop_key: Option<String>,
+    #[serde(default)]
+    delegate: bool,
+    orphaned_ms: Option<i64>,
 }
 
 impl Receipt {
@@ -179,6 +182,11 @@ fn mutate<T>(
     Ok(result)
 }
 
+// A built-in can run its CLI outside the delegate runner. Allow the entire
+// scheduled CLI budget from the first observed death, even for old receipts.
+const LOOP_ORPHAN_GRACE_MS: i64 =
+    crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as i64;
+
 pub(crate) fn reconcile(dir: &Path) -> io::Result<()> {
     if !storage::regular_exists_no_follow(&dir.join(JOURNAL))? {
         return Ok(());
@@ -190,10 +198,20 @@ pub(crate) fn reconcile(dir: &Path) -> io::Result<()> {
                 return true;
             }
             if r.owner.gone() {
-                changed = true;
                 if r.phase == Phase::Prepared {
+                    changed = true;
                     return false;
                 }
+                if r.loop_key.is_some() {
+                    if r.orphaned_ms.is_none() {
+                        r.orphaned_ms = Some(now);
+                        changed = true;
+                    }
+                    if now.saturating_sub(r.orphaned_ms.unwrap_or(now)) < LOOP_ORPHAN_GRACE_MS {
+                        return true;
+                    }
+                }
+                changed = true;
                 r.phase = Phase::OutcomeUnknown;
                 r.finished_ms = Some(now.max(r.owner.heartbeat_ms));
             } else if r.owner.pid == std::process::id() && now > r.owner.heartbeat_ms {
@@ -224,7 +242,7 @@ pub(crate) struct Ticket {
 impl Ticket {
     /// Lock covers both comparison and reservation across daemon instances.
     /// Never evict an active claim or an unexpired idempotency guarantee.
-    pub fn begin(
+    pub fn begin_submitted(
         dir: &Path,
         scope: &str,
         id: &str,
@@ -253,6 +271,12 @@ impl Ticket {
                     false,
                 ));
             }
+            // A delegate ID is global, even across parent scopes. Check under
+            // the same lock as insertion, after allowing exact-key replay.
+            let delegate = scope.starts_with("delegate/");
+            if delegate && rows.iter().any(|r| r.delegate && r.root == root) {
+                return Ok((Admission::Conflict, false));
+            }
             if rows.len() >= MAX_TRACKED_REQUEST_IDS
                 || loop_key.is_some()
                     && rows
@@ -271,13 +295,15 @@ impl Ticket {
                 key,
                 fingerprint,
                 root: root.into(),
-                phase: Phase::Prepared,
+                phase: Phase::Submitted,
                 status: None,
                 owner,
                 prepared_ms: now,
-                submitted_ms: None,
+                submitted_ms: Some(now),
                 finished_ms: None,
                 loop_key,
+                delegate,
+                orphaned_ms: None,
             });
             Ok((Admission::New(ticket), true))
         })
@@ -297,13 +323,12 @@ impl Ticket {
             };
             let r = &mut rows[i];
             let time = now.max(r.owner.heartbeat_ms);
-            match (r.phase, next) {
-                (Phase::Prepared, Phase::Submitted) => r.submitted_ms = Some(time),
-                (Phase::Submitted, Phase::Confirmed | Phase::OutcomeUnknown) => {
-                    r.finished_ms = Some(time)
-                }
-                _ => return Err(storage::invalid("invalid execution transition")),
+            if r.phase != Phase::Submitted
+                || !matches!(next, Phase::Confirmed | Phase::OutcomeUnknown)
+            {
+                return Err(storage::invalid("invalid execution transition"));
             }
+            r.finished_ms = Some(time);
             r.phase = next;
             r.status = status;
             r.owner.heartbeat_ms = time;
@@ -312,9 +337,6 @@ impl Ticket {
             }
             Ok(((), true))
         })
-    }
-    pub fn submit(&self) -> io::Result<()> {
-        self.update(Some(Phase::Submitted), None)
     }
     pub fn confirm(self, status: u16) -> io::Result<()> {
         self.update(Some(Phase::Confirmed), Some(status))

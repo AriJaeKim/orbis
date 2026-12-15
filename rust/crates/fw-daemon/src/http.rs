@@ -1661,6 +1661,7 @@ enum DelegatePlacement {
         endpoint: crate::workload_balancer::PeerEndpoint,
         id: String,
         input: Box<CreateDelegateBody>,
+        pending: PendingPeer,
     },
 }
 
@@ -2760,7 +2761,7 @@ pub struct LoopbackServer {
     t3_quota: T3QuotaConfig,
     token_economics: Arc<crate::token_economics::TokenEconomicsCache>,
     resource_telemetry: Option<crate::resource_telemetry::ResourceTelemetry>,
-    workload_balancer: Option<crate::workload_balancer::WorkloadBalancer>,
+    workload_balancer: Option<Arc<crate::workload_balancer::WorkloadBalancer>>,
     colab_budget_paths: Option<Vec<PathBuf>>,
     coach_lessons_path: Option<PathBuf>,
     license: Option<LicenseConfig>,
@@ -2943,7 +2944,7 @@ impl LoopbackServer {
     }
 
     pub(crate) fn with_workload_balancer(mut self, dir: PathBuf) -> Self {
-        self.workload_balancer = Some(crate::workload_balancer::WorkloadBalancer::new(dir));
+        self.workload_balancer = Some(Arc::new(crate::workload_balancer::WorkloadBalancer::new(dir)));
         self
     }
 
@@ -3771,7 +3772,7 @@ impl LoopbackServer {
                     Some(svc) => place_delegate(
                         head.body, svc, snap, self.toggles.as_ref(), self.auto_policy.as_ref(),
                         BalanceContext {
-                            balancer: self.workload_balancer.as_ref(),
+                            balancer: self.workload_balancer.as_deref(),
                             live: self.live_services.as_ref(),
                             telemetry: self.resource_telemetry.as_ref(),
                             authenticated: self.token.is_some(),
@@ -3782,8 +3783,8 @@ impl LoopbackServer {
                     None => Err(error(503, "sessions_unavailable")),
                 };
                 match response {
-                    Ok(DelegatePlacement::Remote { endpoint, id, input }) => {
-                        self.serve_peer_dispatch(&mut stream, conn_slot, endpoint, id, *input);
+                    Ok(DelegatePlacement::Remote { endpoint, id, input, pending }) => {
+                        self.serve_peer_dispatch(&mut stream, conn_slot, endpoint, id, *input, pending);
                     }
                     Ok(DelegatePlacement::Local(response)) | Err(response) => {
                         if (200..300).contains(&response.status)
@@ -3872,7 +3873,7 @@ impl LoopbackServer {
                     Utc::now(),
                     host_memory,
                     self.resource_telemetry.as_ref(),
-                    self.workload_balancer.as_ref(),
+                    self.workload_balancer.as_deref(),
                 )
             };
             drop(removal);
@@ -3896,38 +3897,49 @@ impl LoopbackServer {
         endpoint: crate::workload_balancer::PeerEndpoint,
         id: String,
         input: CreateDelegateBody,
+        mut pending: PendingPeer,
     ) {
         const MAX_CONCURRENT_PEER_DISPATCHES: usize = 2;
         let Some(slot) =
             try_acquire_slot(&self.active_peer_dispatches, MAX_CONCURRENT_PEER_DISPATCHES)
         else {
+            drop(pending);
             write_response(stream, error(429, "peer_dispatch_busy"));
             return;
         };
-        let Some(balancer) = &self.workload_balancer else {
+        let Some(balancer) = self.workload_balancer.clone() else {
+            drop(pending);
             write_response(stream, error(503, "balance_unavailable"));
             return;
         };
         let Ok(mut reply_stream) = stream.try_clone() else {
+            drop(pending);
             write_response(stream, error(503, "peer_dispatch_unavailable"));
             return;
         };
         let Some(store) = self.toggles.clone() else {
+            drop(pending);
             write_response(stream, error(503, "tls_policy_unavailable"));
             return;
         };
         let node = endpoint.name.clone();
-        if let Err(response) = balancer.check_remote_claim(&id, Some(&node), Utc::now()) {
-            write_response(stream, response);
-            return;
-        }
         let live = self.live_services.clone();
         let worker = std::thread::Builder::new()
             .name("fw-peer-dispatch".into())
             .spawn(move || {
                 let _conn_slot = conn_slot;
                 let _slot = slot;
-                let response = crate::tailnet_dispatch::dispatch(&store, &endpoint, &id, &input);
+                let mut ticket = None;
+                let response = crate::tailnet_dispatch::dispatch(&store, &endpoint, &id, &input, || {
+                    balancer.check_remote_claim(&id, Some(&node), Utc::now())?;
+                    ticket = pending.start();
+                    balancer.record_dispatch(&node);
+                    Ok(())
+                });
+                drop(pending);
+                if let Some(ticket) = ticket && let Err(err) = ticket.unknown() {
+                    eprintln!("peer receipt persistence failed: {err}");
+                }
                 if (200..300).contains(&response.status)
                     && let Some(live) = live
                 {
@@ -3935,9 +3947,7 @@ impl LoopbackServer {
                 }
                 write_response(&mut reply_stream, response);
             });
-        if worker.is_ok() {
-            balancer.record_dispatch(&node);
-        } else {
+        if worker.is_err() {
             write_response(stream, error(503, "peer_dispatch_unavailable"));
         }
     }

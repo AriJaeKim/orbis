@@ -33,7 +33,12 @@ fn durable_completion_boundaries_recover_one_parent_message_and_cursor() {
     let path = dir
         .join("sessions/delegates")
         .join(format!("{}.json", run.id));
-    let bytes = std::fs::read(&path).unwrap();
+    let mut future: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    future["future_delivery_field"] = serde_json::json!(true);
+    let bytes = serde_json::to_vec(&future).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(store.delivery_pending(&run.id).unwrap());
     let service = || SessionService::without_runner(ThreadStore::open(&dir).unwrap());
     let first = service();
     let events = first.wake_inbox().events_for(MAIN_CONSOLE_THREAD_ID);
@@ -139,7 +144,7 @@ fn durable_prompt_retries_reuse_root_and_reject_conflicts() {
 fn durable_post_effect_crash_suppresses_replay_and_releases_loop_capacity() {
     let dir = temp_root("durable-unknown");
     let reserve = |id: &str| {
-        Ticket::begin(
+        Ticket::begin_submitted(
             &dir,
             "occurrence",
             id,
@@ -152,12 +157,20 @@ fn durable_post_effect_crash_suppresses_replay_and_releases_loop_capacity() {
     let Admission::New(t) = reserve("tick") else {
         panic!()
     };
-    t.submit().unwrap();
     reconcile(&dir).unwrap();
     assert!(matches!(reserve("next"), Admission::Busy));
     mutate(&dir, |rows, _| {
         rows[0].owner.pid = std::process::id();
         rows[0].owner.start_s = Some(1);
+        Ok(((), true))
+    })
+    .unwrap();
+    reconcile(&dir).unwrap();
+    assert!(matches!(reserve("tick"),Admission::Replay(r) if r.phase==Phase::Submitted));
+    assert!(matches!(reserve("next"), Admission::Busy));
+    mutate(&dir, |rows, now| {
+        assert!(rows[0].orphaned_ms.is_some());
+        rows[0].orphaned_ms = Some(now - LOOP_ORPHAN_GRACE_MS);
         Ok(((), true))
     })
     .unwrap();
@@ -170,11 +183,10 @@ fn durable_post_effect_crash_suppresses_replay_and_releases_loop_capacity() {
 #[test]
 fn durable_ttl_scope_and_corrupt_journal_fail_closed() {
     let dir = temp_root("durable-ttl");
-    let reserve = |scope: &str| Ticket::begin(&dir, scope, "key", &"body", "root", None);
+    let reserve = |scope: &str| Ticket::begin_submitted(&dir, scope, "key", &"body", "root", None);
     let Admission::New(t) = reserve("one").unwrap() else {
         panic!()
     };
-    t.submit().unwrap();
     t.confirm(201).unwrap();
     assert!(matches!(reserve("two").unwrap(), Admission::New(_)));
     mutate(&dir, |rows, now| {
@@ -201,12 +213,11 @@ fn durable_crash_after_effect_leaves_unknown_receipt() {
     const EXIT_AFTER_EFFECT: i32 = 72;
     if let Some(dir) = std::env::var_os(CHILD_DIR) {
         let dir = PathBuf::from(dir);
-        let Admission::New(ticket) =
-            Ticket::begin(&dir, "test", "crash", &"payload", "root", None).unwrap()
+        let Admission::New(_ticket) =
+            Ticket::begin_submitted(&dir, "test", "crash", &"payload", "root", None).unwrap()
         else {
             panic!()
         };
-        ticket.submit().unwrap();
         std::fs::write(dir.join("effect"), b"once").unwrap();
         std::process::exit(EXIT_AFTER_EFFECT);
     }
@@ -223,7 +234,7 @@ fn durable_crash_after_effect_leaves_unknown_receipt() {
     assert_eq!(std::fs::read(dir.join("effect")).unwrap(), b"once");
     reconcile(&dir).unwrap();
     assert!(
-        matches!(Ticket::begin(&dir,"test","crash",&"payload","root",None).unwrap(),
+        matches!(Ticket::begin_submitted(&dir,"test","crash",&"payload","root",None).unwrap(),
         Admission::Replay(r) if r.phase==Phase::OutcomeUnknown)
     );
 }
@@ -232,11 +243,10 @@ fn durable_crash_after_effect_leaves_unknown_receipt() {
 fn durable_capacity_never_evicts_an_active_claim() {
     let dir = temp_root("execution-cap");
     let Admission::New(ticket) =
-        Ticket::begin(&dir, "test", "one", &"payload", "root", None).unwrap()
+        Ticket::begin_submitted(&dir, "test", "one", &"payload", "root", None).unwrap()
     else {
         panic!()
     };
-    ticket.submit().unwrap();
     mutate(&dir, |rows, _| {
         let template = rows[0].clone();
         for i in 1..MAX_TRACKED_REQUEST_IDS {
@@ -249,7 +259,7 @@ fn durable_capacity_never_evicts_an_active_claim() {
     })
     .unwrap();
     assert!(matches!(
-        Ticket::begin(&dir, "test", "two", &"payload", "root", None).unwrap(),
+        Ticket::begin_submitted(&dir, "test", "two", &"payload", "root", None).unwrap(),
         Admission::Busy
     ));
     ticket.confirm(200).unwrap();
