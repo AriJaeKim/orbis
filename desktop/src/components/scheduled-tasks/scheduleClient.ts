@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { isLiveTauri } from "../../api";
 import { browserScheduleRequest, shouldUseBrowserDaemonTransport } from "../../browserDaemonTransport";
+import { loopsClient, readScheduler, type LoopScheduler } from "./loopsClient";
 import { readScheduledTasksSnapshot, type ScheduledTaskStatus } from "./scheduledTasksModel";
 
 export type Cadence = { kind: "interval"; interval_secs: number } | { kind: "cron"; expression: string };
@@ -75,7 +76,7 @@ function runStatus(outcome: unknown, count: unknown): ScheduledTaskStatus {
 }
 
 export function parseScheduleList(response: unknown) {
-  const { schedules } = object(response);
+  const { schedules, scheduler } = object(response);
   if (!Array.isArray(schedules)) throw new Error("Invalid schedule list");
   const editors = new Map<string, ScheduleInput>();
   const rows = schedules.map(value => {
@@ -102,7 +103,7 @@ export function parseScheduleList(response: unknown) {
   const snapshot = readScheduledTasksSnapshot(rows)!;
   const validIds = new Set(snapshot.tasks.map(task => task.id));
   for (const id of editors.keys()) if (!validIds.has(id)) editors.delete(id);
-  return { snapshot, editors };
+  return { snapshot, editors, scheduler: readScheduler(scheduler) };
 }
 
 type ScheduleRequest =
@@ -159,6 +160,9 @@ export const scheduleClient = {
       return display;
     });
   },
+  /// The scheduler state when the schedule list itself fails, for example because daemon scheduling is disabled
+  /// (`503`). The loops catalog still reports the scheduler mode then.
+  scheduler: async (): Promise<LoopScheduler | null> => (await loopsClient.list()).scheduler,
 };
-export type ScheduleClient = typeof scheduleClient;
+export type ScheduleClient = Omit<typeof scheduleClient, "scheduler"> & Partial<Pick<typeof scheduleClient, "scheduler">>;
 export type ScheduleList = ReturnType<typeof parseScheduleList>;

@@ -221,17 +221,21 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
       })),
     "Use comma-separated keywords and a daemon model or auto. Fallback chains, offload, queue depth and hourly limits are unsupported."),
   def("pro-power", "Pro power", "operator", "Storage sweeper, token efficiency, quiet hours, air-gap and rollback.",
-    () => import("../components/pro-power/ProPowerPanel")
-      .then(({ ProPowerPanel }) => ({
-        default: () => <LiveFeed source="Idle worktrees" load={loadSweeperTelemetry}
-          render={(telemetry) => <ProPowerPanel key={telemetry?.asOfIso ?? "unknown"} storage={null}
-            initialSweeperTelemetry={telemetry ?? UNKNOWN_SWEEPER} initialTokenTelemetry={UNKNOWN_TOKEN_TELEMETRY} initialSnapshot={null}
-            onHostSweeperScan={(candidates) => scanIdleWorktrees(candidates)}
-            onHostSweeperPrune={(request) => pruneApprovedWorktrees(request)} />} />,
+    () => Promise.all([import("../components/pro-power/ProPowerPanel"), import("../components/pro-power/DaemonUpdaterCard")])
+      .then(([{ ProPowerPanel }, { DaemonUpdaterCard }]) => ({
+        default: () => <>
+          <DaemonUpdaterCard />
+          <LiveFeed source="Idle worktrees" load={loadSweeperTelemetry}
+            render={(telemetry) => <ProPowerPanel key={telemetry?.asOfIso ?? "unknown"} storage={null}
+              initialSweeperTelemetry={telemetry ?? UNKNOWN_SWEEPER} initialTokenTelemetry={UNKNOWN_TOKEN_TELEMETRY} initialSnapshot={null}
+              onHostSweeperScan={(candidates) => scanIdleWorktrees(candidates)}
+              onHostSweeperPrune={(request) => pruneApprovedWorktrees(request)} />} />
+        </>,
       })),
     "Idle worktrees come from a daemon dry run. Prune removes only the approved worktrees, "
       + "after a fresh scan matches the preview. Disk space and savings are unknown. "
-      + "Air-gap and rollback are local previews."),
+      + "The updater card reads the daemon's auto-updater and last-known-good SHA, and restore re-enables a removed "
+      + "auto-updater. The daemon has no air-gap or build rollback control, so those stay local previews."),
   def("approval-inbox", "Approval inbox", "operator", "Pending tool and merge approvals awaiting a human decision.",
     () => import("../components/approval-inbox/ApprovalInboxPanel")
       .then(({ ApprovalInboxPanel }) => ({
@@ -249,7 +253,7 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
             : applyAgentBrainDraft(request)} />,
       })),
     "Add a server or enable a saved draft before applying. Apply adds selected stdio servers to the Claude "
-      + "and Codex configs and saves enabled agent files to daemon agent memory. Skills cannot be applied yet."),
+      + "and Codex configs and saves enabled agent files to daemon agent memory. Skills cannot be applied yet. The daemon has no skills route."),
   def("live-chat", "Chat composer", "agents", "Draft a prompt with attachments, voice and context controls.",
     () => import("../components/live-chat/LiveChatComposerPanel")
       .then(({ LiveChatComposerPanel }) => ({

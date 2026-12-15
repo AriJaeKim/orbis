@@ -170,7 +170,7 @@
       ],
       "source": "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
       "source_token": "else if options.schedules.enabled && http.is_some()",
-      "note": "Requires daemon scheduling to be enabled."
+      "note": "Requires daemon scheduling to be enabled. The Schedules view shows whether the daemon scheduler is active or disabled."
     },
     {
       "surface": "Mobile shells and screens",
@@ -200,7 +200,7 @@
       ],
       "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
       "source_token": "Idle worktrees come from a daemon dry run.",
-      "note": "Worktree scans are live. Pruning is disabled and rollback is a local preview."
+      "note": "Worktree scans, pruning and daemon updater status and restore are live. Air-gap and build rollback stay local previews."
     }
   ]
 }

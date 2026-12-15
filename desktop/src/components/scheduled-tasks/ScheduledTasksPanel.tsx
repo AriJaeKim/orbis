@@ -1,5 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
+import type { LoopScheduler } from "./loopsClient";
 import { ScheduleForm } from "./ScheduleForm";
+import { SchedulerStatus } from "./SchedulerStatus";
 import { schedulePatch, type ScheduleClient, type ScheduleInput, type ScheduleList } from "./scheduleClient";
 import {
   filterScheduledTasks, readScheduledTasksSnapshot, scheduledTaskFilters, scheduledTaskStatusLabels,
@@ -26,6 +28,7 @@ export function ScheduledTasksPanel(props: ScheduledTasksPanelProps) {
   const headingId = useId();
   const [filter, setFilter] = useState<ScheduledTaskFilter>("All");
   const [data, setData] = useState<ScheduleList | null>(null);
+  const [fallbackScheduler, setFallbackScheduler] = useState<LoopScheduler | null>(null);
   const [loading, setLoading] = useState(Boolean(client));
   const [reload, setReload] = useState(0);
   const [editor, setEditor] = useState<Editor | null>(null);
@@ -41,8 +44,12 @@ export function ScheduledTasksPanel(props: ScheduledTasksPanelProps) {
     let current = true;
     client.list().then(list => {
       if (current) setData(list);
-    }).catch(() => {
-      if (current) setData(null);
+    }).catch(async () => {
+      if (!current) return;
+      setData(null);
+      setFallbackScheduler(null);
+      const scheduler = await client.scheduler?.().catch(() => null) ?? null;
+      if (current) setFallbackScheduler(scheduler);
     }).finally(() => { if (current) setLoading(false); });
     return () => { current = false; };
   }, [client, reload]);
@@ -104,6 +111,7 @@ export function ScheduledTasksPanel(props: ScheduledTasksPanelProps) {
           }}>Refresh</button>
         </div>}
       </div>
+      {client && !loading && <SchedulerStatus scheduler={data ? data.scheduler : fallbackScheduler} />}
       {error && <p role="alert">{error}</p>}
       {notice && <p role="status">{notice}</p>}
       {client && editor && <ScheduleForm key={editor.kind === "edit" ? editor.id : "new"}
