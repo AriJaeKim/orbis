@@ -40,6 +40,12 @@ fleet-watch doctor --json
 
 To use a custom installation, pass the same `--skill-dir DIR` to both executables. The daemon writes its state under `DIR/daemon`. A missing provider reading appears as unknown. See the [desktop build instructions](../desktop/README.md) for the Tauri UI.
 
+## Browser sign-in
+
+With browser login enabled, Orbis signs you out after 30 minutes of inactivity or 12 hours from sign-in, whichever comes first. The default cookie lasts for the browser session.
+
+On a trusted device, select **Stay logged in for 30 days** to keep access across browser and daemon restarts. The 30 days start when you sign in. Activity does not extend the deadline. Signing out revokes that session immediately. Resetting the password revokes all sessions.
+
 ## Share local data between two builds
 
 Use matching builds with shared-state support. Start the primary first. Run the dev build in the foreground against the same daemon directory, for example:

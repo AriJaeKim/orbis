@@ -45,6 +45,7 @@ const LOCKOUT_BASE_SECS: u64 = 30;
 const LOCKOUT_MAX_SECS: u64 = 900;
 const IDLE_SECS: u64 = 30 * 60;
 const ABSOLUTE_SECS: u64 = 12 * 60 * 60;
+pub(crate) const PERSISTENT_SESSION_TTL_SECS: u64 = 30 * 24 * 60 * 60;
 const STORE: &str = "auth.enc";
 const KEY: &str = "auth.key";
 const FLOOR: &str = "auth.generation";
@@ -109,6 +110,8 @@ struct Session {
     epoch: u64,
     start: u64,
     last: u64,
+    #[serde(default)]
+    stay_logged_in: bool,
 }
 #[derive(Serialize, Deserialize)]
 struct Failure {
@@ -197,11 +200,14 @@ impl State {
         });
     }
     fn active(&self, s: &Session, now: u64) -> bool {
-        s.epoch == self.session_epoch
-            && s.last >= s.start
-            && now >= s.last
-            && now - s.last < IDLE_SECS
-            && now - s.start < ABSOLUTE_SECS
+        if s.epoch != self.session_epoch || s.last < s.start || now < s.last {
+            return false;
+        }
+        if s.stay_logged_in {
+            now - s.start < PERSISTENT_SESSION_TTL_SECS
+        } else {
+            now - s.last < IDLE_SECS && now - s.start < ABSOLUTE_SECS
+        }
     }
 }
 
@@ -374,6 +380,7 @@ pub(crate) fn login(
     now: u64,
     username: &str,
     password: &str,
+    stay_logged_in: bool,
 ) -> io::Result<AuthResult<String>> {
     let mut tx = Transaction::load(root)?;
     let s = &mut tx.state;
@@ -406,6 +413,7 @@ pub(crate) fn login(
         epoch: s.session_epoch,
         start: now,
         last: now,
+        stay_logged_in,
     });
     tx.save()?;
     Ok(AuthResult::Granted(id))
@@ -508,7 +516,7 @@ mod tests {
         (root, codes)
     }
     fn issue(root: &Path) -> String {
-        let AuthResult::Granted(id) = login(root, Production, "a", 1, USER, PASS).unwrap() else {
+        let AuthResult::Granted(id) = login(root, Production, "a", 1, USER, PASS, false).unwrap() else {
             panic!("login failed")
         };
         id
@@ -555,7 +563,7 @@ mod tests {
         drop(before);
         assert!(session(&root, Production, "a", 2, Some(&id), false).unwrap().0);
         assert!(matches!(
-            login(&root, Production, "a", 3, "wrong", PASS).unwrap(),
+            login(&root, Production, "a", 3, "wrong", PASS, false).unwrap(),
             AuthResult::Denied
         ));
         assert!(matches!(
@@ -577,7 +585,7 @@ mod tests {
             AuthResult::Locked
         ));
         assert!(matches!(
-            login(&root, Production, "b", 5, USER, "new").unwrap(),
+            login(&root, Production, "b", 5, USER, "new", false).unwrap(),
             AuthResult::Locked
         ));
         assert_eq!(
@@ -594,11 +602,11 @@ mod tests {
         let mut now = 1;
         for delay in [30, 60, 120, 240, 480, 900, 900] {
             assert!(matches!(
-                login(&root, Production, "a", now, USER, "wrong").unwrap(),
+                login(&root, Production, "a", now, USER, "wrong", false).unwrap(),
                 AuthResult::Denied
             ));
             assert!(matches!(
-                login(&root, Production, "a", now, USER, PASS).unwrap(),
+                login(&root, Production, "a", now, USER, PASS, false).unwrap(),
                 AuthResult::Locked
             ));
             assert_eq!(session(&root, Production, "a", now, None, false).unwrap().1, delay);
@@ -655,7 +663,7 @@ mod tests {
     fn shared_store_rejects_foreign_and_unscoped_sessions() {
         let (root, _) = fixture();
         for (issuer, other) in [(Production, Staging), (Staging, Production)] {
-            let AuthResult::Granted(id) = login(&root, issuer, "a", 1, USER, PASS).unwrap() else {
+            let AuthResult::Granted(id) = login(&root, issuer, "a", 1, USER, PASS, false).unwrap() else {
                 panic!("login failed")
             };
             let valid = |env| session(&root, env, "a", 2, Some(&id), false).unwrap().0;
@@ -687,6 +695,17 @@ mod tests {
             Transaction::load(&root).unwrap().state.sessions[0].last,
             due
         );
+    }
+    #[test]
+    fn old_session_records_keep_the_idle_timeout() {
+        let (root, _) = fixture();
+        issue(&root);
+        let tx = Transaction::load(&root).unwrap();
+        let mut record = serde_json::to_value(&tx.state.sessions[0]).unwrap();
+        record.as_object_mut().unwrap().remove("stay_logged_in");
+        let legacy: Session = serde_json::from_value(record).unwrap();
+        assert!(tx.state.active(&legacy, legacy.last + IDLE_SECS - 1));
+        assert!(!tx.state.active(&legacy, legacy.last + IDLE_SECS));
     }
     #[test]
     fn idle_and_absolute_expiry() {

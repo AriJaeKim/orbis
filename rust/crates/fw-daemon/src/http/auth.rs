@@ -87,9 +87,15 @@ pub(super) fn preflight(head: &Head<'_>) -> Result<usize, Response> {
     }
     Ok(n as usize)
 }
-fn cookie(response: &mut Response, cookie_name: &str, id: &str, secure: bool) {
+fn cookie(
+    response: &mut Response,
+    cookie_name: &str,
+    id: &str,
+    secure: bool,
+    max_age: Option<u64>,
+) {
     let secure = if secure { "; Secure" } else { "" };
-    let expiry = if id.is_empty() { "; Max-Age=0" } else { "" };
+    let expiry = max_age.map_or_else(String::new, |secs| format!("; Max-Age={secs}"));
     response.headers.push((
         "Set-Cookie",
         format!("{cookie_name}={id}; Path=/; HttpOnly; SameSite=Strict{secure}{expiry}"),
@@ -100,6 +106,8 @@ fn cookie(response: &mut Response, cookie_name: &str, id: &str, secure: bool) {
 struct Credentials {
     username: String,
     password: String,
+    #[serde(default)]
+    stay_logged_in: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -209,10 +217,21 @@ fn handle(
             let Ok(c) = serde_json::from_slice::<Credentials>(head.body) else {
                 return Ok(error(400, "invalid_login"));
             };
-            match auth_store::login(root, environment, source, now, &c.username, &c.password)? {
+            match auth_store::login(
+                root,
+                environment,
+                source,
+                now,
+                &c.username,
+                &c.password,
+                c.stay_logged_in,
+            )? {
                 AuthResult::Granted(id) => {
                     let mut r = json_response(200, &json!({"authenticated":true}));
-                    cookie(&mut r, cookie_name, &id, secure);
+                    let max_age = c
+                        .stay_logged_in
+                        .then_some(auth_store::PERSISTENT_SESSION_TTL_SECS);
+                    cookie(&mut r, cookie_name, &id, secure, max_age);
                     r
                 }
                 AuthResult::Denied => error(401, "unauthorized"),
@@ -222,7 +241,7 @@ fn handle(
         LOGOUT => {
             auth_store::session(root, environment, source, now, id, true)?;
             let mut r = json_response(200, &json!({"authenticated":false}));
-            cookie(&mut r, cookie_name, "", secure);
+            cookie(&mut r, cookie_name, "", secure, Some(0));
             r
         }
         RESET => {
@@ -235,7 +254,7 @@ fn handle(
             match auth_store::recover(root, source, now, &c.recovery_code, &c.new_password)? {
                 AuthResult::Granted(codes) => {
                     let mut r = json_response(200, &json!({"recovery_codes":codes}));
-                    cookie(&mut r, cookie_name, "", secure);
+                    cookie(&mut r, cookie_name, "", secure, Some(0));
                     r
                 }
                 AuthResult::Denied => error(401, "unauthorized"),
@@ -244,4 +263,119 @@ fn handle(
         }
         _ => error(404, "not_found"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use RuntimeEnvironment::Production;
+
+    const START: u64 = 100;
+    const DEFAULT_IDLE_SECS: u64 = 30 * 60;
+    const DAY_SECS: u64 = 24 * 60 * 60;
+    const EXPECTED_TTL_SECS: u64 = 30 * DAY_SECS;
+    const REMEMBER: &str = r#"{"username":"owner","password":"test","stay_logged_in":true}"#;
+
+    fn post(root: &Path, path: &str, body: &str, pair: &str, tls: bool, now: u64) -> Response {
+        let scheme = if tls { "https" } else { "http" };
+        let request = format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nOrigin: {scheme}://localhost\r\n\
+             Cookie: {pair}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        respond(
+            request.as_bytes(),
+            Some(root),
+            "local",
+            now,
+            tls,
+            Production,
+        )
+    }
+
+    fn set_cookie(response: &Response) -> &str {
+        assert_eq!(response.status, 200);
+        &response
+            .headers
+            .iter()
+            .find(|(k, _)| *k == "Set-Cookie")
+            .unwrap()
+            .1
+    }
+
+    fn active(root: &Path, pair: &str, now: u64) -> bool {
+        let request = format!("GET {STATUS} HTTP/1.1\r\nHost: localhost\r\nCookie: {pair}\r\n\r\n");
+        let response = respond(
+            request.as_bytes(),
+            Some(root),
+            "local",
+            now,
+            true,
+            Production,
+        );
+        assert_eq!(response.status, 200);
+        let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        body["authenticated"].as_bool().unwrap()
+    }
+
+    #[test]
+    fn login_defaults_to_browser_session_and_rejects_non_boolean() {
+        let root = crate::storage::tests::temp_root("browser-session");
+        auth_store::init(&root, "owner", "test").unwrap();
+        for body in [
+            r#"{"username":"owner","password":"test"}"#,
+            r#"{"username":"owner","password":"test","stay_logged_in":false}"#,
+        ] {
+            let response = post(&root, LOGIN, body, "", false, START);
+            let (pair, attributes) = set_cookie(&response).split_once(';').unwrap();
+            assert_eq!(attributes, " Path=/; HttpOnly; SameSite=Strict");
+            assert!(active(&root, pair, START));
+            assert!(!active(&root, pair, START + DEFAULT_IDLE_SECS));
+        }
+        let invalid = REMEMBER.replace("true", r#""true""#);
+        assert_eq!(post(&root, LOGIN, &invalid, "", true, START).status, 400);
+    }
+
+    #[test]
+    fn persistent_login_survives_store_reopen_until_fixed_deadline() {
+        let root = crate::storage::tests::temp_root("persistent-session");
+        auth_store::init(&root, "owner", "test").unwrap();
+        let response = post(&root, LOGIN, REMEMBER, "", true, START);
+        let (pair, attributes) = set_cookie(&response).split_once(';').unwrap();
+        assert_eq!(
+            attributes,
+            format!(" Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age={EXPECTED_TTL_SECS}")
+        );
+        // Each request reopens the encrypted store. Even a last-second touch cannot renew it.
+        let deadline = START + EXPECTED_TTL_SECS;
+        assert!(active(&root, pair, deadline - 1));
+        assert!(!active(&root, pair, deadline));
+    }
+
+    #[test]
+    fn logout_revokes_one_persistent_session_and_reset_revokes_the_rest() {
+        let root = crate::storage::tests::temp_root("persistent-revocation");
+        let codes = auth_store::init(&root, "owner", "test").unwrap();
+        let login = || {
+            let response = post(&root, LOGIN, REMEMBER, "", false, START);
+            let (pair, attributes) = set_cookie(&response).split_once(';').unwrap();
+            assert_eq!(
+                attributes,
+                format!(" Path=/; HttpOnly; SameSite=Strict; Max-Age={EXPECTED_TTL_SECS}")
+            );
+            pair.to_owned()
+        };
+        let first = login();
+        let second = login();
+        let now = START + DAY_SECS;
+        assert!(active(&root, &first, now));
+        let logout = post(&root, LOGOUT, "", &first, true, now);
+        assert!(set_cookie(&logout).ends_with("; Secure; Max-Age=0"));
+        assert!(!active(&root, &first, now));
+        assert!(active(&root, &second, now));
+        let body = json!({"recovery_code": codes[0], "new_password": "replacement"}).to_string();
+        let reset = post(&root, RESET, &body, "", true, now);
+        assert!(set_cookie(&reset).ends_with("; Secure; Max-Age=0"));
+        assert!(!active(&root, &second, now));
+    }
 }
