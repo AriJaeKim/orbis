@@ -31,19 +31,11 @@
   "Settings groups": {
     "Built / Unwired": [],
     "Partially Wired / Drifted": [
-      "Engine Limits & Refill",
-      "Hook Timers & Custom Scripts",
-      "Improvement & 24/7 Autopilot Loops",
-      "Install / Connect Your Own Core",
       "Pro Routing Rules",
       "Quick Connect",
-      "RAG Engine Type",
-      "Safety & Hooks"
+      "RAG Engine Type"
     ],
-    "Dead / Legacy": [
-      "Experience Level",
-      "Providers & Models"
-    ]
+    "Dead / Legacy": []
   },
   "Tauri commands": {
     "Built / Unwired": [],

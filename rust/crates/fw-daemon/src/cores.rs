@@ -93,6 +93,9 @@ pub(crate) fn respond(h: &Head<'_>, dir: Option<&Path>) -> Response {
     if h.method == "GET" && path == "template" {
         return json_response(200, &template());
     }
+    if h.method == "POST" && path == "verify" {
+        return verify_endpoint(h.body);
+    }
     let unavailable = || error(503, "cores_unavailable");
     let Some(dir) = dir else { return unavailable() };
     if ensure_dir_no_reparse(dir).is_err() {
@@ -154,6 +157,92 @@ pub(crate) fn respond(h: &Head<'_>, dir: Option<&Path>) -> Response {
         return unavailable();
     }
     json_response(200, &json!({"core":result}))
+}
+/// Checks a local core endpoint without running it: an absolute binary path must be an
+/// executable regular file, and a `unix://` socket must accept a connection.
+fn verify_endpoint(body: &[u8]) -> Response {
+    let bad = || error(400, "invalid_endpoint");
+    let patch: Value = match parse_json_body_with_limit(body, 4096) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let Some(endpoint) = patch
+        .as_object()
+        .filter(|o| o.len() == 1)
+        .and_then(|o| o.get("endpoint"))
+        .and_then(Value::as_str)
+    else {
+        return bad();
+    };
+    if endpoint.is_empty()
+        || endpoint.len() > 1024
+        || endpoint
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return bad();
+    }
+    let (kind, raw) = match endpoint.strip_prefix("unix://") {
+        Some(rest) => ("unix_socket", rest),
+        None => ("binary", endpoint),
+    };
+    let path = Path::new(raw);
+    let mut checks = Vec::new();
+    let mut step = |name: &str, ok: bool| {
+        checks.push(json!({"check": name, "ok": ok}));
+        ok
+    };
+    if kind == "unix_socket" && !cfg!(unix) {
+        step("platform_supports_unix_sockets", false);
+    } else if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return bad();
+    } else if let Ok(meta) = std::fs::metadata(path).map_err(|_| step("exists", false)) {
+        step("exists", true);
+        if kind == "binary" {
+            let _ =
+                step("regular_file", meta.is_file()) && step("executable", executable(path, &meta));
+        } else {
+            let _ = step("socket", is_socket(&meta))
+                && step("accepts_connection", socket_connects(path));
+        }
+    }
+    let ok = checks.iter().all(|c| c["ok"] == true);
+    json_response(
+        200,
+        &json!({"ok": ok, "kind": kind, "executed": false, "checks": checks}),
+    )
+}
+#[cfg(unix)]
+fn executable(_: &Path, meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o111 != 0
+}
+#[cfg(not(unix))]
+fn executable(path: &Path, _: &std::fs::Metadata) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| ["exe", "com", "bat", "cmd"].contains(&e.to_ascii_lowercase().as_str()))
+}
+#[cfg(unix)]
+fn is_socket(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    meta.file_type().is_socket()
+}
+#[cfg(not(unix))]
+fn is_socket(_: &std::fs::Metadata) -> bool {
+    false
+}
+#[cfg(unix)]
+fn socket_connects(path: &Path) -> bool {
+    std::os::unix::net::UnixStream::connect(path).is_ok()
+}
+#[cfg(not(unix))]
+fn socket_connects(_: &Path) -> bool {
+    false
 }
 pub(crate) fn verified(reply: &str) -> bool {
     let reply = reply
@@ -296,5 +385,52 @@ mod tests {
         }
         assert!(!verified("Evidence:   "));
         assert!(verified("Result\nEvidence: checked"));
+    }
+    fn verify_body(endpoint: &str) -> Value {
+        let body = serde_json::to_vec(&json!({ "endpoint": endpoint })).unwrap();
+        let res = verify_endpoint(&body);
+        assert_eq!(res.status, 200);
+        serde_json::from_slice(&res.body).unwrap()
+    }
+    #[test]
+    fn verify_checks_local_binaries_without_running_them() {
+        let dir = std::env::temp_dir().join(format!("fw-core-verify-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = if cfg!(unix) { "fw-core" } else { "fw-core.exe" };
+        let bin = dir.join(name);
+        std::fs::write(&bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let ok = verify_body(bin.to_str().unwrap());
+        assert_eq!(ok["ok"], true);
+        assert_eq!(ok["kind"], "binary");
+        assert_eq!(ok["executed"], false);
+        assert_eq!(ok["checks"].as_array().unwrap().len(), 3);
+        let missing = verify_body(dir.join("absent").to_str().unwrap());
+        assert_eq!(missing["ok"], false);
+        assert_eq!(missing["checks"], json!([{"check": "exists", "ok": false}]));
+        let folder = verify_body(dir.to_str().unwrap());
+        assert_eq!(
+            folder["checks"][1],
+            json!({"check": "regular_file", "ok": false})
+        );
+        let sock = verify_body("unix:///definitely/not/a/fw.sock");
+        assert_eq!(sock["ok"], false);
+        assert_eq!(sock["kind"], "unix_socket");
+        for body in [
+            json!({"endpoint": "relative/fw-core"}),
+            json!({"endpoint": "/a/../b"}),
+            json!({"endpoint": "/a b"}),
+            json!({"endpoint": ""}),
+            json!({"endpoint": 7}),
+            json!({"endpoint": "/x", "extra": 1}),
+        ] {
+            let res = verify_endpoint(&serde_json::to_vec(&body).unwrap());
+            assert_eq!(res.status, 400, "{body}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

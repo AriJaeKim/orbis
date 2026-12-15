@@ -169,7 +169,11 @@ fn panel_capabilities_reflect_the_attached_runner() {
     let mut options = crate::runtime::Options::default();
     options.http.enabled = true;
     let mut server = LoopbackServer::bind(0, Some(bearer())).unwrap();
-    server.capture_runtime(&options, true, false, false);
+    let workers = crate::runtime_capabilities::RuntimeWiring {
+        runner_attached: true,
+        ..Default::default()
+    };
+    server.capture_runtime(&options, workers);
     let reply = route_full(
         &get("/v1/capabilities", &auth(&format!("Bearer {TOKEN}"))),
         &Snapshot {
@@ -187,4 +191,6 @@ fn panel_capabilities_reflect_the_attached_runner() {
     assert_eq!(reply.status, 200);
     assert_eq!(body(&reply)["runtime"]["delegates"]["status"], "active");
     assert_eq!(body(&reply)["runtime"]["harness"]["status"], "disabled");
+    assert_eq!(body(&reply)["runtime"]["slot_refill"]["status"], "active");
+    assert_eq!(body(&reply)["runtime"]["schedules"]["status"], "disabled");
 }

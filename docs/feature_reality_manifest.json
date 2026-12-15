@@ -61,45 +61,14 @@
     },
     {
       "surface": "Settings groups",
-      "status": "Dead / Legacy",
-      "items": [
-        "Providers & Models"
-      ],
-      "source": "web/index.html",
-      "source_token": "id=\"settingsProvidersGroup\"",
-      "note": "Consolidate duplicate controls after checking both entry points."
-    },
-    {
-      "surface": "Settings groups",
-      "status": "Dead / Legacy",
-      "items": [
-        "Experience Level"
-      ],
-      "source": "web/index.html",
-      "source_token": "id=\"customizeModeGroup\"",
-      "note": "Consolidate duplicate controls after checking both entry points."
-    },
-    {
-      "surface": "Settings groups",
-      "status": "Partially Wired / Drifted",
-      "items": [
-        "Engine Limits & Refill"
-      ],
-      "source": "web/index.html",
-      "route": "/v1/toggles",
-      "source_token": "Object.assign(payload.engine_settings, w2.engine_settings)",
-      "note": "Engine preferences persist. Verify runtime enforcement separately."
-    },
-    {
-      "surface": "Settings groups",
       "status": "Partially Wired / Drifted",
       "items": [
         "Pro Routing Rules"
       ],
       "source": "web/index.html",
       "route": "/v1/toggles",
-      "source_token": "routing_rules: JSON.parse(JSON.stringify(rules))",
-      "note": "Routing drafts stay on this device. The daemon auto-routing model uses a separate schema."
+      "source_token": "dispatch keeps using the Auto Routing tiers until it supports Pro rules.",
+      "note": "Rules save to the daemon as auto_routing_rules and reload from it. Dispatch still routes by the Auto Routing tiers and ignores Pro rows."
     },
     {
       "surface": "Settings groups",
@@ -116,51 +85,11 @@
       "surface": "Settings groups",
       "status": "Partially Wired / Drifted",
       "items": [
-        "Improvement & 24/7 Autopilot Loops"
-      ],
-      "source": "rust/crates/fw-daemon/src/schedules/service.rs",
-      "source_token": "if !entry.opted_in || !entry.enabled",
-      "note": "Show enrollment and actual runner state separately from enabled flags."
-    },
-    {
-      "surface": "Settings groups",
-      "status": "Partially Wired / Drifted",
-      "items": [
-        "Hook Timers & Custom Scripts"
-      ],
-      "source": "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
-      "source_token": "if options.hook_timers.enabled && http.is_some()",
-      "note": "Check timer worker enablement separately from script configuration."
-    },
-    {
-      "surface": "Settings groups",
-      "status": "Partially Wired / Drifted",
-      "items": [
         "Quick Connect"
       ],
       "source": "web/index.html",
       "source_token": "openScriptModal(r.provider, plat, installBtn)",
       "note": "Provider installation requires running the displayed script manually."
-    },
-    {
-      "surface": "Settings groups",
-      "status": "Partially Wired / Drifted",
-      "items": [
-        "Safety & Hooks"
-      ],
-      "source": "rust/crates/fw-daemon/src/web_host_routes.rs",
-      "source_token": "HOOKS_TOGGLES_FILE_NAME: &str = \"hooks_toggles.json\"",
-      "note": "Verify host registration and enforcement after editing policies."
-    },
-    {
-      "surface": "Settings groups",
-      "status": "Partially Wired / Drifted",
-      "items": [
-        "Install / Connect Your Own Core"
-      ],
-      "source": "web/index.html",
-      "source_token": "Unverified: local binary and unix-socket paths cannot be checked from the browser.",
-      "note": "The browser checks network endpoints via /healthz but cannot verify local binaries or Unix sockets."
     },
     {
       "surface": "Desktop views",

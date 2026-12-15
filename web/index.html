@@ -18525,9 +18525,15 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           <div class="setting-group" id="settingsProvidersGroup">
             <div class="setting-row" style="padding-bottom:2px;">
               <div class="setting-group-label" style="margin:0;">Providers &amp; Models</div>
-              <span class="tag ok mono" id="settingsProvidersCountTag">8/8 built-in</span>
+              <span style="display:inline-flex;align-items:center;gap:6px;">
+                <span class="tag ok mono" id="settingsProvidersCountTag">8/8 built-in</span>
+                <button class="mini-btn is-accent" id="settingsProvidersAddUniversalBtn" type="button">+ Add Provider</button>
+              </span>
             </div>
-            <div class="setting-desc">Toggle built-in providers or add custom providers &amp; models. Synced live to Composer &amp; Orbis Prompter (Auto stays first).</div>
+            <div class="setting-desc">Show or hide built-in providers in Composer &amp; Orbis Prompter (Auto stays first).
+              Add API, CLI or local providers in Universal Providers above; the daemon saves them.</div>
+            <div class="prov-toggle-grid" id="settingsBuiltinProvidersList" role="group" aria-label="Built-in providers"></div>
+            <div class="custom-prov-list" id="settingsCustomProvidersList" aria-label="Device-only custom providers"></div>
             <section id="customHarnessPanel" style="display:grid;gap:10px;margin:16px 0">
               <div class="setting-row">
                 <div class="setting-group-label">Custom Harnesses</div>
@@ -18591,16 +18597,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <details><summary>Raw JSON</summary><pre id="rpJson" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:24rem;overflow:auto"></pre></details>
               <div id="rpStatus" class="setting-desc" role="status"></div>
             </section>
-            <div class="prov-toggle-grid" id="settingsBuiltinProvidersList" role="group" aria-label="Built-in providers"></div>
-            <div class="custom-prov-list" id="settingsCustomProvidersList" aria-label="Custom providers"></div>
-            <form class="custom-prov-form" id="settingsAddCustomProviderForm" novalidate>
-              <div class="custom-prov-form-row">
-                <input class="settings-input" id="customProvNameInput" type="text" maxlength="40" placeholder="Custom provider (e.g. OpenRouter)" aria-label="Custom provider name">
-                <input class="settings-input" id="customProvModelsInput" type="text" maxlength="240" placeholder="Models (e.g. claude-3.7, deepseek-r1)" aria-label="Comma-separated model list">
-                <button class="keycap-btn is-accent" id="customProvAddBtn" type="submit">+ Add</button>
-              </div>
-              <div class="custom-prov-err" id="customProvError" role="status" aria-live="polite"></div>
-            </form>
           </div>
 
           <!-- Provider & Compute Blocks on Overview (synced 2-way with Customize FW) -->
@@ -19436,44 +19432,15 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       </div>
       <div class="sheet-body" id="customizeFwBody">
 
-        <!-- Section 0: Experience Mode & Onboarding -->
-        <div class="setting-group" id="customizeModeGroup">
-          <div class="setting-row">
-            <div>
-              <div class="setting-group-label" style="margin:0 0 3px;">Experience Level</div>
-              <div class="setting-desc">Switch between Default, Vibe, Engineer, and Complex or re-open guided onboarding.</div>
-            </div>
+        <!-- Section 0: Experience Mode & Onboarding. Tier presets live in Settings > General. -->
+        <div class="setting-row" id="customizeModeRow">
+          <div>
+            <div class="setting-name">Experience Level</div>
+            <div class="setting-desc">Change tiers in Settings &rarr; General &rarr; Experience Presets, or replay the guided tour.</div>
+          </div>
+          <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
             <span class="tag ok mono" id="customizeCurrentModeTag">Mode: Default</span>
-          </div>
-          <div class="segmented is-full is-four" role="group" aria-label="Experience tier preset">
-            <button class="seg-btn is-active" type="button" data-set-mode="default" aria-pressed="true">Default</button>
-            <button class="seg-btn" type="button" data-set-mode="vibe" aria-pressed="false">Vibe</button>
-            <button class="seg-btn" type="button" data-set-mode="engineer" aria-pressed="false">Engineer</button>
-            <button class="seg-btn" type="button" data-set-mode="complex" aria-pressed="false">Complex</button>
-          </div>
-          <div class="mode-compare-card" id="customizeModeCompareCard" aria-label="Mode comparison">
-            <div class="mode-compare-head">
-              <span>Mode Comparison · What each tier shows</span>
-              <span class="mono">4 tiers</span>
-            </div>
-            <button class="mode-compare-row is-active" type="button" data-compare-mode="default">
-              <span class="mode-compare-name"><span>Default</span><span class="mode-compare-sub">Guided</span></span>
-              <span class="mode-compare-desc">Plain English · Live Quota, Quick Prompt &amp; Calm Orbis · Zero dev jargon</span>
-            </button>
-            <button class="mode-compare-row" type="button" data-compare-mode="vibe">
-              <span class="mode-compare-name"><span>Vibe</span><span class="mode-compare-sub">Creative</span></span>
-              <span class="mode-compare-desc">Prompt-first + Live Console · Themes, Wallpapers &amp; Companion · Minimal chrome</span>
-            </button>
-            <button class="mode-compare-row" type="button" data-compare-mode="engineer">
-              <span class="mode-compare-name"><span>Engineer</span><span class="mode-compare-sub">Build &amp; Review</span></span>
-              <span class="mode-compare-desc">+ Code Reviews, Open PRs, Diffs &amp; Quality Checks (Gate) · Detailed Orbis</span>
-            </button>
-            <button class="mode-compare-row" type="button" data-compare-mode="complex">
-              <span class="mode-compare-name"><span>Complex</span><span class="mode-compare-sub">Full Fleet</span></span>
-              <span class="mode-compare-desc">+ Parallel Task Waves (Wave Matrix), Gate Queue, Backlog &amp; Raw Telemetry</span>
-            </button>
-          </div>
-          <div style="display:flex; justify-content:flex-end; margin-top:6px;">
+            <button class="keycap-btn" id="customizeOpenModeBtn" type="button">Change Mode</button>
             <button class="keycap-btn is-accent" id="customizeOpenOnboardingBtn" type="button">Replay Tour</button>
           </div>
         </div>
@@ -23628,7 +23595,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
         const title = document.createElement("div");
         title.className = "custom-prov-title";
-        title.textContent = cp.name;
+        title.textContent = cp.name + " (device only)";
 
         const models = document.createElement("div");
         models.className = "custom-prov-models mono";
@@ -23667,43 +23634,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     syncComposerModelCascade(nextProv, nextModel, $("composerEffort") ? $("composerEffort").value : state.composer.effort);
     renderProvidersModelsSettings();
     showToast(provName + (nextOn ? " enabled in Composer & Orbis" : " hidden from Composer & Orbis"));
-  }
-
-  function addCustomProvider(rawName, rawModels) {
-    const errEl = $("customProvError");
-    if (errEl) errEl.textContent = "";
-    const name = sanitizePlainProviderText(rawName, 40);
-    if (!name) {
-      if (errEl) errEl.textContent = "Enter a valid custom provider name.";
-      return false;
-    }
-    const lower = name.toLowerCase();
-    if (lower === "auto") {
-      if (errEl) errEl.textContent = "\"Auto\" is reserved.";
-      return false;
-    }
-    if (BUILTIN_COMPOSER_PROVIDERS.some((p) => p.toLowerCase() === lower)) {
-      if (errEl) errEl.textContent = name + " is already a built-in provider.";
-      return false;
-    }
-    if (state.customProviders.some((cp) => cp.name.toLowerCase() === lower)) {
-      if (errEl) errEl.textContent = name + " already exists.";
-      return false;
-    }
-    if (state.customProviders.length >= 12) {
-      if (errEl) errEl.textContent = "Maximum 12 custom providers supported.";
-      return false;
-    }
-    const models = sanitizeCustomModelsInput(rawModels);
-    state.customProviders.push({ name, models });
-    syncComposerModelCascade(
-      $("composerFamily") ? $("composerFamily").value : state.composer.provider,
-      $("composerModel") ? $("composerModel").value : state.composer.model,
-      $("composerEffort") ? $("composerEffort").value : state.composer.effort
-    );
-    renderProvidersModelsSettings();
-    showToast("Added custom provider: " + name + " (" + models.length + " models)");
-    return true;
   }
 
   function removeCustomProvider(provName) {
@@ -24573,8 +24503,22 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     state.coreConfig.endpoint = check.value;
     state.coreConfig.verified = false;
     let verified = false;
-    let note = "Unverified: local binary and unix-socket paths cannot be checked from the browser.";
-    if (/^(https?|wss?):/i.test(check.value)) {
+    let note = "";
+    const isUrl = /^(https?|wss?):/i.test(check.value);
+    if (!isUrl) {
+      statusEls.forEach((el) => { el.className = "core-status-msg"; el.textContent = "Asking the daemon to check " + check.value + " …"; });
+      try {
+        const res = await fetch("/v1/cores/verify", { method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ endpoint: check.value }), signal: AbortSignal.timeout(4000) });
+        const body = res.ok ? await res.json().catch(() => null) : null;
+        const checks = body && Array.isArray(body.checks) ? body.checks : [];
+        const failed = checks.find((c) => !c || c.ok !== true);
+        verified = !!(body && body.ok === true && checks.length && !failed);
+        note = verified ? (body.kind === "unix_socket" ? "daemon connected to the socket" : "daemon found an executable file (not launched)")
+          : "Unverified: " + (failed ? "daemon check failed: " + String(failed.check || "unknown").replace(/_/g, " ")
+            : res.ok ? "unexpected daemon reply" : "daemon returned HTTP " + res.status);
+      } catch (_) { note = "Unverified: the daemon could not be reached to check this path."; }
+    } else {
       statusEls.forEach((el) => { el.className = "core-status-msg"; el.textContent = "Checking " + check.value + " …"; });
       try {
         const res = await fetch(check.value.replace(/^ws/i, "http").replace(/\/+$/, "") + "/healthz", { cache: "no-store", signal: AbortSignal.timeout(4000) });
@@ -24589,7 +24533,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     savePass3State();
     saveLivePrefs();
     renderCoreConnect();
-    showToast(note || "Connected to " + check.value);
+    showToast(verified ? (isUrl ? "Connected to " : "Daemon verified ") + check.value : note);
   }
 
   function renderCoreConnect(preserveError) {
@@ -24635,7 +24579,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       customStatuses.forEach((customStatus) => {
         if (state.coreConfig.verified && state.coreConfig.endpoint) {
           customStatus.className = "core-status-msg is-ok";
-          customStatus.textContent = "Connected · " + state.coreConfig.endpoint + " · /healthz confirmed";
+          customStatus.textContent = "Connected · " + state.coreConfig.endpoint + " · " + (state.coreConfig.note || "/healthz confirmed");
         } else {
           customStatus.className = "core-status-msg" + (state.coreConfig.note ? " is-error" : "");
           customStatus.textContent = state.coreConfig.note || "Enter a local daemon URL (http/ws/unix) or absolute binary path, then click Verify & Connect.";
@@ -38116,6 +38060,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       });
     }
 
+    if ($("customizeOpenModeBtn")) {
+      $("customizeOpenModeBtn").addEventListener("click", () => {
+        closeCustomizeFw();
+        openSettings("general");
+      });
+    }
+
     if ($("settingsOpenOnboardingBtn")) {
       $("settingsOpenOnboardingBtn").addEventListener("click", () => {
         $("settingsBackdrop").classList.remove("is-open");
@@ -40163,15 +40114,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       });
     }
 
-    if ($("settingsAddCustomProviderForm")) {
-      $("settingsAddCustomProviderForm").addEventListener("submit", (e) => {
-        e.preventDefault();
-        const nameEl = $("customProvNameInput");
-        const modelsEl = $("customProvModelsInput");
-        if (addCustomProvider(nameEl ? nameEl.value : "", modelsEl ? modelsEl.value : "")) {
-          if (nameEl) nameEl.value = "";
-          if (modelsEl) modelsEl.value = "";
-        }
+    if ($("settingsProvidersAddUniversalBtn")) {
+      $("settingsProvidersAddUniversalBtn").addEventListener("click", () => {
+        const card = $("fwWaveAProvidersCard");
+        if (card && typeof card.scrollIntoView === "function") card.scrollIntoView({ behavior: "smooth", block: "start" });
       });
     }
 
@@ -47725,6 +47671,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
   /* ---------- (2) Engine limits, refill hook, routing ---------- */
   let rules = DEFAULT_RULES.map((r) => JSON.parse(JSON.stringify(r)));
+  let routingSaved = false;
   function setSwitch(el, on) { el.setAttribute("aria-checked", on ? "true" : "false"); }
   function isOn(el) { return el && el.getAttribute("aria-checked") === "true"; }
   function parsePositive(value) {
@@ -47795,7 +47742,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const list = $("fwxRoutingList");
     if (!list) return;
     const countEl = $("fwxRoutingCount");
-    if (countEl) countEl.textContent = rules.length + (rules.length === 1 ? " rule" : " rules");
+    if (countEl) countEl.textContent = rules.length + (rules.length === 1 ? " rule" : " rules") + (routingSaved ? " · daemon" : " · not saved");
     list.replaceChildren();
     rules.forEach((rule) => {
       const box = document.createElement("div");
@@ -47885,7 +47832,22 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       if (min != null && $("fwxMinStreams") && accept({fwxMinStreams: String(min)})) $("fwxMinStreams").value = String(min);
     }
     const r = sanitizeRules(state.routing_rules);
-    if (r) { rules = r; writeRulesHidden(); renderRules(); }
+    if (r && accept({fwxRoutingJson: JSON.stringify(r)})) { rules = r; writeRulesHidden(); renderRules(); }
+  }
+  // The daemon keeps Pro rows next to its tier rules in auto_routing_rules. Older local drafts stay unsaved.
+  function hydrateRouting(list, accept) {
+    if (!Array.isArray(list)) return;
+    const pro = sanitizeRules(list.filter((r) => r && typeof r.primary === "string")) || [];
+    routingSaved = pro.length > 0;
+    const suggested = JSON.stringify(sanitizeRules(DEFAULT_RULES));
+    if (routingSaved) applyEngineState({routing_rules: pro}, accept);
+    else if (accept && JSON.stringify(rules) !== suggested) accept({fwxRoutingJson: suggested});
+    renderRules();
+  }
+  function wireRules() {
+    return rules.map((r) => ({ id: r.id, enabled: r.enabled !== false, name: clean(r.name, 80), task_match: clean(r.task_match, 200),
+      primary: String(r.primary || "").trim(), fallbacks: (r.fallbacks || []).map((m) => String(m).trim()).filter(Boolean),
+      offload: r.offload == null ? null : String(r.offload).trim() || null, priority: r.priority }));
   }
   function collectEngine() {
     const limits = {};
@@ -47893,14 +47855,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     const minStreams = parsePositive($("fwxMinStreams") ? $("fwxMinStreams").value : "") || CFG.minStreamsDefault;
     return {
       engine_settings: { parallel_streams: limitValue(LIMITS[0]), slot_refill: { enabled: isOn($("fwxRefillToggle")), min_active_streams: minStreams } },
-      limits, routing_rules: JSON.parse(JSON.stringify(rules)), routingInvalid: !validRules()
+      limits, routing_rules: wireRules(), routingInvalid: !validRules()
     };
   }
-  function onApplied(result, c = collectEngine()) {
+  // Routing rules are saved by the daemon only. The local copy keeps engine settings for a fast first paint.
+  function onApplied(result, c = collectEngine(), routeSaved = false) {
+    if (routeSaved && result?.ok) { routingSaved = c.routing_rules.length > 0; renderRules(); }
     const settings = result?.ok ? { ...c.engine_settings, limits: c.limits } : store.get(CFG.engineKey);
-    const saved = store.set(CFG.engineKey, { ...settings, routing_rules: c.routing_rules, saved_at: new Date().toISOString() });
-    if (saved && c.routingInvalid) toast("Routing rules kept on this device: fix the highlighted fields");
-    return saved;
+    return store.set(CFG.engineKey, { ...settings, saved_at: new Date().toISOString() });
   }
   function initEngine() {
     const page = $("settingsPageEngine");
@@ -47934,7 +47896,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           '<span class="fwx-routing-chev" aria-hidden="true">▾</span>' +
         '</summary>' +
         '<div class="fwx-routing-body">' +
-          '<div class="setting-desc">Match a task, pick its primary model, the fallback chain to try next, and an optional offload target. Rules run top to bottom.</div>' +
+          '<div class="setting-desc">Match a task, pick its primary model, the fallback chain to try next, and an optional offload target. ' +
+            'Rules run top to bottom. Apply saves them to the daemon; dispatch keeps using the Auto Routing tiers until it supports Pro rules.</div>' +
           '<div id="fwxRoutingList"></div>' +
           '<button class="keycap-btn fwx-rule-add" type="button" id="fwxRoutingAdd">+ Add Rule</button>' +
         '</div>' +
@@ -47991,6 +47954,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       const engine = window.fwUx5Engine, es = t.engine_settings;
       if (es && typeof es === "object") window.fwEngineEnv.restore(es, engine?.accept);
       applyEngineState({limits: es?.limits || t.limits, parallel_streams: es?.parallel_streams, slot_refill: es?.slot_refill}, engine?.accept);
+      hydrateRouting(t.auto_routing_rules, engine?.accept);
       return true;
     });
   }
@@ -48606,10 +48570,19 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     applyBtn.addEventListener("click", async () => {
       const dirty = dirtyKeys();
       if (applying || !dirty.length) return;
-      if (dirty.length === 1 && dirty[0] === routeKey) {
-        if (!window.fwUxW2.onApplied()) return refresh("Routing rules could not be saved on this device", "bad");
-        baseline[routeKey] = controls.get(routeKey).value;
-        return refresh("Routing rules saved on this device", "ok");
+      const routeDirty = dirty.includes(routeKey), draft = window.fwUxW2.collectEngine();
+      if (routeDirty && draft.routingInvalid) return refresh("Fix the highlighted routing fields before applying.", "bad");
+      if (dirty.length === 1 && routeDirty) {
+        if (!hydrated) return;
+        applyBtn.disabled = true; resetBtn.disabled = true;
+        const routeValue = controls.get(routeKey).value;
+        applying = postToggles({ auto_routing_rules: draft.routing_rules });
+        const r = await applying;
+        applying = false;
+        if (!r.ok) return refresh("✗ Routing rules not saved: daemon rejected the change (" + r.error + ").", "bad");
+        window.fwUxW2.onApplied(r, draft, true);
+        baseline[routeKey] = routeValue;
+        return refresh("✓ Routing rules saved to the daemon", "ok");
       }
       if (!hydrated || $("settingsDiskGateInput")?.reportValidity?.() === false) return;
       const now = snapshot(), w2 = window.fwUxW2.collectEngine();
@@ -48621,6 +48594,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       Object.assign(payload.engine_settings, w2.engine_settings);
       if (new TextEncoder().encode(payload.engine_settings.tailscale_hosts).length > 240) return refresh("Shorten the Tailnet host list to 240 UTF-8 bytes or fewer.", "bad");
       applyBtn.disabled = true; resetBtn.disabled = true;
+      if (routeDirty) payload.auto_routing_rules = w2.routing_rules;
       statusEl.textContent = "Applying…"; statusEl.dataset.tone = "";
       applying = postToggles(payload);
       const r = await applying;
@@ -48628,15 +48602,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       if (!r.ok) { refresh("✗ Not applied: daemon rejected the change (" + r.error + "). Changes are still unsaved.", "bad"); toast("Engine settings not applied: " + r.error); return; }
       store.set(KEYS.engine, payload.engine_settings);
       const current = snapshot(), changed = Object.keys(now).filter(k => current[k] !== now[k]);
-      const saved = window.fwUxW2.onApplied(r, w2);
-      if (!saved) now[routeKey] = baseline[routeKey];
+      window.fwUxW2.onApplied(r, w2, routeDirty);
       baseline = now;
       if (!changed.length) {
         window.fwEngineEnv.restore(payload.engine_settings);
         baseline[hostKey] = controls.get(hostKey)?.value;
       }
-      if (!saved && dirty.includes(routeKey)) return refresh("Server preferences applied. Routing rules could not be saved on this device", "bad");
-      refresh(changed.length ? "" : "✓ Applied " + clock() + " · preferences saved to server, routing rules on this device", "ok");
+      refresh(changed.length ? "" : "✓ Applied " + clock() + " · saved to the daemon", "ok");
       toast("Engine settings applied");
     });
     resetBtn.addEventListener("click", () => {
@@ -93787,5 +93759,6 @@ import("./assets/generated/v1-routes.js").then(({ V1_ROUTES }) => {
 <script defer src="assets/settings_persistence_bridge.js"></script>
 <script defer src="assets/customizability_router.js"></script>
 <script defer src="assets/hooks_loops_controller.js"></script>
+<script defer src="assets/runtime_badges.js"></script>
 </body>
 </html>
