@@ -1,0 +1,306 @@
+"use strict";
+// Tests for web/assets/ops_panels.js: DOM rendering, live /v1/* requests,
+// interactive actions, and error/unavailable states (unknown never shown as 0).
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const rootDir = path.join(__dirname, "..");
+const source = readFileSync(path.join(rootDir, "web", "assets", "ops_panels.js"), "utf8");
+const indexHtml = readFileSync(path.join(rootDir, "web", "index.html"), "utf8");
+const webUiRs = readFileSync(
+  path.join(rootDir, "rust", "crates", "fw-daemon", "src", "web_host_routes", "web_ui.rs"),
+  "utf8"
+);
+
+function makeNode(tag) {
+  const listeners = new Map();
+  const node = {
+    tagName: tag.toUpperCase(),
+    id: "",
+    className: "",
+    textContent: "",
+    value: "",
+    href: "",
+    hidden: false,
+    children: [],
+    parent: null,
+    append(...items) {
+      for (const item of items) {
+        if (item == null) continue;
+        if (typeof item === "object") item.parent = this;
+        this.children.push(item);
+      }
+    },
+    replaceChildren(...items) {
+      this.children = [];
+      this.append(...items);
+    },
+    remove() {
+      if (!this.parent) return;
+      this.parent.children = this.parent.children.filter(c => c !== this);
+      this.parent = null;
+    },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    async click() {
+      for (const fn of listeners.get("click") || []) {
+        await fn({ target: this });
+      }
+    }
+  };
+  return node;
+}
+
+function findNode(root, pred) {
+  if (!root || typeof root !== "object") return null;
+  if (pred(root)) return root;
+  for (const child of root.children || []) {
+    const hit = findNode(child, pred);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function allText(root) {
+  if (!root || typeof root !== "object") return "";
+  const parts = root.textContent ? [String(root.textContent)] : [];
+  for (const child of root.children || []) parts.push(allText(child));
+  return parts.join(" ");
+}
+
+function mountPanels(handler) {
+  const monitor = makeNode("section");
+  monitor.id = "tab-monitor";
+  const calls = [];
+  const doc = {
+    readyState: "complete",
+    createElement: makeNode,
+    getElementById(id) {
+      if (id === "tab-monitor") return monitor;
+      return findNode(monitor, n => n.id === id);
+    },
+    addEventListener() {}
+  };
+  const fetchMock = async (url, options) => {
+    assert.equal(options.credentials, "same-origin");
+    assert.equal(options.redirect, "error");
+    assert.equal(options.cache, "no-store");
+    const body = options.body ? JSON.parse(options.body) : undefined;
+    calls.push({ url, method: options.method || "GET", body });
+    const res = await handler(url, options.method || "GET", body);
+    return {
+      ok: res.status >= 200 && res.status < 300,
+      status: res.status,
+      json: async () => res.body
+    };
+  };
+  const win = {};
+  vm.runInNewContext(source, {
+    window: win,
+    document: doc,
+    fetch: fetchMock,
+    JSON,
+    Number,
+    Object,
+    Set,
+    String,
+    Array,
+    Promise,
+    Error,
+    encodeURIComponent
+  });
+  const api = win.fwOpsPanels.mount(monitor);
+  return { monitor, api, calls, doc };
+}
+
+test("module hygiene: under 450 lines, zero innerHTML, registered in web_ui.rs and index.html", () => {
+  const lines = source.split("\n").length;
+  assert.ok(lines < 450, `expected < 450 lines, got ${lines}`);
+  assert.doesNotMatch(source, /\b(innerHTML|outerHTML|insertAdjacentHTML|document\.write)\b/);
+  assert.doesNotMatch(source, /\bsetInterval\s*\(/);
+  assert.match(indexHtml, /<script\s+defer\s+src="assets\/ops_panels\.js"><\/script>/);
+  assert.match(webUiRs, /"ops_panels\.js"/);
+  assert.match(webUiRs, /web\/assets\/ops_panels\.js/);
+});
+
+test("renders live telemetry, wake, prs, delegates, experiments, reviews, and diagnostics", async () => {
+  const { monitor, api, calls } = mountPanels((url, method) => {
+    if (url === "/v1/telemetry/resources") {
+      return { status: 200, body: { samples: [{ sampled_at_ms: 1700000000000, pid: 4242, cpu_percent: 12.5, resident_bytes: 104857600 }] } };
+    }
+    if (url === "/v1/wake/status") {
+      return {
+        status: 200,
+        body: {
+          running: true,
+          latest_sequence: 9,
+          delivery_holds: [{ target: "N", provider: "antigravity", reason: "rate_limit", remaining_ms: 5000 }]
+        }
+      };
+    }
+    if (url === "/v1/wake/inbox") {
+      return { status: 200, body: { inbox: { latest_sequence: 9, events: [{ sequence: 9, kind: "pr_update", thread_id: "thr_1" }] } } };
+    }
+    if (url === "/v1/wake/poll" && method === "POST") {
+      return { status: 202, body: { accepted: true } };
+    }
+    if (url === "/v1/wake/delivery" && method === "POST") {
+      return { status: 200, body: { accepted: true } };
+    }
+    if (url === "/v1/prs") {
+      return { status: 200, body: { watches: [{ id: "pr_abc123", repository: "AriJaeKim/orbis", number: 77, last_event: "ci_passed" }] } };
+    }
+    if (url === "/v1/prs/watch" && method === "POST") {
+      return { status: 201, body: { created: true } };
+    }
+    if (url === "/v1/prs/pr_abc123/ci-logs") {
+      return { status: 200, body: { runs: [{ run_id: 901, tail: "all green" }] } };
+    }
+    if (url === "/v1/prs/pr_abc123/ci-rerun" && method === "POST") {
+      return { status: 202, body: { queued: true } };
+    }
+    if (url === "/v1/prs/watch/pr_abc123" && method === "DELETE") {
+      return { status: 200, body: { watching: false } };
+    }
+    if (url === "/v1/delegates") {
+      return { status: 200, body: { delegates: [{ id: "del_1", provider: "codex", state: "running" }] } };
+    }
+    if (url === "/v1/delegates/del_1") {
+      return { status: 200, body: { delegate: { id: "del_1", state: "running" } } };
+    }
+    if (url === "/v1/delegates/del_1/cancel" && method === "POST") {
+      return { status: 200, body: { delegate: { id: "del_1", state: "cancelled" } } };
+    }
+    if (url === "/v1/experiments") {
+      return {
+        status: 200,
+        body: {
+          settings: { enabled: false, revision: 3 },
+          experiments: [{ id: "thread-rag-ranking", enabled: false, history: [], spent_usd: 0.25 }]
+        }
+      };
+    }
+    if (url === "/v1/experiments/settings" && method === "PUT") {
+      return { status: 200, body: { settings: { enabled: true, revision: 4 } } };
+    }
+    if (url === "/v1/experiments/thread-rag-ranking") {
+      return { status: 200, body: { experiment: { id: "thread-rag-ranking", revision: 1 } } };
+    }
+    if (url === "/v1/reviews/0123456789abcdef0123456789abcdef") {
+      return {
+        status: 200,
+        body: {
+          review: {
+            review_id: "0123456789abcdef0123456789abcdef",
+            status: "recorded",
+            head_sha: "abcd",
+            coverage_complete: true,
+            diff_sha256: "deadbeef"
+          }
+        }
+      };
+    }
+    if (url === "/v1/reviews" && method === "POST") {
+      return {
+        status: 201,
+        body: {
+          review: {
+            review_id: "fedcba9876543210fedcba9876543210",
+            status: "recorded",
+            head_sha: "1234",
+            coverage_complete: false,
+            diff_sha256: "cafebabe"
+          }
+        }
+      };
+    }
+    if (url === "/v1/diagnostics/export" && method === "POST") {
+      return {
+        status: 200,
+        body: {
+          zip_bytes: 2048,
+          sha256: "aabbcc",
+          included_count: 4,
+          missing_count: 1,
+          skipped_count: 0,
+          redactions: 7,
+          generated_at: "2026-12-14T00:00:00Z",
+          zip_base64: "UEs="
+        }
+      };
+    }
+    return { status: 404, body: { error: { code: "not_found" } } };
+  });
+
+  await api.refreshAll();
+  assert.match(allText(findNode(monitor, n => n.id === "fwOpsTelemetry")), /12\.5%.*100\.0 MiB.*4242/);
+  assert.match(allText(findNode(monitor, n => n.id === "fwOpsWake")), /Router: running.*seq 9.*Hold: N/);
+  assert.match(allText(findNode(monitor, n => n.id === "fwOpsPrs")), /AriJaeKim\/orbis #77/);
+  assert.match(allText(findNode(monitor, n => n.id === "fwOpsDelegates")), /del_1 · codex · running/);
+  assert.match(allText(findNode(monitor, n => n.id === "fwOpsExperiments")), /thread-rag-ranking.*\$0\.25/);
+
+  // Interactive actions
+  await findNode(monitor, n => n.textContent === "Poll now").click();
+  await findNode(monitor, n => n.textContent === "Clear hold").click();
+  await findNode(monitor, n => n.textContent === "CI logs").click();
+  await findNode(monitor, n => n.textContent === "Rerun CI").click();
+  await findNode(monitor, n => n.textContent === "Unwatch").click();
+  await findNode(monitor, n => n.textContent === "Inspect" && n.parent?.parent?.parent?.id === "fwOpsDelegatesBody").click();
+  await findNode(monitor, n => n.textContent === "Cancel").click();
+  await findNode(monitor, n => n.textContent === "Enable globally").click();
+  await api.lookupReview("0123456789abcdef0123456789abcdef");
+  assert.match(allText(findNode(monitor, n => n.id === "fwOpsReviews")), /deadbeef/);
+  await api.createReview({ base_ref: "dev", head_sha: "1234" });
+  assert.match(allText(findNode(monitor, n => n.id === "fwOpsReviews")), /cafebabe/);
+  await api.exportDiagnostics();
+  assert.match(allText(findNode(monitor, n => n.id === "fwOpsDiagnostics")), /2048 B.*aabbcc.*4 \/ 1 \/ 0.*7/);
+
+  const clearCall = calls.find(c => c.url === "/v1/wake/delivery");
+  assert.deepEqual(clearCall.body, { outcome: "cleared", target: "N", provider: "antigravity" });
+  const expPut = calls.find(c => c.url === "/v1/experiments/settings");
+  assert.deepEqual(expPut.body, { expected_revision: 3, enabled: true });
+});
+
+test("error and unavailable states never render unknown as 0", async () => {
+  const { monitor, api } = mountPanels((url) => {
+    if (url === "/v1/telemetry/resources") {
+      return { status: 200, body: { samples: [{ sampled_at_ms: null, pid: undefined, cpu_percent: null, resident_bytes: NaN }] } };
+    }
+    if (url === "/v1/prs") {
+      return { status: 503, body: { error: { code: "pr_watch_unavailable" } } };
+    }
+    if (url === "/v1/wake/status" || url === "/v1/wake/inbox") {
+      return { status: 401, body: { error: { code: "unauthorized" } } };
+    }
+    if (url === "/v1/delegates") {
+      return { status: 503, body: { error: { code: "session_service_unavailable" } } };
+    }
+    if (url === "/v1/experiments") {
+      return { status: 503, body: { error: { code: "experiment_store_unavailable" } } };
+    }
+    if (url === "/v1/diagnostics/export") {
+      return { status: 503, body: { error: { code: "diagnostics_unavailable" } } };
+    }
+    return { status: 501, body: { error: { code: "reviews_disabled" } } };
+  });
+
+  await api.refreshAll();
+  await api.lookupReview("0123456789abcdef0123456789abcdef");
+  await api.exportDiagnostics();
+
+  const telText = allText(findNode(monitor, n => n.id === "fwOpsTelemetryBody"));
+  assert.ok(telText.includes("\u2014"), "missing telemetry values should render em-dash");
+  assert.doesNotMatch(telText, /\b0\.0 MiB\b|\b0%\b/);
+
+  assert.match(allText(findNode(monitor, n => n.id === "fwOpsPrs")), /UNAVAILABLE.*503: pr_watch_unavailable/);
+  assert.match(allText(findNode(monitor, n => n.id === "fwOpsWake")), /UNAVAILABLE.*Auth required \(HTTP 401: unauthorized\)/);
+  assert.match(allText(findNode(monitor, n => n.id === "fwOpsDelegates")), /UNAVAILABLE.*503: session_service_unavailable/);
+  assert.match(allText(findNode(monitor, n => n.id === "fwOpsExperiments")), /UNAVAILABLE.*503: experiment_store_unavailable/);
+  assert.match(allText(findNode(monitor, n => n.id === "fwOpsReviews")), /UNAVAILABLE.*501: reviews_disabled/);
+  assert.match(allText(findNode(monitor, n => n.id === "fwOpsDiagnostics")), /UNAVAILABLE.*503: diagnostics_unavailable/);
+});
