@@ -2,6 +2,37 @@ use super::*;
 use crate::runner::{ServiceError, SessionService, StartDelegateRequest};
 use crate::threads::NewThread;
 
+impl SessionService {
+    // The shared store includes local runs too. Keep the runner count as a
+    // floor for reservations and fail closed on incomplete observations.
+    pub(crate) fn refill_delegate_count(&self, item: Option<&str>) -> Option<usize> {
+        let local = self.active_delegate_count()?;
+        let key = item.map(|id| format!("refill-{id}"));
+        let mut active = 0;
+        let complete = self
+            .thread_store()
+            .lock()
+            .ok()?
+            .all_delegates(
+                || true,
+                |run| {
+                    if !run.state.is_terminal() {
+                        active += 1;
+                        if let Some(key) = &key
+                            && let Some(suffix) = run.id.strip_prefix(key)
+                            && (suffix.is_empty() || suffix.starts_with('-'))
+                        {
+                            return false;
+                        }
+                    }
+                    true
+                },
+            )
+            .ok()?;
+        complete.then_some(active.max(local))
+    }
+}
+
 impl Ledger {
     pub(crate) fn refill(
         &mut self,
@@ -16,7 +47,7 @@ impl Ledger {
         let claim = self.write(|tx| {
             // The primary runs ticks serially. Recheck runner capacity here because
             // completed delegates may still have backlog work awaiting review.
-            if !svc.active_delegate_count().is_some_and(|n| n < cap) {
+            if !svc.refill_delegate_count(Some(id)).is_some_and(|n| n < cap) {
                 return Ok(None);
             }
             let path: Option<String> = tx.query_row(

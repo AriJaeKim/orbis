@@ -346,7 +346,7 @@ where
                 web
             }
         });
-        refill_web = web_host_config.as_ref().or(schedule_web.as_ref()).cloned();
+        refill_web = web_host_config.clone();
         let wake_router =
             match crate::wake_router::WakeRouter::open(options.wake_router.clone(), dir) {
                 Ok(router) => router,
@@ -608,9 +608,7 @@ where
                 let _ = slot_refill_publisher::live::tick(
                     dir,
                     &status,
-                    slot_refill_publisher::live::occupancy(
-                        refill_web.as_ref(), sessions.as_deref(), has_runner,
-                    ),
+                    slot_refill_publisher::live::prompt_count(refill_web.as_ref()),
                     sessions.as_deref().filter(|_| has_runner),
                     || crate::host::sample_memory().map(|m| m.used_percent),
                 );

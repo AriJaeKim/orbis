@@ -26,18 +26,8 @@ pub(crate) fn enabled(dir: &Path) -> bool {
     settings(dir).is_some_and(|(_, p, _)| p.enabled)
 }
 
-pub(crate) fn occupancy(
-    web: Option<&crate::web_host_routes::WebHostConfig>,
-    sessions: Option<&crate::runner::SessionService>,
-    has_runner: bool,
-) -> Option<usize> {
-    let threads = web?.active_prompt_count()?;
-    let delegates = if has_runner {
-        sessions?.active_delegate_count()?
-    } else {
-        return None;
-    };
-    threads.checked_add(delegates)
+pub(crate) fn prompt_count(web: Option<&crate::web_host_routes::WebHostConfig>) -> Option<usize> {
+    web?.active_prompt_count()
 }
 
 fn backlog(dir: &Path, provider: &str, input: &mut Input) -> Option<()> {
@@ -142,7 +132,7 @@ fn local(
 pub(crate) fn tick(
     dir: &Path,
     status: &Value,
-    active: Option<usize>,
+    prompts: Option<usize>,
     sessions: Option<&crate::runner::SessionService>,
     ram: impl FnOnce() -> Option<f64>,
 ) -> io::Result<Outcome> {
@@ -152,6 +142,10 @@ pub(crate) fn tick(
         return Ok(Outcome::Cleared);
     };
     let ram = ram();
+    let active = prompts.and_then(|count| match sessions {
+        Some(svc) => count.checked_add(svc.refill_delegate_count(None)?),
+        None => Some(count),
+    });
     let automatic = t
         .engine_settings
         .as_ref()
@@ -186,25 +180,30 @@ pub(crate) fn tick(
     let mut launched = 0;
     let dispatch_status = match (automatic, sessions, active) {
         (false, _, _) => "advisory",
+        (_, _, None) => "occupancy_unavailable",
         (_, None, _) => "executor_unavailable",
-        (_, _, None) => "occupancy_unknown",
         _ if !ram.is_some_and(|r| (0.0..90.0).contains(&r)) => "ram_guard",
         (_, Some(svc), Some(n)) if n < cap && planned > 0 => {
             let mut outcome = "idle";
             if let Ok(mut db) = crate::backlog::Ledger::open(dir) {
-                for assignment in assignments {
+                // A ledger conflict must not spend a slot. Check policy independently
+                // in planner order, then let the transaction check earlier claims.
+                let mut queue: Vec<_> = candidates.iter().collect();
+                queue.sort_by_key(|c| (std::cmp::Reverse(c.priority), &c.task_id));
+                for candidate in queue {
                     if launched >= cap - n {
                         break;
                     }
-                    let Some(candidate) =
-                        candidates.iter().find(|c| c.task_id == assignment.task_id)
-                    else {
+                    if plan_refills(&policy, &snapshot, std::slice::from_ref(candidate))
+                        .assignments
+                        .is_empty()
+                    {
                         continue;
-                    };
+                    }
                     outcome = db
                         .refill(
                             &candidate.task_id,
-                            cap,
+                            cap.saturating_sub(prompts.unwrap_or_default()),
                             svc,
                             &candidate.provider,
                             t.default_schedule_model.as_deref().unwrap_or(
@@ -269,6 +268,92 @@ pub(crate) fn summary(dir: &Path) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn set(dir: &Path, enabled: bool) {
+        let patch = serde_json::from_value(json!({"engine_settings":{
+            "disk_free_gb":50,"tailscale_enabled":false,"tailscale_hosts":"",
+            "phone_https_bridge":false,"parallel_streams":null,
+            "slot_refill":{"enabled":enabled,"min_active_streams":2},
+            "limits":{"max_concurrent_agents":null,"max_open_prs":5,"max_backlog_items":null}
+        }}))
+        .unwrap();
+        ToggleStore::new(dir).apply_patch(&patch, 123).unwrap();
+    }
+
+    #[test]
+    fn slot_refill_shared_delegate_and_reset_item_still_consume_capacity() {
+        use crate::runner::{SessionService, StubAgentRunner};
+        use crate::threads::ThreadStore;
+        use std::sync::Arc;
+        let dir = crate::storage::tests::temp_root("refill-shared").join("daemon");
+        let mut ledger = crate::backlog::Ledger::open(&dir).unwrap();
+        let mut entry = crate::backlog::Entry {
+            repo: "shared".into(),
+            title: "task".into(),
+            branch: Some("queue".into()),
+            ..Default::default()
+        };
+        let id = ledger.upsert(&entry).unwrap();
+        set(&dir, true);
+        let service = |runner| SessionService::new(ThreadStore::open(&dir).unwrap(), runner);
+        let dev_runner = Arc::new(StubAgentRunner::new());
+        let dev = service(dev_runner.clone());
+        let runner = Arc::new(StubAgentRunner::new());
+        let primary = service(runner.clone());
+        let run = |svc, prompts| {
+            tick(&dir, &Value::Null, Some(prompts), Some(svc), || Some(40.)).unwrap()
+        };
+        run(&dev, 0);
+        assert_eq!(dev_runner.recorded_runs().len(), 1);
+        entry.status = Some("todo".into());
+        assert_eq!(ledger.upsert(&entry).unwrap(), id);
+        run(&primary, 1);
+        assert_eq!(summary(&dir)["active_slots"], 2);
+        assert_eq!(summary(&dir)["open_slots"], 0);
+        run(&primary, 0);
+        assert_eq!(summary(&dir)["open_slots"], 1);
+        assert_eq!(summary(&dir)["launched"], 0);
+        assert!(runner.recorded_runs().is_empty());
+        run(&dev, 0);
+        assert_eq!(summary(&dir)["active_slots"], 1);
+        assert_eq!(dev_runner.recorded_runs().len(), 1);
+    }
+
+    #[test]
+    fn slot_refill_skips_nested_workspace_conflict_for_last_slot() {
+        use crate::runner::{SessionService, StubAgentRunner};
+        use crate::threads::ThreadStore;
+        use std::sync::Arc;
+        let root = crate::storage::tests::temp_root("refill-nested");
+        let dir = root.join("daemon");
+        let mut ledger = crate::backlog::Ledger::open(&dir).unwrap();
+        let mut enqueue = |repo: &str, priority: &str, status: &str, path: Option<&str>| {
+            ledger
+                .upsert(&crate::backlog::Entry {
+                    repo: repo.into(),
+                    title: repo.into(),
+                    branch: Some("queue".into()),
+                    priority: Some(priority.into()),
+                    status: Some(status.into()),
+                    worktree: path.map(|p| root.join(p).to_string_lossy().into_owned()),
+                    ..Default::default()
+                })
+                .unwrap()
+        };
+        enqueue("busy", "P0", "in_progress", Some("workspace"));
+        enqueue("blocked", "P0", "todo", Some("workspace/child"));
+        let free = enqueue("free", "P1", "todo", None);
+        set(&dir, true);
+        let runner = Arc::new(StubAgentRunner::new());
+        let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
+        tick(&dir, &Value::Null, Some(1), Some(&svc), || Some(40.)).unwrap();
+        let runs = runner.recorded_runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            svc.get_thread(&runs[0].parent_thread_id).unwrap().title,
+            format!("Backlog {free}")
+        );
+    }
+
     #[test]
     fn slot_refill_toggle_drives_backlog_hook_and_clear() {
         let root = crate::storage::tests::temp_root("refill-live");
@@ -282,17 +367,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        let set = |enabled| {
-            let patch = serde_json::from_value(json!({"engine_settings":{
-                "disk_free_gb":50,"tailscale_enabled":false,"tailscale_hosts":"",
-                "phone_https_bridge":false,"parallel_streams":null,
-                "slot_refill":{"enabled":enabled,"min_active_streams":2},
-                "limits":{"max_concurrent_agents":null,"max_open_prs":5,"max_backlog_items":null}
-            }}))
-            .unwrap();
-            ToggleStore::new(&dir).apply_patch(&patch, 123).unwrap();
-        };
-        set(true);
+        set(&dir, true);
         let run = |n, ram| tick(&dir, &json!({}), Some(n), None, || ram).unwrap();
         assert_eq!(run(1, Some(40.)), Outcome::Published);
         let s = summary(&dir);
@@ -321,7 +396,7 @@ mod tests {
             r#"{"slot_refill":{"enabled":true}}"#,
         )
         .unwrap();
-        set(false);
+        set(&dir, false);
         assert_eq!(run(1, None), Outcome::Cleared);
         assert!(!dir.join(OUTPUT_FILE).exists());
         assert_eq!(summary(&dir)["source"], "disabled");
@@ -343,17 +418,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        let set = |enabled| {
-            let patch = serde_json::from_value(json!({"engine_settings":{
-                "disk_free_gb":50,"tailscale_enabled":false,"tailscale_hosts":"",
-                "phone_https_bridge":false,"parallel_streams":null,
-                "slot_refill":{"enabled":enabled,"min_active_streams":2},
-                "limits":{"max_concurrent_agents":null,"max_open_prs":5,"max_backlog_items":null}
-            }}))
-            .unwrap();
-            ToggleStore::new(&dir).apply_patch(&patch, 123).unwrap();
-        };
-        set(true);
+        set(&dir, true);
 
         let runner = Arc::new(StubAgentRunner::new());
         let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
@@ -373,9 +438,13 @@ mod tests {
             )
             .unwrap()
         };
-        run(occupancy(None, Some(&svc), true), 40.);
+        tick(&dir, &Value::Null, prompt_count(None), None, || Some(40.)).unwrap();
+        assert_eq!(summary(&dir)["dispatch_status"], "occupancy_unavailable");
+        run(prompt_count(None), 40.);
+        assert_eq!(summary(&dir)["launched"], 0);
+        assert!(runner.recorded_runs().is_empty());
         assert!(summary(&dir)["active_slots"].is_null());
-        assert_eq!(summary(&dir)["dispatch_status"], "occupancy_unknown");
+        assert_eq!(summary(&dir)["dispatch_status"], "occupancy_unavailable");
         run(Some(0), 90.);
         assert_eq!(events("auto_refill_claimed"), 0);
         assert!(runner.recorded_runs().is_empty());
@@ -398,7 +467,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        run(svc.active_delegate_count(), 40.);
+        run(Some(0), 40.);
         assert_eq!(runner.recorded_runs().len(), 1);
         assert_eq!(events("auto_refill_claimed"), 1);
         runner.set_behavior(StubBehavior::FailStart {
@@ -413,7 +482,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        run(svc.active_delegate_count(), 40.);
+        run(Some(0), 40.);
         assert_eq!(summary(&dir)["dispatch_status"], "launch_failed");
         assert_eq!(
             db.query_row(
