@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -15,6 +16,35 @@ finally:
 
 COMMAND = ["cargo", "run", "--locked", "--quiet", "--manifest-path", "rust/Cargo.toml",
            "-p", "fw-contract", "--example", "openapi"]
+
+
+def route_constants(root, http):
+    """Index file modules by Rust path and bind names visible in http.rs."""
+    constants = {}
+    for file in root.rglob("*.rs"):
+        module = file.relative_to(root).with_suffix("").parts
+        if module[-1] in {"mod", "lib", "main"}:
+            module = module[:-1]
+        source = http if file == root / "http.rs" else rust(file)
+        for name, path in re.findall(r'\bconst\s+(\w+):\s*&str\s*=\s*"(' + ROUTE + ')"', source):
+            qualified = "::".join(("crate", *module, name))
+            if constants.setdefault(qualified, path) != path:
+                raise ValueError(f"Ambiguous route constant {qualified}")
+
+    # Follow direct and grouped crate imports, including nested groups and aliases.
+    for group in re.findall(r"(?m)^use crate::([^;]+);", http):
+        scope = ["crate"]
+        for token in re.findall(r"[\w:]+::\{|\}|[\w:]+(?:\s+as\s+\w+)?", group):
+            if token.endswith("::{"):
+                scope.append(token[:-3])
+            elif token == "}":
+                scope.pop()
+            else:
+                name, _, alias = " ".join(token.split()).partition(" as ")
+                qualified = "::".join((*scope, name))
+                if qualified in constants:
+                    constants[alias or name.split("::")[-1]] = constants[qualified]
+    return constants
 
 
 def dispatched_operations(http, constants):
@@ -33,7 +63,12 @@ def dispatched_operations(http, constants):
     pattern = rf"(?m)^[ \t]+({key}(?:\s*\|\s*{key})*)\s*=>\s*\{{?\s*Some\(Resource::(\w+)\)"
     for alternatives, variant in re.findall(pattern, dispatch):
         for name in re.split(r"\s*\|\s*", alternatives):
-            path = name.strip('"') if name.startswith('"') else constants.get(name.split("::")[-1])
+            if name.startswith('"'):
+                path = name.strip('"')
+            elif name.startswith("crate::"):
+                path = constants.get(name)
+            else:
+                path = constants.get(name) or constants.get("crate::http::" + name.removeprefix("self::"))
             if path:
                 operations.update((method, path) for method in methods.get(variant, ()))
     return operations
@@ -49,6 +84,11 @@ class ContractTests(unittest.TestCase):
         self.assertEqual((ROOT / "docs/openapi.v1.json").read_bytes(), self.generated,
                          "Regenerate with " + " ".join(COMMAND))
 
+    def test_preserve_order_feature_does_not_change_bytes(self):
+        generated = subprocess.check_output(
+            [*COMMAND, "--features", "serde_json/preserve_order", "--", "--stdout"], cwd=ROOT)
+        self.assertEqual(self.generated, generated)
+
     def test_operation_metadata(self):
         for path, operations in self.paths.items():
             for verb, operation in operations.items():
@@ -59,11 +99,31 @@ class ContractTests(unittest.TestCase):
                     self.assertTrue(operation["responses"])
 
     def test_operations_are_dispatched(self):
-        sources = {file.name: rust(file) for file in DAEMON.glob("*.rs")}
-        constants = dict(re.findall(r'const (\w+):\s*&str\s*=\s*"(' + ROUTE + ')"', "\n".join(sources.values())))
-        actual = dispatched_operations(sources["http.rs"], constants)
+        http = rust(DAEMON / "http.rs")
+        actual = dispatched_operations(http, route_constants(DAEMON, http))
         expected = {(verb.upper(), path) for path, operations in self.paths.items() for verb in operations}
         self.assertFalse(expected - actual, f"Missing daemon operations: {sorted(expected - actual)}")
+
+    def test_nested_module_constants_are_scoped(self):
+        http = """
+use crate::{first::routes::{PATH as FIRST}, second::routes::PATH};
+fn resource(path: &str) {
+        FIRST | PATH | crate::third::routes::PATH => Some(Resource::Live),
+        crate::missing::PATH => Some(Resource::Other),
+}
+fn method_allowed(res: Resource, method: &str) {
+        Resource::Live => method == "GET",
+        Resource::Other => method == "POST",
+}
+"""
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            for module in ("first", "second", "third"):
+                file = root / module / ("routes/mod.rs" if module == "third" else "routes.rs")
+                file.parent.mkdir(parents=True)
+                file.write_text(f'pub const PATH: &str = "/v1/{module}";', encoding="utf-8")
+            self.assertEqual(dispatched_operations(http, route_constants(root, http)),
+                             {("GET", "/v1/first"), ("GET", "/v1/second"), ("GET", "/v1/third")})
 
     def test_only_dispatched_methods_count(self):
         source = """
