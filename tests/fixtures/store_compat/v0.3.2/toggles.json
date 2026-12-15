@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "auto_clear": true,
+  "auto_restore": false,
+  "ad_hoc_mode": false,
+  "gate_queue_enabled": true,
+  "token_cache_economics_enabled": false,
+  "auto_dispatch_feature_requests": true,
+  "share_tailscale_local_llms": true,
+  "providers": {
+    "claude": {
+      "burn_mode": false,
+      "always_active": true,
+      "step_down_enabled": true,
+      "daily_cu_cap": null
+    },
+    "codex": {
+      "burn_mode": true,
+      "always_active": false,
+      "step_down_enabled": false,
+      "daily_cu_cap": 12.5
+    }
+  },
+  "burn_mode_models": {},
+  "prefer_local_colab_mesh_delegates": false,
+  "updated_at_ms": 1765756800000
+}

@@ -28,7 +28,8 @@ RELEASE_DOCS = ('LICENSE', 'NOTICE', 'README.md', 'AGENTS.md', 'CONTRIBUTING.md'
 # Load the guard by filename so it cannot come from another checkout.
 _sibling_imports = _run_path(str(Path(__file__).resolve().parent / "checkout_imports.py"))["sibling_imports"]
 with _sibling_imports(globals(),
-                      'release_profiles', 'release_manifest', 'release_archives', 'release_license', 'release_cli'):
+                      'release_profiles', 'release_manifest', 'release_archives', 'release_license', 'release_cli',
+                      'live_lane_receipt'):
     from .release_profiles import (MANIFEST, UU, ED, TOP, BINARIES, PROFILE_ORDER,
         DEFAULT_PROFILE, RELEASE_PROFILES, Stop, get_profile, profiles_manifest, manifest_filename,
         archive_filename, patch_filename, _patch_matches_profile, cmd_profiles)
@@ -37,6 +38,7 @@ with _sibling_imports(globals(),
     from .release_license import (LICENSE_SCHEMA_VERSION, MAX_LICENSE_BYTES, read_seed,
         _parse_utc_timestamp, _valid_license_pubkey, _write_license_file)
     from .release_cli import (build_parser)
+    from .live_lane_receipt import (live_lane_problem)
 
 
 def _load(name, path):
@@ -126,6 +128,10 @@ def build_full_zip(stage, version, root, profile, sidecar):
 def cmd_build(a):
     profile = getattr(a, 'profile', DEFAULT_PROFILE) or DEFAULT_PROFILE
     get_profile(profile)
+    if getattr(a, 'live_lane_receipt', None):
+        problem = live_lane_problem(a.live_lane_receipt, a.commit)
+        if problem:
+            raise Stop(problem)
     version = a.version.strip()
     try:
         UU.version_key(version)
