@@ -15,7 +15,7 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | Settings groups | 53 |
 | Desktop views | 8 |
 | Desktop panels | 31 |
-| Test suites (files) | 341 |
+| Test suites (files) | 343 |
 
 Workspace · `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
 
@@ -86,10 +86,10 @@ The [classifier](../tools/feature_reality.py) checks client requests, command an
 | Settings groups | `Quick Connect` | [index.html](../web/index.html) · Provider installation requires running the displayed script manually. |
 | Settings groups | `Safety & Hooks` | [web_host_routes.rs](../rust/crates/fw-daemon/src/web_host_routes.rs) · Verify host registration and enforcement after editing policies. |
 | Settings groups | `Install / Connect Your Own Core` | [index.html](../web/index.html) · The browser checks network endpoints via /healthz but cannot verify local binaries or Unix sockets. |
-| Desktop views | `Schedules` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Requires daemon scheduling to be enabled. |
+| Desktop views | `Schedules` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Requires daemon scheduling to be enabled. The Schedules view shows whether the daemon scheduler is active or disabled. |
 | Mobile shells and screens | `cuw.companion` | [MainActivity.java](../android/src/cuw/companion/MainActivity.java) · Standalone link launcher. |
 | Desktop panels | `AgentBrainPanel` | [panelRegistry.tsx](../desktop/src/panelWorkbench/panelRegistry.tsx) · MCP server changes are live. File and skill edits remain local drafts. |
-| Desktop panels | `ProPowerPanel` | [panelRegistry.tsx](../desktop/src/panelWorkbench/panelRegistry.tsx) · Worktree scans are live. Pruning is disabled and rollback is a local preview. |
+| Desktop panels | `ProPowerPanel` | [panelRegistry.tsx](../desktop/src/panelWorkbench/panelRegistry.tsx) · Worktree scans, pruning and daemon updater status and restore are live. Air-gap and build rollback stay local previews. |
 
 ## Core Platform & Control Plane
 
@@ -198,7 +198,7 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 | Python | 60 | `tests/test_*.py` |
 | Web & shell scripts | 66 | `tests/**/*.test.*` |
 | Rust integration | 48 | `rust/crates/*/tests/*.rs` |
-| Desktop | 158 | `desktop/src/**/*.test.*` |
+| Desktop | 160 | `desktop/src/**/*.test.*` |
 | Mobile | 1 | `mobile/tests/*.test.*` |
 | Android Java | 7 | `android/*/test/**/*Test.java` |
 | Android JS | 1 | `android/*/test/*.test.js` |
@@ -260,7 +260,7 @@ Panels are components whose names end in `Panel`. Paths are relative to `desktop
 | components/orbit | `OrbitAndFleetGuideModal`, `OrbitConstellationPanel` |
 | components/orchestrator-page | `CopyEntryButton`, `OrchestratorPage`, `SideChatsStrip` |
 | components/pretool-settings | `PreToolSettingsPanel` |
-| components/pro-power | `AirGapAndRollbackCard`, `ProPowerPanel`, `QuietHoursAutonomyCard`, `StorageSweeperCard`, `TokenEfficiencyAndResetsCard` |
+| components/pro-power | `AirGapAndRollbackCard`, `DaemonUpdaterCard`, `ProPowerPanel`, `QuietHoursAutonomyCard`, `StorageSweeperCard`, `TokenEfficiencyAndResetsCard` |
 | components/pro-routing | `ModelPickers`, `ProRoutingPanel` |
 | components/project-create | `NewProjectModal` |
 | components/project-visualizer | `ProjectVisualizerPanel` |
@@ -271,7 +271,7 @@ Panels are components whose names end in `Panel`. Paths are relative to `desktop
 | components/rag-visualizer | `RagVisualizerPanel` |
 | components/refill-hook | `RefillHookPanel` |
 | components/rule-builder | `RuleBuilderPanel`, `RuleBuilderPreviews` |
-| components/scheduled-tasks | `ImprovementLoops`, `ScheduleForm`, `ScheduledTasksPanel` |
+| components/scheduled-tasks | `ImprovementLoops`, `ScheduleForm`, `ScheduledTasksPanel`, `SchedulerStatus` |
 | components/settings-shell | `WideSettingsShell` |
 | components/tailscale-qr | `TailscalePairingCard`, `TailscaleQrCard` |
 | components/theme-studio | `CompanionWidget`, `ThemeStudioPanel` |
