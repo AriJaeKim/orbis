@@ -50,6 +50,34 @@ test("reopening a thread prefers the server's turns over the browser copy", () =
   assert.deepEqual(pick([], [], {}), []);
 });
 
+test("a cleared thread followed by a failed load does not bring back old turns", () => {
+  assert.match(html, /if \(msgs !== cachedMsgs\) fwSyncThreadCache\(localThreadsCache, tid, msgs\);/);
+  const pick = extractFunction("fwPickThreadMessages");
+  const sync = extractFunction("fwSyncThreadCache");
+  const old = { role: "user", content: "old question" };
+  const hello = { role: "assistant", content: "hello" };
+  const hi = { role: "user", content: "hi" };
+  const cache = new Map([["thr_a", [old, hello]], ["thr_b", [old, hello]]]);
+  // Mirrors the thread load: the server copy wins, then the cache follows it.
+  const load = (tid, serverMsgs, thread) => {
+    const cachedMsgs = cache.get(String(tid)) || [];
+    const msgs = pick(serverMsgs, cachedMsgs, thread);
+    if (msgs !== cachedMsgs) sync(cache, tid, msgs);
+    return msgs;
+  };
+  // Cleared to nothing: the next load fails (HTTP 503) and finds no browser copy.
+  assert.deepEqual(load("thr_a", [], { clear_events: [{ at: "2026-12-14T00:00:00Z" }] }), []);
+  assert.equal(cache.has("thr_a"), false, "a 503 must not render the pre-clear turns");
+  // Cleared and reused: the browser copy becomes the server's turns.
+  assert.deepEqual(load("thr_b", [hi], { clear_events: [{ at: "2026-12-14T00:00:00Z" }] }), [hi]);
+  assert.deepEqual(cache.get("thr_b"), [hi]);
+  // A browser copy that only extends the server's turns is kept as it is.
+  const cache2 = new Map([["thr_c", [hi, hello]]]);
+  const kept = cache2.get("thr_c");
+  const msgs = pick([hi], kept, {});
+  assert.equal(msgs, kept);
+});
+
 test("daemon notes render as system rows, not replies", () => {
   const kind = extractFunction("fwThreadMessageKind");
   assert.equal(kind("system"), "system");

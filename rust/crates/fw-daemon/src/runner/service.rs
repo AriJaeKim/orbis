@@ -320,11 +320,14 @@ impl SessionService {
         Ok(store.list_by_project(project_id, limit)?)
     }
 
+    /// Create a thread. Credentials in the title (often derived from the first
+    /// prompt) are redacted before it is stored.
     pub fn create_thread(
         &self,
         input: NewThread,
         now: DateTime<Utc>,
     ) -> Result<ThreadRecord, ServiceError> {
+        let input = redact_title(input);
         let store = self
             .store
             .lock()
@@ -345,6 +348,7 @@ impl SessionService {
         let Some(text) = initial_message.filter(|t| !t.trim().is_empty()) else {
             return self.create_thread(input, now);
         };
+        let input = redact_title(input);
         let redacted = crate::harness_api::redact_text(text);
         let bounded = crate::dynamic_rag::truncate_utf8_bytes(&redacted, MAX_MESSAGE_CONTENT_BYTES);
         let store = self
@@ -458,6 +462,13 @@ impl SessionService {
     }
 }
 
+/// Redact credentials in a new thread's title, the same way message bodies
+/// are redacted, so a secret in a prompt cannot persist through the title.
+fn redact_title(mut input: NewThread) -> NewThread {
+    input.title = crate::harness_api::redact_text(&input.title);
+    input
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -493,6 +504,27 @@ mod tests {
 
         let blank = svc.create_thread_with_initial_message(thread("thr_blank"), Some("   "), now).unwrap();
         assert!(blank.messages.is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn secrets_in_a_new_thread_title_are_redacted() {
+        let root = crate::storage::tests::temp_root("fw-service-title-redaction");
+        let svc = SessionService::without_runner(ThreadStore::open(&root).unwrap());
+        let now = Utc::now();
+        let secret = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+        let titled = |id: &str| NewThread { title: format!("use {secret} please"), ..thread(id) };
+
+        let plain = svc.create_thread(titled("thr_plain"), now).unwrap();
+        let seeded = svc
+            .create_thread_with_initial_message(titled("thr_seeded"), Some(&format!("use {secret}")), now)
+            .unwrap();
+        for record in [plain, seeded] {
+            assert!(!record.title.contains(secret), "{}", record.title);
+            assert!(record.title.starts_with("use "), "{}", record.title);
+            let stored = svc.get_thread(&record.id).unwrap();
+            assert!(!stored.title.contains(secret), "{}", stored.title);
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -69927,6 +69927,13 @@ function fwRecentWork(host, work) {
       && String(a?.content ?? "").trim() === String(b?.content ?? "").trim();
     return server.every((m, i) => same(m, cached[i])) ? cached : server;
   }
+  // When the server's turns win (a clear, or a stale browser copy), the browser
+  // copy is replaced, so a later failed load cannot bring back pre-clear turns.
+  function fwSyncThreadCache(cache, tid, msgs) {
+    const key = String(tid);
+    if (Array.isArray(msgs) && msgs.length) cache.set(key, msgs.slice(-100));
+    else cache.delete(key);
+  }
   window.__fwRecordLocalThreadMessage = function recordLocalThreadMessage(tid, role, content, label, ragTrace) {
     if (!tid || tid === MAIN_CONSOLE_ID || tid === "subs-console") return;
     const key = String(tid);
@@ -70898,6 +70905,7 @@ function fwRecentWork(host, work) {
       window.chatContext?.refresh(thread);
       const cachedMsgs = localThreadsCache.get(String(tid)) || [];
       const msgs = fwPickThreadMessages(serverMsgs, cachedMsgs, thread);
+      if (msgs !== cachedMsgs) fwSyncThreadCache(localThreadsCache, tid, msgs);
       const delegates = Array.isArray(data.delegates) ? data.delegates : [];
       work = { ...(thread.status || thread.state ? thread : work), messages: msgs };
       last = msgs.at(-1);

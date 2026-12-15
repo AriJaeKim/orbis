@@ -28,6 +28,9 @@ pub(super) struct PassiveThreadLog<'a> {
     /// Creation stamp of the thread the prompt was saved in, so the outcome is
     /// never written into a thread deleted and recreated under the same id.
     created_at: String,
+    /// Latest clear of the thread when the prompt was saved, so an outcome
+    /// still in flight is never written into history the user cleared since.
+    clear_generation: Option<String>,
 }
 
 /// Text as it is stored in the thread: credentials redacted, then bounded.
@@ -39,6 +42,12 @@ pub(crate) fn stored_text(text: &str) -> String {
 /// Console, project feeds) and not the Main Console id.
 fn is_ordinary_chat(thread: &ThreadRecord) -> bool {
     !thread.archived && thread.role.is_none() && !crate::threads::is_main_console_id(&thread.id)
+}
+
+/// Identifies the thread's latest clear. The audit is bounded, so its length
+/// can stay the same across a clear; the handoff message id cannot.
+fn clear_generation(thread: &ThreadRecord) -> Option<String> {
+    thread.clear_events.last().map(|event| event.handoff_message_id.clone())
 }
 
 impl<'a> PassiveThreadLog<'a> {
@@ -75,7 +84,8 @@ impl<'a> PassiveThreadLog<'a> {
         if !already_saved {
             append_thread_prompt_message(&threads, thread_id, "user", &prompt, now).ok()?;
         }
-        Some(Self { store, thread_id: thread_id.to_owned(), created_at: thread.created_at })
+        let clear_generation = clear_generation(&thread);
+        Some(Self { store, thread_id: thread_id.to_owned(), created_at: thread.created_at, clear_generation })
     }
 
     /// Saves the outcome of the prompt, stamped with the completion time.
@@ -100,9 +110,12 @@ impl<'a> PassiveThreadLog<'a> {
             return;
         }
         let Ok(threads) = self.store.lock() else { return };
-        // The thread may have been archived, deleted or replaced while the provider ran.
+        // The thread may have been archived, deleted, replaced or cleared while the provider ran.
         match threads.get_thread(&self.thread_id) {
-            Ok(thread) if thread.created_at == self.created_at && is_ordinary_chat(&thread) => {}
+            Ok(thread)
+                if thread.created_at == self.created_at
+                    && clear_generation(&thread) == self.clear_generation
+                    && is_ordinary_chat(&thread) => {}
             _ => return,
         }
         if let Err(error) = append_thread_prompt_message(&threads, &self.thread_id, role, content, now) {
@@ -335,6 +348,18 @@ mod tests {
         }).unwrap();
         log.finish(&Response { status: 200, headers: Vec::new(), body: br#"{"reply":"hi there"}"#.to_vec() });
         assert_eq!(turns(&thread(&store)), vec![pair("user", "hello")]);
+    }
+
+    #[test]
+    fn outcome_is_dropped_when_the_thread_was_cleared_meanwhile() {
+        let (store, config) = setup("cleared-later", Reply::Ok("hi there"));
+        let log = PassiveThreadLog::begin(Some("thr_chat"), "hello", Some(&config), now()).unwrap();
+        let tail = thread(&store).messages.last().unwrap().id.clone();
+        store.lock().unwrap().clear_with_handoff("thr_chat", &tail, "Earlier: said hello.", now()).unwrap();
+        let cleared = turns(&thread(&store));
+        log.finish(&Response { status: 200, headers: Vec::new(), body: br#"{"reply":"hi there"}"#.to_vec() });
+        assert_eq!(turns(&thread(&store)), cleared, "the late reply must not land after the clear");
+        assert!(!cleared.iter().any(|(_, content)| content == "hi there"));
     }
 
     #[test]
