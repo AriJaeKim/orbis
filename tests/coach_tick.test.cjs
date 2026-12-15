@@ -59,11 +59,21 @@ test("a fresh Coach snapshot skips polling but missing or old data triggers a re
   assert.deepEqual(calls, Array(3).fill("/v1/live"));
 });
 
+// The tick also warms the Coach lesson list and prompt history with read-only GETs (v0.3.4 wiring).
+const SIDE_READS = ["/v1/coach/lessons", "/v1/prompt/history"];
+
 test("manual tick posts no lesson decision and refreshes without the live cache", async () => {
   const calls = [];
+  const posts = [];
   const { elements } = card(async (path, opts) => {
     calls.push(path);
+    if (SIDE_READS.includes(path)) {
+      assert.equal(opts.method, undefined, path + " must stay a read");
+      assert.equal(opts.credentials, "same-origin");
+      return { ok: true, json: async () => ({}) };
+    }
     if (opts.method === "POST") {
+      posts.push(path);
       assert.equal(opts.credentials, "same-origin");
       assert.equal(opts.body, "{}");
       return { ok: true, json: async () => ({ outcome: "success", pending_l2_count: 0 }) };
@@ -71,7 +81,8 @@ test("manual tick posts no lesson decision and refreshes without the live cache"
     return live("manual", "success");
   }, { generated_at: new Date().toISOString(), coach_loop: {} });
   await elements.fwCoachRunTick.click();
-  assert.deepEqual(calls, ["/v1/coach/tick", "/v1/live?refresh=1"]);
+  assert.deepEqual(calls, ["/v1/coach/tick", ...SIDE_READS, "/v1/live?refresh=1"]);
+  assert.deepEqual(posts, ["/v1/coach/tick"], "a tick never proposes or verifies a lesson");
   assert.equal(elements.fwCoachRunTick.disabled, false);
   assert.match(elements.fwCoachTickResult.textContent, /Refreshed/);
   assert.equal(elements.fwCoachModeTag.textContent, "MANUAL REFRESH");
@@ -94,11 +105,11 @@ test("an older live snapshot cannot overwrite MANUAL REFRESH on the next schedul
   await elements.fwCoachRunTick.click();
   await poll();
   assert.equal(elements.fwCoachModeTag.textContent, "MANUAL REFRESH");
-  assert.deepEqual(calls, ["/v1/coach/tick", "/v1/live?refresh=1", "/v1/live"]);
+  assert.deepEqual(calls, ["/v1/coach/tick", ...SIDE_READS, "/v1/live?refresh=1", "/v1/live"]);
   Object.assign(cached, await snapshot("active", 0));
   await poll();
   assert.equal(elements.fwCoachModeTag.textContent, "CLOSED-LOOP · ON");
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 3 + SIDE_READS.length);
 });
 
 test("tick displays both daemon error envelopes and intake diagnostics", async () => {

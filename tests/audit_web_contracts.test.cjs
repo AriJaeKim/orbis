@@ -9,7 +9,9 @@ const fs = require("node:fs");
 const html = fs.readFileSync("web/index.html", "utf8").replace(/\r\n/g, "\n");
 const rust = (f) => fs.readFileSync("rust/crates/fw-daemon/src/" + f, "utf8");
 const httpRs = rust("http.rs");
-const modular = rust("modular_choices.rs");
+// modular_choices.rs re-exports its submodules; the RAG enum and API body live in modular_choices/.
+const ragRs = rust("modular_choices/rag.rs");
+const modular = [rust("modular_choices.rs"), ragRs, rust("modular_choices/api.rs")].join("\n");
 
 function between(start, end, from = 0) {
   const a = html.indexOf(start, from);
@@ -549,10 +551,10 @@ test("Orbit reports configured, disabled, overlay only and unavailable guard sta
 });
 
 // ───────────── Gap #2: RAG selector aligns with /v1/rag/engine ─────────────
-const rustRagIds = [...modular.matchAll(/Self::\w+ => "([a-z0-9_]+)",/g)].map((m) => m[1]);
+const rustRagIds = [...ragRs.matchAll(/Self::\w+ => "([a-z0-9_]+)",/g)].map((m) => m[1]);
 
 test("RAG engine ids in the web UI are exactly the daemon's RagEngineType ids", () => {
-  assert.deepEqual([...rustRagIds].sort(), ["binary_compact_1bit", "external_http", "fts5_keyword_only", "hybrid_bge_small", "off"]);
+  assert.deepEqual([...rustRagIds].sort(), ["binary_compact_1bit", "external_http", "fts5_keyword_only", "hybrid", "hybrid_bge_small", "off", "tree_index"]);
   const grid = [...html.matchAll(/data-rag-engine="([^"]+)"/g)].map((m) => m[1]);
   const select = [...between('id="fwEngineRagEngineSelect"', "</select>").matchAll(/<option value="([^"]+)"/g)].map((m) => m[1]);
   const labels = [...between("const RAG_ENGINE_LABELS = {", "};").matchAll(/^\s*(\w+):/gm)].map((m) => m[1]);

@@ -44,6 +44,11 @@ def bytecode_snapshot(root):
     return caches, files
 
 
+def web_node_tests(root=ROOT):
+    """Every node:test file under tests/ (web dashboard and Android), in a stable order."""
+    return sorted(path.relative_to(root).as_posix() for path in (root / "tests").rglob("*.test.*")
+                  if "node_modules" not in path.parts)
+
 
 def run(name, argv, cwd=ROOT):
     start = time.monotonic()
@@ -67,6 +72,17 @@ def run(name, argv, cwd=ROOT):
                         ran = sum(counts.values())
                         failed = counts.get("failed", 0)
                         skipped = counts.get("skipped", 0) + counts.get("todo", 0)
+                if name == "web_node":
+                    # node --test summary, from the spec ("\u2139 tests 534") or TAP ("# tests 534") reporter.
+                    node = re.match(r"(?:\u2139|#) (tests|fail|skipped|todo) (\d+)$", line.strip())
+                    if node:
+                        label, n = node[1], int(node[2])
+                        if label == "tests":
+                            ran = n
+                        elif label == "fail":
+                            failed = n
+                        else:
+                            skipped += n
                 tests = re.match(r"Ran (\d+) tests? in ", line)
                 if tests:
                     ran = int(tests[1])
@@ -105,6 +121,7 @@ def main():
         run("desktop_frontend", [npm, "test"], desktop_dir),
         run("docs", [*PYTHON, "tools/check_docs_links.py"]),
         run("python", [*PYTHON, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py", "-v"]),
+        run("web_node", [shutil.which("node") or "node", "--test", "--test-reporter=spec", *web_node_tests()]),
     ]
     final_caches, final_files = bytecode_snapshot(ROOT)
     added = sorted(final_caches - caches)

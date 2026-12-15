@@ -17119,6 +17119,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 <span class="fw-rag-opt-title"><span>Custom HTTP / External</span><span class="tag">BYO Endpoint</span></span>
                 <span class="fw-rag-opt-desc">Delegate retrieval to an external Qdrant, Chroma, or custom HTTP RAG service</span>
               </button>
+              <button class="fw-rag-opt" type="button" role="radio" aria-checked="false" data-rag-engine="tree_index">
+                <span class="fw-rag-opt-title"><span>Markdown Tree Index</span><span class="tag">Outline</span></span>
+                <span class="fw-rag-opt-desc">Retrieve indexed Markdown sections by heading</span>
+              </button>
+              <button class="fw-rag-opt" type="button" role="radio" aria-checked="false" data-rag-engine="hybrid">
+                <span class="fw-rag-opt-title"><span>Hybrid Tree + Keyword</span><span class="tag">Outline + FTS5</span></span>
+                <span class="fw-rag-opt-desc">Combine Markdown sections and local search</span>
+              </button>
               <button class="fw-rag-opt" type="button" role="radio" aria-checked="false" data-rag-engine="off">
                 <span class="fw-rag-opt-title"><span>Off</span><span class="tag amber">Disabled</span></span>
                 <span class="fw-rag-opt-desc">Disable local RAG indexing and vector retrieval completely</span>
@@ -18982,6 +18990,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 <option value="binary_compact_1bit">1-Bit Binary Compact (Low-RAM / Smart-Glasses)</option>
                 <option value="fts5_keyword_only">FTS5 Keyword-Only (Ultra-Light)</option>
                 <option value="external_http">Custom HTTP / External</option>
+                <option value="tree_index">Markdown Tree Index</option>
+                <option value="hybrid">Hybrid Tree + Keyword</option>
                 <option value="off">Off</option>
               </select>
               <button class="keycap-btn is-accent" id="fwEngineRagApplyBtn" type="button">Apply</button>
@@ -70048,6 +70058,14 @@ function fwRecentWork(host, work) {
     }
   }
 
+  // Card time in the message-history format. The W5 formatTimestamp is private to its own script.
+  function formatOutputTime(ms) {
+    try {
+      return new Date(ms).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+    } catch (_) {
+      return "";
+    }
+  }
   function collectOrchestratorOutputItems() {
     const ORCH_OUTPUTS_CAP = 24, NATIVE_OUTPUTS_PER_THREAD = 4, out = t3Outputs(), seen = new Set();
     // `at` is the record's own time, shown on the card; absent stays blank, never guessed.
@@ -70124,7 +70142,7 @@ function fwRecentWork(host, work) {
     return out.slice(0, ORCH_OUTPUTS_CAP).map(it => {
       const ms = parseScheduledTimestampMs(it.at);
       const valid = ms && Number.isFinite(ms) && Math.abs(ms) <= MAX_VALID_EPOCH_MS;
-      return { ...it, meta: [it.meta, valid && formatTimestamp(new Date(ms).toISOString())].filter(Boolean).join(" \u00b7 ") };
+      return { ...it, meta: [it.meta, valid && formatOutputTime(ms)].filter(Boolean).join(" \u00b7 ") };
     });
   }
   const ORCH_OUTPUTS_COLLAPSED_KEY = "fw.orchOutputsCollapsed.v1";
@@ -77063,6 +77081,8 @@ function openServerOrigin(raw) {
     binary_compact_1bit: "1-Bit Binary Compact",
     fts5_keyword_only: "FTS5 Keyword-Only",
     external_http: "Custom HTTP / External",
+    tree_index: "Markdown Tree Index",
+    hybrid: "Hybrid Tree + Keyword",
     off: "Off"
   };
 

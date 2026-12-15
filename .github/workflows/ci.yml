@@ -59,6 +59,14 @@ jobs:
         if: matrix.python != '3.9'
         working-directory: desktop
         run: npm ci
+      - name: Run web and Android node:test suites
+        if: matrix.python != '3.9'
+        # Every tests/**/*.test.* file (jsdom comes from the desktop npm ci above); tools/verify.py runs the same set.
+        run: |
+          mapfile -t files < <(find tests -name '*.test.*' -not -path '*/node_modules/*' | sort)
+          test "${#files[@]}" -gt 0
+          echo "Running ${#files[@]} node:test files"
+          node --test --test-reporter=spec "${files[@]}"
       - name: Cache Rust builds for Smoke
         if: matrix.python != '3.9'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
