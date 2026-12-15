@@ -20,7 +20,7 @@ struct ProfileReading {
     modified: SystemTime,
 }
 
-pub(super) fn read_strict_json_object(
+pub(crate) fn read_strict_json_object(
     path: &Path,
 ) -> io::Result<Option<(Map<String, Value>, SystemTime)>> {
     verify_parent_no_reparse(path)?;
@@ -47,7 +47,7 @@ fn parse_runtime_state_str(raw: &str) -> ColabRuntimeState {
     match raw.trim().to_ascii_lowercase().as_str() {
         "ready" | "running" => ColabRuntimeState::Running,
         "starting" => ColabRuntimeState::Starting,
-        "stopped" | "stopping" => ColabRuntimeState::Stopped,
+        "stopped" | "stopping" | "cleared" => ColabRuntimeState::Stopped,
         _ => ColabRuntimeState::Unknown,
     }
 }

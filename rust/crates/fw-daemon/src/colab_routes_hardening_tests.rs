@@ -218,6 +218,92 @@ fn clear_lock_route_clears_stale_lock_and_last_error() {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[test]
+fn clear_lock_route_repairs_warm_ledgers_and_retry_consumes_cleared_receipts() {
+    let (root, fw_dir, toggles) = fw_dir_with_headroom("fw-colab-clear-warm");
+    let t4 = fw_dir.join("qwen4-abliterated-colab-t4-warm");
+    let legacy = fw_dir.join("qwen4-colab-warm");
+    let other = fw_dir.join("unrelated-warm");
+    let date = Utc::now().format("%Y-%m-%d").to_string();
+    let mut budget = json!({"active":{"session":"old"}, "spent":12.5,
+        "daily_date":date, "daily_spent":1.25});
+    let result = json!({"status":"unverified", "model":"m", "settled_cu":12.5});
+    for dir in [&t4, &legacy, &other] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("budget.json"), budget.to_string()).unwrap();
+        fs::write(dir.join("last-result.json"), result.to_string()).unwrap();
+        fs::write(dir.join("last-error.txt"), "teardown failed").unwrap();
+    }
+    let read = |path: PathBuf| serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap();
+    let local = Arc::new(
+        LocalColabController::new(
+            &fw_dir,
+            &toggles,
+            runner(0, Ok(ColabCommandOutput::default())),
+        )
+        .with_admission_lock_path(None),
+    );
+    let ctrl: Arc<dyn ColabController> = local.clone();
+    for _ in 0..2 {
+        let (status, body) = post_clear_lock(Some(&ctrl), true, r#"{"tier":"t4"}"#);
+        assert_eq!(status, 200, "{body}");
+    }
+    assert_eq!(read(other.join("budget.json")), budget);
+    assert!(other.join("last-error.txt").exists());
+    budget["active"] = Value::Null;
+    let mut cleared = result;
+    cleared["status"] = json!("cleared");
+    for dir in [&t4, &legacy] {
+        assert_eq!(read(dir.join("budget.json")), budget);
+        assert_eq!(read(dir.join("last-result.json")), cleared);
+        assert!(!dir.join("last-error.txt").exists());
+    }
+    local.start(&ColabStartRequest::default()).unwrap();
+    wait_until(|| !local.is_in_flight());
+    for dir in [&t4, &legacy] {
+        assert_eq!(read(dir.join("last-result.json"))["status"], "stopped");
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn clear_lock_preflights_all_profiles_before_mutating_any_state() {
+    let (root, fw_dir, toggles) = fw_dir_with_headroom("fw-colab-clear-preflight");
+    let l4 = fw_dir.join("qwen4-abliterated-colab-l4-warm");
+    let t4 = fw_dir.join("qwen-colab-t4-warm");
+    fs::create_dir_all(&t4).unwrap();
+    let marker = fw_dir.join(".colab-run-unverified");
+    let receipt = l4.join("last-result.json");
+    let original = r#"{"status":"unverified"}"#;
+    fs::write(&receipt, original).unwrap();
+    fs::write(&marker, "x").unwrap();
+    let ctrl: Arc<dyn ColabController> = Arc::new(
+        LocalColabController::new(
+            &fw_dir,
+            &toggles,
+            runner(0, Ok(ColabCommandOutput::default())),
+        )
+        .with_admission_lock_path(None),
+    );
+    let busy = crate::storage::lock(&t4.join("service.lock"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(post_clear_lock(Some(&ctrl), true, "{}").0, 409);
+    drop(busy);
+    let outside = root.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("last-error.txt"), "keep").unwrap();
+    let guard =
+        crate::storage::tests::RedirectGuard::new(fw_dir.join("qwen4-colab-g4-warm"), &outside);
+    assert_eq!(post_clear_lock(Some(&ctrl), true, "{}").0, 503);
+    drop(guard);
+    fs::write(t4.join("budget.json"), "{broken").unwrap();
+    assert_eq!(post_clear_lock(Some(&ctrl), true, "{}").0, 503);
+    assert_eq!(fs::read_to_string(&receipt).unwrap(), original);
+    assert!(marker.exists() && outside.join("last-error.txt").exists());
+    let _ = fs::remove_dir_all(root);
+}
+
 // Clear Lock: refused (409) while a local runner is alive, nothing removed.
 #[test]
 fn clear_lock_route_returns_409_while_runner_alive() {
@@ -228,6 +314,8 @@ fn clear_lock_route_returns_409_while_runner_alive() {
         format!(r#"{{"token":"t","pid":{}}}"#, std::process::id()),
     )
     .unwrap();
+    let error = fw_dir.join("qwen4-abliterated-colab-l4-warm/last-error.txt");
+    fs::write(&error, "keep").unwrap();
     let idle = runner(0, Ok(ColabCommandOutput::default()));
     let ctrl: Arc<dyn ColabController> = Arc::new(
         LocalColabController::new(&fw_dir, &toggles, idle)
@@ -236,7 +324,7 @@ fn clear_lock_route_returns_409_while_runner_alive() {
     let (status, body) = post_clear_lock(Some(&ctrl), true, "{}");
     assert_eq!(status, 409, "{body}");
     assert_eq!(body["error"]["code"], "colab_state_conflict");
-    assert!(lock.exists());
+    assert!(lock.exists() && error.exists());
     let _ = fs::remove_dir_all(&root);
 }
 

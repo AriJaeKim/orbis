@@ -7,7 +7,11 @@ pub use process::StdColabProcessRunner;
 #[cfg(test)]
 pub(super) use process::runner_failure_message;
 use process::validate_colab_command_spec;
-use status::read_strict_json_object;
+pub(crate) use status::read_strict_json_object;
+
+pub(crate) fn warm_dirs(fw_dir: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    COLAB_PROFILE_SPECS.iter().map(|spec| fw_dir.join(spec.dir_name))
+}
 
 #[derive(Clone, Copy)]
 struct ColabProfileSpec {
@@ -422,6 +426,7 @@ impl ColabController for LocalColabController {
                     ));
                 }
                 None => {
+                    crate::colab_clear_lock::prepare_cleared_receipts(&self.fw_dir)?;
                     inflight.action = Some(ColabAction::Start);
                     inflight.tier = Some(tier);
                     inflight.last_error = None;

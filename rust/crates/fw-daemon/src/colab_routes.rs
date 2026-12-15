@@ -65,6 +65,7 @@ mod probe;
 #[cfg(test)]
 use controller::runner_failure_message;
 pub use controller::{LocalColabController, StdColabProcessRunner};
+pub(crate) use controller::{read_strict_json_object, warm_dirs};
 pub(crate) use handlers::{
     colab_no_controller, map_colab_error, reject_query, respond_colab_settings,
     respond_colab_start, respond_colab_status, respond_colab_stop, status_json_response,
