@@ -123,10 +123,19 @@ fn applying_a_connection_profile_never_changes_the_process_soft_heap_limit() {
 
 #[test]
 fn constrained_tiers_set_a_process_wide_soft_heap_limit_sqlite_reports_back() {
+    struct RestoreHeapLimit(i64);
+    impl Drop for RestoreHeapLimit {
+        fn drop(&mut self) {
+            if let Ok(conn) = Connection::open_in_memory() {
+                let _ = conn.pragma_update(None, "soft_heap_limit", self.0);
+            }
+        }
+    }
     let _guard = SOFT_HEAP_LIMIT_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let before = current_soft_heap_limit();
+    let restore_guard = RestoreHeapLimit(before);
     for (tier, limit) in [
         (SqliteMemoryTier::Mobile, 16 * 1024 * 1024),
         (SqliteMemoryTier::SmartGlasses, 4 * 1024 * 1024),
@@ -139,10 +148,7 @@ fn constrained_tiers_set_a_process_wide_soft_heap_limit_sqlite_reports_back() {
         // Process-wide: an unrelated, freshly opened connection sees the same limit.
         assert_eq!(current_soft_heap_limit(), limit, "{tier:?}");
     }
-    let restore = Connection::open_in_memory().unwrap();
-    restore
-        .pragma_update(None, "soft_heap_limit", before)
-        .unwrap();
+    drop(restore_guard);
     assert_eq!(current_soft_heap_limit(), before);
 }
 

@@ -144,6 +144,9 @@ impl SqliteMemoryProfile {
                 tier,
                 cache_size_kib: SMART_GLASSES_CACHE_SIZE_KIB,
                 mmap_bytes: SMART_GLASSES_MMAP_BYTES,
+                // Requests disk spill where SQLite allows it; on builds compiled with
+                // SQLITE_TEMP_STORE=3 (e.g. bundled libsqlite3-sys on Android), SQLite keeps
+                // temp storage in RAM and relies on `soft_heap_limit` + `cache_size` bounds.
                 temp_store: SqliteTempStore::File,
                 soft_heap_limit_bytes: Some(SMART_GLASSES_SOFT_HEAP_LIMIT_BYTES),
             },
@@ -201,16 +204,11 @@ pub fn active_profile() -> SqliteMemoryProfile {
 /// Install `profile` for the rest of the process and apply its soft heap limit. The first install
 /// wins; later calls return the already-installed profile unchanged.
 pub fn install_process_profile(profile: SqliteMemoryProfile) -> SqliteMemoryProfile {
-    let mut installed_now = false;
-    let active = *PROCESS_PROFILE.get_or_init(|| {
-        installed_now = true;
+    *PROCESS_PROFILE.get_or_init(|| {
+        // Advisory only: apply before publishing so concurrent callers see the initialized limit.
+        let _ = profile.apply_process_soft_heap_limit();
         profile
-    });
-    if installed_now {
-        // Advisory only: a failure leaves SQLite's default (no limit) in place.
-        let _ = active.apply_process_soft_heap_limit();
-    }
-    active
+    })
 }
 
 /// Resolve the tier from `FW_SQLITE_MEMORY_TIER` (if valid) or `<state_dir>/rag-policy.json`.
