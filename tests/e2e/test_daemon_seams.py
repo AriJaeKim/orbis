@@ -37,13 +37,19 @@ EXTERNAL_PROBE_PREFIXES = (
 class DaemonSeams(LiveDaemonCase):
     def tearDown(self):
         self.stop()
-        files = {
-            p.relative_to(self.root).as_posix()
-            for p in self.root.rglob("*")
-            if (p.is_file() or p.is_symlink())
-            and not p.relative_to(self.root).as_posix().startswith(EXTERNAL_PROBE_PREFIXES)
-        }
-        self.assertFalse(files - ROOT_FILES, f"Unregistered daemon files: {sorted(files - ROOT_FILES)}")
+        powershell = self.root / "home/AppData/Local/Microsoft/PowerShell"
+        unexpected = set()
+        for path in self.root.rglob("*"):
+            if not path.is_symlink():
+                if not path.is_file():
+                    continue
+                # PowerShell creates a per-host startup cache in the isolated profile.
+                if path.parent == powershell and path.name.startswith("StartupProfileData-"):
+                    continue
+            name = path.relative_to(self.root).as_posix()
+            if name not in ROOT_FILES and not name.startswith(EXTERNAL_PROBE_PREFIXES):
+                unexpected.add(name)
+        self.assertFalse(unexpected, f"Unregistered daemon files: {sorted(unexpected)}")
 
     def test_canonical_routes(self):
         schemas = {
