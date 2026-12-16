@@ -18,9 +18,10 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 type RefillAdmission<'a> = &'a mut dyn FnMut(usize, &crate::toggles::ToggleState) -> Result<(), ServiceError>;
+type PromptApproval<'a> = &'a mut dyn FnMut(&str, &crate::toggles::ToggleState) -> bool;
 
-/// The callback runs before the write. The flag is set only after the write succeeds.
-type RefillDispatch<'a> = (RefillAdmission<'a>, &'a mut bool);
+/// The callbacks run under the creation lock before the write. The flag is set only after the write succeeds.
+type RefillDispatch<'a> = (RefillAdmission<'a>, PromptApproval<'a>, &'a mut bool);
 
 #[derive(Debug)]
 pub(crate) struct RefillFailure {
@@ -143,6 +144,7 @@ impl SessionService {
         lineage: Option<DelegateLineage>,
         batch: Option<&DelegateBatch>,
         refill_admission: Option<RefillAdmission<'_>>,
+        prompt_approval: Option<(&str, PromptApproval<'_>)>,
         now: DateTime<Utc>,
     ) -> Result<DelegateRun, ServiceError> {
         let store = self
@@ -159,7 +161,13 @@ impl SessionService {
                 let settings = crate::toggles::ToggleStore::new(store.state_dir())
                     .load()
                     .map_err(|_| ServiceError::Unavailable("toggle_store_unavailable"))?;
-                Self::check_stream_limits(&store, &settings, provider, refill_admission)
+                Self::check_stream_limits(&store, &settings, provider, refill_admission)?;
+                if let Some((prompt, approve)) = prompt_approval
+                    && !approve(prompt, &settings)
+                {
+                    return Err(ServiceError::Unavailable("refill_requires_approval"));
+                }
+                Ok(())
             })
         };
         let Some(batch) = batch else {
@@ -258,7 +266,7 @@ impl SessionService {
         let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let signals = self.loopback_cancels.clone();
         let mut pending = signals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let run = self.persist_delegate(input, lineage, batch.as_ref(), None, now)?;
+        let run = self.persist_delegate(input, lineage, batch.as_ref(), None, None, now)?;
         pending.insert(run.id.clone(), cancelled.clone());
         drop(pending);
         let sink = self.coordinated_sink();
@@ -356,12 +364,12 @@ impl SessionService {
         &self,
         input: StartDelegateRequest,
         effort: Option<crate::dispatch_eval::EffortLevel>,
-        approve_prompt: impl FnOnce(&str) -> bool,
+        mut approve_prompt: impl FnMut(&str, &crate::toggles::ToggleState) -> bool,
         admit: RefillAdmission<'_>,
         now: DateTime<Utc>,
     ) -> Result<(DelegateRun, CommandPlan), RefillFailure> {
         let mut persisted = false;
-        self.start_delegate(input, None, effort, None, Some((admit, &mut persisted)), approve_prompt, now)
+        self.start_delegate(input, None, effort, None, Some((admit, &mut approve_prompt, &mut persisted)), now)
             .map(|(run, plan, _)| (run, plan))
             .map_err(|error| RefillFailure { error, persisted })
     }
@@ -379,7 +387,7 @@ impl SessionService {
         batch: Option<DelegateBatch>,
         now: DateTime<Utc>,
     ) -> Result<(DelegateRun, CommandPlan, Option<ProvisionedWorktree>), ServiceError> {
-        self.start_delegate(input, isolation, effort, batch, None, |_| true, now)
+        self.start_delegate(input, isolation, effort, batch, None, now)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -390,7 +398,6 @@ impl SessionService {
         effort: Option<crate::dispatch_eval::EffortLevel>,
         batch: Option<DelegateBatch>,
         refill: Option<RefillDispatch<'_>>,
-        approve_prompt: impl FnOnce(&str) -> bool,
         now: DateTime<Utc>,
     ) -> Result<(DelegateRun, CommandPlan, Option<ProvisionedWorktree>), ServiceError> {
         validate_delegate_fields(&input.provider, &input.model, &input.prompt)?;
@@ -400,9 +407,6 @@ impl SessionService {
             input.worktree.as_deref(),
             &mut input.prompt,
         )?;
-        if !approve_prompt(&input.prompt) {
-            return Err(ServiceError::Unavailable("refill_requires_approval"));
-        }
         self.create_prepared_delegate(input, None, isolation, effort, batch, refill, now)
     }
 
@@ -513,7 +517,10 @@ impl SessionService {
             }
         };
 
-        let (admission, persisted) = refill.unzip();
+        let (admission, approve_prompt, persisted) = match refill {
+            Some((a, p, b)) => (Some(a), Some(p), Some(b)),
+            None => (None, None, None),
+        };
         let created = self.persist_delegate(
             NewDelegate {
                 id: input.id,
@@ -525,6 +532,7 @@ impl SessionService {
             lineage,
             batch.as_ref(),
             admission,
+            approve_prompt.map(|f| (input.prompt.as_str(), f)),
             now,
         );
         let created = match created {

@@ -73,13 +73,16 @@ impl<'a> Routes<'a> {
         })
     }
 
-    pub fn admission(&self, prompt: &str) -> Option<AutoRoutePolicy> {
+    pub fn admission(&self, toggles: &ToggleState, prompt: &str) -> Option<AutoRoutePolicy> {
         // Reload mutable grants while retaining the startup-frozen security flags.
-        self.classify(&self.store.load().ok()?, prompt)
+        self.classify_with(toggles, &self.store.load().ok()?, prompt)
     }
 
     fn classify(&self, admitted: &AutoPolicy, prompt: &str) -> Option<AutoRoutePolicy> {
-        let t = self.toggles;
+        self.classify_with(self.toggles, admitted, prompt)
+    }
+
+    fn classify_with(&self, t: &ToggleState, admitted: &AutoPolicy, prompt: &str) -> Option<AutoRoutePolicy> {
         if t.auto_delegation.as_ref().is_some_and(|d| !d.enabled)
             || admitted.auto_delegate_mode == AutoDelegateMode::Off
             || self.store.frozen_security_flags().requires_confirmation(prompt, &[]).ok()?

@@ -41,7 +41,15 @@ pub(crate) fn prompt_count(web: Option<&crate::web_host_routes::WebHostConfig>) 
 mod routing;
 use routing::Routes;
 
-fn backlog(dir: &Path, routes: &mut Routes, input: &mut Input) -> Option<()> {
+fn backlog(
+    dir: &Path,
+    t: &ToggleState,
+    policy: Option<&SlotRefillPolicy>,
+    automatic: bool,
+    active: Option<usize>,
+    routes: &mut Routes,
+    input: &mut Input,
+) -> Option<()> {
     use crate::storage::regular_exists_no_follow;
     let path = dir.join("backlog.sqlite3");
     if !regular_exists_no_follow(&path).ok()? {
@@ -141,6 +149,13 @@ fn backlog(dir: &Path, routes: &mut Routes, input: &mut Input) -> Option<()> {
         let Some(provider) = routes.select(&candidate.task_id, &prompt, revision, position.clone(), &input.snapshot) else {
             continue;
         };
+        if automatic
+            && let Some(policy) = policy
+            && active.is_some_and(|n| n >= candidate_capacity(t, policy, &input.snapshot, &provider))
+        {
+            routes.selected.remove(&candidate.task_id);
+            continue;
+        }
         let checkout = routes.checks.checkout(path);
         // Resume only past an entirely invalid batch. A full pool must retry
         // the highest priority valid candidate when a slot opens.
@@ -363,7 +378,8 @@ fn local(
     for provider in input.snapshot.provider_gates.keys().filter(|p| modes["provider_pacing_modes"][*p] == "burn") {
         input.snapshot.burn_mode_providers.insert(provider.into());
     }
-    backlog(dir, routes, &mut input)?;
+    let policy = effective_policy(t, config);
+    backlog(dir, t, policy.as_ref(), automatic_refill(t), active, routes, &mut input)?;
     Some(input)
 }
 
@@ -553,8 +569,8 @@ pub(crate) fn tick(
                             &candidate.provider,
                             (&route.model, route.effort),
                             &route.revision,
-                            |prompt| {
-                                approval_held = !routes.admission(prompt).is_some_and(|policy| {
+                            |prompt, settings| {
+                                approval_held = !routes.admission(settings, prompt).is_some_and(|policy| {
                                     policy.allows_endpoint(&candidate.provider)
                                         && (!policy.ml_isolation()
                                             || crate::runner::targets::ml_target(&candidate.provider, &route.model))
