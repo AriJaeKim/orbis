@@ -196,6 +196,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::WakeInbox | Resource::PrWatches | Resource::PrCiLogs(_) => {
             matches!(method, "GET" | "HEAD")
         }
+        Resource::PrWatchSettings => method == "PUT",
         Resource::PrWatchCreate | Resource::PrCiRerun(_) => method == "POST",
         Resource::PrUnwatch(_) => method == "DELETE",
     }

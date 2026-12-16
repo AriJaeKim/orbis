@@ -207,6 +207,16 @@ test("Monitor sends a connected private bearer only to same-origin control route
     assert.equal(calls.get(path), "Bearer synthetic", path);
   }
   assert.equal(calls.get("/v1/prs"), null);
+  for (const path of ["/v1/capabilities", "/v1/prs", "/v1/prs/settings", "/v1/prs/watch",
+    "/v1/prs/watch/pr_abc", "/v1/prs/pr_abc/ci-logs", "/v1/prs/pr_abc/ci-rerun",
+    "/v1/projects/app/memory?q=test", "/v1/projects/app/memory/mem_123"]) {
+    await window.fwPrivateFetch(path);
+    assert.equal(calls.get(path), "Bearer synthetic", path);
+  }
+  for (const path of ["https://elsewhere.invalid/v1/prs/settings", "/v1/prs/unknown",
+    "/v1/projects/app/memory/more/extra", "/v1/projects/app/rules"]) {
+    assert.throws(() => window.fwPrivateFetch(path));
+  }
   assert.throws(() => window.fwPrivateFetch("https://elsewhere.invalid/v1/harnesses"));
   assert.throws(() => window.fwPrivateFetch("https://elsewhere.invalid/v1/reviews"));
 });

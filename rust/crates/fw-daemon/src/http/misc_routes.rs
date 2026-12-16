@@ -83,13 +83,56 @@ pub(super) fn pr_watch_error(err: crate::pr_watch::PrWatchError) -> Response {
     error(err.status, err.code)
 }
 
-/// `/v1/prs` routes. Every route answers 503 `pr_watch_unavailable` when the watcher is off.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrWatchSettings {
+    enabled: bool,
+}
+
+fn save_pr_watch_settings(head: &Head<'_>, svc: &SessionService) -> Result<Response, Response> {
+    let Some(path) = &svc.pr_watch_config else {
+        return Err(error(503, "pr_watch_settings_unavailable"));
+    };
+    if head.query.is_some() {
+        return Err(error(400, "unknown_query_parameter"));
+    }
+    let PrWatchSettings { enabled } =
+        parse_json_body_with_limit(head.body, MAX_PR_WATCH_BODY_BYTES)?;
+    let mut lock_path = path.as_os_str().to_owned();
+    lock_path.push(".lock");
+    let _guard = fw_core::storage::lock_sidecar(
+        std::path::Path::new(&lock_path),
+        Duration::from_millis(500),
+        Duration::from_millis(25),
+    )
+    .map_err(|_| error(503, "config_unavailable"))?;
+    let mut config =
+        read_existing_json_object(path).map_err(|_| error(503, "config_unavailable"))?;
+    let section = config.entry("pr_watch").or_insert_with(|| json!({}));
+    if !section.is_object() {
+        return Err(error(503, "config_unavailable"));
+    }
+    if enabled {
+        svc.prepare_pr_watcher()
+            .map_err(|_| error(503, "pr_watch_unavailable"))?;
+    }
+    section["enabled"] = json!(enabled);
+    write_json_object(path, &config).map_err(|_| error(500, "config_write_failed"))?;
+    svc.pr_watch_enabled
+        .store(enabled, std::sync::atomic::Ordering::Release);
+    Ok(json_response(200, &json!({"enabled":enabled})))
+}
+
+/// Watch operations require opt-in. Settings remain accessible while polling is off.
 pub(super) fn respond_pr_watch(
     res: Resource<'_>,
     head: &Head<'_>,
     svc: &SessionService,
     now: DateTime<Utc>,
 ) -> Response {
+    if matches!((res, head.method), (Resource::PrWatchSettings, "PUT")) {
+        return save_pr_watch_settings(head, svc).unwrap_or_else(|response| response);
+    }
     let Some(watcher) = svc.pr_watcher() else {
         return error(503, "pr_watch_unavailable");
     };

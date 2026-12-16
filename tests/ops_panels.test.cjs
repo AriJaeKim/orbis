@@ -304,7 +304,7 @@ test("error and unavailable states never render unknown as 0", async () => {
   assert.ok(telText.includes("\u2014"), "missing telemetry values should render em-dash");
   assert.doesNotMatch(telText, /\b0\.0 MiB\b|\b0%\b/);
 
-  assert.match(allText(findNode(monitor, n => n.id === "fwOpsPrs")), /DISABLED.*503: pr_watch_unavailable.*Retry.*"pr_watch": \{"enabled": true\}/);
+  assert.match(allText(findNode(monitor, n => n.id === "fwOpsPrs")), /DISABLED.*503: pr_watch_unavailable.*Retry.*Settings.*PR Watch/);
   assert.match(allText(findNode(monitor, n => n.id === "fwOpsWake")), /UNAVAILABLE.*Auth required \(HTTP 401: unauthorized\)/);
   assert.match(allText(findNode(monitor, n => n.id === "fwOpsDelegates")), /UNAVAILABLE.*503: session_service_unavailable/);
   assert.match(allText(findNode(monitor, n => n.id === "fwOpsExperiments")), /UNAVAILABLE.*503: experiment_store_unavailable/);

@@ -181,6 +181,7 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         "/v1/wake/poll" => Some(Resource::WakePoll),
         "/v1/wake/delivery" => Some(Resource::WakeDelivery),
         "/v1/wake/inbox" => Some(Resource::WakeInbox),
+        "/v1/prs/settings" => Some(Resource::PrWatchSettings),
         "/v1/prs" => Some(Resource::PrWatches),
         "/v1/prs/watch" => Some(Resource::PrWatchCreate),
         SCHEDULES_PATH => Some(Resource::Schedules),

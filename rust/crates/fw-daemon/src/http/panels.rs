@@ -121,6 +121,15 @@ pub(super) fn respond(
     }
 }
 
+pub(super) fn gh_available() -> bool {
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|dir| {
+            dir.join(if cfg!(windows) { "gh.exe" } else { "gh" })
+                .is_file()
+        })
+    })
+}
+
 impl LoopbackServer {
     /// Fills in harness and gh observations; the caller reports its own workers.
     pub(crate) fn capture_runtime(
@@ -129,13 +138,7 @@ impl LoopbackServer {
         workers: crate::runtime_capabilities::RuntimeWiring,
     ) {
         use crate::runtime_capabilities::{RuntimeWiring, snapshot};
-        let gh_available = workers.pr_watcher_attached
-            && std::env::var_os("PATH").is_some_and(|paths| {
-                std::env::split_paths(&paths).any(|dir| {
-                    dir.join(if cfg!(windows) { "gh.exe" } else { "gh" })
-                        .is_file()
-                })
-            });
+        let gh_available = workers.pr_watcher_attached && gh_available();
         let wiring = RuntimeWiring {
             harness_attached: self.harness.is_some(),
             gh_available,

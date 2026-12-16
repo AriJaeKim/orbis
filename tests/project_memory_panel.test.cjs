@@ -59,8 +59,11 @@ test("create, search, edit, pin, unpin and delete use the authenticated scoped r
     requests.push([options.method, url]);
     const data = options.body && JSON.parse(options.body);
     if (options.method === "GET") return success({ memories: row ? [row] : [] });
-    if (options.method === "POST") row = { ...data, id: "mem_1" };
-    if (options.method === "PATCH") Object.assign(row, data);
+    if (options.method === "POST") row = { ...data, id: "mem_1", updated_at_ms: 1 };
+    if (options.method === "PATCH") {
+      assert.equal(data.expected_updated_at_ms, row.updated_at_ms);
+      Object.assign(row, data, {updated_at_ms: row.updated_at_ms + 1});
+    }
     if (options.method === "DELETE") row = null;
     return success({ memory: row });
   });
@@ -130,4 +133,33 @@ test("a rejected write keeps the draft and shows the error", async () => {
   assert.equal(find("Content").value, "draft");
   assert.equal(find("FORM").hidden, false);
   assert.ok(find("Project memory is full. Delete an entry before adding another."));
+});
+
+test("two tabs send only changed fields and keep the stale draft on conflict", async () => {
+  const row = { id: "m", key: " build ", content: "old", category: "build", updated_at_ms: 12 };
+  const patches = [];
+  const fetch = async (_, options) => {
+    if (options.method === "GET") return success({ memories: [{ ...row }] });
+    const patch = JSON.parse(options.body);
+    patches.push(patch);
+    if (patch.expected_updated_at_ms !== row.updated_at_ms) return { ok: false, status: 409 };
+    Object.assign(row, patch, { updated_at_ms: row.updated_at_ms + 1 });
+    return success({ memory: row });
+  };
+  const first = harness(fetch), second = harness(fetch);
+  for (const tab of [first, second]) {
+    await tab.mount("app");
+    await tab.click("Edit");
+  }
+  first.find("Content").value = "new";
+  await first.find("FORM").fire("submit");
+  const evidence = second.find("Evidence (file:line or document)");
+  evidence.value = "test.rs:4";
+  await second.find("FORM").fire("submit");
+  assert.deepEqual(patches, [{ content: "new", expected_updated_at_ms: 12 },
+    { evidence_ref: "test.rs:4", expected_updated_at_ms: 12 }]);
+  assert.equal(row.content, "new");
+  assert.equal(second.find("FORM").hidden, false);
+  assert.equal(evidence.value, "test.rs:4");
+  assert.ok(second.find("This memory changed in another tab. Copy your edits, then Show all and reopen it."));
 });

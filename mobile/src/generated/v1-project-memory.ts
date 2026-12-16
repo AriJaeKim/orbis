@@ -13,6 +13,7 @@ export type PatchProjectMemory = {
   commit_sha?: string | null;
   content?: string;
   evidence_ref?: string | null;
+  expected_updated_at_ms?: number;
   key?: string;
   pinned?: boolean;
 } & (
@@ -20,6 +21,7 @@ export type PatchProjectMemory = {
   | { "commit_sha": string | null }
   | { "content": string }
   | { "evidence_ref": string | null }
+  | { "expected_updated_at_ms": number }
   | { "key": string }
   | { "pinned": boolean }
 );

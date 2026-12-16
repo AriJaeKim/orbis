@@ -73,6 +73,7 @@ export const V1_ROUTES = Object.freeze({
   getProvidersAuth: "/v1/providers/auth",
   postProvidersTest: "/v1/providers/test",
   getPrs: "/v1/prs",
+  putPrsSettings: "/v1/prs/settings",
   postPrsWatch: "/v1/prs/watch",
   deletePrsWatchId: "/v1/prs/watch/{id}",
   getPrsIdCiLogs: "/v1/prs/{id}/ci-logs",
@@ -111,6 +112,7 @@ export const V1_ROUTES = Object.freeze({
   postToggles: "/v1/toggles",
   getTokenEconomics: "/v1/token-economics",
   postTranscribe: "/v1/transcribe",
+  postUpdaterCheck: "/v1/updater/check",
   postUpdaterRemove: "/v1/updater/remove",
   postUpdaterRestore: "/v1/updater/restore",
   getUpdaterStatus: "/v1/updater/status",
@@ -350,6 +352,9 @@ export const V1_CLIENT = Object.freeze({
   async getPrs<T>(request: Request<"GET", typeof V1_ROUTES.getPrs, T>) {
     return request("GET", V1_ROUTES.getPrs);
   },
+  async putPrsSettings<T>(request: Request<"PUT", typeof V1_ROUTES.putPrsSettings, T>) {
+    return request("PUT", V1_ROUTES.putPrsSettings);
+  },
   async postPrsWatch<T>(request: Request<"POST", typeof V1_ROUTES.postPrsWatch, T>) {
     return request("POST", V1_ROUTES.postPrsWatch);
   },
@@ -468,6 +473,9 @@ export const V1_CLIENT = Object.freeze({
   },
   async postTranscribe<T>(request: Request<"POST", typeof V1_ROUTES.postTranscribe, T>) {
     return request("POST", V1_ROUTES.postTranscribe);
+  },
+  async postUpdaterCheck<T>(request: Request<"POST", typeof V1_ROUTES.postUpdaterCheck, T>) {
+    return request("POST", V1_ROUTES.postUpdaterCheck);
   },
   async postUpdaterRemove<T>(request: Request<"POST", typeof V1_ROUTES.postUpdaterRemove, T>) {
     return request("POST", V1_ROUTES.postUpdaterRemove);

@@ -35,6 +35,7 @@ pub(crate) enum Error {
     Invalid,
     Missing,
     Full,
+    Conflict,
     Unavailable,
 }
 type Result<T> = std::result::Result<T, Error>;
@@ -187,6 +188,8 @@ impl Store {
         now: i64,
     ) -> Result<ProjectMemory> {
         scope(project)?;
+        let mut patch = patch;
+        let expected = patch.expected_updated_at_ms.take();
         if patch == PatchProjectMemory::default() {
             return Err(Error::Invalid);
         }
@@ -196,13 +199,17 @@ impl Store {
             .query_row(&format!("{SELECT} AND id = ?2"), [project, id], row)
             .optional()?
             .ok_or(Error::Missing)?;
+        if expected.is_some_and(|revision| revision != m.updated_at_ms) {
+            return Err(Error::Conflict);
+        }
         m.key = patch.key.unwrap_or(m.key);
         m.category = patch.category.unwrap_or(m.category);
         m.content = patch.content.unwrap_or(m.content);
         m.evidence_ref = patch.evidence_ref.unwrap_or(m.evidence_ref);
         m.commit_sha = patch.commit_sha.unwrap_or(m.commit_sha);
         m.pinned = patch.pinned.unwrap_or(m.pinned);
-        m.updated_at_ms = now;
+        // A rapid edit or clock rollback must still advance the compare-and-set token.
+        m.updated_at_ms = now.max(m.updated_at_ms.checked_add(1).ok_or(Error::Unavailable)?);
         validate(&m)?;
         tx.execute(
             "UPDATE project_memories SET key=?, category=?, content=?, evidence_ref=?,
@@ -214,7 +221,7 @@ impl Store {
                 m.evidence_ref,
                 m.commit_sha,
                 m.pinned,
-                now,
+                m.updated_at_ms,
                 project,
                 id
             ],

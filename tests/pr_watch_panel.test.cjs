@@ -76,3 +76,24 @@ test("shows fallback checks, discards stale logs on head changes and rejects uns
   assert.match(root.textContent, /Invalid watch identifier/);
   assert.equal(root.querySelector("article"), null);
 });
+
+test("enable and disable PR Watch live using the primary daemon setting", async t => {
+  let enabled = false;
+  const {root, calls, click} = await open(t, (path, method, payload) => {
+    if (path === "/v1/capabilities") return {runtime: {prs: {
+      configurable: true, enabled, status: enabled ? "active" : "disabled"
+    }}};
+    if (path === "/v1/prs/settings") {
+      assert.equal(method, "PUT");
+      enabled = payload.enabled;
+      return {enabled};
+    }
+    assert.equal(enabled, true);
+    return {watches: [watch()]};
+  });
+  await click("Enable PR Watch");
+  assert.match(root.textContent, /owner\/repo/);
+  await click("Disable PR Watch");
+  assert.equal(root.querySelector("article"), null);
+  assert.deepEqual(calls.filter(c => c[1] === "PUT").map(c => c[2]), [{enabled:true}, {enabled:false}]);
+});

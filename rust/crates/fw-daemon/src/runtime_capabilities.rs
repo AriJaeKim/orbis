@@ -11,7 +11,7 @@ const CONFIGURE_TARGET: &str = "Configure a loopback server in native_harness.ta
 const CHECK_HARNESS: &str = "Check daemon startup logs for native harness initialization errors.";
 const CONFIGURE_RUNNER: &str = "Set delegate_runner.enabled to true and restart the daemon.";
 const CHECK_RUNNER: &str = "Check delegate_runner.program_paths and runner startup errors.";
-const ENABLE_PRS: &str = "Set pr_watch.enabled to true and restart the daemon.";
+const ENABLE_PRS: &str = "Enable PR Watch in Settings on the primary daemon.";
 const CHECK_WATCHER: &str = "Check daemon startup logs and access to pr_watches.json.";
 const CHECK_GH: &str = "Install gh on the daemon PATH and verify access with gh auth status.";
 const ENABLE_TIMERS: &str = "Set daemon_hook_timers.enabled to true and restart the daemon.";
@@ -65,6 +65,21 @@ pub struct RuntimeCapabilities {
     pub slot_refill: Capability,
 }
 
+pub(crate) fn pr_status(enabled: bool, shared: bool, attached: bool, gh: bool) -> Capability {
+    use Capability::*;
+    if !enabled {
+        Disabled(ENABLE_PRS)
+    } else if shared {
+        Unavailable(USE_PRIMARY)
+    } else if !attached {
+        Unavailable(CHECK_WATCHER)
+    } else if !gh {
+        Unavailable(CHECK_GH)
+    } else {
+        Active
+    }
+}
+
 /// Use the effective options after run overrides. No file reads, process
 /// launches, or network calls are needed to render this snapshot.
 pub fn snapshot(options: &Options, wiring: RuntimeWiring) -> RuntimeCapabilities {
@@ -98,17 +113,12 @@ pub fn snapshot(options: &Options, wiring: RuntimeWiring) -> RuntimeCapabilities
         } else {
             Unconfigured(CONFIGURE_RUNNER)
         },
-        prs: if !options.pr_watch_enabled {
-            Disabled(ENABLE_PRS)
-        } else if options.shared_state {
-            Unavailable(USE_PRIMARY)
-        } else if !wiring.pr_watcher_attached {
-            Unavailable(CHECK_WATCHER)
-        } else if !wiring.gh_available {
-            Unavailable(CHECK_GH)
-        } else {
-            Active
-        },
+        prs: pr_status(
+            options.pr_watch_enabled,
+            options.shared_state,
+            wiring.pr_watcher_attached,
+            wiring.gh_available,
+        ),
         hook_timers: if !options.hook_timers.enabled {
             Disabled(ENABLE_TIMERS)
         } else if options.shared_state {

@@ -23,7 +23,16 @@
     const rows = el("div");
     const capability = el("p");
     form.hidden = true;
-    content.append(capability, form, rows);
+    let enabled;
+    const toggle = button("Enable PR Watch", () => run(async () => {
+      const next = !enabled;
+      const saved = await request(V1_ROUTES.putPrsSettings, "PUT", {enabled: next});
+      if (saved.enabled !== next) throw new Error("PR Watch change unconfirmed. Refresh to verify.");
+      await refresh();
+      return next ? "PR Watch enabled" : "PR Watch disabled";
+    }));
+    toggle.hidden = true;
+    content.append(capability, toggle, form, rows);
     form.addEventListener("submit", event => {
       event.preventDefault();
       run(async () => {
@@ -83,6 +92,9 @@
     async function refresh() {
       const runtime = await request(V1_ROUTES.getCapabilities).catch(() => null);
       const prs = runtime?.runtime?.prs;
+      enabled = prs?.enabled;
+      toggle.hidden = prs?.configurable !== true || typeof enabled !== "boolean";
+      toggle.textContent = enabled ? "Disable PR Watch" : "Enable PR Watch";
       const disabled = prs?.status === "disabled";
       capability.textContent = prs?.setup_hint || (prs?.status === "active" ?
         "Daemon polling active" : "Polling status unknown");

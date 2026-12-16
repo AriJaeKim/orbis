@@ -176,6 +176,11 @@
       renderHarness(data.harnesses);
       renderDiff();
     }
+    function markUnavailable() {
+      badge.textContent = loaded ? "Stale · sync unavailable" : "Unavailable";
+      badge.className = "tag mono amber";
+      table.replaceChildren();
+    }
     async function load() {
       if (busy) return;
       if (dirty() && !root.confirm("Discard unsaved edits and reload from disk?")) return;
@@ -184,6 +189,7 @@
       busy = false;
       if (res.ok && valid(res.data)) { apply(res.data); setStatus("", ""); }
       else {
+        markUnavailable();
         const code = res.data && res.data.error && res.data.error.code;
         setStatus(code === "file_policy_blocked" ? "File policy blocks access to the shared rules or a harness file."
           : code === "agent_rules_missing" ? "SHARED_AGENT_RULES.md does not exist."
@@ -201,6 +207,7 @@
         apply(res.data);
         setStatus(summarizeSync(res.data.sync), res.data.sync && res.data.sync.ok ? "is-ok" : "is-warn");
       } else {
+        markUnavailable();
         const code = res.data && res.data.error && res.data.error.code;
         setStatus(code === "agent_rules_changed" ? "The file changed on disk since you loaded it. Copy your edits, then Reload."
           : code === "agent_rules_too_large" || res.status === 413 ? "Rules exceed the 256 KiB limit."

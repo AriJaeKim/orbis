@@ -8,6 +8,7 @@ fn failure(err: Error) -> Response {
     match err {
         Error::Invalid => error(400, "invalid_project_memory"),
         Error::Missing => error(404, "project_memory_not_found"),
+        Error::Conflict => error(409, "project_memory_changed"),
         Error::Full => error(409, "project_memory_full"),
         Error::Unavailable => error(503, "project_memory_unavailable"),
     }
@@ -56,6 +57,19 @@ pub(super) fn respond(
     if id.is_some_and(|id| crate::threads::validate_id(id).is_err()) {
         return Err(failure(Error::Invalid));
     }
+    // A deleted project may have a pending purge. Never read or edit those rows.
+    let _writer = if let Some(dir) = state_dir {
+        let guard = projects::lock_writer(dir)?;
+        if !projects::read_projects(&dir.join("projects.json"))?
+            .iter()
+            .any(|row| row["id"] == project)
+        {
+            return Err(error(404, "project_not_found"));
+        }
+        Some(guard)
+    } else {
+        None
+    };
     Ok(match (head.method, id) {
         ("GET" | "HEAD", None) => {
             let (q, limit) = search(head.query)?;
@@ -66,19 +80,6 @@ pub(super) fn respond(
         }
         ("POST", None) => {
             let input = parse_json_body_with_limit(head.body, MEMORY_BODY_BYTES)?;
-            // Order creation with project deletion across daemons sharing this state.
-            let _writer = if let Some(dir) = state_dir {
-                let guard = projects::lock_writer(dir)?;
-                if !projects::read_projects(&dir.join("projects.json"))?
-                    .iter()
-                    .any(|row| row["id"] == project)
-                {
-                    return Err(error(404, "project_not_found"));
-                }
-                Some(guard)
-            } else {
-                None
-            };
             let memory = store.create(project, input, now).map_err(failure)?;
             json_response(201, &json!({"memory":memory}))
         }

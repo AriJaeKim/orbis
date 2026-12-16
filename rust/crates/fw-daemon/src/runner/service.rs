@@ -152,7 +152,9 @@ pub struct SessionService {
     cancel_reasons: Arc<Mutex<HashMap<String, String>>>,
     inbox: Arc<WakeInbox>,
     worktrees: Option<Arc<dyn DelegateWorktrees>>,
-    pr_watcher: Option<Arc<crate::pr_watch::PrWatcher>>,
+    pr_watcher: std::sync::OnceLock<Arc<crate::pr_watch::PrWatcher>>,
+    pub(crate) pr_watch_config: Option<PathBuf>,
+    pub(crate) pr_watch_enabled: std::sync::atomic::AtomicBool,
 }
 
 impl SessionService {
@@ -189,7 +191,9 @@ impl SessionService {
             loopback_cancels: Arc::default(),
             inbox: Arc::new(inbox),
             worktrees: None,
-            pr_watcher: None,
+            pr_watcher: Default::default(),
+            pr_watch_config: None,
+            pr_watch_enabled: Default::default(),
         };
         if let Err(e) = service.recover_completions() {
             eprintln!("completion recovery failed: {e}");
@@ -209,12 +213,36 @@ impl SessionService {
 
     /// Attach the PR/CI watcher served under `/v1/prs`.
     pub fn set_pr_watcher(&mut self, watcher: Option<Arc<crate::pr_watch::PrWatcher>>) {
-        self.pr_watcher = watcher;
+        *self.pr_watch_enabled.get_mut() = watcher.is_some();
+        self.pr_watcher = watcher.map(Into::into).unwrap_or_default();
     }
 
     /// The configured PR/CI watcher, when enabled.
     pub fn pr_watcher(&self) -> Option<&Arc<crate::pr_watch::PrWatcher>> {
-        self.pr_watcher.as_ref()
+        if self.pr_watch_enabled.load(Ordering::Acquire) {
+            self.pr_watcher.get()
+        } else {
+            None
+        }
+    }
+
+    /// Keep a single watcher across off/on transitions, including any in-flight poll.
+    pub(crate) fn prepare_pr_watcher(&self) -> std::io::Result<()> {
+        if self.pr_watcher.get().is_none() {
+            let dir = self
+                .store
+                .lock()
+                .map_err(|_| std::io::Error::other("thread lock"))?
+                .state_dir()
+                .to_owned();
+            let watcher = crate::pr_watch::PrWatcher::new(
+                Arc::new(crate::pr_watch::GhCli::default()),
+                self.wake_inbox(),
+                Some(&dir),
+            )?;
+            let _ = self.pr_watcher.set(Arc::new(watcher));
+        }
+        Ok(())
     }
 
     pub(crate) fn delegate_log_page(
