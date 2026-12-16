@@ -147,6 +147,7 @@ pub(super) fn select_provider(
             &req.touched_paths,
             now,
         );
+        policy.sync_ml_isolation(toggle_state);
         policy.managed = managed.cloned();
         if !orchestrator {
             apply_pacing_holds_to_policy(&mut policy, snap.status, snap.providers, toggle_state);
@@ -194,6 +195,7 @@ pub(super) fn select_provider(
                 snap.status,
                 snap.providers,
                 executor_opt,
+                auto_route_policy.as_ref().expect("auto image policy"),
                 cloud_risk,
                 toggle_state,
                 now,
@@ -216,8 +218,7 @@ pub(super) fn select_provider(
 
             if policy.is_high_risk {
                 let cloud_inferred = inferred_opt.filter(|p| {
-                    !is_local_provider(p)
-                        && *p != "colab"
+                    policy.allows_endpoint(p)
                         && !endpoint_is_held(snap.status, snap.providers, toggle_state, p)
                 });
                 if let Some(inferred) = cloud_inferred {

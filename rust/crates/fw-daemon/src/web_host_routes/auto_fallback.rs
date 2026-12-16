@@ -51,13 +51,27 @@ pub(super) fn model_for_fallback_provider(
     }
 }
 
+impl ResolvedPromptRequest {
+    // Preserve the original path and prompt signals when adding late steers, retrieval and history.
+    pub(crate) fn inspect_outbound(&self, policy: &mut AutoRoutePolicy) {
+        let task = policy.task.get_or_insert_with(|| {
+            DispatchEvalRequest::inferred(&policy.category, &[])
+        });
+        task.inspect_prompt(&self.prompt);
+        for message in &self.history {
+            task.inspect_prompt(&message.content);
+        }
+    }
+}
+
 pub(crate) fn dispatch_auto(
     executor: &dyn PromptExecutor,
     initial_request: &ResolvedPromptRequest,
     trace_store: Option<&PromptTraceStore>,
-    ctx: &AutoFallbackContext,
+    mut ctx: AutoFallbackContext,
     handoff: &mut dyn FnMut(),
 ) -> Result<AutoFallbackSuccess, AutoFallbackFailure> {
+    initial_request.inspect_outbound(&mut ctx.policy);
     let trace_pid = initial_request
         .prompt_id
         .as_deref()
@@ -87,6 +101,8 @@ pub(crate) fn dispatch_auto(
             && AutoRouteTier::from_provider(&current_req.provider) == AutoRouteTier::Cloud;
         let raw_res = if thread_prompt_interrupted() {
             Err(PromptError::InvalidInput("prompt_interrupted".into()))
+        } else if ctx.policy.excludes_ml_endpoint(&current_req.provider) {
+            Err(PromptError::Unavailable("claude_ml_context_excluded".into()))
         } else if current_req.provider != "auto" && !crate::managed::allows(ctx.policy.managed.as_ref(), &current_req.provider) {
             Err(PromptError::Unavailable(crate::managed::DENIED.into()))
         } else {
@@ -266,6 +282,7 @@ pub(crate) fn dispatch_auto(
                             &ctx.status,
                             &remaining_providers,
                             Some(executor),
+                            &ctx.policy,
                             ctx.cloud_risk,
                             ctx.toggles.as_ref(),
                             ctx.now,

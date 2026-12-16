@@ -10,8 +10,12 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from test_gate_receipt import HEAD, OTHER_HEAD, gate
-from test_verify_web_node import verify
+if __package__:
+    from .test_gate_receipt import HEAD, OTHER_HEAD, gate
+    from .test_verify_web_node import verify
+else:
+    from test_gate_receipt import HEAD, OTHER_HEAD, gate
+    from test_verify_web_node import verify
 
 CORE = ["rust", "desktop_rust", "desktop_frontend", "docs", "python", "web_node"]
 
@@ -174,6 +178,23 @@ class VerifySuites(unittest.TestCase):
             with patch.object(verify.suites, "execute", return_value=results):
                 self.assert_core_receipt(self.invoke(expected=1), "failed")
 
+    def test_supplemental_guardrails_preserve_scope_and_require_complete_suite(self):
+        guard = success("mutation_spot_check", [], self.root)
+        with patch.object(verify, "run_guardrail_checks", return_value=([guard], {})):
+            report = self.invoke("--suite", "docs,web", "--guardrails", "--max-workers", "2")
+            self.focused(report)
+            self.assertEqual(report["selected_suites"], ["docs", "web", "guardrails"])
+            self.assertEqual(report["suites"]["guardrails"]["ran"], 1)
+            self.assertEqual(report["suites"]["web"]["ran"], 1)
+            self.assert_core_receipt(self.invoke("--guardrails"), "passed")
+            incomplete = [success(name, [], self.root) for name in CORE[:-1]]
+            with patch.object(verify.suites, "execute", return_value=incomplete):
+                self.assert_core_receipt(self.invoke("--guardrails", expected=1), "failed")
+            guard.update(returncode=1, failed=1)
+            self.assert_core_receipt(self.invoke("--guardrails", expected=1), "failed")
+            guard.update(returncode=0, failed=0, ran=0, skipped=1)
+            self.assert_core_receipt(self.invoke("--guardrails", expected=1), "failed")
+
     def test_empty_web_discovery_fails_core(self):
         (self.root / "tests" / "sample.test.js").unlink()
         self.assert_core_receipt(self.invoke(expected=1), "failed")
@@ -194,7 +215,7 @@ class VerifySuites(unittest.TestCase):
     def test_serial_streaming_and_one_worker(self):
         caller = threading.current_thread()
 
-        def check_live(name, argv, cwd, *, emit, deadline, abort):
+        def check_live(name, argv, cwd, *, emit, deadline, abort, env):
             self.assertIs(threading.current_thread(), caller)
             emit(name + "\n")
             self.assertTrue(self.out.getvalue().endswith(name + "\n"))
@@ -220,7 +241,7 @@ class VerifySuites(unittest.TestCase):
     def test_default_parallel_logs_follow_selection_despite_reverse_completion_and_failure(self):
         done = threading.Event()
 
-        def reversed_finish(name, argv, cwd, *, emit, deadline, abort):
+        def reversed_finish(name, argv, cwd, *, emit, deadline, abort, env):
             emit(f"{name} first\n")
             if name == "docs":
                 self.assertTrue(done.wait(5))

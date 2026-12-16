@@ -295,6 +295,13 @@ export type ReceiptStatus = Delegation.ReceiptStatus;
 export type ResultReceipt = Delegation.ResultReceipt;
 export type RiskLevel = Delegation.RiskLevel;
 export type RunRoute = "thread" | "work_thread" | "backlog";
+export type SafetyGuardrailsPatch = {
+  claude_ml_context_isolation?: boolean;
+  commit_reveal_blind_review_receipts?: boolean;
+  mutation_and_drift_canaries?: boolean;
+  protected_path_overlay_and_diff_gate?: boolean;
+  signed_junit_merge_receipts?: boolean;
+};
 export type Schedule = {
   cadence: ScheduleCadence;
   category: ScheduleCategory;
@@ -403,6 +410,7 @@ export type TogglePatch = {
   provider_pacing?: unknown;
   providers?: Record<string, ProviderSettings | null> | null;
   quick_connect?: Record<string, boolean>;
+  safety_guardrails?: SafetyGuardrailsPatch;
   share_tailscale_local_llms?: boolean | null;
   token_cache_economics_enabled?: boolean | null;
 };

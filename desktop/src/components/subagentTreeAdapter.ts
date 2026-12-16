@@ -10,8 +10,10 @@ export function mapDelegateStateToSubagentStatus(state: DelegateState): Subagent
     case "working":
       return "working";
     case "completed":
+    case "no_change":
       return "completed";
     case "failed":
+    case "blocked":
     case "cancelled":
       return "failed";
     default:

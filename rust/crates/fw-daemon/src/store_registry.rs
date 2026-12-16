@@ -48,6 +48,7 @@ pub const STORES: &[StoreSpec] = &[
     store!("project_delete_intent", "projects.json.deleting", LockOrLog, "http::projects", None),
     store!("project_memory", "index/docs.sqlite3", CanonicalSqlite, "project_memory", None),
     store!("backlog", "backlog.sqlite3", CanonicalSqlite, "backlog", None),
+    store!("blind_review_receipts", "blind-review-receipts.json", CanonicalJson, "review_process_routes::receipts", None),
     store!("toggles", "toggles.json", CanonicalJson, "toggles::store", None),
     store!("schedule_submit", "schedule-submit.lock", LockOrLog, "schedules::store", None),
     store!("schedules", "schedules.json", CanonicalJson, "schedules::store", None),

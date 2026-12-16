@@ -39,6 +39,17 @@ pub struct OutputChunk {
 pub trait CompletionSink: Send + Sync {
     fn emit(&self, event: CompletionEvent);
 
+    /// Only successful executions are eligible. Errors, timeouts and cancellations bypass this.
+    fn successful_state(&self, provider: &str, output: &str) -> DelegateState {
+        super::completion::reported_exit(provider, output)
+            .filter(|_| self.intentional_exits_enabled())
+            .unwrap_or(DelegateState::Completed)
+    }
+
+    fn intentional_exits_enabled(&self) -> bool {
+        true
+    }
+
     /// Fence argv-based launches before the child can execute.
     fn worker_launching(&self, _id: &str) -> std::io::Result<()> { Ok(()) }
 

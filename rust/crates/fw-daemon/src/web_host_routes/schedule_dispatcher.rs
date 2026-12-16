@@ -156,13 +156,15 @@ impl PromptExecutorScheduleDispatcher {
             .and_then(|f| f())
             .ok_or_else(no_provider)?;
         let memory = (self.memory_fn)();
+        let state = self.toggles.as_ref().and_then(|store| store.load().ok());
+        let policy = schedule_runner::admission::schedule_policy(req, state.as_ref());
         let mut last = None;
         // A Settings default is preferred only while eligible. Explicit pins bypass Auto.
         let preferred = (req.provider != "auto").then(|| (req.provider.clone(), req.model.clone()));
         let mut preferred = preferred.filter(|(provider, model)| {
             let admitted = schedule_runner::admission::admit_pin(
                 &Snapshot { status: &status, providers: &providers },
-                provider, model.as_deref(), Default::default(),
+                provider, model.as_deref(), &policy, Default::default(),
                 is_orchestrator, memory, (self.now_fn)(),
             ).is_ok();
             if !admitted {
@@ -174,7 +176,7 @@ impl PromptExecutorScheduleDispatcher {
         for _ in 0..attempts {
             let Some((provider, model)) = preferred.take().or_else(|| {
                 schedule_runner::admission::auto_cli(
-                    &status, &providers, memory, is_orchestrator, (self.now_fn)(),
+                    &status, &providers, memory, is_orchestrator, (self.now_fn)(), &policy,
                 )
             }) else { break };
             let cloud_req = ResolvedPromptRequest {

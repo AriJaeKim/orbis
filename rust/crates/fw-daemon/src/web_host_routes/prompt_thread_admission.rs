@@ -75,10 +75,18 @@ pub(super) fn admit_thread<'a>(
                     return true;
                 }
                 if (pinned || orchestrator) && provider != "auto" {
+                    let state = config
+                        .and_then(|cfg| cfg.task_routing_toggles.as_ref())
+                        .and_then(|store| store.load().ok());
+                    let mut policy = AutoRoutePolicy::from_stores(
+                        services.auto_policy, services.provider_eval, &req.prompt, &req.touched_paths, now,
+                    );
+                    policy.sync_ml_isolation(state.as_ref());
                     schedule_runner::admission::admit_pin(
                         snap,
                         provider,
                         req.model.as_deref(),
+                        &policy,
                         Default::default(),
                         orchestrator,
                         is_local_provider(provider)

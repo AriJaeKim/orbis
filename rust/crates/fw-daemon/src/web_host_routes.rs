@@ -785,6 +785,7 @@ fn respond_api_prompt_inner<'a>(
         return vision_error_response(&vision_unavailable());
     }
 
+    let touched_paths = req.touched_paths.clone();
     let (mut resolved, mut augmentation) = match prepare_prompt(
         req,
         services,
@@ -799,14 +800,21 @@ fn respond_api_prompt_inner<'a>(
         Err(response) => return response,
     };
 
+    let mut explicit = match prompt_dispatch::explicit_policy(
+        auto_route_policy.as_ref(), config, toggle_state.as_ref(), &touched_paths, &raw_prompt, &resolved,
+    ) {
+        Ok(policy) => policy,
+        Err(response) => return response,
+    };
     let user_message = match prompt_recording::record_prompt(
         &admission, thread_id.as_deref(), &raw_prompt, &mut resolved, core,
-        harness.is_some(), config, now, recovery, turn,
+        harness.is_some(), config, now, recovery, turn, explicit.as_mut(),
     ) {
         Ok(message) => message,
         Err(response) => return response,
     };
     let dispatch = prompt_dispatch::Dispatch {
+        touched_paths: &touched_paths, explicit,
         executor, snap, managed: managed.as_ref(), assignment: assignment.as_deref(),
         toggle_state, toggle_unavailable, orchestrator, has_image, local_auto_fallback,
         requested_model, cloud_risk, configured_rule,
@@ -7623,6 +7631,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
         }
     }
 
+    include!("web_host_routes/ml_isolation_tests.rs");
     include!("schedule_compute_tests.rs");
     include!("schedule_admission_tests.rs");
 
@@ -10416,8 +10425,9 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             RagPolicyConfig { rag_auto_inject: true, ..Default::default() },
             Some(retriever),
         ));
+        let exec = Arc::new(StubPromptExecutor::new("trace reply"));
         let cfg = WebHostConfig::new()
-            .with_prompt_executor(Arc::new(StubPromptExecutor::new("trace reply")))
+            .with_prompt_executor(exec.clone())
             .with_prompt_history_path(&history_path)
             .with_dynamic_rag(rag_stage);
         let status = quota_status_with_meters(10.0, 10.0, 20.0, 20.0, 30.0, 30.0, json!({}));
@@ -10431,21 +10441,21 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
         };
 
         let prompt_id = "trace-rag-card-1";
-        let payload = serde_json::to_vec(&json!({
-            "prompt": "Explain the architecture spec for web_host_routes.rs",
-            "provider": "claude",
-            "model": "claude-sonnet-4-6",
-            "mode": "engineer",
-            "prompt_id": prompt_id
-        }))
-        .unwrap();
-        let resp = route_with_web_host(
-            &http_post("/v1/prompt", &payload, ""),
-            &snap,
-            &cfg,
-            None,
-            fixed_now(),
-        );
+        let submit = |provider: &str, model: &str, id: &str| {
+            let payload = serde_json::to_vec(&json!({
+                "prompt": "Explain the architecture spec for web_host_routes.rs",
+                "provider": provider,
+                "model": model,
+                "mode": "engineer",
+                "prompt_id": id
+            })).unwrap();
+            route_with_web_host(&http_post("/v1/prompt", &payload, ""), &snap, &cfg, None, fixed_now())
+        };
+        // Only the retrieved snippets carry ML context. No request may reach Claude.
+        let blocked = submit("claude", "claude-sonnet-4-6", "trace-rag-blocked");
+        assert_eq!(blocked.status, 409);
+        assert!(exec.recorded.lock().unwrap().is_empty());
+        let resp = submit("codex", "gpt-6.3-astra", prompt_id);
         assert_eq!(resp.status, 200);
         let body = parse_json_body(&resp);
         assert_eq!(body["ok"], true);

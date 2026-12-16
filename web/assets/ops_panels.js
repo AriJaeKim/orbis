@@ -7,7 +7,7 @@
 
   const UNKNOWN = "\u2014";
   const ACTIVE_STATES = new Set(["starting", "queued", "running", "working", "pending", "in_progress"]);
-  const TERMINAL_STATES = new Set(["completed", "failed", "cancelled"]);
+  const TERMINAL_STATES = new Set(["completed", "failed", "cancelled", "blocked", "no_change"]);
   const flag = (value, yes, no) => typeof value === "boolean" ? (value ? yes : no) : "Unknown";
   const REFRESH_INTERVAL_MS = 30000;
   // Served by fw-daemon (http.rs) but absent from docs/openapi.v1.json and so V1_ROUTES; the raw-literal

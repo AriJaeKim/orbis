@@ -13,12 +13,12 @@ const MESSAGE_META_DELEGATE_ID_KEY: &str = "delegate_id";
 
 /// Compact a settled delegate's summary to a bounded character preview for list/overview responses (`#48506`).
 ///
-/// Only terminal non-failure runs (`Completed`, `Cancelled`) are compacted. In-flight runs
-/// (`Starting`, `Working`) are left intact, and [`DelegateState::Failed`] error diagnostics
-/// are **never** truncated regardless of `max_chars`.
+/// In-flight runs and diagnostics for failed or blocked delegates stay intact.
 pub fn compact_settled_delegate_preview(delegate: &DelegateRun, max_chars: usize) -> DelegateRun {
     let mut out = delegate.clone();
-    if !delegate.state.is_terminal() || delegate.state == DelegateState::Failed {
+    if !delegate.state.is_terminal()
+        || matches!(delegate.state, DelegateState::Failed | DelegateState::Blocked)
+    {
         return out;
     }
     let Some(summary) = delegate.summary.as_deref() else {

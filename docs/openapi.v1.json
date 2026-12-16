@@ -818,6 +818,12 @@
           "prompt": {
             "type": "string"
           },
+          "prompt_context": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "provider": {
             "type": "string"
           },
@@ -900,6 +906,12 @@
             },
             "type": [
               "array",
+              "null"
+            ]
+          },
+          "touches_ml": {
+            "type": [
+              "boolean",
               "null"
             ]
           },
@@ -2064,6 +2076,27 @@
           }
         ]
       },
+      "SafetyGuardrailsPatch": {
+        "additionalProperties": false,
+        "properties": {
+          "claude_ml_context_isolation": {
+            "type": "boolean"
+          },
+          "commit_reveal_blind_review_receipts": {
+            "type": "boolean"
+          },
+          "mutation_and_drift_canaries": {
+            "type": "boolean"
+          },
+          "protected_path_overlay_and_diff_gate": {
+            "type": "boolean"
+          },
+          "signed_junit_merge_receipts": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
       "Schedule": {
         "additionalProperties": true,
         "properties": {
@@ -2760,6 +2793,9 @@
               "type": "boolean"
             },
             "type": "object"
+          },
+          "safety_guardrails": {
+            "$ref": "#/components/schemas/SafetyGuardrailsPatch"
           },
           "share_tailscale_local_llms": {
             "type": [

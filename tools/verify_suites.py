@@ -3,6 +3,8 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 import os
+import re
+from pathlib import Path
 import signal
 import subprocess
 import sys
@@ -177,9 +179,146 @@ def watchdog(proc, deadline, abort):
             _kernel.CloseHandle(job)
 
 
-def execute(names, launch, max_workers):
+def run(name, argv, launch, *, emit=safe_print, deadline=None, abort=None):
+    start = time.monotonic()
+    if deadline is not None and start >= deadline:
+        emit(f"{name}: CORE timeout before launch\n")
+        return dict(name=name, argv=argv, returncode=124, seconds=0.0,
+                    ran=0, skipped=0, failed=1, executed=False)
+    executed = False
+    ran = failed = skipped = 0
+    try:
+        abort = abort or Abort()
+        if abort.event.is_set():
+            return dict(name=name, argv=argv, returncode=1, seconds=0.0,
+                        ran=0, skipped=0, failed=1, executed=False)
+        with launch() as proc, watchdog(proc, deadline, abort) as wait:
+            for line in proc.stdout:
+                emit(line)
+                cargo = re.match(r"test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;", line)
+                if cargo:
+                    passed, failures, ignored = map(int, cargo.groups())
+                    ran += passed + failures + ignored
+                    failed += failures
+                    skipped += ignored
+                if name == "desktop_frontend":
+                    summary = re.sub(r"\x1b\[[0-9;]*m", "", line).strip()
+                    if summary.startswith("Tests "):
+                        counts = {label: int(n) for n, label in
+                                  re.findall(r"(\d+) (passed|failed|skipped|todo)\b", summary)}
+                        ran = sum(counts.values())
+                        failed = counts.get("failed", 0)
+                        skipped = counts.get("skipped", 0) + counts.get("todo", 0)
+                if name == "web_node":
+                    # node --test summary, from the spec ("\u2139 tests 534") or TAP ("# tests 534") reporter.
+                    summary = re.sub(r"\x1b\[[0-9;]*m", "", line).strip()
+                    node = re.match(r"(?:\u2139|#) (tests|fail|skipped|todo) (\d+)$", summary)
+                    if node:
+                        label, n = node[1], int(node[2])
+                        if label == "tests":
+                            ran = n
+                        elif label == "fail":
+                            failed = n
+                        else:
+                            skipped += n
+                tests = re.match(r"Ran (\d+) tests? in ", line)
+                if tests:
+                    ran = int(tests[1])
+                if line.startswith(("OK", "FAILED")):
+                    skipped += sum(map(int, re.findall(r"skipped=(\d+)", line)))
+                    failed += sum(map(int, re.findall(r"(?:failures|errors|unexpected successes)=(\d+)", line)))
+            code, expired = wait()
+        executed = not expired and (deadline is None or time.monotonic() < deadline)
+        if not executed:
+            emit(f"{name}: CORE timeout\n")
+            code = 124
+    except OSError as error:
+        emit(f"{name}: {error}\n")
+        code = 1
+    if failed or (name not in {"docs", "desktop_npm_ci"} and ran <= skipped):
+        code = code or 1
+    result = dict(name=name, argv=argv, returncode=code, seconds=round(time.monotonic()-start, 3),
+                  ran=ran, skipped=skipped, failed=failed or int(bool(code)))
+    if not executed:
+        result["executed"] = False
+    return result
+
+
+class GuardrailRunner:
+    """Keep supplemental tools and their descendants on the CORE clock."""
+
+    def __init__(self, deadline, abort, launch):
+        self.launch = launch
+        self.deadline = deadline
+        self.abort = abort or Abort()
+
+    def check(self):
+        if self.abort.event.is_set():
+            raise InterruptedError("CORE cancelled")
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            raise TimeoutError("CORE timeout")
+
+    def run(self, argv, *, cwd=None, env=None, data=None, timeout_s=None):
+        self.check()
+        deadline = self.deadline
+        if timeout_s is not None:
+            child_limit = time.monotonic() + timeout_s
+            deadline = min(deadline, child_limit) if deadline is not None else child_limit
+        # File-backed input and stderr avoid blocking on a full pipe. Keep stdout
+        # open until EOF so the watchdog also owns descendants of a short-lived CLI.
+        with tempfile.TemporaryFile() as source, tempfile.TemporaryFile() as errors:
+            if data:
+                source.write(data)
+                source.seek(0)
+            with (self.launch(argv, cwd, env, source, errors) as proc,
+                  watchdog(proc, deadline, self.abort) as wait):
+                stdout = proc.stdout.read()
+                code, expired = wait()
+            self.check()
+            if expired or (deadline is not None and time.monotonic() >= deadline):
+                raise TimeoutError("guardrail child timeout")
+            errors.seek(0)
+            return subprocess.CompletedProcess(argv, code, stdout, errors.read())
+
+
+def bytecode_snapshot(root):
+    """Record cache directories and bytecode files, never traversing links/junctions."""
+    caches, files = set(), {}
+
+    def fail(error):
+        raise error
+
+    def linked(path):
+        # is_junction is available on Python 3.12+; the lstat fallback also
+        # protects older supported Windows Pythons from reparse-point walks.
+        return (path.is_symlink() or getattr(path, "is_junction", lambda: False)()
+                or bool(getattr(path.lstat(), "st_file_attributes", 0) & 0x400))
+
+    for folder, directories, names in os.walk(root, followlinks=False, onerror=fail):
+        directories[:] = [name for name in directories
+                          if name not in {".git", "target", "node_modules"} and not linked(Path(folder) / name)]
+        if "__pycache__" in directories:
+            caches.add((Path(folder) / "__pycache__").relative_to(root).as_posix())
+        for name in names:
+            path = Path(folder) / name
+            if name.endswith(".pyc") and not linked(path):
+                info = path.stat()
+                files[path.relative_to(root).as_posix()] = (info.st_mtime_ns, info.st_size)
+    return caches, files
+
+
+def web_node_tests(root=Path(__file__).resolve().parents[1]):
+    """Every node:test regular file under tests/ (web dashboard and Android), in a stable order."""
+    tests_dir = root / "tests"
+    if not tests_dir.is_dir():
+        return []
+    return sorted(path.relative_to(root).as_posix() for path in tests_dir.rglob("*.test.*")
+                  if path.is_file() and "node_modules" not in path.parts)
+
+
+def execute(names, launch, max_workers, *, abort=None):
     """Keep Cargo commands on one worker. Only the caller prints buffered logs."""
-    abort = Abort()
+    abort = abort or Abort()
     if max_workers == 1 or len(names) == 1:
         return [launch(name, safe_print, abort) for name in names]
 
@@ -235,11 +374,16 @@ def module(suite, name, counts, failed, seconds):
     return dict(**attempt, suite=suite, name=name, attempts=[attempt])
 
 
-def receipt(selected, checks, *, head, initial, drift, added, changed, preflight, seconds):
+def receipt(selected, checks, *, head, initial, drift, added, changed, preflight, seconds,
+            guardrail_checks=None):
     expected = tuple(name for suite in selected for name in SUITES[suite])
     actual = tuple(check["name"] for check in checks)
     complete = actual == expected and all(check.get("executed", True) for check in checks)
-    failed = (not complete or bool(drift or added or changed)
+    # Supplemental checks cannot substitute for any required suite command.
+    if guardrail_checks is not None:
+        complete = complete and any(row["ran"] for row in guardrail_checks)
+        checks = [*checks, *guardrail_checks]
+    failed = (not complete or not checks or bool(drift or added or changed)
               or any(c["returncode"] or c["failed"] for c in checks)
               or bool(preflight and preflight["returncode"]))
     # Scope records the request. Incomplete execution must fail that same gate.
@@ -255,11 +399,21 @@ def receipt(selected, checks, *, head, initial, drift, added, changed, preflight
             for row in rows:
                 modules.append(module(suite, row["name"], totals([row]),
                                       bool(row["returncode"] or row["failed"]), row["seconds"]))
+        if guardrail_checks is not None:
+            counts = totals(guardrail_checks)
+            suites["guardrails"] = counts
+            modules.append(module("guardrails", "safety guardrails", counts,
+                                  not counts["ran"] or any(c["returncode"] or c["failed"] for c in guardrail_checks),
+                                  sum(c["seconds"] for c in guardrail_checks)))
     report = dict(head=head, dirty=bool(initial or drift), status="failed" if failed else "passed",
                   core_lane="full_core" if full else "focused", selected_suites=selected,
                   changed_path_count=None, changed_base=None, suites=suites, modules=modules,
                   checks=checks, retried=[], new_bytecode_caches=added, new_bytecode_files=changed,
                   bytecode_scan_error=None)
+    if guardrail_checks is not None and not full:
+        report["selected_suites"] = [*selected, "guardrails"]
+        if not selected:
+            report["receipt_kind"] = report["core_lane"] = "guardrails_only"
     if preflight:
         report["preflight"] = preflight
     return report

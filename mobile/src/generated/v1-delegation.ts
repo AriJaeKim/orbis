@@ -44,6 +44,7 @@ export type DelegateRequest = {
   parent_thread_id: string;
   permission_mode?: PermissionMode;
   prompt: string;
+  prompt_context?: string | null;
   provider: string;
   repo_path?: string | null;
   required_capabilities?: Array<string>;
@@ -55,6 +56,7 @@ export type DelegateRequest = {
   task_packet?: TaskPacket | null;
   text_only?: boolean | null;
   touched_paths?: Array<string> | null;
+  touches_ml?: boolean | null;
   worktree?: string | null;
 };
 export type DelegateResponse = {

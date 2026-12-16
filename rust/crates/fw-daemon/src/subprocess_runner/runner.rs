@@ -32,6 +32,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn scheduled_reply(run_id: &str, state: DelegateState, stdout: &str) -> Option<String> {
+    (run_id.starts_with("sched-") && state.has_reply()).then(|| stdout.to_owned())
+}
+
 impl AgentRunner for SubprocessAgentRunner {
     fn active_delegate_count(&self) -> Option<usize> {
         let runs = self.runs.lock().ok()?;
@@ -428,7 +432,12 @@ impl AgentRunner for SubprocessAgentRunner {
                         let code = status.code();
                         if status.success() {
                             let summary = format_success_summary(&stdout, stdout_truncated);
-                            (DelegateState::Completed, code, false, false, Some(summary))
+                            let state = if stdout_truncated {
+                                DelegateState::Completed
+                            } else {
+                                sink.successful_state(program, &stdout)
+                            };
+                            (state, code, false, false, Some(summary))
                         } else {
                             let summary = if run_id.starts_with("sched-") {
                                 // Pass actual stdout so cli_exit_failure refuses replay after output.
@@ -445,8 +454,7 @@ impl AgentRunner for SubprocessAgentRunner {
 
                 // wait_and_snapshot already redacted stdout. Keep the normal
                 // 32 KiB delegate summary independent of scheduled output.
-                let reply = (state == DelegateState::Completed && run_id.starts_with("sched-"))
-                    .then(|| stdout.clone());
+                let reply = scheduled_reply(&run_id, state, &stdout);
                 let run_output = RunOutput {
                     run_id: run_id.clone(),
                     state,
@@ -560,5 +568,21 @@ impl AgentRunner for SubprocessAgentRunner {
             Some(other) => Ok(CancelOutcome::AlreadyTerminal(other)),
             None => Ok(CancelOutcome::Cancelled),
         }
+    }
+}
+
+#[test]
+fn only_scheduled_reports_retain_full_stdout() {
+    use DelegateState::*;
+    let full = "reply".repeat(10_000);
+    for state in [Completed, NoChange, Blocked] {
+        assert_eq!(
+            scheduled_reply("sched-run", state, &full).as_deref(),
+            Some(full.as_str())
+        );
+        assert_eq!(scheduled_reply("del-run", state, &full), None);
+    }
+    for state in [Failed, Cancelled, Starting, Working] {
+        assert_eq!(scheduled_reply("sched-run", state, &full), None);
     }
 }

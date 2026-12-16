@@ -137,12 +137,13 @@ class StoreRegistry(unittest.TestCase):
         expected = next(ast.literal_eval(node.value) for node in tree.body
                         if isinstance(node, ast.Assign) and node.targets[0].id == "STORES")
         paths = {path for _, path, authority, _ in stores() if authority not in {"BootstrapOnly", "ExternalJson"}}
-        # The isolated seam run never creates projects, edits external rules or generates images.
+        # The isolated seam run never creates projects, blind receipts, external rules or images.
         # Require explicit owners without permitting these files in a blank profile.
         for entry in (
             ("projects", "projects.json", "CanonicalJson", "http::projects"),
             ("projects_lock", "projects.json.lock", "LockOrLog", "http::projects"),
             ("project_delete_intent", "projects.json.deleting", "LockOrLog", "http::projects"),
+            ("blind_review_receipts", "blind-review-receipts.json", "CanonicalJson", "review_process_routes::receipts"),
             ("agent_rules", "<fw>/SHARED_AGENT_RULES.md", "ExternalText", "agent_rules"),
             ("agent_rules_lock", "<fw>/agent-rules.lock", "LockOrLog", "agent_rules"),
             ("generated_media", "media/*.png", "StagedMedia", "storage::local_paths"),

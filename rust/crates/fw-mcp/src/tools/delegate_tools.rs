@@ -574,7 +574,8 @@ pub fn parse_request(name: &str, args: &Map<String, Value>) -> Result<DelegateRe
                 return Err(BadArguments("unknown argument".into()));
             }
             let mut task = Map::new();
-            for key in ["task_kind", "risk_level", "scope_size", "author_provider", "touched_paths", "text_only", "isolation"] {
+            for key in ["task_kind", "risk_level", "scope_size", "author_provider", "touched_paths",
+                "touches_ml", "prompt_context", "text_only", "isolation"] {
                 if let Some(value) = args.get(key) {
                     task.insert(key.into(), value.clone());
                 }
@@ -1160,6 +1161,7 @@ mod tests {
     fn dispatch_eval_blind_review_submission_preserves_scope() {
         let input = json!({"prompt":"compare", "task_kind":"blind_review","risk_level":"low",
             "author_provider":"codex","scope_size":"small","touched_paths":["lib.rs"],"text_only":true,
+            "touches_ml":true,"prompt_context":"model routing",
             "execution_role":"worker","seat_id":"reviewer-1"});
         let request = parse_request(DELEGATE_TASK, &args(input.clone())).unwrap();
         let body: Value = serde_json::from_str(&request.http_parts().2).unwrap();

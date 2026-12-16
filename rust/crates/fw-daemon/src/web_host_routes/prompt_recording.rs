@@ -14,8 +14,17 @@ pub(super) fn record_prompt<'a>(
     now: DateTime<Utc>,
     recovery: Option<&HeldPrompt>,
     turn: &mut PromptTurn<'a>,
+    explicit: Option<&mut AutoRoutePolicy>,
 ) -> Result<Option<ThreadMessage>, Response> {
-    let mut generation = String::new();
+    let frozen_bytes = core.len();
+    // Finish assembly inside the pre-write hook, before either log can persist the turn.
+    let prepare = |resolved: &mut ResolvedPromptRequest, generation| -> Result<(), Response> {
+        core.attach(resolved, thread_id, generation, has_harness);
+        if let Some(policy) = explicit {
+            prompt_dispatch::check_explicit(policy, resolved)?;
+        }
+        Ok(())
+    };
     let user_message = match admission.recording {
         Some((_, id)) => {
             let active = turn
@@ -33,24 +42,26 @@ pub(super) fn record_prompt<'a>(
                     {
                         return Err(error(409, "recovery_superseded"));
                     }
+                    let mut generation = String::new();
                     match crate::harness_api::recorded_history(
                         store,
                         &thread,
                         resolved,
-                        core.len(),
+                        frozen_bytes,
                         &mut generation,
                     ) {
                         Ok(Some(history)) => resolved.history = history,
                         Ok(None) => {}
                         Err(response) => return Err(response),
                     }
-                    Ok(())
+                    prepare(resolved, generation)
                 })?,
             )
         }
         None => {
             // Only a request that passed validation and owns the thread's
             // prompt slot reaches here, so rejected sends never touch the thread.
+            prepare(resolved, String::new())?;
             if admission.log_in_thread {
                 turn.log =
                     passive_thread_log::PassiveThreadLog::begin(thread_id, raw_prompt, config, now);
@@ -59,7 +70,6 @@ pub(super) fn record_prompt<'a>(
             None
         }
     };
-    core.attach(resolved, thread_id, generation, has_harness);
     if recovery.is_none()
         && user_message.is_some()
         && let Some((id, held)) = thread_id.zip(config.and_then(|cfg| cfg.held_prompts.as_ref()))

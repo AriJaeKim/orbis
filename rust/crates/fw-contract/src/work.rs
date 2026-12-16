@@ -488,6 +488,10 @@ pub struct DelegateRequest {
     pub author_provider: Option<AuthorProvider>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub touched_paths: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub touches_ml: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_context: Option<String>,
     #[serde(
         default,
         deserialize_with = "crate::present",

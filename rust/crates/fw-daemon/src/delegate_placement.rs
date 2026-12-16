@@ -136,6 +136,8 @@ fn place_admitted_delegate(
         scope_size: input.scope_size,
         author_provider: input.author_provider,
         touched_paths: input.touched_paths.clone(),
+        touches_ml: input.touches_ml,
+        prompt_context: input.prompt_context.clone(),
     };
     if !task.valid_paths() {
         return Err(error(400, "invalid_touched_paths"));
@@ -205,6 +207,14 @@ fn place_admitted_delegate(
     }
     if input.prompt.len() > crate::runner::MAX_PROMPT_BYTES {
         return Err(error(400, "invalid_prompt"));
+    }
+    task.inspect_prompt(&input.prompt);
+    if task.excludes_claude_endpoint(&input.provider)
+        && toggles.map(ToggleStore::load).transpose()
+            .map_err(|_| error(503, "auto_routing_unavailable"))?
+            .is_none_or(|state| state.safety_guardrails.claude_ml_context_isolation)
+    {
+        return Err(error(409, "claude_ml_context_excluded"));
     }
     let mut pinned = None;
     let text_only = isolation.is_none() && input.worktree.is_none()
@@ -299,9 +309,10 @@ fn place_admitted_delegate(
             local_limit = Some(crate::auto_router::MAX_CONCURRENT_LOCAL_REQUESTS);
         }
         (provider.to_owned(), input.model.clone().unwrap_or_else(|| "auto".into()), None)
-    } else if let Some(route_policy) = routing.filter(|_| input.provider == "auto") {
+    } else if let Some(mut route_policy) = routing.filter(|_| input.provider == "auto") {
         let rules = match toggles.map(ToggleStore::load).transpose() {
             Ok(Some(state)) => {
+                route_policy.claude_ml_context_isolation = state.safety_guardrails.claude_ml_context_isolation;
                 prefer = state.prefer_local_colab_mesh_delegates;
                 state.auto_routing_rules
             }

@@ -469,6 +469,7 @@ fn reconcile_acquires_thread_lock_before_probing_live_schedule_claims() {
         state: DelegateState::Working,
         restart_continuation: None,
         summary: None,
+        started_at: None,
         updated_at: fixture.now.to_rfc3339(),
         execution_role: fw_contract::delegation_contract::ExecutionRole::Worker,
         seat_id: None,

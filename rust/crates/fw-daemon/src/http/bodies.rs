@@ -104,6 +104,10 @@ pub(super) struct CreateDelegateBody {
     pub(super) risk_level: Option<crate::dispatch_eval::RiskLevel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) touched_paths: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) touches_ml: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) prompt_context: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) batch_group_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

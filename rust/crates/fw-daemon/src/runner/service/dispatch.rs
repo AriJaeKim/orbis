@@ -259,7 +259,7 @@ impl SessionService {
                 } else if let Ok(Ok(output)) = result
                     && !output.reply.trim().is_empty()
                 {
-                    event.state = DelegateState::Completed;
+                    event.state = worker_sink.successful_state(&event.provider, &output.reply);
                     event.summary = Some(
                         truncate_at_char_boundary(&output.reply, MAX_SUMMARY_BYTES)
                             .0
@@ -549,7 +549,7 @@ impl SessionService {
         let current = self.get_delegate(id)?;
         match current.state {
             DelegateState::Cancelled => return Ok(current),
-            DelegateState::Completed | DelegateState::Failed => {
+            DelegateState::Completed | DelegateState::Blocked | DelegateState::NoChange | DelegateState::Failed => {
                 return Err(ServiceError::Conflict(format!(
                     "delegate {id} is already {}",
                     current.state

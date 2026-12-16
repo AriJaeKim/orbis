@@ -19,7 +19,9 @@
 }
 
 .fw-agent-row--working { --agent-status: #5aa9ff; }
+.fw-agent-row--no_change,
 .fw-agent-row--completed { --agent-status: #38d39f; }
+.fw-agent-row--blocked,
 .fw-agent-row--failed { --agent-status: var(--fw-bad, #f2686b); }
 
 .fw-agent-row:hover { background: var(--fw-surface-hover, #1e232c); }

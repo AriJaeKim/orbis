@@ -654,7 +654,8 @@ mod embedded_tests {
             assert_eq!(not_mod.status, 304, "304 ETag check failed for {rel_path}");
             assert!(not_mod.body.is_empty());
         }
-        for asset in ["oss_onboarding.js", "schedule-compute.js", "thread_media.js", "styles/thread_media.css"] {
+        for asset in ["oss_onboarding.js", "schedule-compute.js", "thread_media.js", "styles/thread_media.css",
+                      "safety_guardrails_panel.js"] {
             assert!(seen.contains(asset), "missing embedded asset {asset}");
         }
         let css = "styles/projects-overhaul.css";
