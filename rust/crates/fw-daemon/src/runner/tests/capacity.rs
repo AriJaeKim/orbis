@@ -130,20 +130,25 @@ fn capacity_rejection_does_not_persist_delegate_or_emit_failure_wake_and_allows_
 
 #[test]
 fn saved_stream_limit_serializes_admission_across_parents_and_releases_on_completion() {
-    check_concurrent_admission(false, false);
+    check_concurrent_admission(false, false, false);
+}
+
+#[test]
+fn dispatch_delegates_share_stream_limit_across_independent_stores() {
+    check_concurrent_admission(false, false, true);
 }
 
 #[test]
 fn provider_stream_limit_serializes_concurrent_starts_across_parents() {
-    check_concurrent_admission(true, false);
+    check_concurrent_admission(true, false, false);
 }
 
 #[test]
 fn dispatch_provider_pacing_cap_wins_over_larger_stream_limit() {
-    check_concurrent_admission(true, true);
+    check_concurrent_admission(true, true, false);
 }
 
-fn check_concurrent_admission(provider_limit: bool, pacing: bool) {
+fn check_concurrent_admission(provider_limit: bool, pacing: bool, independent: bool) {
     use crate::toggles::{TogglePatch, ToggleStore};
     use std::sync::Barrier;
 
@@ -171,14 +176,15 @@ fn check_concurrent_admission(provider_limit: bool, pacing: bool) {
     }
     parent_thread(&svc, "first");
     parent_thread(&svc, "second");
+    let peer = independent.then(|| SessionService::new(ThreadStore::open(&root).unwrap(), runner.clone()));
     let barrier = Barrier::new(2);
-    let start = |id, parent| {
+    let start = |svc: &SessionService, id, parent| {
         barrier.wait();
         svc.create_delegate(delegate_request(id, parent), Utc::now())
     };
     let (a, b) = std::thread::scope(|scope| {
-        let a = scope.spawn(|| start("a", "first"));
-        let b = start("b", "second");
+        let a = scope.spawn(|| start(&svc, "a", "first"));
+        let b = start(peer.as_ref().unwrap_or(&svc), "b", "second");
         (a.join().unwrap(), b)
     });
     let (winner, rejected, retry) = match (a, b) {

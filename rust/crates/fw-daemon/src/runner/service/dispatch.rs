@@ -136,12 +136,16 @@ impl SessionService {
         }
         // Both local and subprocess delegates pass here. Count Starting as occupied
         // under the same lock as creation, across parents and independent of fan-out.
-        let settings = crate::toggles::ToggleStore::new(store.state_dir())
-            .load()
-            .map_err(|_| ServiceError::Unavailable("toggle_store_unavailable"))?;
-        Self::check_stream_limits(&store, &settings, &input.provider)?;
+        let persist = |input| {
+            store.create_delegate_checked(input, lineage, now, |provider| {
+                let settings = crate::toggles::ToggleStore::new(store.state_dir())
+                    .load()
+                    .map_err(|_| ServiceError::Unavailable("toggle_store_unavailable"))?;
+                Self::check_stream_limits(&store, &settings, provider)
+            })
+        };
         let Some(batch) = batch else {
-            return Ok(store.create_delegate_with_lineage(input, lineage, now)?);
+            return persist(input);
         };
         let id = match input.id.take() {
             Some(id) => id,
@@ -150,9 +154,7 @@ impl SessionService {
         input.id = Some(id.clone());
         let parent = input.parent_thread_id.clone();
         self.inbox
-            .register_batch_member(&parent, batch, &id, || {
-                store.create_delegate_with_lineage(input, lineage, now)
-            })
+            .register_batch_member(&parent, batch, &id, || persist(input))
             .map_err(|err| match err {
                 BatchAdmissionError::AtCapacity => {
                     ServiceError::Unavailable("delegate_batch_at_capacity")
@@ -160,7 +162,7 @@ impl SessionService {
                 BatchAdmissionError::Conflict => {
                     ServiceError::Conflict("delegate batch membership conflict".into())
                 }
-                BatchAdmissionError::Persist(err) => err.into(),
+                BatchAdmissionError::Persist(err) => err,
             })
     }
 

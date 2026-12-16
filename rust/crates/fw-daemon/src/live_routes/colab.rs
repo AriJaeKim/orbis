@@ -132,10 +132,18 @@ fn project_t4(profiles: &mut BTreeMap<String, ColabProfileSummary>, health: &str
     let (status, reason) = match health {
         "healthy" => ("ready", None),
         "authorization required" => ("running", Some("Server responding; authorization required".into())),
-        _ => return,
+        _ => {
+            if let Some(profile) = profiles.get_mut("t4-abliterated")
+                && profile.status.as_deref() == Some("ready")
+            {
+                profile.status = Some("unknown".into());
+                profile.reason = Some(format!("Server probe: {health}"));
+            }
+            return;
+        }
     };
     let profile = profiles.entry("t4-abliterated".into()).or_default();
-    if !matches!(profile.status.as_deref(), Some("ready" | "starting")) {
+    if profile.status.as_deref() != Some("starting") {
         profile.status = Some(status.into());
         profile.reason = reason;
     }
@@ -160,6 +168,21 @@ fn colab_t4_live_projection_supersedes_stopped_without_inventing_readiness_or_cu
     profiles.clear();
     project_t4(&mut profiles, "healthy");
     assert_eq!(profiles[key].settled_cu, None);
+}
+
+#[test]
+fn colab_t4_failed_probe_revokes_persisted_readiness() {
+    let key = "t4-abliterated";
+    for health in ["unreachable", "unavailable", "unverified", "authorization required"] {
+        let mut profiles = BTreeMap::from([(key.into(), ColabProfileSummary {
+            status: Some("ready".into()), settled_cu: Some(2.5), ..Default::default()
+        })]);
+        project_t4(&mut profiles, health);
+        let expected = if health == "authorization required" { "running" } else { "unknown" };
+        assert_eq!(profiles[key].status.as_deref(), Some(expected));
+        assert!(profiles[key].reason.as_ref().unwrap().contains(health));
+        assert_eq!(profiles[key].settled_cu, Some(2.5));
+    }
 }
 
 pub(super) fn build_live_colab_pacing(

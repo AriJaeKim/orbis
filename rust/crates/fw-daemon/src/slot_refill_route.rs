@@ -84,7 +84,23 @@ impl<'a> Routes<'a> {
                 crate::model_registry::Feedback::load(self.store.state_dir(), task.task_kind, now);
         }
         policy.task = Some(task);
-        let rule = crate::auto_task_routing::resolve_task(&t.auto_routing_rules, prompt, &policy);
+        let pin = t
+            .default_schedule_provider
+            .as_deref()
+            .filter(|p| *p != "auto");
+        let mut rule = crate::auto_task_routing::resolve_task(&t.auto_routing_rules, prompt, &policy);
+        let model_pin = t.default_schedule_model.as_deref()
+            .filter(|m| !m.is_empty() && *m != "auto");
+        if let Some(model) = model_pin {
+            rule.model = model.to_owned();
+            if rule.pinned_model().is_none() {
+                // Cross-tier pins need the destination tier's effort and eligibility checks.
+                rule = crate::auto_task_routing::default_rules().into_iter().find_map(|mut r| {
+                    r.model = model.to_owned();
+                    r.pinned_model().map(|_| r)
+                })?;
+            }
+        }
         let decision = crate::web_host_routes::evaluate_worker(
             &crate::http::Snapshot {
                 status: self.status,
@@ -103,10 +119,6 @@ impl<'a> Routes<'a> {
         if !decision.allowed {
             return None;
         }
-        let pin = t
-            .default_schedule_provider
-            .as_deref()
-            .filter(|p| *p != "auto");
         let choices = std::iter::once((decision.provider?, decision.model?, decision.effort))
             .chain(
                 decision
@@ -124,17 +136,16 @@ impl<'a> Routes<'a> {
             {
                 continue;
             }
-            let model = pin
-                .and(t.default_schedule_model.as_deref())
-                .filter(|m| !m.is_empty() && *m != "auto")
-                .unwrap_or(&model);
-            if policy.ml_isolation() && !crate::runner::targets::ml_target(provider, model) {
+            if model_pin.is_some_and(|pin| pin != model) {
+                continue;
+            }
+            if policy.ml_isolation() && !crate::runner::targets::ml_target(provider, &model) {
                 continue;
             }
             self.selected.insert(
                 id.to_owned(),
                 Selection {
-                    model: model.to_owned(),
+                    model,
                     effort,
                     revision,
                 },
