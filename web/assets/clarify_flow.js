@@ -144,13 +144,32 @@
 
   let bypassClarifyOnce = false;
   let clarifyInFlight = false;
+  let revision = 0;
+  draft.addEventListener("input", () => ++revision);
+
+  function watchDraft() {
+    const value = draft.value, version = revision;
+    const read = () => window.__fwComposerSnapshot?.() || { thread: window.__fwActiveChatThreadId, attachments: [] };
+    const start = read();
+    return () => {
+      const now = read();
+      return version === revision && value === draft.value && now.thread === start.thread &&
+        now.route === start.route && now.uploads === start.uploads &&
+        now.attachments.length === start.attachments.length &&
+        now.attachments.every((file, i) => file === start.attachments[i]);
+    };
+  }
+  function submitOnce() {
+    bypassClarifyOnce = true;
+    try { form.requestSubmit(); } finally { bypassClarifyOnce = false; }
+  }
 
   function isClarifyEnabled() {
     const pill = document.getElementById("orchClarify");
     return !!(pill && pill.getAttribute("aria-checked") === "true");
   }
 
-  function renderClarifyCard(origPrompt, payload) {
+  function renderClarifyCard(origPrompt, payload, current) {
     const card = document.createElement("div");
     card.className = "fw-clarify-card";
     card.setAttribute("data-fw-clarify-card", "1");
@@ -197,13 +216,16 @@
     actions.append(skipBtn, runBtn);
 
     function dispatchFinal(foldedPrompt) {
+      if (!current()) {
+        window.showToast?.("Draft or destination changed. Submit the current draft to clarify again.");
+        return;
+      }
       skipBtn.disabled = true;
       runBtn.disabled = true;
       inputs.forEach((x) => { x.inp.disabled = true; });
       draft.value = foldedPrompt;
       draft.dispatchEvent(new Event("input", { bubbles: true }));
-      bypassClarifyOnce = true;
-      form.requestSubmit();
+      submitOnce();
     }
 
     skipBtn.addEventListener("click", () => dispatchFinal(origPrompt));
@@ -231,6 +253,11 @@
       bypassClarifyOnce = false;
       return;
     }
+    if (clarifyInFlight) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    }
     const rawDraft = draft.value.trim();
     if (rawDraft && typeof window.__fwParseNlModelRoute === "function") {
       const nlPre = window.__fwParseNlModelRoute(rawDraft);
@@ -240,12 +267,13 @@
         draft.value = nlPre.trailingPrompt;
       }
     }
-    if (!isClarifyEnabled() || clarifyInFlight) return;
+    if (!isClarifyEnabled()) return;
     const origPrompt = draft.value.trim();
     if (!origPrompt) return;
 
     event.preventDefault();
     event.stopImmediatePropagation();
+    const current = watchDraft();
     clarifyInFlight = true;
 
     const loading = document.createElement("div");
@@ -302,20 +330,30 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body)
         });
+        if (!r.ok) throw Error();
         data = await r.json();
       }
+      if (!current()) { loading.remove(); return; }
+      if (!data?.ok || !Array.isArray(data.questions)) throw Error();
       loading.remove();
-      if (data && data.ok && Array.isArray(data.questions) && data.questions.length > 0) {
-        draft.value = "";
-        renderClarifyCard(origPrompt, data);
-      } else {
-        bypassClarifyOnce = true;
-        form.requestSubmit();
-      }
+      if (data.questions.length) {
+        renderClarifyCard(origPrompt, data, current);
+      } else submitOnce();
     } catch (_) {
-      loading.remove();
-      bypassClarifyOnce = true;
-      form.requestSubmit();
+      if (!current()) { loading.remove(); return; }
+      loading.textContent = "Clarify failed. Your draft is unchanged. ";
+      for (const label of ["Retry", "Send original"]) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = label;
+        button.addEventListener("click", () => {
+          loading.remove();
+          if (!current() || clarifyInFlight) return;
+          if (label === "Retry") form.requestSubmit();
+          else submitOnce();
+        });
+        loading.append(button);
+      }
     } finally {
       clarifyInFlight = false;
     }

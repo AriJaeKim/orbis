@@ -127,7 +127,7 @@
     const host = target || document.getElementById("tab-monitor");
     if (!host) return null;
     const existing = document.getElementById("fwOpsPanels");
-    if (existing) existing.remove();
+    if (existing) { existing.dispose?.(); existing.remove(); }
 
     const state = { expSettings: null };
     const section = el("section", {
@@ -421,17 +421,17 @@
     );
     host.append(section);
 
+    let refreshing;
     function refreshAll() {
-      return Promise.allSettled([loadTelemetry(), loadWake(), loadPrs(), loadDelegates(), loadHarnesses(), loadExperiments()]);
+      return refreshing ??= Promise.allSettled([loadTelemetry(), loadWake(), loadPrs(), loadDelegates(), loadHarnesses(), loadExperiments()])
+        .finally(() => { refreshing = null; });
     }
-    if (typeof fwVisibleInterval === "function") fwVisibleInterval(refreshAll, REFRESH_INTERVAL_MS);
-
+    section.dispose = window.FwMonitorVisibilityGate?.watchPanel(host, refreshAll, REFRESH_INTERVAL_MS);
     return Object.freeze({
       section, refreshAll, loadTelemetry, loadWake, loadPrs,
       loadDelegates, loadHarnesses, loadExperiments, lookupReview, createReview, exportDiagnostics
     });
   }
-
   let mounted;
   function refreshPrivate() {
     if (mounted) return Promise.allSettled([mounted.loadWake(), mounted.loadHarnesses(), mounted.loadExperiments()]);
@@ -439,10 +439,10 @@
   window.fwOpsPanels = Object.freeze({ mount, refreshPrivate });
   function boot() {
     const mon = document.getElementById("tab-monitor");
-    if (mon) { mounted = mount(mon); mounted?.refreshAll(); }
+    if (mon) mounted = mount(mon);
   }
   if (typeof document !== "undefined") {
-    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot, { once: true });
+    if (document.readyState !== "complete") document.addEventListener("DOMContentLoaded", boot, { once: true });
     else boot();
   }
 })();

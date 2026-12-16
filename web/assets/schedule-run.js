@@ -71,5 +71,30 @@
     return root.confirm("Delete schedule “" + name + "”? This cannot be undone.");
   }
 
-  root.ScheduleRun = { detail, failure, state, eligible, inFlight, track, message, confirmDelete };
+  function confirmRemoval(message) {
+    const dialog = root.document.createElement("dialog");
+    const text = root.document.createElement("p");
+    text.textContent = message;
+    dialog.setAttribute("aria-label", message);
+    dialog.append(text);
+    for (const label of ["Cancel", "Delete"]) {
+      const button = root.document.createElement("button");
+      button.type = "button";
+      button.className = "mini-btn";
+      button.textContent = label;
+      button.autofocus = label === "Cancel";
+      button.addEventListener("click", () => dialog.close(label));
+      dialog.append(button);
+    }
+    return new Promise(resolve => {
+      dialog.addEventListener("close", () => {
+        dialog.remove();
+        resolve(dialog.returnValue === "Delete");
+      }, { once: true });
+      root.document.body.append(dialog);
+      dialog.showModal();
+    });
+  }
+
+  root.ScheduleRun = { detail, failure, state, eligible, inFlight, track, message, confirmDelete, confirmRemoval };
 })(globalThis);

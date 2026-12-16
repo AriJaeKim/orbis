@@ -289,3 +289,23 @@ html body #fwChatsBackdrop.is-closing:not(.is-dragging) {
     flex-shrink: 0 !important;
   }
 }
+
+/* Use two rows when centering navigation would put it over either control group. */
+@media (min-width: 1024px) {
+  html body .app-header .header-inner.fw-stack-nav {
+    grid-template-columns: minmax(0,1fr) auto !important;
+    row-gap: .375rem !important;
+  }
+  html body .app-header .header-inner.fw-stack-nav .brand {
+    grid-row: 1;
+    flex-wrap: wrap;
+  }
+  html body .app-header .header-inner.fw-stack-nav .header-controls {
+    grid-column: 2 !important;
+    grid-row: 1;
+  }
+  html body .app-header .header-inner.fw-stack-nav .desktop-nav {
+    grid-column: 1 / -1 !important;
+    grid-row: 2;
+  }
+}
