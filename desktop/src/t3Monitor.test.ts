@@ -17,8 +17,9 @@ const request = vi.fn();
 beforeEach(() => {
   request.mockReset();
   localStorage.clear();
+  const fullDoc = new DOMParser().parseFromString(html, "text/html");
   document.body.innerHTML = html.slice(html.indexOf('<div class="panel dfh-panel"'), html.indexOf("<!-- Maximize Usage Mode omitted")) +
-    html.slice(html.indexOf('<div class="setting-group" id="t3DisplaySettings"'), html.indexOf("<!-- Component Design Style"));
+    (fullDoc.getElementById("t3DisplaySettings")?.outerHTML ?? "");
 });
 const reply = (data: unknown) => ({ ok: true, json: async () => data });
 const read = (id: string) => document.getElementById(id)!.textContent!;

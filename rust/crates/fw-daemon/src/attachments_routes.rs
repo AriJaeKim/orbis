@@ -146,7 +146,7 @@ pub fn respond(
         .next()
         .unwrap_or("")
         .trim();
-    if !transcribe && !mime.eq_ignore_ascii_case("application/json") {
+    if !transcribe && (query.is_some() || !mime.eq_ignore_ascii_case("application/json")) {
         return respond_binary(dir, mime, query, body, now);
     }
     let cap = crate::web_host_routes::MAX_PROMPT_WITH_IMAGES_BODY_BYTES;

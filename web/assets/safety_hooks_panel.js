@@ -208,12 +208,11 @@
       return r;
     }
     function renderUnavailable(label, error) {
-      const off = label === "Hook timers"
-        && /\b(hook_timers_disabled|endpoint_unavailable)\b/i.test(String(error || ""));
-      const hint = "Enable hook_timers in fw-daemon config (--enable-hook-timers), then Refresh.";
+      const msg = String(error || ""), off = label === "Hook timers" && /\bhook_timers_disabled\b/i.test(msg);
+      const hint = msg.replace(/^hook_timers_disabled\s*[-:—]*\s*/i, "").trim() || "Set daemon_hook_timers.enabled to true and restart the daemon.";
       return el("div", { className: off ? "setting-desc" : "setting-desc mono" }, [
         el("strong", { textContent: off ? "Hook timers disabled — " : label + " unavailable (?) — " }),
-        el("span", { textContent: off ? hint : error || "daemon endpoint unreachable" }),
+        el("span", { textContent: off ? hint : msg || "daemon endpoint unreachable" }),
       ]);
     }
     function renderHooks() {

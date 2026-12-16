@@ -18,7 +18,8 @@ it("imports, saves, reloads and dispatches a Core through the live composer", as
   };
   const mount = async () => {
     const doc = document.implementation.createHTMLDocument();
-    const parsed = new DOMParser().parseFromString(html.slice(html.indexOf('<details class="core-connect-card" id="userCores"'),html.indexOf('<!-- Install / Connect Your Own Core (synced')), "text/html");
+    const start = html.indexOf('<details class="core-connect-card" id="userCores"');
+    const parsed = new DOMParser().parseFromString(html.slice(start, html.indexOf("</details>", start) + "</details>".length), "text/html");
     doc.body.append(parsed.getElementById("userCores")!);
     const select = doc.createElement("select");
     select.dataset.userCore = "chat";
