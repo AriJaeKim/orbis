@@ -410,6 +410,10 @@ where
             server
         }
     });
+    let mut refill = slot_refill_publisher::live::SlotRefillRuntime::new(
+        http.as_ref().and_then(|server| server.auto_policy_store()).cloned()
+            .unwrap_or_else(|| crate::auto_policy::AutoPolicyStore::new(dir)),
+    );
     let mut phone_pwa_worker = phone_pwa.map(PhonePwaWorker::spawn).transpose()?;
     let mut hook_timer_worker = hook_timer_access
         .service()
@@ -655,7 +659,7 @@ where
         // Only the primary dispatches. Re-read settings even when disabled at startup.
         if !options.shared_state && Instant::now() >= next_refill {
             if let Err(e) = slot_refill_publisher::live::tick(
-                dir,
+                &mut refill,
                 &status,
                 status_observed_at,
                 || slot_refill_publisher::live::prompt_count(refill_web.as_ref()),

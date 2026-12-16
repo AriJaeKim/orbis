@@ -1,5 +1,16 @@
 use super::*;
 
+fn tick(
+    dir: &Path,
+    status: &Value,
+    observed: Option<f64>,
+    prompts: impl FnMut() -> Option<usize>,
+    sessions: Option<&crate::runner::SessionService>,
+    ram: impl FnMut() -> Option<f64>,
+) -> io::Result<Outcome> {
+    super::tick(&mut SlotRefillRuntime::new(crate::auto_policy::AutoPolicyStore::new(dir)), status, observed, prompts, sessions, ram)
+}
+
 #[path = "slot_refill_admission_tests.rs"]
 mod admission;
 fn normal() -> Value {

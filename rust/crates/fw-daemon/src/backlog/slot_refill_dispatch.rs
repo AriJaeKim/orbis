@@ -65,8 +65,23 @@ pub(crate) fn refill_prompt(id: &str, repo: &str, branch: &str, title: &str, not
 }
 
 impl Ledger {
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn refill(
+        &mut self,
+        checks: &mut crate::worktrees::RefillChecks,
+        id: &str,
+        admit: impl FnMut(usize) -> std::result::Result<(), &'static str>,
+        svc: &SessionService,
+        provider: &str,
+        (model, effort): (&str, Option<crate::dispatch_eval::EffortLevel>),
+        revision: &str,
+    ) -> Result<&'static str> {
+        self.refill_checked(checks, id, admit, svc, provider, (model, effort), revision, |_| true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn refill_checked(
         &mut self,
         checks: &mut crate::worktrees::RefillChecks,
         id: &str,
@@ -75,6 +90,7 @@ impl Ledger {
         provider: &str,
         (model, effort): (&str, Option<crate::dispatch_eval::EffortLevel>),
         revision: &str,
+        approve_prompt: impl FnOnce(&str) -> bool,
     ) -> Result<&'static str> {
         // The delegate rechecks policy at dispatch. Avoid durable claims and
         // parent threads for providers already known to be ineligible.
@@ -188,6 +204,7 @@ impl Ledger {
                         ..Default::default()
                     },
                     effort,
+                    approve_prompt,
                     &mut |active| {
                         // Inside create_delegate_checked, our own permit is already held.
                         let load = svc.refill_occupancy(active, true);
@@ -213,6 +230,10 @@ impl Ledger {
             Err(ServiceError::NotFound(_)) => persisted,
             Err(_) => true,
         };
+        // Policy holds are not failed attempts. Leave the item retryable after a rules edit.
+        if matches!(result, Err(ServiceError::Unavailable("refill_requires_approval"))) {
+            denied = Some("conflict");
+        }
         let at_capacity = denied.is_some() || matches!(
             result,
             Err(ServiceError::Runner(crate::runner::RunnerError::AtCapacity { .. }))
