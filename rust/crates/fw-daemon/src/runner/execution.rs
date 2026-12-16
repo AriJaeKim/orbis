@@ -226,6 +226,12 @@ pub trait AgentRunner: Send + Sync {
         program != "agy"
     }
 
+    /// Unlimited runners have no separate reservations. Bounded runners must
+    /// include other pending permits even when the shared store has more runs.
+    fn refill_occupancy(&self, persisted: usize, _own_permit: bool) -> Option<usize> {
+        Some(persisted.max(self.active_delegate_count()?))
+    }
+
     /// Active execution slots, including reservations. Unknown if the runner cannot measure load.
     fn active_delegate_count(&self) -> Option<usize> {
         None

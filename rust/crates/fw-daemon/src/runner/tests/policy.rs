@@ -23,7 +23,7 @@ fn refill_denial_precedes_claim_and_parent_creation() {
         ("{bad", crate::managed::UNAVAILABLE),
     ] {
         fs::write(&svc.managed_policy_path, policy).unwrap();
-        let outcome = ledger.refill(
+        let outcome = ledger.refill(&mut Default::default(),
             &id,
             |_| panic!("unexpected claim"),
             &svc,

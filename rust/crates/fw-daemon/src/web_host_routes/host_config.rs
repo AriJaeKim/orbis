@@ -137,6 +137,17 @@ impl WebHostConfig {
         }
     }
 
+    pub(super) fn begin_unthreaded_prompt(&self) -> Option<UnthreadedPrompt<'_>> {
+        // Serialize publication with the refill check and Starting write.
+        let _store = self.prompt_threads.as_ref().map(|s| s.lock()).transpose().ok()?;
+        self.active_prompt_count.fetch_add(1, Ordering::Release);
+        Some(UnthreadedPrompt(self))
+    }
+
+    /// One web host must own prompt admission for the local refill pool.
+    /// ThreadStore has per-thread exclusion locks, not a live prompt registry.
+    /// Recorded turns can outlive a crash and omit unlogged requests. Prompts
+    /// served by another daemon therefore cannot share this pool's quota.
     pub(crate) fn active_prompt_count(&self) -> Option<usize> {
         // Called with ThreadStore held. Never take the prompt map lock here.
         let count = self.active_prompt_count.load(Ordering::Acquire);

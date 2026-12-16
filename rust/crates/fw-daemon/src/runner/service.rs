@@ -488,6 +488,10 @@ impl SessionService {
         Ok(store.get_delegate(id)?)
     }
 
+    pub(crate) fn refill_occupancy(&self, persisted: usize, own_permit: bool) -> Option<usize> {
+        self.runner.as_ref()?.refill_occupancy(persisted, own_permit)
+    }
+
     /// Each live native delegate consumes one heavy job slot.
     pub(crate) fn active_delegate_count(&self) -> Option<usize> {
         self.runner.as_ref()?.active_delegate_count()
