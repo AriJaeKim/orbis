@@ -75,10 +75,10 @@ fn dispatch_eval_guards_match_auto_and_local_preference() {
     let task =
         json!({"task_kind":"mechanical","risk_level":"low","text_only":true,"prompt":"Say hello"});
     let good = delegate_guards::healthy();
-    assert_eq!(
-        body(&request(&good, false, task.clone()))["provider"],
-        "codex"
-    );
+    let preview = body(&request(&good, false, task.clone()));
+    assert_eq!(preview["action"], "hold");
+    assert!(preview["provider"].is_null());
+    assert_eq!(preview["reason"], code(&request(&good, true, task.clone())));
     toggles
         .apply_patch(
             &crate::toggles::TogglePatch {
@@ -315,7 +315,7 @@ fn dispatch_eval_shadow_routing_is_task_specific_and_preserves_pins() {
             .record_worker(
                 &format!("run{i}"),
                 ProviderKind::Codex,
-                "gpt-6.2-sol",
+                "gpt-6.3-astra",
                 TaskKind::Review,
                 now.timestamp_millis() - 100_000 + i,
                 &outcome(200),
@@ -332,7 +332,7 @@ fn dispatch_eval_shadow_routing_is_task_specific_and_preserves_pins() {
             .record_worker(
                 &format!("fail{i}"),
                 ProviderKind::Codex,
-                "gpt-6.2-sol",
+                "gpt-6.3-astra",
                 TaskKind::Review,
                 now.timestamp_millis() - 80_000 + i,
                 &outcome(502),

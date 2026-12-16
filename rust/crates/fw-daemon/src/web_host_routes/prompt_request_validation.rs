@@ -98,10 +98,22 @@ pub(super) fn validate_prompt(
         let scope = format!("prompt/{}", req.thread_id.as_deref().unwrap_or_default());
         match Ticket::begin_submitted(&dir, &scope, key, &hash, &root, None) {
             Ok(Admission::New(t)) => {
+                // Use the server-generated journal root, never a caller-controlled prompt id.
+                turn.delegate_id = Some(root.clone());
                 req.prompt_id.get_or_insert(root);
                 turn.receipt = Some(t);
             }
             Ok(Admission::Replay(r)) => {
+                if let Some(host) = &turn.delegation
+                    && let Ok(worker) = host.sessions.get_delegate(&r.root)
+                    && req.thread_id.as_deref() == Some(&worker.parent_thread_id)
+                {
+                    return Break(json_response(200, &json!({
+                        "schema_version": SCHEMA_VERSION, "prompt_id": req.prompt_id.unwrap_or(r.root),
+                        "replayed": true, "run_id": worker.id, "reply": prompt_dispatch::receipt(&worker),
+                        "phase": r.phase, "ok": true,
+                    })));
+                }
                 return Break(json_response(
                     r.status.unwrap_or(202),
                     &json!({

@@ -356,7 +356,24 @@ pub fn respond_api_prompt_with_all_stores(
     feature_requests: Option<&crate::feature_requests::FeatureRequestStore>,
     now: DateTime<Utc>,
 ) -> Response {
-    let mut turn = PromptTurn::default();
+    respond_with_delegation(query, body, snap, config, auto_policy, provider_eval,
+        ad_hoc_store, feature_requests, now, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn respond_with_delegation(
+    query: Option<&str>,
+    body: &[u8],
+    snap: &Snapshot<'_>,
+    config: Option<&WebHostConfig>,
+    auto_policy: Option<&AutoPolicyStore>,
+    provider_eval: Option<&ProviderEvalStore>,
+    ad_hoc_store: Option<&crate::ad_hoc::AdHocStore>,
+    feature_requests: Option<&crate::feature_requests::FeatureRequestStore>,
+    now: DateTime<Utc>,
+    delegation: Option<crate::http::PromptDelegation<'_>>,
+) -> Response {
+    let mut turn = PromptTurn { delegation, ..Default::default() };
     let response = respond_api_prompt_inner(
         query,
         body,

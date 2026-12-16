@@ -54,6 +54,12 @@ pub(super) fn valid_client_request_id(id: &str) -> bool {
         && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
+fn delegate_permission_mode<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<crate::runner::PermissionMode>, D::Error> {
+    crate::runner::PermissionMode::deserialize(de).map(Some)
+}
+
 fn delegate_author_provider<'de, D: serde::Deserializer<'de>>(
     de: D,
 ) -> Result<Option<crate::dispatch_eval::ProviderKind>, D::Error> {
@@ -125,8 +131,8 @@ pub(super) struct CreateDelegateBody {
     #[serde(default)]
     pub(super) repo_path: Option<String>,
     /// Omitted requests use the supervised default, subject to the stored parent ceiling.
-    #[serde(default)]
-    pub(super) permission_mode: crate::runner::PermissionMode,
+    #[serde(default, deserialize_with = "delegate_permission_mode", skip_serializing_if = "Option::is_none")]
+    pub(super) permission_mode: Option<crate::runner::PermissionMode>,
     #[serde(default)]
     pub(super) target_node: Option<String>,
     #[serde(default)]

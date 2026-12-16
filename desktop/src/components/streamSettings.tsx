@@ -51,11 +51,12 @@ export function readDelegation(raw: unknown): DelegateSetting {
   const streams = limit === "auto" || limit === "unlimited" ? limit : Number(limit);
   if ((mode !== "off" && mode !== "smart" && mode !== "full") || enabled !== (mode !== "off")
     || (typeof streams === "number" && !validCount(streams))) throw new Error("Invalid delegation settings");
-  return { mode: mode === "full" ? "all" : mode, streams };
+  return { mode: mode === "full" ? "all" : mode, streams, ...(object(raw).always_delegate === true ? { always: true } : {}) };
 }
 
 export async function saveDelegation(change: Partial<DelegateSetting>) {
   const auto_delegation = {
+    ...(change.always === undefined ? {} : { always_delegate: change.always }),
     ...(change.mode === undefined ? {} : {
       mode: change.mode === "all" ? "full" : change.mode, enabled: change.mode !== "off",
     }),
@@ -65,6 +66,7 @@ export async function saveDelegation(change: Partial<DelegateSetting>) {
   if (!saved) throw new Error("Missing saved delegation settings");
   const confirmed = readDelegation(saved);
   if ((change.mode !== undefined && confirmed.mode !== change.mode)
+    || (change.always !== undefined && Boolean(confirmed.always) !== change.always)
     || (change.streams !== undefined && confirmed.streams !== change.streams)) throw new Error("Delegation not confirmed");
   return confirmed;
 }
@@ -86,7 +88,7 @@ export function useDelegateSettings(live: boolean) {
     return () => { active = false; };
   }, [live]);
   function pick(change: Partial<DelegateSetting>) {
-    setSetting(prev => ({ ...prev, ...change }));
+    if (!live || change.always === undefined) setSetting(prev => ({ ...prev, ...change }));
     if (!live) return;
     const job = pending.current.then(async () => {
       const saved = await saveDelegation(change);

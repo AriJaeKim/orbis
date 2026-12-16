@@ -26,11 +26,11 @@ function element() {
   };
 }
 
-function harness() {
+function harness(initial = {}) {
   let now = 10000;
   const stream = element();
   const window = {
-    __fwActiveChatThreadId: "a", __fwOrchRunningThreadId: "a",
+    ...initial, __fwActiveChatThreadId: "a", __fwOrchRunningThreadId: "a",
     EventSource: class {
       static OPEN = 1;
       constructor() { window.source = this; this.readyState = 1; }
@@ -48,6 +48,7 @@ function harness() {
     window, AbortSignal, Date: class extends Date { static now() { return now; } },
     CustomEvent: class { constructor(type, { detail }) { Object.assign(this, { type, detail }); } },
     document: { createElement: element, createTextNode: String, hidden: true },
+    fwReadThread: async () => ({ ok: false }),
     stream, orchStream: stream, isDockedOrch: true, activeThreadId: "a", MAIN_CONSOLE_ID: "main", MAIN_CONSOLE_TITLE: "Main",
     titleEl: {}, orchTitleEl: {}, srcTagEl: {}, allThreads: [], archivedThreads: [], allSchedules: [], localThreadsCache: new Map(),
     isMainConsoleThread: () => false, renderThreadList() {}, setDrawerOpen() {},
@@ -148,4 +149,98 @@ test("an acknowledged turn recovers its saved reply without resending the prompt
   const reply = await turn.recoverReply("Hello", new AbortController().signal);
   assert.equal(reply.message_id, "reply");
   assert.equal(reply.reply, "Answer");
+});
+
+function completedCopy(ctx, snapshot) {
+  const copy = {};
+  ctx.createEngCopyButton = (_, label, read) => { copy[label] = read; return element(); };
+  vm.runInContext(section("function fwApplyRouteToTelemetryLines(", "function getLiveRoutingTelemetry(") +
+    section("function createReplyActivityDetails(", "function syncOrchWorkingBubble("), ctx);
+  ctx.createReplyActivityDetails(snapshot);
+  return copy["Copy full execution trace, thinking, and tool calls"]();
+}
+
+test("turn ownership precedes display limits and completion leaves background work active", async () => {
+  const foreign = Array.from({ length: 5 }, () => ({ parent_thread_id: "b", title: "Other", pr: 9, status: "running" }));
+  const { ctx, window } = harness({
+    __fwOrchSubagents: { subs: [...foreign, { status: "running" }, { title: "Mine", parent_thread_id: "a", status: "running" }] },
+    __fwLiveSnapshot: { gate_queue: { running: [...foreign, { pr: 8 }, { parent_thread_id: "a", pr: 7 }] } }
+  });
+  await new Promise(setImmediate);
+  const snap = window.__fwWorkingTurn.snapshot;
+  assert.deepEqual(Array.from(snap.tasks, t => t.label), [
+    "Prompt intake & routing", "Model execution (Awaiting route)", "Subagent: Mine", "CORE Gate PR #7"
+  ]);
+  const text = completedCopy(ctx, snap);
+  assert.match(text, /\[active\] Subagent: Mine/);
+  assert.match(text, /\[active\] CORE Gate PR #7/);
+  assert.match(text, /\[done\] Model execution \(Awaiting route\)\n/);
+  assert.doesNotMatch(text, /\[done\].*running|Other/);
+});
+
+test("RAG outcome survives completion and is visible in badges and copied text", () => {
+  const { ctx, window, emit } = harness();
+  emit(1, { kind: "rag", status: "ok", rag_status: "timeout" });
+  emit(2, { kind: "rag", status: "ok", detail: "reason=offline status=unavailable engine=hybrid" });
+  emit(3, { kind: "rag", status: "error" });
+  emit(4, { kind: "done", status: "ok" });
+  const snap = window.__fwWorkingTurn.snapshot;
+  assert.deepEqual(Array.from(snap.traceEvents, e => e.status), ["timeout", "warn", "warn", "ok"]);
+  const text = completedCopy(ctx, snap);
+  assert.match(text, /\[rag \| timeout\]/);
+  assert.match(text, /\[rag \| warn\]/);
+  assert.doesNotMatch(text, /\[rag \| ok\]/);
+  vm.runInContext(section("function getTraceIconMeta(", "const TRACE_COPY_FEEDBACK_MS"), ctx);
+  const badge = {};
+  ctx.updateTraceRowElement({ dataset: {}, classList: { toggle() {} },
+    querySelector: s => s === ".fw-trace-badge" ? badge : null }, snap.traceEvents[0]);
+  assert.equal(badge.hidden, false);
+  assert.equal(badge.textContent, "timeout");
+});
+
+test("completed responses stay separate and SSE close adds no second Done", () => {
+  const { ctx, window, emit, store } = harness();
+  for (const [i, detail] of ["interim", "final"].entries())
+    emit(i + 1, { kind: "delta", title: "Response", detail, status: "ok" });
+  emit(3, { kind: "done", title: "Done", detail: "final", status: "ok" });
+  window.source.done({ type: "done", data: '{"done":true}' });
+  const text = completedCopy(ctx, window.__fwWorkingTurn.snapshot);
+  assert.equal(text.match(/\[done \| ok\]/g)?.length, 1);
+  assert.equal(text.match(/final/g)?.length, 1);
+  assert.doesNotMatch(text, /interimfinal/);
+  assert.deepEqual(Array.from(store.getSnapshot().events, e => e.kind), ["delta", "delta", "done"]);
+});
+
+test("command previews do not echo and only a quiet rg exit 1 means no matches", () => {
+  const { window, emit } = harness();
+  const cmd = 'pwsh.exe -Command "rg missing file"';
+  emit(1, { kind: "tool_call", title: ">_ pwsh.exe -Command...", detail: cmd });
+  const result = { kind: "tool_result", status: "error", title: ">_ " + cmd + " (exit 1)", detail: cmd };
+  emit(2, result);
+  emit(3, { ...result, stderr: "permission denied" });
+  emit(4, { ...result, detail: "file not found" });
+  emit(5, { ...result, title: ">_ rg x (exit 2)", detail: "rg x" });
+  emit(6, { ...result, title: ">_ git status (exit 1)", detail: "git status" });
+  const rows = window.__fwWorkingTurn.snapshot.traceEvents;
+  assert.equal(rows[0].title, "Command");
+  assert.equal(rows[0].detail, cmd);
+  assert.equal(rows[1].detail, "No matches");
+  assert.deepEqual(Array.from(rows, e => e.status), ["running", "info", "error", "error", "error", "error"]);
+});
+
+test("rg exit 1 preserves diagnostics prefixed by the command", () => {
+  const { window, emit } = harness();
+  const detail = "rg x: permission denied";
+  emit(1, { kind: "tool_result", status: "error", title: ">_ rg x (exit 1)", detail });
+  const [row] = window.__fwWorkingTurn.snapshot.traceEvents;
+  assert.equal(row.detail, detail);
+  assert.equal(row.status, "error");
+});
+
+test("equivalent terminal events with distinct sequence numbers render once per turn", () => {
+  const { window, emit } = harness();
+  const done = { kind: "done", title: "Done", detail: "Finished tests", status: "ok" };
+  emit(1, done);
+  emit(2, { ...done });
+  assert.deepEqual(Array.from(window.__fwWorkingTurn.snapshot.traceEvents, e => e.detail), ["Finished tests"]);
 });

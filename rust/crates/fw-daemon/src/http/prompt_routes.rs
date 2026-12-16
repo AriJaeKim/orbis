@@ -2,6 +2,27 @@
 
 use super::*;
 
+pub(crate) struct PromptDelegation<'a> {
+    pub sessions: &'a SessionService,
+    pub live: Option<&'a crate::live_routes::LiveServices>,
+}
+
+impl PromptDelegation<'_> {
+    pub(crate) fn launch(
+        &self, input: Value, history: &[crate::native_harness::ChatMessage], snap: &Snapshot<'_>, toggles: Option<&ToggleStore>,
+        policy: Option<&AutoPolicyStore>, now: DateTime<Utc>,
+    ) -> Result<crate::threads::DelegateRun, Response> {
+        // Use the same parent, policy, resource, permission and capacity gates as POST.
+        let balance = BalanceContext { live: self.live, prompt_history: history, ..Default::default() };
+        let placement = place_delegate(input.to_string().as_bytes(), self.sessions, snap, toggles, policy, balance, now)?;
+        let DelegatePlacement::Local(response) = placement else {
+            return Err(error(503, "balance_unavailable"));
+        };
+        let payload: Value = serde_json::from_slice(&response.body).map_err(|_| error(503, "delegate_receipt_unavailable"))?;
+        serde_json::from_value(payload["delegate"].clone()).map_err(|_| error(503, "delegate_receipt_unavailable"))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn respond(
     res: Resource<'_>,
@@ -42,7 +63,7 @@ pub(super) fn respond(
                     .or_else(|| live_services.and_then(|s| s.daemon_dir.clone()))
                     .or_else(|| config.core_dir.clone());
             }
-            respond_api_prompt_with_all_stores(
+            respond_with_delegation(
                 head.query,
                 head.body,
                 snap,
@@ -52,6 +73,7 @@ pub(super) fn respond(
                 ad_hoc,
                 feature_requests,
                 now,
+                sessions.filter(|_| head.fw_run_id.is_none()).map(|sessions| PromptDelegation { sessions, live: live_services }),
             )
         }
         Resource::ThreadInterrupt(id) => {

@@ -451,16 +451,16 @@ impl LoopbackServer {
     pub fn serve_one_with_sessions(
         &self,
         snap: &Snapshot,
-        sessions: Option<&SessionService>,
+        sessions: Option<&Arc<SessionService>>,
     ) -> io::Result<bool> {
-        self.serve_one_with_services(snap, sessions, None)
+        self.serve_one_with_services(snap, sessions.cloned(), None)
     }
     /// Serve at most one pending connection with optional [`SessionService`] and opt-in
     /// [`WorktreeService`] attached.
     pub fn serve_one_with_services(
         &self,
         snap: &Snapshot,
-        sessions: Option<&SessionService>,
+        sessions: Option<Arc<SessionService>>,
         worktrees: Option<&WorktreeService>,
     ) -> io::Result<bool> {
         let mut accepted = false;
@@ -468,7 +468,7 @@ impl LoopbackServer {
             if let Some(socket) = self.accept(tls)? {
                 accepted = true;
                 if let Some(request) = self.read_head(socket, tls) {
-                    self.serve_request(request, snap, sessions, worktrees, None);
+                    self.serve_request(request, snap, sessions.as_deref(), sessions.clone(), worktrees, None);
                 }
             }
         }

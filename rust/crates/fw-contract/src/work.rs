@@ -474,11 +474,13 @@ pub enum PermissionMode {
 #[serde(deny_unknown_fields)]
 pub struct DelegateRequest {
     pub parent_thread_id: String,
+    /// Auto, a verified CLI (claude, codex, agy or gemini), qwen4, bonsai, colab or a registered loopback text endpoint.
     pub provider: String,
     pub prompt: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_kind: Option<DispatchTaskKind>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// Text targets accept bounded prompts only. No worktree, edit grant, tools or MCP.
     pub text_only: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub risk_level: Option<RiskLevel>,

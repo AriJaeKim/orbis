@@ -150,6 +150,9 @@ impl CustomProviderStore {
         now: DateTime<Utc>,
     ) -> Result<(CustomProviderRecord, bool), ProviderIngestError> {
         validate_custom_provider_id(&req.id)?;
+        if crate::runner::targets::reserved_target(&req.id) {
+            return Err(ProviderIngestError::InvalidInput("invalid_provider_id"));
+        }
         validate_display_name(&req.display_name)?;
         let canonical_url = validate_provider_base_url(req.kind, &req.base_url)?;
         let api_key_env = match req.api_key_env {

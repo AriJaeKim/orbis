@@ -155,6 +155,10 @@ impl StubAgentRunner {
 }
 
 impl AgentRunner for StubAgentRunner {
+    fn supports_program(&self, _: &str) -> bool {
+        true // This runner only records plans.
+    }
+
     fn active_delegate_count(&self) -> Option<usize> {
         let runs = self.runs.lock().ok()?;
         Some(

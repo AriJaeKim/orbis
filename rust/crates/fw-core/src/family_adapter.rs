@@ -15,6 +15,7 @@ pub enum ModelFamily {
     OpenAi,
     Anthropic,
     LocalQwen,
+    LocalBonsai,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -85,7 +86,7 @@ impl ModelFamily {
             Self::Gemini => ("Bounded task", Some("thought_level")),
             Self::OpenAi => ("Implementation or review task", Some("reasoningEffort")),
             Self::Anthropic => ("Instructions", Some("effort")),
-            Self::LocalQwen => (
+            Self::LocalQwen | Self::LocalBonsai => (
                 "Text only. No tools or file access. Use only the supplied evidence. Return only the receipt. Task",
                 None,
             ),
@@ -110,7 +111,7 @@ impl ModelFamily {
             prompt,
             effort_option: key.zip(effort),
             permission_mode: (self == Self::Anthropic).then_some(permission),
-            text_only: self == Self::LocalQwen,
+            text_only: matches!(self, Self::LocalQwen | Self::LocalBonsai),
         }
     }
 }

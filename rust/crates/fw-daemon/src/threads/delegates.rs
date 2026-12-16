@@ -139,6 +139,10 @@ impl ThreadStore {
         }
         let provider = match input.provider.as_str() {
             "qwen4" | "colab" => input.provider,
+            id if input.worktree.is_none()
+                && lineage.as_ref().is_some_and(|l| l.capability_grant == CapabilityGrant::NONE)
+                && crate::provider_ingest::validate_custom_provider_id(id).is_ok()
+                && id != "auto" => input.provider,
             _ => validate_provider_name(&input.provider)?,
         };
         validate_model(&input.model)?;

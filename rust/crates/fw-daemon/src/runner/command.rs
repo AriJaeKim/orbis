@@ -7,7 +7,7 @@ use fw_core::family_adapter::{ModelFamily, WorkerPacket, agy_print};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Maximum prompt length accepted for a single delegated run (128 KiB).
 pub const MAX_PROMPT_BYTES: usize = 128 * 1024;
@@ -28,7 +28,7 @@ impl AgentProvider {
         match raw.trim().to_ascii_lowercase().as_str() {
             "claude" => Ok(Self::Claude),
             "codex" => Ok(Self::Codex),
-            "agy" => Ok(Self::Agy),
+            "agy" | "antigravity" | "gemini" => Ok(Self::Agy),
             "bonsai" => Ok(Self::Bonsai),
             "freehand" => Ok(Self::Freehand),
             _ => Err(RunnerError::InvalidInput(
@@ -200,6 +200,24 @@ fn serialize_public_args<S: serde::Serializer>(args: &[String], serializer: S) -
     serializer.collect_seq(args.iter().map(|arg| {
         if arg.starts_with("--print=") { "--print=[redacted]" } else { arg.as_str() }
     }))
+}
+
+impl CommandPlan {
+    /// Rebuild Agy argv from the ceiling-checked request. Never accept a second
+    /// --mode, a different CLI, or a bypass flag smuggled in via an alternate plan.
+    pub(crate) fn verify_agy(&self, request: &RunRequest) -> Result<(), RunnerError> {
+        let agy = Path::new(&self.program).file_stem()
+            .is_some_and(|stem| stem.eq_ignore_ascii_case("agy"));
+        if request.provider != AgentProvider::Agy && self.provider != AgentProvider::Agy && !agy {
+            return Ok(());
+        }
+        let effort = self.args.windows(2).find(|p| p[0] == "--effort")
+            .and_then(|p| crate::dispatch_eval::EffortLevel::parse(&p[1]));
+        if request.provider != AgentProvider::Agy || *self != build_command_plan_with_effort(request, effort)? {
+            return Err(RunnerError::InvalidInput("unverified agy permission plan".into()));
+        }
+        Ok(())
+    }
 }
 
 /// Build an explicit, validated [`CommandPlan`] for `claude`, `codex`, `agy`, `bonsai`, or

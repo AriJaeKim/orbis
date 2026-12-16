@@ -697,7 +697,7 @@ fn projects_browser_loopback() {
         .with_workspace_roots(roots)
         .with_web_host(WebHostConfig::new().with_prompt_executor(Arc::new(Echo)));
     let port = server.local_addr().unwrap().port();
-    let sessions = SessionService::without_runner(ThreadStore::open(&root.0).unwrap());
+    let sessions = Arc::new(SessionService::without_runner(ThreadStore::open(&root.0).unwrap()));
     let running = Arc::new(AtomicBool::new(true));
     let active = running.clone();
     let worker = thread::spawn(move || {

@@ -61,6 +61,7 @@ fn durable_delegate_twenty_concurrent_retries() {
 #[test]
 fn durable_delegate_response_dropped_on_loopback() {
     let (_root, svc, stub) = session_harness();
+    let svc = Arc::new(svc);
     let server = LoopbackServer::bind(0, Some(bearer())).unwrap();
     let hdr = auth(&format!("Bearer {TOKEN}"));
     let raw=post("/v1/delegates",&hdr,br#"{"client_request_id":"lost.reply","parent_thread_id":"main-console","provider":"codex","model":"gpt-5.3-codex","prompt":"one task"}"#);
@@ -187,6 +188,7 @@ fn delegate_placement_requires_worktree_for_explicit_write_tasks() {
 #[test]
 fn durable_busy_peer_retry_reaches_admission_again() {
     let (root, svc, stub) = session_harness();
+    let svc = Arc::new(svc);
     let server = LoopbackServer::bind(0, Some(bearer()))
         .unwrap()
         .with_workload_balancer(root);

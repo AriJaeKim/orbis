@@ -42,6 +42,7 @@ Huge thank-you to everyone who tested, gave feedback, and helped shape Orbis:
 ## Local AI & Embeddings
 
 - **[llama.cpp](https://github.com/ggml-org/llama.cpp)** (`ggml-org/llama.cpp`) — Local GGUF inference and embedding server runtime that makes running models on your own hardware practical.
+- **[JustVugg/colibri](https://github.com/JustVugg/colibri)** (Apache-2.0) — Serves local Qwen4 models with Vulkan.
 - **[Qwen](https://github.com/QwenLM/Qwen)** — Open-weight models used in local agent, summarization, and assistant workflows.
 - **[Unsloth](https://github.com/unslothai/unsloth)** — Accessible fine-tuning and GGUF quantization tooling for local model experimentation.
 - **[BAAI/bge-small-en-v1.5](https://huggingface.co/BAAI/bge-small-en-v1.5)** — Compact, fast text embeddings powering local hybrid code, doc, and thread search.

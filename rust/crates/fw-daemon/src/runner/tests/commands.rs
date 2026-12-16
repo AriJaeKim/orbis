@@ -463,3 +463,27 @@ fn oversized_gemini_delegate_keeps_the_entire_worker_contract_on_stdin() {
     assert!(prompt.contains("Worker only") && prompt.contains(&req.prompt));
     assert!(prompt.contains("Return a receipt"));
 }
+
+#[test]
+fn agy_rechecks_the_actual_argv_against_the_ceiling_before_spawn() {
+    let mut req = sample_request(AgentProvider::Agy, "gemini-4-neon");
+    req.permission_mode = PermissionMode::ReadOnly;
+    let plan = build_command_plan(&req).unwrap();
+    plan.verify_agy(&req).unwrap();
+    for extra in ["--dangerously-skip-permissions", "--mode=auto", "--settings={}"] {
+        let mut tampered = plan.clone();
+        tampered.args.push(extra.into());
+        assert!(tampered.verify_agy(&req).is_err());
+    }
+    let mut wrong = plan;
+    wrong.program = "gemini".into();
+    assert!(wrong.verify_agy(&req).is_err());
+}
+
+#[test]
+fn agy_alias_cannot_hide_in_an_unrelated_plan() {
+    let req = sample_request(AgentProvider::Codex, "gpt-6.3-astra");
+    let mut plan = build_command_plan(&req).unwrap();
+    plan.program = "/bin/AGY.exe".into();
+    assert!(plan.verify_agy(&req).is_err());
+}

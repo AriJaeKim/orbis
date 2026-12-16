@@ -191,3 +191,47 @@ test("provider stream edits use sparse daemon fields and preserve explicit Unlim
   for (const streams of [64, "unlimited"]) await ctx.saveAdv("codex", { streams });
   assert.deepEqual(writes, [64, null].map(stream_limit => ({ provider_granularity: { codex: { stream_limit } } })));
 });
+
+test("always delegation saves both transitions and a registered worker receives a read-only packet", async () => {
+  const calls = [];
+  const state = { delegation: { always: false } };
+  const context = vm.createContext({
+    document, $, window, state, DELEGATION_MODES: { smart: {} },
+    normalizeStreams: v => v, savePass3State() {}, renderDelegation() {}, renderOverviewStatus() {}, renderUnderTheHoodCard() {},
+    async fetch(url, init) {
+      if (url === "/v1/providers/custom") return Response.json({ providers: [
+        { id: "studio", base_url: "http://127.0.0.1:7777", default_model: "tiny" },
+        { id: "raw_cli", base_url: "" },
+        { id: "gemini", base_url: "http://127.0.0.1:7777" },
+        { id: "antigravity", base_url: "http://127.0.0.1:7777" },
+      ] });
+      const payload = JSON.parse(init.body);
+      calls.push([url, payload]);
+      if (url === "/v1/delegates") return Response.json({ delegate: { id: "job" } });
+      return Response.json({ toggles: { auto_delegation: { enabled: true, mode: "smart", ...payload.auto_delegation } } });
+    },
+  });
+  vm.runInContext(part("window.fwCustomProvidersPath =", "function fwDemoActive()") +
+    read("assets/generated/v1-routes.js").replaceAll("export ", "") +
+    part("function bindDelegateLaunch()", "function setDelegationMode(")
+      .replace('const { V1_ROUTES } = await import("./assets/generated/v1-routes.js");', "") +
+    part('$("settingsAlwaysDelegate").addEventListener', '$("settingsAutoDelegateToggle").addEventListener'), context);
+  for (const on of [true, false]) {
+    $("settingsAlwaysDelegate").click();
+    await vm.runInContext("_delSyncQueue", context);
+    assert.equal(state.delegation.always, on);
+    assert.deepEqual(calls.at(-1), ["/v1/toggles", { auto_delegation: { always_delegate: on } }]);
+  }
+  $("manualDelegate").open = true;
+  await new Promise(resolve => setTimeout(resolve, 20));
+  const target = $("delegateTarget");
+  assert.ok(target.querySelector('[value="raw_cli"]').disabled);
+  assert.equal(target.querySelector('[value="gemini"], [value="antigravity"]'), null);
+  target.value = "studio";
+  target.dispatchEvent(new window.Event("change"));
+  $("delegateParent").value = "parent";
+  $("delegateTask").value = "Read this";
+  $("delegateLaunch").click();
+  assert.deepEqual(calls.at(-1), ["/v1/delegates", { parent_thread_id: "parent", provider: "studio",
+    model: "tiny", prompt: "Read this", text_only: true, permission_mode: "read_only" }]);
+});

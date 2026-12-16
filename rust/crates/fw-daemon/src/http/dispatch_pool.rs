@@ -112,6 +112,7 @@ impl LoopbackServer {
                                             request,
                                             &snap,
                                             sessions.as_deref(),
+                                            sessions.clone(),
                                             worktrees.as_deref(),
                                             verifier.clone(),
                                         );

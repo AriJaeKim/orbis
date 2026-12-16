@@ -732,7 +732,7 @@ impl AutoPolicyStore {
         &self,
         session: &str,
         prompt: &str,
-        task: Option<&crate::dispatch_eval::DispatchEvalRequest>,
+        task: Option<(&crate::dispatch_eval::DispatchEvalRequest, bool)>,
         verify_active_session: impl FnOnce() -> Result<(), (u16, &'static str)>,
     ) -> Result<(AutoRoutePolicy, AutoPolicy, ClassifyPromptResponse), (u16, &'static str)> {
         let mut breaker = self
@@ -747,13 +747,16 @@ impl AutoPolicyStore {
         // with a decision that would put a removed session back into the table.
         verify_active_session()?;
         breaker.check(session, AUTO_DELEGATE_ACTOR)?;
-        let paths = task.map_or(&[][..], crate::dispatch_eval::DispatchEvalRequest::paths);
+        let paths = task.map_or(&[][..], |(t, _)| t.paths());
         let launch_confirmation = self.security.requires_confirmation(prompt, paths)?;
         let classified = policy.classify_for_auto(Some(self), prompt, paths);
         let response = classified.response.clone();
-        let routing = AutoRoutePolicy::from_classification(&policy, classified, None);
-        if self.security.forbid_unsafe_auto_approve()
-            && (routing.requires_action_confirmation || launch_confirmation)
+        let mut routing = AutoRoutePolicy::from_classification(&policy, classified, None);
+        routing.requires_action_confirmation |= launch_confirmation;
+        if let Some((task, ml)) = task {
+            routing.apply_delegate_constraints(ml, task);
+        }
+        if self.security.forbid_unsafe_auto_approve() && routing.needs_delegate_approval()
         {
             breaker.record_denial(session, AUTO_DELEGATE_ACTOR);
             drop(breaker);

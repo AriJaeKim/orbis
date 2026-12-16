@@ -1,3 +1,4 @@
+import { sha256Hex } from "./sha256Hex";
 import { isTokenLimitFinishReason } from "./prompterStream";
 export * from "./prompterStream";
 /** Shell-side model and daemon orchestration helpers for the Prompter (OrchestratorPage) and Threads workspace. */
@@ -13,6 +14,7 @@ import {
   listDaemonDelegates,
   listDaemonThreads,
   sendDaemonHarnessPrompt,
+  sendDaemonWebPrompt,
   triageDaemonError,
   type AppendThreadMessageRequest,
   type AppendThreadMessageResponse,
@@ -345,6 +347,7 @@ export interface DaemonClientDeps {
   createDelegate: (payload: CreateDelegateRequest) => Promise<CreateDelegateResponse>;
   getDelegate: (id: string) => Promise<DaemonDelegateRun>;
   cancelDelegate: (id: string, reason?: string) => Promise<DaemonDelegateRun>;
+  webPrompt?: typeof sendDaemonWebPrompt;
   harnessPrompt: (payload: HarnessPromptRequest) => Promise<HarnessPromptResponse>;
 }
 
@@ -358,6 +361,7 @@ export const DEFAULT_DAEMON_DEPS: DaemonClientDeps = {
   getDelegate: getDaemonDelegate,
   cancelDelegate: cancelDaemonDelegate,
   harnessPrompt: sendDaemonHarnessPrompt,
+  webPrompt: sendDaemonWebPrompt,
 };
 
 export interface SendPromptResult {
@@ -378,7 +382,37 @@ export function promptUpdateMaySelectThread(
   return stage === "created" && sendNavigationIntent === currentNavigationIntent;
 }
 
-/** Append user prompt, invoke `daemon_harness_prompt`, and append assistant reply to the active thread. */
+// Keep only a fingerprint and random id across a failed send or page reload.
+// In restricted webviews sessionStorage may be unavailable.
+const pendingTurns = new Map<string, string>();
+
+async function sendAutomaticTurn(thread: DaemonThreadRecord, request: PromptRequest, deps: DaemonClientDeps) {
+  const body = {
+    thread_id: thread.id, record_in_thread: true, prompt: request.text,
+    delegate_mode: request.delegate.mode === "all" ? "full" : request.delegate.mode,
+  };
+  const key = "orbis.pendingTurn." + await sha256Hex(new TextEncoder().encode(JSON.stringify(body)));
+  let id = pendingTurns.get(key);
+  try { id ??= sessionStorage.getItem(key) ?? undefined; } catch { /* memory only */ }
+  id ??= crypto.randomUUID();
+  pendingTurns.set(key, id);
+  try { sessionStorage.setItem(key, id); } catch { /* memory only */ }
+  const reply = await (deps.webPrompt ?? sendDaemonWebPrompt)({ ...body, client_request_id: id });
+  if (reply.ok !== true && !(reply.replayed === true && reply.phase === "confirmed")) {
+    throw new Error("Turn pending. Check the thread before retrying.");
+  }
+  let saved = await deps.getThread(thread.id);
+  // A launch may have succeeded before the daemon could append its receipt.
+  if (reply.replayed === true && typeof reply.run_id === "string" && typeof reply.reply === "string"
+      && !saved.messages.some(m => m.role === "assistant" && m.content === reply.reply)) {
+    saved = (await deps.appendMessage(thread.id, { id, role: "assistant", content: reply.reply })).thread;
+  }
+  pendingTurns.delete(key);
+  try { sessionStorage.removeItem(key); } catch { /* memory only */ }
+  return saved;
+}
+
+/** Auto turns use daemon-owned thread admission. Explicit pins stay on their harness. */
 export async function sendPromptToDaemonThread(
   options: {
     thread: DaemonThreadRecord | null;
@@ -397,6 +431,12 @@ export async function sendPromptToDaemonThread(
     const title = options.request.text.trim().slice(0, 48) || "New Thread";
     thread = await deps.createThread({ title, provider, model });
     options.onThreadUpdated?.(thread, "created");
+  }
+
+  if (thread.provider === "auto" || thread.role === "project_feed") {
+    thread = await sendAutomaticTurn(thread, options.request, deps);
+    options.onThreadUpdated?.(thread, "updated");
+    return { accepted: true, thread };
   }
 
   const afterUser = await deps.appendMessage(thread.id, {

@@ -12,6 +12,7 @@ mod logs;
 mod request;
 mod service;
 mod stub;
+pub(crate) mod targets;
 #[cfg(test)]
 pub(crate) mod tests;
 

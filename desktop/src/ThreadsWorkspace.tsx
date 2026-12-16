@@ -3,6 +3,7 @@
 // they compose cleanly with parent state and test directly via renderToStaticMarkup
 // and React element tree inspection without a DOM.
 
+import { DelegatePicker, type DelegatePickerProps } from "./DelegatePicker";
 import type { CSSProperties } from "react";
 import type { ThreadChange } from "./daemonApi";
 import { ThreadActionScope } from "./ThreadActionScope";
@@ -154,7 +155,7 @@ const EMPTY_STYLE: CSSProperties = {
   fontSize: "13px",
 };
 
-export interface ThreadsWorkspaceDrawerProps {
+export interface ThreadsWorkspaceDrawerProps extends DelegatePickerProps {
   threads: readonly ThreadSummaryView[];
   selectedThreadId: string | null;
   nowEpochS: number;
@@ -285,6 +286,7 @@ export function ThreadsWorkspaceDrawer({
   onFilterChange,
   searchQuery = "",
   onSearchChange,
+  delegateTargets, delegateTarget, onTarget,
   onLaunchDelegate,
   onCancelDelegate,
   delegateDraft = "",
@@ -306,7 +308,7 @@ export function ThreadsWorkspaceDrawer({
     ? (threads.find((thread) => thread.id === selectedThreadId) ?? null)
     : null;
   const canLaunchDelegate =
-    Boolean(onLaunchDelegate) &&
+    Boolean(onLaunchDelegate) && (!delegateTarget || !!delegateTarget.model.trim()) &&
     selectedThreadId !== null &&
     delegateDraft.trim().length > 0 &&
     !delegateBusy;
@@ -447,6 +449,7 @@ export function ThreadsWorkspaceDrawer({
 
       {onLaunchDelegate && selectedThreadId && (
         <div className="threads-delegate-launch-bar" style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+          <DelegatePicker delegateTargets={delegateTargets} delegateTarget={delegateTarget} onTarget={onTarget} />
           {selectedThread && (
             <div
               className="muted threads-delegate-parent-title"

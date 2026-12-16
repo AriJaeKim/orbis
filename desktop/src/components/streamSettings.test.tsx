@@ -95,3 +95,10 @@ it("allows the first provider override when the daemon omits its empty map", asy
   fireEvent.click(screen.getByText("Apply"));
   await waitFor(() => expect(patches).toEqual([{ provider_granularity: { codex: { stream_limit: 33 } } }]));
 });
+
+it("persists always-delegate independently of stream and agent limits", async () => {
+  const patches = daemon({ auto_delegation: { enabled: true, mode: "smart", max_streams: "4", agent_count: "2" } });
+  expect((await saveDelegation({ always: true })).always).toBe(true);
+  expect((await saveDelegation({ always: false })).always).toBeFalsy();
+  expect(patches).toEqual([true, false].map(always_delegate => ({ auto_delegation: { always_delegate } })));
+});

@@ -216,6 +216,9 @@ pub(crate) fn validate_delegate_fields(
             provider.as_str()
         )));
     }
+    if super::targets::ml_work(prompt, &[]) && !super::targets::ml_target(provider.as_str(), model) {
+        return Err(ServiceError::InvalidInput("ml_provider_excluded".into()));
+    }
     validate_model(model)?;
     if prompt.trim().is_empty() || prompt.len() > MAX_PROMPT_BYTES {
         return Err(ServiceError::InvalidInput(

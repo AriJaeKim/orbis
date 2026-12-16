@@ -111,6 +111,8 @@ export interface DaemonDelegateRun {
 }
 
 export interface CreateDelegateRequest {
+  text_only?: boolean;
+  permission_mode?: "read_only";
   id?: string;
   parent_thread_id: string;
   provider: string;
@@ -240,7 +242,8 @@ export function sendDaemonHarnessPrompt(payload: HarnessPromptRequest): Promise<
 }
 
 export function sendDaemonWebPrompt(payload: WebPromptRequest): Promise<Record<string, unknown>> {
-  return browserSendWebPrompt(payload);
+  if (shouldUseBrowserDaemonTransport(isLiveTauri())) return browserSendWebPrompt(payload);
+  return invoke<Record<string, unknown>>("daemon_web_prompt", { payload });
 }
 
 export function uploadDaemonAttachment(dataUrl: string, name?: string) {

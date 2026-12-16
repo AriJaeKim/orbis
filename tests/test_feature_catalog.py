@@ -50,6 +50,17 @@ class FeatureCatalogTests(unittest.TestCase):
                 "missing_cmd": reality.PARTIAL, "ready": reality.LIVE,
             })
 
+    def test_migrated_alias_requires_unused_alias_and_live_called_successor(self):
+        alias, successor = "/api/thread-output", "/v1/thread-output"
+        row = {"path": alias, "alias_of": successor}
+        registry = {"routes": [row]}
+        both = {alias, successor}
+        self.assertEqual(reality.migrated_aliases(registry, both, {successor}), {alias: successor})
+        for registered, called in [(both, both), (both, set()), ({alias}, {successor}), ({successor}, {successor})]:
+            self.assertFalse(reality.migrated_aliases(registry, registered, called))
+        row["successor_live"] = False
+        self.assertFalse(reality.migrated_aliases(registry, both, {successor}))
+
     def test_wiring_ratchet(self):
         atlas = catalog.atlas
         tabs, settings, _, _ = atlas.web_inventory()

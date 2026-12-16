@@ -52,6 +52,8 @@ export interface OrchestratorPageViewProps {
   draft: string;
   clarify: boolean;
   delegateMode: DelegateMode;
+  alwaysDelegate?: boolean;
+  onAlwaysDelegate?: (on: boolean) => void;
   delegateStreams: DelegateStreams;
   menuOpen?: boolean;
   unread?: number;
@@ -295,6 +297,10 @@ export function OrchestratorPageView(p: OrchestratorPageViewProps) {
             </div>
             <StreamInput label="Parallel workstreams" value={p.delegateStreams}
               onCommit={n => p.onPickStreams?.(n)} />
+            {p.onAlwaysDelegate && <label className="orch-menu-item">
+              <input type="checkbox" checked={!!p.alwaysDelegate} disabled={p.delegateMode === "off"}
+                onChange={e => p.onAlwaysDelegate?.(e.target.checked)} /> Always delegate while on
+            </label>}
             <div className="orch-menu-group" role="group" aria-label="Mode">
               {DELEGATE_MODES.map((m) => (
                 <button key={m.value} type="button" role="menuitemradio" aria-checked={p.delegateMode === m.value} className="orch-menu-item" onClick={() => p.onPickMode?.(m.value)}>
@@ -333,7 +339,7 @@ export function OrchestratorPage(props: OrchestratorPageProps) {
   const [draft, setDraft] = useState<string>(() => loadDraft()); // restore only; never auto-sends
   const [clarify, setClarify] = useState(false);
   const lockedAuto = props.experienceMode !== undefined && isOrchestratorLockedAutomatic(props.experienceMode);
-  const { mode, streams, pick, syncError } = useDelegateSettings(!!props.syncDelegation && !readOnly && !lockedAuto);
+  const { mode, streams, always, pick, syncError } = useDelegateSettings(!!props.syncDelegation && !readOnly);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string>();
   const initialWidth = props.viewportWidthPx ?? (typeof window !== "undefined" ? window.innerWidth : ORCHESTRATOR_PAGE_CONFIG.mobileBreakpointPx + 1);
@@ -370,8 +376,8 @@ export function OrchestratorPage(props: OrchestratorPageProps) {
     setError(undefined);
     try {
       const effectiveDelegate = lockedAuto
-        ? { mode: "smart" as DelegateMode, streams: "auto" as DelegateStreams }
-        : { mode, streams };
+        ? { mode: "smart" as DelegateMode, streams: "auto" as DelegateStreams, ...(always ? { always } : {}) }
+        : { mode, streams, ...(always ? { always } : {}) };
       const res = await handler({ text: sentDraft.trim(), clarify, delegate: effectiveDelegate });
       if (dead.current) return;
       if (res.accepted) { if (draftRef.current === sentDraft) change(""); }
@@ -468,6 +474,8 @@ export function OrchestratorPage(props: OrchestratorPageProps) {
       atBottom={atBottom}
       streamRef={streamRef}
       onToggleMenu={() => setMenuOpen((o) => !o)}
+      alwaysDelegate={always}
+      onAlwaysDelegate={props.syncDelegation ? on => pick({ always: on }) : undefined}
       onPickMode={(m) => { pick({ mode: m }); if (m === "off") setMenuOpen(false); }}
       onPickStreams={(s) => { pick({ streams: s }); setMenuOpen(false); }}
       onStreamScroll={onStreamScroll}

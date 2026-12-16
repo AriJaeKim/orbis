@@ -42,6 +42,8 @@ fn default_delegation_agents() -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AutoDelegationSettings {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub always_delegate: bool,
     pub enabled: bool,
     pub mode: String,
     #[serde(default = "default_delegation_streams")]
@@ -56,6 +58,8 @@ pub struct AutoDelegationSettings {
 #[serde(deny_unknown_fields)]
 pub struct AutoDelegationPatch {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub always_delegate: Option<bool>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
@@ -68,6 +72,7 @@ pub struct AutoDelegationPatch {
 impl AutoDelegationPatch {
     pub(super) fn merge(&self, saved: Option<AutoDelegationSettings>) -> AutoDelegationSettings {
         let mut next = saved.unwrap_or_else(|| AutoDelegationSettings {
+            always_delegate: false,
             enabled: true,
             mode: "smart".into(),
             max_streams: default_delegation_streams(),
@@ -76,6 +81,9 @@ impl AutoDelegationPatch {
         if let (Some(enabled), Some(mode)) = (self.enabled, &self.mode) {
             next.enabled = enabled;
             next.mode.clone_from(mode);
+        }
+        if let Some(always) = self.always_delegate {
+            next.always_delegate = always;
         }
         if let Some(limit) = &self.max_streams {
             next.max_streams.clone_from(limit);
@@ -88,7 +96,7 @@ impl AutoDelegationPatch {
 
     fn validate(&self) -> Result<(), ToggleError> {
         if self.enabled.is_some() != self.mode.is_some()
-            || (self.mode.is_none() && self.max_streams.is_none() && self.agent_count.is_none())
+            || (self.always_delegate.is_none() && self.mode.is_none() && self.max_streams.is_none() && self.agent_count.is_none())
         {
             return Err(ToggleError::InvalidInput("invalid_auto_delegation"));
         }
