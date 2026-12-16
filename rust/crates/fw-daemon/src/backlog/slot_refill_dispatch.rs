@@ -192,7 +192,13 @@ impl Ledger {
             || svc
                 .get_delegate(&run_id)
                 .is_ok_and(|run| !run.state.is_terminal());
-        let status = if matches!(
+        let at_capacity = matches!(
+            result,
+            Err(ServiceError::Runner(crate::runner::RunnerError::AtCapacity { .. }))
+        );
+        let status = if at_capacity {
+            "stream_limit"
+        } else if matches!(
             result,
             Err(ServiceError::RunnerUnconfigured | ServiceError::Unavailable(_))
         ) {
@@ -212,7 +218,9 @@ impl Ledger {
                 tx.execute("DELETE FROM refill_claims WHERE run_id=?", [&run_id])?;
                 tx.execute("UPDATE backlog_items SET status='todo',updated_at=? WHERE id=? AND status='in_progress' AND updated_at=?",params![at,id,stamp])?;
             }
-            event(tx,id,&at,if uncertain {"auto_refill_uncertain"}else{"auto_refill_failed"})?;
+            if uncertain || !at_capacity {
+                event(tx,id,&at,if uncertain {"auto_refill_uncertain"}else{"auto_refill_failed"})?;
+            }
             Ok(if uncertain { "launch_uncertain" } else { status })
         })
     }
