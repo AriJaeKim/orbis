@@ -7,6 +7,8 @@ const PREFIX: &str = "cli_failed ";
 const MAX_DIAGNOSTIC_BYTES: usize = 48;
 const GEMINI_AUTH_EXIT: i32 = 41;
 const GEMINI_AUTH_HINT: &str = "Sign in again with Gemini CLI on this host";
+const AMBIGUOUS_OUTPUT: &str = "ambiguous_output";
+const OUTPUT_HINT: &str = "CLI failed after producing output";
 const MARKERS: &[(&str, &[&str])] = &[
     (
         "quota_exhausted",
@@ -87,9 +89,11 @@ pub(crate) struct CliExit {
 
 impl CliExit {
     pub(crate) fn retryable(&self) -> bool {
-        self.failure_category != "auth_error" && self.failure_category != "authentication"
-            && (self.exit_code == Some(101)
-                || matches!(self.failure_category.as_str(), "process_error" | "timeout"))
+        !matches!(
+            self.failure_category.as_str(),
+            "auth_error" | "authentication" | AMBIGUOUS_OUTPUT
+        ) && (self.exit_code == Some(101)
+            || matches!(self.failure_category.as_str(), "process_error" | "timeout"))
     }
 
     fn valid(&self) -> bool {
@@ -100,9 +104,11 @@ impl CliExit {
             self.provider.as_str(),
             "claude" | "codex" | "agy" | "gemini" | "unknown"
         ) && self.diagnostic.len() <= MAX_DIAGNOSTIC_BYTES
-            && MARKERS.iter().any(|(category, markers)| {
-                *category == self.failure_category && markers.contains(&self.diagnostic.as_str())
-            })
+            && ((self.failure_category == AMBIGUOUS_OUTPUT && self.diagnostic == OUTPUT_HINT)
+                || MARKERS.iter().any(|(category, markers)| {
+                    *category == self.failure_category
+                        && markers.contains(&self.diagnostic.as_str())
+                }))
     }
 
     pub(crate) fn from_error(error: &serde_json::Value) -> Option<Self> {
@@ -143,10 +149,16 @@ pub(crate) fn cli_exit_failure(
     let (category, diagnostic) = MARKERS
         .iter()
         .find_map(|(category, markers)| {
-            markers
-                .iter()
-                .find(|m| stderr.contains(**m) || (*category != "timeout" && stdout.contains(**m)))
-                .map(|m| (*category, *m))
+            let marker = markers.iter().find(|m| {
+                stderr.contains(**m) || (*category != "timeout" && stdout.contains(**m))
+            })?;
+            // Assistant text can quote a login error after tools have already run.
+            // Only stderr with empty stdout can establish a pre-output rejection.
+            // Preserve ambiguity through both Auto fallback and delayed retries.
+            if *category == "authentication" && !stdout.trim().is_empty() {
+                return Some((AMBIGUOUS_OUTPUT, OUTPUT_HINT));
+            }
+            Some((*category, *marker))
         })
         .unwrap_or(if code.is_some() {
             ("process_error", "process exited unsuccessfully")
@@ -176,6 +188,29 @@ mod tests {
     use super::*;
     use crate::web_host_routes::prompt_backend_error_response;
     use serde_json::{Value, json};
+
+    #[test]
+    fn cli_exit_auth_replay_requires_pre_execution_evidence() {
+        use crate::web_host_routes::schedule_can_fail_over;
+        let quoted = cli_exit_failure("codex", Some(1), b"broken pipe", b"not logged in");
+        let after_tool = cli_exit_failure("gemini", Some(2), b"unauthorized", b"tool: saved");
+        for err in [quoted, after_tool] {
+            assert!(!schedule_can_fail_over(&err));
+            assert!(!CliExit::parse(&err.to_string()).unwrap().retryable());
+        }
+        assert!(schedule_can_fail_over(&cli_exit_failure(
+            "codex",
+            Some(1),
+            b"not logged in",
+            b"  ",
+        )));
+        assert!(schedule_can_fail_over(&cli_exit_failure(
+            "gemini",
+            Some(41),
+            b"",
+            b"not logged in",
+        )));
+    }
 
     #[test]
     fn timeout_markers_only_classify_stderr() {

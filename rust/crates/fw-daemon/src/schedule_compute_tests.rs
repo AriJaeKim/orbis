@@ -174,6 +174,8 @@ mod schedule_compute_tests {
             let mut run = schedule_run_for_fallback_test();
             run.compute = compute;
             for err in [
+                cli_exit_failure("codex", Some(1), b"", b"the tool says unauthorized"),
+                cli_exit_failure("gemini", Some(2), b"not logged in", b"tool_call: saved"),
                 cli_exit_failure("codex", Some(1), b"broken pipe", b""),
                 cli_exit_failure("codex", Some(1), b"quota exceeded", b""),
                 PromptError::Backend(CLI_EMPTY_OUTPUT.into()),

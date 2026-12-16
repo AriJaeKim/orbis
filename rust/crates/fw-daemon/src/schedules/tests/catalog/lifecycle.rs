@@ -241,7 +241,6 @@ fn catalog_requests_share_caps_and_wait_for_memory_and_quota() {
         fn quota_windows(&self, _: i64) -> ScheduleQuotaWindows {
             ScheduleQuotaWindows {
                 reset_by_provider_ms: BTreeMap::from([("claude".into(), RESET)]),
-                ..Default::default()
             }
         }
     }

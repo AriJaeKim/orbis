@@ -3,7 +3,7 @@
 //! `GET /v1/agent-rules` returns `~/.fleet-watch/SHARED_AGENT_RULES.md`, its SHA-256
 //! and the sync state of the generated Gemini, Claude and Codex files.
 //! `PUT` replaces the rules atomically (optimistic `base_sha256` check), then runs the
-//! canonical `tools/sync_global_agent_rules.py` and verifies each output file.
+//! canonical `tools/sync_global_agent_rules.py` renderer and publishes verified outputs.
 //! The path is fixed server-side; callers cannot name a file.
 #![forbid(unsafe_code)]
 
@@ -11,7 +11,7 @@ mod sync;
 
 use crate::{
     http::{Head, Response, SCHEMA_VERSION, error, error_with_allow, json_response},
-    storage::{atomic, lock, read, regular_exists_no_follow},
+    storage::{self, atomic_private_local, lock, regular_exists_no_follow},
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -39,11 +39,23 @@ struct Rules {
     sha256: String,
 }
 
+fn read_local(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    storage::verify_local_path(path, false)?;
+    // The handle check compares a verbatim DOS path. Format it lexically:
+    // canonicalizing here could bless a junction swapped in after policy checks.
+    #[cfg(windows)]
+    let verbatim = {
+        let mut name = std::ffi::OsString::from(r"\\?\");
+        name.push(std::path::absolute(path)?);
+        name
+    };
+    #[cfg(windows)]
+    let path = Path::new(&verbatim);
+    storage::read_bounded(storage::open_local_file(path)?, limit)
+}
+
 fn read_rules(path: &Path) -> io::Result<Rules> {
-    if !regular_exists_no_follow(path)? {
-        return Err(io::Error::new(io::ErrorKind::NotFound, "rules missing"));
-    }
-    let bytes = read(path, MAX_RULES_BYTES)?;
+    let bytes = read_local(path, MAX_RULES_BYTES)?;
     let sha256 = digest(&bytes);
     let content =
         String::from_utf8(bytes).map_err(|_| crate::storage::invalid("rules are not UTF-8"))?;
@@ -155,7 +167,8 @@ fn write_rules(
             }),
         );
     }
-    if current.content != update.content && atomic(&path, update.content.as_bytes(), None).is_err()
+    if current.content != update.content
+        && atomic_private_local(&path, update.content.as_bytes()).is_err()
     {
         return error(503, "agent_rules_unavailable");
     }

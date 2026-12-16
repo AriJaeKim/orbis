@@ -42,6 +42,24 @@ test("schedule detail renders complete replies and preserves collapse data and l
   await open("daily","");
   assert.equal(streamEl.children[0].dataset.rawMessage,"old");
 });
+test("queued history stays idle until the same occurrence starts running", () => {
+  const stream = el("div");
+  const {renderScheduleHistory, scheduleRunChanged} = vm.runInNewContext(
+    scheduleSource + ";({renderScheduleHistory, scheduleRunChanged})",
+    {document, window:{}, reattachWorkingTurn(){}}
+  );
+  const queued = {run_number:1, status:"pending", run_status:"queued"};
+  renderScheduleHistory(stream, {run_history:[queued]});
+  const [row] = stream.children;
+  assert.match(row.children[0].textContent, /queued/);
+  assert.equal(row.dataset.rawMessage, "Queued");
+  assert.equal(row.dataset.streaming, "false");
+  const running = {...queued, run_status:"running"};
+  assert.equal(scheduleRunChanged(running, queued), true);
+  renderScheduleHistory(stream, {run_history:[running]});
+  assert.equal(stream.children[0].dataset.streaming, "true");
+  assert.match(stream.children[0].dataset.rawMessage, /Currently running/);
+});
 test("drawer schedules load full artifacts without discarding previews or trusting file paths", async () => {
   const streamEl = el("div"), requests = [];
   const output = "inline preview";

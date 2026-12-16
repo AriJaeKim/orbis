@@ -318,6 +318,7 @@ pub(crate) fn is_cli_failure_detail(detail: &str) -> bool {
         "permission_denied"
             | "authentication"
             | "auth_error"
+            | "ambiguous_output"
             | "invalid_arguments"
             | "terminated"
             | "process_error"

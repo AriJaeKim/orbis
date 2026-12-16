@@ -83,7 +83,6 @@ fn quota_hold_preserves_run_budget_and_survives_reopening_store() {
     let recovery_ms = reset_ms + 300_000;
     let quota = ScheduleQuotaWindows {
         reset_by_provider_ms: BTreeMap::from([("gemini".into(), reset_ms)]),
-        ..Default::default()
     };
     assert!(
         store
@@ -113,6 +112,27 @@ fn quota_hold_preserves_run_budget_and_survives_reopening_store() {
 }
 
 #[test]
+fn unpinned_cadence_waits_only_when_all_auto_candidates_are_exhausted() {
+    for provider in [None, Some("auto"), Some("gemini")] {
+        for all_exhausted in [false, true] {
+            let store = ScheduleStore::in_memory();
+            let mut req = sample_req(ScheduleCadence::Interval { interval_secs: 600 });
+            req.provider = provider.map(String::from);
+            req.model = None;
+            req.target_thread_id = None;
+            req.execution_mode = ExecutionMode::Direct;
+            let due = store.create(req, 0).unwrap().next_run_at_ms.unwrap();
+            let mut quota = gemini_quota(due);
+            if all_exhausted {
+                quota.reset_by_provider_ms.insert("auto".into(), due + 30_000);
+            }
+            let runs = store.tick_due_with_quota(due, || &quota).unwrap();
+            assert_eq!(runs.is_empty(), all_exhausted || provider == Some("gemini"));
+        }
+    }
+}
+
+#[test]
 fn backlog_route_fires_even_when_its_provider_quota_is_exhausted() {
     let store = ScheduleStore::in_memory();
     let now_ms = 1_800_000_000_000;
@@ -125,7 +145,6 @@ fn backlog_route_fires_even_when_its_provider_quota_is_exhausted() {
     let record = store.create(request, now_ms).unwrap();
     let due_ms = record.next_run_at_ms.unwrap();
     let quota = ScheduleQuotaWindows {
-        default_provider: Some("gemini".into()),
         reset_by_provider_ms: BTreeMap::from([
             ("gemini".into(), due_ms + 60_000),
             ("auto".into(), due_ms + 60_000),
@@ -139,7 +158,6 @@ fn backlog_route_fires_even_when_its_provider_quota_is_exhausted() {
 
 fn gemini_quota(due_ms: i64) -> ScheduleQuotaWindows {
     ScheduleQuotaWindows {
-        default_provider: Some("gemini".into()),
         reset_by_provider_ms: BTreeMap::from([("gemini".into(), due_ms + 60_000)]),
     }
 }
@@ -171,10 +189,9 @@ fn quota_hold_bypasses_orchestrators_and_unmetered_providers() {
         .unwrap();
     let due_ms = compute_next_run_ms(&cadence, now_ms).unwrap();
     let quota = gemini_quota(due_ms);
-    assert_eq!(
-        quota.reset_at_ms(Some("auto")),
-        quota.reset_at_ms(Some("gemini"))
-    );
+    assert_eq!(quota.reset_at_ms(Some("auto")), None);
+    assert_eq!(quota.reset_at_ms(None), None);
+    assert_eq!(quota.reset_at_ms(Some("gemini")), Some(due_ms + 60_000));
     assert_eq!(quota.reset_at_ms(Some("codex")), None);
     let runs = store.tick_due_with_quota(due_ms, || &quota).unwrap();
     let names: Vec<_> = runs.iter().map(|run| run.name.as_str()).collect();
@@ -300,7 +317,6 @@ fn compute_ticks_wait_only_for_the_quota_they_need() {
         due_ms = store.create(req, 0).unwrap().next_run_at_ms.unwrap();
     }
     let quota = ScheduleQuotaWindows {
-        default_provider: Some("claude".into()),
         reset_by_provider_ms: BTreeMap::from([
             ("codex".into(), due_ms + 60_000),
             ("auto".into(), due_ms + 30_000),

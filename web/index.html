@@ -65219,7 +65219,7 @@ function fwRecentWork(host, work) {
   }
   function scheduleRunChanged(run, shown) {
     return run?.occurrence_id !== shown?.occurrence_id || run?.run_number !== shown?.run_number ||
-      run?.status !== shown?.status || run?.summary !== shown?.summary ||
+      run?.run_status !== shown?.run_status || run?.status !== shown?.status || run?.summary !== shown?.summary ||
       run?.updated_at_ms !== shown?.updated_at_ms ||
       (run?.output !== undefined && run.output !== shown?.output);
   }
@@ -65843,13 +65843,13 @@ function fwRecentWork(host, work) {
     for (const run of hist) {
       const row = node("article", "orch-entry orch-schedule-run");
       const rNum = run.run_number != null ? ("Run #" + run.run_number) : "Run";
-      const rSt = String(run.status || "done");
+      const rSt = String(run.run_status || run.status || "done");
       const tsMs = run.finished_at_ms || run.fired_at_ms || run.scheduled_for_ms;
       const title = rNum + " · " + rSt + (tsMs ? " · " + new Date(tsMs).toLocaleString() : "");
       const heading = node("strong", "", title);
       const body = node("div", "fw-md");
       const streaming = scheduleRunActive(rSt);
-      const text = String(run.output || run.summary || (streaming ? "Currently running…" : "(no output recorded)"));
+      const text = String(run.output || run.summary || (rSt === "queued" ? "Queued" : streaming ? "Currently running…" : "(no output recorded)"));
       if (typeof window.fwRenderRichText === "function") window.fwRenderRichText(body, text);
       else body.textContent = text;
       row.dataset.kind = "assistant";

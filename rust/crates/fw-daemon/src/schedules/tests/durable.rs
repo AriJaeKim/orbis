@@ -193,4 +193,8 @@ fn schedule_retry_uses_http_receipt_fields_not_diagnostic_substrings() {
     assert!(!is_transient_cli_failure(&auth));
     assert!(!is_transient_cli_failure(&wrapped(auth)));
     assert!(!exit("codex", 41).contains("auth_error"));
+    let quoted = crate::web_host_routes::cli_exit_failure(
+        "codex", Some(1), b"", b"not logged in",
+    ).to_string();
+    assert!(!is_transient_cli_failure(&wrapped(quoted)));
 }

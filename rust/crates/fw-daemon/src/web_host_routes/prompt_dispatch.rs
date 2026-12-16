@@ -53,7 +53,11 @@ pub(super) fn dispatch(
     let scheduled_auto = config.is_some_and(|cfg| cfg.schedule_auto);
     let inherited = (scheduled_auto && auto_route_policy.is_none()).then(|| {
         let mut policy = AutoRoutePolicy::from_stores(
-            services.auto_policy, services.provider_eval, &resolved.prompt, &[], now,
+            services.auto_policy,
+            services.provider_eval,
+            &resolved.prompt,
+            &[],
+            now,
         );
         policy.managed = managed.cloned();
         policy
@@ -69,10 +73,18 @@ pub(super) fn dispatch(
             providers: snap.providers.clone(),
             scheduled_auto,
             policy: policy.clone(),
-            cloud_risk: if policy.is_high_risk { RiskLevel::High } else { cloud_risk },
+            cloud_risk: if policy.is_high_risk {
+                RiskLevel::High
+            } else {
+                cloud_risk
+            },
             has_image,
             local_auto_fallback: local_auto_fallback && !scheduled_auto,
-            requested_model: if scheduled_auto { None } else { requested_model },
+            requested_model: if scheduled_auto {
+                None
+            } else {
+                requested_model
+            },
             task_rule: configured_rule,
             toggles: toggle_state,
             now,
@@ -92,35 +104,25 @@ pub(super) fn dispatch(
             Vec::new(),
         )
     } else if let Some(compute) = config.and_then(|cfg| cfg.scheduled_compute.as_ref()) {
-        let attempts = &compute.attempts;
-        let mut result = match &attempts.local {
-            Some(exec) => exec.execute_loopback(
-                resolved, None, None, trace_store, &thread_prompt_interrupted,
-            ),
-            None => executor.execute_with_trace(resolved, trace_store),
-        };
-        for route in &attempts.alternatives {
-            let retry = result.as_ref().is_err_and(schedule_can_fail_over);
-            if !retry || thread_prompt_interrupted() {
-                break;
-            }
-            let name = route.provider.as_str();
-            if !schedule_runner::admission::scheduled_allowed(name, managed)
-                || toggle_unavailable
-                || !orchestrator && endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), name)
-                || assignment.is_some_and(|ids| !crate::threads::project_assignment::permits(ids, name))
-            {
-                continue;
-            }
-            resolved.provider = name.into();
-            resolved.model = Some(route.model.clone());
-            resolved.effort = Some(route.effort.as_str().into());
-            result = executor.execute_with_trace(resolved, trace_store);
-        }
-        if result.as_ref().is_ok_and(|out| out.reply.trim().is_empty()) {
-            result = Err(PromptError::Backend(CLI_EMPTY_OUTPUT.into()));
-        }
-        (result, Vec::new())
+        return Ok(dispatch_classified(
+            executor,
+            resolved,
+            trace_store,
+            &compute.attempts,
+            |name| {
+                schedule_runner::admission::scheduled_allowed(name, managed)
+                    && !toggle_unavailable
+                    && (orchestrator
+                        || !endpoint_is_held(
+                            snap.status,
+                            snap.providers,
+                            toggle_state.as_ref(),
+                            name,
+                        ))
+                    && assignment
+                        .is_none_or(|ids| crate::threads::project_assignment::permits(ids, name))
+            },
+        ));
     } else {
         (
             executor.execute_with_trace(resolved, trace_store),
@@ -132,4 +134,177 @@ pub(super) fn dispatch(
         attempts: exec_attempts,
         started,
     })
+}
+
+// A classified turn uses its own ordered alternatives, but like ordinary Auto
+// the turn owns the one terminal event, even when an executor emits its own.
+fn dispatch_classified(
+    executor: &dyn PromptExecutor,
+    resolved: &mut ResolvedPromptRequest,
+    store: Option<&PromptTraceStore>,
+    plan: &crate::http::schedule_dispatch::ComputeAttempts,
+    allowed: impl Fn(&str) -> bool,
+) -> Outcome {
+    let started = Instant::now();
+    let trace = store.zip(resolved.prompt_id.as_deref());
+    if let Some((store, id)) = trace {
+        store.defer_terminal(id, true);
+    }
+    let mut attempts = Vec::new();
+    let mut alternatives = plan.alternatives.iter();
+    let mut local = plan.local.as_ref();
+    let result = loop {
+        let start = Instant::now();
+        let result = match local.take() {
+            Some(exec) => {
+                exec.execute_loopback(resolved, None, None, store, &thread_prompt_interrupted)
+            }
+            None => executor.execute_with_trace(resolved, store),
+        }
+        .and_then(|out| {
+            if out.reply.trim().is_empty() {
+                Err(PromptError::Backend(CLI_EMPTY_OUTPUT.into()))
+            } else if is_forbidden_model(&out.model) {
+                Err(PromptError::ForbiddenModel("forbidden model".into()))
+            } else {
+                Ok(out)
+            }
+        });
+        let record = PromptAttemptRecord {
+            attempt: attempts.len() + 1,
+            provider: result
+                .as_ref()
+                .map_or(&resolved.provider, |out| &out.provider)
+                .clone(),
+            model: result
+                .as_ref()
+                .map_or_else(|_| resolved.model.clone(), |out| Some(out.model.clone())),
+            status: if result.is_ok() { "ok" } else { "failed" },
+            failure_reason: result.as_ref().err().map(retry_trace_detail),
+            elapsed_ms: elapsed_millis_u64(start),
+        };
+        if let Some((store, id)) = trace {
+            store.record_attempt(id, record.clone());
+        }
+        attempts.push(record);
+        if thread_prompt_interrupted() {
+            break Err(PromptError::InvalidInput("prompt_interrupted".into()));
+        }
+        if !result.as_ref().is_err_and(schedule_can_fail_over) {
+            break result;
+        }
+        let Some(route) = alternatives.find(|r| allowed(r.provider.as_str())) else {
+            break result;
+        };
+        resolved.provider = route.provider.as_str().into();
+        resolved.model = Some(route.model.clone());
+        resolved.effort = Some(route.effort.as_str().into());
+    };
+    if let Some((store, id)) = trace {
+        let ms = elapsed_millis_u64(started);
+        let event = match &result {
+            Ok(out) => PromptTraceEvent::new("done", "Done", &out.reply, "ok", ms),
+            Err(err) => {
+                PromptTraceEvent::new("error", "Error", &retry_trace_detail(err), "error", ms)
+            }
+        };
+        store.defer_terminal(id, false);
+        store.push_event(id, event);
+    }
+    Outcome {
+        result,
+        attempts,
+        started,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dispatch_eval::{EffortLevel, FallbackRoute};
+    use crate::http::schedule_dispatch::ComputeAttempts;
+
+    struct FailedFirst(bool);
+
+    impl PromptExecutor for FailedFirst {
+        fn execute(&self, _: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
+            unreachable!()
+        }
+
+        fn execute_with_trace(
+            &self,
+            req: &ResolvedPromptRequest,
+            store: Option<&PromptTraceStore>,
+        ) -> Result<PromptExecutionOutput, PromptError> {
+            let store = store.unwrap();
+            let id = req.prompt_id.as_deref().unwrap();
+            if req.provider == "codex" {
+                let snapshot = store.snapshot(id, None);
+                assert!(!snapshot.done);
+                assert_eq!(snapshot.attempts.len(), 1);
+                assert_eq!(snapshot.attempts[0].provider, "agy");
+                assert_eq!(snapshot.attempts[0].status, "failed");
+                if self.0 {
+                    store.push_event(id, PromptTraceEvent::new("done", "Done", "ok", "ok", 1));
+                    return Ok(PromptExecutionOutput {
+                        provider: req.provider.clone(),
+                        model: req.model.clone().unwrap(),
+                        reply: "ok".into(),
+                        latency_ms: None,
+                    });
+                }
+            }
+            store.push_event(id, PromptTraceEvent::new("error", "Failed", "", "error", 1));
+            Err(PromptError::Unavailable("private details".into()))
+        }
+    }
+
+    #[test]
+    fn classified_retry_records_each_attempt_and_emits_one_terminal_event() {
+        let plan = ComputeAttempts {
+            local: None,
+            alternatives: vec![FallbackRoute {
+                provider: ProviderKind::Codex,
+                model: "gpt-6.3-astra".into(),
+                effort: EffortLevel::Medium,
+            }],
+        };
+        for success in [true, false] {
+            let store = PromptTraceStore::new();
+            let mut req = ResolvedPromptRequest {
+                prompt_id: Some("classified".into()),
+                prompt: "test".into(),
+                provider: "agy".into(),
+                model: Some("gemini-4-neon".into()),
+                effort: None,
+                project: None,
+                attachments: vec![],
+                history: vec![],
+                permission_mode: None,
+            };
+            let outcome =
+                dispatch_classified(&FailedFirst(success), &mut req, Some(&store), &plan, |_| {
+                    true
+                });
+            assert_eq!(outcome.result.is_ok(), success);
+            let trace = store.snapshot("classified", None);
+            assert!(trace.done);
+            assert_eq!(trace.attempts, outcome.attempts);
+            assert_eq!(trace.attempts.len(), 2);
+            assert_eq!(trace.attempts[1].provider, "codex");
+            assert_eq!(trace.attempts[1].attempt, 2);
+            assert!(
+                !serde_json::to_string(&trace)
+                    .unwrap()
+                    .contains("private details")
+            );
+            let terminals: Vec<_> = trace
+                .events
+                .iter()
+                .map(|e| e.kind.as_str())
+                .filter(|k| matches!(*k, "done" | "error"))
+                .collect();
+            assert_eq!(terminals, [if success { "done" } else { "error" }]);
+        }
+    }
 }

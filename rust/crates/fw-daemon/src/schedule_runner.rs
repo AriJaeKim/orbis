@@ -20,13 +20,6 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
         else {
             return windows;
         };
-        windows.default_provider = self
-            .toggles
-            .as_ref()
-            .and_then(|store| store.load().ok())
-            .and_then(|toggles| toggles.default_schedule_provider)
-            .map(|provider| provider.trim().to_ascii_lowercase())
-            .filter(|provider| !provider.is_empty());
         let mut auto_resets = Vec::new();
         for provider in SCHEDULE_TOOL_CAPABLE_PROVIDERS {
             let reset_ms =
