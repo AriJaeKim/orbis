@@ -274,7 +274,7 @@ class MutationSpotCheckTests(unittest.TestCase):
         (real_dir / "guard_mod.py").write_text(GUARD_SOURCE, encoding="utf-8")
         link_dir = self.tmp / "link_dir"
         self._make_dir_link(link_dir, real_dir)
-        self.addCleanup(lambda: os.rmdir(link_dir) if os.path.lexists(link_dir) else None)
+        self.addCleanup(lambda: (os.rmdir if os.name == "nt" else os.unlink)(link_dir) if os.path.lexists(link_dir) else None)
         cmd = [*PYTHON, "-c", "import sys; sys.exit(0)"]
         with self.assertRaises(ValueError):
             mutation.run_mutation_spot_check(link_dir / "guard_mod.py", cmd, root_dir=self.tmp)
@@ -435,7 +435,7 @@ class MutationSpotCheckTests(unittest.TestCase):
         (proj / "guard_mod.py").write_text(GUARD_SOURCE, encoding="utf-8")
         link_parent = self.tmp / "link_parent"
         self._make_dir_link(link_parent, real_parent)
-        self.addCleanup(lambda: os.rmdir(link_parent) if os.path.lexists(link_parent) else None)
+        self.addCleanup(lambda: (os.rmdir if os.name == "nt" else os.unlink)(link_parent) if os.path.lexists(link_parent) else None)
         with self.assertRaises(ValueError):
             mutation.checks.validate_target_path(link_parent / "proj" / "guard_mod.py", link_parent / "proj")
 
