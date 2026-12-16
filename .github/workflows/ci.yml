@@ -50,7 +50,9 @@ jobs:
                 docs/custom-core-template.md) rust=true ;;
                 docs/*.md|README.md|CHANGELOG.md|CONTRIBUTING.md) ;;
                 docs/*) rust=true; desktop_frontend=true ;;
-                tests/*.py|tools/*.py) python=true ;;
+                tests/support/*) rust=true; python=true ;;
+                tools/*.py) desktop_tauri=true; python=true ;;
+                tests/*.py) python=true ;;
                 .github/*) ci=true ;;
                 *) ci=true ;;
               esac
@@ -156,7 +158,7 @@ jobs:
   rust-linux:
     needs: changes
     # fw-daemon embeds web assets in the native binary.
-    if: needs.changes.outputs.ci == 'true' || needs.changes.outputs.rust == 'true' || needs.changes.outputs.web == 'true'
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.ci == 'true' || needs.changes.outputs.rust == 'true' || needs.changes.outputs.web == 'true') }}
     name: Rust (Linux)
     env:
       RUSTFLAGS: -C link-arg=-fuse-ld=lld
@@ -204,7 +206,7 @@ jobs:
   desktop:
     needs: changes
     # Frontend parity tests read web assets and Tauri config. The host links fw-cli.
-    if: needs.changes.outputs.ci == 'true' || needs.changes.outputs.desktop_frontend == 'true' || needs.changes.outputs.desktop_tauri == 'true' || needs.changes.outputs.web == 'true'
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.ci == 'true' || needs.changes.outputs.desktop_frontend == 'true' || needs.changes.outputs.desktop_tauri == 'true' || needs.changes.outputs.web == 'true') }}
     name: Desktop Rust and frontend
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -213,9 +215,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca  # stable
-        if: needs.changes.outputs.ci == 'true' || needs.changes.outputs.desktop_tauri == 'true'
+        if: ${{ needs.changes.result != 'success' || needs.changes.outputs.ci == 'true' || needs.changes.outputs.desktop_tauri == 'true' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-        if: needs.changes.outputs.ci == 'true' || needs.changes.outputs.desktop_tauri == 'true'
+        if: ${{ needs.changes.result != 'success' || needs.changes.outputs.ci == 'true' || needs.changes.outputs.desktop_tauri == 'true' }}
         with:
           cache-on-failure: true
           workspaces: desktop/src-tauri -> target
@@ -225,7 +227,7 @@ jobs:
           cache: npm
           cache-dependency-path: desktop/package-lock.json
       - name: Install Tauri build libraries
-        if: needs.changes.outputs.ci == 'true' || needs.changes.outputs.desktop_tauri == 'true'
+        if: ${{ needs.changes.result != 'success' || needs.changes.outputs.ci == 'true' || needs.changes.outputs.desktop_tauri == 'true' }}
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
@@ -236,7 +238,7 @@ jobs:
         working-directory: desktop
         run: npm test
       - name: Run desktop host tests
-        if: needs.changes.outputs.ci == 'true' || needs.changes.outputs.desktop_tauri == 'true'
+        if: ${{ needs.changes.result != 'success' || needs.changes.outputs.ci == 'true' || needs.changes.outputs.desktop_tauri == 'true' }}
         run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
 
   # The broad timing-sensitive jobs remain paused. Compile all targets and
@@ -244,7 +246,7 @@ jobs:
   macos-compat:
     needs: changes
     # fw-daemon embeds web assets in the native binary.
-    if: needs.changes.outputs.ci == 'true' || needs.changes.outputs.rust == 'true' || needs.changes.outputs.web == 'true' || needs.changes.outputs.python == 'true'
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.ci == 'true' || needs.changes.outputs.rust == 'true' || needs.changes.outputs.web == 'true' || needs.changes.outputs.python == 'true') }}
     name: macOS compatibility
     runs-on: macos-latest
     timeout-minutes: 30
