@@ -63349,11 +63349,13 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   });
 
   async function recoverSteers(promptId, state) {
+    const steerQuery = "/v1/prompt/steer?id=";
+    const steerPath = steerQuery.split("?")[0];
     const { threadKey, found, ackIds } = state;
     let drained = false;
     try {
       const data = await fwTimedRequest(SWEEP_REQUEST_MS, async signal => {
-        const resp = await fetch("/v1/prompt/steer?id=" + encodeURIComponent(promptId) + "&drain=1", {
+        const resp = await fetch(steerQuery + encodeURIComponent(promptId) + "&drain=1", {
           credentials: "same-origin", cache: "no-store", signal
         });
         return resp.ok ? resp.json() : null;
@@ -63392,7 +63394,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     const ids = [...ackIds];
     for (let i = 0; i < ids.length; i += MAX_STEER_ACK_IDS) {
       const batch = ids.slice(i, i + MAX_STEER_ACK_IDS);
-      const resp = await fwTimedRequest(SWEEP_REQUEST_MS, signal => fetch("/v1/prompt/steer", {
+      const resp = await fwTimedRequest(SWEEP_REQUEST_MS, signal => fetch(steerPath, {
         method: "POST", credentials: "same-origin", signal,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id: promptId, ack_ids: batch })
