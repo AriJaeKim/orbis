@@ -256,3 +256,44 @@
   line-height: 1.5;
   overflow-x: auto;
 }
+
+/* Bottom-anchored chat stream: messages start at the bottom above the console and stack upward. */
+.orch-stream > :first-child {
+  margin-top: auto;
+}
+
+/* Keep the chat console pinned at the bottom with an optional collapse-into-pill toggle. */
+#orchCompose {
+  flex: none;
+  position: sticky;
+  bottom: 0;
+  z-index: 5;
+}
+#orchCompose.is-collapsed {
+  align-items: center;
+  padding-top: 2px !important;
+  padding-bottom: max(8px, env(safe-area-inset-bottom)) !important;
+}
+#orchCompose.is-collapsed > :not(#orchComposePill) {
+  display: none !important;
+}
+#orchComposePill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--bg-card, #1e1f20) 94%, var(--ink, #ffffff) 6%);
+  border: 1px solid var(--line-strong, rgba(255, 255, 255, 0.16));
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  font-weight: 600;
+}
+#orchComposePill[hidden] {
+  display: none !important;
+}
+.orch-compose-min-btn {
+  margin-left: auto;
+  min-width: 30px;
+  justify-content: center;
+}

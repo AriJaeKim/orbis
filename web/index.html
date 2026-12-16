@@ -20462,8 +20462,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           <span class="orch-sub-dot is-working" aria-hidden="true"></span>
           <span id="orchThreadsPillLabel">Threads · 0</span>
         </button>
+        <button class="orch-floating-pill orch-compose-min-btn" id="orchComposeMinBtn" type="button" aria-expanded="true" aria-controls="orchComposeCard" aria-label="Collapse console into pill" title="Collapse console into pill">⌄</button>
       </div>
-      <div class="orch-compose-card">
+      <div class="orch-compose-card" id="orchComposeCard">
         <div class="orch-attach-chips" id="orchAttachChips" aria-label="Attached files"></div>
         <button class="orch-pill-icon" id="orchAttachBtn" type="button" aria-label="Attach files" title="Attach files">
           <svg width="17" height="17" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -20495,6 +20496,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         <button class="orch-stop-inline" id="orchStopInlineBtn" type="button" hidden aria-label="Stop active prompt" title="Stop active prompt">■ Stop</button>
         <button class="orch-send-circle" id="orchSend" type="submit" disabled aria-label="Send prompt">↑</button>
       </div>
+      <button class="orch-floating-pill orch-compose-pill" id="orchComposePill" type="button" hidden aria-expanded="false" aria-controls="orchComposeCard" aria-label="Expand console">Console ⌃</button>
     </form>
     <section class="orch-delegate-sheet" id="orchTargetSheet" aria-labelledby="orchTargetSheetTitle" hidden>
       <header>

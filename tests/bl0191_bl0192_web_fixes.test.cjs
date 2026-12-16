@@ -593,3 +593,17 @@ test("assistant chat bubble header wraps model label and Collapse button cleanly
   assert.equal(row.children[1].className, "reply-preview");
   assert.equal(row.children[2], body);
 });
+
+test("chat stream anchors bottom-to-top and console stays pinned with collapse-into-pill toggle", () => {
+  const html = fs.readFileSync(path.join(ROOT, "web", "index.html"), "utf8");
+  const css = fs.readFileSync(path.join(ROOT, "web", "assets", "styles", "main-console-editorial.css"), "utf8");
+  const js = fs.readFileSync(path.join(ROOT, "web", "assets", "collapsible_bottom_nav.js"), "utf8");
+
+  assert.match(css, /\.orch-stream\s*>\s*:first-child\s*\{[^}]*margin-top:\s*auto/);
+  assert.match(css, /#orchCompose\s*\{[^}]*position:\s*sticky;[^}]*bottom:\s*0/);
+  assert.match(css, /#orchCompose\.is-collapsed\s*>\s*:not\(#orchComposePill\)\s*\{[^}]*display:\s*none/);
+  assert.match(html, /id="orchComposeMinBtn"[^>]*aria-controls="orchComposeCard"/);
+  assert.match(html, /id="orchComposePill"[^>]*hidden[^>]*aria-controls="orchComposeCard"/);
+  assert.match(js, /fw_orch_compose_collapsed/);
+  assert.match(js, /setComposeCollapsed/);
+});
