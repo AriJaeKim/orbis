@@ -50,6 +50,52 @@ pub struct AutoDelegationSettings {
     pub agent_count: String,
 }
 
+/// Merge field edits under the toggle store write lock. Mode and enabled
+/// form one setting and must always be updated together.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutoDelegationPatch {
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub max_streams: Option<String>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub agent_count: Option<String>,
+}
+
+impl AutoDelegationPatch {
+    pub(super) fn merge(&self, saved: Option<AutoDelegationSettings>) -> AutoDelegationSettings {
+        let mut next = saved.unwrap_or_else(|| AutoDelegationSettings {
+            enabled: true,
+            mode: "smart".into(),
+            max_streams: default_delegation_streams(),
+            agent_count: default_delegation_agents(),
+        });
+        if let (Some(enabled), Some(mode)) = (self.enabled, &self.mode) {
+            next.enabled = enabled;
+            next.mode.clone_from(mode);
+        }
+        if let Some(limit) = &self.max_streams {
+            next.max_streams.clone_from(limit);
+        }
+        if let Some(count) = &self.agent_count {
+            next.agent_count.clone_from(count);
+        }
+        next
+    }
+
+    fn validate(&self) -> Result<(), ToggleError> {
+        if self.enabled.is_some() != self.mode.is_some()
+            || (self.mode.is_none() && self.max_streams.is_none() && self.agent_count.is_none())
+        {
+            return Err(ToggleError::InvalidInput("invalid_auto_delegation"));
+        }
+        self.merge(None).validate()
+    }
+}
+
 impl AutoDelegationSettings {
     fn valid_bound(value: &str, allow_unlimited: bool) -> bool {
         if value == "auto" || (allow_unlimited && value == "unlimited") {
@@ -423,7 +469,7 @@ pub struct TogglePatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pace_goal: Option<PaceGoal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auto_delegation: Option<AutoDelegationSettings>,
+    pub auto_delegation: Option<AutoDelegationPatch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_tempo: Option<String>,
     #[serde(

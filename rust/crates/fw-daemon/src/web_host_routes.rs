@@ -623,7 +623,7 @@ fn respond_api_prompt_inner<'a>(
     ad_hoc_store: Option<&crate::ad_hoc::AdHocStore>,
     feature_requests: Option<&crate::feature_requests::FeatureRequestStore>,
     now: DateTime<Utc>,
-    recovery: Option<&HeldPrompt>,
+    recovery: Option<&HeldPrompt>, prompt_lock: Option<crate::storage::FileLock>,
     turn: &mut PromptTurn<'a>,
 ) -> Response {
     let services = PromptServices { config, auto_policy, provider_eval, now };
@@ -635,7 +635,7 @@ fn respond_api_prompt_inner<'a>(
     };
     let thread_id = &options.thread_id;
     turn.active = match thread_id.as_deref().zip(config) {
-        Some((id, config)) => match config.begin_thread_prompt(id) {
+        Some((id, config)) => match config.begin_thread_prompt_with_lock(id, prompt_lock) {
             Some(active) => Some(active),
             None => return error(409, "thread_prompt_already_running"),
         },

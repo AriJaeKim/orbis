@@ -14,13 +14,24 @@ use std::{
     time::Duration,
 };
 
+mod claims;
 mod runs;
+pub(crate) use claims::{RecoveredOrphan, live_schedule_claims, schedule_delegate_root};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct PersistedSchedules {
     pub(super) version: u32,
     #[serde(deserialize_with = "schedule_output::read_items")]
     pub(super) items: Vec<ScheduleRecord>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) orphan_retries: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct ScheduleSnapshot {
+    pub(super) records: BTreeMap<String, ScheduleRecord>,
+    // Delegate root -> remaining thread targets. An empty list still needs a delegate scan.
+    orphan_retries: BTreeMap<String, Vec<String>>,
 }
 
 fn generate_schedule_id(
@@ -43,7 +54,7 @@ fn generate_schedule_id(
 #[derive(Debug)]
 pub struct ScheduleStore {
     pub(super) path: Option<PathBuf>,
-    items: Mutex<BTreeMap<String, ScheduleRecord>>,
+    items: Mutex<ScheduleSnapshot>,
     // Guarded in items -> revision order. Never use metadata as evidence of equality.
     revision: Mutex<Option<blake3::Hash>>,
     #[cfg(test)]
@@ -51,6 +62,8 @@ pub struct ScheduleStore {
     due_hint: crate::due_hint::DueHint,
     #[cfg(test)]
     pub(super) fail_persist: AtomicBool,
+    #[cfg(test)]
+    pub(super) fail_persist_remaining: AtomicUsize,
     #[cfg(test)]
     pub(super) persist_count: AtomicUsize,
     #[cfg(test)]
@@ -64,10 +77,12 @@ impl ScheduleStore {
             revision: Mutex::default(),
             #[cfg(test)]
             parses: AtomicUsize::new(0),
-            items: Mutex::new(BTreeMap::new()),
+            items: Mutex::default(),
             due_hint: crate::due_hint::DueHint::new(),
             #[cfg(test)]
             fail_persist: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_persist_remaining: AtomicUsize::new(0),
             #[cfg(test)]
             persist_count: AtomicUsize::new(0),
             #[cfg(test)]
@@ -85,13 +100,19 @@ impl ScheduleStore {
         Ok(store)
     }
 
+    fn read_records(path: &Path) -> Result<ScheduleSnapshot, ScheduleError> {
+        let mut snapshot = ScheduleSnapshot::default();
+        Self::in_memory().refresh_records(path, &mut snapshot)?;
+        Ok(snapshot)
+    }
+
     fn refresh_records(
         &self,
         path: &Path,
-        current: &mut BTreeMap<String, ScheduleRecord>,
+        current: &mut ScheduleSnapshot,
     ) -> Result<(), ScheduleError> {
         let mut revision = self.revision.lock().unwrap_or_else(|e| e.into_inner());
-        let mut map = BTreeMap::new();
+        let mut snapshot = ScheduleSnapshot::default();
         let mut digest = None;
         if crate::storage::regular_exists_no_follow(path)? {
             let bytes = crate::storage::read(path, MAX_SCHEDULES_FILE_BYTES)?;
@@ -114,6 +135,13 @@ impl ScheduleStore {
             if parsed.items.len() > MAX_SCHEDULES {
                 return Err(ScheduleError::CapacityExceeded);
             }
+            for (root, targets) in &parsed.orphan_retries {
+                if !claims::valid_targets(root, targets) {
+                    return Err(ScheduleError::Io("invalid schedule recovery targets".into()));
+                }
+            }
+            snapshot.orphan_retries = parsed.orphan_retries;
+            let map = &mut snapshot.records;
             for mut item in parsed.items {
                 if item.category == ScheduleCategory::ModelCalibration {
                     item.execution_mode = ExecutionMode::Direct;
@@ -153,7 +181,7 @@ impl ScheduleStore {
                 map.insert(item.id.clone(), item);
             }
         }
-        *current = map;
+        *current = snapshot;
         *revision = digest;
         Ok(())
     }
@@ -161,7 +189,7 @@ impl ScheduleStore {
     pub(super) fn snapshot(
         &self,
         require_fresh: bool,
-    ) -> Result<MutexGuard<'_, BTreeMap<String, ScheduleRecord>>, ScheduleError> {
+    ) -> Result<MutexGuard<'_, ScheduleSnapshot>, ScheduleError> {
         let mut map = self
             .items
             .lock()
@@ -179,10 +207,30 @@ impl ScheduleStore {
         Ok(map)
     }
 
-    fn persist_locked(&self, map: &BTreeMap<String, ScheduleRecord>) -> Result<(), ScheduleError> {
+    fn persist_locked(&self, snapshot: &ScheduleSnapshot) -> Result<(), ScheduleError> {
         #[cfg(test)]
-        if self.fail_persist.load(Ordering::SeqCst) {
-            return Err(ScheduleError::Io("injected persist failure".into()));
+        {
+            let mut inject = self.fail_persist.load(Ordering::SeqCst);
+            if !inject {
+                let mut rem = self.fail_persist_remaining.load(Ordering::SeqCst);
+                while rem > 0 {
+                    match self.fail_persist_remaining.compare_exchange_weak(
+                        rem,
+                        rem - 1,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => {
+                            inject = true;
+                            break;
+                        }
+                        Err(actual) => rem = actual,
+                    }
+                }
+            }
+            if inject {
+                return Err(ScheduleError::Io("injected persist failure".into()));
+            }
         }
         #[cfg(test)]
         self.persist_count.fetch_add(1, Ordering::SeqCst);
@@ -198,10 +246,13 @@ impl ScheduleStore {
         struct BorrowedSchedules<'a> {
             version: u32,
             items: Vec<&'a ScheduleRecord>,
+            #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+            orphan_retries: &'a BTreeMap<String, Vec<String>>,
         }
         let payload = BorrowedSchedules {
             version: SCHEDULES_FILE_VERSION,
-            items: map.values().collect(),
+            items: snapshot.records.values().collect(),
+            orphan_retries: &snapshot.orphan_retries,
         };
         let bytes = serde_json::to_vec_pretty(&payload)
             .map_err(|e| ScheduleError::Io(format!("serialize failed: {e}")))?;
@@ -212,11 +263,24 @@ impl ScheduleStore {
         Ok(())
     }
 
+    fn write_claim_metadata(marker: &Path, run: &DueScheduleRun) -> Result<(), ScheduleError> {
+        let bytes = claims::encode_claim(run)?;
+        crate::storage::atomic(&marker.with_extension("claim"), &bytes, None)?;
+        Ok(())
+    }
+
     /// Stage mutations on a cloned snapshot, persist atomically to disk, and
     /// commit to in-memory state only after persistence succeeds.
     pub(super) fn mutate_and_persist<T>(
         &self,
         f: impl FnOnce(&mut BTreeMap<String, ScheduleRecord>) -> Result<(bool, T), ScheduleError>,
+    ) -> Result<T, ScheduleError> {
+        self.mutate_snapshot(|snapshot| f(&mut snapshot.records))
+    }
+
+    fn mutate_snapshot<T>(
+        &self,
+        f: impl FnOnce(&mut ScheduleSnapshot) -> Result<(bool, T), ScheduleError>,
     ) -> Result<T, ScheduleError> {
         // Serialize the entire read/modify/replace across primary and staging.
         let _writer = if let Some(path) = &self.path {
@@ -238,7 +302,7 @@ impl ScheduleStore {
             self.persist_locked(&staged)?;
             // The next read must apply the same load-time normalization as a restart.
             *self.revision.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            self.prune_outputs(&map, &staged);
+            self.prune_outputs(&map.records, &staged.records);
             *map = staged;
             self.due_hint.invalidate();
         }
@@ -302,6 +366,7 @@ impl ScheduleStore {
             }
             Admission::Replay(r) => self
                 .snapshot(true)?
+                .records
                 .get(&r.root)
                 .filter(|record| record.target_thread_id == target)
                 .cloned()
@@ -397,7 +462,7 @@ impl ScheduleStore {
         category: Option<ScheduleCategory>,
     ) -> Result<Vec<ScheduleRecord>, ScheduleError> {
         let map = self.snapshot(false)?;
-        Ok(map
+        Ok(map.records
             .values()
             .filter(|r| category.is_none_or(|c| r.category == c))
             .cloned()
@@ -406,7 +471,7 @@ impl ScheduleStore {
 
     pub fn get(&self, id: &str) -> Result<Option<ScheduleRecord>, ScheduleError> {
         let map = self.snapshot(false)?;
-        Ok(map.get(id).cloned())
+        Ok(map.records.get(id).cloned())
     }
 
     pub fn pause(&self, id: &str) -> Result<ScheduleRecord, ScheduleError> {
@@ -443,7 +508,7 @@ impl ScheduleStore {
 
     pub(super) fn retire_one_shots(&self, now_ms: i64) -> Result<(), ScheduleError> {
         // Avoid disk reads and writer contention on ordinary idle ticks.
-        if !self.items.lock().is_ok_and(|map| map.values().any(|r| r.retired(now_ms))) {
+        if !self.items.lock().is_ok_and(|map| map.records.values().any(|r| r.retired(now_ms))) {
             return Ok(());
         }
         self.mutate_and_persist(|records| {

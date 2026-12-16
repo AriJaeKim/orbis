@@ -292,3 +292,146 @@
         }
         assert_eq!(stub.recorded_runs().len(), 0, "delegate-mode runs are workers and stay held");
     }
+
+    #[test]
+    fn shared_state_cross_daemon_console_admission_blocks_concurrent_thread_and_slot_runs() {
+        use std::sync::{Barrier, atomic::AtomicUsize};
+
+        struct BlockingReply {
+            entered: Arc<Barrier>,
+            release: Arc<Barrier>,
+            calls: Arc<AtomicUsize>,
+        }
+        impl crate::web_host_routes::PromptExecutor for BlockingReply {
+            fn execute(
+                &self,
+                request: &crate::web_host_routes::ResolvedPromptRequest,
+            ) -> Result<
+                crate::web_host_routes::PromptExecutionOutput,
+                crate::web_host_routes::PromptError,
+            > {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.entered.wait();
+                self.release.wait();
+                Ok(crate::web_host_routes::PromptExecutionOutput {
+                    reply: "prod-turn-done".into(),
+                    provider: request.provider.clone(),
+                    model: request.model.clone().unwrap_or_default(),
+                    latency_ms: None,
+                })
+            }
+        }
+
+        let dir = crate::storage::tests::temp_root("shared-console-lock");
+        let prod_svc = Arc::new(crate::runner::SessionService::with_optional_runner(
+            crate::threads::ThreadStore::open(&dir).unwrap(),
+            None,
+        ));
+        let dev_svc = Arc::new(crate::runner::SessionService::with_optional_runner(
+            crate::threads::ThreadStore::open(&dir).unwrap(),
+            None,
+        ));
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let prod_calls = Arc::new(AtomicUsize::new(0));
+        let prod_exec = Arc::new(BlockingReply {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            calls: Arc::clone(&prod_calls),
+        });
+        let prod_server = LoopbackServer::bind(0, Some(bearer())).unwrap();
+        let prod_web = WebHostConfig::default().with_prompt_executor(prod_exec.clone());
+        let prod_disp = schedule_fixture(prod_exec);
+        prod_server.attach_schedule_routes(&prod_disp.routes, prod_svc.clone(), Some(prod_web));
+        let prod_access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(prod_disp));
+        let prod_sched = prod_access.service().unwrap();
+
+        let dev_reply = Arc::new(Reply("dev-turn-done".into()));
+        let dev_server = LoopbackServer::bind(0, Some(bearer())).unwrap();
+        let dev_web = WebHostConfig::default().with_prompt_executor(dev_reply.clone());
+        let dev_disp = schedule_fixture(dev_reply);
+        dev_server.attach_schedule_routes(&dev_disp.routes, dev_svc.clone(), Some(dev_web.clone()));
+        let dev_access =
+            ScheduleAccess::open_with_dispatcher(&dir, Box::new(dev_disp)).into_edit_only();
+        let dev_sched = dev_access.manual_run_service().unwrap();
+
+        let job_a = create_schedule(&prod_access, &hourly_schedule("prod-console"));
+        let job_b = create_schedule(&prod_access, &hourly_schedule("dev-console"));
+        let id_a = job_a["id"].as_str().unwrap().to_owned();
+        let id_b = job_b["id"].as_str().unwrap().to_owned();
+
+        let now = at(NOW).timestamp_millis();
+        prod_sched.request_run(&id_a, now).unwrap();
+        let prod_bg = Arc::clone(prod_sched);
+        let prod_handle = std::thread::spawn(move || prod_bg.drain_pending(now));
+
+        // Wait until PROD is actively mid-execution on `main-console` with its restart record saved.
+        entered.wait();
+        assert_eq!(prod_calls.load(Ordering::SeqCst), 1);
+
+        // DEV has its own separate process-local active_thread_prompts & active_web_prompts,
+        // yet cross-process thread lock must reject concurrent admission on `main-console`.
+        dev_sched.request_manual_run(&id_b, now + 1).unwrap();
+        let dev_busy = dev_sched.drain_manual(now + 1);
+        assert_eq!((dev_busy.deferred_busy, dev_busy.succeeded, dev_busy.failed), (1, 0, 0));
+
+        // An interactive prompt through DEV's separate WebHostConfig must also get 409.
+        let dev_interactive = dev_web
+            .with_prompt_threads(dev_svc.thread_store())
+            .with_prompt_wake_inbox(dev_svc.wake_inbox());
+        let status_json = json!({});
+        let providers_json = json!({});
+        let resp = crate::web_host_routes::respond_api_prompt_with_stores(
+            None,
+            br#"{"thread_id":"main-console","prompt":"collide","record_in_thread":true}"#,
+            &Snapshot {
+                status: &status_json,
+                providers: &providers_json,
+            },
+            Some(&dev_interactive),
+            None,
+            None,
+            at(NOW),
+        );
+        assert_eq!(resp.status, 409);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&resp.body).unwrap()["error"]["code"],
+            "thread_prompt_already_running"
+        );
+
+        // Release PROD; PROD finishes cleanly, then DEV drains and succeeds cleanly.
+        release.wait();
+        let prod_report = prod_handle.join().unwrap();
+        assert_eq!((prod_report.succeeded, prod_report.failed), (1, 0));
+        let dev_done = dev_sched.drain_manual(now + 2);
+        assert_eq!((dev_done.succeeded, dev_done.failed), (1, 0));
+
+        let messages = prod_svc.get_thread("main-console").unwrap().messages;
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[1].content, "prod-turn-done");
+        assert_eq!(messages[3].content, "dev-turn-done");
+
+        // Shared cross-process console slot cap: holding all slots blocks DEV even on a free thread.
+        let held_slots: Vec<_> = (0..MAX_CONCURRENT_WEB_PROMPTS)
+            .map(|_| {
+                prod_svc
+                    .thread_store()
+                    .lock()
+                    .unwrap()
+                    .try_lock_console_slot(MAX_CONCURRENT_WEB_PROMPTS)
+                    .unwrap()
+                    .expect("acquire shared console slot")
+            })
+            .collect();
+        dev_sched.request_manual_run(&id_b, now + 3).unwrap();
+        let dev_slot_busy = dev_sched.drain_manual(now + 3);
+        assert_eq!(
+            (dev_slot_busy.deferred_busy, dev_slot_busy.succeeded, dev_slot_busy.failed),
+            (1, 0, 0)
+        );
+        drop(held_slots);
+        let dev_after_slot = dev_sched.drain_manual(now + 4);
+        assert_eq!((dev_after_slot.succeeded, dev_after_slot.failed), (1, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }

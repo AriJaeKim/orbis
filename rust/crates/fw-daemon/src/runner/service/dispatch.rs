@@ -96,6 +96,26 @@ impl SessionService {
         if !self.inbox.available() {
             return Err(ServiceError::Unavailable("completion_outbox_unavailable"));
         }
+        // Both local and subprocess delegates pass here. Count Starting as occupied
+        // under the same lock as creation, across parents and independent of fan-out.
+        let settings = crate::toggles::ToggleStore::new(store.state_dir())
+            .load()
+            .map_err(|_| ServiceError::Unavailable("toggle_store_unavailable"))?;
+        if let Some(limit) = settings.auto_delegation.and_then(|d| d.max_streams.parse::<usize>().ok()) {
+            let mut active = 0;
+            let available = store.all_delegates(
+                || true,
+                |run| {
+                    if !run.state.is_terminal() {
+                        active += 1;
+                    }
+                    active < limit
+                },
+            )?;
+            if !available {
+                return Err(ServiceError::Runner(super::super::RunnerError::AtCapacity { limit }));
+            }
+        }
         let Some(batch) = batch else {
             return Ok(store.create_delegate_with_lineage(input, lineage, now)?);
         };

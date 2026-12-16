@@ -2,7 +2,7 @@ use super::service::RetryEntry;
 use super::*;
 use chrono::Utc;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     io,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
@@ -166,7 +166,13 @@ impl ScheduleService {
             let (outcomes, outputs): (Vec<_>, Vec<_>) = pending.into_iter().unzip();
             match self.store.record_with_outputs(&outcomes, &outputs) {
                 Ok(failed_outputs) => {
-                    self.lock_retries().pending_outputs.extend(failed_outputs);
+                    let mut retries = self.lock_retries();
+                    for item in &outcomes {
+                        retries.manual_occurrences.remove(&item.occurrence_id);
+                        retries.manual_claims.remove(&item.occurrence_id);
+                        retries.busy_since.remove(&item.occurrence_id);
+                    }
+                    retries.pending_outputs.extend(failed_outputs);
                 }
                 Err(err) => {
                     report
@@ -174,14 +180,7 @@ impl ScheduleService {
                         .get_or_insert_with(|| format_error_outcome(&err));
                     if let Some(path) = self.store.path.as_deref() {
                         for item in &outcomes {
-                            if let Ok(file) =
-                                output_path(path, &item.schedule_id, &item.occurrence_id)
-                            {
-                                let marker = file.with_extension("started");
-                                let _ =
-                                    crate::storage::ensure_dir_no_reparse(marker.parent().unwrap())
-                                        .and_then(|()| crate::storage::atomic(&marker, b"", None));
-                            }
+                            ensure_started_marker(path, &item.schedule_id, &item.occurrence_id);
                         }
                     }
                     self.lock_retries()
@@ -257,7 +256,7 @@ impl ScheduleService {
         };
         // Keep occurrence locks through the batch commit so another worker
         // can distinguish an active submission from a crashed owner.
-        let mut claims = Vec::new();
+        let mut commit_claims: Vec<(String, crate::storage::FileLock)> = Vec::new();
         let mut outputs = Vec::new();
         let mut outcomes = Vec::with_capacity(runs.len());
         for run in &runs {
@@ -270,59 +269,98 @@ impl ScheduleService {
             // A provider can acknowledge a direct run before the batch commits.
             let durable = self.dispatcher.durable_claim() && self.store.path.is_some();
             let has_file_claim = durable && !run.schedule_id.starts_with(BUILTIN_LOOP_SCHEDULE_PREFIX);
-            if has_file_claim {
-                match self.store.claim(run, now_ms) {
-                    Ok(Some(lock)) => claims.push(lock),
-                    Ok(None) => {
-                        self.lock_retries().recover_orphans = true;
-                        continue;
+            let preclaimed = self.lock_retries().manual_claims.remove(&run.occurrence_id);
+            let was_preclaimed = preclaimed.is_some();
+            let claim_res: Result<Option<crate::storage::FileLock>, (ScheduleError, Option<crate::storage::FileLock>)> =
+                if let Some(lock) = preclaimed {
+                    match self.store.is_occurrence_pending(&run.schedule_id, &run.occurrence_id) {
+                        Ok(true) => Ok(Some(lock)),
+                        Ok(false) => {
+                            let mut retries = self.lock_retries();
+                            retries.manual_occurrences.remove(&run.occurrence_id);
+                            retries.attempted.remove(&run.occurrence_id);
+                            retries.busy_since.remove(&run.occurrence_id);
+                            continue;
+                        }
+                        Err(err) => Err((err, Some(lock))),
                     }
-                    Err(err) => {
-                        let msg = format_error_outcome(&err);
-                        report.store_error.get_or_insert_with(|| msg.clone());
-                        report.failed += 1;
-                        self.lock_retries().attempted.remove(&run.occurrence_id);
-                        let outcome = DispatchedOccurrenceOutcome {
-                            schedule_id: run.schedule_id.clone(),
-                            occurrence_id: run.occurrence_id.clone(),
-                            status: OccurrenceStatus::Failed,
-                            finished_at_ms: Utc::now().timestamp_millis().max(now_ms),
-                            outcome: sanitize_outcome(&format!(
-                                "{SCHEDULE_OUTCOME_ERROR_PREFIX}{msg}"
-                            )),
-                        };
-                        let output = Output::new(&format!("{SCHEDULE_OUTCOME_ERROR_PREFIX}{msg}"));
-                        match self.store.record_with_outputs(
-                            std::slice::from_ref(&outcome),
-                            std::slice::from_ref(&output),
-                        ) {
-                            Ok(failed_outputs) => {
-                                if !failed_outputs.is_empty() {
-                                    report.store_error.get_or_insert_with(|| {
-                                        "schedule output write failed".to_owned()
-                                    });
-                                    self.lock_retries().pending_outputs.extend(failed_outputs);
-                                }
-                            }
-                            Err(rec_err) => {
-                                report
-                                    .store_error
-                                    .get_or_insert_with(|| format_error_outcome(&rec_err));
-                                self.lock_retries().pending_commits.push((outcome, output));
+                } else if has_file_claim {
+                    match self.store.claim(run, now_ms) {
+                        Ok(Some(lock)) => Ok(Some(lock)),
+                        Ok(None) => {
+                            let mut retries = self.lock_retries();
+                            retries.busy_since.remove(&run.occurrence_id);
+                            retries.recover_orphans = true;
+                            continue;
+                        }
+                        Err(err) => Err((err, None)),
+                    }
+                } else {
+                    Ok(None)
+                };
+            let mut run_claim = match claim_res {
+                Ok(lock) => lock,
+                Err((err, held_lock)) => {
+                    let msg = format_error_outcome(&err);
+                    report.store_error.get_or_insert_with(|| msg.clone());
+                    report.failed += 1;
+                    let mut retries = self.lock_retries();
+                    retries.attempted.remove(&run.occurrence_id);
+                    retries.busy_since.remove(&run.occurrence_id);
+                    drop(retries);
+                    let outcome = DispatchedOccurrenceOutcome {
+                        schedule_id: run.schedule_id.clone(),
+                        occurrence_id: run.occurrence_id.clone(),
+                        status: OccurrenceStatus::Failed,
+                        finished_at_ms: Utc::now().timestamp_millis().max(now_ms),
+                        outcome: sanitize_outcome(&format!("{SCHEDULE_OUTCOME_ERROR_PREFIX}{msg}")),
+                    };
+                    let output = Output::new(&format!("{SCHEDULE_OUTCOME_ERROR_PREFIX}{msg}"));
+                    match self.store.record_with_outputs(
+                        std::slice::from_ref(&outcome),
+                        std::slice::from_ref(&output),
+                    ) {
+                        Ok(failed_outputs) => {
+                            let mut retries = self.lock_retries();
+                            retries.manual_occurrences.remove(&run.occurrence_id);
+                            if !failed_outputs.is_empty() {
+                                report.store_error.get_or_insert_with(|| {
+                                    "schedule output write failed".to_owned()
+                                });
+                                retries.pending_outputs.extend(failed_outputs);
                             }
                         }
-                        continue;
+                        Err(rec_err) => {
+                            report
+                                .store_error
+                                .get_or_insert_with(|| format_error_outcome(&rec_err));
+                            let mut retries = self.lock_retries();
+                            if let Some(lock) = held_lock {
+                                retries.manual_claims.insert(run.occurrence_id.clone(), lock);
+                            }
+                            retries.pending_commits.push((outcome, output));
+                        }
                     }
+                    continue;
                 }
-            }
+            };
             let ticket = if durable {
                 match self.store.reserve_execution(run) {
                     Ok(Some(ticket)) => Some(ticket),
-                    Ok(None) => continue,
+                    Ok(None) => {
+                        let mut retries = self.lock_retries();
+                        retries.attempted.remove(&run.occurrence_id);
+                        retries.busy_since.remove(&run.occurrence_id);
+                        retries.recover_orphans = true;
+                        continue;
+                    }
                     Err(e) => {
                         report.failed += 1;
                         report.store_error = Some(format_error_outcome(&e));
-                        self.lock_retries().recover_orphans = true;
+                        let mut retries = self.lock_retries();
+                        retries.attempted.remove(&run.occurrence_id);
+                        retries.busy_since.remove(&run.occurrence_id);
+                        retries.recover_orphans = true;
                         continue;
                     }
                 }
@@ -360,7 +398,9 @@ impl ScheduleService {
                 if effective_mode == ExecutionMode::Console
                     && let Some(since) = self.lock_retries().busy_since.get(&run.occurrence_id)
                     && now_ms
-                        .saturating_add(started.elapsed().as_millis() as i64)
+                        .saturating_add(
+                            i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
+                        )
                         .saturating_sub(*since)
                         >= crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as i64
                 {
@@ -369,10 +409,16 @@ impl ScheduleService {
                 self.dispatcher.dispatch(run)
             }));
             self.lock_retries().running.remove(&run.occurrence_id);
+            let mut journal_release_failed = false;
             if let Some(ticket) = ticket
                 && let Err(e) = receipts::settle(ticket, &dispatched, effective_mode)
             {
                 report.store_error = Some(format_error_outcome(&ScheduleError::from(e)));
+                if effective_mode == ExecutionMode::Console
+                    && matches!(&dispatched, Ok(Err(reason)) if reason == CONSOLE_BUSY)
+                {
+                    journal_release_failed = true;
+                }
             }
             let (status, outcome) = match dispatched {
                 Ok(Ok(detail)) => {
@@ -398,38 +444,45 @@ impl ScheduleService {
                 Ok(Err(reason)) => {
                     if effective_mode == ExecutionMode::Console && reason == CONSOLE_BUSY {
                         // Admission failed before recording or submitting a turn.
-                        let mut release_ok = true;
+                        let mut release_ok = !journal_release_failed;
                         let mut settled_in_place = false;
-                        if has_file_claim && let Some(path) = self.store.path.as_deref() {
-                            let lock = claims.pop().expect("claimed before dispatch");
+                        if release_ok
+                            && !was_preclaimed
+                            && has_file_claim
+                            && let Some(path) = self.store.path.as_deref()
+                        {
+                            let lock = run_claim.take().expect("claimed before dispatch");
                             let released = self.store.mutate_and_persist(|staged| {
                                 let marker =
                                     output_path(path, &run.schedule_id, &run.occurrence_id)?
                                         .with_extension("started");
                                 drop(lock);
-                                if crate::storage::regular_exists_no_follow(&marker)?
-                                    && let Err(err) = std::fs::remove_file(&marker)
-                                {
-                                    let text = sanitize_outcome(&format!(
-                                        "{SCHEDULE_OUTCOME_ERROR_PREFIX}{reason}"
-                                    ));
-                                    let summary =
-                                        Some(bounded_summary(&text)).filter(|s| !s.is_empty());
-                                    if let Some(record) = staged.get_mut(&run.schedule_id)
-                                        && let Some(entry) =
-                                            record.run_history.iter_mut().find(|e| {
-                                                e.occurrence_id == run.occurrence_id
-                                                    && e.status == OccurrenceStatus::Pending
-                                            })
-                                    {
-                                        record.last_outcome = Some(text);
-                                        entry.status = OccurrenceStatus::Failed;
-                                        entry.finished_at_ms =
-                                            Some(Utc::now().timestamp_millis().max(now_ms));
-                                        entry.summary = summary;
-                                        return Ok((true, Some(err)));
+                                if crate::storage::regular_exists_no_follow(&marker)? {
+                                    if let Err(err) = std::fs::remove_file(&marker) {
+                                        let text = sanitize_outcome(&format!(
+                                            "{SCHEDULE_OUTCOME_ERROR_PREFIX}{reason}"
+                                        ));
+                                        let summary =
+                                            Some(bounded_summary(&text)).filter(|s| !s.is_empty());
+                                        if let Some(record) = staged.get_mut(&run.schedule_id)
+                                            && let Some(entry) =
+                                                record.run_history.iter_mut().find(|e| {
+                                                    e.occurrence_id == run.occurrence_id
+                                                        && e.status == OccurrenceStatus::Pending
+                                                })
+                                        {
+                                            record.last_outcome = Some(text);
+                                            entry.status = OccurrenceStatus::Failed;
+                                            entry.finished_at_ms =
+                                                Some(Utc::now().timestamp_millis().max(now_ms));
+                                            entry.summary = summary;
+                                            return Ok((true, Some(err)));
+                                        }
+                                        return Ok((false, Some(err)));
                                     }
-                                    return Ok((false, Some(err)));
+                                    let _ = crate::storage::remove_if_present(
+                                        &marker.with_extension("claim"),
+                                    );
                                 }
                                 Ok((false, None))
                             });
@@ -440,7 +493,9 @@ impl ScheduleService {
                                         &ScheduleError::Io(err.to_string()),
                                     ));
                                     report.failed += 1;
-                                    self.lock_retries().attempted.remove(&run.occurrence_id);
+                                    let mut retries = self.lock_retries();
+                                    retries.attempted.remove(&run.occurrence_id);
+                                    retries.busy_since.remove(&run.occurrence_id);
                                     settled_in_place = true;
                                 }
                                 Err(err) => {
@@ -453,11 +508,17 @@ impl ScheduleService {
                             continue;
                         }
                         if release_ok {
+                            let refused_at_ms = now_ms.saturating_add(
+                                i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
+                            );
                             let mut state = self.lock_retries();
+                            if was_preclaimed && let Some(lock) = run_claim.take() {
+                                state.manual_claims.insert(run.occurrence_id.clone(), lock);
+                            }
                             state
                                 .busy_since
                                 .entry(run.occurrence_id.clone())
-                                .or_insert(now_ms);
+                                .or_insert(refused_at_ms);
                             state.waiting.push(RetryEntry {
                                 run: run.clone(),
                                 ready_at_ms: now_ms,
@@ -471,6 +532,11 @@ impl ScheduleService {
                         && !durable
                         && self.schedule_transient_retry(run, &reason, now_ms)
                     {
+                        if was_preclaimed && let Some(lock) = run_claim.take() {
+                            self.lock_retries()
+                                .manual_claims
+                                .insert(run.occurrence_id.clone(), lock);
+                        }
                         report.retried += 1;
                         continue;
                     }
@@ -491,7 +557,14 @@ impl ScheduleService {
                     (OccurrenceStatus::Failed, SCHEDULE_OUTCOME_PANIC.to_owned())
                 }
             };
-            self.lock_retries().attempted.remove(&run.occurrence_id);
+            {
+                let mut retries = self.lock_retries();
+                retries.attempted.remove(&run.occurrence_id);
+                retries.busy_since.remove(&run.occurrence_id);
+            }
+            if let Some(lock) = run_claim {
+                commit_claims.push((run.occurrence_id.clone(), lock));
+            }
             let finished_at_ms = Utc::now().timestamp_millis().max(now_ms);
             if run.schedule_id.starts_with(BUILTIN_LOOP_SCHEDULE_PREFIX) {
                 eprintln!(
@@ -510,11 +583,15 @@ impl ScheduleService {
         if !outcomes.is_empty() {
             match self.store.record_with_outputs(&outcomes, &outputs) {
                 Ok(failed_outputs) => {
+                    let mut retries = self.lock_retries();
+                    for item in &outcomes {
+                        retries.manual_occurrences.remove(&item.occurrence_id);
+                    }
                     if !failed_outputs.is_empty() {
                         report
                             .store_error
                             .get_or_insert_with(|| "schedule output write failed".to_owned());
-                        self.lock_retries().pending_outputs.extend(failed_outputs);
+                        retries.pending_outputs.extend(failed_outputs);
                     }
                 }
                 Err(err) => {
@@ -523,22 +600,22 @@ impl ScheduleService {
                         .get_or_insert_with(|| format_error_outcome(&err));
                     if let Some(path) = self.store.path.as_deref() {
                         for item in &outcomes {
-                            if let Ok(file) =
-                                output_path(path, &item.schedule_id, &item.occurrence_id)
-                            {
-                                let marker = file.with_extension("started");
-                                let _ =
-                                    crate::storage::ensure_dir_no_reparse(marker.parent().unwrap())
-                                        .and_then(|()| crate::storage::atomic(&marker, b"", None));
-                            }
+                            ensure_started_marker(path, &item.schedule_id, &item.occurrence_id);
                         }
                     }
-                    self.lock_retries()
+                    let mut retries = self.lock_retries();
+                    for (occ_id, lock) in commit_claims.drain(..) {
+                        if retries.manual_occurrences.contains(&occ_id) {
+                            retries.manual_claims.insert(occ_id, lock);
+                        }
+                    }
+                    retries
                         .pending_commits
                         .extend(outcomes.into_iter().zip(outputs));
                 }
             }
         }
+        drop(commit_claims);
         self.record_last_tick(report.clone());
         report
     }
@@ -583,9 +660,37 @@ fn sanitize_full(raw: &str) -> String {
     text
 }
 
+/// Ensure `.started` exists without replacing an existing inode (renaming over
+/// it on Unix would unlink a live flock held in `commit_claims`/`manual_claims`).
+fn ensure_started_marker(path: &Path, schedule_id: &str, occurrence_id: &str) {
+    let Ok(file) = output_path(path, schedule_id, occurrence_id) else {
+        return;
+    };
+    let marker = file.with_extension("started");
+    if crate::storage::ensure_dir_no_reparse(marker.parent().unwrap()).is_err()
+        || crate::storage::regular_exists_no_follow(&marker).unwrap_or(true)
+    {
+        return;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok((f, _)) = crate::storage::regular(&marker, &mut opts) {
+        let _ = f.sync_all();
+        #[cfg(unix)]
+        if let Some(parent) = marker.parent() {
+            let _ = crate::storage::sync_dir(parent);
+        }
+    }
+}
+
 // Canonical occurrence tokens contain colons, illegal in Windows file names.
 // The monotonic run number is unique within a schedule.
-fn output_path(store: &Path, id: &str, occ: &str) -> io::Result<PathBuf> {
+pub(super) fn output_path(store: &Path, id: &str, occ: &str) -> io::Result<PathBuf> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid schedule output id");
     crate::threads::validate_id(id).map_err(|_| invalid())?;
     let (_, number) = parse_occurrence_id(occ)
@@ -598,109 +703,6 @@ fn output_path(store: &Path, id: &str, occ: &str) -> io::Result<PathBuf> {
 }
 
 impl ScheduleStore {
-    fn has_active_claim(&self, id: &str, occurrence: &str) -> io::Result<bool> {
-        let Some(path) = &self.path else {
-            return Ok(false);
-        };
-        let marker = output_path(path, id, occurrence)?.with_extension("started");
-        crate::storage::verify_parent_no_reparse(&marker)?;
-        Ok(crate::storage::regular_exists_no_follow(&marker)?
-            && crate::storage::lock(&marker)?.is_none())
-    }
-
-    /// Settle abandoned occurrences without redispatching their prompts. A
-    /// marker alone survives crashes. Its nonblocking lock proves live ownership.
-    pub(super) fn reconcile_pending(
-        &self,
-        now_ms: i64,
-        owned: &BTreeSet<&String>,
-        expired: &BTreeSet<String>,
-        report: &mut ScheduleTickReport,
-    ) -> Result<(usize, bool), ScheduleError> {
-        self.mutate_and_persist(|records| {
-            let mut failed = 0;
-            let mut active = false;
-            for record in records.values_mut() {
-                for entry in &mut record.run_history {
-                    if entry.status != OccurrenceStatus::Pending
-                        || owned.contains(&entry.occurrence_id)
-                    {
-                        continue;
-                    }
-                    // The store writer lock excludes any new claim until commit.
-                    match self.has_active_claim(&record.id, &entry.occurrence_id) {
-                        Ok(false) => {}
-                        Ok(true) => {
-                            active = true;
-                            continue;
-                        }
-                        Err(err) => {
-                            // Leave uncertain ownership alone, but recover unrelated runs.
-                            report.store_error.get_or_insert_with(|| format_error_outcome(&err.into()));
-                            active = true;
-                            continue;
-                        }
-                    }
-                    let reason = if expired.contains(&entry.occurrence_id) {
-                        "error: timed out waiting for console admission"
-                    } else {
-                        "interrupted by scheduler restart or panic; outcome unknown, replay suppressed"
-                    };
-                    entry.status = OccurrenceStatus::Failed;
-                    entry.finished_at_ms = Some(now_ms.max(entry.fired_at_ms));
-                    entry.summary = Some(reason.into());
-                    if entry.run_number == record.run_count {
-                        record.last_outcome = entry.summary.clone();
-                    }
-                    failed += 1;
-                }
-            }
-            Ok((failed > 0, (failed, active)))
-        })
-    }
-
-    // Serialize the claim with trim/delete, including across daemon processes.
-    // Fail closed after a crash between submission and outcome persistence.
-    fn claim(
-        &self,
-        run: &DueScheduleRun,
-        now_ms: i64,
-    ) -> Result<Option<crate::storage::FileLock>, ScheduleError> {
-        let Some(path) = self.path.as_deref() else {
-            return Ok(None);
-        };
-        let marker =
-            output_path(path, &run.schedule_id, &run.occurrence_id)?.with_extension("started");
-        self.mutate_and_persist(|records| {
-            let Some(record) = records.get_mut(&run.schedule_id) else {
-                return Ok((false, None));
-            };
-            let Some(entry) = record.run_history.iter_mut().find(|entry| {
-                entry.occurrence_id == run.occurrence_id
-                    && entry.status == OccurrenceStatus::Pending
-            }) else {
-                return Ok((false, None));
-            };
-            crate::storage::ensure_dir_no_reparse(marker.parent().unwrap())?;
-            let submitted = crate::storage::regular_exists_no_follow(&marker)?;
-            let Some(lock) = crate::storage::lock(&marker)? else {
-                return Ok((false, None));
-            };
-            if submitted {
-                let reason =
-                    "interrupted after claim; outcome unknown, replay suppressed".to_owned();
-                entry.status = OccurrenceStatus::Failed;
-                entry.finished_at_ms = Some(now_ms);
-                entry.summary = Some(reason.clone());
-                if record.run_count == entry.run_number {
-                    record.last_outcome = Some(reason);
-                }
-                return Ok((true, None));
-            }
-            Ok((false, Some(lock)))
-        })
-    }
-
     pub(super) fn prune_outputs(
         &self,
         old: &BTreeMap<String, ScheduleRecord>,
@@ -728,18 +730,18 @@ impl ScheduleStore {
                 if crate::storage::verify_parent_no_reparse(&file).is_err() {
                     continue;
                 }
-                for artifact in [
-                    &file,
-                    &file.with_extension("started"),
-                    &file.with_extension("full"),
-                    &file.with_extension("meta"),
-                ] {
-                    if !crate::storage::regular_exists_no_follow(artifact).unwrap_or(false) {
-                        continue;
-                    }
-                    if let Err(e) = crate::storage::remove_if_present(artifact)
-                        && e.kind() != io::ErrorKind::NotFound
-                    {
+                let started = file.with_extension("started");
+                let claim = file.with_extension("claim");
+                // After a crash, deletion must leave the unlocked claim for the primary tick.
+                let keep_claim = (retained.is_none() && entry.status == OccurrenceStatus::Pending)
+                    || crate::storage::is_locked(&started).unwrap_or(true);
+                let artifacts: [&Path; 5] = [
+                    &file, &started, &claim, &file.with_extension("full"), &file.with_extension("meta"),
+                ];
+                for artifact in artifacts {
+                    if keep_claim && (artifact == started || artifact == claim) { continue; }
+                    if !crate::storage::regular_exists_no_follow(artifact).unwrap_or(false) { continue; }
+                    if let Err(e) = crate::storage::remove_if_present(artifact) && e.kind() != io::ErrorKind::NotFound {
                         eprintln!("fw-daemon: cannot prune schedule output: {e}");
                     }
                 }

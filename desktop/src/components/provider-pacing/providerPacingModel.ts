@@ -1,3 +1,5 @@
+export const MAX_PARALLEL_STREAMS = 64;
+
 export const providerNames = {
   claude: "Claude",
   codex: "Codex",
@@ -56,8 +58,8 @@ export function validateProviderPacing(pacing: ProviderPacing): string[] {
     errors.push("Hard cap must be at least the 5h reserve.");
   }
   if (maxParallelStreams !== null &&
-      (!Number.isSafeInteger(maxParallelStreams) || maxParallelStreams < 1)) {
-    errors.push("Max parallel streams must be a positive whole number or unlimited.");
+      (!Number.isSafeInteger(maxParallelStreams) || maxParallelStreams < 1 || maxParallelStreams > MAX_PARALLEL_STREAMS)) {
+    errors.push("Max parallel streams must be a whole number from 1 to 64 or unlimited.");
   }
   return errors;
 }

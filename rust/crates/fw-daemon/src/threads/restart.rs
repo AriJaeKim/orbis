@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use super::*;
+use std::collections::{BTreeMap, BTreeSet};
 use crate::restart_continuation::{
     ContinuationPlan, DEFAULT_MAX_CONSECUTIVE_RESTARTS, Decision, FailReason, LiveEvidence,
     ParentLink, RestartInput, RunRecord, RunStatus, StopEvidence, ThreadState, decide,
@@ -127,6 +128,9 @@ impl ThreadStore {
     pub(crate) fn reconcile_interrupted_runs(&self, now: DateTime<Utc>) -> Result<(), StoreError> {
         let live_refills = crate::backlog::reconcile_refills(self)?;
         let _guard = self.thread_lock()?;
+        // Probe live `.started` locks after acquiring `thread_lock` so a concurrent
+        // shared-state daemon cannot create a delegate between the claim snapshot and scan.
+        let live_schedules = crate::schedules::live_schedule_claims(self.state_dir());
         verify_dir_no_reparse(&self.restart_runs_dir)?;
         match fs::read_dir(&self.restart_runs_dir) {
             Ok(entries) => {
@@ -135,24 +139,100 @@ impl ThreadStore {
                     let Some(thread_id) = path.file_stem().and_then(|name| name.to_str()) else {
                         continue;
                     };
-                    if path.extension().is_some_and(|ext| ext == "json")
-                        && let Err(error) = self.reconcile_recorded_run(thread_id, &path, now)
-                    {
-                        eprintln!("warning: recorded run recovery failed: {error}");
+                    if !path.extension().is_some_and(|ext| ext == "json") {
+                        continue;
                     }
+                    self.reconcile_or_defer_recorded_run(thread_id, &path, now);
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
         for mut run in self.list_delegates()? {
-            if !run.state.is_terminal() && !live_refills.live.contains(&run.id)
+            if !run.state.is_terminal()
+                && !live_refills.live.contains(&run.id)
+                && !live_schedules.is_live_delegate(&run.id)
                 && let Err(error) = self.reconcile_delegate(&mut run, now)
             {
                 eprintln!("warning: delegate run recovery failed: {error}");
             }
         }
         Ok(())
+    }
+
+    // A live owner or a failed probe/write leaves this target for a later pass.
+    fn reconcile_or_defer_recorded_run(&self, id: &str, path: &Path, now: DateTime<Utc>) -> bool {
+        match self.has_active_thread_prompt_lock(id) {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(error) => {
+                eprintln!("warning: thread prompt lock probe failed for {id}: {error}");
+                return true;
+            }
+        }
+        if let Err(error) = self.reconcile_recorded_run(id, path, now) {
+            eprintln!("warning: recorded run recovery failed: {error}");
+            return true;
+        }
+        false
+    }
+
+    /// Return only roots that still need work. Strip successful thread targets
+    /// before retrying a delegate so a later, unrelated turn is never revisited.
+    pub(crate) fn reconcile_orphaned_schedule_runs_in_dir(
+        state_dir: &Path,
+        orphans: &mut BTreeMap<String, crate::schedules::RecoveredOrphan>,
+        now: DateTime<Utc>,
+    ) -> Result<BTreeSet<String>, StoreError> {
+        let sessions_dir = state_dir.join(super::model::SESSIONS_DIR);
+        match fs::symlink_metadata(&sessions_dir) {
+            Ok(meta) if !crate::storage::is_reparse_or_symlink(&meta) && meta.is_dir() => {}
+            Ok(_) => return Err(StoreError::Io(crate::storage::invalid("invalid sessions dir"))),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+            Err(err) => return Err(err.into()),
+        }
+        let store = Self::open(state_dir)?;
+        store.reconcile_orphaned_schedule_runs(orphans, now)
+    }
+
+    fn reconcile_orphaned_schedule_runs(
+        &self,
+        orphans: &mut BTreeMap<String, crate::schedules::RecoveredOrphan>,
+        now: DateTime<Utc>,
+    ) -> Result<BTreeSet<String>, StoreError> {
+        let _guard = self.thread_lock()?;
+        let live_schedules = crate::schedules::live_schedule_claims(self.state_dir());
+        verify_dir_no_reparse(&self.restart_runs_dir)?;
+        let mut retry = BTreeSet::new();
+        let mut deferred = BTreeMap::new();
+        orphans.retain(|_, orphan| live_schedules.retain_outstanding(orphan));
+        for (root, orphan) in orphans.iter_mut() {
+            orphan.thread_ids.retain(|thread_id| {
+                *deferred.entry(thread_id.clone()).or_insert_with(|| {
+                    if validate_id(thread_id).is_err() {
+                        return false;
+                    }
+                    let path = self.restart_runs_dir.join(format!("{thread_id}.json"));
+                    self.reconcile_or_defer_recorded_run(thread_id, &path, now)
+                })
+            });
+            if !orphan.thread_ids.is_empty() {
+                retry.insert(root.clone());
+            }
+        }
+        for mut run in self.list_delegates()? {
+            let root = crate::schedules::schedule_delegate_root(&run.id);
+            if run.state.is_terminal() || !orphans.contains_key(root) {
+                continue;
+            }
+            if live_schedules.is_live_delegate(&run.id) {
+                retry.insert(root.to_owned());
+            } else if let Err(error) = self.reconcile_delegate(&mut run, now) {
+                eprintln!("warning: delegate run recovery failed: {error}");
+                retry.insert(crate::schedules::schedule_delegate_root(&run.id).to_owned());
+            }
+        }
+        Ok(retry)
     }
 
     fn reconcile_recorded_run(
@@ -374,258 +454,5 @@ impl ThreadStore {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::restart_continuation::{
-        CONTINUATION_COMMAND_PREFIX, CONTINUATION_MESSAGE_PREFIX, CRASH_LOOP_WINDOW_MS,
-    };
-
-    const THREAD: &str = "recovery-thread";
-    const CHILD: &str = "recovery-child";
-
-    struct Fixture {
-        root: PathBuf,
-        store: ThreadStore,
-        now: DateTime<Utc>,
-    }
-
-    impl Fixture {
-        fn new() -> Self {
-            let root = crate::storage::tests::temp_root("fw-restart-runs");
-            let store = ThreadStore::open(&root).unwrap();
-            let now = Utc::now();
-            store
-                .create_thread(
-                    NewThread {
-                        id: Some(THREAD.into()),
-                        title: "Recovery thread".into(),
-                        provider: "codex".into(),
-                        model: "gpt-5.3-codex".into(),
-                        project_id: None,
-                    },
-                    now,
-                )
-                .unwrap();
-            Self { root, store, now }
-        }
-
-        fn start(&mut self) -> String {
-            self.now += chrono::Duration::milliseconds(1);
-            let (message, _) = self
-                .store
-                .append_message(
-                    THREAD,
-                    NewMessage {
-                        id: None,
-                        role: "user".into(),
-                        content: "Review this workspace".into(),
-                        finish_reason: None,
-                        partial: false,
-                    },
-                    self.now,
-                )
-                .unwrap();
-            self.store
-                .begin_recorded_run(THREAD, message.id.clone(), self.now)
-                .unwrap();
-            message.id
-        }
-
-        fn boot(&mut self) {
-            self.now += chrono::Duration::milliseconds(1);
-            self.store = ThreadStore::open(&self.root).unwrap();
-            self.store.reconcile_interrupted_runs(self.now).unwrap();
-        }
-
-        fn record(&self) -> RecordedRun {
-            self.store
-                .read_recorded_run(&self.store.restart_runs_dir.join(format!("{THREAD}.json")))
-                .unwrap()
-                .unwrap()
-        }
-
-        fn thread(&self) -> ThreadRecord {
-            self.store.get_thread(THREAD).unwrap()
-        }
-
-        fn delegate(&self, id: &str, worktree: Option<String>) {
-            self.store
-                .create_delegate(
-                    NewDelegate {
-                        id: Some(id.into()),
-                        parent_thread_id: THREAD.into(),
-                        provider: "codex".into(),
-                        model: "gpt-5.3-codex".into(),
-                        worktree,
-                    },
-                    self.now,
-                )
-                .unwrap();
-            self.store
-                .transition_delegate(id, DelegateState::Working, None, self.now)
-                .unwrap();
-        }
-    }
-
-    #[test]
-    fn boot_with_no_interrupted_runs_keeps_existing_state() {
-        let mut fixture = Fixture::new();
-        let before = fixture.thread();
-        fixture.boot();
-        assert_eq!(fixture.thread(), before);
-        assert!(!fixture.store.restart_runs_dir.exists());
-    }
-
-    #[test]
-    fn interrupted_recorded_run_gets_one_durable_continuation() {
-        let mut fixture = Fixture::new();
-        let source_id = fixture.start();
-        fixture.boot();
-        fixture.boot();
-        let record = fixture.record();
-        let plan = record.continuation.unwrap();
-        assert_eq!(plan.thread_id, THREAD);
-        assert_eq!(plan.source_run_id, source_id);
-        assert_eq!(
-            plan.message_id,
-            format!("{CONTINUATION_MESSAGE_PREFIX}{source_id}")
-        );
-        assert_eq!(
-            plan.command_id,
-            format!("{CONTINUATION_COMMAND_PREFIX}{source_id}")
-        );
-        let thread = fixture.thread();
-        assert_eq!(thread.messages.len(), 2);
-        assert_eq!(
-            thread.messages[1].metadata,
-            Some(serde_json::to_value(plan).unwrap())
-        );
-    }
-
-    #[test]
-    fn crash_loop_at_cap_marks_run_failed_and_stays_failed() {
-        let mut fixture = Fixture::new();
-        for _ in 0..DEFAULT_MAX_CONSECUTIVE_RESTARTS {
-            fixture.start();
-            fixture.boot();
-            assert!(fixture.record().continuation.is_some());
-        }
-        let capped_id = fixture.start();
-        fixture.boot();
-        let before = fixture.thread();
-        fixture.boot();
-        let record = fixture.record();
-        let run = record.runs.last().unwrap();
-        assert_eq!(run.id, capped_id);
-        assert_eq!(run.status, RunStatus::Failed);
-        assert!(record.continuation.is_none());
-        let failure = before.messages.last().unwrap();
-        assert_eq!(failure.content, FAILED_NOTE);
-        assert_eq!(
-            failure.metadata,
-            Some(serde_json::json!({"reason": "crash_loop_halted"}))
-        );
-        assert_eq!(fixture.thread(), before);
-    }
-
-    #[test]
-    fn old_crashes_age_out_of_the_live_chain() {
-        let mut fixture = Fixture::new();
-        for _ in 0..DEFAULT_MAX_CONSECUTIVE_RESTARTS {
-            fixture.start();
-            fixture.boot();
-        }
-        fixture.now += chrono::Duration::milliseconds(CRASH_LOOP_WINDOW_MS);
-        fixture.start();
-        fixture.boot();
-        assert!(fixture.record().continuation.is_some());
-    }
-
-    #[test]
-    fn archived_settled_snoozed_or_cancelled_threads_get_no_note() {
-        for status in [RunStatus::Completed, RunStatus::Cancelled] {
-            let mut fixture = Fixture::new();
-            fixture.start();
-            fixture
-                .store
-                .finish_recorded_run(THREAD, status, fixture.now)
-                .unwrap();
-            let before = fixture.thread();
-            fixture.boot();
-            assert_eq!(fixture.thread(), before);
-            assert!(fixture.record().continuation.is_none());
-            assert_eq!(fixture.record().runs[0].status, status);
-        }
-
-        for preferences in [
-            ThreadPreferences {
-                archived: true,
-                ..ThreadPreferences::default()
-            },
-            ThreadPreferences {
-                settled_override: true,
-                ..ThreadPreferences::default()
-            },
-            ThreadPreferences {
-                snoozed_until_ms: Some(i64::MAX),
-                ..ThreadPreferences::default()
-            },
-        ] {
-            let mut fixture = Fixture::new();
-            fixture.start();
-            atomic(
-                &fixture.store.preferences_path(THREAD),
-                &serde_json::to_vec(&preferences).unwrap(),
-                None,
-            )
-            .unwrap();
-            let before = fixture.thread();
-            fixture.boot();
-            assert_eq!(fixture.thread(), before);
-            assert!(fixture.record().continuation.is_none());
-            assert_eq!(fixture.record().runs[0].status, RunStatus::Running);
-        }
-    }
-
-    #[test]
-    fn delegated_child_checkpoint_stays_in_child_record() {
-        let mut fixture = Fixture::new();
-        fixture.delegate(CHILD, Some(fixture.root.to_string_lossy().into_owned()));
-        fixture.delegate("legacy-child", None);
-        fixture.delegate("cancelled-child", None);
-        fixture
-            .store
-            .transition_delegate(
-                "cancelled-child",
-                DelegateState::Cancelled,
-                None,
-                fixture.now,
-            )
-            .unwrap();
-        let parent = fixture.thread();
-        fixture.boot();
-        let child = fixture.store.get_delegate(CHILD).unwrap();
-        let plan = child.restart_continuation.as_ref().unwrap();
-        assert_ne!(plan.thread_id, THREAD);
-        let child_thread = fixture.store.get_thread(&plan.thread_id).unwrap();
-        assert_eq!(child_thread.messages.len(), 1);
-        assert_eq!(
-            child_thread.messages[0].metadata,
-            Some(serde_json::to_value(plan).unwrap())
-        );
-        assert_eq!(plan.source_run_id, CHILD);
-        assert_eq!(
-            plan.command_id,
-            format!("{CONTINUATION_COMMAND_PREFIX}{CHILD}")
-        );
-        let legacy = fixture.store.get_delegate("legacy-child").unwrap();
-        assert_eq!(legacy.state, DelegateState::Failed);
-        assert!(legacy.restart_continuation.is_none());
-        let cancelled = fixture.store.get_delegate("cancelled-child").unwrap();
-        assert_eq!(cancelled.state, DelegateState::Cancelled);
-        assert!(cancelled.restart_continuation.is_none());
-        fixture.boot();
-        assert_eq!(fixture.store.get_delegate(CHILD).unwrap(), child);
-        assert_eq!(fixture.thread(), parent);
-    }
-}
+#[path = "tests/restart.rs"]
+mod tests;

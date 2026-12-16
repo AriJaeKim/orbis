@@ -42,6 +42,7 @@ pub use preview::{
 pub use quota::ScheduleQuotaWindows;
 pub use service::{ScheduleAccess, ScheduleService, SchedulerWorker};
 pub use store::ScheduleStore;
+pub(crate) use store::{RecoveredOrphan, live_schedule_claims, schedule_delegate_root};
 pub use types::{
     ActionsMode, CompactScheduleRecord, CreateScheduleRequest, DueScheduleRun, ExecutionMode, RunRoute,
     ScheduleCadence, ScheduleCategory, ScheduleError, ScheduleRecord, ScheduleRouting,

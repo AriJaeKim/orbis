@@ -164,17 +164,26 @@
    unlayered theme and layout overrides, including ID-specific drawer fills.
    Keep the scrims outside the glass so live backgrounds remain visible. */
 @layer mobile-cards {
-  /* Disable backdrop blur on touch devices. Reuse measured heights after
-     first paint to stabilize the scroll range as rows leave the viewport. */
+  /* Isolate self-contained list rows only. Keep popovers, selection,
+     sticky headers and drawers outside paint containment. */
+  .fw-chats-thread-item { --estimated-row-height: 5rem; }
+  .fw-subs-card { --estimated-row-height: 12rem; }
+  .fw-proj-card { --estimated-row-height: 18rem; }
+  .dfh-item { --estimated-row-height: 2.75rem; }
+  :root body :is(.fw-chats-thread-item, .fw-subs-card, .lane-card, .dfh-item),
+  :root body :is(.tab-panel, .fleet-subpanel):not(.is-active) {
+    contain: layout style;
+    content-visibility: auto;
+    contain-intrinsic-block-size: auto var(--estimated-row-height, 5rem);
+  }
   @media (pointer: coarse) {
     :root { --fw-touch-filter: none; }
-    .fw-chats-thread-item { --estimated-row-height: 5rem; }
-    .fw-subs-card { --estimated-row-height: 12rem; }
-    .fw-proj-card { --estimated-row-height: 18rem; }
-    :root body :is(.fw-chats-thread-item, .fw-subs-card, .fw-proj-card) {
+    :root body .fw-proj-card {
       contain: layout style;
       content-visibility: auto;
       contain-intrinsic-block-size: auto var(--estimated-row-height);
+    }
+    :root body :is(.fw-chats-thread-item, .fw-subs-card, .fw-proj-card) {
       -webkit-backdrop-filter: none !important;
       backdrop-filter: none !important;
     }

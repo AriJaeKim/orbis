@@ -1172,6 +1172,7 @@ export function App(
               <div style={{ flex: 1, minWidth: 0 }}>
                 <Suspense fallback={null}>
                   <OrchestratorPage
+                    syncDelegation={live}
                     state={prompterStateFromThread(snap?.data ?? null, live, activeThread, workspace.promptInFlight)}
                     entries={activeEntries}
                     onSendPrompt={effectiveSendHandler}

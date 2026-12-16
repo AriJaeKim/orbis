@@ -277,7 +277,7 @@ describe("providerConnectPanelModel & persistence", () => {
       id: "claude",
       maxParallelStreams: 99,
     });
-    expect(state.configs.claude.maxParallelStreams).toBe(32);
+    expect(state.configs.claude.maxParallelStreams).toBe(64);
 
     state = providerConnectPanelReducer(state, {
       type: "set_max_parallel_streams",

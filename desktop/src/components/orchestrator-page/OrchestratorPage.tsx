@@ -1,6 +1,7 @@
 import { type ReplyToggle, ReplyDisclosure, useReplyDisclosure } from "../ReplyDisclosure";
 import { memo, useEffect, useRef, useState, type KeyboardEvent, type RefObject } from "react";
 import "./orchestratorPage.css";
+import { StreamInput, useDelegateSettings } from "../streamSettings";
 import { RichText } from "../../RichText";
 import { RagTraceCard } from "../rag-trace";
 import {
@@ -82,6 +83,7 @@ export interface OrchestratorPageViewProps {
 }
 
 export interface OrchestratorPageProps {
+  syncDelegation?: boolean;
   state: OrchestratorState;
   entries: readonly StreamEntry[];
   /** Host-injected write path. Absent => fail-closed read-only. */
@@ -291,6 +293,8 @@ export function OrchestratorPageView(p: OrchestratorPageViewProps) {
                 </button>
               ))}
             </div>
+            <StreamInput label="Parallel workstreams" value={p.delegateStreams}
+              onCommit={n => p.onPickStreams?.(n)} />
             <div className="orch-menu-group" role="group" aria-label="Mode">
               {DELEGATE_MODES.map((m) => (
                 <button key={m.value} type="button" role="menuitemradio" aria-checked={p.delegateMode === m.value} className="orch-menu-item" onClick={() => p.onPickMode?.(m.value)}>
@@ -328,8 +332,8 @@ export function OrchestratorPage(props: OrchestratorPageProps) {
   const readOnly = isReadOnly(props.onSendPrompt);
   const [draft, setDraft] = useState<string>(() => loadDraft()); // restore only; never auto-sends
   const [clarify, setClarify] = useState(false);
-  const [mode, setMode] = useState<DelegateMode>("smart");
-  const [streams, setStreams] = useState<DelegateStreams>(ORCHESTRATOR_PAGE_CONFIG.defaultDelegateStreams);
+  const lockedAuto = props.experienceMode !== undefined && isOrchestratorLockedAutomatic(props.experienceMode);
+  const { mode, streams, pick, syncError } = useDelegateSettings(!!props.syncDelegation && !readOnly && !lockedAuto);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string>();
   const initialWidth = props.viewportWidthPx ?? (typeof window !== "undefined" ? window.innerWidth : ORCHESTRATOR_PAGE_CONFIG.mobileBreakpointPx + 1);
@@ -358,7 +362,6 @@ export function OrchestratorPage(props: OrchestratorPageProps) {
   const draftRef = useRef(draft);
   const change = (t: string) => { draftRef.current = t; setDraft(t); saveDraft(t); };
 
-  const lockedAuto = props.experienceMode !== undefined && isOrchestratorLockedAutomatic(props.experienceMode);
   const send = async () => {
     const handler = props.onSendPrompt;
     if (!handler || !canSend(draft, readOnly, sending)) return;
@@ -451,7 +454,7 @@ export function OrchestratorPage(props: OrchestratorPageProps) {
       delegateStreams={streams}
       readOnly={readOnly}
       sending={sending}
-      error={error}
+      error={error ?? syncError}
       threadPills={props.threadPills}
       onSelectThread={props.onSelectThread}
       executionStage={resolvedStage}
@@ -465,8 +468,8 @@ export function OrchestratorPage(props: OrchestratorPageProps) {
       atBottom={atBottom}
       streamRef={streamRef}
       onToggleMenu={() => setMenuOpen((o) => !o)}
-      onPickMode={(m) => { setMode(m); if (m === "off") setMenuOpen(false); }}
-      onPickStreams={(s) => { setStreams(s); setMenuOpen(false); }}
+      onPickMode={(m) => { pick({ mode: m }); if (m === "off") setMenuOpen(false); }}
+      onPickStreams={(s) => { pick({ streams: s }); setMenuOpen(false); }}
       onStreamScroll={onStreamScroll}
       onJumpToBottom={jumpToBottom}
       onSend={send}

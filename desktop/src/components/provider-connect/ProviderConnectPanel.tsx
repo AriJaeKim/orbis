@@ -19,11 +19,13 @@ import {
   type QuickConnectProviderRow,
   type StorageLike,
 } from "./providerConnectPanelModel";
+import { useProviderLimits } from "../streamSettings";
 import { renderAdvancedPanel } from "./renderAdvancedPanel";
 import "./provider-connect.css";
 
 export interface ProviderConnectPanelProps extends ProviderConnectOptions {
   observations?: ConnectProviderObservations;
+  syncStreams?: boolean;
   initialTab?: ProviderConnectTab;
   activeTab?: ProviderConnectTab;
   onTabChange?: (tab: ProviderConnectTab) => void;
@@ -57,6 +59,7 @@ export function ProviderConnectPanel({
   platform,
   staleAfterMs,
   futureSkewToleranceMs,
+  syncStreams = false,
   initialTab = "quick",
   activeTab: controlledTab,
   onTabChange,
@@ -70,6 +73,7 @@ export function ProviderConnectPanel({
   const baseId = useId();
   const [uncontrolledTab, setUncontrolledTab] = useState<ProviderConnectTab>(initialTab);
   const currentTab = controlledTab ?? uncontrolledTab;
+  const limits = useProviderLimits(syncStreams && currentTab === "advanced");
 
   const [state, setState] = useState(() =>
     createInitialPanelState(loadProviderConnectConfigs(storage, initialConfigs)),
@@ -360,7 +364,9 @@ export function ProviderConnectPanel({
         </div>
       )}
 
+      {currentTab === "advanced" && limits.error && <p role="alert">{limits.error}</p>}
       {currentTab === "advanced" && renderAdvancedPanel({
+        limits: syncStreams ? limits : undefined,
         advancedPanelId,
         advancedTabId,
         baseId,
