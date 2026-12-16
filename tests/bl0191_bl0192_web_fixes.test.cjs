@@ -194,7 +194,7 @@ test("Mika computeCompanionMood never fabricates failed count, validates PR meta
   assert.match(missingFail.line, /fail count unknown/);
   assert.doesNotMatch(missingFail.line, /\(1 fail\)/);
 
-  // Zero failed count -> must NOT fabricate "(1 fail)"
+  // Zero failed count -> distinguished from unknown and must NOT fabricate "(1 fail)"
   const zeroFail = ctx.computeCompanionMood({
     gate_queue: {
       running: [],
@@ -202,7 +202,20 @@ test("Mika computeCompanionMood never fabricates failed count, validates PR meta
       recent_completed: [{ pr: 408, state: "failed", failed: 0, completed_at: new Date(now - 60 * 1000).toISOString() }],
     },
   });
+  assert.equal(zeroFail.mood, "alert");
+  assert.match(zeroFail.line, /\(0 test failures\)/);
+  assert.doesNotMatch(zeroFail.line, /fail count unknown/);
   assert.doesNotMatch(zeroFail.line, /\(1 fail\)/);
+
+  // Future timestamp -> must NOT trigger a live alert
+  const futureFail = ctx.computeCompanionMood({
+    gate_queue: {
+      running: [],
+      queued: [],
+      recent_completed: [{ pr: 408, state: "failed", failed: 2, completed_at: new Date(now + 10 * 60 * 1000).toISOString() }],
+    },
+  });
+  assert.notEqual(futureFail.mood, "alert");
 
   // Real positive failed count -> reported accurately
   const realFail = ctx.computeCompanionMood({
@@ -403,4 +416,291 @@ test("BL-0191 Web Settings consolidates everyday controls first, collapses advan
   onInput();
   assert.equal(fold.open, false);
   assert.equal(fold.dataset.fwSearchOpened, undefined);
+});
+
+test("select tooltip reads only wrapping label text and ignores child option text", () => {
+  const tipScript = section(" function labelText(lbl){", " const MUTATION_BATCH_MS=60;");
+  const ctx = vm.createContext({ ids: {}, actions: {} });
+  vm.runInContext(tipScript, ctx);
+  const optionNodes = ["Balanced", "Max Quality", "Min Cost", "Optimal (Cost-Aware)"].map((t) => ({
+    nodeType: 1,
+    matches: (s) => s.includes("option"),
+    childNodes: [{ nodeType: 3, nodeValue: t }],
+    textContent: t,
+  }));
+  const selectNode = {
+    nodeType: 1,
+    id: "",
+    dataset: {},
+    name: "profile",
+    getAttribute: () => null,
+    matches: (s) => s.includes("select"),
+    childNodes: optionNodes,
+    textContent: "BalancedMax QualityMin CostOptimal (Cost-Aware)",
+  };
+  const labelNode = {
+    nodeType: 1,
+    childNodes: [{ nodeType: 3, nodeValue: "Goal " }, selectNode],
+    textContent: "Goal BalancedMax QualityMin CostOptimal (Cost-Aware)",
+  };
+  selectNode.labels = [labelNode];
+  assert.equal(ctx.describe(selectNode), "Choose Goal.");
+});
+
+test("pace goal labels cross-provider API price as cheapest API alternative and wraps Reset Auto on mobile", () => {
+  const paceJs = fs.readFileSync(path.join(ROOT, "web", "assets", "pace_goal.js"), "utf8");
+  assert.match(paceJs, /"cheapest API alternative: "\s*\+\s*api\.provider\s*\+\s*" "\s*\+\s*api\.detail/);
+  assert.doesNotMatch(paceJs, /api\.provider\s*\+\s*" API "\s*\+\s*api\.detail/);
+
+  const mobileIdx = html.lastIndexOf("#tab-constellation .orb-bezel-top {");
+  assert.ok(mobileIdx > 0, "expected <= 859px mobile panel-head block");
+  const mobileBlock = html.slice(mobileIdx, mobileIdx + 800);
+  assert.match(mobileBlock, /\.panel-head\s*>\s*\.fw-head-right\s*\{[^}]*flex-wrap:\s*wrap\s*!important[^}]*justify-content:\s*flex-start\s*!important/s);
+  assert.match(mobileBlock, /\.panel-head\s*>\s*\.fw-head-right\s*>\s*\.keycap-btn\s*\{[^}]*max-width:\s*100%[^}]*flex-shrink:\s*0/s);
+});
+
+test("What Usage Mode Is Doing stays Unavailable offline and hydrates read-only live daemon state", () => {
+  const levers = ["symbol_rag", "local_embeddings", "review_packets", "local_offload", "step_down_pacing", "bounded_workers"];
+  const buttons = levers.map((k) => {
+    const attrs = { "data-usage-lever": k, "aria-checked": "true" };
+    return {
+      disabled: false,
+      title: "",
+      getAttribute: (a) => attrs[a] ?? null,
+      setAttribute: (a, v) => { attrs[a] = String(v); },
+    };
+  });
+  const tag = { textContent: "", className: "" };
+  const win = {};
+  const ctx = vm.createContext({
+    window: win,
+    document: {
+      getElementById: (id) => (id === "usageEffActiveTag" ? tag : null),
+      querySelectorAll: (sel) => (sel === "#usageEffLeversList [data-usage-lever]" ? buttons : []),
+    },
+  });
+  vm.runInContext(section("(function initUsageEffLevers()", "  // Place the disclosure"), ctx);
+
+  // Offline / unhydrated -> Unavailable + all disabled & false
+  assert.equal(tag.textContent, "Unavailable");
+  assert.ok(buttons.every((b) => b.disabled && b.getAttribute("aria-checked") === "false"));
+
+  // Hydrated live daemon state -> reflects live capabilities read-only
+  win.syncUsageEffLevers(
+    {
+      rag: { healthy: true, vectors: 1200, backend: "sqlite_fts5" },
+      services: { bonsai: { up: true } },
+      gate_queue: { available: true, running: [], queued: [] },
+      toggles: { gate_queue_enabled: true },
+    },
+    { enabled: true, modules: { cacheBatch: true, glidePath: true, spillover: true } }
+  );
+  assert.equal(tag.textContent, "6/6 Active");
+  assert.equal(tag.className, "tag ok mono");
+  assert.ok(buttons.every((b) => b.disabled && b.getAttribute("aria-checked") === "true"));
+
+  // Partial live state -> accurate subset count
+  win.syncUsageEffLevers(
+    {
+      rag: { healthy: true, vectors: 0, vector_collections: [], backend: "" },
+      services: { bonsai: { up: false } },
+      gate_queue: { available: true },
+      toggles: { gate_queue_enabled: true },
+    },
+    { enabled: false, modules: { cacheBatch: true, glidePath: true, spillover: false } }
+  );
+  assert.equal(tag.textContent, "2/6 Active");
+  assert.equal(buttons[0].getAttribute("aria-checked"), "true");
+  assert.equal(buttons[1].getAttribute("aria-checked"), "false");
+  assert.equal(buttons[5].getAttribute("aria-checked"), "true");
+});
+
+test("assistant chat bubble header wraps model label and Collapse button cleanly without collision", () => {
+  for (const css of [html, editorialCss]) {
+    assert.match(css, /\.orch-entry-head\s*\{[^}]*display:\s*flex[^}]*flex-wrap:\s*wrap[^}]*gap:\s*8px/s);
+    assert.match(css, /\.orch-entry-head\s*>\s*\.reply-toggle\s*\{[^}]*flex-shrink:\s*0/s);
+  }
+
+  function makeEl(tag) {
+    const node = {
+      tagName: tag.toUpperCase(),
+      className: "",
+      dataset: {},
+      children: [],
+      attrs: {},
+      hidden: false,
+      disabled: false,
+      textContent: "",
+      parentNode: null,
+      classList: {
+        contains: (c) => node.className.split(/\s+/).includes(c),
+      },
+      setAttribute: (k, v) => { node.attrs[k] = String(v); },
+      addEventListener() {},
+      closest: () => null,
+      get firstElementChild() { return node.children[0] || null; },
+      append(...items) {
+        for (const it of items) {
+          if (it.parentNode) {
+            const idx = it.parentNode.children.indexOf(it);
+            if (idx >= 0) it.parentNode.children.splice(idx, 1);
+          }
+          it.parentNode = node;
+          node.children.push(it);
+        }
+      },
+      before(...items) {
+        const idx = node.parentNode.children.indexOf(node);
+        for (let i = 0; i < items.length; i++) {
+          items[i].parentNode = node.parentNode;
+          node.parentNode.children.splice(idx + i, 0, items[i]);
+        }
+      },
+      after(...items) {
+        const idx = node.parentNode.children.indexOf(node);
+        for (let i = 0; i < items.length; i++) {
+          items[i].parentNode = node.parentNode;
+          node.parentNode.children.splice(idx + 1 + i, 0, items[i]);
+        }
+      },
+    };
+    return node;
+  }
+
+  const row = makeEl("article");
+  row.className = "orch-entry";
+  row.dataset.kind = "assistant";
+  const label = makeEl("strong");
+  label.textContent = "codex · gpt-6.2-sol";
+  const body = makeEl("div");
+  body.className = "fw-md";
+  body.textContent = "Reply text";
+  row.append(label, body);
+  row.querySelector = () => body;
+
+  const restored = makeEl("article");
+  restored.className = "orch-entry";
+  restored.dataset.kind = "assistant";
+  const existingHead = makeEl("div");
+  existingHead.className = "orch-entry-head";
+  const restoredLabel = makeEl("strong");
+  restoredLabel.textContent = "antigravity · gemini-4-neon";
+  existingHead.append(restoredLabel);
+  const restoredBody = makeEl("div");
+  restoredBody.className = "fw-md";
+  restoredBody.textContent = "Restored reply text";
+  restored.append(existingHead, restoredBody);
+  restored.querySelector = () => restoredBody;
+
+  const toolbar = makeEl("button");
+  const stream = { querySelectorAll: () => [row, restored] };
+  const scriptSrc = html.match(/<script id="orchReplyDisclosure">([\s\S]*?)<\/script>/)[1];
+  vm.runInNewContext(scriptSrc, {
+    document: { createElement: makeEl, getElementById: (id) => (id === "orchStream" ? stream : toolbar) },
+    window: {},
+    MutationObserver: class { observe() {} },
+  });
+
+  assert.equal(row.children[0].className, "orch-entry-head");
+  assert.equal(row.children[0].children[0], label);
+  assert.equal(row.children[0].children[1].className, "reply-toggle");
+  assert.equal(row.children[1].className, "reply-preview");
+  assert.equal(row.children[2], body);
+
+  assert.equal(restored.children[0], existingHead);
+  assert.equal(existingHead.children[0], restoredLabel);
+  assert.equal(existingHead.children[1].className, "reply-toggle");
+  assert.equal(restored.children[1].className, "reply-preview");
+  assert.equal(restored.children[2], restoredBody);
+});
+
+test("chat stream anchors bottom-to-top and console stays pinned with collapse-into-pill toggle", () => {
+  const html = fs.readFileSync(path.join(ROOT, "web", "index.html"), "utf8");
+  const css = fs.readFileSync(path.join(ROOT, "web", "assets", "styles", "main-console-editorial.css"), "utf8");
+  const js = fs.readFileSync(path.join(ROOT, "web", "assets", "collapsible_bottom_nav.js"), "utf8");
+
+  assert.match(css, /\.orch-stream\s*>\s*:first-child\s*\{[^}]*margin-top:\s*auto/);
+  assert.match(css, /#orchPage\.is-docked-main\s+#orchCompose,\s*#orchCompose\s*\{[^}]*position:\s*sticky;[^}]*bottom:\s*0/);
+  assert.match(css, /#orchPage\.is-docked-main\s+#orchCompose\.is-collapsed,\s*#orchCompose\.is-collapsed\s*\{/);
+  assert.match(css, /#orchCompose\.is-collapsed\s*>\s*:not\(#orchComposePill\)\s*\{[^}]*display:\s*none/);
+  assert.match(html, /id="orchComposeMinBtn"[^>]*aria-controls="orchComposeCard"/);
+  assert.match(html, /id="orchComposePill"[^>]*hidden[^>]*aria-controls="orchComposeCard"/);
+
+  const storage = new Map();
+  const cssVars = new Map();
+  let focused = null;
+  function mkEl(id) {
+    const classes = new Set();
+    const attrs = new Map();
+    const listeners = new Map();
+    return {
+      id,
+      hidden: id === "orchComposePill",
+      style: { setProperty: () => {}, removeProperty: () => {} },
+      classList: {
+        add: (c) => classes.add(c),
+        remove: (c) => classes.delete(c),
+        toggle: (c, force) => (force === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : (force ? classes.add(c) : classes.delete(c))),
+        contains: (c) => classes.has(c),
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: (k) => attrs.get(k),
+      addEventListener: (ev, fn) => listeners.set(ev, fn),
+      click: () => listeners.get("click")?.({ stopPropagation() {}, preventDefault() {} }),
+      focus: () => { focused = id; },
+      contains: () => false,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      getBoundingClientRect: () => ({ height: classes.has("is-collapsed") ? 46 : 148, width: 320, left: 0, top: 0, right: 320, bottom: 148 }),
+    };
+  }
+  const els = {
+    fwNavOrbToggle: mkEl("fwNavOrbToggle"),
+    fwNavPillClose: mkEl("fwNavPillClose"),
+    openSettingsBtn: mkEl("openSettingsBtn"),
+    orchCompose: mkEl("orchCompose"),
+    orchComposeMinBtn: mkEl("orchComposeMinBtn"),
+    orchComposePill: mkEl("orchComposePill"),
+    orchDraft: mkEl("orchDraft"),
+  };
+  const bottomNav = mkEl("bottomNav");
+  bottomNav.querySelector = (sel) => mkEl(sel);
+  const doc = {
+    getElementById: (id) => els[id] || null,
+    querySelector: (sel) => (sel === ".bottom-nav" ? bottomNav : null),
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+    documentElement: { style: { setProperty: (k, v) => cssVars.set(k, v) } },
+  };
+  const win = {
+    innerWidth: 390,
+    innerHeight: 844,
+    addEventListener: () => {},
+    matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+  };
+  vm.runInNewContext(js, {
+    window: win,
+    document: doc,
+    localStorage: { getItem: (k) => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, String(v)), removeItem: (k) => storage.delete(k) },
+    requestAnimationFrame: (fn) => fn(),
+  });
+
+  assert.equal(cssVars.get("--fw-composer-h"), "148px");
+  els.orchComposeMinBtn.click();
+  assert.equal(els.orchCompose.classList.contains("is-collapsed"), true);
+  assert.equal(els.orchComposePill.hidden, false);
+  assert.equal(els.orchComposePill.getAttribute("aria-expanded"), "false");
+  assert.equal(els.orchComposeMinBtn.getAttribute("aria-expanded"), "false");
+  assert.equal(storage.get("fw_orch_compose_collapsed"), "1");
+  assert.equal(cssVars.get("--fw-composer-h"), "46px");
+  assert.equal(focused, "orchComposePill");
+
+  els.orchComposePill.click();
+  assert.equal(els.orchCompose.classList.contains("is-collapsed"), false);
+  assert.equal(els.orchComposePill.hidden, true);
+  assert.equal(els.orchComposePill.getAttribute("aria-expanded"), "true");
+  assert.equal(els.orchComposeMinBtn.getAttribute("aria-expanded"), "true");
+  assert.equal(storage.get("fw_orch_compose_collapsed"), "0");
+  assert.equal(cssVars.get("--fw-composer-h"), "148px");
+  assert.equal(focused, "orchDraft");
 });

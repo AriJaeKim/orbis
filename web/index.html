@@ -13262,7 +13262,8 @@ window.__fwCreatePressHold = fwCreatePressHold;
     padding: 10px 14px !important;
     max-width: 84% !important;
   }
-  .orch-entry > strong {
+  .orch-entry > strong,
+  .orch-entry > .orch-entry-head > strong {
     display: none;
   }
   .orch-entry[data-kind="assistant"] .fw-md,
@@ -14318,7 +14319,8 @@ window.__fwCreatePressHold = fwCreatePressHold;
   border-radius: 22px 22px 22px 6px;
   padding: 12px 16px;
 }
-#orchPage.is-docked-main .orch-entry:not([data-kind="user"]) > strong {
+#orchPage.is-docked-main .orch-entry:not([data-kind="user"]) > strong,
+#orchPage.is-docked-main .orch-entry:not([data-kind="user"]) > .orch-entry-head > strong {
   display: inline-flex;
   align-items: center;
   gap: 7px;
@@ -14327,7 +14329,8 @@ window.__fwCreatePressHold = fwCreatePressHold;
   color: var(--ink-2);
   margin-bottom: 6px;
 }
-#orchPage.is-docked-main .orch-entry:not([data-kind="user"]) > strong::before {
+#orchPage.is-docked-main .orch-entry:not([data-kind="user"]) > strong::before,
+#orchPage.is-docked-main .orch-entry:not([data-kind="user"]) > .orch-entry-head > strong::before {
   content: "";
   display: inline-block;
   width: 18px;
@@ -20459,8 +20462,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           <span class="orch-sub-dot is-working" aria-hidden="true"></span>
           <span id="orchThreadsPillLabel">Threads · 0</span>
         </button>
+        <button class="orch-floating-pill orch-compose-min-btn" id="orchComposeMinBtn" type="button"
+          aria-expanded="true" aria-controls="orchComposeCard" aria-label="Collapse console into pill" title="Collapse console into pill">⌄</button>
       </div>
-      <div class="orch-compose-card">
+      <div class="orch-compose-card" id="orchComposeCard">
         <div class="orch-attach-chips" id="orchAttachChips" aria-label="Attached files"></div>
         <button class="orch-pill-icon" id="orchAttachBtn" type="button" aria-label="Attach files" title="Attach files">
           <svg width="17" height="17" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -20492,6 +20497,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         <button class="orch-stop-inline" id="orchStopInlineBtn" type="button" hidden aria-label="Stop active prompt" title="Stop active prompt">■ Stop</button>
         <button class="orch-send-circle" id="orchSend" type="submit" disabled aria-label="Send prompt">↑</button>
       </div>
+      <button class="orch-floating-pill orch-compose-pill" id="orchComposePill" type="button" hidden
+        aria-expanded="false" aria-controls="orchComposeCard" aria-label="Expand console">Console ⌃</button>
     </form>
     <section class="orch-delegate-sheet" id="orchTargetSheet" aria-labelledby="orchTargetSheetTitle" hidden>
       <header>
@@ -25662,6 +25669,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       if (chipLed) chipLed.className = "led " + (active ? "ok" : "");
     });
 
+    if (typeof window.syncUsageEffLevers === "function") {
+      window.syncUsageEffLevers(liveData, mu);
+    }
+
     // Settings summary copy
     if ($("settingsMaxUsageDesc")) {
       if (proj.telemetryUnknown) {
@@ -27919,14 +27930,15 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       : (typeof rawDoneTs === "string" && rawDoneTs.trim() ? Date.parse(rawDoneTs) : NaN);
     const donePrNum = latestDone ? Number(latestDone.pr) : NaN;
     const hasValidDonePr = Number.isInteger(donePrNum) && donePrNum > 0;
-    const isFreshFailure = Number.isFinite(doneMs) && (Date.now() - doneMs) <= COMPANION_ALERT_MAX_AGE_MS;
+    const ageMs = Number.isFinite(doneMs) ? (Date.now() - doneMs) : NaN;
+    const isFreshFailure = Number.isFinite(ageMs) && ageMs >= 0 && ageMs <= COMPANION_ALERT_MAX_AGE_MS;
     if (latestDone && latestDone.state === "failed" && running.length === 0 && hasValidDonePr && isFreshFailure) {
       const rawFailed = latestDone.failed;
-      const failCount = typeof rawFailed === "number" && Number.isFinite(rawFailed) && rawFailed > 0
+      const failCount = typeof rawFailed === "number" && Number.isFinite(rawFailed) && rawFailed >= 0
         ? rawFailed : null;
-      const failDetail = failCount != null
-        ? (" (" + failCount + " fail)")
-        : " (fail count unknown)";
+      const failDetail = failCount === 0
+        ? " (0 test failures)"
+        : (failCount != null ? (" (" + failCount + " fail)") : " (fail count unknown)");
       return {
         mood: "alert",
         badge: "ALERT",
@@ -59217,15 +59229,70 @@ function subsCardPreview(item) {
     setTimeout(renderMs, 400);
   })();
 
-  // TogglePatch has no per-lever fields. Never represent local switches as daemon settings.
+  // TogglePatch has no per-lever fields. Keep switches read-only (never mutate),
+  // but hydrate live daemon capability state once /v1/live or /v1/toggles is loaded.
   (function initUsageEffLevers() {
-    const tag = document.getElementById("usageEffActiveTag");
-    if (tag) { tag.textContent = "Unavailable"; tag.className = "tag mono"; }
-    for (const button of document.querySelectorAll("#usageEffLeversList [data-usage-lever]")) {
-      button.disabled = true;
-      button.title = "Individual switches are unavailable on this daemon";
-      button.setAttribute("aria-checked", "false");
+    function syncUsageEffLevers(live, maxUsage) {
+      const tag = document.getElementById("usageEffActiveTag");
+      const buttons = Array.from(document.querySelectorAll("#usageEffLeversList [data-usage-lever]"));
+      const hasLive = !!(live && typeof live === "object");
+      if (!hasLive) {
+        if (tag) { tag.textContent = "Unavailable"; tag.className = "tag mono"; }
+        for (const button of buttons) {
+          button.disabled = true;
+          button.title = "Individual switches are unavailable on this daemon";
+          button.setAttribute("aria-checked", "false");
+        }
+        return;
+      }
+      const mu = (maxUsage && typeof maxUsage === "object") ? maxUsage : (live.toggles && live.toggles.maximize_usage);
+      const muEnabled = !!(mu && mu.enabled);
+      const muMods = (mu && mu.modules) || {};
+      const ragHealthy = !!(live.rag && live.rag.healthy === true);
+      const hasVectors = ragHealthy && (
+        Number(live.rag.vectors) > 0 ||
+        (Array.isArray(live.rag.vector_collections) && live.rag.vector_collections.length > 0) ||
+        (typeof live.rag.backend === "string" && live.rag.backend.length > 0)
+      );
+      const svcs = live.services || {};
+      const localOffloadUp = !!(
+        (svcs.bonsai && svcs.bonsai.up === true) ||
+        (svcs.qwen4_local && svcs.qwen4_local.up === true) ||
+        (live.colab && live.colab.ok === true) ||
+        (live.providers && live.providers.colab && live.providers.colab.ok === true) ||
+        (muEnabled && muMods.spillover)
+      );
+      const boundedWorkers = !!(
+        live.gate_queue &&
+        live.gate_queue.available !== false &&
+        !(live.toggles && live.toggles.gate_queue_enabled === false)
+      );
+      const statusMap = {
+        symbol_rag: ragHealthy,
+        local_embeddings: hasVectors,
+        review_packets: !!(muEnabled && muMods.cacheBatch),
+        local_offload: localOffloadUp,
+        step_down_pacing: !!(muEnabled && muMods.glidePath),
+        bounded_workers: boundedWorkers
+      };
+      let activeCount = 0;
+      for (const button of buttons) {
+        const key = button.getAttribute("data-usage-lever") || "";
+        const active = !!statusMap[key];
+        if (active) activeCount++;
+        button.disabled = true;
+        button.setAttribute("aria-checked", String(active));
+        button.title = active
+          ? "Read-only live daemon status: active (managed by daemon / Maximize Token Mode)"
+          : "Read-only live daemon status: inactive (managed by daemon / Maximize Token Mode)";
+      }
+      if (tag) {
+        tag.textContent = activeCount + "/" + buttons.length + " Active";
+        tag.className = "tag " + (activeCount > 0 ? "ok " : "") + "mono";
+      }
     }
+    window.syncUsageEffLevers = syncUsageEffLevers;
+    syncUsageEffLevers(window.liveData, typeof state !== "undefined" ? state.maximizeUsage : null);
   })();
 
   // Place the disclosure in the flex column so it shares the available height with chat.
@@ -61751,12 +61818,23 @@ function subsCardPreview(item) {
  const tip=document.createElement("div");tip.id="fwControlTip";tip.setAttribute("popover","manual");tip.setAttribute("role","tooltip");document.body.append(tip);
  const actions={approve:"Approve this request.",deny:"Deny this request.",recommended:"Record the recommended decision for this request.","toggle-read":"Change whether this item is marked as read."};
  const ids={fwFullEdit:"Turn on or off dragging to reorder items inside dashboard cards.",orchExpand:"Expand Main Chat to fill the page, or dock it again.",orchBack:"Close Main Chat and return to the dashboard.",openSettingsBtn:"Open Fleet Watch settings.",orchSuggestBtn:"Show suggested prompts.",orchDelegate:"Choose how to delegate this task."};
+ function labelText(lbl){
+   if(!lbl)return "";
+   if(!lbl.childNodes)return (lbl.textContent||"").trim().replace(/\s+/g," ");
+   const parts=[];
+   for(const n of lbl.childNodes){
+     if(n.nodeType===3)parts.push(n.nodeValue);
+     else if(n.nodeType===1&&!n.matches?.("select,option,optgroup,textarea,input,button,output"))parts.push(labelText(n));
+   }
+   return parts.join(" ").trim().replace(/\s+/g," ");
+ }
  function describe(e){
    if(ids[e.id])return ids[e.id];
    if(e.dataset.inboxAction)return actions[e.dataset.inboxAction];
    const existing=e.getAttribute("title");if(existing)return existing;
-   const name=(e.getAttribute("aria-label")||e.labels?.[0]?.textContent||e.getAttribute("placeholder")||e.textContent||e.name||e.id||"").trim().replace(/\s+/g," ").slice(0,140);
-   if(e.matches("select"))return "Choose "+(e.getAttribute("aria-label")||e.labels?.[0]?.textContent||"an option")+".";
+   const lbl=labelText(e.labels?.[0]);
+   const name=(e.getAttribute("aria-label")||lbl||e.getAttribute("placeholder")||e.textContent||e.name||e.id||"").trim().replace(/\s+/g," ").slice(0,140);
+   if(e.matches("select"))return "Choose "+((e.getAttribute("aria-label")||lbl||"an option").trim().replace(/\s+/g," "))+".";
    if(e.matches("input[type=checkbox],[role=switch]"))return "Turn "+(name||"this setting")+" on or off.";
    if(e.matches("summary"))return "Show or hide "+(name||"details")+".";
    if(e.matches("[role=tab],a[href]"))return "Open "+(name||"this view")+".";
@@ -75840,14 +75918,23 @@ function openServerOrigin(raw) {
     gap: 8px !important;
   }
   .panel-head > .fw-head-right {
+    display: flex !important;
+    flex: 1 1 auto !important;
     flex-wrap: wrap !important;
+    justify-content: flex-start !important;
+    margin-left: 0 !important;
     max-width: 100% !important;
     min-width: 0 !important;
     gap: 6px !important;
   }
   .panel-head > .fw-head-right > .mini-btn,
+  .panel-head > .fw-head-right > .keycap-btn {
+    max-width: 100%;
+    flex-shrink: 0;
+  }
   .panel-head > .fw-head-right > .fw-backing-file-info {
     max-width: 100%;
+    min-width: 0;
   }
 }
 .fw-proj-orbis-stage {
@@ -83834,6 +83921,27 @@ html body #orchToolsMenu #orchSuggestBtn.fw-tools-suggest[aria-pressed="true"] {
 }
 
 #orchStream .reply-toggle { margin: 0 0.5rem 0.35rem; }
+#orchStream .orch-entry-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+#orchStream .orch-entry-head > strong,
+#orchStream .orch-entry-head > .orch-entry-meta {
+  min-width: 0;
+  max-width: 100%;
+  margin-bottom: 0;
+  overflow-wrap: anywhere;
+}
+#orchStream .orch-entry-head > .reply-toggle {
+  flex-shrink: 0;
+  margin: 0;
+}
 #orchStream :is(.orch-outputs-header, .orch-feed-output) > .reply-toggle { margin: 0; flex: none; }
 #fwOrchOutputs:not([hidden]) { display: flex; flex-direction: column; gap: inherit; }
 :root[data-theme="light"] .orch-outputs-header,
@@ -83882,8 +83990,20 @@ html body #orchToolsMenu #orchSuggestBtn.fw-tools-suggest[aria-pressed="true"] {
       // Keep disclosure independent of the existing open-thread action.
       row.append(button);
       row.append(preview);
-    } else {
+    } else if (row.firstElementChild?.classList?.contains("orch-entry-head")) {
+      row.firstElementChild.append(button);
+      row.firstElementChild.after(preview);
+    } else if (row.firstElementChild && (row.firstElementChild.tagName === "STRONG" || row.firstElementChild.classList?.contains("orch-entry-meta"))) {
+      const head = document.createElement("div");
+      head.className = "orch-entry-head";
+      const labelEl = row.firstElementChild;
+      labelEl.before(head);
+      head.append(labelEl, button);
+      head.after(preview);
+    } else if (row.firstElementChild) {
       row.firstElementChild.after(button, preview);
+    } else {
+      row.prepend(button, preview);
     }
 
     function render() {

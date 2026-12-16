@@ -102,7 +102,7 @@
     return tiers[tier] + " — " + (pick ? [pick.provider, pick.model, pick.kind, pick.detail].filter(Boolean).join(" · ") :
       "No eligible route") + " · calibrated pass rate " + percent(pick?.quality) +
       (pick?.kind === "flat plan" ? "" : " · " + (choices.some(c => c.kind === "flat plan") ? "flat plan available" : "quota unknown or unavailable")) +
-      (pick === api && pick ? "" : " · " + (api ? api.provider + " API " + api.detail :
+      (pick === api && pick ? "" : " · " + (api ? "cheapest API alternative: " + api.provider + " " + api.detail :
         (missingVolumeForBudget ? "enter monthly volume to evaluate budget" : "API price unknown or outside budget")));
   }
 

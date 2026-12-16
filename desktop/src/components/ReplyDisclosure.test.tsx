@@ -150,7 +150,9 @@ it("runs the web console disclosure script against replaced rows and streaming u
     const live = row("live", true);
     stream.replaceChildren(row("two"), row("one"), live);
     await Promise.resolve();
-    expect(within(stream).getByLabelText("Expand reply").parentElement).toBe(stream.children[1]);
+    const expandBtn = within(stream).getByLabelText("Expand reply");
+    expect(expandBtn.parentElement?.className).toBe("orch-entry-head");
+    expect(expandBtn.closest(".orch-entry")).toBe(stream.children[1]);
     header.click();
     expect(header.textContent).toBe("Expand all");
     expect(live.querySelector("button")!.disabled).toBe(true);
