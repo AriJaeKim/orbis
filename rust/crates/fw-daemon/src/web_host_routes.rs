@@ -117,8 +117,6 @@ pub const APK_DOWNLOAD_PREFIX: &str = "/download/";
 pub const APK_MANIFEST_PATH: &str = "/download/fleet-watch.json";
 /// Sibling filename for the Android APK update manifest next to `apk_download_path`.
 pub const APK_MANIFEST_FILENAME: &str = "fleet-watch.json";
-/// Route path for the Stage-1 liveness probe.
-pub const HEALTHZ_PATH: &str = "/healthz";
 /// Canonical prompt execution route.
 pub const V1_PROMPT_PATH: &str = "/v1/prompt";
 /// Per-mode configuration in the skill directory.
@@ -169,44 +167,10 @@ pub const MAX_TRACE_ITEM_META_CHARS: usize = 160;
 /// Bound the amount of automatic event context added to any one prompt.
 const MAX_QUEUED_WAKE_NOTICES_PER_PROMPT: usize = 16;
 const MAX_QUEUED_WAKE_NOTICE_BYTES: usize = 256;
-/// Bounded notice budget for combined delegate-batch completion wakes so `timed_out`,
-/// `pending_run_ids`, and per-child states are never truncated away by verbose child summaries.
-const MAX_BATCH_WAKE_NOTICE_BYTES: usize = 1024;
 
-fn format_delegate_batch_wake_notice(payload: &serde_json::Value) -> Option<String> {
-    let group_id = payload.get("batch_group_id")?.as_str()?;
-    let batch_size = payload.get("batch_size")?.as_u64()?;
-    let timed_out = payload.get("timed_out")?.as_bool()?;
-    let unregistered = payload
-        .get("unregistered_count")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let completed = payload.get("completed").and_then(|v| v.as_array())?;
-    let pending = payload.get("pending_run_ids").and_then(|v| v.as_array())?;
-    let completed_runs: Vec<String> = completed
-        .iter()
-        .map(|entry| {
-            let id = entry
-                .get("run_id")
-                .or_else(|| entry.get("delegate_id"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown");
-            let state = entry
-                .get("state")
-                .or_else(|| entry.get("status"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown");
-            format!("{id}:{state}")
-        })
-        .collect();
-    let pending_ids: Vec<&str> = pending.iter().filter_map(|v| v.as_str()).collect();
-    Some(format!(
-        "group={group_id} timed_out={timed_out} completed={}/{batch_size} pending=[{}] unregistered={unregistered} runs=[{}]",
-        completed.len(),
-        pending_ids.join(","),
-        completed_runs.join(","),
-    ))
-}
+mod batch_wake_notice;
+use batch_wake_notice::{MAX_BATCH_WAKE_NOTICE_BYTES, format_delegate_batch_wake_notice};
+
 /// Maximum queued mid-turn steer messages retained per thread/prompt target.
 pub const MAX_QUEUED_STEERS: usize = 16;
 /// Maximum byte length of a single mid-turn steer message (4 KiB).
@@ -230,9 +194,6 @@ pub const MAX_PROMPT_HISTORY_ITEMS: usize = 100;
 pub const MAX_PROMPT_HISTORY_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum Unicode scalar values retained for prompt/reply text in prompt history.
 pub const MAX_PROMPT_HISTORY_TEXT_CHARS: usize = 4_000;
-
-/// Engine identifier reported by `GET /healthz`.
-pub const ENGINE_NAME: &str = "fw-daemon-rust";
 
 /// Default upper bound for the single-file web UI `index.html` (8 MiB).
 pub const DEFAULT_MAX_WEB_UI_BYTES: usize = 8 * 1024 * 1024;
@@ -531,22 +492,8 @@ pub use apk::*;
 mod vendor_three;
 pub use vendor_three::*;
 
-/// Handle `GET /healthz` (or `HEAD /healthz`).
-pub fn respond_healthz(query: Option<&str>, environment: RuntimeEnvironment) -> Response {
-    if query.is_some_and(|q| !q.is_empty()) {
-        return error(400, "unknown_query_parameter");
-    }
-    json_response(
-        200,
-        &json!({
-            "ok": true,
-            "pid": std::process::id(),
-            "engine": ENGINE_NAME,
-            "version": env!("CARGO_PKG_VERSION"),
-            "environment": environment.as_str(),
-        }),
-    )
-}
+mod healthz;
+pub use healthz::{ENGINE_NAME, HEALTHZ_PATH, respond_healthz};
 
 mod attachments;
 mod passive_thread_log;
