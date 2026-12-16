@@ -61,10 +61,15 @@ impl ScheduleStore {
                     "a completed schedule cannot be run".into(),
                 ));
             }
+            let next_run_count = record.run_count.saturating_add(1);
+            let has_persisted_run = record
+                .run_history
+                .iter()
+                .any(|entry| entry.run_number == next_run_count);
             if !record.reserve_run_slot() {
                 return Err(ScheduleError::Backlogged);
             }
-            record.run_count = record.run_count.saturating_add(1);
+            record.run_count = next_run_count;
             record.last_run_at_ms = Some(now_ms);
             if record
                 .max_iterations
@@ -78,7 +83,8 @@ impl ScheduleStore {
                 let marker = schedule_output::output_path(path, &record.id, &occurrence_id)?
                     .with_extension("started");
                 crate::storage::ensure_dir_no_reparse(marker.parent().unwrap())?;
-                if crate::storage::regular_exists_no_follow(&marker)? {
+                let existed = crate::storage::regular_exists_no_follow(&marker)?;
+                if existed && has_persisted_run {
                     return Err(ScheduleError::Io(
                         "schedule occurrence claim marker already exists".into(),
                     ));

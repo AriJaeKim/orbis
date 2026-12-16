@@ -658,3 +658,291 @@ fn edit_only_manual_ram_deferral_expires_busy_oneshot_and_cleans_busy_since() {
     assert!(retries.manual_occurrences.is_empty());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn edit_only_failed_outcome_commit_preserves_started_claim_inode_and_lock() {
+    let dir = temp_test_dir("fw-exec-dev-commit-fail-lock");
+    fs::create_dir_all(&dir).unwrap();
+    let now_ms = OUTCOME_TEST_START_MS;
+
+    let dispatcher = Arc::new(DurableToggleDispatcher::default());
+    let dev_access =
+        ScheduleAccess::open_with_dispatcher(&dir, Box::new(Arc::clone(&dispatcher)))
+            .into_edit_only();
+    let dev = dev_access.manual_run_service().unwrap();
+    let oneshot =
+        create_oneshot_schedule(dev.store(), "[run-now] commit-fail", ExecutionMode::Direct, now_ms);
+    dev.request_manual_run(&oneshot.id, now_ms + 1).unwrap();
+
+    let marker = dir
+        .join("schedule-outputs")
+        .join(&oneshot.id)
+        .join("1.started");
+    assert!(crate::storage::lock(&marker).unwrap().is_none());
+    #[cfg(unix)]
+    let initial_ino = {
+        use std::os::unix::fs::MetadataExt;
+        fs::symlink_metadata(&marker).unwrap().ino()
+    };
+
+    // Fail both the dispatch_runs batch commit AND a subsequent flush_pending_commits retry.
+    dev.store().fail_persist.store(true, Ordering::SeqCst);
+    let r1 = dev.drain_manual(now_ms + 2);
+    assert!(r1.store_error.is_some());
+    assert_eq!(dispatcher.runs.lock().unwrap().len(), 1);
+    assert_eq!(dev.lock_retries().pending_commits.len(), 1);
+    assert_eq!(dev.lock_retries().manual_claims.len(), 1);
+    assert!(
+        crate::storage::lock(&marker).unwrap().is_none(),
+        "failed dispatch_runs commit must keep the live .started lock intact"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(fs::symlink_metadata(&marker).unwrap().ino(), initial_ino);
+    }
+
+    let r2 = dev.drain_manual(now_ms + 3);
+    assert!(r2.store_error.is_some());
+    assert_eq!(dev.lock_retries().pending_commits.len(), 1);
+    assert_eq!(dev.lock_retries().manual_claims.len(), 1);
+    assert!(
+        crate::storage::lock(&marker).unwrap().is_none(),
+        "failed flush_pending_commits retry must not replace the locked .started inode"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(fs::symlink_metadata(&marker).unwrap().ino(), initial_ino);
+    }
+
+    // PROD restart must see DEV's live claim and leave the pending commit untouched.
+    let prod_access = ScheduleAccess::open(&dir);
+    let prod = ready(&prod_access);
+    assert_eq!(prod.tick(now_ms + 4).failed, 0);
+    assert_eq!(
+        prod.store().get(&oneshot.id).unwrap().unwrap().run_history[0].status,
+        OccurrenceStatus::Pending
+    );
+
+    // Once persistence recovers, flush commits without replaying the dispatcher.
+    dev.store().fail_persist.store(false, Ordering::SeqCst);
+    let r3 = dev.drain_manual(now_ms + 5);
+    assert!(r3.store_error.is_none(), "{r3:?}");
+    assert_eq!(dispatcher.runs.lock().unwrap().len(), 1);
+    let settled = dev.store().get(&oneshot.id).unwrap().unwrap();
+    assert_eq!(settled.run_history[0].status, OccurrenceStatus::Succeeded);
+    assert_eq!(settled.last_outcome.as_deref(), Some("manual-durable-ok"));
+    let retries = dev.lock_retries();
+    assert!(retries.pending_commits.is_empty());
+    assert!(retries.manual_claims.is_empty());
+    assert!(retries.manual_occurrences.is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edit_only_console_busy_release_failure_and_replay_never_strand_pending() {
+    let dir = temp_test_dir("fw-exec-dev-busy-replay");
+    fs::create_dir_all(&dir).unwrap();
+    let t0 = OUTCOME_TEST_START_MS;
+
+    // Seed an unrelated PROD pending run to verify DEV scoped recovery never touches it.
+    let prod_store = ScheduleStore::open(dir.join(SCHEDULES_FILE_NAME)).unwrap();
+    let prod_sched = prod_store.create(interval_req("prod-bg", 3600), t0).unwrap();
+    let _ = prod_store.run_now(&prod_sched.id, t0).unwrap();
+
+    // Part A: retry hits Admission::Replay (e.g. journal entry retained after release failure).
+    let dispatcher = Arc::new(DurableToggleDispatcher::default());
+    dispatcher.busy.store(true, Ordering::SeqCst);
+    let dev_access =
+        ScheduleAccess::open_with_dispatcher(&dir, Box::new(Arc::clone(&dispatcher)))
+            .into_edit_only();
+    let dev = dev_access.manual_run_service().unwrap();
+    let first =
+        create_oneshot_schedule(dev.store(), "[run-now] replay", ExecutionMode::Console, t0);
+    dev.request_manual_run(&first.id, t0 + 1).unwrap();
+    let r1 = dev.drain_manual(t0 + 1);
+    assert_eq!((r1.deferred_busy, r1.failed), (1, 0), "{r1:?}");
+    let waiting_run = dev.lock_retries().waiting[0].run.clone();
+    // Re-insert the execution journal receipt to simulate an unreleased journal entry.
+    let _retained = dev.store().reserve_execution(&waiting_run).unwrap().unwrap();
+
+    let r2 = dev.drain_manual(t0 + 1_000);
+    assert_eq!(dispatcher.runs.lock().unwrap().len(), 1, "replay must not re-dispatch");
+    assert_eq!(r2.failed, 1, "{r2:?}");
+    let settled = dev.store().get(&first.id).unwrap().unwrap();
+    assert_eq!(settled.run_history[0].status, OccurrenceStatus::Failed);
+    assert!(settled.run_history[0].finished_at_ms.is_some());
+    {
+        let retries = dev.lock_retries();
+        assert!(!retries.recover_orphans);
+        assert!(retries.waiting.is_empty());
+        assert!(retries.busy_since.is_empty());
+        assert!(retries.manual_claims.is_empty());
+        assert!(retries.manual_occurrences.is_empty());
+    }
+    assert_eq!(
+        dev.store().get(&prod_sched.id).unwrap().unwrap().run_history[0].status,
+        OccurrenceStatus::Pending
+    );
+
+    // Part B: live console-busy ticket.release() error settles immediately instead of deferring.
+    struct BusyReleaseFailDispatcher {
+        journal_path: std::path::PathBuf,
+    }
+    impl ScheduleDispatcher for BusyReleaseFailDispatcher {
+        fn durable_claim(&self) -> bool {
+            true
+        }
+        fn dispatch(&self, _run: &DueScheduleRun) -> Result<String, String> {
+            let mut doc: serde_json::Value =
+                serde_json::from_slice(&fs::read(&self.journal_path).unwrap()).unwrap();
+            for row in doc["entries"].as_array_mut().unwrap() {
+                row["owner"]["epoch"] = serde_json::json!("deadbeefdeadbeefdeadbeefdeadbeef");
+            }
+            fs::write(&self.journal_path, serde_json::to_vec(&doc).unwrap()).unwrap();
+            Err(CONSOLE_BUSY.into())
+        }
+    }
+    let dev2_access = ScheduleAccess::open_with_dispatcher(
+        &dir,
+        Box::new(BusyReleaseFailDispatcher {
+            journal_path: dir.join("execution-journal.json"),
+        }),
+    )
+    .into_edit_only();
+    let dev2 = dev2_access.manual_run_service().unwrap();
+    let second =
+        create_oneshot_schedule(dev2.store(), "[run-now] release-err", ExecutionMode::Console, t0);
+    dev2.request_manual_run(&second.id, t0 + 2_000).unwrap();
+    let r3 = dev2.drain_manual(t0 + 2_000);
+    assert_eq!((r3.deferred_busy, r3.failed), (0, 1), "{r3:?}");
+    assert!(r3.store_error.is_some());
+    let settled2 = dev2.store().get(&second.id).unwrap().unwrap();
+    assert_eq!(settled2.run_history[0].status, OccurrenceStatus::Failed);
+    assert!(settled2.run_history[0].finished_at_ms.is_some());
+    let retries2 = dev2.lock_retries();
+    assert!(retries2.waiting.is_empty());
+    assert!(retries2.busy_since.is_empty());
+    assert!(retries2.manual_claims.is_empty());
+    assert!(retries2.manual_occurrences.is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edit_only_run_now_reclaims_unlocked_orphan_started_marker_and_rejects_locked_or_persisted() {
+    let dir = temp_test_dir("fw-exec-dev-orphan-started");
+    fs::create_dir_all(&dir).unwrap();
+    let now_ms = OUTCOME_TEST_START_MS;
+
+    let dispatcher = Arc::new(DurableToggleDispatcher::default());
+    let dev_access =
+        ScheduleAccess::open_with_dispatcher(&dir, Box::new(Arc::clone(&dispatcher)))
+            .into_edit_only();
+    let dev = dev_access.manual_run_service().unwrap();
+    let sched = dev
+        .store()
+        .create(interval_req("reclaim-orphan", 3600), now_ms)
+        .unwrap();
+
+    // Case A: hard crash after creating 1.started before schedules.json persisted run 1.
+    let marker1 = dir.join("schedule-outputs").join(&sched.id).join("1.started");
+    fs::create_dir_all(marker1.parent().unwrap()).unwrap();
+    fs::write(&marker1, b"").unwrap();
+
+    let queued = dev.request_manual_run(&sched.id, now_ms + 1).unwrap();
+    assert_eq!(queued.run_count, 1);
+    assert_eq!(queued.run_history[0].status, OccurrenceStatus::Pending);
+    assert!(crate::storage::lock(&marker1).unwrap().is_none());
+
+    let report = dev.drain_manual(now_ms + 2);
+    assert_eq!((report.succeeded, report.failed), (1, 0), "{report:?}");
+    assert_eq!(
+        dev.store().get(&sched.id).unwrap().unwrap().run_history[0].status,
+        OccurrenceStatus::Succeeded
+    );
+
+    // Case B: live lock on 2.started must still be rejected.
+    let marker2 = dir.join("schedule-outputs").join(&sched.id).join("2.started");
+    let held = crate::storage::lock(&marker2).unwrap().unwrap();
+    assert!(dev.request_manual_run(&sched.id, now_ms + 3).is_err());
+    assert_eq!(dev.store().get(&sched.id).unwrap().unwrap().run_count, 1);
+    drop(held);
+
+    // Case C: if schedules.json already has a persisted run for next_run_count, reject marker.
+    dev.store()
+        .mutate_and_persist(|rows| {
+            rows.get_mut(&sched.id).unwrap().run_count = 0;
+            Ok((true, ()))
+        })
+        .unwrap();
+    assert!(dev.request_manual_run(&sched.id, now_ms + 4).is_err());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edit_only_manual_shutdown_retries_scoped_recovery_after_transient_persist_failure() {
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = temp_test_dir("fw-exec-dev-shutdown-retry");
+    fs::create_dir_all(&dir).unwrap();
+    let now_ms = Utc::now().timestamp_millis();
+
+    // Part A: first settle_manual_shutdown fails persist, post-flush retry recovers cleanly.
+    let dispatcher = Arc::new(DurableToggleDispatcher::default());
+    dispatcher.busy.store(true, Ordering::SeqCst);
+    let dev_access =
+        ScheduleAccess::open_with_dispatcher(&dir, Box::new(Arc::clone(&dispatcher)))
+            .into_edit_only();
+    let dev = dev_access.manual_run_service().unwrap();
+    let sched =
+        create_oneshot_schedule(dev.store(), "[run-now] shutdown-retry", ExecutionMode::Console, now_ms);
+
+    let mut worker = SchedulerWorker::spawn_manual(Arc::clone(dev)).unwrap();
+    dev.request_manual_run(&sched.id, now_ms).unwrap();
+    assert!(wait_until(|| !dev.lock_retries().waiting.is_empty()));
+
+    // Fail the first shutdown persist (settle_manual_shutdown #1), allow the post-flush retry.
+    dev.store().fail_persist_remaining.store(1, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    worker.shutdown();
+    assert!(started.elapsed() < WORKER_TEST_WAIT);
+    assert_eq!(
+        AtomicUsize::load(&dev.store().fail_persist_remaining, Ordering::SeqCst),
+        0,
+        "transient persist failure must have been exercised"
+    );
+
+    let settled = dev.store().get(&sched.id).unwrap().unwrap();
+    assert_eq!(settled.run_history[0].status, OccurrenceStatus::Failed);
+    assert!(settled.run_history[0].finished_at_ms.is_some());
+    assert!(
+        settled
+            .last_outcome
+            .as_deref()
+            .is_some_and(|s| s.contains("shutdown"))
+    );
+    {
+        let retries = dev.lock_retries();
+        assert!(!retries.recover_orphans);
+        assert!(retries.waiting.is_empty());
+        assert!(retries.busy_since.is_empty());
+        assert!(retries.manual_claims.is_empty());
+        assert!(retries.manual_occurrences.is_empty());
+    }
+
+    // Part B: persistent failure stays bounded and exits promptly without hanging.
+    let sched2 =
+        create_oneshot_schedule(dev.store(), "[run-now] shutdown-bounded", ExecutionMode::Console, now_ms + 1);
+    let mut worker2 = SchedulerWorker::spawn_manual(Arc::clone(dev)).unwrap();
+    dev.request_manual_run(&sched2.id, now_ms + 1).unwrap();
+    assert!(wait_until(|| !dev.lock_retries().waiting.is_empty()));
+
+    dev.store().fail_persist.store(true, Ordering::SeqCst);
+    let started2 = std::time::Instant::now();
+    worker2.shutdown();
+    assert!(started2.elapsed() < WORKER_TEST_WAIT);
+    assert!(dev.lock_retries().recover_orphans);
+    dev.store().fail_persist.store(false, Ordering::SeqCst);
+    let _ = fs::remove_dir_all(&dir);
+}

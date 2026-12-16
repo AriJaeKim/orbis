@@ -282,7 +282,6 @@ impl ScheduleService {
             })
             .map(|(id, _)| id.clone())
             .collect();
-        state.busy_since.retain(|id, _| !targets.contains(id));
         if targets.is_empty() {
             state.recover_orphans = false;
             return report;
@@ -303,6 +302,7 @@ impl ScheduleService {
             Ok((failed, active)) => {
                 report.failed += failed;
                 for id in &targets {
+                    state.busy_since.remove(id);
                     state.attempted.remove(id);
                     state.manual_claims.remove(id);
                     if !active {
@@ -312,6 +312,7 @@ impl ScheduleService {
                 state.recover_orphans = active;
             }
             Err(err) => {
+                state.manual_occurrences.extend(targets);
                 state.recover_orphans = true;
                 report
                     .store_error
@@ -343,9 +344,12 @@ impl ScheduleService {
         let mut report = self.dispatch_runs(runs, now_ms, started, report);
         if self.has_manual_orphans() {
             // Settle occurrences orphaned during this pass (e.g. journal admission
-            // failure) without double-counting failures already tallied above.
+            // failure or replay) without double-counting failures already tallied above.
             let mut post = ScheduleTickReport::default();
             self.reconcile_manual(now_ms, &mut post);
+            if report.failed == 0 {
+                report.failed = post.failed;
+            }
             if let Some(err) = post.store_error {
                 report.store_error.get_or_insert(err);
             }
@@ -457,6 +461,28 @@ impl SchedulerWorker {
                     worker_service.flush_pending_commits(&mut r);
                     r
                 });
+                if worker_service.has_manual_orphans() {
+                    run_guarded(&|| {
+                        worker_service.settle_manual_shutdown(Utc::now().timestamp_millis())
+                    });
+                }
+                let (unpersisted_commits, unpersisted_orphans) = {
+                    let retries = worker_service.lock_retries();
+                    (
+                        retries.pending_commits.len(),
+                        if retries.recover_orphans {
+                            retries.manual_occurrences.len()
+                        } else {
+                            0
+                        },
+                    )
+                };
+                if unpersisted_commits > 0 || unpersisted_orphans > 0 {
+                    eprintln!(
+                        "fw-daemon: manual schedule worker exiting with unpersisted state \
+                         (pending_commits={unpersisted_commits}, unrecovered_orphans={unpersisted_orphans})"
+                    );
+                }
             })?;
         Ok(Self {
             service,

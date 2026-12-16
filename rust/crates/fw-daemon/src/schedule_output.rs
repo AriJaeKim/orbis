@@ -180,14 +180,7 @@ impl ScheduleService {
                         .get_or_insert_with(|| format_error_outcome(&err));
                     if let Some(path) = self.store.path.as_deref() {
                         for item in &outcomes {
-                            if let Ok(file) =
-                                output_path(path, &item.schedule_id, &item.occurrence_id)
-                            {
-                                let marker = file.with_extension("started");
-                                let _ =
-                                    crate::storage::ensure_dir_no_reparse(marker.parent().unwrap())
-                                        .and_then(|()| crate::storage::atomic(&marker, b"", None));
-                            }
+                            ensure_started_marker(path, &item.schedule_id, &item.occurrence_id);
                         }
                     }
                     self.lock_retries()
@@ -356,7 +349,9 @@ impl ScheduleService {
                     Ok(Some(ticket)) => Some(ticket),
                     Ok(None) => {
                         let mut retries = self.lock_retries();
+                        retries.attempted.remove(&run.occurrence_id);
                         retries.busy_since.remove(&run.occurrence_id);
+                        retries.recover_orphans = true;
                         continue;
                     }
                     Err(e) => {
@@ -412,10 +407,16 @@ impl ScheduleService {
                 self.dispatcher.dispatch(run)
             }));
             self.lock_retries().running.remove(&run.occurrence_id);
+            let mut journal_release_failed = false;
             if let Some(ticket) = ticket
                 && let Err(e) = receipts::settle(ticket, &dispatched, effective_mode)
             {
                 report.store_error = Some(format_error_outcome(&ScheduleError::from(e)));
+                if effective_mode == ExecutionMode::Console
+                    && matches!(&dispatched, Ok(Err(reason)) if reason == CONSOLE_BUSY)
+                {
+                    journal_release_failed = true;
+                }
             }
             let (status, outcome) = match dispatched {
                 Ok(Ok(detail)) => {
@@ -441,9 +442,10 @@ impl ScheduleService {
                 Ok(Err(reason)) => {
                     if effective_mode == ExecutionMode::Console && reason == CONSOLE_BUSY {
                         // Admission failed before recording or submitting a turn.
-                        let mut release_ok = true;
+                        let mut release_ok = !journal_release_failed;
                         let mut settled_in_place = false;
-                        if !was_preclaimed
+                        if release_ok
+                            && !was_preclaimed
                             && has_file_claim
                             && let Some(path) = self.store.path.as_deref()
                         {
@@ -590,14 +592,7 @@ impl ScheduleService {
                         .get_or_insert_with(|| format_error_outcome(&err));
                     if let Some(path) = self.store.path.as_deref() {
                         for item in &outcomes {
-                            if let Ok(file) =
-                                output_path(path, &item.schedule_id, &item.occurrence_id)
-                            {
-                                let marker = file.with_extension("started");
-                                let _ =
-                                    crate::storage::ensure_dir_no_reparse(marker.parent().unwrap())
-                                        .and_then(|()| crate::storage::atomic(&marker, b"", None));
-                            }
+                            ensure_started_marker(path, &item.schedule_id, &item.occurrence_id);
                         }
                     }
                     let mut retries = self.lock_retries();
@@ -655,6 +650,34 @@ fn sanitize_full(raw: &str) -> String {
         text.push(ch);
     }
     text
+}
+
+/// Ensure `.started` exists without replacing an existing inode (renaming over
+/// it on Unix would unlink a live flock held in `commit_claims`/`manual_claims`).
+fn ensure_started_marker(path: &Path, schedule_id: &str, occurrence_id: &str) {
+    let Ok(file) = output_path(path, schedule_id, occurrence_id) else {
+        return;
+    };
+    let marker = file.with_extension("started");
+    if crate::storage::ensure_dir_no_reparse(marker.parent().unwrap()).is_err()
+        || crate::storage::regular_exists_no_follow(&marker).unwrap_or(true)
+    {
+        return;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok((f, _)) = crate::storage::regular(&marker, &mut opts) {
+        let _ = f.sync_all();
+        #[cfg(unix)]
+        if let Some(parent) = marker.parent() {
+            let _ = crate::storage::sync_dir(parent);
+        }
+    }
 }
 
 // Canonical occurrence tokens contain colons, illegal in Windows file names.

@@ -52,6 +52,8 @@ pub struct ScheduleStore {
     #[cfg(test)]
     pub(super) fail_persist: AtomicBool,
     #[cfg(test)]
+    pub(super) fail_persist_remaining: AtomicUsize,
+    #[cfg(test)]
     pub(super) persist_count: AtomicUsize,
     #[cfg(test)]
     pub(super) scan_count: AtomicUsize,
@@ -68,6 +70,8 @@ impl ScheduleStore {
             due_hint: crate::due_hint::DueHint::new(),
             #[cfg(test)]
             fail_persist: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_persist_remaining: AtomicUsize::new(0),
             #[cfg(test)]
             persist_count: AtomicUsize::new(0),
             #[cfg(test)]
@@ -181,8 +185,28 @@ impl ScheduleStore {
 
     fn persist_locked(&self, map: &BTreeMap<String, ScheduleRecord>) -> Result<(), ScheduleError> {
         #[cfg(test)]
-        if self.fail_persist.load(Ordering::SeqCst) {
-            return Err(ScheduleError::Io("injected persist failure".into()));
+        {
+            let mut inject = self.fail_persist.load(Ordering::SeqCst);
+            if !inject {
+                let mut rem = self.fail_persist_remaining.load(Ordering::SeqCst);
+                while rem > 0 {
+                    match self.fail_persist_remaining.compare_exchange_weak(
+                        rem,
+                        rem - 1,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => {
+                            inject = true;
+                            break;
+                        }
+                        Err(actual) => rem = actual,
+                    }
+                }
+            }
+            if inject {
+                return Err(ScheduleError::Io("injected persist failure".into()));
+            }
         }
         #[cfg(test)]
         self.persist_count.fetch_add(1, Ordering::SeqCst);
