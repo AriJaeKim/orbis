@@ -47,6 +47,10 @@ Huge thank-you to everyone who tested, gave feedback, and helped shape Orbis:
 - **[BAAI/bge-small-en-v1.5](https://huggingface.co/BAAI/bge-small-en-v1.5)** — Compact, fast text embeddings powering local hybrid code, doc, and thread search.
 - **[Ollama](https://github.com/ollama/ollama)** — Clean local model serving and runtime support.
 
+## Guardrails & Token Efficiency
+
+- **[zackruce/antigravity-token-guard](https://github.com/zackruce/antigravity-token-guard)** (MIT) — Prompt-cache warming, rule editing, command-output limits, and surgical read guards. See [NOTICE](NOTICE) for the MIT permission notice.
+
 ## Infrastructure & Design Inspiration
 
 - **[Tailscale](https://tailscale.com/)** — Private mesh networking and HTTPS so you can check and steer your own machines from your phone without exposing ports to the public internet.
@@ -67,7 +71,6 @@ A lot of what shaped Orbis started as a single idea someone shared in public —
 - **Hybrid Search & Reciprocal Rank Fusion (RRF)** — Combining SQLite FTS5 keyword matching with local vector embeddings so code and thread lookup stays fast and offline.
 - **Context Lifecycle Hooks & Handoff Snapshots** — Community patterns for keeping long-running agent sessions bounded, clearable, and recoverable without losing state.
 - **Fail-Closed Gates & Quota Pacing** — Treating unknown telemetry as unknown (never zero) and pacing work evenly across provider reset windows.
-- *Add X posts, threads, handles, or concept credits below as new ideas land in Orbis (strip tracking query parameters like `?s=` or `?t=` from links).*
 
 ---
 
