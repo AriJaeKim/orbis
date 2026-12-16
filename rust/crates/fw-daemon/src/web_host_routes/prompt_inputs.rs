@@ -201,7 +201,7 @@ pub(crate) fn stage_prompt_attachments(
                         Some(writer) => writer,
                         None => batch.insert(UploadBatch::begin(dir)?),
                     };
-                    writer.save(ext, &bytes, now)
+                    writer.save_decoded_attachment(ext, &bytes, now)
                 });
                 match saved {
                     Ok(saved_path) => {

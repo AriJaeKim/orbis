@@ -21,9 +21,6 @@ import { BURN_MODE_MODELS_CARD_ID, BurnModeModelsCard } from "./components/burn-
 import { COLAB_CONTROLS_CARD_ID, ColabControlsCard } from "./components/colab-controls";
 import { CommandPalette, useCommandPaletteShortcut, type CommandPaletteAction } from "./components/CommandPalette";
 import { DYNAMIC_RAG_CARD_ID } from "./components/dynamic-rag";
-import { FleetSettingsView } from "./settings/FleetSettingsView";
-import { ProvidersSettingsSection } from "./settings/ProvidersSettingsSection";
-import { SafetySettingsView } from "./settings/SafetySettingsView";
 import {
   applyThemeVarsToElement, loadThemeStudioState, themeTokensToCssVars, type ThemeStudioState,
 } from "./components/theme-studio/themeStudioState";
@@ -96,6 +93,9 @@ import {
   SubagentInspectorDrawer, preloadSubagents,
   PanelWorkbench, preloadWorkbench,
 } from "./lazyPanels";
+import { FleetSettingsView } from "./settings/FleetSettingsView";
+import { ProvidersSettingsSection } from "./settings/ProvidersSettingsSection";
+import { SafetySettingsView } from "./settings/SafetySettingsView";
 
 export type View = "overview" | "providers" | "graph" | "flowchart" | "diagnostics" | "updates" | "schedules" | "panels";
 
