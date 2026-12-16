@@ -445,7 +445,7 @@ mod tests {
 
     #[test]
     fn provider_stream_limit_bounds_writes_but_preserves_legacy_values() {
-        let store = ToggleStore::new(&temp_root("legacy-stream-limit"));
+        let store = ToggleStore::new(temp_root("legacy-stream-limit"));
         let patch = |n| json!({"provider_granularity":{"codex":{"stream_limit":n}}});
         let mut saved = serde_json::to_value(apply(&store, patch(64)).unwrap()).unwrap();
         saved["provider_granularity"]["codex"]["stream_limit"] = json!(65);

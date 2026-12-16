@@ -294,7 +294,7 @@ test("multi-image ingest uses bounded concurrency (3), preserves order, reports 
   vm.runInContext(ingestSrc, ctx);
 
   const files = [
-    { name: "0-huge.jpg", size: 5000, type: "image/jpeg" },
+    { name: "0-huge.jpg", size: 2 * 1024 * 1024, type: "image/jpeg" },
     { name: "1-b.jpg", size: 1000, type: "image/jpeg" },
     { name: "2-c.jpg", size: 1000, type: "image/jpeg" },
     { name: "3-d.jpg", size: 1000, type: "image/jpeg" },
