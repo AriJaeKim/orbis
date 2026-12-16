@@ -50,6 +50,7 @@ pub(super) struct RetryState {
     /// First refused admission, preserved across repeated busy responses.
     pub(super) busy_since: BTreeMap<String, i64>,
     pub(super) recover_orphans: bool,
+    orphan_retries: BTreeMap<String, RecoveredOrphan>,
     /// Occurrences that already used their retry.
     pub(super) attempted: BTreeSet<String>,
     /// Completed outcomes awaiting retry of store persistence (never re-dispatched).
@@ -616,44 +617,34 @@ impl ScheduleService {
                     .map(|(outcome, _)| &outcome.occurrence_id),
             )
             .collect();
-        if !state.recover_orphans && expired.is_empty() {
-            if self.store.path.is_none() {
-                return;
-            }
-            match self.store.has_unowned_pending(&owned) {
-                Ok(false) => return,
-                Ok(true) => {}
-                Err(err) => {
-                    state.recover_orphans = true;
-                    report
-                        .store_error
-                        .get_or_insert_with(|| format_error_outcome(&err));
-                    return;
-                }
-            }
+        // Deleted claims and deferred reconciliation can outlive pending history.
+        let (unowned, mut recovered) = self.store.recovery_candidates(&owned).unwrap_or_else(|err| {
+            report.store_error.get_or_insert_with(|| format_error_outcome(&err));
+            (false, Vec::new())
+        });
+        if !unowned && !state.recover_orphans && expired.is_empty() {
+            drop((state, pending));
+            self.reconcile_orphan_threads_and_delegates(recovered, now_ms);
+            return;
         }
-        let recovered = match self
-            .store
-            .reconcile_pending(now_ms, &owned, &expired, report)
-        {
-            Ok((failed, active, recovered)) => {
+        match self.store.reconcile_pending(now_ms, &owned, &expired, report) {
+            Ok((failed, active, settled)) => {
                 report.failed += failed;
                 state.waiting.retain(|e| !expired.contains(&e.run.occurrence_id));
                 for id in &expired {
                     state.busy_since.remove(id);
                 }
                 state.recover_orphans = active;
-                recovered
+                recovered.extend(settled);
             }
             Err(err) => {
                 state.waiting.retain(|e| !expired.contains(&e.run.occurrence_id));
                 state.recover_orphans = true;
                 report.store_error.get_or_insert_with(|| format_error_outcome(&err));
-                Vec::new()
             }
-        };
+        }
         drop((state, pending));
-        self.reconcile_orphan_threads_and_delegates(&recovered, now_ms);
+        self.reconcile_orphan_threads_and_delegates(recovered, now_ms);
     }
 
     /// Run one scheduler pass: take the manual backlog, collect cadence-due runs

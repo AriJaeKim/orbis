@@ -238,17 +238,9 @@ impl ScheduleStore {
         Ok(())
     }
 
-    pub(super) fn write_claim_metadata(
-        &self,
-        path: &Path,
-        occurrence_id: &str,
-    ) -> Result<(), ScheduleError> {
-        let payload = serde_json::json!({
-            "delegate_root": crate::execution_journal::schedule_root(occurrence_id),
-        });
-        let bytes = serde_json::to_vec(&payload)
-            .map_err(|e| ScheduleError::Io(format!("serialize claim metadata failed: {e}")))?;
-        crate::storage::atomic(path, &bytes, None)?;
+    fn write_claim_metadata(marker: &Path, run: &DueScheduleRun) -> Result<(), ScheduleError> {
+        let bytes = claims::encode_claim(run)?;
+        crate::storage::atomic(&marker.with_extension("claim"), &bytes, None)?;
         Ok(())
     }
 

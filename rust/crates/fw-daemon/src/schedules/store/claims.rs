@@ -9,10 +9,12 @@ use std::{
 
 const MAX_CLAIM_METADATA_BYTES: usize = 512;
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ClaimMetadata {
     delegate_root: String,
+    // Legacy claims recorded only the root. An explicit empty list means no thread.
+    thread_ids: Option<Vec<String>>,
 }
 
 /// Schedule occurrence settled by orphan recovery whose persisted delegate or
@@ -21,28 +23,157 @@ struct ClaimMetadata {
 pub(crate) struct RecoveredOrphan {
     pub(crate) delegate_root: String,
     pub(crate) thread_ids: Vec<String>,
+    deleted_marker: Option<PathBuf>,
 }
 
-pub(super) fn orphan_record_for(record: &ScheduleRecord, occurrence_id: &str) -> RecoveredOrphan {
+fn target_threads(
+    schedule_id: &str,
+    records_turn: bool,
+    route: RunRoute,
+    target: Option<&str>,
+    legacy_target: bool,
+) -> Vec<String> {
     let mut thread_ids = Vec::new();
-    if record.core_id.is_none() && record.route != RunRoute::Backlog {
-        if record.route == RunRoute::WorkThread {
-            thread_ids.push(crate::threads::scheduled_work_thread_id(&record.id));
+    // A delegate references its parent, but never starts a turn on it.
+    if records_turn && route != RunRoute::Backlog {
+        if route == RunRoute::WorkThread {
+            thread_ids.push(crate::threads::scheduled_work_thread_id(schedule_id));
         } else {
-            let target = record
-                .target_thread_id
-                .as_deref()
+            let target = target
                 .filter(|t| !t.is_empty())
                 .unwrap_or(crate::threads::MAIN_CONSOLE_THREAD_ID);
             thread_ids.push(target.to_owned());
-            if record.legacy_target && target != crate::threads::MAIN_CONSOLE_THREAD_ID {
+            if legacy_target && target != crate::threads::MAIN_CONSOLE_THREAD_ID {
                 thread_ids.push(crate::threads::MAIN_CONSOLE_THREAD_ID.to_owned());
             }
         }
     }
-    RecoveredOrphan {
-        delegate_root: crate::execution_journal::schedule_root(occurrence_id),
-        thread_ids,
+    thread_ids
+}
+
+pub(super) fn encode_claim(run: &DueScheduleRun) -> io::Result<Vec<u8>> {
+    let metadata = ClaimMetadata {
+        delegate_root: crate::execution_journal::schedule_root(&run.occurrence_id),
+        thread_ids: Some(target_threads(
+            &run.schedule_id,
+            run.core_id.is_none() && run.execution_mode == ExecutionMode::Console,
+            run.routing.route,
+            run.target_thread_id.as_deref(),
+            run.legacy_target,
+        )),
+    };
+    serde_json::to_vec(&metadata).map_err(io::Error::other)
+}
+
+impl ScheduleStore {
+    pub(super) fn orphan_record_for(
+        &self,
+        record: &ScheduleRecord,
+        occurrence_id: &str,
+    ) -> Result<RecoveredOrphan, ScheduleError> {
+        let delegate_root = crate::execution_journal::schedule_root(occurrence_id);
+        let metadata = if let Some(path) = &self.path {
+            let file = schedule_output::output_path(path, &record.id, occurrence_id)?;
+            read_claim(&file.with_extension("claim"))?
+        } else {
+            None
+        };
+        if metadata
+            .as_ref()
+            .is_some_and(|meta| meta.delegate_root != delegate_root)
+        {
+            return Err(ScheduleError::Io("schedule claim root mismatch".into()));
+        }
+        let thread_ids = metadata
+            .and_then(|meta| meta.thread_ids)
+            .unwrap_or_else(|| {
+                target_threads(
+                    &record.id,
+                    record.core_id.is_none() && record.execution_mode == ExecutionMode::Console,
+                    record.route,
+                    record.target_thread_id.as_deref(),
+                    record.legacy_target,
+                )
+            });
+        Ok(RecoveredOrphan {
+            delegate_root,
+            thread_ids,
+            deleted_marker: None,
+        })
+    }
+
+    /// Only the primary scans for claims that outlived deletion. Skip the run
+    /// history directories of existing schedules on the idle path.
+    pub(in crate::schedules) fn recovery_candidates(
+        &self,
+        owned: &BTreeSet<&String>,
+    ) -> Result<(bool, Vec<RecoveredOrphan>), ScheduleError> {
+        let Some(dir) = self.path.as_deref().and_then(Path::parent) else {
+            return Ok((false, Vec::new()));
+        };
+        let mut candidates = Vec::new();
+        let unowned = {
+            let known = self.snapshot(true)?;
+            visit_markers(
+                dir,
+                |id| !known.contains_key(id),
+                |id, _, marker| {
+                    if matches!(crate::storage::is_locked(marker), Ok(false)) {
+                        candidates.push((id.to_owned(), marker.to_path_buf()));
+                    }
+                },
+            );
+            known.values().any(|record| {
+                record.run_history.iter().any(|entry| {
+                    entry.status == OccurrenceStatus::Pending
+                        && !owned.contains(&entry.occurrence_id)
+                })
+            })
+        };
+        if candidates.is_empty() {
+            return Ok((unowned, Vec::new()));
+        }
+        // A new schedule can have appeared since the initial snapshot.
+        self.mutate_and_persist(|records| {
+            let mut deleted = Vec::new();
+            for (id, marker) in candidates {
+                if !records.contains_key(&id)
+                    && matches!(crate::storage::is_locked(&marker), Ok(false))
+                    && let Ok(Some(meta)) = read_claim(&marker.with_extension("claim"))
+                {
+                    deleted.push(RecoveredOrphan {
+                        delegate_root: meta.delegate_root,
+                        thread_ids: meta.thread_ids.unwrap_or_default(),
+                        deleted_marker: Some(marker),
+                    });
+                }
+            }
+            Ok((false, (unowned, deleted)))
+        })
+    }
+
+    pub(in crate::schedules) fn finish_deleted_claim(
+        &self,
+        orphan: &RecoveredOrphan,
+    ) -> Result<(), ScheduleError> {
+        let Some(marker) = &orphan.deleted_marker else {
+            return Ok(());
+        };
+        self.mutate_and_persist(|records| {
+            let claim = marker.with_extension("claim");
+            if let Some(dir) = marker.parent()
+                && let Some(id) = dir.file_name().and_then(|id| id.to_str())
+                && !records.contains_key(id)
+                && !crate::storage::is_locked(marker)?
+                && read_claim(&claim)?
+                    .is_some_and(|meta| meta.delegate_root == orphan.delegate_root)
+            {
+                crate::storage::remove_if_present(marker)?;
+                crate::storage::remove_if_present(&claim)?;
+                let _ = fs::remove_dir(dir);
+            }
+            Ok((false, ()))
+        })
     }
 }
 
@@ -78,15 +209,22 @@ impl LiveScheduleClaims {
     }
 }
 
-fn read_claim_delegate_root(path: &Path) -> Option<String> {
-    let bytes = crate::storage::read(path, MAX_CLAIM_METADATA_BYTES).ok()?;
-    let meta: ClaimMetadata = serde_json::from_slice(&bytes).ok()?;
+fn read_claim(path: &Path) -> io::Result<Option<ClaimMetadata>> {
+    let bytes = match crate::storage::read(path, MAX_CLAIM_METADATA_BYTES) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let meta: ClaimMetadata = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
     if meta.delegate_root.starts_with("sched-")
         && crate::threads::validate_id(&meta.delegate_root).is_ok()
+        && meta.thread_ids.as_ref().is_none_or(|ids| {
+            ids.len() <= 2 && ids.iter().all(|id| crate::threads::validate_id(id).is_ok())
+        })
     {
-        Some(meta.delegate_root)
+        Ok(Some(meta))
     } else {
-        None
+        Err(crate::storage::invalid("invalid schedule claim metadata"))
     }
 }
 
@@ -130,33 +268,69 @@ pub(crate) fn live_schedule_claims(state_dir: &Path) -> LiveScheduleClaims {
         }
     }
 
+    if !visit_markers(
+        state_dir,
+        |_| true,
+        |sched_id, run_number, marker| {
+            let is_live = match crate::storage::is_locked(marker) {
+                Ok(live) => live,
+                Err(err) => {
+                    eprintln!(
+                        "warning: schedule claim lock probe failed for {sched_id}/{run_number}: {err}"
+                    );
+                    true
+                }
+            };
+            if !is_live {
+                return;
+            }
+            if let Ok(Some(meta)) = read_claim(&marker.with_extension("claim")) {
+                claims.delegate_roots.insert(meta.delegate_root);
+            } else if let Some(root) = pending_roots.get(&(sched_id.to_owned(), run_number)) {
+                claims.delegate_roots.insert(root.clone());
+            } else {
+                eprintln!(
+                    "warning: live schedule claim {sched_id}/{run_number} missing metadata; protecting schedule delegates"
+                );
+                claims.protect_all_schedule_delegates = true;
+            }
+        },
+    ) {
+        claims.protect_all_schedule_delegates = true;
+    }
+    claims
+}
+
+/// Return false on incomplete traversal so live-claim protection fails closed.
+fn visit_markers(
+    state_dir: &Path,
+    include: impl Fn(&str) -> bool,
+    mut visit: impl FnMut(&str, u64, &Path),
+) -> bool {
+    let mut complete = true;
     let outputs_dir = state_dir.join("schedule-outputs");
     match fs::symlink_metadata(&outputs_dir) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return claims,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return true,
         Err(err) => {
             eprintln!("warning: schedule claim recovery failed probing schedule-outputs: {err}");
-            claims.protect_all_schedule_delegates = true;
-            return claims;
+            return false;
         }
         Ok(meta) => {
             if crate::storage::is_reparse_or_symlink(&meta) || !meta.is_dir() {
                 eprintln!("warning: schedule claim recovery skipped invalid schedule-outputs dir");
-                claims.protect_all_schedule_delegates = true;
-                return claims;
+                return false;
             }
         }
     }
     if let Err(err) = crate::storage::verify_dir_no_reparse(&outputs_dir) {
         eprintln!("warning: schedule claim recovery failed verifying schedule-outputs: {err}");
-        claims.protect_all_schedule_delegates = true;
-        return claims;
+        return false;
     }
     let entries = match fs::read_dir(&outputs_dir) {
         Ok(entries) => entries,
         Err(err) => {
             eprintln!("warning: schedule claim recovery failed reading schedule-outputs: {err}");
-            claims.protect_all_schedule_delegates = true;
-            return claims;
+            return false;
         }
     };
     for sched_entry in entries {
@@ -166,7 +340,7 @@ pub(crate) fn live_schedule_claims(state_dir: &Path) -> LiveScheduleClaims {
                 eprintln!(
                     "warning: schedule claim recovery failed iterating schedule-outputs: {err}"
                 );
-                claims.protect_all_schedule_delegates = true;
+                complete = false;
                 continue;
             }
         };
@@ -176,28 +350,31 @@ pub(crate) fn live_schedule_claims(state_dir: &Path) -> LiveScheduleClaims {
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => {
                 eprintln!("warning: schedule claim recovery failed reading schedule dir: {err}");
-                claims.protect_all_schedule_delegates = true;
+                complete = false;
                 continue;
             }
         };
         if crate::storage::is_reparse_or_symlink(&sched_meta) {
             eprintln!("warning: schedule claim recovery skipped redirected schedule-outputs entry");
-            claims.protect_all_schedule_delegates = true;
+            complete = false;
             continue;
         }
         if !sched_meta.is_dir() {
             continue;
         }
         let Some(sched_id) = sched_path.file_name().and_then(|name| name.to_str()) else {
-            claims.protect_all_schedule_delegates = true;
+            complete = false;
             continue;
         };
+        if !include(sched_id) {
+            continue;
+        }
         let files = match fs::read_dir(&sched_path) {
             Ok(files) => files,
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => {
                 eprintln!("warning: schedule claim recovery failed reading {sched_id}: {err}");
-                claims.protect_all_schedule_delegates = true;
+                complete = false;
                 continue;
             }
         };
@@ -208,7 +385,7 @@ pub(crate) fn live_schedule_claims(state_dir: &Path) -> LiveScheduleClaims {
                     eprintln!(
                         "warning: schedule claim recovery failed iterating {sched_id}: {err}"
                     );
-                    claims.protect_all_schedule_delegates = true;
+                    complete = false;
                     continue;
                 }
             };
@@ -222,29 +399,8 @@ pub(crate) fn live_schedule_claims(state_dir: &Path) -> LiveScheduleClaims {
             let Ok(run_number) = num_str.parse::<u64>() else {
                 continue;
             };
-            let is_live = match crate::storage::is_locked(&marker) {
-                Ok(live) => live,
-                Err(err) => {
-                    eprintln!(
-                        "warning: schedule claim lock probe failed for {sched_id}/{run_number}: {err}"
-                    );
-                    true
-                }
-            };
-            if !is_live {
-                continue;
-            }
-            if let Some(root) = read_claim_delegate_root(&marker.with_extension("claim")) {
-                claims.delegate_roots.insert(root);
-            } else if let Some(root) = pending_roots.get(&(sched_id.to_owned(), run_number)) {
-                claims.delegate_roots.insert(root.clone());
-            } else {
-                eprintln!(
-                    "warning: live schedule claim {sched_id}/{run_number} missing metadata; protecting schedule delegates"
-                );
-                claims.protect_all_schedule_delegates = true;
-            }
+            visit(sched_id, run_number, &marker);
         }
     }
-    claims
+    complete
 }

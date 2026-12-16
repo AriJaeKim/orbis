@@ -122,6 +122,7 @@ impl ScheduleService {
                 ))
             } else if !retries.pending_commits.is_empty()
                 || !retries.pending_outputs.is_empty()
+                || !retries.orphan_retries.is_empty()
                 || (retries.recover_orphans && !retries.manual_occurrences.is_empty())
             {
                 Some(Duration::from_millis(COMMIT_RETRY_MS))
@@ -142,23 +143,36 @@ impl ScheduleService {
 
     pub(super) fn reconcile_orphan_threads_and_delegates(
         &self,
-        orphans: &[RecoveredOrphan],
+        recovered: Vec<RecoveredOrphan>,
         now_ms: i64,
     ) {
-        if orphans.is_empty() {
-            return;
-        }
         let Some(state_dir) = self.store.path.as_deref().and_then(Path::parent) else {
             return;
         };
-        let now = chrono::DateTime::from_timestamp_millis(now_ms).unwrap_or_else(Utc::now);
-        if let Err(err) =
-            crate::threads::ThreadStore::reconcile_orphaned_schedule_runs_in_dir(
-                state_dir, orphans, now,
-            )
-        {
-            eprintln!("warning: orphaned schedule thread/delegate recovery failed: {err}");
+        let mut orphans = std::mem::take(&mut self.lock_retries().orphan_retries);
+        for orphan in recovered {
+            orphans.entry(orphan.delegate_root.clone()).or_insert(orphan);
         }
+        if orphans.is_empty() {
+            return;
+        }
+        let now = chrono::DateTime::from_timestamp_millis(now_ms).unwrap_or_else(Utc::now);
+        match crate::threads::ThreadStore::reconcile_orphaned_schedule_runs_in_dir(
+            state_dir, &mut orphans, now,
+        ) {
+            Ok(retry) => orphans.retain(|root, orphan| {
+                if retry.contains(root) {
+                    return true;
+                }
+                if let Err(err) = self.store.finish_deleted_claim(orphan) {
+                    eprintln!("warning: deleted schedule claim cleanup failed: {err}");
+                    return true;
+                }
+                false
+            }),
+            Err(err) => eprintln!("warning: orphaned schedule thread/delegate recovery failed: {err}"),
+        }
+        self.lock_retries().orphan_retries.extend(orphans);
     }
 
     fn has_manual_orphans(&self) -> bool {
@@ -180,6 +194,7 @@ impl ScheduleService {
     /// Only touches occurrences enqueued by this service (or tracked in its
     /// `busy_since` map), never touching another daemon's background runs.
     fn reconcile_manual(&self, now_ms: i64, report: &mut ScheduleTickReport) {
+        self.reconcile_orphan_threads_and_delegates(Vec::new(), now_ms);
         let pending = self.lock_pending();
         let mut state = self.lock_retries();
         if !state.recover_orphans && state.busy_since.is_empty() {
@@ -267,7 +282,7 @@ impl ScheduleService {
             }
         };
         drop((state, pending));
-        self.reconcile_orphan_threads_and_delegates(&recovered, now_ms);
+        self.reconcile_orphan_threads_and_delegates(recovered, now_ms);
     }
 
     /// Settle every remaining `pending`, `retries.waiting`, and orphaned manual
@@ -347,7 +362,7 @@ impl ScheduleService {
             }
         };
         drop((state, pending));
-        self.reconcile_orphan_threads_and_delegates(&recovered, now_ms);
+        self.reconcile_orphan_threads_and_delegates(recovered, now_ms);
         report
     }
 

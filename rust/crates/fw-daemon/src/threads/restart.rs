@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use super::*;
+use std::collections::{BTreeMap, BTreeSet};
 use crate::restart_continuation::{
     ContinuationPlan, DEFAULT_MAX_CONSECUTIVE_RESTARTS, Decision, FailReason, LiveEvidence,
     ParentLink, RestartInput, RunRecord, RunStatus, StopEvidence, ThreadState, decide,
@@ -141,19 +142,7 @@ impl ThreadStore {
                     if !path.extension().is_some_and(|ext| ext == "json") {
                         continue;
                     }
-                    match self.has_active_thread_prompt_lock(thread_id) {
-                        Ok(true) => continue,
-                        Ok(false) => {}
-                        Err(error) => {
-                            eprintln!(
-                                "warning: thread prompt lock probe failed for {thread_id}: {error}"
-                            );
-                            continue;
-                        }
-                    }
-                    if let Err(error) = self.reconcile_recorded_run(thread_id, &path, now) {
-                        eprintln!("warning: recorded run recovery failed: {error}");
-                    }
+                    self.reconcile_or_defer_recorded_run(thread_id, &path, now);
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -171,76 +160,78 @@ impl ThreadStore {
         Ok(())
     }
 
-    /// Reconcile abandoned delegate and thread restart records for schedule
-    /// occurrences settled during periodic orphan recovery, without touching
-    /// uninitialized session directories or live-locked work.
+    // A live owner or a failed probe/write leaves this target for a later pass.
+    fn reconcile_or_defer_recorded_run(&self, id: &str, path: &Path, now: DateTime<Utc>) -> bool {
+        match self.has_active_thread_prompt_lock(id) {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(error) => {
+                eprintln!("warning: thread prompt lock probe failed for {id}: {error}");
+                return true;
+            }
+        }
+        if let Err(error) = self.reconcile_recorded_run(id, path, now) {
+            eprintln!("warning: recorded run recovery failed: {error}");
+            return true;
+        }
+        false
+    }
+
+    /// Return only roots that still need work. Strip successful thread targets
+    /// before retrying a delegate so a later, unrelated turn is never revisited.
     pub(crate) fn reconcile_orphaned_schedule_runs_in_dir(
         state_dir: &Path,
-        orphans: &[crate::schedules::RecoveredOrphan],
+        orphans: &mut BTreeMap<String, crate::schedules::RecoveredOrphan>,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
-        if orphans.is_empty() {
-            return Ok(());
-        }
+    ) -> Result<BTreeSet<String>, StoreError> {
         let sessions_dir = state_dir.join(super::model::SESSIONS_DIR);
         match fs::symlink_metadata(&sessions_dir) {
             Ok(meta) if !crate::storage::is_reparse_or_symlink(&meta) && meta.is_dir() => {}
             Ok(_) => return Err(StoreError::Io(crate::storage::invalid("invalid sessions dir"))),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
             Err(err) => return Err(err.into()),
         }
         let store = Self::open(state_dir)?;
         store.reconcile_orphaned_schedule_runs(orphans, now)
     }
 
-    pub(crate) fn reconcile_orphaned_schedule_runs(
+    fn reconcile_orphaned_schedule_runs(
         &self,
-        orphans: &[crate::schedules::RecoveredOrphan],
+        orphans: &mut BTreeMap<String, crate::schedules::RecoveredOrphan>,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
-        if orphans.is_empty() {
-            return Ok(());
-        }
+    ) -> Result<BTreeSet<String>, StoreError> {
         let _guard = self.thread_lock()?;
         let live_schedules = crate::schedules::live_schedule_claims(self.state_dir());
         verify_dir_no_reparse(&self.restart_runs_dir)?;
-        let mut checked_threads = std::collections::BTreeSet::new();
-        for orphan in orphans {
-            for thread_id in &orphan.thread_ids {
-                if !checked_threads.insert(thread_id.as_str()) || validate_id(thread_id).is_err() {
-                    continue;
-                }
-                match self.has_active_thread_prompt_lock(thread_id) {
-                    Ok(true) => continue,
-                    Ok(false) => {}
-                    Err(error) => {
-                        eprintln!(
-                            "warning: thread prompt lock probe failed for {thread_id}: {error}"
-                        );
-                        continue;
+        let mut retry = BTreeSet::new();
+        let mut deferred = BTreeMap::new();
+        for (root, orphan) in orphans.iter_mut() {
+            orphan.thread_ids.retain(|thread_id| {
+                *deferred.entry(thread_id.clone()).or_insert_with(|| {
+                    if validate_id(thread_id).is_err() {
+                        return false;
                     }
-                }
-                let path = self.restart_runs_dir.join(format!("{thread_id}.json"));
-                if let Err(error) = self.reconcile_recorded_run(thread_id, &path, now) {
-                    eprintln!("warning: recorded run recovery failed: {error}");
-                }
+                    let path = self.restart_runs_dir.join(format!("{thread_id}.json"));
+                    self.reconcile_or_defer_recorded_run(thread_id, &path, now)
+                })
+            });
+            if !orphan.thread_ids.is_empty() {
+                retry.insert(root.clone());
             }
         }
-        let orphan_roots: std::collections::BTreeSet<&str> = orphans
-            .iter()
-            .map(|orphan| orphan.delegate_root.as_str())
-            .collect();
         for mut run in self.list_delegates()? {
             let root = crate::schedules::schedule_delegate_root(&run.id);
-            if !run.state.is_terminal()
-                && orphan_roots.contains(root)
-                && !live_schedules.is_live_delegate(&run.id)
-                && let Err(error) = self.reconcile_delegate(&mut run, now)
-            {
+            if run.state.is_terminal() || !orphans.contains_key(root) {
+                continue;
+            }
+            if live_schedules.is_live_delegate(&run.id) {
+                retry.insert(root.to_owned());
+            } else if let Err(error) = self.reconcile_delegate(&mut run, now) {
                 eprintln!("warning: delegate run recovery failed: {error}");
+                retry.insert(crate::schedules::schedule_delegate_root(&run.id).to_owned());
             }
         }
-        Ok(())
+        Ok(retry)
     }
 
     fn reconcile_recorded_run(

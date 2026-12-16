@@ -54,6 +54,40 @@ impl Fixture {
         message.id
     }
 
+    fn start_other_thread(&self, id: &str) {
+        self
+            .store
+            .create_thread(
+                NewThread {
+                    id: Some(id.into()),
+                    title: "Busy".into(),
+                    provider: "codex".into(),
+                    model: "gpt-5.3-codex".into(),
+                    project_id: None,
+                },
+                self.now,
+            )
+            .unwrap();
+        let (message, _) = self
+            .store
+            .append_message(
+                id,
+                NewMessage {
+                    id: None,
+                    role: "user".into(),
+                    content: "busy turn".into(),
+                    finish_reason: None,
+                    partial: false,
+                },
+                self.now,
+            )
+            .unwrap();
+        self
+            .store
+            .begin_recorded_run(id, message.id, self.now)
+            .unwrap();
+    }
+
     fn boot(&mut self) {
         self.now += chrono::Duration::milliseconds(1);
         self.store = ThreadStore::open(&self.root).unwrap();
@@ -558,37 +592,7 @@ fn periodic_prod_orphan_recovery_reconciles_crashed_dev_delegate_and_thread_reco
 
     // Extra thread that will hold a live prompt lock when another schedule crashes.
     const BUSY_THREAD: &str = "still-locked-thread";
-    fixture
-        .store
-        .create_thread(
-            NewThread {
-                id: Some(BUSY_THREAD.into()),
-                title: "Busy".into(),
-                provider: "codex".into(),
-                model: "gpt-5.3-codex".into(),
-                project_id: None,
-            },
-            fixture.now,
-        )
-        .unwrap();
-    let (busy_msg, _) = fixture
-        .store
-        .append_message(
-            BUSY_THREAD,
-            NewMessage {
-                id: None,
-                role: "user".into(),
-                content: "busy turn".into(),
-                finish_reason: None,
-                partial: false,
-            },
-            fixture.now,
-        )
-        .unwrap();
-    fixture
-        .store
-        .begin_recorded_run(BUSY_THREAD, busy_msg.id, fixture.now)
-        .unwrap();
+    fixture.start_other_thread(BUSY_THREAD);
 
     // DEV enqueues Delegate + Console runs and creates Working delegates + Running thread record, then crashes!
     let (del_id, root_id, failover_id, con_id, busy_sched_id) = {
@@ -651,4 +655,132 @@ fn periodic_prod_orphan_recovery_reconciles_crashed_dev_delegate_and_thread_reco
     // Live-locked BUSY_THREAD was NOT touched!
     assert_eq!(fixture.store.get_thread(BUSY_THREAD).unwrap().messages.len(), 1);
     drop(live_busy_lock);
+    assert_eq!(prod.tick(t0 + 21).failed, 0);
+    let path = fixture.store.restart_runs_dir.join(format!("{BUSY_THREAD}.json"));
+    let record = fixture.store.read_recorded_run(&path).unwrap().unwrap();
+    assert_eq!(record.runs[0].status, RunStatus::Interrupted);
+    assert_eq!(fixture.store.get_thread(BUSY_THREAD).unwrap().messages.len(), 2);
+}
+
+#[test]
+fn periodic_recovery_uses_claim_target_after_schedule_edit() {
+    use crate::schedules::{ExecutionMode, ScheduleAccess, UpdateScheduleRequest};
+
+    let mut fixture = Fixture::new();
+    let now = fixture.now.timestamp_millis();
+    let primary = ScheduleAccess::open(&fixture.root);
+    let prod = primary.service().unwrap();
+    prod.tick(now);
+    let access = ScheduleAccess::open_with_dispatcher(&fixture.root, Box::new(NoopDurableExec))
+        .into_edit_only();
+    let dev = access.manual_run_service().unwrap();
+    let schedule = make_test_schedule(dev.store(), "edit", ExecutionMode::Console, THREAD, now);
+    dev.request_manual_run(&schedule.id, now + 1).unwrap();
+    fixture.start();
+    fixture.start_other_thread("replacement");
+    let patch = UpdateScheduleRequest {
+        target_thread_id: Some("replacement".into()),
+        ..Default::default()
+    };
+    prod.store().update(&schedule.id, patch, now + 2).unwrap();
+    drop(access);
+
+    assert_eq!(prod.tick(now + 3).failed, 1);
+    assert_eq!(fixture.store.get_thread("replacement").unwrap().messages.len(), 1);
+    assert_eq!(fixture.record().runs[0].status, RunStatus::Interrupted);
+    assert_eq!(fixture.thread().messages.len(), 2);
+}
+
+#[test]
+fn periodic_recovery_discovers_deleted_schedule_after_owner_exits() {
+    use crate::schedules::{ExecutionMode, ScheduleAccess};
+
+    let mut fixture = Fixture::new();
+    let now = fixture.now.timestamp_millis();
+    let primary = ScheduleAccess::open(&fixture.root);
+    let prod = primary.service().unwrap();
+    prod.tick(now);
+    let access = ScheduleAccess::open_with_dispatcher(&fixture.root, Box::new(NoopDurableExec))
+        .into_edit_only();
+    let dev = access.manual_run_service().unwrap();
+    let schedule = make_test_schedule(dev.store(), "delete", ExecutionMode::Delegate, THREAD, now);
+    let run = dev.request_manual_run(&schedule.id, now + 1).unwrap();
+    let root = crate::execution_journal::schedule_root(&run.run_history[0].occurrence_id);
+    let cloud = format!("{root}-cloud-1");
+    fixture.delegate(&root, None);
+    fixture.delegate(&cloud, None);
+    fixture.delegate("sched-unrelated", None);
+    fixture.start();
+    prod.store().delete(&schedule.id).unwrap();
+    assert_eq!(prod.tick(now + 2).failed, 0);
+    assert_eq!(fixture.store.get_delegate(&root).unwrap().state, DelegateState::Working);
+    drop(access);
+
+    assert_eq!(prod.tick(now + 3).failed, 0);
+    for id in [&root, &cloud] {
+        assert_eq!(fixture.store.get_delegate(id).unwrap().state, DelegateState::Failed);
+    }
+    assert_eq!(fixture.store.get_delegate("sched-unrelated").unwrap().state, DelegateState::Working);
+    assert_eq!(fixture.record().runs[0].status, RunStatus::Running);
+    let marker = fixture.root.join("schedule-outputs").join(schedule.id).join("1.started");
+    assert!(!marker.exists() && !marker.with_extension("claim").exists());
+}
+
+#[test]
+fn periodic_recovery_retries_unreadable_record_after_settling_occurrence() {
+    use crate::schedules::{ExecutionMode, ScheduleAccess};
+
+    let mut fixture = Fixture::new();
+    let now = fixture.now.timestamp_millis();
+    let primary = ScheduleAccess::open(&fixture.root);
+    let prod = primary.service().unwrap();
+    prod.tick(now);
+    let access = ScheduleAccess::open_with_dispatcher(&fixture.root, Box::new(NoopDurableExec))
+        .into_edit_only();
+    let dev = access.manual_run_service().unwrap();
+    let schedule = make_test_schedule(dev.store(), "retry", ExecutionMode::Console, THREAD, now);
+    dev.request_manual_run(&schedule.id, now + 1).unwrap();
+    fixture.start();
+    drop(access);
+
+    let path = fixture.store.restart_runs_dir.join(format!("{THREAD}.json"));
+    let saved = fs::read(&path).unwrap();
+    fs::write(&path, b"{").unwrap();
+    assert_eq!(prod.tick(now + 2).failed, 1);
+    fs::write(&path, saved).unwrap();
+    assert_eq!(prod.tick(now + 3).failed, 0);
+    assert_eq!(fixture.record().runs[0].status, RunStatus::Interrupted);
+    let next_id = fixture.start();
+    prod.tick(now + 4);
+    let record = fixture.record();
+    let latest = record.runs.last().unwrap();
+    assert_eq!(latest.id, next_id);
+    assert_eq!(latest.status, RunStatus::Running);
+}
+
+#[test]
+fn periodic_recovery_retries_delegate_scan_after_settling_occurrence() {
+    use crate::schedules::{ExecutionMode, ScheduleAccess};
+
+    let fixture = Fixture::new();
+    let now = fixture.now.timestamp_millis();
+    let primary = ScheduleAccess::open(&fixture.root);
+    let prod = primary.service().unwrap();
+    prod.tick(now);
+    let access = ScheduleAccess::open_with_dispatcher(&fixture.root, Box::new(NoopDurableExec))
+        .into_edit_only();
+    let dev = access.manual_run_service().unwrap();
+    let schedule = make_test_schedule(dev.store(), "retry", ExecutionMode::Delegate, THREAD, now);
+    let run = dev.request_manual_run(&schedule.id, now + 1).unwrap();
+    let root = crate::execution_journal::schedule_root(&run.run_history[0].occurrence_id);
+    fixture.delegate(&root, None);
+    drop(access);
+
+    let path = fixture.store.delegate_path(&root).unwrap();
+    let saved = fs::read(&path).unwrap();
+    fs::write(&path, b"{").unwrap();
+    assert_eq!(prod.tick(now + 2).failed, 1);
+    fs::write(&path, saved).unwrap();
+    assert_eq!(prod.tick(now + 3).failed, 0);
+    assert_eq!(fixture.store.get_delegate(&root).unwrap().state, DelegateState::Failed);
 }
