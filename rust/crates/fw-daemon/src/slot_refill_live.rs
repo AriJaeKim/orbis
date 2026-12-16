@@ -159,7 +159,8 @@ fn backlog(
         let checkout = routes.checks.checkout(path);
         // Resume only past an entirely invalid batch. A full pool must retry
         // the highest priority valid candidate when a slot opens.
-        if routes.checks.exhausted() && checkout.is_none() && input.candidates.is_empty() && !skipped_for_capacity {
+        let capacity_skipped = skipped_for_capacity || routes.skipped_for_capacity;
+        if routes.checks.exhausted() && checkout.is_none() && input.candidates.is_empty() && !capacity_skipped {
             routes.cursor = Some(position);
         }
         if checkout.is_none() {
@@ -172,7 +173,7 @@ fn backlog(
     }
     // Even rejected rows consume the tick budget, including during refresh,
     // unless a higher-priority valid candidate was skipped solely for capacity.
-    if routes.rows_left == 0 && input.candidates.is_empty() && !skipped_for_capacity {
+    if routes.rows_left == 0 && input.candidates.is_empty() && !(skipped_for_capacity || routes.skipped_for_capacity) {
         routes.cursor = last_position;
     }
     Some(())

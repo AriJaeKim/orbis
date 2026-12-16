@@ -21,6 +21,7 @@ pub(super) struct Routes<'a> {
     status: &'a Value,
     providers: &'a Value,
     pub rows_left: usize,
+    pub skipped_for_capacity: bool,
     sessions: Option<&'a SessionService>,
     pub checks: crate::worktrees::RefillChecks,
     pub selected: BTreeMap<String, Selection>,
@@ -53,6 +54,7 @@ impl<'a> Routes<'a> {
             status,
             providers,
             rows_left: MAX_SCAN_ROWS,
+            skipped_for_capacity: false,
             sessions,
             checks: Default::default(),
             selected: BTreeMap::new(),
@@ -166,8 +168,11 @@ impl<'a> Routes<'a> {
                 p != provider
                     && !crate::web_host_routes::provider_name_aliases(provider).contains(&p)
             }) || snapshot.provider_gates.get(provider) != Some(&ProviderGateDecision::Allow)
-                || !self.available(provider)
             {
+                continue;
+            }
+            if !self.available(provider) {
+                self.skipped_for_capacity = true;
                 continue;
             }
             if model_pin.is_some_and(|pin| pin != model) {
