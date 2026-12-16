@@ -174,6 +174,29 @@ function mount({ saved = null, formId = "orchForm", running = true, thread = "t1
   return { ctx, win, form, draft, menu, bar, local, calls, type, submit, queued, barButtons: () => modeButtons(bar), menuButtons: () => modeButtons(menu) };
 }
 
+test("sweep persists before ack, deduplicates inline claims and retries previously seen IDs", async () => {
+  const m = mount();
+  const steer = { id: "steer_one", message: "keep this" };
+  const posts = [];
+  m.ctx.fetch = async (url, opts) => {
+    if (opts.method !== "POST") return { ok: true, json: async () => ({ ack_required: true, steers: [steer] }) };
+    posts.push({ url, body: JSON.parse(opts.body), saved: m.queued() });
+    if (posts.length === 1) throw Error("lost ack");
+    return { ok: true };
+  };
+  const sweep = m.win.__fwSteerQueue.sweep;
+  const save = m.ctx.sessionStorage.setItem;
+  m.ctx.sessionStorage.setItem = () => { throw Error("quota"); };
+  await sweep("pid", "t1");
+  assert.deepEqual(posts, []);
+  m.ctx.sessionStorage.setItem = save;
+  await sweep("pid", "t1", [steer], true);
+  await sweep("pid", "t1");
+  const expected = { url: "/v1/prompt/steer", body: { id: "pid", ack_ids: [steer.id] }, saved: [steer.message] };
+  assert.deepEqual(posts, [expected, expected]);
+  assert.deepEqual(m.queued(), [steer.message]);
+});
+
 const order = (buttons) => buttons.map((b) => b.dataset.fwSendMode);
 const pressed = (buttons) => buttons.filter((b) => b.getAttribute("aria-pressed") === "true").map((b) => b.dataset.fwSendMode);
 

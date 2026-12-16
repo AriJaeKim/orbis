@@ -145,8 +145,8 @@ pub(super) fn validate_prompt(
             .filter(|s| !s.is_empty())
             .unwrap_or("default")
             .to_owned();
-        turn.dispatched = true;
         return Break(crate::backlog::save_prompt(
+            &mut turn.mutated,
             fr_store,
             project_id,
             req.prompt,
@@ -167,8 +167,8 @@ pub(super) fn validate_prompt(
             mode: req.mode,
             device_tier: req.device_tier,
         };
-        turn.dispatched = true;
-        return Break(crate::ad_hoc::spawn_adhoc_from_prompt(
+        return Break(crate::ad_hoc::spawn_adhoc_tracked(
+            &mut turn.mutated,
             ad_hoc_store,
             adhoc_req,
             snap,

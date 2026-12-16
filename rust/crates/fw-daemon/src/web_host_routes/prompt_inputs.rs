@@ -143,24 +143,14 @@ pub fn respond_api_prompt(
     respond_api_prompt_with_stores(query, body, snap, config, None, None, now)
 }
 
-pub(crate) fn prepare_prompt_attachments(
-    attachments: Vec<Value>,
-    uploads_dir: Option<&Path>,
-    now: DateTime<Utc>,
-) -> Result<(Vec<Value>, Vec<PathBuf>), Response> {
-    let (processed, mut uploads) = stage_prompt_attachments(attachments, uploads_dir, now)?;
-    uploads.commit();
-    Ok((processed, std::mem::take(&mut uploads.paths)))
-}
-
 #[derive(Default)]
-pub(super) struct StagedUploads {
+pub(crate) struct StagedUploads {
     pub(super) paths: Vec<PathBuf>,
     owned: usize,
 }
 
 impl StagedUploads {
-    pub(super) fn commit(&mut self) {
+    pub(crate) fn commit(&mut self) {
         self.owned = 0;
     }
 }
@@ -171,7 +161,7 @@ impl Drop for StagedUploads {
     }
 }
 
-pub(super) fn stage_prompt_attachments(
+pub(crate) fn stage_prompt_attachments(
     attachments: Vec<Value>,
     uploads_dir: Option<&Path>,
     now: DateTime<Utc>,

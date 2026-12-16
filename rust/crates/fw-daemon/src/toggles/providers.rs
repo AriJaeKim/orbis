@@ -106,13 +106,13 @@ fn validate_pre_reset_burn_window(window_mins: Option<u64>) -> Result<(), Toggle
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderTogglePatch {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub burn_mode: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub always_active: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_down_enabled: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_double_option")]
     pub daily_cu_cap: Option<Option<f64>>,
 }
 

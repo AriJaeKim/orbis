@@ -23,7 +23,7 @@ pub(super) fn record_prompt<'a>(
                 .as_ref()
                 .expect("recording requires an active thread prompt");
             Some(
-                active.record_run(raw_prompt, now, &mut turn.receipt, |store| {
+                active.record_run(raw_prompt, now, &mut turn.mutated, |store| {
                     let Ok(thread) = store.get_thread(id) else {
                         return Err(error(500, "thread_read_failed"));
                     };
@@ -54,6 +54,7 @@ pub(super) fn record_prompt<'a>(
             if admission.log_in_thread {
                 turn.log =
                     passive_thread_log::PassiveThreadLog::begin(thread_id, raw_prompt, config, now);
+                turn.mutated = turn.log.is_some();
             }
             None
         }
@@ -199,13 +200,84 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_after_recording_replays_without_duplicate_history() {
+        struct InterruptBeforeSubmission;
+        impl PromptExecutor for InterruptBeforeSubmission {
+            fn execute(&self, _: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
+                unreachable!()
+            }
+
+            fn execute_with_handoff(
+                &self,
+                _: &ResolvedPromptRequest,
+                _: Option<&PromptTraceStore>,
+                _: Option<&AutoRoutePolicy>,
+                _: &mut dyn FnMut(),
+            ) -> Result<PromptExecutionOutput, PromptError> {
+                PROMPT_INTERRUPT.with_borrow(|signal| {
+                    signal.as_ref().unwrap().store(PROMPT_INTERRUPTED, Ordering::Release);
+                });
+                Err(PromptError::InvalidInput("prompt_interrupted".into()))
+            }
+        }
+        let (root, cfg, _) = fixture();
+        let cfg = cfg.with_prompt_executor(Arc::new(InterruptBeforeSubmission));
+        let snap = Snapshot {
+            status: &json!({}),
+            providers: &json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}}),
+        };
+        let body = json!({"prompt":"only once", "thread_id":ID, "record_in_thread":true,
+            "client_request_id":"interrupt-retry"}).to_string();
+        let send = || respond_api_prompt(None, body.as_bytes(), &snap, Some(&cfg), Utc::now());
+        assert_eq!(send().status, 409);
+        let retry = send();
+        assert_eq!(retry.status, 409);
+        assert_eq!(serde_json::from_slice::<Value>(&retry.body).unwrap()["replayed"], true);
+        assert_eq!(ThreadStore::open(&root).unwrap().get_thread(ID).unwrap().messages.len(), 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn admission_rejection_restores_steers_and_discards_only_staged_uploads() {
+        let (root, cfg, _) = fixture();
+        let cfg = cfg.with_prompt_executor(Arc::new(HarnessPromptExecutor::unavailable()));
+        let now = Utc::now();
+        let dir = root.join("uploads");
+        let url = "data:text/plain;base64,dGVzdA==";
+        let old = save_attachment(&dir, url, now).unwrap();
+        let queue = &cfg.prompt_steer_queue;
+        let expected: Vec<_> = (0..MAX_QUEUED_STEERS).map(|_| {
+            queue.enqueue(ID, &"x".repeat(MAX_STEER_MESSAGE_BYTES), now).unwrap().0
+        }).collect();
+        let snap = Snapshot { status: &json!({}), providers: &json!({}) };
+        let body = json!({"prompt":"go", "thread_id":ID, "provider":"claude",
+            "client_request_id":"oversized", "attachments":[{"data_url":url}]}).to_string();
+        let send = || respond_api_prompt(None, body.as_bytes(), &snap, Some(&cfg), now);
+        let response = send();
+        assert_eq!(response.status, 400, "{}", String::from_utf8_lossy(&response.body));
+        assert_eq!(serde_json::from_slice::<Value>(&response.body).unwrap()["error"]["code"], "invalid_request");
+        assert_eq!(queue.list(ID), expected);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(fs::read(&old).unwrap(), b"test");
+        assert_eq!(queue.drain(ID), expected);
+        // A 5xx before submission must also release the key for the next attempt.
+        for _ in 0..2 {
+            let response = send();
+            assert_eq!(response.status, 503);
+            assert_eq!(serde_json::from_slice::<Value>(&response.body).unwrap()["error"]["code"], "prompt_executor_unavailable");
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn interrupted_admission_and_rejected_append_leave_history_unchanged() {
         let (root, cfg, _) = fixture();
         let active = cfg.begin_thread_prompt(ID).unwrap();
         assert_eq!(cfg.interrupt_thread_prompt(ID).status, 202);
         assert_eq!(
             active
-                .record_run("never sent", Utc::now(), &mut None, |_| Ok(()))
+                .record_run("never sent", Utc::now(), &mut false, |_| Ok(()))
                 .unwrap_err()
                 .status,
             409
@@ -215,7 +287,7 @@ mod tests {
         let active = cfg.begin_thread_prompt(ID).unwrap();
         assert_eq!(
             active
-                .record_run("", Utc::now(), &mut None, |_| Ok(()))
+                .record_run("", Utc::now(), &mut false, |_| Ok(()))
                 .unwrap_err()
                 .status,
             500
@@ -233,7 +305,7 @@ mod tests {
             let (root, cfg, _) = fixture();
             let active = cfg.begin_thread_prompt(ID).unwrap();
             active
-                .record_run("turn", Utc::now(), &mut None, |_| Ok(()))
+                .record_run("turn", Utc::now(), &mut false, |_| Ok(()))
                 .unwrap();
             assert!(active.finish());
             let store = cfg.prompt_threads.as_ref().unwrap();

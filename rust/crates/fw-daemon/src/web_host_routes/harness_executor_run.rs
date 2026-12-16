@@ -23,6 +23,7 @@ impl HarnessPromptExecutor {
         request: &ResolvedPromptRequest,
         trace_store: Option<&PromptTraceStore>,
         auto_policy: Option<&AutoRoutePolicy>,
+        handoff: &mut dyn FnMut(),
     ) -> Result<PromptExecutionOutput, PromptError> {
         if request.prompt.trim().is_empty() {
             return Err(PromptError::InvalidInput("empty prompt".into()));
@@ -47,7 +48,7 @@ impl HarnessPromptExecutor {
             let runner = self.cli_runner.as_ref()
                 .filter(|_| self.harness.as_ref().is_none_or(|s| s.config().enabled))
                 .ok_or_else(|| PromptError::Unavailable("codex_api_unavailable".into()))?;
-            return runner.run_prompt_with_trace(request, trace_store);
+            return runner.run_with_handoff(request, trace_store, handoff);
         }
 
         if request.attachments.iter().any(is_image_attachment) {
@@ -55,7 +56,7 @@ impl HarnessPromptExecutor {
                 is_vision_provider(&request.provider)
                     && self.harness.as_ref().is_none_or(|service| service.config().enabled)
             }).ok_or_else(vision_unavailable)?;
-            return runner.run_prompt_with_trace(request, trace_store).map_err(|err| match err {
+            return runner.run_with_handoff(request, trace_store, handoff).map_err(|err| match err {
                 PromptError::Unavailable(_) => vision_unavailable(),
                 other => other,
             });
@@ -168,7 +169,9 @@ impl HarnessPromptExecutor {
 
                 Self::trace_dispatch(request, trace_store, &request.provider, &model);
 
-                let resp = service.handle_with_history(&payload, &request.history, &thread_prompt_interrupted);
+                let resp = service.handle_with_history(
+                    &payload, &request.history, &thread_prompt_interrupted, handoff,
+                );
                 if thread_prompt_interrupted() {
                     return Err(PromptError::InvalidInput("prompt_interrupted".into()));
                 }
@@ -252,11 +255,11 @@ impl HarnessPromptExecutor {
             "claude" | "codex" | "gemini" | "antigravity" | "agy"
         ) && let Some(cli_runner) = self.cli_runner.as_ref()
         {
-            return cli_runner.run_prompt_with_trace(request, trace_store);
+            return cli_runner.run_with_handoff(request, trace_store, handoff);
         }
 
-        let result = self.execute_loopback(
-            request, auto_policy, None, trace_store, &thread_prompt_interrupted,
+        let result = self.execute_loopback_with_handoff(
+            request, auto_policy, None, trace_store, &thread_prompt_interrupted, handoff,
         );
         if let (Some(pid), Some(store)) = (trace_prompt_id, trace_store) {
             match &result {

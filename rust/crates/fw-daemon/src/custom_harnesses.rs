@@ -287,6 +287,7 @@ impl Harness {
         prompt: &str,
         model: Option<&str>,
         timeout: Duration,
+        handoff: &mut dyn FnMut(),
     ) -> Result<String, PromptError> {
         if !self.enabled
             || !self.valid()
@@ -317,6 +318,7 @@ impl Harness {
             cmd.creation_flags(crate::web_host_routes::CREATE_NO_WINDOW);
         }
         let mut child = ChildGuard::spawn_in_tree(&mut cmd).map_err(|_| failed())?;
+        handoff();
         let start = Instant::now();
         let out = child.child_mut().stdout.take().ok_or_else(failed)?;
         // Drain concurrently so a full pipe in either direction cannot defeat the deadline.
@@ -374,8 +376,18 @@ impl Harness {
 
 impl PromptExecutor for Harness {
     fn execute(&self, r: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
+        self.execute_with_handoff(r, None, None, &mut || {})
+    }
+
+    fn execute_with_handoff(
+        &self,
+        r: &ResolvedPromptRequest,
+        _trace: Option<&crate::web_host_routes::PromptTraceStore>,
+        _policy: Option<&crate::auto_router::AutoRoutePolicy>,
+        handoff: &mut dyn FnMut(),
+    ) -> Result<PromptExecutionOutput, PromptError> {
         let model = r.model.as_deref().or(self.default_model.as_deref());
-        let reply = self.run(&r.prompt, model, CLI_PROMPT_TIMEOUT)?;
+        let reply = self.run(&r.prompt, model, CLI_PROMPT_TIMEOUT, handoff)?;
         Ok(PromptExecutionOutput {
             reply,
             provider: format!("harness:{}", self.id),
@@ -517,18 +529,18 @@ mod tests {
         let mut h: Harness = serde_json::from_value(fixture()).unwrap();
         h.args[2] = "import time; time.sleep(30)".into();
         assert!(matches!(
-            h.run("x", None, Duration::from_millis(100)),
+            h.run("x", None, Duration::from_millis(100), &mut || {}),
             Err(PromptError::Timeout(_))
         ));
         h.args[2] = "import sys; sys.exit(7)".into();
         assert!(
-            matches!(h.run("x",None,CLI_PROMPT_TIMEOUT),Err(PromptError::Backend(e)) if e=="harness exit 7")
+            matches!(h.run("x",None,CLI_PROMPT_TIMEOUT,&mut || {}),Err(PromptError::Backend(e)) if e=="harness exit 7")
         );
         h.args[2] = "import sys; print(sys.argv[1:])".into();
         h.args.extend(["{model}".into(), "{prompt}".into()]);
         h.prompt_mode = Mode::Arg;
         assert_eq!(
-            h.run("a & b {model}", Some("test-1"), CLI_PROMPT_TIMEOUT)
+            h.run("a & b {model}", Some("test-1"), CLI_PROMPT_TIMEOUT, &mut || {})
                 .unwrap()
                 .trim(),
             "['test-1', 'a & b {model}']"

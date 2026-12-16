@@ -51,23 +51,13 @@ pub(super) fn model_for_fallback_provider(
     }
 }
 
-pub(crate) fn execute_auto_with_fallback(
+pub(crate) fn dispatch_auto(
     executor: &dyn PromptExecutor,
     initial_request: &ResolvedPromptRequest,
     trace_store: Option<&PromptTraceStore>,
     ctx: &AutoFallbackContext,
+    handoff: &mut dyn FnMut(),
 ) -> Result<AutoFallbackSuccess, AutoFallbackFailure> {
-    dispatch_auto(executor, initial_request, trace_store, ctx, || {})
-}
-
-pub(super) fn dispatch_auto(
-    executor: &dyn PromptExecutor,
-    initial_request: &ResolvedPromptRequest,
-    trace_store: Option<&PromptTraceStore>,
-    ctx: &AutoFallbackContext,
-    handoff: impl FnOnce(),
-) -> Result<AutoFallbackSuccess, AutoFallbackFailure> {
-    let mut handoff = Some(handoff);
     let trace_pid = initial_request
         .prompt_id
         .as_deref()
@@ -100,10 +90,7 @@ pub(super) fn dispatch_auto(
         } else if current_req.provider != "auto" && !crate::managed::allows(ctx.policy.managed.as_ref(), &current_req.provider) {
             Err(PromptError::Unavailable(crate::managed::DENIED.into()))
         } else {
-            if let Some(commit) = handoff.take() {
-                commit();
-            }
-            executor.execute_auto_with_context(&current_req, trace_store, &ctx.policy)
+            executor.execute_with_handoff(&current_req, trace_store, Some(&ctx.policy), handoff)
         };
         let exec_res = if is_cloud_candidate {
             raw_res.and_then(|out| {

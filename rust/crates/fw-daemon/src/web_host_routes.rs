@@ -370,6 +370,16 @@ pub trait CliPromptRunner: Send + Sync {
         let _ = trace_store;
         self.run_prompt(request)
     }
+
+    fn run_with_handoff(
+        &self,
+        request: &ResolvedPromptRequest,
+        trace: Option<&PromptTraceStore>,
+        handoff: &mut dyn FnMut(),
+    ) -> Result<PromptExecutionOutput, PromptError> {
+        handoff();
+        self.run_prompt_with_trace(request, trace)
+    }
 }
 
 mod prompt_trace_events;
@@ -555,16 +565,17 @@ struct PromptTurn<'a> {
     log: Option<passive_thread_log::PassiveThreadLog<'a>>,
     receipt: Option<crate::execution_journal::Ticket>,
     dispatched: bool,
+    mutated: bool,
 }
 
 impl PromptTurn<'_> {
     /// Saves the logged turn's outcome while the thread's prompt slot is
     /// still held, then releases the slot.
     fn finish(self, response: &Response) {
-        let Self { active, log, receipt, dispatched } = self;
+        let Self { active, log, receipt, dispatched, mutated } = self;
         if let Some(ticket) = receipt {
             let saved = match response.status {
-                400..=499 if !dispatched => ticket.release(),
+                400..=599 if !dispatched && !mutated => ticket.release(),
                 500.. => ticket.unknown(),
                 status => ticket.confirm(status),
             };
@@ -3291,9 +3302,17 @@ pub(crate) mod tests {
             ..Default::default()
         };
         let svc = Arc::new(HarnessService::new(cfg, runner));
-        let exec = HarnessPromptExecutor::from_service(svc);
+        let exec = HarnessPromptExecutor::from_service(svc.clone());
+        let permits: Vec<_> = std::iter::from_fn(|| svc.try_acquire()).collect();
+        let mut submissions = 0;
+        let busy = exec.execute_with_handoff(&base_req, None, None, &mut || submissions += 1);
+        assert!(matches!(busy, Err(PromptError::Unavailable(_))));
+        assert_eq!(submissions, 0);
+        assert!(transport.captured_bodies.lock().unwrap().is_empty());
+        drop(permits);
 
-        let out = exec.execute(&base_req).unwrap();
+        let out = exec.execute_with_handoff(&base_req, None, None, &mut || submissions += 1).unwrap();
+        assert_eq!(submissions, 1);
         assert_eq!(out.reply, "looks good");
         assert_eq!(out.provider, "bonsai");
         assert_eq!(out.model, "bonsai-2.5-27b");
@@ -6852,6 +6871,36 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
     }
 
     #[test]
+    fn prompt_steer_lost_standalone_response_recovers_after_keyed_replay() {
+        let root = temp_dir("standalone-replay");
+        let snap = Snapshot { status: &json!({}), providers: &json!({}) };
+        let cfg = WebHostConfig::new()
+            .with_prompt_threads(Arc::new(Mutex::new(ThreadStore::open(&root).unwrap())));
+        let executor = Arc::new(MidTurnSteerExecutor {
+            queue: cfg.prompt_steer_queue.clone(),
+            fail: false,
+            recorded: Mutex::new(Vec::new()),
+        });
+        let cfg = cfg.with_prompt_executor(executor.clone());
+        let body = br#"{"prompt":"go","provider":"claude","client_request_id":"solo-retry"}"#;
+        let send = || respond_api_prompt(None, body, &snap, Some(&cfg), fixed_now());
+        assert_eq!(send().status, 200); // The caller never received this response.
+        let replay = parse_json_body(&send());
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(executor.recorded.lock().unwrap().len(), 1);
+        let id = replay["prompt_id"].as_str().unwrap();
+        let query = format!("id={id}&drain=1");
+        let get = || parse_json_body(&respond_prompt_steer("GET", Some(&query), &[], Some(&cfg), fixed_now()));
+        let recovery = get();
+        assert_eq!(recovery["ack_required"], true);
+        assert_eq!(recovery["steers"][0]["message"], MID_TURN_STEER);
+        let ack = json!({"id":id, "ack_ids":[recovery["steers"][0]["id"]]}).to_string();
+        assert_eq!(respond_prompt_steer("POST", None, ack.as_bytes(), Some(&cfg), fixed_now()).status, 200);
+        assert_eq!(get()["steers"], json!([]));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn post_api_prompt_mid_turn_steers_are_carried_or_returned_never_dropped() {
         let (status, providers) = (json!({}), json!({}));
         let snap = Snapshot { status: &status, providers: &providers };
@@ -6877,6 +6926,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
         let body = parse_json_body(&resp);
         assert_eq!(body["drained_steers"][0]["message"], MID_TURN_STEER);
         assert!(queue.list("pr_solo_ok").is_empty());
+        assert_eq!(body["ack_required"], true);
+        assert_eq!(json!(queue.claim("pr_solo_ok")), body["drained_steers"]);
 
         // No thread, failure: the steer stays queued under the prompt_id for the client to drain.
         let (resp, _) = run(true, json!({"prompt": "go", "provider": "claude", "prompt_id": "pr_solo_err"}));

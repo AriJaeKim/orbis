@@ -281,4 +281,16 @@ fn streams_patch_round_trip_preserves_fractional_reserve_mode_and_saved_cap() {
         ..Default::default()
     };
     assert_eq!(json!(clear), json!({"hard_cap_pct":null}));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn toggle_patch_distinguishes_missing_and_explicitly_cleared_cap() {
+    let mut patch = ProviderTogglePatch {
+        burn_mode: Some(false),
+        ..Default::default()
+    };
+    assert_eq!(json!(patch), json!({"burn_mode": false}));
+    patch.daily_cu_cap = Some(None);
+    assert_eq!(json!(patch), json!({"burn_mode": false, "daily_cu_cap": null}));
 }

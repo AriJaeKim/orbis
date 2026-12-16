@@ -36258,6 +36258,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
               threadKey: originThreadId,
               stopped: Boolean(turnOutcome && turnOutcome.aborted),
               offline: Boolean(turnOutcome && turnOutcome.networkError),
+              ackRequired: turnOutcome?.ack_required === true,
               drainedSteers: (turnOutcome && Array.isArray(turnOutcome.drained_steers)) ? turnOutcome.drained_steers : []
             }
           }));
@@ -63025,6 +63026,9 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     else if (t.items.length) t.paused = true;
   });
   const seenSteerIds = new Set();
+  for (const t of Object.values(store.threads)) {
+    for (const item of t.items) if (item?.steerId) seenSteerIds.add(item.steerId);
+  }
   const steersByPrompt = new Map();
   const endedPrompts = new Set();
   let itemSeq = 0;
@@ -63042,7 +63046,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       store.threads = keep;
       if (Object.keys(keep).length) sessionStorage.setItem(STORE_KEY, JSON.stringify(store));
       else sessionStorage.removeItem(STORE_KEY);
-    } catch (_) {}
+      return true;
+    } catch (_) { return false; }
   }
   function threadKeyOf(raw) {
     return String(raw || "") || DEFAULT_THREAD_KEY;
@@ -63294,34 +63299,62 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     // The turn ended while this steer was in flight: recover it right away.
     if (endedPrompts.has(promptId)) sweep(promptId, threadKey);
   }
-  async function sweep(promptId, threadKey, drained) {
+  async function sweep(promptId, threadKey, drained, ackRequired = false) {
     if (!promptId) return;
-    const found = Array.isArray(drained) ? drained.slice() : [];
+    const found = new Map();
+    const ackIds = new Set();
+    function collect(steers, requiresAck) {
+      if (!Array.isArray(steers)) return;
+      for (const steer of steers) {
+        if (!steer?.id || !steer.message) continue;
+        found.set(steer.id, steer.message);
+        if (requiresAck) ackIds.add(steer.id);
+      }
+    }
+    collect(drained, ackRequired);
     try {
       const resp = await fetch("/v1/prompt/steer?id=" + encodeURIComponent(promptId) + "&drain=1", {
         credentials: "same-origin",
         cache: "no-store"
       });
-      const data = resp.ok ? await resp.json().catch(() => null) : null;
-      if (data && Array.isArray(data.steers)) found.push(...data.steers);
+      const data = resp.ok ? await resp.json() : null;
+      collect(data?.steers, data?.ack_required === true);
     } catch (_) {}
-    const unique = new Map();
-    for (const s of found) if (s?.id && s.message && !seenSteerIds.has(s.id)) unique.set(s.id, s);
-    const fresh = [...unique.values()];
-    if (!fresh.length) return;
+    if (!found.size) return;
     const t = bucket(threadKey);
-    const firstPlain = t.items.findIndex((i) => !i.steerId);
-    const entries = fresh.map((s) => {
-      const item = newItem(String(s.message), String(s.id));
-      const sideId = window.__fwSideChat?.recover(threadKey, item.steerId);
+    const entries = [];
+    for (const [id, message] of found) {
+      if (seenSteerIds.has(id)) continue;
+      const item = newItem(String(message), id);
+      const sideId = window.__fwSideChat?.recover(threadKey, id);
       if (sideId) item.sideId = sideId;
-      return item;
+      entries.push(item);
+    }
+    const firstPlain = t.items.findIndex((i) => !i.steerId);
+    const at = firstPlain < 0 ? t.items.length : firstPlain;
+    t.items.splice(at, 0, ...entries);
+    if (!persist()) {
+      t.items.splice(at, entries.length);
+      for (const item of entries) seenSteerIds.delete(item.steerId);
+      toast("Could not save queued steers. They remain on the server.");
+      return;
+    }
+    if (entries.length) {
+      refresh();
+      toast("Steer arrived after the turn ended · sending it next");
+      scheduleDrain();
+    }
+    // A lost acknowledgement replays the same IDs, even after local delivery.
+    if (!ackIds.size) return;
+    const acknowledge = () => fetch("/v1/prompt/steer", {
+      method: "POST", credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: promptId, ack_ids: [...ackIds] })
     });
-    t.items.splice(firstPlain < 0 ? t.items.length : firstPlain, 0, ...entries);
-    persist();
-    refresh();
-    toast("Steer arrived after the turn ended · sending it next");
-    scheduleDrain();
+    try {
+      if ((await acknowledge()).ok) return;
+    } catch (_) {}
+    window.setTimeout(() => acknowledge().catch(() => {}), 1000);
   }
 
   async function runFollowUp(key, item) {
@@ -63461,7 +63494,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     else if (!d.offline && store.threads[key] && !store.threads[key].items.some(i => i.failed)) store.threads[key].paused = false;
     persist();
     refresh();
-    Promise.resolve(d.promptId ? sweep(d.promptId, key, d.drainedSteers) : null).finally(scheduleDrain);
+    Promise.resolve(d.promptId ? sweep(d.promptId, key, d.drainedSteers, d.ackRequired) : null).finally(scheduleDrain);
   });
 
   window.__fwSteerQueueMode = () => effectiveMode();

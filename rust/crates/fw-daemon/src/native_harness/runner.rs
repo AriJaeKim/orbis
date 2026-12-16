@@ -189,7 +189,7 @@ impl NativeHarnessRunner {
         &self,
         request: &NativeChatRequest,
     ) -> Result<NativeChatResponse, NativeHarnessError> {
-        self.complete_until(request, self.deadline()?, &|| false)
+        self.complete_until(request, self.deadline()?, &|| false, &mut || {})
     }
 
     pub(crate) fn deadline(&self) -> Result<Instant, NativeHarnessError> {
@@ -204,6 +204,7 @@ impl NativeHarnessRunner {
         request: &NativeChatRequest,
         deadline: Instant,
         cancelled: &dyn Fn() -> bool,
+        handoff: &mut dyn FnMut(),
     ) -> Result<NativeChatResponse, NativeHarnessError> {
         let endpoint = request
             .target
@@ -261,6 +262,8 @@ impl NativeHarnessRunner {
         if Instant::now() >= transport_req.deadline {
             return Err(NativeHarnessError::TransportIo("HTTP request deadline exceeded".into()));
         }
+        // Transport errors after this point cannot prove non-delivery.
+        handoff();
         let resp = self
             .transport
             .post_cancellable(&transport_req, cancelled)

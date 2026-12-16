@@ -31,6 +31,15 @@ impl CliPromptRunner for StdCliPromptRunner {
         request: &ResolvedPromptRequest,
         trace_store: Option<&PromptTraceStore>,
     ) -> Result<PromptExecutionOutput, PromptError> {
+        self.run_with_handoff(request, trace_store, &mut || {})
+    }
+
+    fn run_with_handoff(
+        &self,
+        request: &ResolvedPromptRequest,
+        trace_store: Option<&PromptTraceStore>,
+        handoff: &mut dyn FnMut(),
+    ) -> Result<PromptExecutionOutput, PromptError> {
         let path_var = self
             .path_override
             .clone()
@@ -276,6 +285,8 @@ impl CliPromptRunner for StdCliPromptRunner {
                 return Err(PromptError::Unavailable(msg));
             }
         };
+
+        handoff();
 
         let mut route = json!({"provider": request.provider});
         if let Some(model) = resolved_model_override.as_ref().or(request.model.as_ref()) {

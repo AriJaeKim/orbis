@@ -45,7 +45,7 @@ impl ActiveThreadPrompt<'_> {
         &self,
         raw_prompt: &str,
         now: DateTime<Utc>,
-        receipt: &mut Option<crate::execution_journal::Ticket>,
+        mutated: &mut bool,
         prepare: impl FnOnce(&ThreadStore) -> Result<(), Response>,
     ) -> Result<ThreadMessage, Response> {
         let mut active = self.config.active_thread_prompts.lock()
@@ -67,21 +67,10 @@ impl ActiveThreadPrompt<'_> {
         prepare(&store)?;
         let message_id = crate::threads::generate_id("msg")
             .map_err(|_| error(500, "thread_user_message_save_failed"))?;
-        if store
+        store
             .begin_recorded_run(&self.id, message_id.clone(), now)
-            .is_err()
-        {
-            drop(store);
-            drop(active);
-            // This failure predates both history append and provider handoff. A keyed
-            // retry must not get stuck behind an outcome-unknown execution receipt.
-            if let Some(ticket) = receipt.take()
-                && let Err(err) = ticket.release()
-            {
-                eprintln!("warning: failed to release unsubmitted prompt receipt: {err}");
-            }
-            return Err(error(500, "thread_run_save_failed"));
-        }
+            .map_err(|_| error(500, "thread_run_save_failed"))?;
+        *mutated = true;
         // An append failure leaves the guard responsible for settling this ID as failed.
         state.recorded = true;
         let mut message = prompt_inputs::prompt_message("user", raw_prompt);

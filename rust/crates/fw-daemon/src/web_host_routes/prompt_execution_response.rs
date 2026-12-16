@@ -177,12 +177,13 @@ pub(super) fn execution_response(
                 body_obj.insert("applied_steers".to_owned(), val);
             }
             let drained_prompt_steers = match (prompt_id.as_deref(), thread_id.as_deref(), config) {
-                (Some(pid), None, Some(cfg)) => cfg.prompt_steer_queue.drain(pid),
+                (Some(pid), None, Some(cfg)) => cfg.prompt_steer_queue.claim(pid),
                 _ => Vec::new(),
             };
             if !drained_prompt_steers.is_empty()
                 && let Ok(val) = serde_json::to_value(&drained_prompt_steers)
             {
+                body_obj.insert("ack_required".to_owned(), json!(true));
                 body_obj.insert("drained_steers".to_owned(), val);
             }
             if carried_steers > 0 {

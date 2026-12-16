@@ -2,6 +2,11 @@
 
 use super::*;
 
+// A late retry can recover the original IDs until space is needed.
+// Polling alone never renews a lease.
+const STEER_CLAIM_LEASE: Duration = Duration::from_secs(300);
+const STEER_IDLE_TTL: Duration = Duration::from_secs(3600);
+
 /// One queued mid-turn steer message waiting to be read by the active or next turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromptSteerItem {
@@ -18,10 +23,22 @@ pub(super) struct SteerBucket {
     // Reserved items count against both bounds until the executor takes ownership.
     reserved: usize,
     awaiting_ack: VecDeque<PromptSteerItem>,
-    updated_seq: u64,
+    claimed_at: Option<Instant>,
+    last_activity: Option<Instant>,
 }
 
 impl SteerBucket {
+    fn expired_claim(&self, now: Instant) -> bool {
+        self.claimed_at.is_some_and(|start| now.duration_since(start) >= STEER_CLAIM_LEASE)
+    }
+
+    fn reclaimable(&self, now: Instant) -> bool {
+        self.reserved == 0
+            && (self.awaiting_ack.is_empty() || self.expired_claim(now))
+            && (self.items.is_empty()
+                || self.last_activity.is_some_and(|last| now.duration_since(last) >= STEER_IDLE_TTL))
+    }
+
     fn len(&self) -> usize {
         self.items.len() + self.reserved + self.awaiting_ack.len()
     }
@@ -31,7 +48,6 @@ impl SteerBucket {
 pub(super) struct SteerQueueInner {
     buckets: BTreeMap<String, SteerBucket>,
     submissions: SubmissionDeduplicator,
-    seq_counter: u64,
 }
 
 impl SteerQueueInner {
@@ -39,16 +55,17 @@ impl SteerQueueInner {
         if self.buckets.contains_key(target) || self.buckets.len() < MAX_STEER_QUEUES {
             return true;
         }
-        let Some(empty) = self
+        let now = Instant::now();
+        let Some(victim) = self
             .buckets
             .iter()
-            .filter(|(_, bucket)| bucket.len() == 0)
-            .min_by_key(|(_, bucket)| bucket.updated_seq)
+            .filter(|(_, bucket)| bucket.reclaimable(now))
+            .min_by_key(|(_, bucket)| (bucket.len() != 0, bucket.last_activity))
             .map(|(id, _)| id.clone())
         else {
             return false;
         };
-        self.buckets.remove(&empty);
+        self.buckets.remove(&victim);
         true
     }
 }
@@ -131,9 +148,11 @@ impl PromptSteerQueue {
         if !inner.make_room(target_id) {
             return Err((429, "steer_queue_full"));
         }
-        inner.seq_counter = inner.seq_counter.saturating_add(1);
-        let seq = inner.seq_counter;
         let bucket = inner.buckets.entry(target_id.to_owned()).or_default();
+        if bucket.len() >= MAX_QUEUED_STEERS && bucket.expired_claim(admitted_at) {
+            bucket.awaiting_ack.clear();
+            bucket.claimed_at = None;
+        }
         if bucket.len() >= MAX_QUEUED_STEERS {
             return Err((429, "steer_queue_full"));
         }
@@ -146,7 +165,7 @@ impl PromptSteerQueue {
             created_at: now.to_rfc3339(),
         };
         bucket.items.push_back(item.clone());
-        bucket.updated_seq = seq;
+        bucket.last_activity = Some(Instant::now());
         let count = bucket.len();
         if let Some(id) = request_id {
             inner
@@ -193,7 +212,10 @@ impl PromptSteerQueue {
         let Some(bucket) = inner.buckets.get_mut(target_id) else {
             return Vec::new();
         };
-        bucket.awaiting_ack.append(&mut bucket.items);
+        if !bucket.items.is_empty() {
+            bucket.claimed_at = Some(Instant::now());
+            bucket.awaiting_ack.append(&mut bucket.items);
+        }
         bucket.awaiting_ack.iter().cloned().collect()
     }
 
@@ -207,6 +229,9 @@ impl PromptSteerQueue {
         };
         let before = bucket.awaiting_ack.len();
         bucket.awaiting_ack.retain(|item| !ids.contains(&item.id));
+        if bucket.awaiting_ack.is_empty() {
+            bucket.claimed_at = None;
+        }
         before - bucket.awaiting_ack.len()
     }
 
@@ -334,21 +359,20 @@ impl PromptSteerQueue {
         } else {
             // A client claim or in-flight reservation pins the source bucket.
             // Leave the rest recoverable under the original ID if all slots are in use.
+            inner.buckets.get_mut(from).unwrap().last_activity = Some(Instant::now());
             if !inner.make_room(to) {
                 return 0;
             }
             std::mem::take(&mut inner.buckets.get_mut(from).unwrap().items)
         };
         let count = moved.len();
-        inner.seq_counter = inner.seq_counter.saturating_add(1);
-        let seq = inner.seq_counter;
         let bucket = inner.buckets.entry(to.to_owned()).or_default();
         for item in &mut moved {
             to.clone_into(&mut item.target_id);
         }
         moved.extend(bucket.items.drain(..));
         bucket.items = moved;
-        bucket.updated_seq = seq;
+        bucket.last_activity = Some(Instant::now());
         count
     }
 }
@@ -381,6 +405,7 @@ impl SteerReservation {
             .expect("reserved bucket is pinned");
         bucket.reserved -= self.items.len();
         if restore {
+            bucket.last_activity = Some(Instant::now());
             for item in self.items.drain(..).rev() {
                 bucket.items.push_front(item);
             }
@@ -419,6 +444,47 @@ mod tests {
         let (retry, _) = queue.apply_to_prompt("thread", &inbox, &mut String::new());
         assert_eq!(retry.commit(), expected);
         assert!(queue.list("thread").is_empty());
+    }
+
+    #[test]
+    fn expired_claims_and_abandoned_targets_yield_capacity_only_under_pressure() {
+        for claimed in [true, false] {
+            let queue = PromptSteerQueue::new();
+            let now = Utc::now();
+            for i in 0..MAX_STEER_QUEUES {
+                let target = format!("p{i}");
+                queue.enqueue(&target, "lost", now).unwrap();
+                if claimed {
+                    assert_eq!(queue.claim(&target).len(), 1);
+                }
+            }
+            assert_eq!(queue.enqueue("next", "new", now), Err((429, "steer_queue_full")));
+            for bucket in queue.inner.lock().unwrap().buckets.values_mut() {
+                if claimed {
+                    bucket.claimed_at = Some(Instant::now() - STEER_CLAIM_LEASE);
+                } else {
+                    bucket.last_activity = Some(Instant::now() - STEER_IDLE_TTL);
+                }
+            }
+            queue.enqueue("next", "new", now).unwrap();
+            assert_eq!(queue.inner.lock().unwrap().buckets.len(), MAX_STEER_QUEUES);
+            assert_eq!((0..MAX_STEER_QUEUES)
+                .map(|i| queue.claim(&format!("p{i}")).len()).sum::<usize>(), MAX_STEER_QUEUES - 1);
+        }
+    }
+
+    #[test]
+    fn saturated_target_can_reuse_expired_claim_capacity() {
+        let queue = PromptSteerQueue::new();
+        for _ in 0..MAX_QUEUED_STEERS {
+            queue.enqueue("t", "old", Utc::now()).unwrap();
+        }
+        assert_eq!(queue.claim("t").len(), MAX_QUEUED_STEERS);
+        assert_eq!(queue.enqueue("t", "late", Utc::now()), Err((429, "steer_queue_full")));
+        queue.inner.lock().unwrap().buckets.get_mut("t").unwrap().claimed_at =
+            Some(Instant::now() - STEER_CLAIM_LEASE);
+        let latest = queue.enqueue("t", "late", Utc::now()).unwrap().0;
+        assert_eq!(queue.claim("t"), vec![latest]);
     }
 
     #[test]
