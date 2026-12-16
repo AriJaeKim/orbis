@@ -52,6 +52,16 @@ pub struct ProviderGranularityPatch {
     pub stream_limit: Option<Option<NonZeroU64>>,
 }
 
+impl ProviderGranularityPatch {
+    // Apply the editor ceiling only to new writes. Legacy snapshots remain readable.
+    pub(super) fn validate_stream_limit(&self) -> Result<(), ToggleError> {
+        if self.stream_limit.flatten().is_some_and(|n| n.get() > MAX_PACING_STREAMS) {
+            return Err(ToggleError::InvalidInput("invalid_provider_stream_limit"));
+        }
+        Ok(())
+    }
+}
+
 impl From<ProviderGranularityPatch> for ProviderGranularity {
     fn from(p: ProviderGranularityPatch) -> Self {
         Self {

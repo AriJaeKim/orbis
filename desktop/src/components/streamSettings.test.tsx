@@ -87,6 +87,17 @@ it("loads provider granularity and patches only the stream limit, including expl
   expect(patches).toEqual([53, null].map(stream_limit => ({ provider_granularity: { codex: { stream_limit } } })));
 });
 
+it("displays legacy limits but only saves values within the editor range", async () => {
+  const patches = daemon({ provider_granularity: { codex: { stream_limit: 65 } } });
+  render(<ProviderLimit />);
+  const field = await screen.findByDisplayValue("65");
+  fireEvent.click(screen.getByText("Apply"));
+  fireEvent.change(field, { target: { value: "64" } });
+  fireEvent.click(screen.getByText("Apply"));
+  await screen.findByPlaceholderText("64");
+  expect(patches).toEqual([{ provider_granularity: { codex: { stream_limit: 64 } } }]);
+});
+
 it("allows the first provider override when the daemon omits its empty map", async () => {
   const patches = daemon({ auto_clear: false });
   render(<ProviderLimit />);

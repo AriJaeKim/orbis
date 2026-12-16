@@ -411,6 +411,44 @@ fn blind_review_commit_and_reveal_bind_identity_head_verdict_and_nonce() {
 }
 
 #[test]
+fn full_ledger_rotates_only_revealed_receipts_and_preserves_lookup() {
+    use sha2::{Digest, Sha256};
+    let dir = temp_root("review-rotation");
+    let store = CustomProviderStore::new(&dir);
+    let post = |path, body: &Value| http(&store, "POST", path, body, true);
+    let digest = Sha256::digest(br##"["old","#42","gemini","codex","REVISE"]nonce"##);
+    let mut commit = json!({"review_id":"old","pr_or_head_sha":"#42",
+        "author_family":"gemini","reviewer_family":"codex",
+        "verdict_commitment_sha256":hex::encode(digest)});
+    assert_eq!(post(receipts::COMMIT, &commit).0, 200);
+    let path = dir.join("blind-review-receipts.json");
+    let mut ledger: Value = serde_json::from_slice(&read(&path, MAX_BODY_BYTES).unwrap()).unwrap();
+    let pending = ledger["records"]["old"].clone();
+    for index in 1..crate::reviews::MAX_RECEIPTS {
+        let id = format!("pending-{index}");
+        let mut row = pending.clone();
+        row["commit"]["review_id"] = json!(id);
+        ledger["records"][&id] = row;
+    }
+    atomic(&path, ledger.to_string().as_bytes(), None).unwrap();
+    commit["review_id"] = json!("new");
+    assert_eq!(post(receipts::COMMIT, &commit).1["error"]["code"], "review_receipt_limit");
+    let reveal = json!({"review_id":"old","verdict":"REVISE","nonce":"nonce"});
+    let result = post(receipts::REVEAL, &reveal);
+    assert_eq!(result.0, 200);
+    assert_eq!(post(receipts::COMMIT, &commit).0, 200);
+    let active: Value = serde_json::from_slice(&read(&path, 8 << 20).unwrap()).unwrap();
+    assert!(active["records"].get("old").is_none());
+    assert!(active["records"].get("new").is_some());
+    assert_eq!(active["records"].as_object().unwrap().len(), crate::reviews::MAX_RECEIPTS);
+    let reopened = CustomProviderStore::new(&dir);
+    assert_eq!(http(&reopened, "GET", "/v1/review-process/receipts/old", &Value::Null, true), result);
+    commit["review_id"] = json!("old");
+    assert_eq!(post(receipts::COMMIT, &commit).1["error"]["code"], "review_already_committed");
+    assert_eq!(post(receipts::REVEAL, &reveal).1["error"]["code"], "review_already_revealed");
+}
+
+#[test]
 fn corrupted_blind_receipts_fail_closed_on_reopen() {
     use sha2::{Digest, Sha256};
     let dir = temp_root("review-receipts-corrupt");
