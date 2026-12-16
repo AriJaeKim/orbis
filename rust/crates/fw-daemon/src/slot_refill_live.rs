@@ -65,11 +65,11 @@ fn backlog(dir: &Path, routes: &mut Routes, input: &mut Input) -> Option<()> {
         AND worktree IS NOT NULL AND trim(worktree)!=''
         AND NOT EXISTS (SELECT 1 FROM backlog_items a
             WHERE a.status='in_progress' AND a.repo=q.repo COLLATE NOCASE)
-        ORDER BY priority,seq LIMIT ?",
+        ORDER BY priority,seq",
         )
         .ok()?;
     let rows = rows
-        .query_map([MAX_CANDIDATES as i64], |row| {
+        .query_map([], |row| {
             let id: String = row.get(0)?;
             let repo: String = row.get(4)?;
             let title: String = row.get(5)?;
@@ -92,6 +92,9 @@ fn backlog(dir: &Path, routes: &mut Routes, input: &mut Input) -> Option<()> {
             }, prompt, row.get::<_,String>(3)?))
         }).ok()?;
     for row in rows {
+        if input.candidates.len() >= MAX_CANDIDATES {
+            break;
+        }
         let (mut candidate, prompt, revision) = row.ok()?;
         if !crate::backlog::retry_allowed(&tx, &candidate.task_id, chrono::Utc::now()).ok()? {
             continue;

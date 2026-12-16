@@ -157,6 +157,7 @@ impl Ledger {
         let Some((prompt, delegate_limit)) = claim else {
             return Ok(denied);
         };
+        let mut parent_id = None;
         let result = svc
             .create_thread(
                 NewThread {
@@ -169,6 +170,7 @@ impl Ledger {
                 now,
             )
             .and_then(|parent| {
+                parent_id = Some(parent.id.clone());
                 svc.create_refill_delegate(
                     StartDelegateRequest {
                         id: Some(run_id.clone()),
@@ -206,7 +208,7 @@ impl Ledger {
         } else {
             "launch_failed"
         };
-        self.write(|tx|{
+        let outcome = self.write(|tx|{
             // A worker may already have consumed argv before PID registration
             // failed. Let reconciliation quarantine ambiguous launches.
             let uncertain = uncertain || tx.query_row(
@@ -222,6 +224,10 @@ impl Ledger {
                 event(tx,id,&at,if uncertain {"auto_refill_uncertain"}else{"auto_refill_failed"})?;
             }
             Ok(if uncertain { "launch_uncertain" } else { status })
-        })
+        })?;
+        if outcome != "launch_uncertain" && let Some(pid) = parent_id {
+            let _ = svc.delete_thread(&pid);
+        }
+        Ok(outcome)
     }
 }

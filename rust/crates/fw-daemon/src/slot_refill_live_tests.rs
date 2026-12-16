@@ -380,6 +380,7 @@ fn slot_refill_dispatch_rechecks_normal_capacity_after_claim_sample() {
     let status: String = db.query_row("SELECT status FROM backlog_items WHERE id=?", [&id],
         |r| r.get(0)).unwrap();
     assert_eq!(status, "todo");
+    assert!(svc.list_threads().unwrap().iter().all(|t| t.title != format!("Backlog {id}")));
 }
 
 #[test]
@@ -760,4 +761,40 @@ fn slot_refill_aggregates_alias_caps_and_reserves() {
     assert_eq!(gate(&t, "normal", 300, 59.9), Allow);
     t.provider_pacing.get_mut("agy").unwrap().hard_cap_pct = Some(f64::NAN);
     assert_eq!(gate(&t, "normal", 300, 1.0), Hold);
+}
+
+#[test]
+fn slot_refill_scans_past_ineligible_items_beyond_candidate_limit() {
+    let dir = crate::storage::tests::temp_root("refill-limit65").join("daemon");
+    let mut ledger = crate::backlog::Ledger::open(&dir).unwrap();
+    let wt = checkout(&dir, "repo");
+    let now = chrono::Utc::now().to_rfc3339();
+    for i in 0..MAX_CANDIDATES {
+        let id = ledger.upsert(&crate::backlog::Entry {
+            repo: format!("repo-{i}"),
+            worktree: Some(wt.clone()),
+            title: format!("backoff {i}"),
+            branch: Some(format!("b-{i}")),
+            ..Default::default()
+        }).unwrap();
+        let db = Connection::open(dir.join("backlog.sqlite3")).unwrap();
+        db.execute(
+            "INSERT INTO backlog_events(item_id, at, event_kind, detail_json) VALUES (?, ?, 'auto_refill_failed', '{}')",
+            rusqlite::params![id, now],
+        ).unwrap();
+    }
+    let eligible = ledger.upsert(&crate::backlog::Entry {
+        repo: "repo-eligible".into(),
+        worktree: Some(wt),
+        title: "item 65".into(),
+        branch: Some("b-65".into()),
+        ..Default::default()
+    }).unwrap();
+    set(&dir, true);
+    let t = ToggleStore::new(&dir).load().unwrap();
+    let status = normal();
+    let mut routes = Routes::new(&dir, &t, &status, None);
+    let input = local(&dir, &t, &json!({}), &status, Some(0), Some(40.), &mut routes).unwrap();
+    assert_eq!(input.candidates.len(), 1);
+    assert_eq!(input.candidates[0].task_id, eligible);
 }
