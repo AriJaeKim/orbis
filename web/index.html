@@ -22549,20 +22549,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
 
   function resolveComposerSelection() {
     const comp = $("composerEnv") ? $("composerEnv").value : composerComputerSelection;
-    // Default / Vibe Coders use Auto unless the user explicitly picked a target via #fwModelSheet or NL routing.
-    const routing = window.FW_AI_ROUTING || null;
-    // Default and Vibe are all-Auto: the picker is hidden, so never honour a saved/explicit manual target there.
-    // The saved selection stays in the hidden selects, so Engineer/Complex still restore it.
-    const simpleMode = (function () {
-      try {
-        const m = String(document.documentElement.getAttribute("data-mode") || "default").trim().toLowerCase();
-        return m === "default" || m === "vibe";
-      } catch (_) { return true; }
-    })();
-    const manualPickers = !simpleMode && (!routing || routing.isManualMode() || Boolean(window.__fwExplicitComposerTarget));
-    const prov = manualPickers && $("composerFamily") ? $("composerFamily").value : "Auto";
-    const mod = manualPickers && $("composerModel") ? $("composerModel").value : "Auto";
-    const eff = manualPickers && $("composerEffort") ? $("composerEffort").value : "Auto";
+    const routing = window.FW_AI_ROUTING;
+    const { family: prov, model: mod, effort: eff } = composerIntent();
     // Auto = first connected provider (subscription / API key / local LLM), or the user's saved per-task choice.
     const routedAny = routing ? routing.pick("chat") : null;
     const routed = routedAny && (prov === "Auto" || routedAny.family === prov) ? routedAny : null;
@@ -22590,6 +22578,24 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       isAllAuto,
       label
     };
+  }
+
+  // Queue and Clarify compare the user's intent, even when reconnect changes the Auto pick.
+  function composerIntent() {
+    const routing = window.FW_AI_ROUTING || null;
+    // Default and Vibe are all-Auto: the picker is hidden, so never honour a saved/explicit manual target there.
+    // The saved selection stays in the hidden selects, so Engineer/Complex still restore it.
+    const simpleMode = (function () {
+      try {
+        const m = String(document.documentElement.getAttribute("data-mode") || "default").trim().toLowerCase();
+        return m === "default" || m === "vibe";
+      } catch (_) { return true; }
+    })();
+    const manualPickers = !simpleMode && (!routing || routing.isManualMode() || Boolean(window.__fwExplicitComposerTarget));
+    const prov = manualPickers && $("composerFamily") ? $("composerFamily").value : "Auto";
+    const mod = manualPickers && $("composerModel") ? $("composerModel").value : "Auto";
+    const eff = manualPickers && $("composerEffort") ? $("composerEffort").value : "Auto";
+    return { manualPickers, family: prov, model: mod, effort: eff };
   }
 
   const DELEGATION_MODES = {
@@ -26379,6 +26385,13 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     $("composerTargetPill")?.setAttribute("aria-expanded", "false");
   }
 
+  function dismissOnEscape(event, layer) {
+    if (event.key !== "Escape" || event.defaultPrevented || event.isComposing ||
+        !layer?.classList.contains("is-open") || window.__fwLayerOccluded?.(layer)) return false;
+    event.preventDefault();
+    return true;
+  }
+
   function closeTransientMenus() {
     closeHeaderModeMenu();
     closeComposerDelegateMenu();
@@ -26387,8 +26400,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   }
 
   document.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape" || event.isComposing || !$("fwTipPopover")?.classList.contains("is-open")) return;
-    event.preventDefault();
+    if (!dismissOnEscape(event, $("fwTipPopover"))) return;
     event.stopImmediatePropagation();
     const trigger = activeTipTrigger;
     closeFwTip();
@@ -35939,9 +35951,6 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       else closePage();
     }
     dialog.addEventListener("cancel", dismiss);
-    dialog.addEventListener("keydown", (event) => {
-      if (event.key === "Escape" && !event.isComposing) dismiss(event);
-    });
     window.addEventListener("popstate", (ev) => {
       if (typeof window.__fwHandleMenuBack === "function" && window.__fwHandleMenuBack(ev)) return;
       syncRoute();
@@ -36273,6 +36282,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const turn = window.__fwWorkingTurn;
       const promptId = turn?.promptId || "";
       const threadKey = String(turn?.threadId || window.__fwActiveChatThreadId || "");
+      if (queuedId && !promptId && !demo) return false;
       const steerEntry = addEntry("user", "You", text, {
         isSteer: true,
         steerState: STEER_STATE_WAITING,
@@ -36289,7 +36299,6 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       };
       if (demo) return true;
       if (!promptId) {
-        if (queuedId) return false;
         keepAsFollowUp(STEER_STATE_UNSENT, "");
         return true;
       }
@@ -36513,7 +36522,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     thread: String(window.__fwActiveChatThreadId || ""),
     route: JSON.stringify([window.__fwMainConsoleRoute?.get?.(), window.__fwMainConsoleRoute?.stayInConsole?.(),
       window.__fwPromptRouting, window.FW_PROJECTS_API?.forThread?.(window.__fwActiveChatThreadId)?.id,
-      resolveComposerSelection(), $("composerEnv")?.value, $("orchDecision")?.value, state.delegation]),
+      composerIntent(), $("composerEnv")?.value, $("orchDecision")?.value, state.delegation]),
     uploads: state.attachmentUploads,
     attachments: state.attachments.slice()
   });
@@ -38173,7 +38182,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         }
       });
       document.addEventListener("keydown", (e) => {
-        if (e.key === "Escape" && $("headerModeMenu").classList.contains("is-open")) {
+        if (dismissOnEscape(e, $("headerModeMenu"))) {
           closeHeaderModeMenu();
         }
       });
@@ -38434,7 +38443,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       });
     }
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && $("onboardingBackdrop") && $("onboardingBackdrop").classList.contains("is-open")) {
+      if (dismissOnEscape(e, $("onboardingBackdrop"))) {
         skipOnboarding();
       }
     });
@@ -38869,7 +38878,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         }
       });
       document.addEventListener("keydown", (e) => {
-        if (e.key === "Escape" && targetMenu.classList.contains("is-open")) {
+        if (dismissOnEscape(e, targetMenu)) {
           closeComposerTargetMenu();
           targetBtn.focus();
         }
@@ -38910,7 +38919,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       });
     });
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && delMenu.classList.contains("is-open")) {
+      if (dismissOnEscape(e, delMenu)) {
         closeComposerDelegateMenu();
         delBtn.focus();
       }
@@ -39264,7 +39273,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       if (e.target === $("customizeFwBackdrop")) closeCustomizeFw();
     });
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && $("customizeFwBackdrop").classList.contains("is-open")) {
+      if (dismissOnEscape(e, $("customizeFwBackdrop"))) {
         closeCustomizeFw();
       }
     });
@@ -39753,7 +39762,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       if (e.target === $("settingsBackdrop")) closeSettings();
     });
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && $("settingsBackdrop").classList.contains("is-open")) {
+      if (dismissOnEscape(e, $("settingsBackdrop"))) {
         closeSettings();
       }
     });
@@ -40326,11 +40335,6 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         if (e.target === $("inboxBackdrop")) closeInbox();
       });
     }
-    document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && $("inboxBackdrop") && $("inboxBackdrop").classList.contains("is-open")) {
-        closeInbox();
-      }
-    });
     document.querySelectorAll("[data-inbox-filter]").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.inboxFilter = btn.getAttribute("data-inbox-filter") || "all";
@@ -40696,7 +40700,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       });
     }
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && $("orbGuideBackdrop") && $("orbGuideBackdrop").classList.contains("is-open")) {
+      if (dismissOnEscape(e, $("orbGuideBackdrop"))) {
         closeOrbitGuideModal();
       }
     });
@@ -44026,7 +44030,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     }
 
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && $("glossaryBackdrop")?.classList.contains("is-open")) {
+      if (dismissOnEscape(e, $("glossaryBackdrop"))) {
         closeGlossaryModal();
       }
     });
@@ -45031,7 +45035,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     }
 
     trigger.addEventListener("click", function () { setOpen(!open); if (open) render(); });
-    el.addEventListener("keydown", function (e) { if (e.key === "Escape" && open) { setOpen(false); trigger.focus(); } });
+    el.addEventListener("keydown", function (e) { if (e.key === "Escape" && open) { e.preventDefault(); setOpen(false); trigger.focus(); } });
     function outside(e) {
       if (!el.isConnected) { root.document.removeEventListener("mousedown", outside); return; }
       if (open && !el.contains(e.target)) setOpen(false);
@@ -45584,7 +45588,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       if (opener && opener.focus) { try { opener.focus(); } catch (_) { /* ignore */ } }
     }
     function onKey(e) {
-      if (e.key === "Escape") { e.stopPropagation(); close(); return; }
+      if (root.__fwLayerOccluded?.(overlay)) return;
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); return; }
       if (e.key === "Tab") {
         var f = modal.querySelectorAll("button:not(:disabled)");
         if (!f.length) return;
@@ -63687,7 +63692,10 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   toggle.onclick = () => { open(pane.hidden); if (!pane.hidden) input.focus(); };
   pane.querySelector("header button").onclick = () => { open(false); toggle.focus(); };
   pane.onkeydown = event => {
-    if (event.key === "Escape") pane.querySelector("header button").click();
+    if (event.key === "Escape" && !event.defaultPrevented) {
+      event.preventDefault();
+      pane.querySelector("header button").click();
+    }
   };
   input.oninput = () => {
     thread(active).draft = input.value;
@@ -64725,11 +64733,6 @@ function fwRecentWork(host, work) {
   if (toggleBtn) toggleBtn.addEventListener("click", () => setDrawerOpen(true));
   if (closeBtn) closeBtn.addEventListener("click", () => setDrawerOpen(false));
   if (backdrop) backdrop.addEventListener("click", () => setDrawerOpen(false));
-  document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && sidebar && sidebar.classList.contains("is-open")) {
-      setDrawerOpen(false);
-    }
-  });
 
   function openInspector() {
     const dlg = document.getElementById("fwThreadInspectorDialog");
@@ -77499,7 +77502,8 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
 
       /* Escape closes inspector */
       this._listen(document, "keydown", (ev) => {
-        if (ev.key === "Escape" && this.selectedNodeId) {
+        if (ev.key === "Escape" && this.selectedNodeId && !ev.defaultPrevented && !window.__fwLayerOccluded?.(dom.root)) {
+          ev.preventDefault();
           this.selectedNodeId = null;
           this._renderInspector();
           this._renderStageRail();
@@ -81773,8 +81777,12 @@ html body #orchToolsMenu #orchSuggestBtn.fw-tools-suggest[aria-pressed="true"] {
     if (window.innerWidth >= 1024 && inner && brand && controls && nav) {
       const style = getComputedStyle(inner);
       const width = inner.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
-      const side = Math.max(brand.scrollWidth, controls.scrollWidth);
-      const required = nav.scrollWidth + 2 * (side + parseFloat(style.columnGap));
+      // Wrapped rows have a smaller scrollWidth. Measure the same single row in both layouts.
+      const gap = parseFloat(getComputedStyle(brand).columnGap) || 0;
+      const widths = Array.from(brand.children, child => child.getBoundingClientRect().width).filter(Boolean);
+      const brandWidth = widths.reduce((sum, width) => sum + width, 0) + Math.max(0, widths.length - 1) * gap;
+      const side = Math.max(brandWidth, controls.scrollWidth);
+      const required = nav.scrollWidth + 2 * (side + (parseFloat(style.columnGap) || 0));
       inner.classList.toggle("fw-stack-nav", required > width);
     }
     const rect = header.getBoundingClientRect();
@@ -83738,10 +83746,10 @@ import("./assets/generated/v1-routes.js").then(({ V1_ROUTES }) => {
   fwVisibleInterval(loadLanes, 15000);
 }).catch(error => console.error("Parallel work lanes unavailable", error));
 </script>
+<script defer src="assets/monitor_visibility_gate.js"></script>
 <script defer src="assets/ops_panels.js"></script>
 <script defer src="assets/safety_hooks_panel.js"></script>
 <script defer src="assets/chats_delegate_recovery.js"></script>
-<script defer src="assets/monitor_visibility_gate.js"></script>
 <script defer src="assets/settings_persistence_bridge.js"></script>
 <script defer src="assets/customizability_router.js"></script>
 <script defer src="assets/hooks_loops_controller.js"></script>

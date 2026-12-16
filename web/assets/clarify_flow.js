@@ -153,10 +153,12 @@
     const start = read();
     return () => {
       const now = read();
-      return version === revision && value === draft.value && now.thread === start.thread &&
+      const current = version === revision && value === draft.value && now.thread === start.thread &&
         now.route === start.route && now.uploads === start.uploads &&
         now.attachments.length === start.attachments.length &&
         now.attachments.every((file, i) => file === start.attachments[i]);
+      if (!current) window.showToast?.("Draft or destination changed — review and resend");
+      return current;
     };
   }
   function submitOnce() {
@@ -216,10 +218,7 @@
     actions.append(skipBtn, runBtn);
 
     function dispatchFinal(foldedPrompt) {
-      if (!current()) {
-        window.showToast?.("Draft or destination changed. Submit the current draft to clarify again.");
-        return;
-      }
+      if (!current()) return;
       skipBtn.disabled = true;
       runBtn.disabled = true;
       inputs.forEach((x) => { x.inp.disabled = true; });

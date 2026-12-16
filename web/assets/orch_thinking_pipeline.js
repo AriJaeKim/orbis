@@ -21,7 +21,10 @@
     closeBtn.addEventListener("click", () => setCardOpen(false));
   }
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && !card.hidden) setCardOpen(false);
+    if (e.key === "Escape" && !card.hidden && !e.defaultPrevented && !window.__fwLayerOccluded?.(card)) {
+      e.preventDefault();
+      setCardOpen(false);
+    }
   });
 
   function isLiveRunningState(raw) {

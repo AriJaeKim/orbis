@@ -105,6 +105,39 @@ test("offline queue retains operation identity until acknowledgement and never r
   assert.equal(queue.length, 0);
 });
 
+test("reconnecting with a different Auto pick flushes once, but manual routing changes block delivery", async () => {
+  const fields = { composerFamily: "Auto", composerModel: "Auto", composerEffort: "Auto", composerEnv: "local" };
+  const offlineQueue = [], sent = [];
+  let manual = false, pick = { family: "Codex", model: "first", effort: "low" };
+  const window = { FW_AI_ROUTING: { pick: () => pick, isManualMode: () => manual },
+    __fwOrchDispatchPrompt: async text => { sent.push(text); return { ok: true }; } };
+  const ctx = { window, document: { documentElement: { getAttribute: () => "engineer" } },
+    $: id => ({ value: fields[id] }), state: { attachments: [] }, offlineQueue, flushingOffline: false,
+    isConnectionOffline: () => false, attachCancelButton() {}, renderOfflinePendingBubble() {}, markEntryFlushed() {} };
+  vm.runInNewContext(section("function resolveComposerSelection()", "const DELEGATION_MODES") +
+    section("window.__fwComposerSnapshot =", "window.__fwHasComposerAttachments =") +
+    section("function queueOfflinePrompt(message)", "function markEntryFlushed") +
+    section("async function flushOfflineQueue()", "window.__fwFlushOfflinePrompts ="), ctx);
+  assert.equal(ctx.resolveComposerSelection().resolvedModel, "first");
+  window.__fwQueueOfflinePrompt("send");
+  pick = { family: "Claude", model: "second", effort: "high" };
+  assert.equal(ctx.resolveComposerSelection().resolvedModel, "second");
+  await ctx.flushOfflineQueue();
+  assert.deepEqual(sent, ["send"]);
+  assert.equal(offlineQueue.length, 0);
+  const item = window.__fwQueueOfflinePrompt("hold");
+  manual = true;
+  await ctx.flushOfflineQueue();
+  assert.match(item.failed, /routing/);
+  const route = window.__fwComposerSnapshot().route;
+  for (const field of ["composerFamily", "composerModel", "composerEffort"]) {
+    fields[field] = "changed";
+    assert.notEqual(window.__fwComposerSnapshot().route, route);
+    fields[field] = "Auto";
+  }
+  assert.deepEqual(sent, ["send"]);
+});
+
 test("queued follow-up leaves unsent text intact and pauses after a failed turn", async () => {
   const draft = { value: "B" }, item = { id: "op", text: "A" }, bucket = { items: [item] };
   const gate = Promise.withResolvers();
@@ -125,12 +158,14 @@ test("queued follow-up leaves unsent text intact and pauses after a failed turn"
   assert.equal(draft.value, "B");
 });
 
-for (const change of ["edit", "same text new revision", "attachments", "thread", "failure"]) {
+for (const change of ["edit", "same text new revision", "attachments", "thread", "route", "failure"]) {
   test("Clarify ignores obsolete completion after " + change, async t => {
     const w = dom(t, '<form id="orchForm"><textarea id="orchDraft">A</textarea></form><div id="orchStream"></div><i id="orchClarify" aria-checked="true"></i>');
     const gate = Promise.withResolvers();
     const snap = { attachments: [], thread: "a" };
     w.__fwComposerSnapshot = () => ({ ...snap });
+    const notices = [];
+    w.showToast = text => notices.push(text);
     let calls = 0, submitted = 0;
     w.fetch = () => { ++calls; return gate.promise; };
     const script = read("assets/clarify_flow.js").replace('await import("./generated/v1-routes.js")', '({ V1_ROUTES: { postClarify: "/test" } })');
@@ -140,6 +175,7 @@ for (const change of ["edit", "same text new revision", "attachments", "thread",
     w.orchForm.requestSubmit();
     if (change === "attachments") snap.attachments = [{}];
     else if (change === "thread") snap.thread = "b";
+    else if (change === "route") snap.route = "changed";
     else {
       w.orchDraft.value = change === "same text new revision" ? "A" : "B";
       w.orchDraft.dispatchEvent(new w.Event("input"));
@@ -148,6 +184,7 @@ for (const change of ["edit", "same text new revision", "attachments", "thread",
     await tick();
     assert.equal(calls, 1);
     assert.equal(submitted, 0);
+    assert.ok(notices.some(text => /review and resend/.test(text)));
     assert.equal(w.orchStream.children.length, 0);
     assert.equal(w.orchDraft.value, ["edit","failure"].includes(change) ? "B" : "A");
   });
@@ -359,6 +396,14 @@ test("provider telemetry distinguishes first failure, known empty, hidden and ca
   assert.match(w.overviewProvidersCount.textContent, /Cached 10s ago/);
 });
 
+test("queued steer with a missing turn ID creates no waiting entry", () => {
+  let entries = 0;
+  const ctx = { window: { __fwWorkingTurn: {} }, demo: false, addEntry() { entries++; }, STEER_STATE_WAITING: "waiting" };
+  vm.runInNewContext(section("function steerActiveTurn(", "window.__fwOrchSteer ="), ctx);
+  assert.equal(ctx.steerActiveTurn("keep queued", "op"), false);
+  assert.equal(entries, 0);
+});
+
 test("a lost steer response tracks the operation without enqueuing an extra prompt", async () => {
   const tracked = [], submitted = [], fallback = [];
   const window = {
@@ -378,17 +423,21 @@ test("a lost steer response tracks the operation without enqueuing an extra prom
 
 test("desktop navigation stacks when either side would collide and recenters when it fits", () => {
   const toggles = [], inner = { clientWidth: 788, classList: { toggle: (name, state) => toggles.push([name, state]) } };
+  const brand = { scrollWidth: 310, children: [150, 0, 152].map(width => ({ getBoundingClientRect: () => ({ width }) })) };
   const header = { querySelector: q => ({
-    ".header-inner": inner, ".brand": { scrollWidth: 310 },
-    ".desktop-nav": { scrollWidth: 367 }, ".header-controls": { scrollWidth: 309 }
+    ".header-inner": inner, ".brand": brand,
+    ".desktop-nav": { scrollWidth: 367 }, ".header-controls": { scrollWidth: 135 }
   }[q]), getBoundingClientRect: () => ({ height: 0 }) };
   const ctx = { document: { querySelector: () => header, body: { classList: { contains: () => false } } },
-    window: { innerWidth: 1024 }, getComputedStyle: () => ({ columnGap: "12px", paddingLeft: "16px", paddingRight: "16px" }) };
+    window: { innerWidth: 1024 }, getComputedStyle: el => ({ columnGap: el === brand ? "8px" : "normal", paddingLeft: "16px", paddingRight: "16px" }) };
   vm.runInNewContext(section("function syncDesktopHeaderClearance()", "\n  syncDesktopHeaderClearance();"), ctx);
   ctx.syncDesktopHeaderClearance();
-  inner.clientWidth = 1120;
+  brand.scrollWidth = 152;
+  inner.clientWidth = 1018;
   ctx.syncDesktopHeaderClearance();
-  assert.deepEqual(toggles, [["fw-stack-nav",true], ["fw-stack-nav",false]]);
+  inner.clientWidth = 1019;
+  ctx.syncDesktopHeaderClearance();
+  assert.deepEqual(toggles, [["fw-stack-nav",true], ["fw-stack-nav",true], ["fw-stack-nav",false]]);
 });
 
 test("unsupported usage levers are unavailable and send no mutations", t => {
@@ -398,3 +447,104 @@ test("unsupported usage levers are unavailable and send no mutations", t => {
   assert.equal(w.document.querySelectorAll("button:disabled").length, 6);
   assert.equal(w.usageEffActiveTag.textContent, "Unavailable");
 });
+
+function modalFixture(t) {
+  const w = dom(t, '<dialog id="orchPageOverlay" open><aside id="fwChatsSidebar" class="is-open"></aside>' +
+    '<div id="pane"><button>Close</button><input></div></dialog>');
+  // jsdom does not implement the browser top layer. Both dialogs in this fixture are modal.
+  const select = w.document.querySelectorAll.bind(w.document);
+  w.document.querySelectorAll = selector => select(selector === "dialog:modal" ? "dialog[open]" : selector);
+  w.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  w.HTMLDialogElement.prototype.close = function () { this.open = false; };
+  w.HTMLElement.prototype.scrollIntoView = () => {};
+  w.__fwCloseLeftDrawer = () => w.fwChatsSidebar.classList.remove("is-open");
+  w.eval(read("assets/webview_quick_wins.js"));
+  w.press = (target, key, opts) => target.dispatchEvent(new w.KeyboardEvent("keydown",
+    { key, bubbles: true, cancelable: true, ...opts }));
+  return w;
+}
+
+test("Escape reaches a control inside a modal before the drawer or native cancellation", t => {
+  const w = modalFixture(t);
+  w.pane.innerHTML = "<header><button>Close</button></header><input>";
+  w.pane.querySelector("button").onclick = () => { w.pane.hidden = true; };
+  w.eval(section("pane.onkeydown = event =>", "input.oninput ="));
+  assert.equal(w.press(w.pane.querySelector("input"), "Escape"), false);
+  assert.equal(w.pane.hidden, true);
+  assert.equal(w.fwChatsSidebar.classList.contains("is-open"), true);
+  assert.equal(w.press(w.fwChatsSidebar, "Escape"), false);
+  assert.equal(w.fwChatsSidebar.classList.contains("is-open"), false);
+  assert.equal(w.press(w.orchPageOverlay, "Escape"), true);
+});
+
+test("palette over an open chat drawer owns Escape and leaves the underlying modal untouched", t => {
+  const w = modalFixture(t);
+  w.press(w.orchPageOverlay, "k", { ctrlKey: true });
+  assert.equal(w.fwCmdPalette.open, true);
+  assert.equal(w.fwCmdPalette.querySelector('[role="dialog"]'), null);
+  assert.equal(w.fwCmdPalette.getAttribute("aria-label"), "Command palette");
+  assert.equal(w.__fwLayerOccluded(w.fwChatsSidebar), true);
+  assert.equal(w.press(w.fwCmdInput, "Escape"), false);
+  assert.equal(w.fwCmdPalette.open, false);
+  assert.equal(w.orchPageOverlay.open, true);
+  assert.equal(w.fwChatsSidebar.classList.contains("is-open"), true);
+});
+
+test("late interactive Ops load mounts immediately with the visibility gate installed first", t => {
+  const gate = html.indexOf('<script defer src="assets/monitor_visibility_gate.js">');
+  assert.ok(gate >= 0 && gate < html.indexOf('<script defer src="assets/ops_panels.js">'));
+  const w = dom(t, '<section id="tab-monitor"></section>');
+  Object.defineProperty(w.document, "readyState", { value: "interactive" });
+  let watched = 0;
+  w.FwMonitorVisibilityGate = { watchPanel() { ++watched; } };
+  w.eval(read("assets/ops_panels.js"));
+  assert.equal(watched, 1);
+  assert.ok(w.document.getElementById("fwOpsPanels"));
+});
+
+test("pending and declined script and memory confirmations do not run or replace edits", async t => {
+  const w = dom(t), calls = [], prompts = [];
+  const panel = require("../web/assets/safety_hooks_panel.js").mount({
+    document: w.document, autoLoad: false,
+    confirm: () => { const gate = Promise.withResolvers(); prompts.push(gate); return gate.promise; },
+    fetch: async url => {
+      if (/run$|memory-files\//.test(url)) calls.push(url);
+      return reply({ scripts: [{ id: "x", permissions: { policy: "confirm" }, updated_at_ms: 7 }],
+        memory_files: [{ slot_key: "old" }] });
+    }
+  });
+  await panel.refreshAll();
+  const click = label => [...w.document.querySelectorAll("#fwShBody button")].find(b => b.textContent === label).click();
+  panel.selectTab("scripts");
+  click("Run");
+  panel.selectTab("memory");
+  const text = w.document.querySelector("#fwShBody textarea");
+  text.value = "draft";
+  text.dispatchEvent(new w.Event("input"));
+  click("Edit");
+  await tick();
+  assert.equal(prompts.length, 2);
+  assert.deepEqual(calls, []);
+  prompts.forEach(gate => gate.resolve(false));
+  await tick();
+  assert.deepEqual(calls, []);
+  assert.equal(text.value, "draft");
+});
+
+for (const [status, code, closed] of [[404, "secret_request_not_found", true],
+  [409, "secret_request_not_pending", true], [409, "other_conflict", false], [503, "unavailable", false]]) {
+  test("secret cancellation handles " + code, async t => {
+    const w = dom(t);
+    Object.defineProperty(w.document, "hidden", { value: false });
+    w.fetch = async url => url === "/pending" ? reply({ pending: [{ request_id: "example" }] }) :
+      reply({ error: { code } }, status);
+    w.eval(read("assets/t3_visuals_and_secrets.js").replaceAll('await import("./generated/v1-routes.js")',
+      '({ V1_ROUTES: { getSecretsPending: "/pending", postSecretsIdCancel: "/cancel/{id}" } })'));
+    await w.__fwPollPendingSecrets();
+    const modal = w.fwSecretPromptBackdrop;
+    [...modal.querySelectorAll("button")].find(b => b.textContent === "Cancel").click();
+    await tick();
+    assert.equal(modal.classList.contains("is-open"), !closed);
+    if (!closed) assert.match(modal.textContent, /Retry Cancel/);
+  });
+}

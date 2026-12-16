@@ -279,7 +279,7 @@
           actBtn("Run", async () => {
             const body = {};
             if (sc.permissions?.policy === "confirm") {
-              if (!confirmAction("Run " + (sc.name || sc.id) + " at revision " + sc.updated_at_ms + "?")) return;
+              if (!(await confirmAction("Run " + (sc.name || sc.id) + " at revision " + sc.updated_at_ms + "?"))) return;
               body.confirmed_revision = sc.updated_at_ms;
             }
             const r = await apiJson(fetchFn, "POST", base + "/run", body);
@@ -316,8 +316,10 @@
           el("strong", { className: "mono", textContent: f.slot_key }),
           el("span", { className: "setting-desc mono", textContent: f.bytes != null ? (f.bytes + " B") : "? B" }),
           actBtn("Edit", async () => {
-            if (saving || (draft && !confirmAction("Discard unsaved memory edits and open " + f.slot_key + "?"))) return;
+            if (saving) return;
             const token = ++selection;
+            if (draft && !(await confirmAction("Discard unsaved memory edits and open " + f.slot_key + "?"))) return;
+            if (token !== selection || saving) return;
             const r = await apiJson(fetchFn, "GET", "/v1/memory-files/" + encodeURIComponent(f.slot_key));
             if (token !== selection) return;
             if (r.ok && r.data?.memory_file?.slot_key === f.slot_key) {

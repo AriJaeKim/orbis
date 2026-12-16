@@ -442,7 +442,7 @@
     if (mon) mounted = mount(mon);
   }
   if (typeof document !== "undefined") {
-    if (document.readyState !== "complete") document.addEventListener("DOMContentLoaded", boot, { once: true });
+    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot, { once: true });
     else boot();
   }
 })();

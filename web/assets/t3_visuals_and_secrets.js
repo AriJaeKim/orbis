@@ -144,7 +144,10 @@
           body: "{}"
         });
         const receipt = await response.json();
-        if (!response.ok || receipt?.ok !== true) throw Error();
+        const code = receipt?.error?.code;
+        const closed = (response.status === 404 && code === "secret_request_not_found") ||
+          (response.status === 409 && code === "secret_request_not_pending");
+        if (!closed && (!response.ok || receipt?.ok !== true)) throw Error();
         clearAndClose();
       } catch (_) {
         errEl.textContent = "Cancellation unconfirmed. Retry Cancel.";

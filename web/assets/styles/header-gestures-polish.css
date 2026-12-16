@@ -19,6 +19,10 @@
     justify-self: start !important;
     min-width: 0 !important;
   }
+  html body .app-header .brand > * {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
   html body .app-header .desktop-nav {
     grid-column: 2 !important;
     justify-self: center !important;

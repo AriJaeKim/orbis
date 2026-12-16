@@ -97,20 +97,21 @@
   window.addEventListener("resize", syncDrawers);
   syncDrawers();
 
+  // DOM order is not the top-layer order. A second modal can cover a drawer inside the first.
+  function layerOccluded(layer) {
+    return [...document.querySelectorAll("dialog:modal")].some(modal => !modal.contains(layer));
+  }
+  window.__fwLayerOccluded = layerOccluded;
+
+  // Let focused controls handle Escape before drawers and the browser's native dialog cancel.
   window.addEventListener("keydown", ev => {
-    if (!["Tab", "Escape"].includes(ev.key)) return;
-    const modal = document.querySelector("dialog:modal");
-    const layer = document.querySelector(".fw4-overlay, #settingsBackdrop.is-open, #onboardingBackdrop.is-open") ||
-      (inbox?.classList.contains("is-open") ? inbox : rail?.classList.contains("is-open") ? rail : null);
-    if (modal && !modal.contains(layer)) {
-      if (ev.key === "Escape") ev.stopImmediatePropagation();
-      return;
-    }
+    if (ev.defaultPrevented || ev.isComposing || !["Tab", "Escape"].includes(ev.key)) return;
+    const layer = [...document.querySelectorAll(".fw4-overlay, #settingsBackdrop.is-open, #onboardingBackdrop.is-open"),
+      inbox, rail].find(el => el && (el.classList.contains("fw4-overlay") || el.classList.contains("is-open")) && !layerOccluded(el));
     if (!layer) return;
     if (ev.key === "Escape") {
       if (layer !== inbox && layer !== rail) return;
       ev.preventDefault();
-      ev.stopImmediatePropagation();
       if (layer === inbox) window.__fwCloseRightDrawer();
       else window.__fwCloseLeftDrawer();
       return;
@@ -122,14 +123,15 @@
       ev.preventDefault();
       eligible[ev.shiftKey ? eligible.length - 1 : 0].focus();
     }
-  }, true);
+  });
 
   const backdrop = document.createElement("dialog");
+  backdrop.setAttribute("aria-label", "Command palette");
   backdrop.className = "fw-cmd-backdrop";
   backdrop.id = "fwCmdPalette";
   backdrop.hidden = true;
   backdrop.innerHTML =
-    '<div class="fw-cmd-modal" role="dialog" aria-modal="true" aria-label="Command palette">' +
+    '<div class="fw-cmd-modal">' +
     '<input type="search" class="fw-cmd-input" id="fwCmdInput" role="combobox" aria-label="Find commands and threads" aria-controls="fwCmdList" aria-expanded="false" ' +
     'placeholder="Jump to tab, action, or thread… (Esc to close)" autocomplete="off">' +
     '<div class="fw-cmd-list" id="fwCmdList" role="listbox"></div>' +
@@ -234,7 +236,12 @@
     else if (ev.key === "ArrowDown") { ev.preventDefault(); selIdx = (selIdx + 1) % Math.max(1, currentItems.length); renderCmdList(); }
     else if (ev.key === "ArrowUp") { ev.preventDefault(); selIdx = (selIdx - 1 + Math.max(1, currentItems.length)) % Math.max(1, currentItems.length); renderCmdList(); }
     else if (ev.key === "Enter" && currentItems[selIdx]) { ev.preventDefault(); const fn = currentItems[selIdx].run; closeCmd(); fn(); }
-    else if (ev.key === "Escape") { ev.preventDefault(); closeCmd(); }
+  });
+  backdrop.addEventListener("keydown", ev => {
+    if (ev.key !== "Escape" || ev.isComposing || ev.defaultPrevented) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    closeCmd();
   });
 
   document.addEventListener("keydown", (ev) => {
@@ -245,9 +252,6 @@
     } else if (mod && String(ev.key).toLowerCase() === "b" && window.innerWidth >= 1024) {
       ev.preventDefault();
       toggleLeftSidebar();
-    } else if (ev.key === "Escape" && !backdrop.hidden) {
-      ev.preventDefault();
-      closeCmd();
     }
   });
 })();
