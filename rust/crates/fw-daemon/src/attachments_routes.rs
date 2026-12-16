@@ -385,7 +385,11 @@ mod tests {
             providers: &serde_json::Value::Null,
         };
         let send = |query: &str, mime: &str, data: &[u8]| {
-            let mut raw = format!("POST /v1/attachments{query} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n\r\n", data.len()).into_bytes();
+            let mut raw = format!(
+                "POST /v1/attachments{query} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n\r\n",
+                data.len()
+            )
+            .into_bytes();
             raw.extend_from_slice(data);
             route_with_web_host(&raw, &snap, &web, Some(&key), Utc::now())
         };
