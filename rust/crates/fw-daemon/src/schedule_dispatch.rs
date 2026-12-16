@@ -396,7 +396,7 @@ impl ScheduleRoutes {
                     body["provider"] = json!(provider);
                     body["model"] = json!(run.model);
                 }
-                let response = crate::web_host_routes::respond_api_prompt_with_stores(
+                let mut response = crate::web_host_routes::respond_api_prompt_with_stores(
                     None,
                     body.to_string().as_bytes(),
                     snap,
@@ -405,6 +405,30 @@ impl ScheduleRoutes {
                     self.eval.as_ref(),
                     Utc::now(),
                 );
+                if response.status == 409
+                    && run.use_schedule_provider
+                    && serde_json::from_slice::<Value>(&response.body).is_ok_and(|v| {
+                        matches!(
+                            v["error"]["code"].as_str(),
+                            Some("ml_provider_excluded" | "claude_ml_context_excluded")
+                        )
+                    })
+                {
+                    configured.schedule_auto = true;
+                    if let Some(obj) = body.as_object_mut() {
+                        obj.remove("provider");
+                        obj.remove("model");
+                    }
+                    response = crate::web_host_routes::respond_api_prompt_with_stores(
+                        None,
+                        body.to_string().as_bytes(),
+                        snap,
+                        Some(&configured),
+                        self.policy.as_ref(),
+                        self.eval.as_ref(),
+                        Utc::now(),
+                    );
+                }
                 if response.status != 200 {
                     if response.status == 409
                         && serde_json::from_slice::<Value>(&response.body)
