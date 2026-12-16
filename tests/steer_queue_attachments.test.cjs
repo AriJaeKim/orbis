@@ -441,47 +441,86 @@ test("runLiveOrchPrompt detaches composer attachments before async thread creati
   assert.match(livePromptSrc, /renderAttachments\(\)/);
 });
 
-test("failed async send preserves detached attachments separately when composer has new draft or pending upload", () => {
-  const helperSrc = section("const restoreOrStashDetachedAttachments = (items) => {", "if (adhocSend) {");
+test("failed async send preserves detached attachments with recovery buttons and does not restore Ad-Hoc caption during active upload", async () => {
+  const finishSrc = section("function finishAdhocDispatch(result, promptText, canRestoreDraft) {", "async function runLiveOrchPrompt(message, opts) {");
+  const helperSrc = section("const restoreOrStashDetachedAttachments = (items, failedPromptText) => {", "if (adhocSend) {");
+  const adhocSrc = section("if (adhocSend) {", "if (opts?.overview) openPage(true);");
   const released = [];
   const toasts = [];
+  const entries = [];
   let rendered = 0;
-  const draft = { value: "New draft text" };
-  const state = { attachments: [], attachmentUploads: 0, failedAttachments: [] };
+  let clarity = 0;
+  const draft = { value: "" };
+  const inline = { value: "" };
+  const oldImg = { name: "old.png", previewUrl: "blob:old" };
+  const oldImg2 = { name: "old2.png", previewUrl: "blob:old2" };
+  const state = { attachments: [oldImg], attachmentUploads: 0 };
+  let rejectSubmit;
   const ctx = vm.createContext({
     draft,
+    inline,
     state,
+    adhocSend: true,
+    opts: {},
+    promptId: "p_test",
+    promptText: "Old caption",
+    attachments: [oldImg],
+    detachedAttachments: [],
+    document: { createElement: (tag) => makeEl(tag) },
+    addEntry: (role, label, text) => {
+      const entry = { role, label, text, row: makeEl("div") };
+      entries.push(entry);
+      return entry;
+    },
     renderAttachments: () => { rendered += 1; },
+    updateGoalClarity: () => { clarity += 1; },
+    submitComposer: () => new Promise((resolve) => { rejectSubmit = () => resolve({ ok: false, error: "network down" }); }),
     window: {
       __fwReleaseAttachments: (items) => released.push(...items),
       showToast: (msg) => toasts.push(msg)
     }
   });
-  vm.runInContext(helperSrc + "\nthis.restoreOrStashDetachedAttachments = restoreOrStashDetachedAttachments;", ctx);
+  vm.runInContext(
+    finishSrc + "\n" + helperSrc + "\nasync function runAdhoc() {\n" + adhocSrc + "\n}\nthis.runAdhoc = runAdhoc;\nthis.restoreOrStashDetachedAttachments = restoreOrStashDetachedAttachments;",
+    ctx
+  );
 
-  const oldImg = { name: "old.png", previewUrl: "blob:old" };
-  // 1. Concurrent typed draft -> do not inject oldImg into state.attachments; stash separately.
-  assert.equal(ctx.restoreOrStashDetachedAttachments([oldImg]), false);
+  // Start Ad-Hoc send; while in flight, user starts uploading a new file (draft text is empty).
+  const pending = ctx.runAdhoc();
   assert.deepEqual(state.attachments, []);
-  assert.deepEqual(state.failedAttachments, [oldImg]);
-  assert.equal(rendered, 0);
+  state.attachmentUploads = 1;
+  rejectSubmit();
+  const res = await pending;
+  assert.equal(res.ok, false);
+  // Old caption and old attachment must NOT be injected into the active upload draft.
+  assert.equal(draft.value, "");
+  assert.deepEqual(state.attachments, []);
   assert.equal(released.length, 0);
   assert.match(toasts.at(-1), /kept separate/i);
 
-  // 2. Empty draft but upload in flight -> keep separate and release superseded failedAttachments.
-  draft.value = "";
-  state.attachmentUploads = 1;
-  const oldImg2 = { name: "old2.png", previewUrl: "blob:old2" };
-  assert.equal(ctx.restoreOrStashDetachedAttachments([oldImg2]), false);
-  assert.deepEqual(state.attachments, []);
-  assert.deepEqual(state.failedAttachments, [oldImg2]);
-  assert.deepEqual(released, [oldImg]);
+  // Second failure creates its own recovery entry without overwriting or revoking the first.
+  assert.equal(ctx.restoreOrStashDetachedAttachments([oldImg2], "Second caption"), false);
+  assert.equal(released.length, 0);
+  const recoveryEntries = entries.filter((e) => e.label === "Attachments");
+  assert.equal(recoveryEntries.length, 2);
 
-  // 3. Idle composer -> restore directly into state.attachments.
+  // Clicking Restore while uploading is blocked; once upload finishes, Restore recovers oldImg + caption.
+  const [restore1, discard1] = recoveryEntries[0].row.children.filter((c) => c && typeof c.click === "function");
+  restore1.click();
+  assert.deepEqual(state.attachments, []);
+  assert.match(toasts.at(-1), /Wait for current uploads/i);
   state.attachmentUploads = 0;
-  assert.equal(ctx.restoreOrStashDetachedAttachments([oldImg2]), true);
-  assert.deepEqual(state.attachments, [oldImg2]);
-  assert.equal(rendered, 1);
+  restore1.click();
+  assert.deepEqual(state.attachments, [oldImg]);
+  assert.equal(draft.value, "Old caption");
+  assert.equal(restore1.disabled, true);
+  assert.equal(discard1.disabled, true);
+
+  // Clicking Discard on the second recovery entry releases oldImg2 without touching state.attachments.
+  const [, discard2] = recoveryEntries[1].row.children.filter((c) => c && typeof c.click === "function");
+  discard2.click();
+  assert.deepEqual(released, [oldImg2]);
+  assert.deepEqual(state.attachments, [oldImg]);
 });
 
 test("extracted runFollowUp remains compatible without queuedAttachments in scope", async () => {

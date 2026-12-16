@@ -36484,7 +36484,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     }
     // Surfaces a detached Ad-Hoc thread in the sidebar without leaving the Main Console, so the
     // user can keep sending; on failure the prompt goes back into an empty composer.
-    function finishAdhocDispatch(result, promptText) {
+    function finishAdhocDispatch(result, promptText, canRestoreDraft) {
       if (result && result.ok && result.handled) {
         addEntry("system", "Fleet Watch", result.reply || "Done.");
         return result;
@@ -36505,7 +36505,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       }
       const errMsg = (result && result.error) || "request failed";
       addEntry("system", "Ad-Hoc", "Ad-Hoc thread not started: " + errMsg);
-      if (!draft.value.trim()) {
+      const allowRestore = canRestoreDraft === undefined
+        ? (!String(draft.value || "").trim() && !state.attachments.length && !(Number(state.attachmentUploads) > 0))
+        : !!canRestoreDraft;
+      if (allowRestore && !String(draft.value || "").trim()) {
         draft.value = promptText;
         updateGoalClarity();
       }
@@ -36536,7 +36539,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const promptId = opts?.promptId || ("p_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8));
       window.__fwLastPromptText = promptText;
       let detachedAttachments = [];
-      const restoreOrStashDetachedAttachments = (items) => {
+      const restoreOrStashDetachedAttachments = (items, failedPromptText) => {
         if (!items.length) return false;
         const composerIdle = !String(draft.value || "").trim() && !state.attachments.length && !(Number(state.attachmentUploads) > 0);
         if (composerIdle) {
@@ -36544,10 +36547,41 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           renderAttachments();
           return true;
         }
-        if (Array.isArray(state.failedAttachments) && state.failedAttachments.length) {
-          window.__fwReleaseAttachments?.(state.failedAttachments);
+        const saved = items.slice();
+        const names = saved.map((a) => String(a?.name || "file")).join(", ");
+        const entry = typeof addEntry === "function"
+          ? addEntry("system", "Attachments", "Send failed; kept separate from your current draft: " + names + " ")
+          : null;
+        if (entry?.row && typeof document !== "undefined") {
+          const restoreBtn = document.createElement("button");
+          restoreBtn.type = "button";
+          restoreBtn.className = "mini-btn";
+          restoreBtn.textContent = "Restore to composer";
+          const dismissBtn = document.createElement("button");
+          dismissBtn.type = "button";
+          dismissBtn.className = "mini-btn";
+          dismissBtn.textContent = "Discard";
+          restoreBtn.addEventListener("click", () => {
+            if (Number(state.attachmentUploads) > 0) {
+              window.showToast?.("Wait for current uploads to finish before restoring");
+              return;
+            }
+            state.attachments = state.attachments.concat(saved);
+            if (!String(draft.value || "").trim() && failedPromptText) draft.value = failedPromptText;
+            renderAttachments();
+            updateGoalClarity();
+            restoreBtn.disabled = true;
+            dismissBtn.disabled = true;
+            restoreBtn.textContent = "Restored";
+          });
+          dismissBtn.addEventListener("click", () => {
+            window.__fwReleaseAttachments?.(saved);
+            restoreBtn.disabled = true;
+            dismissBtn.disabled = true;
+            dismissBtn.textContent = "Discarded";
+          });
+          entry.row.append(restoreBtn, " ", dismissBtn);
         }
-        state.failedAttachments = items.slice();
         window.showToast?.("Previous send failed; its attachments were kept separate from your current draft");
         return false;
       };
@@ -36567,17 +36601,19 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         return Promise.resolve(submitComposer(undefined, { promptId, skipNlRoute: true, skipEnsureThread: true, adhoc: true, attachments, queuedPrompt: opts?.queued ? promptText : undefined }))
           .catch((err) => ({ ok: false, error: err?.message || "request failed" }))
           .then((result) => {
+            const composerIdle = !String(draft.value || "").trim() && !state.attachments.length && !(Number(state.attachmentUploads) > 0);
+            let restored = false;
             if (attachments.length) {
               if (result?.ok) {
                 window.__fwReleaseAttachments?.(attachments);
               } else if (!opts?.queued && detachedAttachments.length) {
-                restoreOrStashDetachedAttachments(detachedAttachments);
+                restored = restoreOrStashDetachedAttachments(detachedAttachments, promptText);
                 detachedAttachments = [];
               } else {
                 window.__fwReleaseAttachments?.(attachments);
               }
             }
-            return finishAdhocDispatch(result, promptText);
+            return finishAdhocDispatch(result, promptText, restored || composerIdle);
           });
       }
       if (opts?.overview) openPage(true);
@@ -36630,7 +36666,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           if (opts?.queued && stayTargetId) opts.onTarget?.(stayTargetId);
         } catch (err) {
           if (!opts?.queued && !userEntry.row.isConnected) {
-            const restoredAttachments = detachedAttachments.length ? restoreOrStashDetachedAttachments(detachedAttachments) : false;
+            const restoredAttachments = detachedAttachments.length ? restoreOrStashDetachedAttachments(detachedAttachments, promptText) : false;
             detachedAttachments = [];
             if (!String(draft.value || "").trim() && (restoredAttachments || (!state.attachments.length && !(Number(state.attachmentUploads) > 0)))) {
               draft.value = promptText;
