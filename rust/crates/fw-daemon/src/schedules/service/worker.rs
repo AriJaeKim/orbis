@@ -9,7 +9,9 @@ use std::{
     thread,
 };
 
-/// Only the primary may expose the scheduler worker and run-now endpoint.
+/// Only the primary exposes the background-ticking scheduler worker.
+/// `EditOnly` (shared-state) daemons never run background ticks, and only
+/// permit manual `Run Now` when an executing dispatcher is wired.
 #[derive(Clone, Default)]
 pub enum ScheduleAccess {
     /// `daemon_schedules.enabled` is not `true` (the default).
@@ -70,17 +72,68 @@ impl ScheduleAccess {
         }
     }
 
-    pub(crate) fn edit_only(state_dir: &Path) -> Self {
-        match Self::open(state_dir) {
+    pub(crate) fn into_edit_only(self) -> Self {
+        match self {
             Self::Ready(service) => Self::EditOnly(service),
             other => other,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn edit_only(state_dir: &Path) -> Self {
+        Self::open(state_dir).into_edit_only()
     }
 
     pub fn service(&self) -> Option<&Arc<ScheduleService>> {
         match self {
             Self::Ready(service) => Some(service),
             Self::Disabled | Self::StoreUnavailable | Self::EditOnly(_) => None,
+        }
+    }
+
+    /// Manual-run service for `EditOnly` daemons with an executing dispatcher.
+    /// Returns `None` for record-only or non-`EditOnly` accesses.
+    pub(crate) fn manual_run_service(&self) -> Option<&Arc<ScheduleService>> {
+        match self {
+            Self::EditOnly(service) if service.dispatcher_executes() => Some(service),
+            _ => None,
+        }
+    }
+}
+
+impl ScheduleService {
+    /// Block until a manual run is queued, a deferred manual retry/commit is
+    /// due, or `stop` is set. Idle queues wait indefinitely with zero polling.
+    fn wait_for_manual_work(&self, stop: &AtomicBool) {
+        const RETRY_FLOOR_MS: i64 = 250;
+        const RETRY_CEILING_MS: i64 = 5_000;
+        const COMMIT_RETRY_MS: u64 = 1_000;
+
+        let pending = self.lock_pending();
+        if !pending.is_empty() || stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let retry_wait = {
+            let retries = self.lock_retries();
+            if let Some(earliest) = retries.waiting.iter().map(|e| e.ready_at_ms).min() {
+                let delta_ms = earliest.saturating_sub(Utc::now().timestamp_millis());
+                Some(Duration::from_millis(
+                    delta_ms.clamp(RETRY_FLOOR_MS, RETRY_CEILING_MS) as u64,
+                ))
+            } else if !retries.pending_commits.is_empty() || !retries.pending_outputs.is_empty() {
+                Some(Duration::from_millis(COMMIT_RETRY_MS))
+            } else {
+                None
+            }
+        };
+        if let Some(timeout) = retry_wait {
+            drop(self.wake.wait_timeout_while(pending, timeout, |pending| {
+                pending.is_empty() && !stop.load(Ordering::Relaxed)
+            }));
+        } else {
+            drop(self.wake.wait_while(pending, |pending| {
+                pending.is_empty() && !stop.load(Ordering::Relaxed)
+            }));
         }
     }
 }
@@ -124,6 +177,51 @@ impl SchedulerWorker {
                 }
                 while !worker_service.lock_pending().is_empty() {
                     run_guarded(&|| worker_service.drain_pending(Utc::now().timestamp_millis()));
+                }
+                run_guarded(&|| {
+                    let mut r = ScheduleTickReport::default();
+                    worker_service.flush_pending_commits(&mut r);
+                    r
+                });
+            })?;
+        Ok(Self {
+            service,
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    /// Manual-only worker for `EditOnly` (shared-state) daemons: wakes only for
+    /// explicit manual runs queued on this process, never acquires the primary
+    /// scheduler's `schedules.worker.lock`, never reconciles another daemon's
+    /// pending entries, and never polls cadence-due schedules or catalog loops.
+    pub fn spawn_manual(service: Arc<ScheduleService>) -> io::Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let worker_service = Arc::clone(&service);
+        let handle = thread::Builder::new()
+            .name(SCHEDULER_THREAD_NAME.into())
+            .spawn(move || {
+                let run_guarded =
+                    |f: &dyn Fn() -> ScheduleTickReport| match catch_unwind(AssertUnwindSafe(f)) {
+                        Ok(report) => {
+                            if let Some(err) = &report.store_error {
+                                eprintln!("fw-daemon: manual schedule run store error: {err}");
+                            }
+                        }
+                        Err(_) => {
+                            eprintln!("fw-daemon: manual schedule run panicked");
+                        }
+                    };
+                while !worker_stop.load(Ordering::Relaxed) {
+                    worker_service.wait_for_manual_work(&worker_stop);
+                    if worker_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    run_guarded(&|| worker_service.drain_manual(Utc::now().timestamp_millis()));
+                }
+                while !worker_service.lock_pending().is_empty() {
+                    run_guarded(&|| worker_service.drain_manual(Utc::now().timestamp_millis()));
                 }
                 run_guarded(&|| {
                     let mut r = ScheduleTickReport::default();

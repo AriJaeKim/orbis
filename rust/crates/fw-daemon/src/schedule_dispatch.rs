@@ -7,15 +7,18 @@ pub(super) fn respond_schedules(
     access: Option<&ScheduleAccess>,
     now: DateTime<Utc>,
 ) -> Response {
-    let service = match access {
+    let (service, edit_only) = match access {
         None | Some(ScheduleAccess::Disabled) => return error(503, "endpoint_unavailable"),
         Some(ScheduleAccess::StoreUnavailable) => {
             return error(503, "schedules_store_unavailable");
         }
-        Some(ScheduleAccess::EditOnly(_)) if matches!(res, Resource::ScheduleRun(_)) => {
+        Some(ScheduleAccess::EditOnly(service))
+            if matches!(res, Resource::ScheduleRun(_)) && !service.dispatcher_executes() =>
+        {
             return error(503, "endpoint_unavailable");
         }
-        Some(ScheduleAccess::Ready(service) | ScheduleAccess::EditOnly(service)) => service,
+        Some(ScheduleAccess::Ready(service)) => (service, false),
+        Some(ScheduleAccess::EditOnly(service)) => (service, true),
     };
     let now_ms = now.timestamp_millis();
     let scheduler = access.map_or_else(
@@ -102,7 +105,12 @@ pub(super) fn respond_schedules(
             if let Err(r) = require_empty_run_body(head.body) {
                 return r;
             }
-            match service.request_run(id, now_ms) {
+            let queued = if edit_only {
+                service.request_manual_run(id, now_ms)
+            } else {
+                service.request_run(id, now_ms)
+            };
+            match queued {
                 Ok(schedule) => json_response(
                     202,
                     &json!({
@@ -569,5 +577,141 @@ mod tests {
         );
         assert_eq!(event.summary.as_deref(), Some("short"));
         assert!(subscriptions.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn edit_only_run_now_executes_when_wired_and_fails_closed_when_record_only() {
+        use crate::schedules::{ScheduleDispatcher, SchedulerWorker};
+        use std::sync::Mutex as StdMutex;
+        use std::time::{Duration, Instant};
+
+        #[derive(Default)]
+        struct Capture(StdMutex<Vec<String>>);
+        impl ScheduleDispatcher for Capture {
+            fn dispatch(&self, run: &DueScheduleRun) -> Result<String, String> {
+                self.0.lock().unwrap().push(run.schedule_id.clone());
+                Ok("manual-ok".into())
+            }
+        }
+
+        let dir = crate::storage::tests::temp_root("sched-editonly-http");
+        let now = Utc::now();
+        // Primary holds schedules.worker.lock concurrently, as PROD does alongside DEV.
+        let primary = ScheduleAccess::open(&dir);
+        let _ = primary.service().unwrap().tick(now.timestamp_millis());
+
+        let capture = Arc::new(Capture::default());
+        let wired = ScheduleAccess::open_with_dispatcher(&dir, Box::new(Arc::clone(&capture)))
+            .into_edit_only();
+        let manual_svc = wired.manual_run_service().expect("wired edit-only service");
+        let mut worker = SchedulerWorker::spawn_manual(Arc::clone(manual_svc)).unwrap();
+
+        let send = |access: &ScheduleAccess, method: &str, path: &str, body: &[u8]| {
+            const TOKEN: &str = "edit-only-test-token-0123456789abcdef";
+            let token = BearerToken::new(TOKEN).unwrap();
+            let raw = format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let mut bytes = raw.into_bytes();
+            bytes.extend_from_slice(body);
+            let status_json = json!({});
+            let providers_json = json!({});
+            route_full(
+                &bytes,
+                &Snapshot {
+                    status: &status_json,
+                    providers: &providers_json,
+                },
+                RouteServices {
+                    schedules: Some(access),
+                    ..RouteServices::default()
+                },
+                Some(&token),
+                &T3QuotaConfig::default(),
+                now,
+            )
+        };
+
+        // Seed an overdue cadence schedule directly to prove background ticks stay disabled.
+        let overdue_id = manual_svc
+            .store()
+            .create(
+                serde_json::from_value(json!({
+                    "name": "overdue-cron",
+                    "prompt": "background",
+                    "cadence": {"kind": "interval", "interval_secs": 60}
+                }))
+                .unwrap(),
+                now.timestamp_millis() - 120_000,
+            )
+            .unwrap()
+            .id;
+
+        let created = send(
+            &wired,
+            "POST",
+            "/v1/schedules",
+            br#"{"name":"manual-job","prompt":"run now","cadence":{"kind":"interval","interval_secs":3600}}"#,
+        );
+        assert_eq!(created.status, 201);
+        let created_json: Value = serde_json::from_slice(&created.body).unwrap();
+        let id = created_json["schedule"]["id"].as_str().unwrap().to_owned();
+
+        // Wired EditOnly accepts explicit POST /v1/schedules/:id/run and executes it.
+        let run_path = format!("/v1/schedules/{id}/run");
+        let ran = send(&wired, "POST", &run_path, b"");
+        assert_eq!(ran.status, 202);
+        let ran_json: Value = serde_json::from_slice(&ran.body).unwrap();
+        assert_eq!(ran_json["queued"], true);
+        assert_eq!(ran_json["run_status"], "queued");
+        assert!(ran_json["occurrence_id"].as_str().is_some());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if manual_svc
+                .store()
+                .get(&id)
+                .unwrap()
+                .unwrap()
+                .last_outcome
+                .as_deref()
+                == Some("manual-ok")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let finished = manual_svc.store().get(&id).unwrap().unwrap();
+        assert_eq!(finished.last_outcome.as_deref(), Some("manual-ok"));
+        assert_eq!(finished.run_count, 1);
+        assert_eq!(*capture.0.lock().unwrap(), vec![id.clone()]);
+        assert_eq!(
+            manual_svc.store().get(&overdue_id).unwrap().unwrap().run_count,
+            0,
+            "overdue cadence schedule must not fire in EditOnly mode"
+        );
+
+        let listed = send(&wired, "GET", "/v1/schedules", b"");
+        assert_eq!(listed.status, 200);
+        let listed_json: Value = serde_json::from_slice(&listed.body).unwrap();
+        assert_eq!(listed_json["scheduler"]["mode"], "edit_only");
+        assert_eq!(listed_json["scheduler"]["executes"], false);
+        assert!(listed_json["scheduler"]["last_tick"].is_null());
+
+        worker.shutdown();
+
+        // Record-only EditOnly (no prompt executor wired) still fails closed with 503.
+        let record_only = ScheduleAccess::edit_only(&dir);
+        let refused = send(&record_only, "POST", &run_path, b"");
+        assert_eq!(refused.status, 503);
+        let refused_json: Value = serde_json::from_slice(&refused.body).unwrap();
+        assert_eq!(refused_json["error"]["code"], "endpoint_unavailable");
+        assert_eq!(
+            manual_svc.store().get(&id).unwrap().unwrap().run_count,
+            1,
+            "refused 503 must not increment run_count"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

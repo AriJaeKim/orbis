@@ -187,35 +187,33 @@ where
         .clone()
         .map(|executor| executor as Arc<dyn crate::web_host_routes::PromptExecutor>);
     let schedule_routes = crate::http::schedule_dispatch::Routes::default();
+    let open_schedules = || {
+        let dispatcher: Box<dyn crate::schedules::ScheduleDispatcher> =
+            if let Some(ref service) = harness_service {
+                let mut dispatcher =
+                    PromptExecutorScheduleDispatcher::for_harness(Arc::clone(service), &fw_dir)
+                        .with_local_concurrency(Arc::clone(&shared_local_concurrency))
+                        .with_toggle_store(ToggleStore::new(dir))
+                        .with_cloud_fallback_snapshot(schedule_cloud_snapshot(
+                            dir,
+                            options.providers.clone(),
+                        ));
+                dispatcher.routes = schedule_routes.clone();
+                Box::new(dispatcher)
+            } else {
+                Box::new(crate::schedules::RecordOnlyDispatcher)
+            };
+        ScheduleAccess::open_with_limits(
+            dir,
+            dispatcher,
+            options.schedule_limits,
+            Some(host_ram_probe()),
+        )
+    };
     let schedule_access = if options.shared_state && http.is_some() {
-        ScheduleAccess::edit_only(dir)
+        open_schedules().into_edit_only()
     } else if options.schedules.enabled && http.is_some() {
-        if let Some(ref service) = harness_service {
-            ScheduleAccess::open_with_limits(
-                dir,
-                Box::new({
-                    let mut dispatcher =
-                        PromptExecutorScheduleDispatcher::for_harness(Arc::clone(service), &fw_dir)
-                            .with_local_concurrency(Arc::clone(&shared_local_concurrency))
-                            .with_toggle_store(ToggleStore::new(dir))
-                            .with_cloud_fallback_snapshot(schedule_cloud_snapshot(
-                                dir,
-                                options.providers.clone(),
-                            ));
-                    dispatcher.routes = schedule_routes.clone();
-                    dispatcher
-                }),
-                options.schedule_limits,
-                Some(host_ram_probe()),
-            )
-        } else {
-            ScheduleAccess::open_with_limits(
-                dir,
-                Box::new(crate::schedules::RecordOnlyDispatcher),
-                options.schedule_limits,
-                Some(host_ram_probe()),
-            )
-        }
+        open_schedules()
     } else {
         ScheduleAccess::Disabled
     };
@@ -508,10 +506,16 @@ where
     } else {
         None
     };
-    let mut scheduler = schedule_access
-        .service()
-        .map(|service| SchedulerWorker::spawn(Arc::clone(service), options.schedules.tick_interval))
-        .transpose()?;
+    let mut scheduler = if let Some(service) = schedule_access.service() {
+        Some(SchedulerWorker::spawn(
+            Arc::clone(service),
+            options.schedules.tick_interval,
+        )?)
+    } else if let Some(service) = schedule_access.manual_run_service() {
+        Some(SchedulerWorker::spawn_manual(Arc::clone(service))?)
+    } else {
+        None
+    };
     let path = dir.join("status.json");
     let mut status = match read(&path, 192 * 1024)
         .ok()
@@ -532,7 +536,7 @@ where
                 .is_some_and(|svc| svc.pr_watcher().is_some()),
             hook_timer_worker_running: hook_timer_worker.is_some(),
             schedule_executor_attached: schedules_execute,
-            scheduler_running: scheduler.is_some(),
+            scheduler_running: scheduler.is_some() && schedule_access.service().is_some(),
             ..Default::default()
         };
         server.capture_runtime(options, workers);

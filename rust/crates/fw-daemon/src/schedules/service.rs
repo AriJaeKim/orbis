@@ -384,7 +384,8 @@ impl ScheduleService {
 
     // Acquire before creating any Pending record, including manual requests
     // before the first tick. Keep ownership through busy waits and shutdown.
-    // Edit-only services never enqueue or tick, so they never take this lock.
+    // Edit-only services never run background ticks or orphan recovery, so
+    // they never take this lock.
     fn ensure_worker(&self) -> Result<(), ScheduleError> {
         let Some(path) = &self.store.path else {
             return Ok(());
@@ -418,6 +419,17 @@ impl ScheduleService {
     /// backlog is full, before anything is recorded.
     pub fn request_run(&self, id: &str, now_ms: i64) -> Result<ScheduleRecord, ScheduleError> {
         self.ensure_worker()?;
+        self.request_manual_run(id, now_ms)
+    }
+
+    /// Record a manual run and queue it without taking the primary scheduler's
+    /// worker lock (used by `EditOnly` / `--shared-state` daemons alongside a
+    /// live primary scheduler).
+    pub fn request_manual_run(
+        &self,
+        id: &str,
+        now_ms: i64,
+    ) -> Result<ScheduleRecord, ScheduleError> {
         let mut pending = self.reserve_pending()?;
         let (record, run) = self.store.run_now(id, now_ms)?;
         pending.push_back(run);
@@ -719,6 +731,27 @@ impl ScheduleService {
             &|| *ram.get_or_init(|| self.ram_above_ceiling()),
             || windows.get_or_init(|| self.dispatcher.quota_windows(now_ms)),
         );
+        self.dispatch_runs(runs, now_ms, started, report)
+    }
+
+    /// Drain only manually queued runs (and their retries/pending commits)
+    /// without taking the primary worker lock, reconciling another daemon's
+    /// pending entries, or polling cadence-due schedules/loops.
+    pub fn drain_manual(&self, now_ms: i64) -> ScheduleTickReport {
+        let started = std::time::Instant::now();
+        let mut report = ScheduleTickReport::default();
+        self.flush_pending_commits(&mut report);
+        let windows = OnceCell::new();
+        let ram = OnceCell::new();
+        let runs = self.take_queued(
+            now_ms,
+            &mut report,
+            &|| *ram.get_or_init(|| self.ram_above_ceiling()),
+            || windows.get_or_init(|| self.dispatcher.quota_windows(now_ms)),
+        );
+        if runs.is_empty() {
+            return report;
+        }
         self.dispatch_runs(runs, now_ms, started, report)
     }
 

@@ -231,3 +231,100 @@ fn template_default_enabled_loops_are_not_effective_without_enrollment() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn edit_only_with_wired_dispatcher_executes_manual_runs_without_background_ticks() {
+    let dir = temp_test_dir("fw-exec-edit-only-manual");
+    fs::create_dir_all(&dir).unwrap();
+
+    // Hold the primary scheduler's worker.lock to simulate PROD running alongside DEV.
+    let primary = ScheduleAccess::open(&dir);
+    let primary_service = ready(&primary);
+    assert_eq!(primary_service.tick(0), ScheduleTickReport::default());
+
+    let capture = Arc::new(Capture::default());
+    let access =
+        ScheduleAccess::open_with_dispatcher(&dir, Box::new(Arc::clone(&capture))).into_edit_only();
+    assert!(matches!(access, ScheduleAccess::EditOnly(_)));
+    assert!(access.service().is_none(), "EditOnly never exposes primary tick service");
+    let service = access
+        .manual_run_service()
+        .expect("wired EditOnly exposes manual run service");
+
+    let status = access.scheduler_status();
+    assert_eq!(status.mode, SchedulerMode::EditOnly);
+    assert!(!status.executes && !status.degraded);
+    assert!(status.last_tick.is_none());
+    assert!(
+        status
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("no background scheduler tick") && r.contains("Run Now"))
+    );
+
+    // Seed an already-overdue cadence schedule plus a target for explicit manual Run Now.
+    let now_ms = Utc::now().timestamp_millis();
+    let overdue = service
+        .store()
+        .create(interval_req("overdue", MIN_INTERVAL_SECS), now_ms - 120_000)
+        .unwrap();
+    let manual = service
+        .store()
+        .create(interval_req("manual", 3600), now_ms)
+        .unwrap();
+
+    let mut worker = SchedulerWorker::spawn_manual(Arc::clone(service)).unwrap();
+    thread::sleep(Duration::from_millis(80));
+    assert!(
+        capture.runs.lock().unwrap().is_empty(),
+        "EditOnly manual worker must not fire overdue background cron schedules"
+    );
+    assert_eq!(service.store().get(&overdue.id).unwrap().unwrap().run_count, 0);
+
+    // Trigger manual Run Now while primary still holds schedules.worker.lock.
+    service.request_manual_run(&manual.id, now_ms).unwrap();
+    assert!(wait_until(|| {
+        outcome_of(service, &manual.id).as_deref() == Some(SCHEDULE_OUTCOME_OK)
+    }));
+
+    let runs = capture.runs.lock().unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].schedule_id, manual.id);
+    drop(runs);
+    assert_eq!(
+        service.store().get(&overdue.id).unwrap().unwrap().run_count,
+        0,
+        "overdue background schedule remains untouched after manual run"
+    );
+
+    // Status remains honest after a manual run: still EditOnly, no background tick reported.
+    let after = access.scheduler_status();
+    assert_eq!(after.mode, SchedulerMode::EditOnly);
+    assert!(!after.executes && after.last_tick.is_none());
+
+    let started = std::time::Instant::now();
+    worker.shutdown();
+    assert!(started.elapsed() < WORKER_TEST_WAIT);
+    assert!(worker.handle.is_none());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edit_only_without_executor_exposes_no_manual_service() {
+    let dir = temp_test_dir("fw-exec-edit-only-record");
+    fs::create_dir_all(&dir).unwrap();
+    let access = ScheduleAccess::edit_only(&dir);
+    assert!(matches!(access, ScheduleAccess::EditOnly(_)));
+    assert!(access.service().is_none());
+    assert!(access.manual_run_service().is_none());
+    let status = access.scheduler_status();
+    assert_eq!(status.mode, SchedulerMode::EditOnly);
+    assert!(!status.executes);
+    assert!(
+        status
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("runs are not launched"))
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
