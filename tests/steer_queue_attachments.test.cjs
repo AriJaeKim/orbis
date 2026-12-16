@@ -385,6 +385,28 @@ test("reloaded queue with text first and missing attachment second rebinds repla
   assert.equal(m.storedItems().length, 0);
 });
 
+test("reloaded queue with text first and missing attachment second stays paused while replacement is uploading", async () => {
+  const persisted = {
+    threads: {
+      t1: {
+        items: [
+          { id: "fq_text_first", text: "First text", steerId: "" },
+          { id: "fq_attach_second", text: "With file", steerId: "", attachmentMeta: [{ name: "lost2.png", size: 2048 }] }
+        ],
+        paused: true,
+        pauseReason: "reattach"
+      }
+    }
+  };
+  const m = mountComposer({ initialQueue: persisted, running: false });
+  m.setUploading(1);
+  m.qResume.click();
+  await m.fireTimers();
+  assert.equal(m.calls.dispatches.length, 0);
+  assert.match(m.calls.toasts.at(-1), /finish uploading/i);
+  assert.equal(JSON.parse(m.storedRaw()).threads.t1.paused, true);
+});
+
 test("Enter key during a running turn submits attachment-only drafts when not uploading", () => {
   const keydownSrc = section('draft.addEventListener("keydown", (event) => {', "// Stop only ever ends the turn");
   const draft = makeEl("textarea");

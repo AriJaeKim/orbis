@@ -64225,7 +64225,15 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   qResume.addEventListener("click", () => {
     const t = bucket(currentKey());
     const missingItem = t.items.find(hasMissingAttachments);
-    if (missingItem && hasAttachmentsNow() && !attachmentsUploadingNow() && typeof window.__fwTakeComposerAttachments === "function") {
+    if (missingItem && attachmentsUploadingNow()) {
+      t.paused = true;
+      t.pauseReason = "reattach";
+      persist();
+      toast("Wait for the replacement attachments to finish uploading");
+      refresh();
+      return;
+    }
+    if (missingItem && hasAttachmentsNow() && typeof window.__fwTakeComposerAttachments === "function") {
       const replacement = window.__fwTakeComposerAttachments();
       if (replacement.length) {
         queuedAttachments.set(missingItem.id, replacement);
@@ -64236,9 +64244,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       t.paused = true;
       t.pauseReason = "reattach";
       persist();
-      toast(attachmentsUploadingNow()
-        ? "Wait for the replacement attachments to finish uploading"
-        : "Attach replacement file(s) in the composer or remove the item to resume");
+      toast("Attach replacement file(s) in the composer or remove the item to resume");
       refresh();
       return;
     }
