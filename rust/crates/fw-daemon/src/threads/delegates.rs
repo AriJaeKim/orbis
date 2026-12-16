@@ -109,9 +109,29 @@ impl ThreadStore {
         lineage: Option<DelegateLineage>,
         now: DateTime<Utc>,
     ) -> Result<DelegateRun, StoreError> {
-        // Parent thread must exist and be readable.
-        let parent_path = self.thread_path(&input.parent_thread_id)?;
+        self.create_delegate_checked(input, lineage, now, |_| Ok(()))
+    }
+
+    /// Serialize admission and the Starting write across all daemons sharing this store.
+    pub(crate) fn create_delegate_checked<E: From<StoreError>>(
+        &self,
+        input: NewDelegate,
+        lineage: Option<DelegateLineage>,
+        now: DateTime<Utc>,
+        admit: impl FnOnce(&str) -> Result<(), E>,
+    ) -> Result<DelegateRun, E> {
         let _guard = self.thread_lock()?;
+        admit(&input.provider)?;
+        Ok(self.create_delegate_locked(input, lineage, now)?)
+    }
+
+    fn create_delegate_locked(
+        &self,
+        input: NewDelegate,
+        lineage: Option<DelegateLineage>,
+        now: DateTime<Utc>,
+    ) -> Result<DelegateRun, StoreError> {
+        let parent_path = self.thread_path(&input.parent_thread_id)?;
         let parent = self.load_thread(&input.parent_thread_id, &parent_path)?;
         if let Some(ids) = self
             .project_assignment(parent.project_id.as_deref())

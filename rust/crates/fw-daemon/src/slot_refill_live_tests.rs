@@ -6,6 +6,49 @@ fn normal() -> Value {
     }}})
 }
 
+#[test]
+fn slot_refill_burn_floor_is_reserved_for_burn_candidates() {
+    let t = ToggleState::default();
+    let policy = SlotRefillPolicy {
+        enabled: true, target_slots_per_pool: 1, burn_mode_floor: 2, ..Default::default()
+    };
+    let snapshot: SlotSnapshot = serde_json::from_value(json!({
+        "active_slots_per_pool":{"local":0}, "active_slots_per_host":{"local":0},
+        "active_heavy_local":0, "current_ram_pct":40, "provider_gates":{},
+        "burn_mode_providers":["burn"], "active_conflict_keys":[]
+    })).unwrap();
+    let mut launched = Vec::new();
+    for provider in ["normal", "normal", "burn"] {
+        let cap = candidate_capacity(&t, &policy, &snapshot, provider);
+        if crate::engine_limits_gate::admit_refill(&policy, cap, Some(launched.len()), Some(40.)).is_ok() {
+            launched.push(provider);
+        }
+    }
+    assert_eq!(launched, ["normal", "burn"]);
+}
+
+#[test]
+fn slot_refill_evaluates_pinned_model_with_its_own_effort() {
+    let dir = crate::storage::tests::temp_root("refill-pin").join("daemon");
+    fs::create_dir_all(&dir).unwrap();
+    set(&dir, true);
+    let mut t = ToggleStore::new(&dir).load().unwrap();
+    t.default_schedule_provider = Some("codex".into());
+    let status = normal();
+    for (model, expected) in [
+        ("gpt-6.3-astra", Some(crate::dispatch_eval::EffortLevel::High)),
+        ("claude-opus-5-5", None),
+        ("unknown-model", None),
+    ] {
+        t.default_schedule_model = Some(model.into());
+        let mut routes = Routes::new(&dir, &t, &status, None);
+        let snapshot = local(&dir, &t, &json!({}), &status, Some(0), Some(40.), &mut routes).unwrap().snapshot;
+        let provider = routes.select("id", "Improve documentation", String::new(), &snapshot);
+        assert_eq!(provider.as_deref(), expected.map(|_| "codex"));
+        assert_eq!(routes.selected.get("id").map(|r| (r.model.as_str(), r.effort)), expected.map(|e| (model, Some(e))));
+    }
+}
+
 fn checkout(dir: &Path, name: &str) -> String {
     let root = dir.parent().unwrap().join(name);
     assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&root).status().unwrap().success());

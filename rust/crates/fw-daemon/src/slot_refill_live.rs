@@ -311,6 +311,15 @@ fn local(
     Some(input)
 }
 
+fn candidate_capacity(
+    t: &ToggleState,
+    policy: &SlotRefillPolicy,
+    snapshot: &SlotSnapshot,
+    provider: &str,
+) -> usize {
+    crate::engine_limits_gate::refill_capacity(t, policy, snapshot.burn_mode_providers.contains(provider))
+}
+
 pub(crate) fn tick(
     dir: &Path,
     status: &Value,
@@ -387,6 +396,10 @@ pub(crate) fn tick(
                     if launched >= planned {
                         break;
                     }
+                    let candidate_cap = candidate_capacity(&t, &policy, &snapshot, &candidate.provider);
+                    if current.is_some_and(|n| n >= candidate_cap) {
+                        continue;
+                    }
                     if plan_refills(&policy, &snapshot, std::slice::from_ref(candidate))
                         .assignments
                         .is_empty()
@@ -405,7 +418,7 @@ pub(crate) fn tick(
                             |delegates| {
                                 current = sample_prompts().and_then(|n| n.checked_add(delegates));
                                 ram = sample_ram();
-                                crate::engine_limits_gate::admit_refill(&policy, cap, current, ram)
+                                crate::engine_limits_gate::admit_refill(&policy, candidate_cap, current, ram)
                             },
                             svc,
                             &candidate.provider,
@@ -416,6 +429,8 @@ pub(crate) fn tick(
                     if outcome == "launched" {
                         launched += 1;
                         current = current.map(|n| n.saturating_add(1));
+                    } else if outcome == "stream_limit" && current.is_some_and(|n| n < cap) {
+                        continue;
                     } else if outcome != "conflict" {
                         break;
                     }
