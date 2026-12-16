@@ -303,7 +303,7 @@ pub(crate) fn save_decoded_attachment(
     bytes: &[u8],
     now: DateTime<Utc>,
 ) -> Result<PathBuf, ImageAttachmentError> {
-    UploadBatch::begin(uploads_dir)?.save(ext, bytes, now)
+    UploadBatch::begin(uploads_dir)?.save_decoded_attachment(ext, bytes, now)
 }
 
 impl<'a> UploadBatch<'a> {
@@ -330,7 +330,7 @@ impl<'a> UploadBatch<'a> {
         })
     }
 
-    pub(super) fn save(
+    pub(super) fn save_decoded_attachment(
         &mut self,
         ext: &str,
         bytes: &[u8],
@@ -402,28 +402,32 @@ pub(super) fn cleanup_saved_uploads(paths: &[PathBuf]) {
 }
 
 #[cfg(test)]
-#[test]
-fn attachments_batch_charges_each_write_and_rechecks_external_growth() {
-    let dir = crate::storage::tests::temp_root("attachments-quota");
-    let existing = std::fs::File::create(dir.join("att-existing.txt")).unwrap();
-    existing.set_len(MAX_UPLOADS_DIR_BYTES - 2).unwrap();
-    let now = Utc::now();
-    {
-        let mut batch = UploadBatch::begin(&dir).unwrap();
-        batch.save("txt", b"a", now).unwrap();
-        batch.save("txt", b"b", now).unwrap();
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attachments_batch_charges_each_write_and_rechecks_external_growth() {
+        let dir = crate::storage::tests::temp_root("attachments-quota");
+        let existing = std::fs::File::create(dir.join("att-existing.txt")).unwrap();
+        existing.set_len(MAX_UPLOADS_DIR_BYTES - 2).unwrap();
+        let now = Utc::now();
+        {
+            let mut batch = UploadBatch::begin(&dir).unwrap();
+            batch.save_decoded_attachment("txt", b"a", now).unwrap();
+            batch.save_decoded_attachment("txt", b"b", now).unwrap();
+            assert_eq!(
+                batch.save_decoded_attachment("txt", b"c", now),
+                Err(ImageAttachmentError::TooLarge)
+            );
+        }
+        existing.set_len(0).unwrap();
+        save_decoded_attachment(&dir, "txt", b"x", now).unwrap();
+        existing.set_len(MAX_UPLOADS_DIR_BYTES).unwrap();
         assert_eq!(
-            batch.save("txt", b"c", now),
+            save_decoded_attachment(&dir, "txt", b"y", now),
             Err(ImageAttachmentError::TooLarge)
         );
+        drop(existing);
+        let _ = std::fs::remove_dir_all(dir);
     }
-    existing.set_len(0).unwrap();
-    save_decoded_attachment(&dir, "txt", b"x", now).unwrap();
-    existing.set_len(MAX_UPLOADS_DIR_BYTES).unwrap();
-    assert_eq!(
-        save_decoded_attachment(&dir, "txt", b"y", now),
-        Err(ImageAttachmentError::TooLarge)
-    );
-    drop(existing);
-    let _ = std::fs::remove_dir_all(dir);
 }

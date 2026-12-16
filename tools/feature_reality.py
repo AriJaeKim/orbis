@@ -137,8 +137,16 @@ def family_status(routes, registered, called):
 def mounted(entry):
     """Follow relative runtime imports, checking component use at each JSX edge."""
     entry = entry.resolve()
-    pending, seen = [entry], {}
-    while pending:
+    pending, seen, deferred = [entry], {}, []
+    while pending or deferred:
+        if not pending:
+            ready = [t for t, names in deferred if t not in seen and any(
+                re.search(rf"<{re.escape(n)}(?=[\s/>])", text) for n in names for text in seen.values())]
+            if not ready:
+                break
+            pending.extend(ready)
+            deferred = [(t, names) for t, names in deferred if t not in ready]
+            continue
         path = pending.pop()
         if path in seen:
             continue
@@ -161,6 +169,7 @@ def mounted(entry):
                 if match[0].startswith("export"):
                     # An index can re-export unused siblings. Require JSX in an importer.
                     if not any(re.search(rf"<{target.stem}(?=[\s/>])", text) for text in seen.values()):
+                        deferred.append((target, [target.stem]))
                         continue
                     pending.append(target)
                     continue
@@ -175,6 +184,8 @@ def mounted(entry):
                     haystacks = seen.values() if (lazy and lazy[1]) else (source,)
                 if not any(re.search(r"<" + re.escape(name) + r"(?=[\s/>])", text)
                            for name in local for text in haystacks):
+                    if not names and lazy and lazy[1]:
+                        deferred.append((target, local))
                     continue
             pending.append(target)
     return seen
