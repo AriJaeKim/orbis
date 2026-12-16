@@ -301,6 +301,24 @@ describe("providerConnectPanelModel & persistence", () => {
     expect(state.configs.codex.pacingOverride).toBe("burn");
   });
 
+  it("keeps a legacy cap across reloads and unrelated saves until edited", () => {
+    const storage = createMemoryStorage();
+    storage.setItem(PROVIDER_CONNECT_STORAGE_KEY, JSON.stringify({
+      schemaVersion: 1, providers: { codex: { maxParallelStreams: 65 } },
+    }));
+    const state = createInitialPanelState(loadProviderConnectConfigs(storage));
+    expect(state.configs.codex.maxParallelStreams).toBe(65);
+    const changed = providerConnectPanelReducer(state, {
+      type: "set_pacing_override", id: "codex", pacingOverride: "hold",
+    });
+    expect(saveProviderConnectConfigs(changed.configs, storage)).toBe(true);
+    expect(loadProviderConnectConfigs(storage).codex.maxParallelStreams).toBe(65);
+    const edited = providerConnectPanelReducer(changed, {
+      type: "set_max_parallel_streams", id: "codex", maxParallelStreams: 32,
+    });
+    expect(edited.configs.codex.maxParallelStreams).toBe(32);
+  });
+
   it("persists non-secret configs and scrubs tampered secrets on load", () => {
     const storage = createMemoryStorage();
     let state = createInitialPanelState(createDefaultProviderConfigs());

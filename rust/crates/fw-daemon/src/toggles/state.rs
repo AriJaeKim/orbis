@@ -29,7 +29,6 @@ pub struct MaximizeUsageSettings {
 
 const MAX_GOAL_PROFILES: usize = 32;
 const MAX_GOAL_NAME_BYTES: usize = 80;
-const MAX_DELEGATION_CONCURRENCY: u32 = 64;
 
 fn default_delegation_streams() -> String {
     "auto".into()
@@ -109,8 +108,8 @@ impl AutoDelegationSettings {
         if value == "auto" || (allow_unlimited && value == "unlimited") {
             return true;
         }
-        value.parse::<u32>().ok().is_some_and(|n| {
-            (1..=MAX_DELEGATION_CONCURRENCY).contains(&n) && n.to_string() == value
+        value.parse::<u64>().ok().is_some_and(|n| {
+            (1..=MAX_PARALLEL_STREAMS).contains(&n) && n.to_string() == value
         })
     }
 
@@ -379,7 +378,7 @@ impl ToggleState {
             if !validate_provider_key(key) {
                 return Err(ToggleError::InvalidInput("invalid_provider_key"));
             }
-            pacing.validate()?;
+            pacing.validate_saved()?;
         }
         if self.burn_mode_models.len() > MAX_BURN_MODE_MODELS {
             return Err(ToggleError::InvalidInput("too_many_burn_mode_models"));
