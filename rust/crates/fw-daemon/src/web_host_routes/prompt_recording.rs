@@ -74,6 +74,7 @@ pub(super) fn record_prompt<'a>(
 mod tests {
     use super::*;
     use crate::restart_continuation::RunStatus;
+    use crate::storage::tests::TempDir;
     use std::fs;
 
     const ID: &str = "admission";
@@ -96,9 +97,9 @@ mod tests {
         }
     }
 
-    fn fixture() -> (PathBuf, WebHostConfig, Arc<Recorder>) {
-        let root = crate::storage::tests::temp_root("prompt-admission");
-        let store = ThreadStore::open(&root).unwrap();
+    fn fixture() -> (TempDir, WebHostConfig, Arc<Recorder>) {
+        let root = TempDir::new("prompt-admission");
+        let store = ThreadStore::open(root.path()).unwrap();
         store
             .create_thread(
                 crate::threads::NewThread {
@@ -115,7 +116,7 @@ mod tests {
         let cfg = WebHostConfig::new()
             .with_prompt_threads(Arc::new(Mutex::new(store)))
             .with_prompt_executor(executor.clone())
-            .with_uploads_dir(root.join("uploads"));
+            .with_uploads_dir(root.path().join("uploads"));
         (root, cfg, executor)
     }
 
@@ -129,7 +130,7 @@ mod tests {
     fn failed_run_write_preserves_steers_history_and_existing_upload_then_retries_once() {
         let (root, cfg, executor) = fixture();
         let now = Utc::now();
-        let dir = root.join("uploads");
+        let dir = root.path().join("uploads");
         let url = "data:text/plain;base64,dGVzdA==";
         let old = save_attachment(&dir, url, now).unwrap();
         let steer = cfg
@@ -147,7 +148,7 @@ mod tests {
             "attachments":[{"upload_id":old.file_name().unwrap().to_str().unwrap()}, {"data_url":url}]
         }).to_string();
         let send = || respond_api_prompt(None, body.as_bytes(), &snap, Some(&cfg), now);
-        let blocked = root.join("sessions/restart-runs");
+        let blocked = root.path().join("sessions/restart-runs");
         fs::write(&blocked, b"fixture").unwrap();
         let failed = send();
         assert_eq!(
@@ -172,7 +173,7 @@ mod tests {
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         assert_eq!(fs::read(&old).unwrap(), b"test");
         let history = || {
-            ThreadStore::open(&root)
+            ThreadStore::open(root.path())
                 .unwrap()
                 .get_thread(ID)
                 .unwrap()
@@ -195,8 +196,8 @@ mod tests {
         assert!(cfg.prompt_steer_queue.list(ID).is_empty());
         let messages = history();
         assert_eq!(messages.len(), 2);
-        assert_eq!(run_record(&root)["id"], messages[0].id);
-        assert_eq!(run_record(&root)["status"], "Completed");
+        assert_eq!(run_record(root.path())["id"], messages[0].id);
+        assert_eq!(run_record(root.path())["status"], "Completed");
     }
 
     #[test]
@@ -233,8 +234,33 @@ mod tests {
         let retry = send();
         assert_eq!(retry.status, 409);
         assert_eq!(serde_json::from_slice::<Value>(&retry.body).unwrap()["replayed"], true);
-        assert_eq!(ThreadStore::open(&root).unwrap().get_thread(ID).unwrap().messages.len(), 1);
-        let _ = fs::remove_dir_all(root);
+        assert_eq!(ThreadStore::open(root.path()).unwrap().get_thread(ID).unwrap().messages.len(), 1);
+    }
+
+    #[test]
+    fn refused_loopback_restores_steer_and_staged_upload_for_retry() {
+        let (root, cfg, _) = fixture();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let exec = HarnessPromptExecutor::unavailable().with_loopback_endpoints(vec![
+            LoopbackPromptEndpoint::new("qwen4", base, DEFAULT_QWEN4_LOCAL_MODEL),
+        ]);
+        let cfg = cfg.with_prompt_executor(Arc::new(exec));
+        let now = Utc::now();
+        let steer = cfg.prompt_steer_queue.enqueue(ID, "keep this", now).unwrap().0;
+        let snap = Snapshot { status: &json!({}), providers: &json!({}) };
+        let body = json!({"prompt":"go", "thread_id":ID, "provider":"qwen4",
+            "client_request_id":"refused", "attachments":[{"data_url":"data:text/plain;base64,dGVzdA=="}]
+        }).to_string();
+        for _ in 0..2 {
+            let response = respond_api_prompt(None, body.as_bytes(), &snap, Some(&cfg), now);
+            let data = serde_json::from_slice::<Value>(&response.body).unwrap();
+            // Closed loopback ports can time out on Windows before refusal is reported.
+            assert!(matches!(response.status, 503 | 504), "{data}");
+            assert_eq!(cfg.prompt_steer_queue.list(ID), vec![steer.clone()]);
+            assert_eq!(fs::read_dir(root.path().join("uploads")).unwrap().count(), 0);
+        }
     }
 
     #[test]
@@ -242,7 +268,7 @@ mod tests {
         let (root, cfg, _) = fixture();
         let cfg = cfg.with_prompt_executor(Arc::new(HarnessPromptExecutor::unavailable()));
         let now = Utc::now();
-        let dir = root.join("uploads");
+        let dir = root.path().join("uploads");
         let url = "data:text/plain;base64,dGVzdA==";
         let old = save_attachment(&dir, url, now).unwrap();
         let queue = &cfg.prompt_steer_queue;
@@ -267,7 +293,6 @@ mod tests {
             assert_eq!(serde_json::from_slice::<Value>(&response.body).unwrap()["error"]["code"], "prompt_executor_unavailable");
             assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         }
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -283,7 +308,7 @@ mod tests {
             409
         );
         drop(active);
-        assert!(!root.join("sessions/restart-runs/admission.json").exists());
+        assert!(!root.path().join("sessions/restart-runs/admission.json").exists());
         let active = cfg.begin_thread_prompt(ID).unwrap();
         assert_eq!(
             active
@@ -293,8 +318,8 @@ mod tests {
             500
         );
         drop(active);
-        assert_eq!(run_record(&root)["status"], "Failed");
-        let reopened = ThreadStore::open(&root).unwrap();
+        assert_eq!(run_record(root.path())["status"], "Failed");
+        let reopened = ThreadStore::open(root.path()).unwrap();
         reopened.reconcile_interrupted_runs(Utc::now()).unwrap();
         assert!(reopened.get_thread(ID).unwrap().messages.is_empty());
     }
@@ -329,10 +354,10 @@ mod tests {
             assert_eq!(settled, !permanent);
             assert_eq!(writes, [RunStatus::Completed; 2]);
             assert_eq!(
-                run_record(&root)["status"],
+                run_record(root.path())["status"],
                 if permanent { "Running" } else { "Completed" }
             );
-            let reopened = ThreadStore::open(&root).unwrap();
+            let reopened = ThreadStore::open(root.path()).unwrap();
             reopened.reconcile_interrupted_runs(Utc::now()).unwrap();
             assert_eq!(reopened.get_thread(ID).unwrap().messages.len(), 2);
         }

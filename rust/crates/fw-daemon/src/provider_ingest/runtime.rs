@@ -52,16 +52,16 @@ fn send(
         ),
         None => (HttpMethod::Get, ingest::build_models_url(&base), Vec::new()),
     };
-    handoff();
+    let request = TransportRequest {
+        method,
+        url,
+        body,
+        headers: ingest::build_auth_headers(kind, key.as_deref()),
+        timeout,
+        max_response_bytes: MAX_TRANSPORT_RESPONSE_BYTES,
+    };
     let mut response = LoopbackIngestTransport
-        .execute(&TransportRequest {
-            method,
-            url,
-            body,
-            headers: ingest::build_auth_headers(kind, key.as_deref()),
-            timeout,
-            max_response_bytes: MAX_TRANSPORT_RESPONSE_BYTES,
-        })
+        .execute_with_handoff(&request, handoff)
         .map_err(|_| Error::Failed)?;
     if !(200..300).contains(&response.status) {
         return Err(Error::Failed);
@@ -72,6 +72,25 @@ fn send(
             .into_bytes();
     }
     Ok(response)
+}
+
+#[cfg(test)]
+#[test]
+fn rejected_or_refused_provider_never_takes_ownership() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let refused = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    for base in ["invalid", &refused] {
+        let result = send(
+            CustomProviderKind::OpenaiCompatible,
+            base,
+            None,
+            Some(json!({})),
+            Duration::from_secs(3),
+            &mut || panic!("no request write attempted"),
+        );
+        assert!(result.is_err());
+    }
 }
 
 impl ModelProbeRunner for CatalogProbe {

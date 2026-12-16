@@ -335,11 +335,11 @@ impl PromptSteerQueue {
         (reservation, applied_wakes)
     }
 
-    /// Move every steer queued under `from` to the front of `to`, keeping FIFO order.
+    /// Move the oldest steers that fit from `from` to the front of `to`, keeping FIFO order.
     ///
     /// CLI executors cannot read stdin mid-turn, so steers that arrive while a turn runs are
     /// carried to the thread's queue and applied by its next turn instead of being dropped.
-    /// Carried items were already admitted under the per-target cap, so none are rejected here.
+    /// Overflow stays recoverable under the prompt ID, including while a turn holds reservations.
     pub fn carry_over(&self, from: &str, to: &str) -> usize {
         if from == to {
             return 0;
@@ -351,21 +351,22 @@ impl PromptSteerQueue {
         let Some(source) = inner.buckets.get(from) else {
             return 0;
         };
-        if source.items.is_empty() {
+        let occupied = inner.buckets.get(to).map_or(0, SteerBucket::len);
+        let count = source.items.len().min(MAX_QUEUED_STEERS.saturating_sub(occupied));
+        if count == 0 {
             return 0;
         }
-        let mut moved = if source.len() == source.items.len() {
+        let mut moved = if count == source.len() {
             inner.buckets.remove(from).unwrap().items
         } else {
-            // A client claim or in-flight reservation pins the source bucket.
+            // Overflow, a client claim or an in-flight reservation pins the source bucket.
             // Leave the rest recoverable under the original ID if all slots are in use.
             inner.buckets.get_mut(from).unwrap().last_activity = Some(Instant::now());
             if !inner.make_room(to) {
                 return 0;
             }
-            std::mem::take(&mut inner.buckets.get_mut(from).unwrap().items)
+            inner.buckets.get_mut(from).unwrap().items.drain(..count).collect()
         };
-        let count = moved.len();
         let bucket = inner.buckets.entry(to.to_owned()).or_default();
         for item in &mut moved {
             to.clone_into(&mut item.target_id);
@@ -519,6 +520,32 @@ mod tests {
     }
 
     #[test]
+    fn carry_over_counts_reservations_and_claims_and_keeps_overflow_in_order() {
+        let queue = Arc::new(PromptSteerQueue::new());
+        let now = Utc::now();
+        queue.enqueue("thread", "reserved", now).unwrap();
+        let (reservation, _) = queue.apply_to_prompt("thread", &WakeInbox::new(), &mut String::new());
+        queue.enqueue("thread", "claimed", now).unwrap();
+        let claim = queue.claim("thread");
+        for _ in 0..MAX_QUEUED_STEERS - 3 {
+            queue.enqueue("thread", "existing", now).unwrap();
+        }
+        let first = queue.enqueue("source", "first", now).unwrap().0;
+        let second = queue.enqueue("source", "second", now).unwrap().0;
+        let third = queue.enqueue("source", "third", now).unwrap().0;
+        assert_eq!(queue.carry_over("source", "thread"), 1);
+        assert_eq!(queue.list("thread")[0].id, first.id);
+        assert_eq!(queue.carry_over("source", "thread"), 0);
+        assert_eq!(queue.list("source"), vec![second, third]);
+        drop(reservation);
+        assert_eq!(queue.list("thread")[0].message, "reserved");
+        assert_eq!(queue.acknowledge("thread", &[claim[0].id.clone()]), 1);
+        assert_eq!(queue.carry_over("source", "thread"), 1);
+        assert_eq!(queue.list("source")[0].message, "third");
+        assert_eq!(queue.list("thread").len(), MAX_QUEUED_STEERS);
+    }
+
+    #[test]
     fn carry_over_preserves_outstanding_claim_and_never_exceeds_target_bound() {
         let queue = PromptSteerQueue::new();
         let now = Utc::now();
@@ -572,6 +599,10 @@ mod tests {
         };
         assert_eq!(
             ack(json!({"id":"thread","ack_ids":[first.id],"text":"bad"})).status,
+            400
+        );
+        assert_eq!(
+            ack(json!({"id":"thread","ack_ids":vec![first.id.clone(); MAX_QUEUED_STEERS + 1]})).status,
             400
         );
         assert_eq!(get("GET")["steers"].as_array().unwrap().len(), 2);

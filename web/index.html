@@ -63029,7 +63029,11 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   for (const t of Object.values(store.threads)) {
     for (const item of t.items) if (item?.steerId) seenSteerIds.add(item.steerId);
   }
-  const steersByPrompt = new Map();
+  const pendingSweeps = new Map();
+  const SWEEP_REQUEST_MS = 12000;
+  const SWEEP_RETRY_MS = 1000;
+  const MAX_SWEEP_RETRY_MS = 30000;
+  const MAX_STEER_ACK_IDS = 16;
   const endedPrompts = new Set();
   let itemSeq = 0;
   let draining = false;
@@ -63295,32 +63299,71 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   }
   function trackSteer(promptId, threadKey, steerId) {
     if (!promptId || !steerId) return;
-    if (!steersByPrompt.has(promptId)) steersByPrompt.set(promptId, threadKeyOf(threadKey));
     // The turn ended while this steer was in flight: recover it right away.
     if (endedPrompts.has(promptId)) sweep(promptId, threadKey);
   }
+  function collect(state, steers, requiresAck) {
+    for (const steer of steers) {
+      if (!steer?.id || !steer.message) continue;
+      state.found.set(steer.id, steer.message);
+      if (requiresAck) state.ackIds.add(steer.id);
+    }
+  }
   async function sweep(promptId, threadKey, drained, ackRequired = false) {
     if (!promptId) return;
-    const found = new Map();
-    const ackIds = new Set();
-    function collect(steers, requiresAck) {
-      if (!Array.isArray(steers)) return;
-      for (const steer of steers) {
-        if (!steer?.id || !steer.message) continue;
-        found.set(steer.id, steer.message);
-        if (requiresAck) ackIds.add(steer.id);
-      }
+    let state = pendingSweeps.get(promptId);
+    if (!state) {
+      state = { threadKey: threadKeyOf(threadKey), found: new Map(), ackIds: new Set(), delay: SWEEP_RETRY_MS };
+      pendingSweeps.set(promptId, state);
     }
-    collect(drained, ackRequired);
+    if (Array.isArray(drained)) collect(state, drained, ackRequired);
+    if (state.running) {
+      // A late steer may have missed the in-flight GET.
+      state.again = true;
+      return;
+    }
+    window.clearTimeout(state.timer);
+    state.running = true;
+    let complete = false;
     try {
-      const resp = await fetch("/v1/prompt/steer?id=" + encodeURIComponent(promptId) + "&drain=1", {
-        credentials: "same-origin",
-        cache: "no-store"
+      complete = await recoverSteers(promptId, state);
+    } catch (_) {
+      // A lost acknowledgement can safely replay the same IDs.
+    }
+    state.running = false;
+    const retry = () => sweep(promptId, state.threadKey);
+    if (state.again) {
+      state.again = false;
+      return retry();
+    }
+    if (complete) pendingSweeps.delete(promptId);
+    else {
+      state.timer = window.setTimeout(retry, state.delay);
+      state.delay = Math.min(MAX_SWEEP_RETRY_MS, state.delay * 2);
+    }
+  }
+  fwOnReconnect(() => {
+    for (const [id, state] of pendingSweeps) {
+      if (!state.running) sweep(id, state.threadKey);
+    }
+  });
+
+  async function recoverSteers(promptId, state) {
+    const { threadKey, found, ackIds } = state;
+    let drained = false;
+    try {
+      const data = await fwTimedRequest(SWEEP_REQUEST_MS, async signal => {
+        const resp = await fetch("/v1/prompt/steer?id=" + encodeURIComponent(promptId) + "&drain=1", {
+          credentials: "same-origin", cache: "no-store", signal
+        });
+        return resp.ok ? resp.json() : null;
       });
-      const data = resp.ok ? await resp.json() : null;
-      collect(data?.steers, data?.ack_required === true);
+      if (Array.isArray(data?.steers)) {
+        collect(state, data.steers, data.ack_required === true);
+        drained = true;
+      }
     } catch (_) {}
-    if (!found.size) return;
+    if (!found.size && !ackIds.size) return drained;
     const t = bucket(threadKey);
     const entries = [];
     for (const [id, message] of found) {
@@ -63336,25 +63379,28 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     if (!persist()) {
       t.items.splice(at, entries.length);
       for (const item of entries) seenSteerIds.delete(item.steerId);
-      toast("Could not save queued steers. They remain on the server.");
-      return;
+      if (state.delay === SWEEP_RETRY_MS) toast("Could not save queued steers. Retrying.");
+      return false;
     }
+    found.clear();
     if (entries.length) {
       refresh();
       toast("Steer arrived after the turn ended · sending it next");
       scheduleDrain();
     }
-    // A lost acknowledgement replays the same IDs, even after local delivery.
-    if (!ackIds.size) return;
-    const acknowledge = () => fetch("/v1/prompt/steer", {
-      method: "POST", credentials: "same-origin",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id: promptId, ack_ids: [...ackIds] })
-    });
-    try {
-      if ((await acknowledge()).ok) return;
-    } catch (_) {}
-    window.setTimeout(() => acknowledge().catch(() => {}), 1000);
+    // Only acknowledge the snapshot persisted above. New arrivals wait for the next sweep.
+    const ids = [...ackIds];
+    for (let i = 0; i < ids.length; i += MAX_STEER_ACK_IDS) {
+      const batch = ids.slice(i, i + MAX_STEER_ACK_IDS);
+      const resp = await fwTimedRequest(SWEEP_REQUEST_MS, signal => fetch("/v1/prompt/steer", {
+        method: "POST", credentials: "same-origin", signal,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: promptId, ack_ids: batch })
+      }));
+      if (!resp.ok) return false;
+      for (const id of batch) ackIds.delete(id);
+    }
+    return drained;
   }
 
   async function runFollowUp(key, item) {
@@ -63488,7 +63534,6 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     if (d.promptId) {
       endedPrompts.add(d.promptId);
       if (endedPrompts.size > MAX_TRACKED_PROMPTS) endedPrompts.delete(endedPrompts.values().next().value);
-      steersByPrompt.delete(d.promptId);
     }
     if (d.stopped) bucket(key).paused = true;
     else if (!d.offline && store.threads[key] && !store.threads[key].items.some(i => i.failed)) store.threads[key].paused = false;

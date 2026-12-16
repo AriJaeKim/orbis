@@ -292,6 +292,7 @@ pub fn respond_prompt_steer(
             if let Some(ids) = req.ack_ids {
                 if !is_valid_thread_output_id(target_id)
                     || ids.is_empty()
+                    || ids.len() > MAX_QUEUED_STEERS
                     || ids
                         .iter()
                         .any(|id| !id.starts_with("steer_") || validate_id(id).is_err())

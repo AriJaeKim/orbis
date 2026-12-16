@@ -286,7 +286,11 @@ impl CliPromptRunner for StdCliPromptRunner {
             }
         };
 
-        handoff();
+        // An argv prompt is delivered by spawn. A piped prompt remains
+        // recoverable until a writer can start sending it.
+        if stdin_prompt.is_none() {
+            handoff();
+        }
 
         let mut route = json!({"provider": request.provider});
         if let Some(model) = resolved_model_override.as_ref().or(request.model.as_ref()) {
@@ -309,12 +313,7 @@ impl CliPromptRunner for StdCliPromptRunner {
         ).with_execution(route));
 
         let input = if let Some(prompt) = stdin_prompt {
-            let stdin = child
-                .child_mut()
-                .stdin
-                .take()
-                .ok_or_else(|| PromptError::Backend("cli_stdin_unavailable".into()))?;
-            Some(write_input(stdin, prompt)?)
+            Some(write_input(child.child_mut().stdin.take(), prompt, handoff)?)
         } else {
             None
         };
@@ -591,9 +590,11 @@ impl CliPromptRunner for StdCliPromptRunner {
 }
 
 fn write_input(
-    mut stdin: impl Write + Send + 'static,
+    stdin: Option<impl Write + Send + 'static>,
     prompt: String,
+    handoff: &mut dyn FnMut(),
 ) -> Result<mpsc::Receiver<io::Result<()>>, PromptError> {
+    let mut stdin = stdin.ok_or_else(|| PromptError::Backend("cli_stdin_unavailable".into()))?;
     let (tx, rx) = mpsc::sync_channel(1);
     thread::Builder::new()
         .spawn(move || {
@@ -602,6 +603,7 @@ fn write_input(
             let _ = tx.send(result);
         })
         .map_err(|_| PromptError::Backend("cli_stdin_write_failed".into()))?;
+    handoff();
     Ok(rx)
 }
 
@@ -640,6 +642,12 @@ mod input_tests {
     }
 
     #[test]
+    fn missing_stdin_does_not_take_ownership() {
+        let result = write_input(None::<io::Sink>, "prompt".into(), &mut || panic!("no writer"));
+        assert!(matches!(result, Err(PromptError::Backend(code)) if code == "cli_stdin_unavailable"));
+    }
+
+    #[test]
     fn partial_write_then_broken_pipe_cannot_report_success() {
         struct ShortPipe(bool);
         impl Write for ShortPipe {
@@ -654,10 +662,14 @@ mod input_tests {
             }
         }
         let wait = || Some(("cli_timeout", Duration::from_secs(2)));
-        let input = write_input(ShortPipe(false), "complete prompt".into()).unwrap();
+        let mut handed_off = false;
+        let input = write_input(Some(ShortPipe(false)), "complete prompt".into(), &mut || {
+            handed_off = true;
+        }).unwrap();
+        assert!(handed_off);
         assert!(matches!(confirm_input(input, wait, timeout),
             Err(PromptError::Backend(code)) if code == "cli_stdin_write_failed"));
-        let input = write_input(io::sink(), "complete prompt".into()).unwrap();
+        let input = write_input(Some(io::sink()), "complete prompt".into(), &mut || {}).unwrap();
         assert!(confirm_input(input, wait, timeout).is_ok());
     }
 
@@ -680,7 +692,7 @@ mod input_tests {
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success());
         assert!(!output.stdout.is_empty());
-        let input = write_input(stdin, "unread".into()).unwrap();
+        let input = write_input(Some(stdin), "unread".into(), &mut || {}).unwrap();
         let wait = || Some(("cli_timeout", Duration::from_secs(2)));
         assert!(matches!(confirm_input(input, wait, timeout),
             Err(PromptError::Backend(code)) if code == "cli_stdin_write_failed"));

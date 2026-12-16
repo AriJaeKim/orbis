@@ -262,11 +262,9 @@ impl NativeHarnessRunner {
         if Instant::now() >= transport_req.deadline {
             return Err(NativeHarnessError::TransportIo("HTTP request deadline exceeded".into()));
         }
-        // Transport errors after this point cannot prove non-delivery.
-        handoff();
         let resp = self
             .transport
-            .post_cancellable(&transport_req, cancelled)
+            .post_with_handoff(&transport_req, cancelled, handoff)
             .map_err(|err| sanitize_error(err, transport_req.authorization_bearer.as_ref()))?;
 
         // Fail closed on a transport that ignored the byte limit or deadline, before the
