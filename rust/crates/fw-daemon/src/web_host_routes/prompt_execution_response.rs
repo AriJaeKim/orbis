@@ -8,7 +8,7 @@ pub(super) struct PromptExecution {
     pub result: Result<PromptExecutionOutput, PromptError>,
     pub attempts: Vec<PromptAttemptRecord>,
     pub resolved: ResolvedPromptRequest,
-    pub augmentation: PromptAugmentation,
+    pub augmentation: Option<PromptAugmentation>,
     pub auto_route_policy: Option<AutoRoutePolicy>,
     pub started: Instant,
     pub evidence: bool,
@@ -37,13 +37,9 @@ pub(super) fn execution_response(
         has_image,
         user_message,
     } = execution;
-    let PromptAugmentation {
-        applied_steers,
-        applied_wakes,
-        rag_trace,
-        rag_trace_payload,
-        ..
-    } = augmentation;
+    let (applied_steers, applied_wakes, rag_trace, rag_trace_payload) = augmentation
+        .map(|a| (a.applied_steers, a.applied_wakes, Some(a.rag_trace), Some(a.rag_trace_payload)))
+        .unwrap_or_default();
     let prompt_id = &options.prompt_id;
     let thread_id = &options.thread_id;
     let trace_store = config.map(|cfg| cfg.prompt_trace_store.as_ref());
@@ -144,7 +140,7 @@ pub(super) fn execution_response(
                     effort: execution.get("effort").and_then(Value::as_str).map(str::to_owned),
                     usage: execution.get("usage").cloned(),
                     latency_ms: Some(latency_ms),
-                    rag_trace: Some(rag_trace_payload.clone()),
+                    rag_trace: rag_trace_payload.clone(),
                 };
                 let _ = append_prompt_history(history_path, entry);
             }
@@ -207,13 +203,13 @@ pub(super) fn execution_response(
                     }),
                 );
             }
-            if let Ok(rag_val) = serde_json::to_value(&rag_trace) {
+            if let Some(trace) = rag_trace && let Ok(rag_val) = serde_json::to_value(trace) {
                 body_obj.insert("rag".to_owned(), rag_val);
             }
-            if let Ok(rag_trace_val) = serde_json::to_value(&rag_trace_payload) {
+            if let Some(trace) = &rag_trace_payload && let Ok(rag_trace_val) = serde_json::to_value(trace) {
                 body_obj.insert("rag_trace".to_owned(), rag_trace_val);
             }
-            if let Some(ref preview) = rag_trace_payload.retrieved_context {
+            if let Some(preview) = rag_trace_payload.and_then(|trace| trace.retrieved_context) {
                 body_obj.insert(
                     "rag_context_preview".to_owned(),
                     Value::String(preview.clone()),

@@ -82,6 +82,7 @@ pub(super) fn worker_model(
     tier: ModelTier,
     req: &DispatchEvalRequest,
     rule: Option<&crate::auto_task_routing::AutoRoutingRule>,
+    ml_isolation: bool,
 ) -> Option<(&'static str, EffortLevel)> {
     let (model, effort) = model_for(provider, tier)?;
     let model = if let Some((_, pinned)) = rule
@@ -94,6 +95,18 @@ pub(super) fn worker_model(
         && req.task_kind == TaskKind::Fix
     {
         TERRA_MODEL
+    } else {
+        model
+    };
+    let model = if ml_isolation && provider.has_weekly_quota() {
+        let approved = crate::runner::targets::ml_model(provider.as_str())?;
+        if rule
+            .and_then(|r| r.pinned_model())
+            .is_some_and(|(kind, pin)| kind == provider && pin != approved)
+        {
+            return None;
+        }
+        approved
     } else {
         model
     };

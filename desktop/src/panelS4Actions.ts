@@ -1,3 +1,4 @@
+import { sha256Hex } from "./sha256Hex";
 import { applySkills } from "./components/agent-brain/skillSettings";
 import { SAMPLE_MCP_IDS } from "./components/agent-brain/agentBrainState";
 import type { AgentBrainApplyRequest, AgentBrainApplyResult } from "./components/agent-brain/AgentBrainPanel";
@@ -128,10 +129,7 @@ function base64Bytes(value: string): Uint8Array<ArrayBuffer> {
   return Uint8Array.from(raw, (char) => char.charCodeAt(0));
 }
 
-export async function sha256Hex(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", bytes);
-  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
-}
+export { sha256Hex };
 
 export type SaveArchive = (bundleName: string, bytes: Uint8Array<ArrayBuffer>) => void;
 

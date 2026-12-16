@@ -270,6 +270,9 @@ pub struct DelegateRun {
     pub task_packet: Option<TaskPacket>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_receipt: Option<ResultReceipt>,
+    /// Digest of the original keyed prompt, retained beyond journal expiry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_fingerprint: Option<String>,
 }
 
 /// Depth given to delegate records stored before lineage was tracked. Every
@@ -282,6 +285,7 @@ pub(crate) const fn legacy_delegation_depth() -> u8 {
 /// Verified lineage attached to a delegate when it is created.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DelegateLineage {
+    pub prompt_fingerprint: Option<String>,
     pub seat_id: Option<String>,
     /// `None` uses the new run's id as the root task.
     pub root_task_id: Option<String>,

@@ -148,6 +148,10 @@ pub(super) fn select_provider(
             now,
         );
         policy.sync_ml_isolation(toggle_state);
+        if req.touches_ml == Some(true) {
+            policy.task.get_or_insert_with(|| DispatchEvalRequest::inferred("", &req.touched_paths))
+                .touches_ml = Some(true);
+        }
         policy.managed = managed.cloned();
         if !orchestrator {
             apply_pacing_holds_to_policy(&mut policy, snap.status, snap.providers, toggle_state);

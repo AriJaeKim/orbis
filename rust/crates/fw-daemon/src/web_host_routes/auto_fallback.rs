@@ -72,6 +72,10 @@ pub(crate) fn dispatch_auto(
     handoff: &mut dyn FnMut(),
 ) -> Result<AutoFallbackSuccess, AutoFallbackFailure> {
     initial_request.inspect_outbound(&mut ctx.policy);
+    let ml = ctx.policy.task.as_ref().is_some_and(DispatchEvalRequest::has_ml_context);
+    if ml && !ctx.policy.ml_isolation() {
+        ctx.policy.matched_rules.push("ml_isolation".into());
+    }
     let trace_pid = initial_request
         .prompt_id
         .as_deref()
@@ -99,10 +103,15 @@ pub(crate) fn dispatch_auto(
         let attempt_started = Instant::now();
         let is_cloud_candidate = current_req.provider != "auto"
             && AutoRouteTier::from_provider(&current_req.provider) == AutoRouteTier::Cloud;
+        if ctx.policy.ml_isolation() && is_cloud_candidate {
+            current_req.model = crate::runner::targets::ml_model(&current_req.provider).map(str::to_owned);
+        }
         let raw_res = if thread_prompt_interrupted() {
             Err(PromptError::InvalidInput("prompt_interrupted".into()))
         } else if ctx.policy.excludes_ml_endpoint(&current_req.provider) {
             Err(PromptError::Unavailable("claude_ml_context_excluded".into()))
+        } else if ctx.policy.ml_isolation() && is_cloud_candidate && current_req.model.is_none() {
+            Err(PromptError::Unavailable("ml_provider_excluded".into()))
         } else if current_req.provider != "auto" && !crate::managed::allows(ctx.policy.managed.as_ref(), &current_req.provider) {
             Err(PromptError::Unavailable(crate::managed::DENIED.into()))
         } else {

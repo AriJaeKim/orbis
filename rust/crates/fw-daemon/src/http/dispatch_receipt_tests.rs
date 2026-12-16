@@ -75,10 +75,10 @@ fn dispatch_eval_guards_match_auto_and_local_preference() {
     let task =
         json!({"task_kind":"mechanical","risk_level":"low","text_only":true,"prompt":"Say hello"});
     let good = delegate_guards::healthy();
-    assert_eq!(
-        body(&request(&good, false, task.clone()))["provider"],
-        "codex"
-    );
+    let preview = body(&request(&good, false, task.clone()));
+    assert_eq!(preview["action"], "hold");
+    assert!(preview["provider"].is_null());
+    assert_eq!(preview["reason"], code(&request(&good, true, task.clone())));
     toggles
         .apply_patch(
             &crate::toggles::TogglePatch {

@@ -1,5 +1,5 @@
 #[test]
-fn auto_prompt_excludes_claude_for_ml_models_paths_and_vision_retries() {
+fn ml_isolation_auto_prompt_models_paths_and_vision_retries() {
     let uploads = temp_dir("auto-ml-isolation");
     let status = quota_status_with_meters(5.0, 5.0, 20.0, 20.0, 40.0, 40.0, json!({}));
     let providers = json!({
@@ -61,11 +61,8 @@ fn auto_prompt_excludes_claude_for_ml_models_paths_and_vision_retries() {
             calls.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(),
             ["codex", "antigravity"]
         );
-        assert!(
-            calls
-                .iter()
-                .all(|(_, m)| !m.as_deref().unwrap_or_default().starts_with("claude"))
-        );
+        assert_eq!(calls[0].1.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(calls[1].1.as_deref(), Some("gemini-4-neon"));
     }
     let _ = fs::remove_dir_all(uploads);
 }
@@ -77,6 +74,24 @@ fn ml_isolation_explicit_prompt_preserves_paths_and_history() {
     let snap = Snapshot { status: &status, providers: &providers };
     let exec = Arc::new(StubPromptExecutor::new("ok"));
     let cfg = WebHostConfig::new().with_prompt_executor(exec.clone());
+    for field in [
+        json!({"prompt":"neural network"}),
+        json!({"prompt":"neural networks"}),
+        json!({"prompt":"vector database"}),
+        json!({"prompt":"vector databases"}),
+        json!({"prompt":"embedding"}),
+        json!({"prompt":"embeddings"}),
+        json!({"prompt":"vector searches"}),
+        json!({"touches_ml":true}),
+        json!({"prompt_context":"Bonsai quantization"}),
+        json!({"task_packet":{"version":1,"task_id":"p","objective":"Inspect","acceptance":["check vLLM"]}}),
+    ] {
+        let mut payload = json!({"provider":"claude","prompt":"Inspect"});
+        payload.as_object_mut().unwrap().extend(field.as_object().unwrap().clone());
+        let req = http_post("/v1/prompt", &serde_json::to_vec(&payload).unwrap(), "");
+        let resp = route_with_web_host(&req, &snap, &cfg, None, fixed_now());
+        assert_eq!(parse_json_body(&resp)["error"]["code"], "claude_ml_context_excluded");
+    }
     for (path, history) in [
         ("src/dynamic_rag/index.rs", "Review the view"),
         ("src/view.rs", "Explain Qwen embeddings"),

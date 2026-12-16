@@ -35,6 +35,7 @@ import {
   FRESHNESS_LABEL, TRANSPORT_LABEL, connectionStatus, connectionStatusText, createConnectionRuntime,
   type ConnectionSnapshot, type ConnectionStatus, type WakeTrigger,
 } from "./connectionRuntime";
+import { delegateTargets, delegateFields, type DelegateTarget } from "./delegateTargets";
 import { createDelegateDetailCoalescer } from "./delegateDetailCoalescer";
 import {
   LIVE_METERS_UNAVAILABLE_TEXT, LIVE_SNAPSHOT_TEXT, SOURCE_LABEL, cancelDaemonDelegate, changeDaemonThread, connectionOutcome,
@@ -771,6 +772,7 @@ export function App(
     });
   }, []);
 
+  const [delegateTarget, setDelegateTarget] = useState<DelegateTarget>();
   const handleLaunchDelegate = useCallback(async (parentThreadId: string, prompt: string) => {
     if (!live) return;
     const parent = workspace.threads[parentThreadId];
@@ -782,8 +784,8 @@ export function App(
     try {
       const res = await createDaemonDelegate({
         parent_thread_id: parentThreadId,
-        provider: parent?.provider || defaultProvider,
-        model: parent?.model || defaultModel,
+        ...delegateFields(delegateTarget ?? { provider: parent?.provider || defaultProvider,
+          model: parent?.model || defaultModel, label: "Parent" }),
         prompt,
       });
       const seq = ++delegateSeqRef.current;
@@ -811,7 +813,7 @@ export function App(
         return { ...prev, [parentThreadId]: count };
       });
     }
-  }, [defaultModel, defaultProvider, live, workspace.threads]);
+  }, [defaultModel, defaultProvider, delegateTarget, live, workspace.threads]);
 
   const handleCancelDelegate = useCallback(async (delegateId: string, reportToCaller = false) => {
     if (!live) return;
@@ -908,6 +910,7 @@ export function App(
   const activeDelegateDraft = selectedThreadId ? (delegateDrafts[selectedThreadId]?.text ?? "") : "";
   const activeDelegateBusy = selectedThreadId ? (delegateBusyByThread[selectedThreadId] ?? 0) > 0 : false;
   const threadsDrawerProps = {
+    delegateTargets: delegateTargets(savedProviders), delegateTarget, onTarget: setDelegateTarget,
     open: threadsOpen,
     threads: threadSummaries,
     selectedThreadId,

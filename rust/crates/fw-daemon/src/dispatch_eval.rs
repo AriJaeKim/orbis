@@ -25,7 +25,7 @@
 
 pub(crate) mod usage;
 mod models;
-mod ml_isolation;
+pub(crate) mod ml_isolation;
 #[cfg(test)]
 mod ml_isolation_tests;
 mod request;
@@ -959,7 +959,7 @@ pub(crate) fn evaluate_for_tier(
     let mut ranked = Vec::new();
 
     for provider in ProviderKind::ALL {
-        let model_pair = worker_model(provider, tier, req, selection.rule);
+        let model_pair = worker_model(provider, tier, req, selection.rule, selection.policy.is_some_and(|p| p.ml_isolation()));
         let (model_name, effort) = match model_pair {
             Some((m, e)) => (Some(m.to_owned()), Some(e)),
             None => (None, None),

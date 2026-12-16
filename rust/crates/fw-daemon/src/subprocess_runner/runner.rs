@@ -36,7 +36,27 @@ fn scheduled_reply(run_id: &str, state: DelegateState, stdout: &str) -> Option<S
     (run_id.starts_with("sched-") && state.has_reply()).then(|| stdout.to_owned())
 }
 
+fn verified_agy(exe: &std::path::Path) -> bool {
+    use crate::gemini::{Cli, SystemCli};
+    exe.file_stem().is_some_and(|stem| stem.eq_ignore_ascii_case("agy"))
+        && SystemCli.help(exe).is_ok_and(|(ok, help)| ok && advertises_agy_modes(&help))
+}
+
+fn advertises_agy_modes(help: &str) -> bool {
+    help.lines().any(|line| {
+        let mut words = line.split_whitespace();
+        words.next() == Some("--mode") && ["plan", "accept-edits", "auto"].iter().all(|mode|
+            line.split(|c: char| !c.is_ascii_alphanumeric() && c != '-').any(|token| token == *mode))
+    })
+}
+
 impl AgentRunner for SubprocessAgentRunner {
+    fn supports_program(&self, program: &str) -> bool {
+        self.config.allowed_programs.iter().any(|p| p == program)
+            && (program != "agy" || super::env::resolve_program(program, &self.config)
+                .is_ok_and(|(exe, shim)| shim.is_none() && verified_agy(&exe)))
+    }
+
     fn active_delegate_count(&self) -> Option<usize> {
         let runs = self.runs.lock().ok()?;
         Some(count_in_flight(&runs) + runs.reserved_slots)
@@ -101,6 +121,7 @@ impl AgentRunner for SubprocessAgentRunner {
             ));
         }
         validate_id(&request.run_id).map_err(|e| RunnerError::InvalidInput(e.to_string()))?;
+        plan.verify_agy(request)?;
         let plan_env = normalized_plan_env(&plan.env)?;
         if let Some(raw_mode) = plan_env.get("FW_PERMISSION_MODE") {
             let plan_mode = PermissionMode::parse(raw_mode)?;
@@ -119,6 +140,12 @@ impl AgentRunner for SubprocessAgentRunner {
                 }
                 other => other,
             })?;
+        let is_agy = request.provider == crate::runner::AgentProvider::Agy;
+        if is_agy && (shim_script.is_some() || !verified_agy(&resolved_program))
+            || !is_agy && resolved_program.file_stem().is_some_and(|stem| stem.eq_ignore_ascii_case("agy"))
+        {
+            return Err(RunnerError::InvalidInput("unverified agy executable".into()));
+        }
         let workspace = if let Some(cwd) = &plan.cwd {
             let reservation = crate::workspace_lease::GLOBAL_COORDINATOR
                 .reserve(cwd, crate::workspace_lease::ReservationKind::Delegate);
@@ -584,5 +611,14 @@ fn only_scheduled_reports_retain_full_stdout() {
     }
     for state in [Failed, Cancelled, Starting, Working] {
         assert_eq!(scheduled_reply("sched-run", state, &full), None);
+    }
+}
+
+#[test]
+fn agy_help_requires_the_complete_mode_vocabulary() {
+    assert!(advertises_agy_modes("  --mode   Set mode (accept-edits, auto, plan)"));
+    for help in ["", "--model plan auto accept-edits", "--mode auto accept-edits",
+        "--mode plan automatic accept-edits", "--mode unsupported\n--other plan auto accept-edits"] {
+        assert!(!advertises_agy_modes(help));
     }
 }

@@ -4,6 +4,14 @@ use super::*;
 
 use std::ops::ControlFlow::{self, Break, Continue};
 
+fn replay_worker(worker: &crate::threads::DelegateRun, prompt_id: Option<String>, phase: impl serde::Serialize) -> Response {
+    json_response(200, &json!({
+        "schema_version": SCHEMA_VERSION, "prompt_id": prompt_id.as_ref().unwrap_or(&worker.id),
+        "replayed": true, "run_id": worker.id, "reply": prompt_dispatch::receipt(worker),
+        "phase": phase, "ok": true,
+    }))
+}
+
 pub(super) struct ValidatedPrompt {
     pub req: PromptRequest,
     pub options: PromptOptions,
@@ -90,18 +98,50 @@ pub(super) fn validate_prompt(
                     .map(|store| store.state_dir().to_owned())
             })
             .or_else(|| config.and_then(|c| c.core_dir.clone()));
-        let (Some(dir), Some(Ok(hash)), Ok(root)) =
-            (dir, fingerprint, crate::threads::generate_id("prompt"))
+        let scope = format!("prompt/{}", req.thread_id.as_deref().unwrap_or_default());
+        let (Some(dir), Some(Ok(hash)), Ok(digest)) =
+            (dir, fingerprint, crate::execution_journal::digest(&(&scope, key)))
         else {
             return Break(error(503, "execution_journal_unavailable"));
         };
-        let scope = format!("prompt/{}", req.thread_id.as_deref().unwrap_or_default());
+        // A durable delegate can outlive its short-lived journal entry.
+        const PREFIX: &str = "prompt-";
+        let root = format!("{PREFIX}{}", &digest[..crate::threads::MAX_ID_LEN - PREFIX.len()]);
         match Ticket::begin_submitted(&dir, &scope, key, &hash, &root, None) {
             Ok(Admission::New(t)) => {
+                if let Some(host) = &turn.delegation {
+                    match host.sessions.get_delegate(&root) {
+                        Ok(worker) if req.thread_id.as_deref() == Some(&worker.parent_thread_id) => {
+                            // A legacy worker without a digest cannot prove this request matches.
+                            if worker.prompt_fingerprint.as_ref() != Some(&hash) {
+                                let _ = t.release();
+                                return Break(error(409, "client_request_id_conflict"));
+                            }
+                            let _ = t.confirm(200);
+                            return Break(replay_worker(&worker, req.prompt_id, "confirmed"));
+                        }
+                        Err(crate::runner::ServiceError::NotFound(_)) => {}
+                        _ => {
+                            let _ = t.release();
+                            return Break(error(503, "execution_journal_unavailable"));
+                        }
+                    }
+                }
+                turn.delegate_id = Some(root.clone());
+                turn.prompt_fingerprint = Some(hash);
                 req.prompt_id.get_or_insert(root);
                 turn.receipt = Some(t);
             }
             Ok(Admission::Replay(r)) => {
+                if let Some(host) = &turn.delegation
+                    && let Ok(worker) = host.sessions.get_delegate(&r.root)
+                    && req.thread_id.as_deref() == Some(&worker.parent_thread_id)
+                {
+                    if worker.prompt_fingerprint.as_ref().is_some_and(|stored| stored != &hash) {
+                        return Break(error(409, "client_request_id_conflict"));
+                    }
+                    return Break(replay_worker(&worker, req.prompt_id, r.phase));
+                }
                 return Break(json_response(
                     r.status.unwrap_or(202),
                     &json!({
@@ -125,6 +165,12 @@ pub(super) fn validate_prompt(
             return Break(error(400, "permission_mode_unsupported_for_ad_hoc"));
         }
         Ok(_) => {}
+    }
+    // Detached jobs cannot carry structured dispatch metadata. Never drop it silently.
+    if (wants_adhoc || wants_backlog)
+        && (req.task_packet.is_some() || req.touches_ml.is_some() || req.prompt_context.is_some())
+    {
+        return Break(error(400, "invalid_request"));
     }
     if wants_adhoc && wants_backlog {
         return Break(error(400, "invalid_request"));

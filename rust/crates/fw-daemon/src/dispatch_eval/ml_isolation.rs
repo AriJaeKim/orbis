@@ -2,6 +2,21 @@
 use super::DispatchEvalRequest;
 
 impl DispatchEvalRequest {
+    /// Merge validated packet scope before risk, confirmation and model selection.
+    pub(crate) fn inspect_packet(&mut self, packet: &fw_contract::delegation_contract::TaskPacket) {
+        let paths = self.touched_paths.get_or_insert_default();
+        for path in &packet.scope.write_paths {
+            if !paths.contains(path) {
+                paths.push(path.clone());
+            }
+        }
+        self.inspect_prompt(&packet.objective);
+        self.inspect_prompt(&packet.task_id);
+        for field in packet.scope.project.iter().chain(&packet.acceptance).chain(&packet.evidence_refs) {
+            self.inspect_prompt(field);
+        }
+    }
+
     pub(crate) fn has_ml_context(&self) -> bool {
         self.touches_ml == Some(true)
             || self.paths().iter().any(|path| marker(path))
@@ -23,7 +38,7 @@ impl DispatchEvalRequest {
     }
 }
 
-fn marker(text: &str) -> bool {
+pub(crate) fn marker(text: &str) -> bool {
     // Split punctuation and identifier boundaries. Substrings like "storage" and
     // "html" must not be treated as RAG or ML.
     let mut normalized = String::with_capacity(text.len());
@@ -73,10 +88,19 @@ fn matches_marker(normalized: &str) -> bool {
                 | "modelrouting"
                 | "modelrouter"
                 | "machinelearning"
-        ) || word.starts_with("qwen")
+                | "huggingface" | "pytorch" | "onnx" | "gguf"
+                | "bonsai" | "ollama" | "vllm" | "lora" | "qlora"
+                | "quantization" | "quantisation" | "quantize" | "quantized"
+                | "tensorflow" | "transformers" | "reranker" | "rerankers" | "reranking"
+                | "tokenization" | "model" | "models"
+        ) || word.starts_with("qwen") || word.starts_with("llama")
             || matches!(
                 (prev, word),
-                ("machine", "learning")
+                ("machine" | "deep", "learning")
+                    | ("vector", "search" | "searches" | "database" | "databases")
+                    | ("neural", "network" | "networks")
+                    | ("hugging", "face")
+                    | ("retrieval", "augmented")
                     | ("model", "routing" | "router")
                     | ("fine", "tune" | "tuning" | "tuned")
             )

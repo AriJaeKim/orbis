@@ -1043,6 +1043,18 @@ pub fn cancel_delegate(api: &LocalApi, id: &str, reason: Option<&str>) -> Result
     take_object_key(reply, "delegate")
 }
 
+/// Use daemon thread admission, recording and idempotency for automatic turns.
+pub fn post_web_prompt(api: &LocalApi, payload: &Value) -> Result<Value, DaemonClientError> {
+    let obj = payload.as_object().ok_or_else(|| DaemonClientError::new(DaemonErrorCode::InvalidInput))?;
+    non_empty_str(obj, "prompt")?;
+    optional_resource_id(obj, "thread_id")?;
+    let body = encode_json_body(payload)?;
+    let reply = request_object_client_deadline(
+        api, "POST", "/v1/prompt", Some(&body), false, Duration::from_secs(120),
+    )?;
+    Ok(Value::Object(reply))
+}
+
 /// `POST /v1/harness/prompt` -> returns the completion response object (without `schema_version`).
 pub fn post_harness_prompt(api: &LocalApi, payload: &Value) -> Result<Value, DaemonClientError> {
     let obj = payload.as_object().ok_or_else(|| DaemonClientError::new(DaemonErrorCode::InvalidInput))?;
@@ -1858,6 +1870,18 @@ mod tests {
 
         let received: Vec<String> = heads.iter().take(9).collect();
         assert!(received.iter().all(|h| h.contains(&format!("Authorization: Bearer {TOKEN}\r\n"))));
+    }
+
+    #[test]
+    fn automatic_thread_prompt_uses_authenticated_prompt_route() {
+        let (port, heads) = serve(1, |_| http("200 OK", br#"{"ok":true,"reply":"Delegated"}"#));
+        let reply = post_web_prompt(&api(port), &serde_json::json!({
+            "thread_id":"parent", "record_in_thread":true, "prompt":"Short task", "client_request_id":"retry"
+        })).unwrap();
+        assert_eq!(reply["reply"], "Delegated");
+        let head = heads.recv().unwrap();
+        assert!(head.starts_with("POST /v1/prompt HTTP/1.1\r\n"));
+        assert!(head.contains(&format!("Authorization: Bearer {TOKEN}\r\n")));
     }
 
     #[test]

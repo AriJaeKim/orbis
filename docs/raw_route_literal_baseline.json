@@ -305,8 +305,6 @@
   "web/index.html": {
     "/api/hooks/toggle": 2,
     "/api/local-llm/": 1,
-    "/api/thread-output?id=": 3,
-    "/api/thread?id=": 2,
     "/api/uploads/": 2,
     "/api/v1": 1,
     "/v1/adhoc": 3,

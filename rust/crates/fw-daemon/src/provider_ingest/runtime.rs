@@ -10,25 +10,23 @@ use std::path::{Path, PathBuf};
 pub(crate) struct CatalogProbe(pub PathBuf);
 
 pub(crate) fn candidate(dir: &Path, id: &str) -> Option<CustomProviderRecord> {
-    if matches!(
-        id,
-        "auto"
-            | "local"
-            | "qwen4"
-            | "bonsai"
-            | "colab"
-            | "codex"
-            | "claude"
-            | "gemini"
-            | "antigravity"
-            | "freehand"
-    ) {
+    if crate::runner::targets::reserved_target(id) {
         return None;
     }
     CustomProviderStore::new(dir)
         .get(id)
         .ok()?
         .filter(|p| p.kind.requires_base_url())
+}
+
+/// Reuse the registry URL parser. Aliases cannot bypass managed loopback slots
+/// or the separate Colab budget and warm-server credential checks.
+pub(crate) fn supports_text_delegate(base: &str) -> bool {
+    validation::parse_validated_url(base).is_ok_and(|url| {
+        url.scheme == validation::UrlScheme::Http
+            && url.is_loopback
+            && !matches!(url.port, 8089 | 8096..=8101)
+    })
 }
 
 fn send(
@@ -38,6 +36,7 @@ fn send(
     body: Option<Value>,
     timeout: Duration,
     handoff: &mut dyn FnMut(),
+    stopped: &dyn Fn() -> bool,
 ) -> Result<TransportResponse, Error> {
     let base = validate_provider_base_url(kind, base).map_err(|_| Error::Failed)?;
     let key = match env {
@@ -61,7 +60,7 @@ fn send(
         max_response_bytes: MAX_TRANSPORT_RESPONSE_BYTES,
     };
     let mut response = LoopbackIngestTransport
-        .execute_with_handoff(&request, handoff)
+        .execute_with_handoff(&request, handoff, stopped)
         .map_err(|_| Error::Failed)?;
     if !(200..300).contains(&response.status) {
         return Err(Error::Failed);
@@ -88,6 +87,7 @@ fn rejected_or_refused_provider_never_takes_ownership() {
             Some(json!({})),
             Duration::from_secs(3),
             &mut || panic!("no request write attempted"),
+            &|| false,
         );
         assert!(result.is_err());
     }
@@ -106,6 +106,7 @@ impl ModelProbeRunner for CatalogProbe {
                 None,
                 budget.timeout,
                 &mut || {},
+                &|| false,
             )?
         } else {
             let endpoints = crate::web_host_routes::default_loopback_prompt_endpoints();
@@ -127,6 +128,7 @@ impl ModelProbeRunner for CatalogProbe {
                 None,
                 budget.timeout,
                 &mut || {},
+                &|| false,
             )?
         };
         let hint = discovery::extract_models_from_response(&response.body)
@@ -170,6 +172,17 @@ impl PromptExecutor for CustomPrompt<'_> {
         _policy: Option<&crate::auto_router::AutoRoutePolicy>,
         handoff: &mut dyn FnMut(),
     ) -> Result<PromptExecutionOutput, PromptError> {
+        self.execute_cancellable(r, handoff, &|| false)
+    }
+}
+
+impl CustomPrompt<'_> {
+    pub(crate) fn execute_cancellable(
+        &self,
+        r: &ResolvedPromptRequest,
+        handoff: &mut dyn FnMut(),
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<PromptExecutionOutput, PromptError> {
         let failed = || PromptError::Unavailable("custom_provider_failed".into());
         let model = r
             .model
@@ -193,6 +206,7 @@ impl PromptExecutor for CustomPrompt<'_> {
             Some(body),
             Duration::from_secs(30),
             handoff,
+            stopped,
         )
         .map_err(|_| failed())?;
         let v: Value = serde_json::from_slice(&resp.body).map_err(|_| failed())?;

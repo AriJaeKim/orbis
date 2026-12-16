@@ -137,16 +137,16 @@ fn delegate_lineage_packet_sets_isolation_and_read_only_mode() {
         "version": 1, "task_id": "t", "objective": "x", "scope": {"write_paths": ["rust"]},
     }));
     assert_eq!(writer.isolation.as_deref(), Some("worktree"), "packet worktree is provisioned");
-    assert_eq!(writer.permission_mode, PermissionMode::FullAccess);
+    assert_eq!(writer.permission_mode, Some(PermissionMode::FullAccess));
     let no_paths = run(json!({
         "version": 1, "task_id": "t", "objective": "x",
         "constraints": {"isolation": "none"},
     }));
     assert_eq!(no_paths.isolation, None);
-    assert_eq!(no_paths.permission_mode, PermissionMode::ReadOnly, "no write_paths is read-only");
+    assert_eq!(no_paths.permission_mode, Some(PermissionMode::ReadOnly), "no write_paths is read-only");
     let no_edit = run(json!({
         "version": 1, "task_id": "t", "objective": "x",
         "constraints": {"isolation": "none", "capabilities": {"read": true}},
     }));
-    assert_eq!(no_edit.permission_mode, PermissionMode::ReadOnly, "no edit grant is read-only");
+    assert_eq!(no_edit.permission_mode, Some(PermissionMode::ReadOnly), "no edit grant is read-only");
 }

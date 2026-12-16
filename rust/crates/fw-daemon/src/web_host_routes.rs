@@ -561,9 +561,12 @@ pub(crate) use auto_fallback::*;
 /// and, for `log_in_thread` sends, the turn being saved in that thread.
 #[derive(Default)]
 struct PromptTurn<'a> {
+    delegation: Option<crate::http::PromptDelegation<'a>>,
     active: Option<ActiveThreadPrompt<'a>>,
     log: Option<passive_thread_log::PassiveThreadLog<'a>>,
     receipt: Option<crate::execution_journal::Ticket>,
+    delegate_id: Option<String>,
+    prompt_fingerprint: Option<String>,
     dispatched: bool,
     mutated: bool,
 }
@@ -572,7 +575,7 @@ impl PromptTurn<'_> {
     /// Saves the logged turn's outcome while the thread's prompt slot is
     /// still held, then releases the slot.
     fn finish(self, response: &Response) {
-        let Self { active, log, receipt, dispatched, mutated } = self;
+        let Self { active, log, receipt, dispatched, mutated, .. } = self;
         if let Some(ticket) = receipt {
             let saved = match response.status {
                 400..=599 if !dispatched && !mutated => ticket.release(),
@@ -589,6 +592,7 @@ impl PromptTurn<'_> {
         drop(active);
     }
 }
+
 
 mod prompt_thread_admission;
 mod prompt_context;
@@ -633,6 +637,20 @@ fn respond_api_prompt_inner<'a>(
         std::ops::ControlFlow::Continue(validated) => validated,
         std::ops::ControlFlow::Break(response) => return response,
     };
+    let mut context_task = DispatchEvalRequest::inferred("", &req.touched_paths);
+    context_task.touches_ml = req.touches_ml;
+    context_task.prompt_context = req.prompt_context.clone();
+    if let Some(packet) = &req.task_packet {
+        if let Err(err) = fw_contract::delegation_contract::validate_task_packet(packet) {
+            return error(400, err.code());
+        }
+        context_task.inspect_packet(packet);
+        if !context_task.valid_paths() {
+            return error(400, "invalid_touched_paths");
+        }
+        req.touched_paths = context_task.paths().to_vec();
+    }
+    req.touches_ml = Some(context_task.has_ml_context());
     let thread_id = &options.thread_id;
     turn.active = match thread_id.as_deref().zip(config) {
         Some((id, config)) => match config.begin_thread_prompt_with_lock(id, prompt_lock) {
@@ -654,19 +672,28 @@ fn respond_api_prompt_inner<'a>(
     let prompt_thread_admission::ThreadAdmission {
         recording, ref assignment, orchestrator, scheduled_target, ..
     } = admission;
-    let prompt_context::PromptContext {
-        raw_prompt, evidence, core, original_len, history_messages,
-    } = match prompt_context::apply_context(&mut req, config) {
-        Ok(context) => context,
-        Err(response) => return response,
-    };
-
     let toggles = config
         .and_then(|cfg| cfg.task_routing_toggles.as_ref())
         .map(ToggleStore::load)
         .transpose();
     let toggle_unavailable = toggles.is_err();
     let toggle_state = toggles.ok().flatten();
+
+    // Decide before applying inline context, selecting an inline provider or requiring
+    // an inline executor. Thread admission has already restored persisted pins.
+    let is_auto = req.provider.as_deref().is_none_or(|p| p.trim().eq_ignore_ascii_case("auto"));
+    if recovery.is_none() && let Some(input) = prompt_dispatch::automatic_delegate(
+        &req, &options, is_auto, toggle_state.as_ref(), services, turn,
+    ) {
+        return prompt_dispatch::delegate_turn(input, req, &options, &admission, config, services, snap, turn);
+    }
+
+    let prompt_context::PromptContext {
+        raw_prompt, evidence, core, original_len, history_messages,
+    } = match prompt_context::apply_context(&mut req, config) {
+        Ok(context) => context,
+        Err(response) => return response,
+    };
 
     if let Some(ids) = assignment {
         let provider = match crate::threads::project_assignment::select(ids, req.provider.as_deref(), |id| {
@@ -801,7 +828,7 @@ fn respond_api_prompt_inner<'a>(
     };
 
     let mut explicit = match prompt_dispatch::explicit_policy(
-        auto_route_policy.as_ref(), config, toggle_state.as_ref(), &touched_paths, &raw_prompt, &resolved,
+        auto_route_policy.as_ref(), config, toggle_state.as_ref(), context_task, &raw_prompt, &resolved,
     ) {
         Ok(policy) => policy,
         Err(response) => return response,
@@ -829,7 +856,7 @@ fn respond_api_prompt_inner<'a>(
         result: outcome.result,
         attempts: outcome.attempts,
         resolved,
-        augmentation,
+        augmentation: Some(augmentation),
         auto_route_policy,
         started: outcome.started,
         evidence,
@@ -904,7 +931,7 @@ pub(crate) mod tests {
         crate::storage::tests::temp_root(&format!("fw-web-host-{label}"))
     }
 
-    struct StubPromptExecutor {
+    pub(crate) struct StubPromptExecutor {
         recorded: Mutex<Vec<ResolvedPromptRequest>>,
         reply: String,
         override_model: Option<String>,
@@ -912,7 +939,7 @@ pub(crate) mod tests {
     }
 
     impl StubPromptExecutor {
-        fn new(reply: &str) -> Self {
+        pub(crate) fn new(reply: &str) -> Self {
             Self {
                 recorded: Mutex::new(Vec::new()),
                 reply: reply.to_owned(),
@@ -3220,9 +3247,9 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    struct MockHarnessTransport {
+    pub(crate) struct MockHarnessTransport {
         reply: Mutex<Result<crate::native_harness::ChatTransportResponse, crate::native_harness::NativeHarnessError>>,
-        captured_bodies: Mutex<Vec<String>>,
+        pub(crate) captured_bodies: Mutex<Vec<String>>,
     }
 
     impl MockHarnessTransport {
@@ -4421,7 +4448,7 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    fn spawn_mock_openai_loopback_server(
+    pub(crate) fn spawn_mock_openai_loopback_server(
         reply_text: &str,
         served_model: &str,
         expected_requests: usize,
@@ -7278,19 +7305,29 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
     }
 
     pub(crate) fn delegate_executor(local: bool, colab: bool) -> Arc<HarnessPromptExecutor> {
+        text_executor(local, false, colab)
+    }
+
+    pub(crate) fn text_executor(local: bool, bonsai: bool, colab: bool) -> Arc<HarnessPromptExecutor> {
+        captured_text_executor(local, bonsai, colab).0
+    }
+
+    pub(crate) fn captured_text_executor(local: bool, bonsai: bool, colab: bool)
+        -> (Arc<HarnessPromptExecutor>, Arc<MockHarnessTransport>) {
+        let transport = MockHarnessTransport::ok("summary", "test");
         let endpoints = default_loopback_prompt_endpoints();
         let healthy_urls = endpoints.iter()
-            .filter(|ep| (local && ep.provider == "qwen4") || (colab && ep.provider == "colab"))
+            .filter(|ep| (local && ep.provider == "qwen4") || (bonsai && ep.provider == "bonsai") || (colab && ep.provider == "colab"))
             .map(|ep| ep.base_url.clone()).collect();
         let runner = NativeHarnessRunner::new(
-            MockHarnessTransport::ok("summary", "test"),
+            transport.clone(),
             Arc::new(crate::native_harness::MapSecretProvider::new()),
         );
-        Arc::new(HarnessPromptExecutor::loopback_only(endpoints, Arc::new(runner))
+        (Arc::new(HarnessPromptExecutor::loopback_only(endpoints, Arc::new(runner))
             .with_colab_checker(Arc::new(StubColabChecker(colab)))
             .with_health_probe(Arc::new(CachedLoopbackHealthProbe::with_defaults(
                 Arc::new(StubHealthProbe { healthy_urls }),
-            ))))
+            )))), transport)
     }
 
     #[test]
@@ -7320,7 +7357,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
                 Some(svc), Some(&token), fixed_now(),
             )
         };
-        assert_eq!(post(&sessions, "local", "supervised").status, 503);
+        assert_eq!(post(&sessions, "local", "read_only").status, 503);
         let transport = MockHarnessTransport::ok("summary", DEFAULT_QWEN4_LOCAL_MODEL);
         let runner = Arc::new(NativeHarnessRunner::new(
             transport.clone(), Arc::new(crate::native_harness::MapSecretProvider::new()),
@@ -7329,6 +7366,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             .with_health_probe(Arc::new(CachedLoopbackHealthProbe::with_defaults(Arc::new(
                 StubHealthProbe { healthy_urls: vec![
                     DEFAULT_QWEN4_ABLITERATED_BASE_URL.into(),
+                    DEFAULT_BONSAI_BASE_URL.into(),
                     DEFAULT_QWEN4_ABLITERATED_COLAB_T4_BASE_URL.into(),
                 ] },
             ))));
@@ -7349,25 +7387,28 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
         assert!(!local_only.loopback_retry_available(&colab_only, None));
         assert!(executor.loopback_retry_available(&colab_only, None));
         sessions.loopback_executor = Some(Arc::new(offline));
-        let unavailable = post(&sessions, "local", "supervised");
+        let unavailable = post(&sessions, "local", "read_only");
         assert_eq!(unavailable.status, 503);
         assert_eq!(parse_json_body(&unavailable)["error"]["code"], "qwen4_unavailable");
         sessions.loopback_executor = Some(Arc::new(
             executor.clone().with_colab_checker(Arc::new(StubColabChecker(false))),
         ));
-        assert_eq!(post(&sessions, "colab", "supervised").status, 503);
+        assert_eq!(post(&sessions, "colab", "read_only").status, 503);
         assert_eq!(post(&sessions, "qwen4", "auto_accept_edits").status, 400);
         assert!(sessions.list_delegates(10).unwrap().is_empty());
         sessions.loopback_executor = Some(Arc::new(
             executor.with_colab_checker(Arc::new(StubColabChecker(true))),
         ));
         for (alias, provider, model) in [
+            ("bonsai", "bonsai", DEFAULT_BONSAI_MODEL),
+            ("colibri", "qwen4", DEFAULT_QWEN4_LOCAL_MODEL),
+            ("colab_t4", "colab", DEFAULT_QWEN4_COLAB_T4_MODEL),
             ("local", "qwen4", DEFAULT_QWEN4_LOCAL_MODEL),
             ("qwen4", "qwen4", DEFAULT_QWEN4_LOCAL_MODEL),
             ("colab", "colab", DEFAULT_QWEN4_COLAB_T4_MODEL),
             ("qwen4_colab", "colab", DEFAULT_QWEN4_COLAB_T4_MODEL),
         ] {
-            let response = post(&sessions, alias, "supervised");
+            let response = post(&sessions, alias, "read_only");
             let data = parse_json_body(&response);
             assert_eq!(response.status, 201, "{data}");
             assert!(data["command_plan"].is_null());
@@ -7379,11 +7420,14 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             assert_eq!(run.model, model);
             let sent = transport.captured_bodies.lock().unwrap();
             assert!(sent.last().unwrap().contains(model));
+            let payload: Value = serde_json::from_str(sent.last().unwrap()).unwrap();
+            assert!(payload.get("tools").is_none() && payload.get("mcp").is_none());
+            assert_eq!(run.capability_grant, fw_contract::delegation_contract::CapabilityGrant::NONE);
         }
         // A provider can disappear after the health check. Never turn that into a
         // successful summary, even if another backend is available.
         *transport.reply.lock().unwrap() = Err(NativeHarnessError::TransportIo("offline".into()));
-        let response = post(&sessions, "local", "supervised");
+        let response = post(&sessions, "local", "read_only");
         assert_eq!(response.status, 201);
         let failed = rx.recv_timeout(WAIT_FOR_COMPLETION).unwrap();
         assert_eq!(failed.state, DelegateState::Failed);

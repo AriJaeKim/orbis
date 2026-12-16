@@ -825,6 +825,7 @@
             ]
           },
           "provider": {
+            "description": "Auto, a verified CLI (claude, codex, agy or gemini), qwen4, bonsai, colab or a registered loopback text endpoint.",
             "type": "string"
           },
           "repo_path": {
@@ -895,6 +896,7 @@
             ]
           },
           "text_only": {
+            "description": "Text targets accept bounded prompts only. No worktree, edit grant, tools or MCP.",
             "type": [
               "boolean",
               "null"

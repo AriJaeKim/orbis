@@ -540,6 +540,11 @@ async fn daemon_cancel_delegate(
 }
 
 #[tauri::command]
+async fn daemon_web_prompt(payload: serde_json::Value) -> Result<serde_json::Value, daemon_client::DaemonClientError> {
+    blocking_daemon(move |api| daemon_client::post_web_prompt(api, &payload)).await
+}
+
+#[tauri::command]
 async fn daemon_harness_prompt(payload: serde_json::Value) -> Result<serde_json::Value, daemon_client::DaemonClientError> {
     blocking_daemon(move |api| daemon_client::post_harness_prompt(api, &payload)).await
 }
@@ -654,6 +659,7 @@ pub fn run() {
             daemon_get_delegate,
             daemon_cancel_delegate,
             daemon_harness_prompt,
+            daemon_web_prompt,
             daemon_poll_events,
             daemon_get_toggles,
             daemon_patch_toggles,

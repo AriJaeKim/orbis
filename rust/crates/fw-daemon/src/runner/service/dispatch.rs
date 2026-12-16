@@ -144,6 +144,7 @@ impl SessionService {
     pub(crate) fn create_loopback_delegate(
         &self,
         mut input: NewDelegate,
+        custom: Option<crate::provider_ingest::CustomProviderRecord>,
         lineage: Option<DelegateLineage>,
         prompt: String,
         pinned: Option<(crate::web_host_routes::HarnessPromptExecutor, String)>,
@@ -155,6 +156,8 @@ impl SessionService {
         let unavailable = match input.provider.as_str() {
             "qwen4" => "qwen4_unavailable",
             "colab" => "colab_unavailable",
+            "bonsai" => "bonsai_unavailable",
+            id if custom.as_ref().is_some_and(|p| p.id == id) => "custom_provider_unavailable",
             _ => {
                 return Err(ServiceError::InvalidInput(
                     "invalid loopback provider".into(),
@@ -163,6 +166,7 @@ impl SessionService {
         };
         validate_model(&input.model)?;
         if input.worktree.is_some()
+            || lineage.as_ref().is_some_and(|l| l.capability_grant != fw_contract::delegation_contract::CapabilityGrant::NONE)
             || is_forbidden_model(&input.model)
             || prompt.trim().is_empty()
             || prompt.len() > MAX_PROMPT_BYTES
@@ -173,30 +177,27 @@ impl SessionService {
             ));
         }
         self.authorized_delegate_mode(&input.parent_thread_id, Some(PermissionMode::ReadOnly), Some(&input.provider))?;
-        let (executor, default_model) = pinned
-            .or_else(|| {
-                self.loopback_executor
-                    .as_ref()
-                    .and_then(|exec| exec.delegate_endpoint(&input.provider))
-            })
-            .ok_or(ServiceError::Unavailable(unavailable))?;
-        // Both preferred and inherited local routes reserve before persistence.
-        let reserved = local_limit
-            .filter(|_| input.provider == "qwen4")
-            .map(|limit| {
-                executor
-                    .reserve_pinned_local(limit)
-                    .ok_or(ServiceError::Unavailable("local_request_limit_reached"))
-            })
-            .transpose()?;
+        let endpoint = if custom.is_some() {
+            None
+        } else {
+            let (executor, model) = pinned.or_else(|| {
+                self.loopback_executor.as_ref()?.delegate_endpoint(&input.provider)
+            }).ok_or(ServiceError::Unavailable(unavailable))?;
+            if input.model == "auto" {
+                input.model = model;
+            }
+            let reserved = local_limit
+                .filter(|_| matches!(input.provider.as_str(), "qwen4" | "bonsai"))
+                .map(|limit| executor.reserve_pinned_local(limit)
+                    .ok_or(ServiceError::Unavailable("local_request_limit_reached")))
+                .transpose()?;
+            Some((executor, reserved))
+        };
         let runner = self
             .runner
             .as_ref()
             .ok_or(ServiceError::RunnerUnconfigured)?;
         let permit = runner.reserve_capacity().map_err(ServiceError::Runner)?;
-        if input.model == "auto" {
-            input.model = default_model;
-        }
         let request = ResolvedPromptRequest {
             prompt,
             provider: input.provider.clone(),
@@ -233,9 +234,16 @@ impl SessionService {
             .spawn(move || {
                 let _permit = permit;
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    executor.execute_loopback(&request, None, reserved, None, &|| {
-                        cancelled.load(std::sync::atomic::Ordering::Acquire)
-                    })
+                    let stopped = || cancelled.load(std::sync::atomic::Ordering::Acquire);
+                    if let Some((executor, reserved)) = endpoint {
+                        executor.execute_loopback(&request, None, reserved, None, &stopped)
+                    } else if let Some(record) = custom.filter(|_| !stopped()) {
+                        crate::provider_ingest::runtime::CustomPrompt {
+                            record, quote: None, monitor: None,
+                        }.execute_cancellable(&request, &mut || {}, &stopped)
+                    } else {
+                        Err(PromptError::Unavailable("delegate_cancelled".into()))
+                    }
                 }));
                 signals.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&event.run_id);
@@ -374,6 +382,7 @@ impl SessionService {
         }
         validate_id(&input.parent_thread_id)?;
         let provider = validate_delegate_fields(&input.provider, &input.model, &input.prompt)?;
+        self.check_delegate_transport(provider.as_str())?;
         if let Some(ref worktree) = input.worktree {
             let trimmed = worktree.trim();
             if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {

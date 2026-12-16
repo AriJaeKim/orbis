@@ -8,6 +8,7 @@ impl LoopbackServer {
         request: dispatch_pool::Request,
         snap: &Snapshot,
         sessions: Option<&SessionService>,
+        prompt_sessions: Option<Arc<SessionService>>,
         worktrees: Option<&WorktreeService>,
         verifier: Option<Arc<dyn VerifyBackend>>,
     ) {
@@ -275,6 +276,7 @@ impl LoopbackServer {
                         .with_prompt_threads(sessions.thread_store())
                         .with_prompt_wake_inbox(sessions.wake_inbox());
                 }
+                let prompt_live = self.live_services.clone();
                 let auto_policy_owned = self.auto_policy.clone();
                 let provider_eval_owned = self.provider_eval.clone();
                 let ad_hoc_owned = self.ad_hoc.clone();
@@ -292,7 +294,7 @@ impl LoopbackServer {
                                     status: &status_owned,
                                     providers: &providers_owned,
                                 };
-                                respond_api_prompt_with_all_stores(
+                                respond_with_delegation(
                                     parsed_head.query,
                                     parsed_head.body,
                                     &worker_snap,
@@ -302,6 +304,8 @@ impl LoopbackServer {
                                     ad_hoc_owned.as_ref(),
                                     feature_requests_owned.as_deref(),
                                     Utc::now(),
+                                    prompt_sessions.as_deref().filter(|_| parsed_head.fw_run_id.is_none())
+                                        .map(|sessions| PromptDelegation { sessions, live: prompt_live.as_ref() }),
                                 )
                             }
                             Err(err_resp) => err_resp,

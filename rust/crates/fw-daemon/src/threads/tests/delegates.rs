@@ -191,6 +191,7 @@ fn compact_settled_delegate_preview_preserves_failed_diagnostics_and_compacts_se
         delegation_depth: fw_contract::delegation_contract::MAX_DELEGATION_DEPTH,
         capability_grant: fw_contract::delegation_contract::CapabilityGrant::WORKER_DEFAULT,
         task_packet: None,
+        prompt_fingerprint: None,
         result_receipt: None,
     };
 

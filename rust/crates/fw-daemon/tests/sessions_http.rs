@@ -526,24 +526,25 @@ fn loopback_http_dispatches_supported_providers_and_rejects_unverified_permissio
         assert_eq!(packet.matches(&format!("Task for {provider}")).count(), 1);
         assert!(packet.contains("Return a receipt"));
     }
-    for (provider, model) in [
-        ("bonsai", "bonsai-2.5-27b"),
-        ("freehand", "claude-opus-4-6"),
+    for (provider, model, mode, expected, code) in [
+        ("freehand", "claude-opus-4-6", "supervised", 400, "invalid_request"),
+        ("bonsai", "bonsai-2.5-27b", "supervised", 400, "invalid_text_only"),
+        ("bonsai", "bonsai-2.5-27b", "read_only", 503, "bonsai_unavailable"),
     ] {
         let req = json!({
-            "id": format!("del_{provider}"),
+            "id": format!("del_{provider}_{mode}"),
             "parent_thread_id": "thr_providers",
             "provider": provider,
             "model": model,
-            "prompt": format!("Task for {provider}")
-        })
-        .to_string();
+            "permission_mode": mode,
+            "prompt": "Summarize the notes"
+        }).to_string();
         let (status, response) =
             http_exchange(port, "POST", "/v1/delegates", &bearer, req.as_bytes());
-        assert_eq!(status, 400, "{provider}: {response}");
-        assert_eq!(response["error"]["code"], "invalid_request");
+        assert_eq!(status, expected, "{provider}: {response}");
+        assert_eq!(response["error"]["code"], code);
+        assert_eq!(stub.recorded_plans().len(), 3);
     }
-    assert_eq!(stub.recorded_plans().len(), 3);
 
     // Runner start failure returns 502 and persists `failed` state rather than leaving `starting`.
     stub.set_behavior(StubBehavior::FailStart {
@@ -697,7 +698,7 @@ fn projects_browser_loopback() {
         .with_workspace_roots(roots)
         .with_web_host(WebHostConfig::new().with_prompt_executor(Arc::new(Echo)));
     let port = server.local_addr().unwrap().port();
-    let sessions = SessionService::without_runner(ThreadStore::open(&root.0).unwrap());
+    let sessions = Arc::new(SessionService::without_runner(ThreadStore::open(&root.0).unwrap()));
     let running = Arc::new(AtomicBool::new(true));
     let active = running.clone();
     let worker = thread::spawn(move || {

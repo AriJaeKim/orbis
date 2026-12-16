@@ -304,3 +304,35 @@ describe("prompter shell state", () => {
     expect(stopHtml).not.toContain("Partial (token limit reached)");
   });
 });
+
+it("honors a thread pin despite stale always and reuses the daemon key on receipt failure", async () => {
+  const thread = { id: "parent", title: "Main", provider: "codex", model: "auto",
+    created_at: "", updated_at: "", messages: [] };
+  const webPrompt = vi.fn().mockResolvedValue({ ok: true, replayed: true, run_id: "worker", reply: "Run worker" });
+  const appendMessage = vi.fn().mockResolvedValue({ thread });
+  const deps: DaemonClientDeps = {
+    listThreads: vi.fn(), listDelegates: vi.fn(), createThread: vi.fn(), getThread: vi.fn().mockResolvedValue(thread),
+    appendMessage, getDelegate: vi.fn(), cancelDelegate: vi.fn(), webPrompt, createDelegate: vi.fn(),
+    harnessPrompt: vi.fn().mockResolvedValue({ content: "inline" }),
+  };
+  const request = { text: "Summarize", clarify: false, delegate: { mode: "smart", streams: "auto", always: true } } as const;
+  await sendPromptToDaemonThread({ thread, request }, deps);
+  expect(deps.harnessPrompt).toHaveBeenCalledWith(expect.objectContaining({ target: "codex" }));
+  expect(webPrompt).not.toHaveBeenCalled();
+  thread.provider = "auto";
+  appendMessage.mockRejectedValueOnce(new Error("receipt failed"));
+  const send = () => sendPromptToDaemonThread({ thread, request: { ...request,
+    delegate: { ...request.delegate, always: false } } }, deps);
+  await expect(send()).rejects.toThrow("receipt failed");
+  await send();
+  const first = webPrompt.mock.calls[0][0];
+  expect(first).toMatchObject({ thread_id: "parent", record_in_thread: true, client_request_id: expect.any(String) });
+  expect(first).not.toHaveProperty("provider");
+  expect(webPrompt.mock.calls[1][0]).toEqual(first);
+  expect(appendMessage).toHaveBeenLastCalledWith(thread.id, {
+    id: first.client_request_id, role: "assistant", content: "Run worker",
+  });
+  expect(deps.createDelegate).not.toHaveBeenCalled();
+  await send();
+  expect(webPrompt.mock.calls[2][0].client_request_id).not.toBe(first.client_request_id);
+});

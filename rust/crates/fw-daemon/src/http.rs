@@ -40,6 +40,7 @@ mod hook_timer_routes;
 mod interaction_routes;
 mod live_rag_routes;
 mod prompt_routes;
+pub(crate) use prompt_routes::PromptDelegation;
 mod web_delivery;
 mod local_media;
 mod workspace_routes;
@@ -219,7 +220,7 @@ use crate::{
         MAX_PROMPT_WITH_IMAGES_BODY_BYTES, PromptExecutor, ThreadOutputReader,
         V1_PROMPT_HISTORY_PATH, V1_PROMPT_PATH, V1_PROMPT_STEER_PATH, V1_PROMPT_TRACE_PATH, WEB_UI_ASSETS_PREFIX,
         WEB_UI_INDEX_PATH, WEB_UI_VENDOR_THREE_PREFIX, WebHostConfig, is_spa_fallback_path, parse_prompt_trace_query,
-        respond_api_prompt_with_all_stores, respond_apk_download,
+        respond_with_delegation, respond_apk_download,
         respond_apk_download_for_filename, respond_apk_manifest, respond_healthz,
         respond_hooks_config, respond_hooks_custom, respond_hooks_toggle,
         respond_prompt_history, respond_prompt_steer, respond_prompt_trace,
@@ -285,6 +286,9 @@ struct BalanceContext<'a> {
     // Trusted scheduler metadata only. HTTP input cannot opt out of admission.
     inherited_auto: bool,
     prepared_project: Option<Option<&'a str>>,
+    // Supplied only by an admitted interactive prompt. Never serialize thread history to a text target.
+    prompt_fingerprint: Option<&'a str>,
+    prompt_history: &'a [crate::native_harness::ChatMessage],
     schedule_loopback: Option<crate::web_host_routes::HarnessPromptExecutor>,
     schedule_effort: Option<crate::dispatch_eval::EffortLevel>,
     is_orchestrator: bool,
@@ -948,7 +952,14 @@ pub struct LoopbackServer {
 mod tests {
     include!("http/durable_tests.rs");
     include!("http/delegate_lineage_tests.rs");
-    include!("http/dispatch_plan_tests.rs");
+    mod dispatch_plan_tests {
+        use super::*;
+        include!("http/dispatch_plan_tests.rs");
+    }
+    mod dispatch_plan_delegate_tests {
+        use super::*;
+        include!("http/dispatch_plan_delegate_tests.rs");
+    }
     include!("http/dispatch_receipt_tests.rs");
     include!("http/project_memory_tests.rs");
     include!("backlog/http_tests.rs");
@@ -3064,7 +3075,7 @@ mod tests {
         )
     }
 
-    fn balance_request(server: &LoopbackServer, svc: &SessionService, raw: &[u8]) -> (u16, Value) {
+    fn balance_request(server: &LoopbackServer, svc: &Arc<SessionService>, raw: &[u8]) -> (u16, Value) {
         let mut socket = TcpStream::connect(server.local_addr().unwrap()).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(2)))
@@ -3089,6 +3100,7 @@ mod tests {
         const PATH: &str = "/v1/delegation/balance";
         const POLICY: &str = "/v1/delegation/balance/policy";
         let (root, svc, _) = session_harness();
+        let svc = Arc::new(svc);
         let server = LoopbackServer::bind(0, Some(bearer()))
             .unwrap()
             .with_workload_balancer(root.clone());
@@ -3147,6 +3159,7 @@ mod tests {
     #[test]
     fn auto_delegate_admits_local_work_and_stops_at_the_live_job_cap() {
         let (root, svc, stub) = session_harness();
+        let svc = Arc::new(svc);
         let mut server = LoopbackServer::bind(0, Some(bearer()))
             .unwrap()
             .with_workload_balancer(root.clone());
@@ -3218,6 +3231,7 @@ mod tests {
         });
         assert_eq!(send_session(Some(&svc), &put("", &policy)).status, 401);
 
+        let svc = Arc::new(svc);
         // Exercise TCP body framing when the PUT headers and body arrive separately.
         let server = LoopbackServer::bind(0, Some(bearer())).unwrap();
         let mut client = TcpStream::connect(server.local_addr().unwrap()).unwrap();
@@ -3767,7 +3781,8 @@ mod tests {
         for (id, peer, local, colab, mode, expected) in [
             ("mesh", true, true, true, "supervised", "remote"),
             ("mesh_write", true, true, true, "auto_accept_edits", "remote"),
-            ("local", false, true, true, "supervised", "qwen4"),
+            ("local", false, true, true, "read_only", "qwen4"),
+            ("supervised", false, true, true, "supervised", "codex"),
             ("notebook", false, false, true, "read_only", "colab"),
             ("offline", false, false, false, "supervised", "codex"),
             ("write", false, true, true, "auto_accept_edits", "codex"),

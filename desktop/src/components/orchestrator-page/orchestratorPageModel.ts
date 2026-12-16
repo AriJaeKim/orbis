@@ -99,6 +99,7 @@ export function formatEntryTimestamp(createdAt?: string): string | null {
 export type DelegateStreams = number | "auto" | "unlimited";
 
 export interface DelegateSetting {
+  always?: boolean;
   mode: DelegateMode;
   streams: DelegateStreams;
 }

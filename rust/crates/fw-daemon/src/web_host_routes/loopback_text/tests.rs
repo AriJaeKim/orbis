@@ -398,6 +398,7 @@ fn cancelling_a_stalled_delegate_closes_its_socket_and_releases_the_slot() {
                 worktree: None,
             },
             None,
+            None,
             "test".into(),
             Some((executor, DEFAULT_QWEN4_LOCAL_MODEL.into())),
             Some(1),

@@ -39,16 +39,6 @@
     },
     {
       "surface": "API route families",
-      "status": "Built / Unwired",
-      "items": [
-        "/v1/delegates"
-      ],
-      "source": "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
-      "source_token": "SessionService::with_optional_runner(store, runner)",
-      "note": "Confirm a delegate runner is configured."
-    },
-    {
-      "surface": "API route families",
       "status": "Partially Wired / Drifted",
       "items": [
         "/v1/schedules",

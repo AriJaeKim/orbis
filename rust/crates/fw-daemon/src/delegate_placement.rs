@@ -130,6 +130,9 @@ fn place_admitted_delegate(
     balance: BalanceContext<'_>,
     now: DateTime<Utc>,
 ) -> Result<DelegatePlacement, Response> {
+    if let Ok(provider) = crate::runner::AgentProvider::parse(&input.provider) {
+        input.provider = provider.as_str().into();
+    }
     let mut task = DispatchEvalRequest {
         task_kind: input.task_kind.unwrap_or(crate::dispatch_eval::TaskKind::Implementation),
         risk_level: input.risk_level.unwrap_or(crate::dispatch_eval::RiskLevel::Medium),
@@ -149,9 +152,23 @@ fn place_admitted_delegate(
         {
             return Err(error(409, "blind_review_same_provider"));
         }
-        if matches!(provider.as_str(), "local" | "qwen4" | "colab" | "qwen4_colab") {
-            return Err(error(409, "blind_review_requires_cloud"));
-        }
+    }
+    use crate::runner::{PermissionMode, targets::{built_in_text, ml_target, text_task_allowed}};
+    let custom = svc.custom_text_target(&input.provider).map_err(map_service_error)?;
+    let explicit_text = built_in_text(&input.provider).is_some() || custom.is_some();
+    // Check the original request before lineage/parent ceilings can mask an unsafe mode.
+    let packet_allowed = matches!(input.permission_mode, None | Some(PermissionMode::ReadOnly))
+        && text_task_allowed(input.task_kind, input.task_packet.as_ref())
+        && (explicit_text || input.provider == "auto")
+        && input.worktree.is_none() && input.repo_path.is_none() && input.base_branch.is_none()
+        && matches!(input.isolation.as_deref(), None | Some("none"))
+        && input.required_capabilities.is_empty()
+        && input.capability_grant.is_none_or(|g| g == fw_contract::delegation_contract::CapabilityGrant::NONE);
+    if (explicit_text || input.text_only == Some(true)) && (!packet_allowed || input.text_only == Some(false)) {
+        return Err(error(400, "invalid_text_only"));
+    }
+    if explicit_text && task.task_kind == crate::dispatch_eval::TaskKind::BlindReview {
+        return Err(error(409, "blind_review_requires_cloud"));
     }
     let batch = crate::wake_inbox::DelegateBatch::from_fields(
         input.batch_group_id.take(),
@@ -161,8 +178,15 @@ fn place_admitted_delegate(
     let lineage = delegate_lineage::resolve(svc, &input, balance.caller_run_id)?;
     // The validated packet, not the caller's transport fields, decides isolation
     // and whether the worker may write.
+    if let Some(packet) = &input.task_packet {
+        task.inspect_packet(packet);
+        if !task.valid_paths() {
+            return Err(error(400, "invalid_touched_paths"));
+        }
+    }
     lineage.enforce_on(&mut input)?;
-    let lineage = lineage.into_lineage();
+    let mut lineage = lineage.into_lineage();
+    lineage.prompt_fingerprint = balance.prompt_fingerprint.map(str::to_owned);
     if input.worktree.is_none()
         && input.task_kind.is_some_and(|kind| kind.requires_worktree(input.text_only.unwrap_or(false)))
     {
@@ -197,7 +221,14 @@ fn place_admitted_delegate(
     if input.prompt.trim().is_empty() || input.prompt.contains('\0') {
         return Err(error(400, "invalid_prompt"));
     }
-    if balance.prepared_project.is_none() {
+    // Do not append project files or scoped memories to a text-only packet.
+    let packet_prompt = input.prompt.clone();
+    if balance.prepared_project.is_none() && !explicit_text && input.text_only != Some(true) {
+        if !balance.prompt_history.is_empty() {
+            input.prompt = crate::web_host_routes::format_cli_prompt_with_history(
+                &input.prompt, balance.prompt_history,
+            );
+        }
         svc.prepare_delegate_prompt(
             &input.parent_thread_id,
             isolation.as_ref(),
@@ -217,11 +248,13 @@ fn place_admitted_delegate(
         return Err(error(409, "claude_ml_context_excluded"));
     }
     let mut pinned = None;
-    let text_only = isolation.is_none() && input.worktree.is_none()
-        && input.permission_mode <= crate::runner::PermissionMode::Supervised;
-    if input.text_only == Some(true) && !text_only {
+    let text_only = packet_allowed && isolation.is_none() && input.worktree.is_none()
+        && matches!(input.permission_mode, None | Some(PermissionMode::ReadOnly));
+    if (explicit_text || input.text_only == Some(true)) && !text_only {
         return Err(error(400, "invalid_text_only"));
     }
+    let mut mode = input.permission_mode.unwrap_or(PermissionMode::Supervised);
+    let ml = task.has_ml_context();
     let guarded;
     let mut ram_pct = None;
     let mut live = balance.live;
@@ -232,16 +265,16 @@ fn place_admitted_delegate(
         }
         let policy = auto_policy.ok_or_else(|| error(503, "auto_policy_unavailable"))?;
         let flags = policy.frozen_security_flags();
-        input.permission_mode = input.permission_mode.min(flags.max_runtime_mode());
+        mode = mode.min(flags.max_runtime_mode());
         if flags.enforce_grants() {
             // Resolve the parent through its persisted grant before admitting its
             // identity to the breaker. The runner rechecks before dispatch.
-            input.permission_mode = svc
-                .authorized_delegate_mode(&input.parent_thread_id, Some(input.permission_mode), None)
+            mode = svc
+                .authorized_delegate_mode(&input.parent_thread_id, Some(mode), None)
                 .map_err(map_service_error)?;
         }
         let (mut route_policy, admitted, classification) = policy
-            .authorize_auto_delegate(&input.parent_thread_id, &input.prompt, Some(&task), || {
+            .authorize_auto_delegate(&input.parent_thread_id, &input.prompt, Some((&task, ml)), || {
                 let parent = svc
                     .get_thread(&input.parent_thread_id)
                     .map_err(|err| match err {
@@ -257,7 +290,6 @@ fn place_admitted_delegate(
         if input.task_kind.is_none() {
             task.task_kind = DispatchEvalRequest::inferred(&route_policy.category, task.paths()).task_kind;
         }
-        route_policy.is_high_risk |= crate::dispatch_eval::resolve_risk(&task).0 == crate::dispatch_eval::RiskLevel::High;
         if admitted.auto_adjust_capabilities {
             route_policy.feedback = crate::model_registry::Feedback::load(policy.state_dir(), task.task_kind, now);
         }
@@ -295,15 +327,13 @@ fn place_admitted_delegate(
     };
     let mut preferred_peer = None;
     let mut prefer = false;
-    let mut loopback = match input.provider.as_str() {
-        "local" | "qwen4" => Some("qwen4"),
-        "colab" | "qwen4_colab" => Some("colab"),
-        _ => None,
-    };
-    let (provider, model, effort) = if let Some(provider) = loopback {
-        if !text_only {
-            return Err(error(400, "loopback_delegate_read_only"));
-        }
+    let mut loopback = built_in_text(&input.provider);
+    let (provider, model, effort) = if let Some(record) = &custom {
+        let model = input.model.as_ref().filter(|m| m.as_str() != "auto")
+            .or(record.default_model.as_ref()).ok_or_else(|| error(400, "missing_model"))?;
+        crate::provider_ingest::validate_model_id(model).map_err(|_| error(400, "invalid_model"))?;
+        (record.id.clone(), model.clone(), None)
+    } else if let Some(provider) = loopback {
         if let Some(exec) = balance.schedule_loopback {
             pinned = Some((exec, input.model.clone().ok_or_else(|| error(400, "invalid_request"))?));
             local_limit = Some(crate::auto_router::MAX_CONCURRENT_LOCAL_REQUESTS);
@@ -323,7 +353,7 @@ fn place_admitted_delegate(
         // Cloud admission supplies the provider capability for peer placement. A
         // missing cloud route must not prevent an eligible text-only delegate.
         let cloud = crate::web_host_routes::select_task_route(snap, &rule, Some(&route_policy), balance.is_orchestrator, now);
-        if prefer && balance.authenticated && batch.is_none()
+        if prefer && input.text_only != Some(true) && balance.authenticated && batch.is_none()
             && input.worktree.is_none() && input.repo_path.is_none()
             && matches!(input.target_node.as_deref(), None | Some("auto"))
             && let Some(balancer) = balance.balancer
@@ -362,6 +392,9 @@ fn place_admitted_delegate(
         if let Some(provider) = loopback {
             (provider.to_owned(), "auto".into(), None)
         } else {
+            if input.text_only == Some(true) {
+                return Err(error(400, "invalid_text_only"));
+            }
             let route = cloud.map_err(|code| error(503, code))?;
             (route.provider, route.model, Some(route.effort))
         }
@@ -371,6 +404,17 @@ fn place_admitted_delegate(
         };
         (input.provider.clone(), model, balance.schedule_effort)
     };
+    if input.text_only == Some(true) && custom.is_none() && loopback.is_none() {
+        return Err(error(400, "invalid_text_only"));
+    }
+    if ml && !ml_target(&provider, &model) {
+        return Err(error(400, "ml_provider_excluded"));
+    }
+    if (explicit_text || input.provider == "auto") && !crate::web_host_routes::schedule_runner::admission::available(
+        snap.status, snap.providers, &provider, balance.is_orchestrator,
+    ) {
+        return Err(error(503, "delegate_provider_unavailable"));
+    }
     if !permitted(&provider) {
         return Err(error(403, "project_provider_not_assigned"));
     }
@@ -403,7 +447,7 @@ fn place_admitted_delegate(
     }
     if let (Some(target), Some(balancer)) = (input.target_node.as_deref(), balance.balancer) {
         // A batch's completions must reach the same process-local parent inbox.
-        let local_only = loopback.is_some() || target == "local"
+        let local_only = custom.is_some() || loopback.is_some() || target == "local"
             || input.worktree.is_some()
             || input.repo_path.is_some()
             || batch.is_some();
@@ -431,8 +475,8 @@ fn place_admitted_delegate(
                 };
                 crate::runner::validate_delegate_fields(runner_provider, &model, &input.prompt)
                     .map_err(map_service_error)?;
-                match svc.authorized_delegate_mode(&input.parent_thread_id, Some(input.permission_mode), Some(runner_provider)) {
-                    Ok(mode) => input.permission_mode = mode,
+                match svc.authorized_delegate_mode(&input.parent_thread_id, Some(mode), Some(runner_provider)) {
+                    Ok(mode) => input.permission_mode = Some(mode),
                     Err(err) => return Err(map_service_error(err)),
                 }
                 // An automatic peer retry must have the same durable identity.
@@ -457,14 +501,16 @@ fn place_admitted_delegate(
             BalanceDecision::Selected { .. } => {}
         }
     }
-    if let Some(endpoint) = loopback {
+    if loopback.is_some() || custom.is_some() {
+        lineage.capability_grant = fw_contract::delegation_contract::CapabilityGrant::NONE;
         use fw_core::family_adapter::{ModelFamily, WorkerPacket};
         let packet = WorkerPacket {
-            task: &input.prompt,
+            task: &packet_prompt,
             owned_paths: input.touched_paths.as_deref().unwrap_or_default(),
             ..Default::default()
         };
-        let dispatch = ModelFamily::LocalQwen.render(&packet, effort, "read_only");
+        let family = if provider == "bonsai" { ModelFamily::LocalBonsai } else { ModelFamily::LocalQwen };
+        let dispatch = family.render(&packet, effort, "read_only");
         if !dispatch.text_only || dispatch.prompt.len() > crate::runner::MAX_PROMPT_BYTES {
             return Err(error(400, "invalid_prompt"));
         }
@@ -474,7 +520,7 @@ fn place_admitted_delegate(
             provider,
             model,
             worktree: None,
-        }, Some(lineage), dispatch.prompt, pinned, local_limit, batch, now).map_err(map_service_error)?;
+        }, custom, Some(lineage), dispatch.prompt, pinned, local_limit, batch, now).map_err(map_service_error)?;
         if let Some(balancer) = balance.balancer {
             balancer.record_dispatch("local");
         }
@@ -482,7 +528,7 @@ fn place_admitted_delegate(
             "schema_version": SCHEMA_VERSION,
             "delegate": delegate,
             "command_plan": null,
-            "routing_reason": if endpoint == "qwen4" { "prefer_local_llm" } else { "prefer_colab" },
+            "routing_reason": match loopback { Some("colab") => "prefer_colab", Some(_) => "prefer_local_llm", None => "custom_text_only" },
             "isolation": {"mode": "none"},
             "target_node": "local",
         }))));
@@ -499,7 +545,7 @@ fn place_admitted_delegate(
             model,
             prompt: input.prompt,
             worktree: input.worktree,
-            permission_mode: Some(input.permission_mode),
+            permission_mode: Some(mode),
             parent_permission_ceiling: None,
         },
         Some(lineage),

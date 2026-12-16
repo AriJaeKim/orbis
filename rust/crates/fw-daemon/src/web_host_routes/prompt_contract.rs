@@ -50,6 +50,12 @@ pub struct PromptRequest {
     #[serde(default)]
     pub touched_paths: Vec<String>,
     #[serde(default)]
+    pub touches_ml: Option<bool>,
+    #[serde(default)]
+    pub prompt_context: Option<String>,
+    #[serde(default)]
+    pub task_packet: Option<fw_contract::delegation_contract::TaskPacket>,
+    #[serde(default)]
     pub ad_hoc: Option<bool>,
     #[serde(default)]
     pub save_to_backlog: Option<bool>,

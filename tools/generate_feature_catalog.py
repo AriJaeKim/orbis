@@ -127,9 +127,30 @@ def evidence(settings, tools):
             "shows polling status and failure logs. Enable or disable polling in Settings → PR Watch & CI Logs. "
             "The primary daemon saves `pr_watch.enabled` and applies it immediately."
         )
+    delegation_wiring = (
+        ("web/index.html", "persistDelegationToDaemon({ always_delegate:"),
+        ("desktop/src/components/streamSettings.tsx", "always_delegate: change.always"),
+        ("desktop/src/prompterShell.ts", "await sendAutomaticTurn("),
+        ("desktop/src/prompterShell.ts", "webPrompt: sendDaemonWebPrompt"),
+        ("desktop/src/daemonThreads.ts", "daemon_web_prompt"),
+        ("desktop/src-tauri/src/daemon_client.rs", 'api, "POST", "/v1/prompt"'),
+        ("rust/crates/fw-daemon/src/web_host_routes/prompt_dispatch.rs", "settings.always_delegate"),
+        ("rust/crates/fw-daemon/src/http/prompt_routes.rs", "place_delegate("),
+    )
+    delegation_status = "Live & Wired" if all(
+        token in atlas.read(ROOT / path) for path, token in delegation_wiring
+    ) else "Partially Wired / Drifted"
     details[ROUTING].extend([
         "The [Model Drift panel](../web/assets/model_drift_panel.js) reads health, saves thresholds, "
         "records observed turns and probes models. Alert acknowledgments last for the browser tab.",
+        f"**Always delegate while on** \u00b7 {delegation_status}. Web and Desktop save `auto_delegation.always_delegate` "
+        "through /v1/toggles. When enabled, eligible thread prompts launch a worker through the "
+        "[delegate admission path](../rust/crates/fw-daemon/src/delegate_placement.rs). Off keeps the turn inline. "
+        "Requires a configured delegate runner. Web and Desktop preserve provider pins. Schedules stay separate.",
+        "Delegate targets include Claude, Codex and Gemini (Agy). Qwen4/Colibri, Bonsai, Colab and registered "
+        "loopback HTTP providers receive bounded text only. Text-only requests never fall back to a CLI. "
+        "Custom CLIs need a loopback text bridge. "
+        "Add endpoints under Providers and select a worker in Web delegation settings or Desktop Threads.",
         "Auto routing uses task tiers. Pro rules can be saved and reloaded, but dispatch ignores those rows.",
         "The T3 bridge reads SQLite projections in read-only mode and delivers messages through the installed CLI.",
         "Custom core verification checks an HTTP health endpoint, connects to a Unix socket or checks for an executable binary without launching it.",

@@ -15,6 +15,8 @@ struct Evaluation {
     prompt: String,
     #[serde(default)]
     text_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task_packet: Option<fw_contract::delegation_contract::TaskPacket>,
     #[serde(flatten)]
     task: DispatchEvalRequest,
 }
@@ -52,7 +54,7 @@ fn family(provider: ProviderKind) -> ModelFamily {
         ProviderKind::Claude => ModelFamily::Anthropic,
         ProviderKind::Codex => ModelFamily::OpenAi,
         ProviderKind::Qwen4 => ModelFamily::LocalQwen,
-        ProviderKind::Bonsai => unreachable!("Bonsai is not a worker transport"),
+        ProviderKind::Bonsai => ModelFamily::LocalBonsai,
     }
 }
 
@@ -74,7 +76,7 @@ impl DispatchPlan {
         reason_codes.extend(policy.matched_rules.iter().cloned());
         let action = if !decision.allowed {
             Action::Hold
-        } else if policy.requires_action_confirmation || policy.is_high_risk {
+        } else if policy.needs_delegate_approval() {
             reason_codes.push("auto_delegate_requires_confirmation".into());
             Action::ApprovalRequired
         } else if policy.delegate_mode == AutoDelegateMode::Off {
@@ -138,13 +140,14 @@ pub(super) fn preferred_loopback(
     svc.loopback_executor
         .as_ref()?
         .preferred_text_delegate(policy, |name| {
-            if name == "qwen4" {
+            if matches!(name, "qwen4" | "bonsai") {
+                let local = if name == "bonsai" { ProviderKind::Bonsai } else { ProviderKind::Qwen4 };
                 let ceiling = f64::from(fw_core::policy_eval::compute::LOCAL_RAM_CEILING_PCT);
-                if crate::dispatch_eval::provider_is_disabled(snap.providers, ProviderKind::Qwen4)
+                if crate::dispatch_eval::provider_is_disabled(snap.providers, local)
                     || ram.is_none_or(|pct| pct >= ceiling)
                     || ((snap.status["meters"][name].is_object() || snap.status[name].is_object())
                         && crate::dispatch_eval::check_local_online(
-                            ProviderKind::Qwen4,
+                            local,
                             snap.status,
                             snap.providers,
                             now,
@@ -207,6 +210,19 @@ pub(super) fn respond_dispatch_evaluate(
         if !task.valid_paths() || input.prompt.contains('\0') {
             return Err(error(400, "invalid_request"));
         }
+        if let Some(packet) = &input.task_packet {
+            fw_contract::delegation_contract::validate_task_packet(packet)
+                .map_err(|e| error(400, e.code()))?;
+            task.inspect_packet(packet);
+            if !task.valid_paths() {
+                return Err(error(400, "invalid_request"));
+            }
+        }
+        if input.text_only && !crate::runner::targets::text_task_allowed(
+            Some(task.task_kind), input.task_packet.as_ref(),
+        ) {
+            return Err(error(400, "invalid_text_only"));
+        }
         let admitted = match store.map(AutoPolicyStore::load).transpose() {
             Ok(policy) => policy.unwrap_or_default(),
             Err(_) => return Err(error(503, "auto_policy_unavailable")),
@@ -233,6 +249,8 @@ pub(super) fn respond_dispatch_evaluate(
             policy.feedback =
                 crate::model_registry::Feedback::load(store.state_dir(), task.task_kind, now);
         }
+        let ml = task.has_ml_context();
+        policy.apply_delegate_constraints(ml, &task);
         policy.task = Some(task.clone());
         let (rules, prefer) = match toggles.map(ToggleStore::load).transpose() {
             Ok(Some(state)) => {
@@ -269,21 +287,12 @@ pub(super) fn respond_dispatch_evaluate(
             && let Some((name, _, model)) =
                 preferred_loopback(svc, snap, &policy, &rule, Some(*ram), now, false, |_| true)
         {
-            if let (Some(provider), Some(model), Some(effort)) =
-                (decision.provider, decision.model.take(), decision.effort)
-            {
-                let fallback = crate::dispatch_eval::FallbackRoute {
-                    provider,
-                    model,
-                    effort,
-                };
-                decision.fallback = Some(fallback.clone());
-                decision.eligible_fallbacks.insert(0, fallback);
-            }
+            decision.fallback = None;
+            decision.eligible_fallbacks.clear();
             endpoint = Some(name);
             // The cloud candidate comparison doesn't describe a loopback selection.
             decision.shadow = None;
-            decision.provider = Some(ProviderKind::Qwen4);
+            decision.provider = Some(if name == "bonsai" { ProviderKind::Bonsai } else { ProviderKind::Qwen4 });
             decision.model = Some(model.clone());
             decision.allowed = true;
             decision.effort = None;
@@ -291,7 +300,7 @@ pub(super) fn respond_dispatch_evaluate(
             if let Some(row) = decision
                 .considered_providers
                 .iter_mut()
-                .find(|r| r.provider == ProviderKind::Qwen4)
+                .find(|r| Some(r.provider) == decision.provider)
             {
                 row.eligible = true;
                 row.reason = "eligible".into();
@@ -303,6 +312,19 @@ pub(super) fn respond_dispatch_evaluate(
         plan.loopback_endpoint = endpoint;
         if matches!(plan.action, Action::Delegate) && let Err(denial) = admission {
             plan.hold_for(&denial);
+        }
+        if input.text_only && endpoint.is_none() {
+            if matches!(plan.action, Action::Delegate) {
+                plan.hold("invalid_text_only");
+            }
+            plan.decision.shadow = None;
+            plan.decision.provider = None;
+            plan.decision.model = None;
+            plan.decision.effort = None;
+            plan.model_family = None;
+            plan.model_id = None;
+            plan.decision.fallback = None;
+            plan.decision.eligible_fallbacks.clear();
         }
         Ok(plan)
     };
@@ -318,11 +340,20 @@ pub(super) fn respond_dispatch_evaluate(
             if matches!(plan.action, Action::Delegate) {
                 let provider = plan.loopback_endpoint
                     .unwrap_or_else(|| plan.decision.provider.unwrap().as_str());
-                if let Err(denial) = reserve(provider) {
+                if let Some(svc) = sessions && let Err(reason) = svc.check_delegate_transport(provider) {
+                    plan.hold_for(&map_service_error(reason));
+                } else if let Err(denial) = reserve(provider) {
                     plan.hold_for(&denial);
                 }
             }
-            json_response(200, &json!(plan))
+            let mut response = json!(plan);
+            if let Some(endpoint) = plan.loopback_endpoint {
+                // Colab shares a Qwen family but has its own launch id and budget.
+                response["provider"] = json!(endpoint);
+                response["permission_mode"] = json!("read_only");
+                response["text_only"] = json!(true);
+            }
+            json_response(200, &response)
         }
         Err(response) => response,
     }
@@ -330,7 +361,7 @@ pub(super) fn respond_dispatch_evaluate(
 
 #[cfg(test)]
 #[test]
-fn ml_context_isolation_http_uses_persisted_switch_and_both_prompt_fields() {
+fn ml_isolation_http_uses_persisted_switch_and_both_prompt_fields() {
     use crate::storage::tests::temp_root;
     use chrono::TimeZone;
     let dir = temp_root("dispatch-ml");
@@ -376,5 +407,6 @@ fn ml_context_isolation_http_uses_persisted_switch_and_both_prompt_fields() {
             now.timestamp_millis(),
         )
         .unwrap();
-    assert_eq!(evaluate(r#""touches_ml":true"#), "eligible");
+    // The optional Claude guard cannot disable the worker model allowlist.
+    assert_eq!(evaluate(r#""touches_ml":true"#), "tier_mismatch");
 }

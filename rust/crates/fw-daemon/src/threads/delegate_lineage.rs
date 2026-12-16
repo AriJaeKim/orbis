@@ -58,6 +58,7 @@ pub(super) fn apply_lineage(run: &mut DelegateRun, lineage: DelegateLineage) -> 
     run.parent_run_id = lineage.parent_run_id;
     run.delegation_depth = lineage.delegation_depth;
     run.capability_grant = lineage.capability_grant;
+    run.prompt_fingerprint = lineage.prompt_fingerprint;
     run.task_packet = lineage.task_packet;
     validate_stored(run).map_err(|e| StoreError::InvalidInput(e.to_string()))
 }

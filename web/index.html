@@ -26,6 +26,7 @@ if (window.location?.search && new URLSearchParams(window.location.search).getAl
   document.documentElement.dataset.fwDemoMode = "true";
 }
 window.fwLivePath = "/v1/live";
+window.fwCustomProvidersPath = "/v1/providers/custom";
 function fwDemoActive() {
   return document.documentElement?.dataset?.fwDemoMode === "true";
 }
@@ -76,6 +77,14 @@ async function fwRetryRead(read, signal) {
   return res;
 }
 // Share parsed reads only while in flight. Never retain a failed response.
+async function fwReadThread(threadId, output = false) {
+  const { V1_ROUTES } = await import("./assets/generated/v1-routes.js");
+  const id = encodeURIComponent(threadId);
+  const options = { cache: "no-store", signal: AbortSignal.timeout(4000) };
+  return output ? fetch(V1_ROUTES.getThreadOutput + "?id=" + id, options)
+    : fetch(V1_ROUTES.getThreads + "/" + id, options);
+}
+
 const fwPanelReads = new Map();
 function fwPanelRead(url) {
   if (fwPanelReads.has(url)) return fwPanelReads.get(url);
@@ -19460,6 +19469,20 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               </div>
               <button class="hw-toggle" id="settingsAutoDelegateToggle" type="button" role="switch" aria-checked="true" aria-label="Toggle Auto-Delegate"></button>
             </div>
+            <div class="setting-row">
+              <div><div class="setting-name">Always delegate while on</div>
+                <div class="setting-desc">Send eligible Auto thread prompts to a worker. Provider pins, approval checks and limits still apply.</div></div>
+              <button class="hw-toggle" id="settingsAlwaysDelegate" type="button" role="switch" aria-label="Always delegate while on" aria-checked="false"></button>
+            </div>
+            <details id="manualDelegate">
+              <summary>Launch a worker</summary>
+              <label>Parent thread ID <input id="delegateParent" required></label>
+              <label>Provider <select id="delegateTarget"></select></label>
+              <label>Model <input id="delegateModel" maxlength="128"></label>
+              <label>Task <textarea id="delegateTask" required></textarea></label>
+              <button type="button" class="mini-btn" id="delegateLaunch">Delegate</button>
+              <div class="setting-desc" role="status" id="delegateStatus">Add providers in Settings. Custom targets need a loopback text endpoint.</div>
+            </details>
             <div class="delegation-mode-list" role="radiogroup" aria-label="Auto Task Delegation mode">
               <button class="delegation-mode-btn" id="delModeOffBtn" type="button" role="radio" aria-checked="false" data-del-mode="off">
                 <div class="delegation-mode-copy">
@@ -23972,6 +23995,65 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     }
   }
 
+  function bindDelegateLaunch() {
+    const target = $("delegateTarget"), model = $("delegateModel"), status = $("delegateStatus");
+    const kinds = new Map();
+    function add(id, label, defaultModel, textOnly, unavailable = false) {
+      if (!id || kinds.has(id)) return;
+      kinds.set(id, { defaultModel, textOnly });
+      const option = document.createElement("option");
+      option.value = id;
+      option.disabled = unavailable;
+      option.textContent = label + (unavailable ? " \u00b7 needs loopback bridge" : textOnly ? " \u00b7 text only" : "");
+      target.append(option);
+    }
+    function choose() {
+      model.value = kinds.get(target.value)?.defaultModel || "";
+      model.disabled = target.value === "auto";
+    }
+    target.addEventListener("change", choose);
+    $("manualDelegate").addEventListener("toggle", async () => {
+      if (!$("manualDelegate").open) return;
+      $("delegateParent").value = window.__fwActiveChatThreadId || "main-console";
+      kinds.clear();
+      target.replaceChildren();
+      add("auto", "Auto", "auto", false);
+      add("codex", "Codex", "gpt-6.3-astra", false);
+      add("agy", "Gemini (Agy)", "gemini-4-neon", false);
+      add("claude", "Claude", "claude-sonnet-5-5", false);
+      for (const id of ["qwen4", "bonsai", "colab"]) add(id, id, "auto", true);
+      choose();
+      try {
+        const response = await fetch(window.fwCustomProvidersPath, { cache: "no-store", credentials: "same-origin" });
+        if (!response.ok) throw new Error();
+        for (const row of (await response.json()).providers) {
+          const id = row.id?.trim().toLowerCase();
+          if (!id || kinds.has(id) || ["anthropic", "openai", "gemini", "antigravity", "freehand", "local", "qwen4_local", "colibri", "qwen4_colab", "colab_t4"].includes(id)) continue;
+          add(row.id, row.display_name || row.id, row.default_model, true, !row.base_url?.startsWith("http://"));
+        }
+      } catch (_) { status.textContent = "Could not load custom providers."; }
+    });
+    $("delegateLaunch").addEventListener("click", async () => {
+      const parent_thread_id = $("delegateParent").value.trim(), prompt = $("delegateTask").value.trim();
+      const provider = target.value;
+      if (!parent_thread_id || !prompt || !provider || !model.value.trim()) {
+        status.textContent = "Enter a thread, provider, model and task."; return;
+      }
+      const packet = kinds.get(provider)?.textOnly ? { text_only: true, permission_mode: "read_only" } : {};
+      $("delegateLaunch").disabled = true;
+      try {
+        const { V1_ROUTES } = await import("./assets/generated/v1-routes.js");
+        const response = await fetch(V1_ROUTES.postDelegates, { method: "POST", credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ parent_thread_id, provider, model: model.value.trim(), prompt, ...packet }) });
+        const result = await response.json();
+        status.textContent = response.ok && result.delegate?.id
+          ? "Worker " + result.delegate.id : result.error?.code || "Check Workers before retrying.";
+      } catch (_) { status.textContent = "Check Workers before retrying."; }
+      finally { $("delegateLaunch").disabled = false; }
+    });
+  }
+
   let _delSyncQueue = Promise.resolve();
   function setDelegationSyncBadge(label, ok) {
     const tag = $("settingsDelegationSyncTag");
@@ -23981,6 +24063,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   }
   function applySavedDelegation(saved) {
     if (saved && typeof saved === "object" && DELEGATION_MODES[saved.mode]) {
+      state.delegation.always = saved.always_delegate === true;
       state.delegation.mode = saved.mode;
       state.delegation.enabled = saved.mode !== "off" && saved.enabled !== false;
       if (saved.mode !== "off") state.delegation.lastActiveMode = saved.mode;
@@ -24014,7 +24097,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         if (!res.ok) throw new Error();
         const saved = (await res.json()).toggles?.auto_delegation;
         if (job !== _delSyncQueue) return;
-        if (!saved || !Object.keys(change).every(key => change[key] === saved[key])) throw new Error();
+        if (!saved || !Object.keys(change).every(key => change[key] === (key === "always_delegate" ? saved[key] === true : saved[key]))) throw new Error();
         applySavedDelegation(saved);
         setDelegationSyncBadge("Synced", true);
       } catch (_) {
@@ -24642,6 +24725,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const sum = getDelegationSummary();
 
     // Settings card
+    if ($("settingsAlwaysDelegate")) {
+      $("settingsAlwaysDelegate").setAttribute("aria-checked", String(d.always === true));
+      $("settingsAlwaysDelegate").disabled = !isOn;
+    }
     if ($("settingsAutoDelegateToggle")) {
       $("settingsAutoDelegateToggle").setAttribute("aria-checked", String(isOn));
     }
@@ -28148,6 +28235,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const simpleList = state.providers.filter((p) => p.enabledOnOverview !== false && (!p.proOnly || p.custom));
     (simpleList.length > 0 ? simpleList : state.providers.filter((p) => !p.proOnly)).forEach((p) => {
       const card = document.createElement("div");
+      card.setAttribute("data-provider-card", p.id);
       const has5 = p.win5h != null && isFinite(Number(p.win5h));
       const has7 = p.win7d != null && isFinite(Number(p.win7d));
       const isDrain = String(p.category || "").toLowerCase() === "cloud";
@@ -34451,13 +34539,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
 
       const badgeEl = det.querySelector(".fw-trace-badge");
       if (badgeEl) {
-        if (status === "running" || status === "error") {
-          badgeEl.hidden = false;
-          badgeEl.textContent = status === "error" ? "error" : "running";
-          badgeEl.className = "fw-trace-badge mono " + (status === "error" ? "is-error" : "is-running");
-        } else {
-          badgeEl.hidden = true;
-        }
+        badgeEl.hidden = status === "ok" || status === "done";
+        badgeEl.textContent = status;
+        badgeEl.className = "fw-trace-badge mono is-" + status;
       }
 
       const detailEl = det.querySelector(".fw-trace-row-detail");
@@ -34606,12 +34690,15 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
 
       const traceEvents = Array.isArray(s.traceEvents)
         ? s.traceEvents.map((ev) => Object.assign({}, ev, {
-            status: ev.status === "error" || ev.kind === "error" ? "error" : "ok"
+            status: ev.kind === "error" ? "error" : ev.status === "running" ? "ok" : ev.status
           }))
         : [];
 
       const tasks = Array.isArray(s.tasks) && s.tasks.length
-        ? s.tasks.map((t) => Object.assign({}, t, { status: t.status === "failed" ? "failed" : "done" }))
+        ? s.tasks.map(t => t.background ? t : {
+            ...t, detail: t.label.startsWith("Model execution (") ? "" : t.detail,
+            status: ["failed", "error"].includes(t.status) ? "failed" : "done"
+          })
         : [{ label: "Prompt routed & completed", detail: provModel || s.routeChip || "", status: "done" }];
 
       const thinkingLines = fwApplyRouteToTelemetryLines(
@@ -34731,9 +34818,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         const row = document.createElement("div");
         row.className = "fw-task-row";
         const dot = document.createElement("span");
-        dot.className = "fw-task-dot " + (tk.status === "failed" ? "is-failed" : "is-done");
+        dot.className = "fw-task-dot is-" + tk.status;
         dot.setAttribute("aria-hidden", "true");
-        dot.textContent = tk.status === "failed" ? "!" : "✓";
+        dot.textContent = tk.status === "failed" ? "!" : tk.status === "active" ? "" : "✓";
         const lbl = document.createElement("span");
         lbl.className = "fw-task-label";
         lbl.textContent = tk.label;
@@ -34822,6 +34909,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const fwWorkStartedAt = turn.startedAt = Date.now();
       let latestWorkSnapshot = null;
       const traceEvents = [];
+      const completionKeys = new Set();
       const traceRowById = new Map();
       latestWorkSnapshot = {
         promptId: promptId || "",
@@ -34983,10 +35071,45 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         }
         window.chatContext?.update(promptId, raw);
         const kind = String(raw.kind || raw.type || "status").toLowerCase();
-        const status = String(raw.status || (kind === "error" ? "error" : (kind === "done" || kind === "tool_result" ? "ok" : "running"))).toLowerCase();
-        const title = String(raw.title || raw.stage || raw.name || (kind === "delta" ? "Streaming output" : kind)).trim();
-        const detail = raw.detail == null ? (raw.text != null ? String(raw.text) : (raw.delta != null ? String(raw.delta) : "")) : String(raw.detail);
+        let status = String(raw.status || (kind === "error" ? "error" : (kind === "done" || kind === "tool_result" ? "ok" : "running"))).toLowerCase();
+        let title = String(raw.title || raw.stage || raw.name || (kind === "delta" ? "Streaming output" : kind)).trim();
+        let detail = String(raw.detail ?? raw.text ?? raw.delta ?? "");
         const evId = raw.call_id || raw.tool_call_id || raw.id || raw.event_id || "";
+        if (kind === "rag") {
+          const outcome = String(raw.rag_status || detail.match(/\bstatus=(\w+)/i)?.[1] || status).toLowerCase();
+          status = ["ok", "running", "timeout"].includes(outcome) ? outcome : "warn";
+        }
+        if (kind === "done") {
+          // The SSE close marker is transport metadata, not another execution step.
+          if (!detail && (raw.done === true || traceEvents.some(e => e.kind === "done"))) return;
+          // Compare before removing response text already shown in a delta.
+          const key = JSON.stringify([status, title, detail]);
+          if (completionKeys.has(key)) return;
+          completionKeys.add(key);
+          const previous = traceEvents.at(-1);
+          if (previous?.kind === "delta" && (previous.detail === detail ||
+              traceEvents.filter(e => e.kind === "delta" && e.title === "Response").map(e => e.detail).join("") === detail)) detail = "";
+        }
+        if (kind === "tool_call" || kind === "tool_result") {
+          const exit = title.match(/ \(exit (-?\d+)\)$/);
+          const preview = title.replace(/^>_\s*/, "").replace(/ \(exit -?\d+\)$/, "").replace(/(?:\.\.\.|\u2026)$/, "");
+          const command = raw.command || preview;
+          // Only calls can safely expand a truncated preview. Results may start with a command plus a diagnostic.
+          const echo = command && (detail === command ||
+            (kind === "tool_call" && preview && /(?:\.\.\.|\u2026)$/.test(title) && detail.startsWith(preview)));
+          const noOutput = (!detail || detail === command) && !raw.stderr && !raw.stdout && !raw.aggregated_output;
+          const directRg = /^(?:(?:.*[\\/])?(?:pwsh|powershell)(?:\.exe)?["']?\s+-Command\s+["']?)?rg(?:\.exe)?\s/i;
+          if (kind === "tool_result" && Number(raw.exit_code ?? exit?.[1]) === 1 && noOutput &&
+              directRg.test(command) && !/[;|&\r\n]/.test(command)) {
+            title = "rg";
+            detail = "No matches";
+            status = "info";
+          } else if (echo) {
+            if (kind === "tool_result" && traceEvents.at(-1)?.kind === "tool_call" && traceEvents.at(-1).detail === detail)
+              detail = raw.stderr || "";
+            title = (kind === "tool_call" ? "Command" : "Command result") + (exit?.[0] || "");
+          }
+        }
         const executedRoute = typeof fwRouteFromTraceEvent === "function" ? fwRouteFromTraceEvent({ ...raw, kind, title, detail }) : null;
         if (executedRoute) {
           const { provider, model, effort } = executedRoute;
@@ -35016,10 +35139,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           });
         }
 
-        let target = evId ? traceRowById.get(String(evId)) : null;
+        const rowKey = evId && (kind === "delta" || kind === "done" ? kind + ":" + evId : String(evId));
+        let target = rowKey ? traceRowById.get(rowKey) : null;
         if (!target && kind === "delta" && traceEvents.length) {
           const last = traceEvents[traceEvents.length - 1];
-          if (last && last.kind === "delta" && !last.id && !evId) {
+          if (last && last.kind === "delta" && last.status === "running" && !last.id && !evId) {
             target = last;
           }
         }
@@ -35036,7 +35160,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           const rowEl = buildTraceRowElement(entry);
           Object.defineProperty(entry, "_el", { value: rowEl, enumerable: false, writable: true });
           traceEvents.push(entry);
-          if (evId) traceRowById.set(String(evId), entry);
+          if (rowKey) traceRowById.set(rowKey, entry);
           traceFeed.appendChild(rowEl);
         }
 
@@ -35231,7 +35355,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
                 if (String(item.kind || "").toLowerCase() === "rag" && latestWorkSnapshot && !latestWorkSnapshot.ragTrace) {
                   latestWorkSnapshot.ragTrace = {
                     engine: item.rag_engine,
-                    status: item.rag_status, reason: item.rag_reason,
+                    status: item.rag_status || item.status, reason: item.rag_reason,
                     hits: item.rag_hits,
                     latency_ms: item.rag_latency_ms
                   };
@@ -35378,7 +35502,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
 
           let threadOut = null;
           if (pollThreadId) {
-            const toRes = await fetch("/api/thread-output?id=" + encodeURIComponent(pollThreadId), { cache: "no-store", signal: AbortSignal.timeout(4000) }).catch(() => null);
+            const toRes = await fwReadThread(pollThreadId, true).catch(() => null);
             if (toRes && toRes.ok) threadOut = await toRes.json().catch(() => null);
           }
 
@@ -35449,11 +35573,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           // Build real Tasks & Tools checklist
           const tasks = [];
           const seenLabels = new Set();
-          const pushTask = (label, detail, st) => {
+          const pushTask = (label, detail, st, background = false) => {
             const clean = String(label || "").trim();
             if (!clean || seenLabels.has(clean.toLowerCase())) return;
             seenLabels.add(clean.toLowerCase());
-            tasks.push({ label: clean, detail: String(detail || "").trim(), status: st || "active" });
+            tasks.push({ label: clean, detail: String(detail || "").trim(), status: st || "active", background });
           };
 
           const ptSteps = liveDataSnap && liveDataSnap.prompt_trace && Array.isArray(liveDataSnap.prompt_trace.steps)
@@ -35482,24 +35606,26 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             pushTask("Model execution (" + effectiveModel + ")", String(phaseStr), "active");
           }
 
-          // Append real active subagents / runners from window.__fwOrchSubagents and gate_queue.running
+          // A detached turn keeps polling while the user views another thread.
+          const belongsToTurn = row => turn.threadId && row?.parent_thread_id === turn.threadId;
           const subSnap = window.__fwOrchSubagents;
           if (subSnap && Array.isArray(subSnap.subs)) {
-            subSnap.subs.filter((s) => s.status === "running").slice(0, 4).forEach((s) => {
-              pushTask("Subagent: " + (s.title || s.thread_id), [s.provider, s.model].filter(Boolean).join(" · ") || "running", "active");
+            subSnap.subs.filter(s => belongsToTurn(s) && s.status === "running").slice(0, 4).forEach((s) => {
+              pushTask("Subagent: " + (s.title || s.thread_id), [s.provider, s.model].filter(Boolean).join(" · ") || "running", "active", true);
             });
           }
           const gqRun = liveDataSnap && liveDataSnap.gate_queue && Array.isArray(liveDataSnap.gate_queue.running)
             ? liveDataSnap.gate_queue.running
             : (window.liveData && window.liveData.gate_queue && Array.isArray(window.liveData.gate_queue.running) ? window.liveData.gate_queue.running : []);
-          gqRun.slice(0, 2).forEach((r) => {
-            pushTask("CORE Gate PR #" + r.pr, r.head_short || (r.slot || "core"), "active");
+          gqRun.filter(belongsToTurn).slice(0, 2).forEach((r) => {
+            pushTask("CORE Gate PR #" + r.pr, r.head_short || (r.slot || "core"), "active", true);
           });
 
           renderTasksList(tasks);
 
           const curElapsed = fmtTraceDuration(Date.now() - fwWorkStartedAt);
           latestWorkSnapshot = {
+            ...latestWorkSnapshot,
             promptId: promptId || "",
             startedAt: fwWorkStartedAt,
             elapsedText: curElapsed,
@@ -37274,7 +37400,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     return true;
   }
 
-  window.fwSubmitProjectPrompt = (project, prompt) => submitComposer(prompt, { project, skipNlRoute: true, skipEnsureThread: true });
+  window.fwSubmitProjectPrompt = (project, prompt) => submitComposer(prompt, {
+    project, attachments: [], history: [], skipNlRoute: true, skipEnsureThread: true
+  });
   async function submitComposer(promptOverride, submitOpts) {
     const liveTurnFor = (promptId) => [...(window.__fwWorkingTurns?.values() ?? [])].find((turn) => turn.promptId === promptId) || null;
     const activePromptId = (submitOpts && submitOpts.promptId) || ("p_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8));
@@ -37421,7 +37549,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           binary: Boolean(item.binary),
         };
       });
-      const historyPayload = (() => {
+      const historyPayload = submitOpts?.history ?? (() => {
         try {
           const rows = Array.from(document.querySelectorAll("#orchStream .orch-entry"));
           const turns = [];
@@ -37468,6 +37596,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             return low || "auto";
           })(),
           model: (() => {
+            if (sel.provider === "Auto" && state.delegation?.always && state.delegation.enabled && sel.model === "Auto") return "";
             const raw = sel.model && sel.model !== "Auto" ? sel.model : (sel.routed && sel.resolvedModel !== "Default" ? sel.resolvedModel : "");
             const s = String(raw || "").trim();
             if (!s || s === "Auto" || s === "Default") return "";
@@ -37475,12 +37604,15 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           })(),
           // resolved_model may be a display label ("Claude Sonnet 5.5"); only send model ids.
           resolved_model: (() => {
+            if (sel.provider === "Auto" && state.delegation?.always && state.delegation.enabled && sel.model === "Auto") return "";
             if (window.fwHarnessTargets?.has(sel.provider)) return "";
             if (apiProfiles.has(sel.provider) && sel.model === "Auto") return "";
             const s = String(sel.resolvedModel || "").trim();
             return /\s/.test(s) ? "" : s;
           })(),
-          effort: sel.effort && sel.effort !== "Auto" ? sel.effort : (sel.routed ? sel.resolvedEffort : "Auto"),
+          effort: sel.effort && sel.effort !== "Auto" ? sel.effort
+            : sel.provider === "Auto" && sel.model === "Auto" && state.delegation?.always && state.delegation.enabled
+              ? undefined : (sel.routed ? sel.resolvedEffort : "Auto"),
           mode: (document.documentElement.getAttribute("data-mode") || "default").trim(),
           env,
           clarify: clarifyOn,
@@ -38991,6 +39123,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     });
 
     // Auto Task Delegation controls (Settings + Pro Composer + Pro Fleet)
+    $("settingsAlwaysDelegate").addEventListener("click", () => {
+      persistDelegationToDaemon({ always_delegate: !state.delegation.always });
+    });
+    bindDelegateLaunch();
     $("settingsAutoDelegateToggle").addEventListener("click", () => {
       setDelegationEnabled(!(state.delegation.enabled && state.delegation.mode !== "off"));
     });
@@ -55162,6 +55298,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const label = projectProviderLabel(p, provider);
       if (p.id === activeProjectId && byId("fwProjDetOrchSel")) byId("fwProjDetOrchSel").textContent = label;
     },
+    async listLive() {
+      const data = await requestProject("GET");
+      return data.projects.filter(p => p?.id && p.name && p.mainThreadId && !p.archived && !isUneditedLegacySample(p));
+    },
     list: () => projects.slice(), addProject, sync: syncProjects, populateRoots, targetLabel,
     forThread: id => id && projects.find(p => p.mainThreadId === id),
     open: id => openProjectDetail(id)
@@ -57352,7 +57492,7 @@ function subsCardPreview(item) {
     return /^(hourly |daily |weekly |6h |12h |30m |online research|clean old merged worktrees|notify once at )/.test(t);
   }
 
-  function renderSubNode(sub, depth) {
+  function renderSubNode(sub, depth, onOpen = loadDetail) {
     const wrap = document.createElement("div");
     const row = document.createElement("button");
     row.type = "button";
@@ -57384,14 +57524,14 @@ function subsCardPreview(item) {
     sTag.textContent = classifySubStatus(sub).label;
     right.append(pTag, sTag);
     row.append(left, right);
-    row.addEventListener("click", () => loadDetail(sub.thread_id || sub.subagent_id));
+    row.addEventListener("click", () => onOpen(sub.thread_id || sub.subagent_id));
     wrap.appendChild(row);
     const kids = (sub.children || []).filter(c => currentFilter === "all" ||
       classifySubStatus(c).bucket === (currentFilter === "running" ? "in_progress" : "done"));
     if (kids.length && depth < 3) {
       const subList = document.createElement("div");
       subList.className = "fw-ti-sub-list";
-      kids.forEach((k) => subList.appendChild(renderSubNode(k, depth + 1)));
+      kids.forEach((k) => subList.appendChild(renderSubNode(k, depth + 1, onOpen)));
       wrap.appendChild(subList);
     }
     return wrap;
@@ -57602,32 +57742,29 @@ function subsCardPreview(item) {
     }
   }
 
+  async function readActivityThread(threadId, fallbackThread) {
+    const res = await fwReadThread(threadId, true);
+    if (res.ok) {
+      const output = await res.json();
+      if (output?.ok) return output;
+    }
+    const fallback = await fwReadThread(threadId);
+    if (!fallback.ok) return null;
+    const data = await fallback.json();
+    const t = data.thread || data;
+    return {
+      ...t, ok: true, thread_id: t.thread_id || t.id || threadId,
+      title: t.title || fallbackThread?.title || threadId,
+      status: t.status || "unknown", children: t.children || [],
+      messages: (data.messages || t.messages || []).map(m => ({
+        role: m.role || "assistant", time: m.created_at || m.time || null, content: m.text || m.content || ""
+      }))
+    };
+  }
+
   async function openThreadInFullChatById(threadId, fallbackThread) {
     try {
-      let data = null;
-      const res = await fetch("/api/thread-output?id=" + encodeURIComponent(threadId));
-      if (res.ok) data = await res.json();
-      if (!data || !data.ok) {
-        const fb = await fetch("/api/thread?id=" + encodeURIComponent(threadId));
-        const fbData = await fb.json().catch(() => null);
-        if (fbData && fbData.ok && fbData.thread) {
-          const t = fbData.thread;
-          data = {
-            ok: true,
-            thread_id: t.thread_id || threadId,
-            title: t.title || (fallbackThread && fallbackThread.title) || threadId,
-            status: t.status || "completed",
-            provider: t.provider || "",
-            model: t.model || "",
-            children: t.children || [],
-            messages: (t.messages || []).map((m) => ({
-              role: m.role || "assistant",
-              time: m.created_at || m.time || null,
-              content: m.text || m.content || ""
-            }))
-          };
-        }
-      }
+      const data = await readActivityThread(threadId, fallbackThread);
       openThreadInFullChat(data && data.ok ? data : (fallbackThread || { thread_id: threadId, title: threadId, messages: [] }));
     } catch (_) {
       openThreadInFullChat(fallbackThread || { thread_id: threadId, title: threadId, messages: [] });
@@ -57764,35 +57901,7 @@ function subsCardPreview(item) {
     loading.textContent = "Loading thread conversation & output…";
     body.appendChild(loading);
     try {
-      let data = null;
-      let res = await fetch("/api/thread-output?id=" + encodeURIComponent(threadId));
-      if (res.ok) {
-        data = await res.json();
-      } else {
-        const fb = await fetch("/api/thread?id=" + encodeURIComponent(threadId));
-        const fbData = await fb.json();
-        if (fbData && fbData.ok && fbData.thread) {
-          const t = fbData.thread;
-          data = {
-            ok: true,
-            thread_id: t.thread_id || threadId,
-            parent_thread_id: t.parent_thread_id || null,
-            title: t.title || threadId,
-            status: t.status || "unknown",
-            provider: t.provider || null,
-            model: t.model || null,
-            started_at: t.started_at || null,
-            completed_at: t.completed_at || null,
-            summary: t.summary || null,
-            children: t.children || [],
-            messages: (t.messages || []).map((m) => ({
-              role: m.role || "assistant",
-              time: m.created_at || m.time || null,
-              content: m.text || m.content || ""
-            }))
-          };
-        }
-      }
+      let data = await readActivityThread(threadId, fallback);
       if (request !== detailLoadSequence || !dlg.open) return;
       if (fallback && (!data || !data.ok)) {
         data = Object.assign({}, fallback, { ok: true, messages: [] });
@@ -58189,7 +58298,7 @@ function subsCardPreview(item) {
       }
       threads.forEach((t) => {
         (t.children || []).forEach((c) => {
-          pushSub(Object.assign({}, c, { status: normSubStatus(c.status || c.state) }));
+          pushSub({ ...c, parent_thread_id: c.parent_thread_id || t.thread_id || t.id, status: normSubStatus(c.status || c.state) });
         });
       });
       delList.forEach((d) => {
@@ -59004,39 +59113,12 @@ function subsCardPreview(item) {
     if (p === "codex") return s.includes("codex") || s.includes("openai") || s.includes("gpt");
     if (p === "gemini") return s.includes("gemini") || s.includes("antigravity");
     if (p === "bonsai") return s.includes("bonsai");
-    if (p === "colab") return s.includes("colab") || s.includes("qwen");
+    if (p === "colab") return s.includes("colab");
     if (p === "ollama") return s.includes("ollama");
     return s.includes(p);
   }
 
-  const KNOWN_PROJECTS = [
-    { id: "sample-web", label: "Sample Web App", rx: /sample.?web|frontend|ui|component/i },
-    { id: "api-service", label: "API Service", rx: /api|backend|service|endpoint/i },
-    { id: "orbis-core", label: "Orbis Core", rx: /orbis|fw\b|fleet.?watch|daemon|desktop|orbit/i },
-    { id: "local-compute", label: "Local Compute", rx: /local|ollama|bonsai|compute/i }
-  ];
-  const PROV_TO_FAMILY = {
-    claude: "Claude",
-    codex: "Codex",
-    gemini: "Antigravity",
-    bonsai: "Bonsai (Local)",
-    ollama: "Ollama",
-    colab: "Auto"
-  };
-
-  function inferProjectsFromNodes(nodes) {
-    const counts = Object.create(null);
-    nodes.forEach((n) => {
-      const text = [n.title, n.summary, n.thread_id].filter(Boolean).join(" ");
-      KNOWN_PROJECTS.forEach((p) => {
-        if (p.rx.test(text)) counts[p.id] = (counts[p.id] || 0) + 1;
-      });
-    });
-    return KNOWN_PROJECTS.filter((p) => counts[p.id] > 0).map((p) => ({
-      id: p.id, label: p.label, count: counts[p.id]
-    }));
-  }
-
+  let providerSheetRequest = 0;
   async function openProviderUsageSheet(pid, displayName) {
     if (!puDlg || !puBody) return;
     if (puTitle) puTitle.textContent = (displayName || pid) + " — Activity & Controls";
@@ -59048,13 +59130,16 @@ function subsCardPreview(item) {
     puBody.appendChild(loading);
     if (!puDlg.open) puDlg.showModal();
     try {
-      const [tRes, togRes] = await Promise.all([
-        fetch("/v1/threads?limit=40"),
-        fetch("/v1/toggles").catch(() => null)
+      const request = ++providerSheetRequest;
+      const [threads, toggles, projectList] = await Promise.allSettled([
+        fwPanelRead("/v1/threads?limit=40"),
+        fwPanelRead("/v1/toggles"),
+        window.FW_PROJECTS_API.listLive()
       ]);
-      const data = await tRes.json();
-      const togData = togRes && togRes.ok ? await togRes.json().catch(() => ({})) : {};
-      const provPacing = (togData && togData.provider_pacing && togData.provider_pacing[pid]) || {};
+      if (request !== providerSheetRequest || !puDlg.open) return;
+      const data = threads.value?.data;
+      const pacing = toggles.value?.data?.provider_pacing;
+      const provPacing = pacing?.[pid] || {};
       let alwaysActive = !!provPacing.always_active;
 
       puBody.replaceChildren();
@@ -59062,18 +59147,22 @@ function subsCardPreview(item) {
       const seen = new Set();
       function collect(node) {
         if (!node) return;
-        const id = node.thread_id || node.subagent_id;
+        const id = node.thread_id || node.subagent_id || node.id;
         if (id && !seen.has(id) && (provMatchesKey(node.provider, pid) || provMatchesKey(node.model, pid))) {
           seen.add(id);
-          matches.push(node);
+          matches.push({ ...node, thread_id: id });
         }
         (node.children || []).forEach(collect);
       }
-      (data.threads || []).forEach(collect);
+      if (Array.isArray(data?.threads)) data.threads.forEach(collect);
 
-      const running = matches.filter((m) => String(m.status || "").toLowerCase() === "running");
-      const recent = matches.filter((m) => String(m.status || "").toLowerCase() !== "running").slice(0, 6);
-      const activeProjects = inferProjectsFromNodes(running.length ? running : matches.slice(0, 12));
+      const running = matches.filter(m => classifySubStatus(m).bucket === "in_progress");
+      const recent = matches.filter(m => classifySubStatus(m).bucket !== "in_progress").slice(0, 6);
+      const projects = projectList.value || [];
+      const activeProjects = projects.map(p => ({
+        ...p, count: running.filter(t => t.thread_id === p.mainThreadId || t.parent_thread_id === p.mainThreadId ||
+          (t.project_id && (t.project_id === p.id || t.project_id === p.ragProjectId))).length
+      })).filter(p => p.count);
       if (puLed) puLed.className = "led " + (running.length ? "ok" : "muted");
 
       // 1. Dedicated Colab GPU Runtime view when long-pressing Colab (CLB)
@@ -59130,17 +59219,18 @@ function subsCardPreview(item) {
         const left = document.createElement("div");
         const nm = document.createElement("div");
         nm.style.cssText = "font:600 13px/1.25 var(--font-sans);color:var(--ink);";
-        nm.textContent = "Always Active on Something";
+        nm.textContent = "Always active";
         const sub = document.createElement("div");
         sub.style.cssText = "font:400 11.5px/1.3 var(--font-sans);color:var(--ink-3);margin-top:2px;";
-        sub.textContent = "Auto-refill idle slots on " + (displayName || pid) + " with queued work when under cap & RAM < 90%";
+        sub.textContent = pacing ? "Start work now and refill idle slots as capacity allows." : "Provider settings unavailable.";
         left.append(nm, sub);
         const sw = document.createElement("button");
         sw.type = "button";
         sw.className = "hw-toggle";
         sw.setAttribute("role", "switch");
         sw.setAttribute("aria-checked", String(alwaysActive));
-        sw.setAttribute("aria-label", "Always Active on Something for " + (displayName || pid));
+        sw.disabled = !pacing;
+        sw.setAttribute("aria-label", "Always active for " + (displayName || pid));
         sw.addEventListener("click", async () => {
           if (sw.disabled) return;
           sw.disabled = true;
@@ -59154,7 +59244,7 @@ function subsCardPreview(item) {
               body: JSON.stringify({ provider_pacing: { [pid]: { always_active: next } } })
             });
             const j = await r.json().catch(() => ({}));
-            if (r.ok && j.ok) {
+            if (r.ok && j.ok && j.provider_pacing?.[pid]?.always_active === next) {
               if (next) {
                 window.showToast?.((displayName || pid) + " · Always Active saved");
                 const started = await fetch("/v1/prompt", {
@@ -59286,7 +59376,7 @@ function subsCardPreview(item) {
       // 2. Active Projects & Start Work launcher
       const projLbl = document.createElement("div");
       projLbl.className = "fw-ti-section-label";
-      projLbl.textContent = "Projects (" + activeProjects.length + " active) & Start Work";
+      projLbl.textContent = "Projects";
       puBody.appendChild(projLbl);
 
       const projCard = document.createElement("div");
@@ -59297,13 +59387,14 @@ function subsCardPreview(item) {
         activeProjects.forEach((p) => {
           const tag = document.createElement("span");
           tag.className = "tag accent mono";
-          tag.textContent = p.label + " · " + p.count;
+          tag.textContent = p.name + " · " + p.count;
           pillsRow.appendChild(tag);
         });
       } else {
         const none = document.createElement("span");
         none.className = "tag mono";
-        none.textContent = "No active project tasks yet";
+        none.textContent = !projectList.value ? "Projects unavailable." : !projects.length ? "Create a project to start work."
+          : !Array.isArray(data?.threads) ? "Activity unavailable." : "No running project tasks in recent threads.";
         pillsRow.appendChild(none);
       }
       projCard.appendChild(pillsRow);
@@ -59314,13 +59405,13 @@ function subsCardPreview(item) {
       projSel.className = "tool-select";
       projSel.style.cssText = "min-height:32px;height:32px;flex:0 1 150px;";
       projSel.setAttribute("aria-label", "Project to start work on");
-      KNOWN_PROJECTS.forEach((p) => {
+      projects.forEach((p) => {
         const o = document.createElement("option");
-        o.value = p.label;
-        o.textContent = p.label;
+        o.value = p.id;
+        o.textContent = p.name;
         projSel.appendChild(o);
       });
-      if (activeProjects.length) projSel.value = activeProjects[0].label;
+      if (activeProjects.length) projSel.value = activeProjects[0].id;
 
       const taskInp = document.createElement("input");
       taskInp.type = "text";
@@ -59334,69 +59425,53 @@ function subsCardPreview(item) {
       startBtn.className = "mini-btn is-accent";
       startBtn.style.cssText = "min-height:32px;padding:0 12px;";
       startBtn.textContent = "Start Work →";
-      startBtn.addEventListener("click", () => {
-        const chosenProj = projSel.value || "Sample Web App";
-        const customTask = taskInp.value.trim();
-        const promptText = customTask
-          ? ("[" + chosenProj + "] " + customTask)
-          : ("Pick up the highest-priority open task on " + chosenProj + " using " + (displayName || pid) + " and report status.");
-        const famSel = document.getElementById("composerFamily");
-        const targetFam = PROV_TO_FAMILY[pid] || "Auto";
-        if (famSel && Array.from(famSel.options).some((o) => o.value === targetFam)) {
-          famSel.value = targetFam;
-          famSel.dispatchEvent(new Event("change", { bubbles: true }));
-        }
-        const ta = document.getElementById("composerTextarea");
-        if (ta) {
-          ta.value = promptText;
-          ta.dispatchEvent(new Event("input", { bubbles: true }));
-        }
-        puDlg.close();
-        const orchOpenBtn = document.getElementById("orchOpen");
-        if (orchOpenBtn) orchOpenBtn.click();
-        window.setTimeout(() => {
-          const orchDraft = document.getElementById("orchDraft");
-          const orchForm = document.getElementById("orchCompose");
-          if (orchDraft) {
-            orchDraft.value = promptText;
-            orchDraft.dispatchEvent(new Event("input", { bubbles: true }));
-          }
-          if (orchForm && typeof orchForm.requestSubmit === "function") orchForm.requestSubmit();
-        }, 140);
+      startBtn.addEventListener("click", async () => {
+        const project = projects.find(p => p.id === projSel.value);
+        if (!project || startBtn.disabled) return;
+        const prompt = taskInp.value.trim() || "Pick up the highest-priority open task on " + project.name + " and report status.";
+        startBtn.disabled = true;
+        try {
+          const target = { provider: pid, model: "Auto", effort: "Auto" };
+          const result = await window.fwSubmitProjectPrompt({ ...project, target }, prompt);
+          if (!result?.ok) throw new Error();
+          if (request === providerSheetRequest) puDlg.close();
+          window.showToast?.("Work submitted to " + project.name);
+        } catch (_) {
+          window.showToast?.("Work unconfirmed. Check the project thread before retrying.");
+        } finally { startBtn.disabled = false; }
       });
 
-      launchRow.append(projSel, taskInp, startBtn);
+      if (projects.length) launchRow.append(projSel, taskInp, startBtn);
       projCard.appendChild(launchRow);
       puBody.appendChild(projCard);
 
-      // 3. Running Now & Recently Used On
+      function openActivityThread(id) {
+        puDlg.close();
+        openInspectorOverOrch(id);
+      }
       const runLbl = document.createElement("div");
       runLbl.className = "fw-ti-section-label";
-      runLbl.textContent = "Running Now (" + running.length + ")";
+      runLbl.textContent = Array.isArray(data?.threads) ? "Running in recent threads (" + running.length + ")" : "Activity unavailable";
       puBody.appendChild(runLbl);
 
       if (!running.length) {
         const idle = document.createElement("div");
         idle.className = "live-empty-note";
-        idle.textContent = "No active tasks running on " + (displayName || pid) + " right now.";
+        idle.textContent = Array.isArray(data?.threads) ? "No running tasks in recent threads." : "Could not load recent threads.";
         puBody.appendChild(idle);
       } else {
         running.forEach((m) => {
-          const row = renderSubNode(m, 3);
-          row.addEventListener("click", () => { puDlg.close(); openInspectorOverOrch(m.thread_id || m.subagent_id); }, true);
-          puBody.appendChild(row);
+          puBody.appendChild(renderSubNode(m, 3, openActivityThread));
         });
       }
 
       if (recent.length) {
         const recLbl = document.createElement("div");
         recLbl.className = "fw-ti-section-label";
-        recLbl.textContent = "Recently Used On (" + recent.length + ")";
+        recLbl.textContent = "Recent threads (" + recent.length + ")";
         puBody.appendChild(recLbl);
         recent.forEach((m) => {
-          const row = renderSubNode(m, 3);
-          row.addEventListener("click", () => { puDlg.close(); openInspectorOverOrch(m.thread_id || m.subagent_id); }, true);
-          puBody.appendChild(row);
+          puBody.appendChild(renderSubNode(m, 3, openActivityThread));
         });
       }
     } catch (_) {
@@ -59415,12 +59490,12 @@ function subsCardPreview(item) {
   }
   function extractProviderFromCard(card) {
     if (!card) return null;
-    let pid = card.getAttribute("data-provider-card");
+    let pid = card.getAttribute("data-provider-card") || card.getAttribute("data-overview-provider");
     if (!pid) {
       const sel = card.querySelector("[data-overview-pace-provider], [data-pace-provider]");
       pid = sel ? (sel.getAttribute("data-overview-pace-provider") || sel.getAttribute("data-pace-provider")) : "";
     }
-    const nameEl = card.querySelector(".overview-prov-name, .quota-provider-name");
+    const nameEl = card.querySelector(".overview-prov-name, .quota-provider-name, .simple-quota-name");
     const name = nameEl ? nameEl.textContent.trim() : pid;
     return pid ? { pid, name } : null;
   }
@@ -70405,7 +70480,7 @@ function openServerOrigin(raw) {
   }
 
   async function loadCustomProviders() {
-    const res = await apiJson("/v1/providers/custom");
+    const res = await apiJson(window.fwCustomProvidersPath);
     if (res.ok && res.data) {
       const items = Array.isArray(res.data) ? res.data : (Array.isArray(res.data.providers) ? res.data.providers : []);
       waveACustomProviders = items.slice();
@@ -79691,7 +79766,8 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
       const result = kind === "tool_result" || (kind === "done" && (evId || /^(running )?tool\b/i.test(title)))
         || (kind === "tool_call" && /^(done|ok|completed|failed|error)$/i.test(ev.status));
       const openTool = row => running(row) && (row.kind === "tool_call" || (row.kind === "status" && /^Running\s*\u00b7/i.test(row.title)));
-      let idx = evId ? events.findIndex(row => row.id === evId) : -1;
+      let idx = evId ? events.findIndex(row => row.id === evId &&
+        (kind !== "delta" && kind !== "done" || row.kind === kind || (kind === "done" && openTool(row)))) : -1;
       if (result && idx < 0 && !evId) {
         // Daemon frames omit call IDs. Prefer the command, then FIFO for generic results.
         idx = events.findIndex(row => openTool(row) && row.title === title);
@@ -79714,7 +79790,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
         } else {
           events.push({ ...ev, id: evId });
         }
-      } else if (kind === "delta" && events.length && events[events.length - 1].kind === "delta") {
+      } else if (kind === "delta" && last?.kind === "delta" && running(last) && !last.id) {
         const last = Object.assign({}, events[events.length - 1]);
         last.detail = (last.detail || "") + (ev.detail || "");
         events[events.length - 1] = last;

@@ -304,9 +304,9 @@ impl HarnessPromptExecutor {
             .filter(|ep| eligible(&ep.provider))
             .find_map(|ep| {
                 let provider = match ep.provider.as_str() {
-                    "qwen4" if self.local_concurrency.is_available_with_limit(
+                    "qwen4" | "bonsai" if self.local_concurrency.is_available_with_limit(
                         &ep.base_url, policy.max_concurrent_local_requests,
-                    ) => "qwen4",
+                    ) => if ep.provider == "bonsai" { "bonsai" } else { "qwen4" },
                     "colab" if self.local_concurrency.is_colab_available() => "colab",
                     _ => return None,
                 };

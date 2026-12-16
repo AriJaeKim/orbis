@@ -31,7 +31,7 @@ pub(super) fn explicit_policy(
     auto: Option<&AutoRoutePolicy>,
     config: Option<&WebHostConfig>,
     toggles: Option<&ToggleState>,
-    paths: &[String],
+    mut task: DispatchEvalRequest,
     raw_prompt: &str,
     resolved: &ResolvedPromptRequest,
 ) -> Result<Option<AutoRoutePolicy>, Response> {
@@ -40,7 +40,6 @@ pub(super) fn explicit_policy(
     }
     let mut policy = AutoRoutePolicy::default();
     policy.sync_ml_isolation(toggles);
-    let mut task = DispatchEvalRequest::inferred(&policy.category, paths);
     task.inspect_prompt(raw_prompt);
     policy.task = Some(task);
     check_explicit(&mut policy, resolved)?;
@@ -56,7 +55,170 @@ pub(super) fn check_explicit(
     if policy.excludes_ml_endpoint(&resolved.provider) {
         return Err(error(409, "claude_ml_context_excluded"));
     }
+    if policy.task.as_ref().is_some_and(DispatchEvalRequest::has_ml_context)
+        && !crate::runner::targets::ml_target(&resolved.provider, resolved.model.as_deref().unwrap_or_default())
+    {
+        return Err(error(409, "ml_provider_excluded"));
+    }
     Ok(())
+}
+
+/// Only interactive, unpinned Auto turns with an existing parent can launch
+/// a worker. Recovery, schedules, attachments and explicit overrides stay inline.
+pub(super) fn automatic_delegate(
+    req: &PromptRequest,
+    options: &PromptOptions,
+    is_auto: bool,
+    state: Option<&ToggleState>,
+    services: PromptServices<'_>,
+    turn: &PromptTurn<'_>,
+) -> Option<Value> {
+    let settings = state?.auto_delegation.as_ref()?;
+    let parent = options.thread_id.as_deref()?;
+    turn.delegation.as_ref()?;
+    if !settings.enabled
+        || !settings.always_delegate
+        || !is_auto
+        || options.delegate_mode == Some("off")
+        || services.config?.scheduled_turn
+        || req
+            .effort
+            .as_deref()
+            .is_some_and(|e| !e.is_empty() && !e.eq_ignore_ascii_case("auto"))
+        || req.core_id.is_some()
+        || !req.attachments.is_empty()
+        || req.permission_mode.is_some()
+        || req
+            .model
+            .as_deref()
+            .is_some_and(|m| !m.is_empty() && m != "auto")
+        || req
+            .resolved_model
+            .as_deref()
+            .is_some_and(|m| !m.is_empty() && m != "auto")
+        || services.auto_policy?.load().ok()?.auto_delegate_mode
+            == crate::auto_policy::AutoDelegateMode::Off
+    {
+        return None;
+    }
+    Some(json!({
+        "id":turn.delegate_id, "parent_thread_id":parent, "provider":"auto", "touched_paths":req.touched_paths,
+        "touches_ml":req.touches_ml, "prompt_context":req.prompt_context, "task_packet":req.task_packet,
+        "permission_mode":if req.read_only == Some(true) { "read_only" } else { "supervised" },
+        "text_only":req.read_only == Some(true),
+    }))
+}
+
+pub(super) fn receipt(worker: &crate::threads::DelegateRun) -> String {
+    format!(
+        "Delegated to {} ({}). Track run {} in Workers.",
+        worker.provider, worker.model, worker.id
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn delegate_turn<'a>(
+    mut input: Value,
+    req: PromptRequest,
+    options: &PromptOptions,
+    admission: &prompt_thread_admission::ThreadAdmission<'_>,
+    config: Option<&'a WebHostConfig>,
+    services: PromptServices<'_>,
+    snap: &Snapshot<'_>,
+    turn: &mut PromptTurn<'a>,
+) -> Response {
+    let now = services.now;
+    let history = match validate_and_extract_prompt_history(req.history) {
+        Ok(messages) => messages,
+        Err((status, code)) => return error(status, code),
+    };
+    let mut resolved = ResolvedPromptRequest {
+        prompt: req.prompt.clone(),
+        provider: "auto".into(),
+        model: None,
+        project: req.project,
+        history,
+        attachments: vec![],
+        prompt_id: options.prompt_id.clone(),
+        effort: None,
+        permission_mode: None,
+    };
+    let user_message = match prompt_recording::record_prompt(
+        admission,
+        options.thread_id.as_deref(),
+        &req.prompt,
+        &mut resolved,
+        Default::default(),
+        false,
+        config,
+        now,
+        None,
+        turn,
+        None,
+    ) {
+        Ok(message) => message,
+        Err(response) => return response,
+    };
+    if thread_prompt_interrupted() {
+        return error(409, "prompt_interrupted");
+    }
+    // Placement owns prompt preparation. Never consume queued steers or wakes for a raw packet.
+    input["prompt"] = Value::String(req.prompt);
+    let Some(host) = &turn.delegation else {
+        return error(503, "sessions_unavailable");
+    };
+    let started = Instant::now();
+    let worker = match host.launch(
+        input,
+        &resolved.history,
+        turn.prompt_fingerprint.as_deref(),
+        snap,
+        config.and_then(|c| c.task_routing_toggles.as_ref()),
+        services.auto_policy,
+        now,
+    ) {
+        Ok(worker) => worker,
+        Err(response) => return response,
+    };
+    turn.dispatched = true;
+    let reply = receipt(&worker);
+    if let Some((cfg, id)) = config.zip(options.prompt_id.as_deref()) {
+        cfg.prompt_trace_store.push_event(
+            id,
+            PromptTraceEvent::new(
+                "done",
+                "Delegated",
+                &reply,
+                "ok",
+                elapsed_millis_u64(started),
+            ),
+        );
+    }
+    let execution = PromptExecution {
+        result: Ok(PromptExecutionOutput {
+            reply,
+            provider: worker.provider,
+            model: worker.model,
+            latency_ms: None,
+        }),
+        attempts: vec![],
+        resolved,
+        augmentation: None,
+        auto_route_policy: None,
+        started,
+        evidence: false,
+        has_image: false,
+        user_message,
+    };
+    execution_response(
+        execution,
+        options,
+        services,
+        snap,
+        admission.recording,
+        None,
+        turn,
+    )
 }
 
 pub(super) fn dispatch(
@@ -205,9 +367,14 @@ fn dispatch_classified(
     let result = loop {
         let start = Instant::now();
         let result = match local.take() {
-            Some(exec) => {
-                exec.execute_loopback_with_handoff(resolved, None, None, store, &thread_prompt_interrupted, handoff)
-            }
+            Some(exec) => exec.execute_loopback_with_handoff(
+                resolved,
+                None,
+                None,
+                store,
+                &thread_prompt_interrupted,
+                handoff,
+            ),
             None => executor.execute_with_handoff(resolved, store, None, handoff),
         }
         .and_then(|out| {
@@ -337,10 +504,14 @@ mod tests {
                 history: vec![],
                 permission_mode: None,
             };
-            let outcome =
-                dispatch_classified(&FailedFirst(success), &mut req, Some(&store), &plan, &mut || {}, |_| {
-                    true
-                });
+            let outcome = dispatch_classified(
+                &FailedFirst(success),
+                &mut req,
+                Some(&store),
+                &plan,
+                &mut || {},
+                |_| true,
+            );
             assert_eq!(outcome.result.is_ok(), success);
             let trace = store.snapshot("classified", None);
             assert!(trace.done);

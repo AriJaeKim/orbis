@@ -716,6 +716,9 @@ impl AutoRoutePolicy {
     pub fn allows_endpoint(&self, provider: &str) -> bool {
         if !crate::managed::allows(self.managed.as_ref(), provider)
             || self.excludes_ml_endpoint(provider)
+            || (self.ml_isolation()
+                && crate::runner::targets::built_in_text(provider).is_none()
+                && crate::runner::targets::ml_model(provider).is_none())
         {
             return false;
         }
@@ -723,6 +726,25 @@ impl AutoRoutePolicy {
             return !is_local_provider(provider) && provider != COLAB_PROVIDER;
         }
         provider_allowed(&self.allowed_providers, provider)
+    }
+
+    pub(crate) fn ml_isolation(&self) -> bool {
+        self.matched_rules.iter().any(|rule| rule == "ml_isolation")
+            || (self.claude_ml_context_isolation
+                && self.task.as_ref().is_some_and(crate::dispatch_eval::DispatchEvalRequest::has_ml_context))
+    }
+
+    pub(crate) fn apply_delegate_constraints(
+        &mut self, ml: bool, task: &crate::dispatch_eval::DispatchEvalRequest,
+    ) {
+        if ml {
+            self.matched_rules.push("ml_isolation".into());
+        }
+        self.is_high_risk |= crate::dispatch_eval::resolve_risk(task).0 == crate::dispatch_eval::RiskLevel::High;
+    }
+
+    pub(crate) fn needs_delegate_approval(&self) -> bool {
+        self.requires_action_confirmation || self.is_high_risk
     }
 
     /// Lookup evaluated `overall_score` for `(provider, model)` if recorded.

@@ -145,6 +145,7 @@ impl CompletionSink for CoordinatedSink {
 /// Coordinates the persistent [`ThreadStore`], the active [`AgentRunner`], and
 /// parent-thread wakeup [`CompletionEvent`] delivery.
 pub struct SessionService {
+    pub(crate) delegate_registry: crate::provider_ingest::CustomProviderStore,
     pub(crate) project_memory: crate::project_memory::Store,
     pub(crate) project_rules: Option<crate::project_rules::Source>,
     store: Arc<Mutex<ThreadStore>>,
@@ -184,6 +185,7 @@ impl SessionService {
             WakeInbox::unavailable()
         });
         let service = Self {
+            delegate_registry: crate::provider_ingest::CustomProviderStore::new(store.state_dir()),
             project_memory: crate::project_memory::Store::new(store.state_dir()),
             store: Arc::new(Mutex::new(store)),
             project_rules: None,
@@ -206,6 +208,17 @@ impl SessionService {
             eprintln!("completion recovery failed: {e}");
         }
         service
+    }
+
+    pub(crate) fn check_delegate_transport(&self, provider: &str) -> Result<(), ServiceError> {
+        let runner = self.runner.as_ref().ok_or(ServiceError::RunnerUnconfigured)?;
+        if let Ok(cli) = super::AgentProvider::parse(provider)
+            && cli != super::AgentProvider::Bonsai
+            && !runner.supports_program(cli.as_str())
+        {
+            return Err(ServiceError::Unavailable("delegate_program_disabled"));
+        }
+        Ok(())
     }
 
     /// Shared wake inbox receiving delegate completions and PR watch transitions.

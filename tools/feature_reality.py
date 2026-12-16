@@ -118,6 +118,15 @@ def native_callers():
                 yield rust(path)
 
 
+def migrated_aliases(registry, registered, called):
+    """Only retire unused compatibility paths with a verified live replacement."""
+    return {
+        row["path"]: row["alias_of"] for row in registry["routes"]
+        if row.get("successor_live", True) and row["path"] in registered
+        and row["path"] not in called and row["alias_of"] in registered and row["alias_of"] in called
+    }
+
+
 def family_status(routes, registered, called):
     wired = set(routes) & registered & called
     if not wired:
@@ -410,6 +419,11 @@ def classify(families, modules, commands, tabs, settings, views, panels):
         called.update(requests(source))
     client_routes = {key: request_keys(paths) for key, paths in families.items()}
     registered_keys = request_keys(registered)
+    migrated = migrated_aliases(json.loads(atlas.read(ROOT / "docs/api_sunset.json")), registered_keys, called)
+    # Score a compatibility family through its successors only after every caller has migrated.
+    retired = sorted(key for key, paths in client_routes.items() if paths and paths <= migrated.keys())
+    for key in retired:
+        client_routes[key] = {migrated[path] for path in client_routes[key]}
     proof_rows = []
     matrix = {
         "API route families": {key: family_status(paths, registered_keys, called) for key, paths in client_routes.items()},
@@ -428,6 +442,8 @@ def classify(families, modules, commands, tabs, settings, views, panels):
     signals = (f"Found client requests for **{len(routes & registered_keys & called)} of {len(routes)}** "
                "distinct literals or dynamic prefixes across the full API. "
                f"**{mounted_count} of {len(panels)}** desktop panels have reachable mounts before behavioral overrides.")
+    if retired:
+        signals += " The scorecard uses registered, called successors for " + ", ".join(retired) + ". The legacy URLs have no callers."
     raw = {surface: items.copy() for surface, items in matrix.items()}
     rows = apply_gaps(matrix, manifest["gaps"], registered, manifest["bindings"])
     changed = sum(status != raw[surface][name] for surface, items in matrix.items()

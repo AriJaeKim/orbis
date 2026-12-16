@@ -221,6 +221,11 @@ impl fmt::Debug for RunnerPermit {
 
 /// Mockable boundary for starting and cancelling delegated provider runs.
 pub trait AgentRunner: Send + Sync {
+    /// Program admission for preview and before creating a durable run.
+    fn supports_program(&self, program: &str) -> bool {
+        program != "agy"
+    }
+
     /// Active execution slots, including reservations. Unknown if the runner cannot measure load.
     fn active_delegate_count(&self) -> Option<usize> {
         None
