@@ -449,6 +449,42 @@ fn full_ledger_rotates_only_revealed_receipts_and_preserves_lookup() {
 }
 
 #[test]
+fn archived_receipt_lookup_handles_serialized_record_over_request_body_cap() {
+    use sha2::{Digest, Sha256};
+    let dir = temp_root("review-rotation-large");
+    let store = CustomProviderStore::new(&dir);
+    let post = |path, body: &Value| http(&store, "POST", path, body, true);
+    let padded_pr = format!("#{}42", "0".repeat(3800));
+    let payload = format!(r#"["big","{padded_pr}","gemini","codex","ACCEPT"]nonce"#);
+    let digest = Sha256::digest(payload.as_bytes());
+    let mut commit = json!({"review_id":"big","pr_or_head_sha":padded_pr,
+        "author_family":"gemini","reviewer_family":"codex",
+        "verdict_commitment_sha256":hex::encode(digest)});
+    assert_eq!(post(receipts::COMMIT, &commit).0, 200);
+    let reveal = json!({"review_id":"big","verdict":"ACCEPT","nonce":"nonce"});
+    let revealed = post(receipts::REVEAL, &reveal);
+    assert_eq!(revealed.0, 200);
+    let path = dir.join("blind-review-receipts.json");
+    let mut ledger: Value = serde_json::from_slice(&read(&path, 8 << 20).unwrap()).unwrap();
+    let template = ledger["records"]["big"].clone();
+    for index in 1..crate::reviews::MAX_RECEIPTS {
+        let id = format!("pending-{index}");
+        let mut row = template.clone();
+        row["commit"]["review_id"] = json!(id);
+        row["commit"]["pr_or_head_sha"] = json!("#42");
+        row["revealed"] = Value::Null;
+        ledger["records"][&id] = row;
+    }
+    atomic(&path, ledger.to_string().as_bytes(), None).unwrap();
+    commit["review_id"] = json!("next");
+    commit["pr_or_head_sha"] = json!("#43");
+    assert_eq!(post(receipts::COMMIT, &commit).0, 200);
+    let archive = dir.join(format!("blind-review-archive-{}.json", hex::encode(Sha256::digest(b"big"))));
+    assert!(std::fs::metadata(&archive).unwrap().len() as usize > crate::reviews::MAX_REVIEW_BODY_BYTES);
+    assert_eq!(http(&store, "GET", "/v1/review-process/receipts/big", &Value::Null, true), revealed);
+}
+
+#[test]
 fn corrupted_blind_receipts_fail_closed_on_reopen() {
     use sha2::{Digest, Sha256};
     let dir = temp_root("review-receipts-corrupt");

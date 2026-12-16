@@ -19,6 +19,7 @@ pub(super) const REVEAL: &str = "/v1/review-process/reveal";
 pub(super) const PREFIX: &str = "/v1/review-process/receipts/";
 const LEDGER: &str = "blind-review-receipts.json";
 const MAX_LEDGER_BYTES: usize = MAX_RECEIPTS * 2048;
+const MAX_ARCHIVED_RECEIPT_BYTES: usize = MAX_REVIEW_BODY_BYTES * 2;
 const MAX_NONCE_BYTES: usize = 256;
 
 #[derive(Deserialize, Serialize)]
@@ -197,7 +198,7 @@ fn archived(dir: &Path, id: &str) -> Result<Option<Record>, Response> {
     if !regular_exists_no_follow(&path).map_err(|_| unavailable())? {
         return Ok(None);
     }
-    let bytes = read(&path, MAX_REVIEW_BODY_BYTES).map_err(|_| unavailable())?;
+    let bytes = read(&path, MAX_ARCHIVED_RECEIPT_BYTES).map_err(|_| unavailable())?;
     let raw = parse_strict(&bytes, Limits::default()).map_err(|_| unavailable())?;
     let record: Record = serde_json::from_value(raw).map_err(|_| unavailable())?;
     if record.revealed.is_none() || !record.valid(id) {
@@ -219,6 +220,9 @@ fn make_room(dir: &Path, ledger: &mut Ledger) -> Result<(), Response> {
     // Publish before replacing the active ledger. A retry after interruption
     // may see both copies, but must never overwrite a conflicting receipt.
     let bytes = serde_json::to_vec(&record).map_err(|_| unavailable())?;
+    if bytes.len() > MAX_ARCHIVED_RECEIPT_BYTES {
+        return Err(unavailable());
+    }
     if let Some(existing) = archived(dir, &id)? {
         if serde_json::to_vec(&existing).map_err(|_| unavailable())? != bytes {
             return Err(unavailable());
