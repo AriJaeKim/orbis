@@ -1,4 +1,4 @@
-//! Explicit, read-only runtime check. Normal status polling never opens a socket.
+//! Read-only loopback checks. The live profile projection caches its T4 observation.
 use super::*;
 use crate::native_harness::*;
 use crate::provider_ingest::{
@@ -24,12 +24,36 @@ pub(super) fn health(
     let (ColabRuntimeState::Running, Some(tier)) = (status.status, status.gpu_tier) else {
         return "unknown";
     };
+    endpoint_health(tier, transport, HEALTH_TIMEOUT)
+}
+
+pub(crate) fn t4_server_health() -> &'static str {
+    // Bound repeated /v1/live requests, including when the local tunnel is down.
+    static CACHE: Mutex<Option<(Instant, &'static str)>> = Mutex::new(None);
+    let Ok(mut cache) = CACHE.lock() else { return "unknown" };
+    if let Some((at, result)) = *cache
+        && at.elapsed() < Duration::from_secs(5)
+    {
+        return result;
+    }
+    let result = endpoint_health(
+        GpuTier::T4, &crate::provider_ingest::LoopbackIngestTransport, Duration::from_millis(250),
+    );
+    *cache = Some((Instant::now(), result));
+    result
+}
+
+fn endpoint_health(
+    tier: GpuTier,
+    transport: &dyn ProviderIngestTransport,
+    timeout: Duration,
+) -> &'static str {
     let request = TransportRequest {
         method: HttpMethod::Get,
         url: format!("{}/health", endpoint(tier)),
         headers: vec![],
         body: vec![],
-        timeout: HEALTH_TIMEOUT,
+        timeout,
         max_response_bytes: MAX_TRANSPORT_RESPONSE_BYTES,
     };
     let Ok(response) = transport.execute(&request) else {
@@ -69,6 +93,15 @@ mod tests {
                 total_ms: 1.,
             })
         }
+    }
+
+    #[test]
+    fn colab_t4_probe_distinguishes_listener_from_readiness() {
+        let check = |code| endpoint_health(GpuTier::T4, &Fake(code, b"{}"), HEALTH_TIMEOUT);
+        assert_eq!(check(401), "authorization required");
+        assert_eq!(check(403), "authorization required");
+        assert_eq!(check(200), "unverified");
+        assert_eq!(check(503), "unavailable");
     }
 
     #[test]

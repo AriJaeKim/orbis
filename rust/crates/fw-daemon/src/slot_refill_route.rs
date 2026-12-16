@@ -1,0 +1,146 @@
+use super::*;
+use crate::{
+    auto_policy::{AutoDelegateMode, AutoPolicy, AutoPolicyStore},
+    auto_router::AutoRoutePolicy,
+    dispatch_eval::{TaskKind, TierSelection},
+    runner::SessionService,
+};
+
+pub(super) struct Selection {
+    pub model: String,
+    pub effort: Option<crate::dispatch_eval::EffortLevel>,
+    pub revision: String,
+}
+
+pub(super) struct Routes<'a> {
+    store: AutoPolicyStore,
+    policy: Option<AutoPolicy>,
+    toggles: &'a ToggleState,
+    status: &'a Value,
+    sessions: Option<&'a SessionService>,
+    pub selected: BTreeMap<String, Selection>,
+}
+
+impl<'a> Routes<'a> {
+    pub fn new(
+        dir: &Path,
+        toggles: &'a ToggleState,
+        status: &'a Value,
+        sessions: Option<&'a SessionService>,
+    ) -> Self {
+        let store = AutoPolicyStore::new(dir);
+        let policy = store.load().ok();
+        Self {
+            store,
+            policy,
+            toggles,
+            status,
+            sessions,
+            selected: BTreeMap::new(),
+        }
+    }
+
+    pub fn available(&self, provider: &str) -> bool {
+        self.sessions.is_none_or(|svc| {
+            svc.delegate_policy(Some(provider)).is_ok()
+                && svc.thread_store().lock().is_ok_and(|store| {
+                    SessionService::check_stream_limits(&store, self.toggles, provider).is_ok()
+                })
+        })
+    }
+
+    pub fn select(
+        &mut self,
+        id: &str,
+        prompt: &str,
+        revision: String,
+        snapshot: &SlotSnapshot,
+    ) -> Option<String> {
+        let t = self.toggles;
+        let admitted = self.policy.as_ref()?;
+        if t.auto_delegation.as_ref().is_some_and(|d| !d.enabled)
+            || admitted.auto_delegate_mode == AutoDelegateMode::Off
+            || self
+                .store
+                .frozen_security_flags()
+                .requires_confirmation(prompt, &[])
+                .ok()?
+        {
+            return None;
+        }
+        let classified = admitted.classify_for_auto(Some(&self.store), prompt, &[]);
+        let mut policy = AutoRoutePolicy::from_classification(admitted, classified, None);
+        policy.sync_ml_isolation(Some(t));
+        policy.set_task_context(prompt, &[]);
+        let mut task = policy.task.take()?;
+        task.task_kind = TaskKind::Implementation;
+        policy.apply_delegate_constraints(task.has_ml_context(), &task);
+        if policy.needs_delegate_approval() {
+            return None;
+        }
+        let now = chrono::Utc::now();
+        if admitted.auto_adjust_capabilities {
+            policy.feedback =
+                crate::model_registry::Feedback::load(self.store.state_dir(), task.task_kind, now);
+        }
+        policy.task = Some(task);
+        let rule = crate::auto_task_routing::resolve_task(&t.auto_routing_rules, prompt, &policy);
+        let decision = crate::web_host_routes::evaluate_worker(
+            &crate::http::Snapshot {
+                status: self.status,
+                providers: &self.status["providers"],
+            },
+            None,
+            now,
+            TierSelection {
+                tier: Some(rule.tier.model_tier()),
+                rule: Some(&rule),
+                policy: Some(&policy),
+                is_orchestrator: false,
+            },
+            false,
+        );
+        if !decision.allowed {
+            return None;
+        }
+        let pin = t
+            .default_schedule_provider
+            .as_deref()
+            .filter(|p| *p != "auto");
+        let choices = std::iter::once((decision.provider?, decision.model?, decision.effort))
+            .chain(
+                decision
+                    .eligible_fallbacks
+                    .into_iter()
+                    .map(|r| (r.provider, r.model, Some(r.effort))),
+            );
+        for (kind, model, effort) in choices {
+            let provider = kind.as_str();
+            if pin.is_some_and(|p| {
+                p != provider
+                    && !crate::web_host_routes::provider_name_aliases(provider).contains(&p)
+            }) || snapshot.provider_gates.get(provider) != Some(&ProviderGateDecision::Allow)
+                || !self.available(provider)
+            {
+                continue;
+            }
+            let model = pin
+                .and(t.default_schedule_model.as_deref())
+                .filter(|m| !m.is_empty() && *m != "auto")
+                .unwrap_or(&model);
+            if policy.ml_isolation() && !crate::runner::targets::ml_target(provider, model) {
+                continue;
+            }
+            self.selected.insert(
+                id.to_owned(),
+                Selection {
+                    model: model.to_owned(),
+                    effort,
+                    revision,
+                },
+            );
+            return Some(provider.to_owned());
+        }
+        None
+    }
+}

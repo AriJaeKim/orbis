@@ -1,7 +1,7 @@
 //! HTTP handlers for `/v1/live` and `/v1/fleet/peers`.
 use super::backlog_schedules::{live_backlog, read_scheduled_tasks};
 use super::coach_stores::{build_coach_loop_projection, read_local_stores};
-use super::colab::{build_live_colab_pacing, scan_colab_profiles};
+use super::colab::{build_live_colab_pacing, live_profiles};
 use super::fleet_peers::effective_peer_local_llms;
 use super::gate_queue::{GateQueueSummary, read_gate_queue_summary, read_team_gate};
 use super::hardware::{HardwareProbeBackend, LocalHardwareProber};
@@ -275,7 +275,7 @@ pub(crate) fn respond_live(
     });
 
     let colab_profiles = effective_fw_dir
-        .map(scan_colab_profiles)
+        .map(live_profiles)
         .unwrap_or_default();
     let colab_pacing = build_live_colab_pacing(
         effective_fw_dir,

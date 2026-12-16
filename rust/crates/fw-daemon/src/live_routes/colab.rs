@@ -29,7 +29,7 @@ const COLAB_PROFILE_DIRS: &[(&str, &[&str])] = &[
 ];
 
 /// Live summary of one local `~/.fleet-watch/qwen4-*` Colab warm-server profile.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ColabProfileSummary {
     pub status: Option<String>,
     pub model: Option<String>,
@@ -118,6 +118,48 @@ pub fn scan_colab_profiles(fw_dir: &Path) -> BTreeMap<String, ColabProfileSummar
         }
     }
     out
+}
+
+/// Activity & Controls prefers the abliterated profile. Only update the view;
+/// endpoint reachability grants no budget, controller state, or model readiness.
+pub(super) fn live_profiles(dir: &Path) -> BTreeMap<String, ColabProfileSummary> {
+    let mut profiles = scan_colab_profiles(dir);
+    project_t4(&mut profiles, crate::colab_routes::t4_server_health());
+    profiles
+}
+
+fn project_t4(profiles: &mut BTreeMap<String, ColabProfileSummary>, health: &str) {
+    let (status, reason) = match health {
+        "healthy" => ("ready", None),
+        "authorization required" => ("running", Some("Server responding; authorization required".into())),
+        _ => return,
+    };
+    let profile = profiles.entry("t4-abliterated".into()).or_default();
+    if !matches!(profile.status.as_deref(), Some("ready" | "starting")) {
+        profile.status = Some(status.into());
+        profile.reason = reason;
+    }
+}
+
+#[test]
+fn colab_t4_live_projection_supersedes_stopped_without_inventing_readiness_or_cu() {
+    let mut profiles = BTreeMap::new();
+    let key = "t4-abliterated";
+    profiles.insert(key.to_owned(), ColabProfileSummary {
+        status: Some("stopped".into()), reason: Some("idle".into()),
+        settled_cu: Some(2.5), ..Default::default()
+    });
+    project_t4(&mut profiles, "unreachable");
+    assert_eq!(profiles[key].status.as_deref(), Some("stopped"));
+    project_t4(&mut profiles, "authorization required");
+    assert_eq!(profiles[key].status.as_deref(), Some("running"));
+    assert_eq!(profiles[key].settled_cu, Some(2.5));
+    project_t4(&mut profiles, "healthy");
+    assert_eq!(profiles[key].status.as_deref(), Some("ready"));
+    assert!(profiles[key].reason.is_none());
+    profiles.clear();
+    project_t4(&mut profiles, "healthy");
+    assert_eq!(profiles[key].settled_cu, None);
 }
 
 pub(super) fn build_live_colab_pacing(

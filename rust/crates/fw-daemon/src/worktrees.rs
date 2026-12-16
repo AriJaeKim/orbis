@@ -21,6 +21,16 @@ use std::{
     time::Duration,
 };
 
+/// Validate an existing checkout without provisioning a new worktree.
+pub(crate) fn refill_checkout(path: &std::path::Path) -> Option<String> {
+    let root = validation::validate_existing_safe_dir(path, "worktree").ok()?;
+    if !root.join(".git").exists() {
+        return None;
+    }
+    git::verify_repo_root(&root, Duration::from_secs(2)).ok()?;
+    validation::path_for_git(&root).to_str().map(str::to_owned)
+}
+
 pub(crate) mod cleanup;
 mod diff;
 mod git;

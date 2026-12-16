@@ -1,6 +1,15 @@
 use super::*;
 fn normal() -> Value {
-    json!({"provider_pacing_modes":{"codex":"normal"}})
+    json!({"provider_pacing_modes":{"codex":"normal"}, "meters":{"codex":{
+        "as_of":chrono::Utc::now().to_rfc3339(), "ok":true,"stale":false,
+        "five_hour":{"pct":20.0},"weekly":{"pct":35.0}
+    }}})
+}
+
+fn checkout(dir: &Path, name: &str) -> String {
+    let root = dir.parent().unwrap().join(name);
+    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&root).status().unwrap().success());
+    root.to_string_lossy().into_owned()
 }
 
 #[test]
@@ -52,6 +61,45 @@ fn set(dir: &Path, enabled: bool) {
 }
 
 #[test]
+fn slot_refill_auto_uses_worker_model_and_respects_off_and_quota() {
+    use crate::runner::{SessionService, StubAgentRunner};
+    use crate::threads::ThreadStore;
+    use std::sync::Arc;
+    let dir = crate::storage::tests::temp_root("refill-auto").join("daemon");
+    let mut ledger = crate::backlog::Ledger::open(&dir).unwrap();
+    ledger.upsert(&crate::backlog::Entry {
+        repo: "sample".into(), title: "Improve documentation".into(),
+        worktree: Some(checkout(&dir, "sample")), branch: Some("docs".into()),
+        ..Default::default()
+    }).unwrap();
+    set(&dir, true);
+    let runner = Arc::new(StubAgentRunner::new());
+    let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
+    let run = |enabled, pct| {
+        let patch = serde_json::from_value(json!({
+            "default_schedule_provider":"auto",
+            "auto_delegation":{"enabled":enabled, "mode":if enabled {"smart"} else {"off"}}
+        })).unwrap();
+        ToggleStore::new(&dir).apply_patch(&patch, 456).unwrap();
+        let status = json!({"meters":{"claude":{"ok":true,"stale":false,
+            "as_of":chrono::Utc::now().to_rfc3339(), "five_hour":{"pct":pct},"seven_day":{"pct":15.0}}}});
+        tick(&dir, &status, Some(epoch_now()), || Some(0), Some(&svc), || Some(40.)).unwrap();
+    };
+    run(false, 5.0);
+    run(true, 90.0);
+    assert!(runner.recorded_runs().is_empty());
+    run(true, 5.0);
+    let runs = runner.recorded_runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].provider.as_str(), "claude");
+    assert!(runs[0].model.starts_with("claude-"));
+    runner.finish_failure(&runs[0].run_id, "worker exited with code 1").unwrap();
+    run(true, 5.0);
+    run(true, 5.0);
+    assert_eq!(runner.recorded_runs().len(), 1, "terminal failure must back off");
+}
+
+#[test]
 fn slot_refill_shared_delegate_and_reset_item_still_consume_capacity() {
     use crate::runner::{SessionService, StubAgentRunner};
     use crate::threads::ThreadStore;
@@ -60,6 +108,7 @@ fn slot_refill_shared_delegate_and_reset_item_still_consume_capacity() {
     let mut ledger = crate::backlog::Ledger::open(&dir).unwrap();
     let mut entry = crate::backlog::Entry {
         repo: "shared".into(),
+        worktree: Some(checkout(&dir,"shared")),
         title: "task".into(),
         branch: Some("queue".into()),
         ..Default::default()
@@ -121,7 +170,13 @@ fn slot_refill_skips_nested_workspace_conflict_for_last_slot() {
     };
     enqueue("busy", "P0", "in_progress", Some("workspace"));
     enqueue("blocked", "P0", "todo", Some("workspace/child"));
-    let free = enqueue("free", "P1", "todo", None);
+    enqueue("absent", "P0", "todo", None);
+    enqueue("missing", "P0", "todo", Some("missing"));
+    fs::create_dir_all(root.join("plain")).unwrap();
+    enqueue("plain", "P0", "todo", Some("plain"));
+    checkout(&dir, "workspace/child");
+    checkout(&dir, "free");
+    let free = enqueue("free", "P1", "todo", Some("free"));
     set(&dir, true);
     let runner = Arc::new(StubAgentRunner::new());
     let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
@@ -136,6 +191,7 @@ fn slot_refill_skips_nested_workspace_conflict_for_last_slot() {
     .unwrap();
     let runs = runner.recorded_runs();
     assert_eq!(runs.len(), 1);
+    assert_eq!(svc.list_threads().unwrap().iter().filter(|t| t.title.starts_with("Backlog ")).count(), 1);
     assert_eq!(
         svc.get_thread(&runs[0].parent_thread_id).unwrap().title,
         format!("Backlog {free}")
@@ -150,6 +206,7 @@ fn slot_refill_toggle_drives_backlog_hook_and_clear() {
     let id = db
         .upsert(&crate::backlog::Entry {
             repo: "repo".into(),
+            worktree: Some(checkout(&dir,"repo")),
             title: "private title".into(),
             branch: Some("queue".into()),
             ..Default::default()
@@ -198,7 +255,7 @@ fn slot_refill_toggle_drives_backlog_hook_and_clear() {
         snapshot.provider_gates["gemini"],
         ProviderGateDecision::Allow
     );
-    assert_eq!(published["candidates"][0]["task_id"], id);
+    assert_eq!(published["candidates"], json!([]), "no fresh eligible meter");
     assert!(fw_hooks::auto_refill::advisory(&root).is_none());
     let status = json!({"meters":{"openai":{"hold":true}}});
     tick(
@@ -251,6 +308,7 @@ fn slot_refill_caps_burn_and_stops_claims_when_ram_rises() {
         ledger
             .upsert(&crate::backlog::Entry {
                 repo: repo.into(),
+                worktree: Some(checkout(&dir,repo)),
                 title: repo.into(),
                 branch: Some("queue".into()),
                 ..Default::default()
@@ -271,7 +329,8 @@ fn slot_refill_caps_burn_and_stops_claims_when_ram_rises() {
     store.apply_patch(&patch, 456).unwrap();
     let runner = Arc::new(StubAgentRunner::new());
     let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
-    let status = json!({"provider_pacing_modes":{"codex":"burn"}});
+    let mut status = normal();
+    status["provider_pacing_modes"]["codex"] = json!("burn");
     let run = |samples: &[f64]| {
         let mut samples = samples.iter().copied();
         tick(
@@ -323,6 +382,7 @@ fn slot_refill_idle_daemon_claims_once_and_recovers_failed_start() {
     let id = ledger
         .upsert(&crate::backlog::Entry {
             repo: "repo".into(),
+            worktree: Some(checkout(&dir,"repo")),
             title: "task".into(),
             branch: Some("queue".into()),
             ..Default::default()
@@ -395,6 +455,7 @@ fn slot_refill_idle_daemon_claims_once_and_recovers_failed_start() {
     ledger
         .upsert(&crate::backlog::Entry {
             repo: "repo".into(),
+            worktree: Some(checkout(&dir,"repo")),
             title: "conflict".into(),
             branch: Some("other".into()),
             ..Default::default()
@@ -409,6 +470,7 @@ fn slot_refill_idle_daemon_claims_once_and_recovers_failed_start() {
     let other = ledger
         .upsert(&crate::backlog::Entry {
             repo: "second".into(),
+            worktree: Some(checkout(&dir,"second")),
             title: "failure".into(),
             branch: Some("other".into()),
             priority: Some("P0".into()),
@@ -420,12 +482,18 @@ fn slot_refill_idle_daemon_claims_once_and_recovers_failed_start() {
     assert_eq!(
         db.query_row(
             "SELECT status FROM backlog_items WHERE id=?",
-            [other],
+            [&other],
             |r| r.get::<_, String>(0)
         )
         .unwrap(),
         "todo"
     );
+    run(Some(0), 40.);
+    let attempts: i64 = db.query_row(
+        "SELECT count(*) FROM backlog_events WHERE item_id=? AND event_kind='auto_refill_claimed'",
+        [&other], |r| r.get(0)
+    ).unwrap();
+    assert_eq!(attempts, 1, "failed startup must back off");
 }
 
 #[test]
@@ -438,6 +506,7 @@ fn slot_refill_allows_live_healthy_meter_and_enforces_caps_and_staleness() {
         "meters": {
             "codex": {
                 "ok": true,
+                "as_of": chrono::Utc::now().to_rfc3339(),
                 "stale": false,
                 "five_hour": {"pct": 20.0},
                 "weekly": {"pct": 35.0}
@@ -504,6 +573,7 @@ fn slot_refill_allows_live_healthy_meter_and_enforces_caps_and_staleness() {
         ledger
             .upsert(&crate::backlog::Entry {
                 repo: repo.into(),
+                worktree: Some(checkout(&dir,repo)),
                 title: title.into(),
                 branch: Some(format!("feat/{title}")),
                 ..Default::default()
