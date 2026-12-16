@@ -83990,6 +83990,9 @@ html body #orchToolsMenu #orchSuggestBtn.fw-tools-suggest[aria-pressed="true"] {
       // Keep disclosure independent of the existing open-thread action.
       row.append(button);
       row.append(preview);
+    } else if (row.firstElementChild?.classList?.contains("orch-entry-head")) {
+      row.firstElementChild.append(button);
+      row.firstElementChild.after(preview);
     } else if (row.firstElementChild && (row.firstElementChild.tagName === "STRONG" || row.firstElementChild.classList?.contains("orch-entry-meta"))) {
       const head = document.createElement("div");
       head.className = "orch-entry-head";

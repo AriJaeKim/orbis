@@ -578,8 +578,22 @@ test("assistant chat bubble header wraps model label and Collapse button cleanly
   row.append(label, body);
   row.querySelector = () => body;
 
+  const restored = makeEl("article");
+  restored.className = "orch-entry";
+  restored.dataset.kind = "assistant";
+  const existingHead = makeEl("div");
+  existingHead.className = "orch-entry-head";
+  const restoredLabel = makeEl("strong");
+  restoredLabel.textContent = "antigravity · gemini-4-neon";
+  existingHead.append(restoredLabel);
+  const restoredBody = makeEl("div");
+  restoredBody.className = "fw-md";
+  restoredBody.textContent = "Restored reply text";
+  restored.append(existingHead, restoredBody);
+  restored.querySelector = () => restoredBody;
+
   const toolbar = makeEl("button");
-  const stream = { querySelectorAll: () => [row] };
+  const stream = { querySelectorAll: () => [row, restored] };
   const scriptSrc = html.match(/<script id="orchReplyDisclosure">([\s\S]*?)<\/script>/)[1];
   vm.runInNewContext(scriptSrc, {
     document: { createElement: makeEl, getElementById: (id) => (id === "orchStream" ? stream : toolbar) },
@@ -592,6 +606,12 @@ test("assistant chat bubble header wraps model label and Collapse button cleanly
   assert.equal(row.children[0].children[1].className, "reply-toggle");
   assert.equal(row.children[1].className, "reply-preview");
   assert.equal(row.children[2], body);
+
+  assert.equal(restored.children[0], existingHead);
+  assert.equal(existingHead.children[0], restoredLabel);
+  assert.equal(existingHead.children[1].className, "reply-toggle");
+  assert.equal(restored.children[1].className, "reply-preview");
+  assert.equal(restored.children[2], restoredBody);
 });
 
 test("chat stream anchors bottom-to-top and console stays pinned with collapse-into-pill toggle", () => {
@@ -600,10 +620,87 @@ test("chat stream anchors bottom-to-top and console stays pinned with collapse-i
   const js = fs.readFileSync(path.join(ROOT, "web", "assets", "collapsible_bottom_nav.js"), "utf8");
 
   assert.match(css, /\.orch-stream\s*>\s*:first-child\s*\{[^}]*margin-top:\s*auto/);
-  assert.match(css, /#orchCompose\s*\{[^}]*position:\s*sticky;[^}]*bottom:\s*0/);
+  assert.match(css, /#orchPage\.is-docked-main\s+#orchCompose,\s*#orchCompose\s*\{[^}]*position:\s*sticky;[^}]*bottom:\s*0/);
+  assert.match(css, /#orchPage\.is-docked-main\s+#orchCompose\.is-collapsed,\s*#orchCompose\.is-collapsed\s*\{/);
   assert.match(css, /#orchCompose\.is-collapsed\s*>\s*:not\(#orchComposePill\)\s*\{[^}]*display:\s*none/);
   assert.match(html, /id="orchComposeMinBtn"[^>]*aria-controls="orchComposeCard"/);
   assert.match(html, /id="orchComposePill"[^>]*hidden[^>]*aria-controls="orchComposeCard"/);
-  assert.match(js, /fw_orch_compose_collapsed/);
-  assert.match(js, /setComposeCollapsed/);
+
+  const storage = new Map();
+  const cssVars = new Map();
+  let focused = null;
+  function mkEl(id) {
+    const classes = new Set();
+    const attrs = new Map();
+    const listeners = new Map();
+    return {
+      id,
+      hidden: id === "orchComposePill",
+      style: { setProperty: () => {}, removeProperty: () => {} },
+      classList: {
+        add: (c) => classes.add(c),
+        remove: (c) => classes.delete(c),
+        toggle: (c, force) => (force === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : (force ? classes.add(c) : classes.delete(c))),
+        contains: (c) => classes.has(c),
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: (k) => attrs.get(k),
+      addEventListener: (ev, fn) => listeners.set(ev, fn),
+      click: () => listeners.get("click")?.({ stopPropagation() {}, preventDefault() {} }),
+      focus: () => { focused = id; },
+      contains: () => false,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      getBoundingClientRect: () => ({ height: classes.has("is-collapsed") ? 46 : 148, width: 320, left: 0, top: 0, right: 320, bottom: 148 }),
+    };
+  }
+  const els = {
+    fwNavOrbToggle: mkEl("fwNavOrbToggle"),
+    fwNavPillClose: mkEl("fwNavPillClose"),
+    openSettingsBtn: mkEl("openSettingsBtn"),
+    orchCompose: mkEl("orchCompose"),
+    orchComposeMinBtn: mkEl("orchComposeMinBtn"),
+    orchComposePill: mkEl("orchComposePill"),
+    orchDraft: mkEl("orchDraft"),
+  };
+  const bottomNav = mkEl("bottomNav");
+  bottomNav.querySelector = (sel) => mkEl(sel);
+  const doc = {
+    getElementById: (id) => els[id] || null,
+    querySelector: (sel) => (sel === ".bottom-nav" ? bottomNav : null),
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+    documentElement: { style: { setProperty: (k, v) => cssVars.set(k, v) } },
+  };
+  const win = {
+    innerWidth: 390,
+    innerHeight: 844,
+    addEventListener: () => {},
+    matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+  };
+  vm.runInNewContext(js, {
+    window: win,
+    document: doc,
+    localStorage: { getItem: (k) => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, String(v)), removeItem: (k) => storage.delete(k) },
+    requestAnimationFrame: (fn) => fn(),
+  });
+
+  assert.equal(cssVars.get("--fw-composer-h"), "148px");
+  els.orchComposeMinBtn.click();
+  assert.equal(els.orchCompose.classList.contains("is-collapsed"), true);
+  assert.equal(els.orchComposePill.hidden, false);
+  assert.equal(els.orchComposePill.getAttribute("aria-expanded"), "false");
+  assert.equal(els.orchComposeMinBtn.getAttribute("aria-expanded"), "false");
+  assert.equal(storage.get("fw_orch_compose_collapsed"), "1");
+  assert.equal(cssVars.get("--fw-composer-h"), "46px");
+  assert.equal(focused, "orchComposePill");
+
+  els.orchComposePill.click();
+  assert.equal(els.orchCompose.classList.contains("is-collapsed"), false);
+  assert.equal(els.orchComposePill.hidden, true);
+  assert.equal(els.orchComposePill.getAttribute("aria-expanded"), "true");
+  assert.equal(els.orchComposeMinBtn.getAttribute("aria-expanded"), "true");
+  assert.equal(storage.get("fw_orch_compose_collapsed"), "0");
+  assert.equal(cssVars.get("--fw-composer-h"), "148px");
+  assert.equal(focused, "orchDraft");
 });

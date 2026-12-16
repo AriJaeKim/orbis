@@ -263,12 +263,14 @@
 }
 
 /* Keep the chat console pinned at the bottom with an optional collapse-into-pill toggle. */
+#orchPage.is-docked-main #orchCompose,
 #orchCompose {
   flex: none;
   position: sticky;
   bottom: 0;
   z-index: 5;
 }
+#orchPage.is-docked-main #orchCompose.is-collapsed,
 #orchCompose.is-collapsed {
   align-items: center;
   padding-top: 2px !important;

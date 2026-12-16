@@ -420,12 +420,12 @@ Tab IDs (first button, Orbis uses the constellation ID) · `chats L15201`, `proj
 | fwLiveWallpaper20261210Script | 83067–83812 | — |
 | fwAutoReloadWatcher | 83813–83884 | — |
 | fwT3VisualsAndSecretsScript | 83885–83885 | `__fwPollPendingSecrets` |
-| orchReplyDisclosure | 83955–84077 | — |
-| userCoreEditor | 84078–84203 | — |
-| environmentProfiles | 84430–84549 | — |
-| fwSettingsSearchScript | 84551–84599 | — |
-| fwParallelLanesScript | 84601–84755 | — |
-| fwAgentRulesEditorScript | 84764–84764 | — |
+| orchReplyDisclosure | 83955–84080 | — |
+| userCoreEditor | 84081–84206 | — |
+| environmentProfiles | 84433–84552 | — |
+| fwSettingsSearchScript | 84554–84602 | — |
+| fwParallelLanesScript | 84604–84758 | — |
+| fwAgentRulesEditorScript | 84767–84767 | — |
 
 ### Settings groups
 

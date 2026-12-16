@@ -322,7 +322,7 @@
   const composeMinBtn = document.getElementById("orchComposeMinBtn");
   const composePill = document.getElementById("orchComposePill");
   const COMPOSE_COLLAPSED_KEY = "fw_orch_compose_collapsed";
-  function setComposeCollapsed(collapsed, focusDraft) {
+  function setComposeCollapsed(collapsed, moveFocus) {
     if (!compose || !composePill) return;
     compose.classList.toggle("is-collapsed", collapsed);
     composePill.hidden = !collapsed;
@@ -330,14 +330,17 @@
     if (composeMinBtn) composeMinBtn.setAttribute("aria-expanded", String(!collapsed));
     try { localStorage.setItem(COMPOSE_COLLAPSED_KEY, collapsed ? "1" : "0"); } catch {}
     syncComposerHeight();
-    if (!collapsed && focusDraft) document.getElementById("orchDraft")?.focus();
+    if (moveFocus) {
+      if (collapsed) composePill.focus?.();
+      else document.getElementById("orchDraft")?.focus?.();
+    }
   }
   function syncComposerHeight() {
     const h = Math.ceil(compose?.getBoundingClientRect().height || 0);
     if (h > 20) document.documentElement.style.setProperty("--fw-composer-h", h + "px");
     syncSavedOrbPos();
   }
-  composeMinBtn?.addEventListener("click", () => setComposeCollapsed(true, false));
+  composeMinBtn?.addEventListener("click", () => setComposeCollapsed(true, true));
   composePill?.addEventListener("click", () => setComposeCollapsed(false, true));
   try {
     if (localStorage.getItem(COMPOSE_COLLAPSED_KEY) === "1") setComposeCollapsed(true, false);
