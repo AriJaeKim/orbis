@@ -19,6 +19,7 @@ pub(super) const REVEAL: &str = "/v1/review-process/reveal";
 pub(super) const PREFIX: &str = "/v1/review-process/receipts/";
 const LEDGER: &str = "blind-review-receipts.json";
 const MAX_LEDGER_BYTES: usize = MAX_RECEIPTS * 2048;
+const MAX_ARCHIVED_RECEIPT_BYTES: usize = MAX_REVIEW_BODY_BYTES * 2;
 const MAX_NONCE_BYTES: usize = 256;
 
 #[derive(Deserialize, Serialize)]
@@ -185,16 +186,62 @@ fn load_ledger(path: &Path) -> Result<Ledger, Response> {
     Ok(ledger)
 }
 
+// Each immutable archive entry is indexed by the exact review ID, including on
+// case-insensitive filesystems. Never use client input as a path component.
+fn archive_path(dir: &Path, id: &str) -> std::path::PathBuf {
+    let key = hex::encode(Sha256::digest(id.as_bytes()));
+    dir.join(format!("blind-review-archive-{key}.json"))
+}
+
+fn archived(dir: &Path, id: &str) -> Result<Option<Record>, Response> {
+    let path = archive_path(dir, id);
+    if !regular_exists_no_follow(&path).map_err(|_| unavailable())? {
+        return Ok(None);
+    }
+    let bytes = read(&path, MAX_ARCHIVED_RECEIPT_BYTES).map_err(|_| unavailable())?;
+    let raw = parse_strict(&bytes, Limits::default()).map_err(|_| unavailable())?;
+    let record: Record = serde_json::from_value(raw).map_err(|_| unavailable())?;
+    if record.revealed.is_none() || !record.valid(id) {
+        return Err(unavailable());
+    }
+    Ok(Some(record))
+}
+
+fn make_room(dir: &Path, ledger: &mut Ledger) -> Result<(), Response> {
+    if ledger.records.len() < MAX_RECEIPTS {
+        return Ok(());
+    }
+    let id = ledger.records.iter()
+        .filter_map(|(id, record)| Some((id, record.revealed.as_ref()?.revealed_at)))
+        .min_by_key(|(_, time)| *time)
+        .map(|(id, _)| id.clone())
+        .ok_or_else(|| error(409, "review_receipt_limit"))?;
+    let record = ledger.records.remove(&id).ok_or_else(unavailable)?;
+    // Publish before replacing the active ledger. A retry after interruption
+    // may see both copies, but must never overwrite a conflicting receipt.
+    let bytes = serde_json::to_vec(&record).map_err(|_| unavailable())?;
+    if bytes.len() > MAX_ARCHIVED_RECEIPT_BYTES {
+        return Err(unavailable());
+    }
+    if let Some(existing) = archived(dir, &id)? {
+        if serde_json::to_vec(&existing).map_err(|_| unavailable())? != bytes {
+            return Err(unavailable());
+        }
+    } else {
+        atomic(&archive_path(dir, &id), &bytes, None).map_err(|_| unavailable())?;
+    }
+    Ok(())
+}
+
 pub(super) fn handle(dir: &Path, target: Target<'_>, body: &[u8]) -> Result<Response, Response> {
     let path = dir.join(LEDGER);
     let missing = || error(404, "review_commitment_not_found");
     if let Target::Receipt(id) = target {
         verify_dir_no_reparse(dir).map_err(|_| unavailable())?;
-        return Ok(load_ledger(&path)?
-            .records
-            .get(id)
-            .ok_or_else(missing)?
-            .response());
+        if let Some(record) = load_ledger(&path)?.records.get(id) {
+            return Ok(record.response());
+        }
+        return Ok(archived(dir, id)?.ok_or_else(missing)?.response());
     }
     let _guard = lock_writer(dir).map_err(|_| unavailable())?;
     let settings = ToggleStore::new(dir).load().map_err(|_| unavailable())?;
@@ -214,12 +261,10 @@ pub(super) fn handle(dir: &Path, target: Target<'_>, body: &[u8]) -> Result<Resp
             commit.reviewer_family = reviewer.into();
             commit.verdict_commitment_sha256.make_ascii_lowercase();
             let id = commit.review_id.clone();
-            if ledger.records.contains_key(&id) {
+            if ledger.records.contains_key(&id) || archived(dir, &id)?.is_some() {
                 return Err(error(409, "review_already_committed"));
             }
-            if ledger.records.len() >= MAX_RECEIPTS {
-                return Err(error(409, "review_receipt_limit"));
-            }
+            make_room(dir, &mut ledger)?;
             ledger.records.insert(
                 id.clone(),
                 Record {
@@ -236,7 +281,12 @@ pub(super) fn handle(dir: &Path, target: Target<'_>, body: &[u8]) -> Result<Resp
                 verdict,
                 nonce,
             } = parse_json_body_with_limit(body, MAX_REVIEW_BODY_BYTES)?;
-            let record = ledger.records.get_mut(&review_id).ok_or_else(missing)?;
+            let Some(record) = ledger.records.get_mut(&review_id) else {
+                if archived(dir, &review_id)?.is_some() {
+                    return Err(error(409, "review_already_revealed"));
+                }
+                return Err(missing());
+            };
             if record.revealed.is_some() {
                 return Err(error(409, "review_already_revealed"));
             }

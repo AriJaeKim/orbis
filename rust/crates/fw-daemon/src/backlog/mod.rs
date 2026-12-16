@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Local queue authority. Reconciliation accepts observations, never infers completion from absence.
 mod routes;
 pub(crate) mod scheduled_actions;

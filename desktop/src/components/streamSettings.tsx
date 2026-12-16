@@ -126,6 +126,10 @@ export function useProviderLimits(live: boolean) {
     return () => { active = false; };
   }, [live]);
   function save(id: string, value: number | "unlimited") {
+    if (value !== "unlimited" && !validCount(value)) {
+      setError(`Enter a stream limit from 1 to ${MAX_PARALLEL_STREAMS}.`);
+      return;
+    }
     const stream_limit = value === "unlimited" ? null : value;
     pending.current = pending.current.then(async () => {
       const saved = await toggles({ provider_granularity: { [id]: { stream_limit } } });

@@ -444,6 +444,19 @@ mod tests {
     }
 
     #[test]
+    fn provider_stream_limit_bounds_writes_but_preserves_legacy_values() {
+        let store = ToggleStore::new(&temp_root("legacy-stream-limit"));
+        let patch = |n| json!({"provider_granularity":{"codex":{"stream_limit":n}}});
+        let mut saved = serde_json::to_value(apply(&store, patch(64)).unwrap()).unwrap();
+        saved["provider_granularity"]["codex"]["stream_limit"] = json!(65);
+        std::fs::write(store.path(), saved.to_string()).unwrap();
+        assert!(apply(&store, patch(65)).is_err());
+        let state = apply(&store, json!({"auto_clear":true})).unwrap();
+        assert_eq!(state.provider_granularity["codex"].stream_limit.flatten().unwrap().get(), 65);
+        apply(&store, patch(64)).unwrap();
+    }
+
+    #[test]
     fn managed_toggle_locks_apply_on_read_and_after_alias_merge() {
         let root = temp_root("managed-toggle");
         let mut store = ToggleStore::new(&root);

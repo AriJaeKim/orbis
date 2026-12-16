@@ -258,7 +258,7 @@
     z-index: 45;
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 8px;
     padding: 4px;
     border-radius: 999px;
     background: color-mix(in srgb, var(--gem-surface) 88%, transparent);
@@ -297,8 +297,9 @@
   }
   .fw-mob-guide-wrap .fw-guide-dismiss-x {
     position: absolute;
-    top: -5px;
-    right: -5px;
+    top: -6px;
+    left: -6px;
+    right: auto;
     width: 18px;
     height: 18px;
     font-size: 11px;

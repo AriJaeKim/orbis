@@ -38,6 +38,17 @@
     return out;
   }
 
+  function unknownGuardrails() {
+    const out = {};
+    for (const def of GUARDRAIL_DEFS) out[def.key] = null;
+    return out;
+  }
+
+  function labelForKey(key) {
+    const def = GUARDRAIL_DEFS.find((d) => d.key === key);
+    return def ? def.label : String(key || "");
+  }
+
   function isPlainObject(value) {
     return !!value && typeof value === "object" && !Array.isArray(value);
   }
@@ -54,12 +65,13 @@
   }
 
   function normalizeGuardrails(raw) {
-    const values = defaultGuardrails();
+    const values = unknownGuardrails();
     let missingCount = 0;
     for (const def of GUARDRAIL_DEFS) {
       if (isPlainObject(raw) && typeof raw[def.key] === "boolean") {
         values[def.key] = raw[def.key];
       } else {
+        values[def.key] = null;
         missingCount += 1;
       }
     }
@@ -165,7 +177,7 @@
     if (!host) return null;
 
     const el = makeEl(doc);
-    let values = defaultGuardrails();
+    let values = unknownGuardrails();
     let hydrated = false;
     let supported = false;
     let loadError = null;
@@ -173,6 +185,7 @@
     let mutationEpoch = 0;
     let writeQueue = Promise.resolve();
     const switches = {};
+    const rowStates = {};
     const inFlight = new Set();
 
     const countTag = el("span", {
@@ -205,17 +218,32 @@
 
     function renderState() {
       let enabledCount = 0;
+      let confirmedCount = 0;
+      let unknownCount = 0;
       for (const def of GUARDRAIL_DEFS) {
-        const on = values[def.key] === true;
-        if (on) enabledCount += 1;
+        const known = hydrated && supported && typeof values[def.key] === "boolean";
+        const on = known && values[def.key] === true;
+        if (known) {
+          confirmedCount += 1;
+          if (on) enabledCount += 1;
+        } else {
+          unknownCount += 1;
+        }
+        const badge = rowStates[def.key];
+        if (badge) {
+          badge.textContent = known ? (on ? "ON" : "OFF") : "Unknown";
+          badge.className = "tag mono" + (on ? " ok" : "");
+          badge.dataset.guardrailState = known ? (on ? "on" : "off") : "unknown";
+        }
         const btn = switches[def.key];
         if (!btn) continue;
         btn.setAttribute("aria-checked", String(on));
+        btn.dataset.guardrailState = known ? (on ? "on" : "off") : "unknown";
         const busy = inFlight.has(def.key);
-        const disabled = !hydrated || !supported || busy;
+        const disabled = !known || busy;
         btn.disabled = disabled;
         btn.setAttribute("aria-disabled", String(disabled));
-        btn.className = "hw-toggle" + (busy ? " is-busy" : "");
+        btn.className = "hw-toggle" + (busy ? " is-busy" : "") + (known ? "" : " is-unknown");
       }
       if (!hydrated) {
         countTag.textContent = loadError ? "Unavailable (?)" : "Loading...";
@@ -223,9 +251,15 @@
       } else if (!supported) {
         countTag.textContent = "Unsupported";
         countTag.className = "tag mono";
-      } else {
+      } else if (unknownCount === 0) {
         countTag.textContent = enabledCount + "/" + GUARDRAIL_DEFS.length + " ON";
         countTag.className = "tag mono" + (enabledCount === GUARDRAIL_DEFS.length ? " ok" : "");
+      } else if (confirmedCount === 0) {
+        countTag.textContent = "Unknown (0/" + GUARDRAIL_DEFS.length + " confirmed)";
+        countTag.className = "tag mono";
+      } else {
+        countTag.textContent = enabledCount + "/" + confirmedCount + " ON (" + unknownCount + " Unknown)";
+        countTag.className = "tag mono";
       }
     }
 
@@ -244,6 +278,7 @@
       if (!res.ok) {
         hydrated = false;
         supported = false;
+        values = unknownGuardrails();
         loadError = res.error;
         setStatus("Load failed: " + res.error, "is-err");
         renderState();
@@ -254,7 +289,7 @@
       hydrated = true;
       if (!extracted.present) {
         supported = false;
-        values = defaultGuardrails();
+        values = unknownGuardrails();
         setStatus("Daemon does not support safety_guardrails toggles yet", "is-warn");
         renderState();
         return { ok: true, supported: false, values: Object.assign({}, values) };
@@ -263,7 +298,7 @@
       const normalized = normalizeGuardrails(extracted.raw);
       values = normalized.values;
       if (normalized.missingCount > 0) {
-        setStatus("Synced with daemon (missing keys defaulted).", "is-warn");
+        setStatus("Synced with daemon (" + normalized.missingCount + " unknown).", "is-warn");
       } else {
         setStatus("Synced with daemon.", "is-ok");
       }
@@ -275,9 +310,16 @@
       if (!hydrated || !supported) {
         return Promise.resolve({ ok: false, error: "unsupported", unsupported: true });
       }
+      if (typeof values[key] !== "boolean") {
+        return Promise.resolve({ ok: false, error: "unknown_state" });
+      }
+      const label = labelForKey(key);
       const job = writeQueue.then(async () => {
         if (!hydrated || !supported) {
           return { ok: false, error: "unsupported", unsupported: true };
+        }
+        if (typeof values[key] !== "boolean") {
+          return { ok: false, error: "unknown_state" };
         }
         const prevValue = values[key] === true;
         const targetValue = Boolean(nextValue);
@@ -285,7 +327,7 @@
         requestEpoch += 1;
         values[key] = targetValue;
         inFlight.add(key);
-        setStatus("Saving " + key + "...", "");
+        setStatus("Saving " + label + "...", "");
         renderState();
 
         const res = await requestToggles(fetchFn, "POST", {
@@ -297,7 +339,7 @@
 
         if (!res.ok) {
           values[key] = prevValue;
-          setStatus("Save failed (" + key + "): " + res.error + ". Reverted.", "is-err");
+          setStatus("Save failed (" + label + "): " + res.error + ". Reverted.", "is-err");
           renderState();
           return { ok: false, error: res.error, reverted: true, value: prevValue };
         }
@@ -305,19 +347,19 @@
         const extracted = extractGuardrails(res.data);
         if (!extracted.present || typeof extracted.raw[key] !== "boolean") {
           values[key] = prevValue;
-          setStatus("Save unconfirmed (" + key + "): daemon did not echo safety_guardrails." + key + ". Reverted.", "is-err");
+          setStatus("Save unconfirmed (" + label + "): daemon did not echo the updated value. Reverted.", "is-err");
           renderState();
           return { ok: false, error: "missing_echo", reverted: true, value: prevValue };
         }
         const echoed = extracted.raw[key];
         if (echoed !== targetValue) {
           values[key] = prevValue;
-          setStatus("Save rejected (" + key + "): daemon kept " + String(echoed) + ".", "is-err");
+          setStatus("Save rejected (" + label + "): daemon kept " + (echoed ? "ON" : "OFF") + ".", "is-err");
           renderState();
           return { ok: false, error: "echo_mismatch", reverted: true, value: prevValue };
         }
         values = mergeGuardrails(values, extracted.raw);
-        setStatus("Saved " + key + " = " + (values[key] ? "ON" : "OFF") + ".", "is-ok");
+        setStatus("Saved " + label + " = " + (values[key] ? "ON" : "OFF") + ".", "is-ok");
         renderState();
         return { ok: true, value: values[key], values: Object.assign({}, values) };
       });
@@ -329,20 +371,28 @@
 
     const listEl = el("div", { className: "stack", id: "fwSafetyGuardrailsList" });
     for (const def of GUARDRAIL_DEFS) {
+      const stateBadge = el("span", {
+        className: "tag mono",
+        id: "fwGuardrailState_" + def.key,
+        dataset: { guardrailState: "unknown" },
+        textContent: "Unknown",
+      });
+      rowStates[def.key] = stateBadge;
+
       const btn = el("button", {
         type: "button",
-        className: "hw-toggle",
+        className: "hw-toggle is-unknown",
         id: "fwGuardrail_" + def.key,
         disabled: true,
-        dataset: { guardrailKey: def.key },
+        dataset: { guardrailKey: def.key, guardrailState: "unknown" },
         attrs: {
           role: "switch",
-          "aria-checked": "true",
+          "aria-checked": "false",
           "aria-label": def.label,
         },
       });
       btn.addEventListener("click", () => {
-        if (!hydrated || !supported || inFlight.has(def.key)) return;
+        if (!hydrated || !supported || typeof values[def.key] !== "boolean" || inFlight.has(def.key)) return;
         return persistToggle(def.key, !values[def.key]);
       });
       switches[def.key] = btn;
@@ -351,10 +401,11 @@
         el("div", { className: "switch-label", textContent: def.label }),
         el("div", { className: "switch-sub mono", textContent: "safety_guardrails." + def.key }),
       ]);
+      const controls = el("div", { className: "fw-head-right" }, [stateBadge, btn]);
       const row = el("div", {
         className: "switch-row",
         dataset: { guardrailRow: def.key },
-      }, [copy, btn]);
+      }, [copy, controls]);
       listEl.append(row);
     }
 
@@ -386,6 +437,7 @@
     const api = {
       panel,
       switches,
+      rowStates,
       hydrate,
       toggle: persistToggle,
       getState: () => Object.assign({}, values),
@@ -404,6 +456,8 @@
     get TOGGLES_URL() { return routes?.getToggles; },
     GUARDRAIL_DEFS,
     defaultGuardrails,
+    unknownGuardrails,
+    labelForKey,
     normalizeGuardrails,
     mergeGuardrails,
     mount,

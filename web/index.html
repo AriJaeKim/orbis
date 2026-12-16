@@ -16110,6 +16110,15 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
     <!-- ═══ TAB 3 (CENTER HERO): 3D ORBIT VISUALIZER (THREE.JS WEBGL) ═══ -->
     <section class="tab-panel" id="tab-constellation" aria-label="3D Orbis Visualizer">
+      <!-- Pass #8 Req 3: Dismissible first-visit Orbit tip chip (outside .orb-app 2D grid so it never overlaps #orbitPromptInput / #orbitPromptSendBtn) -->
+      <div class="orb-guide-tip-chip" id="orbGuideTipChip" role="status">
+        <button class="orb-guide-tip-trigger" id="orbGuideTipOpenBtn" type="button">
+          <span class="tag accent mono">?</span>
+          <span>New to Orbis? Tap <strong>? Guide</strong> to see what each button does</span>
+        </button>
+        <button class="orb-guide-tip-dismiss" id="orbGuideTipDismiss" type="button" aria-label="Dismiss Orbis guide tip">&times;</button>
+      </div>
+
       <div class="orb-app">
         <!-- Graceful Inline Fallback Banner (hidden when WebGL is active) -->
         <div class="orb-fallback-banner" id="orb-fallback-banner" role="alert">
@@ -16233,15 +16242,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         </div>
           </div>
         </details>
-
-        <!-- Pass #8 Req 3: Dismissible first-visit Orbit tip chip -->
-        <div class="orb-guide-tip-chip" id="orbGuideTipChip" role="status">
-          <button class="orb-guide-tip-trigger" id="orbGuideTipOpenBtn" type="button">
-            <span class="tag accent mono">?</span>
-            <span>New to Orbis? Tap <strong>? Guide</strong> to see what each button does</span>
-          </button>
-          <button class="orb-guide-tip-dismiss" id="orbGuideTipDismiss" type="button" aria-label="Dismiss Orbis guide tip">&times;</button>
-        </div>
 
         <div class="orb-workspace">
           <div class="orb-stage-shell" id="orbStageShell" data-min-id="orbit-stage" aria-label="Interactive Three.js WebGL 3D Fleet Visualizer viewport">
@@ -45496,7 +45496,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   var RESET_BURN_DISABLED_MINS = 0;
   var DEMO_RESET_BURN_MAX_MINS = 180;
 
-  var STREAMS_MAX = 64;
+  var MAX_PARALLEL_STREAMS = 64;
+  var STREAMS_MAX = MAX_PARALLEL_STREAMS;
   var STREAMS_DEFAULT = 4;
 
   function isInt(n) { return typeof n === "number" && isFinite(n) && Math.floor(n) === n; }
@@ -45507,7 +45508,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       mode: PACING_MODES.some(function (m) { return m[0] === mode; }) ? mode : PACING_DEFAULT.mode,
       reserve_5h_pct: Number.isFinite(row.reserve_5h_pct) && row.reserve_5h_pct >= 0 && row.reserve_5h_pct <= 100 ? row.reserve_5h_pct : PACING_DEFAULT.reserve_5h_pct,
       hard_cap_pct: Number.isFinite(row.hard_cap_pct) && row.hard_cap_pct >= 0 && row.hard_cap_pct <= 100 ? row.hard_cap_pct : PACING_DEFAULT.hard_cap_pct,
-      max_streams: isInt(row.max_streams) && row.max_streams >= 1 && row.max_streams <= STREAMS_MAX ? row.max_streams : null
+      max_streams: isInt(row.max_streams) && row.max_streams >= 1 ? row.max_streams : null
     };
     return out;
   }
@@ -48661,6 +48662,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   const METHOD_LABEL = { cli_oauth: "CLI OAuth", api_key_env: "API key env var", api_key_file: "API key file", none: "No credentials found" };
   const EFFORTS = ["low", "medium", "high", "xhigh"];
   const PACING = ["auto", "catch_up", "burn", "hold"];
+  const MAX_PARALLEL_STREAMS = 64;
   let authState = null;
   let authErr = null;
   const quick = Object.assign({ gemini: false }, store.get(KEYS.quick, {}));
@@ -48905,7 +48907,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         '<label class="fwx-field"><span>Default model</span><input class="settings-input mono" type="text" maxlength="80" autocomplete="off" spellcheck="false" data-fwx-adv="model" value="' + esc(a.model) + '" placeholder="Provider default"' + (models ? ' list="fwxModels-' + p.id + '"' : "") + ">" + models + "</label>" +
         '<label class="fwx-field"><span>Reasoning effort</span><select class="tool-select" data-fwx-adv="effort">' + EFFORTS.map((e) => '<option value="' + e + '"' + (e === a.effort ? " selected" : "") + ">" + e + "</option>").join("") + "</select></label>" +
         '<label class="fwx-field"><span>Max parallel streams</span>' +
-        '<input class="settings-input mono" type="number" min="1" max="64" step="1" inputmode="numeric" ' +
+        '<input class="settings-input mono" type="number" min="1" max="' + MAX_PARALLEL_STREAMS + '" step="1" inputmode="numeric" ' +
         'placeholder="∞ Unlimited" data-fwx-adv="streams" value="' +
         esc(a.streams === "unlimited" || a.streams == null ? "" : a.streams) + '"></label>' +
         '<div class="fwx-field"><span>Pacing override</span>' + seg("pacing", PACING, a.pacing, ["Auto", "Catch up", "Burn", "Hold"]) + "</div>" +
@@ -49068,8 +49070,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         if (err) err.textContent = ""; el.value = r.value; saveAdv(id, { [field]: r.value }, card);
       } else if (field === "streams") {
         if (!el.reportValidity()) return;
+        const next = el.value === "" ? "unlimited" : el.valueAsNumber;
+        if (next !== "unlimited" && (!Number.isSafeInteger(next) || next < 1 || next > MAX_PARALLEL_STREAMS)) return;
         el.dataset.edited = "1";
-        saveAdv(id, { streams: el.value === "" ? "unlimited" : el.valueAsNumber }, card);
+        saveAdv(id, { streams: next }, card);
       } else saveAdv(id, { [field]: el.value }, card);
     });
     shell.addEventListener("paste", (ev) => {
@@ -75096,6 +75100,8 @@ function openServerOrigin(raw) {
 
 /* Orbis tip chip softened into quiet pill */
 #tab-constellation .orb-guide-tip-chip {
+  max-width: 1440px;
+  margin: 0 auto 12px;
   border-radius: 999px !important;
   padding: 7px 14px !important;
   border: 1px solid var(--gem-accent-line, rgba(138, 180, 248, 0.3)) !important;

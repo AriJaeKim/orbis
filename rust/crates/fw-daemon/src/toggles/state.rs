@@ -560,6 +560,11 @@ impl TogglePatch {
         {
             return Err(ToggleError::InvalidInput("invalid_build_tempo"));
         }
+        if let Some(providers) = &self.provider_granularity {
+            for patch in providers.values().flatten() {
+                patch.validate_stream_limit()?;
+            }
+        }
         let converted_granularity: BTreeMap<String, Option<ProviderGranularity>> = self
             .provider_granularity
             .as_ref()

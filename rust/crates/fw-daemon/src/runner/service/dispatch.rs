@@ -101,18 +101,30 @@ impl SessionService {
         let settings = crate::toggles::ToggleStore::new(store.state_dir())
             .load()
             .map_err(|_| ServiceError::Unavailable("toggle_store_unavailable"))?;
-        if let Some(limit) = settings.auto_delegation.and_then(|d| d.max_streams.parse::<usize>().ok()) {
-            let mut active = 0;
-            let available = store.all_delegates(
+        let global = settings.auto_delegation.and_then(|d| d.max_streams.parse::<usize>().ok());
+        let aliases = crate::web_host_routes::provider_name_aliases(&input.provider);
+        let matches_provider = |id: &str| id == input.provider || aliases.contains(&id);
+        let provider = settings.provider_granularity.iter()
+            .filter(|(id, _)| matches_provider(id))
+            .filter_map(|(_, prefs)| prefs.stream_limit.flatten())
+            .filter_map(|n| usize::try_from(n.get()).ok())
+            .min();
+        if global.is_some() || provider.is_some() {
+            let (mut active, mut matching) = (0, 0);
+            let mut blocked = None;
+            store.all_delegates(
                 || true,
                 |run| {
                     if !run.state.is_terminal() {
                         active += 1;
+                        matching += usize::from(matches_provider(&run.provider));
+                        blocked = global.filter(|&n| active >= n)
+                            .or_else(|| provider.filter(|&n| matching >= n));
                     }
-                    active < limit
+                    blocked.is_none()
                 },
             )?;
-            if !available {
+            if let Some(limit) = blocked {
                 return Err(ServiceError::Runner(super::super::RunnerError::AtCapacity { limit }));
             }
         }

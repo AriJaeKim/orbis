@@ -212,3 +212,100 @@ test("overlapping saves: Burn failing before an older Hold succeeds leaves cache
   assert.match(c.flag.textContent, /config_write_failed/, "older success never clobbers the newest save's status");
   assert.doesNotMatch(c.flag.textContent, /saved to daemon/);
 });
+
+test("provider stream max aligns with desktop MAX_PARALLEL_STREAMS and preserves persisted values on read", async () => {
+  const desktopModel = readFileSync(
+    new URL("../desktop/src/components/provider-pacing/providerPacingModel.ts", import.meta.url),
+    "utf8",
+  );
+  const desktopMaxMatch = desktopModel.match(/export const MAX_PARALLEL_STREAMS\s*=\s*(\d+)/);
+  assert.ok(desktopMaxMatch, "desktop MAX_PARALLEL_STREAMS constant present");
+  const desktopMax = Number(desktopMaxMatch[1]);
+
+  const webMaxMatch = html.match(/const MAX_PARALLEL_STREAMS\s*=\s*(\d+);/);
+  assert.ok(webMaxMatch, "web MAX_PARALLEL_STREAMS constant present");
+  assert.equal(Number(webMaxMatch[1]), desktopMax, "web MAX_PARALLEL_STREAMS matches desktop");
+  assert.match(
+    html,
+    /max="' \+ MAX_PARALLEL_STREAMS \+ '" step="1" inputmode="numeric"/,
+    "renderAdv uses named MAX_PARALLEL_STREAMS constant",
+  );
+
+  // hydrateProviderStreams preserves existing persisted values > MAX_PARALLEL_STREAMS without clamping.
+  const inputs = {
+    anthropic: { value: "", dataset: {} },
+    codex: { value: "", dataset: {} },
+  };
+  const adv = {};
+  const ctx = {
+    FWX_DEMO: false,
+    adv,
+    KEYS: { adv: "adv" },
+    store: { set: () => true },
+    PROVIDERS: [{ id: "anthropic" }, { id: "codex" }],
+    clock: () => "12:00",
+    provAdv: (id) => Object.assign({ pacing: "auto", streams: "unlimited" }, adv[id] || {}),
+    $: () => ({
+      querySelector: (q) => {
+        const m = /data-prov="(\w+)"/.exec(q);
+        return m ? inputs[m[1]] : null;
+      },
+    }),
+    window: {
+      fwUxW2: {
+        serverToggles: async () => ({
+          provider_granularity: {
+            anthropic: { stream_limit: desktopMax + 64 },
+            codex: { stream_limit: null },
+          },
+        }),
+      },
+    },
+    document: { hidden: false, activeElement: null },
+    fetch: async () => resp(200, {}),
+    Number,
+    Object,
+    JSON,
+    Promise,
+    String,
+    console,
+  };
+  vm.createContext(ctx);
+  vm.runInContext(block + "\nthis.hydrateProviderStreams = hydrateProviderStreams;", ctx);
+  await ctx.hydrateProviderStreams();
+  assert.equal(adv.anthropic.streams, desktopMax + 64, "persisted value above max is preserved on read");
+  assert.equal(inputs.anthropic.value, String(desktopMax + 64));
+  assert.equal(adv.codex.streams, "unlimited");
+  assert.equal(inputs.codex.value, "");
+
+  // coercePacing preserves persisted max_streams > MAX_PARALLEL_STREAMS on read, while validatePacing rejects edits > max.
+  const pStart = html.indexOf("var PACING_PROVIDERS");
+  const pEnd = html.indexOf("function mountProviderPacing(", pStart);
+  assert.ok(pStart > 0 && pEnd > pStart, "pacing coercion block present");
+  const pCtx = {
+    isObj: (v) => !!v && typeof v === "object" && !Array.isArray(v),
+    Number,
+    Math,
+    isFinite,
+  };
+  vm.createContext(pCtx);
+  vm.runInContext(html.slice(pStart, pEnd) + "\nthis.coercePacing = coercePacing; this.validatePacing = validatePacing; this.MAX_PARALLEL_STREAMS = MAX_PARALLEL_STREAMS;", pCtx);
+  assert.equal(pCtx.MAX_PARALLEL_STREAMS, desktopMax);
+  assert.equal(pCtx.coercePacing({ max_streams: desktopMax + 32 }).max_streams, desktopMax + 32);
+  assert.ok(pCtx.validatePacing({ reserve_5h_pct: 90, hard_cap_pct: 99, max_streams: desktopMax + 1 }).length > 0);
+  assert.equal(pCtx.validatePacing({ reserve_5h_pct: 90, hard_cap_pct: 99, max_streams: desktopMax }).length, 0);
+});
+
+test("layout collision guards: orbGuideTipChip sits outside .orb-app and mobile corner tools hide when right drawer opens", () => {
+  const secStart = html.indexOf('id="tab-constellation"');
+  const tipIdx = html.indexOf('id="orbGuideTipChip"', secStart);
+  const orbAppIdx = html.indexOf('<div class="orb-app">', secStart);
+  assert.ok(secStart > 0 && tipIdx > secStart && orbAppIdx > tipIdx, "#orbGuideTipChip must sit before .orb-app so 2D grid never overlaps #orbitPromptInput");
+
+  const gemCss = readFileSync(new URL("../web/assets/styles/gemini-design-system-b.css", import.meta.url), "utf8");
+  assert.match(gemCss, /\.fw-mob-guide-wrap \.fw-guide-dismiss-x\s*\{[^}]*left:\s*-6px;[^}]*right:\s*auto;/);
+
+  const polishCss = readFileSync(new URL("../web/assets/styles/polish-batch-10items.css", import.meta.url), "utf8");
+  assert.match(polishCss, /body\.fw-right-drawer-open\s+#fwMobileCornerTools/);
+  assert.match(polishCss, /body\.fw-right-drawer-open\s+\.fw-mobile-corner-tools/);
+});
