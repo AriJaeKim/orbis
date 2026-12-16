@@ -91,14 +91,14 @@ fn matches_marker(normalized: &str) -> bool {
                 | "huggingface" | "pytorch" | "onnx" | "gguf"
                 | "bonsai" | "ollama" | "vllm" | "lora" | "qlora"
                 | "quantization" | "quantisation" | "quantize" | "quantized"
-                | "tensorflow" | "transformers" | "reranker" | "reranking"
+                | "tensorflow" | "transformers" | "reranker" | "rerankers" | "reranking"
                 | "tokenization" | "model" | "models"
         ) || word.starts_with("qwen") || word.starts_with("llama")
             || matches!(
                 (prev, word),
                 ("machine" | "deep", "learning")
-                    | ("vector", "search" | "database")
-                    | ("neural", "network")
+                    | ("vector", "search" | "searches" | "database" | "databases")
+                    | ("neural", "network" | "networks")
                     | ("hugging", "face")
                     | ("retrieval", "augmented")
                     | ("model", "routing" | "router")

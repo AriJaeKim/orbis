@@ -103,6 +103,7 @@ fn lineage_packet_and_receipt_survive_restart() {
             worktree: None,
         };
         let lineage = DelegateLineage {
+            prompt_fingerprint: None,
             seat_id: Some("seat-a".into()),
             root_task_id: Some("task-7".into()),
             parent_run_id: None,
@@ -131,6 +132,7 @@ fn lineage_packet_and_receipt_survive_restart() {
         assert_eq!(store.get_delegate("del-7").unwrap(), created);
         assert_eq!(created.root_task_id.as_deref(), Some("task-7"));
         let rootless = DelegateLineage {
+            prompt_fingerprint: None,
             seat_id: None,
             root_task_id: None,
             parent_run_id: None,

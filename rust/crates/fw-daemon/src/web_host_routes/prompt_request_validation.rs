@@ -112,6 +112,11 @@ pub(super) fn validate_prompt(
                 if let Some(host) = &turn.delegation {
                     match host.sessions.get_delegate(&root) {
                         Ok(worker) if req.thread_id.as_deref() == Some(&worker.parent_thread_id) => {
+                            // A legacy worker without a digest cannot prove this request matches.
+                            if worker.prompt_fingerprint.as_ref() != Some(&hash) {
+                                let _ = t.release();
+                                return Break(error(409, "client_request_id_conflict"));
+                            }
                             let _ = t.confirm(200);
                             return Break(replay_worker(&worker, req.prompt_id, "confirmed"));
                         }
@@ -123,6 +128,7 @@ pub(super) fn validate_prompt(
                     }
                 }
                 turn.delegate_id = Some(root.clone());
+                turn.prompt_fingerprint = Some(hash);
                 req.prompt_id.get_or_insert(root);
                 turn.receipt = Some(t);
             }
@@ -131,6 +137,9 @@ pub(super) fn validate_prompt(
                     && let Ok(worker) = host.sessions.get_delegate(&r.root)
                     && req.thread_id.as_deref() == Some(&worker.parent_thread_id)
                 {
+                    if worker.prompt_fingerprint.as_ref().is_some_and(|stored| stored != &hash) {
+                        return Break(error(409, "client_request_id_conflict"));
+                    }
                     return Break(replay_worker(&worker, req.prompt_id, r.phase));
                 }
                 return Break(json_response(

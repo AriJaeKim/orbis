@@ -469,7 +469,7 @@ mod schedule_routes {
             let model = &runs.last().unwrap().model;
             assert!(!model.is_empty());
             match provider {
-                "codex" => assert_eq!(model, "gpt-6.3-astra"),
+                "codex" => assert_eq!(model, "gpt-6.2-sol"),
                 "claude" => assert_eq!(model, "claude-sonnet-5-5"),
                 "gemini" => assert_eq!(model, "gemini-4-neon"),
                 _ => assert_ne!(model, "claude-opus-5-5"),

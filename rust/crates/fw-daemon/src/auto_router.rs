@@ -716,7 +716,9 @@ impl AutoRoutePolicy {
     pub fn allows_endpoint(&self, provider: &str) -> bool {
         if !crate::managed::allows(self.managed.as_ref(), provider)
             || self.excludes_ml_endpoint(provider)
-            || (self.ml_isolation() && crate::runner::targets::ml_model(provider).is_none())
+            || (self.ml_isolation()
+                && crate::runner::targets::built_in_text(provider).is_none()
+                && crate::runner::targets::ml_model(provider).is_none())
         {
             return false;
         }

@@ -165,6 +165,7 @@ impl ThreadStore {
             delegation_depth: MAX_DELEGATION_DEPTH,
             capability_grant: CapabilityGrant::WORKER_DEFAULT,
             task_packet: None,
+            prompt_fingerprint: None,
             result_receipt: None,
         };
         if let Some(lineage) = lineage {

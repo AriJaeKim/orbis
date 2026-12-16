@@ -186,6 +186,7 @@ fn place_admitted_delegate(
     }
     lineage.enforce_on(&mut input)?;
     let mut lineage = lineage.into_lineage();
+    lineage.prompt_fingerprint = balance.prompt_fingerprint.map(str::to_owned);
     if input.worktree.is_none()
         && input.task_kind.is_some_and(|kind| kind.requires_worktree(input.text_only.unwrap_or(false)))
     {

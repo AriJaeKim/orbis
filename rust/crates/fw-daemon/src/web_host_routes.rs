@@ -566,6 +566,7 @@ struct PromptTurn<'a> {
     log: Option<passive_thread_log::PassiveThreadLog<'a>>,
     receipt: Option<crate::execution_journal::Ticket>,
     delegate_id: Option<String>,
+    prompt_fingerprint: Option<String>,
     dispatched: bool,
     mutated: bool,
 }

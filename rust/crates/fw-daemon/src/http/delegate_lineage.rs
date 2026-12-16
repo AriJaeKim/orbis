@@ -66,6 +66,7 @@ impl PendingLineage {
             delegation_depth: self.delegation_depth,
             capability_grant: self.capability_grant,
             task_packet: self.task_packet,
+            prompt_fingerprint: None,
         }
     }
 }

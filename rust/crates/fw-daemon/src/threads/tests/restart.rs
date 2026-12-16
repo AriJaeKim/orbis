@@ -478,6 +478,7 @@ fn reconcile_acquires_thread_lock_before_probing_live_schedule_claims() {
         delegation_depth: fw_contract::delegation_contract::MAX_DELEGATION_DEPTH,
         capability_grant: fw_contract::delegation_contract::CapabilityGrant::WORKER_DEFAULT,
         task_packet: None,
+        prompt_fingerprint: None,
         result_receipt: None,
     };
     fixture.store.write_delegate(&run, false).unwrap();

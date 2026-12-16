@@ -287,6 +287,7 @@ struct BalanceContext<'a> {
     inherited_auto: bool,
     prepared_project: Option<Option<&'a str>>,
     // Supplied only by an admitted interactive prompt. Never serialize thread history to a text target.
+    prompt_fingerprint: Option<&'a str>,
     prompt_history: &'a [crate::native_harness::ChatMessage],
     schedule_loopback: Option<crate::web_host_routes::HarnessPromptExecutor>,
     schedule_effort: Option<crate::dispatch_eval::EffortLevel>,
@@ -954,6 +955,10 @@ mod tests {
     mod dispatch_plan_tests {
         use super::*;
         include!("http/dispatch_plan_tests.rs");
+    }
+    mod dispatch_plan_delegate_tests {
+        use super::*;
+        include!("http/dispatch_plan_delegate_tests.rs");
     }
     include!("http/dispatch_receipt_tests.rs");
     include!("http/project_memory_tests.rs");

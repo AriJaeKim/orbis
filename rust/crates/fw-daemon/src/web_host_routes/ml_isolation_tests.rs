@@ -75,6 +75,13 @@ fn ml_isolation_explicit_prompt_preserves_paths_and_history() {
     let exec = Arc::new(StubPromptExecutor::new("ok"));
     let cfg = WebHostConfig::new().with_prompt_executor(exec.clone());
     for field in [
+        json!({"prompt":"neural network"}),
+        json!({"prompt":"neural networks"}),
+        json!({"prompt":"vector database"}),
+        json!({"prompt":"vector databases"}),
+        json!({"prompt":"embedding"}),
+        json!({"prompt":"embeddings"}),
+        json!({"prompt":"vector searches"}),
         json!({"touches_ml":true}),
         json!({"prompt_context":"Bonsai quantization"}),
         json!({"task_packet":{"version":1,"task_id":"p","objective":"Inspect","acceptance":["check vLLM"]}}),

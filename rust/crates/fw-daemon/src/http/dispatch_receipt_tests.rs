@@ -315,7 +315,7 @@ fn dispatch_eval_shadow_routing_is_task_specific_and_preserves_pins() {
             .record_worker(
                 &format!("run{i}"),
                 ProviderKind::Codex,
-                "gpt-6.3-astra",
+                "gpt-6.2-sol",
                 TaskKind::Review,
                 now.timestamp_millis() - 100_000 + i,
                 &outcome(200),
@@ -332,7 +332,7 @@ fn dispatch_eval_shadow_routing_is_task_specific_and_preserves_pins() {
             .record_worker(
                 &format!("fail{i}"),
                 ProviderKind::Codex,
-                "gpt-6.3-astra",
+                "gpt-6.2-sol",
                 TaskKind::Review,
                 now.timestamp_millis() - 80_000 + i,
                 &outcome(502),

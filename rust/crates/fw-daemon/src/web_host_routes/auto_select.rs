@@ -246,8 +246,7 @@ pub(crate) fn select_task_route_from_providers(
 }
 
 pub(crate) fn allows_text_delegate(rule: &AutoRoutingRule, policy: &AutoRoutePolicy) -> bool {
-    !policy.ml_isolation()
-        && rule.pinned_provider().is_none()
+    rule.pinned_provider().is_none()
         && rule.tier != TaskTier::Complex
         && policy.task.as_ref().is_some_and(|task| task.task_kind != crate::dispatch_eval::TaskKind::BlindReview)
 }

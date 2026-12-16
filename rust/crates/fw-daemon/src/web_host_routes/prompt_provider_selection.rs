@@ -256,7 +256,7 @@ pub(super) fn select_provider(
                 });
                 if let Some(inferred) = inferred_allowed {
                     (inferred.to_owned(), requested_model.clone())
-                } else if local_auto_fallback && !policy.ml_isolation()
+                } else if local_auto_fallback
                     && (policy.allows_tier(AutoRouteTier::Local)
                         || policy.allows_tier(AutoRouteTier::Colab))
                 {

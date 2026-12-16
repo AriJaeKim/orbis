@@ -30,7 +30,7 @@ pub(crate) fn ml_model(provider: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn ml_target(provider: &str, model: &str) -> bool {
-    ml_model(provider) == Some(model)
+    built_in_text(provider).is_some() || ml_model(provider) == Some(model)
 }
 
 pub(crate) fn reserved_target(id: &str) -> bool {

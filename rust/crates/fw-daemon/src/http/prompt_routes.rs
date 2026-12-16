@@ -8,12 +8,14 @@ pub(crate) struct PromptDelegation<'a> {
 }
 
 impl PromptDelegation<'_> {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn launch(
-        &self, input: Value, history: &[crate::native_harness::ChatMessage], snap: &Snapshot<'_>, toggles: Option<&ToggleStore>,
+        &self, input: Value, history: &[crate::native_harness::ChatMessage],
+        prompt_fingerprint: Option<&str>, snap: &Snapshot<'_>, toggles: Option<&ToggleStore>,
         policy: Option<&AutoPolicyStore>, now: DateTime<Utc>,
     ) -> Result<crate::threads::DelegateRun, Response> {
         // Use the same parent, policy, resource, permission and capacity gates as POST.
-        let balance = BalanceContext { live: self.live, prompt_history: history, ..Default::default() };
+        let balance = BalanceContext { live: self.live, prompt_history: history, prompt_fingerprint, ..Default::default() };
         let placement = place_delegate(input.to_string().as_bytes(), self.sessions, snap, toggles, policy, balance, now)?;
         let DelegatePlacement::Local(response) = placement else {
             return Err(error(503, "balance_unavailable"));

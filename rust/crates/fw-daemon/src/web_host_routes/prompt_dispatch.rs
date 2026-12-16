@@ -171,6 +171,7 @@ pub(super) fn delegate_turn<'a>(
     let worker = match host.launch(
         input,
         &resolved.history,
+        turn.prompt_fingerprint.as_deref(),
         snap,
         config.and_then(|c| c.task_routing_toggles.as_ref()),
         services.auto_policy,
