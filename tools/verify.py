@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+from runpy import run_path
 import re
 import shutil
 import subprocess
@@ -11,6 +12,11 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.dont_write_bytecode = True
+_sibling_imports = run_path(str(ROOT / "tools" / "checkout_imports.py"))["sibling_imports"]
+with _sibling_imports(globals(), "verify_suites"):
+    from . import verify_suites as suites
+
 PYTHON = [sys.executable, "-I", "-B", "-X", "utf8"]
 
 
@@ -53,33 +59,33 @@ def web_node_tests(root=ROOT):
                   if path.is_file() and "node_modules" not in path.parts)
 
 
-def run_web_node(root=ROOT):
+def run_web_node(root=ROOT, *, emit=suites.safe_print, deadline=None):
     """Run all discovered node:test files under root/tests/, failing closed if none exist."""
     files = web_node_tests(root)
     node = shutil.which("node") or "node"
     argv = [node, "--test", "--test-reporter=spec", *files]
     if not files:
-        print("web_node: no tests/**/*.test.* files discovered", file=sys.stderr)
-        return dict(name="web_node", argv=argv, returncode=1, seconds=0.0, ran=0, skipped=0, failed=1)
-    return run("web_node", argv, cwd=root)
+        emit("web_node: no tests/**/*.test.* files discovered\n")
+        return dict(name="web_node", argv=argv, returncode=1, seconds=0.0,
+                    ran=0, skipped=0, failed=1, executed=False)
+    return run("web_node", argv, cwd=root, emit=emit, deadline=deadline)
 
 
-def _safe_print(line):
-    try:
-        print(line, end="", flush=True)
-    except UnicodeEncodeError:
-        enc = sys.stdout.encoding or "ascii"
-        print(line.encode(enc, "replace").decode(enc), end="", flush=True)
-
-
-def run(name, argv, cwd=ROOT):
+def run(name, argv, cwd=ROOT, *, emit=suites.safe_print, deadline=None):
     start = time.monotonic()
+    if deadline is not None and start >= deadline:
+        emit(f"{name}: CORE timeout before launch\n")
+        return dict(name=name, argv=argv, returncode=124, seconds=0.0,
+                    ran=0, skipped=0, failed=1, executed=False)
+    executed = False
     ran = failed = skipped = 0
     try:
-        with subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              text=True, encoding="utf-8", errors="replace") as proc:
+        with (subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               text=True, encoding="utf-8", errors="replace",
+                               start_new_session=os.name != "nt") as proc,
+              suites.watchdog(proc, deadline) as expired):
             for line in proc.stdout:
-                _safe_print(line)
+                emit(line)
                 cargo = re.match(r"test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;", line)
                 if cargo:
                     passed, failures, ignored = map(int, cargo.groups())
@@ -113,53 +119,77 @@ def run(name, argv, cwd=ROOT):
                     skipped += sum(map(int, re.findall(r"skipped=(\d+)", line)))
                     failed += sum(map(int, re.findall(r"(?:failures|errors|unexpected successes)=(\d+)", line)))
             code = proc.wait()
+        executed = not expired.is_set() and (deadline is None or time.monotonic() < deadline)
+        if not executed:
+            emit(f"{name}: CORE timeout\n")
+            code = 124
     except OSError as error:
-        print(error, file=sys.stderr)
+        emit(f"{name}: {error}\n")
         code = 1
-    if name != "docs" and ran <= skipped:
+    if failed or (name not in {"docs", "desktop_npm_ci"} and ran <= skipped):
         code = code or 1
-    return dict(name=name, argv=argv, returncode=code, seconds=round(time.monotonic()-start, 3),
-                ran=ran, skipped=skipped, failed=failed or int(bool(code)))
+    result = dict(name=name, argv=argv, returncode=code, seconds=round(time.monotonic()-start, 3),
+                  ran=ran, skipped=skipped, failed=failed or int(bool(code)))
+    if not executed:
+        result["executed"] = False
+    return result
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=["core"], default="core")
+    parser.add_argument("--suite", action="append", help="comma-separated or repeatable: "
+                        + ", ".join(suites.SUITES) + " (default: core)")
     parser.add_argument("--json", type=Path)
-    parser.add_argument("--serial", action="store_true", help="run CORE sequentially (default)")
-    parser.add_argument("--core-timeout", type=int, default=None, help="optional timeout forwarded by gate_queue")
-    args = parser.parse_args()
+    parser.add_argument("--serial", action="store_true", help="stream each command sequentially")
+    parser.add_argument("--max-workers", type=suites.positive_int, default=2,
+                        help="maximum concurrent checks (default: 2)")
+    parser.add_argument("--core-timeout", type=suites.positive_int,
+                        help="shared time limit in seconds, including desktop setup")
+    args = parser.parse_args(argv)
+    selected = suites.select_suites(parser, args.suite)
+    names = [name for suite in selected for name in suites.SUITES[suite]]
     head = git("rev-parse", "HEAD").decode().strip()
     initial = git("status", "--porcelain", "-z")
     caches, files = bytecode_snapshot(ROOT)
+    start = time.monotonic()
+    deadline = start + args.core_timeout if args.core_timeout else None
+    desktop = ROOT / "desktop"
     npm = shutil.which("npm.cmd" if os.name == "nt" else "npm") or "npm"
-    desktop_dir = ROOT / "desktop"
-    if not (desktop_dir / "node_modules" / ".bin").exists():
-        install = run("desktop_npm_ci", [npm, "ci", "--no-audit", "--no-fund"], desktop_dir)
-        if install["returncode"]:
-            print("desktop npm ci failed", file=sys.stderr)
-    checks = [
-        run("rust", ["cargo", "test", "--manifest-path", "rust/Cargo.toml", "--workspace", "--locked"]),
-        run("desktop_rust", ["cargo", "test", "--manifest-path", "desktop/src-tauri/Cargo.toml"]),
-        run("desktop_frontend", [npm, "test"], desktop_dir),
-        run("docs", [*PYTHON, "tools/check_docs_links.py"]),
-        run("python", [*PYTHON, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py", "-v"]),
-        run_web_node(),
-    ]
+    commands = {
+        "rust": ["cargo", "test", "--manifest-path", "rust/Cargo.toml", "--workspace", "--locked"],
+        "desktop_rust": ["cargo", "test", "--manifest-path", "desktop/src-tauri/Cargo.toml"],
+        "desktop_frontend": [npm, "test"],
+        "docs": [*PYTHON, "tools/check_docs_links.py"],
+        "python": [*PYTHON, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py", "-v"],
+    }
+
+    def launch(name, emit):
+        if name == "web_node":
+            return run_web_node(ROOT, emit=emit, deadline=deadline)
+        cwd = desktop if name == "desktop_frontend" else ROOT
+        return run(name, commands[name], cwd, emit=emit, deadline=deadline)
+
+    preflight = None
+    # Web tests import jsdom via desktop/package.json. Python's generated-client
+    # test uses the same installation for tsc and otherwise may silently skip.
+    dependencies = desktop / "node_modules"
+    if (("desktop_frontend" in names and not (dependencies / ".bin" / "vitest").exists())
+            or ("web_node" in names and not (dependencies / "jsdom" / "package.json").is_file())
+            or ("python" in names and not (dependencies / "typescript" / "bin" / "tsc").is_file())):
+        preflight = run("desktop_npm_ci", [npm, "ci", "--no-audit", "--no-fund"], desktop,
+                        deadline=deadline)
+    if preflight and preflight["returncode"]:
+        print("desktop npm ci failed", file=sys.stderr)
+        checks = []
+    else:
+        checks = suites.execute(names, launch, 1 if args.serial else args.max_workers)
+    seconds = round(time.monotonic() - start, 3)
     final_caches, final_files = bytecode_snapshot(ROOT)
     added = sorted(final_caches - caches)
     changed = sorted(k for k, v in final_files.items() if files.get(k) != v)
     drift = head != git("rev-parse", "HEAD").decode().strip() or initial != git("status", "--porcelain", "-z")
-    failed = any(c["returncode"] for c in checks) or bool(added or changed or drift)
-    status = "failed" if failed else "passed"
-    counts = {key: sum(c[key] for c in checks) for key in ("ran", "failed", "skipped")}
-    attempt = dict(**counts, status=status, returncode=int(failed), seconds=sum(c["seconds"] for c in checks))
-    # This module name is the full CORE identifier in the external gate receipt schema.
-    module = dict(**attempt, suite="core", name="unittest discovery", attempts=[attempt])
-    report = dict(head=head, dirty=bool(initial or drift), status=status, core_lane="full_core",
-                  changed_path_count=None, changed_base=None, selected_suites=["core"],
-                  suites={"core": counts}, modules=[module], checks=checks, retried=[],
-                  new_bytecode_caches=added, new_bytecode_files=changed, bytecode_scan_error=None)
+    report = suites.receipt(selected, checks, head=head, initial=initial, drift=drift, added=added,
+                            changed=changed, preflight=preflight, seconds=seconds)
     destination = args.json
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".json",
                                      dir=destination.parent if destination else None, delete=False) as f:
@@ -167,8 +197,9 @@ def main():
         f.write("\n")
     if destination:
         os.replace(f.name, destination)
-    print(f"CORE {status} at {head}. {counts}. Receipt: {destination or f.name}")
-    return int(failed)
+    label = "CORE" if report["core_lane"] == "full_core" else "Focused"
+    print(f"{label} {report['status']} at {head}. {suites.totals(checks)}. Receipt: {destination or f.name}")
+    return int(report["status"] != "passed")
 
 
 if __name__ == "__main__":

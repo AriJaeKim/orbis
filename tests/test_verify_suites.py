@@ -1,0 +1,295 @@
+"""Exercise the real CLI orchestration and gate reader with isolated commands."""
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+import json
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+from test_gate_receipt import HEAD, OTHER_HEAD, gate
+from test_verify_web_node import verify
+
+CORE = ["rust", "desktop_rust", "desktop_frontend", "docs", "python", "web_node"]
+
+
+def success(name, argv, cwd, **kwargs):
+    return dict(name=name, argv=argv, ran=int(name not in ("docs", "desktop_npm_ci")),
+                skipped=0, failed=0, returncode=0, seconds=0.01)
+
+
+class VerifySuites(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        self.path = self.root / "receipt.json"
+        (self.root / "tests").mkdir()
+        (self.root / "tests" / "sample.test.js").touch()
+        self.dependencies = self.root / "desktop" / "node_modules"
+        for filename in (".bin/vitest", "jsdom/package.json", "typescript/bin/tsc"):
+            path = self.dependencies / filename
+            path.parent.mkdir(parents=True)
+            path.touch()
+        self.enterContext(patch.object(verify, "ROOT", self.root))
+        self.git = self.enterContext(patch.object(verify, "git", side_effect=self.clean))
+
+    @staticmethod
+    def clean(command, *args):
+        return HEAD.encode() if command == "rev-parse" else b""
+
+    def invoke(self, *args, run=success, expected=0):
+        self.out = StringIO()
+        with patch.object(verify, "run", run), redirect_stdout(self.out), redirect_stderr(self.out):
+            code = verify.main([*args, "--json", str(self.path)])
+        self.assertEqual(code, expected, self.out.getvalue())
+        return json.loads(self.path.read_bytes())
+
+    def focused(self, report):
+        self.assertEqual(report["core_lane"], "focused")
+        self.assertNotIn("core", report["selected_suites"])
+        self.assertNotIn("unittest discovery", json.dumps(report))
+        self.assertEqual(gate.inspect_gate(receipt_file=self.path)["error"], "invalid_receipt_scope")
+
+    def test_default_and_explicit_core_accepted_by_gate(self):
+        for args in ([], ["--suite", "core"], ["--suite", "core,core", "--serial"]):
+            with self.subTest(args=args):
+                report = self.invoke(*args)
+                self.assertEqual([c["name"] for c in report["checks"]], CORE)
+                self.assertEqual(report["selected_suites"], ["core"])
+                self.assertEqual(report["core_lane"], "full_core")
+                row, = report["modules"]
+                self.assertEqual((row["suite"], row["name"]), ("core", "unittest discovery"))
+                inspected = gate.inspect_gate(receipt_file=self.path, expect_head=HEAD,
+                                              include_suite_totals=True, include_digest=True)
+                self.assertEqual((inspected["status"], inspected["receipt_status"]), ("complete", "passed"))
+                self.assertEqual(inspected["suite_totals"], {"core": {"ran": 5, "failed": 0, "skipped": 0}})
+                sidecar = gate.build_sidecar(inspected, repo="owner/orbis", pr=1, pr_head=OTHER_HEAD,
+                                             tested_base="c" * 40, tested_merge=HEAD, slot="core", suite="core")
+                self.path.with_name(self.path.name + gate.SIDECAR_SUFFIX).write_text(json.dumps(sidecar))
+                self.assertTrue(gate.check_bound_receipt(self.path, expect_slot="core")["ok"])
+
+    def test_individual_suites_and_aliases(self):
+        for selection, checks in [
+            ("rust", ["rust"]), ("desktop", CORE[1:3]), ("desktop_rust", ["desktop_rust"]),
+            ("desktop_frontend", ["desktop_frontend"]), ("docs", ["docs"]), ("python", ["python"]),
+            ("web", ["web_node"]),
+        ]:
+            with self.subTest(selection=selection):
+                report = self.invoke("--suite", selection)
+                self.focused(report)
+                self.assertEqual(report["selected_suites"], [selection])
+                self.assertEqual([c["name"] for c in report["checks"]], checks)
+                self.assertEqual([m["name"] for m in report["modules"]], checks)
+                self.assertEqual(list(report["suites"]), [selection])
+
+    def test_overlapping_flags_deduplicate_in_canonical_order(self):
+        report = self.invoke("--suite", "web, desktop_frontend,rust", "--suite", "desktop,web,desktop_rust")
+        self.focused(report)
+        self.assertEqual(report["selected_suites"], ["rust", "desktop", "web"])
+        self.assertEqual([c["name"] for c in report["checks"]], CORE[:3] + ["web_node"])
+        self.assertEqual(report["suites"]["desktop"]["ran"], 2)
+
+    def test_union_of_splits_and_mixed_core_never_mint_full_receipts(self):
+        for flags in ("python,web,docs,desktop,rust", "core,docs"):
+            with self.subTest(flags=flags):
+                report = self.invoke("--suite", flags)
+                self.assertEqual([c["name"] for c in report["checks"]], CORE)
+                self.focused(report)
+
+    def test_invalid_arguments_rejected_before_snapshot_or_launch(self):
+        for args in (["--suite", "nope"], ["--suite", "core,unknown"], ["--suite", "rust,,web"],
+                     ["--suite", ""], ["--max-workers", "0"], ["--core-timeout", "-1"]):
+            with self.subTest(args=args), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as error:
+                verify.main(args)
+            self.assertEqual(error.exception.code, 2)
+        self.git.assert_not_called()
+
+    def test_npm_setup_only_for_consumers_and_before_all_workers(self):
+        self.dependencies.rename(self.root / "unavailable")
+        calls = []
+
+        def record(name, argv, cwd, **kwargs):
+            calls.append((name, kwargs["deadline"]))
+            return success(name, argv, cwd)
+
+        self.invoke("--suite", "desktop_rust,docs", run=record)
+        self.assertCountEqual([name for name, _ in calls], ["desktop_rust", "docs"])
+        for selection in ("web", "desktop_frontend", "python"):
+            calls.clear()
+            self.invoke("--suite", selection, run=record)
+            self.assertEqual(calls[0][0], "desktop_npm_ci")
+        calls.clear()
+        report = self.invoke("--core-timeout", "20", run=record)
+        self.assertEqual(calls[0][0], "desktop_npm_ci")
+        self.assertCountEqual([name for name, _ in calls[1:]], CORE)
+        self.assertEqual(len({deadline for _, deadline in calls}), 1)
+        self.assertEqual(report["preflight"]["returncode"], 0)
+        self.assertEqual(report["core_lane"], "full_core")
+        result = verify.run("desktop_npm_ci", [*verify.PYTHON, "-c", "pass"])
+        self.assertEqual(result["returncode"], 0)
+
+    def test_preflight_failure_stops_before_workers(self):
+        (self.dependencies / "jsdom" / "package.json").unlink()
+
+        def fail(name, argv, cwd, **kwargs):
+            self.assertEqual(name, "desktop_npm_ci")
+            return dict(success(name, argv, cwd), failed=1, returncode=7)
+
+        report = self.invoke(run=fail, expected=1)
+        self.focused(report)
+        self.assertEqual(report["preflight"]["returncode"], 7)
+        self.assertEqual(report["checks"], [])
+
+    def test_missing_or_duplicated_results_fail_closed(self):
+        rows = [success(name, [], self.root) for name in CORE]
+        for results in (rows[:-1], rows[:-1] + [rows[0]]):
+            with patch.object(verify.suites, "execute", return_value=results):
+                self.focused(self.invoke(expected=1))
+
+    def test_empty_web_discovery_cannot_claim_complete_core(self):
+        (self.root / "tests" / "sample.test.js").unlink()
+        self.focused(self.invoke(expected=1))
+        self.assertIn("no tests", self.out.getvalue())
+
+    def test_failed_check_in_full_run_reaches_gate_as_failure(self):
+        def failing(name, argv, cwd, **kwargs):
+            result = success(name, argv, cwd)
+            if name == "desktop_rust":
+                result.update(returncode=101, failed=1)
+            return result
+
+        report = self.invoke(run=failing, expected=1)
+        self.assertEqual(report["suites"]["core"]["failed"], 1)
+        self.assertEqual(report["modules"][0]["status"], "failed")
+        self.assertEqual(gate.inspect_gate(receipt_file=self.path)["receipt_status"], "failed")
+
+    def test_serial_streaming_and_one_worker(self):
+        def check_live(name, argv, cwd, *, emit, deadline):
+            emit(name + "\n")
+            self.assertTrue(self.out.getvalue().endswith(name + "\n"))
+            return success(name, argv, cwd)
+
+        for flags in (["--serial"], ["--max-workers", "1"]):
+            self.invoke("--suite", "web,rust", *flags, run=check_live)
+            self.assertTrue(self.out.getvalue().startswith("rust\nweb_node\n"))
+
+    def test_parallel_overlaps_is_faster_and_serial_overrides_worker_limit(self):
+        active = peak = 0
+        lock = threading.Lock()
+
+        def timed(name, argv, cwd, **kwargs):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            time.sleep(0.15)
+            with lock:
+                active -= 1
+            return success(name, argv, cwd)
+
+        start = time.monotonic()
+        self.invoke("--suite", "docs,python,web,rust", "--serial", "--max-workers", "4", run=timed)
+        serial = time.monotonic() - start
+        self.assertEqual(peak, 1)
+        self.assertNotIn("=== [", self.out.getvalue())
+        peak = 0
+        start = time.monotonic()
+        self.invoke("--suite", "docs,python,web,rust", "--max-workers", "2", run=timed)
+        parallel = time.monotonic() - start
+        self.assertEqual(peak, 2)
+        self.assertLess(parallel, 0.85 * serial)
+
+    def test_default_parallel_logs_follow_selection_despite_reverse_completion_and_failure(self):
+        done = threading.Event()
+
+        def reversed_finish(name, argv, cwd, *, emit, deadline):
+            emit(f"{name} first\n")
+            if name == "docs":
+                self.assertTrue(done.wait(5))
+            emit(f"{name} last\n")
+            if name == "web_node":
+                done.set()
+                return dict(success(name, argv, cwd), returncode=9, failed=1)
+            return success(name, argv, cwd)
+
+        report = self.invoke("--suite", "web,docs", run=reversed_finish, expected=1)
+        self.assertEqual(report["status"], "failed")
+        self.assertIn("=== [docs] PASS (0.010s) ===\ndocs first\ndocs last\n\n"
+                      "=== [web_node] FAIL (0.010s) ===\nweb_node first\nweb_node last\n", self.out.getvalue())
+
+    def test_cargo_checks_do_not_overlap_other_suites_can_start(self):
+        rust_done = threading.Event()
+        frontend = threading.Event()
+
+        def coordinated(name, argv, cwd, **kwargs):
+            if name == "rust":
+                self.assertTrue(frontend.wait(5))
+                rust_done.set()
+            elif name == "desktop_rust":
+                self.assertTrue(rust_done.is_set())
+            elif name == "desktop_frontend":
+                frontend.set()
+            return success(name, argv, cwd)
+
+        self.invoke(run=coordinated)
+
+    def test_bytecode_during_parallel_run_fails_even_with_green_children(self):
+        old = self.root / "old.pyc"
+        old.touch()
+
+        def mutate(name, argv, cwd, **kwargs):
+            if name == "docs":
+                cache = self.root / "__pycache__"
+                cache.mkdir()
+                (cache / "new.pyc").touch()
+                old.write_bytes(b"changed")
+            return success(name, argv, cwd)
+
+        report = self.invoke(run=mutate, expected=1)
+        self.assertEqual(report["new_bytecode_caches"], ["__pycache__"])
+        self.assertEqual(report["new_bytecode_files"], ["__pycache__/new.pyc", "old.pyc"])
+        self.assertEqual(gate.inspect_gate(receipt_file=self.path)["receipt_status"], "failed")
+
+    def test_git_head_or_status_drift_fails(self):
+        for final in ([OTHER_HEAD.encode()], [HEAD.encode(), b"?? new"]):
+            self.git.side_effect = [HEAD.encode(), b"", *final]
+            report = self.invoke("--suite", "docs,web", expected=1)
+            self.assertTrue(report["dirty"])
+            self.assertEqual(report["status"], "failed")
+
+    def test_shared_timeout_kills_parallel_process_trees_and_prevents_queued_launches(self):
+        original = verify.run
+        child = "import time; time.sleep(15)"
+        parent = ("import subprocess,sys,time; "
+                  f"subprocess.Popen([sys.executable, '-I', '-B', '-c', {child!r}]); "
+                  "print('spawned', flush=True); time.sleep(15)")
+
+        def hang(name, argv, cwd, **kwargs):
+            return original(name, [*verify.PYTHON, "-c", parent], cwd, **kwargs)
+
+        start = time.monotonic()
+        report = self.invoke("--core-timeout", "1", "--max-workers", "2", run=hang, expected=1)
+        self.assertLess(time.monotonic() - start, 8)
+        self.focused(report)
+        self.assertEqual([c["returncode"] for c in report["checks"]], [124] * 6)
+        self.assertEqual(self.out.getvalue().count("spawned"), 2)
+        self.assertEqual(self.out.getvalue().count("timeout before launch"), 4)
+
+    def test_timeout_when_launcher_exits_but_its_child_holds_the_pipe(self):
+        script = ("import subprocess,sys; "
+                  "subprocess.Popen([sys.executable, '-I', '-B', '-c', 'import time; time.sleep(15)']); "
+                  "print('started', flush=True)")
+        start = time.monotonic()
+        log = StringIO()
+        row = verify.run("docs", [*verify.PYTHON, "-c", script], emit=log.write, deadline=start + 1)
+        self.assertIn("started", log.getvalue())
+        self.assertLess(time.monotonic() - start, 8)
+        self.assertEqual(row["returncode"], 124)
+
+
+if __name__ == "__main__":
+    unittest.main()
