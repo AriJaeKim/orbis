@@ -26,7 +26,7 @@ function loops(t, item, schedules = {}) {
     return new Response(JSON.stringify(data), { status });
   };
   const key = "fw_loop_overrides_v1";
-  window.localStorage.setItem(key, JSON.stringify({ custom: { [item.id]: item } }));
+  window.localStorage.setItem(key, JSON.stringify({ custom: item ? { [item.id]: item } : {} }));
   window.schedules = schedules;
   window.waveACustomProviders = [];
   window.eval("const fwRetryRead = fn => fn();\n" +
@@ -34,8 +34,8 @@ function loops(t, item, schedules = {}) {
     section("const LOOP_OVERRIDES_STORAGE_KEY", "if (loopsRefreshBtn) loopsRefreshBtn.addEventListener") +
     "nativeSchedulesById = schedules; window.editor = { openLoopEditor, findLoopById, runLoopNowFromEditor, deleteOrResetLoopFromEditor };");
   const editor = window.editor;
-  editor.openLoopEditor(editor.findLoopById(item.id));
-  return { calls, replies, editor, doc: window.document, saved: () => JSON.parse(window.localStorage.getItem(key)).custom };
+  editor.openLoopEditor(editor.findLoopById(item?.id ?? Object.keys(schedules)[0]));
+  return { calls, replies, editor, window, doc: window.document, saved: () => JSON.parse(window.localStorage.getItem(key)).custom };
 }
 const custom = { id: "custom-report", name: "Report", prompt: "Collect status", schedule_id: "sched-abc", enabled: false };
 
@@ -47,17 +47,57 @@ test("active custom schedule reopens active and Run Now only queues its existing
   assert.deepEqual(calls, [["POST", "/v1/schedules/sched-abc/run", {}]]);
 });
 
-test("Run Now without a daemon ID never registers recurrence or replaces saved enrollment", async t => {
-  const { calls, replies, editor, saved } = loops(t, { ...custom, enabled: true, schedule_id: "" });
-  replies.push([201, { schedule: { id: "sched-once" } }], [202, { queued: true }]);
+for (const status of ["succeeded", "failed"]) {
+  test("Run Now deletes its temporary schedule after the run " + status, async t => {
+    const { calls, replies, editor, saved, window } = loops(t, { ...custom, enabled: true, schedule_id: "" });
+    let poll;
+    const waiting = new Promise(resolve => {
+      const setTimeout = window.setTimeout.bind(window);
+      window.setTimeout = (callback, delay) => {
+        if (delay !== 2_000) return setTimeout(callback, delay);
+        poll = callback;
+        resolve();
+      };
+    });
+    const detail = status => [200, { schedule: { run_history: [{ status }] } }];
+    replies.push(
+      [201, { schedule: { id: "sched-once" } }],
+      [202, { queued: true }],
+      detail("pending"),
+      detail(status),
+      [200, { deleted: true, id: "sched-once" }],
+    );
+    const run = editor.runLoopNowFromEditor();
+    await Promise.race([waiting, run]);
+    assert.equal(typeof poll, "function");
+    assert.equal(calls.length, 3);
+    poll();
+    await run;
+    assert.equal(calls[0][1], "/v1/schedules");
+    assert.equal(calls[0][2].status, "paused");
+    assert.equal(calls[0][2].max_iterations, 1);
+    assert.deepEqual(calls.slice(1), [
+      ["POST", "/v1/schedules/sched-once/run", {}],
+      [undefined, "/v1/schedules/sched-once", undefined],
+      [undefined, "/v1/schedules/sched-once", undefined],
+      ["DELETE", "/v1/schedules/sched-once", undefined],
+    ]);
+    assert.equal(saved()[custom.id].schedule_id, "");
+    assert.equal(saved()[custom.id].enabled, true);
+  });
+}
+
+test("Run Now cleans up when the daemon rejects the run", async t => {
+  const { calls, replies, editor, doc } = loops(t, { ...custom, schedule_id: "" });
+  replies.push(
+    [201, { schedule: { id: "sched-once" } }],
+    [429, { error: "queue full" }],
+    [200, { deleted: true, id: "sched-once" }],
+  );
   await editor.runLoopNowFromEditor();
-  assert.equal(calls.length, 2);
-  assert.equal(calls[0][1], "/v1/schedules");
-  assert.equal(calls[0][2].status, "paused");
-  assert.equal(calls[0][2].max_iterations, 1);
-  assert.deepEqual(calls[1], ["POST", "/v1/schedules/sched-once/run", {}]);
-  assert.equal(saved()[custom.id].schedule_id, "");
-  assert.equal(saved()[custom.id].enabled, true);
+  assert.equal(calls.length, 3);
+  assert.deepEqual(calls[2], ["DELETE", "/v1/schedules/sched-once", undefined]);
+  assert.match(doc.querySelector("#fwLoopEditStatusBanner").textContent, /Run Now failed/);
 });
 
 test("Delete Loop retains UI state until the daemon confirms that exact ID", async t => {
@@ -77,6 +117,29 @@ test("Delete Loop retains UI state until the daemon confirms that exact ID", asy
   await pending;
   assert.equal(saved()[custom.id], undefined);
   assert.equal(editor.findLoopById(custom.id), null);
+});
+
+test("Delete Loop works for a schedule loaded from the daemon without browser storage", async t => {
+  const id = "sched-remote";
+  const { calls, replies, editor, doc } = loops(t, null, {
+    [id]: { id, name: "Remote", category: "custom", status: "paused" },
+  });
+  const button = doc.querySelector("#fwLoopEditDeleteBtn");
+  assert.equal(button.hidden, false);
+  assert.equal(button.textContent, "Delete Loop");
+  replies.push([200, { deleted: true, id }]);
+  await editor.deleteOrResetLoopFromEditor();
+  assert.deepEqual(calls, [["DELETE", "/v1/schedules/sched-remote", undefined]]);
+  assert.equal(editor.findLoopById(id), null);
+});
+
+test("Delete Loop warns if browser storage could not be updated", async t => {
+  const { replies, editor, saved, window, doc } = loops(t, custom);
+  window.Storage.prototype.setItem = () => { throw new Error("storage denied"); };
+  replies.push([200, { deleted: true, id: custom.schedule_id }]);
+  await editor.deleteOrResetLoopFromEditor();
+  assert.ok(saved()[custom.id]);
+  assert.match(doc.querySelector("#fwLoopEditStatusBanner").textContent, /could not remove its saved loop/);
 });
 
 test("Monitor sends a connected private bearer only to same-origin control routes", async t => {

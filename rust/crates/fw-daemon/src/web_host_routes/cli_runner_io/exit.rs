@@ -125,7 +125,7 @@ pub(crate) fn cli_exit_failure(
         .find_map(|(category, markers)| {
             markers
                 .iter()
-                .find(|m| stderr.contains(**m) || stdout.contains(**m))
+                .find(|m| stderr.contains(**m) || (*category != "timeout" && stdout.contains(**m)))
                 .map(|m| (*category, *m))
         })
         .unwrap_or(if code.is_some() {
@@ -155,6 +155,18 @@ mod tests {
     use super::*;
     use crate::web_host_routes::prompt_backend_error_response;
     use serde_json::{Value, json};
+
+    #[test]
+    fn timeout_markers_only_classify_stderr() {
+        assert!(matches!(
+            cli_exit_failure("codex", Some(2), b"", b"the previous request timed out"),
+            PromptError::Backend(_)
+        ));
+        assert!(matches!(
+            cli_exit_failure("codex", Some(2), b"request timed out", b""),
+            PromptError::Timeout(_)
+        ));
+    }
 
     #[test]
     fn bad_exit_has_bounded_diagnostics_without_credentials_or_echoed_prompts() {

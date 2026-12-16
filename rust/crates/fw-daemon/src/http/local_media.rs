@@ -12,7 +12,7 @@ use std::{
 };
 
 const MAX_LOCAL_MEDIA_BYTES: usize = 15 * 1024 * 1024;
-const MEDIA_CACHE: &str = "private, max-age=60";
+const MEDIA_CACHE: &str = "private, no-store";
 const MEDIA_DIRS: [&str; 3] = ["media", "scratch", "reports"];
 
 pub(super) fn respond(
@@ -77,7 +77,8 @@ fn read_image(
         if let Component::Normal(name) = part {
             let name = name.to_str()?;
             let lower = name.to_ascii_lowercase();
-            if roots.is_blocked_segment(name)
+            if name.contains(':')
+                || roots.is_blocked_segment(name)
                 || is_blocked_file(name)
                 || matches!(
                     lower.as_str(),
@@ -189,7 +190,7 @@ mod tests {
             assert_eq!(response.header("X-Content-Type-Options"), Some("nosniff"));
             assert_eq!(
                 response.header("Cache-Control"),
-                Some("private, max-age=60")
+                Some("private, no-store")
             );
         }
         let web = web.with_uploads_dir(dir.path());
@@ -262,6 +263,20 @@ mod tests {
             );
         }
         let valid = root.join("safe/image.png");
+        let ads = root.join("safe/image.png:stream.png");
+        fs::write(&ads, PNG).unwrap();
+        assert_eq!(request(&ads, &roots, &web, Some(&token), &auth).status, 403);
+        assert_eq!(
+            request(
+                Path::new("//server/share/image.png"),
+                &roots,
+                &web,
+                Some(&token),
+                &auth,
+            )
+            .status,
+            403
+        );
         assert!(read_image(&valid, &root, &roots, None).is_some());
         fs::write(dir.path().join("file-policy.json"), b"{}invalid").unwrap();
         assert!(read_image(&valid, &root, &roots, Some(dir.path())).is_none());

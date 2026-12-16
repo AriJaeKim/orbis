@@ -70496,6 +70496,8 @@ function openServerOrigin(raw) {
   const CALIBRATION_CRON_UTC = "0 4 */3 * *";
   const CALIBRATION_PROVIDERS = new Set(["auto", "claude", "codex", "gemini"]);
   const LOOP_SINGLE_RUN = 1;
+  const LOOP_RUN_POLL_MS = 2_000;
+  const LOOP_RUN_NOW_PREFIX = "[run-now] ";
   const LOOP_NAME_MAX_LEN = 96;
   const LOOP_PROMPT_MAX_LEN = 8192;
   const LOOP_DESC_MAX_LEN = 160;
@@ -71009,6 +71011,20 @@ function openServerOrigin(raw) {
       liveCombined[k] = Object.assign({}, liveCombined[k] || {}, loopsLiveMap[k]);
     });
 
+    const linkedSchedules = new Set(
+      [overrides, customMap, liveCombined].flatMap(
+        entries => Object.values(entries).map(loop => loop.schedule_id || loop.id)
+      )
+    );
+    Object.entries(nativeSchedulesById).forEach(([id, schedule]) => {
+      if (id === schedule.id && !linkedSchedules.has(id)
+          && ["custom", "custom_loop_improvement", "custom_loop_autopilot", LOOP_CAT_AUTOPILOT].includes(schedule.category)
+          && !schedule.name?.startsWith(LOOP_RUN_NOW_PREFIX)) {
+        const category = schedule.category === "custom_loop_autopilot" ? LOOP_CAT_AUTOPILOT : schedule.category;
+        liveCombined[id] = { ...schedule, category };
+      }
+    });
+
     const orderedIds = [];
     const seen = new Set();
     const addId = (id) => {
@@ -71030,7 +71046,7 @@ function openServerOrigin(raw) {
       const live = liveCombined[id] || null;
       const custom = customMap[id] || null;
       const ov = overrides[id] || null;
-      const isCustom = Boolean(custom && !curated);
+      const isCustom = !curated && Boolean(custom || live);
 
       const candidateSchedId = String(
         (ov && ov.schedule_id)
@@ -71499,6 +71515,24 @@ function openServerOrigin(raw) {
     }
   }
 
+  async function cleanupRunNowSchedule(id, checkRun) {
+    const url = "/v1/schedules/" + encodeURIComponent(id);
+    // The run endpoint acknowledges the queue, so keep the schedule until the worker records a terminal result.
+    while (checkRun) {
+      const detail = await apiJsonLive(url);
+      if (detail.status === LOOP_HTTP_NOT_FOUND) return;
+      if (!detail.ok) throw new Error(formatLoopApiError(detail));
+      const status = detail.data?.schedule?.run_history?.at(-1)?.status;
+      if (status !== "pending") break;
+      await new Promise(resolve => setTimeout(resolve, LOOP_RUN_POLL_MS));
+    }
+    const removed = await apiJson(url, { method: "DELETE" });
+    if (removed.status !== LOOP_HTTP_NOT_FOUND &&
+        (!removed.ok || removed.data?.deleted !== true || removed.data.id !== id)) {
+      throw new Error(removed.ok ? "Daemon did not confirm deletion" : formatLoopApiError(removed));
+    }
+  }
+
   async function runLoopNowFromEditor() {
     if (!activeEditingLoop) return;
     const loopId = activeEditingLoop.id;
@@ -71510,6 +71544,8 @@ function openServerOrigin(raw) {
     const prompt = String((loopEditPrompt && loopEditPrompt.value) || activeEditingLoop.prompt || activeEditingLoop.desc || "").trim();
     const label = name || loopId;
 
+    let temporaryId = "";
+    let checkRun = false;
     if (loopEditRunNowBtn) loopEditRunNowBtn.disabled = true;
     try {
       if (!isScheduleBackedId(schedId)) {
@@ -71521,7 +71557,7 @@ function openServerOrigin(raw) {
         setStatus(loopEditStatusBanner, "Registering \"" + label + "\" in daemon via POST /v1/schedules…", "");
         if (loopCompute && !loopCompute.valid()) return;
         const { payload: createSchedulePayload } = buildDaemonCreateSchedulePayload({
-          name: "[run-now] " + loopId, category, cadenceRaw, provider, prompt, enabled: false
+          name: LOOP_RUN_NOW_PREFIX + loopId, category, cadenceRaw, provider, prompt, enabled: false
         });
         loopCompute?.apply(createSchedulePayload, false);
         // Manual runs must never enroll the loop or replace its saved schedule.
@@ -71544,7 +71580,7 @@ function openServerOrigin(raw) {
           toast("Invalid schedule ID returned");
           return;
         }
-        schedId = createdId;
+        schedId = temporaryId = createdId;
       }
 
       setStatus(loopEditStatusBanner, "Triggering POST /v1/schedules/" + schedId + "/run…", "");
@@ -71553,6 +71589,7 @@ function openServerOrigin(raw) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({})
       });
+      checkRun = res.ok || res.status === 0;
       if (res.ok) {
         const msg = "Triggered immediate run for \"" + label + "\" (" + schedId + ").";
         setStatus(loopEditStatusBanner, msg, "is-ok");
@@ -71568,7 +71605,16 @@ function openServerOrigin(raw) {
         toast("Run Now failed");
       }
     } finally {
-      if (loopEditRunNowBtn) loopEditRunNowBtn.disabled = false;
+      try {
+        if (temporaryId) await cleanupRunNowSchedule(temporaryId, checkRun);
+      } catch (err) {
+        const msg = "Could not remove temporary schedule for " + label + ": " + err.message;
+        setStatus(loopEditStatusBanner, msg, "is-warn");
+        setBothLoopBanners(msg, "is-warn");
+        toast(msg);
+      } finally {
+        if (loopEditRunNowBtn) loopEditRunNowBtn.disabled = false;
+      }
     }
   }
 
@@ -71601,9 +71647,20 @@ function openServerOrigin(raw) {
     const store = readLoopOverrides();
     if (item.isCustom) {
       delete loopsLiveMap[loopId];
+      catalogImprovement = catalogImprovement.filter(loop => loop.id !== loopId);
+      catalogAutopilot = catalogAutopilot.filter(loop => loop.id !== loopId);
       delete store.custom[loopId];
       delete store.overrides[loopId];
-      writeLoopOverrides(store);
+      if (!writeLoopOverrides(store)) {
+        const msg = item.schedule_id
+          ? "Schedule deleted from the daemon, but this browser could not remove its saved loop."
+          : "Could not remove the loop from this browser's storage.";
+        renderAllLoops();
+        setStatus(loopEditStatusBanner, msg, "is-warn");
+        setBothLoopBanners(msg, "is-warn");
+        toast(msg);
+        return;
+      }
       setBothLoopBanners("Removed custom loop \"" + label + "\".", "is-ok");
       toast("Deleted custom loop");
     } else {
