@@ -36541,15 +36541,28 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           inline.value = promptText;
           draft.value = "";
           if (attachments.length) {
-            state.attachments = state.attachments.filter((item) => !attachments.includes(item));
-            renderAttachments();
+            detachedAttachments = attachments.filter((item) => state.attachments.includes(item));
+            if (detachedAttachments.length) {
+              state.attachments = state.attachments.filter((item) => !detachedAttachments.includes(item));
+              renderAttachments();
+            }
           }
           updateGoalClarity();
         }
         return Promise.resolve(submitComposer(undefined, { promptId, skipNlRoute: true, skipEnsureThread: true, adhoc: true, attachments, queuedPrompt: opts?.queued ? promptText : undefined }))
           .catch((err) => ({ ok: false, error: err?.message || "request failed" }))
           .then((result) => {
-            if (attachments.length) window.__fwReleaseAttachments?.(attachments);
+            if (attachments.length) {
+              if (result?.ok) {
+                window.__fwReleaseAttachments?.(attachments);
+              } else if (!opts?.queued && detachedAttachments.length && !state.attachments.length) {
+                state.attachments = detachedAttachments.slice();
+                detachedAttachments = [];
+                renderAttachments();
+              } else {
+                window.__fwReleaseAttachments?.(attachments);
+              }
+            }
             return finishAdhocDispatch(result, promptText);
           });
       }
@@ -36604,10 +36617,14 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         } catch (err) {
           if (!opts?.queued && !userEntry.row.isConnected) {
             if (!draft.value) draft.value = promptText;
-            if (detachedAttachments.length && !state.attachments.length) {
-              state.attachments = detachedAttachments.slice();
+            if (detachedAttachments.length) {
+              if (!state.attachments.length) {
+                state.attachments = detachedAttachments.slice();
+                renderAttachments();
+              } else {
+                window.__fwReleaseAttachments?.(detachedAttachments);
+              }
               detachedAttachments = [];
-              renderAttachments();
             }
             updateGoalClarity();
             window.showToast?.(err.message);
@@ -64207,20 +64224,15 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   }
   qResume.addEventListener("click", () => {
     const t = bucket(currentKey());
-    if (t.items.length && hasMissingAttachments(t.items[0])) {
-      if (hasAttachmentsNow() && !attachmentsUploadingNow() && typeof window.__fwTakeComposerAttachments === "function") {
-        const replacement = window.__fwTakeComposerAttachments();
-        if (replacement.length) {
-          queuedAttachments.set(t.items[0].id, replacement);
-          t.items[0].attachmentMeta = replacement.map((a) => ({ name: String(a?.name || "file"), size: Number(a?.size || 0) }));
-          t.paused = false;
-          t.pauseReason = "";
-          persist();
-          refresh();
-          scheduleDrain();
-          return;
-        }
+    const missingItem = t.items.find(hasMissingAttachments);
+    if (missingItem && hasAttachmentsNow() && !attachmentsUploadingNow() && typeof window.__fwTakeComposerAttachments === "function") {
+      const replacement = window.__fwTakeComposerAttachments();
+      if (replacement.length) {
+        queuedAttachments.set(missingItem.id, replacement);
+        missingItem.attachmentMeta = replacement.map((a) => ({ name: String(a?.name || "file"), size: Number(a?.size || 0) }));
       }
+    }
+    if (t.items.length && hasMissingAttachments(t.items[0])) {
       t.paused = true;
       t.pauseReason = "reattach";
       persist();
@@ -64231,7 +64243,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       return;
     }
     t.paused = false;
-    t.pauseReason = "";
+    t.pauseReason = t.items.some(hasMissingAttachments) ? "reattach" : "";
     persist();
     refresh();
     scheduleDrain();

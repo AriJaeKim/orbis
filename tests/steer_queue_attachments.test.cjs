@@ -350,6 +350,41 @@ test("removing a broken reloaded attachment item clears pauseReason for remainin
   assert.equal(m.calls.dispatches[0].opts.attachments.length, 0);
 });
 
+test("reloaded queue with text first and missing attachment second rebinds replacement on Resume and drains both", async () => {
+  const persisted = {
+    threads: {
+      t1: {
+        items: [
+          { id: "fq_text_first", text: "First text", steerId: "" },
+          { id: "fq_attach_second", text: "With file", steerId: "", attachmentMeta: [{ name: "lost2.png", size: 2048 }] }
+        ],
+        paused: true,
+        pauseReason: "reattach"
+      }
+    }
+  };
+  const m = mountComposer({ initialQueue: persisted, running: false });
+  const replacement = { name: "rebound.png", size: 2048, previewUrl: "blob:rebound-2", data_url: "data:image/png;base64,AA==" };
+  m.setAttachments([replacement]);
+  m.qResume.click();
+  assert.equal(m.state.attachments.length, 0);
+  await m.fireTimers();
+  assert.equal(m.calls.dispatches.length, 1);
+  assert.equal(m.calls.dispatches[0].text, "First text");
+  assert.equal(m.calls.dispatches[0].opts.attachments.length, 0);
+
+  // First item finishes -> clear draining cooldown, signal turn ended, and drain the second item with rebound attachment.
+  await m.fireTimers();
+  m.win.dispatchEvent({ type: "fw:orch-turn-ended", detail: { threadKey: "t1" } });
+  await new Promise(setImmediate);
+  await m.fireTimers();
+  assert.equal(m.calls.dispatches.length, 2);
+  assert.equal(m.calls.dispatches[1].text, "With file");
+  assert.deepEqual(m.calls.dispatches[1].opts.attachments, [replacement]);
+  assert.deepEqual(m.calls.revoked, ["blob:rebound-2"]);
+  assert.equal(m.storedItems().length, 0);
+});
+
 test("Enter key during a running turn submits attachment-only drafts when not uploading", () => {
   const keydownSrc = section('draft.addEventListener("keydown", (event) => {', "// Stop only ever ends the turn");
   const draft = makeEl("textarea");
