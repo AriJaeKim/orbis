@@ -33,6 +33,12 @@ lto = "fat"
 codegen-units = 1
 strip = "symbols"
 
+[profile.release-fast]
+inherits = "release"
+# Parallel thin LTO for fast local DEV/PROD deploys (keep release for shipped builds).
+lto = "thin"
+codegen-units = 16
+
 [profile.test]
 # Emit line tables for test backtraces without full PDB/DWARF debug overhead.
 debug = "line-tables-only"
