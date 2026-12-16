@@ -33,14 +33,17 @@ export function parseThreadDensity(raw: unknown): ThreadDensity {
   return raw === "cards" ? "cards" : DEFAULT_THREAD_DENSITY;
 }
 
-let memoryDensity: ThreadDensity | null = null;
+const memoryByStorage = new WeakMap<DensityStorage, ThreadDensity>();
+let memoryNoStorage: ThreadDensity | null = null;
 
 export function loadThreadDensity(storage: DensityStorage | undefined = defaultStorage()): ThreadDensity {
-  if (!storage) return memoryDensity ?? DEFAULT_THREAD_DENSITY;
+  if (!storage) return memoryNoStorage ?? DEFAULT_THREAD_DENSITY;
+  const fallback = memoryByStorage.get(storage);
+  if (fallback !== undefined) return fallback;
   try {
     return parseThreadDensity(storage.getItem(THREAD_DENSITY_STORAGE_KEY));
   } catch {
-    return memoryDensity ?? DEFAULT_THREAD_DENSITY;
+    return DEFAULT_THREAD_DENSITY;
   }
 }
 
@@ -50,14 +53,14 @@ export function saveThreadDensity(
 ): void {
   const normalized = parseThreadDensity(density);
   if (!storage) {
-    memoryDensity = normalized;
+    memoryNoStorage = normalized;
   } else {
     try {
       storage.setItem(THREAD_DENSITY_STORAGE_KEY, normalized);
-      memoryDensity = null;
+      memoryByStorage.delete(storage);
     } catch {
-      /* storage unavailable (private mode): the choice stays in memory for this session */
-      memoryDensity = normalized;
+      /* storage unavailable or read-only: keep the choice in memory for this session */
+      memoryByStorage.set(storage, normalized);
     }
   }
   if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {

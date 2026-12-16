@@ -113,5 +113,6 @@ body.fw-thread-density-text .fw-chats-composer-dock {
 
 @media (forced-colors: active) {
   .fw-t3-row-unread { forced-color-adjust: none; background: CanvasText; }
+  body.fw-thread-density-text #tab-overview .fw-chats-thread-item.is-active,
   body.fw-thread-density-text .fw-chats-thread-item.is-active { outline: 2px solid CanvasText; box-shadow: none; }
 }

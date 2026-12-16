@@ -151,7 +151,8 @@
     }
 
     function activeTid() {
-      const active = doc.querySelector("#chatsThreadList " + ROW_SELECTOR + ".is-active");
+      const list = doc.getElementById("chatsThreadList");
+      const active = list ? list.querySelector("[data-chat-tid].is-active, .fw-chats-thread-item.is-active") : null;
       return active ? active.getAttribute("data-chat-tid") : null;
     }
 
