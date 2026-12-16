@@ -36506,9 +36506,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const errMsg = (result && result.error) || "request failed";
       addEntry("system", "Ad-Hoc", "Ad-Hoc thread not started: " + errMsg);
       const allowRestore = canRestoreDraft === undefined
-        ? (!String(draft.value || "").trim() && !state.attachments.length && !(Number(state.attachmentUploads) > 0))
+        ? (!String(draft.value || "").trim() && !String(inline.value || "").trim() && !state.attachments.length && !(Number(state.attachmentUploads) > 0))
         : !!canRestoreDraft;
-      if (allowRestore && !String(draft.value || "").trim()) {
+      if (allowRestore && !String(draft.value || "").trim() && !String(inline.value || "").trim()) {
+        inline.value = promptText;
         draft.value = promptText;
         updateGoalClarity();
       }
@@ -36539,9 +36540,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const promptId = opts?.promptId || ("p_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8));
       window.__fwLastPromptText = promptText;
       let detachedAttachments = [];
+      const MAX_COMPOSER_ATTACHMENTS = 8;
       const restoreOrStashDetachedAttachments = (items, failedPromptText) => {
         if (!items.length) return false;
-        const composerIdle = !String(draft.value || "").trim() && !state.attachments.length && !(Number(state.attachmentUploads) > 0);
+        const composerIdle = !String(draft.value || "").trim() && !String(inline.value || "").trim() && !state.attachments.length && !(Number(state.attachmentUploads) > 0);
         if (composerIdle) {
           state.attachments = items.slice();
           renderAttachments();
@@ -36566,8 +36568,15 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
               window.showToast?.("Wait for current uploads to finish before restoring");
               return;
             }
+            if (state.attachments.length + saved.length > MAX_COMPOSER_ATTACHMENTS) {
+              window.showToast?.("Remove some attachments first (max " + MAX_COMPOSER_ATTACHMENTS + " files)");
+              return;
+            }
             state.attachments = state.attachments.concat(saved);
-            if (!String(draft.value || "").trim() && failedPromptText) draft.value = failedPromptText;
+            if (!String(draft.value || "").trim() && !String(inline.value || "").trim() && failedPromptText) {
+              inline.value = failedPromptText;
+              draft.value = failedPromptText;
+            }
             renderAttachments();
             updateGoalClarity();
             restoreBtn.disabled = true;
@@ -36587,7 +36596,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       };
       if (adhocSend) {
         if (!opts?.queued) {
-          inline.value = promptText;
+          inline.value = "";
           draft.value = "";
           if (attachments.length) {
             detachedAttachments = attachments.filter((item) => state.attachments.includes(item));
@@ -36598,10 +36607,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           }
           updateGoalClarity();
         }
-        return Promise.resolve(submitComposer(undefined, { promptId, skipNlRoute: true, skipEnsureThread: true, adhoc: true, attachments, queuedPrompt: opts?.queued ? promptText : undefined }))
+        return Promise.resolve(submitComposer(undefined, { promptId, skipNlRoute: true, skipEnsureThread: true, adhoc: true, attachments, livePrompt: promptText, queuedPrompt: opts?.queued ? promptText : undefined }))
           .catch((err) => ({ ok: false, error: err?.message || "request failed" }))
           .then((result) => {
-            const composerIdle = !String(draft.value || "").trim() && !state.attachments.length && !(Number(state.attachmentUploads) > 0);
+            const composerIdle = !String(draft.value || "").trim() && !String(inline.value || "").trim() && !state.attachments.length && !(Number(state.attachmentUploads) > 0);
             let restored = false;
             if (attachments.length) {
               if (result?.ok) {
@@ -36661,14 +36670,21 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       if (!createdProject && !opts?.skipEnsureThread) {
         try {
           const target = await window.__fwEnsureConversationThread?.(promptText, userEntry.row, afterSendPaint, attachments.length > 0);
-          if (target?.routedToSideChat) return { ok: true, handled: true, ...target };
+          if (target?.routedToSideChat) {
+            if (detachedAttachments.length) {
+              restoreOrStashDetachedAttachments(detachedAttachments, "");
+              detachedAttachments = [];
+            }
+            return { ok: true, handled: true, ...target };
+          }
           if (target?.stayedInConsole || opts?.queued) stayTargetId = String(target?.threadId || "");
           if (opts?.queued && stayTargetId) opts.onTarget?.(stayTargetId);
         } catch (err) {
           if (!opts?.queued && !userEntry.row.isConnected) {
             const restoredAttachments = detachedAttachments.length ? restoreOrStashDetachedAttachments(detachedAttachments, promptText) : false;
             detachedAttachments = [];
-            if (!String(draft.value || "").trim() && (restoredAttachments || (!state.attachments.length && !(Number(state.attachmentUploads) > 0)))) {
+            if (!String(draft.value || "").trim() && !String(inline.value || "").trim() && (restoredAttachments || (!state.attachments.length && !(Number(state.attachmentUploads) > 0)))) {
+              inline.value = promptText;
               draft.value = promptText;
             }
             updateGoalClarity();

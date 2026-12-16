@@ -443,15 +443,15 @@ test("runLiveOrchPrompt detaches composer attachments before async thread creati
 
 test("failed async send preserves detached attachments with recovery buttons and does not restore Ad-Hoc caption during active upload", async () => {
   const finishSrc = section("function finishAdhocDispatch(result, promptText, canRestoreDraft) {", "async function runLiveOrchPrompt(message, opts) {");
-  const helperSrc = section("const restoreOrStashDetachedAttachments = (items, failedPromptText) => {", "if (adhocSend) {");
+  const helperSrc = section("const MAX_COMPOSER_ATTACHMENTS = 8;", "if (adhocSend) {");
   const adhocSrc = section("if (adhocSend) {", "if (opts?.overview) openPage(true);");
   const released = [];
   const toasts = [];
   const entries = [];
   let rendered = 0;
   let clarity = 0;
-  const draft = { value: "" };
-  const inline = { value: "" };
+  const draft = { value: "Old caption" };
+  const inline = { value: "Old caption" };
   const oldImg = { name: "old.png", previewUrl: "blob:old" };
   const oldImg2 = { name: "old2.png", previewUrl: "blob:old2" };
   const state = { attachments: [oldImg], attachmentUploads: 0 };
@@ -473,8 +473,15 @@ test("failed async send preserves detached attachments with recovery buttons and
       return entry;
     },
     renderAttachments: () => { rendered += 1; },
-    updateGoalClarity: () => { clarity += 1; },
-    submitComposer: () => new Promise((resolve) => { rejectSubmit = () => resolve({ ok: false, error: "network down" }); }),
+    // Mirror real updateGoalClarity() -> syncOrchInlineDraft() syncing draft.value from inline.value.
+    updateGoalClarity: () => {
+      if (draft.value !== inline.value) draft.value = inline.value;
+      clarity += 1;
+    },
+    submitComposer: (_ev, submitOpts) => new Promise((resolve) => {
+      assert.equal(submitOpts.livePrompt, "Old caption");
+      rejectSubmit = () => resolve({ ok: false, error: "network down" });
+    }),
     window: {
       __fwReleaseAttachments: (items) => released.push(...items),
       showToast: (msg) => toasts.push(msg)
@@ -485,14 +492,17 @@ test("failed async send preserves detached attachments with recovery buttons and
     ctx
   );
 
-  // Start Ad-Hoc send; while in flight, user starts uploading a new file (draft text is empty).
+  // Start Ad-Hoc send; inline + draft both clear even after real updateGoalClarity sync.
   const pending = ctx.runAdhoc();
+  assert.equal(inline.value, "");
+  assert.equal(draft.value, "");
   assert.deepEqual(state.attachments, []);
   state.attachmentUploads = 1;
   rejectSubmit();
   const res = await pending;
   assert.equal(res.ok, false);
   // Old caption and old attachment must NOT be injected into the active upload draft.
+  assert.equal(inline.value, "");
   assert.equal(draft.value, "");
   assert.deepEqual(state.attachments, []);
   assert.equal(released.length, 0);
@@ -504,14 +514,23 @@ test("failed async send preserves detached attachments with recovery buttons and
   const recoveryEntries = entries.filter((e) => e.label === "Attachments");
   assert.equal(recoveryEntries.length, 2);
 
-  // Clicking Restore while uploading is blocked; once upload finishes, Restore recovers oldImg + caption.
+  // Clicking Restore while uploading is blocked; exceeding 8-file cap is also blocked.
   const [restore1, discard1] = recoveryEntries[0].row.children.filter((c) => c && typeof c.click === "function");
   restore1.click();
   assert.deepEqual(state.attachments, []);
   assert.match(toasts.at(-1), /Wait for current uploads/i);
   state.attachmentUploads = 0;
+  state.attachments = Array.from({ length: 8 }, (_, i) => ({ name: "f" + i + ".png" }));
+  restore1.click();
+  assert.equal(state.attachments.length, 8);
+  assert.match(toasts.at(-1), /max 8 files/i);
+  assert.equal(restore1.disabled, false);
+
+  // Once composer has room, Restore recovers oldImg + caption into BOTH inline and draft (survives updateGoalClarity).
+  state.attachments = [];
   restore1.click();
   assert.deepEqual(state.attachments, [oldImg]);
+  assert.equal(inline.value, "Old caption");
   assert.equal(draft.value, "Old caption");
   assert.equal(restore1.disabled, true);
   assert.equal(discard1.disabled, true);
