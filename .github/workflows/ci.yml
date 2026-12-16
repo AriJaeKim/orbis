@@ -12,6 +12,61 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.paths.outputs.rust }}
+      desktop_frontend: ${{ steps.paths.outputs.desktop_frontend }}
+      desktop_tauri: ${{ steps.paths.outputs.desktop_tauri }}
+      web: ${{ steps.paths.outputs.web }}
+      python: ${{ steps.paths.outputs.python }}
+      ci: ${{ steps.paths.outputs.ci }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8  # v5.0.0
+        if: github.event_name == 'pull_request' && github.base_ref != 'main'
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: paths
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          rust=false desktop_frontend=false desktop_tauri=false web=false python=false ci=false
+          # Compare the tested merge tree to its first parent. Treat renames as
+          # delete + add, and run everything for unknown paths or uncertain bases.
+          paths="$RUNNER_TEMP/changed-paths"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$GITHUB_BASE_REF" != main &&
+                -n "$BASE_SHA" && "$(git rev-parse HEAD^1)" == "$BASE_SHA" ]] &&
+             git diff --no-renames --name-only -z "$BASE_SHA" HEAD > "$paths" && [[ -s "$paths" ]]; then
+            while IFS= read -r -d '' path; do
+              case "$path" in
+                web/*) web=true ;;
+                rust/*) rust=true; desktop_tauri=true; desktop_frontend=true ;;
+                desktop/src-tauri/*) desktop_tauri=true; desktop_frontend=true ;;
+                desktop/*) desktop_frontend=true ;;
+                docs/custom-core-template.md) rust=true ;;
+                docs/*.md|README.md|CHANGELOG.md|CONTRIBUTING.md) ;;
+                docs/*) rust=true; desktop_frontend=true ;;
+                tests/*.py|tools/*.py) python=true ;;
+                .github/*) ci=true ;;
+                *) ci=true ;;
+              esac
+            done < "$paths"
+          else
+            ci=true
+          fi
+          {
+            echo "rust=$rust"
+            echo "desktop_frontend=$desktop_frontend"
+            echo "desktop_tauri=$desktop_tauri"
+            echo "web=$web"
+            echo "python=$python"
+            echo "ci=$ci"
+          } >> "$GITHUB_OUTPUT"
+
   smoke:
     # Keep the existing Smoke check name for the Ubuntu Python 3.12 lane.
     name: ${{ matrix.check }}
@@ -35,6 +90,9 @@ jobs:
           #   python: '3.12'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
+    # Smoke covers cross-stack product contracts and release policy on every PR.
+    env:
+      RUSTFLAGS: ${{ matrix.os == 'ubuntu-latest' && '-C link-arg=-fuse-ld=lld' || '' }}
     defaults:
       run:
         shell: bash
@@ -42,6 +100,7 @@ jobs:
       - name: Check out the pull request
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8  # v5.0.0
         with:
+          # test_file_size_inputs.test_real_seed_and_yaml needs bootstrap history.
           fetch-depth: 0
           persist-credentials: false
       - name: Set up Python
@@ -59,10 +118,14 @@ jobs:
         if: matrix.python != '3.9'
         working-directory: desktop
         run: npm ci
+      - name: Install LLVM linker
+        if: runner.os == 'Linux' && matrix.python != '3.9'
+        run: sudo apt-get update && sudo apt-get install -y lld
       - name: Cache Rust builds for Smoke
         if: matrix.python != '3.9'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
+          cache-on-failure: true
           workspaces: rust -> target
       - name: Check release documentation
         if: matrix.python != '3.9'
@@ -91,7 +154,12 @@ jobs:
         run: python -I -B -X utf8 -m unittest discover -s tests -p 'test_*.py' -v
 
   rust-linux:
+    needs: changes
+    # fw-daemon embeds web assets in the native binary.
+    if: needs.changes.outputs.ci == 'true' || needs.changes.outputs.rust == 'true' || needs.changes.outputs.web == 'true'
     name: Rust (Linux)
+    env:
+      RUSTFLAGS: -C link-arg=-fuse-ld=lld
     runs-on: ubuntu-latest
     timeout-minutes: 30
     defaults:
@@ -106,16 +174,37 @@ jobs:
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca  # stable
         with:
           components: clippy
+      - name: Install LLVM linker
+        run: sudo apt-get update && sudo apt-get install -y lld
       - name: Cache Rust builds
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
+          cache-on-failure: true
           workspaces: rust -> target
       - name: Run cargo clippy
         run: cargo clippy --manifest-path rust/Cargo.toml --workspace --locked --all-targets -- -D warnings
-      - name: Run cargo test
-        run: cargo test --manifest-path rust/Cargo.toml --workspace --locked
+      - name: Run workspace tests and doctests
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/nextest.tar.gz"
+          release=cargo-nextest-0.9.154
+          url="https://github.com/nextest-rs/nextest/releases/download/$release/$release-x86_64-unknown-linux-gnu.tar.gz"
+          args=(--manifest-path rust/Cargo.toml --workspace --locked)
+          if curl --fail --silent --show-error --location --retry 2 --max-time 45 "$url" -o "$archive"; then
+            echo "4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31  $archive" | sha256sum --check
+            tar -xzf "$archive" -C "$RUNNER_TEMP" cargo-nextest
+            "$RUNNER_TEMP/cargo-nextest" nextest run "${args[@]}" --no-fail-fast
+            cargo test "${args[@]}" --doc
+          else
+            echo "::warning::Nextest download unavailable, running the full Cargo suite"
+            cargo test "${args[@]}"
+          fi
 
   desktop:
+    needs: changes
+    # Frontend parity tests read web assets and Tauri config. The host links fw-cli.
+    if: needs.changes.outputs.ci == 'true' || needs.changes.outputs.desktop_frontend == 'true' || needs.changes.outputs.desktop_tauri == 'true' || needs.changes.outputs.web == 'true'
     name: Desktop Rust and frontend
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -124,8 +213,11 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca  # stable
+        if: needs.changes.outputs.ci == 'true' || needs.changes.outputs.desktop_tauri == 'true'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        if: needs.changes.outputs.ci == 'true' || needs.changes.outputs.desktop_tauri == 'true'
         with:
+          cache-on-failure: true
           workspaces: desktop/src-tauri -> target
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
@@ -133,6 +225,7 @@ jobs:
           cache: npm
           cache-dependency-path: desktop/package-lock.json
       - name: Install Tauri build libraries
+        if: needs.changes.outputs.ci == 'true' || needs.changes.outputs.desktop_tauri == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
@@ -143,11 +236,15 @@ jobs:
         working-directory: desktop
         run: npm test
       - name: Run desktop host tests
+        if: needs.changes.outputs.ci == 'true' || needs.changes.outputs.desktop_tauri == 'true'
         run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
 
   # The broad timing-sensitive jobs remain paused. Compile all targets and
   # execute deterministic Mac-specific checks on the native runner.
   macos-compat:
+    needs: changes
+    # fw-daemon embeds web assets in the native binary.
+    if: needs.changes.outputs.ci == 'true' || needs.changes.outputs.rust == 'true' || needs.changes.outputs.web == 'true' || needs.changes.outputs.python == 'true'
     name: macOS compatibility
     runs-on: macos-latest
     timeout-minutes: 30
@@ -166,6 +263,7 @@ jobs:
       - name: Cache Rust builds
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
+          cache-on-failure: true
           workspaces: rust -> target
       - name: Run cargo clippy
         run: cargo clippy --manifest-path rust/Cargo.toml --workspace --locked --all-targets -- -D warnings
