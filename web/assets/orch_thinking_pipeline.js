@@ -17,9 +17,7 @@
     setCardOpen(card.hidden);
     renderPipelineTracker();
   });
-  if (closeBtn) {
-    closeBtn.addEventListener("click", () => setCardOpen(false));
-  }
+  closeBtn?.addEventListener("click", () => setCardOpen(false));
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && !card.hidden && !e.defaultPrevented && !window.__fwLayerOccluded?.(card)) {
       e.preventDefault();
@@ -170,14 +168,7 @@
     const subSnap = window.__fwOrchSubagents || null;
     const orchStatus = window.__fwLastOrchStatus || null;
     const prompting = Boolean(window.__fwOrchPromptActive);
-    const gq = (ld && ld.gate_queue) ? ld.gate_queue : null;
-    const gqInfo = parseGateQueueCounts(gq);
-    const gqRun = gqInfo.gqRun;
-    const gqQ = gqInfo.gqQ;
-    const gqRunCount = gqInfo.runCount;
-    const gqQCount = gqInfo.queuedCount;
-    const gqDone = gqInfo.gqDone;
-    const gqPassed = gqInfo.gqPassed;
+    const { gqRun, gqQ, runCount: gqRunCount, queuedCount: gqQCount, gqDone, gqPassed } = parseGateQueueCounts(ld?.gate_queue);
     const prsObj = (ld && ld.open_prs) ? ld.open_prs : null;
     const prs = (prsObj && Array.isArray(prsObj.items)) ? prsObj.items : [];
     const prsKnown = Boolean(prsObj && prsObj.ok);
@@ -273,7 +264,7 @@
       coreTone = "done";
       coreVal = gqPassed + " passed";
       coreSub = lastDone ? ("Last #" + lastDone.pr) : "Queue clear";
-    } else if (!gq) {
+    } else if (!ld?.gate_queue) {
       coreVal = "—";
     }
     // 5. Shipped
@@ -328,12 +319,8 @@
           ? ("Agents " + recentDone + " recent")
           : "Agents idle"));
     return {
-      stages,
-      anyActive,
-      anyWarn,
-      agentSummary,
-      floatAgentsText,
-      floatQueueText,
+      stages, anyActive, anyWarn, agentSummary,
+      floatAgentsText, floatQueueText,
       pillText: pillParts.join(" · "),
       metaText: ld && ld.generated_at
         ? ("Live · " + new Date(ld.generated_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" }))
@@ -360,6 +347,7 @@
     }
   }
 
+  let stageVersion;
   function renderPipelineTracker() {
     const info = buildStageStates();
     syncFloatingAgentPill(info);
@@ -370,6 +358,9 @@
     if (cardDot) cardDot.className = dotCls;
     if (cardMeta) cardMeta.textContent = info.metaText;
     if (card.hidden) return;
+    const version = JSON.stringify(info.stages);
+    if (stageVersion === version && stagesHost.childElementCount === info.stages.length) return;
+    stageVersion = version;
     stagesHost.replaceChildren();
     info.stages.forEach((st) => {
       const el = document.createElement("div");
@@ -395,6 +386,15 @@
     });
   }
   window.__fwSyncFloatingAgentPill = () => syncFloatingAgentPill();
-  window.__fwRefreshOrchPipeline = renderPipelineTracker;
+  let pending = false;
+  window.__fwRefreshOrchPipeline = () => {
+    if (pending) return;
+    if (!window.requestAnimationFrame) return renderPipelineTracker();
+    pending = true;
+    window.requestAnimationFrame(() => {
+      pending = false;
+      renderPipelineTracker();
+    });
+  };
   renderPipelineTracker();
 })();

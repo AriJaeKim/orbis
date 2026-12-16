@@ -26332,15 +26332,30 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     });
   }
 
-  function renderCustomizeModal() {
-    renderOverviewBlocksIntoHost($("customizeBlocksList"), true, "cfw");
-    renderOverviewBlocksIntoHost($("settingsOverviewBlocksList"), true, "settingsCfw");
-    renderCustomizeProvidersIntoHost($("customizeProvidersList"));
-    renderCustomizeProvidersIntoHost($("settingsOverviewProvidersList"));
+  const customizeVersions = new WeakMap();
+  function renderCustomizeModal(opening = false) {
+    const customize = opening || $("customizeFwBackdrop")?.classList.contains("is-open");
+    const settings = $("settingsBackdrop")?.classList.contains("is-open");
+    if (!customize && !settings) return;
+    const blocks = JSON.stringify([state.overviewBlocks, isGuideDismissed()]);
+    const providers = JSON.stringify(state.providers.map(p =>
+      [p.id, p.name, p.category, p.color, p.enabledOnOverview, p.custom, p.short, p.win5h, p.win7d, p.bar1NaText, p.remainingText]));
+    function refresh(blockHost, providerHost, prefix) {
+      if (blockHost && customizeVersions.get(blockHost) !== blocks) {
+        renderOverviewBlocksIntoHost(blockHost, true, prefix);
+        customizeVersions.set(blockHost, blocks);
+      }
+      if (providerHost && customizeVersions.get(providerHost) !== providers) {
+        renderCustomizeProvidersIntoHost(providerHost);
+        customizeVersions.set(providerHost, providers);
+      }
+    }
+    if (customize) refresh($("customizeBlocksList"), $("customizeProvidersList"), "cfw");
+    if (settings) refresh($("settingsOverviewBlocksList"), $("settingsOverviewProvidersList"), "settingsCfw");
   }
 
   function openCustomizeFw(focusSection) {
-    renderCustomizeModal();
+    renderCustomizeModal(true);
     const bd = $("customizeFwBackdrop");
     if (!bd) return;
     openExclusiveDrawer(bd, closeCustomizeFw);
@@ -34921,9 +34936,22 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
 
       wrap.append(top, meta, traceFeed, thinkDetails, tasksDetails);
 
-      let traceFrame = 0;
+      let traceScrollPending = false;
+      let tracePinnedTop = null;
+      function followTrace() {
+        traceScrollPending = false;
+        if (!current() || !wrap.isConnected || !stream || tracePinnedTop === null) return;
+        // Upward scrolling during the frame cancels the pending follow.
+        if (stream.scrollTop >= tracePinnedTop) stream.scrollTop = stream.scrollHeight;
+      }
+
       function ingestTraceEvent(raw) {
         if (!raw || typeof raw !== "object") return;
+        // Measure once before any row in the burst can change the bottom gap.
+        if (!traceScrollPending && wrap.isConnected && stream) {
+          const top = stream.scrollTop;
+          tracePinnedTop = stream.scrollHeight - stream.clientHeight - top <= ORCH_PAGE.bottomGap + 48 ? top : null;
+        }
         window.chatContext?.update(promptId, raw);
         const kind = String(raw.kind || raw.type || "status").toLowerCase();
         const status = String(raw.status || (kind === "error" ? "error" : (kind === "done" || kind === "tool_result" ? "ok" : "running"))).toLowerCase();
@@ -34991,13 +35019,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         if (traceEvents.length > 0 && !tasksDetails.dataset.userToggled) {
           tasksDetails.open = false;
         }
-        if (!traceFrame && wrap.isConnected && stream) {
-          traceFrame = requestAnimationFrame(() => {
-            traceFrame = 0;
-            if (!wrap.isConnected) return;
-            const bottom = stream.scrollHeight;
-            if (bottom - stream.clientHeight - stream.scrollTop <= ORCH_PAGE.bottomGap + 48) stream.scrollTop = bottom;
-          });
+        if (!traceScrollPending && wrap.isConnected && stream) {
+          traceScrollPending = true;
+          if (window.requestAnimationFrame) window.requestAnimationFrame(followTrace);
+          else followTrace();
         }
         if (typeof window.fwOrbitEmitRealTrace === "function") {
           try {
@@ -35158,7 +35183,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
               return;
             }
             sseSawEvent = true;
-            cLiveStatus.textContent = "Trace: Live SSE";
+            if (cLiveStatus.textContent !== "Trace: Live SSE") cLiveStatus.textContent = "Trace: Live SSE";
             let payload = null;
             try { payload = JSON.parse(ev.data); } catch (_) {
               if (ev.data && String(ev.data).trim()) {
@@ -43653,6 +43678,12 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   let activeTipTrigger = null;
 
   const DEFAULT_VISIBLE_DEVICES = 4;
+  const hubMarkup = new WeakMap();
+  function updateHubList(host, markup) {
+    if (host.firstChild && hubMarkup.get(host) === markup) return;
+    host.innerHTML = markup;
+    hubMarkup.set(host, markup);
+  }
   function renderDefaultFleetHubLive(data) {
     if (!data || typeof data !== "object") return;
     const fleetNodes = (data.fleet && Array.isArray(data.fleet.nodes)) ? data.fleet.nodes : [];
@@ -43742,7 +43773,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       toggle.hidden = fleetNodes.length <= DEFAULT_VISIBLE_DEVICES;
       if (toggle.hidden) toggle.setAttribute("aria-expanded", "false");
       if (fleetNodes.length === 0) {
-        devList.innerHTML = '<div class="live-empty-note">No tailnet devices reported.</div>';
+        updateHubList(devList, '<div class="live-empty-note">No tailnet devices reported.</div>');
       } else {
         const sortedNodes = fleetNodes.slice().sort((a, b) => {
           if (a.is_self && !b.is_self) return -1;
@@ -43767,7 +43798,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         };
         function showDevices(expanded) {
           const visible = expanded ? sortedNodes : sortedNodes.slice(0, DEFAULT_VISIBLE_DEVICES);
-          devList.innerHTML = visible.map(deviceRow).join("");
+          updateHubList(devList, visible.map(deviceRow).join(""));
           toggle.setAttribute("aria-expanded", String(expanded));
           toggle.textContent = expanded ? "Show fewer devices" : "Show all " + sortedNodes.length + " devices";
         }
@@ -43780,9 +43811,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const agList = $("dfhAgentsList");
     if (agList) {
       if (agentRows.length === 0) {
-        agList.innerHTML = '<div class="live-empty-note">No active local services or gate runners.</div>';
+        updateHubList(agList, '<div class="live-empty-note">No active local services or gate runners.</div>');
       } else {
-        agList.innerHTML = agentRows.slice(0, 4).map((a) =>
+        updateHubList(agList, agentRows.slice(0, 4).map((a) =>
           '<div class="dfh-item">' +
             '<div class="dfh-item-main">' +
               '<span class="dfh-item-title">' + escapeHtml(a.title) + '</span>' +
@@ -43790,7 +43821,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             '</div>' +
             '<span class="tag ' + a.tagClass + ' mono">' + escapeHtml(a.tag) + '</span>' +
           '</div>'
-        ).join("");
+        ).join(""));
       }
     }
 
@@ -43798,13 +43829,13 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const revList = $("dfhReviewsList");
     if (revList) {
       if (!prOk) {
-        revList.innerHTML = '<div class="live-empty-note">Fetching open PRs from GitHub…</div>';
+        updateHubList(revList, '<div class="live-empty-note">Fetching open PRs from GitHub…</div>');
       } else if (prs.length === 0) {
-        revList.innerHTML = '<div class="live-empty-note">No open PRs with activity in the last 24 hours.</div>';
+        updateHubList(revList, '<div class="live-empty-note">No open PRs with activity in the last 24 hours.</div>');
       } else {
         const runSet = {};
         running.forEach((r) => { runSet[String(r.pr)] = true; });
-        revList.innerHTML = prs.slice(0, Math.max(conflicts.length, 4)).map((pr) => {
+        updateHubList(revList, prs.slice(0, Math.max(conflicts.length, 4)).map((pr) => {
           const m = String(pr.mergeable || "UNKNOWN").toUpperCase();
           const statusSub = m === "CONFLICTING" ? "Needs rebase (conflict)" : runSet[String(pr.number)]
             ? "Auto-Tests running" : pr.isDraft ? "Draft PR · " + m : m;
@@ -43818,7 +43849,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
               '<a class="mini-btn is-accent" href="' + escapeHtml(href) + '" target="_blank" rel="noopener noreferrer">View</a>' +
             '</div>' +
           '</div>';
-        }).join("");
+        }).join(""));
       }
     }
   }
@@ -65603,20 +65634,30 @@ function fwRecentWork(host, work) {
     return row;
   }
   function t3Recent() {
-    listEl.querySelectorAll("[data-t3-recent]").forEach(row => row.remove());
-    if (searchInput.value) return;
-    if (activeFilter === "running") {
+    const previous = listEl.querySelectorAll("[data-t3-recent]");
+    let recent = [];
+    if (!searchInput.value && activeFilter === "running") {
       const shown = new Set(Array.from(listEl.querySelectorAll("[data-chat-tid]"),
         row => bareSubagentId(row.dataset.chatTid)));
-      const rows = t3RunningThreads().filter(t => !shown.has(t.id)).map(t3Row);
-      rows.forEach(row => { row.dataset.t3Recent = "true"; });
-      listEl.prepend(...rows);
+      recent = t3RunningThreads().filter(t => !shown.has(t.id));
+      if (recent.length) listEl.querySelector(".live-empty-note")?.remove();
+    } else if (!searchInput.value && activeFilter === "all") {
+      recent = t3Page.slice(0, T3_RECENT_ROWS);
+    }
+    const versions = recent.map(t => JSON.stringify([t.id, t.title, t.preview, t.project, t.status,
+      t.model, t.provider, t.subagents_count, isScheduledThreadRecord(t)]));
+    if (previous.length === recent.length && versions.every((v, i) => previous[i]._fwVersion === v)) {
+      // The click must still open the latest thread metadata.
+      recent.forEach((thread, i) => { previous[i].onclick = () => loadThread("t3:" + thread.id, null, thread); });
       return;
     }
-    if (activeFilter !== "all" || !t3Page.length) return;
-    const recent = t3Page.slice(0, T3_RECENT_ROWS).map(t3Row);
-    recent.forEach(row => { row.dataset.t3Recent = "true"; });
-    listEl.prepend(...recent);
+    previous.forEach(row => row.remove());
+    const rows = recent.map(t3Row);
+    rows.forEach((row, i) => {
+      row.dataset.t3Recent = "true";
+      row._fwVersion = versions[i];
+    });
+    if (rows.length) listEl.prepend(...rows);
   }
   function t3Render() {
     if (activeFilter !== "t3") return;
@@ -65804,7 +65845,10 @@ function fwRecentWork(host, work) {
       else if (activeFilter === "running") emptyMsg = "No active runs right now.";
       else if (activeFilter === "completed") emptyMsg = "No completed threads yet.";
       else if (activeFilter === "scheduled") emptyMsg = "No scheduled tasks or threads found.";
-      listEl.innerHTML = '<div class="live-empty-note" style="padding:12px;">' + emptyMsg + '</div>';
+      const empty = '<div class="live-empty-note" style="padding:12px;">' + emptyMsg + '</div>';
+      if (lastThreadMarkup !== empty || !listEl.querySelector(".live-empty-note")) listEl.innerHTML = empty;
+      lastThreadMarkup = empty;
+      if (!isSearch && activeFilter === "running") t3Recent();
       return;
     }
     const olderToggleHtml = (!isSearch && !viewingArchive && activeFilter === "all" && (hiddenEphemeralCount > 0 || window.__fwShowOlderEphemeralThreads))
@@ -67572,6 +67616,9 @@ function fwRecentWork(host, work) {
     });
 
     const visible = items.slice(0, 12);
+    const version = JSON.stringify(visible);
+    if (pillsHost.childElementCount === visible.length && pillsHost._fwVersion === version) return;
+    pillsHost._fwVersion = version;
     if (!visible.length) {
       bar.hidden = true;
       pillsHost.replaceChildren();
@@ -67923,7 +67970,7 @@ function fwRecentWork(host, work) {
     return bucket === "in_progress" || bucket === "waiting";
   }
 
-  function collectWorkersAndSubagents() {
+  function collectWorkersAndSubagents(sortRows = true) {
     const out = [];
     const seen = new Set();
 
@@ -68085,7 +68132,7 @@ function fwRecentWork(host, work) {
       }
     }
 
-    out.sort((a, b) => {
+    if (sortRows) out.sort((a, b) => {
       const ar = isOpenWorker(a) ? 0 : 1;
       const br = isOpenWorker(b) ? 0 : 1;
       if (ar !== br) return ar - br;
@@ -68094,8 +68141,15 @@ function fwRecentWork(host, work) {
     return out;
   }
 
+  let workerDetail = null;
   function renderWorkerDetailPanel(item) {
     if (!sbWorkerDetail) return;
+    // Items are flat, immutable projections. Include action targets and full output,
+    // even when neither the 140-character snippet nor the timestamp changes.
+    if (!item && sbWorkerDetail.hidden) return;
+    if (item && workerDetail && Object.keys(item).length === Object.keys(workerDetail).length
+        && Object.keys(item).every(key => item[key] === workerDetail[key])) return;
+    workerDetail = item;
     if (!item) {
       sbWorkerDetail.hidden = true;
       sbWorkerDetail.replaceChildren();
@@ -68160,17 +68214,17 @@ function fwRecentWork(host, work) {
     }
   }
 
+  let workerListVersion;
   function renderWorkersTab() {
-    const allItems = collectWorkersAndSubagents();
+    const showRows = sbWorkersList && !sbWorkersList.closest?.("#fwSidebarWorkersPane[hidden]");
+    const allItems = collectWorkersAndSubagents(showRows);
     const runningCount = allItems.filter(isOpenWorker).length;
     if (sbWorkersBadge) {
-      sbWorkersBadge.textContent = runningCount > 0 ? String(runningCount) : String(allItems.length);
+      const count = String(runningCount || allItems.length);
+      if (sbWorkersBadge.textContent !== count) sbWorkersBadge.textContent = count;
       sbWorkersBadge.classList.toggle("is-live", runningCount > 0);
     }
-    if (!sbWorkersList || (typeof activeSidebarTab !== "undefined" && activeSidebarTab !== "workers")) return;
-    const signature = JSON.stringify([allItems, adhocLoadError, selectedWorkerKey, activeWorkerFilter]);
-    if (sbWorkersList.workerSignature === signature) return;
-    sbWorkersList.workerSignature = signature;
+    if (!showRows || (typeof activeSidebarTab !== "undefined" && activeSidebarTab !== "workers")) return;
     // Worker load error text is shown via textContent (no innerHTML interpolation).
     const errNote = adhocLoadError ? document.createElement("div") : null;
     if (errNote) {
@@ -68186,13 +68240,18 @@ function fwRecentWork(host, work) {
       filtered = allItems.filter((it) => classifySubStatus(it).bucket === "done");
     }
 
+    const selectedItem = filtered.length && selectedWorkerKey ? allItems.find(it => it.key === selectedWorkerKey) : null;
+    renderWorkerDetailPanel(selectedItem);
+    const version = JSON.stringify([activeWorkerFilter, selectedWorkerKey, adhocLoadError,
+      filtered.map(it => [it.key, it.title, it.kind, it.snippet, it.provider, it.model, it.status, classifySubStatus(it).tone])]);
+    if (version === workerListVersion && sbWorkersList.firstChild) return;
+    workerListVersion = version;
     if (!filtered.length) {
       const msg = activeWorkerFilter === "running"
         ? "No running workers or subagents right now."
         : (activeWorkerFilter === "recent" ? "No recent completed workers yet." : "No ephemeral workers or subagents recorded yet.");
       sbWorkersList.innerHTML = errNote ? "" : ('<div class="live-empty-note" style="padding:12px;">' + msg + '</div>');
       if (errNote) sbWorkersList.appendChild(errNote);
-      renderWorkerDetailPanel(null);
       return;
     }
 
@@ -68222,8 +68281,6 @@ function fwRecentWork(host, work) {
       });
     });
 
-    const selectedItem = selectedWorkerKey ? allItems.find((it) => it.key === selectedWorkerKey) : null;
-    renderWorkerDetailPanel(selectedItem);
   }
 
   async function fetchAdhocWorkers() {
@@ -68288,7 +68345,7 @@ function fwRecentWork(host, work) {
     const epoch = (window.__fwAdhocFetchEpoch ??= 0);
     try {
       const data = await fwReadAdhoc();
-      if (epoch === window.__fwAdhocFetchEpoch && data.threads !== window.__fwAllAdhocThreads) syncAdhocThreads(data.threads);
+      if (epoch === window.__fwAdhocFetchEpoch && adhocSnapshot?.data === data && data.threads !== window.__fwAllAdhocThreads) syncAdhocThreads(data.threads);
     } catch (err) {
       if (epoch !== window.__fwAdhocFetchEpoch) return;
       adhocLoadError = "Ad-Hoc threads unavailable: " + err.message;
@@ -74507,12 +74564,13 @@ function openServerOrigin(raw) {
       pmWrap.appendChild(backlogBtn);
     }
 
-    let chipSignature = "";
+    let chipRows = [];
     function renderAdhocChips(list) {
         const threads = list.slice(0, ADHOC_MAX_CHIPS);
-        const signature = JSON.stringify(threads);
-        if (chipSignature === signature) return;
-        chipSignature = signature;
+        const fields = ["id", "status", "prompt_preview", "reply", "error", "model", "provider"];
+        if (bar.childElementCount === threads.length && threads.length === chipRows.length && threads.every((t, i) =>
+          fields.every(key => t[key] === chipRows[i][key]))) return;
+        chipRows = threads;
         bar.textContent = "";
         threads.forEach((t) => {
           const dotColor = t.status === "running" ? "#38bdf8" : (t.status === "completed" ? "#34d399" : "#f87171");
@@ -77089,7 +77147,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
       }
 
       this.elapsedTimerId = fwVisibleInterval(() => {
-        if (!document.hidden && !this.destroyed && this.model.startedAtMs != null && !this.model.done && !this.model.failed) {
+        if (!document.hidden && !this.destroyed && !this.suspended && this.model.startedAtMs != null && !this.model.done && !this.model.failed) {
           this.model.elapsedMs = Math.max(ZERO, Date.now() - this.model.startedAtMs);
           this.model.core.elapsedMs = this.model.elapsedMs;
           this._renderHeader();
@@ -78551,7 +78609,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
     /* ── Animation Loop Management ─────────────────────────────────────── */
 
     _shouldKeepAnimating() {
-      if (this.destroyed || document.hidden || this.reducedMotion || this.view !== VIEWS.ORBIT) {
+      if (this.destroyed || this.suspended || document.hidden || this.reducedMotion || this.view !== VIEWS.ORBIT) {
         return false;
       }
       const cameraMoving =
@@ -78570,7 +78628,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
     }
 
     _scheduleFrame() {
-      if (this.destroyed || document.hidden || this.reducedMotion || this.view !== VIEWS.ORBIT) {
+      if (this.destroyed || this.suspended || document.hidden || this.reducedMotion || this.view !== VIEWS.ORBIT) {
         return;
       }
       if (this.rafId) return;
@@ -78587,7 +78645,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
 
     _onFrame(nowMs) {
       this.rafId = ZERO;
-      if (this.destroyed || document.hidden || this.reducedMotion || this.view !== VIEWS.ORBIT) {
+      if (this.destroyed || this.suspended || document.hidden || this.reducedMotion || this.view !== VIEWS.ORBIT) {
         return;
       }
 
@@ -79142,6 +79200,11 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
         setZoom: (level) => instance.setZoom(level),
         setCameraMode: (mode) => instance.setCameraMode(mode),
         setView: (view) => instance.setView(view, true),
+        setSuspended: (value) => {
+          instance.suspended = value;
+          if (value) instance._stopRaf();
+          else instance._scheduleFrame();
+        },
         setMode: (mode) => instance.setMode(mode),
         focusNode: (nodeId) => instance.focusNode(nodeId),
         refreshTheme: () => instance.refreshTheme(),
@@ -79369,23 +79432,27 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
     current: null,
     subagents: [],
     adhoc: [],
-    liveData: null
+    gateQueue: null,
+    rag: null
   };
+
+  // Keep only what this store actually publishes from the host snapshot.
+  function syncTraceLiveFields(data) {
+    traceState.gateQueue = data.gate_queue;
+    traceState.rag = data.prompt_trace?.rag;
+  }
 
   function buildCompositeSnapshot() {
     const base = traceState.current ? Object.assign({}, traceState.current) : {};
     base.subagents = traceState.subagents.slice();
     base.adhoc = traceState.adhoc.slice();
-    if (traceState.liveData && traceState.liveData.gate_queue) {
-      base.gate_queue = traceState.liveData.gate_queue;
-    }
-    if (traceState.liveData && traceState.liveData.prompt_trace && !base.rag && traceState.liveData.prompt_trace.rag) {
-      base.rag = traceState.liveData.prompt_trace.rag;
-    }
+    if (traceState.gateQueue) base.gate_queue = traceState.gateQueue;
+    if (!base.rag && traceState.rag) base.rag = traceState.rag;
     return base;
   }
 
   function notifyTraceSubscribers() {
+    if (!subscribers.size) return;
     const snap = buildCompositeSnapshot();
     subscribers.forEach((fn) => {
       try { fn(snap); } catch (_) {}
@@ -79543,7 +79610,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
       if (snap.provider) cur.provider = snap.provider;
       if (snap.modelName || snap.model) cur.model = snap.modelName || snap.model;
       if (snap.statusData && snap.statusData.rag) cur.rag = snap.statusData.rag;
-      if (snap.liveData) traceState.liveData = snap.liveData;
+      if (snap.liveData) syncTraceLiveFields(snap.liveData);
       if (snap.statusData && (snap.statusData.thinking || snap.statusData.reasoning)) {
         cur.liveThinking = String(snap.statusData.thinking || snap.statusData.reasoning).trim();
       }
@@ -79569,7 +79636,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
     },
     syncLive(liveData) {
       if (liveData && typeof liveData === "object") {
-        traceState.liveData = liveData;
+        syncTraceLiveFields(liveData);
         notifyTraceSubscribers();
       }
     },
@@ -79603,7 +79670,9 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
         if (ev && typeof ev === "object") {
           const k = String(ev.kind || "").toLowerCase();
           if (k === "subagents_sync" && Array.isArray(ev.subs)) {
-            PromptTraceStore.syncSubagents({ subs: ev.subs });
+            // The orbit event carries only running agents. Keep the full feed
+            // (including queued and completed agents) for the embedded view.
+            PromptTraceStore.syncSubagents(window.__fwOrchSubagents || { subs: ev.subs });
           } else if (k === "prompt_start") {
             // The working-state event carries the original timer and full routing metadata.
             if (!ev.promptId) PromptTraceStore.startPrompt(ev);
@@ -79643,12 +79712,22 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
       openKeys.add(el.getAttribute("data-row-key"));
     });
 
-    const frag = document.createDocumentFragment();
-    let rowCount = 0;
+    // Compare the actual display fields, keeping each unchanged row and its focus.
+    const rows = [];
+    const oldRows = new Map(Array.from(host.children, row => [row.dataset.rowKey, row]));
+    function timelineRow(opts) {
+      const old = oldRows.get(opts.key);
+      oldRows.delete(opts.key);
+      const saved = old?._fwRow;
+      if (saved && Object.keys(opts).every(k => k === "openKeys" || opts[k] === saved[k])) return old;
+      const row = buildCollapsibleRow(opts);
+      row._fwRow = { ...opts, openKeys: null };
+      return row;
+    }
 
     /* 0. Offline Pending-Connection row */
     if (snap && (snap.pending_connection === true || snap.status === "pending_connection")) {
-      const det = buildCollapsibleRow({
+      const det = timelineRow({
         key: "pending_connection",
         cls: "is-pending-conn",
         icon: "clock",
@@ -79660,8 +79739,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
           : "Queued prompt will send automatically when Tailscale /v1/live reconnects.",
         openKeys: openKeys
       });
-      frag.appendChild(det);
-      rowCount += 1;
+      rows.push(det);
     }
 
     /* 1. Collapsible Thinking / Reasoning summary rows (strictly real events/telemetry) */
@@ -79682,7 +79760,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
         ev.title && !/^thinking$/i.test(ev.title) ? ev.title : text,
         82
       );
-      frag.appendChild(buildCollapsibleRow({
+      rows.push(timelineRow({
         key: "think-ev-" + (ev.id || idx),
         cls: "is-thinking",
         icon: "thinking",
@@ -79692,14 +79770,13 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
         detail: text,
         openKeys: openKeys
       }));
-      rowCount += 1;
     });
 
     if (snap && snap.liveThinking) {
       const sig = snap.liveThinking.slice(0, 60).toLowerCase();
       if (!seenThink.has(sig)) {
         seenThink.add(sig);
-        frag.appendChild(buildCollapsibleRow({
+        rows.push(timelineRow({
           key: "think-live",
           cls: "is-thinking",
           icon: "thinking",
@@ -79709,7 +79786,6 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
           detail: snap.liveThinking,
           openKeys: openKeys
         }));
-        rowCount += 1;
       }
     }
 
@@ -79722,7 +79798,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
       const sig = txt.slice(0, 60).toLowerCase();
       if (seenThink.has(sig)) return;
       seenThink.add(sig);
-      frag.appendChild(buildCollapsibleRow({
+      rows.push(timelineRow({
         key: "think-trace-" + idx,
         cls: "is-thinking",
         icon: "thinking",
@@ -79732,7 +79808,6 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
         detail: txt,
         openKeys: openKeys
       }));
-      rowCount += 1;
     });
 
     /* 2. Collapsible Live Tool-Call & RAG rows (strictly real events) */
@@ -79749,7 +79824,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
       const isRun = !snap.done && (st === "running" || st === "active");
       const k = "tool-" + (ev.id || idx);
       seenToolKeys.add(meta.label.toLowerCase());
-      frag.appendChild(buildCollapsibleRow({
+      rows.push(timelineRow({
         key: k,
         cls: isErr ? "is-error" : "is-tool",
         icon: meta.icon,
@@ -79759,7 +79834,6 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
         detail: ev.detail || (ev.provider ? ("Provider: " + ev.provider) : "Completed with no extra output."),
         openKeys: openKeys
       }));
-      rowCount += 1;
     });
 
     if (snap && snap.rag && typeof snap.rag === "object") {
@@ -79773,7 +79847,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
         if (Array.isArray(snap.rag.sources) && snap.rag.sources.length) {
           ragDetailParts.push("Sources: " + snap.rag.sources.slice(0, 6).join(", "));
         }
-        frag.appendChild(buildCollapsibleRow({
+        rows.push(timelineRow({
           key: "rag-stage",
           cls: "is-tool",
           icon: "rag",
@@ -79783,7 +79857,6 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
           detail: ragDetailParts.join("\n") || "Dynamic RAG stage executed.",
           openKeys: openKeys
         }));
-        rowCount += 1;
       }
     }
 
@@ -79796,7 +79869,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
         if (!step || !step.stage) return;
         const meta = classifyToolRow({ kind: "tool_call", title: step.stage, detail: step.detail || "" });
         const st = String(step.status || "done").toLowerCase();
-        frag.appendChild(buildCollapsibleRow({
+        rows.push(timelineRow({
           key: "pt-step-" + idx,
           cls: st === "failed" || st === "error" ? "is-error" : "is-tool",
           icon: meta.icon,
@@ -79806,7 +79879,6 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
           detail: step.detail || step.stage,
           openKeys: openKeys
         }));
-        rowCount += 1;
       });
     }
 
@@ -79847,7 +79919,19 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
 
     /* Active delegates -> T3-style "Working 39s >" card */
     delegates.filter((d) => d.isRunning).slice(0, 4).forEach((d) => {
+      const dur = d.elapsedMs != null
+        ? formatDurationShort(d.elapsedMs)
+        : (d.createdAtMs != null ? formatDurationShort(Date.now() - d.createdAtMs) : "live");
+      const old = host.children[rows.length];
+      if (old?._fwDelegateId === d.id && old._fwTitle === d.title) {
+        const label = old.querySelector(".fw-p3-delegate-right span");
+        if (label.textContent !== "Working " + dur) label.textContent = "Working " + dur;
+        rows.push(old);
+        return;
+      }
       const btn = document.createElement("button");
+      btn._fwDelegateId = d.id;
+      btn._fwTitle = d.title;
       btn.type = "button";
       btn.className = "fw-p3-delegate-card";
 
@@ -79863,9 +79947,6 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
 
       const right = document.createElement("span");
       right.className = "fw-p3-delegate-right";
-      const dur = d.elapsedMs != null
-        ? formatDurationShort(d.elapsedMs)
-        : (d.createdAtMs != null ? formatDurationShort(Date.now() - d.createdAtMs) : "live");
       const durTxt = document.createElement("span");
       durTxt.textContent = "Working " + dur;
       const ch = document.createElement("span");
@@ -79879,14 +79960,13 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
           window.__fwOpenSubagentInspector(d.id);
         }
       });
-      frag.appendChild(btn);
-      rowCount += 1;
+      rows.push(btn);
     });
 
     /* Recently finished delegates during this turn -> inline milestone rows */
     const turnStart = snap && typeof snap.started_at_ms === "number" ? snap.started_at_ms : 0;
     delegates.filter((d) => d.isDone && (!turnStart || !d.createdAtMs || d.createdAtMs >= turnStart - 60000)).slice(0, 3).forEach((d) => {
-      frag.appendChild(buildCollapsibleRow({
+      rows.push(timelineRow({
         key: "del-done-" + d.id,
         cls: "is-delegate-done",
         icon: "check",
@@ -79896,13 +79976,12 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
         detail: d.summary || ("Thread " + d.id + " completed."),
         openKeys: openKeys
       }));
-      rowCount += 1;
     });
 
     /* Honest fallback row when turn is live and waiting on first SSE event */
-    if (rowCount === 0 && snap && !snap.done) {
+    if (!rows.length && snap && !snap.done) {
       const mLabel = [snap.provider, snap.model].filter(Boolean).join(" / ") || "Auto-Route";
-      frag.appendChild(buildCollapsibleRow({
+      rows.push(timelineRow({
         key: "live-awaiting",
         cls: "is-tool",
         icon: "terminal",
@@ -79914,13 +79993,8 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
       }));
     }
 
-    // Reuse unchanged details nodes, preserving focus and expanded state across ticks.
-    const oldRows = new Map(Array.from(host.children, row => [row.dataset.rowKey, row]));
     let cursor = host.firstChild;
-    for (const row of Array.from(frag.children)) {
-      const old = row.dataset.rowKey && oldRows.get(row.dataset.rowKey);
-      oldRows.delete(row.dataset.rowKey);
-      const node = old && old.isEqualNode(row) ? old : row;
+    for (const node of rows) {
       if (node === cursor) cursor = cursor.nextSibling;
       else host.insertBefore(node, cursor);
     }
@@ -80030,6 +80104,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
 
     let orbitInst = null;
     let currentView = resolveChatStageView();
+    let inView = typeof window.IntersectionObserver !== "function";
 
     function updateLiveText(snap) {
       if (!snap || typeof snap !== "object") {
@@ -80079,20 +80154,20 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
           initialView: "orbit",
           consoleLabel: "Console / Timeline",
           pollAdhoc: false,
-          syncHostGlobals: true,
+          syncHostGlobals: false,
           onToggleView: (next) => {
             if (next === "console") {
               setStageView("timeline", true);
             }
           }
         });
-        orbitInst.updateTrace(PromptTraceStore.getSnapshot());
       } catch (_) {}
     }
 
     function applyCollapseState() {
       const showOrbit = currentView === "orbit";
       orbitHost.hidden = isCollapsed || !showOrbit;
+      orbitInst?.setSuspended(orbitHost.hidden || !inView);
       timelineHost.hidden = isCollapsed || showOrbit;
       collapseBtn.setAttribute("aria-expanded", String(!isCollapsed));
       collapseLabel.textContent = isCollapsed ? "Expand" : "Collapse";
@@ -80112,7 +80187,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
 
       applyCollapseState();
 
-      if (!isCollapsed) {
+      if (inView && !isCollapsed) {
         if (showOrbit) {
           ensureOrbitMounted();
           if (orbitInst) {
@@ -80133,32 +80208,52 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
       isCollapsed = !isCollapsed;
       try { localStorage.setItem(STAGE_COLLAPSE_KEY, isCollapsed ? "1" : "0"); } catch (_) {}
       setStageView(currentView, false);
+      if (activeStageCtl?.bubble === bubbleEl) syncStageAdhoc();
     });
 
-    let paintFrame = 0;
-    const paint = () => {
-      paintFrame = 0;
+    // Ingestion stays synchronous. Only the latest composite needs painting.
+    let stageFrame = null, disposed = false;
+    function paintStage() {
+      stageFrame = null;
+      if (disposed || !inView) return;
       const snap = PromptTraceStore.getSnapshot();
       updateLiveText(snap);
-      if (orbitInst && !isCollapsed && !orbitHost.hidden) {
+      if (orbitInst && !orbitHost.hidden) {
         try { orbitInst.updateTrace(snap); } catch (_) {}
       }
-      if (!timelineHost.hidden) {
-        renderInlineTimelineInto(timelineHost, snap, window.__fwOrchSubagents);
-      }
-    };
-    const unsub = PromptTraceStore.subscribe(snap => {
+      if (!timelineHost.hidden) renderInlineTimelineInto(timelineHost, snap, window.__fwOrchSubagents);
+    }
+    function scheduleStage(snap) {
+      if (disposed || !inView) return;
       if (snap.done) {
-        if (paintFrame) cancelAnimationFrame(paintFrame);
-        paint();
-      } else if (!paintFrame) paintFrame = requestAnimationFrame(paint);
-    });
-
-    updateLiveText(PromptTraceStore.getSnapshot());
+        if (stageFrame !== null) window.cancelAnimationFrame(stageFrame);
+        paintStage();
+      } else if (stageFrame === null) stageFrame = window.requestAnimationFrame(paintStage);
+    }
+    const unsub = PromptTraceStore.subscribe(scheduleStage);
     setStageView(currentView, false);
+    if (inView) updateLiveText(PromptTraceStore.getSnapshot());
+    let visibility;
+    if (!inView) {
+      visibility = new window.IntersectionObserver(entries => {
+        if (disposed) return;
+        inView = entries.at(-1).isIntersecting;
+        if (activeStageCtl?.bubble === bubbleEl) syncStageAdhoc();
+        if (!inView) {
+          orbitInst?.setSuspended(true);
+          if (stageFrame !== null) window.cancelAnimationFrame(stageFrame);
+          stageFrame = null;
+          return;
+        }
+        setStageView(currentView, false);
+        updateLiveText(PromptTraceStore.getSnapshot());
+      }, { rootMargin: "200px" });
+      visibility.observe(bubbleEl);
+    }
 
     return {
       bubble: bubbleEl,
+      needsAdhoc: () => inView && !isCollapsed,
       setStageView: setStageView,
       syncDefaultMode: () => {
         if (!userPinnedChatView) {
@@ -80166,17 +80261,14 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
         }
       },
       refresh: () => {
-        const snap = PromptTraceStore.getSnapshot();
-        if (orbitInst) {
-          try { orbitInst.updateTrace(snap); } catch (_) {}
-        }
-        if (!timelineHost.hidden) {
-          renderInlineTimelineInto(timelineHost, snap, window.__fwOrchSubagents);
-        }
+        if (stageFrame !== null) window.cancelAnimationFrame(stageFrame);
+        paintStage();
       },
       destroy: () => {
+        disposed = true;
+        visibility?.disconnect();
+        if (stageFrame !== null) window.cancelAnimationFrame(stageFrame);
         try { unsub(); } catch (_) {}
-        if (paintFrame) cancelAnimationFrame(paintFrame);
         if (orbitInst) {
           try { orbitInst.destroy(); } catch (_) {}
           orbitInst = null;
@@ -80187,45 +80279,26 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
 
   /* ── Standalone Delegate Finished Milestones in Chat Stream ──────────── */
 
-  const seenDelegateStatus = new Map();
-  const terminalDelegates = new Set();
-  function rememberDelegate(id, status) {
-    seenDelegateStatus.set(id, status);
-    terminalDelegates.delete(id);
-    if (!/^(completed|finished|done|ok|failed|cancelled|canceled|stopped|aborted)$/.test(status)) return;
-    terminalDelegates.add(id);
-    if (terminalDelegates.size > 2048) {
-      const oldest = terminalDelegates.values().next().value;
-      terminalDelegates.delete(oldest);
-      seenDelegateStatus.delete(oldest);
-    }
-  }
-  let delegatesSeeded = false;
-
+  // The merged feed is paged even on successful reads. Keep recent observations
+  // across gaps, but bound missing IDs when terminal rows fall off the feed.
+  const runningDelegates = new Map();
+  const DELEGATE_HISTORY_LIMIT = 2048;
+  const DELEGATE_UNSEEN_MS = 30 * 60 * 1000;
   function processDelegateTransitions(subSnap) {
+    const now = Date.now();
     const subs = subSnap && Array.isArray(subSnap.subs) ? subSnap.subs : [];
     const stream = document.getElementById("orchStream");
-
-    if (!delegatesSeeded) {
-      subs.forEach((s) => {
-        const id = String(s.thread_id || s.subagent_id || s.id || "");
-        if (id) rememberDelegate(id, String(s.status || "").toLowerCase());
-      });
-      delegatesSeeded = true;
-      return;
-    }
-
     subs.forEach((s) => {
       const id = String(s.thread_id || s.subagent_id || s.id || "");
       if (!id) return;
       const nextSt = String(s.status || "").toLowerCase();
-      const prevSt = seenDelegateStatus.get(id);
-      rememberDelegate(id, nextSt);
-
-      const wasRunning = prevSt === "running" || prevSt === "working" || prevSt === "active" || prevSt === "starting";
-      const isNowDone = nextSt === "completed" || nextSt === "done" || nextSt === "ok" || nextSt === "finished";
-
-      if (wasRunning && isNowDone && stream) {
+      if (["running", "working", "active", "starting"].includes(nextSt)) {
+        // Refresh insertion order so frequently observed long runs survive churn.
+        runningDelegates.delete(id);
+        runningDelegates.set(id, now);
+        return;
+      }
+      if (runningDelegates.delete(id) && ["completed", "done", "ok", "finished"].includes(nextSt) && stream) {
         const wrap = document.createElement("div");
         wrap.className = "fw-p3-stream-milestone";
         wrap.setAttribute("data-delegate-milestone", id);
@@ -80248,6 +80321,12 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
         }
       }
     });
+    const limit = Math.max(DELEGATE_HISTORY_LIMIT, subs.length);
+    const partial = subSnap?.loaded === false || subSnap?.partial || subSnap?.error;
+    for (const [id, lastSeen] of runningDelegates) {
+      if (runningDelegates.size <= limit && (partial || now - lastSeen < DELEGATE_UNSEEN_MS)) break;
+      runningDelegates.delete(id);
+    }
   }
 
   /* ── Offline Pending-Send Queue & Auto-Flush on /v1/live Reconnect ──── */
@@ -80472,6 +80551,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
       }
       PromptTraceStore.startPrompt(d);
       activeStageCtl = mountStageInBubble(d.wrap, "Live execution stream");
+      syncStageAdhoc();
     } else if (!d.active) {
       if (activeStageCtl) {
         activeStageCtl.destroy();
@@ -80572,6 +80652,36 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
         .catch(() => {});
     }
   }, OFFLINE_QUEUE_PROBE_MS);
+
+  async function syncStageAdhoc() {
+    const stage = activeStageCtl;
+    if (!stage) return;
+    if (document.hidden || !stage.needsAdhoc()) {
+      // Returning to this same stage must not wait for a pre-hide snapshot.
+      if (stage.readingAdhoc && adhocSnapshot === stage.readingAdhoc) adhocSnapshot = null;
+      stage.readingAdhoc = null;
+      return;
+    }
+    if (stage.readingAdhoc) return;
+    const epoch = (window.__fwAdhocFetchEpoch ??= 0);
+    const read = fwReadAdhoc(true);
+    const request = adhocSnapshot;
+    stage.readingAdhoc = request;
+    try {
+      const data = await read;
+      if (stage === activeStageCtl && stage.readingAdhoc === request &&
+          epoch === window.__fwAdhocFetchEpoch && adhocSnapshot?.data === data) {
+        PromptTraceStore.syncAdhoc(data.threads);
+      }
+    } catch (_) {
+      // Keep the most recent successful read until the next tick.
+    } finally {
+      if (stage.readingAdhoc === request) stage.readingAdhoc = null;
+    }
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) syncStageAdhoc();
+  });
 
   /* Seed initial host snapshots if already present */
   if (window.__fwOrchSubagents) {
@@ -81624,17 +81734,26 @@ html.fw-pip-mode body { font-size: 13px; }
       try { stream.scrollTo({ top: 0, behavior: "smooth" }); }
       catch (_) { stream.scrollTop = 0; }
     });
+    let frame = null;
+    function scheduleScrollButtons() {
+      if (!window.requestAnimationFrame) return syncScrollBottomBtn();
+      if (frame !== null) return;
+      frame = window.requestAnimationFrame(() => {
+        frame = null;
+        syncScrollBottomBtn();
+      });
+    }
     [orchStream, chatStream].forEach((el) => {
       if (!el) return;
-      el.addEventListener("scroll", syncScrollBottomBtn, { passive: true });
+      el.addEventListener("scroll", scheduleScrollButtons, { passive: true });
       if (typeof ResizeObserver === "function") {
-        new ResizeObserver(syncScrollBottomBtn).observe(el);
+        new ResizeObserver(scheduleScrollButtons).observe(el);
       }
       if (typeof MutationObserver === "function") {
-        new MutationObserver(() => requestAnimationFrame(syncScrollBottomBtn)).observe(el, { childList: true, subtree: true });
+        new MutationObserver(scheduleScrollButtons).observe(el, { childList: true, subtree: true });
       }
     });
-    window.addEventListener("resize", syncScrollBottomBtn, { passive: true });
+    window.addEventListener("resize", scheduleScrollButtons, { passive: true });
 
     btn.addEventListener("click", (e) => {
       e.preventDefault();
@@ -83670,13 +83789,20 @@ import("./assets/generated/v1-routes.js").then(({ V1_ROUTES }) => {
     }
   }
 
+  let laneRequest = 0;
+  function invalidateLanes() {
+    ++laneRequest;
+    if (refreshBtn) refreshBtn.disabled = false;
+  }
   async function loadLanes() {
+    const request = ++laneRequest;
     if (refreshBtn) refreshBtn.disabled = true;
     const [delRes, wtRes, balRes] = await Promise.all([
       readJson(V1_ROUTES.getDelegates),
       readJson("/v1/worktrees"),
       readJson("/v1/delegation/balance")
     ]);
+    if (request !== laneRequest) return;
     if (refreshBtn) refreshBtn.disabled = false;
 
     const delegates = Array.isArray(delRes?.delegates) ? delRes.delegates : [];
@@ -83747,8 +83873,24 @@ import("./assets/generated/v1-routes.js").then(({ V1_ROUTES }) => {
 
   if (refreshBtn) refreshBtn.addEventListener("click", loadLanes);
   window.refreshParallelWorkLanes = loadLanes;
-  loadLanes();
-  fwVisibleInterval(loadLanes, 15000);
+  let laneTimer;
+  function watchLanes(visible) {
+    if (visible && !laneTimer) {
+      if (!document.hidden) loadLanes();
+      laneTimer = fwVisibleInterval(loadLanes, 15000);
+    } else if (!visible) {
+      invalidateLanes();
+      if (laneTimer) fwStopInterval(laneTimer);
+      laneTimer = null;
+    }
+  }
+  document.addEventListener?.("visibilitychange", () => {
+    if (document.hidden) invalidateLanes();
+  });
+  if (typeof IntersectionObserver === "function") {
+    new IntersectionObserver(entries => watchLanes(entries.at(-1).isIntersecting),
+      { rootMargin: "200px" }).observe(panel);
+  } else watchLanes(true);
 }).catch(error => console.error("Parallel work lanes unavailable", error));
 </script>
 <script defer src="assets/monitor_visibility_gate.js"></script>
