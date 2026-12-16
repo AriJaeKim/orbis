@@ -344,7 +344,8 @@ fn slot_refill_reloads_policy_before_approving_prepared_prompt() {
             }
             Some(0)
         }, Some(&svc), || Some(40.)).unwrap();
-        assert_eq!(samples, 2);
+        // 3 samples: initial tick, claim transaction, and creation-lock admission before approval.
+        assert_eq!(samples, 3);
         assert!(runner.recorded_runs().is_empty());
         assert_eq!(db.query_row("SELECT count(*) FROM refill_claims", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     }

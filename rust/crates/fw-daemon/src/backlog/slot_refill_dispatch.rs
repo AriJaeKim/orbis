@@ -77,7 +77,7 @@ impl Ledger {
         (model, effort): (&str, Option<crate::dispatch_eval::EffortLevel>),
         revision: &str,
     ) -> Result<&'static str> {
-        self.refill_checked(checks, id, |load, _| admit(load), svc, provider, (model, effort), revision, |_| true)
+        self.refill_checked(checks, id, |load, _| admit(load), svc, provider, (model, effort), revision, |_, _| true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -90,7 +90,7 @@ impl Ledger {
         provider: &str,
         (model, effort): (&str, Option<crate::dispatch_eval::EffortLevel>),
         revision: &str,
-        approve_prompt: impl FnOnce(&str) -> bool,
+        approve_prompt: impl FnMut(&str, &crate::toggles::ToggleState) -> bool,
     ) -> Result<&'static str> {
         // The delegate rechecks policy at dispatch. Avoid durable claims and
         // parent threads for providers already known to be ineligible.
