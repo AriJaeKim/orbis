@@ -296,15 +296,92 @@ test("reloaded queue with persisted attachmentMeta pauses safely instead of send
   const sendNowBtn = m.qList.children[0].children[1].children[0];
   assert.equal(sendNowBtn.disabled, true);
 
-  // Clicking Resume keeps it paused and warns instead of dispatching an empty prompt.
+  // Clicking Resume without replacement files keeps it paused and explains recovery.
   m.qResume.click();
   await m.fireTimers();
   assert.equal(m.calls.dispatches.length, 0);
-  assert.ok(m.calls.toasts.some((t) => /Re-attach file before resuming/.test(t)));
+  assert.ok(m.calls.toasts.some((t) => /Attach replacement file\(s\) in the composer or remove the item to resume/.test(t)));
 
   // Even a direct tryDrain() when unpaused pauses safely and never dispatches.
   await m.win.__fwSteerQueue.tryDrain();
   assert.equal(m.calls.dispatches.length, 0);
+
+  // Attaching a replacement file in the composer and clicking Resume rebinds and drains it.
+  const replacement = { name: "fixed.jpg", size: 4096, previewUrl: "blob:fixed-1", data_url: "data:image/jpeg;base64,QUFB" };
+  m.setAttachments([replacement]);
+  m.qResume.click();
+  assert.equal(m.state.attachments.length, 0);
+  await m.fireTimers();
+  assert.equal(m.calls.dispatches.length, 1);
+  assert.deepEqual(m.calls.dispatches[0].opts.attachments, [replacement]);
+  assert.deepEqual(m.calls.revoked, ["blob:fixed-1"]);
+  assert.equal(m.storedItems().length, 0);
+});
+
+test("removing a broken reloaded attachment item clears pauseReason for remaining plain-text items", async () => {
+  const persisted = {
+    threads: {
+      t1: {
+        items: [
+          { id: "fq_broken", text: "", steerId: "", attachmentMeta: [{ name: "lost.jpg", size: 1024 }] },
+          { id: "fq_plain", text: "Follow up text", steerId: "" }
+        ],
+        paused: true,
+        pauseReason: "reattach"
+      }
+    }
+  };
+  const m = mountComposer({ initialQueue: persisted, running: false });
+  assert.match(m.qTitle.textContent, /re-attach file before resuming/i);
+
+  // Remove the first (broken) item -> pauseReason must clear and persist cleanly.
+  const rmFirst = m.qList.children[0].children[1].children[1];
+  rmFirst.click();
+  assert.equal(m.qList.children.length, 1);
+  assert.equal(/re-attach file/i.test(m.qTitle.textContent), false);
+  const stored = JSON.parse(m.storedRaw());
+  assert.equal(stored.threads.t1.pauseReason, "");
+
+  // Clicking Resume now drains the remaining plain-text item.
+  m.qResume.click();
+  await m.fireTimers();
+  assert.equal(m.calls.dispatches.length, 1);
+  assert.equal(m.calls.dispatches[0].text, "Follow up text");
+  assert.equal(m.calls.dispatches[0].opts.attachments.length, 0);
+});
+
+test("Enter key during a running turn submits attachment-only drafts when not uploading", () => {
+  const keydownSrc = section('draft.addEventListener("keydown", (event) => {', "// Stop only ever ends the turn");
+  const draft = makeEl("textarea");
+  const state = { attachments: [{ name: "img.png", size: 500 }], attachmentUploads: 0 };
+  let submitted = 0;
+  const form = { requestSubmit() { submitted += 1; } };
+  const ctx = vm.createContext({
+    window: { __fwCurrentT3: () => null },
+    draft,
+    form,
+    send: { disabled: false },
+    state,
+    liveRunning: () => true,
+    demoRunning: false
+  });
+  vm.runInContext(keydownSrc, ctx);
+
+  let prevented = false;
+  draft.dispatchEvent({ type: "keydown", key: "Enter", shiftKey: false, isComposing: false, keyCode: 13, preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(submitted, 1);
+
+  // While uploading, Enter does not submit.
+  state.attachmentUploads = 1;
+  draft.dispatchEvent({ type: "keydown", key: "Enter", shiftKey: false, isComposing: false, keyCode: 13, preventDefault() {} });
+  assert.equal(submitted, 1);
+});
+
+test("runLiveOrchPrompt detaches composer attachments before async thread creation", () => {
+  const livePromptSrc = section("if (opts?.overview) openPage(true);", "if (!createdProject && !opts?.skipEnsureThread)");
+  assert.match(livePromptSrc, /detachedAttachments\s*=\s*attachments\.filter/);
+  assert.match(livePromptSrc, /renderAttachments\(\)/);
 });
 
 test("extracted runFollowUp remains compatible without queuedAttachments in scope", async () => {

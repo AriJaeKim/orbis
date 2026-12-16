@@ -36421,7 +36421,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
         event.preventDefault();
         if (!window.__fwCurrentT3?.() && (liveRunning() || demoRunning)) {
-          if (draft.value.trim()) form.requestSubmit();
+          if (draft.value.trim() || (state.attachments.length && !state.attachmentUploads)) form.requestSubmit();
           return;
         }
         if (!send.disabled) form.requestSubmit();
@@ -36535,20 +36535,35 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const adhocSend = !opts?.targetThreadId && !opts?.sideChat && !createdProject && !window.FW_PROJECTS_API?.forThread?.(window.__fwActiveChatThreadId) && isAdhocRoutingActive();
       const promptId = opts?.promptId || ("p_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8));
       window.__fwLastPromptText = promptText;
+      let detachedAttachments = [];
       if (adhocSend) {
         if (!opts?.queued) {
           inline.value = promptText;
           draft.value = "";
+          if (attachments.length) {
+            state.attachments = state.attachments.filter((item) => !attachments.includes(item));
+            renderAttachments();
+          }
           updateGoalClarity();
         }
         return Promise.resolve(submitComposer(undefined, { promptId, skipNlRoute: true, skipEnsureThread: true, adhoc: true, attachments, queuedPrompt: opts?.queued ? promptText : undefined }))
           .catch((err) => ({ ok: false, error: err?.message || "request failed" }))
-          .then((result) => finishAdhocDispatch(result, promptText));
+          .then((result) => {
+            if (attachments.length) window.__fwReleaseAttachments?.(attachments);
+            return finishAdhocDispatch(result, promptText);
+          });
       }
       if (opts?.overview) openPage(true);
       if (!opts?.queued && !opts?.sideChat && !opts?.existingEntry) {
         inline.value = "";
         draft.value = "";
+        if (attachments.length) {
+          detachedAttachments = attachments.filter((item) => state.attachments.includes(item));
+          if (detachedAttachments.length) {
+            state.attachments = state.attachments.filter((item) => !detachedAttachments.includes(item));
+            renderAttachments();
+          }
+        }
         afterSendPaint(() => {
           if (!inline.value && !draft.value) updateGoalClarity();
         });
@@ -36587,8 +36602,13 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           if (target?.stayedInConsole || opts?.queued) stayTargetId = String(target?.threadId || "");
           if (opts?.queued && stayTargetId) opts.onTarget?.(stayTargetId);
         } catch (err) {
-          if (!opts?.queued && !userEntry.row.isConnected && !draft.value) {
-            draft.value = promptText;
+          if (!opts?.queued && !userEntry.row.isConnected) {
+            if (!draft.value) draft.value = promptText;
+            if (detachedAttachments.length && !state.attachments.length) {
+              state.attachments = detachedAttachments.slice();
+              detachedAttachments = [];
+              renderAttachments();
+            }
             updateGoalClarity();
             window.showToast?.(err.message);
           }
@@ -36617,7 +36637,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         return !originThreadId || v === originThreadId || (Boolean(stayTargetId) && (!v || v === "main-console"));
       };
       setStatus("Running", "running", $("composerFamily")?.value || "Auto", "live");
-      if (attachments.length) removeAttachments(attachments);
+      if (attachments.length) {
+        removeAttachments(attachments);
+        window.__fwReleaseAttachments?.(attachments);
+      }
       return Promise.resolve(submitComposer(undefined, {
         promptId, skipNlRoute: true, skipEnsureThread: true, livePrompt: promptText, receipt,
         sideChat: opts?.sideChat, afterSendPaint, project: createdProject,
@@ -63901,7 +63924,10 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       window.__fwReleaseAttachments?.(released);
     }
     const t = bucket(key);
-    if (!t.items.length) t.pauseReason = "";
+    if (!t.items.some(hasMissingAttachments)) {
+      t.pauseReason = "";
+      persist();
+    }
     if (removed?.sideId) window.__fwSideChat?.update(key, removed.sideId, "Draft");
     refresh();
   }
@@ -64182,10 +64208,25 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   qResume.addEventListener("click", () => {
     const t = bucket(currentKey());
     if (t.items.length && hasMissingAttachments(t.items[0])) {
+      if (hasAttachmentsNow() && !attachmentsUploadingNow() && typeof window.__fwTakeComposerAttachments === "function") {
+        const replacement = window.__fwTakeComposerAttachments();
+        if (replacement.length) {
+          queuedAttachments.set(t.items[0].id, replacement);
+          t.items[0].attachmentMeta = replacement.map((a) => ({ name: String(a?.name || "file"), size: Number(a?.size || 0) }));
+          t.paused = false;
+          t.pauseReason = "";
+          persist();
+          refresh();
+          scheduleDrain();
+          return;
+        }
+      }
       t.paused = true;
       t.pauseReason = "reattach";
       persist();
-      toast("Re-attach file before resuming");
+      toast(attachmentsUploadingNow()
+        ? "Wait for the replacement attachments to finish uploading"
+        : "Attach replacement file(s) in the composer or remove the item to resume");
       refresh();
       return;
     }
