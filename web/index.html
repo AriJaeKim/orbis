@@ -80647,9 +80647,10 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
     backdrop = document.createElement("dialog");
     backdrop.id = "fwModePickerBackdrop";
     backdrop.className = "fw-mode-picker-backdrop";
+    backdrop.setAttribute("aria-label", "Switch Experience Mode");
     backdrop.hidden = true;
     backdrop.innerHTML =
-      '<div class="fw-mode-picker-sheet" role="dialog" aria-modal="true" aria-label="Switch Experience Mode">' +
+      '<div class="fw-mode-picker-sheet">' +
         '<div class="fw-mode-picker-head">' +
           '<span class="fw-mode-picker-title">Experience Mode</span>' +
           '<button type="button" class="fw-mode-picker-close" aria-label="Close mode picker">&times;</button>' +
@@ -80680,13 +80681,16 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
     const bd = ensurePicker();
     renderPickerOptions();
     bd.hidden = false;
-    if (!bd.open) bd.showModal();
+    if (!bd.open) { if (typeof bd.showModal === "function") bd.showModal(); else bd.setAttribute("open", ""); }
     const activeOpt = bd.querySelector(".fw-mode-picker-opt.is-active") || bd.querySelector(".fw-mode-picker-opt");
     if (activeOpt && typeof activeOpt.focus === "function") activeOpt.focus();
   }
 
   function closeModePicker() {
-    if (backdrop) { backdrop.close(); backdrop.hidden = true; }
+    if (backdrop) {
+      if (typeof backdrop.close === "function") backdrop.close(); else backdrop.removeAttribute("open");
+      backdrop.hidden = true;
+    }
   }
 
   window.fwOpenModePicker = openModePicker;

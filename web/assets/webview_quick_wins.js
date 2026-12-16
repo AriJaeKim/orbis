@@ -214,7 +214,7 @@
 
   function openCmd() {
     backdrop.hidden = false;
-    backdrop.showModal();
+    if (!backdrop.open) { if (typeof backdrop.showModal === "function") backdrop.showModal(); else backdrop.setAttribute("open", ""); }
     cmdInput.setAttribute("aria-expanded", "true");
     selIdx = 0;
     if (cmdInput) { cmdInput.value = ""; cmdInput.focus(); }
@@ -223,7 +223,7 @@
   backdrop.addEventListener("cancel", ev => { ev.preventDefault(); closeCmd(); });
   function closeCmd() {
     cmdInput.setAttribute("aria-expanded", "false");
-    backdrop.close();
+    if (typeof backdrop.close === "function") backdrop.close(); else backdrop.removeAttribute("open");
     backdrop.hidden = true;
   }
 

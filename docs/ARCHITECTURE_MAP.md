@@ -401,28 +401,28 @@ Tab IDs (first button, Orbis uses the constellation ID) · `chats L15093`, `proj
 | fwUiPolishPass2Script | 75605–75682 | `__fwUiPolishPass2Wired` |
 | fwOrbisTraceOrbitScript | 75685–79198 | — |
 | fwPass3OrbitTimelineScript | 79201–80584 | `__fwFlushOfflinePrompts`, `__fwIsConnectionOffline`, `__fwPass3OrbitTimelineWired`, `__fwPendingOfflinePrompts`, `__fwQueueOfflinePrompt`, `__fwTailscaleOffline` |
-| fwPass4PhonePolishScript | 80586–80700 | — |
-| fwFinalBootRevealScript | 80701–80725 | — |
-| fwToolsMicAttach20261210Script | 80884–80884 | `__fwSaveBacklogOn` |
-| fwMessageBubbles | 81044–81178 | `__fwMessageBubblePoll` |
-| pqTlsSettings | 81179–81219 | — |
-| fwPhoneSettings20261210 | 81220–81337 | — |
-| fwDesktopDrawersResizerScript | 81396–81584 | `__fwResetDrawerWidths` |
-| fwPolishBatch10Items20261210Script | 81587–81653 | `__fwSyncScrollBottomBtn` |
-| fwHeaderAndGesturesPolish20261210Script | 81656–81656 | — |
-| fwFourItemMicropass20261210Script | 81765–81848 | — |
-| fwOrbisKpiCompactObserver20261210 | 81851–81871 | — |
-| fwEightItemPolish20261210Script | 81874–81874 | `__fwSyncCompactChatsBubble` |
-| studioWallpaperControls | 82106–82130 | — |
-| fwLiveWallpaper20261210Script | 82131–82876 | — |
-| fwAutoReloadWatcher | 82877–82948 | — |
-| fwT3VisualsAndSecretsScript | 82949–82949 | `__fwPollPendingSecrets` |
-| orchReplyDisclosure | 82998–83111 | — |
-| userCoreEditor | 83112–83237 | — |
-| environmentProfiles | 83464–83583 | — |
-| fwSettingsSearchScript | 83585–83615 | — |
-| fwParallelLanesScript | 83617–83748 | — |
-| fwAgentRulesEditorScript | 83757–83757 | — |
+| fwPass4PhonePolishScript | 80586–80704 | — |
+| fwFinalBootRevealScript | 80705–80729 | — |
+| fwToolsMicAttach20261210Script | 80888–80888 | `__fwSaveBacklogOn` |
+| fwMessageBubbles | 81048–81182 | `__fwMessageBubblePoll` |
+| pqTlsSettings | 81183–81223 | — |
+| fwPhoneSettings20261210 | 81224–81341 | — |
+| fwDesktopDrawersResizerScript | 81400–81588 | `__fwResetDrawerWidths` |
+| fwPolishBatch10Items20261210Script | 81591–81657 | `__fwSyncScrollBottomBtn` |
+| fwHeaderAndGesturesPolish20261210Script | 81660–81660 | — |
+| fwFourItemMicropass20261210Script | 81769–81852 | — |
+| fwOrbisKpiCompactObserver20261210 | 81855–81875 | — |
+| fwEightItemPolish20261210Script | 81878–81878 | `__fwSyncCompactChatsBubble` |
+| studioWallpaperControls | 82110–82134 | — |
+| fwLiveWallpaper20261210Script | 82135–82880 | — |
+| fwAutoReloadWatcher | 82881–82952 | — |
+| fwT3VisualsAndSecretsScript | 82953–82953 | `__fwPollPendingSecrets` |
+| orchReplyDisclosure | 83002–83115 | — |
+| userCoreEditor | 83116–83241 | — |
+| environmentProfiles | 83468–83587 | — |
+| fwSettingsSearchScript | 83589–83619 | — |
+| fwParallelLanesScript | 83621–83752 | — |
+| fwAgentRulesEditorScript | 83761–83761 | — |
 
 ### Settings groups
 
