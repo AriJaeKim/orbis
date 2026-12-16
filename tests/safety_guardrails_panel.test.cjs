@@ -134,8 +134,10 @@ test("renders disabled read-only switches with blunt banner when daemon lacks sa
   for (const key of EXPECTED_KEYS) {
     const sw = api.switches[key];
     assert.equal(sw.getAttribute("role"), "switch");
+    assert.equal(sw.getAttribute("aria-checked"), "false");
     assert.equal(sw.disabled, true);
     assert.equal(sw.getAttribute("aria-disabled"), "true");
+    assert.equal(document.getElementById("fwGuardrailState_" + key).textContent, "Unknown");
   }
   await api.switches.signed_junit_merge_receipts.dispatch("click");
   const direct = await api.toggle("signed_junit_merge_receipts", false);
@@ -174,8 +176,11 @@ test("toggling a switch sends exact POST /v1/toggles safety_guardrails payload a
   await api.switches.signed_junit_merge_receipts.dispatch("click");
   assert.deepEqual(posts, [{ safety_guardrails: { signed_junit_merge_receipts: false } }]);
   assert.equal(api.switches.signed_junit_merge_receipts.getAttribute("aria-checked"), "false");
+  assert.equal(document.getElementById("fwGuardrailState_signed_junit_merge_receipts").textContent, "OFF");
   assert.equal(document.getElementById("fwSafetyGuardrailsTag").textContent, "3/5 ON");
-  assert.match(document.getElementById("fwSafetyGuardrailsStatus").textContent, /Saved signed_junit_merge_receipts = OFF/);
+  const statusText = document.getElementById("fwSafetyGuardrailsStatus").textContent;
+  assert.match(statusText, /Saved Runner-signed JUnit merge receipts = OFF/);
+  assert.doesNotMatch(statusText, /signed_junit_merge_receipts/);
 });
 
 test("failed POST rolls back switch state and reports real error without fake success", async () => {
@@ -197,7 +202,11 @@ test("failed POST rolls back switch state and reports real error without fake su
   await api.switches.claude_ml_context_isolation.dispatch("click");
   assert.equal(api.switches.claude_ml_context_isolation.getAttribute("aria-checked"), "true");
   assert.equal(api.getState().claude_ml_context_isolation, true);
-  assert.match(document.getElementById("fwSafetyGuardrailsStatus").textContent, /Save failed.*invalid_request.*Reverted/);
+  assert.match(
+    document.getElementById("fwSafetyGuardrailsStatus").textContent,
+    /Save failed \(Claude ML-context isolation\):.*invalid_request.*Reverted/
+  );
+  assert.doesNotMatch(document.getElementById("fwSafetyGuardrailsStatus").textContent, /claude_ml_context_isolation/);
   assert.match(document.getElementById("fwSafetyGuardrailsStatus").className, /\bis-err\b/);
 
   // 2. Network error rolls back to ON.
@@ -316,7 +325,7 @@ test("delayed GET refresh started before a POST never overwrites confirmed POST 
   assert.equal(api.getState().signed_junit_merge_receipts, false);
 });
 
-test("failed GET /v1/toggles keeps switches disabled and reports Unavailable (?)", async () => {
+test("failed GET /v1/toggles keeps switches unchecked, disabled, and Unknown with Unavailable (?)", async () => {
   const { document } = createFakeDom();
   const fetchFn = async () => jsonRes(503, { error: "endpoint_unavailable" });
 
@@ -327,6 +336,52 @@ test("failed GET /v1/toggles keeps switches disabled and reports Unavailable (?)
   assert.equal(document.getElementById("fwSafetyGuardrailsTag").textContent, "Unavailable (?)");
   assert.match(document.getElementById("fwSafetyGuardrailsStatus").textContent, /Load failed: endpoint_unavailable/);
   for (const key of EXPECTED_KEYS) {
+    assert.equal(api.getState()[key], null);
     assert.equal(api.switches[key].disabled, true);
+    assert.equal(api.switches[key].getAttribute("aria-checked"), "false");
+    assert.equal(api.switches[key].dataset.guardrailState, "unknown");
+    assert.equal(document.getElementById("fwGuardrailState_" + key).textContent, "Unknown");
   }
+});
+
+test("partial GET payload shows explicit Unknown per missing row and counts only confirmed ON/OFF values", async () => {
+  const { document } = createFakeDom();
+  let payload = { protected_path_overlay_and_diff_gate: false };
+  let postCount = 0;
+  const fetchFn = async (_url, opts) => {
+    if (opts.method === "POST") {
+      postCount += 1;
+      return jsonRes(200, { ok: true, toggles: { safety_guardrails: payload } });
+    }
+    return jsonRes(200, { toggles: { safety_guardrails: payload } });
+  };
+
+  const api = panelMod.mount({ document, fetch: fetchFn, autoLoad: false });
+  await api.hydrate();
+  assert.equal(document.getElementById("fwSafetyGuardrailsTag").textContent, "0/1 ON (4 Unknown)");
+  assert.equal(api.getState().protected_path_overlay_and_diff_gate, false);
+  assert.equal(api.switches.protected_path_overlay_and_diff_gate.disabled, false);
+  assert.equal(api.switches.protected_path_overlay_and_diff_gate.getAttribute("aria-checked"), "false");
+  assert.equal(document.getElementById("fwGuardrailState_protected_path_overlay_and_diff_gate").textContent, "OFF");
+  for (const key of EXPECTED_KEYS.slice(1)) {
+    assert.equal(api.getState()[key], null);
+    assert.equal(api.switches[key].disabled, true);
+    assert.equal(api.switches[key].getAttribute("aria-checked"), "false");
+    assert.equal(document.getElementById("fwGuardrailState_" + key).textContent, "Unknown");
+  }
+  const unknownToggle = await api.toggle("signed_junit_merge_receipts", true);
+  assert.equal(unknownToggle.ok, false);
+  assert.equal(unknownToggle.error, "unknown_state");
+  assert.equal(postCount, 0);
+
+  // One confirmed ON + four missing must report 1/1 ON (4 Unknown), never 5/5 ON.
+  payload = { signed_junit_merge_receipts: true };
+  await api.hydrate();
+  assert.equal(document.getElementById("fwSafetyGuardrailsTag").textContent, "1/1 ON (4 Unknown)");
+  assert.equal(document.getElementById("fwGuardrailState_signed_junit_merge_receipts").textContent, "ON");
+
+  // All five missing must report Unknown (0/5 confirmed).
+  payload = {};
+  await api.hydrate();
+  assert.equal(document.getElementById("fwSafetyGuardrailsTag").textContent, "Unknown (0/5 confirmed)");
 });
