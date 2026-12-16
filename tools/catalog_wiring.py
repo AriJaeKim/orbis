@@ -112,7 +112,10 @@ def scheduler(daemon):
                 and "Self { store, dispatcher," in fn(service, "new")
                 and "Self::Ready(service) => Some(service)" in fn(worker, "service")
                 and "self.modular_choices = Some(store)" in fn(service, "with_modular_choices")
-                and "schedule_access .service() .map(|service| SchedulerWorker::spawn(Arc::clone(service)" in runtime
+                and ("schedule_access .service() .map(|service| "
+                     "SchedulerWorker::spawn(Arc::clone(service)" in runtime
+                     or "if let Some(service) = schedule_access.service() { "
+                        "Some(SchedulerWorker::spawn( Arc::clone(service)," in runtime)
                 and has(fn(worker, "spawn"), "let worker_service = Arc::clone(&service)", "worker_service.tick("))
     due, tick = fn(service, "collect_due_catalog_loops"), fn(service, "tick")
     prompt = (has(due, "due.push(DueScheduleRun {", "let mut loop_prompt = entry .prompt",
@@ -128,15 +131,43 @@ def scheduler(daemon):
                  and has(tick, "self.collect_due_catalog_loops( modular_choices,",
                          "Ok(loop_runs) => runs.extend(loop_runs)", "self.dispatch_runs(runs,"))
     # The sibling RecordOnlyDispatcher branch never establishes execution.
-    branch = runtime.partition("let schedule_access =")[2].partition("if let Some(ref service) = harness_service {")[2]
+    after_sched = runtime.partition("let schedule_access =")[2]
+    branch = after_sched.partition("if let Some(ref service) = harness_service {")[2]
     branch = branch.partition("} else {")[0]
+    open_block = runtime.partition("let open_schedules = || {")[2]
+    open_block = open_block.partition("let schedule_access =")[0]
+    open_branch = open_block.partition("if let Some(ref service) = harness_service {")[2]
+    open_branch = open_branch.partition("} else {")[0]
+    disp_prefix = (
+        "PromptExecutorScheduleDispatcher::for_harness("
+        "Arc::clone(service), &fw_dir)"
+    )
+    open_exec = (
+        open_branch.startswith(" let mut dispatcher = " + disp_prefix)
+        and "Box::new(dispatcher)" in open_branch
+        and "RecordOnlyDispatcher" not in open_branch
+        and "ScheduleAccess::open_with_limits( dir, dispatcher," in open_block
+        and "open_schedules()" in after_sched
+    )
+    direct_exec = (
+        branch.startswith(
+            " ScheduleAccess::open_with_limits( dir, Box::new({ "
+            "let mut dispatcher = " + disp_prefix
+        )
+        and "dispatcher })," in branch
+        and "RecordOnlyDispatcher" not in branch
+    )
     runner = daemon("schedule_runner")
-    executing = (branch.startswith(" ScheduleAccess::open_with_limits( dir, Box::new({ let mut dispatcher = "
-                                   "PromptExecutorScheduleDispatcher::for_harness(Arc::clone(service), &fw_dir)")
-                 and "dispatcher })," in branch and "RecordOnlyDispatcher" not in branch
-                 and has(fn(daemon("schedule_output"), "dispatch_runs"), "for run in &runs", "self.dispatcher.dispatch(run)")
-                 and "ScheduleDispatcher for PromptExecutorScheduleDispatcher" in runner
-                 and has(fn(runner, "dispatch"), "run.prompt.clone()", "self.executor.execute(&req)"))
+    executing = (
+        (direct_exec or open_exec)
+        and has(
+            fn(daemon("schedule_output"), "dispatch_runs"),
+            "for run in &runs",
+            "self.dispatcher.dispatch(run)",
+        )
+        and "ScheduleDispatcher for PromptExecutorScheduleDispatcher" in runner
+        and has(fn(runner, "dispatch"), "run.prompt.clone()", "self.executor.execute(&req)")
+    )
     return {"scheduler attachment": attached, "opted-in due collection and prompt delivery": collected,
             "executing prompt dispatcher": executing}
 
