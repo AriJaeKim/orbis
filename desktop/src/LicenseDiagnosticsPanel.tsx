@@ -55,7 +55,7 @@ export function canActivate(state: Pick<LicenseDiagnosticsState, "token" | "toke
     && !state.busy.verify && !state.busy.activate;
 }
 
-export function LicenseDiagnosticsPanel() {
+export function LicenseDiagnosticsPanel({ embedded = false }: { embedded?: boolean } = {}) {
   const [state, setState] = useState<LicenseDiagnosticsState>(INITIAL_STATE);
   const patch = (p: Partial<LicenseDiagnosticsState>) => setState((s) => ({ ...s, ...p }));
   const setBusy = (key: keyof LicenseDiagnosticsState["busy"], value: boolean) =>
@@ -117,6 +117,7 @@ export function LicenseDiagnosticsPanel() {
   return (
     <LicenseDiagnosticsView
       state={state}
+      embedded={embedded}
       onRefresh={refresh}
       onTokenChange={(token) => patch({ token })}
       onVerify={() => void runToken("verify")}
@@ -127,13 +128,14 @@ export function LicenseDiagnosticsPanel() {
   );
 }
 
-export function LicenseDiagnosticsView(props: { state: LicenseDiagnosticsState } & LicenseDiagnosticsHandlers) {
-  const { state, onRefresh, onTokenChange, onVerify, onActivate, onExport, onUseDemoToken } = props;
+export function LicenseDiagnosticsView(props: { state: LicenseDiagnosticsState; embedded?: boolean } & LicenseDiagnosticsHandlers) {
+  const { state, embedded = false, onRefresh, onTokenChange, onVerify, onActivate, onExport, onUseDemoToken } = props;
+  const Heading = embedded ? "h2" : "h1";
   return (
     <section>
       <header className="head">
         <div>
-          <h1>Diagnostics &amp; License</h1>
+          <Heading>Diagnostics &amp; License</Heading>
           <p className="muted">Everything here works offline. Nothing is sent anywhere.</p>
         </div>
         <div className="head-actions">

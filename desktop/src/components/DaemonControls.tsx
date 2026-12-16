@@ -130,7 +130,9 @@ export function DelegationPolicy() {
               </SettingRow>
             ))}
           </details>
-          <button className="btn" type="submit">Save delegation policy</button>
+          <div className="fw-settings-actions">
+            <button className="btn primary" type="submit">Save delegation policy</button>
+          </div>
         </fieldset>
       </form>}
     </article>
