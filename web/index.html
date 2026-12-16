@@ -4,6 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Orbis</title>
+<link rel="preload" as="script" href="assets/pace_goal.js">
+<link rel="preload" as="script" href="assets/chat_execution.js">
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
@@ -94,6 +96,28 @@ function fwPanelRead(url) {
 // After a successful mutation, drop in-flight reads (all, or those under a URL prefix) so later reads never join pre-mutation data.
 function fwPanelReadsInvalidate(prefix) {
   for (const url of [...fwPanelReads.keys()]) if (!prefix || url.startsWith(prefix)) fwPanelReads.delete(url);
+}
+// A single in-flight read per mutation epoch. The strip may reuse the latest poll.
+let adhocSnapshot;
+function fwReadAdhoc(force = false) {
+  const epoch = window.__fwAdhocFetchEpoch;
+  if (adhocSnapshot && adhocSnapshot.epoch === epoch && (adhocSnapshot.pending || (!force && Date.now() - adhocSnapshot.at < 2900))) {
+    return adhocSnapshot.promise;
+  }
+  const read = { epoch, pending: true, at: Date.now() };
+  adhocSnapshot = read;
+  read.promise = fwTimedRequest(12000, async signal => {
+    const r = await fetch("/v1/adhoc", { credentials: "same-origin", cache: "no-store", signal });
+    if (!r.ok) throw Error("HTTP " + r.status);
+    const data = await r.json();
+    if (!Array.isArray(data?.threads)) throw Error("Invalid Ad-Hoc response");
+    read.data = data;
+    return data;
+  }).finally(() => {
+    read.pending = false;
+    if (!read.data && adhocSnapshot === read) adhocSnapshot = null;
+  });
+  return read.promise;
 }
 function fwAfterPaint(work) {
   window.requestAnimationFrame(() => setTimeout(work, 0));
@@ -15059,7 +15083,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           <img class="fw-brand-logo-img" id="fwHeaderBrandLogo" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAIAAADYYG7QAAAGUklEQVR42u2YfWzVZxXHzznP7+W+9eX29rbQC+Wlkw7KILACseIkC0smbnPZ1OpkRoNNhkuYUedMdIlxJk6jzgQ1m5GI/rElbgu+4LLBIHOwDbeprRSGu6XFW1p6KW3v7W177/39nucc/7hcZHEa6S0ZJn3y++P3x+/l83zPy3POQaUUXEuL4Bpb80DzQPNA80D/30Ai1xYQKjXnTDRbFDLG1G7e0LTjUyyCRO+5QggAKhaNf/pOtypifB8QCYAAVGWyK5rV5pCIjanraIei5yxaOPlmDxFpAAYwAFwB0xW8SIREoAgBAISRyI5Fp95KRjvvsIi0yCaiB5V1v1KtiFLS8OoBsYDvG99nz9fKIvZ1qDkRWLd67HcHCs8d8pk7LWs70W/Y9LJ8VKlZu7r1PxkIwVG48+4lbW1VB1668PSL5wAg3LrcCQa9C9lcUTeHQut8/WU2HsB5hMWACEohMogII6pylmABrlQhpVBrs+uTiV33Lnz0iTN33BT79v2tDVFHk+tnsgysZrJdLj1pWAMC4FqECVNg4xV10deeZu3rYunS7BMqQoVAAECoZuXUAsqinrenHMfq3Br/7DdPfWhDddftkZZb1nZPNvh/go0d7fm30wcyw4K8GPhzVuhld0UsvL6t9pabG3dta/p61E1sqt/eEd/OyENTvcyGhQHFGKNIASChQiQBKeU29Z8jGwEQERHQiDFGP/ndRYnGuq07BqvEue2xTt956OShJntRaqLncF1qgIb23hdc4i3efQZVXC1QaI8VU77ks/6wx/lEsC3t940W+nL+SH/u9UXhNQ3u+379jy8pUsYYACiRWJf+jZcJKMIM2nAJGgCALIgHl77y/Ad//MPMvl079v02PJjZkh5tsuy8DDo6vKolMn27cr6VPzXaf69XTBkQFl3kGRC4+BGEiF0XD7TE3ZYN9Z0M3F7beXrqlT+PPdse/1itk3hp5KcC5qJCRsw7vA3BVaFaJ1HjNMWc5oXBlRGrjhT1jb3VsPL3Tz1a/2oaHql9enJvAqk4OvrmymD85te/8YPBZ0YsB40HhCJl90WAdwu5+uDSzyz9ed5MCvJo4VRv9sVk7mUEshCIxcTcJZti90SsOCKx6Gq7kcH4XPA4P6MnhvO9A1NvpAtJQICjsLmr75e7P9E4EreDpn+G3x9dtRnCR1qn6qth5IRHFhnmoKpuDLcGVITFLA6tG/dTIkaLDyBhqy4RWLO5fgchd2f2H0rvHpzqLptM0Fa2b/wHVj6fzB0ZnO6Ouol04e8T3tBYcaBk2n8LA7je+cjHP/BAe9fahEvP/KFqtYJfFNwV2a8+cpd66PsByKzP22eiVvP1kS3pYn/GT40Xh87MvOFQiFAJsAK7zmnuyx3pnz6WKZwDBEe5XM4IaClbs9913VMzZrxnYv+Ed7ZgsoRKoavQNuIZ8EVMQ2BFjb2g3l3eVrNtddXGXNHnNVKjnAjBUAD6+k4O9xyb0Ge/ttM7ke598PFjTkArCGS8YWH5LznHJkf+ZV0oAVksHFBVG+o7A1S7LLyxIbDcZ68UjeNeqmByCi2XIh7nUjPHwYx9eDq5P9Gy7NZtLUcl2Zi+4TsNW87tuWfnCyf7oa0V9zy89uGfDBx8LUsWoCgEQsR3O5tF5LKouZSpBQQRC2byj+d+Vs6EVjnmwYhfOpWkvIfPW3Baw1nv+ILl9Xt+9L2kA6tu7Arg4GNfXHc6ra9bYLffEF69LHrwtUmbLG1YgK+oZCqHPSrbIgAUYQEDcFFEQoWAAqIUacQbkb6g1K+IO4YKf0uOJx034DiTqan79p6M1QZvWl/9xGBhy6vRx58dQkRtuJKzTFjM5bUOXhIWBAAYWATSwF8x5rAIaN3M2rWVBOxQ61Jb4VjW23c4DQA9yaxSigivxuEql98RQEokJeIoZQCscEjFomhbKhbVRiyHSFAEEMHw7Ota60qfxnIV5l0YJ9dVAXfmL8cFAAAN8zt3cfVLWLnoWwIAJjups5MoUhgYhMpBKqupsVQoxO+8FUMBsC2A97TrEDZENH7waLBtRU1Hu3d+bO4Emp1CAmSp4kRm+q+90du25rpPEJEIzwkQVjRjRHBidcXzF+awY8QKh55iDM7p2LTSjhOtufTouZh+XCO9/fx8aB5oHmgeaM7WPwEDXe7qHDgEvgAAAABJRU5ErkJggg==" alt="Orbis" width="28" height="28">
         </span>
         <span class="brand-name">Orbis</span>
-        <span class="demo-brand-badge is-live" id="demoBrandBadge" aria-label="Personal Live Telemetry">LIVE</span>
+        <span class="demo-brand-badge is-live is-warn" id="demoBrandBadge" role="status" aria-atomic="true">CONNECTING</span>
         <span class="brand-ver">v4.0</span>
         <button type="button" id="environmentBadge" title="Environment profiles" aria-haspopup="dialog">UNKNOWN</button>
       </div>
@@ -15188,7 +15212,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           <div class="fw-chats-sb-tabs" id="fwSidebarMainTabs" role="tablist" aria-label="Sidebar views">
             <button class="fw-chats-sb-tab is-active" type="button" role="tab" aria-selected="true" data-sb-tab="threads">Threads</button>
             <button class="fw-chats-sb-tab" type="button" role="tab" aria-selected="false" data-sb-tab="workers">
-              <span>Workers / Subagents</span>
+              <span>Workers<span class="worker-suffix"> / Subagents</span></span>
               <span class="fw-chats-sb-badge mono" id="fwSidebarWorkersBadge">0</span>
             </button>
           </div>
@@ -17056,7 +17080,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           </div>
           <div id="fleetTopActionsBar" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;touch-action:none;">
             <button class="mini-btn is-accent" id="fleetAddAnyProviderBtn" type="button" draggable="true" data-fleet-top-btn="add-provider" title="Drag to reorder · Add any OpenAI, Anthropic, Ollama, vLLM, OpenRouter, HTTP, or CLI provider">+ Add Any Provider</button>
-            <button class="mini-btn is-accent fw-view-json-pill" id="fleetViewJsonBtn" type="button" draggable="true" data-fleet-top-btn="view-json" data-json-subsystem="hooks" title="Drag to reorder · Inspect live subsystem JSON">{ } View JSON</button>
+            <button class="mini-btn fw-view-json-pill" id="fleetViewJsonBtn" type="button" draggable="true"
+              data-fleet-top-btn="view-json" data-json-subsystem="hooks" title="Drag to reorder · Inspect live subsystem JSON">{ } View JSON</button>
             <button class="mini-btn" id="fleetMoveTopBtnsBtn" type="button" title="Move these buttons between top and bottom of Fleet" aria-label="Move top buttons" style="padding:4px 8px;opacity:0.78;">⇅</button>
           </div>
         </div>
@@ -17652,7 +17677,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <span class="led accent"></span>
               <span data-plain-label="Providers" data-tech-label="Providers">Providers</span>
               <button class="fw-help-btn" type="button" data-fw-tip="liveQuota" aria-label="How to use Providers">?</button>
-              <span class="tag mono" id="overviewProvidersCount">—/— LIVE</span>
+              <span class="tag mono" id="overviewProvidersCount">Connecting</span>
             </div>
             <div class="overview-providers-head-right fw-head-right">
               <button class="mini-btn is-accent" id="overviewCustomizeProvidersBtn" type="button" aria-label="Customize Overview provider blocks">Customize</button>
@@ -20157,7 +20182,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
           </svg>
         </button>
-        <button class="orch-tools-pill" id="orchToolsPillBtn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="orchToolsMenu" title="Prompt tools (Project Create, Clarify, Auto Delegate, Suggest)">
+        <button class="orch-tools-pill" id="orchToolsPillBtn" type="button" aria-label="Prompt tools"
+          aria-haspopup="menu" aria-expanded="false" aria-controls="orchToolsMenu" title="Prompt tools (Project Create, Clarify, Auto Delegate, Suggest)">
           <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
             <path d="M2.5 4h11M2.5 8h11M2.5 12h11" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
             <circle cx="5.5" cy="4" r="1.5" fill="var(--bg-card, #16101e)" stroke="currentColor" stroke-width="1.3"/>
@@ -22523,20 +22549,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
 
   function resolveComposerSelection() {
     const comp = $("composerEnv") ? $("composerEnv").value : composerComputerSelection;
-    // Default / Vibe Coders use Auto unless the user explicitly picked a target via #fwModelSheet or NL routing.
-    const routing = window.FW_AI_ROUTING || null;
-    // Default and Vibe are all-Auto: the picker is hidden, so never honour a saved/explicit manual target there.
-    // The saved selection stays in the hidden selects, so Engineer/Complex still restore it.
-    const simpleMode = (function () {
-      try {
-        const m = String(document.documentElement.getAttribute("data-mode") || "default").trim().toLowerCase();
-        return m === "default" || m === "vibe";
-      } catch (_) { return true; }
-    })();
-    const manualPickers = !simpleMode && (!routing || routing.isManualMode() || Boolean(window.__fwExplicitComposerTarget));
-    const prov = manualPickers && $("composerFamily") ? $("composerFamily").value : "Auto";
-    const mod = manualPickers && $("composerModel") ? $("composerModel").value : "Auto";
-    const eff = manualPickers && $("composerEffort") ? $("composerEffort").value : "Auto";
+    const routing = window.FW_AI_ROUTING;
+    const { family: prov, model: mod, effort: eff } = composerIntent();
     // Auto = first connected provider (subscription / API key / local LLM), or the user's saved per-task choice.
     const routedAny = routing ? routing.pick("chat") : null;
     const routed = routedAny && (prov === "Auto" || routedAny.family === prov) ? routedAny : null;
@@ -22564,6 +22578,24 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       isAllAuto,
       label
     };
+  }
+
+  // Queue and Clarify compare the user's intent, even when reconnect changes the Auto pick.
+  function composerIntent() {
+    const routing = window.FW_AI_ROUTING || null;
+    // Default and Vibe are all-Auto: the picker is hidden, so never honour a saved/explicit manual target there.
+    // The saved selection stays in the hidden selects, so Engineer/Complex still restore it.
+    const simpleMode = (function () {
+      try {
+        const m = String(document.documentElement.getAttribute("data-mode") || "default").trim().toLowerCase();
+        return m === "default" || m === "vibe";
+      } catch (_) { return true; }
+    })();
+    const manualPickers = !simpleMode && (!routing || routing.isManualMode() || Boolean(window.__fwExplicitComposerTarget));
+    const prov = manualPickers && $("composerFamily") ? $("composerFamily").value : "Auto";
+    const mod = manualPickers && $("composerModel") ? $("composerModel").value : "Auto";
+    const eff = manualPickers && $("composerEffort") ? $("composerEffort").value : "Auto";
+    return { manualPickers, family: prov, model: mod, effort: eff };
   }
 
   const DELEGATION_MODES = {
@@ -25529,10 +25561,13 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     } finally { if (btn) btn.disabled = false; }
   }
   window.__fwRefreshInbox = refreshInboxDrawer;
+  let inboxLauncher;
   function openInbox() {
     renderInbox();
     const bd = $("inboxBackdrop");
     if (!bd) return;
+    if (!bd.classList.contains("is-open")) inboxLauncher = document.activeElement;
+    bd.inert = false;
     openExclusiveDrawer(bd, closeInbox);
     refreshInboxDrawer(false);
     if ($("closeInboxBtn")) $("closeInboxBtn").focus();
@@ -25541,7 +25576,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   function closeInbox() {
     const bd = $("inboxBackdrop");
     if (bd) bd.classList.remove("is-open");
-    if ($("openInboxBtn")) $("openInboxBtn").focus();
+    if (bd) bd.inert = true;
+    const launcher = [inboxLauncher, $("orchRightDrawerBtn"), $("fwRightDrawerEdgeHandle"), $("openInboxBtn")]
+      .find(el => el && el !== document.body && el.getClientRects().length && !el.closest("[inert]"));
+    launcher?.focus();
+    inboxLauncher = null;
   }
 
   /* ──────────────────────────────────────────────────────────
@@ -26038,12 +26077,33 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const countTag = $("overviewProvidersCount");
     if (!grid) return;
 
+    const live = !fwDemoActive();
+    const stale = live && (liveFetchErr || liveUsingCachedSnapshot);
+    if (live && !liveData) {
+      const label = liveFetchErr ? "Telemetry unavailable" : "Connecting…";
+      if (countTag) { countTag.textContent = label; countTag.classList.remove("ok","danger","amber"); }
+      if (grid.dataset.loadState !== label) {
+        grid.dataset.loadState = label;
+        grid.textContent = label;
+        if (liveFetchErr) {
+          const retry = document.createElement("button");
+          retry.className = "mini-btn";
+          retry.textContent = "Retry";
+          retry.onclick = () => fetchLive(true);
+          grid.append(retry);
+        }
+      }
+      return;
+    }
+    delete grid.dataset.loadState;
     const visible = state.providers.filter((p) => p.enabledOnOverview !== false);
     const liveCount = visible.filter((p) => isProviderLiveOnline(p)).length;
     if (countTag) {
-      countTag.textContent = liveCount + "/" + visible.length + " LIVE";
+      countTag.textContent = stale ? (liveLastOkMs || liveCachedSavedAtMs ? formatCachedAgeLabel(liveLastOkMs || liveCachedSavedAtMs) : "Cached")
+        : !visible.length ? (state.providers.length ? "All hidden" : "None configured") : liveCount + "/" + visible.length + " LIVE";
       countTag.classList.remove("ok", "amber", "danger");
-      if (visible.length > 0 && liveCount === visible.length) {
+      if (stale) countTag.classList.add("amber");
+      else if (visible.length > 0 && liveCount === visible.length) {
         countTag.classList.add("ok");
       } else if (liveCount > 0) {
         countTag.classList.add("amber");
@@ -26058,7 +26118,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       empty.className = "overview-prov-empty";
       empty.style.gridColumn = "1 / -1";
       empty.innerHTML =
-        '<span>No provider or compute blocks enabled on Overview.</span>' +
+        '<span>' + (stale ? "Provider status unavailable." : state.providers.length ? "All providers are hidden on Overview." : "No providers configured.") + '</span>' +
         '<button class="mini-btn is-accent" type="button" id="overviewEmptyCustomizeBtn">Enable or Add Providers</button>';
       grid.appendChild(empty);
       const btn = $("overviewEmptyCustomizeBtn");
@@ -26325,6 +26385,13 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     $("composerTargetPill")?.setAttribute("aria-expanded", "false");
   }
 
+  function dismissOnEscape(event, layer) {
+    if (event.key !== "Escape" || event.defaultPrevented || event.isComposing ||
+        !layer?.classList.contains("is-open") || window.__fwLayerOccluded?.(layer)) return false;
+    event.preventDefault();
+    return true;
+  }
+
   function closeTransientMenus() {
     closeHeaderModeMenu();
     closeComposerDelegateMenu();
@@ -26333,8 +26400,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   }
 
   document.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape" || event.isComposing || !$("fwTipPopover")?.classList.contains("is-open")) return;
-    event.preventDefault();
+    if (!dismissOnEscape(event, $("fwTipPopover"))) return;
     event.stopImmediatePropagation();
     const trigger = activeTipTrigger;
     closeFwTip();
@@ -26780,7 +26846,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const isLight = themeObj.baseMode === "light";
     const accentSoft = rgbaFromHex(themeObj.accent, isLight ? 0.12 : 0.15);
     const accentLine = rgbaFromHex(themeObj.accent, isLight ? 0.34 : 0.42);
-    const accentInk = relativeLuminance(themeObj.accent) > 0.42 ? "#0B0D12" : "#FFFFFF";
+    const accentInk = contrastRatio(themeObj.accent, "#0B0D12") >= 4.5 ? "#0B0D12"
+      : contrastRatio(themeObj.accent, "#FFFFFF") >= 4.5 ? "#FFFFFF" : "#000000";
     s.setProperty("--bg", themeObj.bg);
     s.setProperty("--bg-well", themeObj.bg);
     s.setProperty("--bg-shell", themeObj.shell);
@@ -28322,6 +28389,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       " guards selected · " + global;
   }
 
+  const guardSaveErrors = new Map();
   function renderGuardSettings() {
     const hooks = liveFetchErr || liveUsingCachedSnapshot ? null : liveData?.hooks;
     const guards = guardModules(hooks);
@@ -28341,6 +28409,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         '<div class="pro-hook-copy">' +
           '<div class="pro-hook-name">' + escapeHtml(m.label) + '</div>' +
           '<div class="pro-hook-sub">' + escapeHtml(m.key) + '</div>' +
+          (guardSaveErrors.has(m.key) ? '<div class="pro-hook-sub">' + escapeHtml(guardSaveErrors.get(m.key).message) +
+            ' <button class="mini-btn" data-guard-retry="' + escapeHtml(m.key) + '" type="button">Retry</button></div>' : '') +
         '</div>' +
         '<button class="hw-toggle" type="button" role="switch" aria-checked="' +
           String(m.enabled) + '" data-hook-key="' + escapeHtml(m.key) +
@@ -34850,6 +34920,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
 
       wrap.append(top, meta, traceFeed, thinkDetails, tasksDetails);
 
+      let traceFrame = 0;
       function ingestTraceEvent(raw) {
         if (!raw || typeof raw !== "object") return;
         window.chatContext?.update(promptId, raw);
@@ -34919,8 +34990,13 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         if (traceEvents.length > 0 && !tasksDetails.dataset.userToggled) {
           tasksDetails.open = false;
         }
-        if (wrap.isConnected && stream && (stream.scrollHeight - stream.clientHeight - stream.scrollTop <= ORCH_PAGE.bottomGap + 48)) {
-          stream.scrollTop = stream.scrollHeight;
+        if (!traceFrame && wrap.isConnected && stream) {
+          traceFrame = requestAnimationFrame(() => {
+            traceFrame = 0;
+            if (!wrap.isConnected) return;
+            const bottom = stream.scrollHeight;
+            if (bottom - stream.clientHeight - stream.scrollTop <= ORCH_PAGE.bottomGap + 48) stream.scrollTop = bottom;
+          });
         }
         if (typeof window.fwOrbitEmitRealTrace === "function") {
           try {
@@ -35214,15 +35290,12 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           const nowMs = Date.now();
           const shouldPollLive = !isSlowLink && (nowMs - lastWorkLivePollMs >= WORK_ACTIVITY_LIVE_INTERVAL_MS);
           if (shouldPollLive) lastWorkLivePollMs = nowMs;
-          const [statusRes, liveRes] = await Promise.all([
+          const [statusRes] = await Promise.all([
             fetch(statusUrl, { cache: "no-store", signal: AbortSignal.timeout(4000) }).catch(() => null),
-            shouldPollLive
-              ? fetch("/v1/live", { cache: "no-store", signal: AbortSignal.timeout(4000) }).catch(() => null)
-              : Promise.resolve(null),
             tracePoll
           ]);
           const statusData = statusRes && statusRes.ok ? await statusRes.json().catch(() => null) : null;
-          const liveDataSnap = liveRes && liveRes.ok ? await liveRes.json().catch(() => null) : null;
+          const liveDataSnap = shouldPollLive ? window.__fwLiveSnapshot : null;
 
           if (!current()) return;
           if (statusData && activeTid && activeTid === window.__fwActiveChatThreadId) window.chatContext?.update(promptId, statusData);
@@ -35234,7 +35307,6 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             try { window.__fwPollPendingSecrets(); } catch (_) {}
           }
           if (liveDataSnap) {
-            window.liveData = window.__fwLiveSnapshot = liveDataSnap;
             if (typeof window.__fwRefreshOrchPipeline === "function") {
               try { window.__fwRefreshOrchPipeline(); } catch (_) {}
             }
@@ -35879,9 +35951,6 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       else closePage();
     }
     dialog.addEventListener("cancel", dismiss);
-    dialog.addEventListener("keydown", (event) => {
-      if (event.key === "Escape" && !event.isComposing) dismiss(event);
-    });
     window.addEventListener("popstate", (ev) => {
       if (typeof window.__fwHandleMenuBack === "function" && window.__fwHandleMenuBack(ev)) return;
       syncRoute();
@@ -35953,7 +36022,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     async function dispatchLiveOrchPrompt(message, opts) {
       // Ad-Hoc sends spawn independent detached threads, so they never wait on (or block)
       // the main console's in-flight prompt.
-      if (!opts?.sideChat && isAdhocRoutingActive()) return runLiveOrchPrompt(message, opts);
+      if (!opts?.targetThreadId && !opts?.sideChat && isAdhocRoutingActive()) return runLiveOrchPrompt(message, opts);
       const dispatchKey = _fwViewedTurnKey();
       if (liveDispatchKeys.has(dispatchKey)) return { ok: false, duplicate: true };
       liveDispatchKeys.add(dispatchKey);
@@ -36010,23 +36079,25 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         }
       }
       let createdProject = opts?.project;
-      if (!opts?.sideChat && !createdProject && window.__fwPromptRouting?.projectMode === "create") {
+      if (!opts?.targetThreadId && !opts?.sideChat && !createdProject && window.__fwPromptRouting?.projectMode === "create") {
         try { createdProject = await window.FW_PROJECT_CREATE?.preparePrompt?.(promptText); }
         catch (err) { return { ok: false, error: err.message }; }
       }
-      const adhocSend = !opts?.sideChat && !createdProject && !window.FW_PROJECTS_API?.forThread?.(window.__fwActiveChatThreadId) && isAdhocRoutingActive();
+      const adhocSend = !opts?.targetThreadId && !opts?.sideChat && !createdProject && !window.FW_PROJECTS_API?.forThread?.(window.__fwActiveChatThreadId) && isAdhocRoutingActive();
       const promptId = opts?.promptId || ("p_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8));
       window.__fwLastPromptText = promptText;
       if (adhocSend) {
-        inline.value = promptText;
-        draft.value = "";
-        updateGoalClarity();
-        return Promise.resolve(submitComposer(undefined, { promptId, skipNlRoute: true, skipEnsureThread: true, adhoc: true, attachments }))
+        if (!opts?.queued) {
+          inline.value = promptText;
+          draft.value = "";
+          updateGoalClarity();
+        }
+        return Promise.resolve(submitComposer(undefined, { promptId, skipNlRoute: true, skipEnsureThread: true, adhoc: true, attachments, queuedPrompt: opts?.queued ? promptText : undefined }))
           .catch((err) => ({ ok: false, error: err?.message || "request failed" }))
           .then((result) => finishAdhocDispatch(result, promptText));
       }
       if (opts?.overview) openPage(true);
-      if (!opts?.sideChat && !opts?.existingEntry) {
+      if (!opts?.queued && !opts?.sideChat && !opts?.existingEntry) {
         inline.value = "";
         draft.value = "";
         afterSendPaint(() => {
@@ -36042,7 +36113,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       jumpToLatest();
       const fail = (reason, targetThreadId) => {
         receipt.textContent = "Send failed: " + reason + " ";
-        if (opts?.sideChat) return { ok: false, error: reason };
+        if (opts?.sideChat || opts?.queued) return { ok: false, error: reason };
         const retry = document.createElement("button");
         retry.type = "button";
         retry.className = "mini-btn";
@@ -36064,15 +36135,19 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         try {
           const target = await window.__fwEnsureConversationThread?.(promptText, userEntry.row, afterSendPaint, attachments.length > 0);
           if (target?.routedToSideChat) return { ok: true, handled: true, ...target };
-          if (target?.stayedInConsole) stayTargetId = String(target.threadId || "");
+          if (target?.stayedInConsole || opts?.queued) stayTargetId = String(target?.threadId || "");
+          if (opts?.queued && stayTargetId) opts.onTarget?.(stayTargetId);
         } catch (err) {
-          if (!userEntry.row.isConnected && !draft.value) {
+          if (!opts?.queued && !userEntry.row.isConnected && !draft.value) {
             draft.value = promptText;
             updateGoalClarity();
             window.showToast?.(err.message);
           }
           return fail(err.message || "Could not create thread");
         }
+      }
+      if (opts?.route && opts.route !== window.__fwComposerSnapshot().route && !createdProject) {
+        return fail("Destination changed. Review the queued prompt.");
       }
       const originThreadId = String(stayTargetId || window.__fwActiveChatThreadId || "");
       const startClearMarker = String(window.__fwThreadClearEpoch?.get(originThreadId) || "");
@@ -36199,13 +36274,15 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const STEER_STATE_UNSENT = "not delivered · kept in queue";
     // Steer the running turn via POST /v1/prompt/steer. The CLI reads steers between turns,
     // so any steer the turn could not read is returned to the follow-up queue, never dropped.
-    function steerActiveTurn(message) {
+    function steerActiveTurn(message, queuedId) {
+      const requestId = queuedId || ("steer_" + Date.now() + "_" + Math.random().toString(36).slice(2));
       const text = String(message || "").trim();
       if (!text) return false;
       const steerTime = new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
       const turn = window.__fwWorkingTurn;
       const promptId = turn?.promptId || "";
       const threadKey = String(turn?.threadId || window.__fwActiveChatThreadId || "");
+      if (queuedId && !promptId && !demo) return false;
       const steerEntry = addEntry("user", "You", text, {
         isSteer: true,
         steerState: STEER_STATE_WAITING,
@@ -36225,25 +36302,32 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         keepAsFollowUp(STEER_STATE_UNSENT, "");
         return true;
       }
-      fetch("/v1/prompt/steer", {
+      const uncertain = () => {
+        setSteerState("Delivery unknown · check the thread before retrying");
+        sq?.trackSteer(promptId, threadKey, requestId);
+      };
+      return fetch("/v1/prompt/steer", {
         method: "POST",
         credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ prompt_id: promptId, message: text })
+        body: JSON.stringify({ prompt_id: promptId, message: text, requestId })
       }).then(async (resp) => {
         const data = resp && resp.ok ? await resp.json().catch(() => null) : null;
         if (!data || !data.ok || !data.steer) {
-          keepAsFollowUp(STEER_STATE_UNSENT, "");
-          return;
+          if ([400, 403, 404, 422, 429].includes(resp?.status)) {
+            if (queuedId) setSteerState(STEER_STATE_UNSENT);
+            else keepAsFollowUp(STEER_STATE_UNSENT, "");
+          } else uncertain();
+          return false;
         }
         if (data.delivery === "next_turn") {
           keepAsFollowUp(STEER_STATE_FOLLOW_UP, data.steer.id);
           if (sq) sq.sweep(promptId, threadKey);
-          return;
+          return true;
         }
         if (sq) sq.trackSteer(promptId, threadKey, data.steer.id);
-      }).catch(() => keepAsFollowUp(STEER_STATE_UNSENT, ""));
-      return true;
+        return true;
+      }).catch(uncertain);
     }
     window.__fwOrchSteer = steerActiveTurn;
 
@@ -36334,12 +36418,12 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           showToast("Reconnect to send attachments");
           return;
         }
+        if (!window.__fwQueueOfflinePrompt(message)) return;
         draft.value = "";
         inline.value = "";
         updateGoalClarity();
         syncRunningComposerButtons();
         setStatus("Pending send · waiting for connection", "warn", "offline", "cached");
-        window.__fwQueueOfflinePrompt(message);
       } else {
         dispatchLiveOrchPrompt(message, { skipNlRoute: true, attachments: state.attachments.slice(0, 8) });
       }
@@ -36434,6 +36518,14 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     return ["txt","md","markdown","json","js","ts","tsx","jsx","py","rs","go","java","c","cpp","h","hpp","css","html","xml","yaml","yml","toml","ini","cfg","csv","log","sh","ps1","sql"].includes(ext);
   }
 
+  window.__fwComposerSnapshot = () => ({
+    thread: String(window.__fwActiveChatThreadId || ""),
+    route: JSON.stringify([window.__fwMainConsoleRoute?.get?.(), window.__fwMainConsoleRoute?.stayInConsole?.(),
+      window.__fwPromptRouting, window.FW_PROJECTS_API?.forThread?.(window.__fwActiveChatThreadId)?.id,
+      composerIntent(), $("composerEnv")?.value, $("orchDecision")?.value, state.delegation]),
+    uploads: state.attachmentUploads,
+    attachments: state.attachments.slice()
+  });
   window.__fwHasComposerAttachments = () => Boolean(state.attachmentUploads || state.attachments.length);
 
   async function sendT3Draft(chat, message) {
@@ -37123,7 +37215,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const activePromptId = (submitOpts && submitOpts.promptId) || ("p_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8));
     const ta = $("composerTextarea");
     const fromOrbit = typeof promptOverride === "string";
-    let prompt = (submitOpts?.livePrompt ?? (fromOrbit ? promptOverride : ta.value)).trim();
+    let prompt = (submitOpts?.livePrompt ?? submitOpts?.queuedPrompt ?? (fromOrbit ? promptOverride : ta.value)).trim();
     const sentAttachments = submitOpts?.sideChat ? [] : (submitOpts?.attachments ?? state.attachments.slice(0, 8));
     const t3 = !submitOpts?.skipEnsureThread && window.__fwCurrentT3?.();
     if (!submitOpts?.skipEnsureThread && state.attachmentUploads) {
@@ -37210,7 +37302,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     } else {
       $("composerOutputMeta").textContent = "Live Prompter · Running (" + (sel.resolvedModel || sel.provider || "Auto") + ")…";
       $("composerOutputBody").textContent = "Dispatching prompt to local live backend…";
-      showToast("Prompt sent…");
+      showToast("Sending prompt…");
       const openConsole = () => openPromptConsoleForSubmission({ prompt, env, sel, res, clarifyOn, delSum });
       if (submitOpts?.afterSendPaint) {
         submitOpts.afterSendPaint?.(() => {
@@ -37227,7 +37319,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         orbRec.classList.add("is-open");
       }
       if ($("orbitPromptInput")) $("orbitPromptInput").value = "";
-    } else if (!submitOpts?.livePrompt) {
+    } else if (!submitOpts?.livePrompt && !submitOpts?.queuedPrompt) {
       ta.value = "";
       updateGoalClarity();
     }
@@ -38090,7 +38182,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         }
       });
       document.addEventListener("keydown", (e) => {
-        if (e.key === "Escape" && $("headerModeMenu").classList.contains("is-open")) {
+        if (dismissOnEscape(e, $("headerModeMenu"))) {
           closeHeaderModeMenu();
         }
       });
@@ -38351,7 +38443,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       });
     }
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && $("onboardingBackdrop") && $("onboardingBackdrop").classList.contains("is-open")) {
+      if (dismissOnEscape(e, $("onboardingBackdrop"))) {
         skipOnboarding();
       }
     });
@@ -38786,7 +38878,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         }
       });
       document.addEventListener("keydown", (e) => {
-        if (e.key === "Escape" && targetMenu.classList.contains("is-open")) {
+        if (dismissOnEscape(e, targetMenu)) {
           closeComposerTargetMenu();
           targetBtn.focus();
         }
@@ -38827,7 +38919,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       });
     });
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && delMenu.classList.contains("is-open")) {
+      if (dismissOnEscape(e, delMenu)) {
         closeComposerDelegateMenu();
         delBtn.focus();
       }
@@ -39181,7 +39273,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       if (e.target === $("customizeFwBackdrop")) closeCustomizeFw();
     });
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && $("customizeFwBackdrop").classList.contains("is-open")) {
+      if (dismissOnEscape(e, $("customizeFwBackdrop"))) {
         closeCustomizeFw();
       }
     });
@@ -39414,12 +39506,13 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const granularHooksHost = $("safetyGranularHooksList");
     if (granularHooksHost) {
       granularHooksHost.addEventListener("click", (ev) => {
-        const btn = ev.target && ev.target.closest ? ev.target.closest("[data-hook-key]") : null;
+        const retry = ev.target.closest?.("[data-guard-retry]");
+        const btn = retry ? retry.closest(".pro-hook-row")?.querySelector("[data-hook-key]") : ev.target.closest?.("[data-hook-key]");
         if (!btn) return;
         const hookKey = btn.getAttribute("data-hook-key");
         if (!hookKey) return;
-        const nextEnabled = btn.getAttribute("aria-checked") !== "true";
-        toggleLiveHook(hookKey, nextEnabled, btn);
+        const nextEnabled = retry ? guardSaveErrors.get(hookKey)?.nextEnabled : btn.getAttribute("aria-checked") !== "true";
+        if (typeof nextEnabled === "boolean") toggleLiveHook(hookKey, nextEnabled, btn);
       });
     }
 
@@ -39669,7 +39762,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       if (e.target === $("settingsBackdrop")) closeSettings();
     });
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && $("settingsBackdrop").classList.contains("is-open")) {
+      if (dismissOnEscape(e, $("settingsBackdrop"))) {
         closeSettings();
       }
     });
@@ -40242,11 +40335,6 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         if (e.target === $("inboxBackdrop")) closeInbox();
       });
     }
-    document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && $("inboxBackdrop") && $("inboxBackdrop").classList.contains("is-open")) {
-        closeInbox();
-      }
-    });
     document.querySelectorAll("[data-inbox-filter]").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.inboxFilter = btn.getAttribute("data-inbox-filter") || "all";
@@ -40612,7 +40700,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       });
     }
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && $("orbGuideBackdrop") && $("orbGuideBackdrop").classList.contains("is-open")) {
+      if (dismissOnEscape(e, $("orbGuideBackdrop"))) {
         closeOrbitGuideModal();
       }
     });
@@ -40915,6 +41003,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       }
       if (!liveData) liveData = {};
       liveData.hooks = body.hooks;
+      guardSaveErrors.delete(hookKey);
       liveRenderFp.snapshot = liveRenderFp.safety = null;
       renderSafety();
       const mod = (body.hooks.modules || []).find((m) => m.key === hookKey);
@@ -40928,8 +41017,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       if (triggerBtn) {
         triggerBtn.setAttribute("aria-checked", String(!!prevEnabled));
       }
+      const message = "Hook toggle failed: " + String(err?.message || err);
+      guardSaveErrors.set(hookKey, { message, nextEnabled });
       renderSafety();
-      showToast("Hook toggle failed: " + String((err && err.message) || err));
+      showToast(message);
     } finally {
       delete hooksToggleInFlight[hookKey];
       if (triggerBtn) {
@@ -42688,7 +42779,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   function updateLiveHeaderStatus() {
     if (fwDemoActive()) {
       const badge = $("demoBrandBadge");
-      if (badge) badge.textContent = "DEMO MODE";
+      if (badge && badge.textContent !== "DEMO MODE") badge.textContent = "DEMO MODE";
       return;
     }
     refreshOrchLiveStatus?.();
@@ -42707,21 +42798,18 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       }
     }
     if (badge) {
-      badge.classList.remove("is-warn", "is-err");
-      if (liveUsingCachedSnapshot || (liveFetchErr && liveData)) {
-        badge.textContent = "CACHED";
-        badge.classList.add("is-warn");
-      } else if (liveFetchErr && !liveData) {
-        badge.textContent = "RECONNECTING";
-        badge.classList.add("is-warn");
-      } else if (liveData && String((liveData.providers || {}).level || "").toUpperCase() === "STOP") {
-        badge.textContent = "LIVE · STOP";
-        badge.classList.add("is-err");
-      } else if (liveLastOkMs && (Date.now() - liveLastOkMs) > 20000) {
-        badge.textContent = "LIVE · STALE";
-        badge.classList.add("is-warn");
-      } else {
-        badge.textContent = "LIVE";
+      const cached = liveUsingCachedSnapshot || (liveFetchErr && liveData);
+      const stopped = !cached && liveData && String(liveData.providers?.level || "").toUpperCase() === "STOP";
+      const stale = liveLastOkMs && Date.now() - liveLastOkMs > 20000;
+      const label = cached ? "CACHED" : !liveData ? (liveFetchErr ? "RECONNECTING" : "CONNECTING")
+        : stopped ? "LIVE · STOP" : stale ? "LIVE · STALE" : "LIVE";
+      if (badge.textContent !== label) badge.textContent = label;
+      badge.classList.toggle("is-warn", !stopped && label !== "LIVE");
+      badge.classList.toggle("is-err", Boolean(stopped));
+      const count = $("overviewProvidersCount");
+      if (cached && count && (liveLastOkMs || liveCachedSavedAtMs)) {
+        const age = formatCachedAgeLabel(liveLastOkMs || liveCachedSavedAtMs);
+        if (count.textContent !== age) count.textContent = age;
       }
     }
   }
@@ -43084,6 +43172,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         window.__fwTailscaleOffline = true;
       }
       updateLiveHeaderStatus();
+      if (!liveData || liveConsecutiveErrors === 1) renderOverviewProviders();
       if (markedOffline) {
         try {
           window.dispatchEvent(new CustomEvent("fw:live-disconnected", { detail: { error: liveFetchErr } }));
@@ -43941,7 +44030,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     }
 
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && $("glossaryBackdrop")?.classList.contains("is-open")) {
+      if (dismissOnEscape(e, $("glossaryBackdrop"))) {
         closeGlossaryModal();
       }
     });
@@ -44463,7 +44552,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       ".fw4-btn{padding:6px 12px;border:1px solid var(--fw4-bd);border-radius:8px;background:var(--fw4-bg);cursor:pointer}",
       ".fw4-btn:hover:not(:disabled){border-color:var(--fw4-ac)}",
       ".fw4-btn:disabled{opacity:.5;cursor:not-allowed}",
-      ".fw4-btn.fw4-primary{background:var(--fw4-ac);border-color:var(--fw4-ac);color:#fff}",
+      ".fw4-btn.fw4-primary{background:var(--fw4-ac);border-color:var(--fw4-ac);color:var(--gem-accent-ink)}",
       ".fw4-btn.fw4-sm{padding:2px 8px;font-size:.85em}",
       ".fw4-btn[aria-pressed=true],.fw4-btn[aria-selected=true]{border-color:var(--fw4-ac);box-shadow:inset 0 0 0 1px var(--fw4-ac)}",
       ".fw4-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}",
@@ -44476,20 +44565,21 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       ".fw4-label{font-size:.8em;opacity:.75}",
       ".fw4-chip{padding:4px 10px;border:1px solid var(--fw4-bd);border-radius:999px;background:transparent;cursor:pointer;font-size:.85em}",
       ".fw4-chip:hover{border-color:var(--fw4-ac)}",
-      ".fw4-badge{display:inline-block;min-width:26px;padding:1px 6px;border-radius:999px;background:var(--fw4-ac);color:#fff;font-size:.75em;text-align:center}",
+      ".fw4-badge{display:inline-block;min-width:26px;padding:1px 6px;border-radius:999px;background:var(--fw4-ac);color:var(--gem-accent-ink);font-size:.75em;text-align:center}",
       ".fw4-status{font-size:.85em;min-height:1.2em}",
       ".fw4-ok{color:var(--fw4-ok)}.fw4-bad{color:var(--fw4-bad)}.fw4-warn{color:var(--fw4-warn)}",
       ".fw4-pre{margin:0;padding:8px;border:1px solid var(--fw4-bd);border-radius:8px;overflow:auto;max-height:240px;white-space:pre-wrap;word-break:break-word}",
       ".fw4-tabs{display:flex;flex-wrap:wrap;gap:6px}",
-      ".fw4-dd{position:relative;display:inline-block;min-width:260px;max-width:100%}",
+      ".fw4-dd{position:relative;display:inline-block;min-width:min(100%,260px);max-width:100%}",
       ".fw4-dd-panel{position:absolute;z-index:50;left:0;right:0;top:calc(100% + 4px);padding:8px;border:1px solid var(--fw4-bd);border-radius:10px;background:var(--fw4-panel,Canvas);box-shadow:0 8px 24px rgba(0,0,0,.25);max-height:340px;overflow:auto}",
       ".fw4-dd-item{display:flex;gap:8px;align-items:center;padding:3px 2px}",
-      ".fw4-dd-item label{flex:1;cursor:pointer}",
+      ".fw4-dd-item label{flex:1;min-width:0;overflow-wrap:anywhere;white-space:normal;cursor:pointer}.fw4-dd-item button{flex:none}",
       ".fw4-seg{display:inline-flex;gap:4px;flex-wrap:wrap}",
-      ".fw4-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:12px}",
+      ".fw4-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,280px),1fr));gap:12px}",
       ".fw4-overlay{position:fixed;inset:0;z-index:10000;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:16px}",
-      ".fw4-modal{width:min(820px,100%);max-height:90vh;display:flex;flex-direction:column;gap:10px;padding:16px;border:1px solid var(--fw4-bd);border-radius:14px;background:var(--fw4-panel,Canvas);color:CanvasText}",
-      ".fw4-script{overflow:auto;border:1px solid var(--fw4-bd);border-radius:8px;padding:6px 0;max-height:52vh}",
+      ".fw4-modal{width:min(820px,100%);max-height:90vh;max-height:calc(100dvh - 32px);overflow:auto;box-sizing:border-box;" +
+        "display:flex;flex-direction:column;gap:10px;padding:16px;border:1px solid var(--fw4-bd);border-radius:14px;background:var(--fw4-panel,Canvas);color:CanvasText}",
+      ".fw4-script{min-height:4rem;overflow:auto;border:1px solid var(--fw4-bd);border-radius:8px;padding:6px 0;max-height:52vh}",
       ".fw4-line{display:flex;gap:10px;padding:0 10px}",
       ".fw4-line:hover{background:var(--fw4-bg)}",
       ".fw4-ln{width:2.5em;text-align:right;opacity:.5;user-select:none;flex:none}",
@@ -44945,7 +45035,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     }
 
     trigger.addEventListener("click", function () { setOpen(!open); if (open) render(); });
-    el.addEventListener("keydown", function (e) { if (e.key === "Escape" && open) { setOpen(false); trigger.focus(); } });
+    el.addEventListener("keydown", function (e) { if (e.key === "Escape" && open) { e.preventDefault(); setOpen(false); trigger.focus(); } });
     function outside(e) {
       if (!el.isConnected) { root.document.removeEventListener("mousedown", outside); return; }
       if (open && !el.contains(e.target)) setOpen(false);
@@ -45198,12 +45288,12 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   /* ═════════════════════════ 3. Provider quotas & pace ═════════════════════════ */
 
   var PACING_PROVIDERS = [["claude", "Claude"], ["codex", "Codex"], ["gemini", "Gemini"], ["bonsai", "Bonsai"], ["ollama", "Ollama"]];
-  var PACING_MODES = [["auto", "Auto"], ["burn", "Burn"], ["hold", "Hold"], ["catch_up", "Catch-up"]];
+  var PACING_MODES = [["auto", "Auto"], ["normal", "Normal"], ["slow", "Slow"], ["burn", "Burn"], ["hold", "Hold"], ["catch_up", "Catch-up"]];
   var PACING_DEFAULT = { mode: "auto", reserve_5h_pct: 90, hard_cap_pct: 99, max_streams: null };
   var RESET_BURN_DISABLED_MINS = 0;
   var DEMO_RESET_BURN_MAX_MINS = 180;
 
-  var STREAMS_MAX = 100000;
+  var STREAMS_MAX = 64;
   var STREAMS_DEFAULT = 4;
 
   function isInt(n) { return typeof n === "number" && isFinite(n) && Math.floor(n) === n; }
@@ -45212,18 +45302,17 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     var mode = typeof row.mode === "string" ? row.mode.replace("-", "_").toLowerCase() : "";
     var out = {
       mode: PACING_MODES.some(function (m) { return m[0] === mode; }) ? mode : PACING_DEFAULT.mode,
-      reserve_5h_pct: isInt(row.reserve_5h_pct) && row.reserve_5h_pct >= 50 && row.reserve_5h_pct <= 99 ? row.reserve_5h_pct : PACING_DEFAULT.reserve_5h_pct,
-      hard_cap_pct: isInt(row.hard_cap_pct) && row.hard_cap_pct >= 50 && row.hard_cap_pct <= 100 ? row.hard_cap_pct : PACING_DEFAULT.hard_cap_pct,
+      reserve_5h_pct: Number.isFinite(row.reserve_5h_pct) && row.reserve_5h_pct >= 0 && row.reserve_5h_pct <= 100 ? row.reserve_5h_pct : PACING_DEFAULT.reserve_5h_pct,
+      hard_cap_pct: Number.isFinite(row.hard_cap_pct) && row.hard_cap_pct >= 0 && row.hard_cap_pct <= 100 ? row.hard_cap_pct : PACING_DEFAULT.hard_cap_pct,
       max_streams: isInt(row.max_streams) && row.max_streams >= 1 && row.max_streams <= STREAMS_MAX ? row.max_streams : null
     };
-    if (out.hard_cap_pct < out.reserve_5h_pct) { out.reserve_5h_pct = PACING_DEFAULT.reserve_5h_pct; out.hard_cap_pct = PACING_DEFAULT.hard_cap_pct; }
     return out;
   }
   function validatePacing(f) {
     var errs = [];
-    if (!isInt(f.reserve_5h_pct) || f.reserve_5h_pct < 50 || f.reserve_5h_pct > 99) errs.push("5h Reserve must be a whole number from 50 to 99.");
-    if (!isInt(f.hard_cap_pct) || f.hard_cap_pct < 50 || f.hard_cap_pct > 100) errs.push("Weekly Hard Cap must be a whole number from 50 to 100.");
-    if (!errs.length && f.hard_cap_pct < f.reserve_5h_pct) errs.push("Weekly Hard Cap must be at least the 5h Reserve.");
+    for (const field of ["reserve_5h_pct", "hard_cap_pct"]) {
+      if (!Number.isFinite(f[field]) || f[field] < 0 || f[field] > 100) errs.push("Percentages must be between 0 and 100.");
+    }
     if (f.max_streams !== null && (!isInt(f.max_streams) || f.max_streams < 1 || f.max_streams > STREAMS_MAX)) errs.push("Max Parallel Streams must be a whole number from 1 to " + STREAMS_MAX + ", or Unlimited.");
     return errs;
   }
@@ -45298,8 +45387,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       var streams = c.unlimited.checked ? null : (c.streams.value.trim() === "" ? NaN : Number(c.streams.value));
       return { mode: state[id].mode, reserve_5h_pct: reserve, hard_cap_pct: cap, max_streams: streams };
     }
-    function schedule(id) {
+    function schedule(id, field) {
       var c = cards[id];
+      clearTimeout(timers[id]);
+      const revision = ++c.revision;
+      c.edits.set(field, revision);
       c.streams.disabled = c.unlimited.checked;
       var draft = readInputs(id);
       var errs = validatePacing(draft);
@@ -45313,17 +45405,27 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       state[id] = draft;
       c.status.className = "fw4-status fw4-label";
       c.status.textContent = "Saving…";
-      clearTimeout(timers[id]);
-      timers[id] = setTimeout(async function () {
-        var fields = { mode: draft.mode, reserve_5h_pct: draft.reserve_5h_pct, hard_cap_pct: draft.hard_cap_pct, max_streams: draft.max_streams };
-        var full = {};
-        PACING_PROVIDERS.forEach(function (p) { full[p[0]] = Object.assign({}, base[p[0]], state[p[0]]); });
-        var payload = { provider_pacing: {} };
-        payload.provider_pacing[id] = fields;
-        var r = await persist("provider_pacing", payload, full);
-        c.status.className = "fw4-status " + (r.ok ? "fw4-ok" : "fw4-warn");
-        c.status.textContent = describeResult(r);
-        if (typeof onSave === "function") { try { onSave(id, Object.assign({}, fields), r); } catch (_) { /* ignore */ } }
+      timers[id] = setTimeout(() => {
+        c.pending = c.pending.then(async () => {
+          if (revision !== c.revision) return;
+          const fields = Object.fromEntries([...c.edits.keys()].map(k => [k, draft[k]]));
+          const full = { ...base, [id]: { ...base[id], ...fields } };
+          const payload = { provider_pacing: { [id]: fields } };
+          const r = isDemo() ? await persist("provider_pacing", payload, full) : await postToggles(payload);
+          const saved = isDemo() ? full[id] : r.toggles?.provider_pacing?.[id];
+          if (r.ok && (!saved || Object.keys(fields).some(k => (saved[k] ?? null) !== fields[k]))) {
+            r.ok = false;
+            r.error = "Server did not confirm these values";
+          }
+          if (r.ok) {
+            base[id] = saved;
+            for (const k of Object.keys(fields)) if (c.edits.get(k) <= revision) c.edits.delete(k);
+          }
+          if (revision !== c.revision) return;
+          c.status.className = "fw4-status " + (r.ok ? "fw4-ok" : "fw4-warn");
+          c.status.textContent = r.ok ? describeResult({ ...r, mode: isDemo() ? "local" : "live" }) : "Not saved — " + (r.error?.code || r.error);
+          if (typeof onSave === "function") onSave(id, fields, r);
+        }).catch(() => { if (revision === c.revision) c.status.textContent = "Save failed"; });
       }, 350);
     }
     function paintMode(id) {
@@ -45333,19 +45435,27 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     function buildCard(id, label) {
       var st = state[id];
       var uid = "fw4-pc-" + id + "-" + hashBase36(String(Math.random()));
-      var c = { modeBtns: {} };
+      var c = { modeBtns: {}, revision: 0, edits: new Map(), pending: Promise.resolve() };
       var seg = h("div", { class: "fw4-seg", role: "group", "aria-label": label + " pace mode" });
       PACING_MODES.forEach(function (m) {
-        c.modeBtns[m[0]] = h("button", { type: "button", class: "fw4-btn fw4-sm", text: m[1], "aria-pressed": "false", on: { click: function () { state[id].mode = m[0]; paintMode(id); schedule(id); } } });
+        c.modeBtns[m[0]] = h("button", { type: "button", class: "fw4-btn fw4-sm", text: m[1], "aria-pressed": "false",
+          on: { click: function () { state[id].mode = m[0]; paintMode(id); schedule(id, "mode"); } } });
         seg.appendChild(c.modeBtns[m[0]]);
       });
-      c.reserve = h("input", { type: "number", class: "fw4-input fw4-num", min: "50", max: "99", step: "1", id: uid + "-r", props: { value: String(st.reserve_5h_pct) }, on: { input: function () { schedule(id); } } });
-      c.cap = h("input", { type: "number", class: "fw4-input fw4-num", min: "50", max: "100", step: "1", id: uid + "-c", props: { value: String(st.hard_cap_pct) }, on: { input: function () { schedule(id); } } });
+      function percentage(suffix, field) {
+        return h("input", { type: "number", class: "fw4-input fw4-num", min: "0", max: "100", step: "any", id: uid + suffix,
+          props: { value: String(st[field]) }, on: { input: function () { schedule(id, field); } } });
+      }
+      c.reserve = percentage("-r", "reserve_5h_pct");
+      c.cap = percentage("-c", "hard_cap_pct");
       c.unlimited = h("input", { type: "checkbox", id: uid + "-u", props: { checked: st.max_streams === null }, on: { change: function () {
         if (!c.unlimited.checked && c.streams.value.trim() === "") c.streams.value = String(STREAMS_DEFAULT);
-        schedule(id);
+        schedule(id, "max_streams");
       } } });
-      c.streams = h("input", { type: "number", class: "fw4-input fw4-num", min: "1", max: String(STREAMS_MAX), step: "1", id: uid + "-s", "aria-label": label + " max parallel streams", props: { value: st.max_streams === null ? "" : String(st.max_streams), disabled: st.max_streams === null }, placeholder: "∞", on: { input: function () { schedule(id); } } });
+      c.streams = h("input", { type: "number", class: "fw4-input fw4-num", min: "1", max: String(STREAMS_MAX), step: "1",
+        id: uid + "-s", "aria-label": label + " max parallel streams", placeholder: "∞",
+        props: { value: st.max_streams === null ? "" : String(st.max_streams), disabled: st.max_streams === null },
+        on: { input: function () { schedule(id, "max_streams"); } } });
       c.errors = h("div", { class: "fw4-status fw4-bad", role: "alert" });
       c.status = h("div", { class: "fw4-status fw4-label", "aria-live": "polite" });
       cards[id] = c;
@@ -45478,7 +45588,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       if (opener && opener.focus) { try { opener.focus(); } catch (_) { /* ignore */ } }
     }
     function onKey(e) {
-      if (e.key === "Escape") { e.stopPropagation(); close(); return; }
+      if (root.__fwLayerOccluded?.(overlay)) return;
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); return; }
       if (e.key === "Tab") {
         var f = modal.querySelectorAll("button:not(:disabled)");
         if (!f.length) return;
@@ -45492,13 +45603,12 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       statusEl.className = "fw4-status fw4-ok";
       statusEl.textContent = "Downloaded " + filename() + ". Nothing was run — review it, then run it yourself.";
     });
-    aiInstallBtn.addEventListener("click", function () {
+    aiInstallBtn.addEventListener("click", async function () {
       var cmd = plat === "ps" ? def.ps : def.sh;
       var osLabel = plat === "ps" ? "Windows PowerShell" : "macOS/Linux";
       var aiPrompt = "Update or install " + def.name + " for " + osLabel + " using the official command (" + cmd + "), verify with `" + def.verify + "`, and report the installed version. Ask before changing shell profiles or persistent services.";
-      Promise.resolve(copyText(aiPrompt)).catch(function () {});
       var draftEl = root.document.getElementById("orchDraft");
-      if (draftEl) {
+      if (draftEl && !draftEl.value && !root.__fwHasComposerAttachments?.()) {
         draftEl.value = aiPrompt;
         draftEl.dispatchEvent(new root.Event("input", { bubbles: true }));
         close();
@@ -45506,8 +45616,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         draftEl.focus();
         return;
       }
-      statusEl.className = "fw4-status fw4-ok";
-      statusEl.textContent = "Copied AI update / install prompt — paste it into any connected AI assistant.";
+      const copied = await Promise.resolve(copyText(aiPrompt)).catch(() => false);
+      statusEl.className = "fw4-status " + (copied ? "fw4-ok" : "fw4-bad");
+      statusEl.textContent = copied ? "Copied AI install prompt. Your draft is unchanged." : "Copy failed. Your draft is unchanged.";
     });
     copyBtn.addEventListener("click", function () {
       Promise.resolve(copyText(buildScript(providerId, plat).join("\n") + "\n")).then(function (ok) {
@@ -49340,9 +49451,16 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           fetch("/v1/toggles", { cache: "no-store" }),
           fetch("/v1/pacing", { cache: "no-store" })
         ]);
-        if (settings.ok) initial = (await settings.json()).provider_pacing || {};
+        const data = settings.ok && await settings.json();
+        initial = data?.provider_pacing || data?.toggles?.provider_pacing;
+        if (!data || data.ok === false || !initial || typeof initial !== "object" || Array.isArray(initial)) throw Error();
         if (pacing.ok) resetBurn = (await pacing.json()).pacing?.pre_reset_burn;
-      } catch (err) { console.warn("[FW W4] pacing load", err); }
+      } catch {
+        const retry = el("button", "mini-btn", "Pace controls unavailable · Retry");
+        retry.addEventListener("click", () => { sec.remove(); initPacing(); });
+        host.appendChild(retry);
+        return;
+      }
     }
     const pacingControls = W4.mountProviderPacing(host, initial, null, resetBurn);
     window.addEventListener("fw:live-connected", (event) => {
@@ -54895,9 +55013,19 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           const { revision, mainThreadId, ragProjectId, ...copy } = local;
           copy.id = "proj-" + crypto.randomUUID();
           copy.name += " (conflict copy)";
+          const beforeCopy = JSON.stringify(local);
           await persist(copy);
           dirty.delete(local.id);
-          remote.set(copy.id, copy);
+          if (JSON.stringify(local) !== beforeCopy) {
+            // Keep the edited object (including references captured by queued saves) on the copy.
+            if (activeProjectId === local.id) activeProjectId = copy.id;
+            Object.assign(local, { id: copy.id, name: local.name + " (conflict copy)",
+              revision: copy.revision, mainThreadId: copy.mainThreadId, ragProjectId: copy.ragProjectId });
+            dirty.add(local.id);
+            remote.set(copy.id, local);
+            cacheProjects();
+            await persist(local);
+          } else remote.set(copy.id, copy);
           window.showToast?.("Conflicting edits saved as a separate project.");
         } else if (dirty.has(local.id) || !local.revision) {
           if (!local.revision && existing) {
@@ -54911,6 +55039,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       }
       projects = [...remote.values()].map(p => {
         const current = projects.find(x => x.id === p.id);
+        if (current && dirty.has(current.id)) return current;
         return current ? Object.assign(current, p) : p;
       });
       if (!remote.has(activeProjectId)) activeProjectId = null;
@@ -55105,7 +55234,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             ${priorityControl(p)}
             <div style="min-width:0;">
               <div class="fw-proj-name">${esc(p.name)}</div>
-              <div class="mono" style="font-size:10.5px;color:var(--ink-3);">${esc(p.repoTag || p.status)}</div>
+              <div class="mono" style="font-size:10.5px;color:var(--ink-2);">${esc(p.repoTag || p.status)}</div>
             </div>
           </div>
           <span class="tag mono${p.archived ? " amber" : ""}">${esc(statusLabel)}</span>
@@ -56092,7 +56221,14 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     p.goal = (byId("fwProjDetGoalInput")?.value || "").trim();
     saveProjects();
     renderOverviewPinned();
-    if (typeof showToast === "function") showToast("Project goal saved");
+    const submitted = p.goal;
+    if (!connected) window.showToast?.("Project goal saved locally");
+    else {
+      window.showToast?.("Project goal pending");
+      pending.then(() => {
+        if (p.goal === submitted && !dirty.has(p.id) && projects.includes(p)) window.showToast?.("Project goal saved");
+      });
+    }
   });
 
   document.querySelectorAll("#fwProjDetailSectionPills [data-proj-sec]").forEach((btn) => {
@@ -57897,27 +58033,26 @@ function subsCardPreview(item) {
   if (orchFloatPill) orchFloatPill.addEventListener("click", () => openInspectorOverOrch(null));
 
   let stripRequest = 0, stripVersion;
-  window.__fwFetchSubs = refreshOrchSubagentStrip;
+  window.__fwFetchSubs = (automatic = false) => {
+    if (!automatic) window.__fwAdhocFetchEpoch = (window.__fwAdhocFetchEpoch || 0) + 1;
+    return refreshOrchSubagentStrip();
+  };
   async function refreshOrchSubagentStrip() {
     const request = ++stripRequest;
     try {
       // Shared monotonic epoch: any newer /v1/adhoc read or local create/dismiss supersedes this response.
-      const adhocEpoch = (window.__fwAdhocFetchEpoch = (Number(window.__fwAdhocFetchEpoch) || 0) + 1);
+      const adhocEpoch = (window.__fwAdhocFetchEpoch ??= 0);
       const [threadsRead, delegatesRead, adhocRead, t3Read] = await Promise.allSettled([
         fwPanelRead("/v1/threads?limit=20"),
         fwPanelRead("/v1/delegates?limit=500"),
-        fwTimedRequest(12000, async signal => {
-          const r = await fetch("/v1/adhoc", { credentials: "same-origin", cache: "no-store", signal });
-          if (!r.ok) throw new Error("HTTP " + r.status);
-          return r.json();
-        }),
+        fwReadAdhoc(),
         window.__fwReadT3Subs?.()
       ]);
       const data = threadsRead.value?.data;
       const delData = delegatesRead.value?.data;
       const adhocData = adhocRead.value;
       if (request !== stripRequest) return;
-      const adhocStale = window.__fwAdhocFetchEpoch !== adhocEpoch;
+      const adhocStale = window.__fwAdhocFetchEpoch !== adhocEpoch || (adhocData && adhocSnapshot?.data !== adhocData);
       const errors = [];
       for (const [name, read, rows] of [
         ["Threads", threadsRead, data?.threads], ["Delegates", delegatesRead, delData?.delegates ?? delData?.items ?? delData],
@@ -57937,7 +58072,7 @@ function subsCardPreview(item) {
       const adhocList = adhocFresh
         ? adhocData.threads
         : (adhocStale && Array.isArray(window.__fwAllAdhocThreads) ? window.__fwAllAdhocThreads : []);
-      if (adhocFresh) {
+      if (adhocFresh && adhocList !== window.__fwAllAdhocThreads) {
         if (window.__fwSyncAdhocThreads) window.__fwSyncAdhocThreads(adhocList);
         else window.__fwAllAdhocThreads = adhocList;
       }
@@ -58537,55 +58672,24 @@ function subsCardPreview(item) {
     setTimeout(renderMs, 400);
   })();
 
-  // Individual Usage Mode efficiency levers (persisted locally + synced to /v1/toggles)
+  // TogglePatch has no per-lever fields. Never represent local switches as daemon settings.
   (function initUsageEffLevers() {
-    const list = document.getElementById("usageEffLeversList");
     const tag = document.getElementById("usageEffActiveTag");
-    if (!list) return;
-    const LS_KEY = "fw_usage_eff_levers_v1";
-    let saved = {};
-    try { saved = JSON.parse(localStorage.getItem(LS_KEY) || "{}") || {}; } catch (_) {}
-    const btns = Array.from(list.querySelectorAll("[data-usage-lever]"));
-    const refreshCount = () => {
-      const on = btns.filter((b) => b.getAttribute("aria-checked") === "true").length;
-      if (tag) {
-        tag.textContent = on + "/" + btns.length + " Active";
-        tag.className = "tag mono " + (on > 0 ? "ok" : "amber");
-      }
-    };
-    btns.forEach((b) => {
-      const k = b.getAttribute("data-usage-lever");
-      if (typeof saved[k] === "boolean") b.setAttribute("aria-checked", String(saved[k]));
-      b.addEventListener("click", () => {
-        const next = b.getAttribute("aria-checked") !== "true";
-        b.setAttribute("aria-checked", String(next));
-        saved[k] = next;
-        try { localStorage.setItem(LS_KEY, JSON.stringify(saved)); } catch (_) {}
-        refreshCount();
-        fetch("/v1/toggles", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ usage_mode_levers: saved })
-        }).catch(() => {});
-        const nm = b.closest(".maxu-mod-row")?.querySelector(".maxu-mod-name")?.textContent || k;
-        if (typeof showToast === "function") showToast(nm + ": " + (next ? "ON" : "OFF"));
-      });
-    });
-    refreshCount();
+    if (tag) { tag.textContent = "Unavailable"; tag.className = "tag mono"; }
+    for (const button of document.querySelectorAll("#usageEffLeversList [data-usage-lever]")) {
+      button.disabled = true;
+      button.title = "Individual switches are unavailable on this daemon";
+      button.setAttribute("aria-checked", "false");
+    }
   })();
 
-  // Keep Advanced drawer pinned at the very bottom of #tab-overview (below Pinned Projects, above Reset Layout)
+  // Place the disclosure in the flex column so it shares the available height with chat.
   const pinAdvancedBottom = () => {
     const adv = document.getElementById("newAdvancedOverview");
-    const ovTab = document.getElementById("tab-overview");
-    if (!adv || !ovTab) return;
-    const resetWrap = ovTab.querySelector("#fwxGridReset, .fwx-grid-reset")?.closest("div") || null;
-    if (resetWrap && resetWrap.parentElement === ovTab) {
-      ovTab.insertBefore(adv, resetWrap);
-    } else {
-      ovTab.appendChild(adv);
-    }
+    const column = document.querySelector("#tab-overview .fw-chats-main");
+    if (adv && column && adv.parentElement !== column) column.append(adv);
   };
+  pinAdvancedBottom();
   setTimeout(pinAdvancedBottom, 350);
   setTimeout(pinAdvancedBottom, 1200);
 
@@ -58938,6 +59042,8 @@ function subsCardPreview(item) {
         sw.setAttribute("aria-checked", String(alwaysActive));
         sw.setAttribute("aria-label", "Always Active on Something for " + (displayName || pid));
         sw.addEventListener("click", async () => {
+          if (sw.disabled) return;
+          sw.disabled = true;
           const next = !alwaysActive;
           alwaysActive = next;
           sw.setAttribute("aria-checked", String(next));
@@ -58950,15 +59056,16 @@ function subsCardPreview(item) {
             const j = await r.json().catch(() => ({}));
             if (r.ok && j.ok) {
               if (next) {
-                if (typeof showToast === "function") showToast((displayName || pid) + ": Always Active ON — Orchestrator auto-choosing project...");
-                fetch("/v1/prompt", {
+                window.showToast?.((displayName || pid) + " · Always Active saved");
+                const started = await fetch("/v1/prompt", {
                   method: "POST",
                   headers: { "Content-Type": "application/json" },
                   body: JSON.stringify({
                     prompt: "Always Active on Something was just enabled for " + (displayName || pid) + " (" + pid + "). Auto-choose the highest-priority active project for this provider and assign real work now.",
                     provider: pid
                   })
-                }).catch(() => {});
+                }).then(async response => response.ok && (await response.json())?.ok === true).catch(() => false);
+                if (!started) window.showToast?.("Always Active saved. Project start unconfirmed. Check before retrying.");
               } else if (typeof showToast === "function") {
                 showToast((displayName || pid) + ": Always Active OFF (saved)");
               }
@@ -58970,7 +59077,8 @@ function subsCardPreview(item) {
           } catch (_) {
             alwaysActive = !next;
             sw.setAttribute("aria-checked", String(alwaysActive));
-          }
+            window.showToast?.("Could not save Always Active");
+          } finally { sw.disabled = false; }
         });
         row.append(left, sw);
         optCard.appendChild(row);
@@ -61979,7 +62087,7 @@ function subsCardPreview(item) {
         else loadFilePreview(curRoot, entry.path);
       };
       row.addEventListener("click", activate);
-      row.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); activate(); } });
+      row.addEventListener("keydown", (e) => { if (e.target === row && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); activate(); } });
       fList.appendChild(row);
     });
   }
@@ -62920,7 +63028,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   const endedPrompts = new Set();
   let itemSeq = 0;
   let draining = false;
-  let bypassSteerQueue = false;
+  const delivering = new Set();
   let lastRenderSig = "";
 
   function persist() {
@@ -63094,12 +63202,14 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       sendNow.type = "button";
       sendNow.className = "fw-sq-mini";
       sendNow.textContent = runHere ? "Send now (Steer)" : "Send now";
-      sendNow.disabled = running && !runHere;
+      sendNow.disabled = delivering.has(entry.id) || (running && !runHere);
+      if (delivering.has(entry.id)) sendNow.textContent = "Sending…";
       sendNow.addEventListener("click", () => sendItemNow(key, entry.id));
       const rm = document.createElement("button");
       rm.type = "button";
       rm.className = "fw-sq-mini";
       rm.textContent = "×";
+      rm.disabled = delivering.has(entry.id);
       rm.setAttribute("aria-label", "Remove queued message");
       rm.addEventListener("click", () => removeItem(key, entry.id));
       acts.append(sendNow, rm);
@@ -63122,30 +63232,37 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     return picked;
   }
   function removeItem(key, itemId) {
+    if (delivering.has(itemId)) return;
     const removed = takeItem(key, itemId);
     if (removed?.sideId) window.__fwSideChat?.update(key, removed.sideId, "Draft");
     refresh();
   }
-  function submitAsNewTurn(text) {
-    draft.value = text;
-    draft.dispatchEvent(new Event("input", { bubbles: true }));
-    bypassSteerQueue = true;
-    try { form.requestSubmit(); } finally { bypassSteerQueue = false; }
-  }
-  function sendItemNow(key, itemId) {
+  async function sendItemNow(key, itemId) {
     if (window.__fwHasComposerAttachments?.()) {
       toast("Finish the attachment draft before sending a queued message");
       return;
     }
-    const picked = takeItem(key, itemId);
-    if (!picked) return;
-    bucket(key).paused = false;
-    persist();
-    if (picked.sideId && isRunHere()) window.__fwSideChat?.steer(key, picked.sideId);
-    else if (picked.sideId && !isRunActive()) runFollowUp(key, picked);
-    else if (isRunHere() && typeof window.__fwOrchSteer === "function") window.__fwOrchSteer(picked.text);
-    else if (!isRunActive()) submitAsNewTurn(picked.text);
-    else bucket(key).items.unshift(picked);
+    const picked = bucket(key).items.find(item => item.id === itemId);
+    if (!picked || delivering.has(itemId) || key !== currentKey()) return;
+    if (!isRunActive()) return runFollowUp(key, picked);
+    if (!isRunHere()) return;
+    if (picked.sideId) window.__fwSideChat?.steer(key, picked.sideId);
+    else {
+      delivering.add(itemId);
+      refresh();
+      let accepted;
+      try { accepted = await window.__fwOrchSteer?.(picked.text, picked.id); }
+      catch { accepted = false; }
+      finally { delivering.delete(itemId); }
+      if (!accepted) {
+        picked.failed = true;
+        bucket(key).paused = true;
+        persist();
+        refresh();
+        return;
+      }
+    }
+    takeItem(key, itemId);
     refresh();
   }
 
@@ -63187,7 +63304,9 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       const data = resp.ok ? await resp.json().catch(() => null) : null;
       if (data && Array.isArray(data.steers)) found.push(...data.steers);
     } catch (_) {}
-    const fresh = found.filter((s) => s && s.id && s.message && !seenSteerIds.has(s.id));
+    const unique = new Map();
+    for (const s of found) if (s?.id && s.message && !seenSteerIds.has(s.id)) unique.set(s.id, s);
+    const fresh = [...unique.values()];
     if (!fresh.length) return;
     const t = bucket(threadKey);
     const firstPlain = t.items.findIndex((i) => !i.steerId);
@@ -63205,17 +63324,30 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   }
 
   async function runFollowUp(key, item) {
-    if (!item.sideId) return submitAsNewTurn(item.text);
-    const side = window.__fwSideChat;
-    side?.update(key, item.sideId, "Running");
+    if (delivering.has(item.id) || key !== currentKey()) return;
+    delivering.add(item.id);
+    refresh();
+    const side = item.sideId && window.__fwSideChat;
+    if (side) side.update(key, item.sideId, "Running");
+    let result;
     try {
-      const result = await window.__fwOrchDispatchPrompt?.(item.text, {
-        sideChat: true, skipEnsureThread: true, skipNlRoute: true
+      result = await window.__fwOrchDispatchPrompt?.(item.text, {
+        sideChat: !!side, queued: true, skipEnsureThread: true, skipNlRoute: true,
+        targetThreadId: window.__fwActiveChatThreadId, attachments: [], promptId: item.id
       });
-      side?.update(key, item.sideId, result?.ok && !result.aborted ? "Sent" : "Failed");
-    } catch (_) {
-      side?.update(key, item.sideId, "Failed");
+    } catch { result = null; }
+    delivering.delete(item.id);
+    if (result?.ok === true && !result.aborted) {
+      takeItem(key, item.id);
+      if (side) side.update(key, item.sideId, "Sent");
+    } else {
+      item.failed = true;
+      bucket(key).paused = true;
+      persist();
+      if (side) side.update(key, item.sideId, "Failed");
+      toast("Delivery unconfirmed. Check the thread before resuming.");
     }
+    refresh();
   }
 
   // Detached turns run outside the foreground composer. Only drain after the
@@ -63229,6 +63361,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     let delay = DRAIN_SETTLE_MS;
     const head = t.items[0];
     try {
+      if (delivering.has(head.id)) return;
       if (head.sideId && key.startsWith("adhoc_")) {
         const response = await fetch("/v1/adhoc/" + encodeURIComponent(key), {
           credentials: "same-origin", cache: "no-store"
@@ -63242,12 +63375,11 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         }
         if (!["completed", "failed"].includes(data.thread.status)) throw Error();
       }
-      takeItem(key, head.id);
-      refresh();
       await runFollowUp(key, head);
     } catch {
       if (head.sideId && t.items[0] === head) {
-        takeItem(key, head.id);
+        t.paused = true;
+        persist();
         window.__fwSideChat?.update(key, head.sideId, "Failed");
         refresh();
       }
@@ -63300,7 +63432,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   });
 
   form.addEventListener("submit", (ev) => {
-    if (bypassSteerQueue || !isRunActive() || window.__fwHasComposerAttachments?.()) return;
+    if (!isRunActive() || window.__fwHasComposerAttachments?.()) return;
     if (!(draft.value || "").trim()) return;
     // Steering (Steer, or Auto for a short follow-up) falls through to the composer's steer handler.
     if (isRunHere() && effectiveMode() === "steer") return;
@@ -63325,7 +63457,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       steersByPrompt.delete(d.promptId);
     }
     if (d.stopped) bucket(key).paused = true;
-    else if (!d.offline && store.threads[key]) store.threads[key].paused = false;
+    else if (!d.offline && store.threads[key] && !store.threads[key].items.some(i => i.failed)) store.threads[key].paused = false;
     persist();
     refresh();
     Promise.resolve(d.promptId ? sweep(d.promptId, key, d.drainedSteers) : null).finally(scheduleDrain);
@@ -63560,7 +63692,10 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   toggle.onclick = () => { open(pane.hidden); if (!pane.hidden) input.focus(); };
   pane.querySelector("header button").onclick = () => { open(false); toggle.focus(); };
   pane.onkeydown = event => {
-    if (event.key === "Escape") pane.querySelector("header button").click();
+    if (event.key === "Escape" && !event.defaultPrevented) {
+      event.preventDefault();
+      pane.querySelector("header button").click();
+    }
   };
   input.oninput = () => {
     thread(active).draft = input.value;
@@ -63652,6 +63787,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     fallbackMode: false,
     error: null,
     peers: [],
+    confirmed: false,
+    generation: 0,
     sharing: createDefaultSharing()
   };
 
@@ -63726,7 +63863,9 @@ html[data-mode="default"] .fw-inline-traces.is-active {
 
   function normalizeSharing(rawToggles) {
     const next = createDefaultSharing();
-    if (!rawToggles || typeof rawToggles !== "object") return next;
+    if (!rawToggles || rawToggles.ok === false) throw Error("Sharing unavailable");
+    rawToggles = rawToggles.toggles || rawToggles;
+    if (!CAPABILITIES.every(cap => typeof rawToggles.fleet_sharing?.[cap.key] === "boolean")) throw Error("Sharing unavailable");
     const fs = (rawToggles.fleet_sharing && typeof rawToggles.fleet_sharing === "object")
       ? rawToggles.fleet_sharing
       : null;
@@ -63837,7 +63976,9 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   }
 
   async function patchSharing(patchObj, optimisticUpdater) {
-    if (state.saving) return;
+    if (state.saving || !state.confirmed) return;
+    ++state.generation;
+    state.loading = false;
     const prev = cloneSharing(state.sharing);
     optimisticUpdater(state.sharing);
     state.saving = true;
@@ -63852,9 +63993,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         throw new Error(errMsg);
       }
       const data = await res.json();
-      if (data && typeof data === "object") {
-        state.sharing = normalizeSharing(data.toggles || data);
-      }
+      state.sharing = normalizeSharing(data);
       state.error = null;
       notifyToast("Fleet Mesh Sharing updated");
     } catch (err) {
@@ -63931,72 +64070,35 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   }
 
   async function refreshMesh() {
-    if (state.loading) return;
+    if (state.loading || state.saving) return;
+    const generation = ++state.generation;
     state.loading = true;
     render();
-    try {
-      const peersRes = await fetch(ENDPOINT_FLEET_PEERS, buildFetchInit("GET"));
-      if (peersRes.ok) {
-        const data = await peersRes.json();
-        state.fallbackMode = false;
-        state.error = null;
-        state.peers = Array.isArray(data && data.peers) ? data.peers : [];
-        if (data && (data.fleet_sharing || typeof data.share_tailscale_local_llms === "boolean")) {
-          state.sharing = normalizeSharing(data);
-        } else {
-          await fetchTogglesOnly();
-        }
-        return;
-      }
-
-      if (peersRes.status === HTTP_NOT_FOUND) {
-        state.fallbackMode = true;
-        const results = await Promise.all([
-          fetch(ENDPOINT_TAILSCALE_STATUS, buildFetchInit("GET")),
-          fetch(ENDPOINT_TOGGLES, buildFetchInit("GET"))
-        ]);
-        const tsRes = results[0];
-        const togRes = results[1];
-
-        if (tsRes.status === HTTP_UNAUTHORIZED || togRes.status === HTTP_UNAUTHORIZED) {
-          state.error = "Auth required";
-          return;
-        }
-        if (tsRes.ok) {
-          const tsData = await tsRes.json();
-          state.peers = buildFallbackPeersFromStatus(tsData);
-        } else {
-          state.peers = [];
-        }
-        if (togRes.ok) {
-          const togData = await togRes.json();
-          state.sharing = normalizeSharing(togData);
-        }
-        state.error = null;
-        return;
-      }
-
-      if (peersRes.status === HTTP_UNAUTHORIZED) {
-        state.error = "Auth required";
-        return;
-      }
-      state.error = "HTTP " + peersRes.status;
-    } catch (_) {
-      state.error = "Unavailable";
-    } finally {
-      state.loading = false;
-      render();
+    async function read(response) {
+      if (!response.ok) throw Error(response.status === HTTP_UNAUTHORIZED ? "Auth required" : "HTTP " + response.status);
+      const data = await response.json();
+      if (!data || data.ok === false) throw Error("Unavailable");
+      return data;
     }
-  }
-
-  async function fetchTogglesOnly() {
     try {
-      const res = await fetch(ENDPOINT_TOGGLES, buildFetchInit("GET"));
-      if (res.ok) {
-        const data = await res.json();
-        state.sharing = normalizeSharing(data);
+      const res = await fetch(ENDPOINT_FLEET_PEERS, buildFetchInit("GET"));
+      const fallback = res.status === HTTP_NOT_FOUND;
+      const data = fallback ? await read(await fetch(ENDPOINT_TAILSCALE_STATUS, buildFetchInit("GET"))) : await read(res);
+      const peers = fallback ? buildFallbackPeersFromStatus(data) : data.peers;
+      if (!Array.isArray(peers)) throw Error("Peers unavailable");
+      const sharing = normalizeSharing(data.fleet_sharing ? data : await read(await fetch(ENDPOINT_TOGGLES, buildFetchInit("GET"))));
+      if (generation !== state.generation) return;
+      Object.assign(state, { peers, sharing, fallbackMode: fallback, confirmed: true, error: null });
+    } catch (err) {
+      if (generation !== state.generation) return;
+      state.confirmed = false;
+      state.error = err.message || "Unavailable";
+    } finally {
+      if (generation === state.generation) {
+        state.loading = false;
+        render();
       }
-    } catch (_) {}
+    }
   }
 
   function createToggleSwitch(checked, ariaLabel, onClick) {
@@ -64033,8 +64135,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     const enabledCount = countEnabledDefaults();
     const overrideCount = countPeerOverrides();
     summaryPill.className = "tag mono " + (state.error ? "warn" : "ok");
-    if (state.error) {
-      summaryPill.textContent = state.error;
+    if (!state.confirmed || state.error) {
+      summaryPill.textContent = state.error || "Checking sharing settings…";
     } else {
       const baseText = enabledCount + "/" + CAPABILITIES.length + " defaults ON";
       summaryPill.textContent = overrideCount > 0
@@ -64065,6 +64167,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
 
     head.append(headLeft, actions);
     card.appendChild(head);
+    if (!state.confirmed) { mount.replaceChildren(card); return; }
 
     // Matrix
     const matrix = document.createElement("div");
@@ -64630,11 +64733,6 @@ function fwRecentWork(host, work) {
   if (toggleBtn) toggleBtn.addEventListener("click", () => setDrawerOpen(true));
   if (closeBtn) closeBtn.addEventListener("click", () => setDrawerOpen(false));
   if (backdrop) backdrop.addEventListener("click", () => setDrawerOpen(false));
-  document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && sidebar && sidebar.classList.contains("is-open")) {
-      setDrawerOpen(false);
-    }
-  });
 
   function openInspector() {
     const dlg = document.getElementById("fwThreadInspectorDialog");
@@ -66101,6 +66199,23 @@ function fwRecentWork(host, work) {
     };
 
   const localThreadsCache = new Map();
+  const confirmedThreadSizes = new Map();
+  const THREAD_CACHE_BYTES = 8 * 1024 * 1024;
+  function budgetConfirmedHistory(tid) {
+    const key = String(tid);
+    confirmedThreadSizes.delete(key);
+    const list = localThreadsCache.get(key);
+    if (list) confirmedThreadSizes.set(key, JSON.stringify(list).length * 2);
+    let bytes = 0;
+    for (const size of confirmedThreadSizes.values()) bytes += size;
+    for (const [id, size] of confirmedThreadSizes) {
+      if (bytes <= THREAD_CACHE_BYTES && confirmedThreadSizes.size <= 64) break;
+      if (id === key || window.__fwWorkingTurns?.has(id)) continue;
+      localThreadsCache.delete(id);
+      confirmedThreadSizes.delete(id);
+      bytes -= size;
+    }
+  }
   // Daemon notes (role "system", e.g. "Prompt failed: …" or "Prompt stopped.") render as
   // system rows, so they are never mistaken for replies or sent back to the model as history.
   function fwThreadMessageKind(role) {
@@ -66138,6 +66253,7 @@ function fwRecentWork(host, work) {
       metadata,
       rag_trace: ragTrace || null
     });
+    confirmedThreadSizes.delete(key);
     localThreadsCache.set(key, list.slice(-100));
     const thr = (allThreads || []).find((t) => String(t && (t.thread_id || t.id) || "") === key);
     if (thr && content) thr.snippet = String(content).slice(0, 120);
@@ -66342,6 +66458,8 @@ function fwRecentWork(host, work) {
   function syncAdhocThreads(list) {
     adhocLoadError = ""; // a fresh successful read supersedes any earlier Workers-tab fetch failure
     window.__fwAllAdhocThreads = list;
+    window.__fwRenderAdhocChips?.(list);
+    window.PromptTraceStore?.syncAdhoc(list);
     window.__fwMessageBubblePoll?.(list, true);
     allThreads = withMainConsole(mergeAdhocThreads(allThreads, allThreads));
     window.__fwAllThreads = allThreads;
@@ -67130,6 +67248,7 @@ function fwRecentWork(host, work) {
       const cachedMsgs = localThreadsCache.get(String(tid)) || [];
       const msgs = fwPickThreadMessages(serverMsgs, cachedMsgs, thread);
       if (msgs !== cachedMsgs) fwSyncThreadCache(localThreadsCache, tid, msgs);
+      if (msgs === serverMsgs) budgetConfirmedHistory(tid);
       if (Array.isArray(thread.clear_events) && thread.clear_events.length > 0) {
         const lastClear = thread.clear_events[thread.clear_events.length - 1];
         const marker = String(lastClear?.handoff_message_id || lastClear?.cleared_at || thread.clear_events.length);
@@ -68047,7 +68166,10 @@ function fwRecentWork(host, work) {
       sbWorkersBadge.textContent = runningCount > 0 ? String(runningCount) : String(allItems.length);
       sbWorkersBadge.classList.toggle("is-live", runningCount > 0);
     }
-    if (!sbWorkersList) return;
+    if (!sbWorkersList || (typeof activeSidebarTab !== "undefined" && activeSidebarTab !== "workers")) return;
+    const signature = JSON.stringify([allItems, adhocLoadError, selectedWorkerKey, activeWorkerFilter]);
+    if (sbWorkersList.workerSignature === signature) return;
+    sbWorkersList.workerSignature = signature;
     // Worker load error text is shown via textContent (no innerHTML interpolation).
     const errNote = adhocLoadError ? document.createElement("div") : null;
     if (errNote) {
@@ -68150,24 +68272,34 @@ function fwRecentWork(host, work) {
     });
   }
 
+  let workersFrame;
   window.__fwRefreshSidebarWorkers = () => {
-    renderWorkersTab();
+    if (!workersFrame) workersFrame = requestAnimationFrame(() => { workersFrame = 0; renderWorkersTab(); });
   };
   window.__fwOpenSidebarWorkersTab = () => {
     setDrawerOpen(true);
     setSidebarTab("workers");
   };
 
+  // The sidebar, active stage and composer consume the same accepted snapshot.
+  window.__fwRefreshAdhoc = fetchAdhocWorkers;
+  async function pollAdhoc() {
+    const epoch = (window.__fwAdhocFetchEpoch ??= 0);
+    try {
+      const data = await fwReadAdhoc();
+      if (epoch === window.__fwAdhocFetchEpoch && data.threads !== window.__fwAllAdhocThreads) syncAdhocThreads(data.threads);
+    } catch (err) {
+      if (epoch !== window.__fwAdhocFetchEpoch) return;
+      adhocLoadError = "Ad-Hoc threads unavailable: " + err.message;
+      renderWorkersTab();
+    }
+  }
+  pollAdhoc();
+  fwVisibleInterval(pollAdhoc, 3000);
   fetchThreads();
-  fetchAdhocWorkers();
   fwVisibleInterval(() => {
     fetchThreads();
-    const adhocLive = activeThreadId === MAIN_CONSOLE_ID || String(activeThreadId).startsWith("adhoc_")
-      || (window.__fwAllAdhocThreads || []).some((a) => a && a.status === "running");
-    if (activeSidebarTab === "workers") window.__fwFetchSubs?.();
-    else if (adhocLive || window.__fwMessageBubblePoll?.active || (sidebar && sidebar.classList.contains("is-open"))) {
-      fetchAdhocWorkers();
-    }
+    if (activeSidebarTab === "workers") window.__fwFetchSubs?.(true);
   }, CHATS_THREADS_POLL_MS);
 })();
 </script>
@@ -68237,8 +68369,11 @@ function fwRecentWork(host, work) {
   const _bdOrig = { parent: null, next: null };
   const _ibOrig = { parent: null, next: null };
 
+  let railLauncher;
   function openDrawer(open) {
     if (!sidebar) return;
+    const wasOpen = sidebar.classList.contains("is-open");
+    if (open && !wasOpen) railLauncher = document.activeElement;
     sidebar.classList.remove("is-dragging");
     sidebar.style.removeProperty("transform");
     sidebar.style.removeProperty("transition");
@@ -68268,10 +68403,17 @@ function fwRecentWork(host, work) {
         mountForOverlay(backdrop, _bdOrig);
         mountForOverlay(sidebar, _sbOrig);
       }
+      sidebar.inert = false;
       sidebar.classList.add("is-open");
       if (backdrop) backdrop.hidden = false;
+      if (!wasOpen) document.getElementById("chatsCloseSidebarBtn")?.focus?.({ preventScroll: true });
     } else {
       sidebar.classList.remove("is-open");
+      sidebar.inert = true;
+      if (wasOpen) {
+        const fallback = document.getElementById("orchDockedThreadsBtn") || document.getElementById("orchDeskRailBtn");
+        (railLauncher !== document.body && railLauncher?.isConnected ? railLauncher : fallback)?.focus?.();
+      }
       if (backdrop) backdrop.hidden = true;
       if (window.innerWidth > 1023) {
         restoreFromOverlay(backdrop, _bdOrig);
@@ -73982,10 +74124,8 @@ function openServerOrigin(raw) {
   window.__fwAutoModePr4Wired = true;
 
   const DEFAULT_PROVIDERS = ["qwen4_local", "bonsai", "colab", "claude", "codex", "antigravity"];
-  const ADHOC_POLL_MS = 4000;
   const ADHOC_MAX_CHIPS = 6;
   let cachedPolicy = null;
-  let adhocTimer = null;
 
   function toast(msg) {
     if (typeof window.showToast === "function") {
@@ -74366,10 +74506,12 @@ function openServerOrigin(raw) {
       pmWrap.appendChild(backlogBtn);
     }
 
-    async function refreshAdhocChips() {
-      try {
-        const data = await apiJson("/v1/adhoc");
-        const threads = (window.__fwMessageBubblePoll?.(data.threads || [], true), (data.threads || []).slice(0, ADHOC_MAX_CHIPS));
+    let chipSignature = "";
+    function renderAdhocChips(list) {
+        const threads = list.slice(0, ADHOC_MAX_CHIPS);
+        const signature = JSON.stringify(threads);
+        if (chipSignature === signature) return;
+        chipSignature = signature;
         bar.textContent = "";
         threads.forEach((t) => {
           const dotColor = t.status === "running" ? "#38bdf8" : (t.status === "completed" ? "#34d399" : "#f87171");
@@ -74404,17 +74546,16 @@ function openServerOrigin(raw) {
                 e.stopPropagation();
                 try {
                   await apiJson("/v1/adhoc/" + encodeURIComponent(t.id), { method: "DELETE" });
-                  refreshAdhocChips();
+                  window.__fwRefreshAdhoc?.();
                 } catch (_) {}
               }
             }, ["×"]));
           }
           bar.appendChild(chip);
         });
-      } catch (_) {}
     }
-    refreshAdhocChips();
-    adhocTimer = fwVisibleInterval(refreshAdhocChips, ADHOC_POLL_MS);
+    window.__fwRenderAdhocChips = renderAdhocChips;
+    renderAdhocChips(window.__fwAllAdhocThreads || []);
   }
 
   function init() {
@@ -77361,7 +77502,8 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
 
       /* Escape closes inspector */
       this._listen(document, "keydown", (ev) => {
-        if (ev.key === "Escape" && this.selectedNodeId) {
+        if (ev.key === "Escape" && this.selectedNodeId && !ev.defaultPrevented && !window.__fwLayerOccluded?.(dom.root)) {
+          ev.preventDefault();
           this.selectedNodeId = null;
           this._renderInspector();
           this._renderStageRail();
@@ -77809,6 +77951,12 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
             }
           } catch (_) {}
         };
+        es.addEventListener("trace", es.onmessage);
+        es.addEventListener("done", ev => {
+          if (this.sseSource !== es) return;
+          es.onmessage(ev);
+          this._closeTraceSse();
+        });
         es.onerror = () => {
           if (this.sseSource === es) this._closeTraceSse();
         };
@@ -79765,7 +79913,17 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
       }));
     }
 
-    host.replaceChildren(frag);
+    // Reuse unchanged details nodes, preserving focus and expanded state across ticks.
+    const oldRows = new Map(Array.from(host.children, row => [row.dataset.rowKey, row]));
+    let cursor = host.firstChild;
+    for (const row of Array.from(frag.children)) {
+      const old = row.dataset.rowKey && oldRows.get(row.dataset.rowKey);
+      oldRows.delete(row.dataset.rowKey);
+      const node = old && old.isEqualNode(row) ? old : row;
+      if (node === cursor) cursor = cursor.nextSibling;
+      else host.insertBefore(node, cursor);
+    }
+    while (cursor) { const next = cursor.nextSibling; cursor.remove(); cursor = next; }
   }
 
   function buildCollapsibleRow(opts) {
@@ -79907,8 +80065,10 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
       }
       liveTextBox.hidden = false;
       liveTextBox.classList.toggle("is-error", isErr);
+      if (liveTextBox.textContent === text) return;
+      const follow = liveTextBox.scrollHeight - liveTextBox.clientHeight - liveTextBox.scrollTop <= 12;
       liveTextBox.textContent = text;
-      liveTextBox.scrollTop = liveTextBox.scrollHeight;
+      if (follow) liveTextBox.scrollTop = liveTextBox.scrollHeight;
     }
 
     function ensureOrbitMounted() {
@@ -79917,7 +80077,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
         orbitInst = window.FwOrbisTraceOrbit.mount(orbitHost, {
           initialView: "orbit",
           consoleLabel: "Console / Timeline",
-          pollAdhoc: true,
+          pollAdhoc: false,
           syncHostGlobals: true,
           onToggleView: (next) => {
             if (next === "console") {
@@ -79974,14 +80134,23 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
       setStageView(currentView, false);
     });
 
-    const unsub = PromptTraceStore.subscribe((snap) => {
+    let paintFrame = 0;
+    const paint = () => {
+      paintFrame = 0;
+      const snap = PromptTraceStore.getSnapshot();
       updateLiveText(snap);
-      if (orbitInst && !isCollapsed) {
+      if (orbitInst && !isCollapsed && !orbitHost.hidden) {
         try { orbitInst.updateTrace(snap); } catch (_) {}
       }
       if (!timelineHost.hidden) {
         renderInlineTimelineInto(timelineHost, snap, window.__fwOrchSubagents);
       }
+    };
+    const unsub = PromptTraceStore.subscribe(snap => {
+      if (snap.done) {
+        if (paintFrame) cancelAnimationFrame(paintFrame);
+        paint();
+      } else if (!paintFrame) paintFrame = requestAnimationFrame(paint);
     });
 
     updateLiveText(PromptTraceStore.getSnapshot());
@@ -80006,6 +80175,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
       },
       destroy: () => {
         try { unsub(); } catch (_) {}
+        if (paintFrame) cancelAnimationFrame(paintFrame);
         if (orbitInst) {
           try { orbitInst.destroy(); } catch (_) {}
           orbitInst = null;
@@ -80017,6 +80187,18 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
   /* ── Standalone Delegate Finished Milestones in Chat Stream ──────────── */
 
   const seenDelegateStatus = new Map();
+  const terminalDelegates = new Set();
+  function rememberDelegate(id, status) {
+    seenDelegateStatus.set(id, status);
+    terminalDelegates.delete(id);
+    if (!/^(completed|finished|done|ok|failed|cancelled|canceled|stopped|aborted)$/.test(status)) return;
+    terminalDelegates.add(id);
+    if (terminalDelegates.size > 2048) {
+      const oldest = terminalDelegates.values().next().value;
+      terminalDelegates.delete(oldest);
+      seenDelegateStatus.delete(oldest);
+    }
+  }
   let delegatesSeeded = false;
 
   function processDelegateTransitions(subSnap) {
@@ -80026,7 +80208,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
     if (!delegatesSeeded) {
       subs.forEach((s) => {
         const id = String(s.thread_id || s.subagent_id || s.id || "");
-        if (id) seenDelegateStatus.set(id, String(s.status || "").toLowerCase());
+        if (id) rememberDelegate(id, String(s.status || "").toLowerCase());
       });
       delegatesSeeded = true;
       return;
@@ -80037,7 +80219,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
       if (!id) return;
       const nextSt = String(s.status || "").toLowerCase();
       const prevSt = seenDelegateStatus.get(id);
-      seenDelegateStatus.set(id, nextSt);
+      rememberDelegate(id, nextSt);
 
       const wasRunning = prevSt === "running" || prevSt === "working" || prevSt === "active" || prevSt === "starting";
       const isNowDone = nextSt === "completed" || nextSt === "done" || nextSt === "ok" || nextSt === "finished";
@@ -80096,6 +80278,12 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
 
     const headItem = offlineQueue[0];
     PromptTraceStore.setPendingConnection(headItem);
+    const message = headItem.failed || (headItem.sending ? "Sending…" : "Pending send · waiting for connection");
+    if (existing && existing.dataset.status !== message) {
+      offlineStageCtl?.destroy();
+      offlineStageCtl = null;
+      existing.remove();
+    }
 
     if (existing && offlineStageCtl) {
       const cntEl = existing.querySelector("[data-fw-offline-count]");
@@ -80122,7 +80310,29 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
     dot.setAttribute("aria-hidden", "true");
     const txt = document.createElement("span");
     txt.className = "fw-work-text";
-    txt.textContent = "Pending send · waiting for connection";
+    wrap.dataset.status = message;
+    txt.textContent = message;
+    if (headItem.failed) {
+      for (const label of ["Retry", "Remove from queue"]) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "mini-btn";
+        button.textContent = label;
+        button.addEventListener("click", () => {
+          if (offlineQueue[0] !== headItem || headItem.sending) return;
+          if (label === "Retry") {
+            if (!confirm("Check the original thread first. Retrying may repeat a delivered prompt. Retry now?")) return;
+            headItem.failed = "";
+            flushOfflineQueue();
+          } else {
+            offlineQueue.shift();
+            if (headItem.entry?.pendingStateEl) headItem.entry.pendingStateEl.textContent = "Removed from queue";
+          }
+          renderOfflinePendingBubble();
+        });
+        txt.append(button);
+      }
+    }
     const chip = document.createElement("span");
     chip.className = "fw-work-chip mono";
     chip.setAttribute("data-fw-offline-count", "1");
@@ -80133,7 +80343,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
     stream.appendChild(wrap);
     stream.scrollTop = stream.scrollHeight;
 
-    offlineStageCtl = mountStageInBubble(wrap, "Pending send · waiting for connection");
+    offlineStageCtl = mountStageInBubble(wrap, message);
   }
 
   function attachCancelButton(entry, itemId) {
@@ -80146,9 +80356,10 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
     cancelBtn.textContent = "Cancel";
     cancelBtn.addEventListener("click", () => {
       const idx = offlineQueue.findIndex((q) => q.id === itemId);
-      if (idx >= 0) offlineQueue.splice(idx, 1);
+      if (idx < 0 || offlineQueue[idx].sending) return;
+      const [removed] = offlineQueue.splice(idx, 1);
       if (entry.pendingStateEl) {
-        entry.pendingStateEl.textContent = "Cancelled before send";
+        entry.pendingStateEl.textContent = removed.failed ? "Removed from queue" : "Cancelled before send";
       }
       cancelBtn.remove();
       renderOfflinePendingBubble();
@@ -80159,13 +80370,14 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
   function queueOfflinePrompt(message) {
     const clean = String(message || "").trim();
     if (!clean) return null;
+    const { thread, route } = window.__fwComposerSnapshot();
     const id = "offline_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7);
     const createdAt = Date.now();
     const pendingTime = new Date(createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
     const entry = typeof window.__fwOrchAddEntry === "function"
       ? window.__fwOrchAddEntry("user", "You", clean, { pendingConnection: true, pendingTime: pendingTime })
       : null;
-    const item = { id: id, text: clean, createdAt: createdAt, entry: entry };
+    const item = { id, text: clean, createdAt, entry, thread, route };
     offlineQueue.push(item);
     attachCancelButton(entry, id);
     renderOfflinePendingBubble();
@@ -80200,14 +80412,40 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
     try {
       while (offlineQueue.length > 0 && !isConnectionOffline()) {
         if (typeof window.__fwOrchIsRunning === "function" && window.__fwOrchIsRunning()) break;
-        const item = offlineQueue.shift();
-        renderOfflinePendingBubble();
-        markEntryFlushed(item.entry);
-        if (typeof window.showToast === "function") {
-          window.showToast("Connection restored — sending queued prompt");
+        const item = offlineQueue[0];
+        if (item.failed) break;
+        const current = window.__fwComposerSnapshot();
+        if ((current.thread !== item.thread && current.thread !== item.target) || current.route !== item.route) {
+          item.failed = "Return to the original thread and routing settings to retry.";
+          break;
         }
-        await window.__fwOrchDispatchPrompt(item.text, { existingEntry: item.entry, attachments: [] });
+        item.sending = true;
+        const cancel = item.entry?.row?.querySelector(".fw-pending-conn-cancel");
+        if (cancel) cancel.disabled = true;
+        let result;
+        try {
+          result = await window.__fwOrchDispatchPrompt(item.text, {
+            queued: true, existingEntry: item.entry, attachments: [], promptId: item.id,
+            skipNlRoute: true, route: item.route, targetThreadId: item.target,
+            skipEnsureThread: !!item.target, onTarget: id => { item.target = id; }
+          });
+        } catch { result = { networkError: true }; }
+        finally {
+          item.sending = false;
+          if (cancel) cancel.disabled = false;
+        }
+        if (result?.ok !== true || result.aborted) {
+          item.failed = result?.error || "Delivery unknown. Check the original thread.";
+          if (item.entry?.pendingStateEl) item.entry.pendingStateEl.textContent = item.failed;
+          break;
+        }
+        offlineQueue.shift();
+        if (result.routedToSideChat) {
+          if (item.entry?.pendingStateEl) item.entry.pendingStateEl.textContent = "Saved as Side Chat draft";
+        } else markEntryFlushed(item.entry);
       }
+    } catch (err) {
+      if (offlineQueue.length) offlineQueue[0].failed = err.message || "Delivery unknown";
     } finally {
       flushingOffline = false;
       renderOfflinePendingBubble();
@@ -80318,25 +80556,17 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
     pillObs.observe(reconnectPill, { attributes: true, attributeFilter: ["hidden"] });
   }
 
-  /* Periodic lightweight /v1/adhoc sync while active turn is open + offline queue auto-probe */
+  /* Offline queue auto-probe */
   const OFFLINE_QUEUE_PROBE_MS = 3000;
   fwVisibleInterval(() => {
     if (document.hidden) return;
-    if (offlineQueue.length > 0 && !flushingOffline && typeof window.fetch === "function") {
+    if (offlineQueue.length > 0 && !offlineQueue[0].failed && !flushingOffline && typeof window.fetch === "function") {
       window.fetch("/v1/health", { cache: "no-store", credentials: "same-origin" })
         .then((r) => {
           if (r && r.ok) {
             window.__fwTailscaleOffline = false;
             flushOfflineQueue();
           }
-        })
-        .catch(() => {});
-    }
-    if (activeStageCtl && typeof window.fetch === "function") {
-      window.fetch("/v1/adhoc", { cache: "no-store" })
-        .then((r) => (r && r.ok ? r.json() : null))
-        .then((d) => {
-          if (d && Array.isArray(d.threads)) PromptTraceStore.syncAdhoc(d.threads);
         })
         .catch(() => {});
     }
@@ -80414,12 +80644,13 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
 
   function ensurePicker() {
     if (backdrop) return backdrop;
-    backdrop = document.createElement("div");
+    backdrop = document.createElement("dialog");
     backdrop.id = "fwModePickerBackdrop";
     backdrop.className = "fw-mode-picker-backdrop";
+    backdrop.setAttribute("aria-label", "Switch Experience Mode");
     backdrop.hidden = true;
     backdrop.innerHTML =
-      '<div class="fw-mode-picker-sheet" role="dialog" aria-modal="true" aria-label="Switch Experience Mode">' +
+      '<div class="fw-mode-picker-sheet">' +
         '<div class="fw-mode-picker-head">' +
           '<span class="fw-mode-picker-title">Experience Mode</span>' +
           '<button type="button" class="fw-mode-picker-close" aria-label="Close mode picker">&times;</button>' +
@@ -80432,11 +80663,16 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
     const closeBtn = backdrop.querySelector(".fw-mode-picker-close");
     if (closeBtn) closeBtn.addEventListener("click", closeModePicker);
     document.body.appendChild(backdrop);
-    document.addEventListener("keydown", (ev) => {
-      if (ev.key === "Escape" && backdrop && !backdrop.hidden) {
-        ev.preventDefault();
-        closeModePicker();
-      }
+    backdrop.addEventListener("cancel", ev => { ev.preventDefault(); closeModePicker(); });
+    backdrop.addEventListener("keydown", ev => {
+      if (!["ArrowUp","ArrowDown","Home","End"].includes(ev.key)) return;
+      const items = Array.from(backdrop.querySelectorAll("[role=menuitemradio]"));
+      const index = items.indexOf(ev.target);
+      if (index < 0) return;
+      ev.preventDefault();
+      const next = ev.key === "Home" ? 0 : ev.key === "End" ? items.length - 1
+        : (index + (ev.key === "ArrowUp" ? -1 : 1) + items.length) % items.length;
+      items[next].focus();
     });
     return backdrop;
   }
@@ -80445,12 +80681,16 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
     const bd = ensurePicker();
     renderPickerOptions();
     bd.hidden = false;
+    if (!bd.open) { if (typeof bd.showModal === "function") bd.showModal(); else bd.setAttribute("open", ""); }
     const activeOpt = bd.querySelector(".fw-mode-picker-opt.is-active") || bd.querySelector(".fw-mode-picker-opt");
     if (activeOpt && typeof activeOpt.focus === "function") activeOpt.focus();
   }
 
   function closeModePicker() {
-    if (backdrop) backdrop.hidden = true;
+    if (backdrop) {
+      if (typeof backdrop.close === "function") backdrop.close(); else backdrop.removeAttribute("open");
+      backdrop.hidden = true;
+    }
   }
 
   window.fwOpenModePicker = openModePicker;
@@ -81182,6 +81422,23 @@ html.fw-pip-mode body { font-size: 13px; }
     } catch (_) {}
   }
 
+  function enableKeyboardResize(handle, pane, min, max, reset, apply, direction) {
+    handle.tabIndex = 0;
+    handle.setAttribute("aria-controls", pane.id);
+    handle.setAttribute("aria-valuemin", min);
+    handle.setAttribute("aria-valuemax", max);
+    const update = () => {
+      if (pane.offsetWidth) handle.setAttribute("aria-valuenow", pane.offsetWidth);
+    };
+    new ResizeObserver(update).observe(pane);
+    update();
+    handle.addEventListener("keydown", ev => {
+      const widths = { Home: min, End: max, Enter: reset, ArrowLeft: pane.offsetWidth - direction * 16, ArrowRight: pane.offsetWidth + direction * 16 };
+      if (!Object.hasOwn(widths, ev.key)) return;
+      ev.preventDefault();
+      handle.setAttribute("aria-valuenow", apply(widths[ev.key], true));
+    });
+  }
   function applyLeftWidth(px, persist) {
     const w = clamp(px, LEFT_MIN, Math.min(LEFT_MAX, Math.max(LEFT_MIN, window.innerWidth - 360)));
     document.documentElement.style.setProperty("--fw-left-drawer-w", w + "px");
@@ -81220,6 +81477,7 @@ html.fw-pip-mode body { font-size: 13px; }
       h.setAttribute("aria-label", "Resize Chats sidebar");
       h.title = "Drag to resize sidebar (double-click to reset)";
       sidebar.appendChild(h);
+      enableKeyboardResize(h, sidebar, LEFT_MIN, LEFT_MAX, LEFT_DEF, applyLeftWidth, 1);
 
       h.addEventListener("dblclick", (e) => {
         if (!mq.matches) return;
@@ -81274,6 +81532,7 @@ html.fw-pip-mode body { font-size: 13px; }
       h.setAttribute("aria-label", "Resize right drawer");
       h.title = "Drag to resize drawer (double-click to reset)";
       rdrawer.appendChild(h);
+      enableKeyboardResize(h, rdrawer, RIGHT_MIN, RIGHT_MAX, RIGHT_DEF, applyRightWidth, -1);
 
       h.addEventListener("dblclick", (e) => {
         if (!mq.matches) return;
@@ -81515,6 +81774,21 @@ html body #orchToolsMenu #orchSuggestBtn.fw-tools-suggest[aria-pressed="true"] {
   function syncDesktopHeaderClearance() {
     const header = document.querySelector(".app-header");
     if (!header) return;
+    const inner = header.querySelector(".header-inner");
+    const brand = header.querySelector(".brand");
+    const controls = header.querySelector(".header-controls");
+    const nav = header.querySelector(".desktop-nav");
+    if (window.innerWidth >= 1024 && inner && brand && controls && nav) {
+      const style = getComputedStyle(inner);
+      const width = inner.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+      // Wrapped rows have a smaller scrollWidth. Measure the same single row in both layouts.
+      const gap = parseFloat(getComputedStyle(brand).columnGap) || 0;
+      const widths = Array.from(brand.children, child => child.getBoundingClientRect().width).filter(Boolean);
+      const brandWidth = widths.reduce((sum, width) => sum + width, 0) + Math.max(0, widths.length - 1) * gap;
+      const side = Math.max(brandWidth, controls.scrollWidth);
+      const required = nav.scrollWidth + 2 * (side + (parseFloat(style.columnGap) || 0));
+      inner.classList.toggle("fw-stack-nav", required > width);
+    }
     const rect = header.getBoundingClientRect();
     if (rect.height > 0) {
       document.documentElement.style.setProperty("--fw-desktop-header-h", Math.ceil(rect.height) + "px");
@@ -81528,7 +81802,9 @@ html body #orchToolsMenu #orchSuggestBtn.fw-tools-suggest[aria-pressed="true"] {
   window.addEventListener("fw-tab-change", () => window.requestAnimationFrame(syncDesktopHeaderClearance));
   const hdrEl = document.querySelector(".app-header");
   if (hdrEl && typeof window.ResizeObserver === "function") {
-    new window.ResizeObserver(syncDesktopHeaderClearance).observe(hdrEl);
+    const measure = new window.ResizeObserver(syncDesktopHeaderClearance);
+    measure.observe(hdrEl);
+    hdrEl.querySelectorAll(".header-inner,.brand,.header-controls,.desktop-nav").forEach(el => measure.observe(el));
   }
 
   // 2. Wire #orchDevicesBtn to open live Devices view on Monitor tab
@@ -83474,10 +83750,10 @@ import("./assets/generated/v1-routes.js").then(({ V1_ROUTES }) => {
   fwVisibleInterval(loadLanes, 15000);
 }).catch(error => console.error("Parallel work lanes unavailable", error));
 </script>
+<script defer src="assets/monitor_visibility_gate.js"></script>
 <script defer src="assets/ops_panels.js"></script>
 <script defer src="assets/safety_hooks_panel.js"></script>
 <script defer src="assets/chats_delegate_recovery.js"></script>
-<script defer src="assets/monitor_visibility_gate.js"></script>
 <script defer src="assets/settings_persistence_bridge.js"></script>
 <script defer src="assets/customizability_router.js"></script>
 <script defer src="assets/hooks_loops_controller.js"></script>

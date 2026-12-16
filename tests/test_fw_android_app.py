@@ -772,7 +772,7 @@ class FwAndroidStaticGuardrailsTests(unittest.TestCase):
 
         html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
         self.assertIn("autoExpand: manual || document.hidden || autoFloat", html)
-        self.assertIn("window.__fwMessageBubblePoll?.(data.threads || [], true)", html)
+        self.assertIn("window.__fwMessageBubblePoll?.(list, true)", html)
 
         node = shutil.which("node")
         if node:

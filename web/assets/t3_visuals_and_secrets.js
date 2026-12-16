@@ -136,15 +136,23 @@
       input.value = "";
       try {
         const { V1_ROUTES } = await import("./generated/v1-routes.js");
-        await fetch(V1_ROUTES.postSecretsIdCancel.replace("{id}", encodeURIComponent(reqId)), {
+        const response = await fetch(V1_ROUTES.postSecretsIdCancel.replace("{id}", encodeURIComponent(reqId)), {
           method: "POST",
           credentials: "same-origin",
           cache: "no-store",
           headers: { "Content-Type": "application/json" },
           body: "{}"
         });
-      } catch (_) {}
-      clearAndClose();
+        const receipt = await response.json();
+        const code = receipt?.error?.code;
+        const closed = (response.status === 404 && code === "secret_request_not_found") ||
+          (response.status === 409 && code === "secret_request_not_pending");
+        if (!closed && (!response.ok || receipt?.ok !== true)) throw Error();
+        clearAndClose();
+      } catch (_) {
+        errEl.textContent = "Cancellation unconfirmed. Retry Cancel.";
+        submitting = submitBtn.disabled = cancelBtn.disabled = false;
+      }
     }
 
     cancelBtn.addEventListener("click", handleCancel);
@@ -232,7 +240,8 @@
       }).catch(() => null);
       if (!resp || !resp.ok) return;
       const data = await resp.json().catch(() => null);
-      const pending = Array.isArray(data && data.pending) ? data.pending : [];
+      if (data?.ok === false || !Array.isArray(data?.pending) || data.pending.some(p => !p?.request_id)) return;
+      const pending = data.pending;
       if (activeRequest) {
         const stillThere = pending.some((p) => p && p.request_id === activeRequest.request_id);
         if (!stillThere && !submitting && modalRefs) {

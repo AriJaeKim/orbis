@@ -284,7 +284,10 @@
     setPillOpen(false);
   });
   document.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape" && nav.classList.contains("is-pill-open")) setPillOpen(false);
+    if (ev.key === "Escape" && nav.classList.contains("is-pill-open") && !ev.defaultPrevented && !window.__fwLayerOccluded?.(nav)) {
+      ev.preventDefault();
+      setPillOpen(false);
+    }
   });
 
   // Track live composer height so the default Orbit bubble always sits well above composer + floating pills

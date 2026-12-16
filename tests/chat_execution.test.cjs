@@ -96,7 +96,7 @@ test("T3, native delegates and Ad-Hoc flow through one live strip and worker lis
     fwPanelRead: async url => ({ data: url.includes("delegates") ? { delegates: allDelegates } : { threads: [] } }),
     fetch: async () => ({ ok: true, json: async () => ({ threads: [{ id: "adhoc_1", status: "cancelled" }] }) })
   });
-  vm.runInContext(status + section("let stripRequest =", "const orchOpenBtn =")
+  vm.runInContext(status + section("let adhocSnapshot;", "function fwAfterPaint") + section("let stripRequest =", "const orchOpenBtn =")
     + section("function collectSubagentEntries", "function findSubagentById")
     + section("function isOpenWorker(item)", "function renderWorkerDetailPanel"), ctx);
   await window.__fwFetchSubs();
