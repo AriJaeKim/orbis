@@ -255,6 +255,42 @@ test("storage failure retains inline claims and retries with capped backoff unti
   assert.ok([...m.timers.values()].every(ms => ms < 1000));
 });
 
+test("a failed 350ms drain cannot release a late steer before recovery persists it", async () => {
+  const m = mount({ running: false });
+  const queue = m.win.__fwSteerQueue;
+  const steer = { id: "steer_late", message: "keep me" };
+  const posts = [], attempts = [];
+  const fire = async ms => {
+    const timer = [...m.timers].find(([, delay]) => delay === ms)?.[0];
+    assert.ok(timer, "expected timer at " + ms);
+    m.timers.delete(timer);
+    await timer();
+  };
+  m.form.requestSubmit = () => { attempts.push(m.draft.value); throw Error("rejected"); };
+  m.win.dispatchEvent({ type: "fw:orch-turn-ended", detail: { threadKey: "t1" } });
+  await new Promise(setImmediate);
+  const save = m.ctx.sessionStorage.setItem;
+  m.ctx.sessionStorage.setItem = () => { throw Error("quota"); };
+  let reads = 0;
+  m.ctx.fetch = async (url, opts) => {
+    if (opts.method !== "POST") {
+      const steers = ++reads === 1 ? [steer] : [];
+      return { ok: true, json: async () => ({ steers, ack_required: true }) };
+    }
+    posts.push({ body: JSON.parse(opts.body), saved: m.queued() });
+    return { ok: true };
+  };
+  await queue.addLateSteer("pid", "t1", steer.message, steer.id);
+  await fire(350);
+  await fire(1000);
+  assert.deepEqual(posts, []);
+  assert.deepEqual(attempts, []);
+  m.ctx.sessionStorage.setItem = save;
+  await fire(2000);
+  assert.deepEqual(posts, [{ body: { id: "pid", ack_ids: [steer.id] }, saved: [steer.message] }]);
+  assert.deepEqual(m.queued(), [steer.message]);
+});
+
 test("a late steer during recovery gets a second drain without overlapping requests", async () => {
   const m = mount();
   let release;

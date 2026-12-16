@@ -36297,7 +36297,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const sq = window.__fwSteerQueue;
       const keepAsFollowUp = (label, steerId) => {
         setSteerState(label);
-        if (sq) sq.addFollowUp(threadKey, text, { front: true, steerId: steerId || "" });
+        if (steerId) sq?.addLateSteer(promptId, threadKey, text, steerId);
+        else sq?.addFollowUp(threadKey, text, { front: true });
       };
       if (demo) return true;
       if (!promptId) {
@@ -36324,7 +36325,6 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         }
         if (data.delivery === "next_turn") {
           keepAsFollowUp(STEER_STATE_FOLLOW_UP, data.steer.id);
-          if (sq) sq.sweep(promptId, threadKey);
           return true;
         }
         if (sq) sq.trackSteer(promptId, threadKey, data.steer.id);
@@ -63292,10 +63292,19 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     } else {
       t.items.push(entry);
     }
-    persist();
+    if (!persist() && steerId) {
+      t.items.splice(t.items.indexOf(entry), 1);
+      seenSteerIds.delete(steerId);
+      return false;
+    }
     refresh();
     scheduleDrain();
     return true;
+  }
+  function addLateSteer(promptId, threadKey, text, steerId, sideId) {
+    const saved = addFollowUp(threadKey, text, { front: true, steerId, sideId });
+    // Keep the message across empty drains. Only the daemon can request an acknowledgement.
+    return sweep(promptId, threadKey, saved ? [] : [{ id: steerId, message: text }]);
   }
   function trackSteer(promptId, threadKey, steerId) {
     if (!promptId || !steerId) return;
@@ -63546,7 +63555,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
 
   window.__fwSteerQueueMode = () => effectiveMode();
   window.__fwSteerQueuePref = () => sendMode;
-  window.__fwSteerQueue = { addFollowUp, trackSteer, sweep, currentKey, isRunHere };
+  window.__fwSteerQueue = { addFollowUp, addLateSteer, trackSteer, sweep, currentKey, isRunHere };
 
   // Run state and the active thread change outside this script; re-render and drain on change.
   fwVisibleInterval(() => {
@@ -63735,8 +63744,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       if (data?.ok !== true || !data.steer?.id) throw Error();
       note.steerId = data.steer.id;
       if (prompt && data.delivery === "next_turn") {
-        queue.addFollowUp(key, note.text, { front: true, steerId: data.steer.id, sideId: note.id });
-        queue.sweep(prompt, key);
+        queue.addLateSteer(prompt, key, note.text, data.steer.id, note.id);
       } else if (prompt) queue.trackSteer(prompt, key, data.steer.id);
       update(key, note.id, data.delivery === "next_turn" ? "Queued" : "Steered");
     } catch { update(key, note.id, "Failed"); }
