@@ -106,8 +106,68 @@ pub(super) struct CachedLiveSnapshot {
 pub(super) struct LiveSnapshotCacheState {
     pub(super) generation: u64,
     pub(super) entry: Option<CachedLiveSnapshot>,
+    builds: Vec<std::sync::Weak<SnapshotBuild>>,
     pub(super) hits: u64,
     pub(super) misses: u64,
+}
+
+/// Concurrent misses for the same inputs wait for one producer. No cache
+/// mutex is held during disk or probe work. Failed builds release waiters too.
+#[derive(Debug)]
+pub(super) struct SnapshotBuild {
+    pub(super) generation: u64,
+    fingerprint: LiveSnapshotFingerprint,
+    status: Value,
+    providers: Value,
+    pub(super) gate: Mutex<()>,
+}
+
+impl LiveSnapshotCacheState {
+    pub(super) fn hit(
+        &mut self,
+        fp: &LiveSnapshotFingerprint,
+        status: &Value,
+        providers: &Value,
+        ttl: Duration,
+    ) -> Option<Arc<[u8]>> {
+        let entry = self.entry.as_ref()?;
+        if entry.generation != self.generation
+            || entry.cached_at.elapsed() >= ttl
+            || entry.fingerprint != *fp
+            || entry.snap_status != *status
+            || entry.snap_providers != *providers
+        {
+            return None;
+        }
+        self.hits = self.hits.saturating_add(1);
+        Some(Arc::clone(&entry.body))
+    }
+
+    pub(super) fn build(
+        &mut self,
+        fp: &LiveSnapshotFingerprint,
+        status: &Value,
+        providers: &Value,
+    ) -> Arc<SnapshotBuild> {
+        self.builds.retain(|b| b.strong_count() > 0);
+        if let Some(build) = self.builds.iter().filter_map(|b| b.upgrade()).find(|b| {
+            b.generation == self.generation
+                && b.fingerprint == *fp
+                && b.status == *status
+                && b.providers == *providers
+        }) {
+            return build;
+        }
+        let build = Arc::new(SnapshotBuild {
+            generation: self.generation,
+            fingerprint: fp.clone(),
+            status: status.clone(),
+            providers: providers.clone(),
+            gate: Mutex::new(()),
+        });
+        self.builds.push(Arc::downgrade(&build));
+        build
+    }
 }
 
 /// Optional live/RAG/provider-test/export-import/service-probe/hardware/pr-snapshot/fleet backends wired into HTTP.

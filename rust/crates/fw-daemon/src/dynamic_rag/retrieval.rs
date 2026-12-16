@@ -83,6 +83,21 @@ pub trait RagVectorProvider: Send + Sync {
     fn query(&self, text: &str, project: Option<&str>, metadata_only: bool)
     -> Option<CompactQuery>;
 
+    /// Providers doing blocking work can enforce the caller's absolute deadline.
+    fn search_until(
+        &self,
+        text: &str,
+        project: Option<&str>,
+        metadata_only: bool,
+        top_k: usize,
+        deadline: std::time::Instant,
+    ) -> VectorSearch {
+        if std::time::Instant::now() >= deadline {
+            return VectorSearch::Fallback(VectorFallbackReason::StageTimeout);
+        }
+        self.search(text, project, metadata_only, top_k)
+    }
+
     /// Ranked vector hits for `text`, or the honest reason none could be produced.
     /// Live providers that stream sharded collections override this; the default
     /// adapts [`RagVectorProvider::query`].

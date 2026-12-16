@@ -225,6 +225,8 @@ fn hundred_appends_write_under_ten_percent_of_full_rewrites() {
     }
     println!("append bytes: {written}; full rewrite bytes: {rewrite_bytes}");
     assert!(written * 10 <= rewrite_bytes);
+    // Previously 0 + 1 + ... + 99 old records were parsed.
+    assert_eq!(store.logs.lock().unwrap().parsed, 0);
     drop(store);
     let reopened = ThreadStore::open(&root).unwrap();
     assert_eq!(thread.messages.len(), 100);

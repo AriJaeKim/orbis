@@ -17,6 +17,8 @@ mod delegates;
 pub(crate) mod project_assignment;
 mod handoff;
 mod log_io;
+mod listing;
+mod verified_log;
 mod model;
 mod restart;
 mod scheduled;

@@ -352,15 +352,24 @@ impl ScheduleService {
     }
 
     pub(crate) fn annotate_run(&self, schedule: &mut serde_json::Value) {
+        self.run_annotator()(schedule);
+    }
+
+    pub(crate) fn run_annotator(&self) -> impl Fn(&mut serde_json::Value) + use<> {
+        let active = self.lock_retries().running.clone();
+        move |schedule| Self::annotate_with(&active, schedule)
+    }
+
+    fn annotate_with(active: &BTreeSet<String>, schedule: &mut serde_json::Value) {
         let Some(rows) = schedule.get_mut("run_history").and_then(serde_json::Value::as_array_mut) else {
             return;
         };
-        let retries = self.lock_retries();
         for row in rows.iter_mut().filter(|row| row["status"] == "pending") {
-            let running = row["occurrence_id"].as_str().is_some_and(|id| retries.running.contains(id));
+            let running = row["occurrence_id"]
+                .as_str()
+                .is_some_and(|id| active.contains(id));
             row["run_status"] = serde_json::json!(if running { "running" } else { "queued" });
         }
-        drop(retries);
         if let Some(row) = rows.last() {
             schedule["last_run_status"] = row.get("run_status").unwrap_or(&row["status"]).clone();
         }

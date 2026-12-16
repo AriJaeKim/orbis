@@ -32,6 +32,7 @@ const STOP_WORDS: &[&str] = &[
 #[derive(Clone)]
 pub struct CompositeLocalRagRetriever {
     thread_state_dir: Option<PathBuf>,
+    store: Arc<std::sync::OnceLock<ThreadStore>>,
     rag_backend: Option<Arc<dyn RagBackend>>,
     vectors: Option<Arc<dyn RagVectorProvider>>,
     #[cfg(test)]
@@ -56,6 +57,7 @@ impl CompositeLocalRagRetriever {
     pub fn new() -> Self {
         Self {
             thread_state_dir: None,
+            store: Default::default(),
             rag_backend: None,
             vectors: None,
             #[cfg(test)]
@@ -68,6 +70,7 @@ impl CompositeLocalRagRetriever {
     #[must_use]
     pub fn with_thread_state_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.thread_state_dir = Some(dir.into());
+        self.store = Default::default();
         self
     }
 
@@ -108,18 +111,20 @@ impl CompositeLocalRagRetriever {
         metadata_only: bool,
     ) -> Option<Vec<RagHitItem>> {
         let dir = self.thread_state_dir.as_deref()?;
-        let store = ThreadStore::open(dir).ok()?;
-        let threads = store.list_threads().ok()?;
-        let delegates = store
-            .list_delegates()
-            .map(|mut items| {
-                items.truncate(MAX_THREAD_RAG_DELEGATES);
-                items
-            })
-            .unwrap_or_default();
-        if threads.is_empty() && delegates.is_empty() {
-            return None;
+        if self.store.get().is_none() {
+            let _ = self.store.set(ThreadStore::open(dir).ok()?);
         }
+        let store = self.store.get()?;
+        let scope = project.map(str::trim).filter(|p| !p.is_empty());
+        let threads = store.list_page(scope, None, None).ok()?;
+        // An empty project is available (the unfiltered store always includes Main Console).
+        let delegates = if threads.is_empty() {
+            Vec::new()
+        } else {
+            store
+                .latest_delegates(MAX_THREAD_RAG_DELEGATES)
+                .unwrap_or_default()
+        };
         let req = ThreadRagQuery {
             query: query.to_owned(),
             project_id: project.map(str::to_owned),
@@ -363,6 +368,24 @@ impl RagRetriever for CompositeLocalRagRetriever {
     }
 }
 
+// An uncooperative third-party provider may outlive its receiver. Charge
+// admission until the actual worker exits, including panic and spawn failure.
+const MAX_VECTOR_WORKERS: usize = 8;
+struct WorkerSlot<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> WorkerSlot<'a> {
+    fn acquire(active: &'a std::sync::atomic::AtomicUsize) -> Option<Self> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let slot = Self(active);
+        (active.fetch_add(1, Relaxed) < MAX_VECTOR_WORKERS).then_some(slot)
+    }
+}
+impl Drop for WorkerSlot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Run one vector search on a worker so a slow embedder or shard scan cannot stall the turn.
 fn run_vector_stage(
     provider: &Arc<dyn RagVectorProvider>,
@@ -375,19 +398,28 @@ fn run_vector_stage(
     if budget.is_zero() {
         return VectorSearch::Fallback(VectorFallbackReason::StageTimeout);
     }
+    static ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let deadline = Instant::now() + budget;
+    let Some(slot) = WorkerSlot::acquire(&ACTIVE) else {
+        return VectorSearch::Fallback(VectorFallbackReason::StageTimeout);
+    };
     let (tx, rx) = mpsc::channel();
     let provider = Arc::clone(provider);
     let (query, project) = (query.to_owned(), project.map(str::to_owned));
     let spawned = thread::Builder::new()
         .name(RAG_STAGE_WORKER_THREAD_NAME.to_owned())
         .spawn(move || {
-            let _ = tx.send(provider.search(&query, project.as_deref(), metadata_only, top_k));
+            let _slot = slot;
+            let result =
+                provider.search_until(&query, project.as_deref(), metadata_only, top_k, deadline);
+            let _ = tx.send(result);
         });
     if spawned.is_err() {
         return VectorSearch::Fallback(VectorFallbackReason::ProviderFailed);
     }
-    match rx.recv_timeout(budget) {
-        Ok(result) => result,
+    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(result) if Instant::now() < deadline => result,
+        Ok(_) => VectorSearch::Fallback(VectorFallbackReason::StageTimeout),
         Err(mpsc::RecvTimeoutError::Timeout) => {
             VectorSearch::Fallback(VectorFallbackReason::StageTimeout)
         }
@@ -443,4 +475,73 @@ pub fn extract_query_terms(prompt: &str) -> Vec<String> {
         push_term(&current, &mut seen, &mut terms);
     }
     terms
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_slots_are_reclaimed_on_worker_exit_only() {
+        let active = std::sync::atomic::AtomicUsize::new(0);
+        let mut workers: Vec<_> = (0..MAX_VECTOR_WORKERS)
+            .map(|_| WorkerSlot::acquire(&active).unwrap())
+            .collect();
+        assert!(WorkerSlot::acquire(&active).is_none());
+        workers.pop();
+        assert!(WorkerSlot::acquire(&active).is_some());
+    }
+
+    #[test]
+    fn warm_thread_search_tracks_edits_scope_and_deletion() {
+        use crate::threads::{NewMessage, NewThread};
+        let dir = crate::storage::tests::temp_root("warm-scope");
+        let store = ThreadStore::open(&dir).unwrap();
+        let retriever = CompositeLocalRagRetriever::new().with_thread_state_dir(&dir);
+        let now = chrono::Utc::now();
+        for project in ["alpha", "bravo"] {
+            store
+                .create_thread(
+                    NewThread {
+                        id: Some(project.into()),
+                        title: project.into(),
+                        provider: "codex".into(),
+                        model: "m".into(),
+                        project_id: Some(project.into()),
+                    },
+                    now,
+                )
+                .unwrap();
+            store
+                .append_message(
+                    project,
+                    NewMessage {
+                        id: Some("first".into()),
+                        role: "user".into(),
+                        content: "turboprobe turboprobe".into(),
+                        finish_reason: None,
+                        partial: false,
+                    },
+                    now,
+                )
+                .unwrap();
+        }
+        let query = |scope, metadata_only| {
+            retriever
+                .query_threads("turboprobe", Some(scope), 10, metadata_only)
+                .unwrap()
+        };
+        let hits = query("alpha", false);
+        assert!(!hits.is_empty());
+        assert!(hits.iter().all(|h| h.path_or_id == "thread:alpha"));
+        assert_eq!(hits, query("alpha", false));
+        assert!(!query("alpha", true)[0].snippet.contains("turboprobe"));
+        let path = store.threads_dir().join("alpha.messages.jsonl");
+        let bytes = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, bytes.replace("turboprobe", "otherprobe")).unwrap();
+        assert!(query("alpha", false).is_empty());
+        store.delete_thread("bravo").unwrap();
+        assert!(query("bravo", false).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

@@ -44,6 +44,10 @@ fn generate_schedule_id(
 pub struct ScheduleStore {
     pub(super) path: Option<PathBuf>,
     items: Mutex<BTreeMap<String, ScheduleRecord>>,
+    // Guarded in items -> revision order. Never use metadata as evidence of equality.
+    revision: Mutex<Option<blake3::Hash>>,
+    #[cfg(test)]
+    parses: AtomicUsize,
     due_hint: crate::due_hint::DueHint,
     #[cfg(test)]
     pub(super) fail_persist: AtomicBool,
@@ -57,6 +61,9 @@ impl ScheduleStore {
     pub fn in_memory() -> Self {
         Self {
             path: None,
+            revision: Mutex::default(),
+            #[cfg(test)]
+            parses: AtomicUsize::new(0),
             items: Mutex::new(BTreeMap::new()),
             due_hint: crate::due_hint::DueHint::new(),
             #[cfg(test)]
@@ -70,18 +77,30 @@ impl ScheduleStore {
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ScheduleError> {
         let path = path.as_ref().to_path_buf();
-        let map = Self::read_records(&path)?;
-        Ok(Self {
+        let store = Self {
             path: Some(path),
-            items: Mutex::new(map),
             ..Self::in_memory()
-        })
+        };
+        drop(store.snapshot(true)?);
+        Ok(store)
     }
 
-    fn read_records(path: &Path) -> Result<BTreeMap<String, ScheduleRecord>, ScheduleError> {
+    fn refresh_records(
+        &self,
+        path: &Path,
+        current: &mut BTreeMap<String, ScheduleRecord>,
+    ) -> Result<(), ScheduleError> {
+        let mut revision = self.revision.lock().unwrap_or_else(|e| e.into_inner());
         let mut map = BTreeMap::new();
+        let mut digest = None;
         if crate::storage::regular_exists_no_follow(path)? {
             let bytes = crate::storage::read(path, MAX_SCHEDULES_FILE_BYTES)?;
+            digest = Some(blake3::hash(&bytes));
+            if *revision == digest {
+                return Ok(());
+            }
+            #[cfg(test)]
+            self.parses.fetch_add(1, Ordering::Relaxed);
             let raw = String::from_utf8(bytes)
                 .map_err(|e| ScheduleError::Io(format!("corrupt schedules file: {e}")))?;
             let parsed: PersistedSchedules = serde_json::from_str(&raw)
@@ -134,7 +153,9 @@ impl ScheduleStore {
                 map.insert(item.id.clone(), item);
             }
         }
-        Ok(map)
+        *current = map;
+        *revision = digest;
+        Ok(())
     }
 
     pub(super) fn snapshot(
@@ -147,8 +168,8 @@ impl ScheduleStore {
             .map_err(|_| ScheduleError::Io("schedule lock poisoned".into()))?;
         // Atomic replacement gives readers a complete document even during edits.
         if let Some(path) = &self.path {
-            match Self::read_records(path) {
-                Ok(records) => *map = records,
+            match self.refresh_records(path, &mut map) {
+                Ok(()) => {}
                 Err(err) if require_fresh => return Err(err),
                 // Preserve the last committed view on a failed read. Never write or
                 // schedule from that fallback.
@@ -173,9 +194,14 @@ impl ScheduleStore {
         {
             crate::storage::ensure_dir_no_reparse(parent)?;
         }
-        let payload = PersistedSchedules {
+        #[derive(Serialize)]
+        struct BorrowedSchedules<'a> {
+            version: u32,
+            items: Vec<&'a ScheduleRecord>,
+        }
+        let payload = BorrowedSchedules {
             version: SCHEDULES_FILE_VERSION,
-            items: map.values().cloned().collect(),
+            items: map.values().collect(),
         };
         let bytes = serde_json::to_vec_pretty(&payload)
             .map_err(|e| ScheduleError::Io(format!("serialize failed: {e}")))?;
@@ -210,6 +236,8 @@ impl ScheduleStore {
         let (changed, result) = f(&mut staged)?;
         if changed {
             self.persist_locked(&staged)?;
+            // The next read must apply the same load-time normalization as a restart.
+            *self.revision.lock().unwrap_or_else(|e| e.into_inner()) = None;
             self.prune_outputs(&map, &staged);
             *map = staged;
             self.due_hint.invalidate();
@@ -611,4 +639,19 @@ fn schedule_target(req: &CreateScheduleRequest) -> Result<Option<String>, Schedu
     (req.route == RunRoute::Thread)
         .then(|| schedule_output::target(req.target_thread_id.clone().unwrap_or_default()))
         .transpose()
+}
+
+#[test]
+fn repeated_reads_reuse_only_validated_bytes() {
+    let root = crate::storage::tests::temp_root("schedule-revision");
+    let path = root.join("schedules.json");
+    let bytes = format!(r#"{{"version":{},"items":[]}}"#, SCHEDULES_FILE_VERSION);
+    std::fs::write(&path, &bytes).unwrap();
+    let store = ScheduleStore::open(&path).unwrap();
+    assert!(store.list().unwrap().is_empty());
+    assert_eq!(store.parses.load(Ordering::Relaxed), 1);
+    std::fs::write(&path, bytes.replace("items", "other")).unwrap();
+    assert!(store.snapshot(true).is_err());
+    assert_eq!(store.parses.load(Ordering::Relaxed), 2);
+    let _ = std::fs::remove_dir_all(root);
 }

@@ -116,17 +116,22 @@ pub(crate) fn respond_live(
     let effective_lessons_path =
         coach_lessons_path.or_else(|| live.and_then(|s| s.coach_lessons_path.as_deref()));
 
-    let cache_fingerprint = live.map(|_| {
-        build_live_snapshot_fingerprint(
-            effective_daemon_dir,
-            effective_skill_dir,
-            effective_fw_dir,
-            effective_lessons_path,
-            toggles,
-            live,
-            schedules,
-        )
-    });
+    let fingerprint = || {
+        live.map(|_| {
+            build_live_snapshot_fingerprint(
+                effective_daemon_dir,
+                effective_skill_dir,
+                effective_fw_dir,
+                effective_lessons_path,
+                toggles,
+                live,
+                schedules,
+            )
+        })
+    };
+    let mut cache_fingerprint = fingerprint();
+    let build;
+    let _producer;
     let cache_generation = if let Some(services) = live {
         if refresh {
             let mut guard = services
@@ -142,20 +147,36 @@ pub(crate) fn respond_live(
                 .snapshot_cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(cached) = guard.entry.as_ref()
-                && cached.generation == guard.generation
-                && cached.cached_at.elapsed() < services.snapshot_cache_ttl
-                && cached.fingerprint == *fp
-                && cached.snap_status == *snap.status
-                && cached.snap_providers == *snap.providers
+            if let Some(body) =
+                guard.hit(fp, snap.status, snap.providers, services.snapshot_cache_ttl)
             {
-                let body = Arc::clone(&cached.body);
-                guard.hits = guard.hits.saturating_add(1);
+                drop(guard);
+                return respond(body.to_vec());
+            }
+            build = guard.build(fp, snap.status, snap.providers);
+            drop(guard);
+            _producer = match build.gate.try_lock() {
+                Ok(permit) => permit,
+                Err(_) => {
+                    let permit = build.gate.lock().unwrap_or_else(|e| e.into_inner());
+                    cache_fingerprint = fingerprint();
+                    permit
+                }
+            };
+            let mut guard = services
+                .snapshot_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(body) = cache_fingerprint.as_ref().and_then(|fp| {
+                guard.hit(fp, snap.status, snap.providers, services.snapshot_cache_ttl)
+            }) {
                 drop(guard);
                 return respond(body.to_vec());
             }
             guard.misses = guard.misses.saturating_add(1);
-            Some(guard.generation)
+            // Invalidation during a wait must not let the earlier request
+            // publish its snapshot under a newer generation.
+            Some(build.generation)
         } else {
             None
         }
@@ -328,9 +349,10 @@ pub(crate) fn respond_live(
             match service.store().list() {
                 Ok(items) => {
                     let with_status = |status| items.iter().filter(|s| s.status == status).count();
+                    let annotate = service.run_annotator();
                     let rows = items.iter().map(|item| {
                         let mut row = json!(item);
-                        service.annotate_run(&mut row);
+                        annotate(&mut row);
                         row
                     }).collect::<Vec<_>>();
                     json!({

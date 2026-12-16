@@ -2,7 +2,7 @@
 use crate::{
     clock::Zone,
     pace::WINDOW_S,
-    storage::{read_bounded, regular, verify_dir_no_reparse},
+    storage::{read_bounded_into, regular, verify_dir_no_reparse},
     tokens::{FileIdentity, file_identity},
 };
 use std::{
@@ -53,27 +53,29 @@ struct Fingerprint {
     digest: blake3::Hash,
 }
 
-fn optional_file(dir: &Path, name: &str) -> io::Result<(Vec<u8>, Option<Fingerprint>)> {
+fn optional_file(dir: &Path, name: &str, bytes: &mut Vec<u8>) -> io::Result<Option<Fingerprint>> {
+    bytes.clear();
     let (file, meta) = match regular(&dir.join(name), OpenOptions::new().read(true)) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
         other => other?,
     };
     let identity = file_identity(&file, &meta);
-    let bytes = read_bounded(file, MAX_LEDGER_BYTES)?;
+    read_bounded_into(file, MAX_LEDGER_BYTES, bytes)?;
     // Hash the actual bounded read. Size and mtime alone miss in-place corrections.
     let fingerprint = Fingerprint {
         identity,
         modified: meta.modified().ok(),
         size: meta.len(),
-        digest: blake3::hash(&bytes),
+        digest: blake3::hash(bytes),
     };
-    Ok((bytes, Some(fingerprint)))
+    Ok(Some(fingerprint))
 }
 
 /// One worker owns a fixed pair of ledger paths and a fixed parsing zone.
 pub(crate) struct HistoryCache {
     dir: PathBuf,
     zone: Zone,
+    buffers: [Vec<u8>; 2],
     fingerprints: [Option<Fingerprint>; 2],
     parsed: Arc<History>,
     snapshot: Option<Arc<History>>,
@@ -85,6 +87,7 @@ impl HistoryCache {
         Self {
             dir,
             zone,
+            buffers: Default::default(),
             fingerprints: [None, None],
             parsed: Arc::default(),
             snapshot: None,
@@ -94,13 +97,17 @@ impl HistoryCache {
 
     pub(crate) fn refresh(&mut self) -> io::Result<&History> {
         verify_dir_no_reparse(&self.dir)?;
-        let (readings, rows_key) = optional_file(&self.dir, "readings.csv")?;
-        let (ends, ends_key) = optional_file(&self.dir, "window_ends.csv").unwrap_or_default();
+        let [readings, ends] = &mut self.buffers;
+        let rows_key = optional_file(&self.dir, "readings.csv", readings)?;
+        let ends_key = optional_file(&self.dir, "window_ends.csv", ends).unwrap_or_else(|_| {
+            ends.clear();
+            None
+        });
         let fingerprints = [rows_key, ends_key];
         if self.fingerprints != fingerprints {
             self.parsed = Arc::new(History::parse(
-                std::str::from_utf8(&readings).map_err(io::Error::other)?,
-                &String::from_utf8_lossy(&ends),
+                std::str::from_utf8(readings).map_err(io::Error::other)?,
+                &String::from_utf8_lossy(ends),
                 &self.zone,
                 f64::INFINITY,
             ));
@@ -276,7 +283,12 @@ mod tests {
         fs::write(dir.path().join("window_ends.csv"), ends).unwrap();
         let mut cache = HistoryCache::new(dir.path().to_owned(), cfg.zone.clone());
         let initial = poll(&mut cache, now);
+        let allocations = cache.buffers.each_ref().map(|buf| buf.as_ptr());
         let hit = poll(&mut cache, now + 1.0);
+        assert_eq!(
+            cache.buffers.each_ref().map(|buf| buf.as_ptr()),
+            allocations
+        );
         assert!(Arc::ptr_eq(&initial, &hit));
         assert_eq!(hit.readings.len(), 1);
         assert!(hit.resets.is_empty());

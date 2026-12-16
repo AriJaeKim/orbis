@@ -79,7 +79,7 @@ pub(crate) fn respond(head: &Head<'_>, live: Option<&LiveServices>) -> Response 
 
 fn rebuild(path: &Path) -> Result<usize, &'static str> {
     let deadline = Instant::now() + REBUILD_TIMEOUT;
-    write_index(path, deadline, "rebuild_timeout", true, |tx| {
+    write_immediate(path, deadline, "rebuild_timeout", true, |tx| {
         // Keep the same rowids and token fields used by the symbol producer.
         tx.execute("DELETE FROM symbols_fts", [])?;
         let rows = tx.execute("INSERT INTO symbols_fts(rowid,name,signature,doc_summary,path)
@@ -95,11 +95,44 @@ fn rebuild(path: &Path) -> Result<usize, &'static str> {
     })
 }
 
-pub(crate) fn write_index<T>(
+pub(crate) fn write_immediate<T>(
     path: &Path,
     deadline: Instant,
     timeout: &'static str,
     symbols: bool,
+    update: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
+) -> Result<T, &'static str> {
+    write_index(
+        path,
+        deadline,
+        timeout,
+        symbols,
+        rusqlite::TransactionBehavior::Immediate,
+        update,
+    )
+}
+
+/// During incremental discovery hold a read snapshot until a real change needs
+/// the writer. SQLite rejects a stale snapshot upgrade. Retry once under the
+/// original writer transaction so roots and inventory are read afresh.
+pub(crate) fn sync_index<T>(
+    path: &Path,
+    deadline: Instant,
+    mut update: impl FnMut(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
+) -> Result<T, &'static str> {
+    use rusqlite::TransactionBehavior::Deferred;
+    match write_index(path, deadline, "sync_timeout", true, Deferred, &mut update) {
+        Err("sync_snapshot_busy") => write_immediate(path, deadline, "sync_timeout", true, update),
+        result => result,
+    }
+}
+
+fn write_index<T>(
+    path: &Path,
+    deadline: Instant,
+    timeout: &'static str,
+    symbols: bool,
+    behavior: rusqlite::TransactionBehavior,
     update: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
 ) -> Result<T, &'static str> {
     if !validate_sidecars_no_reparse(path) {
@@ -119,15 +152,18 @@ pub(crate) fn write_index<T>(
         Some(move || Instant::now() >= deadline),
     )
     .map_err(|_| "index_setup_failed")?;
-    let fail = |_: rusqlite::Error| {
+    let deferred = matches!(behavior, rusqlite::TransactionBehavior::Deferred);
+    let fail = |e: rusqlite::Error| {
         if Instant::now() >= deadline {
             timeout
+        } else if deferred && e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) {
+            "sync_snapshot_busy"
         } else {
             "index_write_failed"
         }
     };
     let tx = db
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .transaction_with_behavior(behavior)
         .map_err(|_| "index_busy_or_unwritable")?;
     let supported: bool = tx
         .query_row(
@@ -231,11 +267,38 @@ mod tests {
     }
 
     #[test]
+    fn sync_allows_a_competing_writer_during_discovery_and_retries_a_stale_snapshot() {
+        let root = crate::storage::tests::temp_root("sync-writer");
+        let path = seeded_index(&root);
+        let other = Connection::open(&path).unwrap();
+        other.pragma_update(None, "journal_mode", "WAL").unwrap();
+        other.busy_timeout(Duration::ZERO).unwrap();
+        let mut attempts = 0;
+        sync_index(&path, Instant::now() + Duration::from_secs(5), |tx| {
+            attempts += 1;
+            if attempts == 1 {
+                other.execute_batch("CREATE TABLE concurrent_change(x)")?;
+            }
+            tx.execute_batch("CREATE TABLE committed_change(x)")
+        })
+        .unwrap();
+        assert_eq!(attempts, 2);
+        drop(other);
+        assert!(
+            Connection::open(&path)
+                .unwrap()
+                .table_exists(None, "committed_change")
+                .unwrap()
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn write_index_commits_then_maintains_without_locking_the_db() {
         let dir = temp_root("rag-maintain-commit");
         let path = seeded_index(&dir);
         let deadline = Instant::now() + Duration::from_secs(30);
-        let wrote = write_index(&path, deadline, "t", true, insert_fts).unwrap();
+        let wrote = write_immediate(&path, deadline, "t", true, insert_fts).unwrap();
         assert_eq!(wrote, 1);
         assert_eq!(fts_rows(&path), 1);
         // A second writer must get the lock immediately after maintenance returned.
@@ -292,7 +355,7 @@ mod tests {
         let path = seeded_index(&dir);
         // Plenty for the tiny write, but nowhere near the maintenance budget.
         let deadline = Instant::now() + Duration::from_millis(250);
-        let result = write_index(&path, deadline, "t", true, insert_fts);
+        let result = write_immediate(&path, deadline, "t", true, insert_fts);
         // Either the write finished (maintenance best-effort) or it hit its own timeout;
         // maintenance itself must never turn a committed write into an error.
         match result {

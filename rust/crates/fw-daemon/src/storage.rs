@@ -335,11 +335,17 @@ pub(crate) fn read_with_permissions(
 
 pub(crate) fn read_bounded(file: File, limit: usize) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    read_bounded_into(file, limit, &mut bytes)?;
+    Ok(bytes)
+}
+
+pub(crate) fn read_bounded_into(file: File, limit: usize, bytes: &mut Vec<u8>) -> io::Result<()> {
+    bytes.clear();
+    file.take(limit as u64 + 1).read_to_end(bytes)?;
     if bytes.len() > limit {
         return Err(invalid("file exceeds size limit"));
     }
-    Ok(bytes)
+    Ok(())
 }
 
 pub(crate) fn read(path: &Path, limit: usize) -> io::Result<Vec<u8>> {

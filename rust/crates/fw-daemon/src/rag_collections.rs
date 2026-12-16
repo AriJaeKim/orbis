@@ -671,12 +671,12 @@ fn search<'a>(
     scope: &str,
     vector: &[f32],
     top_k: usize,
+    deadline: Instant,
 ) -> Result<Vec<Hit<'a>>> {
     if !valid_key(scope) || !(1..=MAX_QUERY_TOP_K).contains(&top_k) {
         return Err("invalid_query");
     }
     let query = QuantizedVector::quantize(vector).map_err(|_| "invalid_vector")?;
-    let deadline = Instant::now() + Duration::from_millis(SQLITE_QUERY_DEADLINE_MS);
     let mut best = TopK::new(top_k);
     // Scratch buffers live for the whole search; every batch clears and refills them.
     let mut index = QuantizedIndex::new(query.dimensions()).map_err(|_| "invalid_vector")?;
@@ -751,6 +751,9 @@ fn search<'a>(
                     digests.push_str(digest);
                     digest_ends.push(digests.len());
                 }
+                if Instant::now() >= deadline {
+                    return Err("scan_limit");
+                }
                 for hit in index.search(&query, top_k).map_err(|_| UNAVAILABLE)? {
                     let end = digest_ends[hit.row];
                     let start = hit.row.checked_sub(1).map_or(0, |prev| digest_ends[prev]);
@@ -784,18 +787,43 @@ pub(crate) enum ShardSearchError {
 /// Search every enabled non-personal shard of one project (or, with `cross_project`,
 /// of the global scope plus every project) and merge by cosine score. A project
 /// selects physical shards; it is never a post-filter over a shared top-K.
-pub(crate) fn search_sharded(
+pub(crate) fn search_sharded_until(
     root: &Path,
     project: Option<&str>,
     cross_project: bool,
     scope: &str,
     vector: &[f32],
     top_k: usize,
+    deadline: Instant,
 ) -> std::result::Result<Vec<ShardHit>, ShardSearchError> {
     if project.is_some_and(|id| !slug(id)) {
         return Err(ShardSearchError::NoShards);
     }
-    let _guard = LOCK.lock().map_err(|_| ShardSearchError::Failed)?;
+    let _guard = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(ShardSearchError::DeadlineExceeded);
+        }
+        match LOCK.try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::Poisoned(_)) => return Err(ShardSearchError::Failed),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(left.min(Duration::from_millis(1)));
+            }
+        }
+    };
+    search_locked(root, project, cross_project, scope, vector, top_k, deadline)
+}
+
+fn search_locked(
+    root: &Path,
+    project: Option<&str>,
+    cross_project: bool,
+    scope: &str,
+    vector: &[f32],
+    top_k: usize,
+    deadline: Instant,
+) -> std::result::Result<Vec<ShardHit>, ShardSearchError> {
     let catalog = Catalog::load(root).map_err(|_| ShardSearchError::NoShards)?;
     let mut entries = if cross_project {
         catalog.inventory(root)
@@ -806,13 +834,20 @@ pub(crate) fn search_sharded(
     entries.retain(|e| e.enabled && e.key.domain != Domain::Personal);
     entries.sort_by(|a, b| a.key.cmp(&b.key));
     // Missing shard files are the normal "never indexed" case, not a search failure.
-    let populated = entries
-        .iter()
-        .any(|e| e.key.parts(root).is_ok_and(|parts| !parts.is_empty()));
+    let mut populated = false;
+    for entry in &entries {
+        if Instant::now() >= deadline {
+            return Err(ShardSearchError::DeadlineExceeded);
+        }
+        if entry.key.parts(root).is_ok_and(|parts| !parts.is_empty()) {
+            populated = true;
+            break;
+        }
+    }
     if !populated {
         return Err(ShardSearchError::NoShards);
     }
-    search(root, &entries, scope, vector, top_k)
+    search(root, &entries, scope, vector, top_k, deadline)
         .map(|hits| {
             hits.into_iter()
                 .map(|hit| ShardHit {
@@ -822,6 +857,7 @@ pub(crate) fn search_sharded(
                 .collect()
         })
         .map_err(|error| match error {
+            _ if Instant::now() >= deadline => ShardSearchError::DeadlineExceeded,
             "scan_limit" => ShardSearchError::DeadlineExceeded,
             UNAVAILABLE | INVALID => ShardSearchError::NoShards,
             _ => ShardSearchError::Failed,
@@ -940,7 +976,9 @@ fn execute(root: &Path, request: Option<Request>, personal_enabled: bool) -> Res
             };
             entries.retain(|e| domains.contains(&e.key.domain));
             entries.sort_by(|a, b| a.key.cmp(&b.key));
-            Ok(json!({"hits":search(root, &entries, &scope, &vector, top_k)?}))
+            Ok(
+                json!({"hits":search(root, &entries, &scope, &vector, top_k, Instant::now() + Duration::from_millis(SQLITE_QUERY_DEADLINE_MS))?}),
+            )
         }
     }
 }
@@ -1451,11 +1489,23 @@ mod tests {
         query: &[f32],
         top_k: usize,
     ) -> Vec<(String, f32)> {
-        search_sharded(root, project, cross_project, "model", query, top_k)
-            .unwrap()
-            .into_iter()
-            .map(|hit| (hit.digest, hit.score))
-            .collect()
+        // This fixture measures ranking, independently of concurrent writers
+        // in unrelated tests. Admission timeout is exercised separately.
+        let _guard = LOCK.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_millis(SQLITE_QUERY_DEADLINE_MS);
+        search_locked(
+            root,
+            project,
+            cross_project,
+            "model",
+            query,
+            top_k,
+            deadline,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|hit| (hit.digest, hit.score))
+        .collect()
     }
 
     fn test_key(project: Option<&str>, domain: &str) -> Key {
@@ -1556,7 +1606,16 @@ mod tests {
         assert_eq!(narrow.len(), 2 * TIE_FIXTURE_ROWS_PER_KEY + 1);
         // An all-empty selection still reports no shards instead of an empty list.
         assert_eq!(
-            search_sharded(&root, Some("missing"), false, "model", &query, 3).err(),
+            search_sharded_until(
+                &root,
+                Some("missing"),
+                false,
+                "model",
+                &query,
+                3,
+                Instant::now() + Duration::from_millis(SQLITE_QUERY_DEADLINE_MS)
+            )
+            .err(),
             Some(ShardSearchError::NoShards)
         );
     }
@@ -1656,4 +1715,19 @@ mod tests {
             timings[LATENCY_RUNS - 1],
         );
     }
+}
+
+#[test]
+fn expired_search_does_not_wait_for_collection_lock() {
+    let _busy = LOCK.lock().unwrap();
+    let result = search_sharded_until(
+        Path::new("."),
+        None,
+        false,
+        "model",
+        &[1.0],
+        1,
+        Instant::now() + Duration::from_millis(3),
+    );
+    assert_eq!(result.err(), Some(ShardSearchError::DeadlineExceeded));
 }

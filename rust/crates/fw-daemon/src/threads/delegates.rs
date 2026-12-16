@@ -174,20 +174,25 @@ impl ThreadStore {
 
     /// List all persisted delegate runs, sorted newest-updated first.
     pub fn list_delegates(&self) -> Result<Vec<DelegateRun>, StoreError> {
-        let mut runs = Vec::new();
+        self.latest_delegates(usize::MAX)
+    }
+
+    pub(crate) fn latest_delegates(&self, limit: usize) -> Result<Vec<DelegateRun>, StoreError> {
+        let mut runs = std::collections::BTreeMap::new();
         self.all_delegates(
             || true,
             |run| {
-                runs.push(run);
+                runs.insert(
+                    (std::cmp::Reverse(run.updated_at.clone()), run.id.clone()),
+                    run,
+                );
+                if runs.len() > limit {
+                    runs.pop_last();
+                }
                 true
             },
         )?;
-        runs.sort_by(|a, b| {
-            b.updated_at
-                .cmp(&a.updated_at)
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        Ok(runs)
+        Ok(runs.into_values().collect())
     }
 
     /// Stream records without sorting. An incomplete scan never authorizes cleanup.

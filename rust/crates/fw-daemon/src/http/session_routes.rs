@@ -107,24 +107,20 @@ pub(super) fn respond_session(
                 Ok(parsed) => parsed,
                 Err(code) => return error(400, code),
             };
-            let listed = match project.as_deref() {
-                Some(project_id) => svc.list_threads_by_project(project_id, None),
-                None => svc.list_threads(),
-            }.map(|mut threads| {
-                if let Some(archived) = archived {
-                    threads.retain(|thread| thread.archived == archived);
-                    threads.sort_by_key(|thread| !thread.pinned);
-                }
-                if let Some(max) = limit {
-                    threads.truncate(max);
-                }
-                threads
-            });
+            #[derive(serde::Serialize)]
+            struct Page<'a> {
+                schema_version: u8,
+                threads: &'a [crate::threads::ThreadRecord],
+            }
+            let listed = svc.list_thread_page(project.as_deref(), archived, limit);
             match listed {
                 Ok(threads) => tagged_json(
                     head,
-                    serde_json::to_vec(&json!({"schema_version": SCHEMA_VERSION, "threads": threads}))
-                        .expect("serializable thread list"),
+                    serde_json::to_vec(&Page {
+                        schema_version: SCHEMA_VERSION,
+                        threads: &threads,
+                    })
+                    .expect("serializable thread list"),
                     "private, no-cache",
                 ),
                 Err(e) => map_service_error(e),

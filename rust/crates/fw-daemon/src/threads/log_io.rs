@@ -12,6 +12,7 @@ use super::{
         validate_message_metadata, validate_output_kind, validate_project_id, validate_role,
         validate_thread_role, validate_timestamp,
     },
+    verified_log::Prefix,
 };
 use crate::storage::{atomic, read};
 use chrono::{DateTime, Utc};
@@ -157,7 +158,11 @@ impl ThreadStore {
         file: &File,
         thread: &mut ThreadRecord,
         message_count: usize,
-    ) -> Result<(u64, u64), StoreError> {
+    ) -> Result<Prefix, StoreError> {
+        if let Some(prefix) = self.cached_prefix(file, thread, message_count)? {
+            return Ok(prefix);
+        }
+        let mut hash = blake3::Hasher::new();
         if file.metadata()?.len() > self.max_thread_log_bytes {
             return Err(StoreError::Corrupt(
                 "message log exceeds storage limit".into(),
@@ -187,6 +192,10 @@ impl ThreadStore {
             if line.last() != Some(&b'\n') {
                 break;
             }
+            #[cfg(test)]
+            {
+                self.logs.lock().unwrap().parsed += 1;
+            }
             let message = parse_strict_record::<ThreadMessage>(&line, MAX_THREAD_FILE_BYTES)
                 .and_then(|message| {
                     Self::validate_stored_message(&message)?;
@@ -208,6 +217,7 @@ impl ThreadStore {
                     break;
                 }
             };
+            hash.update(&line);
             last_start = complete_bytes;
             complete_bytes += line.len() as u64;
             thread.messages.push(message);
@@ -223,7 +233,12 @@ impl ThreadStore {
                 .updated_at
                 .clone_from(&thread.messages.last().unwrap().created_at);
         }
-        Ok((complete_bytes, last_start))
+        Ok(Prefix {
+            end: complete_bytes,
+            last_start,
+            hash,
+            ids,
+        })
     }
 
     fn read_reconciled_log(
@@ -231,13 +246,35 @@ impl ThreadStore {
         file: &File,
         thread: &mut ThreadRecord,
         count: usize,
-    ) -> Result<u64, StoreError> {
-        let (end, last_start) = self.read_message_log(file, thread, count)?;
+    ) -> Result<Prefix, StoreError> {
+        let prefix = self.read_message_log(file, thread, count)?;
         thread.clear_events = self.reconcile_clear(thread, Some(count))?;
-        if self.rollback_orphan_snapshot(thread, last_start)? {
-            return Ok(last_start);
+        if self.rollback_orphan_snapshot(thread, prefix.last_start)? {
+            // The surviving prefix has a different digest and ID set.
+            let mut file = file;
+            file.rewind()?;
+            let committed = thread.messages.len();
+            thread.messages.clear();
+            return self.read_message_log(file, thread, committed);
         }
-        Ok(end)
+        Ok(prefix)
+    }
+
+    pub(super) fn load_log(
+        &self,
+        thread: &mut ThreadRecord,
+        count: usize,
+        hot: bool,
+    ) -> Result<(), StoreError> {
+        let (log, _) = self.open_message_log(
+            &self.messages_path(&thread.id),
+            OpenOptions::new().read(true),
+        )?;
+        let prefix = self.read_reconciled_log(&log, thread, count)?;
+        if prefix.end == log.metadata()?.len() && thread.messages.len() == count {
+            self.remember(thread, prefix, hot);
+        }
+        Ok(())
     }
 
     // Read metadata only; callers load the log and reconcile clear events under the lock.
@@ -277,9 +314,7 @@ impl ThreadStore {
     ) -> Result<(ThreadRecord, Option<usize>), StoreError> {
         let (mut thread, message_count) = self.read_thread_record(id, path)?;
         if let Some(count) = message_count {
-            let (log, _) =
-                self.open_message_log(&self.messages_path(id), OpenOptions::new().read(true))?;
-            self.read_reconciled_log(&log, &mut thread, count)?;
+            self.load_log(&mut thread, count, true)?;
         } else {
             thread.clear_events = self.reconcile_clear(&thread, None)?;
         }
@@ -378,8 +413,9 @@ impl ThreadStore {
             &self.messages_path(thread_id),
             OpenOptions::new().read(true).write(true),
         )?;
-        let complete_bytes = self.read_reconciled_log(&log, &mut thread, count)?;
-        if thread.messages.iter().any(|m| m.id == msg_id) {
+        let mut prefix = self.read_reconciled_log(&log, &mut thread, count)?;
+        let complete_bytes = prefix.end;
+        if !prefix.ids.insert(msg_id.clone()) {
             return Err(StoreError::AlreadyExists(format!("message {msg_id}")));
         }
         let stamp = now.to_rfc3339();
@@ -432,6 +468,12 @@ impl ThreadStore {
         thread.updated_at = stamp;
         if let Err(error) = self.write_thread_metadata(&thread) {
             eprintln!("warning: failed to update metadata for thread {thread_id}: {error}");
+        } else if parse_strict_record::<ThreadMessage>(&line, MAX_THREAD_FILE_BYTES).is_ok_and(
+            |decoded| decoded == message && Self::validate_stored_message(&decoded).is_ok(),
+        ) {
+            prefix.end += line.len() as u64;
+            prefix.hash.update(&line);
+            self.remember(&thread, prefix, true);
         }
         Ok((message, thread))
     }
