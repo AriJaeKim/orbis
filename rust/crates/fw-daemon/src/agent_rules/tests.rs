@@ -21,6 +21,7 @@ fn head<'a>(method: &'a str, body: &'a [u8]) -> Head<'a> {
         accept_encoding: None,
         last_event_id: None,
         fw_run_id: None,
+        content_type: None,
         content_length: None,
         body_start: 0,
         body,

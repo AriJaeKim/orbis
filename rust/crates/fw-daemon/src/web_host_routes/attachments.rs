@@ -44,7 +44,10 @@ pub(super) fn base64_val(b: u8) -> Option<u8> {
     }
 }
 
-pub(super) fn decode_base64_bounded(encoded: &str, max_bytes: usize) -> Result<Vec<u8>, ImageAttachmentError> {
+pub(super) fn decode_base64_bounded(
+    encoded: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ImageAttachmentError> {
     if encoded.is_empty() {
         return Err(ImageAttachmentError::Empty);
     }
@@ -126,7 +129,7 @@ pub(super) const IMAGE_MIME_ALLOWLIST: &[(&str, &str)] = &[
     ("image/gif", "gif"),
 ];
 
-pub(super) const ATTACHMENT_MIME_ALLOWLIST: &[(&str, &str)] = &[
+pub(crate) const ATTACHMENT_MIME_ALLOWLIST: &[(&str, &str)] = &[
     // Photos
     ("image/png", "png"),
     ("image/jpeg", "jpg"),
@@ -238,7 +241,10 @@ pub(crate) fn bytes_match_ext(ext: &str, b: &[u8]) -> bool {
         "txt" | "md" | "csv" | "json" => {
             std::str::from_utf8(b).is_ok()
                 && image_mime_from_bytes(b).is_none()
-                && !matches!(file_header_mime_type(b), Some(MIME_PDF | MIME_SQLITE | MIME_ZIP))
+                && !matches!(
+                    file_header_mime_type(b),
+                    Some(MIME_PDF | MIME_SQLITE | MIME_ZIP)
+                )
         }
         _ => false,
     }
@@ -252,21 +258,19 @@ pub(crate) const UPLOAD_TTL_SECS: u64 = 24 * 60 * 60;
 pub(crate) const UPLOAD_ID_PREFIX: &str = "att-";
 
 /// Evict expired daemon-issued uploads and return the remaining aggregate size in bytes.
-pub(super) fn evict_and_measure_uploads(dir: &Path) -> u64 {
+pub(super) fn evict_and_measure_uploads(dir: &Path) -> io::Result<u64> {
     let ttl = std::time::Duration::from_secs(UPLOAD_TTL_SECS);
     let now = std::time::SystemTime::now();
     let mut total = 0u64;
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    for entry in rd.flatten() {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
         let name = entry.file_name();
         if !name.to_string_lossy().starts_with(UPLOAD_ID_PREFIX) {
             continue;
         }
-        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
-            continue;
-        };
+        // Windows supplies size and mtime with the directory listing.
+        // No per-file stat or symlink following. Fail closed on incomplete scans.
+        let meta = entry.metadata()?;
         if !meta.is_file() {
             continue;
         }
@@ -280,7 +284,17 @@ pub(super) fn evict_and_measure_uploads(dir: &Path) -> u64 {
         }
         total = total.saturating_add(meta.len());
     }
-    total
+    Ok(total)
+}
+
+// Serialize measurement through commit. Reuse headroom within a prompt only:
+// resizing a file between requests need not change the directory mtime.
+static UPLOAD_WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(super) struct UploadBatch<'a> {
+    dir: &'a Path,
+    used: u64,
+    _guard: std::sync::MutexGuard<'static, ()>,
 }
 
 pub(crate) fn save_decoded_attachment(
@@ -289,35 +303,61 @@ pub(crate) fn save_decoded_attachment(
     bytes: &[u8],
     now: DateTime<Utc>,
 ) -> Result<PathBuf, ImageAttachmentError> {
-    if uploads_dir.as_os_str().is_empty() || has_parent_dir_component(uploads_dir) {
-        return Err(ImageAttachmentError::UnsafePath(
-            "uploads_dir must not be empty or contain parent traversal",
-        ));
-    }
-    ensure_dir_no_reparse(uploads_dir).map_err(|e| {
-        if e.kind() == io::ErrorKind::InvalidData {
-            ImageAttachmentError::UnsafePath("uploads_dir contains symlink or reparse point")
-        } else {
-            ImageAttachmentError::Io(e.to_string())
+    UploadBatch::begin(uploads_dir)?.save(ext, bytes, now)
+}
+
+impl<'a> UploadBatch<'a> {
+    pub(super) fn begin(uploads_dir: &'a Path) -> Result<Self, ImageAttachmentError> {
+        if uploads_dir.as_os_str().is_empty() || has_parent_dir_component(uploads_dir) {
+            return Err(ImageAttachmentError::UnsafePath(
+                "uploads_dir must not be empty or contain parent traversal",
+            ));
         }
-    })?;
-    let used = evict_and_measure_uploads(uploads_dir);
-    if used.saturating_add(bytes.len() as u64) > MAX_UPLOADS_DIR_BYTES {
-        return Err(ImageAttachmentError::TooLarge);
+        ensure_dir_no_reparse(uploads_dir).map_err(|e| {
+            if e.kind() == io::ErrorKind::InvalidData {
+                ImageAttachmentError::UnsafePath("uploads_dir contains symlink or reparse point")
+            } else {
+                ImageAttachmentError::Io(e.to_string())
+            }
+        })?;
+        let guard = UPLOAD_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+        let used = evict_and_measure_uploads(uploads_dir)
+            .map_err(|e| ImageAttachmentError::Io(e.to_string()))?;
+        Ok(Self {
+            dir: uploads_dir,
+            used,
+            _guard: guard,
+        })
     }
-    let rand_hex = nonce().map_err(|e| ImageAttachmentError::Io(e.to_string()))?;
-    let ts = now.format("%Y%m%dT%H%M%SZ");
-    let filename = format!("{UPLOAD_ID_PREFIX}{ts}_{}.{ext}", &rand_hex[..16]);
-    let dest = uploads_dir.join(filename);
-    verify_parent_no_reparse(&dest)
-        .map_err(|_| ImageAttachmentError::UnsafePath("uploads_dir parent check failed"))?;
-    atomic(&dest, bytes, None).map_err(|e| ImageAttachmentError::Io(e.to_string()))?;
-    Ok(dest)
+
+    pub(super) fn save(
+        &mut self,
+        ext: &str,
+        bytes: &[u8],
+        now: DateTime<Utc>,
+    ) -> Result<PathBuf, ImageAttachmentError> {
+        let uploads_dir = self.dir;
+        let next = self.used.saturating_add(bytes.len() as u64);
+        if next > MAX_UPLOADS_DIR_BYTES {
+            return Err(ImageAttachmentError::TooLarge);
+        }
+        let rand_hex = nonce().map_err(|e| ImageAttachmentError::Io(e.to_string()))?;
+        let ts = now.format("%Y%m%dT%H%M%SZ");
+        let filename = format!("{UPLOAD_ID_PREFIX}{ts}_{}.{ext}", &rand_hex[..16]);
+        let dest = uploads_dir.join(filename);
+        verify_parent_no_reparse(&dest)
+            .map_err(|_| ImageAttachmentError::UnsafePath("uploads_dir parent check failed"))?;
+        atomic(&dest, bytes, None).map_err(|e| ImageAttachmentError::Io(e.to_string()))?;
+        self.used = next;
+        Ok(dest)
+    }
 }
 
 /// Validate an allowlisted base64 image `data_url` (`png`, `jpeg`/`jpg`, `webp`, `gif`)
 /// and decode its bytes up to [`MAX_PROMPT_IMAGE_BYTES`] (6 MiB) using pure-std Rust.
-pub fn decode_image_data_url(data_url: &str) -> Result<(&'static str, Vec<u8>), ImageAttachmentError> {
+pub fn decode_image_data_url(
+    data_url: &str,
+) -> Result<(&'static str, Vec<u8>), ImageAttachmentError> {
     decode_data_url_with_allowlist(data_url, IMAGE_MIME_ALLOWLIST, MAX_PROMPT_IMAGE_BYTES)
 }
 
@@ -326,7 +366,11 @@ pub fn decode_image_data_url(data_url: &str) -> Result<(&'static str, Vec<u8>), 
 pub fn decode_attachment_data_url(
     data_url: &str,
 ) -> Result<(&'static str, Vec<u8>), ImageAttachmentError> {
-    decode_data_url_with_allowlist(data_url, ATTACHMENT_MIME_ALLOWLIST, MAX_PROMPT_ATTACHMENT_BYTES)
+    decode_data_url_with_allowlist(
+        data_url,
+        ATTACHMENT_MIME_ALLOWLIST,
+        MAX_PROMPT_ATTACHMENT_BYTES,
+    )
 }
 
 /// Validate, decode, and atomically persist a base64 image `data_url` under
@@ -355,4 +399,31 @@ pub(super) fn cleanup_saved_uploads(paths: &[PathBuf]) {
     for path in paths {
         let _ = std::fs::remove_file(path);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn attachments_batch_charges_each_write_and_rechecks_external_growth() {
+    let dir = crate::storage::tests::temp_root("attachments-quota");
+    let existing = std::fs::File::create(dir.join("att-existing.txt")).unwrap();
+    existing.set_len(MAX_UPLOADS_DIR_BYTES - 2).unwrap();
+    let now = Utc::now();
+    {
+        let mut batch = UploadBatch::begin(&dir).unwrap();
+        batch.save("txt", b"a", now).unwrap();
+        batch.save("txt", b"b", now).unwrap();
+        assert_eq!(
+            batch.save("txt", b"c", now),
+            Err(ImageAttachmentError::TooLarge)
+        );
+    }
+    existing.set_len(0).unwrap();
+    save_decoded_attachment(&dir, "txt", b"x", now).unwrap();
+    existing.set_len(MAX_UPLOADS_DIR_BYTES).unwrap();
+    assert_eq!(
+        save_decoded_attachment(&dir, "txt", b"y", now),
+        Err(ImageAttachmentError::TooLarge)
+    );
+    drop(existing);
+    let _ = std::fs::remove_dir_all(dir);
 }

@@ -22,22 +22,21 @@ pub(super) fn preflight_head<'a>(
         None => return Err(error(404, "not_found")),
     };
     // Configuration and control routes require the private local API bearer even when
-    // this listener also accepts browser cookies. CustomHarnesses GET reads are allowed
+    // this listener also accepts browser cookies. Selected dashboard GETs are allowed
     // over authenticated browser sessions; writes remain strictly bearer-only.
     let bearer_only = matches!(
         res,
         Resource::WorktreePrune
-            | Resource::Experiments(_)
             | Resource::ModelDrift(crate::model_drift::routes::DriftRoute::Config)
             | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
             | Resource::ReviewProcess(_)
-            | Resource::WakeStatus
             | Resource::WakePoll
             | Resource::WakeDelivery
             | Resource::McpConfigs
             | Resource::McpServers
             | Resource::McpServer(_)
-    ) || (res == Resource::CustomHarnesses && head.method != "GET");
+    ) || (head.method != "GET"
+        && matches!(res, Resource::CustomHarnesses | Resource::WakeStatus | Resource::Experiments(_)));
     if bearer_only && !token.is_some_and(|token| token.authorizes(head.authorization)) {
         return Err(error(401, "unauthorized"));
     }
@@ -106,6 +105,7 @@ pub(super) fn preflight_head<'a>(
                 | Resource::HooksCustom
                 | Resource::CodexApiSettings
                 | Resource::ProviderPacingMode
+                | Resource::WakeStatus | Resource::Experiments(_)
                 | Resource::CustomHarnesses
                 | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
                 | Resource::ReviewProcess(_)

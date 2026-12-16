@@ -1,7 +1,5 @@
-//! Private-bearer-only `/v1/experiments*` HTTP responders for the hill-climb engine.
-//!
-//! `http.rs` only classifies the path, enforces the private bearer before any body is
-//! read, and hands the request here with the daemon state directory.
+//! Experiment GETs accept browser sessions. Preflight requires the private
+//! bearer for all other methods before reading the request body.
 #![forbid(unsafe_code)]
 
 use crate::experiment_engine::{

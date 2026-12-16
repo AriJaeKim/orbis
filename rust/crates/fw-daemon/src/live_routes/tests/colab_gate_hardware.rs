@@ -240,7 +240,25 @@ fn gate_queue_summary_projection_handles_valid_missing_and_corrupt() {
     assert_eq!(gq["running"][0]["elapsed_s"], 45);
     assert_eq!(gq["queued"].as_array().unwrap().len(), 1);
     assert_eq!(gq["queued"][0]["pr"], 1380);
-    assert_eq!(gq["recent_completed"].as_array().unwrap().len(), 2);
+    let recent = gq["recent_completed"].as_array().unwrap();
+    assert_eq!(recent.len(), 2);
+    assert_eq!(recent[0]["failed"], 0);
+    assert_eq!(recent[1]["failed"], 1);
+    assert_eq!(recent[1]["completed_at"], recent[1]["finished_at"]);
+    assert!(recent[1]["completed_at"].is_string());
+
+    std::fs::write(gates_dir.join("queue.json"), json!({"entries": [
+        {"state": "failed", "totals": {"failed": "4"}, "completed_at": "2026-01-02T00:00:00Z"},
+        {"state": "failed", "failed": 0, "finished_at": 1700000000},
+        {"state": "failed"}
+    ]}).to_string()).unwrap();
+    let queue = crate::live_routes::read_gate_queue_summary(&daemon_dir, now);
+    let recent = queue.recent_completed;
+    assert_eq!(recent[0].failed, None);
+    assert_eq!(recent[0].completed_at, None);
+    assert_eq!(recent[1].failed, Some(0));
+    assert_eq!(recent[2].failed, Some(4));
+    assert_eq!(recent[2].completed_at.as_deref(), Some("2026-01-02T00:00:00+00:00"));
 
     let _ = std::fs::remove_dir_all(&daemon_dir);
 }
