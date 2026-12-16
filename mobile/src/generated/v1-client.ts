@@ -28,6 +28,7 @@ export const V1_ROUTES = Object.freeze({
   postDelegates: "/v1/delegates",
   postDiagnosticsExport: "/v1/diagnostics/export",
   postDispatchEvaluate: "/v1/dispatch/evaluate",
+  postDispatchT3: "/v1/dispatch/t3",
   getFeatureRequests: "/v1/feature-requests",
   postFeatureRequests: "/v1/feature-requests",
   getFilePolicy: "/v1/file-policy",
@@ -201,6 +202,9 @@ export const V1_CLIENT = Object.freeze({
   },
   async postDispatchEvaluate<T>(request: Request<"POST", typeof V1_ROUTES.postDispatchEvaluate, T>) {
     return request("POST", V1_ROUTES.postDispatchEvaluate);
+  },
+  async postDispatchT3<T>(request: Request<"POST", typeof V1_ROUTES.postDispatchT3, T>) {
+    return request("POST", V1_ROUTES.postDispatchT3);
   },
   async getFeatureRequests<T>(request: Request<"GET", typeof V1_ROUTES.getFeatureRequests, T>) {
     return request("GET", V1_ROUTES.getFeatureRequests);

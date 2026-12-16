@@ -54,6 +54,23 @@ pub(super) fn valid_client_request_id(id: &str) -> bool {
         && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
+fn delegate_author_provider<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<crate::dispatch_eval::ProviderKind>, D::Error> {
+    use serde::de::IntoDeserializer;
+
+    Option::<String>::deserialize(de)?
+        .map(|provider| {
+            let normalized = provider.to_ascii_lowercase();
+            let canonical = crate::web_host_routes::provider_name_aliases(&normalized)
+                .first()
+                .copied()
+                .unwrap_or(&normalized);
+            crate::dispatch_eval::ProviderKind::deserialize(canonical.into_deserializer())
+        })
+        .transpose()
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CreateDelegateBody {
@@ -74,7 +91,12 @@ pub(super) struct CreateDelegateBody {
     pub(super) task_kind: Option<crate::dispatch_eval::TaskKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) text_only: Option<bool>,
-    #[serde(default, alias = "author", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "author",
+        deserialize_with = "delegate_author_provider",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub(super) author_provider: Option<crate::dispatch_eval::ProviderKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) scope_size: Option<crate::dispatch_eval::ScopeSize>,

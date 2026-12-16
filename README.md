@@ -128,12 +128,12 @@ The repository contains **7 Rust crates**, **56 MCP tools**, **15 CLI commands**
 | **Control plane** | Single-source `fw-daemon` store, authenticated loopback HTTP API, SSE event stream (`/v1/events/stream`), device auth & lockouts, Tailscale Serve status, secrets prompt flow, HTML preview, and offline-verified signed updater with rollback. |
 | **Zero-key trial** | Deterministic `DEMO MODE` (`fleet-watch demo` / `?demo=1`) and non-destructive `fleet-watch doctor --dry-run`. |
 | **Orchestration & routing** | Adapters for `ClaudeCode`, `CodexCli`, `GeminiCli`, `Antigravity`, `Freehand`, `OpenCode`, and `Pi`; custom providers and core verification (HTTP endpoint, Unix socket, or binary path). Auto routing uses task tiers, with quota-aware fallback, prompt steering, and isolated Git worktrees. Pro rules can be saved and reloaded but do not drive dispatch. |
-| **Integrations** | Orbis reads T3 Code threads from SQLite in read-only mode and sends messages through the installed T3 CLI. PR watch and CI logs are classified as **Built / Unwired**. PR polling requires daemon configuration. |
+| **Integrations** | Orbis reads T3 Code threads from SQLite in read-only mode and sends messages through the installed T3 CLI. PR watch and CI logs are **Live & Wired**. PR polling requires daemon configuration. |
 | **Schedules & loops** | Cron/interval scheduler, 16 editable & custom-creatable 24/7 loops, Polymath starter packs (`music`, `math`, `science`, `racing`, `video_games`), custom scripts, and [Coach lessons (L2.5)](docs/COACH_LESSONS.md). |
 | **Meters & pacing** | Per-provider usage ledgers, cache-miss tracking, reset windows, token economics, delegation balance, Colab pacing, and four provider pacing modes in Desktop and the daemon write route (`normal`, `catch_up`, `burn`, `hold`). Missing readings stay `unknown`. |
 | **RAG & memory** | Local SQLite FTS5 lexical + compact int8 vector Hybrid RRF search, incremental file sync with configurable cadence, Live Query Playground, Editable Source Manager, thread search, project rules, and memory files. Project Memory stores editable entries with optional evidence and a commit SHA. Workers receive up to five matching entries from their parent thread's project. |
 | **Safety & hooks** | 12 `fw-hook-shim` modes (`auto_refill`, `dispatch_gate_hook`, `guard_commands`, `guard_paths`, `guard_protected_branches`, `handoff_snapshot`, `lesson_prompt_inject`, `prompt_cache_guard`, `rag_inject`, `surgical_read_guard`, `usage_hook`, `usage_statusline`), file visibility policy, hash-verified grants, skill frontmatter/link validator + local guard, and CLI repetition guard. |
-| **Clients** | **Web & Mobile Webview** (5 tabs: `Chats`, `Project`, `Orbis` (3D visualizer), `Monitor`, `Fleet`; 52 settings groups; Theme Studio); **Tauri Desktop** (8 views, 31 panels, 40 IPC commands, including XREAL HUD); **Android APK** (`com.fleetwatch.app`, Bubbles API), **iOS WebView shell**, and **Expo Mobile**. |
+| **Clients** | **Web & Mobile Webview** (5 tabs: `Chats`, `Project`, `Orbis` (3D visualizer), `Monitor`, `Fleet`; 54 settings groups; Theme Studio); **Tauri Desktop** (8 views, 31 panels, 40 IPC commands, including XREAL HUD); **Android APK** (`com.fleetwatch.app`, Bubbles API), **iOS WebView shell**, and **Expo Mobile**. |
 
 <details>
 <summary>Complete itemized inventory (CLI commands, 56 MCP tools, 16 curated loops, 31 desktop panels)</summary>
@@ -156,7 +156,7 @@ The repository contains **7 Rust crates**, **56 MCP tools**, **15 CLI commands**
 | `fw-daemon` | Collects state, runs routing/RAG/schedules, and serves the canonical local `/v1/*` API & Web UI |
 | `fleet-watch` | Inspects health, usage, licenses, ops, and diagnostics from the terminal (15 commands) |
 | `fw-hook-shim` | Handles 12 configured agent guard, pacing, RAG, and handoff hook modes |
-| `fw-mcp` | Registers 51 tools over stdio MCP. Availability depends on daemon configuration |
+| `fw-mcp` | Registers 56 tools over stdio MCP. Availability depends on daemon configuration |
 | `fw-core` / `fw-contract` / `fw-meters` | Shared pacing, int8 RAG, skills/safety validators, typed OpenAPI v1 schemas, and usage ledgers |
 | Tauri desktop & Mobile | Presents dashboards, 3D Orbit, Theme Studio, diagnostics, and private Tailscale mobile console |
 

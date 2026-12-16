@@ -142,10 +142,12 @@ fn place_admitted_delegate(
     }
     if task.task_kind == crate::dispatch_eval::TaskKind::BlindReview && input.provider != "auto" {
         let author = task.author_provider.ok_or_else(|| error(400, "missing_author_provider"))?;
-        if crate::web_host_routes::provider_name_aliases(author.as_str()).contains(&input.provider.as_str()) {
+        let provider = input.provider.to_ascii_lowercase();
+        if crate::web_host_routes::provider_name_aliases(author.as_str()).contains(&provider.as_str())
+        {
             return Err(error(409, "blind_review_same_provider"));
         }
-        if matches!(input.provider.as_str(), "local" | "qwen4" | "colab" | "qwen4_colab") {
+        if matches!(provider.as_str(), "local" | "qwen4" | "colab" | "qwen4_colab") {
             return Err(error(409, "blind_review_requires_cloud"));
         }
     }

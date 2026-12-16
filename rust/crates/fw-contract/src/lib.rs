@@ -54,6 +54,7 @@ const WORKTREES_PRUNE: &str = "/v1/worktrees/prune";
 const COACH_TICK: &str = "/v1/coach/tick";
 const COACH_LESSONS: &str = "/v1/coach/lessons";
 const DISPATCH_EVALUATE: &str = "/v1/dispatch/evaluate";
+const DISPATCH_T3: &str = "/v1/dispatch/t3";
 const CUTOVER_READINESS: &str = "/v1/cutover/readiness";
 const STANDALONE_CUTOVER: &str = "/v1/standalone/cutover";
 
@@ -118,6 +119,7 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route(POST, COACH_TICK, Operator, "Run a Coach tick", true),
     route(GET, COACH_LESSONS, Ui, "List Coach lessons", true),
     route(POST, DISPATCH_EVALUATE, Operator, "Evaluate a dispatch request", true),
+    route(POST, DISPATCH_T3, Operator, "Prepare or record a T3 worker dispatch", true),
     route(GET, CUTOVER_READINESS, Operator, "Check cutover readiness", true),
     route(GET, STANDALONE_CUTOVER, Operator, "Read standalone cutover status", true),
     route("GET", "/v1/custom-scripts/config", Operator, "Read custom script directory policy", true),

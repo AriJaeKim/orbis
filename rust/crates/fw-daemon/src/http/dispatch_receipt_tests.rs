@@ -1,4 +1,35 @@
 #[test]
+fn delegate_placement_rejects_blind_review_by_author_provider_case_insensitively() {
+    let (root, svc, stub) = session_harness();
+    let hdr = auth(&format!("Bearer {TOKEN}"));
+    for (provider, author) in [
+        ("CODEX", "codex"),
+        ("codex", "CODEX"),
+        ("OPENAI", "codex"),
+        ("codex", "OPENAI"),
+        ("AgY", "GEMINI"),
+    ] {
+        let task = json!({
+            "task_kind": "blind_review",
+            "author_provider": author,
+            "provider": provider,
+            "parent_thread_id": "main-console",
+            "model": "auto",
+            "prompt": "Review the change"
+        });
+        let response = send_session(
+            Some(&svc),
+            &post("/v1/delegates", &hdr, task.to_string().as_bytes()),
+        );
+        assert_eq!(response.status, 409, "{provider} / {author}");
+        assert_eq!(code(&response), "blind_review_same_provider");
+    }
+    assert!(stub.recorded_runs().is_empty());
+    drop(svc);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn dispatch_eval_guards_match_auto_and_local_preference() {
     let (root, mut svc, stub) = session_harness();
     let policy = AutoPolicyStore::new(&root);

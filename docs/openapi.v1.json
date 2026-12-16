@@ -3533,6 +3533,22 @@
         "x-audience": "Operator"
       }
     },
+    "/v1/dispatch/t3": {
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Prepare or record a T3 worker dispatch",
+        "x-audience": "Operator"
+      }
+    },
     "/v1/feature-requests": {
       "get": {
         "responses": {
