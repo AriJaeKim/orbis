@@ -99,6 +99,13 @@ fn backlog(dir: &Path, routes: &mut Routes, input: &mut Input) -> Option<()> {
         if !crate::backlog::retry_allowed(&tx, &candidate.task_id, chrono::Utc::now()).ok()? {
             continue;
         }
+        // Revalidate at claim time too, since a checkout can disappear after planning.
+        if candidate.conflict_key.as_deref()
+            .and_then(|path| crate::worktrees::refill_checkout(Path::new(path)))
+            .is_none()
+        {
+            continue;
+        }
         if let Some(provider) = routes.select(&candidate.task_id, &prompt, revision, &input.snapshot) {
             candidate.provider = provider;
             input.candidates.push(candidate);
@@ -415,6 +422,7 @@ pub(crate) fn tick(
                     if !routes.available(&candidate.provider) {
                         continue;
                     }
+                    let mut claim_sample = true;
                     outcome = db
                         .refill(
                             &candidate.task_id,
@@ -424,11 +432,11 @@ pub(crate) fn tick(
                                     return Err("occupancy_unavailable");
                                 };
                                 current = prompts.checked_add(delegates);
-                                ram = sample_ram();
-                                crate::engine_limits_gate::admit_refill(&policy, candidate_cap, current, ram)?;
-                                // The creation lock protects delegates only. Reserve the
-                                // prompt occupancy sampled for this candidate's claim.
-                                Ok(candidate_cap - prompts)
+                                if claim_sample {
+                                    ram = sample_ram();
+                                    claim_sample = false;
+                                }
+                                crate::engine_limits_gate::admit_refill(&policy, candidate_cap, current, ram)
                             },
                             svc,
                             &candidate.provider,
@@ -445,7 +453,7 @@ pub(crate) fn tick(
                         break;
                     }
                 }
-                if launched > 0 && outcome == "conflict" {
+                if launched > 0 {
                     "launched"
                 } else {
                     outcome

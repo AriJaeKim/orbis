@@ -358,6 +358,20 @@ fn slot_refill_dispatch_rechecks_normal_capacity_after_claim_sample() {
     let runner = Arc::new(StubAgentRunner::new());
     let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
     let peer = ThreadStore::open(&dir).unwrap();
+    // A prompt takes the final slot after the claim, with no delegate change.
+    for (last, expected) in [(Some(2), "stream_limit"), (None, "occupancy_unavailable")] {
+        let mut samples = [Some(1), Some(1), last].into_iter();
+        tick(&dir, &normal(), Some(epoch_now()), || {
+            let n = samples.next().unwrap();
+            if samples.len() == 0 {
+                assert!(svc.thread_store().try_lock().is_err());
+            }
+            n
+        }, Some(&svc), || Some(40.)).unwrap();
+        assert_eq!(summary(&dir)["dispatch_status"], expected);
+        assert!(runner.recorded_runs().is_empty());
+        assert_eq!(svc.list_threads().unwrap().iter().filter(|t| t.title == format!("Backlog {id}")).count(), 0);
+    }
     let mut samples = 0;
     tick(&dir, &normal(), Some(epoch_now()), || {
         samples += 1;
@@ -450,7 +464,7 @@ fn slot_refill_caps_burn_and_stops_claims_when_ram_rises() {
     let result = run(&[74.0, 74.0, 75.0]);
     assert_eq!(result["planned_refills"], 2);
     assert_eq!(result["launched"], 1);
-    assert_eq!(result["dispatch_status"], "ram_guard");
+    assert_eq!(result["dispatch_status"], "launched");
     assert!(fw_hooks::auto_refill::advisory(&root).is_none());
     assert_eq!(run(&[74.0, 74.0])["launched"], 1);
     assert_eq!(run(&[74.0])["open_slots"], 0);
@@ -765,6 +779,15 @@ fn slot_refill_aggregates_alias_caps_and_reserves() {
 
 #[test]
 fn slot_refill_scans_past_ineligible_items_beyond_candidate_limit() {
+    scan_past_limit(false);
+}
+
+#[test]
+fn slot_refill_skips_invalid_checkouts_before_candidate_cap() {
+    scan_past_limit(true);
+}
+
+fn scan_past_limit(invalid_checkout: bool) {
     let dir = crate::storage::tests::temp_root("refill-limit65").join("daemon");
     let mut ledger = crate::backlog::Ledger::open(&dir).unwrap();
     let wt = checkout(&dir, "repo");
@@ -772,11 +795,14 @@ fn slot_refill_scans_past_ineligible_items_beyond_candidate_limit() {
     for i in 0..MAX_CANDIDATES {
         let id = ledger.upsert(&crate::backlog::Entry {
             repo: format!("repo-{i}"),
-            worktree: Some(wt.clone()),
+            worktree: Some(if invalid_checkout { format!("{wt}/missing-{i}") } else { wt.clone() }),
             title: format!("backoff {i}"),
             branch: Some(format!("b-{i}")),
             ..Default::default()
         }).unwrap();
+        if invalid_checkout {
+            continue;
+        }
         let db = Connection::open(dir.join("backlog.sqlite3")).unwrap();
         db.execute(
             "INSERT INTO backlog_events(item_id, at, event_kind, detail_json) VALUES (?, ?, 'auto_refill_failed', '{}')",
@@ -797,4 +823,55 @@ fn slot_refill_scans_past_ineligible_items_beyond_candidate_limit() {
     let input = local(&dir, &t, &json!({}), &status, Some(0), Some(40.), &mut routes).unwrap();
     assert_eq!(input.candidates.len(), 1);
     assert_eq!(input.candidates[0].task_id, eligible);
+}
+
+#[test]
+fn slot_refill_canonical_provider_and_sql_failure_cleanup() {
+    use crate::runner::{SessionService, StubAgentRunner};
+    use crate::threads::ThreadStore;
+    use std::sync::Arc;
+
+    let dir = crate::storage::tests::temp_root("refill-provider").join("daemon");
+    let mut ledger = crate::backlog::Ledger::open(&dir).unwrap();
+    let id = ledger.upsert(&crate::backlog::Entry {
+        repo: "repo".into(), title: "Improve documentation".into(),
+        worktree: Some(checkout(&dir, "repo")), branch: Some("docs".into()),
+        ..Default::default()
+    }).unwrap();
+    set(&dir, true);
+    let db = Connection::open(dir.join("backlog.sqlite3")).unwrap();
+    let rev: String = db.query_row("SELECT updated_at FROM backlog_items WHERE id=?", [&id],
+        |r| r.get(0)).unwrap();
+    let store = ThreadStore::open(&dir).unwrap();
+    let runner = Arc::new(StubAgentRunner::new());
+    let svc = SessionService::new(store, runner.clone());
+    let before = svc.list_threads().unwrap();
+    let t = ToggleStore::new(&dir).load().unwrap();
+    let routes = Routes::new(&dir, &t, &Value::Null, Some(&svc));
+    let model = ("gemini-4-neon", None);
+    for provider in ["bonsai", "freehand", "unknown"] {
+        assert!(!routes.available(provider));
+        assert_eq!(ledger.refill(&id, |_| panic!("unexpected admission"), &svc,
+            provider, model, &rev).unwrap(), "conflict");
+    }
+    assert!(routes.available("antigravity"));
+    db.execute_batch("CREATE TRIGGER fail_release BEFORE DELETE ON refill_claims
+        BEGIN SELECT RAISE(ABORT, 'release failed'); END;").unwrap();
+    let mut checks = 0;
+    let result = ledger.refill(&id, |_| {
+        checks += 1;
+        if checks == 1 { Ok(()) } else { Err("stream_limit") }
+    }, &svc, "antigravity", model, &rev);
+    assert_eq!(checks, 2);
+    assert!(result.is_err(), "{result:?}");
+    assert!(runner.recorded_runs().is_empty());
+    assert_eq!(svc.list_threads().unwrap(), before);
+    assert_eq!(db.query_row("SELECT count(*) FROM refill_claims", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+
+    db.execute_batch("DROP TRIGGER fail_release; DELETE FROM refill_claims;").unwrap();
+    db.execute("UPDATE backlog_items SET status='todo', updated_at=? WHERE id=?", [&rev, &id]).unwrap();
+    assert_eq!(ledger.refill(&id, |_| Ok(()), &svc, "antigravity", model, &rev).unwrap(), "launched");
+    let runs = runner.recorded_runs();
+    assert_eq!(runs[0].provider.as_str(), "agy");
+    assert_eq!(svc.get_thread(&runs[0].parent_thread_id).unwrap().provider, "agy");
 }

@@ -17,16 +17,17 @@ use fw_core::managed_policy::{ManagedPolicy, read_managed_policy_file};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+type RefillAdmission<'a> = &'a mut dyn FnMut(usize) -> Result<(), ServiceError>;
+
 impl SessionService {
     pub(crate) fn check_stream_limits(
         store: &crate::threads::ThreadStore,
         settings: &crate::toggles::ToggleState,
         target: &str,
-        refill_limit: Option<usize>,
+        refill_admission: Option<RefillAdmission<'_>>,
     ) -> Result<(), ServiceError> {
         let global = settings.auto_delegation.as_ref()
-            .and_then(|d| d.max_streams.parse::<usize>().ok())
-            .into_iter().chain(refill_limit).min();
+            .and_then(|d| d.max_streams.parse::<usize>().ok());
         let aliases = crate::web_host_routes::provider_name_aliases(target);
         let matches_provider = |id: &str| id == target || aliases.contains(&id);
         let provider = settings.provider_granularity.iter()
@@ -37,7 +38,7 @@ impl SessionService {
                 .filter_map(|(_, prefs)| prefs.max_streams.and_then(std::num::NonZeroU64::new)))
             .filter_map(|n| usize::try_from(n.get()).ok())
             .min();
-        if global.is_some() || provider.is_some() {
+        if global.is_some() || provider.is_some() || refill_admission.is_some() {
             let (mut active, mut matching) = (0, 0);
             let mut blocked = None;
             store.all_delegates(
@@ -52,6 +53,9 @@ impl SessionService {
                     blocked.is_none()
                 },
             )?;
+            if let Some(admit) = refill_admission {
+                admit(active)?;
+            }
             if let Some(limit) = blocked {
                 return Err(ServiceError::Runner(super::super::RunnerError::AtCapacity { limit }));
             }
@@ -128,7 +132,7 @@ impl SessionService {
         mut input: NewDelegate,
         lineage: Option<DelegateLineage>,
         batch: Option<&DelegateBatch>,
-        refill_limit: Option<usize>,
+        refill_admission: Option<RefillAdmission<'_>>,
         now: DateTime<Utc>,
     ) -> Result<DelegateRun, ServiceError> {
         let store = self
@@ -145,7 +149,7 @@ impl SessionService {
                 let settings = crate::toggles::ToggleStore::new(store.state_dir())
                     .load()
                     .map_err(|_| ServiceError::Unavailable("toggle_store_unavailable"))?;
-                Self::check_stream_limits(&store, &settings, provider, refill_limit)
+                Self::check_stream_limits(&store, &settings, provider, refill_admission)
             })
         };
         let Some(batch) = batch else {
@@ -342,10 +346,10 @@ impl SessionService {
         &self,
         input: StartDelegateRequest,
         effort: Option<crate::dispatch_eval::EffortLevel>,
-        delegate_limit: usize,
+        admit: RefillAdmission<'_>,
         now: DateTime<Utc>,
     ) -> Result<(DelegateRun, CommandPlan), ServiceError> {
-        self.start_delegate(input, None, effort, None, Some(delegate_limit), now)
+        self.start_delegate(input, None, effort, None, Some(admit), now)
             .map(|(run, plan, _)| (run, plan))
     }
 
@@ -371,7 +375,7 @@ impl SessionService {
         isolation: Option<WorktreeIsolation>,
         effort: Option<crate::dispatch_eval::EffortLevel>,
         batch: Option<DelegateBatch>,
-        refill_limit: Option<usize>,
+        refill_admission: Option<RefillAdmission<'_>>,
         now: DateTime<Utc>,
     ) -> Result<(DelegateRun, CommandPlan, Option<ProvisionedWorktree>), ServiceError> {
         validate_delegate_fields(&input.provider, &input.model, &input.prompt)?;
@@ -381,7 +385,7 @@ impl SessionService {
             input.worktree.as_deref(),
             &mut input.prompt,
         )?;
-        self.create_prepared_delegate(input, None, isolation, effort, batch, refill_limit, now)
+        self.create_prepared_delegate(input, None, isolation, effort, batch, refill_admission, now)
     }
 
     /// Apply rules and scoped memory once, before admission or route selection. Direct
@@ -417,7 +421,7 @@ impl SessionService {
         isolation: Option<WorktreeIsolation>,
         effort: Option<crate::dispatch_eval::EffortLevel>,
         batch: Option<DelegateBatch>,
-        refill_limit: Option<usize>,
+        refill_admission: Option<RefillAdmission<'_>>,
         now: DateTime<Utc>,
     ) -> Result<(DelegateRun, CommandPlan, Option<ProvisionedWorktree>), ServiceError> {
         let Some(runner) = self.runner.as_ref() else {
@@ -501,7 +505,7 @@ impl SessionService {
             },
             lineage,
             batch.as_ref(),
-            refill_limit,
+            refill_admission,
             now,
         );
         let created = match created {

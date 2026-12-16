@@ -203,11 +203,7 @@ impl From<StoreError> for ServiceError {
     }
 }
 
-pub(crate) fn validate_delegate_fields(
-    provider: &str,
-    model: &str,
-    prompt: &str,
-) -> Result<AgentProvider, ServiceError> {
+pub(crate) fn delegate_provider(provider: &str) -> Result<AgentProvider, ServiceError> {
     let provider =
         AgentProvider::parse(provider).map_err(|e| ServiceError::InvalidInput(e.to_string()))?;
     if matches!(provider, AgentProvider::Bonsai | AgentProvider::Freehand) {
@@ -216,6 +212,15 @@ pub(crate) fn validate_delegate_fields(
             provider.as_str()
         )));
     }
+    Ok(provider)
+}
+
+pub(crate) fn validate_delegate_fields(
+    provider: &str,
+    model: &str,
+    prompt: &str,
+) -> Result<AgentProvider, ServiceError> {
+    let provider = delegate_provider(provider)?;
     if super::targets::ml_work(prompt, &[]) && !super::targets::ml_target(provider.as_str(), model) {
         return Err(ServiceError::InvalidInput("ml_provider_excluded".into()));
     }

@@ -68,7 +68,7 @@ impl Ledger {
     pub(crate) fn refill(
         &mut self,
         id: &str,
-        admit: impl FnOnce(usize) -> std::result::Result<usize, &'static str>,
+        mut admit: impl FnMut(usize) -> std::result::Result<(), &'static str>,
         svc: &SessionService,
         provider: &str,
         (model, effort): (&str, Option<crate::dispatch_eval::EffortLevel>),
@@ -76,25 +76,31 @@ impl Ledger {
     ) -> Result<&'static str> {
         // The delegate rechecks policy at dispatch. Avoid durable claims and
         // parent threads for providers already known to be ineligible.
+        let Ok(target) = crate::runner::delegate_provider(provider) else {
+            return Ok("conflict");
+        };
+        let provider = target.as_str();
         match svc.delegate_policy(Some(provider)) {
             Ok(_) => {}
             Err(ServiceError::ManagedProviderDenied) => return Ok(crate::managed::DENIED),
             Err(_) => return Ok(crate::managed::UNAVAILABLE),
         }
         let now = Utc::now();
-        let path: Option<String> = self.0.query_row(
-            "SELECT worktree FROM backlog_items WHERE id=?", [id], |row| row.get(0)
-        )?;
+        let Some(path) = self.0.query_row(
+            "SELECT worktree FROM backlog_items WHERE id=?", [id], |row| row.get::<_, Option<String>>(0)
+        ).optional()?.flatten() else {
+            return Ok("conflict");
+        };
         if !retry_allowed(&self.0, id, now)? {
             return Ok("conflict");
         }
-        let Some(worktree) = path.as_deref().and_then(|p| crate::worktrees::refill_checkout(Path::new(p))) else {
+        let Some(worktree) = crate::worktrees::refill_checkout(Path::new(&path)) else {
             return Ok("conflict");
         };
         let stamp = now.to_rfc3339();
         let owner = crate::execution_journal::Owner::new().map_err(|_| Error::Unavailable)?;
         let run_id = format!("refill-{id}-{}", owner.epoch);
-        let mut denied = "conflict";
+        let mut denied = None;
         let claim = self.write(|tx| {
             if tx.query_row("SELECT EXISTS(SELECT 1 FROM refill_claims WHERE item_id=?)", [id], |r| r.get::<_,bool>(0))? {
                 return Ok(None);
@@ -120,13 +126,10 @@ impl Ledger {
             let Some(delegates) = svc.refill_delegate_count(Some(id)) else {
                 return Ok(None);
             };
-            let delegate_limit = match admit(delegates) {
-                Ok(limit) => limit,
-                Err(reason) => {
-                    denied = reason;
-                    return Ok(None);
-                }
-            };
+            if let Err(reason) = admit(delegates) {
+                denied = Some(reason);
+                return Ok(None);
+            }
             let changed = tx.execute(
                 "UPDATE backlog_items AS q SET status='in_progress', updated_at=?
                  WHERE id=? AND updated_at=? AND worktree=? AND status='todo' AND terminal_receipt_json IS NULL
@@ -152,10 +155,10 @@ impl Ledger {
             tx.execute("INSERT INTO refill_claims(item_id,run_id,claimed_at,owner_pid,owner_start,epoch,heartbeat_ms)
                 VALUES (?,?,?,?,?,?,?)", params![id,run_id,stamp,owner.pid,owner.start_s.map(i64::try_from).transpose().map_err(|_|Error::Invalid)?,owner.epoch,owner.heartbeat_ms])?;
             event(tx, id, &stamp, "auto_refill_claimed")?;
-            Ok(Some((task, delegate_limit)))
+            Ok(Some((task, delegates)))
         })?;
-        let Some((prompt, delegate_limit)) = claim else {
-            return Ok(denied);
+        let Some((prompt, delegates)) = claim else {
+            return Ok(denied.unwrap_or("conflict"));
         };
         let mut parent_id = None;
         let result = svc
@@ -182,7 +185,14 @@ impl Ledger {
                         ..Default::default()
                     },
                     effort,
-                    delegate_limit,
+                    &mut |active| {
+                        // Preserve the claim's runner reservation floor and sample prompts
+                        // inside create_delegate_checked, alongside persisted occupancy.
+                        admit(active.max(delegates)).map_err(|reason| {
+                            denied = Some(reason);
+                            ServiceError::Unavailable(reason)
+                        })
+                    },
                     now,
                 )
             });
@@ -190,16 +200,16 @@ impl Ledger {
             return Ok("launched");
         }
         // A post-start store failure must never make a possibly running job retryable.
-        let uncertain = matches!(result, Err(ServiceError::Internal(_)))
+        let mut uncertain = matches!(result, Err(ServiceError::Internal(_)))
             || svc
                 .get_delegate(&run_id)
                 .is_ok_and(|run| !run.state.is_terminal());
-        let at_capacity = matches!(
+        let at_capacity = denied.is_some() || matches!(
             result,
             Err(ServiceError::Runner(crate::runner::RunnerError::AtCapacity { .. }))
         );
         let status = if at_capacity {
-            "stream_limit"
+            denied.unwrap_or("stream_limit")
         } else if matches!(
             result,
             Err(ServiceError::RunnerUnconfigured | ServiceError::Unavailable(_))
@@ -211,7 +221,7 @@ impl Ledger {
         let outcome = self.write(|tx|{
             // A worker may already have consumed argv before PID registration
             // failed. Let reconciliation quarantine ambiguous launches.
-            let uncertain = uncertain || tx.query_row(
+            uncertain = uncertain || tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM refill_launching JOIN refill_claims USING(run_id)
                  WHERE run_id=? AND worker_pid IS NULL)", [&run_id], |r| r.get::<_,bool>(0)
             )?;
@@ -224,10 +234,10 @@ impl Ledger {
                 event(tx,id,&at,if uncertain {"auto_refill_uncertain"}else{"auto_refill_failed"})?;
             }
             Ok(if uncertain { "launch_uncertain" } else { status })
-        })?;
-        if outcome != "launch_uncertain" && let Some(pid) = parent_id {
+        });
+        if !uncertain && let Some(pid) = parent_id {
             let _ = svc.delete_thread(&pid);
         }
-        Ok(outcome)
+        outcome
     }
 }

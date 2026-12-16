@@ -41,6 +41,11 @@ impl<'a> Routes<'a> {
     }
 
     pub fn available(&self, provider: &str) -> bool {
+        // Keep the meter key for pacing, but check the canonical runner target.
+        let Ok(target) = crate::runner::delegate_provider(provider) else {
+            return false;
+        };
+        let provider = target.as_str();
         self.sessions.is_none_or(|svc| {
             svc.delegate_policy(Some(provider)).is_ok()
                 && svc.thread_store().lock().is_ok_and(|store| {

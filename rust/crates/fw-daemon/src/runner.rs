@@ -28,7 +28,7 @@ pub use execution::{
 };
 pub use logs::{DelegateLogPage, LogCursor};
 pub(crate) use logs::{DelegateLogTail, LogText};
-pub(crate) use request::validate_delegate_fields;
+pub(crate) use request::{delegate_provider, validate_delegate_fields};
 pub use request::{
     DelegateWorktrees, ProvisionedWorktree, ServiceError, StartDelegateRequest, WorktreeIsolation,
     validate_isolation,
