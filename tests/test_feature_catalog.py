@@ -161,7 +161,7 @@ class FeatureCatalogTests(unittest.TestCase):
         pattern = r"`(/(?:api|v1)/[^`]+)`"
         routes = re.findall(pattern, doc)
         self.assertCountEqual(routes, re.findall(pattern, atlas))
-        self.assertEqual(len(routes), int(counts["Route literals and prefixes"]))
+        self.assertEqual(len(routes), int(counts["API paths"]))
         self.assertEqual(len(set(routes)), len(routes))
         for label, start, end in (
             ("MCP tools", "### `fw-mcp` tools", "## How Continuous"),

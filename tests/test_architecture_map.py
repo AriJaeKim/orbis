@@ -1,4 +1,5 @@
 """Contract tests for the checked-in source map."""
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -13,6 +14,11 @@ else:
 
 ROOT = Path(__file__).resolve().parents[1]
 MAP = ROOT / "docs/ARCHITECTURE_MAP.md"
+sys.path.insert(0, str(ROOT))
+try:
+    from tools import daemon_routes, generate_architecture_map as atlas
+finally:
+    sys.path.pop(0)
 
 
 def generate(*args):
@@ -42,7 +48,7 @@ class ArchitectureMapTests(unittest.TestCase):
     def test_sections_and_graph(self):
         doc = MAP.read_text(encoding="utf-8")
         for heading in ("System Topology Diagram", "Rust Workspace Crates & Binaries",
-                        "Daemon HTTP / WebSocket API Surface", "CLI & MCP Surface",
+                        "Daemon HTTP API Surface", "CLI & MCP Surface",
                         "Web UI Architecture", "Desktop (Tauri) & Android/Mobile Shells",
                         "RAG & Storage Architecture", "Test Suites & CI Verification Gates",
                         "How Continuous Updates Work"):
@@ -61,6 +67,64 @@ class ArchitectureMapTests(unittest.TestCase):
         for item in ("/v1/prompt", "/v1/health", "/v1/rag/sync", "schedule_task",
                      "lesson_verify", "fleet-watch", "Reply defaults", "__fw"):
             self.assertIn(item, doc)
+
+    def test_nested_mounts_and_helper_aliases(self):
+        source = """
+        fn router() -> Router {
+            Router::new().nest("/v1", api()).nest("/api", api())
+        }
+        fn api() -> Router {
+            Router::new().nest("/things", Router::new()
+                .route("/{id}", get(read).patch(update))
+                .merge(actions()))
+        }
+        fn actions() -> Router { Router::new().route("/{id}/close", post(close)) }
+        fn unused() -> Router { Router::new().route("/unused", get(noop)) }
+        """
+        self.assertEqual(daemon_routes.operations(ROOT, source), {
+            (verb, prefix + "/things/{id}" + action)
+            for prefix in ["/v1", "/api"]
+            for verb, action in [("GET", ""), ("PATCH", ""), ("POST", "/close")]
+        })
+
+    def test_item_suffixes_stay_with_their_prefix(self):
+        lookup = """
+            if let Some(rest) = path.strip_prefix(ITEM_PREFIX) {
+                if let Some(id) = rest.strip_suffix(ACTION_SUFFIX) {
+                    return single(id).then_some(Resource::Update(id));
+                }
+                return single(rest).then_some(Resource::Item(rest));
+            }
+            if let Some(name) = path.strip_prefix("/api/other/") {
+                return Some(Resource::Other(name));
+            }
+        """
+        result = daemon_routes.item_operations(lookup, {"ITEM_PREFIX": "/v1/sample/", "ACTION_SUFFIX": "/update"},
+                                                {"Item": ["GET"], "Update": ["POST"], "Other": ["DELETE"]})
+        self.assertEqual(set(result), {("GET", "/v1/sample/{id}"), ("POST", "/v1/sample/{id}/update"),
+                                       ("DELETE", "/api/other/{id}")})
+
+    def test_daemon_inventory_includes_mounted_handlers_and_contract(self):
+        ops = atlas.route_operations()
+        expected = {
+            ("POST", "/v1/connectors/{id}/test"), ("PUT", "/v1/hooks/pretool-rules"),
+            ("POST", "/v1/experiments/{id}/record-epoch"), ("PATCH", "/v1/models/drift/config"),
+            ("DELETE", "/v1/review-process/profiles/{id}"), ("POST", "/v1/cores/{id}/duplicate"),
+            ("GET", "/v1/schedules/{id}/runs/{run}/artifact"), ("POST", "/v1/threads/import-handoff"),
+            ("POST", "/v1/integrations/t3/threads/{id}/send"), ("GET", "/api/thread"),
+        }
+        contract = json.loads(atlas.read(ROOT / "docs/openapi.v1.json"))["paths"]
+        expected.update((verb.upper(), path) for path, verbs in contract.items() for verb in verbs)
+        self.assertFalse(expected - ops, sorted(expected - ops))
+        self.assertNotIn(("GET", "/v1/cores/{id}"), ops)
+        self.assertFalse(any(m == "HEAD" or p.endswith("/") for m, p in ops))
+        groups = atlas.route_groups(ops)
+        counts = f"{len(groups)} API families / {sum(map(len, groups.values()))} paths / {len(ops)} operations"
+        self.assertIn(counts, atlas.read(ROOT / "README.md"))
+        self.assertIn(counts, atlas.read(MAP))
+        catalog = atlas.read(ROOT / "docs/FEATURE_CATALOG.md")
+        self.assertIn(f"| API operations (excluding HEAD) | {len(ops)} |", catalog)
+        self.assertIn(f"| API route families | {len(groups)} |", catalog)
 
     def test_script_positions(self):
         lines = (ROOT / "web/index.html").read_text(encoding="utf-8").splitlines()

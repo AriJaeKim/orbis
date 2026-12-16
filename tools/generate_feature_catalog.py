@@ -33,7 +33,7 @@ DOMAINS = {
         "Secrets request flow": "secrets",
         "SSE events": "events/stream",
         "Worktrees": "worktrees",
-        "PR watch & CI": "prs",
+        "PR watch & CI (Built / Unwired)": "prs",
         "Workspace files & Git": "workspace",
         "Fleet & dashboard": "fleet dashboard live",
         "Import & export": "import export",
@@ -47,13 +47,15 @@ DOMAINS = {
         "Auto-delegation & resource guards": "auto delegates",
         "Prompt router, steering & queue": "prompt orchestrator clarify adhoc",
         "Dispatch evaluation & ledger": "dispatch",
+        "Model drift (API only)": "models/drift",
+        "Custom cores": "cores",
         "Multi-provider adapters & models": "providers models local-llm",
         "Custom harnesses": "harness harnesses",
         "Polymath Packs": "packs",
         "Schedules": "schedules fw-schedules",
         "24/7 improvement loops": "loops",
-        "Coach loop & lessons": "coach",
-        "T3 bridge": "t3 integrations/t3",
+        "Coach lessons (L2.5)": "coach",
+        "T3 SQLite reads & CLI delivery": "t3 integrations/t3",
         "Threads & output": "thread threads thread-output",
         "Wake delivery": "wake",
         "MCP servers": "mcp",
@@ -64,7 +66,7 @@ DOMAINS = {
         "Pacing modes": "pacing providers/pacing-mode",
         "Delegation balance policy": "delegation/balance",
         "Colab pacing": "colab/pacing",
-        "Colab runtime": "colab",
+        "Colab probe & runtime": "colab",
     },
     KNOWLEDGE: {
         "Retrieval & collections": "rag",
@@ -103,18 +105,28 @@ def declarations():
     harness = atlas.production(atlas.CRATES / "fw-core/src/harness_adapter.rs")
     kinds = harness.split("pub enum HarnessKind {", 1)[1].split("}", 1)[0]
     packs = atlas.production(DAEMON / "packs.rs").split("const STARTERS:", 1)[1].split("];", 1)[0]
-    modes = atlas.production(DAEMON / "toggles" / "providers.rs").split("fn validate_pacing_mode(", 1)[1].split("}", 1)[0]
+    writer = atlas.production(DAEMON / "http/rw_options.rs")
+    choices = re.search(r'!\[([^\]]+)\]\.contains\(&body\.mode\.as_str\(\)\)', writer)[1]
+    modes = re.findall(r'"([a-z_]+)"', choices)
+    desktop = re.search(r'const PACING_MODES: PacingMode\[\] = \[([^\]]+)\]', atlas.read(DESKTOP / "registry.ts"))[1]
+    if set(modes) != set(re.findall(r'"([a-z_]+)"', desktop)):
+        raise ValueError("Desktop pacing choices differ from the daemon write route")
     return {
         "Built-in harness adapters": re.findall(r"(?m)^\s*(\w+),", kinds),
         "Starter packs": re.findall(r'\(\s*"([\w-]+)"', packs),
-        "Accepted provider pacing modes": re.findall(r'"([a-z_]+)"', modes),
+        "Provider pacing modes accepted by Desktop and the daemon write route": modes,
     }
 
 
 def evidence(settings, tools):
     details = defaultdict(list)
     if {"ci_logs", "ci_rerun"} <= tools:
-        details[PLATFORM].append("Use `ci_logs` and `ci_rerun` for watched pull requests.")
+        details[PLATFORM].append("The MCP server registers `ci_logs` and `ci_rerun`. PR polling requires daemon configuration.")
+    details[ROUTING].extend([
+        "Auto routing uses task tiers. Pro rules can be saved and reloaded, but dispatch ignores those rows.",
+        "The T3 bridge reads SQLite projections in read-only mode and delivers messages through the installed CLI.",
+        "Custom core verification checks an HTTP health endpoint, connects to a Unix socket or checks for an executable binary without launching it.",
+    ])
     dedup = ROOT / "tools/research_dedup.py"
     starter = ROOT / "examples/starter-config/schedules.example.json"
     if dedup.is_file() and starter.is_file() and "WATCH_RECHECK_INTERVAL_DAYS" in atlas.read(dedup):
@@ -132,8 +144,8 @@ def evidence(settings, tools):
         details[group].append(f"{label} · {codes(values)}")
     for group, modules in (
         (PLATFORM, ("auth_store", "tailscale", "updater", "secrets_prompt", "sse", "pr_watch")),
-        (ROUTING, ("http/delegate_guards", "queued_run_order", "auto_router", "schedule_runner", "t3_integration")),
-        (ECONOMICS, ("meters", "token_economics", "balance_input", "colab_pacing")),
+        (ROUTING, ("http/delegate_guards", "queued_run_order", "auto_router", "schedule_runner", "t3_chat", "cores")),
+        (ECONOMICS, ("http/rw_options", "meters", "token_economics", "balance_input", "colab_pacing")),
         (KNOWLEDGE, ("rag_indexer", "rag_sqlite", "rag_vector_provider", "dynamic_rag", "thread_rag")),
         (GOVERNANCE, ("file_policy", "hook_timers", "grants", "review_process", "regression")),
     ):
@@ -192,6 +204,7 @@ def mobile():
         if manifest.is_file():
             package = re.search(r'package="([\w.]+)"', atlas.read(manifest))[1]
             rows.append(["Android APK", f"`{package}`", f"`{build.relative_to(ROOT).as_posix()}`"])
+    rows.append(["iOS WebView shell", "SwiftUI with WKWebView", "`ios/FleetWatchApp/Sources/FleetWatchApp.swift`"])
     app = atlas.read(ROOT / "mobile/src/App.tsx")
     screens = sorted(set(re.findall(r'import .*? from [\'"]\./screens/(\w+)[\'"]', app)))
     rows.append(["Mobile Expo", codes(screens), "`mobile/src/App.tsx`"])
@@ -202,7 +215,8 @@ def suites():
     # Count stand-alone suite files, excluding Rust support modules and inline tests.
     patterns = {
         "Python": "tests/test_*.py",
-        "Web & shell scripts": "tests/**/*.test.*",
+        "Web": "tests/*.test.*",
+        "Android web settings": "tests/fw_android/*.test.js",
         "Rust integration": "rust/crates/*/tests/*.rs",
         "Desktop": "desktop/src/**/*.test.*",
         "Mobile": "mobile/tests/*.test.*",
@@ -215,7 +229,8 @@ def suites():
 
 def render():
     crates = [row[0] for row in atlas.workspace_rows()]
-    families = atlas.route_groups()
+    operations = atlas.route_operations()
+    families = atlas.route_groups(operations)
     paths = {p for group in families.values() for p in group}
     modules = atlas.tool_groups()
     tools = {t for group in modules.values() for t in group}
@@ -227,7 +242,8 @@ def render():
     counts = {
         "Workspace crates": len(crates),
         "API route families": len(families),
-        "Route literals and prefixes": len(paths),
+        "API paths": len(paths),
+        "API operations (excluding HEAD)": len(operations),
         "MCP tools": len(tools),
         "CLI commands": len(commands),
         "Web tabs": len(tabs),
@@ -244,7 +260,7 @@ def render():
         table(["Surface", "Count"], [[name, str(n)] for name, n in counts.items()]),
         "Workspace · " + codes(crates),
         "Route families follow the architecture map. Each namespace groups single-segment paths under "
-        "`(root)`. Trailing slashes indicate dynamic prefixes. The tables below group paths by task.",
+        "`(root)`. Braces mark dynamic path segments. Each method and path pair counts once. The tables below group paths by task.",
         feature_reality.scorecard(*feature_reality.classify(
             families, modules, commands, tabs, settings, views, panels)),
     ]
@@ -257,13 +273,14 @@ def render():
     sections.extend([
         "## Client Surfaces",
         "### Web tabs & Settings groups",
+        "The Orbis tab uses the internal ID constellation.",
         "Tab IDs · " + codes(tabs),
         table(["Catalog category", "Settings labels"], settings_rows(settings)),
         "### Desktop Tauri views, panels & components",
         "Navigation · " + codes(views),
         "Panels are components whose names end in `Panel`. Paths are relative to `desktop/src`.",
         table(["Folder", "TSX components"], [[k, codes(v)] for k, v in components.items()]),
-        "### Android APK & Mobile Expo shells", mobile(),
+        "### Android APK, iOS WebView shell & Expo Mobile", mobile(),
         "### `fleet-watch` commands", codes(commands),
         "### `fw-mcp` tools by capability",
         table(["Capability", "Tool names"], [
