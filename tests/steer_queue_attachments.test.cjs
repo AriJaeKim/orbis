@@ -1,0 +1,334 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
+const MODE_KEY = "fw_send_mode_v1";
+const QUEUE_KEY = "fw_followup_queue_v1";
+
+function section(startMarker, endMarker) {
+  const s = html.indexOf(startMarker);
+  const e = html.indexOf(endMarker, s);
+  assert.ok(s >= 0 && e > s, `missing section: ${startMarker}`);
+  return html.slice(s, e);
+}
+
+function steerQueueSource() {
+  return html.split('<script id="fwSteerQueueScript">')[1].split("</script>")[0];
+}
+
+function makeEl(tag = "div") {
+  const listeners = {};
+  const attrs = {};
+  const classes = new Set();
+  const el = {
+    tag, children: [], dataset: {}, hidden: false, disabled: false,
+    title: "", textContent: "", innerHTML: "", value: "", id: "", type: "",
+    classList: {
+      toggle(name, on) { if (on === undefined ? !classes.has(name) : on) classes.add(name); else classes.delete(name); },
+      add(...names) { names.forEach((n) => classes.add(n)); },
+      remove(...names) { names.forEach((n) => classes.delete(n)); },
+      contains(name) { return classes.has(name); }
+    },
+    set className(v) { classes.clear(); String(v).split(/\s+/).filter(Boolean).forEach((c) => classes.add(c)); },
+    get className() { return [...classes].join(" "); },
+    setAttribute(k, v) { attrs[k] = String(v); },
+    getAttribute(k) { return k in attrs ? attrs[k] : null; },
+    append(...nodes) { el.children.push(...nodes); },
+    appendChild(node) { el.children.push(node); return node; },
+    replaceChildren(...nodes) { el.children = nodes; },
+    insertBefore(node, ref) {
+      const i = el.children.indexOf(ref);
+      assert.ok(i >= 0, "insertBefore reference must be a direct child");
+      el.children.splice(i, 0, node);
+    },
+    addEventListener(type, fn, capture) { (listeners[type] = listeners[type] || []).push({ fn, capture: Boolean(capture) }); },
+    dispatchEvent(ev) { (listeners[ev.type] || []).forEach((l) => l.fn(ev)); return true; },
+    click() { el.dispatchEvent({ type: "click" }); },
+    querySelector(sel) { return sel === ".orch-compose-card" ? el.card || null : null; }
+  };
+  el.listeners = listeners;
+  return el;
+}
+
+function mountComposer({ savedMode = "auto", initialQueue = null, running = true, thread = "t1" } = {}) {
+  const local = new Map(savedMode ? [[MODE_KEY, savedMode]] : []);
+  const session = new Map(initialQueue ? [[QUEUE_KEY, JSON.stringify(initialQueue)]] : []);
+  const form = makeEl("form");
+  const card = makeEl();
+  form.card = card;
+  form.children.push(card);
+  const draft = makeEl("textarea");
+  const send = makeEl("button");
+  const stopInlineBtn = makeEl("button");
+  stopInlineBtn.hidden = true;
+  const byId = { orchCompose: form, orchDraft: draft, orchSend: send, orchStopInlineBtn: stopInlineBtn };
+
+  const state = { attachments: [], attachmentUploads: 0 };
+  const calls = { steer: [], toasts: [], dispatches: [], revoked: [], submitted: 0 };
+  const timers = new Map();
+
+  const win = {
+    ...makeEl(),
+    __fwActiveChatThreadId: thread,
+    __fwOrchRunningThreadId: thread,
+    __fwOrchIsRunning: () => ctx.running,
+    __fwOrchIsRunningHere: () => ctx.running,
+    __fwCurrentT3: () => null,
+    __fwOrchSteer: (text) => { calls.steer.push(text); return true; },
+    __fwOrchDispatchPrompt: async (text, opts) => {
+      calls.dispatches.push({ text, opts });
+      return { ok: true };
+    },
+    showToast: (msg) => calls.toasts.push(msg),
+    clearTimeout(fn) { timers.delete(fn); },
+    setTimeout(fn, ms) { timers.set(fn, ms); return fn; }
+  };
+
+  const syncButtonsSrc = section("function syncRunningComposerButtons()", "// `threadId` names the thread");
+  const attachHelpersSrc = section(
+    "window.__fwHasComposerAttachments =",
+    "function renderAttachments()"
+  ) + "\nfunction renderAttachments() { window.__fwSyncComposerButtons?.(); window.__fwSteerQueue?.render?.(); }\n";
+
+  const ctx = vm.createContext({
+    window: win,
+    document: { getElementById: (id) => byId[id] || null, createElement: makeEl },
+    localStorage: { getItem: (k) => (local.has(k) ? local.get(k) : null), setItem: (k, v) => local.set(k, String(v)) },
+    sessionStorage: {
+      getItem: (k) => (session.has(k) ? session.get(k) : null),
+      setItem: (k, v) => session.set(k, String(v)),
+      removeItem: (k) => session.delete(k)
+    },
+    URL: { revokeObjectURL: (u) => calls.revoked.push(u) },
+    Event: function (type) { this.type = type; },
+    fwVisibleInterval() {},
+    fwOnReconnect() {},
+    fwTimedRequest(ms, run) { return run(); },
+    running,
+    demoRunning: false,
+    liveRunning: () => ctx.running,
+    send,
+    stopInlineBtn,
+    draft,
+    state
+  });
+
+  vm.runInContext(
+    syncButtonsSrc + "\nwindow.__fwSyncComposerButtons = syncRunningComposerButtons;\n" + attachHelpersSrc,
+    ctx
+  );
+  vm.runInContext(steerQueueSource(), ctx);
+  draft.addEventListener("input", () => win.__fwSyncComposerButtons());
+  win.__fwSyncComposerButtons();
+
+  const bar = form.children[0];
+  const qHead = bar.children[0];
+  const qTitle = qHead.children[0];
+  const qResume = qHead.children[1];
+  const qList = bar.children[1];
+  const row = bar.children[2];
+  const hint = row.children[1];
+  const altBtn = row.children[2];
+
+  function setDraft(text) {
+    draft.value = text;
+    draft.dispatchEvent({ type: "input" });
+  }
+  function setAttachments(items) {
+    state.attachments = items.slice();
+    ctx.renderAttachments();
+  }
+  function setUploading(count) {
+    state.attachmentUploads = count;
+    win.__fwSyncComposerButtons();
+  }
+  function submit() {
+    const ev = {
+      type: "submit", defaultPrevented: false, stopped: false,
+      preventDefault() { this.defaultPrevented = true; },
+      stopImmediatePropagation() { this.stopped = true; }
+    };
+    for (const l of form.listeners.submit || []) {
+      if (!ev.stopped) l.fn(ev);
+    }
+    if (!ev.stopped) calls.submitted += 1;
+    return ev;
+  }
+  async function fireTimers() {
+    for (const [fn] of [...timers]) {
+      timers.delete(fn);
+      await fn();
+    }
+  }
+  const storedRaw = () => session.get(QUEUE_KEY) || "";
+  const storedItems = () => {
+    const parsed = JSON.parse(storedRaw() || "null");
+    return parsed?.threads?.[thread]?.items || [];
+  };
+
+  return {
+    ctx, win, state, calls, timers, send, stopInlineBtn, draft,
+    bar, qHead, qTitle, qResume, qList, hint, altBtn,
+    setDraft, setAttachments, setUploading, submit, fireTimers, storedRaw, storedItems
+  };
+}
+
+test("running turn + empty composer keeps Stop button and hides inline Stop", () => {
+  const m = mountComposer({ running: true });
+  assert.equal(m.send.innerHTML, "■");
+  assert.equal(m.send.type, "button");
+  assert.equal(m.send.disabled, false);
+  assert.equal(m.send.classList.contains("is-stop"), true);
+  assert.equal(m.stopInlineBtn.hidden, true);
+});
+
+test("running turn + image attachment only switches to Queue (+), queues cleanly, and drains into next turn", async () => {
+  const m = mountComposer({ savedMode: "steer", running: true });
+  const photo = {
+    name: "1000206466.jpg",
+    size: 204800,
+    mime: "image/jpeg",
+    data_url: "data:image/jpeg;base64,QUFBQQ==",
+    previewUrl: "blob:photo-1"
+  };
+
+  // While uploading: Queue button is visible but disabled, inline Stop is shown.
+  m.setUploading(1);
+  assert.equal(m.send.innerHTML, "+");
+  assert.equal(m.send.type, "submit");
+  assert.equal(m.send.disabled, true);
+  assert.equal(m.stopInlineBtn.hidden, false);
+  assert.equal(m.hint.textContent, "Uploading attachments…");
+
+  // Upload finishes: Queue (+) is enabled, altBtn hidden (no text), hint explains attachments queue.
+  m.setUploading(0);
+  m.setAttachments([photo]);
+  assert.equal(m.win.__fwSteerQueueMode(), "queue");
+  assert.equal(m.send.innerHTML, "+");
+  assert.equal(m.send.disabled, false);
+  assert.equal(m.send.getAttribute("aria-label"), "Queue follow-up");
+  assert.equal(m.stopInlineBtn.hidden, false);
+  assert.equal(m.hint.textContent, "Attachments queue for the next turn");
+  assert.equal(m.altBtn.hidden, true);
+
+  // Submit queues attachment-only follow-up, clears composer without revoking previewUrl yet.
+  const ev = m.submit();
+  assert.equal(ev.defaultPrevented, true);
+  assert.equal(m.calls.submitted, 0);
+  assert.equal(m.state.attachments.length, 0);
+  assert.deepEqual(m.calls.revoked, []);
+  assert.equal(m.send.innerHTML, "■");
+  assert.equal(m.stopInlineBtn.hidden, true);
+
+  // Queue UI displays filename and sessionStorage omits base64 data_url.
+  assert.equal(m.qList.children.length, 1);
+  assert.equal(m.qList.children[0].children[0].textContent, "1. 📎 1000206466.jpg");
+  assert.equal(m.storedRaw().includes("data:image/jpeg"), false);
+  assert.deepEqual(m.storedItems()[0].attachmentMeta, [{ name: "1000206466.jpg", size: 204800 }]);
+
+  // Turn ends -> drains queued item with its attachment into __fwOrchDispatchPrompt and revokes previewUrl.
+  m.ctx.running = false;
+  m.win.dispatchEvent({ type: "fw:orch-turn-ended", detail: { threadKey: "t1" } });
+  await new Promise(setImmediate);
+  await m.fireTimers();
+  assert.equal(m.calls.dispatches.length, 1);
+  assert.equal(m.calls.dispatches[0].text, "");
+  assert.deepEqual(m.calls.dispatches[0].opts.attachments, [photo]);
+  assert.deepEqual(m.calls.revoked, ["blob:photo-1"]);
+  assert.equal(m.storedItems().length, 0);
+});
+
+test("running turn + text + attachments offers 'Steer text only ↪' and queues both on primary submit", async () => {
+  const m = mountComposer({ savedMode: "auto", running: true });
+  const files = [
+    { name: "shot1.png", size: 1200, previewUrl: "blob:s1", data_url: "data:image/png;base64,AA==" },
+    { name: "shot2.png", size: 3400, previewUrl: "blob:s2", data_url: "data:image/png;base64,BB==" }
+  ];
+  m.setAttachments(files);
+  m.setDraft("Check these two");
+
+  assert.equal(m.win.__fwSteerQueueMode(), "queue");
+  assert.equal(m.send.innerHTML, "+");
+  assert.equal(m.send.disabled, false);
+  assert.equal(m.stopInlineBtn.hidden, false);
+  assert.equal(m.altBtn.hidden, false);
+  assert.equal(m.altBtn.disabled, false);
+  assert.equal(m.altBtn.textContent, "Steer text only ↪");
+
+  // Alt button steers only text and leaves attachments in the composer.
+  m.altBtn.click();
+  assert.deepEqual(m.calls.steer, ["Check these two"]);
+  assert.equal(m.draft.value, "");
+  assert.equal(m.state.attachments.length, 2);
+  assert.equal(m.altBtn.hidden, true);
+
+  // Typing again and submitting queues both text + 2 files together.
+  m.setDraft("Analyze both");
+  const ev = m.submit();
+  assert.equal(ev.defaultPrevented, true);
+  assert.equal(m.draft.value, "");
+  assert.equal(m.state.attachments.length, 0);
+  assert.equal(m.qList.children[0].children[0].textContent, "1. Analyze both · 📎 2 files");
+
+  // Removing the queued item releases/revokes both previewUrls.
+  const rmBtn = m.qList.children[0].children[1].children[1];
+  rmBtn.click();
+  assert.deepEqual(m.calls.revoked, ["blob:s1", "blob:s2"]);
+  assert.equal(m.storedItems().length, 0);
+});
+
+test("reloaded queue with persisted attachmentMeta pauses safely instead of sending an empty prompt", async () => {
+  const persisted = {
+    threads: {
+      t1: {
+        items: [{ id: "fq_reload_1", text: "", steerId: "", attachmentMeta: [{ name: "lost.jpg", size: 5120 }] }],
+        paused: false
+      }
+    }
+  };
+  const m = mountComposer({ initialQueue: persisted, running: false });
+  assert.equal(m.qHead.hidden, false);
+  assert.match(m.qTitle.textContent, /re-attach file before resuming/i);
+  assert.equal(m.qList.children[0].children[0].textContent, "1. 📎 lost.jpg · (re-attach file)");
+  const sendNowBtn = m.qList.children[0].children[1].children[0];
+  assert.equal(sendNowBtn.disabled, true);
+
+  // Clicking Resume keeps it paused and warns instead of dispatching an empty prompt.
+  m.qResume.click();
+  await m.fireTimers();
+  assert.equal(m.calls.dispatches.length, 0);
+  assert.ok(m.calls.toasts.some((t) => /Re-attach file before resuming/.test(t)));
+
+  // Even a direct tryDrain() when unpaused pauses safely and never dispatches.
+  await m.win.__fwSteerQueue.tryDrain();
+  assert.equal(m.calls.dispatches.length, 0);
+});
+
+test("extracted runFollowUp remains compatible without queuedAttachments in scope", async () => {
+  const bucket = { items: [{ id: "op", text: "A" }] };
+  const calls = [];
+  const ctx = {
+    bucket: () => bucket,
+    currentKey: () => "a",
+    delivering: new Set(),
+    persist() {},
+    refresh() {},
+    toast() {},
+    takeItem() { bucket.items.pop(); },
+    window: {
+      __fwActiveChatThreadId: "a",
+      __fwOrchDispatchPrompt: async (text, opts) => {
+        calls.push({ text, opts });
+        return { ok: true };
+      }
+    }
+  };
+  vm.runInNewContext(section("async function runFollowUp(key, item)", "// Detached turns run outside"), ctx);
+  await ctx.runFollowUp("a", bucket.items[0]);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].text, "A");
+  assert.equal(calls[0].opts.attachments.length, 0);
+});
