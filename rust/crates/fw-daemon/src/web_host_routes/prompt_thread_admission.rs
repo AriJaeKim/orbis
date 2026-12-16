@@ -53,7 +53,9 @@ pub(super) fn admit_thread<'a>(
         // Project feeds carry a role and a placeholder model. Use the selected
         // project target, subject to the normal prompt validation below.
         let reads_thread_route = thread.role.as_deref() != Some(crate::threads::PROJECT_FEED_ROLE);
-        if reads_thread_route && !scheduled_target && req.provider.as_deref() != Some("auto") {
+        let scheduled_auto_fallback = config.is_some_and(|cfg| cfg.scheduled_turn && cfg.schedule_auto)
+            && req.provider.as_deref() == Some("auto");
+        if reads_thread_route && !scheduled_target && !scheduled_auto_fallback {
             req.provider = Some(thread.provider);
             req.model = Some(thread.model);
         }
