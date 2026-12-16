@@ -1,4 +1,4 @@
-Fleet Watch
+Orbis
 Copyright (c) 2026 AriJaeKim
 
 This project is licensed under the MIT License. See LICENSE for license terms.
@@ -6,7 +6,7 @@ This project is licensed under the MIT License. See LICENSE for license terms.
 Third-Party Notices
 -------------------
 Core runtime (watcher, desktop UI, installer, MCP servers, hooks, and tooling):
-Fleet Watch's core runtime uses the Python standard library only (including
+Orbis's core runtime uses the Python standard library only (including
 Tkinter/Tcl/Tk provided by the Python installation) and bundles no third-party
 Python runtime dependencies.
 
