@@ -16,7 +16,7 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | Settings groups | 54 |
 | Desktop views | 8 |
 | Desktop panels | 31 |
-| Test suites (files) | 379 |
+| Test suites (files) | 381 |
 
 Workspace · `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
 
@@ -206,10 +206,10 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 | Suite | Files | Discovery |
 | --- | --- | --- |
 | Python | 66 | `tests/test_*.py` |
-| Web | 86 | `tests/*.test.*` |
+| Web | 87 | `tests/*.test.*` |
 | Android web settings | 1 | `tests/fw_android/*.test.js` |
 | Rust integration | 50 | `rust/crates/*/tests/*.rs` |
-| Desktop | 167 | `desktop/src/**/*.test.*` |
+| Desktop | 168 | `desktop/src/**/*.test.*` |
 | Mobile | 1 | `mobile/tests/*.test.*` |
 | Android Java | 7 | `android/*/test/**/*Test.java` |
 | Android JS | 1 | `android/*/test/*.test.js` |
@@ -252,7 +252,7 @@ Panels are components whose names end in `Panel`. Paths are relative to `desktop
 
 | Folder | TSX components |
 | --- | --- |
-| . | `App`, `Banners`, `CollapsibleCard`, `DelegatePicker`, `FleetGraphPanel`, `LicenseDiagnosticsPanel`, `ModeSwitcher`, `NavTabs`, `OnboardingModal`, `ProviderConfigEditor`, `ProvidersPacingPanel`, `QueueBookmarksPanel`, `RichText`, `SettingsPrimitives`, `ThreadActionScope`, `ThreadsToggleButton`, `ThreadsWorkspace`, `UpdatesPanel` |
+| . | `App`, `Banners`, `CollapsibleCard`, `DelegatePicker`, `FleetGraphPanel`, `LicenseDiagnosticsPanel`, `ModeSwitcher`, `NavTabs`, `OnboardingModal`, `ProviderConfigEditor`, `ProvidersPacingPanel`, `QueueBookmarksPanel`, `RichText`, `SettingsPrimitives`, `ThreadActionScope`, `ThreadDensityToggle`, `ThreadsToggleButton`, `ThreadsWorkspace`, `ThreadsWorkspaceRows`, `UpdatesPanel` |
 | components | `CommandPalette`, `CoreGateWaterfall`, `DaemonControls`, `FleetMeshSharingCard`, `MasterDetailPane`, `RagCorpusStrip`, `ReplyDisclosure`, `StateViews`, `SubagentInspectorDrawer`, `TufteMicroCharts` |
 | components/add-provider | `AddProviderModal` |
 | components/agent-brain | `AgentBrainPanel` |
@@ -268,13 +268,13 @@ Panels are components whose names end in `Panel`. Paths are relative to `desktop
 | components/fleet-telemetry-bar | `FleetTelemetryBar` |
 | components/layout-canvas | `DesktopLayoutCanvas` |
 | components/license | `LicenseCard` |
-| components/live-chat | `LiveChatComposerPanel` |
+| components/live-chat | `LiveChatComposerPanel`, `LiveChatDensityFrame` |
 | components/miro-flowchart | `MiroFlowchartCanvas` |
 | components/onboarding | `CohortFeedbackModal`, `ProviderConnectCard` |
 | components/operator-controls | `ContextWindowPanel`, `HardwareResourceGatesPanel`, `ProSafetyHooksPanel` |
 | components/orbis-flowchart | `OrbisFlowchartView` |
 | components/orbit | `OrbitAndFleetGuideModal`, `OrbitConstellationPanel` |
-| components/orchestrator-page | `CopyEntryButton`, `OrchestratorPage`, `SideChatsStrip` |
+| components/orchestrator-page | `CopyEntryButton`, `DelegateActivityRow`, `OrchestratorPage`, `SideChatsStrip` |
 | components/pretool-settings | `PreToolSettingsPanel` |
 | components/pro-power | `AirGapAndRollbackCard`, `DaemonUpdaterCard`, `ProPowerPanel`, `QuietHoursAutonomyCard`, `StorageSweeperCard`, `TokenEfficiencyAndResetsCard` |
 | components/pro-routing | `ModelPickers`, `ProRoutingPanel` |
