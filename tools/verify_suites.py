@@ -22,6 +22,8 @@ if os.name == "nt":
 
 
 CORE = ("rust", "desktop_rust", "desktop_frontend", "docs", "python", "web_node")
+# Python tests invoke Cargo and depend on binaries built by the Rust checks.
+CARGO_GROUP = ("rust", "desktop_rust", "python")
 SUITES = {
     "core": CORE,
     "rust": ("rust",),
@@ -124,28 +126,34 @@ def execute(names, launch, max_workers):
     if max_workers == 1 or len(names) == 1:
         return [launch(name, safe_print) for name in names]
 
-    groups = [[name] for name in names]
-    if "rust" in names and "desktop_rust" in names:
-        groups.remove(["desktop_rust"])
-        groups[0].append("desktop_rust")
+    cargo = [name for name in CARGO_GROUP if name in names]
+    groups = [[name] for name in names if name not in CARGO_GROUP]
+    if cargo:
+        groups.insert(0, cargo)
 
     def run_group(group):
-        return [launch(name, logs[name].write) for name in group]
+        return {name: launch(name, logs[name].write) for name in group}
 
     with ExitStack() as stack:
         logs = {name: stack.enter_context(tempfile.TemporaryFile(mode="w+", encoding="utf-8"))
                 for name in names}
         pool = stack.enter_context(ThreadPoolExecutor(max_workers=min(max_workers, len(groups))))
+        pending = {}
+        for group in groups:
+            future = pool.submit(run_group, group)
+            for name in group:
+                pending[name] = future
+
+        # Logs and receipt checks follow selection order, independent of worker order.
         results = []
-        for batch in pool.map(run_group, groups):
-            for check in batch:
-                name = check["name"]
-                verdict = "FAIL" if check["returncode"] else "PASS"
-                safe_print(f"\n=== [{name}] {verdict} ({check['seconds']:.3f}s) ===\n")
-                logs[name].seek(0)
-                for line in logs[name]:
-                    safe_print(line)
-                results.append(check)
+        for name in names:
+            check = pending[name].result()[name]
+            verdict = "FAIL" if check["returncode"] else "PASS"
+            safe_print(f"\n=== [{name}] {verdict} ({check['seconds']:.3f}s) ===\n")
+            logs[name].seek(0)
+            for line in logs[name]:
+                safe_print(line)
+            results.append(check)
         return results
 
 
@@ -166,14 +174,12 @@ def receipt(selected, checks, *, head, initial, drift, added, changed, preflight
     failed = (not complete or bool(drift or added or changed)
               or any(c["returncode"] or c["failed"] for c in checks)
               or bool(preflight and preflight["returncode"]))
-    full = selected == ["core"] and complete and actual == CORE
+    # Scope records the request. Incomplete execution must fail that same gate.
+    full = selected == ["core"]
     if full:
         suites = {"core": totals(checks)}
         modules = [module("core", "unittest discovery", suites["core"], failed, seconds)]
     else:
-        if selected == ["core"]:
-            # Preflight or launch failure can leave only a subset of CORE.
-            selected = ["web" if name == "web_node" else name for name in actual]
         suites, modules = {}, []
         for suite in selected:
             rows = [c for c in checks if c["name"] in SUITES[suite]]

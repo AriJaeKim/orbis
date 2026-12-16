@@ -54,6 +54,16 @@ class VerifySuites(unittest.TestCase):
         self.assertNotIn("unittest discovery", json.dumps(report))
         self.assertEqual(gate.inspect_gate(receipt_file=self.path)["error"], "invalid_receipt_scope")
 
+    def assert_core_receipt(self, report, status):
+        self.assertEqual(report["core_lane"], "full_core")
+        self.assertEqual(report["selected_suites"], ["core"])
+        self.assertEqual(report["status"], status)
+        inspected = gate.inspect_gate(receipt_file=self.path, expect_head=HEAD, include_suite_totals=True)
+        self.assertEqual(inspected["status"], "complete", inspected)
+        self.assertEqual(inspected["receipt_status"], status)
+        self.assertEqual(inspected["suite_scope"]["core_lane"], "full_core")
+        self.assertEqual(inspected["suite_totals"], report["suites"])
+
     def test_default_and_explicit_core_accepted_by_gate(self):
         for args in ([], ["--suite", "core"], ["--suite", "core,core", "--serial"]):
             with self.subTest(args=args):
@@ -94,7 +104,7 @@ class VerifySuites(unittest.TestCase):
         self.assertEqual(report["suites"]["desktop"]["ran"], 2)
 
     def test_union_of_splits_and_mixed_core_never_mint_full_receipts(self):
-        for flags in ("python,web,docs,desktop,rust", "core,docs"):
+        for flags in ("python,web,docs,desktop,rust", "core,docs", "core,rust"):
             with self.subTest(flags=flags):
                 report = self.invoke("--suite", flags)
                 self.assertEqual([c["name"] for c in report["checks"]], CORE)
@@ -128,7 +138,7 @@ class VerifySuites(unittest.TestCase):
         self.assertCountEqual([name for name, _ in calls[1:]], CORE)
         self.assertEqual(len({deadline for _, deadline in calls}), 1)
         self.assertEqual(report["preflight"]["returncode"], 0)
-        self.assertEqual(report["core_lane"], "full_core")
+        self.assert_core_receipt(report, "passed")
         result = verify.run("desktop_npm_ci", [*verify.PYTHON, "-c", "pass"])
         self.assertEqual(result["returncode"], 0)
 
@@ -139,20 +149,34 @@ class VerifySuites(unittest.TestCase):
             self.assertEqual(name, "desktop_npm_ci")
             return dict(success(name, argv, cwd), failed=1, returncode=7)
 
-        report = self.invoke(run=fail, expected=1)
-        self.focused(report)
+        report = self.invoke("--suite", "core", run=fail, expected=1)
+        self.assert_core_receipt(report, "failed")
         self.assertEqual(report["preflight"]["returncode"], 7)
         self.assertEqual(report["checks"], [])
+        self.focused(self.invoke("--suite", "core,rust", run=fail, expected=1))
+
+    def test_launch_failure_preserves_requested_scope(self):
+        original = verify.run
+
+        def missing(name, argv, cwd, **kwargs):
+            if name == "rust":
+                return original(name, [str(self.root / "missing-cargo")], cwd, **kwargs)
+            return success(name, argv, cwd)
+
+        report = self.invoke("--suite", "core", run=missing, expected=1)
+        self.assertFalse(report["checks"][0]["executed"])
+        self.assert_core_receipt(report, "failed")
+        self.focused(self.invoke("--suite", "rust", run=missing, expected=1))
 
     def test_missing_or_duplicated_results_fail_closed(self):
         rows = [success(name, [], self.root) for name in CORE]
         for results in (rows[:-1], rows[:-1] + [rows[0]]):
             with patch.object(verify.suites, "execute", return_value=results):
-                self.focused(self.invoke(expected=1))
+                self.assert_core_receipt(self.invoke(expected=1), "failed")
 
-    def test_empty_web_discovery_cannot_claim_complete_core(self):
+    def test_empty_web_discovery_fails_core(self):
         (self.root / "tests" / "sample.test.js").unlink()
-        self.focused(self.invoke(expected=1))
+        self.assert_core_receipt(self.invoke(expected=1), "failed")
         self.assertIn("no tests", self.out.getvalue())
 
     def test_failed_check_in_full_run_reaches_gate_as_failure(self):
@@ -168,40 +192,30 @@ class VerifySuites(unittest.TestCase):
         self.assertEqual(gate.inspect_gate(receipt_file=self.path)["receipt_status"], "failed")
 
     def test_serial_streaming_and_one_worker(self):
+        caller = threading.current_thread()
+
         def check_live(name, argv, cwd, *, emit, deadline):
+            self.assertIs(threading.current_thread(), caller)
             emit(name + "\n")
             self.assertTrue(self.out.getvalue().endswith(name + "\n"))
             return success(name, argv, cwd)
 
-        for flags in (["--serial"], ["--max-workers", "1"]):
+        for flags in (["--serial"], ["--max-workers", "1"], ["--serial", "--max-workers", "4"]):
             self.invoke("--suite", "web,rust", *flags, run=check_live)
             self.assertTrue(self.out.getvalue().startswith("rust\nweb_node\n"))
+            self.assertNotIn("=== [", self.out.getvalue())
 
-    def test_parallel_overlaps_is_faster_and_serial_overrides_worker_limit(self):
-        active = peak = 0
-        lock = threading.Lock()
+    def test_two_workers_overlap_and_respect_limit(self):
+        rounds = threading.Barrier(2, timeout=10)
+        workers = set()
 
-        def timed(name, argv, cwd, **kwargs):
-            nonlocal active, peak
-            with lock:
-                active += 1
-                peak = max(peak, active)
-            time.sleep(0.15)
-            with lock:
-                active -= 1
+        def paired(name, argv, cwd, **kwargs):
+            workers.add(threading.current_thread())
+            rounds.wait()
             return success(name, argv, cwd)
 
-        start = time.monotonic()
-        self.invoke("--suite", "docs,python,web,rust", "--serial", "--max-workers", "4", run=timed)
-        serial = time.monotonic() - start
-        self.assertEqual(peak, 1)
-        self.assertNotIn("=== [", self.out.getvalue())
-        peak = 0
-        start = time.monotonic()
-        self.invoke("--suite", "docs,python,web,rust", "--max-workers", "2", run=timed)
-        parallel = time.monotonic() - start
-        self.assertEqual(peak, 2)
-        self.assertLess(parallel, 0.85 * serial)
+        self.invoke("--suite", "docs,python,web,rust", "--max-workers", "2", run=paired)
+        self.assertEqual(len(workers), 2)
 
     def test_default_parallel_logs_follow_selection_despite_reverse_completion_and_failure(self):
         done = threading.Event()
@@ -221,21 +235,23 @@ class VerifySuites(unittest.TestCase):
         self.assertIn("=== [docs] PASS (0.010s) ===\ndocs first\ndocs last\n\n"
                       "=== [web_node] FAIL (0.010s) ===\nweb_node first\nweb_node last\n", self.out.getvalue())
 
-    def test_cargo_checks_do_not_overlap_other_suites_can_start(self):
-        rust_done = threading.Event()
-        frontend = threading.Event()
+    def test_cargo_worker_runs_python_last_while_independent_suites_overlap(self):
+        overlap = threading.Barrier(4, timeout=10)
+        cargo = []
 
         def coordinated(name, argv, cwd, **kwargs):
-            if name == "rust":
-                self.assertTrue(frontend.wait(5))
-                rust_done.set()
-            elif name == "desktop_rust":
-                self.assertTrue(rust_done.is_set())
-            elif name == "desktop_frontend":
-                frontend.set()
+            if name in ("rust", "desktop_rust", "python"):
+                cargo.append((name, threading.current_thread()))
+            if name in ("rust", "desktop_frontend", "docs", "web_node"):
+                overlap.wait()
             return success(name, argv, cwd)
 
-        self.invoke(run=coordinated)
+        report = self.invoke("--suite", "core", "--max-workers", "4", run=coordinated)
+        self.assertEqual([name for name, _ in cargo], ["rust", "desktop_rust", "python"])
+        self.assertEqual(len({worker for _, worker in cargo}), 1)
+        self.assertEqual([check["name"] for check in report["checks"]], CORE)
+        headers = [line.split()[1] for line in self.out.getvalue().splitlines() if line.startswith("=== [")]
+        self.assertEqual(headers, [f"[{name}]" for name in CORE])
 
     def test_bytecode_during_parallel_run_fails_even_with_green_children(self):
         old = self.root / "old.pyc"
@@ -272,9 +288,9 @@ class VerifySuites(unittest.TestCase):
             return original(name, [*verify.PYTHON, "-c", parent], cwd, **kwargs)
 
         start = time.monotonic()
-        report = self.invoke("--core-timeout", "1", "--max-workers", "2", run=hang, expected=1)
+        report = self.invoke("--suite", "core", "--core-timeout", "1", "--max-workers", "2", run=hang, expected=1)
         self.assertLess(time.monotonic() - start, 8)
-        self.focused(report)
+        self.assert_core_receipt(report, "failed")
         self.assertEqual([c["returncode"] for c in report["checks"]], [124] * 6)
         self.assertEqual(self.out.getvalue().count("spawned"), 2)
         self.assertEqual(self.out.getvalue().count("timeout before launch"), 4)
