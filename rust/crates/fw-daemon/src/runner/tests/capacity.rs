@@ -141,6 +141,7 @@ fn dispatch_delegates_share_stream_limit_across_independent_stores() {
 #[test]
 fn provider_stream_limit_serializes_concurrent_starts_across_parents() {
     check_concurrent_admission(true, false, false);
+    check_concurrent_admission(true, false, true);
 }
 
 #[test]

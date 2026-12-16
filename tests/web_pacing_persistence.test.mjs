@@ -222,9 +222,11 @@ test("provider stream max aligns with desktop MAX_PARALLEL_STREAMS and preserves
   assert.ok(desktopMaxMatch, "desktop MAX_PARALLEL_STREAMS constant present");
   const desktopMax = Number(desktopMaxMatch[1]);
 
-  const webMaxMatch = html.match(/const MAX_PARALLEL_STREAMS\s*=\s*(\d+);/);
-  assert.ok(webMaxMatch, "web MAX_PARALLEL_STREAMS constant present");
-  assert.equal(Number(webMaxMatch[1]), desktopMax, "web MAX_PARALLEL_STREAMS matches desktop");
+  const daemon = readFileSync(new URL("../rust/crates/fw-daemon/src/toggles.rs", import.meta.url), "utf8");
+  const daemonMax = Number(daemon.match(/pub const MAX_PARALLEL_STREAMS: u64 = (\d+);/)?.[1]);
+  assert.equal(desktopMax, daemonMax, "desktop stream cap matches daemon");
+  const webLimits = Array.from(html.matchAll(/(?:var|const) MAX_PARALLEL_STREAMS\s*=\s*(\d+);/g), m => Number(m[1]));
+  assert.deepEqual(webLimits, [daemonMax, daemonMax], "both web editors match daemon");
   assert.match(
     html,
     /max="' \+ MAX_PARALLEL_STREAMS \+ '" step="1" inputmode="numeric"/,

@@ -134,6 +134,7 @@ test("renders disabled read-only switches with blunt banner when daemon lacks sa
   for (const key of EXPECTED_KEYS) {
     const sw = api.switches[key];
     assert.equal(sw.getAttribute("role"), "switch");
+    assert.equal(sw.getAttribute("aria-describedby"), "fwGuardrailState_" + key);
     assert.equal(sw.getAttribute("aria-checked"), "false");
     assert.equal(sw.disabled, true);
     assert.equal(sw.getAttribute("aria-disabled"), "true");

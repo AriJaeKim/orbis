@@ -436,6 +436,10 @@ fn full_ledger_rotates_only_revealed_receipts_and_preserves_lookup() {
     let reveal = json!({"review_id":"old","verdict":"REVISE","nonce":"nonce"});
     let result = post(receipts::REVEAL, &reveal);
     assert_eq!(result.0, 200);
+    let before_rotation = read(&path, 8 << 20).unwrap();
+    assert_eq!(post(receipts::COMMIT, &commit).0, 200);
+    // Simulate interruption after publishing the archive but before replacing the ledger.
+    atomic(&path, &before_rotation, None).unwrap();
     assert_eq!(post(receipts::COMMIT, &commit).0, 200);
     let active: Value = serde_json::from_slice(&read(&path, 8 << 20).unwrap()).unwrap();
     assert!(active["records"].get("old").is_none());
@@ -446,6 +450,12 @@ fn full_ledger_rotates_only_revealed_receipts_and_preserves_lookup() {
     commit["review_id"] = json!("old");
     assert_eq!(post(receipts::COMMIT, &commit).1["error"]["code"], "review_already_committed");
     assert_eq!(post(receipts::REVEAL, &reveal).1["error"]["code"], "review_already_revealed");
+    let archive = dir.join(format!("blind-review-archive-{}.json", hex::encode(Sha256::digest(b"old"))));
+    let mut row: Value = serde_json::from_slice(&read(&archive, MAX_BODY_BYTES).unwrap()).unwrap();
+    row["revealed"]["verdict"] = json!("ACCEPT");
+    atomic(&archive, row.to_string().as_bytes(), None).unwrap();
+    assert_eq!(http(&reopened, "GET", "/v1/review-process/receipts/old", &Value::Null, true).0, 503);
+    assert_eq!(post(receipts::COMMIT, &commit).0, 503);
 }
 
 #[test]

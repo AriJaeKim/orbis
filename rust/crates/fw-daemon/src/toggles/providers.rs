@@ -12,7 +12,7 @@ fn validate_pacing_pct(pct: f64) -> bool {
 }
 
 fn validate_max_streams(streams: u64) -> bool {
-    (1..=MAX_PACING_STREAMS).contains(&streams)
+    (1..=MAX_PARALLEL_STREAMS).contains(&streams)
 }
 
 /// Per-provider live burn, always-active, step-down, and CU-cap settings.
@@ -60,6 +60,14 @@ pub struct ProviderPacingSettings {
 impl ProviderPacingSettings {
     /// Validate supplied pacing settings.
     pub fn validate(&self) -> Result<(), ToggleError> {
+        if self.max_streams.is_some_and(|n| !validate_max_streams(n)) {
+            return Err(ToggleError::InvalidInput("invalid_max_streams"));
+        }
+        self.validate_saved()
+    }
+
+    // Older clients could persist larger caps. Keep them effective until explicitly edited.
+    pub(super) fn validate_saved(&self) -> Result<(), ToggleError> {
         validate_pre_reset_burn_window(self.pre_reset_burn_window_mins)?;
         if let Some(ref mode) = self.mode
             && !validate_pacing_mode(mode)
@@ -76,9 +84,7 @@ impl ProviderPacingSettings {
         {
             return Err(ToggleError::InvalidInput("invalid_pacing_pct"));
         }
-        if let Some(streams) = self.max_streams
-            && !validate_max_streams(streams)
-        {
+        if self.max_streams == Some(0) {
             return Err(ToggleError::InvalidInput("invalid_max_streams"));
         }
         if let Some(cap) = self.daily_cu_cap

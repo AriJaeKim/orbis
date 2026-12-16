@@ -444,6 +444,21 @@ mod tests {
     }
 
     #[test]
+    fn pacing_stream_limit_preserves_legacy_values_until_explicit_edit() {
+        let store = ToggleStore::new(temp_root("legacy-pacing-limit"));
+        let patch = |n| json!({"provider_pacing":{"codex":{"max_streams":n}}});
+        let max = MAX_PARALLEL_STREAMS;
+        let mut saved = serde_json::to_value(apply(&store, patch(max)).unwrap()).unwrap();
+        saved["provider_pacing"]["codex"]["max_streams"] = json!(max + 1);
+        std::fs::write(store.path(), saved.to_string()).unwrap();
+        assert_eq!(store.load().unwrap().provider_pacing["codex"].max_streams, Some(max + 1));
+        assert!(apply(&store, patch(max + 1)).is_err());
+        let state = apply(&store, json!({"provider_pacing":{"codex":{"hard_cap_pct":85}}})).unwrap();
+        assert_eq!(state.provider_pacing["codex"].max_streams, Some(max + 1));
+        assert_eq!(apply(&store, patch(max)).unwrap().provider_pacing["codex"].max_streams, Some(max));
+    }
+
+    #[test]
     fn provider_stream_limit_bounds_writes_but_preserves_legacy_values() {
         let store = ToggleStore::new(temp_root("legacy-stream-limit"));
         let patch = |n| json!({"provider_granularity":{"codex":{"stream_limit":n}}});

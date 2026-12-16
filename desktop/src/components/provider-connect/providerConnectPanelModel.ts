@@ -430,7 +430,11 @@ export function sanitizeProviderConfig(
     baseUrl: safeUrl,
     defaultModel: safeModel,
     reasoningEffort,
-    maxParallelStreams: clampParallelStreams(candidate.maxParallelStreams, def.maxParallelStreams),
+    // Preserve legacy limits across hydration and unrelated saves. The reducer bounds edits.
+    maxParallelStreams: typeof candidate.maxParallelStreams === "number"
+      && Number.isSafeInteger(candidate.maxParallelStreams) && candidate.maxParallelStreams >= MIN_PARALLEL_STREAMS
+      ? candidate.maxParallelStreams
+      : clampParallelStreams(candidate.maxParallelStreams, def.maxParallelStreams),
     pacingOverride,
   };
 }

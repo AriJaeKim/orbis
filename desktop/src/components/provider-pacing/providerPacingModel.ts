@@ -59,7 +59,7 @@ export function validateProviderPacing(pacing: ProviderPacing): string[] {
   }
   if (maxParallelStreams !== null &&
       (!Number.isSafeInteger(maxParallelStreams) || maxParallelStreams < 1 || maxParallelStreams > MAX_PARALLEL_STREAMS)) {
-    errors.push("Max parallel streams must be a whole number from 1 to 64 or unlimited.");
+    errors.push(`Max parallel streams must be a whole number from 1 to ${MAX_PARALLEL_STREAMS} or unlimited.`);
   }
   return errors;
 }

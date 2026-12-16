@@ -389,6 +389,7 @@
           role: "switch",
           "aria-checked": "false",
           "aria-label": def.label,
+          "aria-describedby": stateBadge.id,
         },
       });
       btn.addEventListener("click", () => {
