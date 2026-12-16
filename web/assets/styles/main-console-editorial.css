@@ -124,19 +124,26 @@
   color: var(--ink-2, #cbd5e1);
 }
 
-/* Minimal turn footer (copy + subtle timestamp) */
+/* Minimal turn footer (copy + subtle timestamp + bounded usage row) */
 #orchPage.is-docked-main #orchStream .orch-entry[data-kind="assistant"]:not(.fw-subs-card) .fw-md-foot {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  row-gap: 4px;
+  column-gap: 10px;
   margin-top: 8px;
   padding-top: 2px;
   font-size: 11.5px;
   color: var(--ink-3, #94a3b8);
   opacity: 0.86;
+  min-width: 0;
+  max-width: 100%;
 }
 
 #orchPage.is-docked-main #orchStream .orch-entry[data-kind="assistant"]:not(.fw-subs-card) .fw-md-copy {
+  flex-shrink: 0;
+  white-space: nowrap;
+  word-break: normal;
   padding: 2px 7px;
   border: 1px solid transparent;
   border-radius: 6px;
@@ -144,6 +151,36 @@
   color: var(--ink-3, #94a3b8);
   font-size: 11.5px;
   cursor: pointer;
+}
+
+#orchPage.is-docked-main #orchStream .orch-entry[data-kind="assistant"]:not(.fw-subs-card) .fw-md-ts,
+#orchPage.is-docked-main #orchStream .orch-entry[data-kind="assistant"]:not(.fw-subs-card) .fw-md-foot > span:not(.fw-md-usage):not(.tag) {
+  flex-shrink: 0;
+  white-space: nowrap;
+  word-break: normal;
+}
+
+#orchPage.is-docked-main #orchStream .orch-entry[data-kind="assistant"]:not(.fw-subs-card) .fw-md-usage-row {
+  flex: 1 0 100%;
+  display: flex;
+  min-width: 0;
+  max-width: 100%;
+}
+
+#orchPage.is-docked-main #orchStream .orch-entry[data-kind="assistant"]:not(.fw-subs-card) .fw-md-usage,
+#orchPage.is-docked-main #orchStream .orch-entry[data-kind="assistant"]:not(.fw-subs-card) .fw-md-foot > .tag {
+  display: inline-block;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  margin-left: 0;
+  padding: 2px 7px;
+  font-size: 10.5px;
+  line-height: 1.35;
+  opacity: 0.9;
+  white-space: normal;
+  overflow-wrap: break-word;
+  word-break: break-word;
 }
 
 #orchPage.is-docked-main #orchStream .orch-entry[data-kind="assistant"]:not(.fw-subs-card) .fw-md-copy:hover,

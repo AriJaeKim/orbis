@@ -334,3 +334,23 @@ test("failed mutate shows error banner in place without wiping user-entered form
   assert.equal(nameIn.value, "My Draft Timer");
   assert.equal(cmdIn.value, "cargo");
 });
+
+test("hook_timers_disabled renders actionable config guidance instead of raw endpoint_unavailable", async () => {
+  for (const errPayload of [{ error: { code: "hook_timers_disabled" } }, { error: "endpoint_unavailable" }]) {
+    const { document } = createFakeDom();
+    const fetchFn = async (url) => {
+      if (url === "/v1/hook-timers") return jsonRes(503, errPayload);
+      if (url === "/v1/custom-scripts") return jsonRes(200, { scripts: [] });
+      if (url === "/v1/memory-files") return jsonRes(200, { memory_files: [] });
+      if (url === "/v1/file-policy/session") return jsonRes(200, { bearer: "tok-1" });
+      if (url === "/v1/file-policy") return jsonRes(200, { mode: "specific", allowed_roots: [], blocked_paths: [], blocked_globs: [] });
+      return jsonRes(200, { items: [] });
+    };
+    const api = panelMod.mount({ document, fetch: fetchFn, autoLoad: false });
+    await api.refreshAll();
+    const bodyText = document.getElementById("fwShBody").textContent;
+    assert.match(bodyText, /Hook timers disabled/);
+    assert.match(bodyText, /fw-daemon config|--enable-hook-timers/);
+    assert.doesNotMatch(bodyText, /endpoint_unavailable/);
+  }
+});

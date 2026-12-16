@@ -58,7 +58,8 @@
       headers["Content-Type"] = "application/json";
       body = JSON.stringify(opts.body);
     }
-    const privateRoute = /^\/v1\/(?:wake\/|experiments(?:\/|$)|harnesses$|reviews(?:\/|$))/.test(url);
+    const privateRoute = /^\/v1\/(?:harnesses$|reviews(?:\/|$))/.test(url)
+      || (method !== "GET" && /^\/v1\/(?:wake\/|experiments(?:\/|$))/.test(url));
     const send = privateRoute && window.fwPrivateFetch || fetch;
     const res = await send(url, { method, credentials: "same-origin", redirect: "error", cache: "no-store", headers, body });
     let data = null;
@@ -437,12 +438,8 @@
     if (mounted) return Promise.allSettled([mounted.loadWake(), mounted.loadHarnesses(), mounted.loadExperiments()]);
   }
   window.fwOpsPanels = Object.freeze({ mount, refreshPrivate });
-  function boot() {
-    const mon = document.getElementById("tab-monitor");
-    if (mon) mounted = mount(mon);
-  }
+  function boot() { const mon = document.getElementById("tab-monitor"); if (mon) mounted = mount(mon); }
   if (typeof document !== "undefined") {
-    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot, { once: true });
-    else boot();
+    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot, { once: true }); else boot();
   }
 })();

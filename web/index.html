@@ -3598,14 +3598,59 @@ window.__fwCreatePressHold = fwCreatePressHold;
   .fw-md a { color: #2dd4bf; text-decoration: none; border-bottom: 1px solid rgb(45 212 191 / 35%); }
   .fw-md a:hover { border-bottom-color: #2dd4bf; }
   .fw-md-foot {
-    display: flex; align-items: center; gap: 12px; margin-top: 8px; padding-top: 6px;
-    font-size: 11.5px; color: var(--ink-3, #94a3b8);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    row-gap: 4px;
+    column-gap: 10px;
+    margin-top: 8px;
+    padding-top: 6px;
+    font-size: 11.5px;
+    color: var(--ink-3, #94a3b8);
+    min-width: 0;
+    max-width: 100%;
   }
   .fw-md-copy {
-    appearance: none; background: transparent; border: 1px solid var(--line, rgb(255 255 255 / 12%));
-    color: var(--ink-2, #cbd5e1); border-radius: 6px; padding: 2px 8px; font-size: 11px; cursor: pointer;
+    appearance: none;
+    background: transparent;
+    border: 1px solid var(--line, rgb(255 255 255 / 12%));
+    color: var(--ink-2, #cbd5e1);
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: 11px;
+    cursor: pointer;
+    flex-shrink: 0;
+    white-space: nowrap;
+    word-break: normal;
   }
   .fw-md-copy:hover { border-color: var(--accent, #2dd4bf); color: var(--ink, #f8fafc); }
+  .fw-md-ts,
+  .fw-md-foot > span:not(.fw-md-usage):not(.tag) {
+    flex-shrink: 0;
+    white-space: nowrap;
+    word-break: normal;
+  }
+  .fw-md-usage-row {
+    flex: 1 0 100%;
+    display: flex;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .fw-md-foot .fw-md-usage,
+  .fw-md-foot > .tag {
+    display: inline-block;
+    max-width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+    font-size: 10.5px;
+    line-height: 1.35;
+    padding: 2px 7px;
+    margin-left: 0;
+    opacity: 0.9;
+    white-space: normal;
+    overflow-wrap: break-word;
+    word-break: break-word;
+  }
 
   /* ──────────────────────────────────────────────────────────
      7. QUOTAS PAGE (ZERO-WRAP CODEX ROW VERIFIED AT 390px!)
@@ -10573,37 +10618,88 @@ window.__fwCreatePressHold = fwCreatePressHold;
     -webkit-backdrop-filter: blur(8px);
   }
 
-  /* 5 Clean Settings Page Tabs */
+  /* Consolidated Settings Page Tabs (scrollable on mobile, even on desktop) */
   .settings-page-tabs {
     display: flex;
     align-items: center;
-    gap: 4px;
-    padding: 8px 10px;
+    gap: 6px;
+    padding: 8px 12px;
     background: var(--bg-shell);
     border-bottom: 1px solid var(--line);
     flex-shrink: 0;
     min-width: 0;
     max-width: 100%;
-    overflow: hidden;
+    overflow-x: auto;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
   }
+  .settings-page-tabs::-webkit-scrollbar { display: none; }
 
   .settings-page-tab {
-    flex: 1 1 auto;
+    flex: 1 0 auto;
     min-width: 0;
-    padding: 6px 4px;
+    padding: 6px 10px;
     border-radius: 999px;
     border: 1px solid transparent;
     background: transparent;
     color: var(--ink-2);
-    font-size: 11px;
+    font-size: 11.5px;
     font-weight: 600;
     letter-spacing: -0.01em;
-    line-height: 1.1;
+    line-height: 1.15;
     text-align: center;
     white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
     transition: background var(--t-fast), color var(--t-fast), border-color var(--t-fast);
+  }
+
+  .fw-settings-tier-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 4px 2px -2px;
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--ink-3);
+  }
+  .fw-settings-tier-head::after {
+    content: "";
+    flex: 1 1 auto;
+    height: 1px;
+    background: var(--line);
+    opacity: 0.7;
+  }
+  #settingsSheet.is-searching .fw-settings-tier-head {
+    display: none;
+  }
+  .setting-group.is-fold-card {
+    padding: 0;
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+  .setting-group.is-fold-card > details.settings-fold {
+    background: var(--bg-card);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-md, 14px);
+  }
+  .setting-group.is-fold-card > details.settings-fold > summary {
+    padding: 11px 13px;
+    font-size: 12.5px;
+    font-weight: 600;
+  }
+  .setting-group.is-fold-card > details.settings-fold > .settings-fold-body {
+    padding: 0 13px 13px;
+    gap: 10px;
+  }
+  @media (max-width: 768px) {
+    #settingsSheet .settings-page {
+      gap: 10px;
+    }
+    #settingsSheet .setting-group:not(.is-fold-card) {
+      padding: 11px 12px;
+    }
   }
 
   .settings-page-tab:hover {
@@ -17921,86 +18017,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
              ══════════════════════════════════════════════════ -->
         <div class="settings-page is-active" id="settingsPageGeneral" role="tabpanel" aria-labelledby="settingsTabGeneral" data-settings-page-panel="general">
 
-          <div class="setting-group" id="fwReplySettings">
-            <div class="setting-group-label">Reply defaults</div>
-            <div class="setting-desc">On this device, chat settings take priority over project settings. Projects use these defaults.</div>
-            <label class="setting-row">
-              <span class="setting-name">Notifications · in-app reply alerts</span>
-              <input type="checkbox" id="fwReplyNotifications">
-            </label>
-            <label class="setting-row">
-              <span class="setting-name">Automatic bubbles</span>
-              <input type="checkbox" id="fwReplyBubbles">
-            </label>
-            <div class="setting-desc">Bubbles use Android notifications and require Message Bubbles in Phone Settings. You can still open a bubble manually when automatic bubbles are off.</div>
-            <details>
-              <summary>Project &amp; Chat Overrides</summary>
-              <div id="fwReplyOverrides"></div>
-            </details>
-          </div>
-          <!-- End reply settings -->
-
-          <!-- Wave D + Wave C: App & Connection (Server URL, GitHub Repo Auto-Updater, 1-Button Removal, Reload Page) -->
-          <div class="setting-group" id="fwAppConnectionCard">
-            <div class="setting-row" style="padding-bottom:2px; gap:8px; flex-wrap:wrap;">
-              <div class="setting-group-label" style="margin:0;">App &amp; Connection</div>
-              <span class="tag ok mono" id="fwCurrentOriginTag">—</span>
-            </div>
-            <div class="setting-desc">Configure the Fleet Watch server URL, check GitHub releases with SHA256 verification, remove the auto-updater completely, or reload the interface.</div>
-            <div class="customize-field is-full" style="margin-top:4px;">
-              <label for="fwServerUrlInput">Server URL</label>
-              <div class="settings-prompt-row" style="margin-top:4px;">
-                <input class="settings-input mono" id="fwServerUrlInput" type="url" placeholder="http://127.0.0.1:39180" autocomplete="off" aria-label="Fleet Watch Server URL">
-                <button class="keycap-btn is-accent" id="fwServerUrlSaveBtn" type="button">Save</button>
-                <button class="mini-btn" id="fwServerUrlResetBtn" type="button">Reset</button>
-              </div>
-            </div>
-            <div class="fw-app-conn-actions" style="display:flex; flex-wrap:wrap; gap:8px; margin-top:6px;">
-              <button class="mini-btn is-accent" id="fwServerUrlOpenBtn" type="button" hidden>Switch &amp; Open</button>
-              <button class="mini-btn is-accent" id="fwCheckUpdatesBtn" type="button">Check for Updates</button>
-              <button class="mini-btn" id="fwReloadPageBtn" type="button">↻ Reload Page</button>
-              <button class="mini-btn" id="fwGeneralViewJsonBtn" type="button" data-json-subsystem="hooks">View JSON</button>
-            </div>
-            <div class="setting-desc mono" id="fwAppConnStatus" role="status" aria-live="polite" style="margin-top:6px;">Origin active</div>
-
-            <!-- Wave C: GitHub Repo Auto-Updater Status & 1-Button Complete Removal -->
-            <div class="fw-updater-panel" id="fwUpdaterMetaPanel">
-              <div class="fw-updater-meta-grid">
-                <div class="fw-updater-meta-item">
-                  <span class="fw-updater-meta-lbl">Current</span>
-                  <span class="tag mono" id="fwUpdaterCurrentTag">—</span>
-                </div>
-                <div class="fw-updater-meta-item">
-                  <span class="fw-updater-meta-lbl">Latest GitHub</span>
-                  <span class="tag mono" id="fwUpdaterLatestTag">—</span>
-                </div>
-                <div class="fw-updater-meta-item">
-                  <span class="fw-updater-meta-lbl">SHA256</span>
-                  <span class="tag mono" id="fwUpdaterShaTag">—</span>
-                </div>
-                <div class="fw-updater-meta-item">
-                  <span class="fw-updater-meta-lbl">Rollback SHA</span>
-                  <span class="tag mono" id="fwUpdaterRollbackTag">—</span>
-                </div>
-                <div class="fw-updater-meta-item">
-                  <span class="fw-updater-meta-lbl">Updater</span>
-                  <span class="tag mono" id="fwUpdaterStateTag">—</span>
-                </div>
-              </div>
-              <div class="fw-updater-removal-bar" id="fwUpdaterRemovalBar">
-                <button class="mini-btn fw-danger-btn" id="fwRemoveUpdaterBtn" type="button">Remove Auto-Updater</button>
-                <button class="mini-btn is-ok" id="fwRestoreUpdaterBtn" type="button" hidden>Restore Auto-Updater</button>
-              </div>
-              <div class="fw-updater-confirm" id="fwUpdaterRemoveConfirm" role="alertdialog" aria-label="Confirm Remove Auto-Updater" hidden>
-                <div class="fw-updater-confirm-copy">Completely removes auto-update checks and schedules — zero background network calls. You can restore it anytime.</div>
-                <div class="fw-updater-confirm-actions">
-                  <button class="keycap-btn fw-danger-btn" id="fwConfirmRemoveUpdaterBtn" type="button">Confirm Complete Removal</button>
-                  <button class="mini-btn" id="fwCancelRemoveUpdaterBtn" type="button">Cancel</button>
-                </div>
-              </div>
-            </div>
-          </div>
-
+          <div class="fw-settings-tier-head">Everyday</div>
           <!-- Experience Tier (4-in-row) -->
           <div class="setting-group">
             <div class="setting-group-label">Experience Presets</div>
@@ -18015,6 +18032,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 <button class="seg-btn" id="settingsModeEngineerBtn" type="button" data-set-mode="engineer" aria-pressed="false">Engineer</button>
                 <button class="seg-btn" id="settingsModeProBtn" type="button" data-set-mode="complex" aria-pressed="false">Complex</button>
               </div>
+              <details class="settings-fold" id="settingsModeCompareFold" style="margin-top:6px;">
+                <summary>Compare Experience Tiers</summary>
+                <div class="settings-fold-body">
               <div class="mode-compare-card" id="settingsModeCompareCard" aria-label="Mode comparison">
                 <div class="mode-compare-head">
                   <span>Mode Comparison · Tap any row to switch</span>
@@ -18037,6 +18057,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                   <span class="mode-compare-desc">+ Parallel Task Waves (Wave Matrix), Gate Queue, Backlog &amp; Raw Telemetry</span>
                 </button>
               </div>
+                </div>
+              </details>
               <details class="new-advanced-menu new-only" id="newAdvancedOverview" style="margin-top:8px;">
                 <summary class="new-advanced-summary">
                   <span class="new-advanced-summary-left">
@@ -18089,15 +18111,24 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             </div>
           </div>
 
-          <!-- Overview Visibility Blocks (synced 2-way with Customize FW) -->
-          <div class="setting-group" id="settingsOverviewBlocksGroup">
-            <div class="setting-row" style="padding-bottom:2px;">
-              <div class="setting-group-label" style="margin:0;">Overview Blocks</div>
-              <button class="mini-btn" id="settingsResetCustomizeBtn" type="button" aria-label="Reset Overview Blocks and Provider Blocks to defaults">Reset Defaults</button>
-            </div>
-            <div class="setting-desc">Independently show or hide Open PRs, CORE Gate Queue, Backlog, Maximize Token Mode, Pro Guide Banner, and other Overview cards.</div>
-            <div id="settingsOverviewBlocksList" class="setting-stack"></div>
+          <div class="setting-group" id="fwReplySettings">
+            <div class="setting-group-label">Reply defaults</div>
+            <div class="setting-desc">On this device, chat settings take priority over project settings. Projects use these defaults.</div>
+            <label class="setting-row">
+              <span class="setting-name">Notifications · in-app reply alerts</span>
+              <input type="checkbox" id="fwReplyNotifications">
+            </label>
+            <label class="setting-row">
+              <span class="setting-name">Automatic bubbles</span>
+              <input type="checkbox" id="fwReplyBubbles">
+            </label>
+            <div class="setting-desc">Bubbles use Android notifications and require Message Bubbles in Phone Settings. You can still open a bubble manually when automatic bubbles are off.</div>
+            <details>
+              <summary>Project &amp; Chat Overrides</summary>
+              <div id="fwReplyOverrides"></div>
+            </details>
           </div>
+          <!-- End reply settings -->
 
           <!-- Maximize Token Mode -->
           <div class="setting-group" id="settingsMaxUsageGroup">
@@ -18125,43 +18156,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <div class="setting-row" style="padding-top:2px;">
               <span class="mono" style="font-size:10.5px; color:var(--ink-3);" id="settingsMaxUsageNote">~40% avg → ~96% value · Unknown ≠ 0% per provider</span>
               <button class="mini-btn is-accent" id="settingsOpenQuotasBtn" type="button">Open Timeline</button>
-            </div>
-          </div>
-
-          <div class="setting-group" id="fileVisibility">
-            <div class="setting-group-label">File Visibility &amp; Access</div>
-            <strong id="visibilityActive" role="status">Checking saved access...</strong>
-            <p class="setting-desc">Specific requires an allowed path. An empty list blocks everything. Exclusions apply in both restricted modes. Workspace and system safety checks always apply.</p>
-            <fieldset disabled style="border:0;padding:0;min-width:0">
-              <label>Access mode
-                <select id="visibilityMode">
-                  <option value="specific">Specific (Allowlist Only)</option>
-                  <option value="exclusions">Full Access + Exclusions</option>
-                  <option value="full_access">Full Access</option>
-                </select>
-              </label>
-              <p class="setting-desc" id="visibilityHint"></p>
-              <div id="visibilityRules"></div>
-              <button type="button" class="chip-btn" id="visibilitySave">Save</button>
-              <p class="setting-desc">Test Path checks the saved policy only. It does not grant access or open the file.</p>
-              <label>Test Path <input id="visibilityPath" placeholder="Absolute path" autocomplete="off"></label>
-              <button type="button" class="chip-btn" id="visibilityCheck">Check</button>
-            </fieldset>
-            <button type="button" class="chip-btn" id="visibilityReload">Reload saved rules</button>
-            <button type="button" class="chip-btn" id="visibilityReset" hidden>Reset Policy</button>
-            <div role="status" class="setting-desc" id="visibilityResult"></div>
-          </div>
-
-          <!-- Quick Jump & Live Commands (synced with Customize FW) -->
-          <div class="setting-group" id="settingsQuickJumpGroup">
-            <div class="setting-group-label">Quick Jump &amp; Live Commands</div>
-            <div class="quick-chips">
-              <button class="chip-btn" type="button" data-cfw-jump="constellation">3D Orbis (26 nodes)</button>
-              <button class="chip-btn" type="button" data-cfw-jump="quotas">Pace &amp; Quotas</button>
-              <button class="chip-btn" type="button" data-cfw-jump="safety">Safety Rules</button>
-              <button class="chip-btn" type="button" data-cfw-jump="fleet:pipeline">Hooks &amp; Pipeline</button>
-              <button class="chip-btn" type="button" data-cfw-cmd="Strict Safety">Set Safe Tempo</button>
-              <button class="chip-btn" type="button" data-cfw-cmd="Toggle Flashy Mode">Toggle Flashy Visuals</button>
             </div>
           </div>
 
@@ -18225,6 +18219,132 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             </div>
           </div>
 
+          <div class="fw-settings-tier-head">Advanced &amp; Connection</div>
+          <!-- Wave D + Wave C: App & Connection (Server URL, GitHub Repo Auto-Updater, 1-Button Removal, Reload Page) -->
+          <div class="setting-group" id="fwAppConnectionCard">
+            <div class="setting-row" style="padding-bottom:2px; gap:8px; flex-wrap:wrap;">
+              <div class="setting-group-label" style="margin:0;">App &amp; Connection</div>
+              <span class="tag ok mono" id="fwCurrentOriginTag">—</span>
+            </div>
+            <div class="setting-desc">Configure the Fleet Watch server URL, check GitHub releases with SHA256 verification, remove the auto-updater completely, or reload the interface.</div>
+            <div class="customize-field is-full" style="margin-top:4px;">
+              <label for="fwServerUrlInput">Server URL</label>
+              <div class="settings-prompt-row" style="margin-top:4px;">
+                <input class="settings-input mono" id="fwServerUrlInput" type="url" placeholder="http://127.0.0.1:39180" autocomplete="off" aria-label="Fleet Watch Server URL">
+                <button class="keycap-btn is-accent" id="fwServerUrlSaveBtn" type="button">Save</button>
+                <button class="mini-btn" id="fwServerUrlResetBtn" type="button">Reset</button>
+              </div>
+            </div>
+            <div class="fw-app-conn-actions" style="display:flex; flex-wrap:wrap; gap:8px; margin-top:6px;">
+              <button class="mini-btn is-accent" id="fwServerUrlOpenBtn" type="button" hidden>Switch &amp; Open</button>
+              <button class="mini-btn is-accent" id="fwCheckUpdatesBtn" type="button">Check for Updates</button>
+              <button class="mini-btn" id="fwReloadPageBtn" type="button">↻ Reload Page</button>
+              <button class="mini-btn" id="fwGeneralViewJsonBtn" type="button" data-json-subsystem="hooks">View JSON</button>
+            </div>
+            <div class="setting-desc mono" id="fwAppConnStatus" role="status" aria-live="polite" style="margin-top:6px;">Origin active</div>
+
+            <!-- Wave C: GitHub Repo Auto-Updater Status & 1-Button Complete Removal -->
+            <details class="settings-fold" id="settingsUpdaterAdvancedFold" style="margin-top:8px;">
+              <summary>Update Verification &amp; Auto-Updater Controls</summary>
+              <div class="settings-fold-body">
+            <div class="fw-updater-panel" id="fwUpdaterMetaPanel">
+              <div class="fw-updater-meta-grid">
+                <div class="fw-updater-meta-item">
+                  <span class="fw-updater-meta-lbl">Current</span>
+                  <span class="tag mono" id="fwUpdaterCurrentTag">—</span>
+                </div>
+                <div class="fw-updater-meta-item">
+                  <span class="fw-updater-meta-lbl">Latest GitHub</span>
+                  <span class="tag mono" id="fwUpdaterLatestTag">—</span>
+                </div>
+                <div class="fw-updater-meta-item">
+                  <span class="fw-updater-meta-lbl">SHA256</span>
+                  <span class="tag mono" id="fwUpdaterShaTag">—</span>
+                </div>
+                <div class="fw-updater-meta-item">
+                  <span class="fw-updater-meta-lbl">Rollback SHA</span>
+                  <span class="tag mono" id="fwUpdaterRollbackTag">—</span>
+                </div>
+                <div class="fw-updater-meta-item">
+                  <span class="fw-updater-meta-lbl">Updater</span>
+                  <span class="tag mono" id="fwUpdaterStateTag">—</span>
+                </div>
+              </div>
+              <div class="fw-updater-removal-bar" id="fwUpdaterRemovalBar">
+                <button class="mini-btn fw-danger-btn" id="fwRemoveUpdaterBtn" type="button">Remove Auto-Updater</button>
+                <button class="mini-btn is-ok" id="fwRestoreUpdaterBtn" type="button" hidden>Restore Auto-Updater</button>
+              </div>
+              <div class="fw-updater-confirm" id="fwUpdaterRemoveConfirm" role="alertdialog" aria-label="Confirm Remove Auto-Updater" hidden>
+                <div class="fw-updater-confirm-copy">Completely removes auto-update checks and schedules — zero background network calls. You can restore it anytime.</div>
+                <div class="fw-updater-confirm-actions">
+                  <button class="keycap-btn fw-danger-btn" id="fwConfirmRemoveUpdaterBtn" type="button">Confirm Complete Removal</button>
+                  <button class="mini-btn" id="fwCancelRemoveUpdaterBtn" type="button">Cancel</button>
+                </div>
+              </div>
+            </div>
+              </div>
+            </details>
+          </div>
+
+          <!-- Overview Visibility Blocks (synced 2-way with Customize FW) -->
+          <div class="setting-group is-fold-card" id="settingsOverviewBlocksGroup">
+            <details class="settings-fold" id="settingsOverviewBlocksFold">
+              <summary>Overview Cards &amp; Visibility</summary>
+              <div class="settings-fold-body">
+                <div class="setting-row" style="padding-bottom:2px;">
+                  <div class="setting-desc" style="margin:0;">Show or hide Overview cards such as Open PRs, CORE Gate Queue, and Backlog.</div>
+                  <button class="mini-btn" id="settingsResetCustomizeBtn" type="button" aria-label="Reset Overview Blocks and Provider Blocks to defaults">Reset Defaults</button>
+                </div>
+                <div id="settingsOverviewBlocksList" class="setting-stack"></div>
+              </div>
+            </details>
+          </div>
+
+          <div class="setting-group is-fold-card" id="fileVisibility">
+            <details class="settings-fold" id="settingsFileVisibilityFold">
+              <summary>File Access &amp; Visibility Rules</summary>
+              <div class="settings-fold-body">
+            <strong id="visibilityActive" role="status">Checking saved access...</strong>
+            <p class="setting-desc">Specific requires an allowed path. An empty list blocks everything. Exclusions apply in both restricted modes. Workspace and system safety checks always apply.</p>
+            <fieldset disabled style="border:0;padding:0;min-width:0">
+              <label>Access mode
+                <select id="visibilityMode">
+                  <option value="specific">Specific (Allowlist Only)</option>
+                  <option value="exclusions">Full Access + Exclusions</option>
+                  <option value="full_access">Full Access</option>
+                </select>
+              </label>
+              <p class="setting-desc" id="visibilityHint"></p>
+              <div id="visibilityRules"></div>
+              <button type="button" class="chip-btn" id="visibilitySave">Save</button>
+              <p class="setting-desc">Test Path checks the saved policy only. It does not grant access or open the file.</p>
+              <label>Test Path <input id="visibilityPath" placeholder="Absolute path" autocomplete="off"></label>
+              <button type="button" class="chip-btn" id="visibilityCheck">Check</button>
+            </fieldset>
+            <button type="button" class="chip-btn" id="visibilityReload">Reload saved rules</button>
+            <button type="button" class="chip-btn" id="visibilityReset" hidden>Reset Policy</button>
+            <div role="status" class="setting-desc" id="visibilityResult"></div>
+              </div>
+            </details>
+          </div>
+
+          <!-- Quick Jump & Live Commands (synced with Customize FW) -->
+          <div class="setting-group is-fold-card" id="settingsQuickJumpGroup">
+            <details class="settings-fold" id="settingsQuickJumpFold">
+              <summary>Quick Jump &amp; Live Commands</summary>
+              <div class="settings-fold-body">
+            <div class="quick-chips">
+              <button class="chip-btn" type="button" data-cfw-jump="constellation">3D Orbis (26 nodes)</button>
+              <button class="chip-btn" type="button" data-cfw-jump="quotas">Pace &amp; Quotas</button>
+              <button class="chip-btn" type="button" data-cfw-jump="safety">Safety Rules</button>
+              <button class="chip-btn" type="button" data-cfw-jump="fleet:pipeline">Hooks &amp; Pipeline</button>
+              <button class="chip-btn" type="button" data-cfw-cmd="Strict Safety">Set Safe Tempo</button>
+              <button class="chip-btn" type="button" data-cfw-cmd="Toggle Flashy Mode">Toggle Flashy Visuals</button>
+            </div>
+              </div>
+            </details>
+          </div>
+
         </div>
 
         <!-- ══════════════════════════════════════════════════
@@ -18232,13 +18352,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
              ══════════════════════════════════════════════════ -->
         <div class="settings-page" id="settingsPageAppearance" role="tabpanel" aria-labelledby="settingsTabAppearance" data-settings-page-panel="appearance">
 
-          <div class="setting-group" id="t3DisplaySettings">
-            <div class="setting-group-label">T3 Code</div>
-            <label class="setting-row">Output T3 threads to Main Console <input type="checkbox" id="t3Console"></label>
-            <div class="setting-desc">Show recent threads with their latest message preview and status. Select a thread to open it.</div>
-            <label class="setting-row">Show T3 threads under Running <input type="checkbox" id="t3Running"></label>
-          </div>
-
+          <div class="fw-settings-tier-head">Everyday</div>
           <!-- Component Design Style (Gallery / Instrument / Glass) -->
           <div class="setting-group" id="settingsDesignThemeGroup">
             <div class="setting-row" style="padding-bottom:2px;">
@@ -18259,6 +18373,69 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 <div class="theme-card-top"><span class="theme-card-name">Glass</span><span class="theme-card-badge">Frosted</span></div>
                 <div class="theme-swatches"><span class="theme-swatch" style="background:#0B0E16"></span><span class="theme-swatch" style="background:#1D253B"></span><span class="theme-swatch" style="background:#60A5FA"></span><span class="theme-swatch" style="background:#A78BFA"></span></div>
               </button>
+            </div>
+          </div>
+
+          <div class="setting-group" id="settingsThemeGalleryGroup">
+            <div class="setting-row" style="padding-bottom:2px;">
+              <div class="setting-group-label" style="margin:0;">Theme Presets</div>
+              <span class="tag mono" id="settingsActiveThemeBadge">Obsidian</span>
+            </div>
+            <div class="setting-desc">7 WCAG AA contrast-checked themes updating surfaces, inks, accents &amp; Orbis rings live.</div>
+            <div class="theme-gallery-grid" id="settingsThemeGallery" role="group" aria-label="Curated theme presets">
+              <button class="theme-card is-active" id="themeDarkBtn" type="button" data-set-theme="obsidian">
+                <div class="theme-card-top"><span class="theme-card-name">Obsidian</span><span class="theme-card-badge">Default</span></div>
+                <div class="theme-swatches">
+                  <span class="theme-swatch" style="background:#07080A"></span><span class="theme-swatch" style="background:#14161A"></span>
+                  <span class="theme-swatch" style="background:#5A8DEE"></span><span class="theme-swatch" style="background:#FF7A1A"></span>
+                </div>
+              </button>
+              <button class="theme-card" id="themeLightBtn" type="button" data-set-theme="alabaster">
+                <div class="theme-card-top"><span class="theme-card-name">Alabaster</span><span class="theme-card-badge">Light</span></div>
+                <div class="theme-swatches">
+                  <span class="theme-swatch" style="background:#ECECE7"></span><span class="theme-swatch" style="background:#FFFFFF"></span>
+                  <span class="theme-swatch" style="background:#225CE0"></span><span class="theme-swatch" style="background:#D94E00"></span>
+                </div>
+              </button>
+              <button class="theme-card" type="button" data-set-theme="midnight-neon">
+                <div class="theme-card-top"><span class="theme-card-name">Midnight Neon</span><span class="theme-card-badge">Cyber</span></div>
+                <div class="theme-swatches">
+                  <span class="theme-swatch" style="background:#060714"></span><span class="theme-swatch" style="background:#11142D"></span>
+                  <span class="theme-swatch" style="background:#38BDF8"></span><span class="theme-swatch" style="background:#FF4FD8"></span>
+                </div>
+              </button>
+              <button class="theme-card" type="button" data-set-theme="forest-calm">
+                <div class="theme-card-top"><span class="theme-card-name">Forest Calm</span><span class="theme-card-badge">Matcha</span></div>
+                <div class="theme-swatches">
+                  <span class="theme-swatch" style="background:#08110D"></span><span class="theme-swatch" style="background:#14231C"></span>
+                  <span class="theme-swatch" style="background:#4ADE80"></span><span class="theme-swatch" style="background:#A3E635"></span>
+                </div>
+              </button>
+              <button class="theme-card" type="button" data-set-theme="amber-terminal">
+                <div class="theme-card-top"><span class="theme-card-name">Amber Terminal</span><span class="theme-card-badge">CRT</span></div>
+                <div class="theme-swatches">
+                  <span class="theme-swatch" style="background:#0E0A05"></span><span class="theme-swatch" style="background:#1E160B"></span>
+                  <span class="theme-swatch" style="background:#F59E0B"></span><span class="theme-swatch" style="background:#FFD166"></span>
+                </div>
+              </button>
+              <button class="theme-card" type="button" data-set-theme="sakura-anime">
+                <div class="theme-card-top"><span class="theme-card-name">Sakura Studio</span><span class="theme-card-badge">Anime</span></div>
+                <div class="theme-swatches">
+                  <span class="theme-swatch" style="background:#130B14"></span><span class="theme-swatch" style="background:#241627"></span>
+                  <span class="theme-swatch" style="background:#FF85B3"></span><span class="theme-swatch" style="background:#C084FC"></span>
+                </div>
+              </button>
+              <button class="theme-card" id="themeHcBtn" type="button" data-set-theme="high-contrast">
+                <div class="theme-card-top"><span class="theme-card-name">High Contrast</span><span class="theme-card-badge">AAA</span></div>
+                <div class="theme-swatches">
+                  <span class="theme-swatch" style="background:#000000"></span><span class="theme-swatch" style="background:#0D0F14"></span>
+                  <span class="theme-swatch" style="background:#74B9FF"></span><span class="theme-swatch" style="background:#FFD000"></span>
+                </div>
+              </button>
+            </div>
+            <div class="theme-sakura-nudge" id="sakuraCompanionNudge" role="region" aria-label="Optional companion suggestion">
+              <span>Sakura Studio pairs with the optional Overview Companion widget.</span>
+              <button class="mini-btn is-accent" id="sakuraEnableCompanionBtn" type="button">Enable Companion</button>
             </div>
           </div>
 
@@ -18292,9 +18469,84 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <div class="fw-scale-foot"><button class="mini-btn" type="button" data-fw-scale-reset>Reset to 100%</button></div>
           </div>
 
-          <!-- 7 Curated Theme Preset Gallery -->
-          <section class="setting-group" id="themeStudio">
-            <div class="setting-group-label">Theme studio</div>
+          <!-- 5 Backgrounds + Local Wallpaper + Blur/Dim -->
+          <div class="setting-group" id="settingsBackgroundsGroup">
+            <div class="setting-row" style="padding-bottom:2px;">
+              <div class="setting-group-label" style="margin:0;">Backgrounds &amp; Local Wallpaper</div>
+              <span class="tag mono" id="settingsBgStyleTag">Solid</span>
+            </div>
+            <div class="bg-style-grid" id="settingsBgStyleGrid" role="group" aria-label="Background style">
+              <button class="bg-style-btn is-active" type="button" data-set-bg="solid">Solid</button>
+              <button class="bg-style-btn" type="button" data-set-bg="aurora">Aurora</button>
+              <button class="bg-style-btn" type="button" data-set-bg="grid">Grid</button>
+              <button class="bg-style-btn" type="button" data-set-bg="starfield">Starfield</button>
+              <button class="bg-style-btn" type="button" data-set-bg="wallpaper">Wallpaper</button>
+            </div>
+            <div class="bg-wallpaper-bar" id="settingsWallpaperBar">
+              <div class="bg-wallpaper-meta" id="settingsWallpaperStatus">100% local-only image (&le; 2 MiB, never uploaded)</div>
+              <div style="display:flex; gap:6px; align-items:center;">
+                <label class="mini-btn is-accent" for="settingsWallpaperInput" style="cursor:pointer;">Choose Image</label>
+                <input id="settingsWallpaperInput" type="file" accept="image/*" style="display:none;" aria-label="Choose local wallpaper image">
+                <label>Fit <select class="tool-select" id="studioFit">
+                  <option value="cover">Cover</option><option value="contain">Contain</option><option value="100% 100%">Stretch</option>
+                </select></label>
+                <button class="mini-btn" id="settingsClearWallpaperBtn" type="button" style="display:none;">Clear</button>
+              </div>
+            </div>
+            <div class="bg-sliders-grid">
+              <div class="bg-slider-block">
+                <div class="bg-slider-head"><span>Blur</span><span class="mono" id="settingsBgBlurVal">6px</span></div>
+                <input id="settingsBgBlurInput" type="range" min="0" max="20" step="1" value="6" aria-label="Background blur in pixels">
+              </div>
+              <div class="bg-slider-block">
+                <div class="bg-slider-head"><span>Dim</span><span class="mono" id="settingsBgDimVal">45%</span></div>
+                <input id="settingsBgDimInput" type="range" min="0" max="85" step="1" value="45" aria-label="Background dim percentage">
+              </div>
+            </div>
+          </div>
+
+          <!-- Opt-In Companion Widget Settings -->
+          <div class="setting-group" id="settingsCompanionGroup">
+            <div class="setting-row">
+              <div>
+                <div class="setting-name">Opt-In Companion Widget</div>
+                <div class="setting-desc">Compact Overview co-pilot with live /v1/live mood &amp; local chat (default OFF)</div>
+              </div>
+              <button class="hw-toggle" id="settingsCompanionToggle" type="button" role="switch" aria-checked="false" aria-label="Toggle Opt-In Companion Widget"></button>
+            </div>
+            <div class="setting-stack" id="settingsCompanionConfig">
+              <div class="setting-group-label" style="margin-top:2px;">Built-in SVG Avatars (Zero External URLs)</div>
+              <div class="companion-avatar-grid" id="settingsCompanionAvatarGrid" role="group" aria-label="Companion avatar style">
+                <button class="companion-avatar-opt is-active" type="button" data-companion-avatar="sakura">
+                  <span class="companion-avatar-thumb" data-avatar-preview="sakura"></span><span>Sakura Anime</span>
+                </button>
+                <button class="companion-avatar-opt" type="button" data-companion-avatar="neon"><span class="companion-avatar-thumb" data-avatar-preview="neon"></span><span>Neon Cyber</span></button>
+                <button class="companion-avatar-opt" type="button" data-companion-avatar="catdev">
+                  <span class="companion-avatar-thumb" data-avatar-preview="catdev"></span><span>Cozy Cat-Ear Dev</span>
+                </button>
+                <button class="companion-avatar-opt" type="button" data-companion-avatar="zenorb"><span class="companion-avatar-thumb" data-avatar-preview="zenorb"></span><span>Zen Orb</span></button>
+              </div>
+              <div class="bg-wallpaper-bar">
+                <div class="bg-wallpaper-meta" id="settingsCompanionAvatarFileStatus">Optional local custom avatar (&le; 512 KiB)</div>
+                <div style="display:flex; gap:6px; align-items:center;">
+                  <label class="mini-btn" for="settingsCompanionAvatarFile" style="cursor:pointer;">Custom Image</label>
+                  <input id="settingsCompanionAvatarFile" type="file" accept="image/*" style="display:none;" aria-label="Upload custom local companion avatar">
+                  <button class="mini-btn" id="settingsClearCompanionAvatarBtn" type="button" style="display:none;">Clear</button>
+                </div>
+              </div>
+              <div class="custom-prov-form-row">
+                <input class="settings-input" id="settingsCompanionNameInput" type="text" maxlength="24" value="Mika" placeholder="Companion name" aria-label="Companion name">
+                <input class="settings-input" id="settingsCompanionPersonaInput" type="text" maxlength="80"
+                  value="Calm co-pilot · cheers wins, flags quota holds" placeholder="Companion persona" aria-label="Companion persona">
+              </div>
+            </div>
+          </div>
+
+          <div class="fw-settings-tier-head">Advanced &amp; Custom Themes</div>
+          <section class="setting-group is-fold-card" id="themeStudio">
+            <details class="settings-fold" id="settingsThemeStudioFold">
+              <summary>Theme Studio (Custom Palette Builder)</summary>
+              <div class="settings-fold-body">
             <div class="studio-row">
               <label>Harmony <select class="tool-select" id="studioHarmony"></select></label>
               <button type="button" class="mini-btn" id="studioGenerate">Generate Theme</button>
@@ -18317,55 +18569,15 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <button type="button" class="mini-btn" id="studioEdit">Edit</button>
               <button type="button" class="mini-btn" id="studioDelete">Delete</button>
             </div>
+              </div>
+            </details>
           </section>
-          <div class="setting-group" id="settingsThemeGalleryGroup">
-            <div class="setting-row" style="padding-bottom:2px;">
-              <div class="setting-group-label" style="margin:0;">Theme Presets</div>
-              <span class="tag mono" id="settingsActiveThemeBadge">Obsidian</span>
-            </div>
-            <div class="setting-desc">7 WCAG AA contrast-checked themes updating surfaces, inks, accents &amp; Orbis rings live.</div>
-            <div class="theme-gallery-grid" id="settingsThemeGallery" role="group" aria-label="Curated theme presets">
-              <button class="theme-card is-active" id="themeDarkBtn" type="button" data-set-theme="obsidian">
-                <div class="theme-card-top"><span class="theme-card-name">Obsidian</span><span class="theme-card-badge">Default</span></div>
-                <div class="theme-swatches"><span class="theme-swatch" style="background:#07080A"></span><span class="theme-swatch" style="background:#14161A"></span><span class="theme-swatch" style="background:#5A8DEE"></span><span class="theme-swatch" style="background:#FF7A1A"></span></div>
-              </button>
-              <button class="theme-card" id="themeLightBtn" type="button" data-set-theme="alabaster">
-                <div class="theme-card-top"><span class="theme-card-name">Alabaster</span><span class="theme-card-badge">Light</span></div>
-                <div class="theme-swatches"><span class="theme-swatch" style="background:#ECECE7"></span><span class="theme-swatch" style="background:#FFFFFF"></span><span class="theme-swatch" style="background:#225CE0"></span><span class="theme-swatch" style="background:#D94E00"></span></div>
-              </button>
-              <button class="theme-card" type="button" data-set-theme="midnight-neon">
-                <div class="theme-card-top"><span class="theme-card-name">Midnight Neon</span><span class="theme-card-badge">Cyber</span></div>
-                <div class="theme-swatches"><span class="theme-swatch" style="background:#060714"></span><span class="theme-swatch" style="background:#11142D"></span><span class="theme-swatch" style="background:#38BDF8"></span><span class="theme-swatch" style="background:#FF4FD8"></span></div>
-              </button>
-              <button class="theme-card" type="button" data-set-theme="forest-calm">
-                <div class="theme-card-top"><span class="theme-card-name">Forest Calm</span><span class="theme-card-badge">Matcha</span></div>
-                <div class="theme-swatches"><span class="theme-swatch" style="background:#08110D"></span><span class="theme-swatch" style="background:#14231C"></span><span class="theme-swatch" style="background:#4ADE80"></span><span class="theme-swatch" style="background:#A3E635"></span></div>
-              </button>
-              <button class="theme-card" type="button" data-set-theme="amber-terminal">
-                <div class="theme-card-top"><span class="theme-card-name">Amber Terminal</span><span class="theme-card-badge">CRT</span></div>
-                <div class="theme-swatches"><span class="theme-swatch" style="background:#0E0A05"></span><span class="theme-swatch" style="background:#1E160B"></span><span class="theme-swatch" style="background:#F59E0B"></span><span class="theme-swatch" style="background:#FFD166"></span></div>
-              </button>
-              <button class="theme-card" type="button" data-set-theme="sakura-anime">
-                <div class="theme-card-top"><span class="theme-card-name">Sakura Studio</span><span class="theme-card-badge">Anime</span></div>
-                <div class="theme-swatches"><span class="theme-swatch" style="background:#130B14"></span><span class="theme-swatch" style="background:#241627"></span><span class="theme-swatch" style="background:#FF85B3"></span><span class="theme-swatch" style="background:#C084FC"></span></div>
-              </button>
-              <button class="theme-card" id="themeHcBtn" type="button" data-set-theme="high-contrast">
-                <div class="theme-card-top"><span class="theme-card-name">High Contrast</span><span class="theme-card-badge">AAA</span></div>
-                <div class="theme-swatches"><span class="theme-swatch" style="background:#000000"></span><span class="theme-swatch" style="background:#0D0F14"></span><span class="theme-swatch" style="background:#74B9FF"></span><span class="theme-swatch" style="background:#FFD000"></span></div>
-              </button>
-            </div>
-            <div class="theme-sakura-nudge" id="sakuraCompanionNudge" role="region" aria-label="Optional companion suggestion">
-              <span>Sakura Studio pairs with the optional Overview Companion widget.</span>
-              <button class="mini-btn is-accent" id="sakuraEnableCompanionBtn" type="button">Enable Companion</button>
-            </div>
-          </div>
 
           <!-- "Vibe a Theme" Prompt Bar -->
-          <div class="setting-group" id="settingsVibeThemeGroup">
-            <div class="setting-row" style="padding-bottom:2px;">
-              <div class="setting-group-label" style="margin:0;">Vibe a Theme</div>
-              <span class="tag ok mono" id="vibeContrastBadge">WCAG AA</span>
-            </div>
+          <div class="setting-group is-fold-card" id="settingsVibeThemeGroup">
+            <details class="settings-fold" id="settingsVibeThemeFold">
+              <summary><span>Vibe a Theme (Describe a Palette)</span><span class="tag ok mono" id="vibeContrastBadge">WCAG AA</span></summary>
+              <div class="settings-fold-body">
             <div class="setting-desc">Describe any aesthetic — synthesizes a contrast-guarded palette, matching background &amp; Orbis rings locally.</div>
             <div class="settings-prompt-row">
               <input class="settings-input" id="vibeThemeInput" type="text" maxlength="100" placeholder="e.g. cyberpunk tokyo rain, cozy autumn library, dieter rams" aria-label="Describe your desired theme vibe">
@@ -18387,48 +18599,54 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <button class="mini-btn" id="vibeThemeUndoBtn" type="button" disabled>Undo</button>
               <button class="mini-btn" id="vibeThemeResetBtn" type="button">Reset to Obsidian</button>
             </div>
+              </div>
+            </details>
           </div>
 
-          <!-- 5 Backgrounds + Local Wallpaper + Blur/Dim -->
-          <div class="setting-group" id="settingsBackgroundsGroup">
+          <!-- Custom Color Pickers + Flashy Mode -->
+          <div class="setting-group is-fold-card" id="settingsCustomColorsGroup">
+            <details class="settings-fold" id="settingsCustomColorsFold">
+              <summary>Custom Colors, Flashy Visuals &amp; Saved Themes</summary>
+              <div class="settings-fold-body">
             <div class="setting-row" style="padding-bottom:2px;">
-              <div class="setting-group-label" style="margin:0;">Backgrounds &amp; Local Wallpaper</div>
-              <span class="tag mono" id="settingsBgStyleTag">Solid</span>
+              <div class="setting-desc" style="margin:0;">Fine-tune surface colors, enable Flashy Mode, or save presets.</div>
+              <button class="mini-btn" id="settingsResetColorsBtn" type="button">Reset Colors</button>
             </div>
-            <div class="bg-style-grid" id="settingsBgStyleGrid" role="group" aria-label="Background style">
-              <button class="bg-style-btn is-active" type="button" data-set-bg="solid">Solid</button>
-              <button class="bg-style-btn" type="button" data-set-bg="aurora">Aurora</button>
-              <button class="bg-style-btn" type="button" data-set-bg="grid">Grid</button>
-              <button class="bg-style-btn" type="button" data-set-bg="starfield">Starfield</button>
-              <button class="bg-style-btn" type="button" data-set-bg="wallpaper">Wallpaper</button>
+            <div class="color-picker-grid">
+              <label class="color-picker-item"><span>Accent</span><input id="settingsColorAccent" type="color" value="#5A8DEE" aria-label="Custom accent color"></label>
+              <label class="color-picker-item"><span>Background</span><input id="settingsColorBg" type="color" value="#07080A" aria-label="Custom background color"></label>
+              <label class="color-picker-item"><span>Card</span><input id="settingsColorCard" type="color" value="#14161A" aria-label="Custom card surface color"></label>
+              <label class="color-picker-item"><span>Ink</span><input id="settingsColorInk" type="color" value="#EDEFF2" aria-label="Custom text ink color"></label>
+              <label class="color-picker-item"><span>Orbis Ring</span><input id="settingsColorOrb" type="color" value="#FF7A1A" aria-label="Custom Orbis ring color"></label>
             </div>
-            <div class="bg-wallpaper-bar" id="settingsWallpaperBar">
-              <div class="bg-wallpaper-meta" id="settingsWallpaperStatus">100% local-only image (&le; 2 MiB, never uploaded)</div>
+            <div class="setting-row" style="padding-top:4px; border-top:1px solid var(--line);">
+              <div>
+                <div class="setting-name">Flashy Mode</div>
+                <div class="setting-desc">Luminous multi-hop beams &amp; RAG retrieval arcs</div>
+              </div>
+              <button class="hw-toggle is-amber" id="settingsFlashyToggle" type="button" role="switch" aria-checked="false" aria-label="Toggle Flashy Mode"></button>
+            </div>
+            <div class="setting-stack" style="padding-top:8px; border-top:1px solid var(--line);" id="settingsSavedThemesBlock">
+              <div class="setting-row" style="padding-bottom:2px;">
+                <div class="setting-group-label" style="margin:0;">Saved Themes</div>
+                <span class="tag mono" id="settingsSavedThemesCount">0 saved</span>
+              </div>
               <div style="display:flex; gap:6px; align-items:center;">
-                <label class="mini-btn is-accent" for="settingsWallpaperInput" style="cursor:pointer;">Choose Image</label>
-                <input id="settingsWallpaperInput" type="file" accept="image/*" style="display:none;" aria-label="Choose local wallpaper image">
-                <label>Fit <select class="tool-select" id="studioFit"><option value="cover">Cover</option><option value="contain">Contain</option><option value="100% 100%">Stretch</option></select></label>
-                <button class="mini-btn" id="settingsClearWallpaperBtn" type="button" style="display:none;">Clear</button>
+                <input class="tool-select" id="settingsSaveThemeName" type="text" maxlength="32"
+                  placeholder="Name current theme (e.g. Midnight Berry)" aria-label="Theme name" style="flex:1 1 0; min-width:0;">
+                <button class="mini-btn is-accent" id="settingsSaveThemeBtn" type="button" style="flex-shrink:0;">Save Theme</button>
               </div>
+              <div class="theme-gallery-grid" id="settingsSavedThemesGrid" role="group" aria-label="Saved custom themes"></div>
             </div>
-            <div class="bg-sliders-grid">
-              <div class="bg-slider-block">
-                <div class="bg-slider-head"><span>Blur</span><span class="mono" id="settingsBgBlurVal">6px</span></div>
-                <input id="settingsBgBlurInput" type="range" min="0" max="20" step="1" value="6" aria-label="Background blur in pixels">
               </div>
-              <div class="bg-slider-block">
-                <div class="bg-slider-head"><span>Dim</span><span class="mono" id="settingsBgDimVal">45%</span></div>
-                <input id="settingsBgDimInput" type="range" min="0" max="85" step="1" value="45" aria-label="Background dim percentage">
-              </div>
-            </div>
+            </details>
           </div>
 
           <!-- Live Background & Wallpaper (GPU-light presets + IndexedDB custom media) -->
-          <div class="setting-group" id="settingsLiveWallpaperGroup">
-            <div class="setting-row" style="padding-bottom:2px;">
-              <div class="setting-group-label" style="margin:0;">Live Background &amp; Wallpaper</div>
-              <span class="tag mono" id="fwLiveBgBadge">Off</span>
-            </div>
+          <div class="setting-group is-fold-card" id="settingsLiveWallpaperGroup">
+            <details class="settings-fold" id="settingsLiveWallpaperFold">
+              <summary><span>Live Animated Background &amp; Video Wallpaper</span><span class="tag mono" id="fwLiveBgBadge">Off</span></summary>
+              <div class="settings-fold-body">
             <div class="setting-desc">Subtle animated meshes, low-CPU bokeh particles, or your own MP4, WebM, GIF, WebP, PNG, or JPG stored locally in IndexedDB.</div>
             <label class="studio-row">Motion speed <input id="studioSpeed" type="range" min="25" max="200" step="5"><output for="studioSpeed"></output></label>
             <div class="fw-live-bg-presets" id="fwLiveBgPresetGroup" role="group" aria-label="Live background preset">
@@ -18465,71 +18683,19 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 <button class="mini-btn" id="fwLiveBgClearBtn" type="button" disabled>Clear custom wallpaper</button>
               </div>
             </div>
+              </div>
+            </details>
           </div>
 
-          <!-- Custom Color Pickers + Flashy Mode -->
-          <div class="setting-group" id="settingsCustomColorsGroup">
-            <div class="setting-row" style="padding-bottom:2px;">
-              <div class="setting-group-label" style="margin:0;">Custom Color Pickers</div>
-              <button class="mini-btn" id="settingsResetColorsBtn" type="button">Reset Colors</button>
-            </div>
-            <div class="color-picker-grid">
-              <label class="color-picker-item"><span>Accent</span><input id="settingsColorAccent" type="color" value="#5A8DEE" aria-label="Custom accent color"></label>
-              <label class="color-picker-item"><span>Background</span><input id="settingsColorBg" type="color" value="#07080A" aria-label="Custom background color"></label>
-              <label class="color-picker-item"><span>Card</span><input id="settingsColorCard" type="color" value="#14161A" aria-label="Custom card surface color"></label>
-              <label class="color-picker-item"><span>Ink</span><input id="settingsColorInk" type="color" value="#EDEFF2" aria-label="Custom text ink color"></label>
-              <label class="color-picker-item"><span>Orbis Ring</span><input id="settingsColorOrb" type="color" value="#FF7A1A" aria-label="Custom Orbis ring color"></label>
-            </div>
-            <div class="setting-row" style="padding-top:4px; border-top:1px solid var(--line);">
-              <div>
-                <div class="setting-name">Flashy Mode</div>
-                <div class="setting-desc">Luminous multi-hop beams &amp; RAG retrieval arcs</div>
+          <div class="setting-group is-fold-card" id="t3DisplaySettings">
+            <details class="settings-fold" id="settingsT3DisplayFold">
+              <summary>T3 Code Thread Display</summary>
+              <div class="settings-fold-body">
+            <label class="setting-row">Output T3 threads to Main Console <input type="checkbox" id="t3Console"></label>
+            <div class="setting-desc">Show recent threads with their latest message preview and status. Select a thread to open it.</div>
+            <label class="setting-row">Show T3 threads under Running <input type="checkbox" id="t3Running"></label>
               </div>
-              <button class="hw-toggle is-amber" id="settingsFlashyToggle" type="button" role="switch" aria-checked="false" aria-label="Toggle Flashy Mode"></button>
-            </div>
-            <div class="setting-stack" style="padding-top:8px; border-top:1px solid var(--line);" id="settingsSavedThemesBlock">
-              <div class="setting-row" style="padding-bottom:2px;">
-                <div class="setting-group-label" style="margin:0;">Saved Themes</div>
-                <span class="tag mono" id="settingsSavedThemesCount">0 saved</span>
-              </div>
-              <div style="display:flex; gap:6px; align-items:center;">
-                <input class="tool-select" id="settingsSaveThemeName" type="text" maxlength="32" placeholder="Name current theme (e.g. Midnight Berry)" aria-label="Theme name" style="flex:1 1 0; min-width:0;">
-                <button class="mini-btn is-accent" id="settingsSaveThemeBtn" type="button" style="flex-shrink:0;">Save Theme</button>
-              </div>
-              <div class="theme-gallery-grid" id="settingsSavedThemesGrid" role="group" aria-label="Saved custom themes"></div>
-            </div>
-          </div>
-
-          <!-- Opt-In Companion Widget Settings -->
-          <div class="setting-group" id="settingsCompanionGroup">
-            <div class="setting-row">
-              <div>
-                <div class="setting-name">Opt-In Companion Widget</div>
-                <div class="setting-desc">Compact Overview co-pilot with live /v1/live mood &amp; local chat (default OFF)</div>
-              </div>
-              <button class="hw-toggle" id="settingsCompanionToggle" type="button" role="switch" aria-checked="false" aria-label="Toggle Opt-In Companion Widget"></button>
-            </div>
-            <div class="setting-stack" id="settingsCompanionConfig">
-              <div class="setting-group-label" style="margin-top:2px;">Built-in SVG Avatars (Zero External URLs)</div>
-              <div class="companion-avatar-grid" id="settingsCompanionAvatarGrid" role="group" aria-label="Companion avatar style">
-                <button class="companion-avatar-opt is-active" type="button" data-companion-avatar="sakura"><span class="companion-avatar-thumb" data-avatar-preview="sakura"></span><span>Sakura Anime</span></button>
-                <button class="companion-avatar-opt" type="button" data-companion-avatar="neon"><span class="companion-avatar-thumb" data-avatar-preview="neon"></span><span>Neon Cyber</span></button>
-                <button class="companion-avatar-opt" type="button" data-companion-avatar="catdev"><span class="companion-avatar-thumb" data-avatar-preview="catdev"></span><span>Cozy Cat-Ear Dev</span></button>
-                <button class="companion-avatar-opt" type="button" data-companion-avatar="zenorb"><span class="companion-avatar-thumb" data-avatar-preview="zenorb"></span><span>Zen Orb</span></button>
-              </div>
-              <div class="bg-wallpaper-bar">
-                <div class="bg-wallpaper-meta" id="settingsCompanionAvatarFileStatus">Optional local custom avatar (&le; 512 KiB)</div>
-                <div style="display:flex; gap:6px; align-items:center;">
-                  <label class="mini-btn" for="settingsCompanionAvatarFile" style="cursor:pointer;">Custom Image</label>
-                  <input id="settingsCompanionAvatarFile" type="file" accept="image/*" style="display:none;" aria-label="Upload custom local companion avatar">
-                  <button class="mini-btn" id="settingsClearCompanionAvatarBtn" type="button" style="display:none;">Clear</button>
-                </div>
-              </div>
-              <div class="custom-prov-form-row">
-                <input class="settings-input" id="settingsCompanionNameInput" type="text" maxlength="24" value="Mika" placeholder="Companion name" aria-label="Companion name">
-                <input class="settings-input" id="settingsCompanionPersonaInput" type="text" maxlength="80" value="Calm co-pilot · cheers wins, flags quota holds" placeholder="Companion persona" aria-label="Companion persona">
-              </div>
-            </div>
+            </details>
           </div>
 
         </div>
@@ -18539,6 +18705,175 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
              ══════════════════════════════════════════════════ -->
         <div class="settings-page" id="settingsPageProviders" role="tabpanel" aria-labelledby="settingsTabProviders" data-settings-page-panel="providers">
 
+          <div class="fw-settings-tier-head">Everyday</div>
+          <!-- Providers & Models (Synced to Composer & Orbit Prompter) -->
+          <div class="setting-group" id="settingsProvidersGroup">
+            <div class="setting-row" style="padding-bottom:2px;">
+              <div class="setting-group-label" style="margin:0;">Providers &amp; Models</div>
+              <span style="display:inline-flex;align-items:center;gap:6px;">
+                <span class="tag ok mono" id="settingsProvidersCountTag">8/8 built-in</span>
+                <button class="mini-btn is-accent" id="settingsProvidersAddUniversalBtn" type="button">+ Add Provider</button>
+              </span>
+            </div>
+            <div class="setting-desc">Show or hide built-in providers in Composer &amp; Orbis Prompter (Auto stays first).
+              Add API, CLI or local providers in Universal Providers above; the daemon saves them.</div>
+            <div class="prov-toggle-grid" id="settingsBuiltinProvidersList" role="group" aria-label="Built-in providers"></div>
+            <div class="custom-prov-list" id="settingsCustomProvidersList" aria-label="Device-only custom providers"></div>
+            <details class="settings-fold" id="settingsCustomHarnessFold" style="margin-top:10px;">
+              <summary>Custom CLI Harnesses</summary>
+              <div class="settings-fold-body">
+            <section id="customHarnessPanel" style="display:grid;gap:10px;margin:4px 0">
+              <div class="setting-row">
+                <div class="setting-group-label">Custom Harnesses</div>
+                <button type="button" class="mini-btn is-accent" id="harnessAdd" disabled>+ Add Harness</button>
+              </div>
+              <div class="setting-desc">Only add commands you trust. They run locally with your permissions. Arguments are saved in plain text. Keep secrets out of them.</div>
+              <div class="setting-row">
+                <input id="harnessBearer" type="password" autocomplete="off" aria-label="Private daemon bearer" placeholder="Private daemon bearer">
+                <button class="mini-btn" type="button" id="harnessConnect">Connect for this tab</button>
+              </div>
+              <div id="harnessStatus" class="setting-desc" role="status"></div>
+              <div id="harnessList"></div>
+              <form id="harnessForm" hidden>
+                <div style="display:grid;gap:8px">
+                  <label>ID <input name="slug" required placeholder="my-aider" pattern="[a-z0-9]+(-[a-z0-9]+)*" maxlength="64"></label>
+                  <label>Display name <input name="titleText" required></label>
+                  <label>Executable <input name="program" required placeholder="PATH name or absolute path"></label>
+                  <label>Arguments, one per line <textarea name="argv" rows="4" placeholder="--model&#10;{model}"></textarea></label>
+                  <label>Default model <input name="modelId" placeholder="Optional"></label>
+                  <label>Prompt delivery <select name="delivery">
+                    <option value="stdin">Standard input</option>
+                    <option value="arg">Argument (include {prompt} once, visible to other processes)</option>
+                  </select></label>
+                  <label><input name="active" type="checkbox" checked> Enabled</label>
+                  <label><input name="tools" type="checkbox"> Supports tools</label>
+                  <div><button class="mini-btn is-accent" type="submit">Save Harness</button>
+                  <button class="mini-btn" type="button" id="harnessCancel">Cancel</button></div>
+                </div>
+              </form>
+            </section>
+              </div>
+            </details>
+            <details class="settings-fold" id="settingsPolymathPacksFold" style="margin-top:8px;">
+              <summary>Polymath Packs</summary>
+              <div class="settings-fold-body">
+            <section id="packPanel" style="display:grid;gap:10px;margin:4px 0">
+              <div class="setting-row">
+                <div class="setting-group-label">Polymath Packs</div>
+                <button type="button" class="mini-btn" id="packLoad">Load packs</button>
+                <button type="button" class="mini-btn is-accent" id="packNew">+ New / Import</button>
+              </div>
+              <div class="setting-desc">Connect with the private daemon bearer above. Bindings are saved as plain text and never run here. Keep secrets out of packs.</div>
+              <div id="packList" style="display:grid;gap:6px"></div>
+              <div id="packEditor" hidden>
+                <label for="packJson" id="packTitle"></label>
+                <div class="setting-desc">Paste JSON to import. Use a unique lowercase ID, a version like 1.0.0 and built_in false for new packs.
+                  Asset kinds include template, prompt and reference. Connector kinds include app, desktop_command, mcp and uri.</div>
+                <textarea id="packJson" rows="16" spellcheck="false" style="width:100%;box-sizing:border-box;font-family:monospace;color:inherit;background:transparent"></textarea>
+                <button type="button" class="mini-btn is-accent" id="packSave">Save pack</button>
+                <button type="button" class="mini-btn" id="packCancel">Cancel</button>
+              </div>
+              <div id="packStatus" class="setting-desc" role="status"></div>
+            </section>
+              </div>
+            </details>
+            <details class="settings-fold" id="settingsReviewProcessFold" style="margin-top:8px;">
+              <summary>Review Process &amp; Blind Receipts</summary>
+              <div class="settings-fold-body">
+            <section id="reviewProcessPanel" style="display:grid;gap:10px;margin:4px 0">
+              <div class="setting-row">
+                <div class="setting-group-label">FW Review Process</div>
+                <label><input type="checkbox" id="rpEnabled" role="switch" aria-checked="false" disabled> Enable advisory profile selection</label>
+                <button type="button" class="mini-btn" id="rpLoad">Load</button>
+                <button type="button" class="mini-btn is-accent" id="rpNew" disabled>+ New custom profile</button>
+              </div>
+              <div class="setting-desc">Advisory only. These profiles do not
+                launch reviewers or gate runs. Review receipts are separate.
+                Connect with the private daemon bearer above, then Load.
+                Built-in profiles can be edited or reset; custom profiles can be created and deleted.
+                Saved to review-process.json in the daemon state folder; the raw JSON below is exactly what is stored.</div>
+              <label>Default profile <select id="rpDefault" disabled></select></label>
+              <div id="rpScopes" style="display:grid;gap:6px" aria-label="Per-scope overrides"></div>
+              <label>Profile <select id="rpProfile" disabled></select></label>
+              <div id="rpEditor" hidden></div>
+              <details><summary>Raw JSON</summary><pre id="rpJson" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:24rem;overflow:auto"></pre></details>
+              <div id="rpStatus" class="setting-desc" role="status"></div>
+              <details id="rpReceipts" hidden>
+                <summary>Blind review receipts</summary>
+                <p class="setting-desc">Save your private code and verdict until all reviewers have committed. Revealing publishes both to the daemon. A receipt does not authorize a merge.</p>
+                <div class="setting-row">
+                  <label>Review ID <input id="rpReviewId" maxlength="64" placeholder="review-1"></label>
+                  <button type="button" class="mini-btn" id="rpLookup">Look up receipt</button>
+                </div>
+                <div class="setting-row">
+                  <label>Pull request or head SHA <input id="rpTarget" placeholder="#123"></label>
+                  <label>Author family <select id="rpAuthor"></select></label>
+                  <label>Reviewer family <select id="rpReviewer"></select></label>
+                </div>
+                <div class="setting-row">
+                  <label>Verdict <select id="rpVerdict"><option value="">Choose</option><option>ACCEPT</option><option>REVISE</option></select></label>
+                  <button type="button" class="mini-btn" id="rpCommit">Commit verdict</button>
+                  <label>Private code <input id="rpNonce" autocomplete="off" spellcheck="false" placeholder="Generated on commit"></label>
+                  <button type="button" class="mini-btn" id="rpReveal">Reveal verdict</button>
+                </div>
+                <pre id="rpReceipt" role="status" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
+              </details>
+            </section>
+              </div>
+            </details>
+          </div>
+
+          <div class="setting-group">
+            <div class="setting-group-label">Main Console</div>
+            <div class="setting-row">
+              <div>
+                <label class="setting-name" for="mainConsoleRoute">Main Console Send Routing</label>
+                <div class="setting-desc" id="mainConsoleRouteHelp">Auto routing creates a new thread if no match is found. Side Chat saves a draft note.</div>
+              </div>
+              <select class="tool-select setting-control" id="mainConsoleRoute" aria-describedby="mainConsoleRouteHelp">
+                <option value="new_thread">Create new thread</option>
+                <option value="auto_thread">Auto route to thread</option>
+                <option value="auto_side_chat">Auto route to side chat in thread</option>
+              </select>
+            </div>
+            <div class="setting-row">
+              <div>
+                <label class="setting-name" for="orchDecision">Decision engine for Auto</label>
+                <div class="setting-desc" id="orchDecisionHelp">Let Orbis choose a provider for Auto, or route directly to one provider.</div>
+                <output class="setting-desc" id="orchDecisionResult" aria-live="polite"></output>
+              </div>
+              <select class="tool-select setting-control" id="orchDecision" aria-describedby="orchDecisionHelp"><option value="">On</option></select>
+            </div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-name" id="stayInConsoleLabel">Stay in the console</div>
+                <div class="setting-desc" id="stayInConsoleHelp">Keep Main Console open after sending a message instead of switching into the new or routed thread.</div>
+              </div>
+              <button class="hw-toggle" id="stayInConsoleToggle" type="button" role="switch" aria-checked="false" aria-labelledby="stayInConsoleLabel" aria-describedby="stayInConsoleHelp"></button>
+            </div>
+          </div>
+
+          <div class="setting-group" id="modelCatalogPanel"></div>
+          <details class="setting-group fw-monitor" id="modelDriftPanel"><summary class="setting-group-label">Model Drift</summary></details>
+          <details class="setting-group fw-monitor" id="prWatchPanel"><summary class="setting-group-label">PR Watch &amp; CI Logs</summary></details>
+          <div class="setting-group">
+            <div class="setting-group-label">Default Text-Gen / Local Model</div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-name">Primary Fallback &amp; Drafts</div>
+                <div class="setting-desc">Used for quick commands &amp; local routing</div>
+              </div>
+              <div class="setting-control-stack">
+                <select class="tool-select setting-control" id="settingsDefaultModel" aria-label="Default Text-Gen Model"></select>
+                <form id="settingsCustomModelForm" hidden>
+                  <input class="tool-select setting-control" id="settingsCustomModelId" aria-label="Custom model ID" placeholder="Model ID" required maxlength="256">
+                  <button type="submit" class="tool-btn">Save model</button>
+                </form>
+              </div>
+            </div>
+          </div>
+
+          <div class="fw-settings-tier-head">Custom Providers &amp; Overview Cards</div>
           <!-- Wave A: Universal + Add Any Provider + Optional Model Capability Ingestion -->
           <div class="setting-group fw-wave-card" id="fwWaveAProvidersCard">
             <div class="setting-row" style="padding-bottom:2px; gap:8px; flex-wrap:wrap;">
@@ -18553,6 +18888,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             </div>
             <div class="setting-desc">Connect any OpenAI/Anthropic-compatible endpoint, OpenRouter, Ollama, llama.cpp, vLLM, Groq, DeepSeek, Custom HTTP, or Custom CLI provider. API keys are referenced by environment variable name only — raw secrets are never stored in browser localStorage.</div>
 
+            <details class="settings-fold" id="settingsUniversalProviderFold" style="margin-top:8px;">
+              <summary>Add or Configure a Custom Provider</summary>
+              <div class="settings-fold-body">
             <form class="fw-wa-form" id="fwWaProviderForm" novalidate>
               <div class="fw-wa-grid">
                 <div class="customize-field">
@@ -18635,110 +18973,17 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             </div>
 
             <div class="fw-wa-list" id="fwWaCustomProvidersList" aria-label="Persisted universal custom providers"></div>
-          </div>
-
-          <!-- Providers & Models (Synced to Composer & Orbit Prompter) -->
-          <div class="setting-group" id="settingsProvidersGroup">
-            <div class="setting-row" style="padding-bottom:2px;">
-              <div class="setting-group-label" style="margin:0;">Providers &amp; Models</div>
-              <span style="display:inline-flex;align-items:center;gap:6px;">
-                <span class="tag ok mono" id="settingsProvidersCountTag">8/8 built-in</span>
-                <button class="mini-btn is-accent" id="settingsProvidersAddUniversalBtn" type="button">+ Add Provider</button>
-              </span>
-            </div>
-            <div class="setting-desc">Show or hide built-in providers in Composer &amp; Orbis Prompter (Auto stays first).
-              Add API, CLI or local providers in Universal Providers above; the daemon saves them.</div>
-            <div class="prov-toggle-grid" id="settingsBuiltinProvidersList" role="group" aria-label="Built-in providers"></div>
-            <div class="custom-prov-list" id="settingsCustomProvidersList" aria-label="Device-only custom providers"></div>
-            <section id="customHarnessPanel" style="display:grid;gap:10px;margin:16px 0">
-              <div class="setting-row">
-                <div class="setting-group-label">Custom Harnesses</div>
-                <button type="button" class="mini-btn is-accent" id="harnessAdd" disabled>+ Add Harness</button>
               </div>
-              <div class="setting-desc">Only add commands you trust. They run locally with your permissions. Arguments are saved in plain text. Keep secrets out of them.</div>
-              <div class="setting-row">
-                <input id="harnessBearer" type="password" autocomplete="off" aria-label="Private daemon bearer" placeholder="Private daemon bearer">
-                <button class="mini-btn" type="button" id="harnessConnect">Connect for this tab</button>
-              </div>
-              <div id="harnessStatus" class="setting-desc" role="status"></div>
-              <div id="harnessList"></div>
-              <form id="harnessForm" hidden>
-                <div style="display:grid;gap:8px">
-                  <label>ID <input name="slug" required placeholder="my-aider" pattern="[a-z0-9]+(-[a-z0-9]+)*" maxlength="64"></label>
-                  <label>Display name <input name="titleText" required></label>
-                  <label>Executable <input name="program" required placeholder="PATH name or absolute path"></label>
-                  <label>Arguments, one per line <textarea name="argv" rows="4" placeholder="--model&#10;{model}"></textarea></label>
-                  <label>Default model <input name="modelId" placeholder="Optional"></label>
-                  <label>Prompt delivery <select name="delivery"><option value="stdin">Standard input</option><option value="arg">Argument (include {prompt} once, visible to other processes)</option></select></label>
-                  <label><input name="active" type="checkbox" checked> Enabled</label>
-                  <label><input name="tools" type="checkbox"> Supports tools</label>
-                  <div><button class="mini-btn is-accent" type="submit">Save Harness</button>
-                  <button class="mini-btn" type="button" id="harnessCancel">Cancel</button></div>
-                </div>
-              </form>
-            </section>
-            <section id="packPanel" style="display:grid;gap:10px;margin:16px 0">
-              <div class="setting-row">
-                <div class="setting-group-label">Polymath Packs</div>
-                <button type="button" class="mini-btn" id="packLoad">Load packs</button>
-                <button type="button" class="mini-btn is-accent" id="packNew">+ New / Import</button>
-              </div>
-              <div class="setting-desc">Connect with the private daemon bearer above. Bindings are saved as plain text and never run here. Keep secrets out of packs.</div>
-              <div id="packList" style="display:grid;gap:6px"></div>
-              <div id="packEditor" hidden>
-                <label for="packJson" id="packTitle"></label>
-                <div class="setting-desc">Paste JSON to import. Use a unique lowercase ID, a version like 1.0.0 and built_in false for new packs. Asset kinds include template, prompt and reference. Connector kinds include app, desktop_command, mcp and uri.</div>
-                <textarea id="packJson" rows="16" spellcheck="false" style="width:100%;box-sizing:border-box;font-family:monospace;color:inherit;background:transparent"></textarea>
-                <button type="button" class="mini-btn is-accent" id="packSave">Save pack</button>
-                <button type="button" class="mini-btn" id="packCancel">Cancel</button>
-              </div>
-              <div id="packStatus" class="setting-desc" role="status"></div>
-            </section>
-            <section id="reviewProcessPanel" style="display:grid;gap:10px;margin:16px 0">
-              <div class="setting-row">
-                <div class="setting-group-label">FW Review Process</div>
-                <label><input type="checkbox" id="rpEnabled" role="switch" aria-checked="false" disabled> Enable advisory profile selection</label>
-                <button type="button" class="mini-btn" id="rpLoad">Load</button>
-                <button type="button" class="mini-btn is-accent" id="rpNew" disabled>+ New custom profile</button>
-              </div>
-              <div class="setting-desc">Advisory only. These profiles do not
-                launch reviewers or gate runs. Review receipts are separate.
-                Connect with the private daemon bearer above, then Load.
-                Built-in profiles can be edited or reset; custom profiles can be created and deleted.
-                Saved to review-process.json in the daemon state folder; the raw JSON below is exactly what is stored.</div>
-              <label>Default profile <select id="rpDefault" disabled></select></label>
-              <div id="rpScopes" style="display:grid;gap:6px" aria-label="Per-scope overrides"></div>
-              <label>Profile <select id="rpProfile" disabled></select></label>
-              <div id="rpEditor" hidden></div>
-              <details><summary>Raw JSON</summary><pre id="rpJson" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:24rem;overflow:auto"></pre></details>
-              <div id="rpStatus" class="setting-desc" role="status"></div>
-              <details id="rpReceipts" hidden>
-                <summary>Blind review receipts</summary>
-                <p class="setting-desc">Save your private code and verdict until all reviewers have committed. Revealing publishes both to the daemon. A receipt does not authorize a merge.</p>
-                <div class="setting-row">
-                  <label>Review ID <input id="rpReviewId" maxlength="64" placeholder="review-1"></label>
-                  <button type="button" class="mini-btn" id="rpLookup">Look up receipt</button>
-                </div>
-                <div class="setting-row">
-                  <label>Pull request or head SHA <input id="rpTarget" placeholder="#123"></label>
-                  <label>Author family <select id="rpAuthor"></select></label>
-                  <label>Reviewer family <select id="rpReviewer"></select></label>
-                </div>
-                <div class="setting-row">
-                  <label>Verdict <select id="rpVerdict"><option value="">Choose</option><option>ACCEPT</option><option>REVISE</option></select></label>
-                  <button type="button" class="mini-btn" id="rpCommit">Commit verdict</button>
-                  <label>Private code <input id="rpNonce" autocomplete="off" spellcheck="false" placeholder="Generated on commit"></label>
-                  <button type="button" class="mini-btn" id="rpReveal">Reveal verdict</button>
-                </div>
-                <pre id="rpReceipt" role="status" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
-              </details>
-            </section>
+            </details>
           </div>
 
           <!-- Provider & Compute Blocks on Overview (synced 2-way with Customize FW) -->
-          <div class="setting-group" id="settingsOverviewProvidersGroup">
+          <div class="setting-group is-fold-card" id="settingsOverviewProvidersGroup">
+            <details class="settings-fold" id="settingsOverviewProvidersFold">
+              <summary>Overview Compute &amp; Provider Cards</summary>
+              <div class="settings-fold-body">
             <div class="setting-row" style="padding-bottom:2px;">
-              <div class="setting-group-label" style="margin:0;">Provider &amp; Compute Blocks</div>
+              <div class="setting-desc" style="margin:0;">Toggle visibility, reorder, or add Overview compute cards.</div>
               <button class="mini-btn is-accent" id="settingsAddProviderToggleBtn" type="button">+ Add Provider</button>
             </div>
             <div class="setting-desc">Provider-agnostic: toggle visibility, reorder, or add cloud LLMs, local GPUs, remote compute, and agent harnesses on Overview.</div>
@@ -18905,56 +19150,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             </script>
 
             <div class="customize-prov-list" id="settingsOverviewProvidersList"></div>
-          </div>
-
-          <div class="setting-group">
-            <div class="setting-group-label">Main Console</div>
-            <div class="setting-row">
-              <div>
-                <label class="setting-name" for="mainConsoleRoute">Main Console Send Routing</label>
-                <div class="setting-desc" id="mainConsoleRouteHelp">Auto routing creates a new thread if no match is found. Side Chat saves a draft note.</div>
               </div>
-              <select class="tool-select setting-control" id="mainConsoleRoute" aria-describedby="mainConsoleRouteHelp">
-                <option value="new_thread">Create new thread</option>
-                <option value="auto_thread">Auto route to thread</option>
-                <option value="auto_side_chat">Auto route to side chat in thread</option>
-              </select>
-            </div>
-            <div class="setting-row">
-              <div>
-                <label class="setting-name" for="orchDecision">Decision engine for Auto</label>
-                <div class="setting-desc" id="orchDecisionHelp">Let Orbis choose a provider for Auto, or route directly to one provider.</div>
-                <output class="setting-desc" id="orchDecisionResult" aria-live="polite"></output>
-              </div>
-              <select class="tool-select setting-control" id="orchDecision" aria-describedby="orchDecisionHelp"><option value="">On</option></select>
-            </div>
-            <div class="setting-row">
-              <div>
-                <div class="setting-name" id="stayInConsoleLabel">Stay in the console</div>
-                <div class="setting-desc" id="stayInConsoleHelp">Keep Main Console open after sending a message instead of switching into the new or routed thread.</div>
-              </div>
-              <button class="hw-toggle" id="stayInConsoleToggle" type="button" role="switch" aria-checked="false" aria-labelledby="stayInConsoleLabel" aria-describedby="stayInConsoleHelp"></button>
-            </div>
-          </div>
-
-          <div class="setting-group" id="modelCatalogPanel"></div>
-          <details class="setting-group fw-monitor" id="modelDriftPanel"><summary class="setting-group-label">Model Drift</summary></details>
-          <details class="setting-group fw-monitor" id="prWatchPanel"><summary class="setting-group-label">PR Watch &amp; CI Logs</summary></details>
-          <div class="setting-group">
-            <div class="setting-group-label">Default Text-Gen / Local Model</div>
-            <div class="setting-row">
-              <div>
-                <div class="setting-name">Primary Fallback &amp; Drafts</div>
-                <div class="setting-desc">Used for quick commands &amp; local routing</div>
-              </div>
-              <div class="setting-control-stack">
-                <select class="tool-select setting-control" id="settingsDefaultModel" aria-label="Default Text-Gen Model"></select>
-                <form id="settingsCustomModelForm" hidden>
-                  <input class="tool-select setting-control" id="settingsCustomModelId" aria-label="Custom model ID" placeholder="Model ID" required maxlength="256">
-                  <button type="submit" class="tool-btn">Save model</button>
-                </form>
-              </div>
-            </div>
+            </details>
           </div>
 
         </div>
@@ -18993,10 +19190,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             </div>
           </div>
 
+          <div class="fw-settings-tier-head">Advanced</div>
           <!-- Orbit Ring Order (Settings Only) -->
-          <div class="setting-group" id="settingsOrbitRingOrderGroup">
+          <div class="setting-group is-fold-card" id="settingsOrbitRingOrderGroup">
+            <details class="settings-fold" id="settingsOrbitRingOrderFold">
+              <summary>Customize Ring Order (Inner · Mid · Outer)</summary>
+              <div class="settings-fold-body">
             <div class="setting-row" style="padding-bottom:2px;">
-              <div class="setting-group-label" style="margin:0;">Orbis Ring Order</div>
+              <div class="setting-desc" style="margin:0;">Reorder Inner, Mid, and Outer ring groups in 2D/3D Orbis.</div>
               <button class="mini-btn" id="settingsOrbitRingResetBtn" type="button" aria-label="Reset Orbis Ring Order to default">Reset Default</button>
             </div>
             <div class="setting-desc">Assign groups to Inner, Mid, and Outer rings (center-outward in 2D/3D Orbis &amp; Legend).</div>
@@ -19047,6 +19248,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 </div>
               </div>
             </div>
+              </div>
+            </details>
           </div>
 
         </div>
@@ -19056,29 +19259,141 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
              ══════════════════════════════════════════════════ -->
         <div class="settings-page" id="settingsPageEngine" role="tabpanel" aria-labelledby="settingsTabEngine" data-settings-page-panel="engine">
 
-          <details class="core-connect-card" id="userCores">
-            <summary class="setting-group-label">User Cores</summary>
-            <p class="setting-desc">Define a role and routing rules. Blank targets use the current selection. A chat choice overrides the Auto-Delegate default.</p>
-            <select class="tool-select" id="coreEditChoice" aria-label="Edit Core"></select>
-            <button type="button" class="mini-btn" id="coreNew">New</button>
-            <button type="button" class="mini-btn" id="coreClone">Duplicate</button>
-            <button type="button" class="mini-btn" id="coreRemove">Delete</button>
-            <div id="coreFields" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:12px;margin:14px 0"></div>
-            <button type="button" class="keycap-btn is-accent" id="coreSave">Save Core</button>
-            <button type="button" class="mini-btn" id="coreCopy">Copy AI Template</button>
-            <button type="button" class="mini-btn" id="coreSchema">Download Schema</button>
-            <details><summary>Import JSON</summary>
-              <textarea id="corePaste" class="fw-proj-textarea" aria-label="Core JSON" maxlength="65536"></textarea>
-              <button type="button" class="mini-btn" id="coreImport">Load into editor</button>
-            </details>
-            <p role="status" id="coreMessage"></p>
-          </details>
-          <!-- Install / Connect Your Own Core (synced 2-way with Customize FW) -->
-          <div class="setting-group" id="settingsCoreGroup">
+          <div class="fw-settings-tier-head">Everyday</div>
+          <!-- Auto Task Delegation -->
+          <div class="setting-group" id="settingsDelegationGroup">
             <div class="setting-row" style="padding-bottom:2px;">
-              <div class="setting-group-label" style="margin:0;">Install / Connect Your Own Core</div>
-              <span class="tag ok mono" id="settingsCoreModeStatusTag">Bundled fw-core</span>
+              <div class="setting-group-label" style="margin:0;">Auto Task Delegation</div>
+              <span class="tag mono" id="settingsDelegationSyncTag">Syncing…</span>
             </div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-name">Auto-Delegate</div>
+                <div class="setting-desc" id="settingsDelegateDesc">Smart · Auto-split · up to 4 parallel streams</div>
+              </div>
+              <button class="hw-toggle" id="settingsAutoDelegateToggle" type="button" role="switch" aria-checked="true" aria-label="Toggle Auto-Delegate"></button>
+            </div>
+            <div class="setting-row">
+              <div><div class="setting-name">Always delegate while on</div>
+                <div class="setting-desc">Send eligible Auto thread prompts to a worker. Provider pins, approval checks and limits still apply.</div></div>
+              <button class="hw-toggle" id="settingsAlwaysDelegate" type="button" role="switch" aria-label="Always delegate while on" aria-checked="false"></button>
+            </div>
+            <details id="manualDelegate">
+              <summary>Launch a worker</summary>
+              <label>Parent thread ID <input id="delegateParent" required></label>
+              <label>Provider <select id="delegateTarget"></select></label>
+              <label>Model <input id="delegateModel" maxlength="128"></label>
+              <label>Task <textarea id="delegateTask" required></textarea></label>
+              <button type="button" class="mini-btn" id="delegateLaunch">Delegate</button>
+              <div class="setting-desc" role="status" id="delegateStatus">Add providers in Settings. Custom targets need a loopback text endpoint.</div>
+            </details>
+            <div class="delegation-mode-list" role="radiogroup" aria-label="Auto Task Delegation mode">
+              <button class="delegation-mode-btn" id="delModeOffBtn" type="button" role="radio" aria-checked="false" data-del-mode="off">
+                <div class="delegation-mode-copy">
+                  <div class="delegation-mode-title">Off · Single agent</div>
+                  <div class="delegation-mode-sub">Runs one focused agent sequentially with zero fan-out</div>
+                </div>
+                <span class="delegation-radio" aria-hidden="true"></span>
+              </button>
+              <button class="delegation-mode-btn is-active" id="delModeSmartBtn" type="button" role="radio" aria-checked="true" data-del-mode="smart">
+                <div class="delegation-mode-copy">
+                  <div class="delegation-mode-title">Smart · Auto-split</div>
+                  <div class="delegation-mode-sub">Splits independent subtasks automatically across isolated worktrees</div>
+                </div>
+                <span class="delegation-radio" aria-hidden="true"></span>
+              </button>
+              <button class="delegation-mode-btn" id="delModeFullBtn" type="button" role="radio" aria-checked="false" data-del-mode="full">
+                <div class="delegation-mode-copy">
+                  <div class="delegation-mode-title">Full Fleet · Parallel + blind review</div>
+                  <div class="delegation-mode-sub">Parallel multi-stream fan-out paired with independent blind review</div>
+                </div>
+                <span class="delegation-radio" aria-hidden="true"></span>
+              </button>
+            </div>
+            <div class="setting-row">
+              <label class="setting-name" for="settingsStreamsInput">Parallel workstreams</label>
+              <span class="tag mono" id="settingsStreamsTag"></span>
+            </div>
+            <div class="num-preset-row" id="settingsStreamsGrid">
+              <input class="num-stepper-input mono" id="settingsStreamsInput" type="number" min="1" max="64" step="1" inputmode="numeric" placeholder="∞">
+              <div class="num-preset-chips" role="group" aria-label="Parallel workstream presets">
+                <button class="stream-btn" type="button" data-del-streams="1">1</button>
+                <button class="stream-btn" type="button" data-del-streams="2">2</button>
+                <button class="stream-btn" type="button" data-del-streams="3">3</button>
+                <button class="stream-btn" type="button" data-del-streams="auto">Auto</button>
+                <button class="stream-btn" type="button" data-del-streams="unlimited">Unlimited</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Wave B (Engine Mirror): Continuous Improvement & 24/7 Autopilot Loops -->
+          <div class="setting-group fw-wave-card" id="fwEngineLoopsGroup">
+            <div class="setting-row" style="padding-bottom:2px; gap:8px; flex-wrap:wrap;">
+              <div style="display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <div class="setting-group-label" style="margin:0;">Improvement &amp; 24/7 Autopilot Loops</div>
+                <span class="tag mono" id="fwEngineLoopsStatusTag">—</span>
+              </div>
+              <div class="fw-loops-head-actions">
+                <button class="mini-btn is-accent fw-loop-add-btn" id="fwEngineAddCustomLoopBtn" type="button" title="Create a custom Continuous Improvement or 24/7 Autopilot loop">+ New Loop</button>
+                <button class="mini-btn" id="fwEngineLoopsOpenFleetBtn" type="button">Open in Fleet</button>
+              </div>
+            </div>
+            <div class="setting-desc">Edit prompts, cadence, provider, and active status for all loops via
+              <code class="mono">/v1/loops/catalog</code> and <code class="mono">/v1/schedules</code>.</div>
+            <div class="fw-wave-status mono" id="fwEngineLoopsStatusBanner" role="status" aria-live="polite" style="margin:6px 0 4px;"></div>
+            <div class="fw-loops-mini-head">Continuous Improvement Loops</div>
+            <div class="fw-loops-mini-list" id="fwEngineImprovementLoopsList"></div>
+            <div class="fw-loops-mini-head" style="margin-top:10px;">24/7 Autopilot Loops</div>
+            <div class="fw-loops-mini-list" id="fwEngineAutopilotLoopsList"></div>
+          </div>
+
+          <!-- Wave B (Engine Mirror): RAG Engine Type Selector -->
+          <div class="setting-group fw-wave-card" id="fwEngineRagEngineGroup">
+            <div class="setting-row" style="padding-bottom:2px; gap:8px; flex-wrap:wrap;">
+              <div class="setting-group-label" style="margin:0;">RAG Search Engine</div>
+              <span class="tag mono" id="fwEngineRagActiveTag">—</span>
+            </div>
+            <div class="setting-desc">Synced with Fleet → RAG &amp; Stores via <code class="mono">/v1/rag/engine</code>.</div>
+            <div class="settings-prompt-row" style="margin-top:6px;">
+              <select class="tool-select" id="fwEngineRagEngineSelect" aria-label="RAG Engine Type">
+                <option value="hybrid_bge_small">Hybrid FTS5 + Local BGE-Small (Default)</option>
+                <option value="binary_compact_1bit">1-Bit Binary Compact (Low-RAM / Smart-Glasses)</option>
+                <option value="fts5_keyword_only">FTS5 Keyword-Only (Ultra-Light)</option>
+                <option value="external_http">Custom HTTP / External</option>
+                <option value="tree_index">Markdown Tree Index</option>
+                <option value="hybrid">Hybrid Tree + Keyword</option>
+                <option value="off">Off</option>
+              </select>
+              <button class="keycap-btn is-accent" id="fwEngineRagApplyBtn" type="button">Apply</button>
+            </div>
+            <input class="settings-input mono" id="fwEngineRagCustomUrl" type="url"
+              placeholder="External RAG endpoint URL (e.g. http://127.0.0.1:6333)" aria-label="External RAG endpoint URL" style="margin-top:6px;" hidden>
+            <div class="fw-wave-status mono" id="fwEngineRagStatus" role="status" aria-live="polite" style="margin-top:6px;">—</div>
+          </div>
+
+          <!-- Customizability Prompt Box -->
+          <div class="setting-group">
+            <div class="setting-group-label">Customizability Prompt</div>
+            <div class="setting-desc">Describe how Fleet Watch should behave in plain English. Changes apply live.</div>
+            <div class="settings-prompt-row">
+              <input class="settings-input" id="settingsCustomInput" type="text" placeholder="e.g. Burn Claude + pause schedules">
+              <button class="keycap-btn is-accent" id="settingsCustomApply" type="button">Apply</button>
+            </div>
+            <div class="quick-chips">
+              <button class="chip-btn" type="button" data-custom-chip="Burn Claude + Pause Schedules">Burn Claude + Pause Schedules</button>
+              <button class="chip-btn" type="button" data-custom-chip="Strict Safety">Strict Safety</button>
+              <button class="chip-btn" type="button" data-custom-chip="Local-First Bonsai">Local-First Bonsai</button>
+              <button class="chip-btn" type="button" data-custom-chip="Auto Pace + Resume">Auto Pace + Resume</button>
+            </div>
+            <div class="receipt-box" id="settingsReceipt"></div>
+          </div>
+
+          <div class="fw-settings-tier-head">Advanced &amp; Developer</div>
+          <!-- Install / Connect Your Own Core (synced 2-way with Customize FW) -->
+          <div class="setting-group is-fold-card" id="settingsCoreGroup">
+            <details class="settings-fold" id="settingsCoreFold">
+              <summary><span>Local Engine Core (Bundled or Custom Daemon)</span><span class="tag ok mono" id="settingsCoreModeStatusTag">Bundled fw-core</span></summary>
+              <div class="settings-fold-body">
             <div class="setting-desc">Run with the bundled local Rust engine or point Fleet Watch at your own daemon or binary.</div>
             <div class="core-connect-card">
               <div class="segmented is-full is-two" role="radiogroup" aria-label="Core runtime selection (Settings)">
@@ -19113,54 +19428,31 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 </div>
               </div>
             </div>
+              </div>
+            </details>
           </div>
 
-          <!-- Wave B (Engine Mirror): RAG Engine Type Selector -->
-          <div class="setting-group fw-wave-card" id="fwEngineRagEngineGroup">
-            <div class="setting-row" style="padding-bottom:2px; gap:8px; flex-wrap:wrap;">
-              <div class="setting-group-label" style="margin:0;">RAG Engine Type</div>
-              <span class="tag mono" id="fwEngineRagActiveTag">—</span>
-            </div>
-            <div class="setting-desc">Synced with Fleet → RAG &amp; Stores via <code class="mono">/v1/rag/engine</code>.</div>
-            <div class="settings-prompt-row" style="margin-top:6px;">
-              <select class="tool-select" id="fwEngineRagEngineSelect" aria-label="RAG Engine Type">
-                <option value="hybrid_bge_small">Hybrid FTS5 + Local BGE-Small (Default)</option>
-                <option value="binary_compact_1bit">1-Bit Binary Compact (Low-RAM / Smart-Glasses)</option>
-                <option value="fts5_keyword_only">FTS5 Keyword-Only (Ultra-Light)</option>
-                <option value="external_http">Custom HTTP / External</option>
-                <option value="tree_index">Markdown Tree Index</option>
-                <option value="hybrid">Hybrid Tree + Keyword</option>
-                <option value="off">Off</option>
-              </select>
-              <button class="keycap-btn is-accent" id="fwEngineRagApplyBtn" type="button">Apply</button>
-            </div>
-            <input class="settings-input mono" id="fwEngineRagCustomUrl" type="url" placeholder="External RAG endpoint URL (e.g. http://127.0.0.1:6333)" aria-label="External RAG endpoint URL" style="margin-top:6px;" hidden>
-            <div class="fw-wave-status mono" id="fwEngineRagStatus" role="status" aria-live="polite" style="margin-top:6px;">—</div>
-          </div>
-
-          <!-- Wave B (Engine Mirror): Continuous Improvement & 24/7 Autopilot Loops -->
-          <div class="setting-group fw-wave-card" id="fwEngineLoopsGroup">
-            <div class="setting-row" style="padding-bottom:2px; gap:8px; flex-wrap:wrap;">
-              <div style="display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                <div class="setting-group-label" style="margin:0;">Improvement &amp; 24/7 Autopilot Loops</div>
-                <span class="tag mono" id="fwEngineLoopsStatusTag">—</span>
-              </div>
-              <div class="fw-loops-head-actions">
-                <button class="mini-btn is-accent fw-loop-add-btn" id="fwEngineAddCustomLoopBtn" type="button" title="Create a custom Continuous Improvement or 24/7 Autopilot loop">+ New Loop</button>
-                <button class="mini-btn" id="fwEngineLoopsOpenFleetBtn" type="button">Open in Fleet</button>
-              </div>
-            </div>
-            <div class="setting-desc">Edit prompts, cadence, provider, and active status for all loops via <code class="mono">/v1/loops/catalog</code> and <code class="mono">/v1/schedules</code>.</div>
-            <div class="fw-wave-status mono" id="fwEngineLoopsStatusBanner" role="status" aria-live="polite" style="margin:6px 0 4px;"></div>
-            <div class="fw-loops-mini-head">Continuous Improvement Loops</div>
-            <div class="fw-loops-mini-list" id="fwEngineImprovementLoopsList"></div>
-            <div class="fw-loops-mini-head" style="margin-top:10px;">24/7 Autopilot Loops</div>
-            <div class="fw-loops-mini-list" id="fwEngineAutopilotLoopsList"></div>
-          </div>
+          <details class="core-connect-card" id="userCores">
+            <summary class="setting-group-label">User Cores</summary>
+            <p class="setting-desc">Define a role and routing rules. Blank targets use the current selection. A chat choice overrides the Auto-Delegate default.</p>
+            <select class="tool-select" id="coreEditChoice" aria-label="Edit Core"></select>
+            <button type="button" class="mini-btn" id="coreNew">New</button>
+            <button type="button" class="mini-btn" id="coreClone">Duplicate</button>
+            <button type="button" class="mini-btn" id="coreRemove">Delete</button>
+            <div id="coreFields" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:12px;margin:14px 0"></div>
+            <button type="button" class="keycap-btn is-accent" id="coreSave">Save Core</button>
+            <button type="button" class="mini-btn" id="coreCopy">Copy AI Template</button>
+            <button type="button" class="mini-btn" id="coreSchema">Download Schema</button>
+            <details><summary>Import JSON</summary>
+              <textarea id="corePaste" class="fw-proj-textarea" aria-label="Core JSON" maxlength="65536"></textarea>
+              <button type="button" class="mini-btn" id="coreImport">Load into editor</button>
+            </details>
+            <p role="status" id="coreMessage"></p>
+          </details>
 
           <!-- Safety & Hooks (Under the Hood) -->
           <div class="setting-group" id="settingsEngineSafetyGroup">
-            <details class="fwx-routing-details" id="fwxSafetyHooksDetails" open>
+            <details class="fwx-routing-details" id="fwxSafetyHooksDetails">
               <summary class="fwx-routing-summary">
                 <span class="fwx-routing-summary-left">
                   <span class="setting-group-label" style="margin:0;">Safety &amp; Hooks</span>
@@ -19233,7 +19525,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             </details>
           </div>
 
-          <!-- Wave E: Transparent Live JSON Inspector (Settings -> Engine) -->
           <div class="setting-group" id="settingsAutomationGroup">
             <details class="settings-fold">
               <summary>Hook Timers &amp; Custom Scripts</summary>
@@ -19274,24 +19565,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             </details>
           </div>
 
-          <div class="setting-group" id="fwEngineJsonGroup">
-            <div class="setting-row" style="padding-bottom:2px; gap:8px; flex-wrap:wrap;">
-              <div class="setting-group-label" style="margin:0;">Live Subsystem JSON Inspector</div>
-              <button class="mini-btn is-accent fw-view-json-pill" id="engineViewJsonBtn" type="button" data-json-subsystem="hooks">{ } View JSON</button>
-            </div>
-            <div class="setting-desc">Inspect live (redacted) JSON payloads from runtime telemetry, toggles, schedules, and RAG endpoints.</div>
-            <div class="fw-json-bar is-embedded" id="fwEngineJsonInspectorBar" role="toolbar" aria-label="Inspect Fleet subsystem JSON">
-              <button class="mini-btn fw-json-bar-pill" type="button" data-json-subsystem="hooks">Hooks</button>
-              <button class="mini-btn fw-json-bar-pill" type="button" data-json-subsystem="services">Services</button>
-              <button class="mini-btn fw-json-bar-pill" type="button" data-json-subsystem="skills">Skills</button>
-              <button class="mini-btn fw-json-bar-pill" type="button" data-json-subsystem="schedules">Schedules</button>
-              <button class="mini-btn fw-json-bar-pill" type="button" data-json-subsystem="rag">RAG JSONs</button>
-              <button class="mini-btn fw-json-bar-pill" type="button" data-json-subsystem="safety">Safety</button>
-              <button class="mini-btn fw-json-bar-pill" type="button" data-json-subsystem="token_mode">Token Mode</button>
-              <button class="mini-btn fw-json-bar-pill" type="button" data-json-subsystem="pace">Pace Controls</button>
-            </div>
-          </div>
-
           <!-- Pass #6: Pro Operator Envelope (Fleet, Resource Gates & Tailscale) -->
           <div class="setting-group" id="settingsProEnvGroup">
             <div class="setting-row" style="padding-bottom:2px;">
@@ -19299,7 +19572,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <span class="tag mono" id="settingsProEnvSummaryTag">3/5 fleet · RAM 90%</span>
             </div>
 
-            <details class="ob-collapse" id="settingsComputeDetails" open>
+            <details class="ob-collapse" id="settingsComputeDetails">
               <summary>
                 <span class="ob-collapse-head-left">
                   <span class="ob-collapse-chev" aria-hidden="true">▸</span>
@@ -19395,7 +19668,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               </div>
             </details>
 
-            <details class="ob-collapse" id="settingsTls" open>
+            <details class="ob-collapse" id="settingsTls">
               <summary><span class="ob-section-title">Network security</span></summary>
               <div class="ob-collapse-body">
                 <div class="ob-option-row">
@@ -19416,7 +19689,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               </div>
             </details>
 
-            <details class="ob-collapse" id="settingsTailscaleDetails" open>
+            <details class="ob-collapse" id="settingsTailscaleDetails">
               <summary>
                 <span class="ob-collapse-head-left">
                   <span class="ob-collapse-chev" aria-hidden="true">▸</span>
@@ -19456,87 +19729,27 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             </details>
           </div>
 
-          <!-- Auto Task Delegation -->
-          <div class="setting-group" id="settingsDelegationGroup">
-            <div class="setting-row" style="padding-bottom:2px;">
-              <div class="setting-group-label" style="margin:0;">Auto Task Delegation</div>
-              <span class="tag mono" id="settingsDelegationSyncTag">Syncing…</span>
+          <div class="setting-group is-fold-card" id="fwEngineJsonGroup">
+            <details class="settings-fold" id="settingsJsonInspectorFold">
+              <summary>Live Subsystem JSON Inspector</summary>
+              <div class="settings-fold-body">
+            <div class="setting-row" style="padding-bottom:2px; gap:8px; flex-wrap:wrap;">
+              <div class="setting-desc" style="margin:0;">Inspect live (redacted) daemon JSON payloads.</div>
+              <button class="mini-btn is-accent fw-view-json-pill" id="engineViewJsonBtn" type="button" data-json-subsystem="hooks">{ } View JSON</button>
             </div>
-            <div class="setting-row">
-              <div>
-                <div class="setting-name">Auto-Delegate</div>
-                <div class="setting-desc" id="settingsDelegateDesc">Smart · Auto-split · up to 4 parallel streams</div>
+            <div class="setting-desc">Inspect live (redacted) JSON payloads from runtime telemetry, toggles, schedules, and RAG endpoints.</div>
+            <div class="fw-json-bar is-embedded" id="fwEngineJsonInspectorBar" role="toolbar" aria-label="Inspect Fleet subsystem JSON">
+              <button class="mini-btn fw-json-bar-pill" type="button" data-json-subsystem="hooks">Hooks</button>
+              <button class="mini-btn fw-json-bar-pill" type="button" data-json-subsystem="services">Services</button>
+              <button class="mini-btn fw-json-bar-pill" type="button" data-json-subsystem="skills">Skills</button>
+              <button class="mini-btn fw-json-bar-pill" type="button" data-json-subsystem="schedules">Schedules</button>
+              <button class="mini-btn fw-json-bar-pill" type="button" data-json-subsystem="rag">RAG JSONs</button>
+              <button class="mini-btn fw-json-bar-pill" type="button" data-json-subsystem="safety">Safety</button>
+              <button class="mini-btn fw-json-bar-pill" type="button" data-json-subsystem="token_mode">Token Mode</button>
+              <button class="mini-btn fw-json-bar-pill" type="button" data-json-subsystem="pace">Pace Controls</button>
+            </div>
               </div>
-              <button class="hw-toggle" id="settingsAutoDelegateToggle" type="button" role="switch" aria-checked="true" aria-label="Toggle Auto-Delegate"></button>
-            </div>
-            <div class="setting-row">
-              <div><div class="setting-name">Always delegate while on</div>
-                <div class="setting-desc">Send eligible Auto thread prompts to a worker. Provider pins, approval checks and limits still apply.</div></div>
-              <button class="hw-toggle" id="settingsAlwaysDelegate" type="button" role="switch" aria-label="Always delegate while on" aria-checked="false"></button>
-            </div>
-            <details id="manualDelegate">
-              <summary>Launch a worker</summary>
-              <label>Parent thread ID <input id="delegateParent" required></label>
-              <label>Provider <select id="delegateTarget"></select></label>
-              <label>Model <input id="delegateModel" maxlength="128"></label>
-              <label>Task <textarea id="delegateTask" required></textarea></label>
-              <button type="button" class="mini-btn" id="delegateLaunch">Delegate</button>
-              <div class="setting-desc" role="status" id="delegateStatus">Add providers in Settings. Custom targets need a loopback text endpoint.</div>
             </details>
-            <div class="delegation-mode-list" role="radiogroup" aria-label="Auto Task Delegation mode">
-              <button class="delegation-mode-btn" id="delModeOffBtn" type="button" role="radio" aria-checked="false" data-del-mode="off">
-                <div class="delegation-mode-copy">
-                  <div class="delegation-mode-title">Off · Single agent</div>
-                  <div class="delegation-mode-sub">Runs one focused agent sequentially with zero fan-out</div>
-                </div>
-                <span class="delegation-radio" aria-hidden="true"></span>
-              </button>
-              <button class="delegation-mode-btn is-active" id="delModeSmartBtn" type="button" role="radio" aria-checked="true" data-del-mode="smart">
-                <div class="delegation-mode-copy">
-                  <div class="delegation-mode-title">Smart · Auto-split</div>
-                  <div class="delegation-mode-sub">Splits independent subtasks automatically across isolated worktrees</div>
-                </div>
-                <span class="delegation-radio" aria-hidden="true"></span>
-              </button>
-              <button class="delegation-mode-btn" id="delModeFullBtn" type="button" role="radio" aria-checked="false" data-del-mode="full">
-                <div class="delegation-mode-copy">
-                  <div class="delegation-mode-title">Full Fleet · Parallel + blind review</div>
-                  <div class="delegation-mode-sub">Parallel multi-stream fan-out paired with independent blind review</div>
-                </div>
-                <span class="delegation-radio" aria-hidden="true"></span>
-              </button>
-            </div>
-            <div class="setting-row">
-              <label class="setting-name" for="settingsStreamsInput">Parallel workstreams</label>
-              <span class="tag mono" id="settingsStreamsTag"></span>
-            </div>
-            <div class="num-preset-row" id="settingsStreamsGrid">
-              <input class="num-stepper-input mono" id="settingsStreamsInput" type="number" min="1" max="64" step="1" inputmode="numeric" placeholder="∞">
-              <div class="num-preset-chips" role="group" aria-label="Parallel workstream presets">
-                <button class="stream-btn" type="button" data-del-streams="1">1</button>
-                <button class="stream-btn" type="button" data-del-streams="2">2</button>
-                <button class="stream-btn" type="button" data-del-streams="3">3</button>
-                <button class="stream-btn" type="button" data-del-streams="auto">Auto</button>
-                <button class="stream-btn" type="button" data-del-streams="unlimited">Unlimited</button>
-              </div>
-            </div>
-          </div>
-
-          <!-- Customizability Prompt Box -->
-          <div class="setting-group">
-            <div class="setting-group-label">Customizability Prompt</div>
-            <div class="setting-desc">Describe how Fleet Watch should behave in plain English. Changes apply live.</div>
-            <div class="settings-prompt-row">
-              <input class="settings-input" id="settingsCustomInput" type="text" placeholder="e.g. Burn Claude + pause schedules">
-              <button class="keycap-btn is-accent" id="settingsCustomApply" type="button">Apply</button>
-            </div>
-            <div class="quick-chips">
-              <button class="chip-btn" type="button" data-custom-chip="Burn Claude + Pause Schedules">Burn Claude + Pause Schedules</button>
-              <button class="chip-btn" type="button" data-custom-chip="Strict Safety">Strict Safety</button>
-              <button class="chip-btn" type="button" data-custom-chip="Local-First Bonsai">Local-First Bonsai</button>
-              <button class="chip-btn" type="button" data-custom-chip="Auto Pace + Resume">Auto Pace + Resume</button>
-            </div>
-            <div class="receipt-box" id="settingsReceipt"></div>
           </div>
 
           <!-- Diagnostics & Reset + About & Honor License -->
@@ -27688,23 +27901,41 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         line: "Claude hit HOLD (" + fmtPctOrUnknown(c5) + ") — resting Claude until reset; Codex is " + (codex.ok ? fmtPctOrUnknown(codex.weekly_pct) : "standing by") + "."
       };
     }
-    if (latestDone && latestDone.state === "failed" && running.length === 0) {
+    const COMPANION_ALERT_MAX_AGE_MS = 2 * 60 * 60 * 1000;
+    const rawDoneTs = latestDone
+      ? (latestDone.completed_at_ms ?? latestDone.finished_at_ms ?? latestDone.completed_at ?? latestDone.finished_at)
+      : null;
+    const doneMs = typeof rawDoneTs === "number" && Number.isFinite(rawDoneTs)
+      ? (rawDoneTs > 1e12 ? rawDoneTs : rawDoneTs * 1000)
+      : (typeof rawDoneTs === "string" && rawDoneTs.trim() ? Date.parse(rawDoneTs) : NaN);
+    const donePrNum = latestDone ? Number(latestDone.pr) : NaN;
+    const hasValidDonePr = Number.isInteger(donePrNum) && donePrNum > 0;
+    const isFreshFailure = Number.isFinite(doneMs) && (Date.now() - doneMs) <= COMPANION_ALERT_MAX_AGE_MS;
+    if (latestDone && latestDone.state === "failed" && running.length === 0 && hasValidDonePr && isFreshFailure) {
+      const rawFailed = latestDone.failed;
+      const failCount = typeof rawFailed === "number" && Number.isFinite(rawFailed) && rawFailed > 0
+        ? rawFailed : null;
+      const failDetail = failCount != null
+        ? (" (" + failCount + " fail)")
+        : " (fail count unknown)";
       return {
         mood: "alert",
         badge: "ALERT",
         tagClass: "danger",
         ledClass: "danger",
-        line: "Heads up — PR #" + latestDone.pr + " CORE failed (" + (latestDone.failed || 1) + " fail). Ready to help triage!"
+        line: "Heads up — PR #" + donePrNum + " CORE failed" + failDetail + ". Ready to help triage!"
       };
     }
     if (running.length > 0) {
       const r0 = running[0];
+      const r0Pr = Number(r0 && r0.pr);
+      const r0Label = Number.isInteger(r0Pr) && r0Pr > 0 ? ("PR #" + r0Pr) : "Active job";
       return {
         mood: "focused",
         badge: "FOCUSED",
         tagClass: "accent",
         ledClass: "accent",
-        line: "Locked in — PR #" + r0.pr + " running CORE (" + queued.length + " queued" + (c5 != null ? (", Claude 5h " + fmtPctOrUnknown(c5)) : "") + ")."
+        line: "Locked in — " + r0Label + " running CORE (" + queued.length + " queued" + (c5 != null ? (", Claude 5h " + fmtPctOrUnknown(c5)) : "") + ")."
       };
     }
     if (cLevel === "WARN" || cLevel === "SLOW" || (c5 != null && c5 >= 80)) {
@@ -35828,17 +36059,20 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         });
       }
       const ts = document.createElement("span");
+      ts.className = "fw-md-ts";
       ts.textContent = new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
       foot.append(copyBtn, ts);
       const provModel = meta && (meta.provider || meta.model)
         ? [meta.provider, meta.model].filter(Boolean).join(" · ")
         : (kind !== "user" && label && label !== "You" ? label : "");
       if (provModel) {
+        const usageRow = document.createElement("div");
+        usageRow.className = "fw-md-usage-row";
         const badge = document.createElement("span");
-        badge.className = "tag mono";
-        badge.style.cssText = "font-size:10.5px;padding:1px 7px;margin-left:4px;opacity:0.9;";
+        badge.className = "tag mono fw-md-usage";
         badge.textContent = window.fwChatExecution?.label(meta) || provModel;
-        foot.append(badge);
+        usageRow.append(badge);
+        foot.append(usageRow);
       }
       const rowParts = [heading];
       if (ragTraceEl) rowParts.push(ragTraceEl);
@@ -38763,76 +38997,129 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     async function ingestAttachedFiles(fileList) {
       const files = Array.from(fileList || []);
       if (!files.length) return 0;
-      const maxFiles = 8;
-      const maxUploadBytes = 12 * 1024 * 1024;
+      const MAX_FILES = 8;
+      const MAX_UPLOAD_BYTES = 12 * 1024 * 1024;
+      const UPLOAD_CONCURRENCY = 3;
+      const MAX_IMAGE_EDGE_PX = 2048;
+      const IMAGE_DOWNSCALE_QUALITY = 0.88;
+      async function maybeDownscaleImageDataUrl(file, dataUrl) {
+        if (!dataUrl || typeof Image !== "function" || typeof document === "undefined") return dataUrl;
+        if (typeof document.createElement !== "function") return dataUrl;
+        const mime = String(file?.type || "").toLowerCase();
+        const name = String(file?.name || "");
+        const isScalable = /^image\/(jpeg|jpg|png|webp)$/.test(mime)
+          || /\.(jpe?g|png|webp)$/i.test(name);
+        if (!isScalable) return dataUrl;
+        try {
+          const img = await new Promise((resolve, reject) => {
+            const el = new Image();
+            el.onload = () => resolve(el);
+            el.onerror = () => reject(new Error("decode_failed"));
+            el.src = dataUrl;
+          });
+          const w = Number(img.naturalWidth || img.width || 0);
+          const h = Number(img.naturalHeight || img.height || 0);
+          const maxEdge = Math.max(w, h);
+          if (!w || !h || maxEdge <= MAX_IMAGE_EDGE_PX) return dataUrl;
+          const scale = MAX_IMAGE_EDGE_PX / maxEdge;
+          const targetW = Math.max(1, Math.round(w * scale));
+          const targetH = Math.max(1, Math.round(h * scale));
+          const canvas = document.createElement("canvas");
+          canvas.width = targetW;
+          canvas.height = targetH;
+          const ctx = canvas.getContext && canvas.getContext("2d");
+          if (!ctx) return dataUrl;
+          ctx.drawImage(img, 0, 0, targetW, targetH);
+          const outType = mime === "image/png" ? "image/png" : "image/jpeg";
+          const scaledUrl = outType === "image/jpeg"
+            ? canvas.toDataURL(outType, IMAGE_DOWNSCALE_QUALITY)
+            : canvas.toDataURL(outType);
+          return scaledUrl && scaledUrl.length < dataUrl.length ? scaledUrl : dataUrl;
+        } catch (_) {
+          return dataUrl;
+        }
+      }
+      const slotsLeft = Math.max(0, MAX_FILES - state.attachments.length);
+      if (slotsLeft === 0) {
+        showToast("Max " + MAX_FILES + " attachments reached");
+        return 0;
+      }
+      const hitCap = files.length > slotsLeft;
+      const batch = files.slice(0, slotsLeft);
       let added = 0;
+      let completed = 0;
       let photoError = "";
       state.attachmentUploads++;
+      state.attachmentUploadProgress = { completed: 0, total: batch.length };
+      if (batch.length > 1) showToast("Uploading " + batch.length + " files\u2026");
       window.__fwSyncComposerButtons?.();
-      try {
-        for (const file of files) {
-          if (state.attachments.length >= maxFiles) {
-            showToast("Max " + maxFiles + " attachments reached");
-            break;
+      async function processOne(file) {
+        const image = file.type?.startsWith("image/")
+          || /\.(avif|bmp|gif|heic|heif|jpe?g|png|svg|webp)$/i.test(file.name);
+        const textLike = !image && isTextLikeFile(file) && file.size <= 512 * 1024;
+        const binaryUploadable = !textLike && file.size > 0 && file.size <= MAX_UPLOAD_BYTES;
+        let content = "";
+        let dataUrl = "";
+        let truncated = false;
+        if (textLike) {
+          try {
+            const raw = await file.text();
+            truncated = raw.length > 4000;
+            content = raw.slice(0, 4000);
+          } catch (_) {
+            content = "";
           }
-          const image = file.type?.startsWith("image/") || /\.(avif|bmp|gif|heic|heif|jpe?g|png|svg|webp)$/i.test(file.name);
-          const textLike = !image && isTextLikeFile(file) && file.size <= 512 * 1024;
-          const binaryUploadable = !textLike && file.size > 0 && file.size <= maxUploadBytes;
-          let content = "";
-          let dataUrl = "";
-          let truncated = false;
-          if (textLike) {
-            try {
-              const raw = await file.text();
-              truncated = raw.length > 4000;
-              content = raw.slice(0, 4000);
-            } catch (_) {
-              content = "";
+        } else if (binaryUploadable) {
+          try {
+            dataUrl = await new Promise((resolve) => {
+              const reader = new FileReader();
+              reader.onload = () => resolve(String(reader.result || ""));
+              reader.onerror = () => resolve("");
+              reader.readAsDataURL(file);
+            });
+          } catch (_) {
+            dataUrl = "";
+          }
+          if (image && dataUrl) {
+            dataUrl = await maybeDownscaleImageDataUrl(file, dataUrl);
+          }
+        }
+        let uploadId = "";
+        let rejected = false;
+        if (dataUrl) {
+          try {
+            const up = await fetch("/v1/attachments", {
+              method: "POST",
+              credentials: "same-origin",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ data_url: dataUrl, name: file.name }),
+            });
+            if (up.ok) {
+              const ub = await up.json();
+              if (ub && typeof ub.upload_id === "string") uploadId = ub.upload_id;
+            } else {
+              rejected = [400, 413, 415, 422].includes(up.status);
             }
-          } else if (binaryUploadable) {
-            try {
-              dataUrl = await new Promise((resolve) => {
-                const reader = new FileReader();
-                reader.onload = () => resolve(String(reader.result || ""));
-                reader.onerror = () => resolve("");
-                reader.readAsDataURL(file);
-              });
-            } catch (_) {
-              dataUrl = "";
-            }
-          }
-          let uploadId = "";
-          let rejected = false;
-          if (dataUrl) {
-            try {
-              const up = await fetch("/v1/attachments", {
-                method: "POST",
-                credentials: "same-origin",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ data_url: dataUrl, name: file.name }),
-              });
-              if (up.ok) {
-                const ub = await up.json();
-                if (ub && typeof ub.upload_id === "string") uploadId = ub.upload_id;
-              } else {
-                rejected = [400, 413, 415, 422].includes(up.status);
-              }
-            } catch (_) { /* fall back to inline data_url */ }
-            if (uploadId) dataUrl = "";
-          }
-          if (image && ((!dataUrl && !uploadId) || rejected)) {
-            photoError = file.size > maxUploadBytes
+          } catch (_) { /* fall back to inline data_url */ }
+          if (uploadId) dataUrl = "";
+        }
+        completed++;
+        state.attachmentUploadProgress = { completed, total: batch.length };
+        if (batch.length > 1 && completed < batch.length) {
+          showToast("Uploaded " + completed + "/" + batch.length + " files\u2026");
+        }
+        window.__fwSyncComposerButtons?.();
+        if (image && ((!dataUrl && !uploadId) || rejected)) {
+          return {
+            error: file.size > MAX_UPLOAD_BYTES
               ? "Images must be 12 MB or smaller"
-              : "Could not attach " + file.name + ". Try a PNG, JPEG, WebP or GIF.";
-            continue;
-          }
-          // Another pick, paste or drop may have completed during the upload.
-          if (state.attachments.length >= maxFiles) {
-            showToast("Max " + maxFiles + " attachments reached");
-            break;
-          }
-          state.attachments.push({
-            previewUrl: image && URL.createObjectURL ? URL.createObjectURL(file) : "",
+              : "Could not attach " + file.name + ". Try a PNG, JPEG, WebP or GIF.",
+          };
+        }
+        return {
+          item: {
+            previewUrl: image && typeof URL !== "undefined" && URL.createObjectURL
+              ? URL.createObjectURL(file) : "",
             name: file.name,
             type: file.type || "application/octet-stream",
             size: file.size || 0,
@@ -38841,14 +39128,41 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             upload_id: uploadId,
             truncated,
             binary: !textLike && !dataUrl && !uploadId,
-          });
-          renderAttachments();
+          },
+        };
+      }
+      try {
+        const results = new Array(batch.length);
+        let nextIdx = 0;
+        const workerCount = Math.min(UPLOAD_CONCURRENCY, batch.length);
+        const workers = Array.from({ length: workerCount }, async () => {
+          while (nextIdx < batch.length) {
+            const idx = nextIdx++;
+            results[idx] = await processOne(batch[idx]);
+          }
+        });
+        await Promise.all(workers);
+        for (const res of results) {
+          if (!res) continue;
+          if (res.error) {
+            photoError = res.error;
+            continue;
+          }
+          // Another pick, paste or drop may have completed during the upload.
+          if (state.attachments.length >= MAX_FILES) {
+            showToast("Max " + MAX_FILES + " attachments reached");
+            break;
+          }
+          state.attachments.push(res.item);
           added++;
         }
+        if (added > 0 && typeof renderAttachments === "function") renderAttachments();
         if (photoError) showToast(photoError);
+        else if (hitCap) showToast("Max " + MAX_FILES + " attachments reached");
         else if (added > 0) showToast("Attached " + added + (added === 1 ? " file" : " files"));
       } finally {
         state.attachmentUploads--;
+        state.attachmentUploadProgress = null;
         window.__fwSyncComposerButtons?.();
       }
       return added;
@@ -39327,6 +39641,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     if ($("uthOpenCoreBtn")) {
       $("uthOpenCoreBtn").addEventListener("click", () => {
         if (typeof switchSettingsPage === "function") switchSettingsPage("engine");
+        const fold = $("settingsCoreFold");
+        if (fold) fold.open = true;
         const grp = $("settingsCoreGroup");
         if (grp && grp.scrollIntoView) {
           window.requestAnimationFrame(() => grp.scrollIntoView({ behavior: "smooth", block: "start" }));
@@ -40475,6 +40791,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
 
     if ($("settingsProvidersAddUniversalBtn")) {
       $("settingsProvidersAddUniversalBtn").addEventListener("click", () => {
+        const fold = $("settingsUniversalProviderFold");
+        if (fold) fold.open = true;
         const card = $("fwWaveAProvidersCard");
         if (card && typeof card.scrollIntoView === "function") card.scrollIntoView({ behavior: "smooth", block: "start" });
       });
@@ -67711,6 +68029,7 @@ function fwRecentWork(host, work) {
             if (rawTs) {
               const parsed = Date.parse(rawTs);
               const tsEl = document.createElement("span");
+              tsEl.className = "fw-md-ts";
               tsEl.textContent = Number.isFinite(parsed)
                 ? new Date(parsed).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
                 : String(rawTs);
@@ -67718,11 +68037,13 @@ function fwRecentWork(host, work) {
             }
             const histProvModel = window.fwChatExecution?.label(m);
             if (histProvModel) {
+              const usageRow = document.createElement("div");
+              usageRow.className = "fw-md-usage-row";
               const badge = document.createElement("span");
-              badge.className = "tag mono";
-              badge.style.cssText = "font-size:10.5px;padding:1px 7px;margin-left:4px;opacity:0.9;";
+              badge.className = "tag mono fw-md-usage";
               badge.textContent = histProvModel;
-              f.appendChild(badge);
+              usageRow.appendChild(badge);
+              f.appendChild(usageRow);
             }
             return f;
           })() : null;
@@ -70270,6 +70591,14 @@ function openServerOrigin(raw) {
 
   if (waToggleBtn && waForm) {
     waToggleBtn.addEventListener("click", () => {
+      const fold = document.getElementById("settingsUniversalProviderFold");
+      if (fold && !fold.open) {
+        fold.open = true;
+        waForm.hidden = false;
+        waToggleBtn.setAttribute("aria-expanded", "true");
+        if (waName) waName.focus();
+        return;
+      }
       const nextHidden = !waForm.hidden;
       waForm.hidden = nextHidden;
       waToggleBtn.setAttribute("aria-expanded", String(!nextHidden));
@@ -70283,6 +70612,8 @@ function openServerOrigin(raw) {
       if (openBtn && typeof openBtn.click === "function") openBtn.click();
       const provTab = document.getElementById("settingsTabProviders");
       if (provTab && typeof provTab.click === "function") provTab.click();
+      const fold = document.getElementById("settingsUniversalProviderFold");
+      if (fold) fold.open = true;
       if (waForm) {
         waForm.hidden = false;
         if (waToggleBtn) waToggleBtn.setAttribute("aria-expanded", "true");
@@ -79103,37 +79434,122 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
         ctx.stroke();
       }
 
-      /* Crisp label pill below sphere (hide raw satellite/thread IDs unless hovered/selected) */
+      if (!item._deferLabel) {
+        const placed = this._measureLabelCandidate(ctx, item, r);
+        if (placed) this._drawLabelPill(ctx, placed, placed.defaultX, placed.defaultY);
+      }
+
+      ctx.restore();
+    }
+
+    _measureLabelCandidate(ctx, item, r) {
+      const isSelected = this.selectedNodeId === item.id;
+      const isHovered = this.hoveredNodeId === item.id;
+      const isActive = item.status === NODE_STATUS.ACTIVE;
       const isCalmDefault = isOrbitPrimaryMode(this.mode);
       const isSatellite = String(item.id || "").indexOf("sat:") === ZERO;
       const showLabel = isSelected || isHovered
         ? true
         : (!isSatellite && item.id !== "core" && (isCalmDefault ? isActive : true));
-      if (showLabel) {
-        const fontSize = item.fontSize;
-        ctx.font = "600 " + fontSize + "px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
-        const compactFn = typeof window.__fwCompactThreadLabel === "function" ? window.__fwCompactThreadLabel : null;
-        const formattedLabel = compactFn ? compactFn(item.label, item.id, isSatellite ? "subagent" : "thread") : item.label;
-        const labelTxt = truncateText(formattedLabel, Math.min(ORBIT_GEOMETRY.MAX_LABEL_CHARS, 14));
-        const textW = ctx.measureText(labelTxt).width;
-        const pillW = textW + ORBIT_GEOMETRY.LABEL_PAD_X_PX * TWO;
-        const pillH = ORBIT_GEOMETRY.LABEL_HEIGHT_PX;
-        const pillX = item.proj.sx - pillW * HALF;
-        const pillY = item.proj.sy + r + ORBIT_GEOMETRY.LABEL_OFFSET_Y_PX * HALF;
+      if (!showLabel) return null;
+      const fontSize = item.fontSize;
+      ctx.font = "600 " + fontSize + "px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+      const compactFn = typeof window.__fwCompactThreadLabel === "function"
+        ? window.__fwCompactThreadLabel : null;
+      const formattedLabel = compactFn
+        ? compactFn(item.label, item.id, isSatellite ? "subagent" : "thread")
+        : item.label;
+      const labelTxt = truncateText(formattedLabel, Math.min(ORBIT_GEOMETRY.MAX_LABEL_CHARS, 14));
+      const textW = ctx.measureText(labelTxt).width;
+      const pillW = textW + ORBIT_GEOMETRY.LABEL_PAD_X_PX * TWO;
+      const pillH = ORBIT_GEOMETRY.LABEL_HEIGHT_PX;
+      const gap = ORBIT_GEOMETRY.LABEL_OFFSET_Y_PX * HALF;
+      const priority = isSelected ? 4 : isHovered ? 3 : isActive ? 2
+        : (item.status === NODE_STATUS.FAILED ? 1.5 : (isSatellite ? 0 : 1));
+      return {
+        item,
+        r,
+        fontSize,
+        labelTxt,
+        pillW,
+        pillH,
+        gap,
+        priority,
+        depth: item.proj.depth,
+        forceShow: isSelected || isHovered,
+        defaultX: item.proj.sx - pillW * HALF,
+        defaultY: item.proj.sy + r + gap
+      };
+    }
 
-        this._drawRoundedRect(ctx, pillX, pillY, pillW, pillH, ORBIT_GEOMETRY.LABEL_RADIUS_PX);
-        ctx.fillStyle = rgbaFromRgb(t.surface, ALPHA_LEVELS.LABEL_BG);
-        ctx.fill();
-        ctx.strokeStyle = rgbaFromRgb(isActive || isSelected ? rgb : t.ink, isActive || isSelected ? ALPHA_LEVELS.ARC_COMPLETED : ALPHA_LEVELS.LABEL_BORDER);
-        ctx.lineWidth = ORBIT_GEOMETRY.LINE_WIDTH_THIN;
-        ctx.stroke();
+    _resolveOrbitLabelPlacements(candidates, boundsW, boundsH) {
+      const LABEL_PAD_PX = 4;
+      const EDGE_MARGIN_PX = 4;
+      const sorted = candidates.slice().sort((a, b) =>
+        (b.priority - a.priority) || (a.depth - b.depth)
+      );
+      const placed = [];
+      const overlaps = (ax, ay, aw, ah, b) =>
+        ax < b.x + b.w + LABEL_PAD_PX && ax + aw + LABEL_PAD_PX > b.x &&
+        ay < b.y + b.h + LABEL_PAD_PX && ay + ah + LABEL_PAD_PX > b.y;
+      const clampX = (x, w) => clamp(x, EDGE_MARGIN_PX, Math.max(EDGE_MARGIN_PX, boundsW - w - EDGE_MARGIN_PX));
+      const clampY = (y, h) => clamp(y, EDGE_MARGIN_PX, Math.max(EDGE_MARGIN_PX, boundsH - h - EDGE_MARGIN_PX));
 
-        ctx.fillStyle = rgbaFromRgb(isPending ? t.ink2 : t.ink, ONE);
-        ctx.textAlign = "center";
-        ctx.textBaseline = "middle";
-        ctx.fillText(labelTxt, item.proj.sx, pillY + pillH * HALF);
+      for (const c of sorted) {
+        const sx = c.item.proj.sx;
+        const sy = c.item.proj.sy;
+        const r = c.r;
+        const g = c.gap;
+        const w = c.pillW;
+        const h = c.pillH;
+        const offsets = [
+          [sx - w * HALF, sy + r + g],
+          [sx - w * HALF, sy - r - g - h],
+          [sx + r + g, sy - h * HALF],
+          [sx - r - g - w, sy - h * HALF],
+          [sx - w * HALF, sy + r + g + h + LABEL_PAD_PX],
+          [sx - w * HALF, sy - r - g - h * TWO - LABEL_PAD_PX]
+        ];
+        let chosen = null;
+        for (const [rawX, rawY] of offsets) {
+          const cx = clampX(rawX, w);
+          const cy = clampY(rawY, h);
+          if (!placed.some((p) => overlaps(cx, cy, w, h, p))) {
+            chosen = { x: cx, y: cy };
+            break;
+          }
+        }
+        if (!chosen && c.forceShow) {
+          chosen = { x: clampX(c.defaultX, w), y: clampY(c.defaultY, h) };
+        }
+        if (chosen) {
+          placed.push({ cand: c, x: chosen.x, y: chosen.y, w, h });
+        }
       }
+      return placed;
+    }
 
+    _drawLabelPill(ctx, cand, pillX, pillY) {
+      const t = this.theme;
+      const item = cand.item;
+      const isSelected = this.selectedNodeId === item.id;
+      const isActive = item.status === NODE_STATUS.ACTIVE;
+      const isPending = item.status === NODE_STATUS.PENDING;
+      const rgb = this._statusRgb(item.status);
+      ctx.save();
+      ctx.font = "600 " + cand.fontSize + "px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+      this._drawRoundedRect(ctx, pillX, pillY, cand.pillW, cand.pillH, ORBIT_GEOMETRY.LABEL_RADIUS_PX);
+      ctx.fillStyle = rgbaFromRgb(t.surface, ALPHA_LEVELS.LABEL_BG);
+      ctx.fill();
+      const borderRgb = isActive || isSelected ? rgb : t.ink;
+      const borderAlpha = isActive || isSelected ? ALPHA_LEVELS.ARC_COMPLETED : ALPHA_LEVELS.LABEL_BORDER;
+      ctx.strokeStyle = rgbaFromRgb(borderRgb, borderAlpha);
+      ctx.lineWidth = ORBIT_GEOMETRY.LINE_WIDTH_THIN;
+      ctx.stroke();
+      ctx.fillStyle = rgbaFromRgb(isPending ? t.ink2 : t.ink, ONE);
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(cand.labelTxt, pillX + cand.pillW * HALF, pillY + cand.pillH * HALF);
       ctx.restore();
     }
 
@@ -79367,15 +79783,28 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
       renderQueue.sort((a, b) => b.proj.depth - a.proj.depth);
 
       this.hitNodes = [];
+      const labelCandidates = [];
       for (let i = ZERO; i < renderQueue.length; i += ONE) {
         const item = renderQueue[i];
+        item._deferLabel = true;
         this._drawNodeSphere(ctx, item, pulseWave);
+        const r = Math.max(
+          ORBIT_GEOMETRY.MIN_NODE_RADIUS_PX,
+          item.baseRadius * clamp(item.proj.scale, HALF, ORBIT_GEOMETRY.MAX_NODE_SCALE)
+        );
+        const cand = this._measureLabelCandidate(ctx, item, r);
+        if (cand) labelCandidates.push(cand);
         this.hitNodes.push({
           id: item.id,
           sx: item.proj.sx,
           sy: item.proj.sy,
           hitRadius: Math.max(ORBIT_GEOMETRY.MIN_HIT_RADIUS_PX, item.baseRadius * item.proj.scale + ORBIT_GEOMETRY.HIT_PADDING_PX)
         });
+      }
+      const placedLabels = this._resolveOrbitLabelPlacements(labelCandidates, w, h);
+      for (let i = placedLabels.length - ONE; i >= ZERO; i -= ONE) {
+        const entry = placedLabels[i];
+        this._drawLabelPill(ctx, entry.cand, entry.x, entry.y);
       }
     }
   }
@@ -79817,9 +80246,23 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
         }
         if (!isDup || fallback || kind === "tool_call" || providerStart) events.push(ev);
       }
-      if (providerStart || kind === "done" || kind === "prompt_end") {
+      const evPromptId = ev.promptId || ev.prompt_id;
+      const evFailed = ev.ok === false || Boolean(ev.error) || /^(error|failed)$/i.test(String(ev.status || ""));
+      const isTerminalEv = kind === "done" || kind === "prompt_end";
+      const ownsCurrent = !evPromptId || !traceState.current.prompt_id || evPromptId === traceState.current.prompt_id;
+      if (isTerminalEv && !ownsCurrent) return;
+      const isOpenRow = (row) => {
+        if (!row || typeof row !== "object") return false;
+        const st = String(row.status || "").toLowerCase();
+        return !st || /^(running|active|working|in_progress|started|pending)$/.test(st);
+      };
+      if (providerStart || isTerminalEv) {
+        const terminalRowStatus = (evFailed || traceState.current.status === "failed") ? "error" : "done";
         events.forEach((row, i) => {
-          if (row !== ev && running(row) && (!providerStart || (row.kind === "status" && (!evId || row.id !== evId)))) {
+          if (row === ev) return;
+          if (isTerminalEv) {
+            if (isOpenRow(row)) events[i] = { ...row, status: terminalRowStatus };
+          } else if (running(row) && row.kind === "status" && (!evId || row.id !== evId)) {
             events[i] = { ...row, status: "done" };
           }
         });
@@ -79828,10 +80271,16 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
       traceState.current.events = events;
       if (ev.provider && !traceState.current.provider) traceState.current.provider = ev.provider;
       if (ev.model && !traceState.current.model) traceState.current.model = ev.model;
-      if (kind === "done" || kind === "prompt_end") {
+      if (isTerminalEv) {
         traceState.current.done = true;
-        traceState.current.status = "completed";
+        traceState.current.pending_connection = false;
         traceState.current.finished_at_ms = Date.now();
+        if (evFailed) {
+          traceState.current.status = "failed";
+          traceState.current.error = String(ev.error || ev.detail || ev.title || traceState.current.error || "error");
+        } else if (traceState.current.status !== "failed") {
+          traceState.current.status = "completed";
+        }
       } else if (kind === "error") {
         traceState.current.status = "failed";
         traceState.current.error = ev.detail || ev.title || "error";
@@ -79880,18 +80329,33 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
     finishPrompt(res) {
       if (!traceState.current) return;
       // Another thread's turn finishing must not close the trace this store follows.
-      if (res?.promptId && traceState.current.prompt_id && res.promptId !== traceState.current.prompt_id) return;
+      const finishId = res?.promptId || res?.prompt_id;
+      if (finishId && traceState.current.prompt_id && finishId !== traceState.current.prompt_id) return;
       traceState.current.done = true;
       traceState.current.pending_connection = false;
       traceState.current.finished_at_ms = Date.now();
-      if (res && res.ok) {
-        traceState.current.status = "completed";
+      const explicitFail = Boolean(
+        res && (res.error || res.ok === false || /^(failed|error)$/i.test(String(res.status || "")))
+      );
+      if (explicitFail) {
+        traceState.current.status = "failed";
+        traceState.current.error = String(res.error || traceState.current.error || "error");
+      } else if (res && res.ok) {
+        if (traceState.current.status !== "failed") traceState.current.status = "completed";
         if (res.provider) traceState.current.provider = res.provider;
         if (res.model) traceState.current.model = res.model;
         if (res.reply) traceState.current.reply = String(res.reply).slice(0, 320);
-      } else if (res && res.error) {
-        traceState.current.status = "failed";
-        traceState.current.error = String(res.error);
+      }
+      if (Array.isArray(traceState.current.events) && traceState.current.events.length) {
+        const settledStatus = traceState.current.status === "failed" ? "error" : "done";
+        traceState.current.events = traceState.current.events.map((row) => {
+          if (!row || typeof row !== "object") return row;
+          const st = String(row.status || "").toLowerCase();
+          if (!st || /^(running|active|working|in_progress|started|pending)$/.test(st)) {
+            return { ...row, status: settledStatus };
+          }
+          return row;
+        });
       }
       notifyTraceSubscribers();
     }
@@ -79914,7 +80378,17 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
             // The working-state event carries the original timer and full routing metadata.
             if (!ev.promptId) PromptTraceStore.startPrompt(ev);
           } else if (k === "prompt_end") {
-            PromptTraceStore.finishPrompt({ ok: true });
+            const failed = ev.ok === false || Boolean(ev.error)
+              || /^(error|failed)$/i.test(String(ev.status || ""));
+            PromptTraceStore.finishPrompt({
+              ok: !failed,
+              error: failed ? (ev.error || ev.detail || ev.title || "error") : undefined,
+              status: ev.status,
+              promptId: ev.promptId || ev.prompt_id,
+              provider: ev.provider,
+              model: ev.model,
+              reply: ev.reply
+            });
           } else if (k && !ev.mirrored) {
             PromptTraceStore.ingestEvent(ev);
           }
@@ -83955,7 +84429,16 @@ html:root[data-mode="vibe"] body #orchFloatingPill .orch-floating-badge { displa
     const groups = Array.from(sheet.querySelectorAll(".settings-page .setting-group"));
     if (!q) {
       sheet.classList.remove("is-searching");
-      for (const g of groups) g.classList.remove("is-search-hidden");
+      for (const g of groups) {
+        g.classList.remove("is-search-hidden");
+        const folds = g.querySelectorAll ? g.querySelectorAll("details.settings-fold") : [];
+        for (const f of folds) {
+          if (f.dataset && f.dataset.fwSearchOpened === "1") {
+            f.open = false;
+            delete f.dataset.fwSearchOpened;
+          }
+        }
+      }
       if (count) { count.hidden = true; count.textContent = ""; }
       return;
     }
@@ -83964,7 +84447,16 @@ html:root[data-mode="vibe"] body #orchFloatingPill .orch-floating-badge { displa
     for (const g of groups) {
       const match = (g.textContent || "").toLowerCase().includes(q);
       g.classList.toggle("is-search-hidden", !match);
-      if (match) shown++;
+      if (match) {
+        shown++;
+        const folds = g.querySelectorAll ? g.querySelectorAll("details.settings-fold") : [];
+        for (const f of folds) {
+          if (!f.open && f.dataset) {
+            f.open = true;
+            f.dataset.fwSearchOpened = "1";
+          }
+        }
+      }
     }
     if (count) {
       count.hidden = false;

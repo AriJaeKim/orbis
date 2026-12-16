@@ -439,3 +439,72 @@ test("privateRoute sends Review Receipts through fwPrivateFetch and guards empty
   await api.lookupReview("   ");
   assert.match(allText(findNode(monitor, n => n.id === "fwOpsReviews")), /missing_review_id/);
 });
+
+test("Wake Router & Experiments use session GETs while keeping bearer auth for mutations", async () => {
+  const monitor = makeNode("section");
+  monitor.id = "tab-monitor";
+  const privateCalls = [];
+  const sessionCalls = [];
+  const doc = {
+    readyState: "complete",
+    createElement: makeNode,
+    getElementById(id) { return id === "tab-monitor" ? monitor : findNode(monitor, n => n.id === id); },
+    addEventListener() {}
+  };
+  const replyFor = (url) => {
+    if (url === "/v1/wake/status") {
+      return {
+        ok: true, status: 200,
+        json: async () => ({
+          running: true, latest_sequence: 2,
+          delivery_holds: [{ target: "N", provider: "codex", reason: "cap" }]
+        })
+      };
+    }
+    if (url === "/v1/wake/inbox") {
+      return { ok: true, status: 200, json: async () => ({ inbox: { latest_sequence: 2, events: [] } }) };
+    }
+    if (url === "/v1/experiments") {
+      return {
+        ok: true, status: 200,
+        json: async () => ({
+          settings: { enabled: true, revision: 5 },
+          experiments: [{ id: "exp-1", enabled: true, history: [], spent_usd: 0 }]
+        })
+      };
+    }
+    if (url === "/v1/experiments/exp-1") {
+      return { ok: true, status: 200, json: async () => ({ experiment: { id: "exp-1" } }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  const win = {
+    fwPrivateFetch: async (url, opts) => { privateCalls.push([opts.method || "GET", url]); return replyFor(url); }
+  };
+  vm.runInNewContext(source, {
+    window: win, document: doc,
+    fetch: async (url, opts) => { sessionCalls.push([opts.method || "GET", url]); return replyFor(url); },
+    JSON, Number, Object, Set, String, Array, Promise, Error, encodeURIComponent
+  });
+  const api = win.fwOpsPanels.mount(monitor);
+  privateCalls.length = 0;
+  sessionCalls.length = 0;
+  await api.loadWake();
+  await api.loadExperiments();
+  await findNode(monitor, n => n.textContent === "Inspect" && n.parent?.parent?.id === "fwOpsExperimentsBody").click();
+  assert.deepEqual(sessionCalls, [
+    ["GET", "/v1/wake/status"],
+    ["GET", "/v1/wake/inbox"],
+    ["GET", "/v1/experiments"],
+    ["GET", "/v1/experiments/exp-1"]
+  ]);
+  assert.deepEqual(privateCalls, []);
+  await findNode(monitor, n => n.textContent === "Poll now").click();
+  await findNode(monitor, n => n.textContent === "Clear hold").click();
+  await findNode(monitor, n => n.textContent === "Disable globally").click();
+  assert.deepEqual(privateCalls, [
+    ["POST", "/v1/wake/poll"],
+    ["POST", "/v1/wake/delivery"],
+    ["PUT", "/v1/experiments/settings"]
+  ]);
+});
