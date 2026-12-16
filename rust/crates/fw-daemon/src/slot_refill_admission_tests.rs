@@ -291,14 +291,14 @@ fn slot_refill_full_pool_retries_p0_before_p1() {
     let mut ledger = crate::backlog::Ledger::open(&dir).unwrap();
     let path = checkout(&dir, "repo");
     let mut urgent = Vec::new();
-    for i in 0..9 {
+    for i in 0..(MAX_SCAN_ROWS + 1) {
         let id = ledger.upsert(&crate::backlog::Entry {
             repo: format!("repo-{i}"), title: "Improve documentation".into(),
-            priority: Some(if i < 8 { "P0" } else { "P1" }.into()),
+            priority: Some(if i < MAX_SCAN_ROWS { "P0" } else { "P1" }.into()),
             branch: Some(format!("docs-{i}")), worktree: Some(path.clone()),
             ..Default::default()
         }).unwrap();
-        if i < 8 { urgent.push(format!("Backlog {id}")); }
+        if i < MAX_SCAN_ROWS { urgent.push(format!("Backlog {id}")); }
     }
     set(&dir, true);
     let mut runtime = SlotRefillRuntime::new(crate::auto_policy::AutoPolicyStore::new(&dir));
