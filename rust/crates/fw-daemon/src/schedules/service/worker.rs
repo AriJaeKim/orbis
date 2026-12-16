@@ -211,7 +211,7 @@ impl ScheduleService {
             .map(|e| e.run.occurrence_id.clone())
             .collect();
         state.busy_since.retain(|id, _| queued.contains(id));
-        let expired: BTreeSet<String> = state
+        let mut expired: BTreeSet<String> = state
             .busy_since
             .iter()
             .filter(|(_, start)| now_ms.saturating_sub(**start) >= timeout)
@@ -255,7 +255,7 @@ impl ScheduleService {
             now_ms,
             &targets,
             &self_held,
-            &expired,
+            &mut expired,
             "interrupted by scheduler restart or panic; outcome unknown, replay suppressed",
             report,
         ) {
@@ -318,7 +318,7 @@ impl ScheduleService {
                 targets.insert(id.clone());
             }
         }
-        let expired: BTreeSet<String> = state
+        let mut expired: BTreeSet<String> = state
             .busy_since
             .iter()
             .filter(|(id, start)| {
@@ -336,7 +336,7 @@ impl ScheduleService {
             now_ms,
             &targets,
             &self_held,
-            &expired,
+            &mut expired,
             "interrupted by scheduler shutdown; outcome unknown, replay suppressed",
             &mut report,
         ) {

@@ -219,8 +219,45 @@ fn deleted_claimless_marker_is_removed_only_after_unlock() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[cfg(windows)]
+#[test]
+fn failed_marker_cleanup_preserves_deleted_claim_and_persisted_retry() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = temp_test_dir("fw-mixed-claim-cleanup");
+    let outputs = dir.join("schedule-outputs").join("sched-gone");
+    fs::create_dir_all(&outputs).unwrap();
+    let marker = outputs.join("1.started");
+    fs::write(&marker, b"").unwrap();
+    // Permit lock probes, but deny deletion until the handle closes.
+    let handle = fs::OpenOptions::new().read(true).share_mode(3).open(&marker).unwrap();
+    fs::write(outputs.join("2.started"), b"").unwrap();
+    fs::write(outputs.join("2.claim"), br#"{"delegate_root":"sched-deleted"}"#).unwrap();
+    let path = dir.join("schedules.json");
+    fs::write(&path, br#"{"version":1,"items":[],"orphan_retries":{"sched-retry":[]}}"#).unwrap();
+    let store = ScheduleStore::open(&path).unwrap();
+    assert!(!crate::storage::is_locked(&marker).unwrap());
+    let (_, recovered) = store.recovery_candidates(&Default::default()).unwrap();
+    assert!(marker.exists());
+    assert!(recovered.iter().any(|r| r.delegate_root == "sched-retry"));
+    assert!(recovered.iter().any(|r| r.delegate_root == "sched-deleted"));
+    drop(handle);
+    store.recovery_candidates(&Default::default()).unwrap();
+    assert!(!marker.exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn expired_busy_run_survives_store_failure_without_redispatch() {
+    check_busy_expiry_retry(false);
+}
+
+#[test]
+fn expired_busy_run_survives_claim_probe_failure_without_redispatch() {
+    check_busy_expiry_retry(true);
+}
+
+fn check_busy_expiry_retry(probe_failure: bool) {
     let dir = temp_test_dir("fw-expiry-write-failure");
     fs::create_dir_all(&dir).unwrap();
     let now = OUTCOME_TEST_START_MS;
@@ -235,8 +272,17 @@ fn expired_busy_run_survives_store_failure_without_redispatch() {
     let since = prod.lock_retries().busy_since[id];
     let deadline = since + crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as i64;
     dispatcher.busy.store(false, Ordering::SeqCst);
-    prod.store().fail_persist_remaining.store(1, Ordering::SeqCst);
+    let marker = dir.join("schedule-outputs").join(&row.id).join("1.started");
+    if probe_failure {
+        fs::create_dir_all(&marker).unwrap();
+    } else {
+        prod.store().fail_persist_remaining.store(1, Ordering::SeqCst);
+    }
     assert!(prod.tick(deadline).store_error.is_some());
+    assert_eq!(prod.lock_retries().busy_since[id], since);
+    if probe_failure {
+        fs::remove_dir(&marker).unwrap();
+    }
     assert_eq!(prod.lock_retries().waiting.len(), 1);
     assert_eq!(prod.tick(deadline + 1).failed, 1);
     assert_eq!(dispatcher.runs.lock().unwrap().len(), 1);

@@ -144,9 +144,7 @@ impl ScheduleService {
     }
 
     pub(super) fn lock_retries(&self) -> MutexGuard<'_, RetryState> {
-        self.retries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.retries.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Queue the one retry of a transiently failed occurrence. `false` means the
@@ -360,9 +358,7 @@ impl ScheduleService {
 
     // The backlog is plain data, so a poisoned lock still holds a usable queue.
     fn lock_pending(&self) -> MutexGuard<'_, VecDeque<DueScheduleRun>> {
-        self.pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub(crate) fn annotate_run(&self, schedule: &mut serde_json::Value) {
@@ -600,7 +596,7 @@ impl ScheduleService {
         } = &mut *state;
         let queued: BTreeSet<_> = waiting.iter().map(|e| &e.run.occurrence_id).collect();
         busy_since.retain(|id, _| queued.contains(id));
-        let expired: BTreeSet<_> = state
+        let mut expired: BTreeSet<_> = state
             .busy_since
             .iter()
             .filter(|(_, start)| now_ms.saturating_sub(**start) >= timeout)
@@ -633,7 +629,7 @@ impl ScheduleService {
             self.reconcile_orphan_threads_and_delegates(recovered, now_ms);
             return;
         }
-        match self.store.reconcile_pending(now_ms, &owned, &expired, report) {
+        match self.store.reconcile_pending(now_ms, &owned, &mut expired, report) {
             Ok((failed, active, settled)) => {
                 report.failed += failed;
                 state.waiting.retain(|e| !expired.contains(&e.run.occurrence_id));

@@ -147,7 +147,7 @@ def scheduler(daemon):
         and "Box::new(dispatcher)" in open_branch
         and "RecordOnlyDispatcher" not in open_branch
         and "ScheduleAccess::open_with_limits( dir, dispatcher," in open_block
-        and "open_schedules()" in after_sched
+        and "} else if options.schedules.enabled && http.is_some() { open_schedules() }" in after_sched
     )
     direct_exec = (
         branch.startswith(

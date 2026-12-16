@@ -199,11 +199,12 @@ impl ScheduleStore {
 
     /// Settle abandoned occurrences without redispatching their prompts. A
     /// marker alone survives crashes. Its nonblocking lock proves live ownership.
+    /// On success, expired retains only IDs that were settled or already absent.
     pub(in crate::schedules) fn reconcile_pending(
         &self,
         now_ms: i64,
         owned: &BTreeSet<&String>,
-        expired: &BTreeSet<String>,
+        expired: &mut BTreeSet<String>,
         report: &mut ScheduleTickReport,
     ) -> Result<(usize, bool, Vec<RecoveredOrphan>), ScheduleError> {
         self.settle_pending(
@@ -223,7 +224,7 @@ impl ScheduleStore {
         now_ms: i64,
         targets: &BTreeSet<String>,
         self_held: &BTreeSet<String>,
-        expired: &BTreeSet<String>,
+        expired: &mut BTreeSet<String>,
         fallback_reason: &str,
         report: &mut ScheduleTickReport,
     ) -> Result<(usize, bool, Vec<RecoveredOrphan>), ScheduleError> {
@@ -240,7 +241,7 @@ impl ScheduleStore {
         now_ms: i64,
         selected: impl Fn(&String) -> bool,
         self_held: &BTreeSet<String>,
-        expired: &BTreeSet<String>,
+        expired: &mut BTreeSet<String>,
         fallback_reason: &str,
         report: &mut ScheduleTickReport,
     ) -> Result<(usize, bool, Vec<RecoveredOrphan>), ScheduleError> {
@@ -261,6 +262,7 @@ impl ScheduleStore {
                             Ok(false) => {}
                             Ok(true) => {
                                 active = true;
+                                expired.remove(&entry.occurrence_id);
                                 continue;
                             }
                             Err(err) => {
@@ -268,6 +270,7 @@ impl ScheduleStore {
                                     .store_error
                                     .get_or_insert_with(|| format_error_outcome(&err.into()));
                                 active = true;
+                                expired.remove(&entry.occurrence_id);
                                 continue;
                             }
                         }

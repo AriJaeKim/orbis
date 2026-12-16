@@ -157,7 +157,10 @@ impl ScheduleStore {
                         deleted_marker: Some(marker),
                     }),
                     Ok(None) => {
-                        crate::storage::remove_if_present(&marker)?;
+                        if let Err(err) = crate::storage::remove_if_present(&marker) {
+                            eprintln!("warning: schedule claim recovery failed cleaning {id}: {err}");
+                            continue;
+                        }
                         if let Some(dir) = marker.parent() {
                             let _ = fs::remove_dir(dir);
                         }
