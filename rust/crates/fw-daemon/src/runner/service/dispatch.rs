@@ -18,6 +18,44 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 impl SessionService {
+    pub(crate) fn check_stream_limits(
+        store: &crate::threads::ThreadStore,
+        settings: &crate::toggles::ToggleState,
+        target: &str,
+    ) -> Result<(), ServiceError> {
+        let global = settings.auto_delegation.as_ref().and_then(|d| d.max_streams.parse::<usize>().ok());
+        let aliases = crate::web_host_routes::provider_name_aliases(target);
+        let matches_provider = |id: &str| id == target || aliases.contains(&id);
+        let provider = settings.provider_granularity.iter()
+            .filter(|(id, _)| matches_provider(id))
+            .filter_map(|(_, prefs)| prefs.stream_limit.flatten())
+            .chain(settings.provider_pacing.iter()
+                .filter(|(id, _)| matches_provider(id))
+                .filter_map(|(_, prefs)| prefs.max_streams.and_then(std::num::NonZeroU64::new)))
+            .filter_map(|n| usize::try_from(n.get()).ok())
+            .min();
+        if global.is_some() || provider.is_some() {
+            let (mut active, mut matching) = (0, 0);
+            let mut blocked = None;
+            store.all_delegates(
+                || true,
+                |run| {
+                    if !run.state.is_terminal() {
+                        active += 1;
+                        matching += usize::from(matches_provider(&run.provider));
+                        blocked = global.filter(|&n| active >= n)
+                            .or_else(|| provider.filter(|&n| matching >= n));
+                    }
+                    blocked.is_none()
+                },
+            )?;
+            if let Some(limit) = blocked {
+                return Err(ServiceError::Runner(super::super::RunnerError::AtCapacity { limit }));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn authorized_delegate_mode(
         &self,
         parent_thread_id: &str,
@@ -101,33 +139,7 @@ impl SessionService {
         let settings = crate::toggles::ToggleStore::new(store.state_dir())
             .load()
             .map_err(|_| ServiceError::Unavailable("toggle_store_unavailable"))?;
-        let global = settings.auto_delegation.and_then(|d| d.max_streams.parse::<usize>().ok());
-        let aliases = crate::web_host_routes::provider_name_aliases(&input.provider);
-        let matches_provider = |id: &str| id == input.provider || aliases.contains(&id);
-        let provider = settings.provider_granularity.iter()
-            .filter(|(id, _)| matches_provider(id))
-            .filter_map(|(_, prefs)| prefs.stream_limit.flatten())
-            .filter_map(|n| usize::try_from(n.get()).ok())
-            .min();
-        if global.is_some() || provider.is_some() {
-            let (mut active, mut matching) = (0, 0);
-            let mut blocked = None;
-            store.all_delegates(
-                || true,
-                |run| {
-                    if !run.state.is_terminal() {
-                        active += 1;
-                        matching += usize::from(matches_provider(&run.provider));
-                        blocked = global.filter(|&n| active >= n)
-                            .or_else(|| provider.filter(|&n| matching >= n));
-                    }
-                    blocked.is_none()
-                },
-            )?;
-            if let Some(limit) = blocked {
-                return Err(ServiceError::Runner(super::super::RunnerError::AtCapacity { limit }));
-            }
-        }
+        Self::check_stream_limits(&store, &settings, &input.provider)?;
         let Some(batch) = batch else {
             return Ok(store.create_delegate_with_lineage(input, lineage, now)?);
         };

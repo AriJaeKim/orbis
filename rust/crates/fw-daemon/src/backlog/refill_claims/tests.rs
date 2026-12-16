@@ -67,17 +67,51 @@ impl Fixture {
 }
 
 #[test]
+fn slot_refill_durable_retry_delays_and_failure_cap() {
+    use crate::backlog::retry_allowed;
+    let mut f = Fixture::claim();
+    let now = Utc::now();
+    for (index, delay) in [60, 300, 86400].into_iter().enumerate() {
+        let at = now + chrono::Duration::hours(index as i64);
+        f.ledger.write(|tx| {
+            event(tx, &f.item, &at.to_rfc3339(), if index == 1 {
+                "auto_refill_failed"
+            } else {
+                "auto_refill_recovered"
+            })
+        }).unwrap();
+        let reopened = Ledger::open(f.store.state_dir()).unwrap();
+        let allowed = |secs| retry_allowed(&reopened.0, &f.item, at + chrono::Duration::seconds(secs)).unwrap();
+        assert!(!allowed(delay - 1));
+        assert_eq!(allowed(delay), index < 2);
+    }
+}
+
+#[test]
 fn durable_refill_boundary_kill_before_spawn_releases_only_owned_revision() {
     let mut f = Fixture::claim();
     f.store.reconcile_interrupted_runs(Utc::now()).unwrap();
     assert_eq!(f.status(), "todo");
     let stub = Arc::new(StubAgentRunner::new());
     let svc = SessionService::new(f.store.clone(), stub.clone());
+    let checkout = f.store.state_dir().join("checkout");
+    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&checkout).status().unwrap().success());
+    f.ledger.0.execute("UPDATE backlog_items SET worktree=? WHERE id=?",
+        params![checkout.to_string_lossy(), f.item]).unwrap();
+    let revision: String = f.ledger.0.query_row(
+        "SELECT updated_at FROM backlog_items WHERE id=?", [&f.item], |row| row.get(0)
+    ).unwrap();
     for _ in 0..2 {
         f.ledger
-            .refill(&f.item, |_| Ok(()), &svc, "codex", "gpt-5.3-codex")
+            .refill(&f.item, |_| Ok(()), &svc, "codex", ("gpt-6.2-sol", None), &revision)
             .unwrap();
         reconcile_refills(&f.store).unwrap();
+    }
+    assert!(stub.recorded_runs().is_empty(), "recovery must back off");
+    // An explicit edit releases the item. A second claim cannot launch a duplicate.
+    f.ledger.write(|tx| event(tx, &f.item, &Utc::now().to_rfc3339(), "upsert")).unwrap();
+    for _ in 0..2 {
+        f.ledger.refill(&f.item, |_| Ok(()), &svc, "codex", ("gpt-6.2-sol", None), &revision).unwrap();
     }
     assert_eq!(stub.recorded_runs().len(), 1);
     let edited = Fixture::claim();

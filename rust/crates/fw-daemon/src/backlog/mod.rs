@@ -194,6 +194,7 @@ pub(crate) fn normalize_repo(repo: &str) -> Result<String> {
 
 pub struct Ledger(Connection);
 mod slot_refill_dispatch;
+pub(crate) use slot_refill_dispatch::{refill_prompt, retry_allowed};
 mod refill_claims;
 pub(crate) use refill_claims::{begin_refill_launch, record_refill_worker, reconcile_refills};
 impl Ledger {

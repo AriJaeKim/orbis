@@ -72,6 +72,7 @@ mod controller;
 mod handlers;
 mod model;
 mod probe;
+pub(crate) use probe::t4_server_health;
 
 #[cfg(test)]
 use controller::runner_failure_message;

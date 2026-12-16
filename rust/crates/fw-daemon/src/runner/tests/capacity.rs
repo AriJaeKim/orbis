@@ -130,15 +130,20 @@ fn capacity_rejection_does_not_persist_delegate_or_emit_failure_wake_and_allows_
 
 #[test]
 fn saved_stream_limit_serializes_admission_across_parents_and_releases_on_completion() {
-    check_concurrent_admission(false);
+    check_concurrent_admission(false, false);
 }
 
 #[test]
 fn provider_stream_limit_serializes_concurrent_starts_across_parents() {
-    check_concurrent_admission(true);
+    check_concurrent_admission(true, false);
 }
 
-fn check_concurrent_admission(provider_limit: bool) {
+#[test]
+fn dispatch_provider_pacing_cap_wins_over_larger_stream_limit() {
+    check_concurrent_admission(true, true);
+}
+
+fn check_concurrent_admission(provider_limit: bool, pacing: bool) {
     use crate::toggles::{TogglePatch, ToggleStore};
     use std::sync::Barrier;
 
@@ -157,7 +162,8 @@ fn check_concurrent_admission(provider_limit: bool) {
     if provider_limit {
         set("8", "9");
         let patch = serde_json::from_value(serde_json::json!({
-            "provider_granularity": {"openai": {"stream_limit": 1}}
+            "provider_granularity": {"openai": {"stream_limit": if pacing { 4 } else { 1 }}},
+            "provider_pacing": {"codex": {"max_streams": if pacing { 1 } else { 4 }}}
         })).unwrap();
         toggles.apply_patch(&patch, 2).unwrap();
     } else {

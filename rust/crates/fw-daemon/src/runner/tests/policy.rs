@@ -28,7 +28,8 @@ fn refill_denial_precedes_claim_and_parent_creation() {
             |_| panic!("unexpected claim"),
             &svc,
             "claude",
-            "sonnet",
+            ("sonnet", None),
+            "unclaimed",
         );
         assert_eq!(outcome.unwrap(), expected);
         assert_eq!(svc.list_threads().unwrap(), before);

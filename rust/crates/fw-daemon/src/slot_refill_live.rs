@@ -31,7 +31,11 @@ pub(crate) fn prompt_count(web: Option<&crate::web_host_routes::WebHostConfig>) 
     web?.active_prompt_count()
 }
 
-fn backlog(dir: &Path, provider: &str, input: &mut Input) -> Option<()> {
+#[path = "slot_refill_route.rs"]
+mod routing;
+use routing::Routes;
+
+fn backlog(dir: &Path, routes: &mut Routes, input: &mut Input) -> Option<()> {
     use crate::storage::regular_exists_no_follow;
     let path = dir.join("backlog.sqlite3");
     if !regular_exists_no_follow(&path).ok()? {
@@ -56,17 +60,24 @@ fn backlog(dir: &Path, provider: &str, input: &mut Input) -> Option<()> {
         .ok()?;
     let mut rows = tx
         .prepare(
-            "SELECT id,priority,worktree FROM backlog_items q
+            "SELECT id,priority,worktree,updated_at,repo,title,coalesce(notes,''),coalesce(branch,'') FROM backlog_items q
         WHERE status='todo' AND terminal_receipt_json IS NULL
+        AND worktree IS NOT NULL AND trim(worktree)!=''
         AND NOT EXISTS (SELECT 1 FROM backlog_items a
             WHERE a.status='in_progress' AND a.repo=q.repo COLLATE NOCASE)
         ORDER BY priority,seq LIMIT ?",
         )
         .ok()?;
-    input.candidates = rows
+    let rows = rows
         .query_map([MAX_CANDIDATES as i64], |row| {
-            Ok(RefillCandidate {
-                task_id: row.get(0)?,
+            let id: String = row.get(0)?;
+            let repo: String = row.get(4)?;
+            let title: String = row.get(5)?;
+            let notes: String = row.get(6)?;
+            let branch: String = row.get(7)?;
+            let prompt = crate::backlog::refill_prompt(&id, &repo, &branch, &title, &notes);
+            Ok((RefillCandidate {
+                task_id: id,
                 priority: match row.get::<_, String>(1)?.as_str() {
                     "P0" => 4,
                     "P1" => 3,
@@ -74,15 +85,22 @@ fn backlog(dir: &Path, provider: &str, input: &mut Input) -> Option<()> {
                     _ => 1,
                 },
                 required_pool: LOCAL_POOL.into(),
-                provider: provider.into(),
+                provider: String::new(),
                 is_heavy_local: false,
                 remote_eligible: false,
                 conflict_key: row.get(2)?,
-            })
-        })
-        .ok()?
-        .collect::<rusqlite::Result<_>>()
-        .ok()?;
+            }, prompt, row.get::<_,String>(3)?))
+        }).ok()?;
+    for row in rows {
+        let (mut candidate, prompt, revision) = row.ok()?;
+        if !crate::backlog::retry_allowed(&tx, &candidate.task_id, chrono::Utc::now()).ok()? {
+            continue;
+        }
+        if let Some(provider) = routes.select(&candidate.task_id, &prompt, revision, &input.snapshot) {
+            candidate.provider = provider;
+            input.candidates.push(candidate);
+        }
+    }
     Some(())
 }
 
@@ -248,13 +266,6 @@ fn pacing_gate_with_toggles(
     }
 }
 
-fn refill_provider(t: &ToggleState) -> &str {
-    t.default_schedule_provider
-        .as_deref()
-        .filter(|p| *p != "auto")
-        .unwrap_or("codex")
-}
-
 fn local(
     dir: &Path,
     t: &ToggleState,
@@ -262,8 +273,8 @@ fn local(
     status: &Value,
     active: Option<usize>,
     ram: Option<f64>,
+    routes: &mut Routes,
 ) -> Option<Input> {
-    let provider = refill_provider(t);
     let mut modes = json!({"provider_pacing_modes":status["provider_pacing_modes"]});
     crate::runtime::overlay_persisted_pacing_modes(&mut modes, config, Some(t));
     let mut gates = BTreeMap::new();
@@ -272,7 +283,7 @@ fn local(
         .into_iter()
         .flat_map(|map| map.keys())
         .map(String::as_str)
-        .chain(std::iter::once(provider))
+        .chain(["codex", "claude", "gemini", "antigravity"])
     {
         gates.insert(key.to_owned(), pacing_gate_with_toggles(status, &modes, Some(t), key));
     }
@@ -293,10 +304,10 @@ fn local(
         },
         candidates: vec![],
     };
-    if modes["provider_pacing_modes"][provider] == "burn" {
+    for provider in input.snapshot.provider_gates.keys().filter(|p| modes["provider_pacing_modes"][*p] == "burn") {
         input.snapshot.burn_mode_providers.insert(provider.into());
     }
-    backlog(dir, provider, &mut input)?;
+    backlog(dir, routes, &mut input)?;
     Some(input)
 }
 
@@ -329,6 +340,7 @@ pub(crate) fn tick(
         .engine_settings
         .as_ref()
         .is_some_and(|e| e.slot_refill.enabled);
+    let mut routes = Routes::new(dir, &t, status, sessions);
     let sample = (!automatic)
         .then(|| fresh_input(dir, now))
         .flatten()
@@ -339,7 +351,7 @@ pub(crate) fn tick(
                 return None;
             }
             Some((
-                sanitize(local(dir, &t, &config, status, active, ram)?)?,
+                sanitize(local(dir, &t, &config, status, active, ram, &mut routes)?)?,
                 at,
                 "daemon_live",
             ))
@@ -354,7 +366,7 @@ pub(crate) fn tick(
     let target = policy.target_slots_per_pool;
     let assignments = plan_refills(&policy, &snapshot, &candidates).assignments;
 
-    let burn_mode = snapshot.burn_mode_providers.contains(refill_provider(&t));
+    let burn_mode = candidates.iter().any(|c| snapshot.burn_mode_providers.contains(&c.provider));
     let cap = crate::engine_limits_gate::refill_capacity(&t, &policy, automatic && burn_mode);
     let planned = active.map_or(0, |n| assignments.len().min(cap.saturating_sub(n)));
     let mut current = active;
@@ -381,6 +393,12 @@ pub(crate) fn tick(
                     {
                         continue;
                     }
+                    let Some(route) = routes.selected.get(&candidate.task_id) else {
+                        continue;
+                    };
+                    if !routes.available(&candidate.provider) {
+                        continue;
+                    }
                     outcome = db
                         .refill(
                             &candidate.task_id,
@@ -391,13 +409,8 @@ pub(crate) fn tick(
                             },
                             svc,
                             &candidate.provider,
-                            t.default_schedule_model.as_deref().unwrap_or(
-                                match candidate.provider.as_str() {
-                                    "claude" => "sonnet",
-                                    "gemini" => "gemini-2.5-pro",
-                                    _ => "gpt-5.3-codex",
-                                },
-                            ),
+                            (&route.model, route.effort),
+                            &route.revision,
                         )
                         .unwrap_or("ledger_error");
                     if outcome == "launched" {
@@ -424,7 +437,7 @@ pub(crate) fn tick(
     // Re-read the queue after claims so the hook sees the new occupancy and
     // conflict keys, and only work that is still queued.
     let (snapshot, candidates) = if refresh {
-        let Some(updated) = local(dir, &t, &config, status, active, ram).and_then(sanitize) else {
+        let Some(updated) = local(dir, &t, &config, status, active, ram, &mut routes).and_then(sanitize) else {
             clear(dir)?;
             return Ok(Outcome::Cleared);
         };
