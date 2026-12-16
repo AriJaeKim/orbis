@@ -131,7 +131,9 @@ fn backlog(dir: &Path, routes: &mut Routes, input: &mut Input) -> Option<()> {
             continue;
         };
         let checkout = routes.checks.checkout(path);
-        if routes.checks.exhausted() {
+        // Resume only past an entirely invalid batch. A full pool must retry
+        // the highest priority valid candidate when a slot opens.
+        if routes.checks.exhausted() && checkout.is_none() && input.candidates.is_empty() {
             routes.cursor = Some(position);
         }
         if checkout.is_none() {
@@ -351,6 +353,10 @@ fn local(
     Some(input)
 }
 
+fn automatic_refill(t: &ToggleState) -> bool {
+    t.engine_settings.as_ref().is_some_and(|e| e.slot_refill.enabled)
+}
+
 fn candidate_capacity(
     t: &ToggleState,
     policy: &SlotRefillPolicy,
@@ -397,10 +403,7 @@ pub(crate) fn tick(
         Some(svc) => count.checked_add(svc.refill_delegate_count(None)?),
         None => Some(count),
     });
-    let automatic = t
-        .engine_settings
-        .as_ref()
-        .is_some_and(|e| e.slot_refill.enabled);
+    let automatic = automatic_refill(&t);
     let mut routes = Routes::with_store(runtime.store.clone(), &t, status, sessions);
     routes.cursor = runtime.cursor.take();
     let sample = (!automatic)
@@ -467,20 +470,23 @@ pub(crate) fn tick(
                     if !routes.available(&candidate.provider) {
                         continue;
                     }
-                    let mut claim_sample = true;
                     outcome = db
                         .refill_checked(
                             &mut checks,
                             &candidate.task_id,
-                            |delegates| {
+                            |delegates, locked_settings| {
+                                if locked_settings.is_some_and(|s| {
+                                    !automatic_refill(s) || s.auto_delegation.as_ref().is_some_and(|d| !d.enabled)
+                                }) {
+                                    return Err("refill_disabled");
+                                }
                                 let Some(prompts) = sample_prompts() else {
                                     current = None;
                                     return Err("occupancy_unavailable");
                                 };
                                 current = prompts.checked_add(delegates);
-                                if claim_sample {
+                                if locked_settings.is_none() {
                                     ram = sample_ram();
-                                    claim_sample = false;
                                 }
                                 crate::engine_limits_gate::admit_refill(&policy, candidate_cap, current, ram)
                             },
@@ -489,7 +495,9 @@ pub(crate) fn tick(
                             (&route.model, route.effort),
                             &route.revision,
                             |prompt| routes.admission(prompt).is_some_and(|policy| {
-                                !policy.ml_isolation() || crate::runner::targets::ml_target(&candidate.provider, &route.model)
+                                policy.allows_endpoint(&candidate.provider)
+                                    && (!policy.ml_isolation()
+                                        || crate::runner::targets::ml_target(&candidate.provider, &route.model))
                             }),
                         )
                         .unwrap_or("ledger_error");

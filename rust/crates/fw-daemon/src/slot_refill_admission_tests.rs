@@ -166,6 +166,15 @@ fn slot_refill_routes_before_git_and_shares_probe_limit_across_refresh() {
 
 #[test]
 fn slot_refill_checks_prepared_project_rules_against_startup_policy() {
+    check_project_rules(false);
+}
+
+#[test]
+fn slot_refill_rechecks_endpoint_after_project_rules_change_category() {
+    check_project_rules(true);
+}
+
+fn check_project_rules(restrict_testing: bool) {
     use crate::auto_policy::{AUTO_POLICY_FILE_NAME, AutoPolicy, AutoPolicyStore};
     let root = crate::storage::tests::TempDir::new("refill-frozen-rules");
     let dir = root.path().join("daemon");
@@ -176,7 +185,13 @@ fn slot_refill_checks_prepared_project_rules_against_startup_policy() {
     let file = dir.join(AUTO_POLICY_FILE_NAME);
     fs::write(&file, serde_json::to_vec(&policy).unwrap()).unwrap();
     let mut runtime = SlotRefillRuntime::new(AutoPolicyStore::new(&dir));
-    fs::write(&file, serde_json::to_vec(&AutoPolicy::default()).unwrap()).unwrap();
+    policy = AutoPolicy::default();
+    if restrict_testing {
+        policy.categories.iter_mut()
+            .find(|c| c.id == crate::auto_policy::CATEGORY_TESTING_VERIFICATION).unwrap()
+            .allowed_providers = vec!["local".into()];
+    }
+    fs::write(&file, serde_json::to_vec(&policy).unwrap()).unwrap();
 
     let runner = Arc::new(StubAgentRunner::new());
     let mut svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
@@ -184,7 +199,12 @@ fn slot_refill_checks_prepared_project_rules_against_startup_policy() {
     roots.insert("repo", root.path().join("repo"));
     svc.project_rules = Some(crate::project_rules::Source(dir.clone(), roots));
     let before = svc.list_threads().unwrap();
-    for rule in ["specialreview", "Review authentication", "Use concise prose"] {
+    let rules = if restrict_testing {
+        &["Run unit tests", "Use concise prose"][..]
+    } else {
+        &["specialreview", "Review authentication", "Use concise prose"][..]
+    };
+    for &rule in rules {
         fs::write(dir.join("projects.json"), json!([{
             "id":"demo","name":"Demo","workspace":"repo","rules":[{"enabled":true,"text":rule}]
         }]).to_string()).unwrap();
@@ -224,4 +244,76 @@ fn slot_refill_resumes_after_invalid_git_probe_budget() {
         }
     }
     panic!("valid checkout starved behind invalid Git roots");
+}
+
+#[test]
+fn slot_refill_disabled_after_planning_releases_claim_without_failure() {
+    for disable_auto in [false, true] {
+        let root = crate::storage::tests::TempDir::new("refill-disabled");
+        let dir = root.path().join("daemon");
+        let (_ledger, db, id, _) = queued(&dir);
+        set(&dir, true);
+        let runner = Arc::new(StubAgentRunner::new());
+        let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
+        let before = svc.list_threads().unwrap();
+        let mut samples = 0;
+        tick(&dir, &normal(), Some(epoch_now()), || {
+            samples += 1;
+            if samples == 2 {
+                if disable_auto {
+                    let patch = serde_json::from_value(json!({
+                        "auto_delegation":{"enabled":false,"mode":"off"}
+                    })).unwrap();
+                    ToggleStore::new(&dir).apply_patch(&patch, 456).unwrap();
+                } else {
+                    set(&dir, false);
+                }
+            }
+            Some(0)
+        }, Some(&svc), || Some(40.)).unwrap();
+        let doc: Value = serde_json::from_slice(&fs::read(dir.join(OUTPUT_FILE)).unwrap()).unwrap();
+        assert_eq!(doc["summary"]["dispatch_status"], "refill_disabled");
+        assert!(runner.recorded_runs().is_empty());
+        assert_eq!(svc.list_threads().unwrap(), before);
+        let state: (String, i64, i64) = db.query_row(
+            "SELECT status, (SELECT count(*) FROM refill_claims),
+             (SELECT count(*) FROM backlog_events WHERE event_kind='auto_refill_failed')
+             FROM backlog_items WHERE id=?", [&id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        ).unwrap();
+        assert_eq!(state, ("todo".into(), 0, 0));
+    }
+}
+
+#[test]
+fn slot_refill_full_pool_retries_p0_before_p1() {
+    let root = crate::storage::tests::TempDir::new("refill-full");
+    let dir = root.path().join("daemon");
+    let mut ledger = crate::backlog::Ledger::open(&dir).unwrap();
+    let path = checkout(&dir, "repo");
+    let mut urgent = Vec::new();
+    for i in 0..9 {
+        let id = ledger.upsert(&crate::backlog::Entry {
+            repo: format!("repo-{i}"), title: "Improve documentation".into(),
+            priority: Some(if i < 8 { "P0" } else { "P1" }.into()),
+            branch: Some(format!("docs-{i}")), worktree: Some(path.clone()),
+            ..Default::default()
+        }).unwrap();
+        if i < 8 { urgent.push(format!("Backlog {id}")); }
+    }
+    set(&dir, true);
+    let mut runtime = SlotRefillRuntime::new(crate::auto_policy::AutoPolicyStore::new(&dir));
+    let runner = Arc::new(StubAgentRunner::new());
+    let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
+    for active in [2, 1] {
+        super::super::tick(&mut runtime, &normal(), Some(epoch_now()), || Some(active),
+            Some(&svc), || Some(40.)).unwrap();
+        if active == 2 {
+            assert!(runner.recorded_runs().is_empty());
+            assert!(runtime.cursor.is_none());
+        }
+    }
+    let runs = runner.recorded_runs();
+    assert_eq!(runs.len(), 1);
+    let parent = svc.get_thread(&runs[0].parent_thread_id).unwrap();
+    assert!(urgent.contains(&parent.title));
 }

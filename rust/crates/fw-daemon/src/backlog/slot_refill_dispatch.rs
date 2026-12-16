@@ -71,13 +71,13 @@ impl Ledger {
         &mut self,
         checks: &mut crate::worktrees::RefillChecks,
         id: &str,
-        admit: impl FnMut(usize) -> std::result::Result<(), &'static str>,
+        mut admit: impl FnMut(usize) -> std::result::Result<(), &'static str>,
         svc: &SessionService,
         provider: &str,
         (model, effort): (&str, Option<crate::dispatch_eval::EffortLevel>),
         revision: &str,
     ) -> Result<&'static str> {
-        self.refill_checked(checks, id, admit, svc, provider, (model, effort), revision, |_| true)
+        self.refill_checked(checks, id, |load, _| admit(load), svc, provider, (model, effort), revision, |_| true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -85,7 +85,7 @@ impl Ledger {
         &mut self,
         checks: &mut crate::worktrees::RefillChecks,
         id: &str,
-        mut admit: impl FnMut(usize) -> std::result::Result<(), &'static str>,
+        mut admit: impl FnMut(usize, Option<&crate::toggles::ToggleState>) -> std::result::Result<(), &'static str>,
         svc: &SessionService,
         provider: &str,
         (model, effort): (&str, Option<crate::dispatch_eval::EffortLevel>),
@@ -144,7 +144,7 @@ impl Ledger {
             let Some(delegates) = svc.refill_delegate_count(Some(id)) else {
                 return Ok(None);
             };
-            if let Err(reason) = admit(delegates) {
+            if let Err(reason) = admit(delegates, None) {
                 denied = Some(reason);
                 return Ok(None);
             }
@@ -205,10 +205,10 @@ impl Ledger {
                     },
                     effort,
                     approve_prompt,
-                    &mut |active| {
+                    &mut |active, settings| {
                         // Inside create_delegate_checked, our own permit is already held.
                         let load = svc.refill_occupancy(active, true);
-                        load.ok_or("occupancy_unavailable").and_then(&mut admit).map_err(|reason| {
+                        load.ok_or("occupancy_unavailable").and_then(|n| admit(n, Some(settings))).map_err(|reason| {
                             denied = Some(reason);
                             ServiceError::Unavailable(reason)
                         })

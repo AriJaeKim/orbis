@@ -150,7 +150,7 @@ fn thread_prompt_guard_slot_refill_counts_prompts_without_locking_the_map() {
     std::thread::scope(|scope| {
         let map = cfg.active_thread_prompts.lock().unwrap();
         let worker = scope.spawn(|| {
-            svc.create_refill_delegate(request, None, |_| true, &mut |active| {
+            svc.create_refill_delegate(request, None, |_| true, &mut |active, _| {
                 assert_eq!(active, 0);
                 assert!(store.try_lock().is_err());
                 sampled.send(web.active_prompt_count()).unwrap();

@@ -234,7 +234,7 @@ fn slot_refill_never_admits_a_partial_stream_scan() {
     toggles.apply_patch(&patch, 1).unwrap();
     let result = SessionService::check_stream_limits(
         &svc.thread_store().lock().unwrap(), &toggles.load().unwrap(), "codex",
-        Some(&mut |_| panic!("blocked scan must not report partial occupancy")),
+        Some(&mut |_, _| panic!("blocked scan must not report partial occupancy")),
     );
     assert!(matches!(result, Err(ServiceError::Runner(RunnerError::AtCapacity { limit: 1 }))));
 }

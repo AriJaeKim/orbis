@@ -17,7 +17,7 @@ use fw_core::managed_policy::{ManagedPolicy, read_managed_policy_file};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-type RefillAdmission<'a> = &'a mut dyn FnMut(usize) -> Result<(), ServiceError>;
+type RefillAdmission<'a> = &'a mut dyn FnMut(usize, &crate::toggles::ToggleState) -> Result<(), ServiceError>;
 
 /// The callback runs before the write. The flag is set only after the write succeeds.
 type RefillDispatch<'a> = (RefillAdmission<'a>, &'a mut bool);
@@ -67,7 +67,7 @@ impl SessionService {
             }
             // Only a complete scan may supply occupancy to refill admission.
             if let Some(admit) = refill_admission {
-                admit(active)?;
+                admit(active, settings)?;
             }
         }
         Ok(())
