@@ -32,4 +32,4 @@ libc.workspace = true
 [dev-dependencies]
 rusqlite.workspace = true
 fw-hooks = { path = "../fw-hooks" }
-fw-daemon = { path = "../fw-daemon" }
+fw-daemon = { path = "../fw-daemon", default-features = false }
