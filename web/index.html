@@ -20072,6 +20072,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
 <dialog id="orchPageOverlay" aria-labelledby="orchPageTitle" data-orchestrator-page="live">
   <section id="orchPage" class="orch-page">
+    <span id="orchDecisionAnnouncement" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></span>
     <header class="orch-top">
       <div class="orch-top-left">
         <button class="orch-back-icon" id="orchBack" type="button" autofocus aria-label="Close Main Chat">→</button>
@@ -23878,9 +23879,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   }
 
   function syncStreamInput(input, streams) {
-    if (!input || document.activeElement === input) return;
-    input.value = streams === "auto" || streams === "unlimited" ? "" : streams;
+    if (!input) return;
     input.placeholder = streams === "auto" ? "Auto" : "∞";
+    if (document.activeElement === input) return;
+    input.value = streams === "auto" || streams === "unlimited" ? "" : streams;
   }
 
   function formatStreamsShort(streams) {
@@ -23957,66 +23959,62 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     tag.textContent = label;
     tag.classList.toggle("ok", !!ok);
   }
-  function currentDelegationPayload() {
-    const mode = DELEGATION_MODES[state.delegation.mode] ? state.delegation.mode : "smart";
-    const enabled = mode !== "off" && !!state.delegation.enabled;
-    const normMode = enabled ? mode : "off";
-    const maxStreams = normalizeStreams(state.delegation.maxStreams) ?? "auto";
-    let agentCount = String(normalizeAgentCount(state.delegation.agentCount) || "auto").toLowerCase();
-    if (agentCount !== "auto") {
-      const n = parseInt(agentCount, 10);
-      agentCount = !isNaN(n) && n >= 1 ? String(Math.min(64, n)) : "auto";
+  function applySavedDelegation(saved) {
+    if (saved && typeof saved === "object" && DELEGATION_MODES[saved.mode]) {
+      state.delegation.mode = saved.mode;
+      state.delegation.enabled = saved.mode !== "off" && saved.enabled !== false;
+      if (saved.mode !== "off") state.delegation.lastActiveMode = saved.mode;
+      if (typeof saved.max_streams === "string" && saved.max_streams) state.delegation.maxStreams = normalizeStreams(saved.max_streams) ?? "auto";
+      if (typeof saved.agent_count === "string" && saved.agent_count) state.delegation.agentCount = normalizeAgentCount(saved.agent_count);
+      savePass3State();
+      try {
+        localStorage.setItem("fw_orch_delegate_mode_v1", state.delegation.mode);
+        localStorage.setItem("fw_orch_delegate_agents_v1", String(state.delegation.agentCount));
+        if (window.__fwPromptRouting && typeof window.__fwPromptRouting === "object") {
+          window.__fwPromptRouting.delegateMode = state.delegation.mode;
+          window.__fwPromptRouting.maxAgents = String(state.delegation.agentCount);
+        }
+      } catch (_) {}
+      renderDelegation();
+      renderOverviewStatus();
+      renderUnderTheHoodCard();
     }
-    return { enabled, mode: normMode, max_streams: maxStreams, agent_count: agentCount };
   }
-  function persistDelegationToDaemon() {
-    const payload = currentDelegationPayload();
+  function persistDelegationToDaemon(change) {
+    // Merge with the latest daemon state under its write lock.
     setDelegationSyncBadge("Saving…", false);
-    _delSyncQueue = _delSyncQueue.then(async () => {
+    const job = _delSyncQueue.then(async () => {
       try {
         const res = await fetch("/v1/toggles", {
           method: "PATCH",
           credentials: "same-origin",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ auto_delegation: payload })
+          body: JSON.stringify({ auto_delegation: change })
         });
         if (!res.ok) throw new Error();
+        const saved = (await res.json()).toggles?.auto_delegation;
+        if (job !== _delSyncQueue) return;
+        if (!saved || !Object.keys(change).every(key => change[key] === saved[key])) throw new Error();
+        applySavedDelegation(saved);
         setDelegationSyncBadge("Synced", true);
       } catch (_) {
-        setDelegationSyncBadge("Local only", false);
+        if (job === _delSyncQueue) setDelegationSyncBadge("Local only", false);
       }
     });
+    _delSyncQueue = job;
   }
   async function hydrateDelegationFromDaemon() {
     const atStart = _delSyncQueue;
     try {
+      await atStart;
       const res = await fetch("/v1/toggles", { cache: "no-store", credentials: "same-origin" });
       if (!res.ok) throw new Error();
       const body = await res.json();
       if (atStart !== _delSyncQueue) return;
-      const saved = body && body.toggles && body.toggles.auto_delegation;
-      if (saved && typeof saved === "object" && DELEGATION_MODES[saved.mode]) {
-        state.delegation.mode = saved.mode;
-        state.delegation.enabled = saved.mode !== "off" && saved.enabled !== false;
-        if (saved.mode !== "off") state.delegation.lastActiveMode = saved.mode;
-        if (typeof saved.max_streams === "string" && saved.max_streams) state.delegation.maxStreams = normalizeStreams(saved.max_streams) ?? "auto";
-        if (typeof saved.agent_count === "string" && saved.agent_count) state.delegation.agentCount = normalizeAgentCount(saved.agent_count);
-        savePass3State();
-        try {
-          localStorage.setItem("fw_orch_delegate_mode_v1", state.delegation.mode);
-          localStorage.setItem("fw_orch_delegate_agents_v1", String(state.delegation.agentCount));
-          if (window.__fwPromptRouting && typeof window.__fwPromptRouting === "object") {
-            window.__fwPromptRouting.delegateMode = state.delegation.mode;
-            window.__fwPromptRouting.maxAgents = String(state.delegation.agentCount);
-          }
-        } catch (_) {}
-        renderDelegation();
-        renderOverviewStatus();
-        renderUnderTheHoodCard();
-      }
+      applySavedDelegation(body.toggles?.auto_delegation);
       setDelegationSyncBadge("Synced", true);
     } catch (_) {
-      setDelegationSyncBadge("Local only", false);
+      if (atStart === _delSyncQueue) setDelegationSyncBadge("Local only", false);
     }
   }
 
@@ -24039,7 +24037,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     renderDelegation();
     renderOverviewStatus();
     renderUnderTheHoodCard();
-    persistDelegationToDaemon();
+    persistDelegationToDaemon({ enabled: state.delegation.enabled, mode: nextMode });
     if (!silent) {
       showToast("Auto-Delegate: " + DELEGATION_MODES[nextMode].label);
     }
@@ -24063,7 +24061,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     savePass3State();
     renderDelegation();
     renderOverviewStatus();
-    persistDelegationToDaemon();
+    persistDelegationToDaemon({ max_streams: valid });
     if (!silent) {
       showToast("Max parallel streams set to " + formatStreamsLabel(valid));
     }
@@ -24081,7 +24079,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     } catch (_) {}
     renderDelegation();
     renderOverviewStatus();
-    persistDelegationToDaemon();
+    persistDelegationToDaemon({ agent_count: next === "unlimited" ? "auto" : String(next) });
     if (!silent) {
       showToast("Agent count set to " + formatAgentCountLabel(next));
     }
@@ -34772,7 +34770,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       }
       if (turn.wrap) return;
       fwResolvedRoute = null;
-      if ($("orchDecisionResult")) $("orchDecisionResult").textContent = "";
+      showRouteDecision("");
       const info = getLiveRoutingTelemetry();
       if (typeof window.fwOrbitEmitRealTrace === "function") {
         try {
@@ -35513,6 +35511,13 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       }, WORK_ACTIVITY_TICK_MS);
     }
 
+    function showRouteDecision(text) {
+      for (const id of ["orchDecisionResult", "orchDecisionAnnouncement"]) {
+        const output = $(id);
+        if (output) output.textContent = text;
+      }
+    }
+
     function syncRunningComposerButtons() {
       const t3 = window.__fwCurrentT3?.();
       const stopping = liveRunning() || demoRunning;
@@ -36210,7 +36215,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             const explanation = [route || "Route unknown", auto ? policy?.category || "Automatic selection" : "Direct provider",
               policy?.routed_tier, ...(Array.isArray(policy?.matched_rules) ? policy.matched_rules : []),
               result.attempts?.length > 1 ? result.attempts.length + " attempts" : ""].filter(Boolean).join(" · ");
-            if ($("orchDecisionResult")) $("orchDecisionResult").textContent = explanation;
+            showRouteDecision(explanation);
             fwResolvedRoute = { provider: provName, model: modName, effort: execution.effort };
             addEntry("assistant", label, result.reply, {
               ...execution,
@@ -45403,7 +45408,6 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const revision = ++c.revision;
       c.edits.set(field, revision);
       c.streams.disabled = c.unlimited.checked;
-      clearTimeout(timers[id]);
       var draft = readInputs(id);
       var errs = validatePacing(draft);
       clear(c.errors);

@@ -18,14 +18,23 @@ export function StreamInput({ label, value, disabled, allowUnlimited, onCommit }
   onCommit: (n: number | "unlimited") => void;
 }) {
   const input = useRef<HTMLInputElement>(null);
+  const dirty = useRef(false);
+  // eslint-disable-next-line no-restricted-syntax -- sync only pristine fields after asynchronous saves.
+  useEffect(() => {
+    const field = input.current;
+    const next = typeof value === "number" ? String(value) : "";
+    if (field && !dirty.current && field.value !== next) field.value = next;
+  }, [value]);
   function apply() {
     const field = input.current;
     if (!field?.reportValidity()) return;
-    if (field.value === "" && allowUnlimited) onCommit("unlimited");
-    else if (validCount(field.valueAsNumber)) onCommit(field.valueAsNumber);
+    const next = field.value === "" && allowUnlimited ? "unlimited" : field.valueAsNumber;
+    if (next !== "unlimited" && !validCount(next)) return;
+    dirty.current = false;
+    onCommit(next);
   }
   return <div className="orch-menu-group">
-    <label>{label} <input key={String(value)} ref={input} type="number" min={1} max={MAX_PARALLEL_STREAMS}
+    <label>{label} <input ref={input} onChange={() => { dirty.current = true; }} type="number" min={1} max={MAX_PARALLEL_STREAMS}
       step={1} inputMode="numeric" required={!allowUnlimited} disabled={disabled}
       defaultValue={typeof value === "number" ? value : ""}
       placeholder={disabled ? "Loading" : formatStreamsOption(value)}
@@ -46,17 +55,17 @@ export function readDelegation(raw: unknown): DelegateSetting {
 }
 
 export async function saveDelegation(change: Partial<DelegateSetting>) {
-  // The daemon replaces the whole object. Preserve the latest mode, stream limit and agent count.
-  const raw = (await toggles()).auto_delegation;
-  const next = { ...readDelegation(raw), ...change };
   const auto_delegation = {
-    mode: next.mode === "all" ? "full" : next.mode, enabled: next.mode !== "off",
-    max_streams: String(next.streams), agent_count: object(raw).agent_count ?? "auto",
+    ...(change.mode === undefined ? {} : {
+      mode: change.mode === "all" ? "full" : change.mode, enabled: change.mode !== "off",
+    }),
+    ...(change.streams === undefined ? {} : { max_streams: String(change.streams) }),
   };
   const saved = (await toggles({ auto_delegation })).auto_delegation;
   if (!saved) throw new Error("Missing saved delegation settings");
   const confirmed = readDelegation(saved);
-  if (confirmed.mode !== next.mode || confirmed.streams !== next.streams) throw new Error("Delegation not confirmed");
+  if ((change.mode !== undefined && confirmed.mode !== change.mode)
+    || (change.streams !== undefined && confirmed.streams !== change.streams)) throw new Error("Delegation not confirmed");
   return confirmed;
 }
 

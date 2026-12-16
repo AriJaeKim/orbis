@@ -102,14 +102,16 @@ test("direct telemetry only overrides Auto while waiting for a route", () => {
 });
 
 test("executed provider and classification explain actual direct and Auto decisions", () => {
-  const code = section("const auto = result.routedFromAuto", 'addEntry("assistant", label, result.reply,');
+  const code = section("function showRouteDecision(", "function syncRunningComposerButtons(")
+    + section("const auto = result.routedFromAuto", 'addEntry("assistant", label, result.reply,');
   function explain(result) {
-    const output = {};
+    const output = {}, live = {};
     vm.runInNewContext(code, {
       result, provName: "codex", modName: "astra", execution: { effort: result.effort },
       fwResolvedRouteLabel: (p, m, auto) => [auto ? "Auto" : "Direct", p, m].join(" "),
-      $: () => output
+      $: id => id === "orchDecisionResult" ? output : live
     });
+    assert.equal(live.textContent, output.textContent);
     return output.textContent;
   }
   assert.equal(explain({ routedFromAuto: false }), "Direct codex astra · Direct provider");

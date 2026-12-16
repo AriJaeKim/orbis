@@ -171,8 +171,8 @@
   font-family: var(--font-sans);
   gap: 1rem;
 }
-#fwChatsSidebar:has(#chatsMainConsoleBtn[aria-current]) + .fw-chats-main #orchStream .orch-entry[data-kind]:not(.fw-subs-card) .fw-md,
-#fwChatsSidebar:has(#chatsMainConsoleBtn[aria-current]) + .fw-chats-main #orchStream .orch-entry[data-kind]:not(.fw-subs-card) .fw-md p {
+#fwChatsSidebar:has(#chatsMainConsoleBtn[aria-current]) + .fw-chats-main #orchStream .orch-entry:is([data-kind="assistant"], [data-kind="user"]):not(.fw-subs-card) .fw-md,
+#fwChatsSidebar:has(#chatsMainConsoleBtn[aria-current]) + .fw-chats-main #orchStream .orch-entry:is([data-kind="assistant"], [data-kind="user"]):not(.fw-subs-card) .fw-md p {
   font-family: var(--font-sans) !important;
   font-size: 0.9375rem !important;
   line-height: 1.6 !important;
@@ -180,7 +180,7 @@
   color: var(--ink);
   overflow-wrap: anywhere;
 }
-#fwChatsSidebar:has(#chatsMainConsoleBtn[aria-current]) + .fw-chats-main #orchStream .orch-entry[data-kind]:not(.fw-subs-card) .fw-md p:not(:last-child) {
+#fwChatsSidebar:has(#chatsMainConsoleBtn[aria-current]) + .fw-chats-main #orchStream .orch-entry:is([data-kind="assistant"], [data-kind="user"]):not(.fw-subs-card) .fw-md p:not(:last-child) {
   margin: 0 0 0.65em;
 }
 #fwChatsSidebar:has(#chatsMainConsoleBtn[aria-current]) + .fw-chats-main #orchStream .fw-md :is(pre, code),

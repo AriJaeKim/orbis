@@ -16,7 +16,9 @@ function daemon(initial: Record<string, unknown>) {
     if (init?.method === "PATCH") {
       const patch = JSON.parse(String(init.body));
       patches.push(patch);
-      toggles = { ...toggles, ...patch };
+      toggles = { ...toggles, ...patch, ...(patch.auto_delegation ? {
+        auto_delegation: { ...Object(toggles.auto_delegation), ...patch.auto_delegation },
+      } : {}) };
     }
     return Response.json({ schema_version: 1, ok: true, toggles });
   });
@@ -37,12 +39,32 @@ it("submits a complete custom integer and rejects invalid drafts", () => {
   expect(commit).toHaveBeenCalledWith(37);
 });
 
-it("retains Full Fleet and the separate agent count when replacing auto_delegation", async () => {
+it("retains Full Fleet and the separate agent count with sparse delegation edits", async () => {
   const saved = { enabled: true, mode: "full", agent_count: "7", max_streams: "auto" };
   const patches = daemon({ auto_delegation: saved });
   expect(await saveDelegation({ streams: 64 })).toEqual({ mode: "all", streams: 64 });
   expect(await saveDelegation({ streams: "unlimited" })).toEqual({ mode: "all", streams: "unlimited" });
-  expect(patches).toEqual(["64", "unlimited"].map(max_streams => ({ auto_delegation: { ...saved, max_streams } })));
+  expect(patches).toEqual(["64", "unlimited"].map(max_streams => ({ auto_delegation: { max_streams } })));
+});
+
+it("keeps focus and the newer draft when an older stream save is acknowledged", () => {
+  const commit = vi.fn();
+  const view = (value: number) => <StreamInput label="Limit" value={value} onCommit={commit} />;
+  const { rerender } = render(view(4));
+  const field = screen.getByRole("spinbutton");
+  field.focus();
+  fireEvent.change(field, { target: { value: "13" } });
+  fireEvent.keyDown(field, { key: "Enter" });
+  fireEvent.change(field, { target: { value: "29" } });
+  rerender(view(13));
+  expect(document.activeElement).toBe(field);
+  expect(screen.getByDisplayValue("29")).toBe(field);
+  fireEvent.keyDown(field, { key: "Enter" });
+  expect(commit.mock.calls).toEqual([[13], [29]]);
+  rerender(view(29));
+  expect(document.activeElement).toBe(field);
+  rerender(view(31));
+  expect(screen.getByDisplayValue("31")).toBe(field);
 });
 
 function ProviderLimit() {
@@ -57,7 +79,8 @@ it("loads provider granularity and patches only the stream limit, including expl
   const field = await screen.findByDisplayValue("42");
   fireEvent.change(field, { target: { value: "53" } });
   fireEvent.click(screen.getByText("Apply"));
-  await waitFor(() => expect(screen.getByDisplayValue("53")).not.toBe(field));
+  await screen.findByPlaceholderText("53");
+  expect(screen.getByDisplayValue("53")).toBe(field);
   fireEvent.change(screen.getByRole("spinbutton"), { target: { value: "" } });
   fireEvent.click(screen.getByText("Apply"));
   await screen.findByPlaceholderText("Unlimited");

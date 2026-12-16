@@ -273,7 +273,7 @@ impl ToggleStore {
             next.pace_goal = Some(goal.clone());
         }
         if let Some(delegation) = &patch.auto_delegation {
-            next.auto_delegation = Some(delegation.clone());
+            next.auto_delegation = Some(delegation.merge(next.auto_delegation.take()));
         }
         if let Some(tempo) = &patch.build_tempo {
             next.build_tempo = Some(tempo.clone());

@@ -26,7 +26,9 @@ test("custom workstreams round-trip through auto_delegation and update all three
       assert.equal(url, "/v1/toggles");
       if (init.method) {
         assert.equal(init.method, "PATCH");
-        patches.push(JSON.parse(init.body));
+        const patch = JSON.parse(init.body);
+        patches.push(patch);
+        Object.assign(saved, patch.auto_delegation);
       }
       return Response.json({ ok: true, toggles: { auto_delegation: saved } });
     }
@@ -69,7 +71,40 @@ test("custom workstreams round-trip through auto_delegation and update all three
   change(inputs[0], "");
   await vm.runInContext("_delSyncQueue", context);
   assert.deepEqual(patches, ["37", "64", "1", "auto", "unlimited", "17", "unlimited"].map(max_streams =>
-    ({ auto_delegation: { ...saved, max_streams } })));
+    ({ auto_delegation: { max_streams } })));
+  inputs[0].focus();
+  inputs[0].placeholder = "Auto";
+  change(inputs[0], "");
+  assert.equal(inputs[0].placeholder, "∞");
+  inputs[0].blur();
+  await vm.runInContext("_delSyncQueue", context);
+});
+
+test("a stream edit preserves another client's newer Off mode and agent count", async () => {
+  const saved = { enabled: true, mode: "smart", agent_count: "7", max_streams: "4" };
+  const state = { delegation: {} };
+  const ctx = vm.createContext({
+    $, window, state, DELEGATION_MODES: { smart: {}, off: {} },
+    renderDelegation() {}, renderOverviewStatus() {}, savePass3State() {}, renderUnderTheHoodCard() {},
+    async fetch(url, init) {
+      if (init.method === "PATCH") Object.assign(saved, JSON.parse(init.body).auto_delegation);
+      return Response.json({ ok: true, toggles: { auto_delegation: saved } });
+    }
+  });
+  vm.runInContext([
+    part("function normalizeAgentCount(", "const ENCRYPTION_META"),
+    part("function normalizeStreams(", "function savePass3State("),
+    part("let _delSyncQueue =", "function setDelegationMode("),
+    part("function setDelegationStreams(", "function setDelegationAgentCount("),
+  ].join("\n"), ctx);
+  await ctx.hydrateDelegationFromDaemon();
+  assert.equal(state.delegation.agentCount, 7);
+  Object.assign(saved, { enabled: false, mode: "off", agent_count: "9" });
+  ctx.setDelegationStreams("15", true);
+  await vm.runInContext("_delSyncQueue", ctx);
+  assert.deepEqual(saved, { enabled: false, mode: "off", agent_count: "9", max_streams: "15" });
+  assert.equal(state.delegation.mode, "off");
+  assert.equal(state.delegation.agentCount, 9);
 });
 
 test("Settings owns the single Auto decision control and retains direct-provider selection on refresh", () => {
@@ -80,6 +115,16 @@ test("Settings owns the single Auto decision control and retains direct-provider
   }
   assert.equal(decision.labels[0].textContent, "Decision engine for Auto");
   assert.equal($("orchDecisionResult").getAttribute("aria-live"), "polite");
+  const live = $("orchDecisionAnnouncement");
+  assert.ok($("orchPage").contains(live) && !group.contains(live));
+  assert.equal(live.getAttribute("aria-live"), "polite");
+  const announce = vm.runInNewContext(part("function showRouteDecision(", "function syncRunningComposerButtons(")
+    + ";showRouteDecision", { $ });
+  for (const text of ["Automatic selection", "", "Direct provider"]) {
+    announce(text);
+    assert.equal(live.textContent, text);
+    assert.equal($("orchDecisionResult").textContent, text);
+  }
   const ctx = vm.createContext({ $, Option: window.Option, targetFamily: { options: [
     { value: "auto" }, { value: "codex", textContent: "Codex" }, { value: "offline", disabled: true }
   ] } });
@@ -113,6 +158,11 @@ test("Main Console is pinned after filters and only its active transcript receiv
   const style = sel => window.getComputedStyle(document.querySelector("#orchStream " + sel));
   assert.equal(style("p").lineHeight, "1.6");
   assert.match(style("pre").fontFamily, /--font-mono/);
+  const entry = $("orchStream").firstElementChild;
+  for (const kind of ["system", "delegate", "user", "assistant"]) {
+    entry.dataset.kind = kind;
+    assert.equal(style("p").lineHeight === "1.6", ["user", "assistant"].includes(kind), kind);
+  }
   ctx.setActiveChatThread("other");
   assert.equal(button.hasAttribute("aria-current"), false);
   assert.notEqual(style("p").lineHeight, "1.6");
