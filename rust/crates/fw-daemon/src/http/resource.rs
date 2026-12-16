@@ -119,6 +119,7 @@ pub(super) enum Resource<'a> {
     WebUiIndex,
     WebUiSpaFallback,
     WebUiAsset(&'a str),
+    WebUiVendorThree(&'a str),
     ApkDownload,
     ApkDownloadNamed(&'a str),
     ApkManifest,

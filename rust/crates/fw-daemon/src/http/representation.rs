@@ -180,6 +180,7 @@ pub(super) fn representation_for(
         | Resource::WebUiIndex
         | Resource::WebUiSpaFallback
         | Resource::WebUiAsset(_)
+        | Resource::WebUiVendorThree(_)
         | Resource::ApkDownload
         | Resource::ApkDownloadNamed(_)
         | Resource::ApkManifest
