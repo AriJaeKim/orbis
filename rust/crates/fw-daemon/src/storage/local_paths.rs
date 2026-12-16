@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::{fs, io, path::Path};
 
 #[cfg(windows)]
@@ -26,18 +28,7 @@ pub(crate) fn verify_local_path(dir: &std::path::Path, allow_verbatim: bool) -> 
         {
             return Err(super::invalid("path must be a local path"));
         }
-        let letter = match dir.components().next() {
-            Some(std::path::Component::Prefix(p)) => match p.kind() {
-                std::path::Prefix::Disk(d) => d,
-                std::path::Prefix::VerbatimDisk(d) if allow_verbatim => d,
-                _ => return Err(super::invalid("path must use a local disk")),
-            },
-            _ => return Err(super::invalid("path must use a local disk")),
-        };
-        let root = [letter as u16, b':' as u16, b'\\' as u16, 0];
-        // SAFETY: root is a NUL-terminated UTF-16 drive root valid for this call.
-        let kind = unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) };
-        if !matches!(kind, DRIVE_FIXED | DRIVE_RAMDISK) {
+        if !matches!(crate::volume::drive_type(dir), DRIVE_FIXED | DRIVE_RAMDISK) {
             return Err(super::invalid(
                 "path must reside on a local fixed or RAM drive",
             ));
@@ -58,17 +49,7 @@ pub(crate) fn reject_hard_links(file: &fs::File) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::io::AsRawHandle;
-        let mut info: windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION =
-            unsafe { std::mem::zeroed() };
-        // SAFETY: file handle is valid for the duration of this call and info is writable.
-        let ok = unsafe {
-            windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle(
-                file.as_raw_handle(),
-                &mut info,
-            )
-        };
-        if ok == 0 || info.nNumberOfLinks > 1 {
+        if !fw_core::storage::file_link_count(file).is_ok_and(|links| links <= 1) {
             return Err(super::invalid("hard-linked file rejected"));
         }
     }
@@ -90,23 +71,8 @@ pub(crate) fn open_local_file(path: &Path) -> io::Result<fs::File> {
     };
     #[cfg(windows)]
     let file = {
-        use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
-        use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
         let (file, _) = super::regular(path, fs::OpenOptions::new().read(true))?;
-        let mut buffer = vec![0u16; path.as_os_str().len() + 1];
-        // SAFETY: the open handle and writable buffer remain valid for the call.
-        let len = unsafe {
-            GetFinalPathNameByHandleW(
-                file.as_raw_handle(),
-                buffer.as_mut_ptr(),
-                buffer.len() as u32,
-                0,
-            )
-        } as usize;
-        if len == 0
-            || len >= buffer.len()
-            || std::ffi::OsString::from_wide(&buffer[..len]) != path.as_os_str()
-        {
+        if !fw_core::storage::file_path_matches(&file, path) {
             return Err(super::invalid("file redirected"));
         }
         file
@@ -115,4 +81,143 @@ pub(crate) fn open_local_file(path: &Path) -> io::Result<fs::File> {
     let file = Err::<fs::File, _>(super::invalid("unsupported filesystem"))?;
     reject_hard_links(&file)?;
     Ok(file)
+}
+
+/// Hold the directory chain through publication. A path-only preflight cannot
+/// prevent a junction swap while the private temporary file is being written.
+#[cfg(windows)]
+fn pin_directories(parent: &Path) -> io::Result<Vec<fs::File>> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+    let mut pins = Vec::new();
+    let mut current = std::path::PathBuf::new();
+    for component in parent.components() {
+        current.push(component);
+        if !matches!(component, std::path::Component::Normal(_)) {
+            continue;
+        }
+        pins.push(pin_directory(&current, FILE_SHARE_READ | FILE_SHARE_WRITE)?);
+    }
+    Ok(pins)
+}
+
+#[cfg(windows)]
+fn pin_directory(path: &Path, sharing: u32) -> io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
+        FILE_READ_ATTRIBUTES,
+    };
+    // Attribute-only opens do not enforce share restrictions.
+    let pin = fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+        .share_mode(sharing)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = pin.metadata()?;
+    if !meta.is_dir() || super::is_reparse_or_symlink(&meta) {
+        return Err(super::invalid("redirected directory"));
+    }
+    Ok(pin)
+}
+
+pub(crate) fn atomic_private_local(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    verify_local_path(path, false)?;
+    let parent = path.parent().ok_or_else(|| super::invalid("missing parent"))?;
+    #[cfg(windows)]
+    {
+        use std::io::Write;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        let _pins = pin_directories(parent)?;
+        // Prevent an empty directory from becoming a junction before staging.
+        // MoveFileExW needs write sharing on the parent for the final rename.
+        let guard = pin_directory(parent, FILE_SHARE_READ)?;
+        let policy = super::private_file::OwnerOnly::new()?;
+        super::replace_with(path, policy.permissions(), Some(&policy), |file| {
+            file.write_all(bytes)?;
+            drop(guard);
+            Ok(())
+        })
+    }
+    #[cfg(unix)]
+    {
+        let name = path.file_name().ok_or_else(|| super::invalid("missing file"))?;
+        crate::unix_dir::atomic_private(parent, name, bytes)
+    }
+    #[cfg(not(any(unix, windows)))]
+    Err(super::invalid("unsupported filesystem"))
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn media_pins_block_ancestor_and_destination_renames() {
+    let root = super::tests::TempDir::new("media-pins");
+    let state = root.path().join("state");
+    let media = state.join("media");
+    fs::create_dir_all(&media).unwrap();
+    let pins = pin_directories(&media).unwrap();
+    for dir in [&state, &media] {
+        assert!(fs::rename(dir, dir.with_extension("moved")).is_err());
+    }
+    drop(pins);
+    fs::rename(&media, media.with_extension("moved")).unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::tests::TempDir;
+
+    #[test]
+    fn rejects_relative_and_parent_paths() {
+        let dir = TempDir::new("local-paths");
+        verify_local_path(dir.path(), false).unwrap();
+        assert!(verify_local_path(Path::new("relative"), false).is_err());
+        assert!(verify_local_path(&dir.path().join("../outside"), true).is_err());
+    }
+
+    #[test]
+    fn rejects_hard_links_on_the_open_file() {
+        let dir = TempDir::new("local-links");
+        let path = dir.path().join("preview.png");
+        fs::write(&path, b"preview").unwrap();
+        let path = path.canonicalize().unwrap();
+        let file = open_local_file(&path).unwrap();
+        fs::hard_link(&path, dir.path().join("alias.png")).unwrap();
+        assert!(reject_hard_links(&file).is_err());
+        assert!(open_local_file(&path).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_accepts_verbatim_local_disks_when_permitted() {
+        let dir = TempDir::new("local-drive");
+        let canonical = dir.path().canonicalize().unwrap();
+        assert!(verify_local_path(&canonical, false).is_err());
+        verify_local_path(&canonical, true).unwrap();
+        for raw in [r"\\server\share\a", r"\\?\UNC\server\share\a", r"\\.\C:\a"] {
+            assert!(verify_local_path(Path::new(raw), true).is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_junctions_and_checks_the_handle_after_replacement() {
+        let dir = TempDir::new("local-redirect");
+        let root = dir.path().canonicalize().unwrap();
+        let target = root.join("target");
+        fs::create_dir(&target).unwrap();
+        let path = target.join("preview.png");
+        fs::write(&path, b"preview").unwrap();
+        let _guard = crate::storage::tests::RedirectGuard::new(
+            dir.path().join("link"),
+            &dir.path().join("target"),
+        );
+        assert!(open_local_file(&root.join("link").join("preview.png")).is_err());
+        let file = open_local_file(&path).unwrap();
+        let moved = target.join("moved.png");
+        fs::rename(&path, &moved).unwrap();
+        fs::write(&path, b"replacement").unwrap();
+        assert!(!fw_core::storage::file_path_matches(&file, &path));
+        assert!(fw_core::storage::file_path_matches(&file, &moved));
+    }
 }

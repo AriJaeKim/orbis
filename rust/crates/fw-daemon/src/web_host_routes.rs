@@ -51,7 +51,7 @@ use crate::{
         ChatMessage, ChatRole, DEFAULT_BONSAI_BASE_URL, DEFAULT_BONSAI_MODEL,
         DEFAULT_QWEN4_ABLITERATED_BASE_URL, DEFAULT_QWEN4_ABLITERATED_COLAB_L4_BASE_URL,
         DEFAULT_QWEN4_ABLITERATED_COLAB_MODEL, DEFAULT_QWEN4_ABLITERATED_COLAB_T4_BASE_URL,
-        DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL, LoopbackHttpConfig, LoopbackHttpTransport,
+        DEFAULT_QWEN4_LOCAL_MODEL, LoopbackHttpConfig, LoopbackHttpTransport,
         MAX_RESPONSE_BYTES, MapSecretProvider, NativeChatRequest, NativeHarnessError,
         NativeHarnessRunner, NativeProviderTarget, SecretValue,
     },
@@ -392,6 +392,7 @@ pub(crate) use cli_command_spec::*;
 mod cli_resolve;
 pub(crate) use cli_resolve::*;
 
+mod generated_media;
 mod cli_runner_io;
 pub use cli_runner_io::*;
 
@@ -401,6 +402,7 @@ mod harness_executor;
 pub use harness_executor::*;
 
 mod harness_executor_run;
+mod loopback_text;
 
 mod thread_output;
 pub use thread_output::*;
@@ -450,6 +452,7 @@ pub struct WebHostConfig {
     active_thread_prompts: Arc<Mutex<BTreeMap<String, ThreadPromptState>>>,
     scheduled_turn: bool,
     pub(crate) schedule_orchestrator: bool,
+    pub(crate) schedule_auto: bool,
     pub(crate) scheduled_compute: Option<Arc<crate::http::schedule_dispatch::ScheduledConsole>>,
     held_prompts: Option<Arc<Mutex<BTreeMap<String, HeldPrompt>>>>,
     prompt_threads: Option<Arc<Mutex<ThreadStore>>>,
@@ -627,8 +630,12 @@ fn respond_api_prompt_inner<'a>(
         },
         None => None,
     };
+    let managed = match crate::managed::load(config) {
+        Ok(policy) => policy,
+        Err(_) => return error(503, crate::managed::UNAVAILABLE),
+    };
     let admission = match prompt_thread_admission::admit_thread(
-        &mut req, thread_id.as_deref(), snap, services, recovery,
+        &mut req, thread_id.as_deref(), snap, services, recovery, managed.as_ref(),
     ) {
         Ok(admission) => admission,
         Err(response) => return response,
@@ -654,6 +661,8 @@ fn respond_api_prompt_inner<'a>(
         let provider = match crate::threads::project_assignment::select(ids, req.provider.as_deref(), |id| {
             !toggle_unavailable
                 && (orchestrator || !endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), id))
+                && (!config.is_some_and(|cfg| cfg.schedule_auto)
+                    || schedule_runner::admission::scheduled_allowed(id, managed.as_ref()))
                 && schedule_runner::admission::project_available(snap, id, orchestrator, now)
         }) {
             Ok(id) => id,
@@ -674,10 +683,6 @@ fn respond_api_prompt_inner<'a>(
     let preferences = match model_preferences(&req) {
         Ok(preferences) => preferences,
         Err(response) => return response,
-    };
-    let managed = match crate::managed::load(config) {
-        Ok(policy) => policy,
-        Err(_) => return error(503, crate::managed::UNAVAILABLE),
     };
     let raw_provider = req
         .provider
@@ -728,6 +733,17 @@ fn respond_api_prompt_inner<'a>(
         endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), raw_provider.as_deref().unwrap_or_default())) {
         return error(503, "project_provider_unavailable");
     }
+    let scheduled_providers;
+    let scheduled_snapshot;
+    let snap = if config.is_some_and(|cfg| cfg.schedule_auto) {
+        scheduled_providers = schedule_runner::admission::auto_providers(
+            snap, assignment.as_deref(), orchestrator, toggle_unavailable, managed.as_ref(),
+        );
+        scheduled_snapshot = Snapshot { status: snap.status, providers: &scheduled_providers };
+        &scheduled_snapshot
+    } else {
+        snap
+    };
     let context = ProviderContext {
         snap,
         managed: managed.as_ref(),
@@ -736,7 +752,7 @@ fn respond_api_prompt_inner<'a>(
         executor: executor_opt,
         has_harness: harness.is_some(),
         has_image,
-        local_auto_fallback,
+        local_auto_fallback: local_auto_fallback && !config.is_some_and(|cfg| cfg.schedule_auto),
         orchestrator,
     };
     let SelectedProvider {
@@ -4464,7 +4480,7 @@ pub(crate) mod tests {
     #[test]
     fn post_api_prompt_accepts_web_ui_optional_fields_and_rejects_unknown_fields() {
         let (port, captured, handle) =
-            spawn_mock_openai_loopback_server("Safe check OK", "qwen4-35b-abliterated-ud-iq4_xs", 2);
+            spawn_mock_openai_loopback_server("Safe check OK", DEFAULT_QWEN4_LOCAL_MODEL, 2);
 
         let transport = MockHarnessTransport::ok("unused", "bonsai-2.5-27b");
         let runner = crate::native_harness::NativeHarnessRunner::new(
@@ -4484,7 +4500,7 @@ pub(crate) mod tests {
                 .with_loopback_endpoints(vec![LoopbackPromptEndpoint::new(
                     "qwen4",
                     format!("http://127.0.0.1:{port}"),
-                    "qwen4-35b-abliterated-ud-iq4_xs",
+                    DEFAULT_QWEN4_LOCAL_MODEL,
                 )]),
         );
         let cfg = WebHostConfig::new().with_prompt_executor(exec);
@@ -4522,7 +4538,7 @@ pub(crate) mod tests {
         assert_eq!(body["ok"], true);
         assert_eq!(body["reply"], "Safe check OK");
         assert_eq!(body["provider"], "qwen4");
-        assert_eq!(body["model"], "qwen4-35b-abliterated-ud-iq4_xs");
+        assert_eq!(body["model"], DEFAULT_QWEN4_LOCAL_MODEL);
         assert!(body["latency_ms"].is_u64());
 
         // 2. When cloud providers are eligible in status (e.g. codex) but unconfigured in
@@ -4563,13 +4579,14 @@ pub(crate) mod tests {
         let reqs = captured.lock().unwrap();
         assert_eq!(reqs.len(), 2);
         let messages = reqs[0]["messages"].as_array().unwrap();
-        assert_eq!(messages.len(), 3);
-        assert_eq!(messages[0]["role"], "user");
-        assert_eq!(messages[0]["content"], "prior question");
-        assert_eq!(messages[1]["role"], "assistant");
-        assert_eq!(messages[1]["content"], "prior answer");
-        assert_eq!(messages[2]["role"], "user");
-        let user_text = messages[2]["content"].as_str().unwrap();
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(messages[1]["role"], "user");
+        assert!(messages[1]["content"].as_str().unwrap().contains("prior question"));
+        assert_eq!(messages[2]["role"], "assistant");
+        assert!(messages[2]["content"].as_str().unwrap().contains("prior answer"));
+        assert_eq!(messages[3]["role"], "user");
+        let user_text = messages[3]["content"].as_str().unwrap();
         assert!(user_text.starts_with("Reply with OK"));
         assert!(user_text.contains("FW and Fleet Watch refer to this Fleet Watch workspace."));
 
@@ -4659,7 +4676,7 @@ pub(crate) mod tests {
     #[test]
     fn harness_prompt_executor_routes_loopback_qwen4_colab_bonsai_end_to_end() {
         let (qwen_port, _, qwen_handle) =
-            spawn_mock_openai_loopback_server("qwen4 reply", DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL, 2);
+            spawn_mock_openai_loopback_server("qwen4 reply", DEFAULT_QWEN4_LOCAL_MODEL, 2);
         let (colab_port, _, colab_handle) =
             spawn_mock_openai_loopback_server("colab reply", DEFAULT_QWEN4_COLAB_T4_MODEL, 2);
         let (bonsai_port, _, bonsai_handle) =
@@ -4677,7 +4694,7 @@ pub(crate) mod tests {
                 LoopbackPromptEndpoint::new(
                     "qwen4",
                     format!("http://127.0.0.1:{qwen_port}"),
-                    DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL,
+                    DEFAULT_QWEN4_LOCAL_MODEL,
                 ),
                 LoopbackPromptEndpoint::new(
                     "colab",
@@ -4708,7 +4725,7 @@ pub(crate) mod tests {
         let out_qwen = exec.execute(&make_req("qwen4")).unwrap();
         assert_eq!(out_qwen.reply, "qwen4 reply");
         assert_eq!(out_qwen.provider, "qwen4");
-        assert_eq!(out_qwen.model, DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL);
+        assert_eq!(out_qwen.model, DEFAULT_QWEN4_LOCAL_MODEL);
 
         let out_local = exec.execute(&make_req("local")).unwrap();
         assert_eq!(out_local.reply, "qwen4 reply");
@@ -4730,7 +4747,7 @@ pub(crate) mod tests {
                 LoopbackPromptEndpoint::new(
                     "qwen4",
                     format!("http://127.0.0.1:{closed_port}"),
-                    DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL,
+                    DEFAULT_QWEN4_LOCAL_MODEL,
                 ),
                 LoopbackPromptEndpoint::new(
                     "colab",
@@ -4740,7 +4757,16 @@ pub(crate) mod tests {
             ],
             Arc::clone(&runner),
         );
-        let out_auto = fallback_exec.execute(&make_req("auto")).unwrap();
+        let mut auto = make_req("auto");
+        auto.prompt_id = Some("auto-route".into());
+        let traces = PromptTraceStore::new();
+        let out_auto = fallback_exec.execute_with_trace(&auto, Some(&traces)).unwrap();
+        let routes: Vec<_> = traces.snapshot("auto-route", None).events.into_iter()
+            .filter_map(|e| e.execution).collect();
+        assert_eq!(routes, [
+            json!({"provider":"qwen4", "model": DEFAULT_QWEN4_LOCAL_MODEL}),
+            json!({"provider":"colab", "model": DEFAULT_QWEN4_COLAB_T4_MODEL}),
+        ]);
         assert_eq!(out_auto.reply, "colab reply");
         assert_eq!(out_auto.provider, "colab");
 
@@ -5094,6 +5120,11 @@ pub(crate) mod tests {
     #[test]
     fn codex_api_dispatch_isolates_home_and_redacts_cli_output_and_trace() {
         let dir = temp_dir("codex-api");
+        let image = dir.join("codex-api-home/codex_api/generated_images/thread/one.png");
+        fs::create_dir_all(image.parent().unwrap()).unwrap();
+        fs::write(&image, b"\x89PNG\r\n\x1a\n").unwrap();
+        let event = json!({"type":"item.completed","item":{"type":"image_generation","savedPath":image}});
+        fs::write(dir.join("codex-api-home/codex_api/image.json"), format!("{event}\n")).unwrap();
         let key = "synthetic-runner-value";
         let mut settings = json!({"id":"codex_api", "enabled":true,
             "base_url":"https://example.org/v1", "api_key_env":"CODEX_API_KEY",
@@ -5108,7 +5139,9 @@ if not exist "%CODEX_HOME%\." exit /b 1
 set /p received=
 if not "%received%"=="stdin-only" exit /b 1
 echo %* > "%CODEX_HOME%\argv"
+type "%CODEX_HOME%\image.json"
 echo {"type":"item.completed","item":{"type":"agent_message","text":"OK %OPENAI_API_KEY%"}}
+echo {"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0,"output_tokens":2,"quota":30,"extra":"%OPENAI_API_KEY%"}}
 "#).unwrap();
         #[cfg(unix)]
         {
@@ -5121,12 +5154,14 @@ test "$CODEX_API_KEY" = "$OPENAI_API_KEY"
 test "$OPENAI_BASE_URL" = https://example.org/v1
 test "$(cat)" = stdin-only
 echo "$*" > "$CODEX_HOME/argv"
+cat "$CODEX_HOME/image.json"
 echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"OK $OPENAI_API_KEY\"}}"
+echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0,"output_tokens":2,"quota":30,"extra":"synthetic-runner-value"}}'
 "#).unwrap();
             fs::set_permissions(cli, fs::Permissions::from_mode(0o700)).unwrap();
         }
         let runner = StdCliPromptRunner::new().with_path_override(dir.as_os_str())
-            .with_codex_api_dir(dir.clone());
+            .with_codex_api_dir(dir.clone()).with_media_state(dir.clone());
         let exec = HarnessPromptExecutor::unavailable().with_cli_runner(Arc::new(runner));
         let req = ResolvedPromptRequest {
             prompt: "stdin-only".into(), provider: "codex_api".into(), model: None,
@@ -5137,9 +5172,13 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         let traces = PromptTraceStore::new();
         let out = exec.execute_with_trace(&req, Some(&traces)).unwrap();
         assert_eq!(out.provider, "codex_api");
+        assert!(out.reply.contains("![Generated image]("), "missing staged API image");
+        assert!(!out.reply.contains("generated_images"));
         assert_eq!(out.model, "test-model");
         assert!(out.reply.starts_with("OK ") && !out.reply.contains(key));
         assert!(!format!("{:?}", traces.snapshot("codex-api-run", None)).contains(key));
+        assert_eq!(traces.execution("codex-api-run", "codex_api")["usage"],
+                   json!({"input_tokens":8,"cached_input_tokens":0,"output_tokens":2}));
         let args = fs::read_to_string(dir.join("codex-api-home/codex_api/argv")).unwrap();
         assert!(args.contains("forced_login_method=api") && args.contains("test-model"));
         assert!(args.contains("openai_base_url=https://example.org/v1"));
@@ -5491,7 +5530,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             },
         ));
         let exec = HarnessPromptExecutor::from_service(svc);
-        let qwen_cands = exec.loopback_candidates("bonsai", Some("qwen4-35b-abliterated-ud-iq4_xs"));
+        let qwen_cands = exec.loopback_candidates("bonsai", Some(DEFAULT_QWEN4_LOCAL_MODEL));
         assert!(qwen_cands.len() >= 2);
         assert_eq!(qwen_cands[0].provider, "qwen4");
         assert_eq!(qwen_cands[1].provider, "bonsai");
@@ -5562,7 +5601,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             Some("colab")
         );
         assert_eq!(
-            infer_provider_from_model("qwen4-35b-abliterated-ud-iq4_xs"),
+            infer_provider_from_model(DEFAULT_QWEN4_LOCAL_MODEL),
             Some("qwen4")
         );
         assert_eq!(infer_provider_from_model("bonsai-2.5-27b"), Some("bonsai"));
@@ -6001,7 +6040,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         ] {
             let input = format!("{noise}{frame}");
             assert!(input.len() > limit);
-            let out = read_and_stream_stdout(
+            let (out, _) = read_and_stream_stdout(
                 input.as_bytes(),
                 limit,
                 true,
@@ -6018,7 +6057,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         }
         let failed = format!(r#"{noise}{{"type":"result","result":"stale"}}
 {{"type":"turn.failed","error":{{"message":"failed"}}}}"#);
-        let out = read_and_stream_stdout(
+        let (out, _) = read_and_stream_stdout(
             failed.as_bytes(),
             limit,
             true,
@@ -6033,7 +6072,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         let huge = "x".repeat(limit + 1);
         let input = format!("{huge}\n{event}");
         let mut traced = Vec::new();
-        let out = read_and_stream_stdout(
+        let (out, _) = read_and_stream_stdout(
             input.as_bytes(),
             limit,
             true,
@@ -6046,7 +6085,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         assert_eq!(traced, event.trim().as_bytes());
 
         let mut plain = noise.as_bytes();
-        let out = read_and_stream_stdout(
+        let (out, _) = read_and_stream_stdout(
             &mut plain, limit, false, None, || {}, Instant::now(), &activity,
         );
         assert_eq!(out.len(), limit + 1);
@@ -7223,7 +7262,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             )
         };
         assert_eq!(post(&sessions, "local", "supervised").status, 503);
-        let transport = MockHarnessTransport::ok("summary", DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL);
+        let transport = MockHarnessTransport::ok("summary", DEFAULT_QWEN4_LOCAL_MODEL);
         let runner = Arc::new(NativeHarnessRunner::new(
             transport.clone(), Arc::new(crate::native_harness::MapSecretProvider::new()),
         ));
@@ -7239,6 +7278,17 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 healthy_urls: Vec::new(),
             })),
         ));
+        let policy = AutoRoutePolicy::default();
+        assert!(!offline.loopback_retry_available(&policy, None));
+        assert!(executor.loopback_retry_available(&policy, None));
+        let colab_only = AutoRoutePolicy {
+            allowed_providers: vec![COLAB_PROVIDER.into()],
+            ..AutoRoutePolicy::default()
+        };
+        let local_only = executor.clone().with_colab_checker(Arc::new(StubColabChecker(false)));
+        assert!(local_only.loopback_retry_available(&policy, None));
+        assert!(!local_only.loopback_retry_available(&colab_only, None));
+        assert!(executor.loopback_retry_available(&colab_only, None));
         sessions.loopback_executor = Some(Arc::new(offline));
         let unavailable = post(&sessions, "local", "supervised");
         assert_eq!(unavailable.status, 503);
@@ -7253,8 +7303,8 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             executor.with_colab_checker(Arc::new(StubColabChecker(true))),
         ));
         for (alias, provider, model) in [
-            ("local", "qwen4", DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL),
-            ("qwen4", "qwen4", DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL),
+            ("local", "qwen4", DEFAULT_QWEN4_LOCAL_MODEL),
+            ("qwen4", "qwen4", DEFAULT_QWEN4_LOCAL_MODEL),
             ("colab", "colab", DEFAULT_QWEN4_COLAB_T4_MODEL),
             ("qwen4_colab", "colab", DEFAULT_QWEN4_COLAB_T4_MODEL),
         ] {
@@ -7285,7 +7335,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
     #[test]
     fn post_api_prompt_auto_routes_local_first_then_colab_then_cloud() {
         let (local_port, _, local_handle) =
-            spawn_mock_openai_loopback_server("local qwen4 ok", DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL, 1);
+            spawn_mock_openai_loopback_server("local qwen4 ok", DEFAULT_QWEN4_LOCAL_MODEL, 1);
         let (colab_port, _, colab_handle) =
             spawn_mock_openai_loopback_server("colab ok", DEFAULT_QWEN4_COLAB_T4_MODEL, 1);
 
@@ -7330,7 +7380,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                     LoopbackPromptEndpoint::new(
                         "qwen4",
                         local_url.clone(),
-                        DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL,
+                        DEFAULT_QWEN4_LOCAL_MODEL,
                     ),
                     LoopbackPromptEndpoint::new(
                         "colab",
@@ -7363,7 +7413,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             let image_payload = serde_json::to_vec(&json!({
                 "prompt": "Collisions on desktop",
                 "provider": "auto",
-                "model": DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL,
+                "model": DEFAULT_QWEN4_LOCAL_MODEL,
                 "project": "Auto (RAG)",
                 "attachments": [{"data_url": format!("data:{mime};base64,{}", encode_base64(bytes))}]
             })).unwrap();
@@ -8271,11 +8321,11 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         const LOCAL_URL: &str = "http://127.0.0.1:8096";
         const PROMPT_ID: &str = "auto-cloud-fallback";
         let runner = NativeHarnessRunner::new(
-            MockHarnessTransport::ok("local reply", DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL),
+            MockHarnessTransport::ok("local reply", DEFAULT_QWEN4_LOCAL_MODEL),
             Arc::new(crate::native_harness::MapSecretProvider::new()),
         );
         let executor = HarnessPromptExecutor::loopback_only(
-            vec![LoopbackPromptEndpoint::new("qwen4", LOCAL_URL, DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL)],
+            vec![LoopbackPromptEndpoint::new("qwen4", LOCAL_URL, DEFAULT_QWEN4_LOCAL_MODEL)],
             Arc::new(runner),
         )
         .with_cli_runner(Arc::new(TestCloudCli(primary)))
@@ -8295,7 +8345,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         assert_eq!(resp.status, 200);
         let body = parse_json_body(&resp);
         assert_eq!(body["provider"], "qwen4");
-        assert_eq!(body["model"], DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL);
+        assert_eq!(body["model"], DEFAULT_QWEN4_LOCAL_MODEL);
         assert_eq!(body["reply"], "local reply");
         assert_eq!(body["auto_classification"]["routed_tier"], "local");
         let trace = cfg.prompt_trace_store.snapshot(PROMPT_ID, None);
@@ -8474,7 +8524,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                     LoopbackPromptEndpoint::new(
                         "qwen4",
                         local_url,
-                        DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL,
+                        DEFAULT_QWEN4_LOCAL_MODEL,
                     ),
                     LoopbackPromptEndpoint::new("colab", colab_url, DEFAULT_QWEN4_COLAB_T4_MODEL),
                 ],
@@ -8602,7 +8652,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         // and 3 colab requests (1 research_analysis skipping local, 1 concurrency=2 overflow, 1 low capability score).
         let (qwen_port, _, qwen_handle) = spawn_mock_openai_loopback_server(
             "local qwen4 ok",
-            DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL,
+            DEFAULT_QWEN4_LOCAL_MODEL,
             1,
         );
         let (bonsai_port, _, bonsai_handle) =
@@ -8647,7 +8697,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                     LoopbackPromptEndpoint::new(
                         "qwen4",
                         qwen_url.clone(),
-                        DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL,
+                        DEFAULT_QWEN4_LOCAL_MODEL,
                     ),
                     LoopbackPromptEndpoint::new("bonsai", bonsai_url.clone(), DEFAULT_BONSAI_MODEL),
                     LoopbackPromptEndpoint::new(
@@ -8763,7 +8813,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 .record_outcome(
                     &RecordOutcomeRequest {
                         provider: "qwen4".into(),
-                        model: DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL.into(),
+                        model: DEFAULT_QWEN4_LOCAL_MODEL.into(),
                         category: None,
                         outcome: TaskOutcome::Fail,
                         latency_ms: None,
@@ -9429,7 +9479,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                     LoopbackPromptEndpoint::new(
                         "qwen4",
                         local_gated_url.clone(),
-                        DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL,
+                        DEFAULT_QWEN4_LOCAL_MODEL,
                     ),
                     LoopbackPromptEndpoint::new(
                         "colab",
@@ -9623,7 +9673,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         let endpoints = vec![LoopbackPromptEndpoint::new(
             "qwen4",
             local_url.clone(),
-            DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL,
+            DEFAULT_QWEN4_LOCAL_MODEL,
         )];
         let probe = Arc::new(CachedLoopbackHealthProbe::with_defaults(Arc::new(
             StubHealthProbe {
@@ -9785,7 +9835,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                     LoopbackPromptEndpoint::new(
                         "qwen4",
                         local_url.clone(),
-                        DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL,
+                        DEFAULT_QWEN4_LOCAL_MODEL,
                     ),
                     LoopbackPromptEndpoint::new(
                         "colab",
@@ -9818,7 +9868,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             .recv_timeout(Duration::from_secs(3))
             .expect("t1 should hold local slot");
 
-        // 2. Send `provider: "auto"` with local model hint `qwen4-35b-abliterated-ud-iq4_xs`
+        // 2. Send `provider: "auto"` with the local Qwen4 model hint
         //    (which `infer_provider_from_model` rewrites to `"qwen4"`). Because `qwen4` is busy,
         //    it retries via loopback and routes to free `colab` instead of returning 429.
         let cfg_t2 = cfg.clone();
@@ -9832,7 +9882,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
             let body = serde_json::to_vec(&json!({
                 "prompt": "auto with local hint to colab",
                 "provider": "auto",
-                "model": "qwen4-35b-abliterated-ud-iq4_xs"
+                "model": DEFAULT_QWEN4_LOCAL_MODEL
             }))
             .unwrap();
             route_with_web_host(&http_post("/v1/prompt", &body, ""), &snap, &cfg_t2, None, fixed_now())
@@ -9850,7 +9900,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         let auto_hint_body = serde_json::to_vec(&json!({
             "prompt": "auto with local hint to cloud",
             "provider": "auto",
-            "model": "qwen4-35b-abliterated-ud-iq4_xs"
+            "model": DEFAULT_QWEN4_LOCAL_MODEL
         }))
         .unwrap();
         let r_auto_cloud = route_with_web_host(
@@ -9865,7 +9915,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
 
         let omitted_hint_body = serde_json::to_vec(&json!({
             "prompt": "omitted provider with local hint to cloud",
-            "model": "qwen4-35b-abliterated-ud-iq4_xs"
+            "model": DEFAULT_QWEN4_LOCAL_MODEL
         }))
         .unwrap();
         let r_omitted_cloud = route_with_web_host(
@@ -9924,7 +9974,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
 
         let exec = HarnessPromptExecutor::loopback_only(
             vec![
-                LoopbackPromptEndpoint::new("qwen4", local_url, DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL),
+                LoopbackPromptEndpoint::new("qwen4", local_url, DEFAULT_QWEN4_LOCAL_MODEL),
                 LoopbackPromptEndpoint::new("colab", colab_url, DEFAULT_QWEN4_COLAB_T4_MODEL),
             ],
             Arc::new(default_loopback_prompt_runner(Duration::from_secs(2))),
@@ -10440,6 +10490,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 vector_fallback_reason: None,
                 ..Default::default()
             },
+            rag_reason: "test".to_owned(),
             rag_status: "ok".to_owned(),
             rag_sources: vec!["docs:docs/guide.md".to_owned()],
             injected_bytes: post_prompt.len() - base_prompt.len(),

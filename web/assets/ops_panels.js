@@ -58,7 +58,7 @@
       headers["Content-Type"] = "application/json";
       body = JSON.stringify(opts.body);
     }
-    const privateRoute = /^\/v1\/(?:wake\/|experiments(?:\/|$)|harnesses$)/.test(url);
+    const privateRoute = /^\/v1\/(?:wake\/|experiments(?:\/|$)|harnesses$|reviews(?:\/|$))/.test(url);
     const send = privateRoute && window.fwPrivateFetch || fetch;
     const res = await send(url, { method, credentials: "same-origin", redirect: "error", cache: "no-store", headers, body });
     let data = null;
@@ -367,7 +367,11 @@
         renderReview(data.review);
       } catch (err) { showUnavailable({ tag: reviewsCard.tag, body: reviewOut }, err); }
     }
-    const lookupReview = id => showReview(() => request("/v1/reviews/" + encodeURIComponent(id)));
+    const lookupReview = id => {
+      const clean = String(id || "").trim();
+      if (!clean) return showUnavailable({ tag: reviewsCard.tag, body: reviewOut }, new Error("missing_review_id"));
+      return showReview(() => request("/v1/reviews/" + encodeURIComponent(clean)));
+    };
     const createReview = payload => showReview(() => request("/v1/reviews", { method: "POST", body: payload }));
     reviewsCard.tag.textContent = "READY";
     reviewsCard.body.replaceChildren(

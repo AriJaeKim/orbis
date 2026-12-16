@@ -40,6 +40,7 @@ pub mod dynamic_rag;
 pub mod engine_limits_gate;
 mod frozen_context;
 mod grants;
+mod agent_rules;
 pub mod export_import_routes;
 pub mod feature_requests;
 mod gemini;

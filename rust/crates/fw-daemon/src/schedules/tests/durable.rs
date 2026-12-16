@@ -8,6 +8,7 @@ fn durable_schedule_replay_returns_original_record_even_after_update() {
     let submit = |name: &str| {
         ScheduleStore::open(&path).unwrap().submit(
             CreateScheduleBody {
+                auto_retire: false,
                 client_request_id: Some("req".into()),
                 schedule: interval_req(name, 60),
             },
@@ -84,6 +85,7 @@ fn durable_schedule_key_is_scoped_to_original_target() {
         schedule.prompt = format!("private {target}");
         store.submit(
             CreateScheduleBody {
+                auto_retire: false,
                 client_request_id: Some("key".into()),
                 schedule,
             },
@@ -143,4 +145,52 @@ fn durable_builtin_console_busy_releases_only_its_receipt() {
     let report = dispatch(run.clone());
     assert_eq!((report.failed, report.retried), (1, 0));
     assert!(svc.store().reserve_execution(&run).unwrap().is_none());
+}
+
+#[test]
+fn schedule_auto_retire_survives_restart_and_preserves_pending_and_ordinary_records() {
+    let dir = crate::storage::tests::temp_root("one-shot");
+    let file = dir.join(SCHEDULES_FILE_NAME);
+    let store = ScheduleStore::open(&file).unwrap();
+    let create = |marked, status, limit| {
+        let mut schedule = interval_req("[run-now] test", 60);
+        schedule.status = Some(status);
+        schedule.max_iterations = Some(limit);
+        store.submit(CreateScheduleBody {
+            client_request_id: None, auto_retire: marked, schedule,
+        }, 0)
+    };
+    assert!(create(true, ScheduleStatus::Active, 1).is_err());
+    assert!(create(true, ScheduleStatus::Paused, 2).is_err());
+    let ordinary = create(false, ScheduleStatus::Paused, 1).unwrap().id;
+    let abandoned = create(true, ScheduleStatus::Paused, 1).unwrap();
+    assert!(abandoned.to_compact().auto_retire);
+    let abandoned = abandoned.id;
+    let id = create(true, ScheduleStatus::Paused, 1).unwrap().id;
+    let service = ScheduleService::new(ScheduleStore::open(&file).unwrap(), Box::new(RecordOnlyDispatcher));
+    service.request_run(&id, 1).unwrap();
+    let grace = 300_000;
+    service.tick(grace);
+    assert!(service.store().get(&abandoned).unwrap().is_none());
+    assert!(service.store().get(&id).unwrap().is_some());
+    let finished = service.store().get(&id).unwrap().unwrap().run_history[0].finished_at_ms.unwrap();
+    service.tick(finished + grace);
+    let reopened = ScheduleStore::open(&file).unwrap();
+    assert!(reopened.get(&id).unwrap().is_none());
+    assert!(reopened.get(&ordinary).unwrap().is_some());
+}
+
+#[test]
+fn schedule_retry_uses_http_receipt_fields_not_diagnostic_substrings() {
+    let exit = |program, code| crate::web_host_routes::cli_exit_failure(
+        program, Some(code), b"unknown option", b"",
+    ).to_string();
+    let wrapped = |reason| format!("schedule dispatch HTTP 502: prompt_backend_error {reason}");
+    assert!(is_transient_cli_failure(&wrapped(exit("codex", 101))));
+    assert!(!is_transient_cli_failure(&wrapped(exit("codex", 1010))));
+    let auth = exit("gemini", 41);
+    assert!(auth.contains("auth_error") && auth.contains("Sign in again"));
+    assert!(!is_transient_cli_failure(&auth));
+    assert!(!is_transient_cli_failure(&wrapped(auth)));
+    assert!(!exit("codex", 41).contains("auth_error"));
 }

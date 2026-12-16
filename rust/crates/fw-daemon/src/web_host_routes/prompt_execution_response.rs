@@ -97,16 +97,21 @@ pub(super) fn execution_response(
             {
                 cfg.prompt_wake_inbox.mark_applied_to_prompt(&applied_wakes);
             }
+            let mut execution = trace_store.zip(prompt_id.as_deref())
+                .map(|(store, id)| store.execution(id, &out.provider)).unwrap_or_default();
+            execution.insert("provider".into(), json!(out.provider));
+            execution.entry("model").or_insert_with(|| json!(out.model));
             let thread_reply_truncated = match recording {
                 Some((store, id)) => {
                     let Ok(store) = store.lock() else {
                         return error(500, "thread_reply_save_failed");
                     };
-                    let Ok(message) = append_thread_prompt_message(
+                    let Ok(message) = super::prompt_inputs::append_prompt_with_metadata(
                         &store,
                         id,
                         "assistant",
                         &out.reply,
+                        Some(Value::Object(execution.clone())),
                         Utc::now(),
                     ) else {
                         return error(500, "thread_reply_save_failed");
@@ -140,20 +145,19 @@ pub(super) fn execution_response(
                     prompt: bound_redacted_text(&resolved.prompt, MAX_PROMPT_HISTORY_TEXT_CHARS),
                     reply: bound_redacted_text(&out.reply, MAX_PROMPT_HISTORY_TEXT_CHARS),
                     provider: out.provider.clone(),
-                    model: out.model.clone(),
+                    model: execution["model"].as_str().unwrap_or(&out.model).to_owned(),
                     project: resolved.project.clone(),
-                    effort: resolved.effort.clone(),
+                    effort: execution.get("effort").and_then(Value::as_str).map(str::to_owned),
+                    usage: execution.get("usage").cloned(),
                     latency_ms: Some(latency_ms),
                     rag_trace: Some(rag_trace_payload.clone()),
                 };
                 let _ = append_prompt_history(history_path, entry);
             }
             let routed_tier = AutoRouteTier::from_provider(&out.provider).as_str();
-            let mut body_obj = Map::new();
+            let mut body_obj = execution;
             body_obj.insert("ok".to_owned(), Value::Bool(true));
             body_obj.insert("reply".to_owned(), Value::String(out.reply));
-            body_obj.insert("provider".to_owned(), Value::String(out.provider));
-            body_obj.insert("model".to_owned(), Value::String(out.model));
             if let Some((_, id)) = recording {
                 body_obj.insert("thread_id".to_owned(), json!(id));
                 body_obj.insert(

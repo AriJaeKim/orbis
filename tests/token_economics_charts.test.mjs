@@ -326,3 +326,16 @@ test("Orbis toggle preserves a flowchart view it interrupted", () => {
   api.orbisView.setView("orbit");
   assert.ok(ids["orb-stage-wrap"].classList.contains("is-flowchart"), "flowchart restored");
 });
+
+test("priced shares keep tiny, zero and unknown amounts distinct and give concrete next steps", () => {
+  const { api } = load();
+  const payload = partialPayload();
+  payload.priced_cost_by_type = { input: 1, output: 3, cache_read: 0.001, cache_write: 0, unsplit: null };
+  const root = api.buildCharts(payload, "all");
+  const legend = byClass(root, "fwte-donut-legend")[0];
+  const values = byClass(legend, "fwte-dim").map(el => el.textContent);
+  assert.deepEqual(values, ["25.0%", "<0.1%", "0.0%", "75.0%", "—"]);
+  assert.match(legend.textContent, /\$1\.0025\.0%/);
+  const guide = byClass(root, "tok-split-guide")[0].textContent;
+  for (const tip of ["same order", "trim logs", "request a diff"]) assert.ok(guide.includes(tip));
+});

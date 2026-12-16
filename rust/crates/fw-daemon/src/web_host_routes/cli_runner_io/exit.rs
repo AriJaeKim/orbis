@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 
 const PREFIX: &str = "cli_failed ";
 const MAX_DIAGNOSTIC_BYTES: usize = 48;
+const GEMINI_AUTH_EXIT: i32 = 41;
+const GEMINI_AUTH_HINT: &str = "Sign in again with Gemini CLI on this host";
 const MARKERS: &[(&str, &[&str])] = &[
     (
         "quota_exhausted",
@@ -84,7 +86,16 @@ pub(crate) struct CliExit {
 }
 
 impl CliExit {
+    pub(crate) fn retryable(&self) -> bool {
+        self.failure_category != "auth_error" && self.failure_category != "authentication"
+            && (self.exit_code == Some(101)
+                || matches!(self.failure_category.as_str(), "process_error" | "timeout"))
+    }
+
     fn valid(&self) -> bool {
+        if self.provider == "gemini" && self.exit_code == Some(GEMINI_AUTH_EXIT) {
+            return self.failure_category == "auth_error" && self.diagnostic == GEMINI_AUTH_HINT;
+        }
         matches!(
             self.provider.as_str(),
             "claude" | "codex" | "agy" | "gemini" | "unknown"
@@ -96,12 +107,21 @@ impl CliExit {
 
     pub(crate) fn from_error(error: &serde_json::Value) -> Option<Self> {
         let exit: Self = serde_json::from_value(error.clone()).ok()?;
-        exit.valid().then_some(exit)
+        exit.canonical()
     }
 
     pub(crate) fn parse(raw: &str) -> Option<Self> {
         let exit: Self = serde_json::from_str(raw.strip_prefix(PREFIX)?).ok()?;
-        exit.valid().then_some(exit)
+        exit.canonical()
+    }
+
+    // Gemini CLI defines 41 as fatal authentication, even with misleading stderr.
+    fn canonical(mut self) -> Option<Self> {
+        if self.provider == "gemini" && self.exit_code == Some(GEMINI_AUTH_EXIT) {
+            self.failure_category = "auth_error".into();
+            self.diagnostic = GEMINI_AUTH_HINT.into();
+        }
+        self.valid().then_some(self)
     }
 
     pub(crate) fn summary(&self) -> String {
@@ -139,11 +159,12 @@ pub(crate) fn cli_exit_failure(
         failure_category: category.to_owned(),
         diagnostic: diagnostic.to_owned(),
     };
-    if !exit.valid() {
+    if !matches!(program, "claude" | "codex" | "agy" | "gemini") {
         exit.provider = "unknown".into();
     }
+    let exit = exit.canonical().expect("static CLI receipt");
     let summary = exit.summary();
-    match category {
+    match exit.failure_category.as_str() {
         "quota_exhausted" => PromptError::QuotaExhausted(summary),
         "timeout" => PromptError::Timeout(summary),
         _ => PromptError::Backend(summary),

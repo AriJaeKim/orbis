@@ -934,6 +934,7 @@ impl AdHocStore {
         };
         core.attach(&mut resolved_req, Some(&thread_id), String::new(), false);
         let fallback_ctx = auto_route_policy.clone().map(|policy| AutoFallbackContext {
+            scheduled_auto: false,
             status: snap.status.clone(),
             providers: snap.providers.clone(),
             policy,

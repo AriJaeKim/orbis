@@ -56,3 +56,9 @@ test("legacy and invalid telemetry leave the existing details intact", () => {
   assert.ok(unknown.includes("Lexical fallback"));
   assert.doesNotMatch(unknown.join(" "), /<img>|Stages:/);
 });
+
+test("skipped traces retain the exact reason in the summary", () => {
+  const card = window.fwCreateRagTraceCard({ rag_engine: "none", rag_status: "skipped",
+    rag_hits: 0, rag_latency_ms: 0, rag_reason: "casual_chat_no_repo_cue" });
+  assert.match(card.children[0].children[0].children[1].textContent, /casual_chat_no_repo_cue/);
+});

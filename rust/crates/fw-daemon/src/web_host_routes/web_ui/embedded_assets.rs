@@ -96,6 +96,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/backlog_panel.js"),
     ),
     (
+        "chat_execution.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/chat_execution.js"),
+    ),
+    (
         "chats_delegate_recovery.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/chats_delegate_recovery.js"),
@@ -174,6 +179,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         "monitor_visibility_gate.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/monitor_visibility_gate.js"),
+    ),
+    (
+        "schedule-run.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/schedule-run.js"),
     ),
     (
         "schedule-compute.js",
@@ -424,5 +434,20 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         "styles/main-console-editorial.css",
         WEB_UI_CONTENT_TYPE_CSS,
         include_bytes!("../../../../../../web/assets/styles/main-console-editorial.css"),
+    ),
+    (
+        "styles/wave9e-layout.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/wave9e-layout.css"),
+    ),
+    (
+        "styles/agent-rules-editor.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/agent-rules-editor.css"),
+    ),
+    (
+        "agent_rules_editor.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/agent_rules_editor.js"),
     ),
 ];

@@ -22,6 +22,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod dflash2;
+
 const CONFIG_FILE: &str = "local-llm.json";
 pub(crate) const MAX_CONFIG_BYTES: usize = 16 * 1024;
 const LOCAL_LLM_HEALTH_TIMEOUT_MS: u64 = 600;
@@ -46,6 +48,8 @@ struct Config {
     port: u16,
     alias: Option<String>,
     extra_args: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dflash2: Option<dflash2::Settings>,
 }
 
 impl Default for Config {
@@ -57,6 +61,7 @@ impl Default for Config {
             port: DEFAULT_LOCAL_LLM_PORT,
             alias: None,
             extra_args: Vec::new(),
+            dflash2: None,
         }
     }
 }
@@ -77,6 +82,7 @@ impl Config {
             return Err("Enter a non-empty alias of at most 128 bytes, or clear it.");
         }
         validate_extra_args(&self.extra_args)?;
+        dflash2::validate(self)?;
         for (path, kind) in [
             (self.binary_path.as_deref(), FileKind::Binary),
             (self.model_path.as_deref(), FileKind::Model),
@@ -230,6 +236,7 @@ fn discover(root: PathBuf, kind: FileKind) -> Option<PathBuf> {
                 dirs.push((path, depth + 1));
             } else if meta.is_file()
                 && kind.matches(&path)
+                && (!matches!(kind, FileKind::Model) || dflash2::allowed_target(&path))
                 && first.as_ref().is_none_or(|selected| &path < selected)
             {
                 first = Some(path);
@@ -475,6 +482,7 @@ impl LocalLlm {
             for (path, kind) in [
                 (config.binary_path.as_deref(), FileKind::Binary),
                 (config.model_path.as_deref(), FileKind::Model),
+                (config.dflash2.as_ref().and_then(|s| s.draft_model_path.as_deref()), FileKind::Model),
             ] {
                 // Keep the stable Homebrew link in the saved config. Resolve
                 // and revalidate it again at launch after formula upgrades.
@@ -686,7 +694,9 @@ fn start(
             .as_deref()
             .filter(|path| FileKind::Model.valid_path(path))
             .ok_or(ApiError(409, "model_missing", FileKind::Model.path_error()))?;
-        let mut child = ChildGuard::spawn_in_tree(&mut build_command(binary, model, &config, endpoint))
+        let mut command = build_command(binary, model, &config, endpoint);
+        dflash2::configure(&mut command, &config, || dflash2::probe(binary))?;
+        let mut child = ChildGuard::spawn_in_tree(&mut command)
             .map_err(|_| ApiError(503, "launch_failed", "Could not start llama-server. Check that the configured binary can run on this machine."))?;
         state.managed = Some(Managed {
             pid: child.child_mut().id(),
@@ -709,7 +719,7 @@ fn start(
 }
 
 fn build_command(binary: &Path, model: &Path, config: &Config, endpoint: Endpoint) -> Command {
-    let mut command = Command::new(binary);
+    let mut command = server_command(binary);
     command
         .arg("--model")
         .arg(model)
@@ -724,6 +734,12 @@ fn build_command(binary: &Path, model: &Path, config: &Config, endpoint: Endpoin
     if let Some(alias) = &config.alias {
         command.arg("--alias").arg(alias);
     }
+    command
+}
+
+// The capability probe and managed launch must see the same sanitized environment.
+fn server_command(binary: &Path) -> Command {
+    let mut command = Command::new(binary);
     for (key, _) in std::env::vars_os() {
         if key
             .to_string_lossy()

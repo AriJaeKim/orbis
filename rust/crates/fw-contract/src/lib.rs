@@ -178,6 +178,8 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("GET", "/v1/mcp", Ui, "Read MCP server inventory", true),
     route("POST", "/v1/mcp/servers", Operator, "Upsert an MCP server entry", true),
     route("GET", "/v1/grants", Ui, "Read standing grants verification status", true),
+    route("GET", "/v1/agent-rules", Ui, "Read shared agent rules and harness sync status", true),
+    route("PUT", "/v1/agent-rules", Operator, "Save shared agent rules and sync harness files", true),
     route("GET", "/v1/projects", Ui, "List registered projects", true),
     route("GET", "/v1/projects/{project_id}/memory", Ui, "List or search project memories", true),
     route("POST", "/v1/projects/{project_id}/memory", Ui, "Create a project memory", true),

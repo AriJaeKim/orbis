@@ -193,6 +193,7 @@ impl WebHostConfig {
             active_thread_prompts: Arc::default(),
             scheduled_turn: false,
             schedule_orchestrator: false,
+            schedule_auto: false,
             scheduled_compute: None,
             held_prompts: None,
             prompt_threads: None,

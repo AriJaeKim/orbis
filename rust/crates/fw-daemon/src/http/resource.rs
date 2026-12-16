@@ -173,6 +173,7 @@ pub(super) enum Resource<'a> {
     Cores,
     CoreVerify,
     Grants,
+    AgentRules,
     LoopsCatalog,
     LoopsToggle,
     AutoPolicy,

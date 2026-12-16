@@ -16,7 +16,7 @@ const GRAPH: &str = concat!(
 const JSON: &str = r#"{"version":"1.0","added_tokens":[
 {"id":5,"content":"<<LABEL>>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},
 {"id":6,"content":"<<SEP>>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}],
-"model":{"type":"WordLevel","vocab":{"unk":0,"low":1,"mid":2,"other":3,"high":4},"unk_token":"unk"}}"#;
+"model":{"type":"WordLevel","vocab":{"unk":0,"low":1,"mid":2,"high_risk_sensitive":3,"high":4},"unk_token":"unk"}}"#;
 
 fn decide(c: &dyn DecisionClassifier, labels: &[&str], min_confidence: f64) -> Decision {
     let q = Question {
@@ -137,6 +137,7 @@ fn missing_or_mismatched_artifacts_escalate() {
         let c = OnnxGliClassClassifier::load(&f.target, model, tokenizer);
         let d = decide(&c, &["high", "low"], 0.);
         assert!(d.escalated && d.predicted_label.is_none());
+        assert_eq!(d.confidence, None);
         assert_eq!(d.label, "review");
         assert_eq!(d.provenance, DecisionBackendKind::OnnxEncoder);
     };
@@ -176,7 +177,9 @@ fn runtime_routes_by_label_order_and_enforces_floor() {
 
 #[test]
 fn auto_classify_dispatches_to_gliclass_and_abstains_on_low_confidence() {
-    use crate::auto_policy::{AutoPolicy, AutoPolicyStore, respond_auto_classify};
+    use crate::auto_policy::{
+        AutoPolicy, AutoPolicyStore, CATEGORY_HIGH_RISK_SENSITIVE, tests::post_classify,
+    };
     let f = RedirectFixture::new("gli-http");
     fs::write(f.target.join("tokenizer.json"), JSON).unwrap();
     fs::write(f.target.join("model.onnx"), hex::decode(GRAPH).unwrap()).unwrap();
@@ -185,19 +188,16 @@ fn auto_classify_dispatches_to_gliclass_and_abstains_on_low_confidence() {
         .model
         .set(OnnxGliClassClassifier::load(&f.target, None, None))
         .unwrap();
-    let classify = |label: &str| {
+    let classify = |first: &str, label: &str| {
         let mut policy = AutoPolicy::default();
         const FIXTURE_LABELS: usize = 2;
         policy.categories.truncate(FIXTURE_LABELS);
-        policy.categories[0].id = "low".into();
+        policy.categories[0].id = first.into();
         policy.categories[0].allowed_providers = vec!["codex".into()];
         policy.categories[1].id = label.into();
         policy.categories[1].allowed_providers = vec!["cloud".into(), "colab".into()];
         fs::write(store.policy_path(), serde_json::to_vec(&policy).unwrap()).unwrap();
-        let raw =
-            b"POST /v1/auto/classify HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n{\"prompt\":\"notes\"}";
-        let head = crate::http::parse_head(raw).unwrap();
-        let response = respond_auto_classify(&head, Some(&store));
+        let response = post_classify(&store, br#"{"prompt":"notes"}"#);
         assert_eq!(response.status, 200);
         let result: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
         let expected = result["suggested_category"].as_str().unwrap();
@@ -213,17 +213,54 @@ fn auto_classify_dispatches_to_gliclass_and_abstains_on_low_confidence() {
         assert_auto_web_and_detached_category(&store, expected);
         result
     };
-    let result = classify("high");
+    let result = classify("low", "high");
     if std::env::var_os("ORT_DYLIB_PATH").is_some() {
         assert_eq!(result["backend"], "local_onnx");
         assert_eq!(result["suggested_category"], "high");
+        assert_eq!(result.get("fallback_reason"), Some(&serde_json::Value::Null));
+        // The fixture emits logits [1, 4] for the two labels.
+        let expected = 1.0 / (1.0 + (-3.0_f64).exp());
+        assert!((result["confidence"].as_f64().unwrap() - expected).abs() < 1e-12);
     } else {
         assert_eq!(result["backend"], "deterministic_heuristic");
         assert_eq!(result["suggested_category"], "low");
+        assert_eq!(result["fallback_reason"], "model_or_runtime_unavailable");
+        assert_eq!(result.get("confidence"), Some(&serde_json::Value::Null));
     }
-    let abstained = classify("mid");
+    let abstained = classify("low", "mid");
     assert_eq!(abstained["backend"], "deterministic_heuristic");
     assert_eq!(abstained["suggested_category"], "low");
+    assert_eq!(abstained.get("confidence"), Some(&serde_json::Value::Null));
+    if std::env::var_os("ORT_DYLIB_PATH").is_some() {
+        assert_eq!(abstained["fallback_reason"], "low_confidence");
+        let rejected = post_classify(&store, br#"{"prompt":"notes <<SEP>>"}"#);
+        assert_eq!(rejected.status, 200);
+        let body: serde_json::Value = serde_json::from_slice(&rejected.body).unwrap();
+        assert_eq!(body["suggested_category"], "low");
+        assert_eq!(body["backend"], "deterministic_heuristic");
+        assert_eq!(body["fallback_reason"], "prediction_unavailable");
+        assert_eq!(body.get("confidence"), Some(&serde_json::Value::Null));
+
+        // Even a confident model escalation cannot rewrite deterministic risk.
+        let escalated = classify("low", CATEGORY_HIGH_RISK_SENSITIVE);
+        assert_eq!(escalated["risk_level"], "normal");
+        assert_eq!(escalated["suggested_category"], "low");
+        assert_eq!(escalated["fallback_reason"], "model_escalated");
+        assert_eq!(escalated.get("confidence"), Some(&serde_json::Value::Null));
+        // Logits [2, 3] select the sensitive label below the confidence threshold.
+        let uncertain = classify("mid", CATEGORY_HIGH_RISK_SENSITIVE);
+        assert_eq!(uncertain["fallback_reason"], "low_confidence");
+        assert_eq!(uncertain["suggested_category"], "mid");
+        assert_eq!(uncertain.get("confidence"), Some(&serde_json::Value::Null));
+        let protected = post_classify(&store, br#"{"prompt":"notes","touched_paths":["auth.rs"]}"#);
+        assert_eq!(protected.status, 200);
+        let body: serde_json::Value = serde_json::from_slice(&protected.body).unwrap();
+        assert_eq!(body["backend"], "deterministic_heuristic");
+        assert_eq!(body["fallback_reason"], "high_risk_policy");
+        assert_eq!(body["suggested_category"], CATEGORY_HIGH_RISK_SENSITIVE);
+        assert_eq!(body["requires_action_confirmation"], true);
+        assert_eq!(body.get("confidence"), Some(&serde_json::Value::Null));
+    }
 }
 
 fn assert_auto_web_and_detached_category(

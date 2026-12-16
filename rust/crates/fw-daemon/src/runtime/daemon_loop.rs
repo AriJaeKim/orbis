@@ -175,6 +175,7 @@ where
         let mut executor = HarnessPromptExecutor::from_service(Arc::clone(service))
             .with_cli_runner(Arc::new(
                 crate::web_host_routes::StdCliPromptRunner::new()
+                    .with_media_state(dir.to_path_buf())
                     .with_codex_api_dir(skill_dir.clone()),
             ))
             .with_fw_dir(&fw_dir)

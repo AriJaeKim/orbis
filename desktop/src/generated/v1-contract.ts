@@ -71,6 +71,7 @@ export type CoreMode = "bundled" | "custom";
 export type CreateProjectMemory = Memory.CreateProjectMemory;
 export type CreateScheduleRequest = {
   actions_mode?: ActionsMode;
+  auto_retire?: boolean;
   backlog_repo?: string | null;
   cadence: ScheduleCadence;
   category?: ScheduleCategory | null;

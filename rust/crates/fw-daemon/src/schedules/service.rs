@@ -46,6 +46,7 @@ pub struct ScheduleService {
 #[derive(Default)]
 pub(super) struct RetryState {
     pub(super) waiting: Vec<RetryEntry>,
+    pub(super) running: BTreeSet<String>,
     /// First refused admission, preserved across repeated busy responses.
     pub(super) busy_since: BTreeMap<String, i64>,
     pub(super) recover_orphans: bool,
@@ -64,13 +65,10 @@ pub(super) struct RetryEntry {
 
 /// A CLI process failure worth one automatic retry (resource spike, not a bad prompt).
 pub(super) fn is_transient_cli_failure(reason: &str) -> bool {
-    if reason
-        .strip_prefix("cli_failed ")
-        .and_then(|receipt| serde_json::from_str::<serde_json::Value>(receipt).ok())
-        .and_then(|receipt| receipt["exit_code"].as_i64())
-        == Some(101)
-    {
-        return true;
+    // The console adds an HTTP context before the same bounded CLI receipt as Direct.
+    if let Some(start) = reason.find("cli_failed {") {
+        return crate::web_host_routes::CliExit::parse(&reason[start..])
+            .is_some_and(|exit| exit.retryable());
     }
     let reason = reason.to_ascii_lowercase();
     reason.contains("cli_failed")
@@ -353,6 +351,21 @@ impl ScheduleService {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    pub(crate) fn annotate_run(&self, schedule: &mut serde_json::Value) {
+        let Some(rows) = schedule.get_mut("run_history").and_then(serde_json::Value::as_array_mut) else {
+            return;
+        };
+        let retries = self.lock_retries();
+        for row in rows.iter_mut().filter(|row| row["status"] == "pending") {
+            let running = row["occurrence_id"].as_str().is_some_and(|id| retries.running.contains(id));
+            row["run_status"] = serde_json::json!(if running { "running" } else { "queued" });
+        }
+        drop(retries);
+        if let Some(row) = rows.last() {
+            schedule["last_run_status"] = row.get("run_status").unwrap_or(&row["status"]).clone();
+        }
+    }
+
     /// Manual and deferred runs accepted and not yet dispatched.
     pub fn pending_runs(&self) -> usize {
         self.lock_pending()
@@ -588,6 +601,9 @@ impl ScheduleService {
         }
         self.flush_pending_commits(&mut report);
         self.reconcile_pending(now_ms, &mut report);
+        if let Err(err) = self.store.retire_one_shots(now_ms) {
+            report.store_error.get_or_insert_with(|| format_error_outcome(&err));
+        }
         let windows = OnceCell::new();
         let quota_windows = || windows.get_or_init(|| self.dispatcher.quota_windows(now_ms));
         // Sampled at most once per tick, and only when cadence work is waiting.

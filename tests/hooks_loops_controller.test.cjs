@@ -331,9 +331,11 @@ test("catalog Run Now uses one paused single-run schedule and never a recurring 
   assert.deepEqual(rec.cadence, { kind: "cron", expression: "0 4 */3 * *" });
   assert.equal(rec.runs, 1);
   const second = await c.runLoopNow("model-capability-calibration");
-  assert.equal(second.scheduleId, first.scheduleId, "reuses the one-shot record");
-  assert.equal(rec.runs, 2);
-  assert.equal(srv.calls.filter(x => x.method === "POST" && x.url === "/v1/schedules").length, 1);
+  assert.equal(rec.auto_retire, true);
+  assert.notEqual(second.scheduleId, first.scheduleId, "a queued run consumes its one iteration");
+  assert.equal(rec.runs, 1);
+  assert.equal(srv.schedules.get(second.scheduleId).runs, 1);
+  assert.equal(srv.calls.filter(x => x.method === "POST" && x.url === "/v1/schedules").length, 2);
   assert.ok([...srv.schedules.values()].every(s => s.status !== "active"));
   assert.equal(c.state.loops.get("model-capability-calibration").schedule_id, undefined);
   assert.equal(c.state.customLoops.size, 0, "one-shot records are not custom loops");
@@ -370,6 +372,7 @@ test("custom loops are rebuilt from server records after a clean reload", async 
   await a.runLoopNow("design_cohesiveness_auditor");
   await a.setLoopEnrollment("design_cohesiveness_auditor", true);
 
+  srv.schedules.set("sched-temp", { id: "sched-temp", name: "Temporary", category: "custom", auto_retire: true });
   const b = mod.createController({ fetch: srv.fetch, storage: { fw_loop_overrides_v1: "{\"custom\":{\"ghost\":{}}}" } });
   await b.reload();
   const loops = [...b.state.customLoops.values()];
@@ -475,7 +478,8 @@ test("P1: missing or null opted_in/effective_active render as unknown, not OFF o
   c.state.customLoops.set("s1", { id: "s1", name: "Odd", cadence: "1h", active: null, status: "unknown" });
   const doc = fakeDoc();
   mod.renderLoops(doc, doc.host, c, {});
-  assert.deepEqual(find(doc.host, n => n.getAttribute("role") === "switch").map(s => s.getAttribute("aria-checked")), ["mixed", "mixed"]);
+  assert.equal(find(doc.host, n => n.getAttribute("role") === "switch").length, 0);
+  assert.equal(find(doc.host, n => n.textContent === "Unknown").length, 2);
   assert.equal(find(doc.host, n => /Status unknown$/.test(n.textContent)).length, 2);
 });
 
@@ -522,7 +526,8 @@ test("P2: Run Now never reuses a one-shot schedule whose provider or category is
   const third = await c.runLoopNow(id);
   assert.notEqual(third.scheduleId, second.scheduleId);
   assert.equal(srv.schedules.get(third.scheduleId).category, "autopilot");
-  assert.equal((await c.runLoopNow(id)).scheduleId, third.scheduleId, "a fully matching record is reused");
+  await c.loadSchedules();
+  assert.equal((await c.runLoopNow(id)).scheduleId, third.scheduleId, "matching unconsumed daemon record is reused");
 });
 
 test("status constants are exported and drive request bodies", async () => {

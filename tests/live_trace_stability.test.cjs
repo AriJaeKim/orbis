@@ -44,6 +44,7 @@ function harness() {
     }
   };
   const ctx = vm.createContext({
+    $: () => null,
     window, AbortSignal, Date: class extends Date { static now() { return now; } },
     CustomEvent: class { constructor(type, { detail }) { Object.assign(this, { type, detail }); } },
     document: { createElement: element, createTextNode: String, hidden: true },
@@ -64,6 +65,7 @@ function harness() {
     section("function summarizeOneLine(text, maxLen)", "  wrapOrbitEmit();") + "wrapOrbitEmit();" +
     section("const fwWorkingTurns =", "function getTraceIconMeta(") +
     section("function syncOrchWorkingBubble(", "function syncRunningComposerButtons(") +
+    require("./chat_thread_selection.cjs")(html) +
     section("let nativeT3 =", "window.__fwLoadChatThread ="), ctx);
   ctx.syncOrchWorkingBubble(true, "p");
   return { ctx, window, stream, store: window.PromptTraceStore,

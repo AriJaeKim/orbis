@@ -39,7 +39,7 @@ pub fn default_loopback_prompt_endpoints() -> Vec<LoopbackPromptEndpoint> {
         LoopbackPromptEndpoint::new(
             "qwen4",
             DEFAULT_QWEN4_ABLITERATED_BASE_URL,
-            DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL,
+            DEFAULT_QWEN4_LOCAL_MODEL,
         ),
         LoopbackPromptEndpoint::new("bonsai", DEFAULT_BONSAI_BASE_URL, DEFAULT_BONSAI_MODEL),
         LoopbackPromptEndpoint::new(

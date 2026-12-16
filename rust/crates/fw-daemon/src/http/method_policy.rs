@@ -111,7 +111,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
             method == "POST"
         }
         Resource::RagPolicy => matches!(method, "GET" | "HEAD" | "PUT" | "POST"),
-        Resource::ContextPolicy | Resource::AutoPolicy | Resource::Grants => {
+        Resource::ContextPolicy | Resource::AutoPolicy | Resource::Grants | Resource::AgentRules => {
             matches!(method, "GET" | "HEAD" | "PUT")
         }
         Resource::ThreadMessages(_)

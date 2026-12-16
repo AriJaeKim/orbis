@@ -128,23 +128,54 @@ pub struct HookSignals {
     pub observed: BTreeMap<String, String>,
 }
 
+fn split_command_tokens(command: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in command.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => current.push(ch),
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            None => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn is_shim_binary(token: &str) -> bool {
+    let base = token
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(token)
+        .to_ascii_lowercase();
+    base.strip_suffix(".exe").unwrap_or(&base) == hook_registry::SHIM_BINARY
+}
+
+fn parse_shim_module(command: &str) -> Option<String> {
+    let mut tokens = split_command_tokens(command.trim()).into_iter();
+    if !is_shim_binary(&tokens.next()?) {
+        return None;
+    }
+    let (name, _) = fw_hooks::cli::parse_cli(tokens.map(Into::into))?;
+    hook_registry::find(&name).map(|_| name)
+}
+
 /// Collect `fw-hook-shim --module` registrations from one client hook document.
 #[must_use]
 pub fn registered_modules(doc: &Value) -> BTreeMap<String, BTreeSet<String>> {
     let mut found: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut record = |event: &str, command: Option<&str>| {
-        let Some(rest) = command.and_then(|c| {
-            c.strip_prefix(hook_registry::SHIM_BINARY)?
-                .strip_prefix(" --module ")
-        }) else {
-            return;
-        };
-        let name = rest.split(' ').next().unwrap_or_default();
-        if hook_registry::find(name).is_some() {
-            found
-                .entry(name.to_owned())
-                .or_default()
-                .insert(event.to_owned());
+        if let Some(name) = command.and_then(parse_shim_module) {
+            found.entry(name).or_default().insert(event.to_owned());
         }
     };
     record(
@@ -153,6 +184,7 @@ pub fn registered_modules(doc: &Value) -> BTreeMap<String, BTreeSet<String>> {
     );
     for (event, groups) in doc["hooks"].as_object().into_iter().flatten() {
         for group in groups.as_array().into_iter().flatten() {
+            record(event, group["command"].as_str());
             for entry in group["hooks"].as_array().into_iter().flatten() {
                 record(event, entry["command"].as_str());
             }

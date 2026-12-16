@@ -28,11 +28,13 @@ function loops(t, item, schedules = {}) {
   const key = "fw_loop_overrides_v1";
   window.localStorage.setItem(key, JSON.stringify({ custom: item ? { [item.id]: item } : {} }));
   window.schedules = schedules;
+  window.eval(read("assets/schedule-run.js"));
+  window.confirm = () => true;
   window.waveACustomProviders = [];
   window.eval("const fwRetryRead = fn => fn();\n" +
-    section("function toast(msg)", "function slugify(", html.indexOf('id="fwWaveABCLogoScript"')) +
+    section("function toast(msg)", "  // WAVE A: Universal", html.indexOf('id="fwWaveABCLogoScript"')) +
     section("const LOOP_OVERRIDES_STORAGE_KEY", "if (loopsRefreshBtn) loopsRefreshBtn.addEventListener") +
-    "nativeSchedulesById = schedules; window.editor = { openLoopEditor, findLoopById, runLoopNowFromEditor, deleteOrResetLoopFromEditor };");
+    "nativeSchedulesById = schedules; window.editor = { openLoopEditor, findLoopById, runLoopNowFromEditor, saveLoopFromEditor, deleteOrResetLoopFromEditor };");
   const editor = window.editor;
   editor.openLoopEditor(editor.findLoopById(item?.id ?? Object.keys(schedules)[0]));
   return { calls, replies, editor, window, doc: window.document, saved: () => JSON.parse(window.localStorage.getItem(key)).custom };
@@ -48,7 +50,7 @@ test("active custom schedule reopens active and Run Now only queues its existing
 });
 
 for (const status of ["succeeded", "failed"]) {
-  test("Run Now deletes its temporary schedule after the run " + status, async t => {
+  test("Run Now leaves retirement to the daemon after the run " + status, async t => {
     const { calls, replies, editor, saved, window } = loops(t, { ...custom, enabled: true, schedule_id: "" });
     let poll;
     const waiting = new Promise(resolve => {
@@ -64,8 +66,7 @@ for (const status of ["succeeded", "failed"]) {
       [201, { schedule: { id: "sched-once" } }],
       [202, { queued: true }],
       detail("pending"),
-      detail(status),
-      [200, { deleted: true, id: "sched-once" }],
+      [200, { schedule: { auto_retire: false, run_history: [{ status }] } }],
     );
     const run = editor.runLoopNowFromEditor();
     await Promise.race([waiting, run]);
@@ -76,28 +77,73 @@ for (const status of ["succeeded", "failed"]) {
     assert.equal(calls[0][1], "/v1/schedules");
     assert.equal(calls[0][2].status, "paused");
     assert.equal(calls[0][2].max_iterations, 1);
+    assert.equal(calls[0][2].auto_retire, true);
+    assert.match(window.document.querySelector("#fwLoopEditStatusBanner").textContent, new RegExp(status));
     assert.deepEqual(calls.slice(1), [
       ["POST", "/v1/schedules/sched-once/run", {}],
       [undefined, "/v1/schedules/sched-once", undefined],
       [undefined, "/v1/schedules/sched-once", undefined],
-      ["DELETE", "/v1/schedules/sched-once", undefined],
     ]);
     assert.equal(saved()[custom.id].schedule_id, "");
     assert.equal(saved()[custom.id].enabled, true);
   });
 }
 
-test("Run Now cleans up when the daemon rejects the run", async t => {
+test("Run Now leaves a rejected temporary record for daemon retirement", async t => {
   const { calls, replies, editor, doc } = loops(t, { ...custom, schedule_id: "" });
   replies.push(
     [201, { schedule: { id: "sched-once" } }],
     [429, { error: "queue full" }],
-    [200, { deleted: true, id: "sched-once" }],
   );
   await editor.runLoopNowFromEditor();
-  assert.equal(calls.length, 3);
-  assert.deepEqual(calls[2], ["DELETE", "/v1/schedules/sched-once", undefined]);
+  assert.equal(calls.length, 2);
   assert.match(doc.querySelector("#fwLoopEditStatusBanner").textContent, /Run Now failed/);
+});
+
+test("Delete Loop names the shared task and cancel leaves it untouched", async t => {
+  const { calls, window, editor, saved } = loops(t, custom);
+  let text;
+  window.confirm = message => { text = message; return false; };
+  await editor.deleteOrResetLoopFromEditor();
+  assert.match(text, /Report/);
+  assert.equal(calls.length, 0);
+  assert.ok(saved()[custom.id]);
+});
+
+test("only a pending edit takes priority over daemon prompt and cadence", t => {
+  for (const pending_sync of [false, true]) {
+    const { editor } = loops(t, { ...custom, cadence: "daily", pending_sync }, {
+      "sched-abc": { id: "sched-abc", prompt: "Current", cadence: { kind: "interval", interval_secs: 3600 } },
+    });
+    const loop = editor.findLoopById(custom.id);
+    assert.equal(loop.prompt, pending_sync ? custom.prompt : "Current");
+    assert.equal(loop.cadence, pending_sync ? "daily" : "hourly");
+    if (!pending_sync) assert.equal(loop.enabled, null);
+  }
+});
+
+test("saving an unrelated field omits the unchanged daemon prompt and cadence", async t => {
+  const id = custom.schedule_id;
+  const current = { id, name: "Report", prompt: "Current", status: "active",
+    cadence: { kind: "interval", interval_secs: 3600 } };
+  const { doc, replies, calls, editor } = loops(t, { ...custom, cadence: "daily" }, { [id]: current });
+  doc.querySelector("#fwLoopEditName").value = "Renamed";
+  replies.push([200, { schedule: { ...current, name: "Renamed", prompt: "Newer" } }]);
+  await editor.saveLoopFromEditor();
+  assert.equal(calls[0][0], "PATCH");
+  assert.equal(calls[0][2].prompt, undefined);
+  assert.equal(calls[0][2].cadence, undefined);
+  assert.equal(editor.findLoopById(custom.id).prompt, "Newer");
+});
+
+test("Run Now on a saved task reports the backend cause after queue admission", async t => {
+  const { doc, replies, editor } = loops(t, custom);
+  replies.push([202, { queued: true, occurrence_id: "run" }],
+    [200, { schedule: { run_history: [{ occurrence_id: "run", status: "failed", summary: "quota_exhausted" }] } }]);
+  await editor.runLoopNowFromEditor();
+  const banner = doc.querySelector("#fwLoopEditStatusBanner");
+  assert.match(banner.textContent, /failed.*quota_exhausted/);
+  assert.ok(banner.classList.contains("is-err"));
 });
 
 test("Delete Loop retains UI state until the daemon confirms that exact ID", async t => {
@@ -155,11 +201,14 @@ test("Monitor sends a connected private bearer only to same-origin control route
   window.eval(read("assets/ops_panels.js"));
   const panels = window.fwOpsPanels.mount(window.document.querySelector("#monitor"));
   await panels.refreshAll();
-  for (const path of ["/v1/wake/status", "/v1/wake/inbox", "/v1/harnesses", "/v1/experiments"]) {
+  await panels.lookupReview("0123456789abcdef0123456789abcdef");
+  await panels.createReview({ base_ref: "dev", head_sha: "abcd" });
+  for (const path of ["/v1/wake/status", "/v1/wake/inbox", "/v1/harnesses", "/v1/experiments", "/v1/reviews/0123456789abcdef0123456789abcdef", "/v1/reviews"]) {
     assert.equal(calls.get(path), "Bearer synthetic", path);
   }
   assert.equal(calls.get("/v1/prs"), null);
   assert.throws(() => window.fwPrivateFetch("https://elsewhere.invalid/v1/harnesses"));
+  assert.throws(() => window.fwPrivateFetch("https://elsewhere.invalid/v1/reviews"));
 });
 
 test("local Markdown images and links render safe, zoomable thumbnails with escaped paths", t => {

@@ -78,6 +78,7 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         "/v1/cores/verify" => Some(Resource::CoreVerify),
         p if crate::cores::suffix(p).is_some() => Some(Resource::Cores),
         crate::grants::PATH => Some(Resource::Grants),
+        crate::agent_rules::PATH => Some(Resource::AgentRules),
         LOOPS_CATALOG_PATH => Some(Resource::LoopsCatalog),
         LOOPS_TOGGLE_PATH => Some(Resource::LoopsToggle),
         AUTO_POLICY_PATH => Some(Resource::AutoPolicy),

@@ -128,6 +128,7 @@ pub enum CancelOutcome {
 /// Errors produced by command planning or an [`AgentRunner`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunnerError {
+    CliNotFound,
     InvalidInput(String),
     NotFound(String),
     AlreadyTerminal(DelegateState),
@@ -138,6 +139,7 @@ pub enum RunnerError {
 impl fmt::Display for RunnerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::CliNotFound => f.write_str("cli_not_found"),
             Self::InvalidInput(msg) => write!(f, "invalid runner input: {msg}"),
             Self::NotFound(msg) => write!(f, "delegate run not found: {msg}"),
             Self::AlreadyTerminal(state) => {

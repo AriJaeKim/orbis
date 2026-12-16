@@ -1,4 +1,4 @@
-//! Descriptor-relative operations for Unix quarantine cleanup.
+//! Descriptor-relative operations for Unix file staging and quarantine cleanup.
 use std::{
     ffi::{CStr, CString, OsStr, OsString},
     fs::File,
@@ -67,6 +67,44 @@ fn open_child(parent: &File, name: &OsStr, flags: libc::c_int) -> io::Result<Fil
     }
     // SAFETY: openat returned a fresh owned descriptor, transferred exactly once.
     Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Stage and publish relative to one descriptor, even if an ancestor is renamed.
+pub(crate) fn atomic_private(parent: &Path, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+    let dir = open_root(parent)?;
+    let fd = dir.as_raw_fd();
+    let target = component(name)?;
+    let temp = format!(".fw-{}.tmp", crate::storage::nonce()?);
+    let source = component(OsStr::new(&temp))?;
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: dir and source live through openat. The variadic mode is promoted to int.
+    let raw = unsafe { libc::openat(fd, source.as_ptr(), flags, 0o600) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: openat returned an owned descriptor transferred exactly once.
+    let mut file = unsafe { File::from_raw_fd(raw) };
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        let pinned = dir.metadata()?;
+        let current = open_root(parent)?.metadata()?;
+        if (current.dev(), current.ino()) != (pinned.dev(), pinned.ino()) {
+            return Err(io::Error::other("media directory replaced"));
+        }
+        // SAFETY: both names are live, single components relative to the same open directory.
+        if unsafe { libc::renameat(fd, source.as_ptr(), fd, target.as_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = unlink(&dir, OsStr::new(&temp), &file);
+    }
+    result?;
+    dir.sync_all()
 }
 
 // Linux bind mounts can share st_dev with their parent. Compare mount IDs

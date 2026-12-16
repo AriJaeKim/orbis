@@ -1,6 +1,8 @@
 // GENERATED — DO NOT EDIT
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
 export const V1_ROUTES = Object.freeze({
+  getAgentRules: "/v1/agent-rules",
+  putAgentRules: "/v1/agent-rules",
   getApprovals: "/v1/approvals",
   postApprovalsIdDecide: "/v1/approvals/{id}/decide",
   postAttachments: "/v1/attachments",
@@ -121,6 +123,12 @@ export type { V1Requests, V1Responses, ErrorEnvelope } from "./v1-contract";
 type Request<M, P, T> = (method: M, path: P) => Promise<T>;
 
 export const V1_CLIENT = Object.freeze({
+  async getAgentRules<T>(request: Request<"GET", typeof V1_ROUTES.getAgentRules, T>) {
+    return request("GET", V1_ROUTES.getAgentRules);
+  },
+  async putAgentRules<T>(request: Request<"PUT", typeof V1_ROUTES.putAgentRules, T>) {
+    return request("PUT", V1_ROUTES.putAgentRules);
+  },
   async getApprovals<T>(request: Request<"GET", typeof V1_ROUTES.getApprovals, T>) {
     return request("GET", V1_ROUTES.getApprovals);
   },

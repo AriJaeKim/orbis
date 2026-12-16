@@ -132,6 +132,10 @@ impl std::error::Error for PromptError {}
 /// Fixed, prompt-free text for retry trace events (never raw provider stderr).
 pub(super) fn retry_trace_detail(err: &PromptError) -> String {
     match err {
+        PromptError::InvalidInput(msg) if msg == "prompt_interrupted" => {
+            "prompt_interrupted: The prompt was interrupted.".to_owned()
+        }
+        PromptError::ForbiddenModel(_) => "forbidden_model: The provider rejected the model.".to_owned(),
         PromptError::Backend(raw) => {
             let f = BackendFailure::classify(raw);
             format!("{}: {}", f.reason(), f.message())
@@ -313,6 +317,7 @@ pub(crate) fn is_cli_failure_detail(detail: &str) -> bool {
         detail,
         "permission_denied"
             | "authentication"
+            | "auth_error"
             | "invalid_arguments"
             | "terminated"
             | "process_error"
@@ -358,6 +363,11 @@ pub trait PromptExecutor: Send + Sync {
     /// fail closed with `503 no_eligible_provider`.
     fn supports_local_auto_fallback(&self) -> bool {
         false
+    }
+
+    /// Probe only after a failed Auto attempt.
+    fn loopback_retry_available(&self, _policy: &AutoRoutePolicy, _model: Option<&str>) -> bool {
+        self.supports_local_auto_fallback()
     }
 
     /// Whether this executor can dispatch an image to the selected cloud provider.

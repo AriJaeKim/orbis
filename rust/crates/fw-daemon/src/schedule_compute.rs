@@ -59,6 +59,7 @@ impl PromptExecutorScheduleDispatcher {
         let ram_used_pct = memory.map(|m| m.used_percent.floor() as u8);
         let mut skip_qwen = ram_used_pct.is_none_or(|p| p >= LOCAL_RAM_CEILING_PCT);
         let mut skip_colab = false;
+        let mut last_failure = None;
         // A retry permanently excludes one endpoint from this occurrence.
         loop {
             let enabled = |name: &str| {
@@ -151,17 +152,29 @@ impl PromptExecutorScheduleDispatcher {
                         .into(),
                     );
                 }
-                ComputeDecision::NoProvider => return Err(NO_TOOL_CAPABLE_PROVIDER.into()),
+                ComputeDecision::NoProvider => {
+                    return Err(last_failure.unwrap_or_else(|| NO_TOOL_CAPABLE_PROVIDER.into()));
+                }
                 ComputeDecision::AstraUnavailable(_) => return Err("astra_unavailable".into()),
                 ComputeDecision::ReplanRequired => return Err("replan_required".into()),
             }
             if run.execution_mode != ExecutionMode::Direct {
+                // Reuse only the alternatives admitted at this tier. An Astra
+                // trigger must never be downgraded to a fast provider.
+                let mut attempts = crate::http::schedule_dispatch::ComputeAttempts::default();
+                if !matches!(decision, ComputeDecision::Astra(_)) {
+                    attempts.local = local.map(|(_, exec, _)| exec);
+                    if attempts.local.is_some() {
+                        attempts.alternatives.extend(fast);
+                    }
+                    attempts.alternatives.extend(cloud.eligible_fallbacks);
+                }
                 return routes.ok_or("schedule_routes_unavailable")?.dispatch(
                     run,
                     &request,
                     true,
                     is_orchestrator,
-                    local.map(|(_, exec, _)| (exec, fast)),
+                    attempts,
                     &Snapshot {
                         status: &status,
                         providers: &providers,
@@ -177,16 +190,19 @@ impl PromptExecutorScheduleDispatcher {
                 Ok(out) if !out.reply.trim().is_empty() => {
                     return Ok(run.routing.provider_reply(&out.provider, &out.model, &out.reply));
                 }
-                Err(PromptError::Unavailable(ref msg))
-                    if decision == ComputeDecision::FastCloud && msg == "cli_not_found" =>
-                {
+                Err(err) if decision == ComputeDecision::FastCloud && schedule_can_fail_over(&err) => {
+                    if !matches!(&err, PromptError::Unavailable(m) if m == "cli_not_found") {
+                        last_failure = Some(err.to_string());
+                    }
+                    skip_qwen = true;
+                    skip_colab = true;
                     disable_provider_in_map(&mut providers, &request.provider);
                 }
-                Err(err @ (PromptError::InvalidInput(_) | PromptError::ForbiddenModel(_))) => {
+                Err(err) if !schedule_can_fail_over(&err) => {
                     return Err(err.to_string());
                 }
-                _ if endpoint == Some(LOCAL_PROVIDER_QWEN4) => skip_qwen = true,
-                _ if endpoint == Some(COLAB_PROVIDER) => skip_colab = true,
+                Err(_) if endpoint == Some(LOCAL_PROVIDER_QWEN4) => skip_qwen = true,
+                Err(_) if endpoint == Some(COLAB_PROVIDER) => skip_colab = true,
                 Err(err) => return Err(err.to_string()),
                 Ok(_) => return Err(CLI_EMPTY_OUTPUT.into()),
             }

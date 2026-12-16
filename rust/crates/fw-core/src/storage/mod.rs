@@ -22,6 +22,8 @@ mod platform;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod platform;
+#[cfg(windows)]
+pub use platform::{file_link_count, file_path_matches};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {

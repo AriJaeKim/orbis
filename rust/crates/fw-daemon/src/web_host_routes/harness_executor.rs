@@ -14,7 +14,7 @@ pub(super) fn default_loopback_prompt_runner(timeout: Duration) -> NativeHarness
         .saturating_add(LOOPBACK_PROMPT_WRITE_TIMEOUT)
         .saturating_add(bounded_read);
     NativeHarnessRunner::new(Arc::new(transport), Arc::new(MapSecretProvider::new()))
-        .with_request_timeout(total_timeout)
+        .with_request_timeout(total_timeout.min(timeout))
 }
 
 pub(super) struct FsColabAvailabilityChecker {
@@ -348,14 +348,38 @@ impl HarnessPromptExecutor {
         &self,
         request: &ResolvedPromptRequest,
         auto_policy: Option<&AutoRoutePolicy>,
-        mut reserved: Option<LocalConcurrencyPermit>,
+        reserved: Option<LocalConcurrencyPermit>,
     ) -> Result<PromptExecutionOutput, PromptError> {
+        self.execute_loopback(request, auto_policy, reserved, None, &thread_prompt_interrupted)
+    }
+
+    pub(crate) fn execute_loopback(
+        &self,
+        request: &ResolvedPromptRequest,
+        auto_policy: Option<&AutoRoutePolicy>,
+        mut reserved: Option<LocalConcurrencyPermit>,
+        trace: Option<&PromptTraceStore>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<PromptExecutionOutput, PromptError> {
+        let started = Instant::now();
         let Some(runner) = self.loopback_runner.as_ref() else {
             return Err(PromptError::Unavailable(format!(
                 "no harness target configured for provider {}",
                 request.provider
             )));
         };
+        let deadline = runner.deadline().map_err(loopback_text::classify)?;
+        let check = || {
+            if cancelled() {
+                Err(PromptError::InvalidInput("prompt_interrupted".into()))
+            } else if Instant::now() >= deadline {
+                Err(PromptError::Timeout("loopback_timeout".into()))
+            } else {
+                Ok(())
+            }
+        };
+        check()?;
+        loopback_text::validate(request)?;
         let candidates = self.ordered_loopback_candidates(
             &request.provider,
             request.model.as_deref(),
@@ -376,6 +400,7 @@ impl HarnessPromptExecutor {
         let managed = fw_core::managed_policy::read_system_managed_policy()
             .map_err(|_| PromptError::Unavailable(crate::managed::UNAVAILABLE.into()))?;
         for endpoint in candidates {
+            check()?;
             if !crate::managed::allows(managed.as_ref(), &endpoint.provider) {
                 last_err = Some(PromptError::Unavailable(crate::managed::DENIED.into()));
                 continue;
@@ -441,35 +466,7 @@ impl HarnessPromptExecutor {
                 } else {
                     None
                 };
-            let model = request
-                .model
-                .clone()
-                .unwrap_or_else(|| endpoint.model.clone());
-            if is_forbidden_model(&model) {
-                return Err(PromptError::ForbiddenModel("forbidden model".into()));
-            }
-            let target = if endpoint.provider == "bonsai" {
-                NativeProviderTarget::BonsaiLocal {
-                    base_url: endpoint.base_url.clone(),
-                    model: model.clone(),
-                }
-            } else {
-                NativeProviderTarget::Qwen4AbliteratedLocal {
-                    base_url: endpoint.base_url.clone(),
-                    model: model.clone(),
-                }
-            };
-            let mut messages = request.history.clone();
-            messages.push(ChatMessage::user(request.prompt.clone()));
-            let mut chat_req = NativeChatRequest::new(target, messages);
-            if endpoint.provider == "qwen4" {
-                let wants_deep_thinking = request.effort.as_deref().is_some_and(|e| {
-                    matches!(e.trim().to_ascii_lowercase().as_str(), "high" | "xhigh" | "max")
-                });
-                if !wants_deep_thinking {
-                    chat_req = chat_req.with_enable_thinking(false);
-                }
-            }
+            let (mut chat_req, local_qwen) = loopback_text::packet(request, endpoint)?;
             if let (Some(tiers), Some(fw_dir)) =
                 (colab_tiers_for_endpoint(endpoint), self.fw_dir.as_deref())
             {
@@ -484,53 +481,58 @@ impl HarnessPromptExecutor {
                     }
                 }
             }
-            let started = Instant::now();
-            match runner.complete(&chat_req) {
+            check()?;
+            Self::trace_dispatch(request, trace, &endpoint.provider, chat_req.target.model());
+            let result = runner.complete_until(&chat_req, deadline, cancelled);
+            // The runner enforces the transport deadline. A completed reply survives
+            // expiry during parsing, but cancellation always wins.
+            if cancelled() {
+                return Err(PromptError::InvalidInput("prompt_interrupted".into()));
+            }
+            let result = result
+                .map_err(loopback_text::classify)
+                .and_then(|response| {
+                    crate::native_harness::qwen::check_reply(&response, local_qwen)
+                        .map_err(loopback_text::classify)?;
+                    Ok(response)
+                });
+            match result {
                 Ok(resp) => {
-                    if is_forbidden_model(&resp.model) {
-                        return Err(PromptError::ForbiddenModel("forbidden model".into()));
-                    }
-                    let latency_ms =
-                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                     return Ok(PromptExecutionOutput {
                         reply: secrets::redact_string(&resp.content),
                         provider: endpoint.provider.clone(),
                         model: resp.model,
-                        latency_ms: Some(latency_ms),
+                        latency_ms: Some(elapsed_millis_u64(started)),
                     });
                 }
-                Err(NativeHarnessError::ForbiddenModel(msg)) => {
-                    return Err(PromptError::ForbiddenModel(msg));
+                Err(err @ (PromptError::InvalidInput(_) | PromptError::ForbiddenModel(_))) => {
+                    return Err(err);
                 }
-                Err(NativeHarnessError::InvalidConfig(msg)) => {
-                    return Err(PromptError::InvalidInput(msg));
-                }
-                Err(NativeHarnessError::TransportIo(msg)) => {
-                    let lower = msg.to_ascii_lowercase();
-                    if lower.contains("deadline") || lower.contains("timed out") {
-                        last_err = Some(PromptError::Timeout("loopback_timeout".into()));
-                    } else {
-                        last_err = Some(PromptError::Unavailable("loopback_unreachable".into()));
+                Err(err) => {
+                    if let (Some(store), Some(pid)) = (trace, request.prompt_id.as_deref())
+                        && is_valid_thread_output_id(pid)
+                    {
+                        let provider = match endpoint.provider.as_str() {
+                            "qwen4" => "Qwen4",
+                            "bonsai" => "Bonsai",
+                            "colab" => "Colab",
+                            _ => "Loopback",
+                        };
+                        store.push_event(pid, PromptTraceEvent::new(
+                            "status",
+                            &format!("{provider} attempt failed"),
+                            &retry_trace_detail(&err),
+                            "running",
+                            elapsed_millis_u64(started),
+                        ));
                     }
-                }
-                Err(NativeHarnessError::HttpStatus { status, .. }) => {
-                    last_err = Some(match status {
-                        400 | 413 => PromptError::InvalidInput("loopback_invalid_request".into()),
-                        403 => PromptError::ForbiddenModel("loopback_forbidden".into()),
-                        429 | 503 => PromptError::Unavailable("loopback_unavailable".into()),
-                        504 => PromptError::Timeout("loopback_timeout".into()),
-                        _ => PromptError::Backend("loopback_backend_error".into()),
-                    });
-                }
-                Err(_) => {
-                    last_err = Some(PromptError::Backend("loopback_backend_error".into()));
+                    last_err = Some(err);
                 }
             }
         }
-
-        if let Some(err) = busy_err {
-            return Err(err);
-        }
+        check()?;
+        // A skipped busy candidate must not mask an attempted provider's failure.
+        let last_err = last_err.or(busy_err);
         Err(last_err.unwrap_or_else(|| {
             PromptError::Unavailable("no loopback inference server reachable".into())
         }))
@@ -551,6 +553,16 @@ impl PromptExecutor for HarnessPromptExecutor {
             return false;
         }
         self.loopback_runner.is_some() && !self.loopback_endpoints.is_empty()
+    }
+
+    fn loopback_retry_available(&self, policy: &AutoRoutePolicy, model: Option<&str>) -> bool {
+        self.supports_local_auto_fallback()
+            && self.ordered_loopback_candidates("auto", model, Some(policy)).into_iter().any(|ep| {
+                is_strict_ipv4_loopback_http_url(&ep.base_url)
+                    && (ep.provider != COLAB_PROVIDER
+                        || self.colab_checker.as_ref().is_none_or(|c| c.is_colab_available()))
+                    && self.health_probe.as_ref().is_none_or(|p| p.is_healthy(&ep.base_url))
+            })
     }
 
     fn vision_provider_available(&self, provider: &str) -> bool {

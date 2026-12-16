@@ -53,7 +53,7 @@ test("docs index stats show real chunk counts without inventing vectors", () => 
   const withChunks = vectorCatalogCells({ name: "docs", domain: "docs", enabled: true, vectors: 2,
     indexed_chunks: 1234, on_disk_bytes: 354_222_080, updated_at: "2026-12-12T20:20:00Z" }, true, "en-US");
   assert.equal(cell(withChunks, "Vectors").text, "2");
-  assert.equal(cell(withChunks, "Vectors").sub, "of 1,234 chunks");
+  assert.equal(cell(withChunks, "Vectors").sub, "of 1,234 lexical chunks");
   assert.equal(cell(withChunks, "Bytes").text, "337.8" + NBSP + "MiB");
   const unreadable = vectorCatalogCells({ name: "docs", domain: "docs", enabled: true, vectors: null,
     indexed_chunks: null, on_disk_bytes: 10, updated_at: null }, true, "en-US");
@@ -66,4 +66,17 @@ test("personal collections report when Personal RAG is off", () => {
   assert.equal(cell(vectorCatalogCells(row, false, "en-US"), "State").text, "Personal RAG off");
   assert.equal(cell(vectorCatalogCells(row, true, "en-US"), "State").text, "Enabled");
   assert.equal(cell(vectorCatalogCells({ ...row, enabled: false }, true, "en-US"), "State").text, "Disabled");
+});
+
+test("missing dense shards, measured zero and lexical-only rows stay distinct", () => {
+  const stat = row => cell(vectorCatalogCells(row, true, "en-US"), "Vectors");
+  for (const domain of ["threads", "personal"]) {
+    const value = stat({ domain, vectors: null, dense_store_present: false });
+    assert.equal(value.text, "Unknown");
+    assert.equal(value.sub, "No dense store");
+  }
+  assert.equal(stat({ vectors: 0, dense_store_present: true }).text, "0");
+  const docs = stat({ domain: "docs", indexed_chunks: 29786, embedding_digests: 22 });
+  assert.equal([docs.text, docs.sub].join(" "), "Unknown of 29,786 lexical chunks");
+  assert.match(html, /cell\.append\(" ", sub\)/);
 });

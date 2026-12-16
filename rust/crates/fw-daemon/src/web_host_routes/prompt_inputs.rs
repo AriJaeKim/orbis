@@ -299,9 +299,20 @@ pub(super) fn append_thread_prompt_message(
     content: &str,
     now: DateTime<Utc>,
 ) -> Result<ThreadMessage, StoreError> {
+    append_prompt_with_metadata(threads, id, role, content, None, now)
+}
+
+pub(super) fn append_prompt_with_metadata(
+    threads: &ThreadStore,
+    id: &str,
+    role: &str,
+    content: &str,
+    metadata: Option<Value>,
+    now: DateTime<Utc>,
+) -> Result<ThreadMessage, StoreError> {
     let bounded = truncate_utf8_bytes(content, MAX_MESSAGE_CONTENT_BYTES);
     let partial = bounded.len() != content.len();
-    let (message, _) = threads.append_message(
+    let (message, _) = threads.append_message_with_metadata(
         id,
         NewMessage {
             id: None,
@@ -310,6 +321,7 @@ pub(super) fn append_thread_prompt_message(
             finish_reason: None,
             partial,
         },
+        metadata,
         now,
     )?;
     Ok(message)

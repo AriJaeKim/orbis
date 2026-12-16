@@ -56,11 +56,15 @@ function nativeChat(fetch) {
     fetch, AbortSignal, URL, state: { attachments: [] }, renderAttachments() {},
     window: {}, activeThreadId: null, MAIN_CONSOLE_ID: "main-console",
     allThreads: [], titleEl: {}, orchTitleEl: {}, srcTagEl: {}, isDockedOrch: true, orchStream: stream,
-    document: { getElementById() {}, createElement: () => ({ dataset: {}, append(...children) { this.children = children; } }) },
+    document: { getElementById() {}, createElement: () => ({
+      dataset: {}, style: {}, children: [],
+      append(...children) { this.children.push(...children); },
+      appendChild(child) { this.append(child); return child; }
+    }) },
     $: () => ctx.inline, renderThreadList() {}, saveMainConsoleSnapshot() {}, restoreMainConsoleView() {}, setDrawerOpen() {},
     isMainConsoleThread: () => false, draft: {}, inline: {}, updateGoalClarity() {}
   });
-  vm.runInContext(section("function esc(s) {", "function setDrawerOpen(") +
+  vm.runInContext(require("./chat_thread_selection.cjs")(html) + section("function esc(s) {", "function setDrawerOpen(") +
     section("function normStatus(obj) {", "function isCompletedStatus(st) {") +
     section("function fwThreadMessageKind(role) {", "window.__fwRecordLocalThreadMessage =") +
     section("async function sendT3Draft(", "function renderAttachments(") +
@@ -149,6 +153,53 @@ test("image alone enables docked T3 Send and only confirmed uploads are removed"
   assert.deepEqual(ctx.state.attachments, [later]);
   assert.equal(ctx.draft.value, "Next");
   assert.equal(ctx.window.__fwCurrentT3().sending, false);
+});
+
+test("image alone enables Main Console Send once its upload is ready", () => {
+  const ctx = nativeChat(() => assert.fail("button state should not send a request"));
+  Object.assign(ctx, { liveRunning: () => false, demoRunning: false, stopInlineBtn: null,
+    send: { classList: { remove() {} }, setAttribute() {} } });
+  vm.runInContext(section("function syncRunningComposerButtons()", "function setOrchSendRunning("), ctx);
+  ctx.draft.value = "";
+  ctx.state.attachmentUploads = 1;
+  ctx.syncRunningComposerButtons();
+  assert.equal(ctx.send.disabled, true);
+  ctx.state.attachments.push({ upload_id: "att-photo.png" });
+  ctx.state.attachmentUploads = 0;
+  ctx.syncRunningComposerButtons();
+  assert.equal(ctx.send.disabled, false);
+});
+
+test("photo intake holds Send until upload finishes and reports a rejected image", async () => {
+  let finish;
+  const alerts = [];
+  const ctx = nativeChat((url, request) => {
+    assert.equal(url, "/v1/attachments");
+    assert.equal(JSON.parse(request.body).data_url, "data:image/png;base64,iVBORw0KGgo=");
+    return new Promise(resolve => { finish = resolve; });
+  });
+  Object.assign(ctx, {
+    state: { attachments: [], attachmentUploads: 0 },
+    showToast: message => alerts.push(message),
+    isTextLikeFile: () => false,
+    FileReader: class {
+      readAsDataURL() {
+        this.result = "data:image/png;base64,iVBORw0KGgo=";
+        this.onload();
+      }
+    }
+  });
+  vm.runInContext(section("async function ingestAttachedFiles(", "    // Composer Ask Clarifying Questions"), ctx);
+  const pending = ctx.window.fwAttachFiles([{ name: "screen.png", size: 8, type: "image/png" }]);
+  assert.equal(ctx.state.attachmentUploads, 1);
+  ctx.inline.value = "Check this screenshot";
+  assert.equal((await ctx.submitComposer()).error, "attachment_upload_pending");
+  assert.equal(ctx.inline.value, "Check this screenshot");
+  finish({ ok: false, status: 400 });
+  assert.equal(await pending, 0);
+  assert.equal(ctx.state.attachments.length, 0);
+  assert.equal(ctx.state.attachmentUploads, 0);
+  assert.match(alerts.at(-1), /Could not attach screen.png/);
 });
 
 test("overview preserves failed uploads and retries an image without a caption", async () => {
@@ -245,6 +296,33 @@ test("delegate wake escapes hostile titles and thread ids and drops unsafe ids",
   assert.doesNotMatch(ctx.t3WakeMarkup(wakeHeader("Ok", "completed", 'thread:x"onmouseover="bad()')), /fw-t3-wake-link/);
   assert.doesNotMatch(ctx.t3WakeMarkup(wakeHeader("Ok", "completed", "notathread:1")), /fw-t3-wake-link/);
   assert.doesNotMatch(ctx.t3WakeMarkup(wakeHeader("Ok", "completed", "thread:<b>")), /fw-t3-wake-link/);
+});
+
+test("both message Copy handlers copy the raw text and reset after the same delay", async () => {
+  const ctx = wakeCtx();
+  const handlers = [], writes = [], timers = [];
+  ctx.stream = {
+    contains: () => true,
+    addEventListener(type, fn) { if (type === "click") handlers.push(fn); }
+  };
+  ctx.navigator = { clipboard: { async writeText(text) { writes.push(text); } } };
+  ctx.setTimeout = (reset, ms) => timers.push({ reset, ms });
+  vm.runInContext(section("const COPY_FEEDBACK_DURATION_MS =", "(function () {") +
+    section("if (!stream.__fwDelegatedCopyBound)", "const ts = document.createElement("), ctx);
+  ctx.bindT3WakeLinks(ctx.stream);
+  assert.equal(handlers.length, 2);
+  for (const click of handlers) {
+    const entry = { dataset: { rawMessage: "**raw**" } };
+    const button = { textContent: "Copy", closest: sel => sel === ".orch-entry" ? entry : null };
+    click({ target: { closest: sel => sel === ".fw-md-copy" ? button : null } });
+    await Promise.resolve();
+    assert.equal(button.textContent, "Copied");
+    const timer = timers.shift();
+    assert.equal(timer.ms, 1400);
+    timer.reset();
+    assert.equal(button.textContent, "Copy");
+  }
+  assert.deepEqual(writes, ["**raw**", "**raw**"]);
 });
 
 test("delegate wake link opens the child T3 thread without toggling the details", () => {

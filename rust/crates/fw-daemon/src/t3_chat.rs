@@ -71,7 +71,20 @@ pub(crate) fn inventory(live: Option<&LiveServices>) -> Option<Value> {
     let count: i64 = db
         .query_row(&format!("SELECT count(*){ACTIVE}"), [], |r| r.get(0))
         .ok()?;
-    Some(json!({"projects":projects,"leases":leases,"thread_count":count}))
+    // Keep open work ahead of history, restricted to the same visible parents as the thread list.
+    let agents = rows(&db, &format!(
+        "SELECT json_object('subagent_id',a.subagent_id,'child_thread_id',a.child_thread_id,
+         'status',a.status,'updated_at',a.updated_at,'title',substr(json_extract(a.payload_json,'$.title'),1,?1))
+         FROM orchestration_v2_projection_subagents a
+         WHERE a.thread_id IN (SELECT t.thread_id{ACTIVE})
+         ORDER BY a.completed_at IS NULL DESC,a.updated_at DESC LIMIT ?2"
+    ), [MAX_TITLE_CHARS + REDACTION_LOOKAHEAD, PAGE as i64]).ok().map(|mut rows| {
+        for row in &mut rows {
+            redact_field(&mut row["title"], MAX_TITLE_CHARS);
+        }
+        rows
+    });
+    Some(json!({"projects":projects,"leases":leases,"thread_count":count,"subagents":agents}))
 }
 // Read past the display boundary so a split token still has its identifying suffix.
 const REDACTION_LOOKAHEAD: i64 = 128;
@@ -374,6 +387,8 @@ mod tests {
         assert_eq!(status["projects"][0]["title"], "Demo");
         assert_eq!(status["leases"][0]["run_id"], "run");
         assert_eq!(status["thread_count"], 1);
+        assert_eq!(status["subagents"][0]["child_thread_id"], "child");
+        assert_eq!(status["subagents"][0]["status"], "running");
         let read = |id| {
             let head = parse_head(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
             respond(

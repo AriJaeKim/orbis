@@ -56,11 +56,15 @@
     renderDeskRailBtn(document.getElementById("orchDeskRailBtn"), isCollapsed);
   }
   window.__fwSetDesktopSidebarCollapsed = setDesktopSidebarCollapsed;
-  const deskCloseBtn = document.getElementById("chatsCloseSidebarBtn");
-  if (deskCloseBtn) {
-    deskCloseBtn.addEventListener("click", () => {
-      if (window.innerWidth >= 1024) setDesktopSidebarCollapsed(true);
-    });
+  window.__fwRenderDrawerButton = (open) => renderDeskRailBtn(document.getElementById("orchDeskRailBtn"), !open);
+  function toggleLeftSidebar() {
+    const overlay = document.getElementById("orchPageOverlay")?.open;
+    const open = overlay || window.innerWidth < 1024
+      ? document.getElementById("fwChatsSidebar")?.classList.contains("is-open")
+      : document.getElementById("tab-overview")?.classList.contains("is-active")
+        && !shell?.classList.contains("is-sidebar-collapsed");
+    if (open) window.__fwCloseLeftDrawer();
+    else window.__fwOpenLeftDrawer();
   }
   if (shell) {
     const topLeft = document.querySelector("#orchPage .orch-top-left");
@@ -69,9 +73,7 @@
       rBtn.type = "button";
       rBtn.id = "orchDeskRailBtn";
       rBtn.className = "orch-desk-rail-btn";
-      rBtn.addEventListener("click", () => {
-        setDesktopSidebarCollapsed(!shell.classList.contains("is-sidebar-collapsed"));
-      });
+      rBtn.addEventListener("click", toggleLeftSidebar);
       topLeft.insertBefore(rBtn, topLeft.firstChild);
     }
     let initCollapsed = false;
@@ -104,7 +106,7 @@
       { label: "Go to Monitor (Usage, Devices, Queues)", kbd: "g m", run: () => window.switchTab && window.switchTab("monitor") },
       { label: "Go to Fleet", kbd: "g f", run: () => window.switchTab && window.switchTab("fleet") },
       { label: "Start New Chat", kbd: "New +", run: () => window.fwStartNewChat() },
-      { label: "Toggle Threads Sidebar", kbd: "Ctrl+B / Cmd+B", run: () => shell && setDesktopSidebarCollapsed(!shell.classList.contains("is-sidebar-collapsed")) },
+      { label: "Toggle Threads Sidebar", kbd: "Ctrl+B / Cmd+B", run: toggleLeftSidebar },
       { label: "Open Workers / Subagents", kbd: "Workers", run: () => {
         if (typeof window.__fwOpenSidebarWorkersTab === "function") window.__fwOpenSidebarWorkersTab();
         else if (typeof window.__fwOpenSubagentInspector === "function") window.__fwOpenSubagentInspector(null);
@@ -184,7 +186,7 @@
       if (backdrop.hidden) openCmd(); else closeCmd();
     } else if (mod && String(ev.key).toLowerCase() === "b" && window.innerWidth >= 1024) {
       ev.preventDefault();
-      if (shell) setDesktopSidebarCollapsed(!shell.classList.contains("is-sidebar-collapsed"));
+      toggleLeftSidebar();
     } else if (ev.key === "Escape" && !backdrop.hidden) {
       ev.preventDefault();
       closeCmd();

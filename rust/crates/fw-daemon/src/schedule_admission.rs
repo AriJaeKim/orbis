@@ -19,6 +19,37 @@ pub(in crate::web_host_routes) fn check_scheduled_mode(
     Ok(())
 }
 
+pub(in crate::web_host_routes) fn scheduled_allowed(
+    name: &str,
+    policy: Option<&fw_core::managed_policy::ManagedPolicy>,
+) -> bool {
+    check_scheduled_mode(name, policy).is_ok() && crate::managed::allows(policy, name)
+}
+
+/// Apply the same eligibility mask to initial Auto selection and every retry.
+/// An inherited thread provider may run first, but never retry loopback.
+pub(crate) fn auto_providers(
+    snap: &Snapshot<'_>,
+    assignment: Option<&[String]>,
+    orchestrator: bool,
+    toggle_unavailable: bool,
+    managed: Option<&fw_core::managed_policy::ManagedPolicy>,
+) -> Value {
+    let mut providers = snap.providers.clone();
+    disable_provider_in_map(&mut providers, "bonsai");
+    for kind in SCHEDULE_TOOL_CAPABLE_PROVIDERS {
+        let name = kind.as_str();
+        if toggle_unavailable
+            || !scheduled_allowed(name, managed)
+            || !endpoint_available(snap.status, snap.providers, name, orchestrator)
+            || assignment.is_some_and(|ids| !crate::threads::project_assignment::permits(ids, name))
+        {
+            disable_provider_in_map(&mut providers, name);
+        }
+    }
+    providers
+}
+
 pub(super) fn scheduled_available(
     status: &Value,
     providers: &Value,
@@ -26,8 +57,7 @@ pub(super) fn scheduled_available(
     orchestrator: bool,
 ) -> bool {
     crate::managed::load(None).is_ok_and(|policy| {
-        check_scheduled_mode(name, policy.as_ref()).is_ok()
-            && crate::managed::allows(policy.as_ref(), name)
+        scheduled_allowed(name, policy.as_ref())
             && endpoint_available(status, providers, name, orchestrator)
     })
 }

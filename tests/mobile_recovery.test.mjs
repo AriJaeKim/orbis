@@ -107,9 +107,10 @@ test("overview and hub label the 24h count and retain every old conflict ahead o
   const rows = [];
   const elements = { ragStage1Stat: {}, ragStage2Stat: {}, openPrsLed: {}, dfhPendingCountTag: {},
     ragChunksList: { appendChild: row => rows.push(row.innerHTML) }, dfhReviewsList: {} };
-  const ctx = vm.createContext({ $: id => elements[id], document: { createElement: () => ({}) },
+  const ctx = vm.createContext({ window: {}, $: id => elements[id], document: { createElement: () => ({}) },
     escapeHtml: String, safeHttpUrl: () => "#" });
   vm.runInContext(between("  const STALE_PR_WINDOW_MS", "  function buildCompanionLocalReply") +
+    between("  function fwNormalizeWorktrees(", "  function saveInbox(") +
     between("  function renderLiveOverviewStream", "  function applySwimlaneZoom") +
     between("  const DEFAULT_VISIBLE_DEVICES", "  function syncPlainEnglishLabels"), ctx);
   ctx.renderLiveOverviewStream(data);
@@ -205,6 +206,7 @@ function chats(t, fetch) {
   const banner = { hidden: true, querySelector: () => retry };
   ctx.document.getElementById = id => id === "chatsThreadError" ? banner : null;
   Object.assign(ctx, {
+    mainConsoleBtn: new EventTarget(), mainConsoleStar: {},
     banner, retry, searchInput: null, pendingThreadPress: null, renderedThreads: new Map(),
     listEl: { innerHTML: "Loading threads…", querySelectorAll: () => [], querySelector: () => null },
     collectRunningIdSet: () => new Set(), collectSubagentEntries: () => [], normStatus: () => "idle",

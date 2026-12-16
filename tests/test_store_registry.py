@@ -137,6 +137,15 @@ class StoreRegistry(unittest.TestCase):
         expected = next(ast.literal_eval(node.value) for node in tree.body
                         if isinstance(node, ast.Assign) and node.targets[0].id == "STORES")
         paths = {path for _, path, authority, _ in stores() if authority not in {"BootstrapOnly", "ExternalJson"}}
+        # The isolated seam run neither edits external rules nor generates images.
+        # Require explicit owners without permitting these files in a blank profile.
+        for entry in (
+            ("agent_rules", "<fw>/SHARED_AGENT_RULES.md", "ExternalText", "agent_rules"),
+            ("agent_rules_lock", "<fw>/agent-rules.lock", "LockOrLog", "agent_rules"),
+            ("generated_media", "media/*.png", "StagedMedia", "storage::local_paths"),
+        ):
+            self.assertIn(entry, stores())
+            paths.remove(entry[1])
         # The harness observes transient companions and a single built-in console.
         paths.remove("sessions/threads/*")
         paths.remove("sessions/permission-ceilings/*")

@@ -311,6 +311,7 @@ fn stage_copy_pastable_injects_zero_threads_while_domain_recall_stays_precise() 
         );
         assert_eq!(res.decision.engine, RagEngineKind::None);
         assert_eq!(res.trace.rag_status, "skipped");
+        assert_eq!(res.trace.rag_reason, "meta_conversation_prompt");
         assert_eq!(res.trace.rag_hits, 0);
         assert_eq!(res.trace.injected_bytes, 0);
         assert_eq!(res.prompt, meta_prompt);

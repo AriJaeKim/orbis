@@ -106,7 +106,8 @@ function mount({ host = "127.0.0.1", fail } = {}) {
 }
 
 test("hook passes the private header builder without exposing it globally", () => {
-  assert.ok(start > 0 && start < html.indexOf('<script>\r\n(function () {\r\n  "use strict";\r\n\r\n  const PACE_MODES'),
+  const settings = html.search(/\(function \(\) \{\s*"use strict";\s*const PACE_MODES/);
+  assert.ok(start > 0 && start < settings,
     "script must load before the Settings IIFE that calls setup()");
   assert.match(html, /^ {2}window\.fwReviewProcess\?\.setup\(\{ headers: harnessHeaders \}\);\r?$/m);
   assert.doesNotMatch(source, /window\.(harnessHeaders|harnessBearer)/);

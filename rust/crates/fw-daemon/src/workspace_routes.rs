@@ -3,7 +3,7 @@
 //! Native workspace tree, file and Git endpoints:
 //! - Explicit allowlisted workspace root map (`WorkspaceRoots`), fail-closed on unknown roots.
 //! - Rejects symlinks and Windows reparse points/junctions (`verify_dir_no_reparse`,
-//!   `verify_file_no_reparse`, `is_reparse_or_symlink`, TOCTOU-safe `storage::regular`),
+//!   `verify_file_no_reparse`, `is_reparse_or_symlink`, TOCTOU-safe `storage::open_local_file`),
 //!   `..` traversal, absolute paths, NUL bytes, drive letters, Windows device names,
 //!   blocked directories (`.git`, `node_modules`, `target`, `.venv`, `__pycache__`, plus any
 //!   caller-configured protected directory names), and secret-like filenames (`.env*`,
@@ -20,12 +20,12 @@ use crate::{
     harness_api::redact_text,
     html_render_safety::{MIME_PDF, MIME_SQLITE, MIME_SVG, MIME_ZIP, file_header_mime_type},
     http::{Head, Response, SCHEMA_VERSION, error, json_response},
-    storage::{is_reparse_or_symlink, regular, verify_dir_no_reparse, verify_file_no_reparse},
+    storage::{is_reparse_or_symlink, open_local_file, verify_dir_no_reparse, verify_file_no_reparse},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -591,17 +591,48 @@ pub(crate) fn respond_tree(
     )
 }
 
+// Resolve chat links before using the normal workspace reader and redaction.
+fn chat_document(roots: &WorkspaceRoots, raw: &str) -> Option<(WorkspaceRoots, String, String)> {
+    let path = Path::new(raw);
+    crate::storage::verify_local_path(path, false).ok()?;
+    let mut scoped = roots.clone();
+    if let Some(dir) = std::env::home_dir().map(|h| h.join(".fleet-watch"))
+        && path == dir.join("ARCHITECTURE_MAP.md")
+    {
+        scoped.insert("orbis-map", dir);
+        return Some((scoped, "orbis-map".into(), "ARCHITECTURE_MAP.md".into()));
+    }
+    let (name, rel) = roots.roots.iter().find_map(|(name, base)| {
+        base.parent()?;
+        Some((name.clone(), path.strip_prefix(base).ok()?))
+    })?;
+    if rel.iter().any(|part| part.to_str().is_none_or(|s| s.starts_with('.') || s.contains(':'))) {
+        return None;
+    }
+    Some((scoped, name, rel.to_str()?.to_owned()))
+}
+
 pub(crate) fn respond_file(
     head: &Head<'_>,
     roots: Option<&WorkspaceRoots>,
     policy_dir: Option<&Path>,
 ) -> Response {
-    let Some(roots) = roots else {
+    let Some(roots) = roots.filter(|registry| !registry.is_empty()) else {
         return error(503, "workspace_unavailable");
     };
     let (raw_root, raw_rel) = match parse_query_params(head.query) {
         Ok(v) => v,
         Err(code) => return error(400, code),
+    };
+    let scoped;
+    let (roots, raw_root, raw_rel) = if raw_root.is_empty() && Path::new(&raw_rel).is_absolute() {
+        let Some((registry, name, rel)) = chat_document(roots, &raw_rel) else {
+            return error(403, "blocked_path");
+        };
+        scoped = registry;
+        (&scoped, name, rel)
+    } else {
+        (roots, raw_root, raw_rel)
     };
     let (rname, target, clean_rel) = match resolve_safe_path(roots, &raw_root, &raw_rel) {
         Ok(v) => v,
@@ -634,7 +665,10 @@ pub(crate) fn respond_file(
     if verify_file_no_reparse(&target).is_err() {
         return error(403, "symlink_blocked");
     }
-    let Ok((file, meta)) = regular(&target, OpenOptions::new().read(true)) else {
+    let Ok(file) = open_local_file(&target) else {
+        return error(403, "unreadable_file");
+    };
+    let Ok(meta) = file.metadata() else {
         return error(403, "unreadable_file");
     };
     let mut raw = Vec::new();
@@ -979,6 +1013,10 @@ mod tests {
         let mut roots = WorkspaceRoots::new();
         roots.add_protected_dir("privatevault");
         roots.insert("demo", dir.clone());
+        let link = |file: &str| chat_document(&roots, dir.join(file).to_str().unwrap());
+        assert!(link("src/app.rs").is_some());
+        assert!(link(".codex/session.md").is_none());
+        assert!(link("../outside.md").is_none());
         let empty = json!({});
         let snap = Snapshot {
             status: &empty,
@@ -986,6 +1024,14 @@ mod tests {
         };
         let tok_str = "workspace-secret-token-1234567890abcdef";
         let tok = BearerToken::new(tok_str).unwrap();
+
+        for (file, expected) in [("src/app.rs", 200), (".env", 403), ("PrivateVault/private.txt", 403), ("config.json", 403)] {
+            let path = dir.join(file).display().to_string().replace('\\', "/").replace(' ', "%20");
+            let request = get_req(&format!("/v1/workspace/file?path={path}"), Some(tok_str));
+            let response = route_with_workspace_roots(&request, &snap, Some(&roots), Some(&tok), Utc::now());
+            assert_eq!(response.status, expected, "{file}");
+            assert!(!String::from_utf8_lossy(&response.body).contains("sk-ant-secretvalue"));
+        }
 
         // Unauthenticated rejected on all three routes
         for route_path in [
@@ -1320,6 +1366,18 @@ mod tests {
         let cfg_empty = json!({ "workspace_roots": {} });
         let roots_empty = WorkspaceRoots::from_config(&cfg_empty, &dir, Some(&sub));
         assert!(roots_empty.is_empty());
+        let empty = json!({});
+        let snap = Snapshot { status: &empty, providers: &empty };
+        let token = "workspace-secret-token-1234567890abcdef";
+        let auth = BearerToken::new(token).unwrap();
+        let map = std::env::home_dir().unwrap().join(".fleet-watch/ARCHITECTURE_MAP.md");
+        let path = map.display().to_string().replace('\\', "/").replace(' ', "%20");
+        let req = get_req(&format!("{WORKSPACE_FILE_PATH}?path={path}"), Some(token));
+        for disabled in [None, Some(&roots_empty)] {
+            let res = route_with_workspace_roots(&req, &snap, disabled, Some(&auth), Utc::now());
+            assert_eq!(res.status, 503);
+            assert!(String::from_utf8_lossy(&res.body).contains("workspace_unavailable"));
+        }
 
         // Absent config falls back to default_repo_root when supplied (absolute or relative to skill_dir)
         let cfg_absent = json!({});

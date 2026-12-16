@@ -83,6 +83,7 @@ it("expands all six devices in one tap and preserves expansion on live updates",
   document.body.append(page.getElementById("dfhDevicesList")!.closest(".dfh-col")!.cloneNode(true));
   const render = new Function("$", "escapeHtml",
     between("const STALE_PR_WINDOW_MS", "function buildCompanionLocalReply") +
+    between("function fwNormalizeWorktrees(", "function saveInbox(") +
     between("let activeTipTrigger", "function syncPlainEnglishLabels") + "return renderDefaultFleetHubLive;"
   )(byId, String);
   const nodes = Array.from({ length: 6 }, (_, i) => ({ host: "peer-" + i, online: true }));

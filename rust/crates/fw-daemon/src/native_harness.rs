@@ -29,6 +29,7 @@ mod endpoint;
 mod error;
 mod http_wire;
 mod payload;
+pub(crate) mod qwen;
 mod response;
 mod runner;
 mod secrets;
@@ -41,8 +42,11 @@ pub const DEFAULT_BONSAI_BASE_URL: &str = "http://127.0.0.1:8089";
 pub const DEFAULT_BONSAI_MODEL: &str = "bonsai-2.5-27b";
 /// Default loopback base URL for local PC Qwen4-35B-A3B Abliterated `llama-server`.
 pub const DEFAULT_QWEN4_ABLITERATED_BASE_URL: &str = "http://127.0.0.1:8096";
-/// Default local PC Qwen4-35B-A3B Abliterated model identifier.
+/// Aligned model alias for Orbis local prompt and delegate dispatch.
+pub const DEFAULT_QWEN4_LOCAL_MODEL: &str = "qwen4-35b-a3b";
+/// Explicit model identifier used by the Web UI Local catalog and Qwen shortcut.
 pub const DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL: &str = "qwen4-35b-abliterated-ud-iq4_xs";
+
 /// Default Colab loopback Qwen4-35B-A3B Abliterated model identifier alias.
 pub const DEFAULT_QWEN4_ABLITERATED_COLAB_MODEL: &str = "qwen4-35b-abliterated-ud-iq4-xs";
 /// Colab loopback base URL for Qwen4-35B-A3B Abliterated (`a100`, port 8097).

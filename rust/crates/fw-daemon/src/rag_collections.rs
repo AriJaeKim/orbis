@@ -368,9 +368,7 @@ pub(crate) fn shard_files(root: &Path) -> Vec<(PathBuf, String, &'static str)> {
 /// never inside it, so the catalog cannot find it by shard name.
 const DOCS_INDEX_FILE: &str = "docs.sqlite3";
 
-/// Read-only stats for the global `docs` collection when it has no vector
-/// shard of its own but the lexical docs index exists. Counts stay `None` when
-/// the probe cannot read them; they are never invented as zero.
+/// Global lexical counts are independent of dense shards. Unknown counts stay null.
 fn docs_index_stats(entry: &Entry, root: &Path, deadline: Instant) -> Option<Value> {
     if entry.key.domain != Domain::Docs || entry.key.project_id.is_some() || entry.key.id.is_some()
     {
@@ -387,14 +385,20 @@ fn docs_index_stats(entry: &Entry, root: &Path, deadline: Instant) -> Option<Val
         .then(|| rag_sqlite::probe_sqlite_stats_native_until(&path, deadline))
         .flatten();
     Some(json!({
-        "vectors": probe.as_ref().and_then(|p| p.vectors),
+        "embedding_digests": probe.as_ref().and_then(|p| p.vectors),
         "indexed_chunks": probe.as_ref().and_then(|p| p.chunks),
         "on_disk_bytes": size,
         "updated_at": modified.and_then(system_time_to_rfc3339),
     }))
 }
 
-fn stats(entry: &Entry, root: &Path, path: Option<&Path>, shard: String, deadline: Instant) -> Value {
+fn stats(
+    entry: &Entry,
+    index: Option<&Value>,
+    path: Option<&Path>,
+    shard: String,
+    deadline: Instant,
+) -> Value {
     let file = path.and_then(|path| {
         let (size, modified) = vector_file_stats(path)?;
         let stats = (size <= MAX_VECTOR_FILE_BYTES && Instant::now() < deadline)
@@ -404,20 +408,23 @@ fn stats(entry: &Entry, root: &Path, path: Option<&Path>, shard: String, deadlin
         Some((size, modified.and_then(system_time_to_rfc3339), stats))
     });
     let slot = entry.key.domain.slot();
-    let mut info = json!({"shard":shard, "quantization":file.as_ref().and_then(|f| f.2.quantization), "capability_slot":slot, "default_engine":slot.default_active_engine(),
+    let mut info = json!({
+        "shard":shard, "dense_store_present":path.is_some(),
+        "quantization":file.as_ref().and_then(|f| f.2.quantization),
+        "capability_slot":slot, "default_engine":slot.default_active_engine(),
         "name":entry.name, "enabled":entry.enabled, "project_id":entry.key.project_id,
         "domain":entry.key.domain, "id":entry.key.id, "vectors":file.as_ref().and_then(|f| f.2.rows),
         "model":file.as_ref().and_then(|f| f.2.model.as_deref()),
         "dimensions":file.as_ref().and_then(|f| f.2.dimensions),
         "on_disk_bytes":file.as_ref().map(|f| f.0), "updated_at":file.and_then(|f| f.1)});
-    if path.is_none()
-        && let Some(index) = docs_index_stats(entry, root, deadline)
-    {
-        info["vectors"] = index["vectors"].clone();
+    if let Some(index) = index {
+        info["embedding_digests"] = index["embedding_digests"].clone();
         info["indexed_chunks"] = index["indexed_chunks"].clone();
-        info["on_disk_bytes"] = index["on_disk_bytes"].clone();
-        info["updated_at"] = index["updated_at"].clone();
-        info["stats_source"] = json!("docs_index");
+        if path.is_none() {
+            info["on_disk_bytes"] = index["on_disk_bytes"].clone();
+            info["updated_at"] = index["updated_at"].clone();
+            info["stats_source"] = json!("docs_index");
+        }
     }
     if let Some(mode) = entry.retrieval_mode {
         info["retrieval_mode"] = json!(mode);
@@ -850,13 +857,14 @@ fn execute(root: &Path, request: Option<Request>, personal_enabled: bool) -> Res
             let mut collections = Vec::new();
             for entry in catalog.inventory(root)? {
                 let parts = entry.key.parts(root)?;
+                let index = docs_index_stats(&entry, root, deadline);
                 for part in 0..parts.len().max(1) {
                     if collections.len() >= MAX_COLLECTIONS {
                         return Err("catalog_full");
                     }
                     collections.push(stats(
                         &entry,
-                        root,
+                        index.as_ref(),
                         parts.get(part).map(PathBuf::as_path),
                         entry.key.shard_name(part, parts.len() > 1),
                         deadline,
@@ -1006,7 +1014,11 @@ mod tests {
         drop(conn);
         let list = execute(&root, None, false).unwrap();
         let docs = docs_row(&list);
-        assert_eq!(docs["vectors"], 2);
+        assert!(docs["vectors"].is_null());
+        assert_eq!(docs["embedding_digests"], 2);
+        for row in list["collections"].as_array().unwrap() {
+            assert_eq!(row["dense_store_present"], false);
+        }
         assert_eq!(docs["indexed_chunks"], 3);
         assert_eq!(docs["stats_source"], "docs_index");
         assert!(docs["on_disk_bytes"].as_u64().unwrap() > 0);
@@ -1027,6 +1039,9 @@ mod tests {
         let list = execute(&root, None, false).unwrap();
         let docs = docs_row(&list);
         assert_eq!(docs["vectors"], 1);
+        assert_eq!(docs["dense_store_present"], true);
+        assert_eq!(docs["indexed_chunks"], 3);
+        assert_eq!(docs["embedding_digests"], 2);
         assert!(docs.get("stats_source").is_none());
         let _ = fs::remove_dir_all(&fw);
     }

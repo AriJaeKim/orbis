@@ -341,7 +341,8 @@ impl DynamicRagRouter {
         let has_substantive_topic = !substantive_terms.is_empty();
         let has_recall_cue = contains_any_phrase(&prompt_lower, RECALL_SEARCH_CUES);
         let has_recall_with_topic = has_recall_cue && has_substantive_topic;
-        let has_code_or_doc_cue = !input.touched_paths.is_empty()
+        let orbis = contains_any_phrase(&prompt_lower, &["orbis", "fleet watch", "fleet-watch"]);
+        let has_code_or_doc_cue = orbis || !input.touched_paths.is_empty()
             || contains_any_phrase(&prompt_lower, CODE_KEYWORDS)
             || contains_any_phrase(&prompt_lower, DOC_THREAD_KEYWORDS)
             || contains_any_phrase(&prompt_lower, CROSS_REPO_SEARCH_CUES)
@@ -359,7 +360,7 @@ impl DynamicRagRouter {
             && !contains_any_phrase(&prompt_lower, CONCEPTUAL_KEYWORDS);
         let skip_reason = if no_domain_cue && is_trivial_greeting(&prompt_lower) {
             Some("trivial_prompt")
-        } else if input.has_inline_file_context && should_skip_for_inline_file(&prompt_lower) {
+        } else if input.has_inline_file_context && !(orbis && has_recall_cue) && should_skip_for_inline_file(&prompt_lower) {
             Some("exact_file_provided")
         } else if no_domain_cue && is_meta_conversation_prompt(&prompt_lower) {
             Some("meta_conversation_prompt")

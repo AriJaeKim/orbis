@@ -107,7 +107,14 @@ impl AgentRunner for SubprocessAgentRunner {
                 )));
             }
         }
-        let (resolved_program, shim_script) = validate_plan_for_spawn(plan, &self.config)?;
+        let (resolved_program, shim_script) = validate_plan_for_spawn(plan, &self.config)
+            .map_err(|err| match err {
+                // Resolution failed before spawning. Later execution errors are ambiguous.
+                RunnerError::ExecutionFailed(_) if request.run_id.starts_with("sched-") => {
+                    RunnerError::CliNotFound
+                }
+                other => other,
+            })?;
         let workspace = if let Some(cwd) = &plan.cwd {
             let reservation = crate::workspace_lease::GLOBAL_COORDINATOR
                 .reserve(cwd, crate::workspace_lease::ReservationKind::Delegate);
@@ -191,6 +198,9 @@ impl AgentRunner for SubprocessAgentRunner {
             Ok(guard) => guard,
             Err(err) => {
                 abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
+                if request.run_id.starts_with("sched-") && err.kind() == std::io::ErrorKind::NotFound {
+                    return Err(RunnerError::CliNotFound);
+                }
                 return Err(RunnerError::ExecutionFailed(format!(
                     "failed to spawn {}: {err}",
                     plan.program
@@ -346,7 +356,8 @@ impl AgentRunner for SubprocessAgentRunner {
 
         let run_id = request.run_id.clone();
         let parent_thread_id = request.parent_thread_id.clone();
-        let provider = request.provider.as_str().to_owned();
+        let program = request.provider.as_str();
+        let provider = program.to_owned();
         let model = request.model.clone();
         let timeout_ms = self.config.timeout_ms;
         let max_retained_finished_runs = self.config.max_retained_finished_runs;
@@ -419,7 +430,14 @@ impl AgentRunner for SubprocessAgentRunner {
                             let summary = format_success_summary(&stdout, stdout_truncated);
                             (DelegateState::Completed, code, false, false, Some(summary))
                         } else {
-                            let summary = format_failure_summary(code, &stderr, &stdout);
+                            let summary = if run_id.starts_with("sched-") {
+                                // Only classify the CLI diagnostic. Stdout may echo the task.
+                                crate::web_host_routes::cli_exit_failure(
+                                    program, code, stderr.as_bytes(), b"",
+                                ).to_string()
+                            } else {
+                                format_failure_summary(code, &stderr, &stdout)
+                            };
                             (DelegateState::Failed, code, false, false, Some(summary))
                         }
                     }

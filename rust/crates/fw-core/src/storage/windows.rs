@@ -4,6 +4,7 @@ use std::{
     fs::OpenOptions,
     mem::{offset_of, size_of},
     os::windows::{
+        ffi::OsStrExt,
         fs::OpenOptionsExt,
         io::{AsRawHandle, FromRawHandle},
     },
@@ -93,11 +94,22 @@ pub(super) fn open(parent: &File, leaf: &str, mode: Mode) -> io::Result<File> {
     })?;
     Ok(unsafe { File::from_raw_handle(handle) })
 }
-pub(super) fn id(file: &File, dir: bool) -> io::Result<(u64, u64)> {
+fn file_information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     let mut i = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: file owns the borrowed handle and i is writable for the entire call.
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut i) } == 0 {
         return Err(io::Error::last_os_error());
     }
+    Ok(i)
+}
+
+/// Query the open file even if its original name has been replaced.
+pub fn file_link_count(file: &File) -> io::Result<u32> {
+    Ok(file_information(file)?.nNumberOfLinks)
+}
+
+pub(super) fn id(file: &File, dir: bool) -> io::Result<(u64, u64)> {
+    let i = file_information(file)?;
     let index = (u64::from(i.nFileIndexHigh) << 32) | u64::from(i.nFileIndexLow);
     if index == 0
         || i.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
@@ -209,20 +221,33 @@ pub(super) fn host() -> Option<String> {
         (now - uptime) as u64 / 10
     ))
 }
-pub(super) fn local(dir: &File, _: &Path) -> bool {
-    let mut path = vec![0u16; 32768];
+fn final_path<'a>(file: &File, path: &'a mut [u16]) -> Option<&'a [u16]> {
+    let capacity = u32::try_from(path.len()).ok()?;
+    // SAFETY: file owns the handle and capacity is the writable slice length in UTF-16 units.
     let n = unsafe {
         GetFinalPathNameByHandleW(
-            dir.as_raw_handle(),
+            file.as_raw_handle(),
             path.as_mut_ptr(),
-            path.len() as _,
+            capacity,
             VOLUME_NAME_DOS,
         )
     };
-    if n == 0 || n as usize >= path.len() {
+    (n != 0 && n < capacity).then(|| &path[..n as usize])
+}
+
+/// Compare the handle's normalized DOS path exactly, without reopening the name.
+pub fn file_path_matches(file: &File, expected: &Path) -> bool {
+    let mut buffer = vec![0u16; expected.as_os_str().len() + 1];
+    final_path(file, &mut buffer)
+        .is_some_and(|name| expected.as_os_str().encode_wide().eq(name.iter().copied()))
+}
+
+pub(super) fn local(dir: &File, _: &Path) -> bool {
+    let mut path = vec![0u16; 32768];
+    let Some(name) = final_path(dir, &mut path) else {
         return false;
-    }
-    let path_str = String::from_utf16_lossy(&path[..n as usize]);
+    };
+    let path_str = String::from_utf16_lossy(name);
     if !path_str
         .strip_prefix(r"\\?\")
         .is_some_and(|tail| tail.as_bytes().get(1) == Some(&b':'))

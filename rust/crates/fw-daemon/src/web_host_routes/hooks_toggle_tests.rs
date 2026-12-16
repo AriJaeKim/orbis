@@ -165,6 +165,42 @@ fn hooks_toggle_registered_modules_scans_installer_output() {
 }
 
 #[test]
+fn hooks_toggle_registered_modules_handles_paths_exe_quotes_and_flag_order() {
+    let doc = json!({
+        "statusLine": {"type": "command", "command": "\"C:\\Program Files\\Orbis\\fw-hook-shim.Exe\" --module usage_statusline --skill-dir \"C:\\Users\\example-user\\.fleet-watch\""},
+        "hooks": {
+            "PreToolUse": [
+                {"hooks": [
+                    {"type": "command", "command": "C:\\Users\\example-user\\.local\\bin\\fw-hook-shim.exe --config \"/s/hooks-config.json\" --module \"guard_paths\""},
+                    {"type": "command", "command": "/usr/local/bin/fw-hook-shim   --module   guard_commands --config /s/hooks-config.json"},
+                    {"type": "command", "command": "\"C:\\bin\\other-fw-hook-shim.exe\" --module guard_branches"},
+                    {"type": "command", "command": "fw-hook-shim.exe --module not_a_real_mode"}
+                ]},
+                {"type": "command", "command": "fw-hook-shim.exe --module=prompt_cache_guard --config \"/s/hooks-config.json\""}
+            ],
+            "UserPromptSubmit": [
+                {"type": "command", "command": "'/opt/orbis/fw-hook-shim' --module rag_inject --skill-dir /s"}
+            ]
+        }
+    });
+    let found = registered_modules(&doc);
+    assert_eq!(
+        found.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "guard_commands",
+            "guard_paths",
+            "rag_inject",
+            "usage_statusline"
+        ]
+    );
+    assert!(found["usage_statusline"].contains(STATUS_LINE));
+    assert!(found["guard_paths"].contains(PRE_TOOL_USE));
+    assert!(!found.contains_key("prompt_cache_guard"));
+    assert!(found["rag_inject"].contains(USER_PROMPT_SUBMIT));
+    assert!(!found.contains_key("guard_branches"));
+}
+
+#[test]
 fn hooks_toggle_status_prefers_the_installer_config_over_the_guard_file() {
     let fw = scratch("priority");
     let guard_file = json!({"enabled":false,"modules":{"guard_commands":{"enabled":true}}});

@@ -11,7 +11,7 @@ function section(start, end) {
 }
 
 function loadThreadHarness(activeTab) {
-  const src = section("async function loadThread(", "\n  }\n", ).replace(/\r/g, "") + "\n  }\n";
+  const src = require("./chat_thread_selection.cjs")(html) + section("async function loadThread(", "\n  }\n", ).replace(/\r/g, "") + "\n  }\n";
   const events = [];
   const window = { switchTab: tab => events.push("switchTab:" + tab) };
   const noop = () => {};

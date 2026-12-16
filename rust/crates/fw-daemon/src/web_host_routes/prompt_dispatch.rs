@@ -48,20 +48,31 @@ pub(super) fn dispatch(
         configured_rule,
     } = dispatch;
     let trace_store = config.map(|cfg| cfg.prompt_trace_store.as_ref());
+    // An unpinned schedule inherits its thread's first choice. Keep the entire
+    // fallback chain inside this turn so recording and execution stay single-shot.
+    let scheduled_auto = config.is_some_and(|cfg| cfg.schedule_auto);
+    let inherited = (scheduled_auto && auto_route_policy.is_none()).then(|| {
+        let mut policy = AutoRoutePolicy::from_stores(
+            services.auto_policy, services.provider_eval, &resolved.prompt, &[], now,
+        );
+        policy.managed = managed.cloned();
+        policy
+    });
     let started = Instant::now();
     turn.dispatched = true;
     let (exec_result, exec_attempts): (
         Result<PromptExecutionOutput, PromptError>,
         Vec<PromptAttemptRecord>,
-    ) = if let Some(policy) = auto_route_policy {
+    ) = if let Some(policy) = auto_route_policy.or(inherited.as_ref()) {
         let fallback_ctx = AutoFallbackContext {
             status: snap.status.clone(),
             providers: snap.providers.clone(),
+            scheduled_auto,
             policy: policy.clone(),
-            cloud_risk,
+            cloud_risk: if policy.is_high_risk { RiskLevel::High } else { cloud_risk },
             has_image,
-            local_auto_fallback,
-            requested_model,
+            local_auto_fallback: local_auto_fallback && !scheduled_auto,
+            requested_model: if scheduled_auto { None } else { requested_model },
             task_rule: configured_rule,
             toggles: toggle_state,
             now,
@@ -80,52 +91,36 @@ pub(super) fn dispatch(
             Err(PromptError::InvalidInput("prompt_interrupted".into())),
             Vec::new(),
         )
-    } else if let Some((local, fallback)) = config
-        .and_then(|cfg| cfg.scheduled_compute.as_ref())
-        .and_then(|turn| turn.loopback.as_ref())
-    {
-        // Retry within this recorded turn, keeping the same project, history, steers and rules.
-        let result = local.execute_via_loopback_with_policy(resolved, None, None);
-        let retry = match &result {
-            Ok(out) => out.reply.trim().is_empty(),
-            Err(PromptError::InvalidInput(_) | PromptError::ForbiddenModel(_)) => false,
-            Err(_) => true,
+    } else if let Some(compute) = config.and_then(|cfg| cfg.scheduled_compute.as_ref()) {
+        let attempts = &compute.attempts;
+        let mut result = match &attempts.local {
+            Some(exec) => exec.execute_loopback(
+                resolved, None, None, trace_store, &thread_prompt_interrupted,
+            ),
+            None => executor.execute_with_trace(resolved, trace_store),
         };
-        if retry
-            && !thread_prompt_interrupted()
-            && let Some(route) = fallback
-        {
-            let name = route.provider.as_str();
-            if !crate::managed::allows(managed, name)
-                || toggle_unavailable
-                || !orchestrator
-                    && endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), name)
-                || assignment
-                    .is_some_and(|ids| !crate::threads::project_assignment::permits(ids, name))
-            {
-                (
-                    Err(PromptError::Unavailable(
-                        "project_provider_unavailable".into(),
-                    )),
-                    Vec::new(),
-                )
-            } else {
-                resolved.provider = name.into();
-                resolved.model = Some(route.model.clone());
-                resolved.effort = Some(route.effort.as_str().into());
-                (
-                    executor.execute_with_trace(resolved, trace_store),
-                    Vec::new(),
-                )
+        for route in &attempts.alternatives {
+            let retry = result.as_ref().is_err_and(schedule_can_fail_over);
+            if !retry || thread_prompt_interrupted() {
+                break;
             }
-        } else if result.as_ref().is_ok_and(|out| out.reply.trim().is_empty()) {
-            (
-                Err(PromptError::Backend(CLI_EMPTY_OUTPUT.into())),
-                Vec::new(),
-            )
-        } else {
-            (result, Vec::new())
+            let name = route.provider.as_str();
+            if !schedule_runner::admission::scheduled_allowed(name, managed)
+                || toggle_unavailable
+                || !orchestrator && endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), name)
+                || assignment.is_some_and(|ids| !crate::threads::project_assignment::permits(ids, name))
+            {
+                continue;
+            }
+            resolved.provider = name.into();
+            resolved.model = Some(route.model.clone());
+            resolved.effort = Some(route.effort.as_str().into());
+            result = executor.execute_with_trace(resolved, trace_store);
         }
+        if result.as_ref().is_ok_and(|out| out.reply.trim().is_empty()) {
+            result = Err(PromptError::Backend(CLI_EMPTY_OUTPUT.into()));
+        }
+        (result, Vec::new())
     } else {
         (
             executor.execute_with_trace(resolved, trace_store),

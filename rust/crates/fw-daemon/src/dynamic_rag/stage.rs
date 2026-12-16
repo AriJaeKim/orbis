@@ -51,6 +51,8 @@ impl RagStageStatus {
 pub struct RagTraceRecord {
     #[serde(default)]
     pub retrieval_receipt: RetrievalReceipt,
+    #[serde(default)]
+    pub rag_reason: String,
     pub rag_engine: String,
     pub rag_hits: usize,
     pub rag_latency_ms: u64,
@@ -173,6 +175,7 @@ impl DynamicRagStage {
                     },
                     trace: RagTraceRecord {
                         retrieval_receipt,
+                        rag_reason: "policy_unavailable".to_owned(),
                         rag_engine: RagEngineKind::None.as_str().to_owned(),
                         rag_hits: 0,
                         stage_timings: RagStageTimings::default(),
@@ -211,6 +214,7 @@ impl DynamicRagStage {
                 prompt: user_prompt.to_owned(),
                 trace: RagTraceRecord {
                     retrieval_receipt,
+                    rag_reason: decision.reason.clone(),
                     rag_engine: decision.engine.as_str().to_owned(),
                     rag_hits: 0,
                     stage_timings: RagStageTimings::default(),
@@ -237,6 +241,7 @@ impl DynamicRagStage {
                 prompt: user_prompt.to_owned(),
                 trace: RagTraceRecord {
                     retrieval_receipt,
+                    rag_reason: decision.reason.clone(),
                     rag_engine: decision.engine.as_str().to_owned(),
                     rag_hits: 0,
                     stage_timings: RagStageTimings::default(),
@@ -357,6 +362,7 @@ impl DynamicRagStage {
                 prompt: user_prompt.to_owned(),
                 trace: RagTraceRecord {
                     retrieval_receipt,
+                    rag_reason: decision.reason.clone(),
                     rag_engine: decision.engine.as_str().to_owned(),
                     rag_hits: 0,
                     stage_timings,
@@ -371,6 +377,7 @@ impl DynamicRagStage {
                 prompt: user_prompt.to_owned(),
                 trace: RagTraceRecord {
                     retrieval_receipt,
+                    rag_reason: decision.reason.clone(),
                     rag_engine: decision.engine.as_str().to_owned(),
                     rag_hits: 0,
                     stage_timings,
@@ -387,6 +394,7 @@ impl DynamicRagStage {
                         prompt: user_prompt.to_owned(),
                         trace: RagTraceRecord {
                             retrieval_receipt,
+                            rag_reason: decision.reason.clone(),
                             rag_engine: decision.engine.as_str().to_owned(),
                             rag_hits: 0,
                             stage_timings,
@@ -421,6 +429,7 @@ impl DynamicRagStage {
                     prompt: attached_prompt,
                     trace: RagTraceRecord {
                         retrieval_receipt,
+                        rag_reason: decision.reason.clone(),
                         rag_engine: decision.engine.as_str().to_owned(),
                         rag_hits: hits.len().min(decision.max_hits),
                         stage_timings,

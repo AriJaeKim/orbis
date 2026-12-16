@@ -12,15 +12,35 @@ pub struct PromptTraceEvent {
     pub elapsed_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rag_engine: Option<String>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub(super) execution: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rag_hits: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rag_latency_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rag_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rag_reason: Option<String>,
 }
 
 impl PromptTraceEvent {
+    pub(super) fn with_execution(mut self, data: Value) -> Self {
+        let mut fields = Map::new();
+        for key in ["provider", "model", "effort"] {
+            if let Some(value) = data.get(key).and_then(Value::as_str).map(str::trim)
+                && !value.is_empty()
+            {
+                fields.insert(key.into(), Value::String(bound_redacted_text(value, MAX_TRACE_TITLE_CHARS)));
+            }
+        }
+        if let Some(usage) = data.get("usage").and_then(Value::as_object).filter(|u| !u.is_empty()) {
+            fields.insert("usage".into(), Value::Object(usage.clone()));
+        }
+        self.execution = (!fields.is_empty()).then_some(Value::Object(fields));
+        self
+    }
+
     /// Construct a bounded, secret-redacted trace event with allowlisted `kind` and `status`.
     #[must_use]
     pub fn new(kind: &str, title: &str, detail: &str, status: &str, elapsed_ms: u64) -> Self {
@@ -43,10 +63,12 @@ impl PromptTraceEvent {
             detail: bound_redacted_text(detail, MAX_TRACE_DETAIL_CHARS),
             status: norm_status.to_owned(),
             elapsed_ms,
+            execution: None,
             rag_engine: None,
             rag_hits: None,
             rag_latency_ms: None,
             rag_status: None,
+            rag_reason: None,
         }
     }
 
@@ -58,7 +80,8 @@ impl PromptTraceEvent {
             record.rag_engine, record.rag_hits, record.rag_latency_ms
         );
         let detail = format!(
-            "status={} engine={} hits={} latency_ms={} bytes={}",
+            "reason={} status={} engine={} hits={} latency_ms={} bytes={}",
+            record.rag_reason,
             record.rag_status,
             record.rag_engine,
             record.rag_hits,
@@ -75,6 +98,7 @@ impl PromptTraceEvent {
         ev.rag_engine = Some(bound_redacted_text(&record.rag_engine, MAX_TRACE_TITLE_CHARS));
         ev.rag_hits = Some(record.rag_hits);
         ev.rag_latency_ms = Some(record.rag_latency_ms);
+        ev.rag_reason = Some(bound_redacted_text(&record.rag_reason, MAX_TRACE_TITLE_CHARS));
         ev.rag_status = Some(bound_redacted_text(&record.rag_status, MAX_TRACE_TITLE_CHARS));
         ev
     }
@@ -87,11 +111,15 @@ impl PromptTraceEvent {
             &self.status,
             self.elapsed_ms,
         );
+        if let Some(fields) = self.execution {
+            base = base.with_execution(fields);
+        }
         base.rag_engine = self
             .rag_engine
             .map(|v| bound_redacted_text(&v, MAX_TRACE_TITLE_CHARS));
         base.rag_hits = self.rag_hits;
         base.rag_latency_ms = self.rag_latency_ms;
+        base.rag_reason = self.rag_reason.map(|v| bound_redacted_text(&v, MAX_TRACE_TITLE_CHARS));
         base.rag_status = self
             .rag_status
             .map(|v| bound_redacted_text(&v, MAX_TRACE_TITLE_CHARS));
@@ -127,6 +155,8 @@ pub struct RagTraceItem {
 /// Full redacted, bounded RAG retrieval trace attached to chat turn responses and turn metadata.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RagTracePayload {
+    #[serde(default)]
+    pub reason: String,
     #[serde(default)]
     pub retrieval_receipt: crate::dynamic_rag::RetrievalReceipt,
     pub engine: String,
@@ -265,6 +295,7 @@ pub(super) fn sanitize_rag_trace_payload(payload: RagTracePayload) -> RagTracePa
         })
         .collect();
     RagTracePayload {
+        reason: bound_redacted_text(&payload.reason, MAX_TRACE_TITLE_CHARS),
         engine: bound_redacted_text(&payload.engine, MAX_TRACE_TITLE_CHARS),
         status: bound_redacted_text(&payload.status, MAX_TRACE_TITLE_CHARS),
         hits: payload.hits,
@@ -299,6 +330,7 @@ pub(super) fn build_rag_trace_payload(
         })
         .unwrap_or_default();
     sanitize_rag_trace_payload(RagTracePayload {
+        reason: record.rag_reason.clone(),
         engine: record.rag_engine.clone(),
         status: record.rag_status.clone(),
         hits: record.rag_hits,

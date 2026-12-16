@@ -1,0 +1,127 @@
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const vm = require("node:vm");
+const read = path => readFileSync(require.resolve("../web/" + path), "utf8");
+const html = read("index.html");
+function section(start, end) {
+  const i = html.indexOf(start), j = html.indexOf(end, i);
+  assert.ok(i >= 0 && j > i);
+  return html.slice(i, j);
+}
+
+function dom() {
+  const element = tag => ({
+    tag, children: [], setAttribute() {}, showModal() {}, scrollIntoView() { this.scrolled = true; },
+    append(...nodes) { this.children.push(...nodes); },
+    appendChild(node) { this.children.push(node); },
+    addEventListener(type, callback) { this[type] = callback; },
+    set innerHTML(_) { assert.fail("Document previews must use text nodes"); }
+  });
+  const document = { createElement: element, createTextNode: String, body: element("body") };
+  const calls = [];
+  const context = vm.createContext({ document, window: {}, fwPrivateFetch: async url => {
+    calls.push(url);
+    return { ok: true, json: async () => ({ ok: true, content: "first\n<script>alert(1)</script>\nlast" }) };
+  } });
+  vm.runInContext(section("window.fwFetchWorkspaceFile =", "// Keep the connected private bearer") +
+    read("assets/thread_media.js") + "\n" +
+    section("function appendInlineRich(", "window.fwRenderRichText ="), context);
+  return { ...context, calls };
+}
+
+test("chat document click requests the scoped preview and jumps to literal text", async () => {
+  const { document, appendInlineRich, calls } = dom();
+  const root = document.createElement("div");
+  appendInlineRich(root, "[map](file:///C:/my%20repo/.fleet-watch/ARCHITECTURE_MAP.md:2)");
+  assert.equal(calls.length, 0);
+  const button = root.children[0];
+  assert.equal(button.tag, "button");
+  await button.click();
+  assert.deepEqual(calls, ["/v1/workspace/file?path=C%3A%2Fmy%20repo%2F.fleet-watch%2FARCHITECTURE_MAP.md"]);
+  const mark = document.body.children[0].children[2].children[1];
+  assert.equal(mark.textContent, "<script>alert(1)</script>");
+  assert.equal(mark.scrolled, true);
+});
+
+test("unsafe paths never create document buttons", () => {
+  const { window } = dom();
+  for (const path of ["file:///C:/repo/%2e%2e/a.md", "C:/repo/.codex/a.md", "//host/a.md",
+    "C:/repo/a.txt:stream.md", "/a.md:0", "javascript:foo.md", "/doc.svg"]) {
+    assert.equal(window.fwThreadMedia.documentLink(null, path, "doc"), false, path);
+  }
+});
+
+test("saved generated media renders through the authenticated raster route on every render", () => {
+  const { document, appendInlineRich } = dom();
+  for (let i = 0; i < 2; i++) {
+    const root = document.createElement("div");
+    appendInlineRich(root, "![Generated image](C:/state/media/abc.png)");
+    assert.equal(root.children[0].children[0].src, "/v1/media/local?path=C%3A%2Fstate%2Fmedia%2Fabc.png");
+  }
+});
+
+test("decision engine off routes Auto to a selected provider and preserves explicit pins", () => {
+  const code = section('const direct = $("orchDecision")?.value;', "const clarifyOn = getAskClarify()");
+  const run = (provider, direct, submitOpts = { livePrompt: "prompt" }) => vm.runInNewContext("(function(){" + code + "return sel;})()", {
+    sel: { provider, routed: true }, submitOpts,
+    $: id => id === "orchDecision" ? { value: direct } : { options: ["Codex", "Bonsai", "Ollama"].map(value => ({ value })) }
+  });
+  assert.equal(run("Auto", "Codex").provider, "Codex");
+  assert.equal(run("Auto", "Codex").routed, null);
+  assert.equal(run("Auto", "").provider, "Auto");
+  assert.equal(run("Claude", "Codex").provider, "Claude");
+  assert.equal(run("Auto", "removed").ok, false);
+  const providerCode = section('if (sel.provider === "Auto") return "auto";', 'model: (() => {');
+  const metaCode = section('$("composerOutputMeta").textContent = "Live Prompter · Running', '$("composerOutputBody")');
+  for (const direct of ["Codex", "Ollama", "Bonsai"]) {
+    const sel = run("Auto", direct, { adhoc: true });
+    assert.equal(sel.provider, direct);
+    assert.equal(sel.routed, null);
+    const payload = vm.runInNewContext("({provider: (() => {" + providerCode + "})", {
+      sel, window: {}, apiProfiles: new Map(), instanceIds: new Map()
+    });
+    assert.equal(payload.provider, direct.toLowerCase());
+    const meta = {};
+    vm.runInNewContext(metaCode, { sel, $: () => meta });
+    assert.ok(meta.textContent.includes("(" + direct + ")"));
+    assert.equal(run("Claude", direct, { adhoc: true }).provider, "Claude");
+  }
+  assert.equal(run("Auto", "removed", { adhoc: true }).ok, false);
+});
+
+test("direct telemetry only overrides Auto while waiting for a route", () => {
+  const code = section('const direct = document.getElementById("orchDecision")', "const modelChip =");
+  const label = (targetLbl, value) => vm.runInNewContext(code + "routedModel", {
+    targetLbl, document: { getElementById: () => ({ value }) }, fwResolvedRoute: null
+  });
+  assert.equal(label("Claude", "Codex"), "Claude");
+  assert.equal(label("Auto", "Codex"), "Codex");
+  assert.equal(label("", "Ollama"), "Ollama");
+  assert.equal(label("Auto", ""), "Auto · awaiting decision");
+});
+
+test("executed provider and classification explain actual direct and Auto decisions", () => {
+  const code = section("const auto = result.routedFromAuto", 'addEntry("assistant", label, result.reply,');
+  function explain(result) {
+    const output = {};
+    vm.runInNewContext(code, {
+      result, provName: "codex", modName: "astra", execution: { effort: result.effort },
+      fwResolvedRouteLabel: (p, m, auto) => [auto ? "Auto" : "Direct", p, m].join(" "),
+      $: () => output
+    });
+    return output.textContent;
+  }
+  assert.equal(explain({ routedFromAuto: false }), "Direct codex astra · Direct provider");
+  assert.equal(explain({ routedFromAuto: true, attempts: [{}, {}],
+    auto_classification: { category: "coding", routed_tier: "cloud", matched_rules: ["test"] } }),
+    "Auto codex astra · coding · cloud · test · 2 attempts");
+});
+
+test("edited dashboard scripts compile in their original scopes", () => {
+  const markers = ["orchDecisionResult", "function appendInlineRich(", "function vectorCatalogCells(",
+    "function fwNormalizeRagTrace(", "const ragStatusRaw ="];
+  for (const match of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)) {
+    if (markers.some(marker => match[1].includes(marker))) new vm.Script(match[1]);
+  }
+});

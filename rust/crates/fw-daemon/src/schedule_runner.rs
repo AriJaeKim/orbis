@@ -124,7 +124,7 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
                     .map(str::to_owned)
             })
         };
-        let req = ResolvedPromptRequest {
+        let mut req = ResolvedPromptRequest {
             prompt: if calibration {
                 format!("{}\n{}", run.prompt, crate::calibration::OUTPUT_CONTRACT)
             } else {
@@ -154,20 +154,18 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
             return self.dispatch_compute(run, req, context, is_orchestrator);
         }
         let force_direct = calibration || run.core_id.is_some();
-        let snapshot = if !is_auto
-            || (!force_direct && run.execution_mode != crate::schedules::ExecutionMode::Direct)
-        {
+        let direct = force_direct || run.execution_mode == crate::schedules::ExecutionMode::Direct;
+        let direct_auto = requested_auto && direct;
+        let snapshot = if !direct_auto {
             self.cloud_snapshot.as_ref().and_then(|f| f())
         } else {
             None
         };
-        let pin = !is_auto
-            && (force_direct
-                || run.use_schedule_provider
-                || run.execution_mode != crate::schedules::ExecutionMode::Console);
+        let pin = !is_auto && !direct_auto
+            && (direct || run.use_schedule_provider || run.execution_mode == crate::schedules::ExecutionMode::Delegate);
         if pin {
             let (status, providers) = snapshot.as_ref().ok_or("schedule_snapshot_unavailable")?;
-            admission::admit_pin(
+            let admitted = admission::admit_pin(
                 &Snapshot { status, providers },
                 &req.provider,
                 req.model.as_deref(),
@@ -175,9 +173,15 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
                 is_orchestrator,
                 (self.memory_fn)(),
                 (self.now_fn)(),
-            )?;
+            );
+            if requested_auto && admitted.is_err() {
+                req.provider = "auto".into();
+                req.model = None;
+            } else {
+                admitted?;
+            }
         }
-        if !force_direct && run.execution_mode != crate::schedules::ExecutionMode::Direct {
+        if !direct {
             let (status, providers) = snapshot.ok_or("schedule_snapshot_unavailable")?;
             let route = self.routes.get().ok_or("schedule_routes_unavailable")?;
             return route.dispatch(
@@ -185,14 +189,14 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
                 &req,
                 requested_auto,
                 is_orchestrator,
-                None,
+                Default::default(),
                 &Snapshot {
                     status: &status,
                     providers: &providers,
                 },
             );
         }
-        let result = if is_auto {
+        let result = if direct_auto {
             self.execute_auto_on_tool_capable_cli(&req, is_orchestrator)
         } else {
             self.executor.execute(&req)

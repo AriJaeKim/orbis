@@ -5,7 +5,7 @@ use fw_daemon::{
     http::{BearerToken, SCHEMA_VERSION, Snapshot, route_with_web_host},
     live_status,
     native_harness::{
-        DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL, LoopbackHttpConfig, LoopbackHttpTransport,
+        DEFAULT_QWEN4_LOCAL_MODEL, LoopbackHttpConfig, LoopbackHttpTransport,
         NativeHarnessRunner,
     },
     runtime::{Options, run_with_options},
@@ -433,7 +433,7 @@ fn soak_parity_core_v1_endpoints_and_worktrees_auth_gate() {
 fn soak_parity_api_prompt_casual_chat_skips_rag_and_uses_loopback_fallback() {
     let (mock_port, captured_rx, mock_handle) = spawn_mock_openai_loopback_server(
         "hello from loopback",
-        DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL,
+        DEFAULT_QWEN4_LOCAL_MODEL,
     );
     let loopback_url = format!("http://127.0.0.1:{mock_port}");
 
@@ -449,7 +449,7 @@ fn soak_parity_api_prompt_casual_chat_skips_rag_and_uses_loopback_fallback() {
         vec![LoopbackPromptEndpoint::new(
             "qwen4",
             loopback_url,
-            DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL,
+            DEFAULT_QWEN4_LOCAL_MODEL,
         )],
         runner,
     ));
@@ -507,7 +507,7 @@ fn soak_parity_api_prompt_casual_chat_skips_rag_and_uses_loopback_fallback() {
     let ok_json: Value = serde_json::from_slice(&ok_resp.body).expect("ok /v1/prompt JSON");
     assert_eq!(ok_json["ok"], true, "{ok_json}");
     assert_eq!(ok_json["provider"], "qwen4", "{ok_json}");
-    assert_eq!(ok_json["model"], DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL);
+    assert_eq!(ok_json["model"], DEFAULT_QWEN4_LOCAL_MODEL);
     assert_eq!(ok_json["reply"], "hello from loopback");
     assert_eq!(ok_json["auto_classification"]["routed_tier"], "local");
     assert_eq!(ok_json["rag"]["rag_engine"], "none", "{ok_json}");

@@ -8,15 +8,15 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | --- | --- |
 | Workspace crates | 7 |
 | API route families | 62 |
-| API paths | 226 |
-| API operations (excluding HEAD) | 293 |
+| API paths | 227 |
+| API operations (excluding HEAD) | 295 |
 | MCP tools | 56 |
 | CLI commands | 15 |
 | Web tabs | 5 |
 | Settings groups | 54 |
 | Desktop views | 8 |
 | Desktop panels | 31 |
-| Test suites (files) | 358 |
+| Test suites (files) | 362 |
 
 Workspace · `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
 
@@ -26,7 +26,7 @@ Route families follow the architecture map. Each namespace groups single-segment
 
 These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. Tauri commands need registration and a reachable literal call (including known bridges). Caller-only names indicate drift. API families need dispatch and a client request for each client-facing literal or prefix. A prefix match does not establish use of each action or HTTP method. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Hook modes need shim dispatch, compatible CLI events, matching config consumption, an authenticated handler, a mounted editor and custom creation. Curated loops need a resolved Rust prompt, persisted opt-in, authenticated editing and custom creation, and a scheduler that collects due work and executes prompts. Record-only dispatch cannot qualify. Legacy includes duplicate controls and aliases that may still serve callers.
 
-Found client requests for **194 of 200** distinct literals or dynamic prefixes across the full API. **31 of 31** desktop panels have reachable mounts before behavioral overrides. Static checks determine **296** entries. Manifest overrides determine **10** entries.
+Found client requests for **195 of 201** distinct literals or dynamic prefixes across the full API. **31 of 31** desktop panels have reachable mounts before behavioral overrides. Static checks determine **296** entries. Manifest overrides determine **10** entries.
 
 | Surface | Live & Wired | Built / Unwired | Partially Wired / Drifted | Dead / Legacy | Total |
 | --- | --- | --- | --- | --- | --- |
@@ -203,7 +203,7 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 | Suite | Files | Discovery |
 | --- | --- | --- |
 | Python | 62 | `tests/test_*.py` |
-| Web | 74 | `tests/*.test.*` |
+| Web | 78 | `tests/*.test.*` |
 | Android web settings | 1 | `tests/fw_android/*.test.js` |
 | Rust integration | 50 | `rust/crates/*/tests/*.rs` |
 | Desktop | 162 | `desktop/src/**/*.test.*` |
@@ -217,6 +217,7 @@ Counts exclude inline Rust tests and nested integration helpers.
 
 | Capability | API entry points |
 | --- | --- |
+| agent-rules | `/v1/agent-rules` |
 | approvals | `/v1/approvals`, `/v1/approvals/{id}/decide` |
 | connectors | `/v1/connectors`, `/v1/connectors/{id}/test` |
 | glasses | `/v1/glasses/hud` |

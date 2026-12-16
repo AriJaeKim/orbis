@@ -5,7 +5,12 @@ const html = require("node:fs").readFileSync(require.resolve("../web/index.html"
 const source = html.match(/\(function initFleetCoachLoopCard\(\)[\s\S]*?\}\)\(\);/)[0];
 
 function card(fetch, liveData) {
-  const elements = {};
+  const elements = {}, listeners = {}, invalidated = [];
+  const window = {
+    liveData,
+    addEventListener(name, fn) { listeners[name] = fn; },
+    fwOnReconnect(fn) { listeners.reconnect = fn; },
+  };
   let poll;
   const document = {
     getElementById(id) {
@@ -17,12 +22,12 @@ function card(fetch, liveData) {
     createElement() { return {}; },
   };
   vm.runInNewContext(source, {
-    fetch, document, window: { liveData }, AbortController, clearTimeout,
-    fwPanelReadsInvalidate() {},
+    fetch, document, window, AbortController, clearTimeout,
+    fwPanelReadsInvalidate(prefix) { invalidated.push(prefix); },
     fwPanelRead: async path => ({ data: await (await fetch(path, {})).json() }),
     setTimeout(fn) { poll ??= fn; }, fwVisibleInterval() {},
   });
-  return { elements, poll };
+  return { elements, poll, listeners, window, invalidated, document };
 }
 
 const live = (tick_state, last_outcome, tick_source) => ({ ok: true, json: async () => ({
@@ -153,4 +158,55 @@ test("tick button and live status share a spaced wrapping row", () => {
   assert.match(row, /display:flex;align-items:center;flex-wrap:wrap;gap:12px/);
   assert.match(row, /class="mini-btn" id="fwCoachRunTick">Run Tick Now<\/button>/);
   assert.match(row, /<span role="status" class="section-sub" id="fwCoachTickResult"/);
+});
+
+test("successful Coach writes refresh immediately, even before a manual tick", async () => {
+  const calls = [];
+  let approved = 28;
+  const h = card(async (path, opts) => {
+    calls.push(path);
+    if (opts.method === "POST") return { ok: JSON.parse(opts.body).allowed };
+    return { json: async () => ({ coach_loop: {
+      lessons_enabled: true, active_count: 8, approved_count: approved++, pending_l2_count: 0,
+    } }) };
+  });
+  for (const [op, method] of [["create", "Propose"], ["edit", "Propose"], ["approve", "Verify"], ["reject", "Verify"]]) {
+    await h.window["fwCoach" + method + "Lesson"]({ op, allowed: true });
+    assert.deepEqual(calls.splice(0), ["/v1/coach/lessons/" + method.toLowerCase(), "/v1/live?refresh=1"]);
+    assert.deepEqual(h.invalidated.splice(0), ["/v1/coach/lessons", "/v1/live"]);
+    assert.match(h.elements.fwCoachLessonsHdr.textContent, new RegExp((approved + 7) + " live"));
+  }
+  const denied = await h.window.fwCoachVerifyLesson({ allowed: false });
+  assert.equal(denied.ok, false);
+  assert.deepEqual(calls, ["/v1/coach/lessons/verify"]);
+});
+
+test("Coach panel focus, reconnect, reload and external mutations bypass the live cache", async () => {
+  const calls = [];
+  const h = card(async path => { calls.push(path); return live("manual", "success"); });
+  h.listeners.focus();
+  assert.deepEqual(calls, []);
+  for (const id of ["tab-fleet", "fleet-coach"]) {
+    h.document.getElementById(id).classList = { contains: cls => cls === "is-active" };
+  }
+  for (const action of [h.listeners.focus, h.listeners.reconnect, h.listeners["fw-tab-change"],
+    h.elements.fwCoachReload.click, h.listeners["fw-coach-lessons-changed"], h.poll]) {
+    await action();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls.splice(0), ["/v1/live?refresh=1"]);
+  }
+});
+
+test("an old poll cannot overwrite the post-mutation projection", async () => {
+  let resolveOld;
+  const h = card(path => {
+    if (path === "/v1/live") return new Promise(resolve => { resolveOld = resolve; });
+    if (path.endsWith("propose")) return { ok: true };
+    return live("manual", "success");
+  });
+  const oldPoll = h.poll();
+  await h.window.fwCoachProposeLesson({});
+  resolveOld(live("stale", "success"));
+  await oldPoll;
+  assert.equal(h.elements.fwCoachModeTag.textContent, "MANUAL REFRESH");
 });
