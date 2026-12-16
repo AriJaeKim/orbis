@@ -167,6 +167,7 @@ pub enum DelegateRequest {
         worktree: Option<String>,
         batch: Option<(String, u64)>,
         client_request_id: Option<String>,
+        task: Box<Map<String, Value>>,
     },
     Status {
         task_id: String,
@@ -203,8 +204,9 @@ impl DelegateRequest {
                 worktree,
                 batch,
                 client_request_id,
+                task,
             } => {
-                let mut body = Map::new();
+                let mut body = task.as_ref().clone();
                 body.insert("parent_thread_id".to_owned(), json!(parent_thread_id));
                 body.insert("provider".to_owned(), json!(provider));
                 if let Some(mode) = permission_mode {
@@ -269,7 +271,7 @@ pub fn is_delegate_tool(name: &str) -> bool {
 }
 
 fn delegate_task_descriptor() -> Value {
-    json!({
+    let mut descriptor = json!({
         "name": DELEGATE_TASK,
         "description": "Start a delegated Orbis agent task through the local fw-daemon (POST /v1/delegates). Returns the daemon's delegate record, redacted.",
         "annotations": append_only_annotations(),
@@ -341,7 +343,18 @@ fn delegate_task_descriptor() -> Value {
                 }
             }
         }
-    })
+    });
+    if let (Some(props), Value::Object(extra)) = (
+        descriptor["inputSchema"]["properties"].as_object_mut(),
+        super::delegate_lineage::schema_properties(),
+    ) {
+        props.extend(extra);
+    }
+    let mut properties = super::dispatch_evaluate::task_properties();
+    properties["isolation"] = json!({"type":"string","enum":["worktree","none"]});
+    descriptor["inputSchema"]["properties"].as_object_mut().unwrap()
+        .append(properties.as_object_mut().unwrap());
+    descriptor
 }
 
 fn task_id_schema() -> Value {
@@ -555,20 +568,19 @@ fn optional_text(
 pub fn parse_request(name: &str, args: &Map<String, Value>) -> Result<DelegateRequest, BadArguments> {
     match name {
         DELEGATE_TASK => {
-            reject_unknown_args(
-                args,
-                &[
-                    "parent_thread_id",
-                    "prompt",
-                    "provider",
-                    "permission_mode",
-                    "model",
-                    "worktree",
-                    "batch_group_id",
-                    "batch_size",
-                    "client_request_id",
-                ],
-            )?;
+            let descriptor = delegate_task_descriptor();
+            let props = descriptor["inputSchema"]["properties"].as_object().unwrap();
+            if args.keys().any(|key| !props.contains_key(key)) {
+                return Err(BadArguments("unknown argument".into()));
+            }
+            let mut task = Map::new();
+            for key in ["task_kind", "risk_level", "scope_size", "author_provider", "touched_paths", "text_only", "isolation"] {
+                if let Some(value) = args.get(key) {
+                    task.insert(key.into(), value.clone());
+                }
+            }
+            super::daemon_client::validate(&json!({"inputSchema":{"required":[],"properties":props}}), &task)?;
+            task.extend(super::delegate_lineage::parse(args)?);
             let parent_thread_id = match args.get("parent_thread_id") {
                 None => DEFAULT_PARENT_THREAD_ID.to_owned(),
                 Some(_) => required_id(args, "parent_thread_id")?,
@@ -645,6 +657,7 @@ pub fn parse_request(name: &str, args: &Map<String, Value>) -> Result<DelegateRe
                 worktree,
                 batch,
                 client_request_id,
+                task: Box::new(task),
             })
         }
         TASK_STATUS => {
@@ -686,6 +699,13 @@ pub fn handle_call(
     args: &Map<String, Value>,
     skill_dir: &Path,
 ) -> Result<ToolOutput, BadArguments> {
+    if name == DELEGATE_TASK {
+        parse_request(name, args)?;
+        let run_id = std::env::var(super::delegate_lineage::RUN_ID_ENV).ok();
+        if let Some(blocker) = super::delegate_lineage::worker_blocker(run_id.as_deref()) {
+            return Ok(blocker);
+        }
+    }
     handle_call_in(name, args, &resolve_daemon_dir(skill_dir))
 }
 
@@ -1134,6 +1154,19 @@ mod tests {
 
     fn assert_no_token(output: &ToolOutput) {
         assert!(!output.payload.to_string().contains(TEST_TOKEN));
+    }
+
+    #[test]
+    fn dispatch_eval_blind_review_submission_preserves_scope() {
+        let input = json!({"prompt":"compare", "task_kind":"blind_review","risk_level":"low",
+            "author_provider":"codex","scope_size":"small","touched_paths":["lib.rs"],"text_only":true,
+            "execution_role":"worker","seat_id":"reviewer-1"});
+        let request = parse_request(DELEGATE_TASK, &args(input.clone())).unwrap();
+        let body: Value = serde_json::from_str(&request.http_parts().2).unwrap();
+        for (key, value) in input.as_object().unwrap() {
+            assert_eq!(&body[key], value);
+        }
+        assert!(parse_request(DELEGATE_TASK, &args(json!({"prompt":"x","risk_level":"bad"}))).is_err());
     }
 
     #[test]

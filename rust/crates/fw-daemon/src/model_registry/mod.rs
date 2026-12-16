@@ -1,4 +1,6 @@
-//! Provider-scoped model evidence. Advisory only: never changes Auto Mode routing.
+//! Provider-scoped model evidence. Worker feedback is applied only after eligibility checks.
+mod worker;
+pub(crate) use worker::{Feedback, WorkerOutcome};
 mod probe;
 mod profile;
 mod routes;

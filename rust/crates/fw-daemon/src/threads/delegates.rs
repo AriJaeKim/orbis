@@ -1,9 +1,10 @@
 #![forbid(unsafe_code)]
 
+use fw_contract::delegation_contract::{CapabilityGrant, ExecutionRole, MAX_DELEGATION_DEPTH};
 use super::{
     model::{
-        DelegateRun, DelegateState, MAX_DELEGATE_FILE_BYTES, MAX_SUMMARY_BYTES, NewDelegate,
-        STORE_SCHEMA_VERSION, StoreError, StoredDelegate,
+        DelegateLineage, DelegateRun, DelegateState, MAX_DELEGATE_FILE_BYTES, MAX_SUMMARY_BYTES,
+        NewDelegate, STORE_SCHEMA_VERSION, StoreError, StoredDelegate,
     },
     store::ThreadStore,
     validation::{
@@ -69,6 +70,7 @@ impl ThreadStore {
         }
         validate_id(&delegate.parent_thread_id).map_err(|e| StoreError::Corrupt(e.to_string()))?;
         validate_timestamp(&delegate.updated_at)?;
+        super::delegate_lineage::validate_stored(delegate)?;
         Ok(stored)
     }
 
@@ -91,6 +93,17 @@ impl ThreadStore {
     pub fn create_delegate(
         &self,
         input: NewDelegate,
+        now: DateTime<Utc>,
+    ) -> Result<DelegateRun, StoreError> {
+        self.create_delegate_with_lineage(input, None, now)
+    }
+
+    /// Like [`Self::create_delegate`], writing verified `lineage` in the same
+    /// first write. `None` keeps the default worker lineage at depth 1.
+    pub fn create_delegate_with_lineage(
+        &self,
+        input: NewDelegate,
+        lineage: Option<DelegateLineage>,
         now: DateTime<Utc>,
     ) -> Result<DelegateRun, StoreError> {
         // Parent thread must exist and be readable.
@@ -127,7 +140,7 @@ impl ThreadStore {
         };
         validate_model(&input.model)?;
         let worktree = validate_worktree(input.worktree)?;
-        let record = DelegateRun {
+        let mut record = DelegateRun {
             id,
             parent_thread_id: input.parent_thread_id,
             provider,
@@ -137,7 +150,18 @@ impl ThreadStore {
             restart_continuation: None,
             summary: None,
             updated_at: now.to_rfc3339(),
+            execution_role: ExecutionRole::Worker,
+            seat_id: None,
+            root_task_id: None,
+            parent_run_id: None,
+            delegation_depth: MAX_DELEGATION_DEPTH,
+            capability_grant: CapabilityGrant::WORKER_DEFAULT,
+            task_packet: None,
+            result_receipt: None,
         };
+        if let Some(lineage) = lineage {
+            super::delegate_lineage::apply_lineage(&mut record, lineage)?;
+        }
         self.write_delegate(&record, false)?;
         Ok(record)
     }

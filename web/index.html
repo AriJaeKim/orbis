@@ -15713,6 +15713,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <button class="fw-proj-pill" type="button" data-proj-sec="milestones">Milestones</button>
               <button class="fw-proj-pill" type="button" data-proj-sec="docs">Design Docs</button>
               <button class="fw-proj-pill" type="button" data-proj-sec="rules">Rules</button>
+              <button class="fw-proj-pill" type="button" data-proj-sec="memory">Memory</button>
               <button class="fw-proj-pill" type="button" data-proj-sec="prompter">Prompter</button>
               <button class="fw-proj-pill" type="button" data-proj-sec="threads">Threads &amp; Visualizer</button>
             </div>
@@ -15835,6 +15836,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 </div>
               </div>
 
+              <section class="fw-proj-detail-card is-wide" data-proj-card="memory" id="fwProjectMemory"></section>
               <!-- 7. ASSOCIATED THREADS -->
               <div class="fw-proj-detail-card" data-proj-card="threads">
                 <div class="fw-proj-sec-head">
@@ -18829,6 +18831,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           </div>
 
           <div class="setting-group" id="modelCatalogPanel"></div>
+          <details class="setting-group fw-monitor" id="modelDriftPanel"><summary class="setting-group-label">Model Drift</summary></details>
+          <details class="setting-group fw-monitor" id="prWatchPanel"><summary class="setting-group-label">PR Watch &amp; CI Logs</summary></details>
           <div class="setting-group">
             <div class="setting-group-label">Default Text-Gen / Local Model</div>
             <div class="setting-row">
@@ -21415,6 +21419,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 <link rel="stylesheet" href="assets/styles/thread_media.css">
 <script src="assets/thread_media.js"></script>
 <script src="assets/model_catalog_panel.js"></script>
+<script src="assets/operator_panel.js"></script>
+<script src="assets/model_drift_panel.js"></script>
+<script src="assets/pr_watch_panel.js"></script>
 <script id="fwReviewProcessScript" src="assets/review_process_ui.js"></script>
 <script>
 (function () {
@@ -54164,6 +54171,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
 <script id="fwNotifyBubblePrefs" src="assets/notify_bubble_prefs.js"></script>
 
+<script src="/assets/project_memory_panel.js"></script>
 <script id="fwProjectsOverhaulScript">
 (function () {
   const STORAGE_KEY = "fw.projects.v1";
@@ -55370,6 +55378,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   function renderDetail() {
     const p = projects.find((x) => x.id === activeProjectId);
     if (!p) return;
+    if (window.fwProjectMemory) window.fwProjectMemory.mount(byId("fwProjectMemory"), p.id);
     renderDetailPriority(p);
     window.fwReplySettings.mountProject(byId("fwProjectReplySettings"), p.id);
     if (byId("fwProjDetTitle")) byId("fwProjDetTitle").textContent = p.name;
@@ -65671,7 +65680,7 @@ function fwRecentWork(host, work) {
       }
     }
     const THREAD_CREATE_TIMEOUT_MS = 8000;
-    const DEFAULT_THREAD_PROVIDER = "bonsai";
+    const DEFAULT_THREAD_PROVIDER = "auto";
     const DEFAULT_THREAD_MODEL = "auto";
     const VALID_THREAD_PROVIDERS = new Set(["claude", "codex", "agy", "bonsai", "freehand", "main_orchestrator"]);
     const THREAD_PROVIDER_ALIASES = {
@@ -65681,6 +65690,8 @@ function fwRecentWork(host, work) {
       gemini: "agy",
       antigravity: "agy",
       google: "agy",
+      "bonsai (local)": "bonsai",
+      "codex api key": "codex",
       local: "bonsai"
     };
     const rawProvider = String(document.getElementById("composerFamily")?.value || "").trim().toLowerCase();
@@ -82128,6 +82139,8 @@ html body #orchToolsMenu #orchSuggestBtn.fw-tools-suggest[aria-pressed="true"] {
 <link id="fwThemeAndSurfaceParity20261211Css" rel="stylesheet" href="assets/styles/theme-surface-parity-20261211-a.css">
 <link id="fwThemeAndSurfaceParity20261211CssB" rel="stylesheet" href="assets/styles/theme-surface-parity-20261211-b.css">
 <link id="fwMainConsoleEditorialCss" rel="stylesheet" href="assets/styles/main-console-editorial.css">
+<link rel="stylesheet" href="assets/styles/operator-panels.css">
+<link rel="stylesheet" href="assets/styles/options-sheet-opacity.css">
 <style>
 .reply-toggle {
   background: transparent;

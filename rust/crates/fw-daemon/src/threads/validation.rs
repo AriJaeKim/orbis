@@ -247,7 +247,7 @@ pub(super) fn validate_provider_name(provider: &str) -> Result<String, StoreErro
 
 pub(super) fn validate_thread_provider_name(provider: &str) -> Result<String, StoreError> {
     let normalized = provider.trim().to_ascii_lowercase();
-    if normalized == MAIN_ORCHESTRATOR_PROVIDER {
+    if normalized == MAIN_ORCHESTRATOR_PROVIDER || normalized == "auto" {
         Ok(normalized)
     } else {
         validate_provider_name(provider)

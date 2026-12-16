@@ -341,7 +341,8 @@ pub(super) fn respond_session(
             }
         }
         (Resource::Delegates, "POST") => {
-            match place_delegate(head.body, svc, snap, toggles, auto_policy, BalanceContext { live, ..Default::default() }, now) {
+            let balance = BalanceContext { live, caller_run_id: head.fw_run_id, ..Default::default() };
+            match place_delegate(head.body, svc, snap, toggles, auto_policy, balance, now) {
                 Ok(DelegatePlacement::Local(response)) | Err(response) => response,
                 Ok(DelegatePlacement::Remote { .. }) => error(503, "balance_unavailable"),
             }

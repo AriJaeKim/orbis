@@ -66,6 +66,18 @@ mod schedule_admission_tests {
                 "critical" => status["ram_used_pct"] = json!(99),
                 _ => {}
             }
+            // The orchestrator exemption skips pacing holds only.
+            let allowed = matches!(case, "hold" | "reserve" | "cap");
+            let pin = schedule_runner::admission::admit_pin(
+                &Snapshot { status: &status, providers: &providers },
+                "codex",
+                None,
+                target().compute.unwrap(),
+                true,
+                None,
+                fixed_now(),
+            );
+            assert_eq!(pin.is_ok(), allowed, "orchestrator/{case}: {pin:?}");
             let mut dispatcher = PromptExecutorScheduleDispatcher::new(exec.clone())
                 .with_schedule_test_memory()
                 .with_now_fn(fixed_now)
@@ -76,15 +88,10 @@ mod schedule_admission_tests {
             for provider in ["auto", "codex"] {
                 let mut run = target();
                 run.provider = Some(provider.into());
-                let allowed = matches!(case, "hold" | "reserve" | "cap");
-                assert_eq!(
-                    dispatcher.dispatch(&run).is_ok(),
-                    allowed,
-                    "{provider}/{case}"
-                );
-                run.name = "ordinary".into();
+                // A Direct run named "Neon" is a worker: held in every case.
                 assert!(dispatcher.dispatch(&run).is_err(), "{provider}/{case}");
             }
+            assert!(exec.recorded.lock().unwrap().is_empty());
         }
     }
 

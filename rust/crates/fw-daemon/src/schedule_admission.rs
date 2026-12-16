@@ -141,6 +141,7 @@ pub(crate) fn admit_pin(
             TierSelection {
                 is_orchestrator,
                 tier: Some(ModelTier::MidWeight),
+                rule: None,
                 policy: None,
             },
             |candidate| candidate == kind,

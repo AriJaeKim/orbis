@@ -981,7 +981,7 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> String {
     out
 }
 
-fn percent_encode(input: &str) -> String {
+pub(super) fn percent_encode(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for byte in input.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {

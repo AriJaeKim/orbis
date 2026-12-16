@@ -1,7 +1,7 @@
 use super::*;
 use crate::{storage, workspace_routes::WorkspaceRoots};
 use serde_json::Value;
-use std::sync::Mutex;
+use std::{path::Path, sync::Mutex, time::Duration};
 
 pub(super) const LIMIT: usize = 512 * 1024;
 pub(crate) const STORE_LIMIT: usize = 16 * 1024 * 1024;
@@ -63,6 +63,27 @@ pub(crate) fn valid(p: &Value) -> bool {
         })
 }
 
+pub(super) fn lock_writer(dir: &Path) -> Result<fw_core::storage::SidecarLock, Response> {
+    fw_core::storage::lock_sidecar(
+        &dir.join("projects.json.lock"),
+        Duration::from_secs(2),
+        Duration::from_millis(10),
+    )
+    .map_err(|_| error(503, "project_lock"))
+}
+
+pub(super) fn read_projects(path: &Path) -> Result<Vec<Value>, Response> {
+    match storage::regular_exists_no_follow(path) {
+        Ok(false) => Ok(Vec::new()),
+        Ok(true) => storage::read(path, STORE_LIMIT)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Vec<Value>>(&b).ok())
+            .filter(|rows| valid_store(rows))
+            .ok_or_else(|| error(500, "invalid_project_store")),
+        Err(_) => Err(error(500, "unsafe_project_store")),
+    }
+}
+
 pub(super) fn respond(
     res: Resource<'_>,
     head: &Head<'_>,
@@ -94,25 +115,14 @@ pub(super) fn respond(
     let _writer = if matches!(head.method, "GET" | "HEAD") {
         None
     } else {
-        let Ok(guard) = fw_core::storage::lock_sidecar(
-            &dir.join("projects.json.lock"),
-            std::time::Duration::from_secs(2),
-            std::time::Duration::from_millis(10),
-        ) else {
-            return error(503, "project_lock");
-        };
-        Some(guard)
+        match lock_writer(dir) {
+            Ok(guard) => Some(guard),
+            Err(response) => return response,
+        }
     };
-    let mut rows: Vec<Value> = match storage::regular_exists_no_follow(&path) {
-        Ok(false) => Vec::new(),
-        Ok(true) => match storage::read(&path, STORE_LIMIT)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Vec<Value>>(&b).ok())
-        {
-            Some(v) if valid_store(&v) => v,
-            _ => return error(500, "invalid_project_store"),
-        },
-        Err(_) => return error(500, "unsafe_project_store"),
+    let mut rows = match read_projects(&path) {
+        Ok(rows) => rows,
+        Err(response) => return response,
     };
     let index = if let Resource::Project(id) | Resource::ProjectRules(id) = res {
         let Some(i) = rows.iter().position(|v| v["id"] == id) else {
@@ -134,7 +144,11 @@ pub(super) fn respond(
             ),
         };
     }
-    let result = if let (Some(i), "DELETE") = (index, head.method) {
+    let result = if let (Some(i), Resource::Project(id), "DELETE") = (index, res, head.method) {
+        // Keep the project registered if the purge fails so deletion can be retried.
+        if crate::project_memory::delete_project_memories(dir, id).is_err() {
+            return error(503, "project_memory_unavailable");
+        }
         rows.remove(i);
         json!({"ok":true})
     } else {

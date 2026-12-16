@@ -256,6 +256,18 @@ pub(super) fn documents(
         return Ok(0);
     }
     let (count, pending) = rag_rebuild::write_index(path, deadline, "sync_timeout", false, |tx| {
+        // Project memories can precede the first document import. Only skip an
+        // otherwise empty database, never a partial or broken document index.
+        if tx.table_exists(None, crate::project_memory::TABLE)?
+            && !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table'
+                 AND name != ? AND name NOT GLOB 'sqlite_*')",
+                [crate::project_memory::TABLE],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Ok((0, false));
+        }
         let registry = tx.table_exists(None, "roots")?;
         let registered;
         let roots = if registry {

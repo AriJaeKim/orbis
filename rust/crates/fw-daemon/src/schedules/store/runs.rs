@@ -210,8 +210,7 @@ impl ScheduleStore {
                     scheduled_for_ms,
                     now_ms,
                     quota_windows.schedule_reset_ms(record),
-                    record.category != ScheduleCategory::ModelCalibration
-                        && is_orchestrator(&record.name, record.target_thread_id.as_deref()),
+                    record.execution_role(),
                 ) {
                     record.next_run_at_ms = Some(recovery_ms);
                     changed = true;

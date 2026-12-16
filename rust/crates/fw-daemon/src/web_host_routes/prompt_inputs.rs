@@ -20,6 +20,26 @@ pub(super) fn parse_delegate_mode(
     }
 }
 
+/// Fewest agents a prompt may ask Orbis to fan out to.
+pub(crate) const MIN_ORBIS_MAX_AGENTS: u16 = 1;
+/// Most agents a prompt may ask for. "unlimited" means this cap, never more.
+pub(crate) const MAX_ORBIS_MAX_AGENTS: u16 = 256;
+/// Fan-out used when a prompt names no limit or asks for "auto".
+pub(crate) const DEFAULT_ORBIS_MAX_AGENTS: u16 = 8;
+
+/// The bounded fan-out for a validated `max_agents` value.
+pub(crate) fn resolve_orbis_max_agents(max_agents: Option<&str>) -> u16 {
+    let value = max_agents.map(str::trim).unwrap_or_default();
+    if value.eq_ignore_ascii_case("unlimited") {
+        return MAX_ORBIS_MAX_AGENTS;
+    }
+    value
+        .parse::<u16>()
+        .ok()
+        .filter(|n| (MIN_ORBIS_MAX_AGENTS..=MAX_ORBIS_MAX_AGENTS).contains(n))
+        .unwrap_or(DEFAULT_ORBIS_MAX_AGENTS)
+}
+
 pub(super) fn parse_max_agents(raw: Option<&str>) -> Result<Option<String>, (u16, &'static str)> {
     let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
@@ -29,7 +49,7 @@ pub(super) fn parse_max_agents(raw: Option<&str>) -> Result<Option<String>, (u16
         return Ok(Some(lower));
     }
     if let Ok(n) = trimmed.parse::<u16>()
-        && (1..=256).contains(&n)
+        && (MIN_ORBIS_MAX_AGENTS..=MAX_ORBIS_MAX_AGENTS).contains(&n)
     {
         return Ok(Some(n.to_string()));
     }
@@ -49,12 +69,12 @@ pub(crate) fn prepend_orbis_delegation_context(
         Some("full") => "full",
         _ => return,
     };
-    let agents = max_agents
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("unlimited");
+    let agents = resolve_orbis_max_agents(max_agents);
+    let depth = fw_contract::delegation_contract::MAX_DELEGATION_DEPTH;
     let prefix = format!(
-        "[Orbis Auto-Delegate: mode={mode}, max_agents={agents}. Parallel independent subtasks can be delegated via fw-mcp `delegate_task` or `POST /v1/delegates`.]\n\n"
+        "[Orbis Auto-Delegate: mode={mode}, max_agents={agents}. Parallel independent subtasks \
+         can be delegated via fw-mcp `delegate_task` or `POST /v1/delegates`. Max delegation \
+         depth={depth}: workers return blockers to you instead of delegating.]\n\n"
     );
     prompt.insert_str(0, &prefix);
 }

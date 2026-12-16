@@ -76,11 +76,17 @@ test("ensureConversationThread posts CreateThreadBody-compatible payload without
   assert.deepEqual(Object.keys(capturedBody).sort(), ["initial_message", "model", "provider", "title"]);
   assert.equal(capturedBody.initial_message, "Continue work across all projects");
   assert.equal(capturedBody.title, "Continue work across all projects");
-  assert.equal(capturedBody.provider, "bonsai");
+  assert.equal(capturedBody.provider, "auto");
   assert.equal(capturedBody.model, "auto");
   assert.equal("source" in capturedBody, false);
   assert.equal(result.threadId, "thr_test123");
   assert.equal(result.created, true);
+  for (const [selection, expected] of [["", "auto"], ["Bonsai (Local)", "bonsai"], ["Codex API Key", "codex"]]) {
+    elements.composerFamily.value = selection;
+    sandbox.window.__fwActiveChatThreadId = sandbox.activeThreadId = "main-console";
+    await sandbox.__fn("New thread with " + selection, pendingRow);
+    assert.equal(capturedBody.provider, expected);
+  }
 });
 
 test("ensureConversationThread maps provider aliases and includes project_id only when selected", async () => {

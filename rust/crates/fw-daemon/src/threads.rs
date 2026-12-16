@@ -12,6 +12,7 @@
 mod auto_clear;
 mod clear;
 mod dedup;
+mod delegate_lineage;
 mod delegates;
 pub(crate) mod project_assignment;
 mod handoff;
@@ -33,7 +34,7 @@ pub use dedup::{
 pub(crate) use auto_clear::PendingClear;
 pub(crate) use handoff::redact_portable;
 pub use model::{
-    CreateThreadRequest, DelegateRun, DelegateState, MAIN_CONSOLE_MODEL, MAIN_CONSOLE_PROVIDER,
+    CreateThreadRequest, DelegateLineage, DelegateRun, DelegateState, MAIN_CONSOLE_MODEL, MAIN_CONSOLE_PROVIDER,
     MAIN_CONSOLE_ROLE, MAIN_CONSOLE_THREAD_ID, MAIN_CONSOLE_THREAD_TITLE,
     MAIN_ORCHESTRATOR_PROVIDER, MAX_CLEAR_EVENTS, MAX_CLEAR_EVENTS_FILE_BYTES,
     MAX_DELEGATE_FILE_BYTES, MAX_ID_LEN, MAX_MESSAGE_CONTENT_BYTES, MAX_MESSAGE_METADATA_BYTES,

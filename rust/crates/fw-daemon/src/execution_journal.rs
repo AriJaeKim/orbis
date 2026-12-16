@@ -18,6 +18,7 @@ use std::{
 
 #[cfg(test)]
 mod tests;
+pub(crate) mod worker;
 
 const JOURNAL: &str = "execution-journal.json";
 const LOCK: &str = "execution-journal.lock";
@@ -89,6 +90,10 @@ pub(crate) struct Receipt {
     #[serde(default)]
     delegate: bool,
     orphaned_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<(String, u16)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<Box<worker::Assignment>>,
 }
 
 impl Receipt {
@@ -97,6 +102,22 @@ impl Receipt {
         digest_ok(&self.key)
             && digest_ok(&self.fingerprint)
             && self.loop_key.as_deref().is_none_or(digest_ok)
+            && self.worker.as_ref().is_none_or(|worker| {
+                !self.delegate && self.peer.is_none()
+                    && crate::model_registry::valid_id(&worker.model)
+                    && worker.worker_id.as_deref().is_none_or(worker::valid_worker_id)
+                    && worker.outcome.as_ref().is_none_or(|outcome| {
+                        worker.worker_id.is_some() && outcome.valid()
+                            && self.status == Some(outcome.http_status)
+                    })
+                    && match (&worker.outcome, self.phase) {
+                        (None, Phase::Confirmed) => false,
+                        (Some(_), Phase::Confirmed) => true,
+                        (Some(outcome), Phase::OutcomeUnknown) => outcome.http_status == 502,
+                        (outcome, _) => outcome.is_none(),
+                    }
+                    && (!worker.projected || worker.outcome.is_some())
+            })
             && crate::threads::validate_id(&self.root).is_ok()
             && self.owner.pid != 0
             && !self.owner.epoch.is_empty()
@@ -125,7 +146,9 @@ impl Receipt {
                 Phase::OutcomeUnknown => {
                     self.submitted_ms.is_some()
                         && self.finished_ms.is_some()
-                        && self.status.is_none()
+                        && (self.status.is_none()
+                            || (self.status == Some(502)
+                                && self.worker.as_ref().is_some_and(|w| w.outcome.is_some())))
                 }
             }
     }
@@ -170,9 +193,18 @@ fn mutate<T>(
     {
         return Err(storage::invalid("invalid execution receipt"));
     }
+    // Version 1 used to record these reports as confirmed. Recover the
+    // unresolved state before a prepare can prune them by age.
+    let mut normalized = false;
+    for row in rows.iter_mut() {
+        if row.phase == Phase::Confirmed && row.status == Some(502) && row.worker.is_some() {
+            row.phase = Phase::OutcomeUnknown;
+            normalized = true;
+        }
+    }
     let now = Utc::now().timestamp_millis();
     let (result, changed) = f(rows, now)?;
-    if changed {
+    if changed || normalized {
         let bytes = serde_json::to_vec(&journal)?;
         if bytes.len() > MAX_BYTES {
             return Err(storage::invalid("execution journal full"));
@@ -221,7 +253,8 @@ pub(crate) fn reconcile(dir: &Path) -> io::Result<()> {
             true
         });
         Ok(((), changed))
-    })
+    })?;
+    worker::project(dir)
 }
 
 #[derive(Debug)]
@@ -258,8 +291,9 @@ impl Ticket {
         let mut owner = Owner::new()?;
         mutate(dir, |rows, now| {
             rows.retain(|r| {
-                r.finished_ms
-                    .is_none_or(|time| now.saturating_sub(time) < TTL_MS)
+                (r.phase == Phase::OutcomeUnknown && (r.delegate || r.worker.is_some()))
+                    || r.worker.as_ref().is_some_and(|w| !w.projected)
+                    || r.finished_ms.is_none_or(|time| now.saturating_sub(time) < TTL_MS)
             });
             if let Some(r) = rows.iter().find(|r| r.key == key) {
                 return Ok((
@@ -270,6 +304,16 @@ impl Ticket {
                     },
                     false,
                 ));
+            }
+            if scope == worker::SCOPE
+                && let Some(row) = rows.iter().find(|r| {
+                    r.phase == Phase::OutcomeUnknown
+                        && r.status == Some(502)
+                        && r.worker.is_some()
+                        && r.fingerprint == fingerprint
+                })
+            {
+                return Ok((Admission::Replay(row.clone()), false));
             }
             // A delegate ID is global, even across parent scopes. Check under
             // the same lock as insertion, after allowing exact-key replay.
@@ -304,8 +348,46 @@ impl Ticket {
                 loop_key,
                 delegate,
                 orphaned_ms: None,
+                peer: None,
+                worker: None,
             });
             Ok((Admission::New(ticket), true))
+        })
+    }
+
+    pub fn bind_peer(&self, name: &str, port: u16) -> io::Result<()> {
+        mutate(&self.dir, |rows, _| {
+            let row = self.owned(rows)?;
+            if row.phase != Phase::Submitted || row.peer.is_some() || !row.delegate {
+                return Err(storage::invalid("invalid peer claim"));
+            }
+            row.peer = Some((name.into(), port));
+            Ok(((), true))
+        })
+    }
+
+    fn owned<'a>(&self, rows: &'a mut [Receipt]) -> io::Result<&'a mut Receipt> {
+        rows.iter_mut().find(|row| row.key == self.key && row.owner.epoch == self.epoch)
+            .ok_or_else(|| storage::invalid("execution claim lost"))
+    }
+
+    pub fn lookup(dir: &Path, receipt: &Receipt) -> Self {
+        Self { dir: dir.into(), key: receipt.key.clone(), epoch: receipt.owner.epoch.clone() }
+    }
+
+    pub fn resolve_peer(self, status: u16) -> io::Result<()> {
+        mutate(&self.dir, |rows, now| {
+            let row = self.owned(rows)?;
+            if row.peer.is_none() {
+                return Err(storage::invalid("missing peer claim"));
+            }
+            if row.phase == Phase::Confirmed {
+                return Ok(((), false));
+            }
+            row.phase = Phase::Confirmed;
+            row.status = Some(status);
+            row.finished_ms = Some(now.max(row.owner.heartbeat_ms));
+            Ok(((), true))
         })
     }
 

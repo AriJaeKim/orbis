@@ -1,42 +1,61 @@
 //! Quota holds, orchestrator exemptions and recovery timing.
 
 use super::*;
+pub(crate) use fw_contract::delegation_contract::ExecutionRole;
 use std::collections::BTreeMap;
 
 pub(super) const MIN_QUOTA_RECOVERY_DELAY_SECS: i64 = 30;
 pub(super) const MAX_QUOTA_RECOVERY_DELAY_SECS: i64 = 15 * 60;
 const QUOTA_RECOVERY_CADENCE_DIVISOR: i64 = 2;
 pub(super) const MILLIS_PER_SECOND: i64 = 1000;
-const ORCHESTRATOR_LABELS: &[&str] = &[
-    "main orchestrator",
-    "main_orchestrator",
-    "neon",
-    "co1",
-    "co2",
-    "co3",
-    "tc",
-    "n",
-    "c",
-];
 
-/// An orchestrator may continue coordinating work even when providers are held.
-pub(crate) fn is_orchestrator(name: &str, target_thread_id: Option<&str>) -> bool {
-    [Some(name), target_thread_id]
-        .into_iter()
-        .flatten()
-        .any(|label| {
-            let label = label.trim().to_ascii_lowercase();
-            ORCHESTRATOR_LABELS.iter().any(|&role| {
-                label.strip_prefix(role).is_some_and(|suffix| {
-                    if role.len() == 1 {
-                        suffix.is_empty() || suffix.starts_with([':', '/'])
-                    } else {
-                        suffix.is_empty()
-                            || suffix.starts_with([' ', '-', '_', ':', '/', '\u{2014}'])
-                    }
-                })
-            })
-        })
+/// The role a schedule occurrence runs as, decided from its stored routing and
+/// never from its name or label. Only a non-core console run on the `thread`
+/// route delivered to the Main Console executes as the orchestrator. Direct,
+/// Delegate, `work_thread`, backlog and core runs are workers, which stay
+/// subject to worker pacing and holds.
+pub(crate) fn schedule_execution_role(
+    execution_mode: ExecutionMode,
+    category: ScheduleCategory,
+    route: super::RunRoute,
+    has_core: bool,
+    target_thread_id: Option<&str>,
+) -> ExecutionRole {
+    let main_console = target_thread_id.is_none_or(crate::threads::is_main_console_id);
+    if execution_mode == ExecutionMode::Console
+        && route == super::RunRoute::Thread
+        && !has_core
+        && category != ScheduleCategory::ModelCalibration
+        && main_console
+    {
+        ExecutionRole::Orchestrator
+    } else {
+        ExecutionRole::Worker
+    }
+}
+
+impl ScheduleRecord {
+    pub(crate) fn execution_role(&self) -> ExecutionRole {
+        schedule_execution_role(
+            self.execution_mode,
+            self.category,
+            self.route,
+            self.core_id.is_some(),
+            self.target_thread_id.as_deref(),
+        )
+    }
+}
+
+impl DueScheduleRun {
+    pub(crate) fn execution_role(&self) -> ExecutionRole {
+        schedule_execution_role(
+            self.execution_mode,
+            self.category,
+            self.routing.route,
+            self.core_id.is_some(),
+            self.target_thread_id.as_deref(),
+        )
+    }
 }
 
 /// A fresh quota snapshot for a tick. Only exhausted or rate-limited providers
@@ -51,8 +70,7 @@ impl ScheduleQuotaWindows {
     pub(super) fn schedule_reset_ms(&self, record: &ScheduleRecord) -> Option<i64> {
         // Backlog occurrences start no AI run, so no provider quota can hold them.
         if record.route == super::RunRoute::Backlog
-            || (record.category != ScheduleCategory::ModelCalibration
-                && is_orchestrator(&record.name, record.target_thread_id.as_deref()))
+            || record.execution_role().exempt_from_worker_pacing()
         {
             return None;
         }
@@ -110,9 +128,10 @@ pub(super) fn quota_recovery_fire_ms(
     scheduled_for_ms: i64,
     now_ms: i64,
     reset_at_ms: Option<i64>,
-    is_orchestrator: bool,
+    role: ExecutionRole,
 ) -> Option<i64> {
-    let reset_at_ms = reset_at_ms.filter(|&reset| reset >= scheduled_for_ms && !is_orchestrator)?;
+    let reset_at_ms = reset_at_ms
+        .filter(|&reset| reset >= scheduled_for_ms && !role.exempt_from_worker_pacing())?;
     let next_ms = compute_next_run_ms(cadence, scheduled_for_ms).ok()?;
     let half_cadence_ms = next_ms.checked_sub(scheduled_for_ms)? / QUOTA_RECOVERY_CADENCE_DIVISOR;
     let delay_ms = half_cadence_ms.clamp(

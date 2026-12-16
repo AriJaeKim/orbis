@@ -147,6 +147,13 @@ impl FrozenSecurityFlags {
         }
     }
 
+    pub(crate) fn requires_confirmation(&self, prompt: &str, paths: &[String]) -> Result<bool, (u16, &'static str)> {
+        let rules = self.confirmation_rules.as_deref().ok_or((503, "launch_auto_policy_unavailable"))?;
+        let lower = prompt.to_ascii_lowercase();
+        let paths: Vec<_> = paths.iter().map(|p| p.to_ascii_lowercase()).collect();
+        Ok(rules.iter().any(|rule| rule.matches(&lower, &paths)))
+    }
+
     pub const fn enforce_grants(&self) -> bool {
         self.enforce_grants
     }
@@ -723,8 +730,9 @@ impl AutoPolicyStore {
         &self,
         session: &str,
         prompt: &str,
+        task: Option<&crate::dispatch_eval::DispatchEvalRequest>,
         verify_active_session: impl FnOnce() -> Result<(), (u16, &'static str)>,
-    ) -> Result<(AutoRoutePolicy, AutoPolicy), (u16, &'static str)> {
+    ) -> Result<(AutoRoutePolicy, AutoPolicy, ClassifyPromptResponse), (u16, &'static str)> {
         let mut breaker = self
             .breaker
             .lock()
@@ -737,17 +745,13 @@ impl AutoPolicyStore {
         // with a decision that would put a removed session back into the table.
         verify_active_session()?;
         breaker.check(session, AUTO_DELEGATE_ACTOR)?;
-        let launch_rules = self
-            .security
-            .confirmation_rules
-            .as_deref()
-            .ok_or((503, "launch_auto_policy_unavailable"))?;
-        let routing = AutoRoutePolicy::from_policy_and_prompt(&policy, prompt, &[], None);
+        let paths = task.map_or(&[][..], crate::dispatch_eval::DispatchEvalRequest::paths);
+        let launch_confirmation = self.security.requires_confirmation(prompt, paths)?;
+        let classified = policy.classify_for_auto(Some(self), prompt, paths);
+        let response = classified.response.clone();
+        let routing = AutoRoutePolicy::from_classification(&policy, classified, None);
         if self.security.forbid_unsafe_auto_approve()
-            && (routing.requires_action_confirmation || {
-                let lower = prompt.to_ascii_lowercase();
-                launch_rules.iter().any(|rule| rule.matches(&lower, &[]))
-            })
+            && (routing.requires_action_confirmation || launch_confirmation)
         {
             breaker.record_denial(session, AUTO_DELEGATE_ACTOR);
             drop(breaker);
@@ -761,7 +765,7 @@ impl AutoPolicyStore {
             return Err((409, "auto_delegate_requires_confirmation"));
         }
         breaker.record_allow(session, AUTO_DELEGATE_ACTOR);
-        Ok((routing, policy))
+        Ok((routing, policy, response))
     }
 
     /// Return the configured state directory.
@@ -1519,8 +1523,8 @@ mod tests {
         let store = AutoPolicyStore::new(&root);
         let inbox = ApprovalInboxStore::new(&root);
         let risky = "Review authentication with confidential context";
-        let request = || store.authorize_auto_delegate("thread", risky, || Ok(()));
-        assert!(store.authorize_auto_delegate("thread", "Adjust the palette", || Ok(())).is_ok());
+        let request = || store.authorize_auto_delegate("thread", risky, None, || Ok(()));
+        assert!(store.authorize_auto_delegate("thread", "Adjust the palette", None, || Ok(())).is_ok());
         assert!(!inbox.path().exists());
         for _ in 0..2 {
             assert_eq!(request(), Err((409, "auto_delegate_requires_confirmation")));
@@ -1548,13 +1552,13 @@ mod tests {
 
         for _ in 1..MAX_CONSECUTIVE_DENIALS {
             assert_eq!(
-                store.authorize_auto_delegate(SESSION, RISKY, || Ok(())),
+                store.authorize_auto_delegate(SESSION, RISKY, None, || Ok(())),
                 Err((409, "auto_delegate_requires_confirmation"))
             );
         }
         assert!(
             store
-                .authorize_auto_delegate(SESSION, ALLOWED, || Ok(()))
+                .authorize_auto_delegate(SESSION, ALLOWED, None, || Ok(()))
                 .is_ok()
         );
 
@@ -1572,12 +1576,12 @@ mod tests {
         );
         for _ in 0..MAX_CONSECUTIVE_DENIALS {
             assert_eq!(
-                store.authorize_auto_delegate(SESSION, RISKY, || Ok(())),
+                store.authorize_auto_delegate(SESSION, RISKY, None, || Ok(())),
                 Err((409, "auto_delegate_requires_confirmation"))
             );
         }
         assert_eq!(
-            store.authorize_auto_delegate(SESSION, ALLOWED, || Ok(())),
+            store.authorize_auto_delegate(SESSION, ALLOWED, None, || Ok(())),
             Err((409, "consecutive_denial_breaker_tripped"))
         );
         assert_eq!(
@@ -1588,7 +1592,7 @@ mod tests {
         store.release_session_denials(SESSION);
         assert!(
             store
-                .authorize_auto_delegate(SESSION, ALLOWED, || Ok(()))
+                .authorize_auto_delegate(SESSION, ALLOWED, None, || Ok(()))
                 .is_ok()
         );
         std::fs::remove_dir_all(root).unwrap();
@@ -1606,7 +1610,7 @@ mod tests {
 
         for _ in 0..=MAX_CONSECUTIVE_DENIALS {
             assert_eq!(
-                store.authorize_auto_delegate("session", "Review authentication", || Ok(())),
+                store.authorize_auto_delegate("session", "Review authentication", None, || Ok(())),
                 Err((409, "auto_delegate_disabled"))
             );
         }
@@ -1614,7 +1618,7 @@ mod tests {
         std::fs::write(store.policy_path(), serde_json::to_vec(&policy).unwrap()).unwrap();
         assert!(
             store
-                .authorize_auto_delegate("session", "Adjust the palette", || Ok(()))
+                .authorize_auto_delegate("session", "Adjust the palette", None, || Ok(()))
                 .is_ok()
         );
         std::fs::remove_dir_all(root).unwrap();
@@ -1648,7 +1652,7 @@ mod tests {
                 .requires_action_confirmation
         );
         assert_eq!(
-            store.authorize_auto_delegate("session", prompt, || Ok(())),
+            store.authorize_auto_delegate("session", prompt, None, || Ok(())),
             Err((409, "auto_delegate_requires_confirmation"))
         );
         std::fs::write(
@@ -1657,7 +1661,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            store.authorize_auto_delegate("session", "Review launch_only_risk", || Ok(())),
+            store.authorize_auto_delegate("session", "Review launch_only_risk", None, || Ok(())),
             Err((409, "auto_delegate_requires_confirmation"))
         );
         std::fs::remove_dir_all(root).unwrap();
@@ -1676,7 +1680,7 @@ mod tests {
             }
         }
         let authorize =
-            |session| store.authorize_auto_delegate(session, "Adjust the palette", || Ok(()));
+            |session| store.authorize_auto_delegate(session, "Adjust the palette", None, || Ok(()));
         assert_eq!(
             authorize("new"),
             Err((503, "consecutive_denial_breaker_at_capacity"))

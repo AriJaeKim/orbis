@@ -2,8 +2,7 @@
   "API route families": {
     "Built / Unwired": [
       "/v1/delegates",
-      "/v1/harness",
-      "/v1/prs"
+      "/v1/harness"
     ],
     "Partially Wired / Drifted": [
       "/v1/(root)",

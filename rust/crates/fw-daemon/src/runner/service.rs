@@ -138,6 +138,7 @@ impl CompletionSink for CoordinatedSink {
 /// Coordinates the persistent [`ThreadStore`], the active [`AgentRunner`], and
 /// parent-thread wakeup [`CompletionEvent`] delivery.
 pub struct SessionService {
+    pub(crate) project_memory: crate::project_memory::Store,
     pub(crate) project_rules: Option<crate::project_rules::Source>,
     store: Arc<Mutex<ThreadStore>>,
     pub(crate) loopback_executor: Option<Arc<crate::web_host_routes::HarnessPromptExecutor>>,
@@ -173,6 +174,7 @@ impl SessionService {
             WakeInbox::unavailable()
         });
         let service = Self {
+            project_memory: crate::project_memory::Store::new(store.state_dir()),
             store: Arc::new(Mutex::new(store)),
             project_rules: None,
             loopback_executor: None,

@@ -19,6 +19,7 @@ fn seed_astra(r: &ModelRegistry) -> usize {
 }
 fn sample() -> Observation {
     Observation {
+        worker: None,
         input_tokens: Some(100),
         cached_tokens: Some(40),
         output_tokens: Some(20),

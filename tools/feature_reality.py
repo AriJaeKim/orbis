@@ -408,12 +408,7 @@ def classify(families, modules, commands, tabs, settings, views, panels):
         called.update(requests(source))
     for source in native_callers():
         called.update(requests(source))
-    # The drift API exposes the daemon's advisory telemetry to external clients.
-    # Report those endpoints separately from the bundled clients' request matrix.
-    advisory = {"/v1/models/drift", "/v1/models/drift/config", "/v1/models/drift/outcome"}
-    if not advisory <= registered or advisory & called:
-        raise ValueError("Recheck model drift API-only classification against dispatch and client requests")
-    client_routes = {key: request_keys(set(paths) - advisory) for key, paths in families.items()}
+    client_routes = {key: request_keys(paths) for key, paths in families.items()}
     registered_keys = request_keys(registered)
     proof_rows = []
     matrix = {
@@ -432,12 +427,7 @@ def classify(families, modules, commands, tabs, settings, views, panels):
     routes = request_keys(path for paths in families.values() for path in paths)
     signals = (f"Found client requests for **{len(routes & registered_keys & called)} of {len(routes)}** "
                "distinct literals or dynamic prefixes across the full API. "
-               f"**{mounted_count} of {len(panels)}** desktop panels have reachable mounts before behavioral overrides. "
-               "The v1/models family has partial client coverage overall. Its score below covers catalog, probe, "
-               f"refresh and registry calls. The **{len(advisory)}** model drift endpoints are API only.")
-    proof_rows.append(["API route families", "`v1/models`",
-                       "[Model drift](../rust/crates/fw-daemon/src/model_drift/routes.rs) · "
-                       "No bundled client requests were detected for drift status, configuration or outcomes."])
+               f"**{mounted_count} of {len(panels)}** desktop panels have reachable mounts before behavioral overrides.")
     raw = {surface: items.copy() for surface, items in matrix.items()}
     rows = apply_gaps(matrix, manifest["gaps"], registered, manifest["bindings"])
     changed = sum(status != raw[surface][name] for surface, items in matrix.items()

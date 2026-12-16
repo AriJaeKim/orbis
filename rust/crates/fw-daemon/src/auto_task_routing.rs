@@ -54,10 +54,16 @@ impl TaskTier {
     }
 
     fn models(self) -> impl Iterator<Item = (ProviderKind, &'static str)> {
-        [ProviderKind::Claude, ProviderKind::Codex]
+        [ProviderKind::Claude, ProviderKind::Codex, ProviderKind::Antigravity]
             .into_iter()
             .filter_map(move |provider| {
                 model_for(provider, self.model_tier()).map(|(model, _)| (provider, model))
+            })
+            .chain(match self {
+                Self::Standard => Some((ProviderKind::Codex, crate::dispatch_eval::TERRA_MODEL)),
+                // Preserve existing explicit Sol pins after the flagship upgrade.
+                Self::Complex => Some((ProviderKind::Codex, "gpt-6.2-sol")),
+                Self::Light => None,
             })
     }
 }
@@ -176,10 +182,11 @@ impl AutoRoutingRule {
     }
 
     pub(crate) fn pinned_provider(&self) -> Option<ProviderKind> {
-        self.tier
-            .models()
-            .find(|(_, model)| *model == self.model)
-            .map(|(provider, _)| provider)
+        self.pinned_model().map(|(provider, _)| provider)
+    }
+
+    pub(crate) fn pinned_model(&self) -> Option<(ProviderKind, &'static str)> {
+        self.tier.models().find(|(_, model)| *model == self.model)
     }
 
     fn validate(&self) -> Result<(), &'static str> {
@@ -249,13 +256,16 @@ fn default_rule(tier: TaskTier) -> AutoRoutingRule {
                 "documentation",
                 "delta re-check",
                 "triage",
+                "mechanical",
+                "scripted",
+                "tiny check",
             ],
         ),
         TaskTier::Standard => ("Standard", &["implementation", "tests", "review"]),
         TaskTier::Complex => (
             "Complex",
             &[
-                "complex architecture",
+                "complex",
                 "security",
                 "authentication",
                 "auth",
@@ -376,6 +386,26 @@ pub(crate) fn resolve_rule(
         .find(|rule| !rule.is_pro() && rule.enabled && rule.id == tier.id())
         .cloned()
         .unwrap_or_else(|| default_rule(tier))
+}
+
+/// Use structured task data as well as the configured keyword rules. Never
+/// let a light keyword downgrade an escalated path or a large task.
+pub(crate) fn resolve_task(
+    rules: &[AutoRoutingRule],
+    prompt: &str,
+    policy: &crate::auto_router::AutoRoutePolicy,
+) -> AutoRoutingRule {
+    use crate::dispatch_eval::{resolve_risk, select_tier};
+    let Some(task) = &policy.task else {
+        return resolve_rule(rules, prompt, &[], policy.is_high_risk);
+    };
+    let tier = select_tier(task.task_kind, resolve_risk(task).0, task.effective_scope());
+    let rule = resolve_rule(rules, prompt, task.paths(), policy.is_high_risk || tier == ModelTier::Flagship);
+    if tier == ModelTier::Lightweight && rule.tier == TaskTier::Standard && rule.id == TaskTier::Standard.id() {
+        return rules.iter().find(|r| r.enabled && !r.is_pro() && r.id == TaskTier::Light.id())
+            .cloned().unwrap_or_else(|| default_rule(TaskTier::Light));
+    }
+    rule
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@ use fw_core::policy_eval::compute::{
     Trigger, evaluate,
 };
 
-const ASTRA_MODEL: &str = "gpt-6.3-astra";
+use crate::dispatch_eval::ASTRA_MODEL;
 
 impl PromptExecutorScheduleDispatcher {
     pub(super) fn dispatch_compute(
@@ -92,6 +92,7 @@ impl PromptExecutorScheduleDispatcher {
                 TierSelection {
                     is_orchestrator,
                     tier: Some(ModelTier::MidWeight),
+                    rule: None,
                     policy: Some(&policy),
                 },
                 |kind| {

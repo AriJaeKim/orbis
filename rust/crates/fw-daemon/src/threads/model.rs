@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+use fw_contract::delegation_contract::{
+    CapabilityGrant, ExecutionRole, MAX_DELEGATION_DEPTH, ResultReceipt, TaskPacket,
+};
 use crate::context_policy::ContextPolicy;
 use serde::{Deserialize, Serialize};
 use std::{fmt, io};
@@ -236,6 +239,44 @@ pub struct DelegateRun {
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restart_continuation: Option<crate::restart_continuation::ContinuationPlan>,
+    /// Server-assigned role. A delegated run is always a worker; the field is
+    /// stored so that a restart or rename can never turn it into an orchestrator.
+    #[serde(default)]
+    pub execution_role: ExecutionRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_run_id: Option<String>,
+    /// Records written before lineage existed are direct orchestrator children.
+    #[serde(default = "legacy_delegation_depth")]
+    pub delegation_depth: u8,
+    #[serde(default)]
+    pub capability_grant: CapabilityGrant,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_packet: Option<TaskPacket>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_receipt: Option<ResultReceipt>,
+}
+
+/// Depth given to delegate records stored before lineage was tracked. Every
+/// such record was started by the orchestrator, so it sits at the depth limit
+/// and may not delegate further.
+pub(crate) const fn legacy_delegation_depth() -> u8 {
+    MAX_DELEGATION_DEPTH
+}
+
+/// Verified lineage attached to a delegate when it is created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DelegateLineage {
+    pub seat_id: Option<String>,
+    /// `None` uses the new run's id as the root task.
+    pub root_task_id: Option<String>,
+    pub parent_run_id: Option<String>,
+    pub delegation_depth: u8,
+    pub capability_grant: CapabilityGrant,
+    pub task_packet: Option<TaskPacket>,
 }
 
 /// Bounded tail page of a thread loaded via reverse-EOF chunked seeking (`#48522`, `#48472`, `#48483`).

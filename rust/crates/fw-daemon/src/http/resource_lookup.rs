@@ -165,6 +165,7 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
             Some(Resource::ModelCatalog)
         }
         crate::model_catalog_routes::MODEL_REFRESH_PATH => Some(Resource::ModelRefresh),
+        "/v1/dispatch/t3" => Some(Resource::DispatchT3),
         "/v1/dispatch/evaluate" => Some(Resource::DispatchEvaluate),
         DISPATCH_LEDGER_PATH => Some(Resource::DispatchLedger),
         SECRETS_REQUEST_PATH => Some(Resource::SecretsRequest),
@@ -325,6 +326,17 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
                 return None;
             }
             if let Some(rest) = path.strip_prefix(PROJECTS_PREFIX) {
+                if let Some((project_id, id)) = rest.split_once("/memory/")
+                    && !project_id.is_empty() && !project_id.contains('/')
+                    && !id.is_empty() && !id.contains('/')
+                {
+                    return Some(Resource::ProjectMemory(project_id, id));
+                }
+                if let Some(project_id) = rest.strip_suffix("/memory")
+                    && !project_id.is_empty() && !project_id.contains('/')
+                {
+                    return Some(Resource::ProjectMemories(project_id));
+                }
                 if let Some(id) = rest.strip_suffix("/rules")
                     && !id.is_empty()
                     && !id.contains('/')

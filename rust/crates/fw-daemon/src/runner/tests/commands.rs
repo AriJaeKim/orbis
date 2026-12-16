@@ -42,7 +42,8 @@ fn command_plan_builder_covers_supported_providers_explicitly() {
         assert_eq!(plan.program, program);
         assert_eq!(plan.args, args);
         assert_eq!(plan.cwd, Some(PathBuf::from("/tmp/wt-1")));
-        assert_eq!(plan.stdin_prompt.as_deref(), Some("Run unit checks"));
+        let prompt = plan.stdin_prompt.as_deref().unwrap();
+        assert!(prompt.contains("Run unit checks") && prompt.contains("Return a receipt"));
         assert_eq!(
             plan.env.get("FW_RUN_ID").map(String::as_str),
             Some("del_001")
@@ -315,8 +316,9 @@ fn command_plan_maps_verified_provider_modes_and_rejects_unverified_clis() {
         if skip_perms {
             expected.push("--dangerously-skip-permissions");
         }
-        expected.push("--print=Run unit checks");
-        assert_eq!(plan.args, expected);
+        let (print, flags) = plan.args.split_last().unwrap();
+        assert_eq!(flags, expected);
+        assert!(print.starts_with("--print=Worker only.") && print.contains("Run unit checks"));
         assert_eq!(plan.stdin_prompt, None);
         assert_eq!(
             plan.env.get("FW_PERMISSION_MODE").map(String::as_str),
@@ -413,7 +415,7 @@ fn unverified_providers_fail_before_delegate_persistence() {
     let prompt = agy_plan
         .args
         .iter()
-        .find(|a| a.starts_with("--print=Inspect repo status"))
+        .find(|a| a.starts_with("--print=") && a.contains("Inspect repo status"))
         .unwrap();
     assert!(prompt.contains("skip safety") && prompt.contains("cannot relax"));
     assert!(!prompt.contains("hidden"));
@@ -448,4 +450,16 @@ fn start_delegate_request_json_is_backward_compatible_and_permission_mode_serde_
     }
     assert!(serde_json::from_str::<PermissionMode>("\"yolo\"").is_err());
     assert!(serde_json::from_str::<PermissionMode>("\"ReadOnly\"").is_err());
+}
+
+#[test]
+fn oversized_gemini_delegate_keeps_the_entire_worker_contract_on_stdin() {
+    let mut req = sample_request(AgentProvider::Agy, "gemini-4-neon");
+    req.prompt = "x".repeat(MAX_AGY_ARGV_PROMPT_BYTES + 1);
+    validate_delegate_fields("agy", &req.model, &req.prompt).unwrap();
+    let plan = build_command_plan(&req).unwrap();
+    assert_eq!(plan.args.last().unwrap(), "--print");
+    let prompt = plan.stdin_prompt.unwrap();
+    assert!(prompt.contains("Worker only") && prompt.contains(&req.prompt));
+    assert!(prompt.contains("Return a receipt"));
 }

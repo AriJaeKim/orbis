@@ -24,6 +24,9 @@
 #![forbid(unsafe_code)]
 
 pub(crate) mod usage;
+mod models;
+pub(crate) use models::{ASTRA_MODEL, TERRA_MODEL, model_for, select_tier};
+use models::{tier_tiebreak_rank, worker_model};
 
 use crate::{
     host::{MemoryPressure, MemorySnapshot, classify_used_percent, snapshot_from_bytes},
@@ -80,87 +83,10 @@ pub const HIGH_RISK_PATH_MARKERS: [&str; 13] = [
     "deploy",
 ];
 
-/// Task categories accepted by `POST /v1/dispatch/evaluate`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskKind {
-    Review,
-    BlindReview,
-    Implementation,
-    Fix,
-    Mechanical,
-    Research,
-    Verification,
-}
-
-impl TaskKind {
-    /// Returns `true` for review/verification tasks that may draw from the 85%-99%
-    /// session review reserve.
-    #[must_use]
-    pub const fn is_review_class(self) -> bool {
-        matches!(self, Self::Review | Self::BlindReview | Self::Verification)
-    }
-}
-
-/// Risk level of the requested task.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RiskLevel {
-    Low,
-    Medium,
-    High,
-}
-
-/// Scope size of the requested task (defaults to `medium`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ScopeSize {
-    Small,
-    #[default]
-    Medium,
-    Large,
-}
-
+pub use fw_contract::dispatch::{DispatchTaskKind as TaskKind, RiskLevel, ScopeSize};
 pub use fw_core::policy_eval::compute::ProviderKind;
 
-/// Reasoning/compute effort level recommended for the selected model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EffortLevel {
-    Low,
-    Medium,
-    High,
-}
-
-impl EffortLevel {
-    pub(crate) fn parse(effort: &str) -> Option<Self> {
-        match effort {
-            "low" => Some(Self::Low),
-            "medium" => Some(Self::Medium),
-            "high" => Some(Self::High),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-        }
-    }
-
-    pub(crate) fn append_cli_args(self, provider: &str, args: &mut Vec<String>) {
-        match provider {
-            "claude" => args.extend(["--effort".into(), self.as_str().into()]),
-            "codex" => args.extend([
-                "-c".into(),
-                format!("model_reasoning_effort=\"{}\"", self.as_str()),
-            ]),
-            _ => {}
-        }
-    }
-}
+pub use fw_core::family_adapter::Effort as EffortLevel;
 
 /// Internal model tier derived from task kind, escalated risk, and scope size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,13 +104,40 @@ pub struct DispatchEvalRequest {
     pub risk_level: RiskLevel,
     #[serde(default)]
     pub scope_size: Option<ScopeSize>,
-    #[serde(default)]
+    #[serde(default, alias = "author")]
     pub author_provider: Option<ProviderKind>,
     #[serde(default)]
     pub touched_paths: Option<Vec<String>>,
 }
 
 impl DispatchEvalRequest {
+    pub(crate) fn inferred(category: &str, paths: &[String]) -> Self {
+        use crate::auto_policy::*;
+        Self {
+            task_kind: match category {
+                CATEGORY_REVIEW_QA => TaskKind::Review,
+                CATEGORY_TESTING_VERIFICATION => TaskKind::Verification,
+                CATEGORY_RESEARCH_ANALYSIS => TaskKind::Research,
+                _ => TaskKind::Implementation,
+            },
+            risk_level: crate::dispatch_eval::RiskLevel::Medium,
+            scope_size: None,
+            touched_paths: Some(paths.to_vec()),
+            author_provider: None,
+        }
+    }
+
+    pub(crate) fn paths(&self) -> &[String] {
+        self.touched_paths.as_deref().unwrap_or_default()
+    }
+
+    pub(crate) fn valid_paths(&self) -> bool {
+        self.paths().len() <= crate::auto_policy::MAX_CLASSIFY_TOUCHED_PATHS
+            && self.paths().iter().all(|path| !path.trim().is_empty()
+                && path.len() <= crate::auto_policy::MAX_TOUCHED_PATH_LEN
+                && !path.chars().any(char::is_control))
+    }
+
     /// Effective scope size (`medium` when omitted or `null`).
     #[must_use]
     pub fn effective_scope(&self) -> ScopeSize {
@@ -212,9 +165,22 @@ pub struct ProviderConsideration {
     pub reason: String,
 }
 
+/// Compare only eligible candidates. The shadow winner never overrides a pin.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShadowRouting {
+    pub baseline: ProviderKind,
+    pub suggested: ProviderKind,
+    pub selected: ProviderKind,
+    pub sample_count: usize,
+    pub demoted: Vec<ProviderKind>,
+    pub recovery_probe: Option<FallbackRoute>,
+}
+
 /// Structured routing decision returned by `POST /v1/dispatch/evaluate`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DispatchDecision {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow: Option<ShadowRouting>,
     pub allowed: bool,
     pub provider: Option<ProviderKind>,
     pub model: Option<String>,
@@ -224,6 +190,8 @@ pub struct DispatchDecision {
     pub reason: String,
     pub considered_providers: Vec<ProviderConsideration>,
     pub fallback: Option<FallbackRoute>,
+    #[serde(default)]
+    pub eligible_fallbacks: Vec<FallbackRoute>,
 }
 
 /// Returns `true` when `path` touches any high-risk marker in [`HIGH_RISK_PATH_MARKERS`].
@@ -291,79 +259,6 @@ pub fn resolve_risk(req: &DispatchEvalRequest) -> (RiskLevel, bool) {
         (RiskLevel::High, true)
     } else {
         (req.risk_level, false)
-    }
-}
-
-pub(crate) fn select_tier(task_kind: TaskKind, effective_risk: RiskLevel, scope: ScopeSize) -> ModelTier {
-    if effective_risk == RiskLevel::High || task_kind == TaskKind::BlindReview {
-        ModelTier::Flagship
-    } else if task_kind == TaskKind::Mechanical
-        || (effective_risk == RiskLevel::Low && scope == ScopeSize::Small)
-    {
-        ModelTier::Lightweight
-    } else {
-        ModelTier::MidWeight
-    }
-}
-
-/// Maps `(provider, tier)` to its approved `(model, effort)` pair.
-/// Never returns any model in [`FORBIDDEN_MODELS`].
-pub(crate) fn model_for(provider: ProviderKind, tier: ModelTier) -> Option<(&'static str, EffortLevel)> {
-    let selected = match (tier, provider) {
-        (ModelTier::Flagship, ProviderKind::Claude) => Some(("claude-opus-5-5", EffortLevel::High)),
-        (ModelTier::Flagship, ProviderKind::Codex) => Some(("gpt-6.2-sol", EffortLevel::High)),
-        (ModelTier::Flagship, ProviderKind::Antigravity) => {
-            Some(("gemini-4-neon", EffortLevel::High))
-        }
-        (ModelTier::Flagship, ProviderKind::Bonsai) => None,
-
-        (ModelTier::MidWeight, ProviderKind::Antigravity) => {
-            Some(("gemini-4-neon", EffortLevel::Medium))
-        }
-        (ModelTier::MidWeight, ProviderKind::Codex) => Some(("gpt-6.2-sol", EffortLevel::Medium)),
-        (ModelTier::MidWeight, ProviderKind::Claude) => {
-            Some(("claude-sonnet-5-5", EffortLevel::Medium))
-        }
-        (ModelTier::MidWeight, ProviderKind::Bonsai) => None,
-
-        (ModelTier::Lightweight, ProviderKind::Bonsai) => {
-            Some(("bonsai-2.5-27b", EffortLevel::Low))
-        }
-        (ModelTier::Lightweight, ProviderKind::Antigravity) => {
-            Some(("gemini-4-hydrogen", EffortLevel::Medium))
-        }
-        (ModelTier::Lightweight, ProviderKind::Codex) => Some(("gpt-6-luna", EffortLevel::Low)),
-        (ModelTier::Lightweight, ProviderKind::Claude) => {
-            Some(("claude-haiku-5-5", EffortLevel::Low))
-        }
-    };
-    debug_assert!(
-        selected.is_none_or(|(m, _)| !FORBIDDEN_MODELS.contains(&m)),
-        "forbidden model selected"
-    );
-    selected
-}
-
-fn tier_tiebreak_rank(tier: ModelTier, provider: ProviderKind) -> u8 {
-    match tier {
-        ModelTier::Flagship => match provider {
-            ProviderKind::Claude => 0,
-            ProviderKind::Codex => 1,
-            ProviderKind::Antigravity => 2,
-            ProviderKind::Bonsai => 3,
-        },
-        ModelTier::MidWeight => match provider {
-            ProviderKind::Antigravity => 0,
-            ProviderKind::Codex => 1,
-            ProviderKind::Claude => 2,
-            ProviderKind::Bonsai => 3,
-        },
-        ModelTier::Lightweight => match provider {
-            ProviderKind::Bonsai => 0,
-            ProviderKind::Antigravity => 1,
-            ProviderKind::Codex => 2,
-            ProviderKind::Claude => 3,
-        },
     }
 }
 
@@ -573,6 +468,7 @@ fn provider_entry(providers: &Value, provider: ProviderKind) -> Option<&Value> {
         ProviderKind::Codex => &["codex", "openai"],
         ProviderKind::Antigravity => &["antigravity", "gemini"],
         ProviderKind::Bonsai => &["bonsai"],
+        ProviderKind::Qwen4 => &["qwen4", "qwen4_local"],
     };
     keys.iter().find_map(|k| map.get(*k))
 }
@@ -737,7 +633,7 @@ fn read_cloud_meter(status: &Value, provider: ProviderKind, now: DateTime<Utc>) 
         }
         (None, ProviderKind::Antigravity) => status.get("gemini_meter"),
         (None, ProviderKind::Codex) => None,
-        (_, ProviderKind::Bonsai) => unreachable!("bonsai is evaluated as local provider"),
+        (_, ProviderKind::Bonsai | ProviderKind::Qwen4) => unreachable!("local provider"),
     };
 
     let Some(meter) = meter.filter(|v| v.is_object()) else {
@@ -832,7 +728,7 @@ pub(crate) fn known_quota_exhausted(
     provider: ProviderKind,
     now: DateTime<Utc>,
 ) -> bool {
-    if is_demo_object(status) || provider == ProviderKind::Bonsai {
+    if is_demo_object(status) || !provider.has_weekly_quota() {
         return false;
     }
     match read_cloud_meter(status, provider, now) {
@@ -973,11 +869,13 @@ pub(crate) fn pre_reset_burn_status(
     })
 }
 
-fn check_bonsai_online(
+pub(crate) fn check_local_online(
+    provider: ProviderKind,
     status: &Value,
     providers: &Value,
     now: DateTime<Utc>,
 ) -> Result<(), &'static str> {
+    let offline = if provider == ProviderKind::Qwen4 { "qwen4_offline" } else { "bonsai_offline" };
     let check_obj = |obj: &Value| -> Option<Result<(), &'static str>> {
         if !obj.is_object() {
             return None;
@@ -994,7 +892,7 @@ fn check_bonsai_online(
             || obj["reachable"] == Value::Bool(false)
             || obj["healthy"] == Value::Bool(false)
         {
-            return Some(Err("bonsai_offline"));
+            return Some(Err(offline));
         }
         if obj["ok"] == Value::Bool(true)
             || obj["online"] == Value::Bool(true)
@@ -1007,23 +905,23 @@ fn check_bonsai_online(
         {
             return Some(Ok(()));
         }
-        Some(Err("bonsai_offline"))
+        Some(Err(offline))
     };
 
     if let Some(res) = status
         .get("meters")
-        .and_then(|m| m.get("bonsai"))
+        .and_then(|m| m.get(provider.as_str()))
         .and_then(check_obj)
     {
         return res;
     }
-    if let Some(res) = status.get("bonsai").and_then(check_obj) {
+    if let Some(res) = status.get(provider.as_str()).and_then(check_obj) {
         return res;
     }
-    if let Some(res) = provider_entry(providers, ProviderKind::Bonsai).and_then(check_obj) {
+    if let Some(res) = provider_entry(providers, provider).and_then(check_obj) {
         return res;
     }
-    Err("bonsai_offline")
+    Err(offline)
 }
 
 fn pct_to_bps(pct: f64) -> u32 {
@@ -1040,7 +938,7 @@ struct RankedChoice {
     effective_util_bps: u32,
     session_bps: u32,
     weekly_bps: u32,
-    tiebreak: u8,
+    tiebreak: usize,
 }
 
 /// Evaluates a dispatch request deterministically at `now` with an optional
@@ -1068,6 +966,7 @@ pub fn evaluate_at(
 pub(crate) struct TierSelection<'a> {
     pub is_orchestrator: bool,
     pub tier: Option<ModelTier>,
+    pub rule: Option<&'a crate::auto_task_routing::AutoRoutingRule>,
     pub policy: Option<&'a crate::auto_router::AutoRoutePolicy>,
 }
 
@@ -1080,7 +979,11 @@ pub(crate) fn evaluate_for_tier(
     selection: TierSelection<'_>,
     allows_provider: impl Fn(ProviderKind) -> bool,
 ) -> DispatchDecision {
-    let (effective_risk, escalated_risk) = resolve_risk(req);
+    let (mut effective_risk, mut escalated_risk) = resolve_risk(req);
+    if selection.policy.is_some_and(|p| p.is_high_risk) && effective_risk != RiskLevel::High {
+        effective_risk = RiskLevel::High;
+        escalated_risk = true;
+    }
     let tier = selection
         .tier
         .unwrap_or_else(|| select_tier(req.task_kind, effective_risk, req.effective_scope()));
@@ -1095,7 +998,7 @@ pub(crate) fn evaluate_for_tier(
     let mut ranked = Vec::new();
 
     for provider in ProviderKind::ALL {
-        let model_pair = model_for(provider, tier);
+        let model_pair = worker_model(provider, tier, req, selection.rule);
         let (model_name, effort) = match model_pair {
             Some((m, e)) => (Some(m.to_owned()), Some(e)),
             None => (None, None),
@@ -1127,18 +1030,21 @@ pub(crate) fn evaluate_for_tier(
         } else if model_pair.is_none() {
             within_budget = false;
             reject_reason = Some("tier_mismatch");
-        } else if !allows_provider(provider) || provider_is_disabled(providers, provider)
-            || selection.policy.is_some_and(|p| !crate::managed::allows(p.managed.as_ref(), provider.as_str()))
-        {
-            enabled = false;
-            reject_reason = Some("provider_disabled");
         } else if !selection.is_orchestrator
             && crate::web_host_routes::endpoint_is_held(status, providers, None, provider.as_str())
         {
             within_quota = false;
             reject_reason = Some("provider_pacing_hold");
-        } else if provider == ProviderKind::Bonsai {
-            match check_bonsai_online(status, providers, now) {
+        } else if !allows_provider(provider) || provider_is_disabled(providers, provider)
+            || selection.policy.is_some_and(|p| !crate::managed::allows(p.managed.as_ref(), provider.as_str()))
+        {
+            enabled = false;
+            reject_reason = Some("provider_disabled");
+        } else if provider == ProviderKind::Qwen4 && ram.is_none_or(|m| m.used_percent >= f64::from(fw_core::policy_eval::compute::LOCAL_RAM_CEILING_PCT)) {
+            within_budget = false;
+            reject_reason = Some("local_ram_unavailable");
+        } else if !provider.has_weekly_quota() {
+            match check_local_online(provider, status, providers, now) {
                 Ok(()) => {}
                 Err(why) => {
                     installed = false;
@@ -1218,7 +1124,7 @@ pub(crate) fn evaluate_for_tier(
         });
 
         if eligible && let Some((m, e)) = model_pair {
-            let (is_metered, eff_bps, sess_bps, week_bps) = if provider == ProviderKind::Bonsai {
+            let (is_metered, eff_bps, sess_bps, week_bps) = if !provider.has_weekly_quota() {
                 (0, 0, 0, 0)
             } else {
                 let w = weekly_pct.unwrap_or(100.0);
@@ -1272,26 +1178,57 @@ pub(crate) fn evaluate_for_tier(
         }
     }
 
+    let mut shadow = None;
+    if let Some(policy) = selection.policy
+        && let Some((_, baseline)) = ranked.first()
+        && selection.rule.and_then(|rule| rule.pinned_provider()).is_none()
+    {
+        use crate::model_drift::routing::GatewayHealth;
+        let feedback = &policy.feedback;
+        let baseline = baseline.provider;
+        let health = |p| feedback.health.get(&p).copied().unwrap_or(GatewayHealth::Normal);
+        let demoted: Vec<_> = ranked.iter().map(|(_, c)| c.provider)
+            .filter(|&p| health(p) != GatewayHealth::Normal).collect();
+        let sample_count = ranked.iter().filter_map(|(_, c)| {
+            feedback.quality.get(&(c.provider, c.model.into())).map(|&(_, n)| n)
+        }).sum();
+        if sample_count > 0 || !demoted.is_empty() {
+            let recovery_probe = ranked.iter().find(|(_, c)| health(c.provider) == GatewayHealth::ProbeDue)
+                .map(|(_, c)| FallbackRoute {provider:c.provider, model:c.model.into(), effort:c.effort});
+            let quality = |c: &RankedChoice| {
+                const NEUTRAL_BPS: u32 = 5_000;
+                std::cmp::Reverse(feedback.score(c.provider, c.model).unwrap_or(NEUTRAL_BPS))
+            };
+            // Quality breaks utilization ties. A gateway outage demotes the provider across tiers.
+            ranked.sort_by_key(|(_, c)| (health(c.provider) != GatewayHealth::Normal, priority(c), quality(c)));
+            let selected = ranked[0].1.provider;
+            let suggested = ranked.iter().min_by_key(|(_, c)| (health(c.provider) != GatewayHealth::Normal, quality(c)))
+                .expect("nonempty eligible set").1.provider;
+            shadow = Some(ShadowRouting {baseline, selected, suggested, sample_count, demoted, recovery_probe});
+        }
+    }
     if let Some((_, primary)) = ranked.first() {
-        let fallback = ranked.get(1).map(|(_, fb)| FallbackRoute {
+        let eligible_fallbacks: Vec<_> = ranked.iter().skip(1).map(|(_, fb)| FallbackRoute {
             provider: fb.provider,
             model: fb.model.to_owned(),
             effort: fb.effort,
-        });
+        }).collect();
         let reason = if primary.provider == ProviderKind::Bonsai {
             "selected_local_bonsai"
         } else if escalated_risk {
             "selected_flagship_escalated_risk"
-        } else if req.task_kind == TaskKind::BlindReview {
-            "selected_flagship_blind_review"
+        } else if primary.provider == ProviderKind::Qwen4 {
+            "selected_local_qwen4"
         } else {
             match tier {
-                ModelTier::Flagship => "selected_flagship_high_risk",
+                ModelTier::Flagship if effective_risk == RiskLevel::High => "selected_flagship_high_risk",
+                ModelTier::Flagship => "selected_complex",
                 ModelTier::MidWeight => "selected_midweight",
                 ModelTier::Lightweight => "selected_lightweight",
             }
         };
         DispatchDecision {
+            shadow,
             allowed: true,
             provider: Some(primary.provider),
             model: Some(primary.model.to_owned()),
@@ -1300,7 +1237,8 @@ pub(crate) fn evaluate_for_tier(
             escalated_risk,
             reason: reason.to_owned(),
             considered_providers: considerations,
-            fallback,
+            fallback: eligible_fallbacks.first().cloned(),
+            eligible_fallbacks,
         }
     } else {
         let reason = summarize_hold_reason(
@@ -1310,6 +1248,7 @@ pub(crate) fn evaluate_for_tier(
             &considerations,
         );
         DispatchDecision {
+            shadow: None,
             allowed: false,
             provider: None,
             model: None,
@@ -1319,6 +1258,7 @@ pub(crate) fn evaluate_for_tier(
             reason: reason.to_owned(),
             considered_providers: considerations,
             fallback: None,
+            eligible_fallbacks: Vec::new(),
         }
     }
 }
@@ -1343,7 +1283,7 @@ fn summarize_hold_reason(
         .filter(|c| {
             !matches!(
                 c.reason.as_str(),
-                "tier_mismatch" | "bonsai_offline" | "blind_review_same_provider"
+                "tier_mismatch" | "local_ram_unavailable" | "qwen4_offline" | "bonsai_offline" | "blind_review_same_provider"
             )
         })
         .map(|c| c.reason.as_str())
@@ -1537,7 +1477,7 @@ mod tests {
             assert!(
                 matches!(
                     decision.model.as_deref(),
-                    Some("claude-opus-5-5" | "gpt-6.2-sol" | "gemini-4-neon")
+                    Some("claude-opus-5-5" | "gpt-6.3-astra" | "gemini-4-neon")
                 ),
                 "unexpected model for {path}: {:?}",
                 decision.model
@@ -1570,7 +1510,7 @@ mod tests {
         assert!(!decision.escalated_risk);
         assert_eq!(decision.provider, Some(ProviderKind::Antigravity));
         assert_eq!(decision.model.as_deref(), Some("gemini-4-hydrogen"));
-        assert_eq!(decision.effort, Some(EffortLevel::Medium));
+        assert_eq!(decision.effort, Some(EffortLevel::Low));
         assert_eq!(
             decision.fallback,
             Some(FallbackRoute {
@@ -1643,7 +1583,7 @@ mod tests {
             assert_eq!(d.reason, "session_review_reserve");
             assert!(d.provider.is_none());
             for c in &d.considered_providers {
-                if c.provider != ProviderKind::Bonsai {
+                if c.provider.has_weekly_quota() {
                     assert!(!c.eligible);
                     assert_eq!(c.reason, "session_review_reserve");
                 }
@@ -1686,7 +1626,7 @@ mod tests {
         assert_ne!(d.provider, Some(ProviderKind::Claude));
         assert_eq!(d.provider, Some(ProviderKind::Codex));
         assert_eq!(d.model.as_deref(), Some("gpt-6.2-sol"));
-        assert_eq!(d.effort, Some(EffortLevel::High));
+        assert_eq!(d.effort, Some(EffortLevel::Medium));
         assert_eq!(
             d.fallback.as_ref().map(|f| f.provider),
             Some(ProviderKind::Antigravity)

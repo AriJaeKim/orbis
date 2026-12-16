@@ -243,7 +243,7 @@ impl ScheduleService {
                         entry.ready_at_ms,
                         now_ms,
                         Some(reset),
-                        is_orchestrator(&run.name, Some(id)),
+                        ExecutionRole::Worker,
                     );
                 }
             } else if matches!(self.store.get(&run.schedule_id), Ok(None)) {
@@ -495,7 +495,7 @@ impl ScheduleService {
                         scheduled_for_ms,
                         now_ms,
                         quota_windows().reset_at_ms(Some(&entry.provider)),
-                        is_orchestrator(&entry.name, Some(&entry.id)),
+                        ExecutionRole::Worker,
                     ) {
                         state.next_run_at_ms = recovery_ms;
                         continue;

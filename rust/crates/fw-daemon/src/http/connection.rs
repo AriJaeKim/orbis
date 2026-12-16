@@ -523,6 +523,7 @@ impl LoopbackServer {
                             live: self.live_services.as_ref(),
                             telemetry: self.resource_telemetry.as_ref(),
                             authenticated: self.token.is_some(),
+                            caller_run_id: head.fw_run_id,
                             ..Default::default()
                         },
                         Utc::now(),
@@ -575,7 +576,7 @@ impl LoopbackServer {
                     Utc::now(),
                 )
             } else {
-                let host_memory = (res == Resource::DispatchEvaluate)
+                let host_memory = matches!(res, Resource::DispatchEvaluate | Resource::DispatchT3)
                     .then(sample_memory)
                     .flatten();
                 respond_preflighted(

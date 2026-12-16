@@ -13,6 +13,7 @@ use crate::core_compat::json::{finite_number, format_py_g, strict_u64};
 use crate::core_compat::pacing::casefold;
 use crate::core_compat::storage::{expand_user, read_json_object, resolve_path, ReadState};
 use crate::saved_view::{usage_status_windows, ProjectedWindow};
+pub use fw_contract::delegation_contract::ExecutionRole;
 use chrono::{DateTime, Utc};
 use regex::Regex;
 use serde_json::{Map, Value};
@@ -1042,13 +1043,26 @@ pub fn agent_pools(pools: &BTreeMap<String, PoolConfig>, agent: &str) -> Vec<Str
         .collect()
 }
 
-pub fn is_orchestrator(text: &str, policy: &GateSettings) -> bool {
-    match_label(
+/// The role a dispatch title names. A title can only ever lose authority: one
+/// that names an orchestrator, even as a prefix such as "Neon - worker", is
+/// refused as a dispatch target and gets no worker identity or exemption. The
+/// orchestrator's own pacing exemption is decided by the daemon from the run's
+/// verified execution role, never from a title, seat name or model.
+pub fn execution_role(text: &str, policy: &GateSettings) -> ExecutionRole {
+    let named = match_label(
         text,
         policy.orchestrators.iter().map(String::as_str),
         &policy.hook.title_delims,
-    )
-    .is_some()
+    );
+    if named.is_some() {
+        ExecutionRole::Orchestrator
+    } else {
+        ExecutionRole::Worker
+    }
+}
+
+pub fn is_orchestrator(text: &str, policy: &GateSettings) -> bool {
+    execution_role(text, policy).is_orchestrator()
 }
 
 pub fn pace_exempt(agent: Option<&str>, policy: &GateSettings) -> bool {
@@ -1474,7 +1488,7 @@ pub fn resolve_destination(
         }
         let worker = match_label(title, worker_and_bound.iter().copied(), delims);
         let dispatcher = match_label(title, dispatchers.iter().map(String::as_str), delims);
-        if is_orchestrator(title, policy)
+        if execution_role(title, policy).is_orchestrator()
             || dispatcher.as_ref().is_some_and(|d| {
                 worker
                     .as_ref()
@@ -1519,10 +1533,14 @@ pub fn resolve_destination(
     } else {
         None
     };
+    // Only a worker identity can carry a standing pace exemption.
     let exempt = if !blocked {
         identity
             .iter()
-            .find(|n| pace_exempt(Some(n.as_str()), policy))
+            .find(|n| {
+                execution_role(n, policy) == ExecutionRole::Worker
+                    && pace_exempt(Some(n.as_str()), policy)
+            })
             .cloned()
     } else {
         None

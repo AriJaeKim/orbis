@@ -264,3 +264,133 @@ fn durable_capacity_never_evicts_an_active_claim() {
     ));
     ticket.confirm(200).unwrap();
 }
+
+#[test]
+fn peer_unknown_survives_restart_and_ttl_without_another_write() {
+    let dir = temp_root("peer-restart");
+    let claim = || Ticket::begin_submitted(&dir, "delegate/parent", "client", &"edit", "child", None).unwrap();
+    let Admission::New(ticket) = claim() else {panic!()};
+    ticket.bind_peer("worker.test.ts.net", 8444).unwrap();
+    let writes = std::cell::Cell::new(1);
+    mutate(&dir, |rows, now| {
+        let row = &mut rows[0];
+        row.owner.pid = std::process::id();
+        row.owner.start_s = Some(1);
+        row.owner.heartbeat_ms = now - TTL_MS;
+        row.prepared_ms = row.owner.heartbeat_ms;
+        row.submitted_ms = Some(row.prepared_ms);
+        Ok(((),true))
+    }).unwrap();
+    reconcile(&dir).unwrap();
+    mutate(&dir, |rows, _| {
+        assert_eq!(rows[0].phase, Phase::OutcomeUnknown);
+        rows[0].finished_ms = rows[0].submitted_ms;
+        Ok(((),true))
+    }).unwrap();
+    for _ in 0..2 {
+        match claim() {
+            Admission::New(_) => writes.set(writes.get()+1),
+            Admission::Replay(row) => {
+                assert_eq!(row.peer.as_ref().unwrap().0,"worker.test.ts.net");
+                Ticket::lookup(&dir,&row).resolve_peer(200).unwrap();
+            }
+            _ => panic!(),
+        }
+    }
+    assert_eq!(writes.get(),1);
+    assert!(matches!(claim(),Admission::Replay(row) if row.phase == Phase::Confirmed));
+}
+fn t3_assignment(probe: bool) -> worker::Assignment {
+    worker::Assignment {
+        provider: crate::dispatch_eval::ProviderKind::Codex,
+        model: "gpt-6.2-sol".into(),
+        task_kind: crate::dispatch_eval::TaskKind::Review,
+        worktree: false,
+        probe,
+        worker_id: None,
+        outcome: None,
+        projected: false,
+    }
+}
+
+#[test]
+fn recovery_probe_only_blocks_while_submitted_and_recent() {
+    let dir = crate::storage::tests::temp_root("t3-probe-window");
+    let assign = |id| {
+        let Admission::New(ticket) =
+            Ticket::begin_submitted(&dir, worker::SCOPE, id, &"review probe", id, None).unwrap()
+        else {
+            panic!("expected new probe");
+        };
+        (ticket.assign(t3_assignment(true)).unwrap(), ticket)
+    };
+    let (assigned, orphan) = assign("orphan");
+    assert!(assigned);
+    let (assigned, held) = assign("held");
+    assert!(!assigned);
+    held.release().unwrap();
+    orphan.unknown().unwrap();
+    let (assigned, expired) = assign("expired");
+    assert!(assigned);
+    mutate(&dir, |rows, now| {
+        let row = expired.owned(rows)?;
+        row.prepared_ms = now - 600_000;
+        row.submitted_ms = Some(row.prepared_ms);
+        Ok(((), true))
+    }).unwrap();
+    assert_eq!(worker::active_count(&dir).unwrap(), 0);
+    assert!(assign("next").0);
+}
+
+#[test]
+fn reported_gateway_failure_survives_ttl_and_can_be_reconciled() {
+    let dir = crate::storage::tests::temp_root("t3-gateway-unknown");
+    let prepare = |id, root| {
+        Ticket::begin_submitted(&dir, worker::SCOPE, id, &"review request", root, None).unwrap()
+    };
+    let Admission::New(ticket) = prepare("original", "first") else {
+        panic!("expected new assignment");
+    };
+    assert!(ticket.assign(t3_assignment(false)).unwrap());
+    let binding = || worker::Binding {
+        run_id: "first".into(),
+        worker_id: "worker-1".into(),
+        provider: crate::dispatch_eval::ProviderKind::Codex,
+        model: "gpt-6.2-sol".into(),
+        worktree: false,
+    };
+    worker::report(&dir, "original", binding(), None).unwrap().unwrap();
+    let outcome = |http_status| crate::model_registry::WorkerOutcome {
+        http_status,
+        success: http_status == 200,
+        accepted: None,
+        latency_ms: None,
+        input_tokens: None,
+        cached_tokens: None,
+        output_tokens: None,
+    };
+    let row = worker::report(&dir, "original", binding(), Some(outcome(502)))
+        .unwrap().unwrap();
+    assert_eq!(row.phase, Phase::OutcomeUnknown);
+    assert_eq!(row.status, Some(502));
+    // Simulate a receipt written before the fix and read it past the dedup TTL.
+    mutate(&dir, |rows, now| {
+        let row = ticket.owned(rows)?;
+        assert!(row.worker.as_ref().unwrap().projected);
+        row.phase = Phase::Confirmed;
+        row.prepared_ms = now - TTL_MS - 1;
+        row.submitted_ms = Some(row.prepared_ms);
+        row.finished_ms = row.submitted_ms;
+        Ok(((), true))
+    }).unwrap();
+    for id in ["original", "fresh-key"] {
+        let Admission::Replay(row) = prepare(id, "second") else {
+            panic!("unresolved gateway failure must block a fresh launch");
+        };
+        assert_eq!(row.phase, Phase::OutcomeUnknown);
+        assert_eq!(row.root, "first");
+    }
+    let row = worker::report(&dir, "original", binding(), Some(outcome(200)))
+        .unwrap().unwrap();
+    assert_eq!(row.phase, Phase::Confirmed);
+}

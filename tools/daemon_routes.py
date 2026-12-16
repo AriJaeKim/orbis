@@ -200,13 +200,18 @@ def item_operations(dispatch, constants, methods):
         if not base or not re.fullmatch(ROUTE, base):
             continue
         item = base + "{id}"
+        for suffix, variant in re.findall(
+                rf'let Some\(\(project_id, id\)\) = {param}\.split_once\("(/[\w-]+/)"\)'
+                r"[^{}]*\{\s*return Some\(Resource::(\w+)\(project_id, id\)\);", block):
+            for verb in methods.get(variant, ()):
+                yield verb, base + "{project_id}" + suffix + "{id}"
         # Each action binds its own id. A plain item instead consumes the original remainder.
-        for token, variant in re.findall(rf'strip_suffix\(({KEY})\)[^{{]*\{{[^}}]*?Resource::(\w+)\(', block):
+        for token, variant, binding in re.findall(rf'strip_suffix\(({KEY})\)[^{{]*\{{[^}}]*?Resource::(\w+)\((\w+)', block):
             suffix = value(token, constants)
             if nested := re.search(rf'strip_suffix\({re.escape(token)}\)[^{{]*\{{\s*let .*?split_once\("([^"]+)"\)', block):
                 suffix = nested[1] + "{run}" + suffix
             for verb in methods[variant]:
-                yield verb, item + suffix
+                yield verb, (base + "{project_id}" if binding == "project_id" else item) + suffix
         for variant in re.findall(rf'Resource::(\w+)\({param}\)', block):
             for verb in methods[variant]:
                 yield verb, item

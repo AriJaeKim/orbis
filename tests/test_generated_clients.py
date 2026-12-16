@@ -20,6 +20,8 @@ finally:
 
 CLIENTS = ("desktop/src/generated/v1-client.ts", "mobile/src/generated/v1-client.ts")
 CONTRACTS = tuple(path.replace("v1-client", "v1-contract") for path in CLIENTS)
+DELEGATION_TYPES = tuple(path.replace("v1-client", "v1-delegation") for path in CLIENTS)
+MEMORY_TYPES = tuple(path.replace("v1-client", "v1-project-memory") for path in CLIENTS)
 WEB = "web/assets/generated/v1-routes.js"
 BASELINE = ROOT / "docs/raw_route_literal_baseline.json"
 INITIAL_SHA256 = "6bd13acd7c7e3e5d9254d034298fd7cfabafc27b67dd661665de8156a45cf7b4"
@@ -33,6 +35,17 @@ LITERAL = re.compile(
 
 # Independent of the generated spec so a dropped operation cannot pass by regenerating all clients.
 AUDITED_ROUTES = {
+    "/v1/projects/{project_id}/memory": {"GET", "POST"},
+    "/v1/projects/{project_id}/memory/{id}": {"PATCH", "DELETE"},
+    "/v1/models/drift": {"GET"},
+    "/v1/models/drift/config": {"PATCH"},
+    "/v1/models/drift/outcome": {"POST"},
+    "/v1/models/probe": {"POST"},
+    "/v1/prs": {"GET"},
+    "/v1/prs/watch": {"POST"},
+    "/v1/prs/watch/{id}": {"DELETE"},
+    "/v1/prs/{id}/ci-logs": {"GET"},
+    "/v1/prs/{id}/ci-rerun": {"POST"},
     "/v1/approvals": {"GET"},
     "/v1/approvals/{id}/decide": {"POST"},
     "/v1/backlog/bookmarks": {"GET", "PUT"},
@@ -89,6 +102,12 @@ def expected_routes():
             if verb in "get put post delete options head patch trace".split()}
 
 
+def bind_ids(path):
+    if "{project_id}" in path:
+        return path.replace("{project_id}", "apr-test").replace("{id}", "mem-test")
+    return path.replace("{id}", "apr-test")
+
+
 def node(script, source):
     return json.loads(subprocess.check_output(
         ["node", "--input-type=module", "-e", script], input=source, cwd=ROOT))
@@ -105,7 +124,7 @@ class GeneratedClients(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             subprocess.run([sys.executable, "-I", "tools/generate_v1_clients.py", "--output-root", tmp],
                            check=True, cwd=ROOT)
-            for path in (*CLIENTS, *CONTRACTS, WEB):
+            for path in (*CLIENTS, *CONTRACTS, *MEMORY_TYPES, *DELEGATION_TYPES, WEB):
                 with self.subTest(path=path):
                     self.assertEqual((ROOT / path).read_bytes(), (Path(tmp) / path).read_bytes())
 
@@ -116,11 +135,11 @@ class GeneratedClients(unittest.TestCase):
             const mod = await import('data:text/javascript;base64,' + readFileSync(0).toString('base64'));
             const routes = mod.V1_ROUTES;
             console.log(JSON.stringify([Object.keys(mod).sort(), Object.isFrozen(routes), routes,
-                Object.fromEntries(Object.keys(routes).map(k => [k, mod.v1Route(k, "apr-test")]))]));
+                Object.fromEntries(Object.keys(routes).map(k => [k, mod.v1Route(k, "apr-test", "mem-test")]))]));
         """, (ROOT / WEB).read_bytes())
         paths = {name: path for name, (_, path) in expected_routes().items()}
         self.assertEqual(result, [["V1_ROUTES", "v1Route"], True, paths,
-                                  {k: v.replace("{id}", "apr-test") for k, v in paths.items()}])
+                                  {k: bind_ids(v) for k, v in paths.items()}])
 
     def test_typescript_exports(self):
         expected = expected_routes()
@@ -148,6 +167,20 @@ class GeneratedClients(unittest.TestCase):
                 examples = Path(tmp) / "requests.ts"
                 module = (ROOT / contract).with_suffix("").as_posix()
                 examples.write_text(f'import type * as API from "{module}";\n' + """
+                    const packet: API.TaskPacket = {version: 1, task_id: "test", objective: "check"};
+                    const worker: API.DelegateRequest = {parent_thread_id: "t", prompt: "check",
+                        provider: "auto", task_packet: packet, execution_role: "worker",
+                        task_kind: "blind_review", risk_level: "low", scope_size: "small",
+                        text_only: true, author_provider: "codex", touched_paths: ["lib.rs"]};
+                    // @ts-expect-error dispatch classifications differ from packet kinds
+                    const task: API.DelegateRequest["task_kind"] = "implement";
+                    // @ts-expect-error receipts must use a defined result status
+                    const status: API.ResultReceipt["status"] = "unknown";
+                    const memory: API.CreateProjectMemory = {key: "test", category: "build", content: "test"};
+                    const pin: API.PatchProjectMemory = {pinned: true};
+                    const removeEvidence: API.PatchProjectMemory = {commit_sha: null};
+                    // @ts-expect-error project memory edits must change at least one field
+                    const emptyEdit: API.PatchProjectMemory = {};
                     const patch: API.TogglePatch = {providers: {codex: {daily_cu_cap: null}}};
                     const loop: API.LoopEdit = {id: "test", provider: null, compute: null, cadence: null};
                     const run: API.LoopRequest = {id: "test", run_now: true};
@@ -192,8 +225,13 @@ class GeneratedClients(unittest.TestCase):
                     const mod = await import('data:text/javascript;base64,' + readFileSync(0).toString('base64'));
                     const calls = {};
                     for (const [key, method] of Object.entries(mod.V1_CLIENT)) {
-                        calls[key] = await method(async (verb, path) => [verb, path], "apr-test");
-                        if (mod.V1_ROUTES[key].includes("{id}")) {
+                        calls[key] = await method(async (verb, path) => [verb, path], "apr-test", "mem-test");
+                        if (mod.V1_ROUTES[key].includes("{project_id}") && mod.V1_ROUTES[key].includes("{id}")) {
+                            let rejected = false;
+                            try { await method(async () => null, "app", "../other"); } catch { rejected = true; }
+                            if (!rejected) throw new Error("invalid memory id accepted");
+                        }
+                        if (mod.V1_ROUTES[key].includes("{")) {
                             let rejected = false;
                             try { await method(async () => null, "../other"); } catch { rejected = true; }
                             if (!rejected) throw new Error("invalid path accepted");
@@ -201,7 +239,7 @@ class GeneratedClients(unittest.TestCase):
                     }
                     console.log(JSON.stringify([Object.keys(mod).sort(), calls]));
                 """, compiled.read_bytes())
-                dispatched = {key: [verb, route.replace("{id}", "apr-test")]
+                dispatched = {key: [verb, bind_ids(route)]
                               for key, (verb, route) in expected_routes().items()}
                 self.assertEqual(result, [["V1_CLIENT", "V1_ROUTES"], dispatched])
 

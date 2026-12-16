@@ -126,6 +126,31 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/hooks_loops_controller.js"),
     ),
     (
+        "operator_panel.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/operator_panel.js"),
+    ),
+    (
+        "model_drift_panel.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/model_drift_panel.js"),
+    ),
+    (
+        "pr_watch_panel.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/pr_watch_panel.js"),
+    ),
+    (
+        "styles/operator-panels.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/operator-panels.css"),
+    ),
+    (
+        "styles/options-sheet-opacity.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/options-sheet-opacity.css"),
+    ),
+    (
         "model_catalog_panel.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/model_catalog_panel.js"),
@@ -169,6 +194,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         "ops_panels.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/ops_panels.js"),
+    ),
+    (
+        "project_memory_panel.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/project_memory_panel.js"),
     ),
     (
         "project_create.js",

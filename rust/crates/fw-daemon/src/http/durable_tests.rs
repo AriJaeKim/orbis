@@ -130,14 +130,58 @@ fn durable_peer_rejection_releases_ticket_before_wire_dispatch() {
     let Admission::New(first) = reserve() else {
         panic!()
     };
-    drop(PendingPeer(Some(first)));
+    drop(PendingPeer { claim: Some(first), lookup: None });
     let Admission::New(second) = reserve() else {
         panic!()
     };
-    let mut pending = PendingPeer(Some(second));
+    let mut pending = PendingPeer { claim: Some(second), lookup: None };
     pending.start().unwrap().unknown().unwrap();
     drop(pending);
     assert!(matches!(reserve(), Admission::Replay(_)));
+}
+
+#[test]
+fn tailnet_dispatch_confirmed_rejection_replays_without_peer_lookup() {
+    use crate::execution_journal::{Admission, Ticket};
+
+    let (dir, svc, stub) = session_harness();
+    let body_bytes = br#"{"id":"peer-child","parent_thread_id":"main-console","provider":"codex","model":"gpt-6.2-sol","prompt":"Review","target_node":"auto"}"#;
+    let input: CreateDelegateBody = serde_json::from_slice(body_bytes).unwrap();
+    let Admission::New(ticket) = Ticket::begin_submitted(
+        &dir, "delegate/main-console/id", "peer-child", &input, "peer-child", None,
+    ).unwrap() else {
+        panic!("expected a new receipt");
+    };
+    ticket.bind_peer("worker.test.ts.net", 8444).unwrap();
+    ticket.resolve_peer(403).unwrap();
+    let placement = place_delegate(
+        body_bytes, &svc, &Snapshot { status: &status(), providers: &providers() },
+        None, None, BalanceContext { authenticated: true, ..Default::default() }, Utc::now(),
+    ).ok().unwrap();
+    let DelegatePlacement::Local(response) = placement else {
+        panic!("confirmed rejection should be returned directly");
+    };
+    assert_eq!(response.status, 403);
+    let reply = body(&response);
+    assert_eq!(reply["error"]["code"], "peer_dispatch_rejected");
+    assert_eq!(reply["target_node"], "worker.test.ts.net");
+    assert!(stub.recorded_runs().is_empty());
+}
+
+#[test]
+fn delegate_placement_requires_worktree_for_explicit_write_tasks() {
+    let (_, svc, stub) = session_harness();
+    let hdr = auth(&format!("Bearer {TOKEN}"));
+    for task_kind in ["implementation", "fix"] {
+        let request = json!({
+            "parent_thread_id":"main-console", "provider":"codex", "model":"gpt-6.2-sol",
+            "prompt":"Adjust the palette", "task_kind":task_kind, "isolation":"none"
+        });
+        let response = send_session(Some(&svc), &post("/v1/delegates", &hdr, request.to_string().as_bytes()));
+        assert_eq!(response.status, 400);
+        assert_eq!(body(&response)["error"]["code"], "worktree_required");
+    }
+    assert!(stub.recorded_runs().is_empty());
 }
 
 #[test]

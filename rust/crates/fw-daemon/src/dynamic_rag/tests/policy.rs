@@ -105,6 +105,7 @@ fn http_rag_policy_route_reads_validates_and_persists_fail_closed() {
         accept: None,
         accept_encoding: None,
         last_event_id: None,
+        fw_run_id: None,
         content_length: None,
         body_start: 0,
         body,

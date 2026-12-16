@@ -122,6 +122,7 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::Reviews
         | Resource::ModelRefresh
         | Resource::DispatchEvaluate
+        | Resource::DispatchT3
         | Resource::SafeConsoleCheck
         | Resource::SchedulePreview
         | Resource::HarnessPrompt
@@ -167,6 +168,8 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::Review(_) => "GET",
         Resource::Worktree(_) => "DELETE",
         Resource::Projects => "GET, HEAD, POST",
+        Resource::ProjectMemories(_) => "GET, HEAD, POST",
+        Resource::ProjectMemory(_, _) => "PATCH, DELETE",
         Resource::ProjectRules(_) => "GET, HEAD",
         Resource::Project(_) => "GET, HEAD, PATCH, DELETE",
         Resource::ProjectDesignDoc(_) => DESIGN_DOC_ALLOW,
@@ -203,7 +206,7 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         Resource::Bookmarks => crate::backlog_bookmarks::MAX_BODY_BYTES,
         Resource::DelegationBalancePolicy => crate::workload_balancer::MAX_POLICY_BYTES,
         Resource::ModelRefresh => crate::model_catalog_routes::MAX_MODEL_REFRESH_BODY_BYTES,
-        Resource::DispatchEvaluate => MAX_DISPATCH_EVAL_BODY_BYTES,
+        Resource::DispatchEvaluate | Resource::DispatchT3 => MAX_DISPATCH_EVAL_BODY_BYTES,
         Resource::DispatchLedger => MAX_DISPATCH_LEDGER_BODY_BYTES,
         Resource::Thread(_) => MAX_THREAD_PATCH_BODY_BYTES,
         Resource::SafeConsoleCheck | Resource::WakePoll => 0,
@@ -297,6 +300,7 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         Resource::ProviderEval => MAX_EVAL_BODY_BYTES,
         Resource::ProviderOutcome => MAX_OUTCOME_BODY_BYTES,
         Resource::ModelDrift(route) => route.max_body_bytes(),
+        Resource::ProjectMemories(_) | Resource::ProjectMemory(_, _) => workspace_routes::MEMORY_BODY_BYTES,
         Resource::Projects | Resource::Project(_) => projects::LIMIT,
         Resource::ProjectDesignDoc(_) => MAX_DESIGN_DOC_BODY_BYTES,
         Resource::MemoryFile(_) => MAX_MEMORY_FILE_BODY_BYTES,

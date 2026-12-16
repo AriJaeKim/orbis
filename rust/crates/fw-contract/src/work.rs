@@ -1,4 +1,6 @@
 //! Scheduler, backlog and delegation wire types. Store validation stays in the daemon.
+use crate::delegation_contract::{CapabilityGrant, ExecutionRole, ResultReceipt, TaskPacket};
+use crate::dispatch::{AuthorProvider, DispatchTaskKind, RiskLevel, ScopeSize};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -471,6 +473,18 @@ pub struct DelegateRequest {
     pub parent_thread_id: String,
     pub provider: String,
     pub prompt: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_kind: Option<DispatchTaskKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_only: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub risk_level: Option<RiskLevel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_size: Option<ScopeSize>,
+    #[serde(alias = "author", skip_serializing_if = "Option::is_none")]
+    pub author_provider: Option<AuthorProvider>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub touched_paths: Option<Vec<String>>,
     #[serde(
         default,
         deserialize_with = "crate::present",
@@ -505,6 +519,19 @@ pub struct DelegateRequest {
     pub target_node: Option<String>,
     #[serde(default)]
     pub required_capabilities: Vec<String>,
+    /// Run that asked for this delegate; refused past `MAX_DELEGATION_DEPTH`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_run_id: Option<String>,
+    /// Only `worker` is accepted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_role: Option<ExecutionRole>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capability_grant: Option<CapabilityGrant>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = crate::delegation_contract::MAX_SEAT_ID_BYTES))]
+    pub seat_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_packet: Option<TaskPacket>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -518,6 +545,22 @@ pub struct Delegate {
     pub worktree: Option<String>,
     pub summary: Option<String>,
     pub restart_continuation: Option<Value>,
+    #[serde(default)]
+    pub execution_role: ExecutionRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_run_id: Option<String>,
+    #[serde(default)]
+    pub delegation_depth: Option<u8>,
+    #[serde(default)]
+    pub capability_grant: Option<CapabilityGrant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_packet: Option<TaskPacket>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_receipt: Option<ResultReceipt>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]

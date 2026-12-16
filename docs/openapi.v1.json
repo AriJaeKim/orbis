@@ -70,6 +70,19 @@
         ],
         "type": "object"
       },
+      "AuthorProvider": {
+        "description": "Provider spellings accepted on blind review requests, including CLI aliases.",
+        "enum": [
+          "claude",
+          "codex",
+          "antigravity",
+          "gemini",
+          "agy",
+          "bonsai",
+          "qwen4"
+        ],
+        "type": "string"
+      },
       "BacklogCounts": {
         "properties": {
           "by_priority": {
@@ -324,12 +337,87 @@
         ],
         "type": "object"
       },
+      "CapabilityGrant": {
+        "additionalProperties": false,
+        "description": "What a run may do. A missing field is denied; a missing grant is\n[`CapabilityGrant::WORKER_DEFAULT`].",
+        "properties": {
+          "delegate": {
+            "default": false,
+            "type": "boolean"
+          },
+          "edit": {
+            "default": false,
+            "type": "boolean"
+          },
+          "merge": {
+            "default": false,
+            "type": "boolean"
+          },
+          "publish": {
+            "default": false,
+            "type": "boolean"
+          },
+          "read": {
+            "default": false,
+            "type": "boolean"
+          },
+          "test": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "CheckStatus": {
+        "enum": [
+          "passed",
+          "failed",
+          "skipped"
+        ],
+        "type": "string"
+      },
       "CoreMode": {
         "enum": [
           "bundled",
           "custom"
         ],
         "type": "string"
+      },
+      "CreateProjectMemory": {
+        "additionalProperties": false,
+        "properties": {
+          "category": {
+            "type": "string"
+          },
+          "commit_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "content": {
+            "type": "string"
+          },
+          "evidence_ref": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key": {
+            "type": "string"
+          },
+          "pinned": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "key",
+          "category",
+          "content"
+        ],
+        "type": "object"
       },
       "CreateScheduleRequest": {
         "additionalProperties": false,
@@ -530,11 +618,42 @@
       },
       "Delegate": {
         "properties": {
+          "capability_grant": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CapabilityGrant"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "delegation_depth": {
+            "default": null,
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "execution_role": {
+            "$ref": "#/components/schemas/ExecutionRole",
+            "default": "worker"
+          },
           "id": {
             "type": "string"
           },
           "model": {
             "type": "string"
+          },
+          "parent_run_id": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "parent_thread_id": {
             "type": "string"
@@ -543,6 +662,28 @@
             "type": "string"
           },
           "restart_continuation": true,
+          "result_receipt": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ResultReceipt"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "root_task_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "seat_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "state": {
             "type": "string"
           },
@@ -550,6 +691,16 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "task_packet": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TaskPacket"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "updated_at": {
@@ -575,6 +726,16 @@
       "DelegateRequest": {
         "additionalProperties": false,
         "properties": {
+          "author_provider": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AuthorProvider"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "base_branch": {
             "type": [
               "string",
@@ -595,8 +756,29 @@
               "null"
             ]
           },
+          "capability_grant": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CapabilityGrant"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "client_request_id": {
             "type": "string"
+          },
+          "execution_role": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExecutionRole"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only `worker` is accepted."
           },
           "id": {
             "type": [
@@ -611,6 +793,13 @@
             ]
           },
           "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parent_run_id": {
+            "description": "Run that asked for this delegate; refused past `MAX_DELEGATION_DEPTH`.",
             "type": [
               "string",
               "null"
@@ -641,9 +830,72 @@
             },
             "type": "array"
           },
+          "risk_level": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RiskLevel"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "scope_size": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScopeSize"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "seat_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "target_node": {
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "task_kind": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DispatchTaskKind"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "task_packet": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TaskPacket"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "text_only": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "touched_paths": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
               "null"
             ]
           },
@@ -713,6 +965,19 @@
           "delegates"
         ],
         "type": "object"
+      },
+      "DispatchTaskKind": {
+        "description": "Task categories accepted by `POST /v1/dispatch/evaluate`.",
+        "enum": [
+          "review",
+          "blind_review",
+          "implementation",
+          "fix",
+          "mechanical",
+          "research",
+          "verification"
+        ],
+        "type": "string"
       },
       "EngineLimits": {
         "additionalProperties": false,
@@ -837,6 +1102,14 @@
           "console",
           "delegate",
           "direct"
+        ],
+        "type": "string"
+      },
+      "ExecutionRole": {
+        "description": "Who a run acts as. Only the server assigns `Orchestrator`.",
+        "enum": [
+          "orchestrator",
+          "worker"
         ],
         "type": "string"
       },
@@ -1202,6 +1475,43 @@
         ],
         "type": "object"
       },
+      "PatchProjectMemory": {
+        "additionalProperties": false,
+        "minProperties": 1,
+        "properties": {
+          "category": {
+            "default": null,
+            "type": "string"
+          },
+          "commit_sha": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "content": {
+            "default": null,
+            "type": "string"
+          },
+          "evidence_ref": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key": {
+            "default": null,
+            "type": "string"
+          },
+          "pinned": {
+            "default": null,
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
       "PendingApproval": {
         "properties": {
           "category": {
@@ -1250,6 +1560,95 @@
           "full_access"
         ],
         "type": "string"
+      },
+      "ProjectMemory": {
+        "properties": {
+          "category": {
+            "type": "string"
+          },
+          "commit_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "content": {
+            "type": "string"
+          },
+          "created_at_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "evidence_ref": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "pinned": {
+            "type": "boolean"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "updated_at_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "project_id",
+          "key",
+          "category",
+          "content",
+          "pinned",
+          "created_at_ms",
+          "updated_at_ms"
+        ],
+        "type": "object"
+      },
+      "ProjectMemoryDeleted": {
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "type": "object"
+      },
+      "ProjectMemoryList": {
+        "properties": {
+          "memories": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectMemory"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "memories"
+        ],
+        "type": "object"
+      },
+      "ProjectMemoryResponse": {
+        "properties": {
+          "memory": {
+            "$ref": "#/components/schemas/ProjectMemory"
+          }
+        },
+        "required": [
+          "memory"
+        ],
+        "type": "object"
       },
       "Provider": {
         "additionalProperties": true,
@@ -1491,6 +1890,149 @@
           "max_snapshot_age_s"
         ],
         "type": "object"
+      },
+      "ReceiptCheck": {
+        "additionalProperties": false,
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/CheckStatus"
+          }
+        },
+        "required": [
+          "name",
+          "status"
+        ],
+        "type": "object"
+      },
+      "ReceiptStatus": {
+        "enum": [
+          "completed",
+          "partial",
+          "blocked",
+          "failed"
+        ],
+        "type": "string"
+      },
+      "ResultReceipt": {
+        "additionalProperties": false,
+        "description": "A worker's answer to a [`TaskPacket`]. The host fills the last four fields.",
+        "properties": {
+          "attempt": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "blockers": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "changed_paths": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "checks": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/ReceiptCheck"
+            },
+            "type": "array"
+          },
+          "duration_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "effort": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "evidence_refs": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "head_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/ReceiptStatus"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "task_id": {
+            "type": "string"
+          },
+          "unverified": {
+            "default": [],
+            "description": "Claims the worker could not verify.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "version": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "task_id",
+          "attempt",
+          "status",
+          "summary"
+        ],
+        "type": "object"
+      },
+      "RiskLevel": {
+        "description": "Risk level of the requested task.",
+        "enum": [
+          "low",
+          "medium",
+          "high"
+        ],
+        "type": "string"
       },
       "RunRoute": {
         "description": "Where a schedule occurrence goes, independent of [`ExecutionMode`] (how it runs).",
@@ -1761,6 +2303,15 @@
         ],
         "type": "object"
       },
+      "ScopeSize": {
+        "description": "Scope size of the requested task (defaults to `medium`).",
+        "enum": [
+          "small",
+          "medium",
+          "large"
+        ],
+        "type": "string"
+      },
       "SessionResponse": {
         "properties": {
           "authenticated": {
@@ -1875,6 +2426,174 @@
               "number",
               "null"
             ]
+          }
+        },
+        "type": "object"
+      },
+      "TaskBudget": {
+        "additionalProperties": false,
+        "properties": {
+          "max_attempts": {
+            "default": 1,
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "timeout_seconds": {
+            "default": 1800,
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "TaskConstraints": {
+        "additionalProperties": false,
+        "properties": {
+          "capabilities": {
+            "$ref": "#/components/schemas/CapabilityGrant",
+            "default": {
+              "delegate": false,
+              "edit": true,
+              "merge": false,
+              "publish": false,
+              "read": true,
+              "test": true
+            }
+          },
+          "delegate": {
+            "default": false,
+            "description": "Whether the worker may delegate. Always false at the depth limit.",
+            "type": "boolean"
+          },
+          "isolation": {
+            "$ref": "#/components/schemas/TaskIsolation",
+            "default": "worktree"
+          },
+          "publish": {
+            "default": false,
+            "description": "Whether the worker may push or open a pull request. Always false.",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "TaskIsolation": {
+        "enum": [
+          "none",
+          "worktree"
+        ],
+        "type": "string"
+      },
+      "TaskKind": {
+        "enum": [
+          "implement",
+          "review",
+          "research",
+          "test",
+          "fix"
+        ],
+        "type": "string"
+      },
+      "TaskPacket": {
+        "additionalProperties": false,
+        "description": "Work handed from an orchestrator to one worker.",
+        "properties": {
+          "acceptance": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "budget": {
+            "$ref": "#/components/schemas/TaskBudget",
+            "default": {
+              "max_attempts": 1,
+              "timeout_seconds": 1800
+            }
+          },
+          "constraints": {
+            "$ref": "#/components/schemas/TaskConstraints",
+            "default": {
+              "capabilities": {
+                "delegate": false,
+                "edit": true,
+                "merge": false,
+                "publish": false,
+                "read": true,
+                "test": true
+              },
+              "delegate": false,
+              "isolation": "worktree",
+              "publish": false
+            }
+          },
+          "evidence_refs": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "objective": {
+            "type": "string"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/TaskScope",
+            "default": {
+              "write_paths": []
+            }
+          },
+          "task_id": {
+            "type": "string"
+          },
+          "task_kind": {
+            "$ref": "#/components/schemas/TaskKind",
+            "default": "implement"
+          },
+          "version": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "worker_role": {
+            "$ref": "#/components/schemas/ExecutionRole",
+            "default": "worker"
+          }
+        },
+        "required": [
+          "version",
+          "task_id",
+          "objective"
+        ],
+        "type": "object"
+      },
+      "TaskScope": {
+        "additionalProperties": false,
+        "properties": {
+          "base_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "write_paths": {
+            "default": [],
+            "description": "Repository-relative paths the worker may change. Empty means read-only.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "type": "object"
@@ -3298,6 +4017,70 @@
         "x-audience": "Ui"
       }
     },
+    "/v1/models/drift": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read model drift telemetry",
+        "x-audience": "Operator"
+      }
+    },
+    "/v1/models/drift/config": {
+      "patch": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Update drift thresholds",
+        "x-audience": "Operator"
+      }
+    },
+    "/v1/models/drift/outcome": {
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Record an observed turn",
+        "x-audience": "Operator"
+      }
+    },
+    "/v1/models/probe": {
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Probe a registered model",
+        "x-audience": "Operator"
+      }
+    },
     "/v1/models/registry": {
       "get": {
         "responses": {
@@ -3346,6 +4129,226 @@
           }
         ],
         "summary": "List registered projects",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/projects/{project_id}/memory": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectMemoryList"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List or search project memories",
+        "x-audience": "Ui"
+      },
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateProjectMemory"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectMemoryResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Create a project memory",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/projects/{project_id}/memory/{id}": {
+      "delete": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectMemoryDeleted"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Delete a project memory",
+        "x-audience": "Ui"
+      },
+      "patch": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PatchProjectMemory"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectMemoryResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Edit a project memory",
         "x-audience": "Ui"
       }
     },
@@ -3463,6 +4466,84 @@
           }
         ],
         "summary": "Watch a pull request",
+        "x-audience": "Operator"
+      }
+    },
+    "/v1/prs/watch/{id}": {
+      "delete": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Stop watching a pull request",
+        "x-audience": "Operator"
+      }
+    },
+    "/v1/prs/{id}/ci-logs": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read failed check logs",
+        "x-audience": "Operator"
+      }
+    },
+    "/v1/prs/{id}/ci-rerun": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Rerun failed jobs",
         "x-audience": "Operator"
       }
     },
