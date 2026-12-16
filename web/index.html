@@ -18245,6 +18245,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <details class="settings-fold" id="settingsFileVisibilityFold">
               <summary>File Access &amp; Visibility Rules</summary>
               <div class="settings-fold-body">
+                <div class="setting-group-label" style="margin:0 0 4px;">File Visibility &amp; Access</div>
             <strong id="visibilityActive" role="status">Checking saved access...</strong>
             <p class="setting-desc">Specific requires an allowed path. An empty list blocks everything. Exclusions apply in both restricted modes. Workspace and system safety checks always apply.</p>
             <fieldset disabled style="border:0;padding:0;min-width:0">
@@ -18548,6 +18549,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <details class="settings-fold" id="settingsThemeStudioFold">
               <summary>Theme Studio (Custom Palette Builder)</summary>
               <div class="settings-fold-body">
+                <div class="setting-group-label" style="margin:0 0 4px;">Theme studio</div>
             <div class="studio-row">
               <label>Harmony <select class="tool-select" id="studioHarmony"></select></label>
               <button type="button" class="mini-btn" id="studioGenerate">Generate Theme</button>
@@ -18579,6 +18581,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <details class="settings-fold" id="settingsVibeThemeFold">
               <summary><span>Vibe a Theme (Describe a Palette)</span><span class="tag ok mono" id="vibeContrastBadge">WCAG AA</span></summary>
               <div class="settings-fold-body">
+                <div class="setting-group-label" style="margin:0 0 4px;">Vibe a Theme</div>
             <div class="setting-desc">Describe any aesthetic — synthesizes a contrast-guarded palette, matching background &amp; Orbis rings locally.</div>
             <div class="settings-prompt-row">
               <input class="settings-input" id="vibeThemeInput" type="text" maxlength="100" placeholder="e.g. cyberpunk tokyo rain, cozy autumn library, dieter rams" aria-label="Describe your desired theme vibe">
@@ -18609,6 +18612,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <details class="settings-fold" id="settingsCustomColorsFold">
               <summary>Custom Colors, Flashy Visuals &amp; Saved Themes</summary>
               <div class="settings-fold-body">
+                <div class="setting-group-label" style="margin:0 0 4px;">Custom Color Pickers</div>
             <div class="setting-row" style="padding-bottom:2px;">
               <div class="setting-desc" style="margin:0;">Fine-tune surface colors, enable Flashy Mode, or save presets.</div>
               <button class="mini-btn" id="settingsResetColorsBtn" type="button">Reset Colors</button>
@@ -18648,6 +18652,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <details class="settings-fold" id="settingsLiveWallpaperFold">
               <summary><span>Live Animated Background &amp; Video Wallpaper</span><span class="tag mono" id="fwLiveBgBadge">Off</span></summary>
               <div class="settings-fold-body">
+                <div class="setting-group-label" style="margin:0 0 4px;">Live Background &amp; Wallpaper</div>
             <div class="setting-desc">Subtle animated meshes, low-CPU bokeh particles, or your own MP4, WebM, GIF, WebP, PNG, or JPG stored locally in IndexedDB.</div>
             <label class="studio-row">Motion speed <input id="studioSpeed" type="range" min="25" max="200" step="5"><output for="studioSpeed"></output></label>
             <div class="fw-live-bg-presets" id="fwLiveBgPresetGroup" role="group" aria-label="Live background preset">
@@ -18692,6 +18697,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <details class="settings-fold" id="settingsT3DisplayFold">
               <summary>T3 Code Thread Display</summary>
               <div class="settings-fold-body">
+                <div class="setting-group-label" style="margin:0 0 4px;">T3 Code</div>
             <label class="setting-row">Output T3 threads to Main Console <input type="checkbox" id="t3Console"></label>
             <div class="setting-desc">Show recent threads with their latest message preview and status. Select a thread to open it.</div>
             <label class="setting-row">Show T3 threads under Running <input type="checkbox" id="t3Running"></label>
@@ -19197,6 +19203,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <details class="settings-fold" id="settingsOrbitRingOrderFold">
               <summary>Customize Ring Order (Inner · Mid · Outer)</summary>
               <div class="settings-fold-body">
+                <div class="setting-group-label" style="margin:0 0 4px;">Orbis Ring Order</div>
             <div class="setting-row" style="padding-bottom:2px;">
               <div class="setting-desc" style="margin:0;">Reorder Inner, Mid, and Outer ring groups in 2D/3D Orbis.</div>
               <button class="mini-btn" id="settingsOrbitRingResetBtn" type="button" aria-label="Reset Orbis Ring Order to default">Reset Default</button>
@@ -39041,7 +39048,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           const scaledUrl = outType === "image/jpeg"
             ? canvas.toDataURL(outType, IMAGE_DOWNSCALE_QUALITY)
             : canvas.toDataURL(outType);
-          return scaledUrl && scaledUrl.length < dataUrl.length ? scaledUrl : dataUrl;
+          return scaledUrl && scaledUrl.startsWith("data:image/") && scaledUrl.length < dataUrl.length ? scaledUrl : dataUrl;
         } catch (_) {
           return dataUrl;
         }
