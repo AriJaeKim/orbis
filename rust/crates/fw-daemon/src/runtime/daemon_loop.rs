@@ -415,6 +415,7 @@ where
             .unwrap_or_else(|| crate::auto_policy::AutoPolicyStore::new(dir)),
         options.providers.clone(),
     );
+    refill.queue.root = Some(fw_dir.clone());
     let mut phone_pwa_worker = phone_pwa.map(PhonePwaWorker::spawn).transpose()?;
     let mut hook_timer_worker = hook_timer_access
         .service()
@@ -502,6 +503,9 @@ where
         }
         let sessions = Arc::new(sessions);
         if let Some(service) = &worktrees {
+            if !options.shared_state {
+                refill.worktrees = Some(service.clone());
+            }
             service.start_cleanup(dir, &sessions, options.shared_state)?;
         }
         if let Some(server) = &http {

@@ -394,6 +394,6 @@ pub(super) use removal::{
     Directory, QuarantineGuard, RECORD, Record, check_admin_markers, entry_present, inventory,
 };
 pub(super) use removal::{
-    QUARANTINE_PREFIX, quarantine, remove_worktree_with_options_and_timeout, resume_quarantine,
+    QUARANTINE_PREFIX, quarantine, remove_worktree_locked, remove_worktree_with_options_and_timeout, resume_quarantine,
 };
 pub use removal::{remove_worktree, remove_worktree_with_options};

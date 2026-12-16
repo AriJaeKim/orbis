@@ -84957,7 +84957,6 @@ import("./assets/generated/v1-routes.js").then(({ V1_ROUTES }) => {
     const s = String(st || "").toLowerCase();
     return s === "running" || s === "working" || s === "queued" || s === "starting" || s === "pending";
   }
-
   async function cancelLane(id, btn) {
     if (!id) return;
     btn.disabled = true;
@@ -84991,7 +84990,8 @@ import("./assets/generated/v1-routes.js").then(({ V1_ROUTES }) => {
     if (request !== laneRequest) return;
     if (refreshBtn) refreshBtn.disabled = false;
 
-    const delegates = Array.isArray(delRes?.delegates) ? delRes.delegates : [];
+    const delegates = (Array.isArray(delRes?.delegates) ? delRes.delegates : []).filter(d =>
+      !(d.state === "failed" && /^refill-BL-\d+(?:-|$)/.test(d.id) && !String(d.worktree || "").trim()));
     const active = delegates.filter(d => isActiveState(d.state));
     const recent = delegates.filter(d => !isActiveState(d.state)).slice(0, 6);
     const ordered = active.concat(recent);

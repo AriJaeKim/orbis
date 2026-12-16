@@ -85,9 +85,9 @@ fn backlog(
         .collect::<Option<std::collections::BTreeSet<_>>>()?;
     let mut rows = tx
         .prepare(
-            "SELECT id,priority,worktree,updated_at,repo,title,coalesce(notes,''),coalesce(branch,''),seq FROM backlog_items q
+            "SELECT id,priority,worktree,updated_at,repo,title,coalesce(notes,''),coalesce(branch,''),seq,
+            coalesce(queue_id,id) FROM backlog_items q LEFT JOIN queue_links ON item_id=id
         WHERE status='todo' AND terminal_receipt_json IS NULL
-        AND worktree IS NOT NULL AND trim(worktree)!=''
         AND NOT EXISTS (SELECT 1 FROM backlog_items a
             WHERE a.status='in_progress' AND a.repo=q.repo COLLATE NOCASE)
         AND (priority,seq) > (?1,?2)
@@ -95,6 +95,7 @@ fn backlog(
         )
         .ok()?;
     // Resume after the last probe even if its row was removed between ticks.
+    let repos = routes.checks.repos.clone();
     let cursor = routes.cursor.take().unwrap_or_default();
     let rows = rows
         .query_map(rusqlite::params![cursor.0, cursor.1, routes.rows_left as i64], |row| {
@@ -102,8 +103,14 @@ fn backlog(
             let repo: String = row.get(4)?;
             let title: String = row.get(5)?;
             let notes: String = row.get(6)?;
-            let branch: String = row.get(7)?;
-            let prompt = crate::backlog::refill_prompt(&id, &repo, &branch, &title, &notes);
+            let mut branch: String = row.get(7)?;
+            let mut path = row.get::<_, Option<String>>(2)?.filter(|s| !s.trim().is_empty());
+            let provision = path.is_none();
+            if provision && automatic && let Some(plan) = repos.plan(&repo, &id) {
+                branch = plan.branch;
+                path = Some(plan.path);
+            }
+            let prompt = crate::backlog::refill_prompt(&row.get::<_, String>(9)?, &repo, &branch, &title, &notes);
             Ok((RefillCandidate {
                 task_id: id,
                 priority: match row.get::<_, String>(1)?.as_str() {
@@ -116,8 +123,8 @@ fn backlog(
                 provider: String::new(),
                 is_heavy_local: false,
                 remote_eligible: false,
-                conflict_key: row.get(2)?,
-            }, prompt, row.get::<_,String>(3)?, (row.get(1)?, row.get(8)?)))
+                conflict_key: path,
+            }, provision, prompt, row.get::<_,String>(3)?, (row.get(1)?, row.get(8)?)))
         }).ok()?;
     let mut skipped_for_capacity = false;
     let mut last_position = None;
@@ -125,10 +132,10 @@ fn backlog(
         if routes.checks.exhausted() || input.candidates.len() >= MAX_CANDIDATES {
             break;
         }
-        let (mut candidate, prompt, revision, position) = row.ok()?;
+        let (mut candidate, provision, prompt, revision, position) = row.ok()?;
         routes.rows_left -= 1;
         last_position = Some(position.clone());
-        let path = candidate.conflict_key.as_deref()?;
+        let Some(path) = candidate.conflict_key.as_deref() else { continue };
         let Some(normalized) = normalize_conflict_key(path) else {
             continue;
         };
@@ -156,13 +163,13 @@ fn backlog(
             routes.selected.remove(&candidate.task_id);
             continue;
         }
-        let checkout = routes.checks.checkout(path);
+        let checkout = provision || routes.checks.checkout(path).is_some();
         // Resume only past an entirely invalid batch. A full pool must retry
         // the highest priority valid candidate when a slot opens.
-        if routes.checks.exhausted() && checkout.is_none() && input.candidates.is_empty() && !skipped_for_capacity {
+        if routes.checks.exhausted() && !checkout && input.candidates.is_empty() && !skipped_for_capacity {
             routes.cursor = Some(position);
         }
-        if checkout.is_none() {
+        if !checkout {
             routes.selected.remove(&candidate.task_id);
             continue;
         }
@@ -425,6 +432,9 @@ impl HeldCursor {
 }
 
 pub(crate) struct SlotRefillRuntime {
+    pub queue: crate::backlog::QueueSync,
+    pub worktrees: Option<std::sync::Arc<crate::worktrees::WorktreeService>>,
+    repos: crate::worktrees::RefillRepos,
     providers: Value,
     store: crate::auto_policy::AutoPolicyStore,
     cursor: Option<(String, i64)>,
@@ -437,7 +447,7 @@ impl SlotRefillRuntime {
     }
 
     pub(crate) fn with_providers(store: crate::auto_policy::AutoPolicyStore, providers: Value) -> Self {
-        Self { store, providers, cursor: None }
+        Self { store, providers, cursor: None, queue: Default::default(), worktrees: None, repos: Default::default() }
     }
 }
 
@@ -469,6 +479,16 @@ pub(crate) fn tick(
     });
     let automatic = automatic_refill(&t);
     let mut routes = Routes::with_store(runtime.store.clone(), &t, status, &runtime.providers, sessions);
+    if automatic {
+        if runtime.queue.refresh(dir).is_err() {
+            clear(dir)?;
+            return Err(io::Error::other("backlog queue sync failed"));
+        }
+        if let Some(service) = runtime.worktrees.take() {
+            runtime.repos = crate::worktrees::RefillRepos::new(service);
+        }
+        routes.checks.repos = runtime.repos.clone();
+    }
     routes.cursor = runtime.cursor.take();
     let sample = (!automatic)
         .then(|| fresh_input(dir, now))
@@ -514,6 +534,7 @@ pub(crate) fn tick(
                 let mut queue: Vec<_> = candidates.iter().collect();
                 queue.sort_by_key(|c| (std::cmp::Reverse(c.priority), &c.task_id));
                 let mut checks = crate::worktrees::RefillChecks::default();
+                checks.repos = runtime.repos.clone();
                 let mut held = HeldCursor::default();
                 let mut stopped_early = false;
                 for candidate in queue {
@@ -592,7 +613,7 @@ pub(crate) fn tick(
                         current = current.map(|n| n.saturating_add(1));
                     } else if outcome == "stream_limit" && current.is_some_and(|n| n < cap) {
                         continue;
-                    } else if !matches!(outcome, "conflict" | "provider_held") {
+                    } else if !matches!(outcome, "conflict" | "provider_held" | "provision_failed") {
                         stopped_early = true;
                         break;
                     }
