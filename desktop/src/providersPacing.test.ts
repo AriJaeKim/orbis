@@ -156,8 +156,8 @@ describe("pacing rules", () => {
     expect(DEMO_PROVIDERS_PACING.pacing.every((r) => !r.session_override)).toBe(true);
   });
 
-  it("lists exactly the four modes", () => {
-    expect(PACING_MODES).toEqual(["normal", "catch_up", "burn", "hold"]);
+  it("lists all six daemon modes", () => {
+    expect(PACING_MODES).toEqual(["auto", "normal", "catch_up", "slow", "burn", "hold"]);
   });
 });
 

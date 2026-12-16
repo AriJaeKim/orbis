@@ -5511,10 +5511,9 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         let (prog, args) = build_cli_command_spec(&codex_req).unwrap();
         assert_eq!(prog, "codex");
         assert!(args.contains(&"--skip-git-repo-check".to_owned()));
-        assert!(is_cli_quota_exhausted_message(
-            "error: you’ve hit your usage limit. try again later."
-        ));
-        assert!(!is_cli_quota_exhausted_message("syntax error"));
+        let quota = cli_exit_failure("codex", Some(1), b"error: hit your usage limit", b"");
+        assert!(matches!(quota, PromptError::QuotaExhausted(_)));
+        assert!(matches!(cli_exit_failure("codex", Some(1), b"syntax error", b""), PromptError::Backend(_)));
 
         // 4. PromptExecutorScheduleDispatcher treats a None provider as "auto", which never
         //    reaches the executor's local tier and fails closed without a live snapshot.
@@ -5607,9 +5606,10 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         let (scheduled_args, _) =
             build_agy_command_args(&req, SCHEDULED_CLI_PROMPT_TIMEOUT).unwrap();
         assert!(scheduled_args.contains(&"14392s".to_owned()));
-        assert!(is_cli_timeout_message("error: command timed out after 172s"));
-        assert!(is_cli_timeout_message("context deadline exceeded"));
-        assert!(!is_cli_timeout_message("authentication failed: signed out"));
+        for msg in ["error: command timed out after 172s", "context deadline exceeded"] {
+            assert!(matches!(cli_exit_failure("agy", Some(1), msg.as_bytes(), b""), PromptError::Timeout(_)));
+        }
+        assert!(matches!(cli_exit_failure("agy", Some(1), b"authentication failed: signed out", b""), PromptError::Backend(_)));
 
         // 3. Env override resolution falls back on unset/invalid values and clamps to [MIN, MAX].
         assert_eq!(
@@ -6053,18 +6053,17 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
     #[test]
     fn failed_cli_exit_uses_fixed_labels_and_preserves_error_types() {
         let sensitive = b"token=sk-sentinel-secret path=C:/private SENTINEL_PROMPT";
-        let denied = cli_exit_failure("claude", Some(13), b"Access denied", sensitive, true);
-        assert_eq!(denied.to_string(), "cli_failed (claude, exit 13, permission_denied)");
-        let opaque = cli_exit_failure("codex", Some(1), sensitive, sensitive, true);
-        assert_eq!(opaque.to_string(), "cli_failed (codex, exit 1, process_error)");
-        let quota = cli_exit_failure("agy", Some(1), sensitive, b"Quota exceeded", true);
+        let denied = cli_exit_failure("claude", Some(13), b"Access denied", sensitive);
+        let receipt = CliExit::parse(&denied.to_string()).unwrap();
+        assert_eq!(receipt.failure_category, "permission_denied");
+        let opaque = cli_exit_failure("codex", Some(1), sensitive, sensitive);
+        assert!(!opaque.to_string().contains("SENTINEL"));
+        let quota = cli_exit_failure("agy", Some(1), sensitive, b"Quota exceeded");
         assert!(matches!(quota, PromptError::QuotaExhausted(_)));
-        assert_eq!(quota.to_string(), "cli_failed (agy, exit 1, quota_exhausted)");
-        let timeout = cli_exit_failure("gemini", Some(2), b"Error: timed out", sensitive, true);
+        let timeout = cli_exit_failure("gemini", Some(2), b"Error: timed out", sensitive);
         assert!(matches!(timeout, PromptError::Timeout(_)));
-        assert_eq!(timeout.to_string(), "cli_failed (gemini, exit 2, timeout)");
-        let terminated = cli_exit_failure("claude", None, b"", b"", true);
-        assert_eq!(terminated.to_string(), "cli_failed (claude, exit unknown, terminated)");
+        let terminated = cli_exit_failure("claude", None, b"", b"");
+        assert_eq!(CliExit::parse(&terminated.to_string()).unwrap().failure_category, "terminated");
     }
 
     #[test]

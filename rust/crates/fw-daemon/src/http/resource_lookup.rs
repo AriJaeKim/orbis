@@ -57,6 +57,7 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         "/v1/file-policy/check" => Some(Resource::FileCheck),
         "/v1/file-policy/session" => Some(Resource::FileSession),
         crate::workspace_routes::WORKSPACE_TREE_PATH => Some(Resource::WorkspaceTree),
+        "/v1/media/local" => Some(Resource::LocalMedia),
         crate::workspace_routes::WORKSPACE_FILE_PATH => Some(Resource::WorkspaceFile),
         crate::workspace_routes::WORKSPACE_GIT_PATH => Some(Resource::WorkspaceGit),
         crate::live_routes::LIVE_PATH => Some(Resource::Live),

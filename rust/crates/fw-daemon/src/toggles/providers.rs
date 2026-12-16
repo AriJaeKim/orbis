@@ -1,6 +1,6 @@
 use super::*;
 
-fn validate_pacing_mode(mode: &str) -> bool {
+pub(crate) fn validate_pacing_mode(mode: &str) -> bool {
     matches!(
         mode,
         "auto" | "normal" | "catch_up" | "slow" | "burn" | "hold"

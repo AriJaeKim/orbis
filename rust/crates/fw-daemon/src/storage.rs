@@ -27,6 +27,8 @@ const DEFAULT_NEW_FILE_MODE: u32 = 0o600;
 const UNIX_PERM_MASK: u32 = 0o777;
 
 mod private_file;
+mod local_paths;
+pub(crate) use local_paths::{open_local_file, reject_hard_links, verify_local_path};
 
 pub(crate) fn invalid(s: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s.into())

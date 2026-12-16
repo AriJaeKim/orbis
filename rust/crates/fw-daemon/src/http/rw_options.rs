@@ -79,7 +79,7 @@ pub(super) fn rw_options_response(res: Resource<'_>, head: &Head<'_>, rw: Option
                 Ok(v) => v,
                 Err(r) => return r,
             };
-            if !["normal", "catch_up", "burn", "hold"].contains(&body.mode.as_str()) {
+            if !crate::toggles::validate_pacing_mode(&body.mode) {
                 return error(400, "invalid_pacing_mode");
             }
             if !valid_provider_id(&body.provider_id) {

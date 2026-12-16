@@ -276,10 +276,19 @@ pub(super) fn prompt_backend_error_response(raw: &str) -> Response {
     {
         error["detail"] = json!(detail);
     }
-    json_response(
-        502,
-        &json!({"schema_version": SCHEMA_VERSION, "error": error}),
-    )
+    cli_error_response(502, error, raw)
+}
+
+pub(super) fn cli_error_response(status: u16, mut error: Value, raw: &str) -> Response {
+    if let Some(exit) = CliExit::parse(raw) {
+        if status == 502 {
+            error["detail"] = json!(exit.failure_category);
+        }
+        if let (Some(fields), Value::Object(receipt)) = (error.as_object_mut(), json!(exit)) {
+            fields.extend(receipt);
+        }
+    }
+    json_response(status, &json!({"schema_version": SCHEMA_VERSION, "error": error}))
 }
 
 pub(crate) fn is_backend_failure_reason(reason: &str) -> bool {

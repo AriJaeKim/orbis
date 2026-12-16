@@ -183,6 +183,11 @@ fn failure(response: Response) -> String {
     let error = &body["error"];
     let code = error["code"].as_str().unwrap_or("request failed");
     let mut summary = format!("schedule dispatch HTTP {}: {code}", response.status);
+    if matches!((response.status, code), (502, "prompt_backend_error") | (503, "quota_exhausted") | (504, "prompt_timeout"))
+        && let Some(exit) = crate::web_host_routes::CliExit::from_error(error)
+    {
+        return format!("{summary} {}", exit.summary());
+    }
     if response.status == 502
         && code == "prompt_backend_error"
         && let Some(reason) = error["reason"].as_str()

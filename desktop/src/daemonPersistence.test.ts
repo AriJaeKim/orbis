@@ -73,7 +73,7 @@ describe("daemon payload mapping", () => {
   });
 
   it("keeps only valid persisted pacing modes and overlays them on the registry rows", () => {
-    expect(parsePacingModes({ a: "hold", b: "turbo", c: "catch_up" })).toEqual({ a: "hold", c: "catch_up" });
+    expect(parsePacingModes({ a: "hold", b: "turbo", c: "catch_up", d: "auto", e: "slow" })).toEqual({ a: "hold", c: "catch_up", d: "auto", e: "slow" });
     expect(parsePacingModes(null)).toEqual({});
     const view = withPersistedModes(DEMO_PROVIDERS_PACING, { "local-lm": "burn" });
     expect(view.overrides_persisted).toBe(true);

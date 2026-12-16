@@ -58,7 +58,9 @@
       headers["Content-Type"] = "application/json";
       body = JSON.stringify(opts.body);
     }
-    const res = await fetch(url, { method, credentials: "same-origin", redirect: "error", cache: "no-store", headers, body });
+    const privateRoute = /^\/v1\/(?:wake\/|experiments(?:\/|$)|harnesses$)/.test(url);
+    const send = privateRoute && window.fwPrivateFetch || fetch;
+    const res = await send(url, { method, credentials: "same-origin", redirect: "error", cache: "no-store", headers, body });
     let data = null;
     try { data = await res.json(); } catch (_) { data = null; }
     if (!res.ok) {
@@ -139,7 +141,6 @@
       ]),
       el("div", { className: "fw-head-right" }, [refreshAllBtn])
     ]));
-
     // 1. Resource Telemetry (/v1/telemetry/resources)
     const telemetryCard = makeCard("fwOpsTelemetry", "Resource Telemetry", () => loadTelemetry());
     async function loadTelemetry() {
@@ -163,7 +164,6 @@
         );
       } catch (err) { showUnavailable(telemetryCard, err); }
     }
-
     // 2. Wake Router & Inbox (/v1/wake/status, /v1/wake/inbox, /v1/wake/poll, /v1/wake/delivery)
     const wakeCard = makeCard("fwOpsWake", "Wake Router & Inbox", () => loadWake());
     async function loadWake() {
@@ -213,7 +213,6 @@
       wakeCard.tag.textContent = st ? flag(st.running, "RUNNING", "IDLE") : "PARTIAL";
       wakeCard.body.replaceChildren(...rows);
     }
-
     // 3. Watched PRs & CI (/v1/prs, /v1/prs/watch, /v1/prs/watch/{id}, /v1/prs/{id}/ci-logs, /v1/prs/{id}/ci-rerun)
     const prsCard = makeCard("fwOpsPrs", "Watched PRs & CI", () => loadPrs());
     const prDetail = el("pre", { className: "mono", id: "fwOpsPrDetail", hidden: true });
@@ -252,7 +251,6 @@
         }) : [note(HINT_NO_PRS)], false, gen);
       } catch (err) { showFetchError(prsCard, err, loadPrs, gen); }
     }
-
     // 4. Delegates (/v1/delegates, /v1/delegates/{id}, /v1/delegates/{id}/cancel)
     const delegatesCard = makeCard("fwOpsDelegates", "Delegates", () => loadDelegates());
     const delegateDetail = el("pre", { className: "mono", id: "fwOpsDelegateDetail", hidden: true });
@@ -286,7 +284,6 @@
         renderList(delegatesCard, active + " active / " + list.length, nodes, unknown, gen);
       } catch (err) { showFetchError(delegatesCard, err, loadDelegates, gen); }
     }
-
     // 5. Custom harness registry (HARNESSES_PATH): enabled + installed means ready to run.
     const harnessCard = makeCard("fwOpsHarnesses", "Harnesses", () => loadHarnesses());
     listSlots(harnessCard, []);
@@ -303,7 +300,6 @@
         renderList(harnessCard, ready + " ready / " + rows.length, rows.length ? rows.map(row) : [note(HINT_NO_HARNESSES)], !known, gen);
       } catch (err) { showFetchError(harnessCard, err, loadHarnesses, gen); }
     }
-
     // 6. Experiments (/v1/experiments, /v1/experiments/settings, /v1/experiments/{id})
     const experimentsCard = makeCard("fwOpsExperiments", "Experiments", () => loadExperiments());
     const expDetail = el("pre", { className: "mono", id: "fwOpsExperimentDetail", hidden: true });
@@ -345,7 +341,6 @@
         experimentsCard.body.replaceChildren(...nodes);
       } catch (err) { showUnavailable(experimentsCard, err); }
     }
-
     // 7. Review Receipts (/v1/reviews, /v1/reviews/{id})
     const reviewsCard = makeCard("fwOpsReviews", "Review Receipts", () => {
       if (reviewIdInput.value.trim()) lookupReview(reviewIdInput.value.trim());
@@ -384,7 +379,6 @@
       })]),
       reviewOut
     );
-
     // 8. Diagnostics Export (/v1/diagnostics/export)
     const diagCard = makeCard("fwOpsDiagnostics", "Diagnostics Export", () => exportDiagnostics());
     const diagOut = el("div", { className: "stack", id: "fwOpsDiagOut" });
@@ -434,10 +428,14 @@
     });
   }
 
-  window.fwOpsPanels = Object.freeze({ mount });
+  let mounted;
+  function refreshPrivate() {
+    if (mounted) return Promise.allSettled([mounted.loadWake(), mounted.loadHarnesses(), mounted.loadExperiments()]);
+  }
+  window.fwOpsPanels = Object.freeze({ mount, refreshPrivate });
   function boot() {
     const mon = document.getElementById("tab-monitor");
-    if (mon) { const api = mount(mon); if (api) api.refreshAll(); }
+    if (mon) { mounted = mount(mon); mounted?.refreshAll(); }
   }
   if (typeof document !== "undefined") {
     if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot, { once: true });

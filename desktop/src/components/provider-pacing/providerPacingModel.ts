@@ -11,6 +11,8 @@ export const providerIds = Object.keys(providerNames) as ProviderId[];
 
 export const paceModes = {
   auto: "Auto",
+  normal: "Normal",
+  slow: "Slow",
   burn: "Burn",
   hold: "Hold",
   catch_up: "Catch up",

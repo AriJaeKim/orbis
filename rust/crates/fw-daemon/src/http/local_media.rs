@@ -1,0 +1,284 @@
+//! Read-only raster thumbnails for authenticated thread views.
+use super::{Head, Response, WebHostConfig, base_headers, error};
+use crate::{
+    file_policy,
+    html_render_safety::{MIME_GIF, MIME_JPEG, MIME_PNG, MIME_WEBP, image_mime_from_bytes},
+    storage,
+    workspace_routes::{WorkspaceRoots, is_blocked_file, percent_decode},
+};
+use std::{
+    fs,
+    path::{Component, Path},
+};
+
+const MAX_LOCAL_MEDIA_BYTES: usize = 15 * 1024 * 1024;
+const MEDIA_CACHE: &str = "private, no-store";
+const MEDIA_DIRS: [&str; 3] = ["media", "scratch", "reports"];
+
+pub(super) fn respond(
+    head: &Head<'_>,
+    roots: Option<&WorkspaceRoots>,
+    web: Option<&WebHostConfig>,
+    daemon: Option<&Path>,
+    policy_dir: Option<&Path>,
+) -> Response {
+    let Some(raw) = head
+        .query
+        .and_then(|q| q.strip_prefix("path="))
+        .filter(|q| !q.contains('&'))
+        .and_then(|q| percent_decode(q).ok())
+    else {
+        return error(400, "invalid_request");
+    };
+    let path = Path::new(&raw);
+    let empty = WorkspaceRoots::new();
+    let roots = roots.unwrap_or(&empty);
+    let uploads = web.and_then(|w| w.uploads_dir.as_deref());
+    let dirs = daemon
+        .into_iter()
+        .flat_map(|dir| MEDIA_DIRS.map(|name| dir.join(name)));
+    let mut allowed = uploads
+        .into_iter()
+        .map(Path::to_path_buf)
+        .chain(dirs)
+        .chain(roots.project_paths().cloned());
+    let Some(root) = allowed.find(|base| base.parent().is_some() && path.starts_with(base)) else {
+        return error(403, "media_denied");
+    };
+    let Some((mime, body)) = read_image(path, &root, roots, policy_dir) else {
+        return error(403, "media_denied");
+    };
+    let mut headers = base_headers(MEDIA_CACHE);
+    headers.push(("Content-Type", mime.into()));
+    headers.push(("Content-Length", body.len().to_string()));
+    headers.push(("Cross-Origin-Resource-Policy", "same-origin".into()));
+    Response {
+        status: 200,
+        headers,
+        body,
+    }
+}
+
+fn read_image(
+    path: &Path,
+    root: &Path,
+    roots: &WorkspaceRoots,
+    policy_dir: Option<&Path>,
+) -> Option<(&'static str, Vec<u8>)> {
+    storage::verify_local_path(path, false).ok()?;
+    let mime = match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => MIME_PNG,
+        "jpg" | "jpeg" => MIME_JPEG,
+        "gif" => MIME_GIF,
+        "webp" => MIME_WEBP,
+        _ => return None,
+    };
+    for part in path.components() {
+        if let Component::Normal(name) = part {
+            let name = name.to_str()?;
+            let lower = name.to_ascii_lowercase();
+            if name.contains(':')
+                || roots.is_blocked_segment(name)
+                || is_blocked_file(name)
+                || matches!(
+                    lower.as_str(),
+                    ".ssh"
+                        | ".aws"
+                        | ".gnupg"
+                        | ".azure"
+                        | ".kube"
+                        | ".config"
+                        | ".codex"
+                        | ".claude"
+                        | ".gemini"
+                )
+            {
+                return None;
+            }
+        }
+    }
+    let policy = file_policy::load(policy_dir).ok()?;
+    if !file_policy::visible_path(path, &policy) {
+        return None;
+    }
+    storage::verify_dir_no_reparse(root).ok()?;
+    let root = fs::canonicalize(root).ok()?;
+    let target = fs::canonicalize(path).ok()?;
+    let relative = target.strip_prefix(&root).ok()?;
+    if relative.iter().any(|part| {
+        part.to_str()
+            .is_none_or(|s| s.starts_with('.') || roots.is_blocked_segment(s) || is_blocked_file(s))
+    }) {
+        return None;
+    }
+    let file = storage::open_local_file(&target).ok()?;
+    if !file_policy::visible_path(&target, &policy)
+        || file.metadata().ok()?.len() > MAX_LOCAL_MEDIA_BYTES as u64
+    {
+        return None;
+    }
+    let bytes = storage::read_bounded(file, MAX_LOCAL_MEDIA_BYTES).ok()?;
+    (image_mime_from_bytes(&bytes) == Some(mime)).then_some((mime, bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::{BearerToken, Snapshot, route_with_workspace_roots_and_web_host};
+    use crate::storage::tests::{RedirectGuard, TempDir};
+    use chrono::Utc;
+    use serde_json::json;
+
+    const TOKEN: &str = "media-test-private-token-0123456789";
+    // One transparent pixel, including the PNG header and chunks.
+    const PNG: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 4,
+        0, 0, 0, 181, 28, 12, 2, 0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 100, 248, 15, 0, 1, 5,
+        1, 1, 39, 24, 227, 102, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+
+    fn request(
+        path: &Path,
+        roots: &WorkspaceRoots,
+        web: &WebHostConfig,
+        token: Option<&BearerToken>,
+        auth: &str,
+    ) -> Response {
+        let encoded = path
+            .to_str()
+            .unwrap()
+            .replace('\\', "/")
+            .replace(' ', "%20");
+        let raw =
+            format!("GET /v1/media/local?path={encoded} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}\r\n");
+        let empty = json!({});
+        route_with_workspace_roots_and_web_host(
+            raw.as_bytes(),
+            &Snapshot {
+                status: &empty,
+                providers: &empty,
+            },
+            Some(roots),
+            Some(web),
+            token,
+            Utc::now(),
+        )
+    }
+
+    #[test]
+    fn local_media_requires_auth_and_an_authorized_root() {
+        let dir = TempDir::new("fw-media");
+        let path = dir.path().join("small preview.PNG");
+        fs::write(&path, PNG).unwrap();
+        let token = BearerToken::new(TOKEN).unwrap();
+        let auth = format!("Authorization: Bearer {TOKEN}\r\n");
+        let web = WebHostConfig::new().with_web_ui_index_path("index.html");
+        let mut roots = WorkspaceRoots::new();
+        assert_eq!(
+            request(&path, &roots, &web, Some(&token), &auth).status,
+            403
+        );
+        roots.insert("repo", dir.path().to_owned());
+        assert_eq!(request(&path, &roots, &web, None, "").status, 401);
+        assert_eq!(request(&path, &roots, &web, Some(&token), "").status, 401);
+        let cookie = format!("Cookie: fw_session={}\r\n", token.legacy_browser_cookie());
+        for header in [cookie, auth] {
+            let response = request(&path, &roots, &web, Some(&token), &header);
+            assert_eq!(response.status, 200);
+            assert_eq!(response.body, PNG);
+            assert_eq!(response.header("Content-Type"), Some(MIME_PNG));
+            assert_eq!(response.header("X-Content-Type-Options"), Some("nosniff"));
+            assert_eq!(
+                response.header("Cache-Control"),
+                Some("private, no-store")
+            );
+        }
+        let web = web.with_uploads_dir(dir.path());
+        assert_eq!(
+            request(
+                &path,
+                &WorkspaceRoots::new(),
+                &web,
+                Some(&token),
+                &format!("Authorization: Bearer {TOKEN}\r\n")
+            )
+            .status,
+            200
+        );
+    }
+
+    #[test]
+    fn local_media_denies_traversal_aliases_private_files_and_spoofed_content() {
+        let dir = TempDir::new("fw-media");
+        let root = dir.path().join("repo");
+        let outside = dir.path().join("outside.png");
+        fs::create_dir(&root).unwrap();
+        fs::write(&outside, PNG).unwrap();
+        let _link = RedirectGuard::new(root.join("link"), dir.path());
+        fs::hard_link(&outside, root.join("copy.png")).unwrap();
+        for name in [".git", ".ssh", "vault", "safe"] {
+            fs::create_dir(root.join(name)).unwrap();
+            fs::write(root.join(name).join("image.png"), PNG).unwrap();
+        }
+        for name in ["image.svg", "key.txt", "fake.jpg", "token.png"] {
+            fs::write(root.join(name), PNG).unwrap();
+        }
+        fs::write(root.join("fake.png"), b"<svg onload='alert(1)'/>").unwrap();
+        let large = root.join("large.png");
+        fs::write(&large, PNG).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(large)
+            .unwrap()
+            .set_len(MAX_LOCAL_MEDIA_BYTES as u64 + 1)
+            .unwrap();
+        let mut roots = WorkspaceRoots::new();
+        roots.insert("repo", root.clone());
+        roots.add_protected_dir("vault");
+        let token = BearerToken::new(TOKEN).unwrap();
+        let auth = format!("Authorization: Bearer {TOKEN}\r\n");
+        let web = WebHostConfig::new();
+        for name in [
+            "../outside.png",
+            "safe/%2e%2e/safe/image.png",
+            "link/outside.png",
+            "copy.png",
+            ".git/image.png",
+            ".ssh/image.png",
+            "vault/image.png",
+            "token.png",
+            "key.txt",
+            "image.svg",
+            "fake.jpg",
+            "fake.png",
+            "large.png",
+            "safe/image.png&path=other.png",
+            "safe/image.png%00",
+        ] {
+            let response = request(&root.join(name), &roots, &web, Some(&token), &auth);
+            assert!(
+                matches!(response.status, 400 | 403),
+                "{name}: {}",
+                response.status
+            );
+        }
+        let valid = root.join("safe/image.png");
+        let ads = root.join("safe/image.png:stream.png");
+        fs::write(&ads, PNG).unwrap();
+        assert_eq!(request(&ads, &roots, &web, Some(&token), &auth).status, 403);
+        assert_eq!(
+            request(
+                Path::new("//server/share/image.png"),
+                &roots,
+                &web,
+                Some(&token),
+                &auth,
+            )
+            .status,
+            403
+        );
+        assert!(read_image(&valid, &root, &roots, None).is_some());
+        fs::write(dir.path().join("file-policy.json"), b"{}invalid").unwrap();
+        assert!(read_image(&valid, &root, &roots, Some(dir.path())).is_none());
+    }
+}

@@ -64,6 +64,14 @@ pub(super) struct RetryEntry {
 
 /// A CLI process failure worth one automatic retry (resource spike, not a bad prompt).
 pub(super) fn is_transient_cli_failure(reason: &str) -> bool {
+    if reason
+        .strip_prefix("cli_failed ")
+        .and_then(|receipt| serde_json::from_str::<serde_json::Value>(receipt).ok())
+        .and_then(|receipt| receipt["exit_code"].as_i64())
+        == Some(101)
+    {
+        return true;
+    }
     let reason = reason.to_ascii_lowercase();
     reason.contains("cli_failed")
         && [

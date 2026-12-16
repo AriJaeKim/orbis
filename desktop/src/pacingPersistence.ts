@@ -5,12 +5,11 @@
 // so a change made here, in Web, or by the daemon shows identically everywhere. This module must not import `api.ts`.
 
 import { browserDaemonFetchJson } from "./browserDaemonTransport";
+import { PACING_MODES } from "./registry";
 import type { PacingMode, ProvidersPacingView } from "./types";
 
 export const ROUTE_PACING_MODE = "/v1/providers/pacing-mode";
 export const ROUTE_STATUS = "/v1/status";
-
-const PACING_MODES: readonly PacingMode[] = ["normal", "catch_up", "burn", "hold"];
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
