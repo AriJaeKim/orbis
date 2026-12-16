@@ -18,6 +18,8 @@ if os.name == "nt":
     _kernel.CreateJobObjectW.restype = wintypes.HANDLE
     _kernel.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
     _kernel.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+    _kernel.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                                wintypes.DWORD)
     _kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
 
 
@@ -69,11 +71,31 @@ def safe_print(line):
 def windows_job(proc):
     # A launcher may exit while its descendants still have the output pipe.
     # Keep a job handle so timeout cleanup does not need a live parent PID.
+    class BasicLimits(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class ExtendedLimits(ctypes.Structure):
+        _fields_ = [("BasicLimitInformation", BasicLimits), ("IoInfo", ctypes.c_uint64 * 6),
+                    ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+    info = ExtendedLimits()
+    info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
     job = _kernel.CreateJobObjectW(None, None)
-    if job and not _kernel.AssignProcessToJobObject(job, int(proc._handle)):
-        _kernel.CloseHandle(job)
+    if not job:
         return None
-    return job
+    # JobObjectExtendedLimitInformation = 9
+    if (_kernel.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
+            and _kernel.AssignProcessToJobObject(job, int(proc._handle))):
+        return job
+    _kernel.CloseHandle(job)
+    return None
 
 
 def stop_tree(proc, job):
@@ -87,33 +109,67 @@ def stop_tree(proc, job):
                            creationflags=subprocess.CREATE_NO_WINDOW, timeout=10)
         else:
             os.killpg(proc.pid, signal.SIGKILL)
+            return
     except (OSError, subprocess.TimeoutExpired):
         pass
-    finally:
-        if proc.poll() is None:
-            proc.kill()
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+class Abort:
+    def __init__(self):
+        self.event = threading.Event()
+        self.lock = threading.Lock()
+        self.active = {}
+
+    def cancel(self):
+        self.event.set()
+        with self.lock:
+            for proc, job in self.active.items():
+                stop_tree(proc, job)
 
 
 @contextmanager
-def watchdog(proc, deadline):
-    """A blocked readline cannot enforce a deadline. Kill from another thread."""
-    expired = threading.Event()
-    job = windows_job(proc) if deadline is not None and os.name == "nt" else None
+def watchdog(proc, deadline, abort):
+    """Serialize reaping with both timer and caller cancellation."""
+    job = windows_job(proc) if os.name == "nt" else None
+    expired = False
 
     def expire():
-        expired.set()
-        stop_tree(proc, job)
+        nonlocal expired
+        with abort.lock:
+            if proc in abort.active:
+                expired = True
+                stop_tree(proc, job)
+
+    def wait():
+        # Only poll after pipe EOF. An exited launcher may still own a live group.
+        while True:
+            with abort.lock:
+                code = proc.poll()
+                if code is not None:
+                    del abort.active[proc]
+                    return code, expired
+            time.sleep(0.05)
 
     timer = None
-    if deadline is not None:
-        timer = threading.Timer(max(0, deadline - time.monotonic()), expire)
-        timer.start()
     try:
-        yield expired
-    except BaseException:
-        stop_tree(proc, job)
-        raise
+        with abort.lock:
+            abort.active[proc] = job
+            # Cancellation may have raced Popen or job assignment.
+            if abort.event.is_set():
+                stop_tree(proc, job)
+        if deadline is not None:
+            timer = threading.Timer(max(0, deadline - time.monotonic()), expire)
+            timer.start()
+        yield wait
     finally:
+        with abort.lock:
+            if proc in abort.active:
+                del abort.active[proc]
+                stop_tree(proc, job)
         if timer:
             timer.cancel()
             timer.join()
@@ -123,8 +179,9 @@ def watchdog(proc, deadline):
 
 def execute(names, launch, max_workers):
     """Keep Cargo commands on one worker. Only the caller prints buffered logs."""
+    abort = Abort()
     if max_workers == 1 or len(names) == 1:
-        return [launch(name, safe_print) for name in names]
+        return [launch(name, safe_print, abort) for name in names]
 
     cargo = [name for name in CARGO_GROUP if name in names]
     groups = [[name] for name in names if name not in CARGO_GROUP]
@@ -132,29 +189,40 @@ def execute(names, launch, max_workers):
         groups.insert(0, cargo)
 
     def run_group(group):
-        return {name: launch(name, logs[name].write) for name in group}
+        results = {}
+        for name in group:
+            if abort.event.is_set():
+                break
+            results[name] = launch(name, logs[name].write, abort)
+        return results
 
     with ExitStack() as stack:
         logs = {name: stack.enter_context(tempfile.TemporaryFile(mode="w+", encoding="utf-8"))
                 for name in names}
-        pool = stack.enter_context(ThreadPoolExecutor(max_workers=min(max_workers, len(groups))))
-        pending = {}
-        for group in groups:
-            future = pool.submit(run_group, group)
-            for name in group:
-                pending[name] = future
+        pool = ThreadPoolExecutor(max_workers=min(max_workers, len(groups)))
+        try:
+            pending = {}
+            for group in groups:
+                future = pool.submit(run_group, group)
+                for name in group:
+                    pending[name] = future
 
-        # Logs and receipt checks follow selection order, independent of worker order.
-        results = []
-        for name in names:
-            check = pending[name].result()[name]
-            verdict = "FAIL" if check["returncode"] else "PASS"
-            safe_print(f"\n=== [{name}] {verdict} ({check['seconds']:.3f}s) ===\n")
-            logs[name].seek(0)
-            for line in logs[name]:
-                safe_print(line)
-            results.append(check)
-        return results
+            # Logs and receipt checks follow selection order, independent of worker order.
+            results = []
+            for name in names:
+                check = pending[name].result()[name]
+                verdict = "FAIL" if check["returncode"] else "PASS"
+                safe_print(f"\n=== [{name}] {verdict} ({check['seconds']:.3f}s) ===\n")
+                logs[name].seek(0)
+                for line in logs[name]:
+                    safe_print(line)
+                results.append(check)
+            return results
+        except BaseException:
+            abort.cancel()
+            raise
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
 
 
 def totals(checks):

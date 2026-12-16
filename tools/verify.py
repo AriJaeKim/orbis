@@ -59,7 +59,7 @@ def web_node_tests(root=ROOT):
                   if path.is_file() and "node_modules" not in path.parts)
 
 
-def run_web_node(root=ROOT, *, emit=suites.safe_print, deadline=None):
+def run_web_node(root=ROOT, *, emit=suites.safe_print, deadline=None, abort=None):
     """Run all discovered node:test files under root/tests/, failing closed if none exist."""
     files = web_node_tests(root)
     node = shutil.which("node") or "node"
@@ -68,10 +68,10 @@ def run_web_node(root=ROOT, *, emit=suites.safe_print, deadline=None):
         emit("web_node: no tests/**/*.test.* files discovered\n")
         return dict(name="web_node", argv=argv, returncode=1, seconds=0.0,
                     ran=0, skipped=0, failed=1, executed=False)
-    return run("web_node", argv, cwd=root, emit=emit, deadline=deadline)
+    return run("web_node", argv, cwd=root, emit=emit, deadline=deadline, abort=abort)
 
 
-def run(name, argv, cwd=ROOT, *, emit=suites.safe_print, deadline=None):
+def run(name, argv, cwd=ROOT, *, emit=suites.safe_print, deadline=None, abort=None):
     start = time.monotonic()
     if deadline is not None and start >= deadline:
         emit(f"{name}: CORE timeout before launch\n")
@@ -80,10 +80,15 @@ def run(name, argv, cwd=ROOT, *, emit=suites.safe_print, deadline=None):
     executed = False
     ran = failed = skipped = 0
     try:
-        with (subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        abort = abort or suites.Abort()
+        if abort.event.is_set():
+            return dict(name=name, argv=argv, returncode=1, seconds=0.0,
+                        ran=0, skipped=0, failed=1, executed=False)
+        with (subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                text=True, encoding="utf-8", errors="replace",
                                start_new_session=os.name != "nt") as proc,
-              suites.watchdog(proc, deadline) as expired):
+              suites.watchdog(proc, deadline, abort) as wait):
             for line in proc.stdout:
                 emit(line)
                 cargo = re.match(r"test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;", line)
@@ -118,8 +123,8 @@ def run(name, argv, cwd=ROOT, *, emit=suites.safe_print, deadline=None):
                 if line.startswith(("OK", "FAILED")):
                     skipped += sum(map(int, re.findall(r"skipped=(\d+)", line)))
                     failed += sum(map(int, re.findall(r"(?:failures|errors|unexpected successes)=(\d+)", line)))
-            code = proc.wait()
-        executed = not expired.is_set() and (deadline is None or time.monotonic() < deadline)
+            code, expired = wait()
+        executed = not expired and (deadline is None or time.monotonic() < deadline)
         if not executed:
             emit(f"{name}: CORE timeout\n")
             code = 124
@@ -163,11 +168,11 @@ def main(argv=None):
         "python": [*PYTHON, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py", "-v"],
     }
 
-    def launch(name, emit):
+    def launch(name, emit, abort):
         if name == "web_node":
-            return run_web_node(ROOT, emit=emit, deadline=deadline)
+            return run_web_node(ROOT, emit=emit, deadline=deadline, abort=abort)
         cwd = desktop if name == "desktop_frontend" else ROOT
-        return run(name, commands[name], cwd, emit=emit, deadline=deadline)
+        return run(name, commands[name], cwd, emit=emit, deadline=deadline, abort=abort)
 
     preflight = None
     # Web tests import jsdom via desktop/package.json. Python's generated-client

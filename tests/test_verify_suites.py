@@ -8,7 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from test_gate_receipt import HEAD, OTHER_HEAD, gate
 from test_verify_web_node import verify
@@ -194,7 +194,7 @@ class VerifySuites(unittest.TestCase):
     def test_serial_streaming_and_one_worker(self):
         caller = threading.current_thread()
 
-        def check_live(name, argv, cwd, *, emit, deadline):
+        def check_live(name, argv, cwd, *, emit, deadline, abort):
             self.assertIs(threading.current_thread(), caller)
             emit(name + "\n")
             self.assertTrue(self.out.getvalue().endswith(name + "\n"))
@@ -220,7 +220,7 @@ class VerifySuites(unittest.TestCase):
     def test_default_parallel_logs_follow_selection_despite_reverse_completion_and_failure(self):
         done = threading.Event()
 
-        def reversed_finish(name, argv, cwd, *, emit, deadline):
+        def reversed_finish(name, argv, cwd, *, emit, deadline, abort):
             emit(f"{name} first\n")
             if name == "docs":
                 self.assertTrue(done.wait(5))
@@ -277,6 +277,81 @@ class VerifySuites(unittest.TestCase):
             self.assertTrue(report["dirty"])
             self.assertEqual(report["status"], "failed")
 
+    def test_parallel_interrupt_stops_both_trees_and_skips_cargo_and_queued_groups(self):
+        original = verify.run
+        ready = {name: threading.Event() for name in ("rust", "desktop_frontend")}
+        launched = []
+        child = "import time; print('ready', flush=True); time.sleep(15)"
+        script = ("import subprocess,sys,time; "
+                  f"subprocess.Popen([sys.executable, '-I', '-B', '-c', {child!r}]); "
+                  "time.sleep(15)")
+
+        def hang(name, argv, cwd, *, emit, **kwargs):
+            launched.append(name)
+            if name not in ready:
+                return success(name, argv, cwd)
+
+            def observe(line):
+                if line.strip() == "ready":
+                    ready[name].set()
+                emit(line)
+
+            return original(name, [*verify.PYTHON, "-c", script], cwd, emit=observe, **kwargs)
+
+        def interrupt():
+            for event in ready.values():
+                self.assertTrue(event.wait(10))
+            raise KeyboardInterrupt
+
+        start = time.monotonic()
+        with patch("concurrent.futures.Future.result", side_effect=interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.invoke("--max-workers", "2", run=hang)
+        self.assertLess(time.monotonic() - start, 10)
+        self.assertCountEqual(launched, ready)
+
+    def test_stop_tree_skips_fallback_after_job_success_and_tolerates_denied_kill(self):
+        proc = Mock()
+        proc.kill.side_effect = PermissionError
+        with patch.object(verify.suites, "_kernel", create=True) as kernel:
+            kernel.TerminateJobObject.return_value = True
+            verify.suites.stop_tree(proc, 42)
+            proc.kill.assert_not_called()
+            kernel.TerminateJobObject.side_effect = OSError
+            verify.suites.stop_tree(proc, 42)
+            proc.kill.assert_called_once_with()
+
+    def test_no_deadline_job_and_late_timer_cannot_kill_reaped_pid(self):
+        suites = verify.suites
+        proc = Mock()
+        proc.poll.return_value = 0
+        abort = suites.Abort()
+        with (patch.object(suites, "os", name="nt") as system,
+              patch.object(suites, "windows_job", return_value=42) as job,
+              patch.object(suites, "_kernel", create=True) as kernel,
+              patch.object(suites, "stop_tree") as stop,
+              patch.object(suites.threading, "Timer") as timer):
+            system.name = "nt"
+            with suites.watchdog(proc, None, abort) as wait:
+                job.assert_called_once_with(proc)
+                self.assertEqual(wait(), (0, False))
+            kernel.CloseHandle.assert_called_once_with(42)
+            with suites.watchdog(proc, time.monotonic() + 60, abort) as wait:
+                self.assertEqual(wait(), (0, False))
+                timer.call_args.args[1]()
+                abort.cancel()
+            stop.assert_not_called()
+
+    def test_cancelled_run_skips_popen_and_normal_run_disconnects_stdin(self):
+        abort = verify.suites.Abort()
+        abort.cancel()
+        with patch.object(verify.subprocess, "Popen", wraps=verify.subprocess.Popen) as popen:
+            command = [*verify.PYTHON, "-c", "pass"]
+            self.assertFalse(verify.run("docs", command, abort=abort)["executed"])
+            popen.assert_not_called()
+            self.assertEqual(verify.run("docs", command)["returncode"], 0)
+            self.assertEqual(popen.call_args.kwargs["stdin"], verify.subprocess.DEVNULL)
+
     def test_shared_timeout_kills_parallel_process_trees_and_prevents_queued_launches(self):
         original = verify.run
         child = "import time; time.sleep(15)"
@@ -288,8 +363,8 @@ class VerifySuites(unittest.TestCase):
             return original(name, [*verify.PYTHON, "-c", parent], cwd, **kwargs)
 
         start = time.monotonic()
-        report = self.invoke("--suite", "core", "--core-timeout", "1", "--max-workers", "2", run=hang, expected=1)
-        self.assertLess(time.monotonic() - start, 8)
+        report = self.invoke("--suite", "core", "--core-timeout", "3", "--max-workers", "2", run=hang, expected=1)
+        self.assertLess(time.monotonic() - start, 10)
         self.assert_core_receipt(report, "failed")
         self.assertEqual([c["returncode"] for c in report["checks"]], [124] * 6)
         self.assertEqual(self.out.getvalue().count("spawned"), 2)
@@ -301,9 +376,9 @@ class VerifySuites(unittest.TestCase):
                   "print('started', flush=True)")
         start = time.monotonic()
         log = StringIO()
-        row = verify.run("docs", [*verify.PYTHON, "-c", script], emit=log.write, deadline=start + 1)
+        row = verify.run("docs", [*verify.PYTHON, "-c", script], emit=log.write, deadline=start + 3)
         self.assertIn("started", log.getvalue())
-        self.assertLess(time.monotonic() - start, 8)
+        self.assertLess(time.monotonic() - start, 10)
         self.assertEqual(row["returncode"], 124)
 
 
