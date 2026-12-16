@@ -36536,6 +36536,21 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const promptId = opts?.promptId || ("p_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8));
       window.__fwLastPromptText = promptText;
       let detachedAttachments = [];
+      const restoreOrStashDetachedAttachments = (items) => {
+        if (!items.length) return false;
+        const composerIdle = !String(draft.value || "").trim() && !state.attachments.length && !(Number(state.attachmentUploads) > 0);
+        if (composerIdle) {
+          state.attachments = items.slice();
+          renderAttachments();
+          return true;
+        }
+        if (Array.isArray(state.failedAttachments) && state.failedAttachments.length) {
+          window.__fwReleaseAttachments?.(state.failedAttachments);
+        }
+        state.failedAttachments = items.slice();
+        window.showToast?.("Previous send failed; its attachments were kept separate from your current draft");
+        return false;
+      };
       if (adhocSend) {
         if (!opts?.queued) {
           inline.value = promptText;
@@ -36555,10 +36570,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             if (attachments.length) {
               if (result?.ok) {
                 window.__fwReleaseAttachments?.(attachments);
-              } else if (!opts?.queued && detachedAttachments.length && !state.attachments.length) {
-                state.attachments = detachedAttachments.slice();
+              } else if (!opts?.queued && detachedAttachments.length) {
+                restoreOrStashDetachedAttachments(detachedAttachments);
                 detachedAttachments = [];
-                renderAttachments();
               } else {
                 window.__fwReleaseAttachments?.(attachments);
               }
@@ -36616,15 +36630,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           if (opts?.queued && stayTargetId) opts.onTarget?.(stayTargetId);
         } catch (err) {
           if (!opts?.queued && !userEntry.row.isConnected) {
-            if (!draft.value) draft.value = promptText;
-            if (detachedAttachments.length) {
-              if (!state.attachments.length) {
-                state.attachments = detachedAttachments.slice();
-                renderAttachments();
-              } else {
-                window.__fwReleaseAttachments?.(detachedAttachments);
-              }
-              detachedAttachments = [];
+            const restoredAttachments = detachedAttachments.length ? restoreOrStashDetachedAttachments(detachedAttachments) : false;
+            detachedAttachments = [];
+            if (!String(draft.value || "").trim() && (restoredAttachments || (!state.attachments.length && !(Number(state.attachmentUploads) > 0)))) {
+              draft.value = promptText;
             }
             updateGoalClarity();
             window.showToast?.(err.message);

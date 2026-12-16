@@ -441,6 +441,49 @@ test("runLiveOrchPrompt detaches composer attachments before async thread creati
   assert.match(livePromptSrc, /renderAttachments\(\)/);
 });
 
+test("failed async send preserves detached attachments separately when composer has new draft or pending upload", () => {
+  const helperSrc = section("const restoreOrStashDetachedAttachments = (items) => {", "if (adhocSend) {");
+  const released = [];
+  const toasts = [];
+  let rendered = 0;
+  const draft = { value: "New draft text" };
+  const state = { attachments: [], attachmentUploads: 0, failedAttachments: [] };
+  const ctx = vm.createContext({
+    draft,
+    state,
+    renderAttachments: () => { rendered += 1; },
+    window: {
+      __fwReleaseAttachments: (items) => released.push(...items),
+      showToast: (msg) => toasts.push(msg)
+    }
+  });
+  vm.runInContext(helperSrc + "\nthis.restoreOrStashDetachedAttachments = restoreOrStashDetachedAttachments;", ctx);
+
+  const oldImg = { name: "old.png", previewUrl: "blob:old" };
+  // 1. Concurrent typed draft -> do not inject oldImg into state.attachments; stash separately.
+  assert.equal(ctx.restoreOrStashDetachedAttachments([oldImg]), false);
+  assert.deepEqual(state.attachments, []);
+  assert.deepEqual(state.failedAttachments, [oldImg]);
+  assert.equal(rendered, 0);
+  assert.equal(released.length, 0);
+  assert.match(toasts.at(-1), /kept separate/i);
+
+  // 2. Empty draft but upload in flight -> keep separate and release superseded failedAttachments.
+  draft.value = "";
+  state.attachmentUploads = 1;
+  const oldImg2 = { name: "old2.png", previewUrl: "blob:old2" };
+  assert.equal(ctx.restoreOrStashDetachedAttachments([oldImg2]), false);
+  assert.deepEqual(state.attachments, []);
+  assert.deepEqual(state.failedAttachments, [oldImg2]);
+  assert.deepEqual(released, [oldImg]);
+
+  // 3. Idle composer -> restore directly into state.attachments.
+  state.attachmentUploads = 0;
+  assert.equal(ctx.restoreOrStashDetachedAttachments([oldImg2]), true);
+  assert.deepEqual(state.attachments, [oldImg2]);
+  assert.equal(rendered, 1);
+});
+
 test("extracted runFollowUp remains compatible without queuedAttachments in scope", async () => {
   const bucket = { items: [{ id: "op", text: "A" }] };
   const calls = [];
