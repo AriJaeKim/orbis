@@ -20,10 +20,63 @@
 
 /* Page + group structure */
 .fw-settings { display: flex; flex-direction: column; gap: var(--fw-set-gap-section); min-width: 0; }
+.fw-settings-header { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 12px 16px; min-width: 0; }
+.fw-settings-header-text { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1 1 260px; }
+.fw-settings-title { margin: 0; font-size: 22px; font-weight: 700; color: var(--text); overflow-wrap: anywhere; }
+.fw-settings-subtitle { margin: 0; font-size: 13.5px; color: var(--muted); max-width: 70ch; overflow-wrap: anywhere; }
+.fw-settings-header-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex-shrink: 0; }
+
+/* Section navigation bar: wraps cleanly so labels never clip or overflow */
+.fw-settings-nav { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px; border-radius: var(--fw-set-radius-card); background: var(--panel); border: 1px solid var(--line); min-width: 0; }
+.fw-settings-nav-btn {
+  display: inline-flex; align-items: center; gap: 6px; min-height: var(--fw-set-control-min);
+  padding: 6px 12px; border-radius: var(--fw-set-radius-pill); border: 1px solid transparent;
+  background: transparent; color: var(--muted); font: inherit; font-size: 13px; font-weight: 550;
+  cursor: pointer; max-width: 100%; overflow-wrap: anywhere; text-align: left;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+.fw-settings-nav-btn:hover { background: var(--panel-2); color: var(--text); }
+.fw-settings-nav-btn.is-active { background: var(--panel-2); color: var(--text); border-color: var(--accent); font-weight: 650; }
+.fw-settings-nav-btn:focus-visible { border-radius: var(--fw-set-radius-pill); }
+
+.fw-settings-badge {
+  display: inline-flex; align-items: center; padding: 1px 7px; border-radius: var(--fw-set-radius-pill);
+  font-size: 10.5px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase;
+  border: 1px solid var(--line); color: var(--muted); background: var(--panel-2); white-space: nowrap;
+}
+.fw-settings-badge-adv { color: var(--muted); border-color: var(--line); }
+
 .fw-settings-group { display: flex; flex-direction: column; gap: var(--fw-set-gap-card); min-width: 0; }
+.fw-settings-group-advanced { padding-top: 8px; border-top: 1px dashed var(--line); }
 .fw-settings-group-head { display: flex; flex-direction: column; gap: 2px; padding: 0 4px; }
-.fw-settings-group-title { margin: 0; font-size: 12px; font-weight: 650; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
-.fw-settings-group-desc { margin: 0; font-size: 12.5px; color: var(--muted); }
+.fw-settings-group-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.fw-settings-group-title { margin: 0; font-size: 12px; font-weight: 650; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); overflow-wrap: anywhere; }
+.fw-settings-group-desc { margin: 0; font-size: 12.5px; color: var(--muted); max-width: 72ch; overflow-wrap: anywhere; }
+
+/* Collapsible advanced/developer subsection */
+.fw-settings-advanced {
+  display: flex; flex-direction: column; border-radius: var(--fw-set-radius-card);
+  border: 1px dashed var(--line); background: var(--panel); min-width: 0; overflow: hidden;
+}
+.fw-settings-advanced-toggle {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%;
+  padding: 14px 18px; border: 0; background: transparent; color: var(--text); font: inherit;
+  text-align: left; cursor: pointer; min-width: 0;
+}
+.fw-settings-advanced-toggle:hover { background: var(--panel-2); }
+.fw-settings-advanced-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1 1 auto; }
+.fw-settings-advanced-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.fw-settings-advanced-title { font-size: 14px; font-weight: 650; color: var(--text); overflow-wrap: anywhere; }
+.fw-settings-advanced-desc { font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
+.fw-settings-advanced-chevron {
+  display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+  width: 28px; height: 28px; border-radius: var(--fw-set-radius-pill);
+  border: 1px solid var(--line); background: var(--panel-2); color: var(--muted); font-weight: 700;
+}
+.fw-settings-advanced-body {
+  display: flex; flex-direction: column; gap: var(--fw-set-gap-card);
+  padding: 14px 18px 18px; border-top: 1px solid var(--line); min-width: 0;
+}
 
 /* Cards */
 .fw-settings .card,
@@ -133,6 +186,10 @@
 /* Narrow windows: stack rows, controls take the full width */
 @media (max-width: 719px) {
   .fw-settings { gap: 20px; }
+  .fw-settings-nav { gap: 6px; padding: 6px; }
+  .fw-settings-nav-btn { font-size: 12.5px; padding: 6px 10px; }
+  .fw-settings-advanced-toggle { padding: 12px 14px; }
+  .fw-settings-advanced-body { padding: 12px 14px 14px; }
   .fw-settings .card,
   .fw-settings .fw-collapsible,
   .fw-settings .license-card,
@@ -147,13 +204,14 @@
   .fw-settings .facts dd { margin-bottom: 8px; }
 }
 
-@media (prefers-reduced-motion: reduce) { .fw-toggle, .fw-toggle::after { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .fw-toggle, .fw-toggle::after, .fw-settings-nav-btn { transition: none; } }
 
 @media (forced-colors: active) {
   .fw-toggle { forced-color-adjust: none; background: Canvas; border-color: CanvasText; }
   .fw-toggle::after { background: CanvasText; }
   .fw-toggle:checked { background: Highlight; border-color: Highlight; }
   .fw-toggle:checked::after { background: HighlightText; }
+  .fw-settings-nav, .fw-settings-nav-btn.is-active, .fw-settings-advanced, .fw-settings-badge { border-color: CanvasText; }
   .fw-settings input, .fw-settings select, .fw-settings textarea,
   .auto-task-routing input, .auto-task-routing select, .auto-task-routing textarea { border-color: CanvasText; }
 }

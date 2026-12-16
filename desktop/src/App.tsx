@@ -9,7 +9,6 @@ import {
   CACHED_SNAPSHOT_REASON, describeCatchingUpStatus, loadCachedSnapshot, saveCachedSnapshot,
 } from "./cachedSnapshot";
 import { CollapsibleCard, GUIDE_CARD_ID, GuideBanner } from "./CollapsibleCard";
-import { SettingsGroup, SettingsPage } from "./SettingsPrimitives";
 import { AddProviderModal } from "./components/add-provider";
 import { NewProjectModal, type CreatedProjectPayload } from "./components/project-create";
 import {
@@ -18,15 +17,13 @@ import {
   formatPriorityLabel,
   isDefaultUiMode,
 } from "./releaseUx";
-import { AutoTaskRoutingSettings } from "./components/auto-task-routing/AutoTaskRoutingSettings";
 import { BURN_MODE_MODELS_CARD_ID, BurnModeModelsCard } from "./components/burn-mode-models";
 import { COLAB_CONTROLS_CARD_ID, ColabControlsCard } from "./components/colab-controls";
-import { DelegationPolicy, LocalDiagnostics } from "./components/DaemonControls";
-import { FleetMeshSharingCard } from "./components/FleetMeshSharingCard";
-import { TAILSCALE_PAIRING_CARD_ID, TailscalePairingCard } from "./components/tailscale-qr";
 import { CommandPalette, useCommandPaletteShortcut, type CommandPaletteAction } from "./components/CommandPalette";
-import { loadRagPolicy } from "./panelWorkbench/panelFeeds";
-import { DYNAMIC_RAG_CARD_ID, DynamicRagSettingsCard } from "./components/dynamic-rag";
+import { DYNAMIC_RAG_CARD_ID } from "./components/dynamic-rag";
+import { FleetSettingsView } from "./settings/FleetSettingsView";
+import { ProvidersSettingsSection } from "./settings/ProvidersSettingsSection";
+import { SafetySettingsView } from "./settings/SafetySettingsView";
 import {
   applyThemeVarsToElement, loadThemeStudioState, themeTokensToCssVars, type ThemeStudioState,
 } from "./components/theme-studio/themeStudioState";
@@ -50,7 +47,7 @@ import {
 } from "./format";
 import { ModeSwitcher } from "./ModeSwitcher";
 import { NavTabs, panelId, tabId } from "./NavTabs";
-import { LicenseCard as EditionLicenseCard, type LicenseSnapshot } from "./components/license";
+import { type LicenseSnapshot } from "./components/license";
 import { TokenEconomicsCard } from "./components/token-economics";
 import type { SendPromptHandler, StreamEntry } from "./components/orchestrator-page/orchestratorPageModel";
 import {
@@ -77,8 +74,8 @@ import { usePersistedDaemonLists } from "./usePersistedDaemonLists";
 import { changePacing } from "./providersPacing";
 import {
   countActiveHooks, getBrowserStorage, loadGuideDismissed, loadMinimizedMap, loadMode, loadOnboardingState,
-  PRO_HOOK_DEFS, saveGuideDismissed, saveMinimizedMap, saveMode, saveOnboardingState, shouldShowOnboarding,
-  toggleMinimizedId, type ExperienceMode, type OnboardingState, type ProOperatorEnvelope,
+  MODE_LABELS, PRO_HOOK_DEFS, saveGuideDismissed, saveMinimizedMap, saveMode, saveOnboardingState,
+  shouldShowOnboarding, toggleMinimizedId, type ExperienceMode, type OnboardingState, type ProOperatorEnvelope,
 } from "./shellState";
 import type {
   BurnPolicy, DashboardSnapshot, LicenseStatus, MeterRow, PacingMode, ProviderConfig, ProvidersPacingView,
@@ -90,9 +87,9 @@ import {
   ScheduledTasksPanel, preloadSchedules,
   ImprovementLoops, preloadLoops,
   OrbisFlowchartView, preloadFlowchart,
-  LicenseDiagnosticsPanel, preloadDiagnostics,
-  UpdatesPanel, preloadUpdates,
-  ThemeStudioPanel, preloadThemeStudio,
+  preloadDiagnostics,
+  preloadUpdates,
+  preloadThemeStudio,
   ThreadsWorkspaceDrawer, preloadThreads,
   OrchestratorPage, preloadPrompter,
   OnboardingModal, preloadOnboarding,
@@ -1243,35 +1240,26 @@ export function App(
                 </button>
               </div>
               <Suspense fallback={null}><TimelinePanel snapshot={snap?.data} nowMs={now} swimlanes={{ lanes: buildDelegateSwimlanes(delegateList, now) }} /></Suspense>
-              <ProvidersPacing loaded={pacing} meters={snap?.data?.meters ?? null} busy={busy} pendingId={pendingId}
-                               actionError={pacingError} onSetMode={setPacingMode} onRefresh={refresh} />
-              <BurnModeModelsCard
-                minimized={Boolean(minimized[BURN_MODE_MODELS_CARD_ID])}
-                onToggleMinimize={handleToggleMinimize}
+              <ProvidersSettingsSection
+                pacingCard={
+                  <ProvidersPacing loaded={pacing} meters={snap?.data?.meters ?? null} busy={busy} pendingId={pendingId}
+                                   actionError={pacingError} onSetMode={setPacingMode} onRefresh={refresh} />
+                }
+                burnModeCard={
+                  <BurnModeModelsCard
+                    minimized={Boolean(minimized[BURN_MODE_MODELS_CARD_ID])}
+                    onToggleMinimize={handleToggleMinimize}
+                  />
+                }
+                detectedProvidersCard={<Providers loaded={providers} />}
+                savedProvidersCount={savedProviders.length}
+                savedProviderNotice={savedProviderNotice}
+                onAddProvider={() => setAddProviderOpen(true)}
+                onDismissProviderNotice={() => setSavedProviderNotice(null)}
+                colabCard={
+                  <ColabControlsCard minimized={Boolean(minimized[COLAB_CONTROLS_CARD_ID])} onToggleMinimize={handleToggleMinimize} />
+                }
               />
-              <Providers loaded={providers} />
-              <div className="head-actions">
-                <button type="button" className="btn" onClick={() => setAddProviderOpen(true)}>+ Add Provider</button>
-                {savedProviders.length > 0 && (
-                  <span className="muted small" data-testid="saved-provider-count">
-                    {savedProviders.length} custom provider{savedProviders.length === 1 ? "" : "s"} saved
-                  </span>
-                )}
-              </div>
-              {savedProviderNotice && (
-                <div className="banner" role="status" data-testid="saved-provider-notice">
-                  <span>{savedProviderNotice}</span>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => setSavedProviderNotice(null)}
-                    aria-label="Dismiss saved provider notice"
-                  >
-                    Dismiss
-                  </button>
-                </div>
-              )}
-              <ColabControlsCard minimized={Boolean(minimized[COLAB_CONTROLS_CARD_ID])} onToggleMinimize={handleToggleMinimize} />
             </div>
           )}
           {view === "graph" && (
@@ -1296,82 +1284,43 @@ export function App(
             </Suspense>
           )}
           {view === "diagnostics" && (
-            <SettingsPage>
-              <SettingsGroup id="license" title="License" description="Edition, entitlements and license diagnostics.">
-                <EditionLicenseCard
-                  snapshot={licenseSnapshot}
-                  nowUnixSecs={Math.floor(now / 1000)}
-                  onImport={(fields, raw) => {
-                    setImportedLicense(importedLicenseSnapshot(fields));
-                    // Settled either way: the pending preview goes, and the card shows a refusal or disconnection.
-                    return importAndReloadLicense(raw)
-                      .then((license) => setLivePanels((prev) => ({ ...prev, license })))
-                      .finally(() => setImportedLicense(null));
-                  }}
-                />
-                <Suspense fallback={null}>
-                  <LicenseDiagnosticsPanel />
-                  <LocalDiagnostics />
-                </Suspense>
-              </SettingsGroup>
-              <SettingsGroup id="safety" title="Safety" description="Limits that keep automated work inside the approved envelope.">
+            <SafetySettingsView
+              licenseSnapshot={licenseSnapshot}
+              nowUnixSecs={Math.floor(now / 1000)}
+              onImportLicense={(fields, raw) => {
+                setImportedLicense(importedLicenseSnapshot(fields));
+                // Settled either way: the pending preview goes, and the card shows a refusal or disconnection.
+                return importAndReloadLicense(raw)
+                  .then((license) => setLivePanels((prev) => ({ ...prev, license })))
+                  .finally(() => setImportedLicense(null));
+              }}
+              safetyEnvelopeCard={
                 <SafetyEnvelopeCard
                   envelope={onboarding.proEnvelope}
                   minimized={Boolean(minimized["safety-envelope"])}
                   onToggleMinimize={handleToggleMinimize}
                 />
-              </SettingsGroup>
-            </SettingsPage>
+              }
+              onOpenOnboarding={() => setOnboardingOpen(true)}
+            />
           )}
           {view === "updates" && (
-            <SettingsPage>
-              <Suspense fallback={null}>
-                <UpdatesPanel />
-              </Suspense>
-              <SettingsGroup id="fleet" title="Fleet" description="Pro envelope limits, paired hosts and mesh sharing.">
+            <FleetSettingsView
+              envelope={onboarding.proEnvelope}
+              minimized={minimized}
+              onToggleMinimize={handleToggleMinimize}
+              themeState={themeState}
+              onThemeChange={setThemeState}
+              modeLabel={MODE_LABELS[mode]}
+              onOpenOnboarding={() => setOnboardingOpen(true)}
+              fleetEnvelopeCard={
                 <FleetEnvelopeCard
                   envelope={onboarding.proEnvelope}
                   minimized={Boolean(minimized["fleet-envelope"])}
                   onToggleMinimize={handleToggleMinimize}
                 />
-                <TailscalePairingCard
-                  configuredHosts={onboarding.proEnvelope.tailscaleHosts}
-                  minimized={Boolean(minimized[TAILSCALE_PAIRING_CARD_ID])}
-                  onToggleMinimize={handleToggleMinimize}
-                />
-                <DelegationPolicy />
-                <FleetMeshSharingCard
-                  minimized={Boolean(minimized["fleet-mesh-sharing"])}
-                  onToggleMinimize={handleToggleMinimize}
-                />
-              </SettingsGroup>
-              <SettingsGroup id="routing" title="Routing and knowledge" description="How tasks pick a model and which context they can retrieve.">
-                <DynamicRagSettingsCard feed={loadRagPolicy} minimized={Boolean(minimized[DYNAMIC_RAG_CARD_ID])}
-                  onToggleMinimize={handleToggleMinimize}
-                />
-                <CollapsibleCard
-                  id="auto-task-routing"
-                  title="Auto-Mode Task Routing"
-                  minimized={minimized["auto-task-routing"] ?? true}
-                  onToggleMinimize={handleToggleMinimize}
-                >
-                  <AutoTaskRoutingSettings />
-                </CollapsibleCard>
-              </SettingsGroup>
-              <SettingsGroup id="appearance" title="Appearance" description="Theme, colors and density for Dark and Light modes.">
-                <CollapsibleCard
-                  id="fleet-theme-studio"
-                  title="Theme Studio & Appearance"
-                  summary={themeState.themeName}
-                  minimized={minimized["fleet-theme-studio"] ?? true}
-                  onToggleMinimize={handleToggleMinimize}
-                >
-                  <Suspense fallback={null}>
-                    <ThemeStudioPanel onThemeChange={setThemeState} />
-                  </Suspense>
-                </CollapsibleCard>
-              </SettingsGroup>
-            </SettingsPage>
+              }
+            />
           )}
         </main>
         <nav className="bottom-nav" aria-label="Mobile navigation">
