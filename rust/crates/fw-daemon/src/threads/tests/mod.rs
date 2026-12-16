@@ -20,6 +20,7 @@ mod handoff;
 mod lineage;
 mod lifecycle;
 mod projects;
+mod read_paths;
 mod tail_and_wake;
 
 fn fixed_time(s: &str) -> DateTime<Utc> {

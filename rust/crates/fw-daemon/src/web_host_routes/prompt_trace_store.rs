@@ -260,6 +260,15 @@ impl PromptTraceStore {
     /// Read buffered trace events for `prompt_id`, optionally skipping up to `after` sequence index.
     #[must_use]
     pub fn snapshot(&self, prompt_id: &str, after: Option<usize>) -> PromptTraceSnapshot {
+        self.read_snapshot(prompt_id, after, true)
+    }
+
+    fn read_snapshot(
+        &self,
+        prompt_id: &str,
+        after: Option<usize>,
+        detail: bool,
+    ) -> PromptTraceSnapshot {
         let inner = self
             .inner
             .lock()
@@ -285,9 +294,17 @@ impl PromptTraceStore {
             done: entry.done,
             events,
             next_index,
-            rag: entry.rag.clone(),
-            rag_trace: entry.rag_trace.clone(),
-            attempts: entry.attempts.clone(),
+            rag: if detail { entry.rag.clone() } else { None },
+            rag_trace: if detail {
+                entry.rag_trace.clone()
+            } else {
+                None
+            },
+            attempts: if detail {
+                entry.attempts.clone()
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -326,7 +343,7 @@ impl PromptTraceStore {
             {
                 break;
             }
-            let snap = self.snapshot(prompt_id, Some(cursor));
+            let snap = self.read_snapshot(prompt_id, Some(cursor), false);
             if !snap.events.is_empty() {
                 let mut seq = snap.next_index.saturating_sub(snap.events.len());
                 for ev in &snap.events {
@@ -379,6 +396,31 @@ impl PromptTraceStore {
 #[cfg(test)]
 mod live_execution {
     use super::*;
+
+    #[test]
+    fn event_snapshot_preserves_cursor_without_copying_rag_detail() {
+        let store = PromptTraceStore::new();
+        store.record_rag_stage(
+            "turn",
+            serde_json::from_value(json!({
+                "rag_engine":"hybrid","rag_hits":1,"rag_latency_ms":4,"rag_status":"ok"
+            }))
+            .unwrap(),
+        );
+        let full = store.snapshot("turn", None);
+        assert!(full.rag_trace.is_some());
+        let slim = store.read_snapshot("turn", None, false);
+        assert_eq!(slim.events, full.events);
+        assert_eq!(slim.next_index, full.next_index);
+        assert_eq!(slim.done, full.done);
+        assert!(slim.rag_trace.is_none() && slim.rag.is_none());
+        assert!(
+            store
+                .read_snapshot("turn", Some(slim.next_index), false)
+                .events
+                .is_empty()
+        );
+    }
 
     #[test]
     fn deferred_done_preserves_turn_counters_and_context_until_fallback() {

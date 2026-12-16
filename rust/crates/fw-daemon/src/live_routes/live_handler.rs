@@ -10,10 +10,7 @@ use super::probes::{LocalServiceProber, ServiceProbeBackend};
 use super::prs::{PrSnapshots, read_pr_snapshots_from_cache_files};
 use super::rag::{LocalRagBackend, RagBackend};
 use super::rag_vectors::populate_vector_stats;
-use super::services::{
-    CachedLiveSnapshot, LiveServices, MAX_LIVE_SNAPSHOT_CACHE_BYTES,
-    build_live_snapshot_fingerprint,
-};
+use super::services::{BuildState, LiveServices, SnapshotRequest, build_live_snapshot_fingerprint};
 use super::workspace::{
     build_live_worktrees, default_worktree_roots, read_live_collab, scan_installed_skills,
 };
@@ -26,8 +23,9 @@ use crate::{
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
 use std::path::Path;
-use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+const LIVE_BUILD_WAIT: Duration = Duration::from_secs(5);
 
 /// Handle `GET/HEAD /v1/fleet/peers`.
 pub(crate) fn respond_fleet_peers(
@@ -116,48 +114,67 @@ pub(crate) fn respond_live(
     let effective_lessons_path =
         coach_lessons_path.or_else(|| live.and_then(|s| s.coach_lessons_path.as_deref()));
 
-    let cache_fingerprint = live.map(|_| {
-        build_live_snapshot_fingerprint(
-            effective_daemon_dir,
-            effective_skill_dir,
-            effective_fw_dir,
-            effective_lessons_path,
-            toggles,
-            live,
-            schedules,
-        )
-    });
-    let cache_generation = if let Some(services) = live {
+    let producer = if let Some(services) = live {
+        let cache = || {
+            services
+                .snapshot_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        };
         if refresh {
-            let mut guard = services
-                .snapshot_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.generation = guard.generation.wrapping_add(1);
-            guard.entry = None;
+            let mut guard = cache();
+            guard.invalidate();
             guard.misses = guard.misses.saturating_add(1);
-            Some(guard.generation)
-        } else if let Some(ref fp) = cache_fingerprint {
-            let mut guard = services
-                .snapshot_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(cached) = guard.entry.as_ref()
-                && cached.generation == guard.generation
-                && cached.cached_at.elapsed() < services.snapshot_cache_ttl
-                && cached.fingerprint == *fp
-                && cached.snap_status == *snap.status
-                && cached.snap_providers == *snap.providers
-            {
-                let body = Arc::clone(&cached.body);
-                guard.hits = guard.hits.saturating_add(1);
-                drop(guard);
-                return respond(body.to_vec());
-            }
-            guard.misses = guard.misses.saturating_add(1);
-            Some(guard.generation)
-        } else {
             None
+        } else {
+            let fingerprint = || {
+                build_live_snapshot_fingerprint(
+                    effective_daemon_dir,
+                    effective_skill_dir,
+                    effective_fw_dir,
+                    effective_lessons_path,
+                    toggles,
+                    live,
+                    schedules,
+                )
+            };
+            let deadline = Instant::now() + LIVE_BUILD_WAIT;
+            let mut fp = fingerprint();
+            loop {
+                let mut guard = cache();
+                if let Some(body) = guard.hit(
+                    &fp,
+                    snap.status,
+                    snap.providers,
+                    services.snapshot_cache_ttl,
+                ) {
+                    drop(guard);
+                    return respond(body.to_vec());
+                }
+                let generation = guard.generation;
+                let result = match guard.build(&fp, snap.status, snap.providers) {
+                    SnapshotRequest::Produce(build) => break Some(build),
+                    SnapshotRequest::Wait(result) => result,
+                };
+                drop(guard);
+                let outcome = result.wait(deadline.saturating_duration_since(Instant::now()));
+                if matches!(outcome, BuildState::Pending) || Instant::now() >= deadline {
+                    return error(503, "live_snapshot_timeout");
+                }
+                let current = fingerprint();
+                if let BuildState::Complete(body) = outcome
+                    && fp == current
+                {
+                    let mut guard = cache();
+                    if generation == guard.generation {
+                        guard.hits = guard.hits.saturating_add(1);
+                        drop(guard);
+                        return respond(body.to_vec());
+                    }
+                }
+                // A mutation or a changed file stamp requires a fresh lookup.
+                fp = current;
+            }
         }
     } else {
         None
@@ -328,9 +345,10 @@ pub(crate) fn respond_live(
             match service.store().list() {
                 Ok(items) => {
                     let with_status = |status| items.iter().filter(|s| s.status == status).count();
+                    let annotate = service.run_annotator();
                     let rows = items.iter().map(|item| {
                         let mut row = json!(item);
-                        service.annotate_run(&mut row);
+                        annotate(&mut row);
                         row
                     }).collect::<Vec<_>>();
                     json!({
@@ -426,28 +444,12 @@ pub(crate) fn respond_live(
     payload.insert("worktrees".into(), worktrees);
     payload.insert("collab".into(), collab);
     let body = serde_json::to_vec(&Value::Object(payload)).expect("serializable JSON response");
-    if !refresh
-        && body.len() <= MAX_LIVE_SNAPSHOT_CACHE_BYTES
-        && let (Some(services), Some(fingerprint), Some(observed_gen)) =
-            (live, cache_fingerprint, cache_generation)
-    {
-        let entry = CachedLiveSnapshot {
-            cached_at: Instant::now(),
-            generation: observed_gen,
-            fingerprint,
-            snap_status: snap.status.clone(),
-            snap_providers: snap.providers.clone(),
-            body: Arc::from(body.as_slice()),
-        };
-        let mut guard = services
+    if let (Some(services), Some(build)) = (live, producer) {
+        services
             .snapshot_cache
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.generation == observed_gen {
-            let previous = guard.entry.replace(entry);
-            drop(guard);
-            drop(previous);
-        }
+            .unwrap_or_else(|e| e.into_inner())
+            .publish(build, &body);
     }
     respond(body)
 }

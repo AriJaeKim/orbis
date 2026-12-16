@@ -5,7 +5,7 @@
 //! - `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`
 //! - `PRAGMA query_only = ON` and bounded `busy_timeout`
 //! - `sqlite3_progress_handler` wall-clock deadline interrupts so no query can hang
-//! - Runtime `sqlite_master` + `PRAGMA table_info` + `PRAGMA index_list` introspection
+//! - Runtime `sqlite_master` + `PRAGMA table_xinfo` + `PRAGMA index_list` introspection
 //! - Indexed exact/prefix lookups and FTS5 `MATCH ... ORDER BY rank` when available
 //! - Strictly bounded `LIMIT`-capped fallback scans when FTS5 tables are absent
 #![forbid(unsafe_code)]
@@ -226,14 +226,15 @@ pub(crate) fn sqlite_db_and_wal_bytes(db_path: &Path) -> (Option<u64>, Option<u6
 }
 
 pub(crate) fn open_readonly_sqlite(path: &Path, deadline: Instant) -> Option<Connection> {
-    if !validate_sidecars_no_reparse(path) {
+    if Instant::now() >= deadline || !validate_sidecars_no_reparse(path) {
         return None;
     }
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_NOFOLLOW
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let mut conn = Connection::open_with_flags(path, flags).ok()?;
-    conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))
+    let left = deadline.checked_duration_since(Instant::now())?;
+    conn.busy_timeout(left.min(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS)))
         .ok()?;
     // The index owner chooses journal_mode. Never switch a read-only index to WAL.
     conn.pragma_update(None, "trusted_schema", false).ok()?;
@@ -265,14 +266,23 @@ fn load_table_names(conn: &Connection) -> Option<BTreeSet<String>> {
 }
 
 pub(crate) fn load_table_columns(conn: &Connection, table: &str) -> Vec<String> {
-    let sql = format!("PRAGMA table_info(\"{table}\")");
+    let sql = format!("PRAGMA table_xinfo(\"{table}\")");
     let Ok(mut stmt) = conn.prepare(&sql) else {
         return Vec::new();
     };
-    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1)) else {
+    let Ok(rows) = stmt.query_map([], |row| {
+        // Exclude FTS control columns from BM25 weights, but keep generated columns.
+        if table.ends_with("_fts") && row.get::<_, i64>("hidden")? == 1 {
+            return Ok(None);
+        }
+        row.get::<_, String>(1).map(Some)
+    }) else {
         return Vec::new();
     };
-    rows.filter_map(Result::ok).collect()
+    // A partial schema cannot establish that path-only lookup is safe.
+    rows.filter_map(Result::transpose)
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap_or_default()
 }
 
 fn load_table_indexes(conn: &Connection, table: &str) -> Vec<Vec<String>> {
@@ -311,7 +321,7 @@ fn has_index_prefix(indexes: &[Vec<String>], prefix: &[&str]) -> bool {
             && cols
                 .iter()
                 .zip(prefix.iter())
-                .all(|(actual, expected)| actual == expected)
+                .all(|(actual, expected)| actual.eq_ignore_ascii_case(expected))
     })
 }
 
@@ -319,11 +329,11 @@ pub(crate) fn first_col<'a>(cols: &[String], candidates: &[&'a str]) -> Option<&
     candidates
         .iter()
         .copied()
-        .find(|cand| cols.iter().any(|c| c == cand))
+        .find(|cand| has_col(cols, cand))
 }
 
 fn has_col(cols: &[String], name: &str) -> bool {
-    cols.iter().any(|c| c == name)
+    cols.iter().any(|c| c.eq_ignore_ascii_case(name))
 }
 
 fn query_u64_scalar(conn: &Connection, sql: &str) -> Option<u64> {
@@ -935,62 +945,39 @@ fn build_fts_queries(terms: &[String]) -> (Option<String>, Option<String>) {
     (chosen_specific, full)
 }
 
-// SQLite row strings are transient. Own each source once and borrow both keys on hits.
-type FileTokenCache = HashMap<String, HashMap<String, Option<u64>>>;
-
-fn lookup_file_tokens(
-    conn: &Connection,
-    has_files: bool,
-    fcols: &[String],
-    source: &str,
-    path: &str,
-    cache: &mut FileTokenCache,
-) -> Option<u64> {
-    if !has_files || fcols.is_empty() {
-        return None;
-    }
-    let paths = if let Some(paths) = cache.get_mut(source) {
-        paths
-    } else {
-        cache.entry(source.to_owned()).or_default()
-    };
-    if let Some(&cached) = paths.get(path) {
-        return cached;
-    }
-    let Some(pcol) = first_col(fcols, &["file", "path"]) else {
-        paths.insert(path.to_owned(), None);
-        return None;
+// Resolve only retained hits. A path alone identifies a file only on legacy
+// schemas without a source column. A missing scoped row means unknown size.
+fn fill_file_tokens(conn: &Connection, fcols: &[String], hits: &mut [RawRagProbeHit]) {
+    let Some(path_col) = first_col(fcols, &["file", "path"]) else {
+        return;
     };
     if !has_col(fcols, "size") {
-        paths.insert(path.to_owned(), None);
-        return None;
+        return;
     }
-    let scol = first_col(fcols, &["repo", "root", "source"]);
-    let mut size_opt: Option<i64> = None;
-    if let Some(sc) = scol
-        && !source.is_empty()
-    {
-        let sql = format!(
-            "SELECT \"size\" FROM \"files\" WHERE \"{sc}\" = ? AND \"{pcol}\" = ? LIMIT 1"
-        );
-        size_opt = conn
-            .query_row(&sql, [source, path], |r| r.get::<_, Option<i64>>(0))
-            .ok()
-            .flatten();
+    let source_col = first_col(fcols, &["repo", "root", "source"]);
+    let scope = source_col
+        .map(|col| format!(r#" AND "{col}" COLLATE BINARY = ?"#))
+        .unwrap_or_default();
+    let Ok(mut stmt) = conn.prepare(&format!(
+        r#"SELECT "size" FROM "files" WHERE "{path_col}" COLLATE BINARY = ?{scope} LIMIT 1"#
+    )) else {
+        return;
+    };
+    let mut cache = HashMap::new();
+    for hit in hits.iter_mut().filter(|h| h.file_tokens_est.is_none()) {
+        let source = hit.source.as_str();
+        let path = hit.path.as_str();
+        hit.file_tokens_est = *cache.entry((source, path)).or_insert_with(|| {
+            let args = std::iter::once(path).chain(source_col.map(|_| source));
+            let size = stmt
+                .query_row(params_from_iter(args), |r| r.get::<_, Option<i64>>(0))
+                .ok()
+                .flatten();
+            size.and_then(|sz| u64::try_from(sz).ok())
+                .filter(|&sz| sz > 0)
+                .map(|sz| (sz / CHARS_PER_TOKEN_EST).max(1))
+        });
     }
-    if size_opt.is_none() {
-        let sql = format!("SELECT \"size\" FROM \"files\" WHERE \"{pcol}\" = ? LIMIT 1");
-        size_opt = conn
-            .query_row(&sql, [path], |r| r.get::<_, Option<i64>>(0))
-            .ok()
-            .flatten();
-    }
-    let tokens = size_opt
-        .and_then(|sz| u64::try_from(sz).ok())
-        .filter(|&sz| sz > 0)
-        .map(|sz| (sz / CHARS_PER_TOKEN_EST).max(1));
-    paths.insert(path.to_owned(), tokens);
-    tokens
 }
 
 fn load_repo_scopes(
@@ -1148,22 +1135,28 @@ pub(crate) fn query(
         )
     {
         all_hits.extend(doc_hits);
+        all_hits.sort_by(compare_hits);
+        all_hits.truncate(bounded_top_k);
     }
+    Some(all_hits)
+}
 
-    for hit in &mut all_hits {
-        let weight = path_weight(&hit.path, &clean_terms);
-        hit.score = hit.score.map(|score| round_score(score * weight));
-    }
-    all_hits.sort_by(|a, b| {
+fn compare_hits(a: &RawRagProbeHit, b: &RawRagProbeHit) -> std::cmp::Ordering {
         b.score
             .unwrap_or(0.0)
             .total_cmp(&a.score.unwrap_or(0.0))
             .then_with(|| a.path.cmp(&b.path))
             .then_with(|| a.source.cmp(&b.source))
             .then_with(|| a.kind.cmp(&b.kind))
-    });
-    all_hits.truncate(bounded_top_k);
-    Some(all_hits)
+}
+
+fn rank_probe(hits: &mut Vec<RawRagProbeHit>, terms: &[String], top_k: usize) {
+    for hit in hits.iter_mut() {
+        let weight = path_weight(&hit.path, terms);
+        hit.score = hit.score.map(|score| round_score(score * weight));
+    }
+    hits.sort_by(compare_hits);
+    hits.truncate(top_k);
 }
 
 fn excerpt(expr: &str, include: bool) -> String {
@@ -1184,7 +1177,9 @@ fn probe_one_db(
     include_docs: bool,
 ) -> Option<Vec<RawRagProbeHit>> {
     let deadline = Instant::now() + Duration::from_millis(SQLITE_QUERY_DEADLINE_MS);
-    let conn = open_readonly_sqlite(db_path, deadline)?;
+    let mut db = open_readonly_sqlite(db_path, deadline)?;
+    // Keep the same snapshot after the last candidate cursor is dropped.
+    let conn = db.transaction().ok()?;
     let tables = load_table_names(&conn)?;
     // Playground responses never use per-file token estimates. Keep file
     // columns for repo scoping but avoid the size SELECT for each candidate.
@@ -1195,7 +1190,6 @@ fn probe_one_db(
     } else {
         Vec::new()
     };
-    let mut fsize_cache: FileTokenCache = HashMap::new();
     let (specific_fts_q, full_fts_q) = build_fts_queries(terms);
     let like_patterns: Vec<String> = terms.iter().map(|t| format!("%{}%", like_escape(t))).collect();
 
@@ -1342,14 +1336,6 @@ fn probe_one_db(
                                             let tokens_est = MIN_SYMBOL_TOKENS_EST
                                                 .max(lines.saturating_mul(TOKENS_PER_LINE_EST))
                                                 .max(meta_u64 / CHARS_PER_TOKEN_EST);
-                                            let file_tok = lookup_file_tokens(
-                                                &conn,
-                                                load_file_sizes,
-                                                &fcols,
-                                                &src,
-                                                &r_path,
-                                                &mut fsize_cache,
-                                            );
                                             upsert_hit(
                                                 &mut hits,
                                                 &mut seen,
@@ -1368,7 +1354,7 @@ fn probe_one_db(
                                                         DEFAULT_HIT_SCORE + EXACT_NAME_SCORE_BONUS,
                                                     )),
                                                     tokens_est,
-                                                    file_tokens_est: file_tok,
+                                                    file_tokens_est: None,
                                                 },
                                             );
                                             sym_hits_found = true;
@@ -1404,14 +1390,6 @@ fn probe_one_db(
                                     let tokens_est = MIN_SYMBOL_TOKENS_EST
                                         .max(lines.saturating_mul(TOKENS_PER_LINE_EST))
                                         .max(meta_u64 / CHARS_PER_TOKEN_EST);
-                                    let file_tok = lookup_file_tokens(
-                                        &conn,
-                                        load_file_sizes,
-                                        &fcols,
-                                        &src,
-                                        &r_path,
-                                        &mut fsize_cache,
-                                    );
                                     upsert_hit(
                                         &mut hits,
                                         &mut seen,
@@ -1430,7 +1408,7 @@ fn probe_one_db(
                                                 DEFAULT_HIT_SCORE + EXACT_NAME_SCORE_BONUS,
                                             )),
                                             tokens_est,
-                                            file_tokens_est: file_tok,
+                                            file_tokens_est: None,
                                         },
                                     );
                                     sym_hits_found = true;
@@ -1487,14 +1465,6 @@ fn probe_one_db(
                                             let tokens_est = MIN_SYMBOL_TOKENS_EST
                                                 .max(lines.saturating_mul(TOKENS_PER_LINE_EST))
                                                 .max(meta_u64 / CHARS_PER_TOKEN_EST);
-                                            let file_tok = lookup_file_tokens(
-                                                &conn,
-                                                load_file_sizes,
-                                                &fcols,
-                                                &src,
-                                                &r_path,
-                                                &mut fsize_cache,
-                                            );
                                             upsert_hit(
                                                 &mut hits,
                                                 &mut seen,
@@ -1513,7 +1483,7 @@ fn probe_one_db(
                                                         DEFAULT_HIT_SCORE + PREFIX_NAME_SCORE_BONUS,
                                                     )),
                                                     tokens_est,
-                                                    file_tokens_est: file_tok,
+                                                    file_tokens_est: None,
                                                 },
                                             );
                                             sym_hits_found = true;
@@ -1550,14 +1520,6 @@ fn probe_one_db(
                                     let tokens_est = MIN_SYMBOL_TOKENS_EST
                                         .max(lines.saturating_mul(TOKENS_PER_LINE_EST))
                                         .max(meta_u64 / CHARS_PER_TOKEN_EST);
-                                    let file_tok = lookup_file_tokens(
-                                        &conn,
-                                        load_file_sizes,
-                                        &fcols,
-                                        &src,
-                                        &r_path,
-                                        &mut fsize_cache,
-                                    );
                                     upsert_hit(
                                         &mut hits,
                                         &mut seen,
@@ -1576,7 +1538,7 @@ fn probe_one_db(
                                                 DEFAULT_HIT_SCORE + PREFIX_NAME_SCORE_BONUS,
                                             )),
                                             tokens_est,
-                                            file_tokens_est: file_tok,
+                                            file_tokens_est: None,
                                         },
                                     );
                                     sym_hits_found = true;
@@ -1645,14 +1607,6 @@ fn probe_one_db(
                         } else {
                             0.0
                         };
-                        let file_tok = lookup_file_tokens(
-                            &conn,
-                            load_file_sizes,
-                            &fcols,
-                            &src,
-                            &r_path,
-                            &mut fsize_cache,
-                        );
                         upsert_hit(
                             &mut hits,
                             &mut seen,
@@ -1669,7 +1623,7 @@ fn probe_one_db(
                                 lines,
                                 score: Some(round_score(base_score + name_bonus)),
                                 tokens_est,
-                                file_tokens_est: file_tok,
+                                file_tokens_est: None,
                             },
                         );
                         added += 1;
@@ -1794,14 +1748,6 @@ fn probe_one_db(
                                 .count() as f64
                                 * FALLBACK_NAME_OR_PATH_BONUS;
                             let base = (thits.max(1)) as f64;
-                            let file_tok = lookup_file_tokens(
-                                &conn,
-                                load_file_sizes,
-                                &fcols,
-                                &src,
-                                &r_path,
-                                &mut fsize_cache,
-                            );
                             upsert_hit(
                                 &mut hits,
                                 &mut seen,
@@ -1818,7 +1764,7 @@ fn probe_one_db(
                                     lines,
                                     score: Some(round_score(base + bonus)),
                                     tokens_est,
-                                    file_tokens_est: file_tok,
+                                    file_tokens_est: None,
                                 },
                             );
                         }
@@ -1871,14 +1817,6 @@ fn probe_one_db(
                         r_src
                     };
                     let score = symbol_relevance(rank_opt);
-                    let file_tok = lookup_file_tokens(
-                        &conn,
-                        load_file_sizes,
-                        &fcols,
-                        &src,
-                        &r_path,
-                        &mut fsize_cache,
-                    );
                     upsert_hit(
                         &mut hits,
                         &mut seen,
@@ -1895,7 +1833,7 @@ fn probe_one_db(
                             lines: MIN_HIT_LINES,
                             score: Some(round_score(score)),
                             tokens_est: FTS_ONLY_DEFAULT_TOKENS_EST,
-                            file_tokens_est: file_tok,
+                            file_tokens_est: None,
                         },
                     );
                 }
@@ -1999,14 +1937,6 @@ fn probe_one_db(
                         };
                         let score = rank_opt
                             .map_or(DEFAULT_HIT_SCORE, |bm| (-bm).max(MIN_POSITIVE_SCORE));
-                        let file_tok = lookup_file_tokens(
-                            &conn,
-                            load_file_sizes,
-                            &fcols,
-                            &src,
-                            &r_path,
-                            &mut fsize_cache,
-                        );
                         upsert_hit(
                             &mut hits,
                             &mut seen,
@@ -2023,7 +1953,7 @@ fn probe_one_db(
                                 lines,
                                 score: Some(round_score(score)),
                                 tokens_est,
-                                file_tokens_est: file_tok,
+                                file_tokens_est: None,
                             },
                         );
                         added += 1;
@@ -2129,14 +2059,6 @@ fn probe_one_db(
                                     .max(blen_u64 / CHARS_PER_TOKEN_EST)
                                     .max(lines.saturating_mul(TOKENS_PER_LINE_EST))
                             };
-                            let file_tok = lookup_file_tokens(
-                                &conn,
-                                load_file_sizes,
-                                &fcols,
-                                &src,
-                                &r_path,
-                                &mut fsize_cache,
-                            );
                             upsert_hit(
                                 &mut hits,
                                 &mut seen,
@@ -2153,7 +2075,7 @@ fn probe_one_db(
                                     lines,
                                     score: Some(round_score(thits.max(1) as f64)),
                                     tokens_est,
-                                    file_tokens_est: file_tok,
+                                    file_tokens_est: None,
                                 },
                             );
                         }
@@ -2163,6 +2085,7 @@ fn probe_one_db(
         }
     }
 
+    let file_fallback = hits.is_empty();
     // 3. Bounded `files` path fallback when no symbol/chunk hits were found.
     if hits.is_empty()
         && has_files
@@ -2264,11 +2187,26 @@ fn probe_one_db(
         }
     }
 
+    // A row outside a database's stable top-k cannot survive the identical
+    // global ordering. Resolve sizes only now, on the same read-only connection.
+    rank_probe(&mut hits, terms, top_k);
+    if load_file_sizes && !file_fallback {
+        #[cfg(test)]
+        if let Some(change) = tests::BEFORE_FILE_SIZES.take() {
+            change();
+        }
+        fill_file_tokens(&conn, &fcols, &mut hits);
+    }
+    conn.commit().ok()?;
     Some(hits)
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
+    thread_local! {
+        pub(super) static BEFORE_FILE_SIZES: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    }
+
     pub(crate) const SYMBOL_SCHEMA: &str = "
             CREATE TABLE repos(name TEXT PRIMARY KEY, root TEXT NOT NULL);
             CREATE TABLE files(
@@ -2553,6 +2491,85 @@ pub(crate) mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deferred_sizes_share_the_ranked_snapshot_and_never_cross_sources() {
+        let dir = crate::storage::tests::temp_root("probe-size-wal");
+        let db = dir.join("symbols.sqlite3");
+        let writer = Connection::open(&db).unwrap();
+        writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+        writer.execute_batch(SYMBOL_SCHEMA).unwrap();
+        writer.execute_batch(
+            "INSERT INTO repos VALUES('app','app'),('other','other');
+             INSERT INTO files(repo,file,language,sha,mtime_ns,size,is_test)
+             VALUES('app','shared.rs','rust','abc',1,400,0),('other','shared.rs','rust','abc',1,80,0);
+             INSERT INTO symbols(repo,file,name,qualname,kind,start_line,end_line,signature,is_private,is_test,sha,name_words)
+             VALUES('app','shared.rs','winner','winner','fn',1,2,'fn winner()',0,0,'abc','winner');"
+        ).unwrap();
+        BEFORE_FILE_SIZES.set(Some(Box::new(move || {
+            assert_eq!(
+                writer
+                    .execute("DELETE FROM files WHERE repo='app'", [])
+                    .unwrap(),
+                1
+            );
+        })));
+        let query = || {
+            let hits =
+                query_scoped_terms(&db, None, &["winner".into()], 1, Some("app"), false).unwrap();
+            assert_eq!(hits[0].source, "app");
+            hits[0].file_tokens_est
+        };
+        assert_eq!(query(), Some(400 / CHARS_PER_TOKEN_EST));
+        assert_eq!(query(), None);
+        let legacy = Connection::open(&db).unwrap();
+        for source in ["Repo TEXT", "owner TEXT, repo TEXT GENERATED ALWAYS AS (owner)"] {
+            legacy
+                .execute_batch(&format!(
+                    "DROP TABLE files;
+                     CREATE TABLE files(path TEXT, size INTEGER, {source});
+                     INSERT INTO files VALUES('shared.rs', 80, 'other');"
+                ))
+                .unwrap();
+            assert_eq!(query(), None, "{source} must prevent cross-source lookup");
+            legacy
+                .execute("INSERT INTO files VALUES('shared.rs', 400, 'app')", [])
+                .unwrap();
+            assert_eq!(query(), Some(400 / CHARS_PER_TOKEN_EST), "{source}");
+        }
+        legacy
+            .execute_batch(
+                "DROP TABLE files; CREATE TABLE files(path TEXT, size INTEGER);
+            INSERT INTO files VALUES('shared.rs', 200);",
+            )
+            .unwrap();
+        assert_eq!(query(), Some(200 / CHARS_PER_TOKEN_EST));
+        drop(legacy);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn file_metadata_is_resolved_after_path_weighting_and_limit() {
+        let dir = crate::storage::tests::temp_root("probe-winner");
+        let db = dir.join("symbols.sqlite3");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(SYMBOL_SCHEMA).unwrap();
+        conn.execute_batch("INSERT INTO repos VALUES('app','app');
+            INSERT INTO files(repo,file,language,sha,mtime_ns,size,is_test)
+            VALUES('app','tests/a.rs','rust','abc',1,40,1),('app','src/b.rs','rust','abc',1,400,0);
+            INSERT INTO symbols(repo,file,name,qualname,kind,start_line,end_line,signature,is_private,is_test,sha,name_words)
+            SELECT repo,file,'winner','winner','fn',1,2,'fn winner()',0,is_test,sha,'winner' FROM files;").unwrap();
+        let terms = ["winner".to_owned()];
+        let hits = query_scoped_terms(&db, None, &terms, 1, Some("app"), false).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "src/b.rs");
+        assert_eq!(hits[0].file_tokens_est, Some(400 / CHARS_PER_TOKEN_EST));
+        let excerpts = query_scoped_terms(&db, None, &terms, 1, Some("app"), true).unwrap();
+        assert_eq!(excerpts[0].path, hits[0].path);
+        assert_eq!(excerpts[0].file_tokens_est, None);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

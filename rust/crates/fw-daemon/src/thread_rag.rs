@@ -955,19 +955,33 @@ pub(crate) fn respond_thread_rag_search(
         }
     };
 
-    let threads = match req.thread_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let project = req
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
+    let threads = match req
+        .thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(id) => match svc.get_thread(id) {
             Ok(thread) => vec![thread],
             Err(crate::runner::ServiceError::NotFound(_) | crate::runner::ServiceError::InvalidInput(_)) => Vec::new(),
             Err(_) => return error(500, "thread_store_error"),
         },
-        None => match svc.list_threads() {
+        None => match svc.list_thread_page(project, None, None) {
             Ok(threads) => threads,
             Err(_) => return error(500, "thread_store_error"),
         },
     };
-    let delegates = if req.include_delegates.unwrap_or(true) && !threads.is_empty()
-        && req.role.as_deref().is_none_or(|r| r.trim().is_empty() || r.trim().eq_ignore_ascii_case("delegate"))
+    let delegates = if req.include_delegates.unwrap_or(true)
+        && !threads.is_empty()
+        && req
+            .role
+            .as_deref()
+            .is_none_or(|r| r.trim().is_empty() || r.trim().eq_ignore_ascii_case("delegate"))
     {
         svc.list_delegates(500).unwrap_or_default()
     } else {

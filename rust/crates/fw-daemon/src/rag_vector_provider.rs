@@ -8,8 +8,8 @@ use crate::{
         CompactQuery, RagHitItem, RagVectorProvider, VECTOR_STAGE_TIMEOUT_MS, VectorFallbackReason,
         VectorSearch, extract_query_terms,
     },
-    rag_collections::{ShardSearchError, search_sharded},
-    rag_sqlite::{self, MAX_QUERY_TOP_K, SQLITE_QUERY_DEADLINE_MS},
+    rag_collections::{ShardSearchError, search_sharded_until},
+    rag_sqlite::{self, MAX_QUERY_TOP_K},
 };
 use serde::Deserialize;
 use std::{
@@ -566,6 +566,9 @@ impl CompactCollectionVectorProvider {
                 ))
                 .ok()?;
             while let Some(row) = rows.next().ok()? {
+                if Instant::now() >= deadline {
+                    return None;
+                }
                 let digest = row.get::<_, String>(0).ok()?;
                 let file = row.get::<_, String>(1).ok()?;
                 let start = row.get::<_, Option<i64>>(2).ok()?.unwrap_or(1);
@@ -601,11 +604,31 @@ impl RagVectorProvider for CompactCollectionVectorProvider {
         _metadata_only: bool,
         top_k: usize,
     ) -> VectorSearch {
+        self.search_until(
+            text,
+            project,
+            _metadata_only,
+            top_k,
+            Instant::now() + Duration::from_millis(VECTOR_STAGE_TIMEOUT_MS),
+        )
+    }
+
+    fn search_until(
+        &self,
+        text: &str,
+        project: Option<&str>,
+        _metadata_only: bool,
+        top_k: usize,
+        deadline: Instant,
+    ) -> VectorSearch {
         use VectorFallbackReason as Reason;
-        let embedding = match self
-            .embedder
-            .embed(text, Duration::from_millis(VECTOR_STAGE_TIMEOUT_MS))
-        {
+        let Ok(left) = time_left(deadline) else {
+            return VectorSearch::Fallback(Reason::StageTimeout);
+        };
+        let embedding = match self.embedder.embed(
+            text,
+            left.min(Duration::from_millis(VECTOR_STAGE_TIMEOUT_MS)),
+        ) {
             Ok(embedding) => embedding,
             Err(EmbedError::Unavailable) => {
                 return VectorSearch::Fallback(Reason::EmbedderUnavailable);
@@ -616,13 +639,14 @@ impl RagVectorProvider for CompactCollectionVectorProvider {
         let fetch = top_k
             .saturating_mul(CANDIDATE_OVERFETCH)
             .min(MAX_QUERY_TOP_K);
-        let shard_hits = match search_sharded(
+        let shard_hits = match search_sharded_until(
             &self.vectors_root,
             project,
             self.cross_project,
             &embedding.scope,
             &embedding.vector,
             fetch,
+            deadline,
         ) {
             Ok(hits) => hits,
             Err(ShardSearchError::NoShards) => return VectorSearch::Fallback(Reason::NoCollection),
@@ -635,11 +659,14 @@ impl RagVectorProvider for CompactCollectionVectorProvider {
         if digests.is_empty() {
             return VectorSearch::Hits(Vec::new());
         }
-        let deadline = Instant::now() + Duration::from_millis(SQLITE_QUERY_DEADLINE_MS);
         let Some(previews) =
             self.previews(&digests, project.filter(|_| !self.cross_project), deadline)
         else {
-            return VectorSearch::Fallback(Reason::SearchFailed);
+            return VectorSearch::Fallback(if Instant::now() >= deadline {
+                Reason::StageTimeout
+            } else {
+                Reason::SearchFailed
+            });
         };
         let stale = shard_hits
             .iter()
@@ -695,6 +722,27 @@ mod tests {
     /// How long a stalled mock holds a connection before answering.
     const STALL: Duration = Duration::from_millis(1_500);
     const QUERY: &str = "how are sessions authorised";
+
+    #[test]
+    fn embedder_only_receives_remaining_budget_and_expiry_skips_io() {
+        struct Budget;
+        impl QueryEmbedder for Budget {
+            fn embed(&self, _: &str, budget: Duration) -> Result<QueryEmbedding, EmbedError> {
+                assert!(budget <= Duration::from_millis(25));
+                Err(EmbedError::Unavailable)
+            }
+        }
+        let provider = CompactCollectionVectorProvider::new(".", Arc::new(Budget), vec![]);
+        let search = |deadline| provider.search_until("test", None, false, 1, deadline);
+        assert_eq!(
+            search(Instant::now()),
+            VectorSearch::Fallback(VectorFallbackReason::StageTimeout)
+        );
+        assert_eq!(
+            search(Instant::now() + Duration::from_millis(25)),
+            VectorSearch::Fallback(VectorFallbackReason::EmbedderUnavailable)
+        );
+    }
 
     fn http(status: &str, body: &str) -> Vec<u8> {
         format!(

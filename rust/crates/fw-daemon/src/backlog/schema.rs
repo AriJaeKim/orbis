@@ -31,6 +31,12 @@ CREATE INDEX IF NOT EXISTS idx_backlog_active_repo_status_priority
 CREATE INDEX IF NOT EXISTS idx_backlog_active_source
  ON backlog_items(repo,source)
  WHERE terminal_receipt_json IS NULL;
+CREATE INDEX IF NOT EXISTS idx_backlog_list_order ON backlog_items(
+ (CASE WHEN priority='P0' THEN 0 WHEN status='orphan_no_pr' THEN 1 ELSE 2 END),priority,seq);
+CREATE INDEX IF NOT EXISTS idx_backlog_live ON backlog_items(priority,seq)
+ WHERE terminal_receipt_json IS NULL;
+CREATE INDEX IF NOT EXISTS idx_backlog_counts ON backlog_items(status,priority)
+ WHERE terminal_receipt_json IS NULL;
 CREATE TABLE IF NOT EXISTS refill_claims (
  item_id TEXT PRIMARY KEY REFERENCES backlog_items(id), run_id TEXT UNIQUE NOT NULL,
  claimed_at TEXT NOT NULL, owner_pid INTEGER NOT NULL CHECK(owner_pid>0),

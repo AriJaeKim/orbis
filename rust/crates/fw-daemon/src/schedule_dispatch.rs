@@ -38,9 +38,10 @@ pub(super) fn respond_schedules(
                         "paused": with_status(ScheduleStatus::Paused),
                         "completed": with_status(ScheduleStatus::Completed),
                     });
+                    let annotate = service.run_annotator();
                     let rows = schedules.iter().map(|record| {
                         let mut row = if query.compact { json!(record.to_compact()) } else { json!(record) };
-                        service.annotate_run(&mut row);
+                        annotate(&mut row);
                         row
                     }).collect::<Vec<_>>();
                     let mut body = json!({

@@ -12,6 +12,49 @@ const TERM: &str = "quasaranchor";
 const TITLE: &str = "guide.md > Parent > Child > Repeated";
 const LONG_SECTION: usize = 40_000;
 
+thread_local! {
+    pub(super) static AFTER_DISCOVERY: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+#[test]
+fn unchanged_discovery_uses_concurrently_updated_root_for_document_cleanup() {
+    let fx = AutoFixture::new("sync-root-change");
+    fs::write(fx.root.join("stable.rs"), "fn stable() {}").unwrap();
+    assert_eq!(fx.sync().unwrap().files_updated, 1);
+    let new_root = super::Fixture::new();
+    fs::write(new_root.0.join("guide.txt"), "still here").unwrap();
+    let docs = Connection::open(fx.path.with_file_name("docs.sqlite3")).unwrap();
+    docs.execute_batch(
+        "CREATE TABLE chunks(root TEXT, file TEXT);
+         INSERT INTO chunks VALUES ('demo','guide.txt'), ('demo','gone.txt');",
+    )
+    .unwrap();
+    let writer = Connection::open(&fx.path).unwrap();
+    writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+    writer.busy_timeout(std::time::Duration::ZERO).unwrap();
+    let root = new_root.0.display().to_string();
+    AFTER_DISCOVERY.set(Some(Box::new(move || {
+        assert_eq!(
+            writer
+                .execute("UPDATE repos SET root=? WHERE name='demo'", [root])
+                .unwrap(),
+            1
+        );
+    })));
+    let progress = fx.sync().unwrap();
+    assert_eq!(progress.files_skipped_unchanged, 1);
+    assert_eq!(progress.files_updated, 0);
+    assert_eq!(progress.files_pruned, 1);
+    let files = docs
+        .prepare("SELECT file FROM chunks")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(files, ["guide.txt"]);
+}
+
 fn request() -> Request {
     Request {
         project_id: PROJECT.into(),

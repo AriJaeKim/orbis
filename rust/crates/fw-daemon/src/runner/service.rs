@@ -311,11 +311,23 @@ impl SessionService {
     }
 
     pub fn list_threads(&self) -> Result<Vec<ThreadRecord>, ServiceError> {
-        let store = self
-            .store
+        self.list_thread_page(None, None, None)
+    }
+
+    fn read_store(&self) -> Result<ThreadStore, ServiceError> {
+        self.store
             .lock()
-            .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
-        Ok(store.list_threads()?)
+            .map(|store| store.clone())
+            .map_err(|_| ServiceError::Internal("store lock poisoned".into()))
+    }
+
+    pub(crate) fn list_thread_page(
+        &self,
+        project: Option<&str>,
+        archived: Option<bool>,
+        limit: Option<usize>,
+    ) -> Result<Vec<ThreadRecord>, ServiceError> {
+        Ok(self.read_store()?.list_page(project, archived, limit)?)
     }
 
     pub fn list_threads_by_project(
@@ -323,11 +335,7 @@ impl SessionService {
         project_id: &str,
         limit: Option<usize>,
     ) -> Result<Vec<ThreadRecord>, ServiceError> {
-        let store = self
-            .store
-            .lock()
-            .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
-        Ok(store.list_by_project(project_id, limit)?)
+        Ok(self.read_store()?.list_by_project(project_id, limit)?)
     }
 
     /// Create a thread. Credentials in the title (often derived from the first
@@ -472,12 +480,7 @@ impl SessionService {
     }
 
     pub fn list_delegates(&self, limit: usize) -> Result<Vec<DelegateRun>, ServiceError> {
-        let store = self
-            .store
-            .lock()
-            .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
-        let mut runs = store.list_delegates()?;
-        runs.truncate(limit);
+        let mut runs = self.read_store()?.latest_delegates(limit)?;
         for run in &mut runs {
             run.summary = run.summary.as_deref().map(crate::harness_api::redact_text);
         }

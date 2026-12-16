@@ -37,7 +37,8 @@ test("lexical fallback translates reasons and preserves zero while skipping miss
   for (const [code, reason] of Object.entries({
     no_query_embedding: "no query embedding", embedder_unavailable: "embedder offline",
     no_collection: "no vector index", search_failed: "vector search failed",
-    stage_timeout: "stage timeout", provider_failed: "provider failed"
+    stage_timeout: "stage timeout", provider_failed: "provider failed",
+    worker_saturated: "workers saturated"
   })) {
     const lines = render({ vector_mode: "lexical_fallback", vector_fallback_reason: code,
       lexical_ms: 0, vector_ms: null, fusion_ms: -1, total_ms: 4 });

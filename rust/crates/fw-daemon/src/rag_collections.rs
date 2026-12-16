@@ -1,6 +1,7 @@
 //! Local embedding exchange for indexers and retrieval clients. A project selects
 //! a physical shard, never a post-filter over a shared top-K.
 use crate::{
+    concurrency::FileMutationQueue,
     dynamic_rag::{RagEngineKind, RagPolicyStore, validate_label, validate_slug_id},
     http::{Head, Response, json_response},
     live_routes::{system_time_to_rfc3339, vector_file_stats},
@@ -18,7 +19,7 @@ use std::{
     collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::LazyLock,
     time::{Duration, Instant},
 };
 
@@ -34,7 +35,7 @@ const CATALOG_VERSION: u8 = 1;
 const CATALOG: &str = "collections.json";
 const UNAVAILABLE: &str = "collection_unavailable";
 const INVALID: &str = "invalid_collection";
-static LOCK: Mutex<()> = Mutex::new(());
+static ROOTS: LazyLock<FileMutationQueue> = LazyLock::new(FileMutationQueue::new);
 type Result<T> = std::result::Result<T, &'static str>;
 
 // Local subset of the RAG migration manifest. A capability is routing
@@ -325,7 +326,7 @@ pub(crate) fn prune_shards(
     domain: &str,
     mut prune: impl FnMut(&Path, Option<&str>) -> Result<()>,
 ) -> Result<()> {
-    let _guard = LOCK.lock().map_err(|_| UNAVAILABLE)?;
+    let _guard = ROOTS.lock_file(root).map_err(|_| UNAVAILABLE)?;
     let mut entries = Catalog::load(root)?.inventory(root)?;
     // A project failure must leave all shared global shards untouched.
     entries.sort_by_key(|entry| entry.key.project_id.is_none());
@@ -671,12 +672,12 @@ fn search<'a>(
     scope: &str,
     vector: &[f32],
     top_k: usize,
+    deadline: Instant,
 ) -> Result<Vec<Hit<'a>>> {
     if !valid_key(scope) || !(1..=MAX_QUERY_TOP_K).contains(&top_k) {
         return Err("invalid_query");
     }
     let query = QuantizedVector::quantize(vector).map_err(|_| "invalid_vector")?;
-    let deadline = Instant::now() + Duration::from_millis(SQLITE_QUERY_DEADLINE_MS);
     let mut best = TopK::new(top_k);
     // Scratch buffers live for the whole search; every batch clears and refills them.
     let mut index = QuantizedIndex::new(query.dimensions()).map_err(|_| "invalid_vector")?;
@@ -751,6 +752,9 @@ fn search<'a>(
                     digests.push_str(digest);
                     digest_ends.push(digests.len());
                 }
+                if Instant::now() >= deadline {
+                    return Err("scan_limit");
+                }
                 for hit in index.search(&query, top_k).map_err(|_| UNAVAILABLE)? {
                     let end = digest_ends[hit.row];
                     let start = hit.row.checked_sub(1).map_or(0, |prev| digest_ends[prev]);
@@ -784,18 +788,22 @@ pub(crate) enum ShardSearchError {
 /// Search every enabled non-personal shard of one project (or, with `cross_project`,
 /// of the global scope plus every project) and merge by cosine score. A project
 /// selects physical shards; it is never a post-filter over a shared top-K.
-pub(crate) fn search_sharded(
+pub(crate) fn search_sharded_until(
     root: &Path,
     project: Option<&str>,
     cross_project: bool,
     scope: &str,
     vector: &[f32],
     top_k: usize,
+    deadline: Instant,
 ) -> std::result::Result<Vec<ShardHit>, ShardSearchError> {
     if project.is_some_and(|id| !slug(id)) {
         return Err(ShardSearchError::NoShards);
     }
-    let _guard = LOCK.lock().map_err(|_| ShardSearchError::Failed)?;
+    let _guard = ROOTS
+        .lock_file_until(root, deadline)
+        .map_err(|_| ShardSearchError::Failed)?
+        .ok_or(ShardSearchError::DeadlineExceeded)?;
     let catalog = Catalog::load(root).map_err(|_| ShardSearchError::NoShards)?;
     let mut entries = if cross_project {
         catalog.inventory(root)
@@ -806,13 +814,20 @@ pub(crate) fn search_sharded(
     entries.retain(|e| e.enabled && e.key.domain != Domain::Personal);
     entries.sort_by(|a, b| a.key.cmp(&b.key));
     // Missing shard files are the normal "never indexed" case, not a search failure.
-    let populated = entries
-        .iter()
-        .any(|e| e.key.parts(root).is_ok_and(|parts| !parts.is_empty()));
+    let mut populated = false;
+    for entry in &entries {
+        if Instant::now() >= deadline {
+            return Err(ShardSearchError::DeadlineExceeded);
+        }
+        if entry.key.parts(root).is_ok_and(|parts| !parts.is_empty()) {
+            populated = true;
+            break;
+        }
+    }
     if !populated {
         return Err(ShardSearchError::NoShards);
     }
-    search(root, &entries, scope, vector, top_k)
+    search(root, &entries, scope, vector, top_k, deadline)
         .map(|hits| {
             hits.into_iter()
                 .map(|hit| ShardHit {
@@ -822,6 +837,7 @@ pub(crate) fn search_sharded(
                 .collect()
         })
         .map_err(|error| match error {
+            _ if Instant::now() >= deadline => ShardSearchError::DeadlineExceeded,
             "scan_limit" => ShardSearchError::DeadlineExceeded,
             UNAVAILABLE | INVALID => ShardSearchError::NoShards,
             _ => ShardSearchError::Failed,
@@ -848,7 +864,7 @@ pub(crate) fn put_for_test(
 }
 
 fn execute(root: &Path, request: Option<Request>, personal_enabled: bool) -> Result<Value> {
-    let _guard = LOCK.lock().map_err(|_| UNAVAILABLE)?;
+    let _guard = ROOTS.lock_file(root).map_err(|_| UNAVAILABLE)?;
     let mut catalog = Catalog::load(root)?;
     match request {
         None => {
@@ -940,7 +956,9 @@ fn execute(root: &Path, request: Option<Request>, personal_enabled: bool) -> Res
             };
             entries.retain(|e| domains.contains(&e.key.domain));
             entries.sort_by(|a, b| a.key.cmp(&b.key));
-            Ok(json!({"hits":search(root, &entries, &scope, &vector, top_k)?}))
+            Ok(
+                json!({"hits":search(root, &entries, &scope, &vector, top_k, Instant::now() + Duration::from_millis(SQLITE_QUERY_DEADLINE_MS))?}),
+            )
         }
     }
 }
@@ -1451,11 +1469,26 @@ mod tests {
         query: &[f32],
         top_k: usize,
     ) -> Vec<(String, f32)> {
-        search_sharded(root, project, cross_project, "model", query, top_k)
-            .unwrap()
-            .into_iter()
-            .map(|hit| (hit.digest, hit.score))
-            .collect()
+        // Unoptimized parallel runs measure ranking parity, not the release latency budget.
+        let budget = if cfg!(debug_assertions) {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_millis(SQLITE_QUERY_DEADLINE_MS)
+        };
+        let deadline = Instant::now() + budget;
+        search_sharded_until(
+            root,
+            project,
+            cross_project,
+            "model",
+            query,
+            top_k,
+            deadline,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|hit| (hit.digest, hit.score))
+        .collect()
     }
 
     fn test_key(project: Option<&str>, domain: &str) -> Key {
@@ -1556,7 +1589,16 @@ mod tests {
         assert_eq!(narrow.len(), 2 * TIE_FIXTURE_ROWS_PER_KEY + 1);
         // An all-empty selection still reports no shards instead of an empty list.
         assert_eq!(
-            search_sharded(&root, Some("missing"), false, "model", &query, 3).err(),
+            search_sharded_until(
+                &root,
+                Some("missing"),
+                false,
+                "model",
+                &query,
+                3,
+                Instant::now() + Duration::from_millis(SQLITE_QUERY_DEADLINE_MS)
+            )
+            .err(),
             Some(ShardSearchError::NoShards)
         );
     }
@@ -1656,4 +1698,34 @@ mod tests {
             timings[LATENCY_RUNS - 1],
         );
     }
+}
+
+#[test]
+fn expired_search_does_not_wait_for_collection_lock() {
+    let root = crate::storage::tests::temp_root("busy-collection");
+    let _busy = ROOTS.lock_file(&root).unwrap();
+    let other = root.join("independent-collection");
+    assert!(matches!(
+        search_sharded_until(
+            &other,
+            None,
+            false,
+            "model",
+            &[1.0],
+            1,
+            Instant::now() + Duration::from_secs(2)
+        ),
+        Err(ShardSearchError::NoShards)
+    ));
+    let result = search_sharded_until(
+        &root.join("."),
+        None,
+        false,
+        "model",
+        &[1.0],
+        1,
+        Instant::now() + Duration::from_millis(3),
+    );
+    assert_eq!(result.err(), Some(ShardSearchError::DeadlineExceeded));
+    fs::remove_dir(root).unwrap();
 }

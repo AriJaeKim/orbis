@@ -110,7 +110,13 @@ fn check_withdrawal(withdraw: impl FnOnce(&AutoFixture)) {
         let probe = backend.probe(&terms);
         assert!(probe.available);
         assert_eq!(!probe.hits.is_empty(), visible);
-        match provider.search(TERM, Some("demo"), false, 5) {
+        match provider.search_until(
+            TERM,
+            Some("demo"),
+            false,
+            5,
+            Instant::now() + Duration::from_secs(5),
+        ) {
             VectorSearch::Verified { hits, stale: 0 } | VectorSearch::Hits(hits) => {
                 assert_eq!(hits.len(), usize::from(visible))
             }

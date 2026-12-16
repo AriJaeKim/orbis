@@ -9,7 +9,7 @@ use crate::schedules::ScheduleAccess;
 use crate::toggles::ToggleStore;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Short TTL (milliseconds) for the bounded in-memory `/v1/live` snapshot cache.
@@ -106,8 +106,154 @@ pub(super) struct CachedLiveSnapshot {
 pub(super) struct LiveSnapshotCacheState {
     pub(super) generation: u64,
     pub(super) entry: Option<CachedLiveSnapshot>,
+    builds: Vec<std::sync::Weak<SnapshotBuild>>,
     pub(super) hits: u64,
     pub(super) misses: u64,
+}
+
+/// Concurrent misses for the same inputs wait for one producer. No cache
+/// mutex is held during disk or probe work. Failed builds release waiters too.
+#[derive(Debug)]
+pub(super) struct SnapshotBuild {
+    pub(super) generation: u64,
+    fingerprint: LiveSnapshotFingerprint,
+    status: Value,
+    providers: Value,
+    result: Arc<SnapshotResult>,
+}
+
+pub(super) enum SnapshotRequest {
+    Produce(Arc<SnapshotBuild>),
+    Wait(Arc<SnapshotResult>),
+}
+
+#[derive(Debug, Default)]
+pub(super) struct SnapshotResult {
+    state: Mutex<BuildState>,
+    ready: Condvar,
+}
+
+#[derive(Debug, Default, Clone)]
+pub(super) enum BuildState {
+    #[default]
+    Pending,
+    Complete(Arc<[u8]>),
+    Cancelled,
+}
+
+impl SnapshotResult {
+    pub(super) fn wait(&self, timeout: Duration) -> BuildState {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (state, _) = self
+            .ready
+            .wait_timeout_while(state, timeout, |s| matches!(s, BuildState::Pending))
+            .unwrap_or_else(|e| e.into_inner());
+        state.clone()
+    }
+
+    fn finish(&self, outcome: BuildState) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*state, BuildState::Pending) {
+            *state = outcome;
+            self.ready.notify_all();
+        }
+    }
+}
+
+impl Drop for SnapshotBuild {
+    fn drop(&mut self) {
+        // Only the producer owns the build. Wake its waiters even on unwinding.
+        self.result.finish(BuildState::Cancelled);
+    }
+}
+
+impl LiveSnapshotCacheState {
+    pub(super) fn hit(
+        &mut self,
+        fp: &LiveSnapshotFingerprint,
+        status: &Value,
+        providers: &Value,
+        ttl: Duration,
+    ) -> Option<Arc<[u8]>> {
+        let entry = self.entry.as_ref()?;
+        if entry.generation != self.generation
+            || entry.cached_at.elapsed() >= ttl
+            || entry.fingerprint != *fp
+            || entry.snap_status != *status
+            || entry.snap_providers != *providers
+        {
+            return None;
+        }
+        self.hits = self.hits.saturating_add(1);
+        Some(Arc::clone(&entry.body))
+    }
+
+    pub(super) fn build(
+        &mut self,
+        fp: &LiveSnapshotFingerprint,
+        status: &Value,
+        providers: &Value,
+    ) -> SnapshotRequest {
+        self.builds.retain(|b| b.strong_count() > 0);
+        if let Some(build) = self.builds.iter().filter_map(|b| b.upgrade()).find(|b| {
+            b.generation == self.generation
+                && b.fingerprint == *fp
+                && b.status == *status
+                && b.providers == *providers
+        }) {
+            return SnapshotRequest::Wait(Arc::clone(&build.result));
+        }
+        let build = Arc::new(SnapshotBuild {
+            generation: self.generation,
+            fingerprint: fp.clone(),
+            status: status.clone(),
+            providers: providers.clone(),
+            result: Arc::default(),
+        });
+        self.builds.push(Arc::downgrade(&build));
+        self.misses = self.misses.saturating_add(1);
+        SnapshotRequest::Produce(build)
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.entry = None;
+        for build in self.builds.drain(..).filter_map(|b| b.upgrade()) {
+            build.result.finish(BuildState::Cancelled);
+        }
+    }
+
+    pub(super) fn publish(&mut self, build: Arc<SnapshotBuild>, body: &[u8]) {
+        if self.generation != build.generation {
+            return;
+        }
+        // Waiters own only the result. Dropping the producer before releasing
+        // this lock prevents later requests from joining an oversized response.
+        let retain = body.len() <= MAX_LIVE_SNAPSHOT_CACHE_BYTES;
+        if !retain && Arc::strong_count(&build.result) == 1 {
+            return;
+        }
+        let body: Arc<[u8]> = Arc::from(body);
+        build.result.finish(BuildState::Complete(Arc::clone(&body)));
+        if retain {
+            self.entry = Some(CachedLiveSnapshot {
+                cached_at: Instant::now(),
+                generation: build.generation,
+                fingerprint: build.fingerprint.clone(),
+                snap_status: build.status.clone(),
+                snap_providers: build.providers.clone(),
+                body,
+            });
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_waiter(&self) -> bool {
+        self.builds
+            .iter()
+            .filter_map(|b| b.upgrade())
+            .any(|build| Arc::strong_count(&build.result) > 1)
+    }
 }
 
 /// Optional live/RAG/provider-test/export-import/service-probe/hardware/pr-snapshot/fleet backends wired into HTTP.
@@ -178,8 +324,7 @@ impl LiveServices {
             .snapshot_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.generation = guard.generation.wrapping_add(1);
-        guard.entry = None;
+        guard.invalidate();
     }
 
     #[cfg(test)]

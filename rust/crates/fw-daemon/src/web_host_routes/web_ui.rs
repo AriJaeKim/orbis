@@ -430,6 +430,7 @@ pub fn respond_web_ui_asset(
     respond_web_ui_asset_conditional(rel_path, query, config, accept_encoding, if_none_match, None)
 }
 
+mod asset_cache;
 mod embedded_assets;
 use embedded_assets::EMBEDDED_WEB_UI_ASSETS;
 
@@ -449,14 +450,8 @@ fn respond_embedded_web_ui_asset(
     if raw.len() > cfg.max_web_ui_asset_bytes {
         return Some(error(503, "web_ui_asset_too_large"));
     }
-    let (body, coding) = if let Some(coding) = negotiate(accept_encoding, raw.len())
-        && let Ok(bytes) = coding.compress(raw)
-    {
-        (bytes, Some(coding))
-    } else {
-        (raw.to_vec(), None)
-    };
-    let tag = etag(&body);
+    let variant = asset_cache::representation(raw, negotiate(accept_encoding, raw.len()));
+    let (body, coding, tag) = variant.parts(raw);
     if crate::http_guards::not_modified(&tag, None, if_none_match, None, chrono::Utc::now()) {
         return Some(Response {
             status: 304,
@@ -485,7 +480,7 @@ fn respond_embedded_web_ui_asset(
     Some(Response {
         status: 200,
         headers,
-        body,
+        body: body.to_vec(),
     })
 }
 
@@ -572,15 +567,11 @@ pub(crate) fn respond_web_ui_asset_conditional(
     {
         return error(400, "web_ui_asset_mime_mismatch");
     }
-    let (body, coding) = if compressible
-        && let Some(coding) = negotiate(accept_encoding, raw.len())
-        && let Ok(bytes) = coding.compress(&raw)
-    {
-        (bytes, Some(coding))
-    } else {
-        (raw, None)
-    };
-    let tag = etag(&body);
+    let requested = compressible
+        .then(|| negotiate(accept_encoding, raw.len()))
+        .flatten();
+    let variant = asset_cache::representation(&raw, requested);
+    let (body, coding, tag) = variant.parts(&raw);
     // Vite emits name-<8 character hash>.ext. Stable dashboard assets can
     // change in place on upgrade, including when served from a UI directory.
     let fingerprinted = candidate.file_stem().and_then(|stem| stem.to_str())
@@ -637,7 +628,7 @@ pub(crate) fn respond_web_ui_asset_conditional(
     Response {
         status: 200,
         headers,
-        body,
+        body: if coding.is_some() { body.to_vec() } else { raw },
     }
 }
 

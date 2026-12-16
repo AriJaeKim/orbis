@@ -5,9 +5,9 @@ use super::{
         CLEAR_EVENTS_DIR, DELEGATES_DIR, MAIN_CONSOLE_MODEL, MAIN_CONSOLE_PROVIDER,
         MAIN_CONSOLE_ROLE, MAIN_CONSOLE_THREAD_ID, MAIN_CONSOLE_THREAD_TITLE,
         MAIN_ORCHESTRATOR_PROVIDER, MAX_MESSAGE_CONTENT_BYTES, MAX_THREAD_LOG_BYTES, NewThread,
-        PROJECT_FEED_MODEL, PROJECT_FEED_ROLE, SESSIONS_DIR, STORE_SCHEMA_VERSION,
-        StoreError, StoredContextPolicy, StoredPermissionCeiling, THREADS_DIR, ThreadMessage,
-        ThreadPatch, ThreadPreferences, ThreadRecord, is_main_console, is_main_console_id,
+        PROJECT_FEED_MODEL, PROJECT_FEED_ROLE, SESSIONS_DIR, STORE_SCHEMA_VERSION, StoreError,
+        StoredContextPolicy, StoredPermissionCeiling, THREADS_DIR, ThreadMessage, ThreadPatch,
+        ThreadPreferences, ThreadRecord, is_main_console_id,
     },
     validation::{
         canonical_project_thread_id, generate_id, parse_strict_record, validate_id,
@@ -30,6 +30,7 @@ use std::{
 #[derive(Debug, Clone)]
 pub struct ThreadStore {
     pub(crate) registry: crate::model_registry::ModelRegistry,
+    pub(super) logs: super::verified_log::LogCache,
     pub(super) threads_dir: PathBuf,
     pub(super) delegates_dir: PathBuf,
     pub(super) permission_ceilings_dir: PathBuf,
@@ -61,6 +62,7 @@ impl ThreadStore {
         ensure_dir_no_reparse(&clear_events_dir)?;
         let store = Self {
             registry: crate::model_registry::ModelRegistry::new(state_dir),
+            logs: Default::default(),
             threads_dir,
             delegates_dir,
             permission_ceilings_dir,
@@ -81,7 +83,10 @@ impl ThreadStore {
         self.ensure_main_console_locked(Utc::now())
     }
 
-    fn ensure_main_console_locked(&self, now: DateTime<Utc>) -> Result<ThreadRecord, StoreError> {
+    pub(super) fn ensure_main_console_locked(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<ThreadRecord, StoreError> {
         let path = self.thread_path(MAIN_CONSOLE_THREAD_ID)?;
         if crate::storage::regular_exists_no_follow(&path)? {
             return self.load_thread(MAIN_CONSOLE_THREAD_ID, &path);
@@ -453,15 +458,7 @@ impl ThreadStore {
         limit: Option<usize>,
     ) -> Result<Vec<ThreadRecord>, StoreError> {
         validate_project_id(project_id)?;
-        let mut threads: Vec<ThreadRecord> = self
-            .list_threads()?
-            .into_iter()
-            .filter(|thread| thread.project_id.as_deref() == Some(project_id))
-            .collect();
-        if let Some(max) = limit {
-            threads.truncate(max);
-        }
-        Ok(threads)
+        self.list_page(Some(project_id), None, limit)
     }
 
     /// Atomically append a project-scoped output entry from the Main Orchestrator into
@@ -543,34 +540,7 @@ impl ThreadStore {
     /// List all persisted threads, sorted newest-updated first (ties broken by ID ascending).
     /// Fails closed if any persisted thread file is malformed or has an unsupported schema version.
     pub fn list_threads(&self) -> Result<Vec<ThreadRecord>, StoreError> {
-        let _guard = self.thread_lock()?;
-        // Self-heal: the Main Console must always exist, even if its file was removed.
-        self.ensure_main_console_locked(Utc::now())?;
-        let mut threads = Vec::new();
-        for entry in fs::read_dir(&self.threads_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                return Err(StoreError::Corrupt("non-UTF-8 thread filename".into()));
-            };
-            // Ignore in-flight atomic staging files.
-            if name.starts_with(".fw-") && name.ends_with(".tmp") {
-                continue;
-            }
-            let Some(stem) = name.strip_suffix(".json") else {
-                continue;
-            };
-            validate_id(stem).map_err(|e| StoreError::Corrupt(e.to_string()))?;
-            threads.push(self.load_thread(stem, &path)?);
-        }
-        // Main Console always sorts first; the rest are newest-updated first.
-        threads.sort_by(|a, b| {
-            is_main_console(b)
-                .cmp(&is_main_console(a))
-                .then_with(|| b.updated_at.cmp(&a.updated_at))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        Ok(threads)
+        self.list_page(None, None, None)
     }
 
     /// Atomically update organization metadata without rewriting the transcript.
@@ -625,6 +595,7 @@ impl ThreadStore {
     fn finish_pending_delete(&self, id: &str) -> Result<(), StoreError> {
         let deleting = self.deleting_thread_path(id);
         if crate::storage::regular_exists_no_follow(&deleting)? {
+            self.forget_log(id);
             for path in [
                 self.messages_path(id),
                 self.clear_events_path(id)?,

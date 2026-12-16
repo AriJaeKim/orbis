@@ -669,17 +669,25 @@ fn sync(
     let deadline = Instant::now() + SYNC_TIMEOUT;
     let policy = purge::Policy::load(store)?;
     let mut progress = Progress::default();
-    let mut entries = 0;
-    let mut bytes = 0;
+
     let docs = path.with_file_name("docs.sqlite3");
-    let sync_docs = |repos, removed| {
-        purge::documents(&docs, repos, removed, deadline, &policy, fw_dir)
-    };
     if path == docs {
-        progress.files_pruned = sync_docs(&Default::default(), &BTreeSet::new())?;
+        progress.files_pruned = purge::documents(
+            &docs,
+            &Default::default(),
+            &BTreeSet::new(),
+            deadline,
+            &policy,
+            fw_dir,
+        )?;
         return Ok(progress);
     }
-    let (repos, removed, pending) = crate::rag_rebuild::write_index(path, deadline, "sync_timeout", true, |tx| {
+    let (removed, pending) = crate::rag_rebuild::sync_index(path, deadline, |tx| {
+        progress = Progress::default();
+        let mut entries = 0;
+        let mut bytes = 0;
+        let mut last_report = Instant::now();
+        policy.revalidate()?;
         let repos = file_policy::registered_roots(tx, "repos")?;
         let edges: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='edges')",
@@ -713,6 +721,7 @@ fn sync(
             if old.len() > MAX_ENTRIES {
                 return Err(rusqlite::Error::InvalidQuery);
             }
+            let mut current_docs = None;
             let mut dirs = Vec::new();
             if allowed(root)? {
                 storage::verify_dir_no_reparse(root).map_err(io_error)?;
@@ -761,14 +770,24 @@ fn sync(
                     }
                     progress.files_scanned += 1;
                     progress.languages.insert(lang);
-                    state.0.lock().unwrap_or_else(|e| e.into_inner()).progress = progress.clone();
+                    if progress.files_scanned == 1
+                        || last_report.elapsed() >= Duration::from_millis(100)
+                    {
+                        state.0.lock().unwrap_or_else(|e| e.into_inner()).progress =
+                            progress.clone();
+                        last_report = Instant::now();
+                    }
                     let hash = format!("blake3:{}", blake3::hash(&data).to_hex());
                     if lang == "markdown" && !document_schema_ready {
                         documents::ensure_schema(tx)?;
                         document_schema_ready = true;
                     }
+                    if lang == "markdown" && current_docs.is_none() {
+                        current_docs = Some(documents::current(tx, repo)?);
+                    }
                     if old.get(&file) == Some(&hash)
-                        && (lang != "markdown" || documents::current(tx, repo, &file, &hash)?)
+                        && (lang != "markdown"
+                            || current_docs.as_ref().and_then(|d| d.get(&file)) == Some(&hash))
                     {
                         old.remove(&file);
                         progress.files_skipped_unchanged += 1;
@@ -848,24 +867,17 @@ fn sync(
         progress.files_pruned += pruned;
         let pending = vectors && purge::stage_vectors(tx, "symbols", "repo")?;
         policy.revalidate()?;
-        Ok((repos, removed, pending))
+        #[cfg(test)]
+        if let Some(change) = document_tests::AFTER_DISCOVERY.take() {
+            change();
+        }
+        Ok((removed, pending))
     })?;
-    // A separate producer owns docs. Report its failure after finishing the
-    // already committed symbol work, so neither store can roll back the other.
-    let documents = sync_docs(&repos, &removed);
+    let documents = purge::sync_documents(path, &docs, &removed, deadline, &policy, fw_dir);
     if pending {
         purge::prune_vectors(path, deadline, true, fw_dir)?;
     }
     progress.files_pruned += documents?;
-    if !removed.is_empty() {
-        crate::rag_rebuild::write_index(path, deadline, "sync_timeout", true, |tx| {
-            let mut done = tx.prepare("DELETE FROM rag_pending_doc_purge WHERE repo=?")?;
-            for repo in removed {
-                done.execute([repo])?;
-            }
-            Ok(())
-        })?;
-    }
     Ok(progress)
 }
 
@@ -1168,8 +1180,13 @@ mod tests {
         fs::write(fx.root.join("two.py"), "def second(): pass").unwrap();
         fx.wait("new file indexed", |f| f.files() == 2);
         fx.wait_unchanged_tick(2);
-        assert_eq!(fx.skipped(), None);
         worker.shutdown();
+        // A periodic tick can legitimately skip while the previous scan is still running.
+        // Check the skip reason after an uncontended tick with the timer stopped.
+        fx.wait("idle indexer", |f| !f.job().1);
+        fx.tick(Some(10.0));
+        assert_eq!(fx.skipped(), None);
+        fx.wait_unchanged_tick(2);
     }
 
     #[test]

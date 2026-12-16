@@ -496,9 +496,20 @@ impl Scanner {
         }
         if !changed && previous.is_empty()
             && let Some((since, events)) = prior
-            && since == cutoff
+            && since <= cutoff
         {
-            self.events = Some((since, Arc::clone(&events)));
+            // The same files with a later cutoff retain the same duplicate
+            // precedence. Only rebuild the slice when an event actually expires.
+            let expired = events.partition_point(|(at, _)| *at < cutoff);
+            let events = if expired == 0 {
+                events
+            } else {
+                for state in self.files.values_mut() {
+                    state.prune_before(cutoff);
+                }
+                Events::from(&events[expired..])
+            };
+            self.events = Some((cutoff, Arc::clone(&events)));
             return Ok(events);
         }
         let mut seen: HashSet<Option<NonZeroU128>> = HashSet::new();
@@ -1044,6 +1055,27 @@ mod tests {
             ]
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn advancing_cutoff_reuses_events_until_one_expires() {
+        let (root, mut scan) = scanner("fw-tokens-cutoff");
+        let path = root.join("proj-a").join("s1.jsonl");
+        fs::write(
+            path,
+            row(
+                "m1",
+                "2026-12-04T22:00:01Z",
+                "claude-opus-5-5",
+                usage(10, 0, 0, 0),
+            ),
+        )
+        .unwrap();
+        let first = scan.load(T0).unwrap();
+        assert!(Arc::ptr_eq(&first, &scan.load(T0 + 1.0).unwrap()));
+        assert!(scan.load(T0 + 2.0).unwrap().is_empty());
+        assert_eq!(scan.load(T0).unwrap(), first);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

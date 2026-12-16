@@ -72,16 +72,21 @@ const CONTINUATION_BYTES: usize = 64;
 
 const FILTER: &str = "WHERE (?1 IS NULL OR status=?1) AND (?2 IS NULL OR priority=?2)
  AND (?3 IS NULL OR repo=?3) AND (?4=0 OR terminal_receipt_json IS NULL)";
+const ACTIVE_COUNTS: &str = "SELECT status, priority, COUNT(*) FROM backlog_items
+ WHERE terminal_receipt_json IS NULL GROUP BY status, priority";
+fn list_sql() -> String {
+    format!(
+        "{SELECT} {FILTER}
+ ORDER BY CASE WHEN priority='P0' THEN 0 WHEN status='orphan_no_pr' THEN 1 ELSE 2 END,priority,seq
+ LIMIT ?5 OFFSET ?6"
+    )
+}
 fn items(db: &Connection, f: &Filter, limit: u32) -> Result<Vec<Item>> {
     let offset = f.offset.unwrap_or_default();
     if !(0..=MAX_LIST_OFFSET).contains(&offset) {
         return Err(Error::Invalid);
     }
-    let mut stmt = db.prepare(&format!(
-        "{SELECT} {FILTER}
- ORDER BY CASE WHEN priority='P0' THEN 0 WHEN status='orphan_no_pr' THEN 1 ELSE 2 END,priority,seq
- LIMIT ?5 OFFSET ?6"
-    ))?;
+    let mut stmt = db.prepare(&list_sql())?;
     Ok(stmt
         .query_map(
             params![f.status, f.priority, f.repo, false, limit, offset],
@@ -97,10 +102,20 @@ struct Counts {
     by_priority: BTreeMap<String, i64>,
 }
 fn counts(db: &Connection, f: &Filter, active_only: bool) -> Result<Counts> {
-    let mut stmt = db.prepare(&format!(
-        "SELECT status, priority, COUNT(*) FROM backlog_items {FILTER} GROUP BY status, priority"
-    ))?;
-    let mut rows = stmt.query(params![f.status, f.priority, f.repo, active_only])?;
+    let active_summary =
+        active_only && f.status.is_none() && f.priority.is_none() && f.repo.is_none();
+    let mut stmt = if active_summary {
+        db.prepare(ACTIVE_COUNTS)?
+    } else {
+        db.prepare(&format!(
+            "SELECT status, priority, COUNT(*) FROM backlog_items {FILTER} GROUP BY status, priority"
+        ))?
+    };
+    let mut rows = if active_summary {
+        stmt.query([])?
+    } else {
+        stmt.query(params![f.status, f.priority, f.repo, active_only])?
+    };
     let mut counts = Counts::default();
     while let Some(row) = rows.next()? {
         let n: i64 = row.get(2)?;
@@ -225,3 +240,6 @@ pub fn backlog_documents(ledger: &Ledger) -> Result<Vec<Document>> {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod plan_tests;
