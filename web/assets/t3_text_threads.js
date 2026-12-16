@@ -14,7 +14,7 @@
   const DENSITY_LABEL = { text: "Text", cards: "Cards" };
   const SEEN_MAX_ENTRIES = 500;
   const AGE_REFRESH_MS = 30000;
-  const ROW_SELECTOR = "[data-chat-tid]";
+  const ROW_SELECTOR = "[data-chat-tid], .fw-chats-thread-item";
 
   function parseDensity(raw) {
     return raw === "cards" ? "cards" : DEFAULT_DENSITY;
@@ -232,7 +232,10 @@
       newBtn.parentNode.insertBefore(btn, newBtn);
     }
 
+    let initialized = false;
     function init() {
+      if (initialized) return;
+      initialized = true;
       mountToggle();
       applyDensity();
       const list = doc.getElementById("chatsThreadList");

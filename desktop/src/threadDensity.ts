@@ -33,11 +33,14 @@ export function parseThreadDensity(raw: unknown): ThreadDensity {
   return raw === "cards" ? "cards" : DEFAULT_THREAD_DENSITY;
 }
 
+let memoryDensity: ThreadDensity | null = null;
+
 export function loadThreadDensity(storage: DensityStorage | undefined = defaultStorage()): ThreadDensity {
+  if (!storage) return memoryDensity ?? DEFAULT_THREAD_DENSITY;
   try {
-    return parseThreadDensity(storage?.getItem(THREAD_DENSITY_STORAGE_KEY));
+    return parseThreadDensity(storage.getItem(THREAD_DENSITY_STORAGE_KEY));
   } catch {
-    return DEFAULT_THREAD_DENSITY;
+    return memoryDensity ?? DEFAULT_THREAD_DENSITY;
   }
 }
 
@@ -45,10 +48,17 @@ export function saveThreadDensity(
   density: ThreadDensity,
   storage: DensityStorage | undefined = defaultStorage(),
 ): void {
-  try {
-    storage?.setItem(THREAD_DENSITY_STORAGE_KEY, parseThreadDensity(density));
-  } catch {
-    /* storage unavailable (private mode): the choice stays in memory for this session */
+  const normalized = parseThreadDensity(density);
+  if (!storage) {
+    memoryDensity = normalized;
+  } else {
+    try {
+      storage.setItem(THREAD_DENSITY_STORAGE_KEY, normalized);
+      memoryDensity = null;
+    } catch {
+      /* storage unavailable (private mode): the choice stays in memory for this session */
+      memoryDensity = normalized;
+    }
   }
   if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
     window.dispatchEvent(new Event(THREAD_DENSITY_EVENT));

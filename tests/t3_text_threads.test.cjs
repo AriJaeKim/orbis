@@ -79,7 +79,7 @@ function makeDom({ storage = {}, now = Date.now() } = {}) {
       <button data-chat-tid="a" class="is-active" data-chat-updated="${iso(now - 5_000)}"><div class="fw-chats-thread-row1"><span>A</span></div></button>
       <button data-chat-tid="b" data-chat-updated="${iso(now - 120_000)}"><div class="fw-chats-thread-row1"><span>B</span></div></button>
       <button data-chat-tid="c" data-chat-updated=""><div class="fw-chats-thread-row1"><span>C</span></div></button>
-    </div></body>`, { url: "https://orbis.local/" });
+    </div></body>`, { url: "https://example.invalid/" });
   for (const [k, v] of Object.entries(storage)) dom.window.localStorage.setItem(k, v);
   return dom;
 }

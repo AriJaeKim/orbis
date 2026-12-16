@@ -20,12 +20,14 @@
 
 /* Compact thread list. */
 body.fw-thread-density-text .fw-chats-thread-list { gap: 1px; padding: 2px 6px 10px; }
+body.fw-thread-density-text #tab-overview .fw-chats-thread-item,
 body.fw-thread-density-text .fw-chats-thread-item {
   gap: 1px;
   padding: 5px 8px;
   border-radius: 6px;
   border-color: transparent;
 }
+body.fw-thread-density-text #tab-overview .fw-chats-thread-item.is-active,
 body.fw-thread-density-text .fw-chats-thread-item.is-active {
   background: var(--bg-raised);
   border-color: transparent;
