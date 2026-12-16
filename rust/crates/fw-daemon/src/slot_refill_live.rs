@@ -266,10 +266,7 @@ fn pacing_gate_with_toggles(
         }
     }
     // Use the same burn authority as the refill snapshot. An alias cannot opt us in.
-    let burn = modes["provider_pacing_modes"][provider] == "burn"
-        || toggles
-            .and_then(|t| t.providers.get(provider))
-            .is_some_and(|p| p.burn_mode);
+    let burn = provider_burn_mode(modes, toggles, provider);
     let hard_cap = configured_cap.unwrap_or(DEFAULT_HARD_CAP_PCT).min(if burn {
         100.0
     } else {
@@ -372,6 +369,13 @@ fn local(
 
 fn automatic_refill(t: &ToggleState) -> bool {
     t.engine_settings.as_ref().is_some_and(|e| e.slot_refill.enabled)
+}
+
+fn provider_burn_mode(modes: &Value, toggles: Option<&ToggleState>, provider: &str) -> bool {
+    modes["provider_pacing_modes"][provider] == "burn"
+        || toggles
+            .and_then(|t| t.providers.get(provider))
+            .is_some_and(|p| p.burn_mode)
 }
 
 fn candidate_capacity(
@@ -490,6 +494,7 @@ pub(crate) fn tick(
                 queue.sort_by_key(|c| (std::cmp::Reverse(c.priority), &c.task_id));
                 let mut checks = crate::worktrees::RefillChecks::default();
                 let mut held = HeldCursor::default();
+                let mut stopped_early = false;
                 for candidate in queue {
                     if checks.exhausted() || launched >= planned {
                         break;
@@ -531,7 +536,11 @@ pub(crate) fn tick(
                                     }
                                     fresh = effective_policy(settings, &config)
                                         .filter(|p| p.enabled).ok_or("refill_disabled")?;
-                                    let cap = candidate_capacity(settings, &fresh, &snapshot, &candidate.provider);
+                                    let live_burn =
+                                        provider_burn_mode(&modes, Some(settings), &candidate.provider);
+                                    let cap = crate::engine_limits_gate::refill_capacity(
+                                        settings, &fresh, live_burn,
+                                    );
                                     (&fresh, cap)
                                 } else {
                                     ram = sample_ram();
@@ -562,14 +571,19 @@ pub(crate) fn tick(
                         current = current.map(|n| n.saturating_add(1));
                     } else if outcome == "stream_limit" && current.is_some_and(|n| n < cap) {
                         continue;
-                    } else if outcome != "conflict" {
+                    } else if !matches!(outcome, "conflict" | "provider_held") {
+                        stopped_early = true;
                         break;
                     }
                 }
-                runtime.cursor = held.continuation(
-                    launched, routes.checks.exhausted() || checks.exhausted() || routes.rows_left == 0,
-                );
-                if launched > 0 && matches!(outcome, "conflict" | "stream_limit") {
+                runtime.cursor = if stopped_early {
+                    None
+                } else {
+                    held.continuation(
+                        launched, routes.checks.exhausted() || checks.exhausted() || routes.rows_left == 0,
+                    )
+                };
+                if launched > 0 && matches!(outcome, "conflict" | "stream_limit" | "provider_held") {
                     "launched"
                 } else {
                     outcome
