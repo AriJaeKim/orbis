@@ -422,3 +422,82 @@ fn slot_refill_resumes_after_approval_held_project_batch() {
     assert_eq!(db.query_row("SELECT count(*) FROM backlog_events WHERE event_kind='auto_refill_failed'",
         [], |r| r.get::<_, i64>(0)).unwrap(), 0);
 }
+
+#[test]
+fn slot_refill_held_cursor_uses_scan_order_only_without_launches() {
+    let mut held = HeldCursor::default();
+    // BL-10000 sorts before BL-9999 by task ID, after it by sequence.
+    held.record(&("P0".into(), 10000));
+    held.record(&("P0".into(), 9999));
+    assert_eq!(held.continuation(1, true), None);
+    assert_eq!(held.continuation(0, false), None);
+    assert_eq!(held.continuation(0, true), Some(("P0".into(), 10000)));
+}
+
+#[test]
+fn slot_refill_configured_disable_overrides_healthy_meter() {
+    let root = crate::storage::tests::TempDir::new("refill-registry");
+    let dir = root.path().join("daemon");
+    let _queued = queued(&dir);
+    set(&dir, true);
+    let runner = Arc::new(StubAgentRunner::new());
+    let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
+    for enabled in [false, true] {
+        let mut runtime = SlotRefillRuntime::with_providers(
+            crate::auto_policy::AutoPolicyStore::new(&dir),
+            json!({"codex":{"enabled":enabled}}),
+        );
+        super::super::tick(&mut runtime, &normal(), Some(epoch_now()), || Some(0),
+            Some(&svc), || Some(40.)).unwrap();
+        assert_eq!(runner.recorded_runs().len(), usize::from(enabled));
+    }
+}
+
+#[test]
+fn slot_refill_rechecks_locked_provider_pacing() {
+    for pacing in [json!({"mode":"hold"}), json!({"hard_cap_pct":30}), json!({"reserve_5h_pct":85})] {
+        let root = crate::storage::tests::TempDir::new("refill-held-provider");
+        let dir = root.path().join("daemon");
+        let (_, db, _, _) = queued(&dir);
+        set(&dir, true);
+        let runner = Arc::new(StubAgentRunner::new());
+        let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
+        let mut samples = 0;
+        tick(&dir, &normal(), Some(epoch_now()), || {
+            samples += 1;
+            if samples == 2 {
+                let patch = serde_json::from_value(json!({"provider_pacing":{"codex":pacing}})).unwrap();
+                ToggleStore::new(&dir).apply_patch(&patch, 456).unwrap();
+            }
+            Some(0)
+        }, Some(&svc), || Some(40.)).unwrap();
+        assert_eq!(summary(&dir)["dispatch_status"], "provider_held", "{pacing}");
+        assert!(runner.recorded_runs().is_empty());
+        assert_eq!(db.query_row("SELECT count(*) FROM refill_claims", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+}
+
+#[test]
+fn slot_refill_resumes_after_missing_directories_without_git_probes() {
+    let root = crate::storage::tests::TempDir::new("refill-row-limit");
+    let dir = root.path().join("daemon");
+    let (_, db, id, _) = queued(&dir);
+    db.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?1)
+        INSERT INTO backlog_items(repo,title,priority,status,worktree,created_at,updated_at)
+        SELECT 'missing-'||i,title,'P0','todo',worktree||'/missing-'||i,created_at,updated_at
+        FROM backlog_items,n WHERE id=?2", rusqlite::params![MAX_SCAN_ROWS as i64, id]).unwrap();
+    set(&dir, true);
+    let mut runtime = SlotRefillRuntime::new(crate::auto_policy::AutoPolicyStore::new(&dir));
+    for first in [true, false] {
+        super::super::tick(&mut runtime, &normal(), Some(epoch_now()), || Some(0),
+            None, || Some(40.)).unwrap();
+        let doc: Value = serde_json::from_slice(&fs::read(dir.join(OUTPUT_FILE)).unwrap()).unwrap();
+        if first {
+            assert_eq!(doc["candidates"], json!([]));
+            assert_eq!(runtime.cursor, Some(("P0".into(), MAX_SCAN_ROWS as i64 + 1)));
+        } else {
+            assert_eq!(doc["candidates"][0]["task_id"], id);
+            assert!(runtime.cursor.is_none());
+        }
+    }
+}
