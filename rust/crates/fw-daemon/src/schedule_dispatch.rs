@@ -183,6 +183,21 @@ impl CompletionSink for Completions {
     }
 }
 
+fn delegate_outcome(event: CompletionEvent) -> Result<String, String> {
+    if event.state == crate::threads::DelegateState::Cancelled {
+        return Err("delegate_cancelled".into());
+    }
+    let text = event.summary.unwrap_or_else(|| {
+        format!("delegate {}: {}", event.run_id, event.state.as_str())
+    });
+    // Dispatch measures delivery. A BLOCKED report remains unsuccessful in the delegate wake.
+    if event.state.has_reply() {
+        Ok(text)
+    } else {
+        Err(text)
+    }
+}
+
 fn failure(response: Response) -> String {
     let body = serde_json::from_slice::<Value>(&response.body).unwrap_or_default();
     let error = &body["error"];
@@ -467,17 +482,7 @@ impl ScheduleRoutes {
                         Err(reason) => return Err(reason),
                     }
                 }
-                if event.state == crate::threads::DelegateState::Cancelled {
-                    return Err("delegate_cancelled".into());
-                }
-                let text = event.summary.unwrap_or_else(|| {
-                    format!("delegate {}: {}", event.run_id, event.state.as_str())
-                });
-                if event.state == crate::threads::DelegateState::Completed {
-                    Ok(text)
-                } else {
-                    Err(text)
-                }
+                delegate_outcome(event)
             }
             ExecutionMode::Direct => unreachable!("direct CLI is handled before console routing"),
         }
@@ -561,13 +566,8 @@ mod tests {
 
     #[test]
     fn schedule_delegate_routes_captured_reply_beyond_event_summary() {
+        use crate::threads::DelegateState::*;
         let subscriptions = Completions::default();
-        let (tx, rx) = mpsc::channel();
-        subscriptions
-            .0
-            .lock()
-            .unwrap()
-            .insert("sched-demo".into(), tx);
         let full = "測試\n".repeat(6_000);
         let event = CompletionEvent {
             run_id: "sched-demo".into(),
@@ -578,11 +578,19 @@ mod tests {
             summary: Some("short".into()),
             emitted_at: Utc::now().to_rfc3339(),
         };
-        subscriptions.emit_with_reply(event.clone(), Some(&full));
-        assert_eq!(
-            rx.try_recv().unwrap().summary.as_deref(),
-            Some(full.as_str())
-        );
+        for state in [Completed, NoChange, Blocked] {
+            let (tx, rx) = mpsc::channel();
+            subscriptions.0.lock().unwrap().insert(event.run_id.clone(), tx);
+            let reply = format!("{}: {full}", state.as_str().to_uppercase());
+            subscriptions.emit_with_reply(CompletionEvent { state, ..event.clone() }, Some(&reply));
+            let delivered = rx.try_recv().unwrap();
+            assert_eq!(delivered.state, state);
+            assert_eq!(delegate_outcome(delivered), Ok(reply));
+        }
+        for (state, reason) in [(Failed, "short"), (Cancelled, "delegate_cancelled")] {
+            let failed = CompletionEvent { state, ..event.clone() };
+            assert_eq!(delegate_outcome(failed), Err(reason.into()));
+        }
         assert_eq!(event.summary.as_deref(), Some("short"));
         assert!(subscriptions.0.lock().unwrap().is_empty());
     }

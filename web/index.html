@@ -18703,6 +18703,26 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <div id="rpEditor" hidden></div>
               <details><summary>Raw JSON</summary><pre id="rpJson" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:24rem;overflow:auto"></pre></details>
               <div id="rpStatus" class="setting-desc" role="status"></div>
+              <details id="rpReceipts" hidden>
+                <summary>Blind review receipts</summary>
+                <p class="setting-desc">Save your private code and verdict until all reviewers have committed. Revealing publishes both to the daemon. A receipt does not authorize a merge.</p>
+                <div class="setting-row">
+                  <label>Review ID <input id="rpReviewId" maxlength="64" placeholder="review-1"></label>
+                  <button type="button" class="mini-btn" id="rpLookup">Look up receipt</button>
+                </div>
+                <div class="setting-row">
+                  <label>Pull request or head SHA <input id="rpTarget" placeholder="#123"></label>
+                  <label>Author family <select id="rpAuthor"></select></label>
+                  <label>Reviewer family <select id="rpReviewer"></select></label>
+                </div>
+                <div class="setting-row">
+                  <label>Verdict <select id="rpVerdict"><option value="">Choose</option><option>ACCEPT</option><option>REVISE</option></select></label>
+                  <button type="button" class="mini-btn" id="rpCommit">Commit verdict</button>
+                  <label>Private code <input id="rpNonce" autocomplete="off" spellcheck="false" placeholder="Generated on commit"></label>
+                  <button type="button" class="mini-btn" id="rpReveal">Reveal verdict</button>
+                </div>
+                <pre id="rpReceipt" role="status" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
+              </details>
             </section>
           </div>
 
@@ -84030,5 +84050,6 @@ import("./assets/generated/v1-routes.js").then(({ V1_ROUTES }) => {
 <script defer src="assets/hooks_loops_controller.js"></script>
 <script defer src="assets/runtime_badges.js"></script>
 <script id="fwAgentRulesEditorScript" defer src="assets/agent_rules_editor.js"></script>
+<script defer src="assets/safety_guardrails_panel.js"></script>
 </body>
 </html>

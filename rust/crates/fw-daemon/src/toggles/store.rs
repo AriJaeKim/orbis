@@ -379,6 +379,9 @@ impl ToggleStore {
                 Some(model.clone())
             };
         }
+        if let Some(safety) = &patch.safety_guardrails {
+            next.safety_guardrails.apply(safety);
+        }
         if let Some(ref mfa_patch) = patch.multi_family_approval {
             if let Some(v) = mfa_patch.enabled {
                 next.multi_family_approval.enabled = v;

@@ -124,6 +124,11 @@ fn entry_view(e: &ModelEntry, file: &DriftFile, now_ms: i64) -> Value {
         "last_seen_ms": e.last_seen_ms,
         "telemetry": telemetry_view(&e.telemetry),
         "canary": e.canary,
+        "canary_check": {
+            "canary_id": e.canary.canary_id,
+            "last_checked_at": e.canary.last_checked_at,
+            "status": e.canary.last_result,
+        },
         "canary_budget": file.canary_budgets.get(&budget_key(&e.provider, &e.model)),
     })
 }
@@ -167,9 +172,14 @@ pub(crate) fn respond(
     };
     let now_ms = now.timestamp_millis();
     match route {
-        DriftRoute::View => match store.load() {
-            Ok(file) => json_response(200, &drift_view(&file, now_ms)),
-            Err(err) => map_error(err),
+        DriftRoute::View => match (store.load(), store.canary_guard_enabled()) {
+            (Ok(file), Ok(enabled)) => {
+                let mut view = drift_view(&file, now_ms);
+                view["mutation_and_drift_canaries"] = json!(enabled);
+                view["canaries_enabled"] = json!(enabled && file.config.enabled && file.config.canaries_enabled);
+                json_response(200, &view)
+            }
+            (Err(err), _) | (_, Err(err)) => map_error(err),
         },
         DriftRoute::Outcome => {
             let outcome: TurnOutcome = match parse_body(head.body, MAX_OUTCOME_BODY_BYTES) {

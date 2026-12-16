@@ -1,4 +1,5 @@
 mod approval;
+mod safety_guardrails;
 mod burn_mode;
 mod http;
 mod pacing;

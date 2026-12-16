@@ -185,6 +185,53 @@ pub struct TogglePatch {
     pub default_schedule_model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub multi_family_approval: Option<Value>,
+    #[serde(
+        default,
+        deserialize_with = "crate::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "SafetyGuardrailsPatch")]
+    pub safety_guardrails: Option<SafetyGuardrailsPatch>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SafetyGuardrailsPatch {
+    #[serde(
+        default,
+        deserialize_with = "crate::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "bool")]
+    pub protected_path_overlay_and_diff_gate: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "bool")]
+    pub signed_junit_merge_receipts: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "bool")]
+    pub claude_ml_context_isolation: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "bool")]
+    pub commit_reveal_blind_review_receipts: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "bool")]
+    pub mutation_and_drift_canaries: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]

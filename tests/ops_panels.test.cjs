@@ -273,6 +273,17 @@ test("renders live telemetry, wake, prs, delegates, experiments, reviews, and di
   assert.deepEqual(expPut.body, { expected_revision: 3, enabled: true });
 });
 
+test("blocked and no_change delegates are terminal and cannot be cancelled", async () => {
+  const delegates = ["blocked", "no_change"].map(state => ({ id: state, provider: "codex", state }));
+  const { monitor, api } = mountPanels(url => url === "/v1/delegates"
+    ? { status: 200, body: { delegates } }
+    : { status: 404, body: {} });
+  await api.refreshAll();
+  const panel = findNode(monitor, n => n.id === "fwOpsDelegates");
+  assert.match(allText(panel), /0 active \/ 2.*blocked.*no_change/);
+  assert.doesNotMatch(allText(panel), /Cancel/);
+});
+
 test("error and unavailable states never render unknown as 0", async () => {
   const { monitor, api } = mountPanels((url) => {
     if (url === "/v1/telemetry/resources") {

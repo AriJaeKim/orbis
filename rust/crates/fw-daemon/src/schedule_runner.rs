@@ -158,10 +158,12 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
             && (direct || run.use_schedule_provider || run.execution_mode == crate::schedules::ExecutionMode::Delegate);
         if pin {
             let (status, providers) = snapshot.as_ref().ok_or("schedule_snapshot_unavailable")?;
+            let state = self.toggles.as_ref().and_then(|store| store.load().ok());
             let admitted = admission::admit_pin(
                 &Snapshot { status, providers },
                 &req.provider,
                 req.model.as_deref(),
+                &admission::schedule_policy(&req, state.as_ref()),
                 run.compute.unwrap_or_default(),
                 is_orchestrator,
                 (self.memory_fn)(),

@@ -89,6 +89,8 @@ pub enum DelegateState {
     Starting,
     Working,
     Completed,
+    Blocked,
+    NoChange,
     Failed,
     Cancelled,
 }
@@ -99,23 +101,31 @@ impl DelegateState {
             Self::Starting => "starting",
             Self::Working => "working",
             Self::Completed => "completed",
+            Self::Blocked => "blocked",
+            Self::NoChange => "no_change",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
         }
     }
 
     pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+        !matches!(self, Self::Starting | Self::Working)
+    }
+
+    pub(crate) fn succeeded(self) -> bool {
+        matches!(self, Self::Completed | Self::NoChange)
+    }
+
+    /// A blocked worker delivered a report even though the task did not succeed.
+    pub(crate) fn has_reply(self) -> bool {
+        self.succeeded() || self == Self::Blocked
     }
 
     pub fn can_transition_to(self, next: Self) -> bool {
         match self {
-            Self::Starting => matches!(
-                next,
-                Self::Working | Self::Completed | Self::Failed | Self::Cancelled
-            ),
-            Self::Working => matches!(next, Self::Completed | Self::Failed | Self::Cancelled),
-            Self::Completed | Self::Failed | Self::Cancelled => false,
+            Self::Starting => next == Self::Working || next.is_terminal(),
+            Self::Working => next.is_terminal(),
+            Self::Completed | Self::Blocked | Self::NoChange | Self::Failed | Self::Cancelled => false,
         }
     }
 }

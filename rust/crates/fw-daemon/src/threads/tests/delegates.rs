@@ -241,14 +241,11 @@ fn compact_settled_delegate_preview_preserves_failed_diagnostics_and_compacts_se
         "FATAL: build failed at crate::threads:42\n{}",
         "backtrace frame -> ".repeat(250)
     );
-    let failed = make_delegate(DelegateState::Failed, Some(full_error.clone()));
-    for limit in [SETTLED_PREVIEW_MAX_CHARS, TINY_MAX_CHARS, 0] {
-        let kept = compact_settled_delegate_preview(&failed, limit);
-        assert_eq!(
-            kept.summary.as_deref(),
-            Some(full_error.as_str()),
-            "Failed delegate diagnostics must NEVER be truncated at limit={limit}"
-        );
+    for state in [DelegateState::Failed, DelegateState::Blocked] {
+        let diagnostic = make_delegate(state, Some(full_error.clone()));
+        for limit in [SETTLED_PREVIEW_MAX_CHARS, TINY_MAX_CHARS, 0] {
+            assert_eq!(compact_settled_delegate_preview(&diagnostic, limit), diagnostic);
+        }
     }
 
     // 6. Non-settled runs (Starting, Working) are not truncated.

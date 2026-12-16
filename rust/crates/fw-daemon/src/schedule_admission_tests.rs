@@ -24,6 +24,41 @@ mod schedule_admission_tests {
     }
 
     #[test]
+    fn direct_auto_ml_isolation_covers_preferred_pin_and_reselection() {
+        use crate::storage::tests::temp_root;
+        use crate::toggles::{TogglePatch, ToggleStore};
+
+        let root = temp_root("schedule-ml-isolation");
+        let store = ToggleStore::new(&root);
+        let exec = Arc::new(StubPromptExecutor::new("ok"));
+        let dispatcher = PromptExecutorScheduleDispatcher::new(exec.clone())
+            .with_toggle_store(store.clone())
+            .with_schedule_test_memory()
+            .with_now_fn(fixed_now)
+            .with_cloud_fallback_snapshot(cloud_snapshot_for_test());
+        let mut run = schedule_run_for_fallback_test();
+        run.prompt = "Review embeddings".into();
+        dispatcher.dispatch(&run).unwrap();
+        let mut patch = TogglePatch {
+            default_schedule_provider: Some("claude".into()),
+            ..Default::default()
+        };
+        store.apply_patch(&patch, 100).unwrap();
+        dispatcher.dispatch(&run).unwrap();
+        patch.safety_guardrails = Some(serde_json::from_value(
+            json!({"claude_ml_context_isolation": false}),
+        ).unwrap());
+        store.apply_patch(&patch, 101).unwrap();
+        dispatcher.dispatch(&run).unwrap();
+        let calls = exec.recorded.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_ne!(calls[0].provider, "claude");
+        assert_ne!(calls[1].provider, "claude");
+        assert_eq!(calls[2].provider, "claude");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn pins_require_a_snapshot_before_any_execution_mode() {
         let exec = Arc::new(StubPromptExecutor::new("unexpected"));
         let dispatcher =
@@ -72,6 +107,7 @@ mod schedule_admission_tests {
                 &Snapshot { status: &status, providers: &providers },
                 "codex",
                 None,
+                &AutoRoutePolicy::default(),
                 target().compute.unwrap(),
                 true,
                 None,

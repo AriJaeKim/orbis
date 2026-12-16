@@ -142,3 +142,18 @@ fn engine_settings_require_daemon_fields() {
         assert!(parse(missing).is_err(), "missing {key}");
     }
 }
+
+#[test]
+fn guardrail_patch_rejects_unknown_and_null_fields() {
+    use serde_json::from_value;
+    for value in [
+        json!(null),
+        json!({"unknown": true}),
+        json!({"claude_ml_context_isolation": null}),
+    ] {
+        assert!(from_value::<TogglePatch>(json!({"safety_guardrails": value})).is_err());
+    }
+    let body = json!({"safety_guardrails": {"claude_ml_context_isolation": false}});
+    let patch = from_value::<TogglePatch>(body.clone()).unwrap();
+    assert_eq!(serde_json::to_value(patch).unwrap(), body);
+}

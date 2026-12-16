@@ -109,6 +109,8 @@ class ArchitectureMapTests(unittest.TestCase):
         expected = {
             ("POST", "/v1/connectors/{id}/test"), ("PUT", "/v1/hooks/pretool-rules"),
             ("POST", "/v1/experiments/{id}/record-epoch"), ("PATCH", "/v1/models/drift/config"),
+            ("POST", "/v1/review-process/commit"), ("POST", "/v1/review-process/reveal"),
+            ("GET", "/v1/review-process/receipts/{id}"),
             ("DELETE", "/v1/review-process/profiles/{id}"), ("POST", "/v1/cores/{id}/duplicate"),
             ("GET", "/v1/schedules/{id}/runs/{run}/artifact"), ("POST", "/v1/threads/import-handoff"),
             ("POST", "/v1/integrations/t3/threads/{id}/send"), ("GET", "/api/thread"),

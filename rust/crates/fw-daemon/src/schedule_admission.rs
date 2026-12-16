@@ -142,13 +142,27 @@ pub(super) fn request(context: ComputeContext) -> DispatchEvalRequest {
         scope_size: Some(ScopeSize::Medium),
         author_provider: context.author_provider,
         touched_paths: None,
+        touches_ml: None,
+        prompt_context: None,
     }
 }
 
+pub(in crate::web_host_routes) fn schedule_policy(
+    request: &ResolvedPromptRequest,
+    state: Option<&ToggleState>,
+) -> AutoRoutePolicy {
+    let mut policy = AutoRoutePolicy::default();
+    policy.sync_ml_isolation(state);
+    request.inspect_outbound(&mut policy);
+    policy
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn admit_pin(
     snap: &Snapshot<'_>,
     name: &str,
     model: Option<&str>,
+    policy: &AutoRoutePolicy,
     context: ComputeContext,
     is_orchestrator: bool,
     live: Option<MemorySnapshot>,
@@ -172,7 +186,7 @@ pub(crate) fn admit_pin(
                 is_orchestrator,
                 tier: Some(ModelTier::MidWeight),
                 rule: None,
-                policy: None,
+                policy: Some(policy),
             },
             |candidate| candidate == kind,
         );
@@ -209,6 +223,7 @@ pub(in crate::web_host_routes) fn auto_cli(
     memory: Option<MemorySnapshot>,
     is_orchestrator: bool,
     now: DateTime<Utc>,
+    policy: &AutoRoutePolicy,
 ) -> Option<(String, Option<String>)> {
     let memory = safe_memory(status, providers, memory).ok()?;
     let decision = evaluate_for_tier(
@@ -219,6 +234,7 @@ pub(in crate::web_host_routes) fn auto_cli(
         now,
         TierSelection {
             is_orchestrator,
+            policy: Some(policy),
             ..Default::default()
         },
         |kind| {

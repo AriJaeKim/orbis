@@ -52,12 +52,13 @@ pub(crate) fn select_vision_candidate_from_map(
     status: &Value,
     providers: &Value,
     executor: Option<&dyn PromptExecutor>,
+    task_policy: &AutoRoutePolicy,
     risk: RiskLevel,
     toggles: Option<&ToggleState>,
     now: DateTime<Utc>,
 ) -> Result<(String, Option<String>), PromptError> {
-    let mut policy = AutoRoutePolicy::fail_safe_cloud(VISION_UNAVAILABLE_CODE);
-    // Constrain eligibility independently of the task's tier preference.
+    // Override tier preference for vision, retaining task, isolation and managed policy.
+    let mut policy = task_policy.clone();
     policy.is_high_risk = false;
     policy.allowed_providers = ["claude", "codex", "antigravity"]
         .into_iter()

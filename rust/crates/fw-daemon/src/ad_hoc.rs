@@ -772,6 +772,7 @@ impl AdHocStore {
                 &req.touched_paths,
                 now,
             );
+            policy.sync_ml_isolation(toggle_state.as_ref());
             policy.managed = managed.clone();
             apply_pacing_holds_to_policy(
                 &mut policy,
@@ -824,6 +825,7 @@ impl AdHocStore {
                 snap.status,
                 snap.providers,
                 Some(executor.as_ref()),
+                auto_route_policy.as_ref().expect("auto image policy"),
                 cloud_risk,
                 toggle_state.as_ref(),
                 now,
@@ -993,7 +995,7 @@ impl AdHocStore {
                         executor.as_ref(),
                         &worker_req,
                         trace_store.as_deref(),
-                        fallback_ctx.as_ref(),
+                        fallback_ctx,
                         &mut || uploads.commit(),
                     )
                 }));
@@ -1072,7 +1074,7 @@ fn run_detached_worker(
     executor: &dyn PromptExecutor,
     resolved: &ResolvedPromptRequest,
     trace_store: Option<&PromptTraceStore>,
-    fallback_ctx: Option<&AutoFallbackContext>,
+    fallback_ctx: Option<AutoFallbackContext>,
     handoff: &mut dyn FnMut(),
 ) -> Result<crate::web_host_routes::PromptExecutionOutput, PromptError> {
     match fallback_ctx {

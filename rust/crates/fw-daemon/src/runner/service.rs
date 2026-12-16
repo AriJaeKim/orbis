@@ -74,6 +74,13 @@ pub(super) struct CoordinatedSink {
 }
 
 impl CompletionSink for CoordinatedSink {
+    fn intentional_exits_enabled(&self) -> bool {
+        let dir = self.store.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .state_dir().to_owned();
+        crate::toggles::ToggleStore::new(dir).load()
+            .map_or(true, |t| t.safety_guardrails.mutation_and_drift_canaries)
+    }
+
     fn worker_launching(&self, id: &str) -> std::io::Result<()> {
         if id.starts_with("refill-BL-") {
             let dir = self.store.lock().map_err(|_| std::io::Error::other("store poisoned"))?

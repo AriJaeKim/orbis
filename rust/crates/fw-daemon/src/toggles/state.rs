@@ -273,6 +273,8 @@ pub struct ToggleState {
     #[serde(default)]
     pub multi_family_approval: MultiFamilyApprovalConfig,
     #[serde(default)]
+    pub safety_guardrails: SafetyGuardrailsConfig,
+    #[serde(default)]
     pub persisted_revision: u64,
     pub updated_at_ms: i64,
 }
@@ -309,6 +311,7 @@ impl Default for ToggleState {
             default_schedule_provider: None,
             default_schedule_model: None,
             multi_family_approval: MultiFamilyApprovalConfig::default(),
+            safety_guardrails: SafetyGuardrailsConfig::default(),
             persisted_revision: 0,
             updated_at_ms: 0,
         }
@@ -518,6 +521,8 @@ pub struct TogglePatch {
     pub default_schedule_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multi_family_approval: Option<MultiFamilyApprovalPatch>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub safety_guardrails: Option<SafetyGuardrailsPatch>,
 }
 
 fn present<'de, D, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error>

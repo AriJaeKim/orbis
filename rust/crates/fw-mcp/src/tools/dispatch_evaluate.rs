@@ -15,6 +15,8 @@ pub(super) fn task_properties() -> Value {
         "scope_size": {"type":"string", "enum":["small","medium","large"]},
         "author_provider": {"type":"string","enum":["claude","codex","gemini","antigravity","agy","qwen4","bonsai"]},
         "text_only": boolean(),
+        "touches_ml": boolean(),
+        "prompt_context": string(MAX_BODY_BYTES),
         "touched_paths": {"type":"array","maxItems":MAX_PATHS,"items":string(MAX_PATH_BYTES)}
     })
 }

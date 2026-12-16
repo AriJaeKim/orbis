@@ -93,7 +93,7 @@ export interface AppendThreadMessageResponse {
   thread: DaemonThreadRecord;
 }
 
-export type DelegateState = "starting" | "working" | "completed" | "failed" | "cancelled";
+export type DelegateState = "starting" | "working" | "completed" | "failed" | "cancelled" | "blocked" | "no_change";
 
 export interface DaemonDelegateRun {
   id: string;

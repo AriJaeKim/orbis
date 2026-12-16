@@ -60,9 +60,18 @@ pub(super) fn dispatch(
             &[],
             now,
         );
+        policy.sync_ml_isolation(toggle_state.as_ref());
         policy.managed = managed.cloned();
         policy
     });
+    let mut explicit = AutoRoutePolicy::default();
+    if auto_route_policy.is_none() && inherited.is_none() {
+        explicit.sync_ml_isolation(toggle_state.as_ref());
+        resolved.inspect_outbound(&mut explicit);
+        if explicit.excludes_ml_endpoint(&resolved.provider) {
+            return Err(error(409, "claude_ml_context_excluded"));
+        }
+    }
     let started = Instant::now();
     let prompt_id = resolved.prompt_id.clone();
     let mut handoff = || {
@@ -96,7 +105,7 @@ pub(super) fn dispatch(
             toggles: toggle_state,
             now,
         };
-        match auto_fallback::dispatch_auto(executor, resolved, trace_store, &fallback_ctx, &mut handoff)
+        match auto_fallback::dispatch_auto(executor, resolved, trace_store, fallback_ctx, &mut handoff)
         {
             Ok(success) => (Ok(success.output), success.attempts),
             Err(failure) => {
@@ -119,7 +128,8 @@ pub(super) fn dispatch(
             &compute.attempts,
             &mut handoff,
             |name| {
-                schedule_runner::admission::scheduled_allowed(name, managed)
+                !explicit.excludes_ml_endpoint(name)
+                    && schedule_runner::admission::scheduled_allowed(name, managed)
                     && !toggle_unavailable
                     && (orchestrator
                         || !endpoint_is_held(

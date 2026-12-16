@@ -269,10 +269,10 @@ def helper_operations(root, dispatch, constants):
     if "review_process_routes::Target::parse(path)" in dispatch:
         source = rust(root / "review_process_routes.rs")
         policy = helper_policy(source, "allowed_methods")
-        for key, variant in re.findall(r'(\w+) => Some\(Self::(\w+)\)', source):
+        for key, variant in re.findall(r'([\w:]+) => Some\(Self::(\w+)\)', source):
             for verb in policy[variant]:
                 yield verb, constants["crate::review_process_routes::" + key]
-        for key, variant in re.findall(r'path.strip_prefix\((\w+)\).*?Self::(\w+)\(id\)', source, re.S):
+        for key, variant in re.findall(r'path.strip_prefix\(([\w:]+)\).*?Self::(\w+)\(id\)', source, re.S):
             for verb in policy[variant]:
                 yield verb, constants["crate::review_process_routes::" + key] + "{id}"
     if "Resource::ModelDrift(" in dispatch:

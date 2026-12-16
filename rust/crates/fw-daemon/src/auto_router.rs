@@ -474,6 +474,7 @@ impl AutoRouteTier {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AutoRoutePolicy {
     pub(crate) task: Option<crate::dispatch_eval::DispatchEvalRequest>,
+    pub(crate) claude_ml_context_isolation: bool,
     pub(crate) feedback: crate::model_registry::Feedback,
     pub(crate) revision: i64,
     pub(crate) delegate_mode: crate::auto_policy::AutoDelegateMode,
@@ -507,6 +508,7 @@ impl Default for AutoRoutePolicy {
             drift: BTreeMap::new(),
             calibration: Default::default(),
             task: None,
+            claude_ml_context_isolation: true,
             feedback: Default::default(),
             revision: 0,
             delegate_mode: Default::default(),
@@ -556,13 +558,20 @@ impl AutoRoutePolicy {
         now: chrono::DateTime<chrono::Utc>,
     ) -> Self {
         let Ok(policy) = policy_store.map(|s| s.load()).transpose() else {
-            return Self::fail_safe_cloud("auto_policy_unavailable");
+            let mut route = Self::fail_safe_cloud("auto_policy_unavailable");
+            route.set_task_context(prompt, touched_paths);
+            return route;
         };
         let policy = policy.unwrap_or_default();
         let profiles = eval_store.and_then(|s| s.load_profiles().ok());
         let classified = policy.classify_for_auto(policy_store, prompt, touched_paths);
         let mut route = Self::from_classification(&policy, classified, profiles.as_ref());
-        route.task = Some(crate::dispatch_eval::DispatchEvalRequest::inferred(&route.category, touched_paths));
+        route.set_task_context(prompt, touched_paths);
+        if let Some(store) = policy_store
+            && let Ok(state) = crate::toggles::ToggleStore::new(store.state_dir()).load()
+        {
+            route.claude_ml_context_isolation = state.safety_guardrails.claude_ml_context_isolation;
+        }
         if policy.auto_adjust_capabilities
             && let Some(store) = eval_store
         {
@@ -597,7 +606,26 @@ impl AutoRoutePolicy {
         capabilities: Option<&ProviderCapabilitiesFile>,
     ) -> Self {
         let classified = policy.classify_for_auto(None, prompt, touched_paths);
-        Self::from_classification(policy, classified, capabilities)
+        let mut route = Self::from_classification(policy, classified, capabilities);
+        route.set_task_context(prompt, touched_paths);
+        route
+    }
+
+    pub(crate) fn sync_ml_isolation(&mut self, state: Option<&crate::toggles::ToggleState>) {
+        if let Some(state) = state {
+            self.claude_ml_context_isolation = state.safety_guardrails.claude_ml_context_isolation;
+        }
+    }
+
+    pub(crate) fn excludes_ml_endpoint(&self, provider: &str) -> bool {
+        self.claude_ml_context_isolation
+            && self.task.as_ref().is_some_and(|task| task.excludes_claude_endpoint(provider))
+    }
+
+    fn set_task_context(&mut self, prompt: &str, touched_paths: &[String]) {
+        let mut task = crate::dispatch_eval::DispatchEvalRequest::inferred(&self.category, touched_paths);
+        task.inspect_prompt(prompt);
+        self.task = Some(task);
     }
 
     pub(crate) fn from_classification(
@@ -646,14 +674,9 @@ impl AutoRoutePolicy {
             max_concurrent_local_requests: policy.resource_guards.max_concurrent_local_requests
                 as usize,
             capability_scores,
-            drift: BTreeMap::new(),
-            calibration: Default::default(),
-            task: None,
-            feedback: Default::default(),
             revision: policy.updated_at_ms,
             delegate_mode: policy.auto_delegate_mode,
-            task_routing_applied: false,
-            managed: None,
+            ..Self::default()
         }
     }
 
@@ -666,16 +689,7 @@ impl AutoRoutePolicy {
             category: CATEGORY_HIGH_RISK_SENSITIVE.to_owned(),
             matched_rules: vec![reason_rule.to_owned()],
             allowed_providers: vec!["cloud".to_owned()],
-            max_concurrent_local_requests: MAX_CONCURRENT_LOCAL_REQUESTS,
-            capability_scores: BTreeMap::new(),
-            drift: BTreeMap::new(),
-            calibration: Default::default(),
-            task: None,
-            feedback: Default::default(),
-            revision: 0,
-            delegate_mode: Default::default(),
-            task_routing_applied: false,
-            managed: None,
+            ..Self::default()
         }
     }
 
@@ -700,7 +714,9 @@ impl AutoRoutePolicy {
     /// Returns `true` when a specific loopback/cloud provider ID is permitted by this policy.
     #[must_use]
     pub fn allows_endpoint(&self, provider: &str) -> bool {
-        if !crate::managed::allows(self.managed.as_ref(), provider) {
+        if !crate::managed::allows(self.managed.as_ref(), provider)
+            || self.excludes_ml_endpoint(provider)
+        {
             return false;
         }
         if self.is_high_risk {

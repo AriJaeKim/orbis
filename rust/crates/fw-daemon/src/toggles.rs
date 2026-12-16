@@ -27,6 +27,7 @@ use std::{
 mod approval;
 mod providers;
 mod routes;
+mod safety_guardrails;
 mod sharing;
 mod state;
 mod store;
@@ -42,6 +43,7 @@ pub use providers::{
     ProviderPacingPatch, ProviderPacingSettings, ProviderTogglePatch, ProviderToggleSettings,
 };
 pub(crate) use routes::{pace_models, respond_toggles};
+pub use safety_guardrails::{SafetyGuardrailsConfig, SafetyGuardrailsPatch};
 pub use sharing::{
     FleetCapability, FleetSharingConfig, FleetSharingPatch, PeerSharingOverrides,
     PeerSharingOverridesPatch,

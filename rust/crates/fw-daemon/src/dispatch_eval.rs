@@ -25,6 +25,10 @@
 
 pub(crate) mod usage;
 mod models;
+mod ml_isolation;
+#[cfg(test)]
+mod ml_isolation_tests;
+mod request;
 pub(crate) use models::{ASTRA_MODEL, TERRA_MODEL, model_for, select_tier};
 use models::{tier_tiebreak_rank, worker_model};
 
@@ -108,41 +112,10 @@ pub struct DispatchEvalRequest {
     pub author_provider: Option<ProviderKind>,
     #[serde(default)]
     pub touched_paths: Option<Vec<String>>,
-}
-
-impl DispatchEvalRequest {
-    pub(crate) fn inferred(category: &str, paths: &[String]) -> Self {
-        use crate::auto_policy::*;
-        Self {
-            task_kind: match category {
-                CATEGORY_REVIEW_QA => TaskKind::Review,
-                CATEGORY_TESTING_VERIFICATION => TaskKind::Verification,
-                CATEGORY_RESEARCH_ANALYSIS => TaskKind::Research,
-                _ => TaskKind::Implementation,
-            },
-            risk_level: crate::dispatch_eval::RiskLevel::Medium,
-            scope_size: None,
-            touched_paths: Some(paths.to_vec()),
-            author_provider: None,
-        }
-    }
-
-    pub(crate) fn paths(&self) -> &[String] {
-        self.touched_paths.as_deref().unwrap_or_default()
-    }
-
-    pub(crate) fn valid_paths(&self) -> bool {
-        self.paths().len() <= crate::auto_policy::MAX_CLASSIFY_TOUCHED_PATHS
-            && self.paths().iter().all(|path| !path.trim().is_empty()
-                && path.len() <= crate::auto_policy::MAX_TOUCHED_PATH_LEN
-                && !path.chars().any(char::is_control))
-    }
-
-    /// Effective scope size (`medium` when omitted or `null`).
-    #[must_use]
-    pub fn effective_scope(&self) -> ScopeSize {
-        self.scope_size.unwrap_or_default()
-    }
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub touches_ml: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_context: Option<String>,
 }
 
 /// Backup provider/model recommendation when more than one provider is eligible.
@@ -978,6 +951,9 @@ pub(crate) fn evaluate_for_tier(
     let missing_author_provider =
         req.task_kind == TaskKind::BlindReview && req.author_provider.is_none();
 
+    let exclude_claude = selection.policy.is_none_or(|p| p.claude_ml_context_isolation)
+        && (req.has_ml_context()
+            || selection.policy.and_then(|p| p.task.as_ref()).is_some_and(DispatchEvalRequest::has_ml_context));
     let mut considerations = Vec::with_capacity(ProviderKind::ALL.len());
     let mut route_candidates = Vec::with_capacity(ProviderKind::ALL.len());
     let mut ranked = Vec::new();
@@ -1000,7 +976,10 @@ pub(crate) fn evaluate_for_tier(
         let mut reject_reason: Option<&'static str> = None;
         let mut auto_burn = false;
 
-        if snapshot_demo {
+        if provider == ProviderKind::Claude && exclude_claude {
+            enabled = false;
+            reject_reason = Some("claude_ml_context_excluded");
+        } else if snapshot_demo {
             login_valid = false;
             reject_reason = Some("demo_telemetry");
         } else if ram_critical {
@@ -1304,13 +1283,13 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn now() -> DateTime<Utc> {
+    pub(super) fn now() -> DateTime<Utc> {
         DateTime::parse_from_rfc3339("2026-12-06T18:00:00Z")
             .unwrap()
             .with_timezone(&Utc)
     }
 
-    fn healthy_meters(claude_5h: f64, codex_5h: f64, agy_5h: f64) -> Value {
+    pub(super) fn healthy_meters(claude_5h: f64, codex_5h: f64, agy_5h: f64) -> Value {
         json!({
             "meters": {
                 "claude": {
@@ -1338,13 +1317,15 @@ mod tests {
         })
     }
 
-    fn req(task_kind: TaskKind, risk_level: RiskLevel) -> DispatchEvalRequest {
+    pub(super) fn req(task_kind: TaskKind, risk_level: RiskLevel) -> DispatchEvalRequest {
         DispatchEvalRequest {
             task_kind,
             risk_level,
             scope_size: None,
             author_provider: None,
             touched_paths: None,
+            touches_ml: None,
+            prompt_context: None,
         }
     }
 
@@ -1806,6 +1787,8 @@ mod tests {
                         scope_size: Some(scope),
                         author_provider: None,
                         touched_paths: None,
+                        touches_ml: None,
+                        prompt_context: None,
                     };
                     let d = evaluate_at(&r, &snap, &json!({}), None, now());
                     assert_ne!(d.model.as_deref(), Some("gemini-4-carbon"));

@@ -202,7 +202,8 @@ pub(super) fn respond_dispatch_evaluate(
         delegate_guards::reserve(toggles, svc, live, snap.status, provider, false, now)
     };
     let evaluate = |input: Evaluation| -> Result<DispatchPlan, Response> {
-        let task = input.task;
+        let mut task = input.task;
+        task.inspect_prompt(&input.prompt);
         if !task.valid_paths() || input.prompt.contains('\0') {
             return Err(error(400, "invalid_request"));
         }
@@ -234,10 +235,10 @@ pub(super) fn respond_dispatch_evaluate(
         }
         policy.task = Some(task.clone());
         let (rules, prefer) = match toggles.map(ToggleStore::load).transpose() {
-            Ok(Some(state)) => (
-                state.auto_routing_rules,
-                state.prefer_local_colab_mesh_delegates,
-            ),
+            Ok(Some(state)) => {
+                policy.claude_ml_context_isolation = state.safety_guardrails.claude_ml_context_isolation;
+                (state.auto_routing_rules, state.prefer_local_colab_mesh_delegates)
+            }
             Ok(None) => (crate::auto_task_routing::default_rules(), false),
             Err(_) => return Err(error(503, "auto_routing_unavailable")),
         };
@@ -325,4 +326,55 @@ pub(super) fn respond_dispatch_evaluate(
         }
         Err(response) => response,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ml_context_isolation_http_uses_persisted_switch_and_both_prompt_fields() {
+    use crate::storage::tests::temp_root;
+    use chrono::TimeZone;
+    let dir = temp_root("dispatch-ml");
+    let store = ToggleStore::new(&dir);
+    let now = Utc.with_ymd_and_hms(2026, 12, 6, 18, 0, 0).unwrap();
+    let token = "0123456789abcdef0123456789abcdef";
+    let bearer = BearerToken::new(token).unwrap();
+    let snap = Snapshot {
+        status: &json!({"meters":{"claude":{"ok":true,"stale":false,
+            "as_of":"2026-12-06T17:58:00Z","five_hour":{"pct":5.0},"seven_day":{"pct":10.0}}}}),
+        providers: &json!({}),
+    };
+    let evaluate = |extra: &str| {
+        let data = format!(r#"{{"task_kind":"fix","risk_level":"high",{extra}}}"#);
+        let req = format!(
+            "POST /v1/dispatch/evaluate HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{data}",
+            data.len()
+        );
+        let resp = route_with_toggles(req.as_bytes(), &snap, Some(&store), Some(&bearer), now);
+        assert_eq!(resp.status, 200);
+        let value: Value = serde_json::from_slice(&resp.body).unwrap();
+        value["considered_providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["provider"] == "claude")
+            .unwrap()["reason"]
+            .clone()
+    };
+    for extra in [
+        r#""touches_ml":true"#,
+        r#""prompt_context":"LLM""#,
+        r#""prompt":"fix RAG","touches_ml":false,"prompt_context":"unrelated""#,
+    ] {
+        assert_eq!(evaluate(extra), "claude_ml_context_excluded");
+    }
+    store
+        .apply_patch(
+            &serde_json::from_value(json!({
+                "safety_guardrails":{"claude_ml_context_isolation":false}
+            }))
+            .unwrap(),
+            now.timestamp_millis(),
+        )
+        .unwrap();
+    assert_eq!(evaluate(r#""touches_ml":true"#), "eligible");
 }
