@@ -28,6 +28,9 @@ pub(super) struct ActiveThreadPrompt<'a> {
     pub(super) id: String,
     pub(super) signal: Arc<AtomicU8>,
     pub(super) previous: Option<Arc<AtomicU8>>,
+    /// Cross-process OS file lock held until after `Drop::drop` finishes
+    /// settling `restart-runs/<id>.json`.
+    pub(super) _file_lock: Option<crate::storage::FileLock>,
 }
 
 impl ActiveThreadPrompt<'_> {

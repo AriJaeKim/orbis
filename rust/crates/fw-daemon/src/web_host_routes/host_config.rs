@@ -38,6 +38,22 @@ impl WebHostConfig {
             .active_thread_prompts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if active.contains_key(id) {
+            return None;
+        }
+        let file_lock = if let Some(store) = &self.prompt_threads {
+            let store = store.lock().ok()?;
+            match store.try_lock_thread_prompt(id) {
+                Ok(Some(lock)) => Some(lock),
+                Ok(None) => return None,
+                Err(error) => {
+                    eprintln!("warning: thread prompt lock failed for {id}: {error}");
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
         let Entry::Vacant(entry) = active.entry(id.to_owned()) else {
             return None;
         };
@@ -52,6 +68,7 @@ impl WebHostConfig {
             id: id.to_owned(),
             signal,
             previous,
+            _file_lock: file_lock,
         })
     }
 
@@ -76,9 +93,12 @@ impl WebHostConfig {
                     Some(LimitRecoveryCommand::Resume { .. })
                 )
                 && crate::dispatch_eval::exhausted_reset_ms(status, &prompt.provider, now).is_none()
-                && store
-                    .lock()
-                    .is_ok_and(|store| store.allows_limit_recovery(id, now.timestamp_millis()))
+                && store.lock().is_ok_and(|store| {
+                    store.allows_limit_recovery(id, now.timestamp_millis())
+                        && store
+                            .has_active_thread_prompt_lock(id)
+                            .is_ok_and(|active| !active)
+                })
         })?;
         let id = id.clone();
         held.remove(&id)

@@ -347,6 +347,14 @@ impl ScheduleRoutes {
             ExecutionMode::Console => {
                 let _slot = try_acquire_slot(&self.slots, MAX_CONCURRENT_WEB_PROMPTS)
                     .ok_or(crate::schedules::CONSOLE_BUSY)?;
+                let _shared_slot = self
+                    .sessions
+                    .thread_store()
+                    .lock()
+                    .map_err(|_| "threads_unavailable")?
+                    .try_lock_console_slot(MAX_CONCURRENT_WEB_PROMPTS)
+                    .map_err(|_| "threads_unavailable")?
+                    .ok_or(crate::schedules::CONSOLE_BUSY)?;
                 // Record the user's text only. The executor receives the classified rule snapshot.
                 let raw = if computed {
                     scheduled_prompt(run, &run.prompt)

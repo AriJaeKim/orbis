@@ -582,7 +582,7 @@ impl ScheduleService {
     fn reconcile_pending(&self, now_ms: i64, report: &mut ScheduleTickReport) {
         let pending = self.lock_pending();
         let mut state = self.lock_retries();
-        if !state.recover_orphans && state.busy_since.is_empty() {
+        if !state.recover_orphans && state.busy_since.is_empty() && self.store.path.is_none() {
             return;
         }
         let timeout = crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as i64;
@@ -599,16 +599,16 @@ impl ScheduleService {
             .filter(|(_, start)| now_ms.saturating_sub(**start) >= timeout)
             .map(|(id, _)| id.clone())
             .collect();
-        if !state.recover_orphans && expired.is_empty() {
-            return;
-        }
-        state
-            .waiting
-            .retain(|e| !expired.contains(&e.run.occurrence_id));
         let owned: BTreeSet<_> = pending
             .iter()
             .map(|run| &run.occurrence_id)
-            .chain(state.waiting.iter().map(|e| &e.run.occurrence_id))
+            .chain(
+                state
+                    .waiting
+                    .iter()
+                    .filter(|e| !expired.contains(&e.run.occurrence_id))
+                    .map(|e| &e.run.occurrence_id),
+            )
             .chain(
                 state
                     .pending_commits
@@ -616,15 +616,40 @@ impl ScheduleService {
                     .map(|(outcome, _)| &outcome.occurrence_id),
             )
             .collect();
+        if !state.recover_orphans && expired.is_empty() {
+            if self.store.path.is_none() {
+                return;
+            }
+            match self.store.has_unowned_pending(&owned) {
+                Ok(false) => return,
+                Ok(true) => {}
+                Err(err) => {
+                    state.recover_orphans = true;
+                    report
+                        .store_error
+                        .get_or_insert_with(|| format_error_outcome(&err));
+                    return;
+                }
+            }
+        }
         match self
             .store
             .reconcile_pending(now_ms, &owned, &expired, report)
         {
             Ok((failed, active)) => {
                 report.failed += failed;
+                state
+                    .waiting
+                    .retain(|e| !expired.contains(&e.run.occurrence_id));
+                for id in &expired {
+                    state.busy_since.remove(id);
+                }
                 state.recover_orphans = active;
             }
             Err(err) => {
+                state
+                    .waiting
+                    .retain(|e| !expired.contains(&e.run.occurrence_id));
                 state.recover_orphans = true;
                 report
                     .store_error

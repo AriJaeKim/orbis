@@ -126,6 +126,9 @@ impl ThreadStore {
     /// bounded local records and never starts a provider process.
     pub(crate) fn reconcile_interrupted_runs(&self, now: DateTime<Utc>) -> Result<(), StoreError> {
         let live_refills = crate::backlog::reconcile_refills(self)?;
+        let live_schedules = crate::schedules::live_schedule_claims(self.state_dir()).map_err(
+            |err| StoreError::Io(io::Error::other(format!("schedule claim recovery failed: {err}"))),
+        )?;
         let _guard = self.thread_lock()?;
         verify_dir_no_reparse(&self.restart_runs_dir)?;
         match fs::read_dir(&self.restart_runs_dir) {
@@ -135,9 +138,23 @@ impl ThreadStore {
                     let Some(thread_id) = path.file_stem().and_then(|name| name.to_str()) else {
                         continue;
                     };
-                    if path.extension().is_some_and(|ext| ext == "json")
-                        && let Err(error) = self.reconcile_recorded_run(thread_id, &path, now)
-                    {
+                    if !path.extension().is_some_and(|ext| ext == "json") {
+                        continue;
+                    }
+                    if live_schedules.threads.contains(thread_id) {
+                        continue;
+                    }
+                    match self.has_active_thread_prompt_lock(thread_id) {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(error) => {
+                            eprintln!(
+                                "warning: thread prompt lock probe failed for {thread_id}: {error}"
+                            );
+                            continue;
+                        }
+                    }
+                    if let Err(error) = self.reconcile_recorded_run(thread_id, &path, now) {
                         eprintln!("warning: recorded run recovery failed: {error}");
                     }
                 }
@@ -146,7 +163,9 @@ impl ThreadStore {
             Err(error) => return Err(error.into()),
         }
         for mut run in self.list_delegates()? {
-            if !run.state.is_terminal() && !live_refills.live.contains(&run.id)
+            if !run.state.is_terminal()
+                && !live_refills.live.contains(&run.id)
+                && !live_schedules.is_live_delegate(&run.id)
                 && let Err(error) = self.reconcile_delegate(&mut run, now)
             {
                 eprintln!("warning: delegate run recovery failed: {error}");
@@ -627,5 +646,125 @@ mod tests {
         fixture.boot();
         assert_eq!(fixture.store.get_delegate(CHILD).unwrap(), child);
         assert_eq!(fixture.thread(), parent);
+    }
+
+    #[test]
+    fn reconcile_preserves_live_dev_schedule_delegates_and_thread_runs_until_claims_release() {
+        use crate::schedules::{
+            CreateScheduleRequest, DueScheduleRun, ExecutionMode, ScheduleAccess,
+            ScheduleCadence, ScheduleDispatcher, SCHEDULES_FILE_NAME,
+        };
+
+        struct NoopExec;
+        impl ScheduleDispatcher for NoopExec {
+            fn durable_claim(&self) -> bool { true }
+            fn dispatch(&self, _: &DueScheduleRun) -> Result<String, String> { Ok("ok".into()) }
+        }
+
+        let mut fixture = Fixture::new();
+        let now_ms = fixture.now.timestamp_millis();
+        let dev_access =
+            ScheduleAccess::open_with_dispatcher(&fixture.root, Box::new(NoopExec)).into_edit_only();
+        let dev = dev_access.manual_run_service().unwrap();
+        let make_sched = |name: &str, mode: ExecutionMode, target: &str| {
+            dev.store()
+                .create(
+                    CreateScheduleRequest {
+                        route: Default::default(),
+                        actions_mode: Default::default(),
+                        backlog_repo: None,
+                        core_id: None,
+                        name: name.into(),
+                        prompt: "work".into(),
+                        cadence: ScheduleCadence::Interval { interval_secs: 3600 },
+                        category: None,
+                        execution_mode: mode,
+                        use_schedule_provider: false,
+                        target_thread_id: Some(target.into()),
+                        provider: Some("codex".into()),
+                        model: None,
+                        compute: None,
+                        reasoning_effort: None,
+                        max_iterations: None,
+                        status: None,
+                        timezone: None,
+                    },
+                    now_ms,
+                )
+                .unwrap()
+        };
+
+        // 1. Live DEV Delegate schedule claim protects root + failover delegates.
+        let del_sched = make_sched("dev-del", ExecutionMode::Delegate, THREAD);
+        let del_rec = dev.request_manual_run(&del_sched.id, now_ms + 1).unwrap();
+        let root_id = crate::execution_journal::schedule_root(&del_rec.run_history[0].occurrence_id);
+        let failover_id = format!("{root_id}-cloud-1");
+        fixture.delegate(&root_id, None);
+        fixture.delegate(&failover_id, None);
+        fixture.delegate("stale-unclaimed-child", None);
+
+        // 2. Live DEV Console schedule claim protects THREAD's restart record.
+        let con_sched = make_sched("dev-con", ExecutionMode::Console, THREAD);
+        dev.request_manual_run(&con_sched.id, now_ms + 2).unwrap();
+        let live_msg = fixture.start();
+
+        // 3. Live cross-process prompt lock (non-scheduled) protects LOCKED_THREAD; STALE_THREAD is unclaimed.
+        const LOCKED_THREAD: &str = "locked-thread";
+        const STALE_THREAD: &str = "stale-thread";
+        for id in [LOCKED_THREAD, STALE_THREAD] {
+            fixture
+                .store
+                .create_thread(
+                    NewThread {
+                        id: Some(id.into()),
+                        title: id.into(),
+                        provider: "codex".into(),
+                        model: "gpt-5.3-codex".into(),
+                        project_id: None,
+                    },
+                    fixture.now,
+                )
+                .unwrap();
+            let (msg, _) = fixture
+                .store
+                .append_message(
+                    id,
+                    NewMessage {
+                        id: None,
+                        role: "user".into(),
+                        content: "turn".into(),
+                        finish_reason: None,
+                        partial: false,
+                    },
+                    fixture.now,
+                )
+                .unwrap();
+            fixture.store.begin_recorded_run(id, msg.id, fixture.now).unwrap();
+        }
+        let prompt_lock = fixture
+            .store
+            .try_lock_thread_prompt(LOCKED_THREAD)
+            .unwrap()
+            .expect("live cross-process thread prompt lock");
+
+        // PROD restart while DEV holds its claims & prompt lock.
+        fixture.boot();
+        assert_eq!(fixture.store.get_delegate(&root_id).unwrap().state, DelegateState::Working);
+        assert_eq!(fixture.store.get_delegate(&failover_id).unwrap().state, DelegateState::Working);
+        assert_eq!(fixture.store.get_delegate("stale-unclaimed-child").unwrap().state, DelegateState::Failed);
+        assert_eq!(fixture.record().runs[0].status, RunStatus::Running);
+        assert_eq!(fixture.thread().messages[0].id, live_msg);
+        assert_eq!(fixture.store.get_thread(LOCKED_THREAD).unwrap().messages.len(), 1);
+        assert_eq!(fixture.store.get_thread(STALE_THREAD).unwrap().messages.len(), 2);
+
+        // Drop DEV service (releases .started locks) & prompt lock -> subsequent restart reconciles cleanly.
+        drop(dev_access);
+        drop(prompt_lock);
+        assert!(fixture.root.join(SCHEDULES_FILE_NAME).is_file());
+        fixture.boot();
+        assert_eq!(fixture.store.get_delegate(&root_id).unwrap().state, DelegateState::Failed);
+        assert_eq!(fixture.store.get_delegate(&failover_id).unwrap().state, DelegateState::Failed);
+        assert_eq!(fixture.record().runs[0].status, RunStatus::Interrupted);
+        assert_eq!(fixture.store.get_thread(LOCKED_THREAD).unwrap().messages.len(), 2);
     }
 }

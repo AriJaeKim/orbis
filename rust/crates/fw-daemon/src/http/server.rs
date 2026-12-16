@@ -409,6 +409,14 @@ impl LoopbackServer {
             return;
         };
         let store = sessions.thread_store();
+        let Ok(shared_slot) = store
+            .lock()
+            .map_err(|_| ())
+            .and_then(|guard| guard.try_lock_console_slot(MAX_CONCURRENT_WEB_PROMPTS).map_err(|_| ()))
+            .and_then(|opt| opt.ok_or(()))
+        else {
+            return;
+        };
         let Some(held) = self.web_host.take_due_prompt(&store, snap.status, now) else {
             return;
         };
@@ -422,6 +430,7 @@ impl LoopbackServer {
             .name("fw-usage-limit-recovery".into())
             .spawn(move || {
                 let _slot = slot;
+                let _shared_slot = shared_slot;
                 recovery.resume(&Snapshot { status: &status, providers: &providers }, &config, now);
             })
             .is_err()

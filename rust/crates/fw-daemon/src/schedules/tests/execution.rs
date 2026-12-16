@@ -610,18 +610,17 @@ fn edit_only_manual_ram_deferral_expires_busy_oneshot_and_cleans_busy_since() {
     dev.request_manual_run(&oneshot.id, t0).unwrap();
     let r1 = dev.drain_manual(t0);
     assert_eq!((r1.deferred_busy, r1.failed), (1, 0), "{r1:?}");
-    assert_eq!(dev.lock_retries().busy_since.len(), 1);
-
-    // Raise RAM above the 85% ceiling and sustain it past SCHEDULED_CLI_PROMPT_TIMEOUT.
+    let busy_since = *dev.lock_retries().busy_since.values().next().unwrap();
+    assert!(busy_since >= t0);
     ram_pct.store(95, Ordering::SeqCst);
-    let r2 = dev.drain_manual(t0 + 1_000);
+    let r2 = dev.drain_manual(busy_since + 1_000);
     assert_eq!((r2.deferred_ram, r2.failed), (1, 0), "{r2:?}");
     assert_eq!(
         dev.store().get(&oneshot.id).unwrap().unwrap().run_history[0].status,
         OccurrenceStatus::Pending
     );
 
-    let r3 = dev.drain_manual(t0 + timeout_ms);
+    let r3 = dev.drain_manual(busy_since + timeout_ms);
     assert_eq!((r3.failed, r3.deferred_ram), (1, 0), "{r3:?}");
     let expired = dev.store().get(&oneshot.id).unwrap().unwrap();
     assert_eq!(expired.run_history[0].status, OccurrenceStatus::Failed);

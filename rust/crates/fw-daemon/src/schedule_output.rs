@@ -398,7 +398,9 @@ impl ScheduleService {
                 if effective_mode == ExecutionMode::Console
                     && let Some(since) = self.lock_retries().busy_since.get(&run.occurrence_id)
                     && now_ms
-                        .saturating_add(started.elapsed().as_millis() as i64)
+                        .saturating_add(
+                            i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
+                        )
                         .saturating_sub(*since)
                         >= crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as i64
                 {
@@ -503,6 +505,9 @@ impl ScheduleService {
                             continue;
                         }
                         if release_ok {
+                            let refused_at_ms = now_ms.saturating_add(
+                                i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
+                            );
                             let mut state = self.lock_retries();
                             if was_preclaimed && let Some(lock) = run_claim.take() {
                                 state.manual_claims.insert(run.occurrence_id.clone(), lock);
@@ -510,7 +515,7 @@ impl ScheduleService {
                             state
                                 .busy_since
                                 .entry(run.occurrence_id.clone())
-                                .or_insert(now_ms);
+                                .or_insert(refused_at_ms);
                             state.waiting.push(RetryEntry {
                                 run: run.clone(),
                                 ready_at_ms: now_ms,
