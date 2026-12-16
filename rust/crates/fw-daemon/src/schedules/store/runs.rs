@@ -2,6 +2,31 @@
 
 use super::*;
 use crate::schedules::occurrence::classify_unbound_occurrence;
+use std::{collections::BTreeSet, io, path::PathBuf};
+
+/// Removes a freshly created `.started` claim marker if `persist_locked` fails
+/// before `schedules.json` records the pending occurrence.
+struct ClaimGuard {
+    lock: Option<crate::storage::FileLock>,
+    remove_on_drop: Option<PathBuf>,
+}
+
+impl ClaimGuard {
+    fn into_lock(mut self) -> Option<crate::storage::FileLock> {
+        self.remove_on_drop = None;
+        self.lock.take()
+    }
+}
+
+impl Drop for ClaimGuard {
+    fn drop(&mut self) {
+        // Release the OS handle before unlinking so Windows allows removal.
+        self.lock.take();
+        if let Some(path) = self.remove_on_drop.take() {
+            let _ = crate::storage::remove_if_present(&path);
+        }
+    }
+}
 
 impl ScheduleStore {
     /// Record one manual run right now, outside the regular cadence: bump
@@ -13,7 +38,21 @@ impl ScheduleStore {
         id: &str,
         now_ms: i64,
     ) -> Result<(ScheduleRecord, DueScheduleRun), ScheduleError> {
-        self.mutate_and_persist(|staged| {
+        let (record, run, _) = self.run_now_with_claim(id, now_ms, false)?;
+        Ok((record, run))
+    }
+
+    /// Record a manual run and, when `preclaim` is set on a file-backed store,
+    /// atomically acquire the occurrence's `.started` file lock under the store
+    /// writer lock before `schedules.json` is persisted.
+    pub(in crate::schedules) fn run_now_with_claim(
+        &self,
+        id: &str,
+        now_ms: i64,
+        preclaim: bool,
+    ) -> Result<(ScheduleRecord, DueScheduleRun, Option<crate::storage::FileLock>), ScheduleError>
+    {
+        let (record, run, guard) = self.mutate_and_persist(|staged| {
             let record = staged
                 .get_mut(id)
                 .ok_or_else(|| ScheduleError::NotFound(id.to_owned()))?;
@@ -35,6 +74,27 @@ impl ScheduleStore {
                 record.next_run_at_ms = None;
             }
             let occurrence_id = occurrence_id_for(&record.id, record.run_count, now_ms);
+            let guard = if preclaim && let Some(path) = self.path.as_deref() {
+                let marker = schedule_output::output_path(path, &record.id, &occurrence_id)?
+                    .with_extension("started");
+                crate::storage::ensure_dir_no_reparse(marker.parent().unwrap())?;
+                if crate::storage::regular_exists_no_follow(&marker)? {
+                    return Err(ScheduleError::Io(
+                        "schedule occurrence claim marker already exists".into(),
+                    ));
+                }
+                let lock = crate::storage::lock(&marker)?
+                    .ok_or_else(|| ScheduleError::Io("schedule occurrence already claimed".into()))?;
+                ClaimGuard {
+                    lock: Some(lock),
+                    remove_on_drop: Some(marker),
+                }
+            } else {
+                ClaimGuard {
+                    lock: None,
+                    remove_on_drop: None,
+                }
+            };
             record.run_history.push(ScheduleRunRecord {
                 occurrence_id: occurrence_id.clone(),
                 run_number: record.run_count,
@@ -63,7 +123,184 @@ impl ScheduleStore {
                 run_number: record.run_count,
                 occurrence_id,
             };
-            Ok((true, (record.clone(), run)))
+            Ok((true, (record.clone(), run, guard)))
+        })?;
+        Ok((record, run, guard.into_lock()))
+    }
+
+    pub(in crate::schedules) fn is_occurrence_pending(
+        &self,
+        schedule_id: &str,
+        occurrence_id: &str,
+    ) -> Result<bool, ScheduleError> {
+        let map = self.snapshot(true)?;
+        Ok(map.get(schedule_id).is_some_and(|record| {
+            record.run_history.iter().any(|entry| {
+                entry.occurrence_id == occurrence_id && entry.status == OccurrenceStatus::Pending
+            })
+        }))
+    }
+
+    fn has_active_claim(&self, id: &str, occurrence: &str) -> io::Result<bool> {
+        let Some(path) = &self.path else {
+            return Ok(false);
+        };
+        let marker = schedule_output::output_path(path, id, occurrence)?.with_extension("started");
+        crate::storage::verify_parent_no_reparse(&marker)?;
+        Ok(crate::storage::regular_exists_no_follow(&marker)?
+            && crate::storage::lock(&marker)?.is_none())
+    }
+
+    /// Settle abandoned occurrences without redispatching their prompts. A
+    /// marker alone survives crashes. Its nonblocking lock proves live ownership.
+    pub(in crate::schedules) fn reconcile_pending(
+        &self,
+        now_ms: i64,
+        owned: &BTreeSet<&String>,
+        expired: &BTreeSet<String>,
+        report: &mut ScheduleTickReport,
+    ) -> Result<(usize, bool), ScheduleError> {
+        self.mutate_and_persist(|records| {
+            let mut failed = 0;
+            let mut active = false;
+            for record in records.values_mut() {
+                for entry in &mut record.run_history {
+                    if entry.status != OccurrenceStatus::Pending
+                        || owned.contains(&entry.occurrence_id)
+                    {
+                        continue;
+                    }
+                    // The store writer lock excludes any new claim until commit.
+                    match self.has_active_claim(&record.id, &entry.occurrence_id) {
+                        Ok(false) => {}
+                        Ok(true) => {
+                            active = true;
+                            continue;
+                        }
+                        Err(err) => {
+                            // Leave uncertain ownership alone, but recover unrelated runs.
+                            report
+                                .store_error
+                                .get_or_insert_with(|| format_error_outcome(&err.into()));
+                            active = true;
+                            continue;
+                        }
+                    }
+                    let reason = if expired.contains(&entry.occurrence_id) {
+                        "error: timed out waiting for console admission"
+                    } else {
+                        "interrupted by scheduler restart or panic; outcome unknown, replay suppressed"
+                    };
+                    entry.status = OccurrenceStatus::Failed;
+                    entry.finished_at_ms = Some(now_ms.max(entry.fired_at_ms));
+                    entry.summary = Some(reason.into());
+                    if entry.run_number == record.run_count {
+                        record.last_outcome = entry.summary.clone();
+                    }
+                    failed += 1;
+                }
+            }
+            Ok((failed > 0, (failed, active)))
+        })
+    }
+
+    /// Settle only the explicitly targeted occurrences owned by this daemon
+    /// (e.g. `EditOnly` manual runs), never touching another daemon's pending entries.
+    pub(in crate::schedules) fn reconcile_scoped_pending(
+        &self,
+        now_ms: i64,
+        targets: &BTreeSet<String>,
+        self_held: &BTreeSet<String>,
+        expired: &BTreeSet<String>,
+        fallback_reason: &str,
+        report: &mut ScheduleTickReport,
+    ) -> Result<(usize, bool), ScheduleError> {
+        if targets.is_empty() {
+            return Ok((0, false));
+        }
+        self.mutate_and_persist(|records| {
+            let mut failed = 0;
+            let mut active = false;
+            for record in records.values_mut() {
+                for entry in &mut record.run_history {
+                    if entry.status != OccurrenceStatus::Pending
+                        || !targets.contains(&entry.occurrence_id)
+                    {
+                        continue;
+                    }
+                    if !self_held.contains(&entry.occurrence_id) {
+                        match self.has_active_claim(&record.id, &entry.occurrence_id) {
+                            Ok(false) => {}
+                            Ok(true) => {
+                                active = true;
+                                continue;
+                            }
+                            Err(err) => {
+                                report
+                                    .store_error
+                                    .get_or_insert_with(|| format_error_outcome(&err.into()));
+                                active = true;
+                                continue;
+                            }
+                        }
+                    }
+                    let reason = if expired.contains(&entry.occurrence_id) {
+                        "error: timed out waiting for console admission"
+                    } else {
+                        fallback_reason
+                    };
+                    entry.status = OccurrenceStatus::Failed;
+                    entry.finished_at_ms = Some(now_ms.max(entry.fired_at_ms));
+                    entry.summary = Some(reason.into());
+                    if entry.run_number == record.run_count {
+                        record.last_outcome = entry.summary.clone();
+                    }
+                    failed += 1;
+                }
+            }
+            Ok((failed > 0, (failed, active)))
+        })
+    }
+
+    // Serialize the claim with trim/delete, including across daemon processes.
+    // Fail closed after a crash between submission and outcome persistence.
+    pub(in crate::schedules) fn claim(
+        &self,
+        run: &DueScheduleRun,
+        now_ms: i64,
+    ) -> Result<Option<crate::storage::FileLock>, ScheduleError> {
+        let Some(path) = self.path.as_deref() else {
+            return Ok(None);
+        };
+        let marker = schedule_output::output_path(path, &run.schedule_id, &run.occurrence_id)?
+            .with_extension("started");
+        self.mutate_and_persist(|records| {
+            let Some(record) = records.get_mut(&run.schedule_id) else {
+                return Ok((false, None));
+            };
+            let Some(entry) = record.run_history.iter_mut().find(|entry| {
+                entry.occurrence_id == run.occurrence_id
+                    && entry.status == OccurrenceStatus::Pending
+            }) else {
+                return Ok((false, None));
+            };
+            crate::storage::ensure_dir_no_reparse(marker.parent().unwrap())?;
+            let submitted = crate::storage::regular_exists_no_follow(&marker)?;
+            let Some(lock) = crate::storage::lock(&marker)? else {
+                return Ok((false, None));
+            };
+            if submitted {
+                let reason =
+                    "interrupted after claim; outcome unknown, replay suppressed".to_owned();
+                entry.status = OccurrenceStatus::Failed;
+                entry.finished_at_ms = Some(now_ms);
+                entry.summary = Some(reason.clone());
+                if record.run_count == entry.run_number {
+                    record.last_outcome = Some(reason);
+                }
+                return Ok((true, None));
+            }
+            Ok((false, Some(lock)))
         })
     }
 

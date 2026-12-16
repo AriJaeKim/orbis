@@ -56,6 +56,10 @@ pub(super) struct RetryState {
     pub(super) pending_commits: Vec<(DispatchedOccurrenceOutcome, super::schedule_output::Output)>,
     /// Output files whose atomic write failed and should be retried without re-dispatching.
     pub(super) pending_outputs: Vec<(String, String, super::schedule_output::Output)>,
+    /// Manual occurrences enqueued on this service via `request_manual_run` (scoped recovery).
+    pub(super) manual_occurrences: BTreeSet<String>,
+    /// Pre-acquired `.started` locks held by this service for its own manual occurrences.
+    pub(super) manual_claims: BTreeMap<String, crate::storage::FileLock>,
 }
 
 pub(super) struct RetryEntry {
@@ -246,6 +250,9 @@ impl ScheduleService {
                 }
             } else if matches!(self.store.get(&run.schedule_id), Ok(None)) {
                 state.attempted.remove(&run.occurrence_id);
+                state.busy_since.remove(&run.occurrence_id);
+                state.manual_claims.remove(&run.occurrence_id);
+                state.manual_occurrences.remove(&run.occurrence_id);
                 continue;
             }
             if ram_blocked() {
@@ -414,27 +421,44 @@ impl ScheduleService {
         Ok(pending)
     }
 
+    fn enqueue_manual_run(
+        &self,
+        id: &str,
+        now_ms: i64,
+        preclaim: bool,
+    ) -> Result<ScheduleRecord, ScheduleError> {
+        let mut pending = self.reserve_pending()?;
+        let (record, run, claim) = self.store.run_now_with_claim(id, now_ms, preclaim)?;
+        if preclaim {
+            let mut retries = self.lock_retries();
+            retries.manual_occurrences.insert(run.occurrence_id.clone());
+            if let Some(lock) = claim {
+                retries.manual_claims.insert(run.occurrence_id.clone(), lock);
+            }
+        }
+        pending.push_back(run);
+        self.wake.notify_all();
+        Ok(record)
+    }
+
     /// Record a manual run and queue it for the next tick. Never dispatches on
     /// the caller's thread. Fails with [`ScheduleError::Backlogged`] when the
     /// backlog is full, before anything is recorded.
     pub fn request_run(&self, id: &str, now_ms: i64) -> Result<ScheduleRecord, ScheduleError> {
         self.ensure_worker()?;
-        self.request_manual_run(id, now_ms)
+        self.enqueue_manual_run(id, now_ms, false)
     }
 
     /// Record a manual run and queue it without taking the primary scheduler's
     /// worker lock (used by `EditOnly` / `--shared-state` daemons alongside a
-    /// live primary scheduler).
+    /// live primary scheduler). Acquires the occurrence claim atomically with
+    /// persistence so a restarting primary sees live ownership immediately.
     pub fn request_manual_run(
         &self,
         id: &str,
         now_ms: i64,
     ) -> Result<ScheduleRecord, ScheduleError> {
-        let mut pending = self.reserve_pending()?;
-        let (record, run) = self.store.run_now(id, now_ms)?;
-        pending.push_back(run);
-        self.wake.notify_all();
-        Ok(record)
+        self.enqueue_manual_run(id, now_ms, true)
     }
 
     fn collect_due_catalog_loops<'a>(
@@ -731,27 +755,6 @@ impl ScheduleService {
             &|| *ram.get_or_init(|| self.ram_above_ceiling()),
             || windows.get_or_init(|| self.dispatcher.quota_windows(now_ms)),
         );
-        self.dispatch_runs(runs, now_ms, started, report)
-    }
-
-    /// Drain only manually queued runs (and their retries/pending commits)
-    /// without taking the primary worker lock, reconciling another daemon's
-    /// pending entries, or polling cadence-due schedules/loops.
-    pub fn drain_manual(&self, now_ms: i64) -> ScheduleTickReport {
-        let started = std::time::Instant::now();
-        let mut report = ScheduleTickReport::default();
-        self.flush_pending_commits(&mut report);
-        let windows = OnceCell::new();
-        let ram = OnceCell::new();
-        let runs = self.take_queued(
-            now_ms,
-            &mut report,
-            &|| *ram.get_or_init(|| self.ram_above_ceiling()),
-            || windows.get_or_init(|| self.dispatcher.quota_windows(now_ms)),
-        );
-        if runs.is_empty() {
-            return report;
-        }
         self.dispatch_runs(runs, now_ms, started, report)
     }
 
