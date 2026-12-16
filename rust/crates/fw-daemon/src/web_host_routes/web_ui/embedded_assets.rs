@@ -216,6 +216,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/project_memory_panel.js"),
     ),
     (
+        "project_orchestrator.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/project_orchestrator.js"),
+    ),
+    (
         "project_create.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/project_create.js"),

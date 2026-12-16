@@ -60,6 +60,7 @@ import { ThreadsToggleButton } from "./ThreadsToggleButton";
 import { buildDelegateSwimlanes } from "./timeline/swimlanes";
 import {
   compareThreadsDesc,
+  threadPinRank,
   fromDaemonThreads,
   type ThreadFilter,
   resolveSelectedThreadId,
@@ -838,7 +839,7 @@ export function App(
   );
   const delegateIdSet = new Set(delegateList.map((d) => d.id));
   const sortedSummaries = threadSummaries.filter((thread) => !thread.archived).sort((a, b) =>
-    Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || compareThreadsDesc(a, b),
+    threadPinRank(b) - threadPinRank(a) || compareThreadsDesc(a, b),
   );
   const sideChatItems: SideChatItem[] = sortedSummaries.length > 1 || delegateList.length > 0
     ? sortedSummaries.map((summary) => {
@@ -846,7 +847,7 @@ export function App(
         const delegate = workspace.delegates[summary.id];
         return {
           id: summary.id,
-          title: isThread ? summary.title : undefined,
+          title: summary.orchestratorProject ? "Orchestrator · " + summary.title : isThread ? summary.title : undefined,
           subtitle: !isThread ? (delegate?.summary ?? null) : null,
           kind: delegateIdSet.has(summary.id) || summary.parentThreadId !== null ? "subagent" : "thread",
           status: mapThreadRunStateToSideChatStatus(summary.runState),
@@ -1227,6 +1228,7 @@ export function App(
               projectNotice={projectNotice}
               onDismissProjectNotice={() => setProjectNotice(null)}
               createdProjects={createdProjects}
+              onOpenProject={handleSelectThread}
             />
           )}
           {view === "providers" && (
@@ -1242,6 +1244,7 @@ export function App(
                   + New Project
                 </button>
               </div>
+              <ProjectThreads projects={createdProjects} mode={mode} onOpen={handleSelectThread} />
               <Suspense fallback={null}><TimelinePanel snapshot={snap?.data} nowMs={now} swimlanes={{ lanes: buildDelegateSwimlanes(delegateList, now) }} /></Suspense>
               <ProvidersSettingsSection
                 pacingCard={
@@ -1418,6 +1421,7 @@ export function Overview(props: {
   projectNotice?: string | null;
   onDismissProjectNotice?: () => void;
   createdProjects?: readonly CreatedProjectPayload[];
+  onOpenProject?: (id: string) => void;
 }) {
   const {
     snap,
@@ -1439,6 +1443,7 @@ export function Overview(props: {
     projectNotice = null,
     onDismissProjectNotice,
     createdProjects = [],
+    onOpenProject,
   } = props;
   const s = snap?.data ?? null;
   const hasLiveData = s !== null && snap?.offline === null;
@@ -1514,15 +1519,7 @@ export function Overview(props: {
           )}
         </div>
       )}
-      {createdProjects.length > 0 && (
-        <div className="chips start" aria-label="Created projects" data-testid="created-projects-strip">
-          {createdProjects.map((project) => (
-            <span key={project.id} className="chip" data-project-priority={project.priority}>
-              {project.name} · {formatPriorityLabel(project.priority, mode)} · {formatOrchestratorLabel(project.orchestrator)}
-            </span>
-          ))}
-        </div>
-      )}
+      <ProjectThreads projects={createdProjects} mode={mode} onOpen={onOpenProject} />
       <GuideBanner
         snap={s}
         mode={mode}
@@ -1914,5 +1911,26 @@ export function LicenseCard({
         </dl>
       )}
     </article>
+  );
+}
+
+export function ProjectThreads({ projects, mode, onOpen }: {
+  projects: readonly CreatedProjectPayload[];
+  mode: ExperienceMode;
+  onOpen?: (id: string) => void;
+}) {
+  if (!projects.length) return null;
+  return (
+    <div className="chips start" aria-label="Created projects" data-testid="created-projects-strip">
+      {projects.map(({ id, name, priority, orchestrator, orchestratorThreadId }) => (
+        <span key={id} className="chip" data-project-priority={priority}>
+          {name} · {formatPriorityLabel(priority, mode)} · {formatOrchestratorLabel(orchestrator)}
+          {orchestratorThreadId && onOpen && (
+            <button type="button" className="btn" aria-label={`Open Orchestrator for ${name}`}
+              onClick={() => onOpen(orchestratorThreadId)}>Open Orchestrator</button>
+          )}
+        </span>
+      ))}
+    </div>
   );
 }

@@ -10,6 +10,7 @@ import { ThreadActionScope } from "./ThreadActionScope";
 import {
   filterThreads,
   groupThreadsByParent,
+  threadPinRank,
   type ThreadFilter,
   type ThreadSummaryView,
 } from "./threadsWorkspaceModel";
@@ -172,7 +173,7 @@ export function ThreadsWorkspaceDrawer({
   const filtered = filterThreads(threads, filter, searchQuery);
   const groups = groupThreadsByParent(
     filtered.map((thread) => thread.pinned ? { ...thread, parentThreadId: null } : thread),
-  ).sort((a, b) => Number(Boolean(b.thread.pinned)) - Number(Boolean(a.thread.pinned)));
+  ).sort((a, b) => threadPinRank(b.thread) - threadPinRank(a.thread));
   const hasFiltersActive = filter !== "all" || searchQuery.trim().length > 0;
   const selectedThread = selectedThreadId
     ? (threads.find((thread) => thread.id === selectedThreadId) ?? null)

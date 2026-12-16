@@ -15879,7 +15879,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                   <span class="mono" style="font-size:11.5px;color:var(--ink-3);">Project Orchestrator:</span>
                   <button class="mini-btn" type="button" id="fwProjDetOrchSel">Automatic</button>
-                  <button class="mini-btn" type="button" id="fwProjContinue">Continue in Chat</button>
+                  <button class="mini-btn" type="button" id="fwProjContinue">Open Orchestrator</button>
                 </div>
                 <label class="mono" style="font-size:11px;color:var(--ink-3);">Goal (what this project is trying to achieve)</label>
                 <textarea class="fw-proj-textarea" id="fwProjDetGoalInput" placeholder="Describe the project's end goal..."></textarea>
@@ -55411,6 +55411,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
 <script id="fwNotifyBubblePrefs" src="assets/notify_bubble_prefs.js"></script>
 
 <script src="/assets/project_memory_panel.js"></script>
+<script src="/assets/project_orchestrator.js"></script>
 <script id="fwProjectsOverhaulScript">
 (function () {
   const STORAGE_KEY = "fw.projects.v1";
@@ -55628,6 +55629,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   function projectRecord(raw) {
     const { designDoc, milestones, ...p } = raw;
     delete p.pendingSync;
+    if (p.orchestrator_thread_id) p.mainThreadId = p.orchestrator_thread_id;
     if (!p.id || (window.location?.protocol?.startsWith("http") && !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(p.id))) {
       if (p.id) p.legacyId = p.id;
       p.id = "proj-" + crypto.randomUUID();
@@ -55697,13 +55699,14 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   }
 
   async function persist(p) {
-    const { id, revision, mainThreadId, ragProjectId, ...data } = p;
+    const { id, revision, mainThreadId, orchestrator_thread_id, ragProjectId, ...data } = p;
     const before = JSON.stringify(p);
     const { project } = revision
       ? await requestProject("PATCH", id, { ...data, expectedRevision: revision })
       : await requestProject("POST", "", { id, ...data });
     if (JSON.stringify(p) === before) dirty.delete(id);
-    Object.assign(p, { revision: project.revision, mainThreadId: project.mainThreadId, ragProjectId: project.ragProjectId });
+    Object.assign(p, { revision: project.revision, orchestrator_thread_id: project.orchestrator_thread_id,
+      mainThreadId: project.orchestrator_thread_id || project.mainThreadId, ragProjectId: project.ragProjectId });
     snapshots.set(id, JSON.stringify(p));
     cacheProjects();
     return p;
@@ -55756,13 +55759,14 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         populateRoots();
       }
       if (!dirty.size && projects.length === data.projects.length &&
-          data.projects.every((p, i) => p.revision && p.id === projects[i].id && p.revision === projects[i].revision)) return;
+          data.projects.every((p, i) => p.revision && p.id === projects[i].id && p.revision === projects[i].revision &&
+            p.orchestrator_thread_id === projects[i].orchestrator_thread_id)) return;
       const remote = new Map(data.projects.map(p => [p.id, projectRecord(p)]));
       for (const local of [...projects]) {
         const existing = remote.get(local.id);
         if (dirty.has(local.id) && local.revision && existing?.revision !== local.revision) {
           // Preserve unsent work separately instead of overwriting newer queue or doc edits.
-          const { revision, mainThreadId, ragProjectId, ...copy } = local;
+          const { revision, mainThreadId, orchestrator_thread_id, ragProjectId, ...copy } = local;
           copy.id = "proj-" + crypto.randomUUID();
           copy.name += " (conflict copy)";
           const beforeCopy = JSON.stringify(local);
@@ -55772,7 +55776,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             // Keep the edited object (including references captured by queued saves) on the copy.
             if (activeProjectId === local.id) activeProjectId = copy.id;
             Object.assign(local, { id: copy.id, name: local.name + " (conflict copy)",
-              revision: copy.revision, mainThreadId: copy.mainThreadId, ragProjectId: copy.ragProjectId });
+              revision: copy.revision, orchestrator_thread_id: copy.orchestrator_thread_id,
+              mainThreadId: copy.orchestrator_thread_id || copy.mainThreadId, ragProjectId: copy.ragProjectId });
             dirty.add(local.id);
             remote.set(copy.id, local);
             cacheProjects();
@@ -56782,28 +56787,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       byId("fwProjPrompterTarget").textContent = `→ ${p.orchestrator} · ${ovCount} active rule override(s)`;
     }
     const pLog = byId("fwProjPrompterLog");
-    if (pLog) {
-      pLog.replaceChildren();
-      (p.prompts || []).slice(-5).reverse().forEach((entry) => {
-        const row = document.createElement("div");
-        row.className = "fw-proj-row";
-        const main = document.createElement("div");
-        main.className = "fw-proj-row-main";
-        const title = document.createElement("div");
-        title.className = "fw-proj-row-title fw-md";
-        if (typeof window.fwRenderRichText === "function") {
-          window.fwRenderRichText(title, String(entry.text || ""));
-        } else {
-          title.textContent = String(entry.text || "");
-        }
-        const sub = document.createElement("div");
-        sub.className = "fw-proj-row-sub mono";
-        sub.textContent = `${entry.at || ""} · routed to ${entry.orch || ""}`;
-        main.append(title, sub);
-        row.append(main);
-        pLog.append(row);
-      });
-    }
+    if (pLog) window.fwProjectOrchestrator?.preview(pLog, p.mainThreadId);
     renderVisualizer(p);
   }
 
@@ -57068,29 +57052,16 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const p = projects.find((x) => x.id === activeProjectId);
     const text = (byId("fwProjPrompterInput")?.value || "").trim();
     if (!p || !text) return;
-    p.prompts = p.prompts || [];
-    const entry = {
-      text,
-      orch: p.orchestrator,
-      at: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-    };
-    p.prompts.push(entry);
-    byId("fwProjPrompterInput").value = "";
     const statusEl = byId("fwProjPrompterStatus");
     if (statusEl) statusEl.textContent = "Running live prompt…";
     sendBtn.disabled = true;
-    saveProjects();
-    renderDetail();
     try {
       if (!p.mainThreadId) throw new Error("Project thread unavailable");
       const data = await window.fwSubmitProjectPrompt(p, text);
       if (data?.ok && data.reply) {
         const sec = data.latency_ms ? (data.latency_ms / 1000).toFixed(1) + "s" : "ok";
-        p.prompts.push({
-          text: "↳ " + data.reply,
-          orch: (data.model || data.provider || "live") + " · " + sec,
-          at: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-        });
+        const input = byId("fwProjPrompterInput");
+        if (activeProjectId === p.id && input.value.trim() === text) input.value = "";
         if (statusEl) statusEl.textContent = "Answered via " + (data.model || data.provider) + " (" + sec + ")";
       } else {
         const rawErr = data && data.error;
@@ -57102,7 +57073,6 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       if (statusEl) statusEl.textContent = "Network error";
     } finally {
       sendBtn.disabled = false;
-      saveProjects();
       renderDetail();
     }
   });
@@ -66760,7 +66730,8 @@ function fwRecentWork(host, work) {
     filtered.sort((a, b) => {
       const pinned = (item) => Boolean((persistedById.get(String(item.thread_id || item.id || "")) || item).pinned);
       const isSubs = (item) => String(item.thread_id || item.id || "") === "subs-console";
-      const rank = (item) => (isSubs(item) ? 2 : Number(pinned(item)));
+      const rank = (item) => isSubs(item) ? 3 :
+        (persistedById.get(String(item.thread_id || item.id || "")) || item).role === "project_feed" ? 2 : Number(pinned(item));
       const rankDiff = rank(b) - rank(a);
       if (rankDiff !== 0) return rankDiff;
       if (useScheduledSort && typeof compareScheduledItems === "function") return compareScheduledItems(a, b, scheduledSortMode);
@@ -66778,6 +66749,7 @@ function fwRecentWork(host, work) {
         const rec = persistedById.get(tid) || item;
         const isSticky = tid === "subs-console"
           || (tid && tid === activeThreadId)
+          || rec.role === "project_feed"
           || Boolean(rec.pinned)
           || Boolean(rec.starred)
           || isRunningStatus(normStatus(item))
@@ -66830,7 +66802,11 @@ function fwRecentWork(host, work) {
         thread: flags,
         pinned: flags.pinned, starred: flags.starred, archived: flags.archived
       });
-      const markers = (isMain ? '<span class="tag">Main</span>' : '') + (isSubs ? '<span class="tag">Subs</span>' : '') + (flags.pinned && !isMain && !isSubs ? '<span class="tag">Pinned</span>' : '') + (flags.starred ? '<span class="tag">Starred</span>' : '');
+      const markers = ((record?.role || t.role) === "project_feed" ? '<span class="tag">Orchestrator</span>' : '')
+        + (isMain ? '<span class="tag">Main</span>' : '')
+        + (isSubs ? '<span class="tag">Subs</span>' : '')
+        + (flags.pinned && !isMain && !isSubs ? '<span class="tag">Pinned</span>' : '')
+        + (flags.starred ? '<span class="tag">Starred</span>' : '');
       const led = (isRunningStatus(st) || st === "scheduled") ? "accent" : (isFailedStatus(st) ? "danger" : (st === "paused" ? "warn" : "ok"));
       const src = formatThreadSource(t);
       const snippet = t.snippet || t.preview || "";

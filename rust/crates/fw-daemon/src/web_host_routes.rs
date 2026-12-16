@@ -7945,11 +7945,17 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
         );
 
         let path = root.join("projects.json");
+        std::fs::write(&path, br#"[{"id":"demo","target":{"provider":"claude","model":"claude-sonnet-4-5","effort":"high"}}]"#).unwrap();
+        let turn = json!({"prompt":"continue","thread_id":feed.id,"record_in_thread":true});
+        let request = http_post("/v1/prompt", turn.to_string().as_bytes(), &auth);
+        let result = route_with_web_host(&request, &snap, &config, Some(&token), fixed_now());
+        assert_eq!(result.status, 200, "{:?}", result.body);
+        assert_eq!(exec.calls.lock().unwrap().last().unwrap().1.as_deref(), Some("claude-sonnet-4-5"));
         std::fs::write(&path, br#"[{"id":"demo","providers":["codex"]}]"#).unwrap();
         let blocked = Snapshot { status: &json!({}), providers: &json!({"codex":{"enabled":false}}) };
         let result = route_with_web_host(&raw, &blocked, &config, Some(&token), fixed_now());
         assert_eq!(result.status, 503);
-        assert_eq!(exec.calls.lock().unwrap().len(), 1);
+        assert_eq!(exec.calls.lock().unwrap().len(), 2);
         std::fs::write(&path, br#"[{"id":"demo","providers":["claude"]}]"#).unwrap();
         let mut conflicting = payload.clone();
         conflicting["provider"] = json!("codex");

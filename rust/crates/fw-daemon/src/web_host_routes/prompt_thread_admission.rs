@@ -25,6 +25,7 @@ pub(super) fn admit_thread<'a>(
         && req.provider.as_deref().is_some_and(|p| p != "auto");
     let pinned = scheduled_target && config.is_some_and(|cfg| cfg.scheduled_compute.is_none());
     let log_in_thread = req.log_in_thread && !req.record_in_thread && recovery.is_none();
+    let mut feed_assignment = None;
     let recording = if req.record_in_thread {
         let Some(id) = thread_id else {
             return Err(error(400, "missing_thread_id"));
@@ -58,6 +59,24 @@ pub(super) fn admit_thread<'a>(
         if reads_thread_route && !scheduled_target && !scheduled_auto_fallback {
             req.provider = Some(thread.provider);
             req.model = Some(thread.model);
+        }
+        // Use the latest project configuration even for clients sending just a thread ID.
+        // Scheduler pins and recovery have their own route and admission rules.
+        if !reads_thread_route && recovery.is_none() && !config.is_some_and(|cfg| cfg.scheduled_turn)
+            && let Some(row) = threads.project_row(thread.project_id.as_deref()).map_err(|code| error(503, code))?
+        {
+            feed_assignment = Some(crate::threads::project_assignment::assignment(&row)
+                .map_err(|code| error(503, code))?);
+            let target = &row["target"];
+            if let Some(provider) = target["provider"].as_str() {
+                req.provider = Some(crate::threads::project_assignment::canonical(provider)
+                    .map_err(|code| error(503, code))?);
+                req.model = target["model"].as_str().filter(|m| !m.eq_ignore_ascii_case("auto")).map(str::to_owned);
+                req.effort = target["effort"].as_str().filter(|e| !e.eq_ignore_ascii_case("auto")).map(str::to_owned);
+            } else if let Some(provider @ ("claude" | "codex" | "gemini" | "local")) = row["orchestrator"].as_str() {
+                req.provider = Some(crate::threads::project_assignment::canonical(provider).map_err(|code| error(503, code))?);
+                req.model = None;
+            }
         }
         if pinned {
             let Ok(provider) = crate::threads::project_assignment::canonical(
@@ -122,7 +141,9 @@ pub(super) fn admit_thread<'a>(
     } else {
         None
     };
-    let assignment = if let Some(store) = config.and_then(|cfg| cfg.prompt_threads.as_deref()) {
+    let assignment = if feed_assignment.is_some() {
+        feed_assignment
+    } else if let Some(store) = config.and_then(|cfg| cfg.prompt_threads.as_deref()) {
         let Ok(threads) = store.lock() else {
             return Err(error(503, "threads_unavailable"));
         };

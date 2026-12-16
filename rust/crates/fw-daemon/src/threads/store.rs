@@ -424,7 +424,9 @@ impl ThreadStore {
         let path = self.thread_path(&id)?;
         if crate::storage::regular_exists_no_follow(&path)? {
             let existing = self.load_thread(&id, &path)?;
-            if existing.project_id.as_deref() != Some(project_id) {
+            if existing.project_id.as_deref() != Some(project_id)
+                || existing.role.as_deref() != Some(PROJECT_FEED_ROLE)
+            {
                 return Err(StoreError::AlreadyExists(format!(
                     "thread {id} already exists for a different project"
                 )));

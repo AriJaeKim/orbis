@@ -19,6 +19,7 @@ import "./newProject.css";
 const PROJECT_GOAL_ROWS = 3;
 
 export interface CreatedProjectPayload {
+  orchestratorThreadId?: string;
   id: string;
   name: string;
   goal: string;
