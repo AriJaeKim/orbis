@@ -258,7 +258,13 @@ mod hook_modes {
             .spawn()
             .unwrap();
         let bytes = serde_json::to_vec(stdin).unwrap();
-        child.stdin.take().unwrap().write_all(&bytes).unwrap();
+        if let Err(err) = child.stdin.take().unwrap().write_all(&bytes) {
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::BrokenPipe,
+                "stdin write failed: {err}"
+            );
+        }
         child.wait_with_output().unwrap()
     }
 
