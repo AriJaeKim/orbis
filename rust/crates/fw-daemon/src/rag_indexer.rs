@@ -671,14 +671,18 @@ fn sync(
     let mut progress = Progress::default();
 
     let docs = path.with_file_name("docs.sqlite3");
-    let sync_docs = |repos, removed| {
-        purge::documents(&docs, repos, removed, deadline, &policy, fw_dir)
-    };
     if path == docs {
-        progress.files_pruned = sync_docs(&Default::default(), &BTreeSet::new())?;
+        progress.files_pruned = purge::documents(
+            &docs,
+            &Default::default(),
+            &BTreeSet::new(),
+            deadline,
+            &policy,
+            fw_dir,
+        )?;
         return Ok(progress);
     }
-    let (repos, removed, pending) = crate::rag_rebuild::sync_index(path, deadline, |tx| {
+    let (removed, pending) = crate::rag_rebuild::sync_index(path, deadline, |tx| {
         progress = Progress::default();
         let mut entries = 0;
         let mut bytes = 0;
@@ -863,24 +867,17 @@ fn sync(
         progress.files_pruned += pruned;
         let pending = vectors && purge::stage_vectors(tx, "symbols", "repo")?;
         policy.revalidate()?;
-        Ok((repos, removed, pending))
+        #[cfg(test)]
+        if let Some(change) = document_tests::AFTER_DISCOVERY.take() {
+            change();
+        }
+        Ok((removed, pending))
     })?;
-    // A separate producer owns docs. Report its failure after finishing the
-    // already committed symbol work, so neither store can roll back the other.
-    let documents = sync_docs(&repos, &removed);
+    let documents = purge::sync_documents(path, &docs, &removed, deadline, &policy, fw_dir);
     if pending {
         purge::prune_vectors(path, deadline, true, fw_dir)?;
     }
     progress.files_pruned += documents?;
-    if !removed.is_empty() {
-        crate::rag_rebuild::write_immediate(path, deadline, "sync_timeout", true, |tx| {
-            let mut done = tx.prepare("DELETE FROM rag_pending_doc_purge WHERE repo=?")?;
-            for repo in removed {
-                done.execute([repo])?;
-            }
-            Ok(())
-        })?;
-    }
     Ok(progress)
 }
 

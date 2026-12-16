@@ -121,9 +121,7 @@ impl CompositeLocalRagRetriever {
         let delegates = if threads.is_empty() {
             Vec::new()
         } else {
-            store
-                .latest_delegates(MAX_THREAD_RAG_DELEGATES)
-                .unwrap_or_default()
+            store.latest_delegates(MAX_THREAD_RAG_DELEGATES).ok()?
         };
         let req = ThreadRagQuery {
             query: query.to_owned(),
@@ -374,10 +372,15 @@ const MAX_VECTOR_WORKERS: usize = 8;
 struct WorkerSlot<'a>(&'a std::sync::atomic::AtomicUsize);
 
 impl<'a> WorkerSlot<'a> {
-    fn acquire(active: &'a std::sync::atomic::AtomicUsize) -> Option<Self> {
+    fn acquire(active: &'a std::sync::atomic::AtomicUsize) -> Result<Self, VectorFallbackReason> {
         use std::sync::atomic::Ordering::Relaxed;
-        let slot = Self(active);
-        (active.fetch_add(1, Relaxed) < MAX_VECTOR_WORKERS).then_some(slot)
+        #[allow(deprecated)] // try_update is newer than the daemon's Rust 1.89 minimum.
+        active
+            .fetch_update(Relaxed, Relaxed, |n| {
+                (n < MAX_VECTOR_WORKERS).then_some(n + 1)
+            })
+            .map(|_| Self(active))
+            .map_err(|_| VectorFallbackReason::WorkerSaturated)
     }
 }
 impl Drop for WorkerSlot<'_> {
@@ -400,8 +403,9 @@ fn run_vector_stage(
     }
     static ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let deadline = Instant::now() + budget;
-    let Some(slot) = WorkerSlot::acquire(&ACTIVE) else {
-        return VectorSearch::Fallback(VectorFallbackReason::StageTimeout);
+    let slot = match WorkerSlot::acquire(&ACTIVE) {
+        Ok(slot) => slot,
+        Err(reason) => return VectorSearch::Fallback(reason),
     };
     let (tx, rx) = mpsc::channel();
     let provider = Arc::clone(provider);
@@ -482,14 +486,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn worker_slots_are_reclaimed_on_worker_exit_only() {
-        let active = std::sync::atomic::AtomicUsize::new(0);
-        let mut workers: Vec<_> = (0..MAX_VECTOR_WORKERS)
+    fn eight_busy_workers_report_saturation_without_charging_a_ninth_slot() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let active = AtomicUsize::new(0);
+        let mut workers: Vec<_> = (0..8)
             .map(|_| WorkerSlot::acquire(&active).unwrap())
             .collect();
-        assert!(WorkerSlot::acquire(&active).is_none());
+        assert!(matches!(
+            WorkerSlot::acquire(&active),
+            Err(VectorFallbackReason::WorkerSaturated)
+        ));
+        assert_eq!(active.load(Relaxed), 8);
         workers.pop();
-        assert!(WorkerSlot::acquire(&active).is_some());
+        assert!(WorkerSlot::acquire(&active).is_ok());
+        drop(workers);
+        assert_eq!(active.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn warmed_thread_search_reports_delegate_directory_failure() {
+        let dir = crate::storage::tests::temp_root("warm-delegate-error");
+        let retriever = CompositeLocalRagRetriever::new().with_thread_state_dir(&dir);
+        let query = || {
+            retriever.retrieve(
+                RagEngineKind::DocThread,
+                "turboprobe",
+                None,
+                10,
+                false,
+                Duration::from_secs(1),
+            )
+        };
+        assert!(matches!(query(), RagRetrievalOutcome::Hits(_)));
+        let delegates = retriever.store.get().unwrap().delegates_dir();
+        std::fs::remove_dir(delegates).unwrap();
+        std::fs::write(delegates, b"not a directory").unwrap();
+        assert!(matches!(query(), RagRetrievalOutcome::Unavailable));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

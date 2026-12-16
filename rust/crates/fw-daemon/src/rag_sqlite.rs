@@ -936,8 +936,8 @@ fn build_fts_queries(terms: &[String]) -> (Option<String>, Option<String>) {
     (chosen_specific, full)
 }
 
-// Only retained hits need sizes. Prepare each query shape once per probe,
-// keeping scoped lookup first and the original path-only fallback on misses.
+// Resolve only retained hits. A path alone identifies a file only on legacy
+// schemas without a source column. A missing scoped row means unknown size.
 fn fill_file_tokens(conn: &Connection, fcols: &[String], hits: &mut [RawRagProbeHit]) {
     let Some(path_col) = first_col(fcols, &["file", "path"]) else {
         return;
@@ -945,37 +945,25 @@ fn fill_file_tokens(conn: &Connection, fcols: &[String], hits: &mut [RawRagProbe
     if !has_col(fcols, "size") {
         return;
     }
-    let mut scoped = first_col(fcols, &["repo", "root", "source"]).and_then(|source_col| {
-        conn.prepare(&format!(
-            r#"SELECT "size" FROM "files" WHERE "{source_col}" = ? AND "{path_col}" = ? LIMIT 1"#
-        ))
-        .ok()
-    });
-    let mut fallback = conn
-        .prepare(&format!(
-            r#"SELECT "size" FROM "files" WHERE "{path_col}" = ? LIMIT 1"#
-        ))
-        .ok();
+    let source_col = first_col(fcols, &["repo", "root", "source"]);
+    let scope = source_col
+        .map(|col| format!(r#" AND "{col}" COLLATE BINARY = ?"#))
+        .unwrap_or_default();
+    let Ok(mut stmt) = conn.prepare(&format!(
+        r#"SELECT "size" FROM "files" WHERE "{path_col}" COLLATE BINARY = ?{scope} LIMIT 1"#
+    )) else {
+        return;
+    };
     let mut cache = HashMap::new();
     for hit in hits.iter_mut().filter(|h| h.file_tokens_est.is_none()) {
         let source = hit.source.as_str();
         let path = hit.path.as_str();
         hit.file_tokens_est = *cache.entry((source, path)).or_insert_with(|| {
-            let size = scoped
-                .as_mut()
-                .filter(|_| !source.is_empty())
-                .and_then(|stmt| {
-                    stmt.query_row([source, path], |r| r.get::<_, Option<i64>>(0))
-                        .ok()
-                        .flatten()
-                })
-                .or_else(|| {
-                    fallback
-                        .as_mut()?
-                        .query_row([path], |r| r.get::<_, Option<i64>>(0))
-                        .ok()
-                        .flatten()
-                });
+            let args = std::iter::once(path).chain(source_col.map(|_| source));
+            let size = stmt
+                .query_row(params_from_iter(args), |r| r.get::<_, Option<i64>>(0))
+                .ok()
+                .flatten();
             size.and_then(|sz| u64::try_from(sz).ok())
                 .filter(|&sz| sz > 0)
                 .map(|sz| (sz / CHARS_PER_TOKEN_EST).max(1))
@@ -1180,7 +1168,9 @@ fn probe_one_db(
     include_docs: bool,
 ) -> Option<Vec<RawRagProbeHit>> {
     let deadline = Instant::now() + Duration::from_millis(SQLITE_QUERY_DEADLINE_MS);
-    let conn = open_readonly_sqlite(db_path, deadline)?;
+    let mut db = open_readonly_sqlite(db_path, deadline)?;
+    // Keep the same snapshot after the last candidate cursor is dropped.
+    let conn = db.transaction().ok()?;
     let tables = load_table_names(&conn)?;
     // Playground responses never use per-file token estimates. Keep file
     // columns for repo scoping but avoid the size SELECT for each candidate.
@@ -2192,13 +2182,22 @@ fn probe_one_db(
     // global ordering. Resolve sizes only now, on the same read-only connection.
     rank_probe(&mut hits, terms, top_k);
     if load_file_sizes && !file_fallback {
+        #[cfg(test)]
+        if let Some(change) = tests::BEFORE_FILE_SIZES.take() {
+            change();
+        }
         fill_file_tokens(&conn, &fcols, &mut hits);
     }
+    conn.commit().ok()?;
     Some(hits)
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
+    thread_local! {
+        pub(super) static BEFORE_FILE_SIZES: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    }
+
     pub(crate) const SYMBOL_SCHEMA: &str = "
             CREATE TABLE repos(name TEXT PRIMARY KEY, root TEXT NOT NULL);
             CREATE TABLE files(
@@ -2483,6 +2482,48 @@ pub(crate) mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deferred_sizes_share_the_ranked_snapshot_and_never_cross_sources() {
+        let dir = crate::storage::tests::temp_root("probe-size-wal");
+        let db = dir.join("symbols.sqlite3");
+        let writer = Connection::open(&db).unwrap();
+        writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+        writer.execute_batch(SYMBOL_SCHEMA).unwrap();
+        writer.execute_batch(
+            "INSERT INTO repos VALUES('app','app'),('other','other');
+             INSERT INTO files(repo,file,language,sha,mtime_ns,size,is_test)
+             VALUES('app','shared.rs','rust','abc',1,400,0),('other','shared.rs','rust','abc',1,80,0);
+             INSERT INTO symbols(repo,file,name,qualname,kind,start_line,end_line,signature,is_private,is_test,sha,name_words)
+             VALUES('app','shared.rs','winner','winner','fn',1,2,'fn winner()',0,0,'abc','winner');"
+        ).unwrap();
+        BEFORE_FILE_SIZES.set(Some(Box::new(move || {
+            assert_eq!(
+                writer
+                    .execute("DELETE FROM files WHERE repo='app'", [])
+                    .unwrap(),
+                1
+            );
+        })));
+        let query = || {
+            let hits =
+                query_scoped_terms(&db, None, &["winner".into()], 1, Some("app"), false).unwrap();
+            assert_eq!(hits[0].source, "app");
+            hits[0].file_tokens_est
+        };
+        assert_eq!(query(), Some(400 / CHARS_PER_TOKEN_EST));
+        assert_eq!(query(), None);
+        let legacy = Connection::open(&db).unwrap();
+        legacy
+            .execute_batch(
+                "DROP TABLE files; CREATE TABLE files(path TEXT, size INTEGER);
+            INSERT INTO files VALUES('shared.rs', 200);",
+            )
+            .unwrap();
+        assert_eq!(query(), Some(200 / CHARS_PER_TOKEN_EST));
+        drop(legacy);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

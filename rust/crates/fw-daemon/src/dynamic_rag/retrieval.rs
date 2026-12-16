@@ -150,6 +150,8 @@ pub enum VectorFallbackReason {
     SearchFailed,
     /// The stage exceeded [`VECTOR_STAGE_TIMEOUT_MS`](super::VECTOR_STAGE_TIMEOUT_MS) (or the remaining stage budget).
     StageTimeout,
+    /// All vector workers were occupied when this request arrived.
+    WorkerSaturated,
     /// The provider panicked or its worker thread could not start.
     ProviderFailed,
 }

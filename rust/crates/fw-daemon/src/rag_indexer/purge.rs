@@ -244,6 +244,35 @@ fn retired((source, file): (&str, &str)) -> String {
     )
 }
 
+// Read-only discovery can commit a stale WAL snapshot without SQLITE_BUSY.
+// Re-read the registry under the symbol writer lock and keep it stable until
+// the independent docs transaction commits. A failed purge stays pending.
+pub(super) fn sync_documents(
+    symbols: &Path,
+    docs: &Path,
+    removed: &BTreeSet<String>,
+    deadline: Instant,
+    policy: &Policy<'_>,
+    fw_dir: Option<&Path>,
+) -> std::result::Result<usize, &'static str> {
+    if removed.is_empty()
+        && !storage::regular_exists_no_follow(docs).map_err(|_| "unsafe_doc_index")?
+    {
+        return Ok(0);
+    }
+    rag_rebuild::write_immediate(symbols, deadline, "sync_timeout", true, |tx| {
+        let repos = file_policy::registered_roots(tx, "repos")?;
+        let result = documents(docs, &repos, removed, deadline, policy, fw_dir);
+        if result.is_ok() && !removed.is_empty() {
+            let mut done = tx.prepare("DELETE FROM rag_pending_doc_purge WHERE repo=?")?;
+            for repo in removed {
+                done.execute([repo])?;
+            }
+        }
+        Ok(result)
+    })?
+}
+
 pub(super) fn documents(
     path: &Path,
     repos: &std::collections::BTreeMap<String, PathBuf>,
