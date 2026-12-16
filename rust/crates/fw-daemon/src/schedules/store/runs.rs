@@ -182,7 +182,7 @@ impl ScheduleStore {
         occurrence_id: &str,
     ) -> Result<bool, ScheduleError> {
         let map = self.snapshot(true)?;
-        Ok(map.get(schedule_id).is_some_and(|record| {
+        Ok(map.records.get(schedule_id).is_some_and(|record| {
             record.run_history.iter().any(|entry| {
                 entry.occurrence_id == occurrence_id && entry.status == OccurrenceStatus::Pending
             })
@@ -244,11 +244,11 @@ impl ScheduleStore {
         fallback_reason: &str,
         report: &mut ScheduleTickReport,
     ) -> Result<(usize, bool, Vec<RecoveredOrphan>), ScheduleError> {
-        self.mutate_and_persist(|records| {
+        self.mutate_snapshot(|snapshot| {
             let mut failed = 0;
             let mut active = false;
             let mut recovered = Vec::new();
-            for record in records.values_mut() {
+            for record in snapshot.records.values_mut() {
                 for index in 0..record.run_history.len() {
                     let entry = &record.run_history[index];
                     if entry.status != OccurrenceStatus::Pending
@@ -276,7 +276,17 @@ impl ScheduleStore {
                     // Leave an unreadable claim pending without blocking other runs.
                     if !is_expired {
                         match self.orphan_record_for(record, &entry.occurrence_id) {
-                            Ok(orphan) => recovered.push(orphan),
+                            Ok(orphan) => {
+                                // Commit the retry with Failed, even if the worker dies before
+                                // it can reach ThreadStore or the schedule is later retired.
+                                if self.path.is_some() {
+                                    snapshot.orphan_retries.insert(
+                                        orphan.delegate_root.clone(),
+                                        orphan.thread_ids.clone(),
+                                    );
+                                }
+                                recovered.push(orphan);
+                            }
                             Err(err) => {
                                 report.store_error.get_or_insert_with(|| format_error_outcome(&err));
                                 active = true;
@@ -423,7 +433,7 @@ impl ScheduleStore {
             return 0;
         }
         self.items.lock().map_or(0, |map| {
-            map.values()
+            map.records.values()
                 .filter(|record| record.status == ScheduleStatus::Active)
                 .filter(|record| record.next_run_at_ms.is_some_and(|due| due <= now_ms))
                 .count()
@@ -455,7 +465,7 @@ impl ScheduleStore {
             let map = self.snapshot(true)?;
             #[cfg(test)]
             self.scan_count.fetch_add(1, Ordering::SeqCst);
-            map.values()
+            map.records.values()
                 .filter(|record| record.status == ScheduleStatus::Active)
                 .filter_map(|record| record.next_run_at_ms)
                 .min()

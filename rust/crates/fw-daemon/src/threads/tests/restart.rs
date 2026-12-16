@@ -6,6 +6,9 @@ use crate::restart_continuation::{
 const THREAD: &str = "recovery-thread";
 const CHILD: &str = "recovery-child";
 
+#[path = "schedule_recovery.rs"]
+mod schedule_recovery;
+
 struct Fixture {
     root: PathBuf,
     store: ThreadStore,
@@ -747,6 +750,11 @@ fn periodic_recovery_retries_unreadable_record_after_settling_occurrence() {
     let saved = fs::read(&path).unwrap();
     fs::write(&path, b"{").unwrap();
     assert_eq!(prod.tick(now + 2).failed, 1);
+    drop(primary);
+    fixture.boot();
+    let primary = ScheduleAccess::open(&fixture.root);
+    let prod = primary.service().unwrap();
+    assert_eq!(prod.tick(now + 2).failed, 0);
     fs::write(&path, saved).unwrap();
     assert_eq!(prod.tick(now + 3).failed, 0);
     assert_eq!(fixture.record().runs[0].status, RunStatus::Interrupted);

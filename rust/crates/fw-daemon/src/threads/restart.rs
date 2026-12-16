@@ -205,6 +205,7 @@ impl ThreadStore {
         verify_dir_no_reparse(&self.restart_runs_dir)?;
         let mut retry = BTreeSet::new();
         let mut deferred = BTreeMap::new();
+        orphans.retain(|_, orphan| live_schedules.retain_outstanding(orphan));
         for (root, orphan) in orphans.iter_mut() {
             orphan.thread_ids.retain(|thread_id| {
                 *deferred.entry(thread_id.clone()).or_insert_with(|| {

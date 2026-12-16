@@ -203,7 +203,13 @@ impl ScheduleService {
         let config = OnceCell::new();
         state.waiting.sort_by_key(|entry| entry.ready_at_ms);
         for mut entry in std::mem::take(&mut state.waiting) {
-            if entry.ready_at_ms > now_ms {
+            // A failed timeout commit leaves the expired run queued for settlement only.
+            if entry.ready_at_ms > now_ms
+                || state.busy_since.get(&entry.run.occurrence_id).is_some_and(|start| {
+                    now_ms.saturating_sub(*start)
+                        >= crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as i64
+                })
+            {
                 state.waiting.push(entry);
                 continue;
             }
@@ -638,7 +644,6 @@ impl ScheduleService {
                 recovered.extend(settled);
             }
             Err(err) => {
-                state.waiting.retain(|e| !expired.contains(&e.run.occurrence_id));
                 state.recover_orphans = true;
                 report.store_error.get_or_insert_with(|| format_error_outcome(&err));
             }

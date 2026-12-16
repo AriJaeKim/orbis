@@ -95,6 +95,9 @@ impl ScheduleStore {
                     record.legacy_target,
                 )
             });
+        if !valid_targets(&delegate_root, &thread_ids) {
+            return Err(ScheduleError::Io("invalid schedule recovery targets".into()));
+        }
         Ok(RecoveredOrphan {
             delegate_root,
             thread_ids,
@@ -112,43 +115,87 @@ impl ScheduleStore {
             return Ok((false, Vec::new()));
         };
         let mut candidates = Vec::new();
-        let unowned = {
+        let (unowned, mut recovered) = {
             let known = self.snapshot(true)?;
             visit_markers(
                 dir,
-                |id| !known.contains_key(id),
+                |id| !known.records.contains_key(id),
                 |id, _, marker| {
                     if matches!(crate::storage::is_locked(marker), Ok(false)) {
                         candidates.push((id.to_owned(), marker.to_path_buf()));
                     }
                 },
             );
-            known.values().any(|record| {
+            let unowned = known.records.values().any(|record| {
                 record.run_history.iter().any(|entry| {
                     entry.status == OccurrenceStatus::Pending
                         && !owned.contains(&entry.occurrence_id)
                 })
-            })
+            });
+            let retries = known.orphan_retries.iter().map(|(root, ids)| RecoveredOrphan {
+                delegate_root: root.clone(),
+                thread_ids: ids.clone(),
+                deleted_marker: None,
+            }).collect::<Vec<_>>();
+            (unowned, retries)
         };
         if candidates.is_empty() {
-            return Ok((unowned, Vec::new()));
+            return Ok((unowned, recovered));
         }
         // A new schedule can have appeared since the initial snapshot.
         self.mutate_and_persist(|records| {
-            let mut deleted = Vec::new();
             for (id, marker) in candidates {
-                if !records.contains_key(&id)
-                    && matches!(crate::storage::is_locked(&marker), Ok(false))
-                    && let Ok(Some(meta)) = read_claim(&marker.with_extension("claim"))
+                if records.contains_key(&id)
+                    || !matches!(crate::storage::is_locked(&marker), Ok(false))
                 {
-                    deleted.push(RecoveredOrphan {
+                    continue;
+                }
+                match read_claim(&marker.with_extension("claim")) {
+                    Ok(Some(meta)) => recovered.push(RecoveredOrphan {
                         delegate_root: meta.delegate_root,
                         thread_ids: meta.thread_ids.unwrap_or_default(),
                         deleted_marker: Some(marker),
-                    });
+                    }),
+                    Ok(None) => {
+                        crate::storage::remove_if_present(&marker)?;
+                        if let Some(dir) = marker.parent() {
+                            let _ = fs::remove_dir(dir);
+                        }
+                    }
+                    Err(_) => continue, // An unreadable sidecar may be recoverable later.
                 }
             }
-            Ok((false, (unowned, deleted)))
+            Ok((false, (unowned, recovered)))
+        })
+    }
+
+    /// Retire completed roots and narrow partially successful retries. Never recreate
+    /// a root or thread already cleared by another daemon.
+    pub(in crate::schedules) fn save_recovery_progress(
+        &self,
+        before: &BTreeMap<String, RecoveredOrphan>,
+        remaining: &BTreeMap<String, RecoveredOrphan>,
+    ) -> Result<(), ScheduleError> {
+        if before == remaining || before.values().all(|o| o.deleted_marker.is_some()) {
+            return Ok(());
+        }
+        self.mutate_snapshot(|snapshot| {
+            let mut changed = false;
+            for (root, orphan) in before {
+                if orphan.deleted_marker.is_some() {
+                    continue;
+                }
+                if let Some(retry) = remaining.get(root) {
+                    if let Some(ids) = snapshot.orphan_retries.get_mut(root) {
+                        let old_len = ids.len();
+                        ids.retain(|id| retry.thread_ids.contains(id));
+                        changed |= ids.len() != old_len;
+                    }
+                } else {
+                    changed |= snapshot.orphan_retries.remove(root).is_some();
+                }
+            }
+            Ok((changed, ()))
         })
     }
 
@@ -193,6 +240,7 @@ pub(crate) fn schedule_delegate_root(run_id: &str) -> &str {
 #[derive(Debug, Default)]
 pub(crate) struct LiveScheduleClaims {
     pub(crate) delegate_roots: BTreeSet<String>,
+    outstanding: Option<BTreeMap<String, Vec<String>>>,
     /// Set when schedule storage or `.started` claim probing failed or saw an
     /// unattributed live lock; fails closed by protecting only `sched-*`
     /// delegates without aborting unrelated interactive thread/delegate recovery.
@@ -200,6 +248,22 @@ pub(crate) struct LiveScheduleClaims {
 }
 
 impl LiveScheduleClaims {
+    /// Another daemon may have completed a cached retry since the last tick.
+    /// Intersect under the thread lock before visiting any newer turn.
+    pub(crate) fn retain_outstanding(&self, orphan: &mut RecoveredOrphan) -> bool {
+        if orphan.deleted_marker.is_some() {
+            return true;
+        }
+        let Some(outstanding) = &self.outstanding else {
+            return true; // Unreadable store is not evidence of completion.
+        };
+        let Some(ids) = outstanding.get(&orphan.delegate_root) else {
+            return false;
+        };
+        orphan.thread_ids.retain(|id| ids.contains(id));
+        true
+    }
+
     pub(crate) fn is_live_delegate(&self, run_id: &str) -> bool {
         let root = schedule_delegate_root(run_id);
         if self.protect_all_schedule_delegates && root.starts_with("sched-") {
@@ -209,6 +273,13 @@ impl LiveScheduleClaims {
     }
 }
 
+pub(super) fn valid_targets(root: &str, ids: &[String]) -> bool {
+    root.starts_with("sched-")
+        && crate::threads::validate_id(root).is_ok()
+        && ids.len() <= 2
+        && ids.iter().all(|id| crate::threads::validate_id(id).is_ok())
+}
+
 fn read_claim(path: &Path) -> io::Result<Option<ClaimMetadata>> {
     let bytes = match crate::storage::read(path, MAX_CLAIM_METADATA_BYTES) {
         Ok(bytes) => bytes,
@@ -216,12 +287,7 @@ fn read_claim(path: &Path) -> io::Result<Option<ClaimMetadata>> {
         Err(err) => return Err(err),
     };
     let meta: ClaimMetadata = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-    if meta.delegate_root.starts_with("sched-")
-        && crate::threads::validate_id(&meta.delegate_root).is_ok()
-        && meta.thread_ids.as_ref().is_none_or(|ids| {
-            ids.len() <= 2 && ids.iter().all(|id| crate::threads::validate_id(id).is_ok())
-        })
-    {
+    if valid_targets(&meta.delegate_root, meta.thread_ids.as_deref().unwrap_or_default()) {
         Ok(Some(meta))
     } else {
         Err(crate::storage::invalid("invalid schedule claim metadata"))
@@ -236,33 +302,23 @@ pub(crate) fn live_schedule_claims(state_dir: &Path) -> LiveScheduleClaims {
     let mut claims = LiveScheduleClaims::default();
     let mut pending_roots: BTreeMap<(String, u64), String> = BTreeMap::new();
     let schedules_path = state_dir.join(SCHEDULES_FILE_NAME);
-    match crate::storage::regular_exists_no_follow(&schedules_path) {
-        Ok(true) => match ScheduleStore::open(&schedules_path)
-            .and_then(|store| store.snapshot(false).map(|records| records.clone()))
-        {
-            Ok(records) => {
-                for record in records.values() {
-                    for entry in &record.run_history {
-                        if entry.status == OccurrenceStatus::Pending {
-                            pending_roots.insert(
-                                (record.id.clone(), entry.run_number),
-                                crate::execution_journal::schedule_root(&entry.occurrence_id),
-                            );
-                        }
+    match ScheduleStore::read_records(&schedules_path) {
+        Ok(snapshot) => {
+            claims.outstanding = Some(snapshot.orphan_retries);
+            for record in snapshot.records.values() {
+                for entry in &record.run_history {
+                    if entry.status == OccurrenceStatus::Pending {
+                        pending_roots.insert(
+                            (record.id.clone(), entry.run_number),
+                            crate::execution_journal::schedule_root(&entry.occurrence_id),
+                        );
                     }
                 }
             }
-            Err(err) => {
-                eprintln!(
-                    "warning: schedule claim recovery failed reading {SCHEDULES_FILE_NAME}: {err}"
-                );
-                claims.protect_all_schedule_delegates = true;
-            }
-        },
-        Ok(false) => {}
+        }
         Err(err) => {
             eprintln!(
-                "warning: schedule claim recovery failed probing {SCHEDULES_FILE_NAME}: {err}"
+                "warning: schedule claim recovery failed reading {SCHEDULES_FILE_NAME}: {err}"
             );
             claims.protect_all_schedule_delegates = true;
         }

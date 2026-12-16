@@ -156,6 +156,7 @@ impl ScheduleService {
         if orphans.is_empty() {
             return;
         }
+        let before = orphans.clone();
         let now = chrono::DateTime::from_timestamp_millis(now_ms).unwrap_or_else(Utc::now);
         match crate::threads::ThreadStore::reconcile_orphaned_schedule_runs_in_dir(
             state_dir, &mut orphans, now,
@@ -171,6 +172,9 @@ impl ScheduleService {
                 false
             }),
             Err(err) => eprintln!("warning: orphaned schedule thread/delegate recovery failed: {err}"),
+        }
+        if let Err(err) = self.store.save_recovery_progress(&before, &orphans) {
+            eprintln!("warning: failed to persist schedule recovery progress: {err}");
         }
         self.lock_retries().orphan_retries.extend(orphans);
     }
@@ -322,10 +326,7 @@ impl ScheduleService {
             })
             .map(|(id, _)| id.clone())
             .collect();
-        if targets.is_empty() {
-            state.recover_orphans = false;
-            return report;
-        }
+        // Even an empty target set must reach the deferred reconciliation below.
         let self_held: BTreeSet<String> = targets
             .iter()
             .filter(|id| state.manual_claims.contains_key(*id))
@@ -510,7 +511,7 @@ impl SchedulerWorker {
                         worker_service.settle_manual_shutdown(Utc::now().timestamp_millis())
                     });
                 }
-                let (unpersisted_commits, unpersisted_orphans) = {
+                let (unpersisted_commits, unpersisted_orphans, orphan_retries) = {
                     let retries = worker_service.lock_retries();
                     (
                         retries.pending_commits.len(),
@@ -519,12 +520,14 @@ impl SchedulerWorker {
                         } else {
                             0
                         },
+                        retries.orphan_retries.len(),
                     )
                 };
-                if unpersisted_commits > 0 || unpersisted_orphans > 0 {
+                if unpersisted_commits > 0 || unpersisted_orphans > 0 || orphan_retries > 0 {
                     eprintln!(
-                        "fw-daemon: manual schedule worker exiting with unpersisted state \
-                         (pending_commits={unpersisted_commits}, unrecovered_orphans={unpersisted_orphans})"
+                        "fw-daemon: manual schedule worker exiting with unfinished work \
+                         (pending_commits={unpersisted_commits}, unrecovered_orphans={unpersisted_orphans}, \
+                         orphan_retries={orphan_retries})"
                     );
                 }
             })?;

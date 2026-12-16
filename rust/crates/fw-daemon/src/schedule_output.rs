@@ -732,13 +732,14 @@ impl ScheduleStore {
                 }
                 let started = file.with_extension("started");
                 let claim = file.with_extension("claim");
-                // Preserve live-locked `.started` and its `.claim` metadata across schedule deletion/trim.
-                let started_live = crate::storage::is_locked(&started).unwrap_or(true);
+                // After a crash, deletion must leave the unlocked claim for the primary tick.
+                let keep_claim = (retained.is_none() && entry.status == OccurrenceStatus::Pending)
+                    || crate::storage::is_locked(&started).unwrap_or(true);
                 let artifacts: [&Path; 5] = [
                     &file, &started, &claim, &file.with_extension("full"), &file.with_extension("meta"),
                 ];
                 for artifact in artifacts {
-                    if started_live && (artifact == started || artifact == claim) { continue; }
+                    if keep_claim && (artifact == started || artifact == claim) { continue; }
                     if !crate::storage::regular_exists_no_follow(artifact).unwrap_or(false) { continue; }
                     if let Err(e) = crate::storage::remove_if_present(artifact) && e.kind() != io::ErrorKind::NotFound {
                         eprintln!("fw-daemon: cannot prune schedule output: {e}");

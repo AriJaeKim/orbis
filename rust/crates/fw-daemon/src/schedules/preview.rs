@@ -29,7 +29,7 @@ impl ScheduleStore {
     ) -> Result<SchedulePreview, ScheduleError> {
         let cadence = {
             let map = self.snapshot(false)?;
-            map.get(id)
+            map.records.get(id)
                 .map(|record| record.cadence.clone())
                 .ok_or_else(|| ScheduleError::NotFound(id.to_owned()))?
         };
@@ -53,7 +53,7 @@ impl ScheduleStore {
     ) -> Result<SavedSchedulePreview, ScheduleError> {
         let record = {
             let map = self.snapshot(false)?;
-            map.get(schedule_id)
+            map.records.get(schedule_id)
                 .cloned()
                 .ok_or_else(|| ScheduleError::NotFound(schedule_id.to_owned()))?
         };

@@ -203,6 +203,50 @@ fn prod_reclaims_unlocked_dev_orphan_started_marker_on_manual_and_cadence_alloca
 }
 
 #[test]
+fn deleted_claimless_marker_is_removed_only_after_unlock() {
+    let dir = temp_test_dir("fw-deleted-claimless");
+    let outputs = dir.join("schedule-outputs").join("sched-gone");
+    fs::create_dir_all(&outputs).unwrap();
+    let marker = outputs.join("1.started");
+    let lock = crate::storage::lock(&marker).unwrap().unwrap();
+    let access = ScheduleAccess::open(&dir);
+    let prod = access.service().unwrap();
+    prod.tick(OUTCOME_TEST_START_MS);
+    assert!(marker.is_file());
+    drop(lock);
+    prod.tick(OUTCOME_TEST_START_MS + 1);
+    assert!(!outputs.exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn expired_busy_run_survives_store_failure_without_redispatch() {
+    let dir = temp_test_dir("fw-expiry-write-failure");
+    fs::create_dir_all(&dir).unwrap();
+    let now = OUTCOME_TEST_START_MS;
+    let dispatcher = Arc::new(DurableBusyDispatcher::default());
+    dispatcher.busy.store(true, Ordering::SeqCst);
+    let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher.clone()));
+    let prod = access.service().unwrap();
+    let row = create_oneshot(prod.store(), "expiry", ExecutionMode::Console, now);
+    let run = prod.request_run(&row.id, now).unwrap();
+    assert_eq!(prod.tick(now).deferred_busy, 1);
+    let id = &run.run_history[0].occurrence_id;
+    let since = prod.lock_retries().busy_since[id];
+    let deadline = since + crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as i64;
+    dispatcher.busy.store(false, Ordering::SeqCst);
+    prod.store().fail_persist_remaining.store(1, Ordering::SeqCst);
+    assert!(prod.tick(deadline).store_error.is_some());
+    assert_eq!(prod.lock_retries().waiting.len(), 1);
+    assert_eq!(prod.tick(deadline + 1).failed, 1);
+    assert_eq!(dispatcher.runs.lock().unwrap().len(), 1);
+    let settled = prod.store().get(&row.id).unwrap().unwrap();
+    assert_eq!(settled.run_history[0].status, OccurrenceStatus::Failed);
+    assert_eq!(settled.last_outcome.as_deref(), Some("error: timed out waiting for console admission"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn busy_expiry_anchors_at_first_refused_admission_not_batch_entry() {
     let dir = temp_test_dir("fw-busy-anchor-first-refusal");
     fs::create_dir_all(&dir).unwrap();
