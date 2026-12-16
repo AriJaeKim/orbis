@@ -970,10 +970,6 @@
     "50b7fad24ec2f897d10d",
     "50b7fad24ec2f897d10d"
   ],
-  "crates/fw-daemon/src/schedule_output.rs": [
-    "b75096fc04a985408d3f",
-    "1195c781c28966c40eb1"
-  ],
   "crates/fw-daemon/src/schedule_tests.rs": [
     "776159f196ed471ce30c",
     "d6fcebe2edd2bccfc110",
