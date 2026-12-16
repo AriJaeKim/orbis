@@ -410,9 +410,10 @@ where
             server
         }
     });
-    let mut refill = slot_refill_publisher::live::SlotRefillRuntime::new(
+    let mut refill = slot_refill_publisher::live::SlotRefillRuntime::with_providers(
         http.as_ref().and_then(|server| server.auto_policy_store()).cloned()
             .unwrap_or_else(|| crate::auto_policy::AutoPolicyStore::new(dir)),
+        options.providers.clone(),
     );
     let mut phone_pwa_worker = phone_pwa.map(PhonePwaWorker::spawn).transpose()?;
     let mut hook_timer_worker = hook_timer_access

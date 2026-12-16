@@ -19,6 +19,8 @@ pub(super) struct Routes<'a> {
     policy: Option<AutoPolicy>,
     toggles: &'a ToggleState,
     status: &'a Value,
+    providers: &'a Value,
+    pub rows_left: usize,
     sessions: Option<&'a SessionService>,
     pub checks: crate::worktrees::RefillChecks,
     pub selected: BTreeMap<String, Selection>,
@@ -32,13 +34,14 @@ impl<'a> Routes<'a> {
         status: &'a Value,
         sessions: Option<&'a SessionService>,
     ) -> Self {
-        Self::with_store(AutoPolicyStore::new(dir), toggles, status, sessions)
+        Self::with_store(AutoPolicyStore::new(dir), toggles, status, &status["providers"], sessions)
     }
 
     pub fn with_store(
         store: AutoPolicyStore,
         toggles: &'a ToggleState,
         status: &'a Value,
+        providers: &'a Value,
         sessions: Option<&'a SessionService>,
     ) -> Self {
         let policy = store.load().ok();
@@ -48,6 +51,8 @@ impl<'a> Routes<'a> {
             policy,
             toggles,
             status,
+            providers,
+            rows_left: MAX_SCAN_ROWS,
             sessions,
             checks: Default::default(),
             selected: BTreeMap::new(),
@@ -130,7 +135,7 @@ impl<'a> Routes<'a> {
         let decision = crate::web_host_routes::evaluate_worker(
             &crate::http::Snapshot {
                 status: self.status,
-                providers: &self.status["providers"],
+                providers: self.providers,
             },
             None,
             now,

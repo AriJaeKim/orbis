@@ -4,6 +4,7 @@ use crate::toggles::{ToggleState, ToggleStore};
 use fw_core::slot_refill::{ProviderGateDecision, SlotRefillPolicy, plan_refills};
 use rusqlite::{Connection, OpenFlags};
 
+const MAX_SCAN_ROWS: usize = 256;
 const LOCAL_POOL: &str = "local";
 
 fn settings(dir: &Path) -> Option<(ToggleState, SlotRefillPolicy, Value)> {
@@ -82,13 +83,13 @@ fn backlog(dir: &Path, routes: &mut Routes, input: &mut Input) -> Option<()> {
         AND NOT EXISTS (SELECT 1 FROM backlog_items a
             WHERE a.status='in_progress' AND a.repo=q.repo COLLATE NOCASE)
         AND (priority,seq) > (?1,?2)
-        ORDER BY priority,seq",
+        ORDER BY priority,seq LIMIT ?3",
         )
         .ok()?;
     // Resume after the last probe even if its row was removed between ticks.
     let cursor = routes.cursor.take().unwrap_or_default();
     let rows = rows
-        .query_map(rusqlite::params![cursor.0, cursor.1], |row| {
+        .query_map(rusqlite::params![cursor.0, cursor.1, routes.rows_left as i64], |row| {
             let id: String = row.get(0)?;
             let repo: String = row.get(4)?;
             let title: String = row.get(5)?;
@@ -115,6 +116,11 @@ fn backlog(dir: &Path, routes: &mut Routes, input: &mut Input) -> Option<()> {
             break;
         }
         let (mut candidate, prompt, revision, position) = row.ok()?;
+        routes.rows_left -= 1;
+        // Even rejected rows consume the tick budget, including during refresh.
+        if routes.rows_left == 0 && input.candidates.is_empty() {
+            routes.cursor = Some(position.clone());
+        }
         let path = candidate.conflict_key.as_deref()?;
         let Some(normalized) = normalize_conflict_key(path) else {
             continue;
@@ -145,6 +151,7 @@ fn backlog(dir: &Path, routes: &mut Routes, input: &mut Input) -> Option<()> {
             routes.selected.remove(&candidate.task_id);
             continue;
         }
+        routes.cursor = None;
         candidate.provider = provider;
         input.candidates.push(candidate);
     }
@@ -313,6 +320,12 @@ fn pacing_gate_with_toggles(
     }
 }
 
+fn pacing_modes(status: &Value, config: &Value, t: &ToggleState) -> Value {
+    let mut modes = json!({"provider_pacing_modes":status["provider_pacing_modes"]});
+    crate::runtime::overlay_persisted_pacing_modes(&mut modes, config, Some(t));
+    modes
+}
+
 fn local(
     dir: &Path,
     t: &ToggleState,
@@ -322,8 +335,7 @@ fn local(
     ram: Option<f64>,
     routes: &mut Routes,
 ) -> Option<Input> {
-    let mut modes = json!({"provider_pacing_modes":status["provider_pacing_modes"]});
-    crate::runtime::overlay_persisted_pacing_modes(&mut modes, config, Some(t));
+    let modes = pacing_modes(status, config, t);
     let mut gates = BTreeMap::new();
     for key in modes["provider_pacing_modes"]
         .as_object()
@@ -371,14 +383,36 @@ fn candidate_capacity(
     crate::engine_limits_gate::refill_capacity(t, policy, snapshot.burn_mode_providers.contains(provider))
 }
 
+// Dispatch uses task ID order, while the scan resumes by priority and sequence.
+#[derive(Default)]
+struct HeldCursor {
+    max_held: Option<(String, i64)>,
+}
+
+impl HeldCursor {
+    fn record(&mut self, position: &(String, i64)) {
+        self.max_held = self.max_held.take().max(Some(position.clone()));
+    }
+
+    fn continuation(&self, launched: usize, exhausted: bool) -> Option<(String, i64)> {
+        if launched == 0 && exhausted { self.max_held.clone() } else { None }
+    }
+}
+
 pub(crate) struct SlotRefillRuntime {
+    providers: Value,
     store: crate::auto_policy::AutoPolicyStore,
     cursor: Option<(String, i64)>,
 }
 
 impl SlotRefillRuntime {
+    #[cfg(test)]
     pub(crate) fn new(store: crate::auto_policy::AutoPolicyStore) -> Self {
-        Self { store, cursor: None }
+        Self::with_providers(store, Value::Null)
+    }
+
+    pub(crate) fn with_providers(store: crate::auto_policy::AutoPolicyStore, providers: Value) -> Self {
+        Self { store, providers, cursor: None }
     }
 }
 
@@ -409,7 +443,7 @@ pub(crate) fn tick(
         None => Some(count),
     });
     let automatic = automatic_refill(&t);
-    let mut routes = Routes::with_store(runtime.store.clone(), &t, status, sessions);
+    let mut routes = Routes::with_store(runtime.store.clone(), &t, status, &runtime.providers, sessions);
     routes.cursor = runtime.cursor.take();
     let sample = (!automatic)
         .then(|| fresh_input(dir, now))
@@ -455,6 +489,7 @@ pub(crate) fn tick(
                 let mut queue: Vec<_> = candidates.iter().collect();
                 queue.sort_by_key(|c| (std::cmp::Reverse(c.priority), &c.task_id));
                 let mut checks = crate::worktrees::RefillChecks::default();
+                let mut held = HeldCursor::default();
                 for candidate in queue {
                     if checks.exhausted() || launched >= planned {
                         break;
@@ -488,6 +523,12 @@ pub(crate) fn tick(
                                     {
                                         return Err("refill_disabled");
                                     }
+                                    let modes = pacing_modes(status, &config, settings);
+                                    if pacing_gate_with_toggles(status, &modes, Some(settings), &candidate.provider)
+                                        != ProviderGateDecision::Allow
+                                    {
+                                        return Err("provider_held");
+                                    }
                                     fresh = effective_policy(settings, &config)
                                         .filter(|p| p.enabled).ok_or("refill_disabled")?;
                                     let cap = candidate_capacity(settings, &fresh, &snapshot, &candidate.provider);
@@ -513,10 +554,8 @@ pub(crate) fn tick(
                             },
                         )
                         .unwrap_or("ledger_error");
-                    // A bounded scan must eventually reach work behind held projects.
-                    // Short scans can retry immediately after a rules edit.
-                    if approval_held && (routes.checks.exhausted() || checks.exhausted()) {
-                        runtime.cursor = Some(route.position.clone());
+                    if approval_held {
+                        held.record(&route.position);
                     }
                     if outcome == "launched" {
                         launched += 1;
@@ -527,6 +566,9 @@ pub(crate) fn tick(
                         break;
                     }
                 }
+                runtime.cursor = held.continuation(
+                    launched, routes.checks.exhausted() || checks.exhausted() || routes.rows_left == 0,
+                );
                 if launched > 0 && matches!(outcome, "conflict" | "stream_limit") {
                     "launched"
                 } else {
