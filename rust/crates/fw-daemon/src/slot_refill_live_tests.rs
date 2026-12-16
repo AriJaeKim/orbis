@@ -1,4 +1,7 @@
 use super::*;
+
+#[path = "slot_refill_admission_tests.rs"]
+mod admission;
 fn normal() -> Value {
     json!({"provider_pacing_modes":{"codex":"normal"}, "meters":{"codex":{
         "as_of":chrono::Utc::now().to_rfc3339(), "ok":true,"stale":false,
@@ -863,14 +866,14 @@ fn slot_refill_canonical_provider_and_sql_failure_cleanup() {
     let model = ("gemini-4-neon", None);
     for provider in ["bonsai", "freehand", "unknown"] {
         assert!(!routes.available(provider));
-        assert_eq!(ledger.refill(&id, |_| panic!("unexpected admission"), &svc,
+        assert_eq!(ledger.refill(&mut Default::default(), &id, |_| panic!("unexpected admission"), &svc,
             provider, model, &rev).unwrap(), "conflict");
     }
     assert!(routes.available("antigravity"));
     db.execute_batch("CREATE TRIGGER fail_release BEFORE DELETE ON refill_claims
         BEGIN SELECT RAISE(ABORT, 'release failed'); END;").unwrap();
     let mut checks = 0;
-    let result = ledger.refill(&id, |_| {
+    let result = ledger.refill(&mut Default::default(), &id, |_| {
         checks += 1;
         if checks == 1 { Ok(()) } else { Err("stream_limit") }
     }, &svc, "antigravity", model, &rev);
@@ -882,7 +885,7 @@ fn slot_refill_canonical_provider_and_sql_failure_cleanup() {
 
     db.execute_batch("DROP TRIGGER fail_release; DELETE FROM refill_claims;").unwrap();
     db.execute("UPDATE backlog_items SET status='todo', updated_at=? WHERE id=?", [&rev, &id]).unwrap();
-    assert_eq!(ledger.refill(&id, |_| Ok(()), &svc, "antigravity", model, &rev).unwrap(), "launched");
+    assert_eq!(ledger.refill(&mut Default::default(), &id, |_| Ok(()), &svc, "antigravity", model, &rev).unwrap(), "launched");
     let runs = runner.recorded_runs();
     assert_eq!(runs[0].provider.as_str(), "agy");
     assert_eq!(svc.get_thread(&runs[0].parent_thread_id).unwrap().provider, "agy");
@@ -933,7 +936,7 @@ fn slot_refill_cleans_only_proven_pre_persistence_failures() {
         let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
         let initial = svc.list_threads().unwrap();
         let mut checks = 0;
-        let outcome = ledger.refill(&id, |_| {
+        let outcome = ledger.refill(&mut Default::default(), &id, |_| {
             checks += 1;
             if before_write && checks == 2 {
                 // Fail the parent reload inside create_delegate_locked with StoreError::Corrupt.

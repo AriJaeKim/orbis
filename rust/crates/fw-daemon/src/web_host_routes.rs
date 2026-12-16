@@ -563,6 +563,7 @@ pub(crate) use auto_fallback::*;
 #[derive(Default)]
 struct PromptTurn<'a> {
     delegation: Option<crate::http::PromptDelegation<'a>>,
+    unthreaded: Option<UnthreadedPrompt<'a>>,
     active: Option<ActiveThreadPrompt<'a>>,
     log: Option<passive_thread_log::PassiveThreadLog<'a>>,
     receipt: Option<crate::execution_journal::Ticket>,
@@ -658,7 +659,15 @@ fn respond_api_prompt_inner<'a>(
             Some(active) => Some(active),
             None => return error(409, "thread_prompt_already_running"),
         },
-        None => None,
+        None => {
+            if let Some(config) = config {
+                let Some(guard) = config.begin_unthreaded_prompt() else {
+                    return error(503, "occupancy_unavailable");
+                };
+                turn.unthreaded = Some(guard);
+            }
+            None
+        }
     };
     let managed = match crate::managed::load(config) {
         Ok(policy) => policy,

@@ -57,6 +57,12 @@ impl AgentRunner for SubprocessAgentRunner {
                 .is_ok_and(|(exe, shim)| shim.is_none() && verified_agy(&exe)))
     }
 
+    fn refill_occupancy(&self, persisted: usize, own_permit: bool) -> Option<usize> {
+        let runs = self.runs.lock().ok()?;
+        let pending = runs.reserved_slots.checked_sub(usize::from(own_permit))?;
+        persisted.max(count_in_flight(&runs)).checked_add(pending)
+    }
+
     fn active_delegate_count(&self) -> Option<usize> {
         let runs = self.runs.lock().ok()?;
         Some(count_in_flight(&runs) + runs.reserved_slots)

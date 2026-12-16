@@ -2,6 +2,14 @@
 
 use super::*;
 
+pub(super) struct UnthreadedPrompt<'a>(pub(super) &'a WebHostConfig);
+
+impl Drop for UnthreadedPrompt<'_> {
+    fn drop(&mut self) {
+        self.0.active_prompt_count.fetch_sub(1, Ordering::Release);
+    }
+}
+
 pub(super) const PROMPT_RUNNING: u8 = 0;
 pub(super) const PROMPT_INTERRUPTED: u8 = 1;
 pub(super) const PROMPT_FINISHING: u8 = 2;
@@ -128,7 +136,11 @@ fn thread_prompt_guard_slot_refill_counts_prompts_without_locking_the_map() {
     let store = svc.thread_store();
     let web = WebHostConfig::new();
     let cfg = web.clone().with_prompt_threads(store.clone());
+    let anonymous = cfg.begin_unthreaded_prompt().unwrap();
     let prompt = cfg.begin_thread_prompt(&parent.id).unwrap();
+    assert_eq!(web.active_prompt_count(), Some(2));
+    drop(anonymous);
+    assert_eq!(web.active_prompt_count(), Some(1));
     assert!(cfg.begin_thread_prompt(&parent.id).is_none());
     let request = StartDelegateRequest {
         parent_thread_id: parent.id.clone(), provider: parent.provider, model: parent.model,

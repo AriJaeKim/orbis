@@ -6,7 +6,6 @@ impl SessionService {
     // The shared store includes local runs too. Keep the runner count as a
     // floor for reservations and fail closed on incomplete observations.
     pub(crate) fn refill_delegate_count(&self, item: Option<&str>) -> Option<usize> {
-        let local = self.active_delegate_count()?;
         let key = item.map(|id| format!("refill-{id}"));
         let mut active = 0;
         let complete = self
@@ -29,7 +28,8 @@ impl SessionService {
                 },
             )
             .ok()?;
-        complete.then_some(active.max(local))
+        complete.then_some(())?;
+        self.refill_occupancy(active, false)
     }
 }
 
@@ -65,8 +65,10 @@ pub(crate) fn refill_prompt(id: &str, repo: &str, branch: &str, title: &str, not
 }
 
 impl Ledger {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn refill(
         &mut self,
+        checks: &mut crate::worktrees::RefillChecks,
         id: &str,
         mut admit: impl FnMut(usize) -> std::result::Result<(), &'static str>,
         svc: &SessionService,
@@ -94,7 +96,7 @@ impl Ledger {
         if !retry_allowed(&self.0, id, now)? {
             return Ok("conflict");
         }
-        let Some(worktree) = crate::worktrees::refill_checkout(Path::new(&path)) else {
+        let Some(worktree) = checks.checkout(Path::new(&path)) else {
             return Ok("conflict");
         };
         let stamp = now.to_rfc3339();
@@ -155,9 +157,9 @@ impl Ledger {
             tx.execute("INSERT INTO refill_claims(item_id,run_id,claimed_at,owner_pid,owner_start,epoch,heartbeat_ms)
                 VALUES (?,?,?,?,?,?,?)", params![id,run_id,stamp,owner.pid,owner.start_s.map(i64::try_from).transpose().map_err(|_|Error::Invalid)?,owner.epoch,owner.heartbeat_ms])?;
             event(tx, id, &stamp, "auto_refill_claimed")?;
-            Ok(Some((task, delegates)))
+            Ok(Some(task))
         })?;
-        let Some((prompt, delegates)) = claim else {
+        let Some(prompt) = claim else {
             return Ok(denied.unwrap_or("conflict"));
         };
         let mut parent_id = None;
@@ -187,9 +189,9 @@ impl Ledger {
                     },
                     effort,
                     &mut |active| {
-                        // Preserve the claim's runner reservation floor and sample prompts
-                        // inside create_delegate_checked, alongside persisted occupancy.
-                        admit(active.max(delegates)).map_err(|reason| {
+                        // Inside create_delegate_checked, our own permit is already held.
+                        let load = svc.refill_occupancy(active, true);
+                        load.ok_or("occupancy_unavailable").and_then(&mut admit).map_err(|reason| {
                             denied = Some(reason);
                             ServiceError::Unavailable(reason)
                         })
@@ -242,7 +244,7 @@ impl Ledger {
             }
             Ok(if uncertain { "launch_uncertain" } else { status })
         });
-        if !uncertain && let Some(pid) = parent_id {
+        if !uncertain && (!persisted || outcome.is_ok()) && let Some(pid) = parent_id {
             let _ = svc.delete_thread(&pid);
         }
         outcome

@@ -18,6 +18,7 @@ pub(super) struct Routes<'a> {
     toggles: &'a ToggleState,
     status: &'a Value,
     sessions: Option<&'a SessionService>,
+    pub checks: crate::worktrees::RefillChecks,
     pub selected: BTreeMap<String, Selection>,
 }
 
@@ -36,6 +37,7 @@ impl<'a> Routes<'a> {
             toggles,
             status,
             sessions,
+            checks: Default::default(),
             selected: BTreeMap::new(),
         }
     }

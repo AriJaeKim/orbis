@@ -103,7 +103,7 @@ fn backlog(dir: &Path, routes: &mut Routes, input: &mut Input) -> Option<()> {
             }, prompt, row.get::<_,String>(3)?))
         }).ok()?;
     for row in rows {
-        if input.candidates.len() >= MAX_CANDIDATES {
+        if routes.checks.exhausted() || input.candidates.len() >= MAX_CANDIDATES {
             break;
         }
         let (mut candidate, prompt, revision) = row.ok()?;
@@ -124,13 +124,15 @@ fn backlog(dir: &Path, routes: &mut Routes, input: &mut Input) -> Option<()> {
             }
         }
         // Revalidate at claim time too, since a checkout can disappear after planning.
-        if crate::worktrees::refill_checkout(path).is_none() {
+        let Some(provider) = routes.select(&candidate.task_id, &prompt, revision, &input.snapshot) else {
+            continue;
+        };
+        if routes.checks.checkout(path).is_none() {
+            routes.selected.remove(&candidate.task_id);
             continue;
         }
-        if let Some(provider) = routes.select(&candidate.task_id, &prompt, revision, &input.snapshot) {
-            candidate.provider = provider;
-            input.candidates.push(candidate);
-        }
+        candidate.provider = provider;
+        input.candidates.push(candidate);
     }
     Some(())
 }
@@ -423,8 +425,9 @@ pub(crate) fn tick(
                 // in planner order, then let the transaction check earlier claims.
                 let mut queue: Vec<_> = candidates.iter().collect();
                 queue.sort_by_key(|c| (std::cmp::Reverse(c.priority), &c.task_id));
+                let mut checks = crate::worktrees::RefillChecks::default();
                 for candidate in queue {
-                    if launched >= planned {
+                    if checks.exhausted() || launched >= planned {
                         break;
                     }
                     let candidate_cap = candidate_capacity(&t, &policy, &snapshot, &candidate.provider);
@@ -446,6 +449,7 @@ pub(crate) fn tick(
                     let mut claim_sample = true;
                     outcome = db
                         .refill(
+                            &mut checks,
                             &candidate.task_id,
                             |delegates| {
                                 let Some(prompts) = sample_prompts() else {
