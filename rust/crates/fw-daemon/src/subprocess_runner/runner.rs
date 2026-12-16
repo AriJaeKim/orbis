@@ -431,9 +431,9 @@ impl AgentRunner for SubprocessAgentRunner {
                             (DelegateState::Completed, code, false, false, Some(summary))
                         } else {
                             let summary = if run_id.starts_with("sched-") {
-                                // Only classify the CLI diagnostic. Stdout may echo the task.
+                                // Pass actual stdout so cli_exit_failure refuses replay after output.
                                 crate::web_host_routes::cli_exit_failure(
-                                    program, code, stderr.as_bytes(), b"",
+                                    program, code, stderr.as_bytes(), stdout.as_bytes(),
                                 ).to_string()
                             } else {
                                 format_failure_summary(code, &stderr, &stdout)

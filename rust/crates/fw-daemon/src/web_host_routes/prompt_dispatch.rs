@@ -201,15 +201,21 @@ fn dispatch_classified(
         resolved.effort = Some(route.effort.as_str().into());
     };
     if let Some((store, id)) = trace {
-        let ms = elapsed_millis_u64(started);
-        let event = match &result {
-            Ok(out) => PromptTraceEvent::new("done", "Done", &out.reply, "ok", ms),
-            Err(err) => {
-                PromptTraceEvent::new("error", "Error", &retry_trace_detail(err), "error", ms)
-            }
-        };
         store.defer_terminal(id, false);
-        store.push_event(id, event);
+        let interrupted = matches!(
+            &result,
+            Err(PromptError::InvalidInput(msg)) if msg == "prompt_interrupted"
+        );
+        if !interrupted {
+            let ms = elapsed_millis_u64(started);
+            let event = match &result {
+                Ok(out) => PromptTraceEvent::new("done", "Done", &out.reply, "ok", ms),
+                Err(err) => {
+                    PromptTraceEvent::new("error", "Error", &retry_trace_detail(err), "error", ms)
+                }
+            };
+            store.push_event(id, event);
+        }
     }
     Outcome {
         result,
