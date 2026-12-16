@@ -67,6 +67,8 @@ fn delegate_lifecycle_and_state_transitions_are_enforced() {
         .unwrap();
     assert_eq!(done.state, DelegateState::Completed);
     assert_eq!(done.summary.as_deref(), Some("all tests green"));
+    assert_eq!(done.started_at, Some(t1.to_rfc3339()));
+    assert_eq!(done.updated_at, t3.to_rfc3339());
     assert_eq!(store.get_delegate("del-1").unwrap(), done);
 
     // Terminal states reject further transitions.
@@ -180,6 +182,7 @@ fn compact_settled_delegate_preview_preserves_failed_diagnostics_and_compacts_se
         worktree: None,
         state,
         summary,
+        started_at: None,
         updated_at: "2026-12-09T12:00:00Z".into(),
         execution_role: fw_contract::delegation_contract::ExecutionRole::Worker,
         seat_id: None,

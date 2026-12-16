@@ -130,8 +130,9 @@ for (const [state, label, tone] of [
        renderTree();
        return { sub: classifySubStatus(window.run), tone: statusTone(window.run.state) };`,
     ].join("\n"))({ createElement: element }, body, { run: {
-      id: "finished", state, summary: "Final result",
-      started_at: "2026-12-15T12:00:00Z", completed_at: "2026-12-15T12:01:05Z",
+      id: "finished", parent_thread_id: "parent", provider: "codex", model: "gpt-6.3-astra",
+      state, summary: "Final result", worktree: null,
+      started_at: "2026-12-15T12:00:00+00:00", updated_at: "2026-12-15T12:01:05+00:00",
     } });
     assert.deepEqual(inspector.sub, { bucket: "done", label: state, tone });
     assert.equal(inspector.tone, tone);

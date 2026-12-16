@@ -69,6 +69,9 @@ impl ThreadStore {
             ));
         }
         validate_id(&delegate.parent_thread_id).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+        if let Some(start) = &delegate.started_at {
+            validate_timestamp(start)?;
+        }
         validate_timestamp(&delegate.updated_at)?;
         super::delegate_lineage::validate_stored(delegate)?;
         Ok(stored)
@@ -149,6 +152,7 @@ impl ThreadStore {
             state: DelegateState::Starting,
             restart_continuation: None,
             summary: None,
+            started_at: Some(now.to_rfc3339()),
             updated_at: now.to_rfc3339(),
             execution_role: ExecutionRole::Worker,
             seat_id: None,

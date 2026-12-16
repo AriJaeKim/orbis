@@ -6,6 +6,7 @@ use fw_core::managed_policy::ManagedPolicy;
 
 pub(super) struct Dispatch<'a> {
     pub touched_paths: &'a [String],
+    pub explicit: Option<AutoRoutePolicy>,
     pub executor: &'a dyn PromptExecutor,
     pub snap: &'a Snapshot<'a>,
     pub managed: Option<&'a ManagedPolicy>,
@@ -26,6 +27,38 @@ pub(super) struct Outcome {
     pub started: Instant,
 }
 
+pub(super) fn explicit_policy(
+    auto: Option<&AutoRoutePolicy>,
+    config: Option<&WebHostConfig>,
+    toggles: Option<&ToggleState>,
+    paths: &[String],
+    raw_prompt: &str,
+    resolved: &ResolvedPromptRequest,
+) -> Result<Option<AutoRoutePolicy>, Response> {
+    if auto.is_some() || config.is_some_and(|cfg| cfg.schedule_auto) {
+        return Ok(None);
+    }
+    let mut policy = AutoRoutePolicy::default();
+    policy.sync_ml_isolation(toggles);
+    let mut task = DispatchEvalRequest::inferred(&policy.category, paths);
+    task.inspect_prompt(raw_prompt);
+    policy.task = Some(task);
+    check_explicit(&mut policy, resolved)?;
+    Ok(Some(policy))
+}
+
+/// Check both the initial context and the final outbound request before any thread write.
+pub(super) fn check_explicit(
+    policy: &mut AutoRoutePolicy,
+    resolved: &ResolvedPromptRequest,
+) -> Result<(), Response> {
+    resolved.inspect_outbound(policy);
+    if policy.excludes_ml_endpoint(&resolved.provider) {
+        return Err(error(409, "claude_ml_context_excluded"));
+    }
+    Ok(())
+}
+
 pub(super) fn dispatch(
     dispatch: Dispatch<'_>,
     resolved: &mut ResolvedPromptRequest,
@@ -37,6 +70,7 @@ pub(super) fn dispatch(
     let PromptServices { config, now, .. } = services;
     let Dispatch {
         touched_paths,
+        explicit,
         executor,
         snap,
         managed,
@@ -66,15 +100,7 @@ pub(super) fn dispatch(
         policy.managed = managed.cloned();
         policy
     });
-    let mut explicit = AutoRoutePolicy::default();
-    if auto_route_policy.is_none() && inherited.is_none() {
-        explicit.sync_ml_isolation(toggle_state.as_ref());
-        explicit.task = Some(DispatchEvalRequest::inferred(&explicit.category, touched_paths));
-        resolved.inspect_outbound(&mut explicit);
-        if explicit.excludes_ml_endpoint(&resolved.provider) {
-            return Err(error(409, "claude_ml_context_excluded"));
-        }
-    }
+    let explicit = explicit.unwrap_or_default();
     let started = Instant::now();
     let prompt_id = resolved.prompt_id.clone();
     let mut handoff = || {

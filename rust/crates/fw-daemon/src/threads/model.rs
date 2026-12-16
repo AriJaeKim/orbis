@@ -246,6 +246,8 @@ pub struct DelegateRun {
     pub state: DelegateState,
     #[serde(default)]
     pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restart_continuation: Option<crate::restart_continuation::ContinuationPlan>,

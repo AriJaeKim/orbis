@@ -57444,7 +57444,9 @@ function subsCardPreview(item) {
 
   function agentElapsed(node, status, now) {
     const start = Date.parse(node.started_at || (node.completed_at || node.finished_at ? node.created_at : "") || "");
-    const end = status === "working" ? now : Date.parse(node.completed_at || node.finished_at || node.updated_at || "");
+    // Persisted delegates use updated_at for the terminal transition, even after reload.
+    const terminal = (node.delegate_id && node.updated_at) || node.completed_at || node.finished_at || node.updated_at;
+    const end = status === "working" ? now : Date.parse(terminal || "");
     if (status === "waiting" || !Number.isFinite(start) || !Number.isFinite(end)) return "—";
     if (end < start && status !== "working") return "—";
     const total = Math.floor(Math.max(0, end - start) / AGENT_CLOCK_MS);

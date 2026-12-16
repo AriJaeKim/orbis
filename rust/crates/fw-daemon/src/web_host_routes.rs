@@ -800,15 +800,21 @@ fn respond_api_prompt_inner<'a>(
         Err(response) => return response,
     };
 
+    let mut explicit = match prompt_dispatch::explicit_policy(
+        auto_route_policy.as_ref(), config, toggle_state.as_ref(), &touched_paths, &raw_prompt, &resolved,
+    ) {
+        Ok(policy) => policy,
+        Err(response) => return response,
+    };
     let user_message = match prompt_recording::record_prompt(
         &admission, thread_id.as_deref(), &raw_prompt, &mut resolved, core,
-        harness.is_some(), config, now, recovery, turn,
+        harness.is_some(), config, now, recovery, turn, explicit.as_mut(),
     ) {
         Ok(message) => message,
         Err(response) => return response,
     };
     let dispatch = prompt_dispatch::Dispatch {
-        touched_paths: &touched_paths,
+        touched_paths: &touched_paths, explicit,
         executor, snap, managed: managed.as_ref(), assignment: assignment.as_deref(),
         toggle_state, toggle_unavailable, orchestrator, has_image, local_auto_fallback,
         requested_model, cloud_risk, configured_rule,

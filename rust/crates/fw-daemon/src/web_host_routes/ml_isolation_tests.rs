@@ -182,3 +182,39 @@ fn ml_isolation_explicit_adhoc_checks_before_spawn_and_after_retrieval() {
     assert!(calls[0].prompt.contains("Review Qwen embeddings"));
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn ml_isolation_rejected_claude_turn_does_not_poison_next_send() {
+    let root = crate::storage::tests::TempDir::new("ml-isolation-thread");
+    let store = ThreadStore::open(root.path()).unwrap();
+    let thread = store.create_thread(crate::threads::NewThread {
+        id: Some("isolated".into()),
+        title: "Test".into(),
+        provider: "claude".into(),
+        model: "claude-sonnet-4-5".into(),
+        project_id: None,
+    }, fixed_now()).unwrap();
+    let store = Arc::new(Mutex::new(store));
+    let exec = Arc::new(StubPromptExecutor::new("ok"));
+    let cfg = WebHostConfig::new()
+        .with_prompt_threads(store.clone())
+        .with_prompt_executor(exec.clone());
+    let snap = Snapshot {
+        status: &json!({}),
+        providers: &json!({"claude": {"enabled": true, "models": ["claude-sonnet-4-5"]}}),
+    };
+    let send = |prompt: &str| {
+        let body = json!({
+            "thread_id": thread.id, "record_in_thread": true, "provider": "claude", "prompt": prompt
+        });
+        let req = http_post("/v1/prompt", &serde_json::to_vec(&body).unwrap(), "");
+        route_with_web_host(&req, &snap, &cfg, None, fixed_now())
+    };
+    let rejected = send("Explain Qwen embeddings");
+    assert_eq!(rejected.status, 409, "{}", parse_json_body(&rejected));
+    assert_eq!(parse_json_body(&rejected)["error"]["code"], "claude_ml_context_excluded");
+    assert!(store.lock().unwrap().get_thread(&thread.id).unwrap().messages.is_empty());
+    let clean = send("Format the file");
+    assert_eq!(clean.status, 200, "{}", parse_json_body(&clean));
+    assert_eq!(exec.recorded.lock().unwrap().len(), 1);
+}
