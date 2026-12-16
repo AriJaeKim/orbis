@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import {
+  MAX_PARALLEL_STREAMS,
   buildProviderInstallScript,
   createDefaultProviderPacing,
   isProviderPacingDirty,
@@ -151,7 +152,7 @@ export function ProviderPacingAndInstallPanel({
               </label>
               <div>
                 <label>Max Parallel Streams
-                  <input type="number" min={1} step={1} disabled={pacing.maxParallelStreams === null}
+                  <input type="number" min={1} max={MAX_PARALLEL_STREAMS} step={1} disabled={pacing.maxParallelStreams === null}
                     value={pacing.maxParallelStreams === null ? "" : displayNumber(pacing.maxParallelStreams)}
                     onChange={(event) => update({ maxParallelStreams: event.currentTarget.valueAsNumber })} />
                 </label>

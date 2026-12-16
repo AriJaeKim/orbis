@@ -302,7 +302,7 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
     () => import("../components/provider-connect/ProviderConnectPanel")
       .then(({ ProviderConnectPanel }) => ({
         default: () => <LiveFeed source="Provider sign-in status" load={loadProviderAuth}
-          render={(feed) => <ProviderConnectPanel observations={feed?.observations} nowMs={feed?.checkedAtMs}
+          render={(feed) => <ProviderConnectPanel syncStreams observations={feed?.observations} nowMs={feed?.checkedAtMs}
             onTestConnection={(providerId) => testProviderConnection(providerId)} />} />,
       })),
     "Connection status and Test come from the daemon provider checks. Sign-in still runs in each provider CLI."),

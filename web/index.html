@@ -15201,14 +15201,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <button class="mini-btn fw-chats-sb-close" id="chatsCloseSidebarBtn" type="button" aria-label="Close threads drawer" style="display:inline-flex;align-items:center;justify-content:center;border:1px solid var(--line-strong, rgba(255,255,255,0.18));"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5"/><path d="m12 19-7-7 7-7"/></svg></button>
             </div>
           </div>
-          <div class="fw-chats-main-console">
-            <button class="fw-chats-thread-item" type="button" id="chatsMainConsoleBtn" data-chat-tid="main-console" aria-haspopup="dialog">
-              <span class="fw-chats-thread-row1">
-                <span class="fw-chats-thread-title">Main Console</span>
-                <span class="tag" hidden>Starred</span>
-              </span>
-            </button>
-          </div>
           <div class="fw-chats-sb-tabs" id="fwSidebarMainTabs" role="tablist" aria-label="Sidebar views">
             <button class="fw-chats-sb-tab is-active" type="button" role="tab" aria-selected="true" data-sb-tab="threads">Threads</button>
             <button class="fw-chats-sb-tab" type="button" role="tab" aria-selected="false" data-sb-tab="workers">
@@ -15226,6 +15218,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <button class="fw-chats-chip" type="button" data-chat-filter="completed">Completed</button>
             <button class="fw-chats-chip" type="button" data-chat-filter="scheduled">Scheduled</button>
             <button class="fw-chats-chip" type="button" data-chat-filter="archived">Archived</button>
+          </div>
+          <div class="fw-chats-main-console">
+            <button class="fw-chats-thread-item" type="button" id="chatsMainConsoleBtn" data-chat-tid="main-console" aria-haspopup="dialog">
+              <span class="fw-chats-thread-row1">
+                <span class="fw-chats-thread-title">Main Console</span>
+                <span class="tag" hidden>Starred</span>
+              </span>
+            </button>
           </div>
           <div class="fw-chats-sched-sort" id="chatsScheduledSortBar" hidden>
             <label class="fw-chats-sched-sort-label" for="chatsScheduledSortSelect">Sort</label>
@@ -15473,7 +15473,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                   <div class="fw-menu-div"></div>
                   <div class="fw-menu-label" style="padding:2px 4px;">Max Parallel Streams</div>
                   <div class="num-preset-row" id="composerStreamsGrid">
-                    <input class="num-stepper-input mono" id="composerStreamsInput" type="number" min="1" value="" placeholder="∞" aria-label="Max parallel workstreams (empty = ∞ Unlimited)">
+                    <input class="num-stepper-input mono" id="composerStreamsInput" type="number" min="1" max="64" step="1"
+                      inputmode="numeric" value="" placeholder="∞" aria-label="Max parallel workstreams (empty = ∞ Unlimited)">
                     <div class="num-preset-chips" role="group" aria-label="Parallel workstream presets">
                       <button class="stream-btn" type="button" data-del-streams="1">1</button>
                       <button class="stream-btn" type="button" data-del-streams="2">2</button>
@@ -18892,6 +18893,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             </div>
             <div class="setting-row">
               <div>
+                <label class="setting-name" for="orchDecision">Decision engine for Auto</label>
+                <div class="setting-desc" id="orchDecisionHelp">Let Orbis choose a provider for Auto, or route directly to one provider.</div>
+                <output class="setting-desc" id="orchDecisionResult" aria-live="polite"></output>
+              </div>
+              <select class="tool-select setting-control" id="orchDecision" aria-describedby="orchDecisionHelp"><option value="">On</option></select>
+            </div>
+            <div class="setting-row">
+              <div>
                 <div class="setting-name" id="stayInConsoleLabel">Stay in the console</div>
                 <div class="setting-desc" id="stayInConsoleHelp">Keep Main Console open after sending a message instead of switching into the new or routed thread.</div>
               </div>
@@ -19453,6 +19462,20 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 </div>
                 <span class="delegation-radio" aria-hidden="true"></span>
               </button>
+            </div>
+            <div class="setting-row">
+              <label class="setting-name" for="settingsStreamsInput">Parallel workstreams</label>
+              <span class="tag mono" id="settingsStreamsTag"></span>
+            </div>
+            <div class="num-preset-row" id="settingsStreamsGrid">
+              <input class="num-stepper-input mono" id="settingsStreamsInput" type="number" min="1" max="64" step="1" inputmode="numeric" placeholder="∞">
+              <div class="num-preset-chips" role="group" aria-label="Parallel workstream presets">
+                <button class="stream-btn" type="button" data-del-streams="1">1</button>
+                <button class="stream-btn" type="button" data-del-streams="2">2</button>
+                <button class="stream-btn" type="button" data-del-streams="3">3</button>
+                <button class="stream-btn" type="button" data-del-streams="auto">Auto</button>
+                <button class="stream-btn" type="button" data-del-streams="unlimited">Unlimited</button>
+              </div>
             </div>
           </div>
 
@@ -20131,10 +20154,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         <button class="orch-starter-chip" type="button" data-orch-starter="brainstorm">Brainstorm ideas</button>
         <button class="orch-starter-chip" type="button" data-orch-starter="status">Summarize status</button>
       </div>
-      <label class="mono">Decision engine for Auto
-        <select class="tool-select" id="orchDecision"><option value="">On</option></select>
-      </label>
-      <output class="mono" id="orchDecisionResult" aria-live="polite"></output>
       <div class="orch-t3-quick-bar" id="orchToolsMenu" hidden>
         <button class="orch-starter-chip" id="orchSuggestBtn" type="button" aria-expanded="false" aria-controls="orchStarters">Suggest</button>
         <button class="orch-starter-chip" id="orchClarify" type="button" role="switch" aria-checked="false">Clarify: OFF</button>
@@ -20243,11 +20262,15 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         </select>
       </label>
       <label>Max streams
-        <input id="orchDelegateStreams" type="text" list="orchStreamPresets" maxlength="4">
+        <input id="orchDelegateStreams" type="number" min="1" max="64" step="1" inputmode="numeric" list="orchStreamPresets" placeholder="∞">
         <datalist id="orchStreamPresets">
-          <option value="1"><option value="2"><option value="4"><option value="8"><option value="auto">
+          <option value="1"><option value="2"><option value="4"><option value="8">
         </datalist>
       </label>
+      <div class="num-preset-chips" role="group" aria-label="Max streams presets">
+        <button class="stream-btn" type="button" data-del-streams="auto">Auto</button>
+        <button class="stream-btn" type="button" data-del-streams="unlimited">Unlimited</button>
+      </div>
       <label>Agent count
         <input id="orchDelegateAgents" type="text" list="orchAgentPresets" maxlength="9">
         <datalist id="orchAgentPresets">
@@ -23846,6 +23869,20 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     }
   }
 
+  function normalizeStreams(value) {
+    const raw = String(value ?? "").trim().toLowerCase();
+    if (raw === "" || raw === "∞" || raw === "unlimited") return "unlimited";
+    if (raw === "auto") return raw;
+    const n = Number(raw);
+    return Number.isInteger(n) && n >= 1 && n <= 64 ? String(n) : null;
+  }
+
+  function syncStreamInput(input, streams) {
+    if (!input || document.activeElement === input) return;
+    input.value = streams === "auto" || streams === "unlimited" ? "" : streams;
+    input.placeholder = streams === "auto" ? "Auto" : "∞";
+  }
+
   function formatStreamsShort(streams) {
     return streams === "unlimited" ? "∞" : streams === "auto" ? "Auto" : streams + "x";
   }
@@ -23892,15 +23929,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         if (DELEGATION_MODES[parsed.delegation.lastActiveMode] && parsed.delegation.lastActiveMode !== "off") {
           state.delegation.lastActiveMode = parsed.delegation.lastActiveMode;
         }
-        const ms = String(parsed.delegation.maxStreams || "unlimited");
-        if (ms === "auto") {
-          state.delegation.maxStreams = "auto";
-        } else if (ms === "unlimited" || ms === "∞") {
-          state.delegation.maxStreams = "unlimited";
-        } else {
-          const n = parseInt(ms, 10);
-          if (!isNaN(n) && n >= 1) state.delegation.maxStreams = String(n);
-        }
+        state.delegation.maxStreams = normalizeStreams(parsed.delegation.maxStreams) ?? "auto";
         if (parsed.delegation.agentCount !== undefined && parsed.delegation.agentCount !== null) {
           state.delegation.agentCount = normalizeAgentCount(parsed.delegation.agentCount);
         }
@@ -23932,11 +23961,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const mode = DELEGATION_MODES[state.delegation.mode] ? state.delegation.mode : "smart";
     const enabled = mode !== "off" && !!state.delegation.enabled;
     const normMode = enabled ? mode : "off";
-    let maxStreams = String(state.delegation.maxStreams || "auto").toLowerCase();
-    if (maxStreams !== "auto" && maxStreams !== "unlimited") {
-      const n = parseInt(maxStreams, 10);
-      maxStreams = !isNaN(n) && n >= 1 ? String(Math.min(64, n)) : "auto";
-    }
+    const maxStreams = normalizeStreams(state.delegation.maxStreams) ?? "auto";
     let agentCount = String(normalizeAgentCount(state.delegation.agentCount) || "auto").toLowerCase();
     if (agentCount !== "auto") {
       const n = parseInt(agentCount, 10);
@@ -23963,16 +23988,18 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     });
   }
   async function hydrateDelegationFromDaemon() {
+    const atStart = _delSyncQueue;
     try {
       const res = await fetch("/v1/toggles", { cache: "no-store", credentials: "same-origin" });
       if (!res.ok) throw new Error();
       const body = await res.json();
+      if (atStart !== _delSyncQueue) return;
       const saved = body && body.toggles && body.toggles.auto_delegation;
       if (saved && typeof saved === "object" && DELEGATION_MODES[saved.mode]) {
         state.delegation.mode = saved.mode;
         state.delegation.enabled = saved.mode !== "off" && saved.enabled !== false;
         if (saved.mode !== "off") state.delegation.lastActiveMode = saved.mode;
-        if (typeof saved.max_streams === "string" && saved.max_streams) state.delegation.maxStreams = saved.max_streams;
+        if (typeof saved.max_streams === "string" && saved.max_streams) state.delegation.maxStreams = normalizeStreams(saved.max_streams) ?? "auto";
         if (typeof saved.agent_count === "string" && saved.agent_count) state.delegation.agentCount = normalizeAgentCount(saved.agent_count);
         savePass3State();
         try {
@@ -24030,18 +24057,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   }
 
   function setDelegationStreams(streamsVal, silent) {
-    let valid = "unlimited";
-    const raw = String(streamsVal == null ? "" : streamsVal).trim().toLowerCase();
-    if (raw === "auto") {
-      valid = "auto";
-    } else if (raw === "" || raw === "unlimited" || raw === "∞") {
-      valid = "unlimited";
-    } else {
-      const parsed = parseInt(raw, 10);
-      if (!isNaN(parsed)) {
-        valid = String(Math.min(64, Math.max(1, parsed)));
-      }
-    }
+    const valid = normalizeStreams(streamsVal);
+    if (valid === null) return;
     state.delegation.maxStreams = valid;
     savePass3State();
     renderDelegation();
@@ -24640,16 +24657,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       $("composerAgentsGrid").classList.toggle("is-dimmed", !isOn);
     }
 
+    if ($("orchDelegate")) $("orchDelegate").textContent = sum.pillText + " ▾";
     // Sync numeric inputs for Parallel Streams & Agent Count
-    [$("settingsStreamsInput"), $("composerStreamsInput")].forEach((inp) => {
-      if (!inp) return;
-      if (d.maxStreams === "auto" || d.maxStreams === "unlimited") {
-        if (document.activeElement !== inp) inp.value = "";
-        inp.placeholder = d.maxStreams === "unlimited" ? "∞" : "Auto";
-      } else {
-        if (document.activeElement !== inp) inp.value = String(d.maxStreams);
-        inp.placeholder = "4";
-      }
+    [$("settingsStreamsInput"), $("composerStreamsInput"), $("orchDelegateStreams")].forEach(input => {
+      syncStreamInput(input, d.maxStreams);
     });
     [$("settingsAgentCountInput"), $("composerAgentCountInput")].forEach((inp) => {
       if (!inp) return;
@@ -35798,6 +35809,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       }
     }
     window.__fwSyncOrchTargetFromComposer = syncOrchTargetFromOverview;
+    // Settings can open before the first chat or target menu.
+    syncOrchTargetFromOverview();
 
     function showTargetSheet(open, restoreFocus = true) {
       if (!targetSheet || !targetBtn) return;
@@ -35821,9 +35834,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       clarify.textContent = "Clarify: " + (on ? "ON" : "OFF");
       delegate.textContent = getDelegationSummary().pillText + " ▾";
       delegateMode.value = state.delegation.enabled ? state.delegation.mode : "off";
-      delegateStreams.value = state.delegation.maxStreams;
+      syncStreamInput(delegateStreams, state.delegation.maxStreams);
       delegateAgents.value = state.delegation.agentCount;
       delegateStreams.disabled = delegateAgents.disabled = delegateMode.value === "off";
+      sheet.querySelectorAll("[data-del-streams]").forEach(btn => { btn.disabled = delegateStreams.disabled; });
       syncOrchTargetFromOverview();
       syncSuggestVisibility();
     }
@@ -36478,7 +36492,6 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       }
     });
     delegateMode.addEventListener("change", () => { setDelegationMode(delegateMode.value, true); renderOptions(); });
-    delegateStreams.addEventListener("change", () => { setDelegationStreams(delegateStreams.value, true); renderOptions(); });
     delegateAgents.addEventListener("change", () => { setDelegationAgentCount(delegateAgents.value, true); renderOptions(); });
 
     if (demo) {
@@ -38944,15 +38957,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         setDelegationStreams(btn.getAttribute("data-del-streams"));
       });
     });
-    [$("settingsStreamsInput"), $("composerStreamsInput")].forEach((inp) => {
+    [$("settingsStreamsInput"), $("composerStreamsInput"), $("orchDelegateStreams")].forEach((inp) => {
       if (!inp) return;
-      inp.addEventListener("change", (e) => {
-        const v = String(e.target.value || "").trim();
-        if (!v) {
-          setDelegationStreams("unlimited");
-        } else {
-          setDelegationStreams(v);
-        }
+      inp.addEventListener("change", () => {
+        if (!inp.reportValidity()) return;
+        setDelegationStreams(inp.value, inp.id === "orchDelegateStreams");
       });
     });
     document.querySelectorAll("[data-del-agents]").forEach((btn) => {
@@ -45394,6 +45403,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const revision = ++c.revision;
       c.edits.set(field, revision);
       c.streams.disabled = c.unlimited.checked;
+      clearTimeout(timers[id]);
       var draft = readInputs(id);
       var errs = validatePacing(draft);
       clear(c.errors);
@@ -48374,7 +48384,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     setTimeout(() => { try { initGrid(); } catch (err) { console.warn("[FW] grid reorder init failed", err); } }, 0);
     try { initFlowZoom(); } catch (err) { console.warn("[FW] flow zoom init failed", err); }
   }
-  window.fwUxW2 = { shippedTags, collectEngine, onApplied, applyLayout, currentLayout, resetLayout, resetSection, gridInfo, isGridReady: () => gridReady, lastDrop: () => lastDrop, config: CFG };
+  window.fwUxW2 = {
+    shippedTags, serverToggles, collectEngine, onApplied, applyLayout, currentLayout, resetLayout,
+    resetSection, gridInfo, isGridReady: () => gridReady, lastDrop: () => lastDrop, config: CFG
+  };
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init); else init();
 })();
 </script>
@@ -48456,7 +48469,6 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   const METHOD_LABEL = { cli_oauth: "CLI OAuth", api_key_env: "API key env var", api_key_file: "API key file", none: "No credentials found" };
   const EFFORTS = ["low", "medium", "high", "xhigh"];
   const PACING = ["auto", "catch_up", "burn", "hold"];
-  const MAX_STREAMS = Infinity; /* W4: no cap, empty = ∞ Unlimited */
   let authState = null;
   let authErr = null;
   const quick = Object.assign({ gemini: false }, store.get(KEYS.quick, {}));
@@ -48700,7 +48712,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         '<label class="fwx-field"><span>Custom endpoint</span><input class="settings-input mono" type="url" maxlength="200" autocomplete="off" spellcheck="false" data-fwx-adv="endpoint" value="' + esc(a.endpoint) + '" placeholder="' + esc(p.endpoint || "https://… (default)") + '"><em class="fwx-field-err" data-fwx-err="endpoint"></em></label>' +
         '<label class="fwx-field"><span>Default model</span><input class="settings-input mono" type="text" maxlength="80" autocomplete="off" spellcheck="false" data-fwx-adv="model" value="' + esc(a.model) + '" placeholder="Provider default"' + (models ? ' list="fwxModels-' + p.id + '"' : "") + ">" + models + "</label>" +
         '<label class="fwx-field"><span>Reasoning effort</span><select class="tool-select" data-fwx-adv="effort">' + EFFORTS.map((e) => '<option value="' + e + '"' + (e === a.effort ? " selected" : "") + ">" + e + "</option>").join("") + "</select></label>" +
-        '<label class="fwx-field"><span>Max parallel streams</span><input class="settings-input mono" type="text" inputmode="numeric" placeholder="∞ Unlimited" data-fwx-adv="streams" value="' + esc(a.streams === "unlimited" || a.streams == null ? "" : a.streams) + '"></label>' +
+        '<label class="fwx-field"><span>Max parallel streams</span>' +
+        '<input class="settings-input mono" type="number" min="1" max="64" step="1" inputmode="numeric" ' +
+        'placeholder="∞ Unlimited" data-fwx-adv="streams" value="' +
+        esc(a.streams === "unlimited" || a.streams == null ? "" : a.streams) + '"></label>' +
         '<div class="fwx-field"><span>Pacing override</span>' + seg("pacing", PACING, a.pacing, ["Auto", "Catch up", "Burn", "Hold"]) + "</div>" +
         "</div></div>";
     }).join("");
@@ -48740,6 +48755,23 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const list = $("fwxAdvList"); PROVIDERS.forEach((p) => { const c = list && list.querySelector('[data-prov="' + p.id + '"]'); if (c) showPacing(c, provAdv(p.id).pacing); });
     } catch (_) {}
   }
+  async function hydrateProviderStreams() {
+    if (FWX_DEMO) return;
+    try {
+      // Reuse the same startup snapshot as the Engine settings.
+      const settings = await window.fwUxW2.serverToggles();
+      if (!settings) return;
+      const providers = settings.provider_granularity ?? {};
+      for (const { id } of PROVIDERS) {
+        const input = $("fwxAdvList")?.querySelector('[data-prov="' + id + '"] [data-fwx-adv="streams"]');
+        if (!input || input.dataset.edited || input === document.activeElement) continue;
+        const n = providers[id]?.stream_limit;
+        const streams = Number.isSafeInteger(n) && n >= 1 ? n : "unlimited";
+        adv[id] = Object.assign(provAdv(id), { streams });
+        input.value = streams === "unlimited" ? "" : String(streams);
+      }
+    } catch (_) { /* Keep the locally cached limits while offline. */ }
+  }
   async function saveAdv(id, patch, card) {
     const flag = card && card.querySelector("[data-fwx-saved]"), say = (t) => { if (flag) flag.textContent = t; };
     if (Object.prototype.hasOwnProperty.call(patch, "pacing")) {
@@ -48753,13 +48785,17 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     }
     adv[id] = Object.assign(provAdv(id), patch);
     const localOk = store.set(KEYS.adv, adv);
+    if (FWX_DEMO) { say(localOk ? "Saved locally (demo)" : "Save failed"); return; }
+    const names = { authMode: "auth_mode", envVar: "env_var_name", streams: "stream_limit" };
+    const update = Object.fromEntries(Object.entries(patch).map(([key, value]) =>
+      [names[key] || key, key === "streams" && value === "unlimited" ? null : value]));
     say("Saving to daemon…");
     try {
       const r = await fetch("/v1/toggles", {
         method: "PATCH",
         credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ provider_granularity: { [id]: adv[id] } })
+        body: JSON.stringify({ provider_granularity: { [id]: update } })
       });
       say(r.ok ? "✓ Saved to daemon " + clock() : (localOk ? "Saved locally (daemon HTTP " + r.status + ")" : "Save failed"));
     } catch (_) {
@@ -48839,9 +48875,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         if (!r.ok) { if (err) err.textContent = r.msg; el.value = provAdv(id)[field]; return; }
         if (err) err.textContent = ""; el.value = r.value; saveAdv(id, { [field]: r.value }, card);
       } else if (field === "streams") {
-        const rawS = String(el.value || "").trim(), num = Math.round(Number(rawS));
-        const n = (!rawS || rawS === "∞" || /^unlimited$/i.test(rawS) || !Number.isFinite(num) || num < 1) ? "unlimited" : Math.min(MAX_STREAMS, num);
-        el.value = n === "unlimited" ? "" : n; saveAdv(id, { streams: n }, card);
+        if (!el.reportValidity()) return;
+        el.dataset.edited = "1";
+        saveAdv(id, { streams: el.value === "" ? "unlimited" : el.valueAsNumber }, card);
       } else saveAdv(id, { [field]: el.value }, card);
     });
     shell.addEventListener("paste", (ev) => {
@@ -48849,7 +48885,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const text = (ev.clipboardData || window.clipboardData).getData("text");
       if (!checkEnvName(text).ok) { ev.preventDefault(); const err = el.closest(".fwx-adv-card").querySelector('[data-fwx-err="envVar"]'); if (err) err.textContent = checkEnvName(text).msg; }
     });
-    renderQuick(); renderAdv(); setSub(store.get(KEYS.subtab, "quick")); loadAuth(); hydratePacing();
+    renderQuick(); renderAdv(); setSub(store.get(KEYS.subtab, "quick")); loadAuth(); hydratePacing(); hydrateProviderStreams();
     const tab = $("settingsTabProviders");
     if (tab) tab.addEventListener("click", () => { if (!FWX_DEMO) { loadAuth(); hydratePacing(); } });
     window.addEventListener("focus", hydratePacing); fwVisibleInterval(hydratePacing, 30000);
