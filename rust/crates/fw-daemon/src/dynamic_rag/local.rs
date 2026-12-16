@@ -8,7 +8,7 @@ use super::{
 use crate::{
     live_routes::RagBackend,
     thread_rag::{MIN_SUBSTANTIVE_TERM_CHARS, ThreadRagQuery, is_rag_stopword, search_records},
-    threads::ThreadStore,
+    threads::{StoreError, ThreadStore},
 };
 use std::{
     collections::BTreeSet,
@@ -109,19 +109,23 @@ impl CompositeLocalRagRetriever {
         project: Option<&str>,
         max_hits: usize,
         metadata_only: bool,
-    ) -> Option<Vec<RagHitItem>> {
-        let dir = self.thread_state_dir.as_deref()?;
-        if self.store.get().is_none() {
-            let _ = self.store.set(ThreadStore::open(dir).ok()?);
-        }
-        let store = self.store.get()?;
+    ) -> Result<Option<Vec<RagHitItem>>, StoreError> {
+        let Some(dir) = self.thread_state_dir.as_deref() else {
+            return Ok(None);
+        };
+        let store = if let Some(store) = self.store.get() {
+            store
+        } else {
+            let opened = ThreadStore::open(dir)?;
+            self.store.get_or_init(|| opened)
+        };
         let scope = project.map(str::trim).filter(|p| !p.is_empty());
-        let threads = store.list_page(scope, None, None).ok()?;
+        let threads = store.list_page(scope, None, None)?;
         // An empty project is available (the unfiltered store always includes Main Console).
         let delegates = if threads.is_empty() {
             Vec::new()
         } else {
-            store.latest_delegates(MAX_THREAD_RAG_DELEGATES).ok()?
+            store.latest_delegates(MAX_THREAD_RAG_DELEGATES)?
         };
         let req = ThreadRagQuery {
             query: query.to_owned(),
@@ -131,7 +135,9 @@ impl CompositeLocalRagRetriever {
             limit: Some(max_hits.max(1)),
             include_delegates: Some(true),
         };
-        let res = search_records(&threads, &delegates, &req).ok()?;
+        let Ok(res) = search_records(&threads, &delegates, &req) else {
+            return Ok(None);
+        };
         let hits = res
             .hits
             .into_iter()
@@ -150,7 +156,7 @@ impl CompositeLocalRagRetriever {
                 }
             })
             .collect();
-        Some(hits)
+        Ok(Some(hits))
     }
 
     fn query_tree(
@@ -279,13 +285,18 @@ impl RagRetriever for CompositeLocalRagRetriever {
             }
             RagEngineKind::DocThread => {
                 match self.query_threads(query, project, max_hits, metadata_only) {
-                    Some(hits) => RagRetrievalOutcome::Hits(hits),
-                    None => RagRetrievalOutcome::Unavailable,
+                    Ok(Some(hits)) => RagRetrievalOutcome::Hits(hits),
+                    Ok(None) | Err(_) => RagRetrievalOutcome::Unavailable,
                 }
             }
-            RagEngineKind::Hybrid => {
+            RagEngineKind::Hybrid => 'hybrid: {
+                // An optional backend may be absent. A failed scan cannot yield complete hits.
+                let Ok(threads) = self.query_threads(query, project, max_hits, metadata_only)
+                else {
+                    times.lexical_ms = Some(elapsed_ms(started));
+                    break 'hybrid RagRetrievalOutcome::Unavailable;
+                };
                 let probe = self.query_index_probe(query, max_hits, false, project);
-                let threads = self.query_threads(query, project, max_hits, metadata_only);
                 let tree = self.query_tree(query, project, max_hits, metadata_only);
                 let available = probe.is_some() || threads.is_some() || tree.is_some();
                 let mut hits = tree.unwrap_or_default();
@@ -506,10 +517,21 @@ mod tests {
     #[test]
     fn warmed_thread_search_reports_delegate_directory_failure() {
         let dir = crate::storage::tests::temp_root("warm-delegate-error");
-        let retriever = CompositeLocalRagRetriever::new().with_thread_state_dir(&dir);
-        let query = || {
+        let db = dir.join("symbols.sqlite3");
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE symbols(id INTEGER PRIMARY KEY, path TEXT, name TEXT);
+                 CREATE INDEX names ON symbols(name);
+                 INSERT INTO symbols VALUES(1, 'probe.rs', 'turboprobe');",
+            )
+            .unwrap();
+        let retriever = CompositeLocalRagRetriever::new()
+            .with_thread_state_dir(&dir)
+            .with_rag_backend(Arc::new(crate::live_routes::LocalRagBackend::new(db)));
+        let query = |engine| {
             retriever.retrieve(
-                RagEngineKind::DocThread,
+                engine,
                 "turboprobe",
                 None,
                 10,
@@ -517,11 +539,25 @@ mod tests {
                 Duration::from_secs(1),
             )
         };
-        assert!(matches!(query(), RagRetrievalOutcome::Hits(_)));
+        assert!(matches!(
+            query(RagEngineKind::DocThread),
+            RagRetrievalOutcome::Hits(_)
+        ));
+        assert!(
+            matches!(query(RagEngineKind::Hybrid), RagRetrievalOutcome::Hits(h) if !h.is_empty())
+        );
         let delegates = retriever.store.get().unwrap().delegates_dir();
         std::fs::remove_dir(delegates).unwrap();
         std::fs::write(delegates, b"not a directory").unwrap();
-        assert!(matches!(query(), RagRetrievalOutcome::Unavailable));
+        assert!(
+            matches!(query(RagEngineKind::SymbolAst), RagRetrievalOutcome::Hits(h) if !h.is_empty())
+        );
+        for engine in [RagEngineKind::DocThread, RagEngineKind::Hybrid] {
+            assert!(
+                matches!(query(engine), RagRetrievalOutcome::Unavailable),
+                "{engine:?}"
+            );
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -562,6 +598,7 @@ mod tests {
         let query = |scope, metadata_only| {
             retriever
                 .query_threads("turboprobe", Some(scope), 10, metadata_only)
+                .unwrap()
                 .unwrap()
         };
         let hits = query("alpha", false);

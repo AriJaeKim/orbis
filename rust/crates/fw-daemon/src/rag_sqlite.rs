@@ -5,7 +5,7 @@
 //! - `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`
 //! - `PRAGMA query_only = ON` and bounded `busy_timeout`
 //! - `sqlite3_progress_handler` wall-clock deadline interrupts so no query can hang
-//! - Runtime `sqlite_master` + `PRAGMA table_info` + `PRAGMA index_list` introspection
+//! - Runtime `sqlite_master` + `PRAGMA table_xinfo` + `PRAGMA index_list` introspection
 //! - Indexed exact/prefix lookups and FTS5 `MATCH ... ORDER BY rank` when available
 //! - Strictly bounded `LIMIT`-capped fallback scans when FTS5 tables are absent
 #![forbid(unsafe_code)]
@@ -266,14 +266,23 @@ fn load_table_names(conn: &Connection) -> Option<BTreeSet<String>> {
 }
 
 pub(crate) fn load_table_columns(conn: &Connection, table: &str) -> Vec<String> {
-    let sql = format!("PRAGMA table_info(\"{table}\")");
+    let sql = format!("PRAGMA table_xinfo(\"{table}\")");
     let Ok(mut stmt) = conn.prepare(&sql) else {
         return Vec::new();
     };
-    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1)) else {
+    let Ok(rows) = stmt.query_map([], |row| {
+        // Exclude FTS control columns from BM25 weights, but keep generated columns.
+        if table.ends_with("_fts") && row.get::<_, i64>("hidden")? == 1 {
+            return Ok(None);
+        }
+        row.get::<_, String>(1).map(Some)
+    }) else {
         return Vec::new();
     };
-    rows.filter_map(Result::ok).collect()
+    // A partial schema cannot establish that path-only lookup is safe.
+    rows.filter_map(Result::transpose)
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap_or_default()
 }
 
 fn load_table_indexes(conn: &Connection, table: &str) -> Vec<Vec<String>> {
@@ -312,7 +321,7 @@ fn has_index_prefix(indexes: &[Vec<String>], prefix: &[&str]) -> bool {
             && cols
                 .iter()
                 .zip(prefix.iter())
-                .all(|(actual, expected)| actual == expected)
+                .all(|(actual, expected)| actual.eq_ignore_ascii_case(expected))
     })
 }
 
@@ -320,11 +329,11 @@ pub(crate) fn first_col<'a>(cols: &[String], candidates: &[&'a str]) -> Option<&
     candidates
         .iter()
         .copied()
-        .find(|cand| cols.iter().any(|c| c == cand))
+        .find(|cand| has_col(cols, cand))
 }
 
 fn has_col(cols: &[String], name: &str) -> bool {
-    cols.iter().any(|c| c == name)
+    cols.iter().any(|c| c.eq_ignore_ascii_case(name))
 }
 
 fn query_u64_scalar(conn: &Connection, sql: &str) -> Option<u64> {
@@ -2515,6 +2524,20 @@ pub(crate) mod tests {
         assert_eq!(query(), Some(400 / CHARS_PER_TOKEN_EST));
         assert_eq!(query(), None);
         let legacy = Connection::open(&db).unwrap();
+        for source in ["Repo TEXT", "owner TEXT, repo TEXT GENERATED ALWAYS AS (owner)"] {
+            legacy
+                .execute_batch(&format!(
+                    "DROP TABLE files;
+                     CREATE TABLE files(path TEXT, size INTEGER, {source});
+                     INSERT INTO files VALUES('shared.rs', 80, 'other');"
+                ))
+                .unwrap();
+            assert_eq!(query(), None, "{source} must prevent cross-source lookup");
+            legacy
+                .execute("INSERT INTO files VALUES('shared.rs', 400, 'app')", [])
+                .unwrap();
+            assert_eq!(query(), Some(400 / CHARS_PER_TOKEN_EST), "{source}");
+        }
         legacy
             .execute_batch(
                 "DROP TABLE files; CREATE TABLE files(path TEXT, size INTEGER);
