@@ -148,8 +148,8 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
         {
             return Err(NO_TOOL_CAPABLE_PROVIDER.into());
         }
-        let is_orchestrator = !calibration
-            && crate::schedules::is_orchestrator(&run.name, run.target_thread_id.as_deref());
+        // Server-verified role from the stored routing; names never grant the exemption.
+        let is_orchestrator = !calibration && run.execution_role().is_orchestrator();
         if let Some(context) = compute {
             return self.dispatch_compute(run, req, context, is_orchestrator);
         }

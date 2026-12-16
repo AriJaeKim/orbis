@@ -1,5 +1,7 @@
 // GENERATED — DO NOT EDIT
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
+import type * as Memory from "./v1-project-memory";
+import type * as Delegation from "./v1-delegation";
 export type ActionsMode = "off" | "backlog" | "review";
 export type ApprovalDecision = "approve" | "reject" | "expire";
 export type ApprovalsResponse = {
@@ -13,6 +15,7 @@ export type AuthStatus = {
   enabled: boolean;
   lockout_remaining_s: number;
 };
+export type AuthorProvider = Delegation.AuthorProvider;
 export type BacklogCounts = {
   by_priority: Record<string, number>;
   by_status: Record<string, number>;
@@ -62,7 +65,10 @@ export type BacklogResponse = {
   counts: BacklogCounts;
   items: Array<BacklogItem>;
 };
+export type CapabilityGrant = Delegation.CapabilityGrant;
+export type CheckStatus = Delegation.CheckStatus;
 export type CoreMode = "bundled" | "custom";
+export type CreateProjectMemory = Memory.CreateProjectMemory;
 export type CreateScheduleRequest = {
   actions_mode?: ActionsMode;
   backlog_repo?: string | null;
@@ -104,46 +110,11 @@ export type DecisionResponse = {
   schema_version: number;
   status: string;
 };
-export type Delegate = {
-  id: string;
-  model: string;
-  parent_thread_id: string;
-  provider: string;
-  restart_continuation?: unknown;
-  state: string;
-  summary?: string | null;
-  updated_at: string;
-  worktree?: string | null;
-};
-export type DelegateRequest = {
-  base_branch?: string | null;
-  batch_group_id?: string | null;
-  batch_size?: number | null;
-  client_request_id?: string;
-  id?: string | null;
-  isolation?: string | null;
-  model?: string | null;
-  parent_thread_id: string;
-  permission_mode?: PermissionMode;
-  prompt: string;
-  provider: string;
-  repo_path?: string | null;
-  required_capabilities?: Array<string>;
-  target_node?: string | null;
-  worktree?: string | null;
-};
-export type DelegateResponse = {
-  command_plan?: unknown;
-  delegate: Delegate;
-  isolation?: unknown;
-  routing_reason?: string | null;
-  schema_version: number;
-  target_node?: string | null;
-};
-export type DelegatesResponse = {
-  delegates: Array<Delegate>;
-  schema_version: number;
-};
+export type Delegate = Delegation.Delegate;
+export type DelegateRequest = Delegation.DelegateRequest;
+export type DelegateResponse = Delegation.DelegateResponse;
+export type DelegatesResponse = Delegation.DelegatesResponse;
+export type DispatchTaskKind = Delegation.DispatchTaskKind;
 export type EngineLimits = {
   max_backlog_items?: number | null;
   max_concurrent_agents?: number | null;
@@ -168,6 +139,7 @@ export type ErrorEnvelope = {
   schema_version: number;
 };
 export type ExecutionMode = "console" | "delegate" | "direct";
+export type ExecutionRole = Delegation.ExecutionRole;
 export type ExperienceLevel = "default" | "vibe" | "engineer" | "complex";
 export type HealthResponse = {
   environment: string;
@@ -255,6 +227,7 @@ export type PaceModel = {
   provider: string;
   tier: string;
 };
+export type PatchProjectMemory = Memory.PatchProjectMemory;
 export type PendingApproval = {
   category: string;
   id: string;
@@ -265,7 +238,11 @@ export type PendingApproval = {
   summary: string;
   title: string;
 };
-export type PermissionMode = "read_only" | "supervised" | "auto_accept_edits" | "auto" | "full_access";
+export type PermissionMode = Delegation.PermissionMode;
+export type ProjectMemory = Memory.ProjectMemory;
+export type ProjectMemoryDeleted = Memory.ProjectMemoryDeleted;
+export type ProjectMemoryList = Memory.ProjectMemoryList;
+export type ProjectMemoryResponse = Memory.ProjectMemoryResponse;
 export type Provider = {
   auth_mode?: string | null;
   display_name?: string | null;
@@ -312,6 +289,10 @@ export type ReadyResponse = {
   schema_version: number;
   snapshot_age_s?: number | null;
 };
+export type ReceiptCheck = Delegation.ReceiptCheck;
+export type ReceiptStatus = Delegation.ReceiptStatus;
+export type ResultReceipt = Delegation.ResultReceipt;
+export type RiskLevel = Delegation.RiskLevel;
 export type RunRoute = "thread" | "work_thread" | "backlog";
 export type Schedule = {
   cadence: ScheduleCadence;
@@ -363,6 +344,7 @@ export type SchedulesResponse = {
   schedules: Array<Schedule>;
   schema_version: number;
 };
+export type ScopeSize = Delegation.ScopeSize;
 export type SessionResponse = {
   authenticated: boolean;
 };
@@ -386,6 +368,12 @@ export type StatusSnapshot = {
   weekly_pct?: number | null;
   [key: string]: unknown;
 };
+export type TaskBudget = Delegation.TaskBudget;
+export type TaskConstraints = Delegation.TaskConstraints;
+export type TaskIsolation = Delegation.TaskIsolation;
+export type TaskKind = Delegation.TaskKind;
+export type TaskPacket = Delegation.TaskPacket;
+export type TaskScope = Delegation.TaskScope;
 export type TlsMode = "hybrid_preferred" | "hybrid_required" | "standard";
 export type TogglePatch = {
   ad_hoc_mode?: boolean | null;
@@ -446,6 +434,8 @@ export type V1Requests = {
   postBacklog: BacklogRequest;
   postDelegates: DelegateRequest;
   postLoopsToggle: LoopRequest;
+  postProjectsProjectIdMemory: CreateProjectMemory;
+  patchProjectsProjectIdMemoryId: PatchProjectMemory;
   postSchedules: CreateScheduleRequest;
   patchToggles: TogglePatch;
   postToggles: TogglePatch;
@@ -464,6 +454,10 @@ export type V1Responses = {
   getHealth: HealthResponse;
   getLoopsCatalog: LoopCatalogResponse;
   postLoopsToggle: LoopResponse;
+  getProjectsProjectIdMemory: ProjectMemoryList;
+  postProjectsProjectIdMemory: ProjectMemoryResponse;
+  deleteProjectsProjectIdMemoryId: ProjectMemoryDeleted;
+  patchProjectsProjectIdMemoryId: ProjectMemoryResponse;
   getProviders: ProvidersResponse;
   getProvidersAuth: ProviderAuthResponse;
   getReady: ReadyResponse;

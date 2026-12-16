@@ -84,7 +84,8 @@ pub(super) fn reserve(
             Some(exec) => exec.provider_slot_snapshot()?.local_in_flight,
             None => 0,
         };
-        svc.active_delegate_count()?.checked_add(local)
+        let t3 = crate::execution_journal::worker::active_count(store.state_dir()).ok()?;
+        svc.active_delegate_count()?.checked_add(local)?.checked_add(t3)
     });
     let role = if is_orchestrator {
         CallerRole::Orchestrator
@@ -103,11 +104,11 @@ pub(super) fn reserve(
 
 pub(super) fn admit(
     policy: &AutoPolicy,
-    prompt: &str,
+    classification: &crate::auto_policy::ClassifyPromptResponse,
     svc: &SessionService,
     live: Option<&LiveServices>,
     now: DateTime<Utc>,
-) -> Result<LiveServices, Response> {
+) -> Result<(LiveServices, f64), Response> {
     let mut services = live.cloned().unwrap_or_default();
     let hw = services
         .hardware_prober
@@ -128,7 +129,7 @@ pub(super) fn admit(
     let decision = evaluate_auto_delegate(
         policy,
         &resources,
-        &policy.classify_prompt(prompt, &[]),
+        classification,
         &observed,
     );
     if !decision.allow_delegate {
@@ -151,7 +152,7 @@ pub(super) fn admit(
                 .contains(&AutoDelegatePeer::from(p).peer_id)
     });
     services.fleet_peers = Some(Arc::new(Eligible(peers)));
-    Ok(services)
+    Ok((services, resources.ram_pct.ok_or_else(|| error(503, "ram_telemetry_unavailable"))?))
 }
 
 #[cfg(test)]
@@ -247,7 +248,7 @@ fn admission_denied_during_merged_fetch_after_open_pr_failure() {
     let check = || {
         admit(
             &AutoPolicy::default(),
-            "Adjust the palette",
+            &AutoPolicy::default().classify_prompt("Adjust the palette", &[]),
             &svc,
             Some(&live),
             Utc::now(),

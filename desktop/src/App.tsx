@@ -21,6 +21,7 @@ import {
 import { AutoTaskRoutingSettings } from "./components/auto-task-routing/AutoTaskRoutingSettings";
 import { BURN_MODE_MODELS_CARD_ID, BurnModeModelsCard } from "./components/burn-mode-models";
 import { COLAB_CONTROLS_CARD_ID, ColabControlsCard } from "./components/colab-controls";
+import { DelegationPolicy, LocalDiagnostics } from "./components/DaemonControls";
 import { FleetMeshSharingCard } from "./components/FleetMeshSharingCard";
 import { TAILSCALE_PAIRING_CARD_ID, TailscalePairingCard } from "./components/tailscale-qr";
 import { CommandPalette, useCommandPaletteShortcut, type CommandPaletteAction } from "./components/CommandPalette";
@@ -1306,6 +1307,7 @@ export function App(
                 />
                 <Suspense fallback={null}>
                   <LicenseDiagnosticsPanel />
+                  <LocalDiagnostics />
                 </Suspense>
               </SettingsGroup>
               <SettingsGroup id="safety" title="Safety" description="Limits that keep automated work inside the approved envelope.">
@@ -1333,6 +1335,7 @@ export function App(
                   minimized={Boolean(minimized[TAILSCALE_PAIRING_CARD_ID])}
                   onToggleMinimize={handleToggleMinimize}
                 />
+                <DelegationPolicy />
                 <FleetMeshSharingCard
                   minimized={Boolean(minimized["fleet-mesh-sharing"])}
                   onToggleMinimize={handleToggleMinimize}

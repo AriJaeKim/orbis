@@ -82,7 +82,7 @@ fn telemetry(
         provider_id: provider.as_str().into(),
         display_name: None,
         weekly_only: false,
-        is_local_bonsai: provider == ProviderKind::Bonsai,
+        is_local_bonsai: !provider.has_weekly_quota(),
         available: None,
         five_hour: None,
         weekly: None,
@@ -91,7 +91,7 @@ fn telemetry(
         return out;
     }
     if out.is_local_bonsai {
-        out.available = Some(check_bonsai_online(status, providers, now).is_ok());
+        out.available = Some(check_local_online(provider, status, providers, now).is_ok());
         return out;
     }
     let MeterReading::Known {

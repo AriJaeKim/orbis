@@ -2,6 +2,17 @@
 
 All notable changes to Orbis are recorded here. Versions follow the `VERSION` file.
 
+## [0.4.0] - 2026-12-16
+
+- The daemon verifies execution roles before applying pacing rules. Delegated workers cannot start another worker. Task packets specify permissions and worktree requirements. Result receipts record the outcome.
+- `POST /v1/dispatch/evaluate` and the `dispatch_evaluate` MCP tool return a proposed worker, model, effort and fallback choices without starting a run. The daemon records outcomes for later routing decisions.
+- Added prompt adapters for four model families. The execution journal tracks T3 requests across retries and HTTP 502 responses.
+- Project memory stores notes in SQLite by project ID. Edit notes in the web panel, through `/v1/projects/{project_id}/memory` or with the three project memory MCP tools. A delegate prompt can include up to five matching notes from its parent thread's project.
+- The Model Drift panel shows model health and lets you edit thresholds and run probes. PR Watch shows check status and CI logs and lets you rerun failed checks.
+- Desktop controls now read license status, export a diagnostics archive, and load and save the delegation policy.
+- Authenticated thread views can display local image thumbnails from allowed folders. The mobile options sheet uses 99% opacity and a 32 px background blur. The default provider changed from `bonsai` to `auto`.
+- Raised the desktop Vite requirement to `^6.4.6` for CVE-2026-140097 and set the development server host to `localhost`.
+
 ## 0.3.2
 
 Reliability, session persistence, token-guard, RAG evaluation, and compute-routing release for **Orbis** (7 merged PRs on `dev` since `v0.3.1` / `74a11dc2`, bumping workspace manifests to `0.3.2`).

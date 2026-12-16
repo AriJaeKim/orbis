@@ -1,5 +1,5 @@
 use super::{
-    AgentProvider, MAX_AGY_ARGV_PROMPT_BYTES, MAX_PROMPT_BYTES, PermissionMode, RunnerError,
+    AgentProvider, MAX_PROMPT_BYTES, PermissionMode, RunnerError,
 };
 use crate::threads::{StoreError, validate_model};
 use serde::{Deserialize, Serialize};
@@ -221,11 +221,6 @@ pub(crate) fn validate_delegate_fields(
         return Err(ServiceError::InvalidInput(
             "prompt must be 1..=131072 bytes and non-blank".into(),
         ));
-    }
-    if provider == AgentProvider::Agy && prompt.len() > MAX_AGY_ARGV_PROMPT_BYTES {
-        return Err(ServiceError::InvalidInput(format!(
-            "agy prompt exceeds {MAX_AGY_ARGV_PROMPT_BYTES}-byte argv limit"
-        )));
     }
     if prompt.bytes().any(|b| b == 0) {
         return Err(ServiceError::InvalidInput(

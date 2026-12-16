@@ -12,13 +12,13 @@ HEADER = """// GENERATED — DO NOT EDIT
 
 
 def method_name(verb, path):
-    return verb + "".join(part.capitalize() for part in re.split(r"[/_-]", path.removeprefix(V1_PREFIX).replace("{id}", "id")))
+    return verb + "".join(part.capitalize() for part in re.split(r"[/_-]", path.removeprefix(V1_PREFIX).replace("{id}", "id").replace("{project_id}", "project_id")))
 
 
 def operations(spec):
     result = {}
     for path, item in sorted(spec["paths"].items()):
-        if not re.fullmatch(V1_PREFIX + r"[a-z0-9_-]+(?:/(?:[a-z0-9_-]+|\{id\}))*", path):
+        if not re.fullmatch(V1_PREFIX + r"[a-z0-9_-]+(?:/(?:[a-z0-9_-]+|\{id\}|\{project_id\}))*", path):
             raise ValueError(f"Unsupported route (check parameter encoding): {path}")
         for verb in sorted(item):
             if verb in {"parameters", "summary", "description", "servers", "$ref"} or verb.startswith("x-"):
@@ -83,10 +83,29 @@ def ts_type(schema):
     raise ValueError(f"Unsupported contract schema: {schema}")
 
 
+DELEGATION_TYPES = {
+    "AuthorProvider", "DispatchTaskKind", "RiskLevel", "ScopeSize",
+    "CapabilityGrant", "CheckStatus", "Delegate", "DelegateRequest", "DelegateResponse",
+    "DelegatesResponse", "ExecutionRole", "PermissionMode", "ReceiptCheck", "ReceiptStatus",
+    "ResultReceipt", "TaskBudget", "TaskConstraints", "TaskIsolation", "TaskKind", "TaskPacket",
+    "TaskScope",
+}
+
+
 def contract_types(spec, routes):
-    output = HEADER
+    output = HEADER + 'import type * as Memory from "./v1-project-memory";\n'
+    output += 'import type * as Delegation from "./v1-delegation";\n'
+    memory = delegation = HEADER
     for name, schema in sorted(spec["components"]["schemas"].items()):
-        output += f"export type {name} = {ts_type(schema)};\n"
+        definition = f"export type {name} = {ts_type(schema)};\n"
+        if "ProjectMemory" in name:
+            memory += definition
+            output += f"export type {name} = Memory.{name};\n"
+        elif name in DELEGATION_TYPES:
+            delegation += definition
+            output += f"export type {name} = Delegation.{name};\n"
+        else:
+            output += definition
     requests, responses = {}, {}
     for name, (verb, path) in routes.items():
         operation = spec["paths"][path][verb.lower()]
@@ -98,23 +117,30 @@ def contract_types(spec, routes):
         output += f"\nexport type {name} = {{\n"
         output += "".join(f"  {op}: {value};\n" for op, value in table.items())
         output += "};\n"
-    return output
+    return output, memory, delegation
 
 
 def generate(root):
     spec = json.loads((ROOT / "docs/openapi.v1.json").read_bytes())
     routes = operations(spec)
-    payloads = contract_types(spec, routes)
+    payloads, memory, delegation = contract_types(spec, routes)
     entries = "".join(f'  {name}: "{path}",\n' for name, (_, path) in routes.items())
     shared = HEADER + "export const V1_ROUTES = Object.freeze({\n" + entries
     web = shared + """});
 
 /**
  * @param {keyof typeof V1_ROUTES} operation
- * @param {string} [id]
+ * @param {string} [id] First path parameter
+ * @param {string} [itemId] Optional second path parameter
  */
-export function v1Route(operation, id) {
-  const path = V1_ROUTES[operation];
+export function v1Route(operation, id, itemId) {
+  /** @type {string} */
+  let path = V1_ROUTES[operation];
+  if (path.includes("{project_id}")) {
+    if (!id || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(id)) throw new Error("Invalid project identifier");
+    path = path.replace("{project_id}", id);
+    id = itemId;
+  }
   if (!path.includes("{id}")) return path;
   if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid resource identifier");
   return path.replace("{id}", id);
@@ -129,6 +155,21 @@ type Request<M, P, T> = (method: M, path: P) => Promise<T>;
 export const V1_CLIENT = Object.freeze({
 """
     for name, (verb, path) in routes.items():
+        if "{project_id}" in path:
+            item = "{id}" in path
+            signature = ", id: string" if item else ""
+            client += f'''  async {name}<T>(request: Request<"{verb}", string, T>, projectId: string{signature}) {{
+    if (!projectId || !/^[a-z0-9][a-z0-9_-]{{0,63}}$/.test(projectId)) throw new Error("Invalid project identifier");
+    const path = V1_ROUTES.{name}.replace("{{project_id}}", projectId);
+'''
+            if item:
+                client += '''    if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid resource identifier");
+'''
+            target = 'path.replace("{id}", id)' if item else 'path'
+            client += f'''    return request("{verb}", {target});
+  }},
+'''
+            continue
         if "{id}" in path:
             client += f'''  async {name}<T>(request: Request<"{verb}", string, T>, id: string) {{
     if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid resource identifier");
@@ -142,6 +183,10 @@ export const V1_CLIENT = Object.freeze({
 '''
     client += "});\n"
     for target, content in (
+        ("desktop/src/generated/v1-delegation.ts", delegation),
+        ("mobile/src/generated/v1-delegation.ts", delegation),
+        ("desktop/src/generated/v1-project-memory.ts", memory),
+        ("mobile/src/generated/v1-project-memory.ts", memory),
         ("desktop/src/generated/v1-contract.ts", payloads),
         ("mobile/src/generated/v1-contract.ts", payloads),
         ("desktop/src/generated/v1-client.ts", client),

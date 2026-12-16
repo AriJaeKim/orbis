@@ -3,8 +3,8 @@
 //! to regenerate docs/openapi.v1.json. Pass -- --stdout for drift checks.
 
 use fw_contract::{
-    AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, CANONICAL_V1_ROUTES, Route, payload::*, settings::*,
-    work::*,
+    AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, CANONICAL_V1_ROUTES, Route, payload::*,
+    project_memory::*, settings::*, work::*,
 };
 use schemars::{JsonSchema, SchemaGenerator, generate::SchemaSettings};
 use serde_json::json;
@@ -37,6 +37,18 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
     let read = |response| (None, Some(response));
     let write = |request, response| (Some(request), Some(response));
     match (route.method, route.path) {
+        ("GET", "/v1/projects/{project_id}/memory") => read(content::<ProjectMemoryList>(schemas)),
+        ("POST", "/v1/projects/{project_id}/memory") => write(
+            content::<CreateProjectMemory>(schemas),
+            content::<ProjectMemoryResponse>(schemas),
+        ),
+        ("PATCH", "/v1/projects/{project_id}/memory/{id}") => write(
+            content::<PatchProjectMemory>(schemas),
+            content::<ProjectMemoryResponse>(schemas),
+        ),
+        ("DELETE", "/v1/projects/{project_id}/memory/{id}") => {
+            read(content::<ProjectMemoryDeleted>(schemas))
+        }
         ("GET", "/v1/health") => read(content::<HealthResponse>(schemas)),
         ("GET", "/v1/ready") => read(content::<ReadyResponse>(schemas)),
         ("GET", "/v1/status") => read(content::<StatusResponse>(schemas)),
@@ -135,16 +147,29 @@ fn main() {
         if let Some(request) = request {
             operation.insert("requestBody", json!({"required": true, "content": request}));
         }
-        if route.path.contains("{id}") {
-            operation.insert(
-                "parameters",
-                Value::Array(vec![object([
-                    ("name", "id".into()),
+        let mut parameters = Vec::new();
+        for name in ["project_id", "id"] {
+            if route.path.contains(&format!("{{{name}}}")) {
+                parameters.push(object([
+                    ("name", name.into()),
                     ("in", "path".into()),
                     ("required", true.into()),
                     ("schema", object([("type", "string".into())])),
-                ])]),
-            );
+                ]));
+            }
+        }
+        if route.method == "GET" && route.path == "/v1/projects/{project_id}/memory" {
+            for (name, kind) in [("q", "string"), ("limit", "integer")] {
+                parameters.push(object([
+                    ("name", name.into()),
+                    ("in", "query".into()),
+                    ("required", false.into()),
+                    ("schema", object([("type", kind.into())])),
+                ]));
+            }
+        }
+        if !parameters.is_empty() {
+            operation.insert("parameters", Value::Array(parameters));
         }
         if let Some(target) = route.alias_of {
             operation.insert("x-alias-of", target.into());

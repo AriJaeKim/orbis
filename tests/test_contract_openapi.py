@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 try:
     from tools.feature_reality import DAEMON, routing_source, rust
-    from tools.daemon_routes import auth_operations, dispatched_operations, route_constants
+    from tools.daemon_routes import auth_operations, dispatched_operations, operations as daemon_operations, route_constants
     from tools.generate_architecture_map import route_groups, webhook_formats
 finally:
     sys.path.pop(0)
@@ -127,10 +127,8 @@ class ContractTests(unittest.TestCase):
         self.assertNotIn("304", self.paths["/v1/threads"]["post"]["responses"])
 
     def test_operations_are_dispatched(self):
-        http = routing_source()
-        constants = route_constants(DAEMON, http)
-        actual = dispatched_operations(http, constants)
-        actual.update(auth_operations(http, rust(DAEMON / "http/auth.rs"), constants))
+        # Include mounted helper policies (notably DriftRoute::allow) alongside direct dispatch.
+        actual = daemon_operations(DAEMON, routing_source())
         expected = {(verb.upper(), path) for path, operations in self.paths.items() for verb in operations}
         self.assertFalse(expected - actual, f"Missing daemon operations: {sorted(expected - actual)}")
 

@@ -509,14 +509,22 @@ fn loopback_http_dispatches_supported_providers_and_rejects_unverified_permissio
         assert_eq!(status, 201, "{provider}: {resp}");
         assert_eq!(resp["command_plan"]["program"], expected_program);
         assert_eq!(resp["command_plan"]["env"]["FW_PROVIDER"], provider);
-        if uses_stdin {
-            assert_eq!(
-                resp["command_plan"]["stdin_prompt"],
-                format!("Task for {provider}")
-            );
+        let public = &resp["command_plan"];
+        assert!(public.get("stdin_prompt").is_none());
+        assert!(!resp.to_string().contains(&format!("Task for {provider}")));
+        let plans = stub.recorded_plans();
+        let plan = plans.last().unwrap();
+        assert_eq!(plan.program, expected_program);
+        let packet = if uses_stdin {
+            plan.stdin_prompt.as_deref().unwrap()
         } else {
-            assert!(resp["command_plan"]["stdin_prompt"].is_null());
-        }
+            assert!(plan.stdin_prompt.is_none());
+            assert!(public["args"].as_array().unwrap().contains(&json!("--print=[redacted]")));
+            plan.args.iter().find_map(|arg| arg.strip_prefix("--print=")).unwrap()
+        };
+        assert!(packet.starts_with("Worker only."));
+        assert_eq!(packet.matches(&format!("Task for {provider}")).count(), 1);
+        assert!(packet.contains("Return a receipt"));
     }
     for (provider, model) in [
         ("bonsai", "bonsai-2.5-27b"),

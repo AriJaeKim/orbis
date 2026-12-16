@@ -40,6 +40,7 @@ pub const STORES: &[StoreSpec] = &[
     store!("execution_lock", "execution-journal.lock", LockOrLog, "execution_journal", None),
     store!("completion_lock", "completion-outbox.lock", LockOrLog, "wake_inbox::durable", None),
     store!("completion_outbox", "completion-outbox.json", CanonicalJson, "wake_inbox::durable", None),
+    store!("project_memory", "index/docs.sqlite3", CanonicalSqlite, "project_memory", None),
     store!("backlog", "backlog.sqlite3", CanonicalSqlite, "backlog", None),
     store!("toggles", "toggles.json", CanonicalJson, "toggles::store", None),
     store!("schedule_submit", "schedule-submit.lock", LockOrLog, "schedules::store", None),

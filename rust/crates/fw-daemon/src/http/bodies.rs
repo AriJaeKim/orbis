@@ -41,16 +41,34 @@ pub(super) struct ClearThreadBody {
 pub(crate) fn client_request_id<'de, D: serde::Deserializer<'de>>(
     de: D,
 ) -> Result<Option<String>, D::Error> {
-    const MAX_ID_BYTES: usize = 128;
     let id = String::deserialize(de)?;
-    if !(1..=MAX_ID_BYTES).contains(&id.len())
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-    {
+    if !valid_client_request_id(&id) {
         return Err(serde::de::Error::custom("invalid client_request_id"));
     }
     Ok(Some(id))
+}
+
+pub(super) fn valid_client_request_id(id: &str) -> bool {
+    const MAX_ID_BYTES: usize = 128;
+    (1..=MAX_ID_BYTES).contains(&id.len())
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+fn delegate_author_provider<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<crate::dispatch_eval::ProviderKind>, D::Error> {
+    use serde::de::IntoDeserializer;
+
+    Option::<String>::deserialize(de)?
+        .map(|provider| {
+            let normalized = provider.trim().to_ascii_lowercase();
+            let canonical = crate::web_host_routes::provider_name_aliases(&normalized)
+                .first()
+                .copied()
+                .unwrap_or(&normalized);
+            crate::dispatch_eval::ProviderKind::deserialize(canonical.into_deserializer())
+        })
+        .transpose()
 }
 
 #[derive(Deserialize, Serialize)]
@@ -69,6 +87,23 @@ pub(super) struct CreateDelegateBody {
     #[serde(default)]
     pub(super) model: Option<String>,
     pub(super) prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) task_kind: Option<crate::dispatch_eval::TaskKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) text_only: Option<bool>,
+    #[serde(
+        default,
+        alias = "author",
+        deserialize_with = "delegate_author_provider",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(super) author_provider: Option<crate::dispatch_eval::ProviderKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) scope_size: Option<crate::dispatch_eval::ScopeSize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) risk_level: Option<crate::dispatch_eval::RiskLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) touched_paths: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) batch_group_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -92,6 +127,18 @@ pub(super) struct CreateDelegateBody {
     pub(super) target_node: Option<String>,
     #[serde(default)]
     pub(super) required_capabilities: Vec<String>,
+    /// Delegation contract (see `fw_contract::delegation_contract`). The daemon
+    /// rejects orchestrator claims and merge, publish or delegate grants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) parent_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) execution_role: Option<fw_contract::delegation_contract::ExecutionRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) capability_grant: Option<fw_contract::delegation_contract::CapabilityGrant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) seat_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) task_packet: Option<fw_contract::delegation_contract::TaskPacket>,
 }
 
 #[derive(Deserialize)]

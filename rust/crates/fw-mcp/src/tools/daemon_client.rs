@@ -160,6 +160,13 @@ pub(super) fn validate(descriptor: &Value, args: &Map<String, Value>) -> Result<
                     && (text.len() as u64) <= prop["maxLength"].as_u64().unwrap_or(64)
                     && pattern_ok
             }),
+            Some("array") => value.as_array().is_some_and(|items| {
+                items.len() as u64 <= prop["maxItems"].as_u64().unwrap_or_default()
+                    && items.iter().all(|item| item.as_str().is_some_and(|s| {
+                        !s.trim().is_empty() && !s.chars().any(char::is_control)
+                            && s.len() as u64 <= prop["items"]["maxLength"].as_u64().unwrap_or_default()
+                    }))
+            }),
             Some("boolean") => value.is_boolean(),
             Some("integer") => value.as_u64().is_some_and(|n| {
                 n >= prop["minimum"].as_u64().unwrap_or(0)

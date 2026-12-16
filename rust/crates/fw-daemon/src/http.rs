@@ -292,6 +292,8 @@ struct BalanceContext<'a> {
     live: Option<&'a crate::live_routes::LiveServices>,
     authenticated: bool,
     telemetry: Option<&'a crate::resource_telemetry::ResourceTelemetry>,
+    /// `X-FW-Run-Id` of the calling delegated run, if it sent one.
+    caller_run_id: Option<&'a str>,
 }
 
 enum DelegatePlacement {
@@ -306,6 +308,7 @@ enum DelegatePlacement {
 
 include!("delegate_placement.rs");
 mod delegate_guards;
+mod delegate_lineage;
 
 #[allow(clippy::too_many_arguments)]
 fn respond_preflighted(
@@ -427,7 +430,7 @@ fn respond_preflighted(
     // Delegate listings only read session records, even with a newer shared toggle schema.
     let needs_pacing = matches!(
         res,
-        Resource::Pacing | Resource::DashboardSnapshot | Resource::DispatchEvaluate
+        Resource::Pacing | Resource::DashboardSnapshot | Resource::DispatchEvaluate | Resource::DispatchT3
     ) || (res == Resource::Delegates && head.method == "POST");
     let preview_pacing = demo && matches!(res, Resource::Pacing | Resource::DashboardSnapshot);
     let snap = if needs_pacing && !preview_pacing && let Some(store) = toggles {
@@ -516,8 +519,8 @@ fn respond_preflighted(
     if matches!(res, Resource::ModelCatalog | Resource::ModelRefresh) {
         return crate::model_catalog_routes::respond(res == Resource::ModelRefresh, head.body, t3_quota, snap.providers, registry().as_ref(), now);
     }
-    if res == Resource::DispatchEvaluate {
-        return respond_dispatch_evaluate(head, snap, now, host_memory);
+    if matches!(res, Resource::DispatchEvaluate | Resource::DispatchT3) {
+        return respond_dispatch_evaluate(head, snap, now, host_memory, auto_policy, toggles, sessions, live_services);
     }
     if res == Resource::SchedulePreview {
         return respond_schedule_preview(head, now);
@@ -931,6 +934,10 @@ pub struct LoopbackServer {
 #[cfg(test)]
 mod tests {
     include!("http/durable_tests.rs");
+    include!("http/delegate_lineage_tests.rs");
+    include!("http/dispatch_plan_tests.rs");
+    include!("http/dispatch_receipt_tests.rs");
+    include!("http/project_memory_tests.rs");
     include!("backlog/http_tests.rs");
     include!("t3_chat/http_tests.rs");
     use std::net::TcpStream;
@@ -3618,10 +3625,16 @@ mod tests {
         assert_eq!(code(&denied), "auto_delegate_requires_confirmation");
         assert!(stub.recorded_runs().is_empty());
         assert!(matches!(svc.get_delegate("child"), Err(ServiceError::NotFound(_))));
-        assert_eq!(dispatch("Check formatting").status, 201);
+        let response = dispatch("Check formatting");
+        assert_eq!(response.status, 201);
+        assert!(!body(&response).to_string().contains("Check formatting"));
         let runs = stub.recorded_runs();
-        let prompt = runs[0].plan.stdin_prompt.as_deref().unwrap();
+        let plan = &runs[0].plan;
+        assert_eq!(plan.program, "agy");
+        assert!(plan.args.windows(2).any(|pair| pair == ["--effort", "medium"]));
+        let prompt = plan.args.iter().find_map(|arg| arg.strip_prefix("--print=")).unwrap();
         assert_eq!(prompt.matches("Check formatting").count(), 1);
+        assert!(prompt.contains("Worker only") && prompt.contains("Return a receipt"));
     }
 
     #[test]
@@ -3701,7 +3714,8 @@ mod tests {
             })).unwrap());
             let result = place_delegate(
                 parse(&raw).unwrap().body, &svc,
-                &Snapshot { status: &dispatch_status(15.0, 20.0, 10.0), providers: &json!({}) },
+                // The simulated peer offers only Codex. Give Codex the most headroom.
+                &Snapshot { status: &dispatch_status(45.0, 20.0, 60.0), providers: &json!({}) },
                 Some(&store), Some(&policy), BalanceContext {
                     authenticated: true, balancer: Some(&balancer), live: Some(if peer { &live } else { &local_live }),
                     telemetry: None, ..Default::default()
@@ -4721,15 +4735,11 @@ mod tests {
     }
 
     fn send_dispatch(st: &Value, prov: &Value, raw: &[u8]) -> Response {
-        route_at(
-            raw,
-            &Snapshot {
-                status: st,
-                providers: prov,
-            },
-            Some(&bearer()),
-            at(NOW),
-        )
+        let (dir, svc, _) = session_harness();
+        route_full(raw, &Snapshot { status: st, providers: prov },
+            RouteServices { sessions: Some(&svc), auto_policy: Some(&AutoPolicyStore::new(&dir)),
+                live_services: Some(&delegate_guards::healthy()), ..Default::default() },
+            Some(&bearer()), &T3QuotaConfig::default(), at(NOW))
     }
 
     #[test]
@@ -6419,7 +6429,8 @@ mod tests {
         assert_eq!(r.header("cache-control"), Some("no-store"));
         let b = body(&r);
         assert_eq!(b["schema_version"], SCHEMA_VERSION);
-        assert_eq!(b["allowed"], true);
+        assert_eq!(b["action"], "approval_required");
+        assert_eq!(b["allowed"], false);
         assert_eq!(b["escalated_risk"], true);
         assert_eq!(b["effective_risk"], "high");
         assert_eq!(b["provider"], "claude");
@@ -6443,7 +6454,7 @@ mod tests {
         assert_eq!(b["escalated_risk"], false);
         assert_eq!(b["provider"], "antigravity");
         assert_eq!(b["model"], "gemini-4-hydrogen");
-        assert_eq!(b["effort"], "medium");
+        assert_eq!(b["effort"], "low");
         assert_ne!(b["model"], "gemini-4-carbon");
 
         // 3. 5h 85% review reserve holds implementation while allowing blind_review.
@@ -6477,8 +6488,8 @@ mod tests {
         let b_blind = body(&r_blind);
         assert_eq!(b_blind["allowed"], true);
         assert_eq!(b_blind["provider"], "claude");
-        assert_eq!(b_blind["model"], "claude-opus-5-5");
-        assert_eq!(b_blind["effort"], "high");
+        assert_eq!(b_blind["model"], "claude-sonnet-5-5");
+        assert_eq!(b_blind["effort"], "medium");
         assert_eq!(b_blind["fallback"]["provider"], "codex");
 
         // 5. Unknown/stale meters fail closed (never treated as 0%).

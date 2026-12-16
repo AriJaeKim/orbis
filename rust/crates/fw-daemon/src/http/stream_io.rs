@@ -113,16 +113,31 @@ impl LoopbackServer {
             .spawn(move || {
                 let _conn_slot = conn_slot;
                 let _slot = slot;
-                let mut ticket = None;
-                let response = crate::tailnet_dispatch::dispatch(&store, &endpoint, &id, &input, || {
-                    balancer.check_remote_claim(&id, Some(&node), Utc::now())?;
-                    ticket = pending.start();
-                    balancer.record_dispatch(&node);
-                    Ok(())
-                });
+                let mut ticket = pending.lookup.take();
+                let lookup_only = ticket.is_some();
+                let response = if lookup_only {
+                    crate::tailnet_dispatch::lookup(&store, &endpoint, &id, &input.parent_thread_id)
+                } else {
+                    crate::tailnet_dispatch::dispatch(&store, &endpoint, &id, &input.parent_thread_id, &input, || {
+                        let claim = pending.claim.as_ref().ok_or_else(|| error(503, "missing_peer_claim"))?;
+                        claim.bind_peer(&node, endpoint.config.port)
+                            .map_err(|_| error(503, "execution_journal_unavailable"))?;
+                        balancer.check_remote_claim(&id, Some(&node), Utc::now())?;
+                        ticket = pending.start();
+                        balancer.record_dispatch(&node);
+                        Ok(())
+                    })
+                };
                 drop(pending);
-                if let Some(ticket) = ticket && let Err(err) = ticket.unknown() {
-                    eprintln!("peer receipt persistence failed: {err}");
+                if let Some(ticket) = ticket && !(lookup_only && response.status == 502) {
+                    let result = if response.status == 502 {
+                        ticket.unknown()
+                    } else {
+                        ticket.resolve_peer(response.status)
+                    };
+                    if let Err(err) = result {
+                        eprintln!("peer receipt persistence failed: {err}");
+                    }
                 }
                 if (200..300).contains(&response.status)
                     && let Some(live) = live

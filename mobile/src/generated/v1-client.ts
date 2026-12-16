@@ -28,6 +28,7 @@ export const V1_ROUTES = Object.freeze({
   postDelegates: "/v1/delegates",
   postDiagnosticsExport: "/v1/diagnostics/export",
   postDispatchEvaluate: "/v1/dispatch/evaluate",
+  postDispatchT3: "/v1/dispatch/t3",
   getFeatureRequests: "/v1/feature-requests",
   postFeatureRequests: "/v1/feature-requests",
   getFilePolicy: "/v1/file-policy",
@@ -55,14 +56,25 @@ export const V1_ROUTES = Object.freeze({
   postMcpServers: "/v1/mcp/servers",
   getMemoryFiles: "/v1/memory-files",
   getModelsCatalog: "/v1/models/catalog",
+  getModelsDrift: "/v1/models/drift",
+  patchModelsDriftConfig: "/v1/models/drift/config",
+  postModelsDriftOutcome: "/v1/models/drift/outcome",
+  postModelsProbe: "/v1/models/probe",
   getModelsRegistry: "/v1/models/registry",
   getPacing: "/v1/pacing",
   getProjects: "/v1/projects",
+  getProjectsProjectIdMemory: "/v1/projects/{project_id}/memory",
+  postProjectsProjectIdMemory: "/v1/projects/{project_id}/memory",
+  deleteProjectsProjectIdMemoryId: "/v1/projects/{project_id}/memory/{id}",
+  patchProjectsProjectIdMemoryId: "/v1/projects/{project_id}/memory/{id}",
   getProviders: "/v1/providers",
   getProvidersAuth: "/v1/providers/auth",
   postProvidersTest: "/v1/providers/test",
   getPrs: "/v1/prs",
   postPrsWatch: "/v1/prs/watch",
+  deletePrsWatchId: "/v1/prs/watch/{id}",
+  getPrsIdCiLogs: "/v1/prs/{id}/ci-logs",
+  postPrsIdCiRerun: "/v1/prs/{id}/ci-rerun",
   getRagContents: "/v1/rag/contents",
   postRagDocument: "/v1/rag/document",
   getRagPolicy: "/v1/rag/policy",
@@ -191,6 +203,9 @@ export const V1_CLIENT = Object.freeze({
   async postDispatchEvaluate<T>(request: Request<"POST", typeof V1_ROUTES.postDispatchEvaluate, T>) {
     return request("POST", V1_ROUTES.postDispatchEvaluate);
   },
+  async postDispatchT3<T>(request: Request<"POST", typeof V1_ROUTES.postDispatchT3, T>) {
+    return request("POST", V1_ROUTES.postDispatchT3);
+  },
   async getFeatureRequests<T>(request: Request<"GET", typeof V1_ROUTES.getFeatureRequests, T>) {
     return request("GET", V1_ROUTES.getFeatureRequests);
   },
@@ -272,6 +287,18 @@ export const V1_CLIENT = Object.freeze({
   async getModelsCatalog<T>(request: Request<"GET", typeof V1_ROUTES.getModelsCatalog, T>) {
     return request("GET", V1_ROUTES.getModelsCatalog);
   },
+  async getModelsDrift<T>(request: Request<"GET", typeof V1_ROUTES.getModelsDrift, T>) {
+    return request("GET", V1_ROUTES.getModelsDrift);
+  },
+  async patchModelsDriftConfig<T>(request: Request<"PATCH", typeof V1_ROUTES.patchModelsDriftConfig, T>) {
+    return request("PATCH", V1_ROUTES.patchModelsDriftConfig);
+  },
+  async postModelsDriftOutcome<T>(request: Request<"POST", typeof V1_ROUTES.postModelsDriftOutcome, T>) {
+    return request("POST", V1_ROUTES.postModelsDriftOutcome);
+  },
+  async postModelsProbe<T>(request: Request<"POST", typeof V1_ROUTES.postModelsProbe, T>) {
+    return request("POST", V1_ROUTES.postModelsProbe);
+  },
   async getModelsRegistry<T>(request: Request<"GET", typeof V1_ROUTES.getModelsRegistry, T>) {
     return request("GET", V1_ROUTES.getModelsRegistry);
   },
@@ -280,6 +307,28 @@ export const V1_CLIENT = Object.freeze({
   },
   async getProjects<T>(request: Request<"GET", typeof V1_ROUTES.getProjects, T>) {
     return request("GET", V1_ROUTES.getProjects);
+  },
+  async getProjectsProjectIdMemory<T>(request: Request<"GET", string, T>, projectId: string) {
+    if (!projectId || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(projectId)) throw new Error("Invalid project identifier");
+    const path = V1_ROUTES.getProjectsProjectIdMemory.replace("{project_id}", projectId);
+    return request("GET", path);
+  },
+  async postProjectsProjectIdMemory<T>(request: Request<"POST", string, T>, projectId: string) {
+    if (!projectId || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(projectId)) throw new Error("Invalid project identifier");
+    const path = V1_ROUTES.postProjectsProjectIdMemory.replace("{project_id}", projectId);
+    return request("POST", path);
+  },
+  async deleteProjectsProjectIdMemoryId<T>(request: Request<"DELETE", string, T>, projectId: string, id: string) {
+    if (!projectId || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(projectId)) throw new Error("Invalid project identifier");
+    const path = V1_ROUTES.deleteProjectsProjectIdMemoryId.replace("{project_id}", projectId);
+    if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid resource identifier");
+    return request("DELETE", path.replace("{id}", id));
+  },
+  async patchProjectsProjectIdMemoryId<T>(request: Request<"PATCH", string, T>, projectId: string, id: string) {
+    if (!projectId || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(projectId)) throw new Error("Invalid project identifier");
+    const path = V1_ROUTES.patchProjectsProjectIdMemoryId.replace("{project_id}", projectId);
+    if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid resource identifier");
+    return request("PATCH", path.replace("{id}", id));
   },
   async getProviders<T>(request: Request<"GET", typeof V1_ROUTES.getProviders, T>) {
     return request("GET", V1_ROUTES.getProviders);
@@ -295,6 +344,18 @@ export const V1_CLIENT = Object.freeze({
   },
   async postPrsWatch<T>(request: Request<"POST", typeof V1_ROUTES.postPrsWatch, T>) {
     return request("POST", V1_ROUTES.postPrsWatch);
+  },
+  async deletePrsWatchId<T>(request: Request<"DELETE", string, T>, id: string) {
+    if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid resource identifier");
+    return request("DELETE", V1_ROUTES.deletePrsWatchId.replace("{id}", id));
+  },
+  async getPrsIdCiLogs<T>(request: Request<"GET", string, T>, id: string) {
+    if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid resource identifier");
+    return request("GET", V1_ROUTES.getPrsIdCiLogs.replace("{id}", id));
+  },
+  async postPrsIdCiRerun<T>(request: Request<"POST", string, T>, id: string) {
+    if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid resource identifier");
+    return request("POST", V1_ROUTES.postPrsIdCiRerun.replace("{id}", id));
   },
   async getRagContents<T>(request: Request<"GET", typeof V1_ROUTES.getRagContents, T>) {
     return request("GET", V1_ROUTES.getRagContents);

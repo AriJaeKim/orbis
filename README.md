@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/v0.3.2-native%20Rust-orange?logo=rust" alt="v0.3.2 native Rust"><br>
+  <img src="https://img.shields.io/badge/v0.4.0-native%20Rust-orange?logo=rust" alt="v0.4.0 native Rust"><br>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
   <a href="https://github.com/sponsors/AriJaeKim"><img src="https://img.shields.io/badge/Sponsor-AriJaeKim-ea4aaa?logo=githubsponsors" alt="Support / Donate on GitHub Sponsors"></a>
 </p>
@@ -119,27 +119,27 @@ Orbis reads provider usage and reset times from configured sources. A missing re
 
 ## Full feature list
 
-The [feature catalog](docs/FEATURE_CATALOG.md) tracks implementation and wiring separately. The [daemon map](docs/ARCHITECTURE_MAP.md) lists **62 API families / 223 paths / 288 operations** across the /v1 and /api namespaces, excluding HEAD.
+The [feature catalog](docs/FEATURE_CATALOG.md) tracks implementation and wiring separately. The [daemon map](docs/ARCHITECTURE_MAP.md) lists **62 API families / 226 paths / 293 operations** across the /v1 and /api namespaces, excluding HEAD.
 
-The repository contains **7 Rust crates**, **51 MCP tools**, **15 CLI commands**, **12 hook modes**, **16 curated loops**, and **350 test suite files**.
+The repository contains **7 Rust crates**, **56 MCP tools**, **15 CLI commands**, **12 hook modes**, **16 curated loops**, and **356 test suite files**.
 
 | Area | What Orbis includes |
 | --- | --- |
 | **Control plane** | Single-source `fw-daemon` store, authenticated loopback HTTP API, SSE event stream (`/v1/events/stream`), device auth & lockouts, Tailscale Serve status, secrets prompt flow, HTML preview, and offline-verified signed updater with rollback. |
 | **Zero-key trial** | Deterministic `DEMO MODE` (`fleet-watch demo` / `?demo=1`) and non-destructive `fleet-watch doctor --dry-run`. |
 | **Orchestration & routing** | Adapters for `ClaudeCode`, `CodexCli`, `GeminiCli`, `Antigravity`, `Freehand`, `OpenCode`, and `Pi`; custom providers and core verification (HTTP endpoint, Unix socket, or binary path). Auto routing uses task tiers, with quota-aware fallback, prompt steering, and isolated Git worktrees. Pro rules can be saved and reloaded but do not drive dispatch. |
-| **Integrations** | Orbis reads T3 Code threads from SQLite in read-only mode and sends messages through the installed T3 CLI. PR watch and CI logs are classified as **Built / Unwired**. PR polling requires daemon configuration. |
+| **Integrations** | Orbis reads T3 Code threads from SQLite in read-only mode and sends messages through the installed T3 CLI. PR watch and CI logs are **Live & Wired**. PR polling requires daemon configuration. |
 | **Schedules & loops** | Cron/interval scheduler, 16 editable & custom-creatable 24/7 loops, Polymath starter packs (`music`, `math`, `science`, `racing`, `video_games`), custom scripts, and [Coach lessons (L2.5)](docs/COACH_LESSONS.md). |
 | **Meters & pacing** | Per-provider usage ledgers, cache-miss tracking, reset windows, token economics, delegation balance, Colab pacing, and four provider pacing modes in Desktop and the daemon write route (`normal`, `catch_up`, `burn`, `hold`). Missing readings stay `unknown`. |
-| **RAG & memory** | Local SQLite FTS5 lexical + compact int8 vector Hybrid RRF search, incremental file sync with configurable cadence, Live Query Playground, Editable Source Manager, thread search, project rules, and memory files. |
+| **RAG & memory** | Local SQLite FTS5 lexical + compact int8 vector Hybrid RRF search, incremental file sync with configurable cadence, Live Query Playground, Editable Source Manager, thread search, project rules, and memory files. Project Memory stores editable entries with optional evidence and a commit SHA. Workers receive up to five matching entries from their parent thread's project. |
 | **Safety & hooks** | 12 `fw-hook-shim` modes (`auto_refill`, `dispatch_gate_hook`, `guard_commands`, `guard_paths`, `guard_protected_branches`, `handoff_snapshot`, `lesson_prompt_inject`, `prompt_cache_guard`, `rag_inject`, `surgical_read_guard`, `usage_hook`, `usage_statusline`), file visibility policy, hash-verified grants, skill frontmatter/link validator + local guard, and CLI repetition guard. |
-| **Clients** | **Web & Mobile Webview** (5 tabs: `Chats`, `Project`, `Orbis` (3D visualizer), `Monitor`, `Fleet`; 52 settings groups; Theme Studio); **Tauri Desktop** (8 views, 31 panels, 40 IPC commands, including XREAL HUD); **Android APK** (`com.fleetwatch.app`, Bubbles API), **iOS WebView shell**, and **Expo Mobile**. |
+| **Clients** | **Web & Mobile Webview** (5 tabs: `Chats`, `Project`, `Orbis` (3D visualizer), `Monitor`, `Fleet`; 54 settings groups; Theme Studio); **Tauri Desktop** (8 views, 31 panels, 40 IPC commands, including XREAL HUD); **Android APK** (`com.fleetwatch.app`, Bubbles API), **iOS WebView shell**, and **Expo Mobile**. |
 
 <details>
-<summary>Complete itemized inventory (CLI commands, 51 MCP tools, 16 curated loops, 31 desktop panels)</summary>
+<summary>Complete itemized inventory (CLI commands, 56 MCP tools, 16 curated loops, 31 desktop panels)</summary>
 
 - **CLI commands (15):** `auth`, `compact-output`, `demo`, `diagnostics`, `doctor`, `harness`, `hooks`, `license`, `ops`, `pace`, `providers`, `status`, `update`, `version`, `watch`
-- **MCP tools (51):** `ci_logs`, `ci_rerun`, `collab_fetch`, `collab_headers`, `collab_post`, `collab_read`, `collab_status`, `delegate_task`, `device_action`, `device_list`, `device_screenshot`, `lesson_get`, `lesson_list`, `lesson_match`, `lesson_propose`, `lesson_search`, `lesson_status`, `lesson_verify`, `mcp_server_update`, `orchestrator_capabilities`, `pace_status`, `pr_list`, `pr_unwatch`, `pr_watch`, `preview_open`, `preview_screenshot`, `preview_status`, `project_rules`, `queue_status`, `rag_document`, `rag_search`, `request_secret`, `roster_status`, `schedule_delete`, `schedule_list`, `schedule_task`, `task_cancel`, `task_list`, `task_status`, `team_gate`, `thread_interrupt`, `thread_launch`, `thread_list`, `thread_organize`, `thread_read`, `thread_send`, `usage_history`, `usage_status`, `worktree_create`, `worktree_list`, `worktree_remove`
+- **MCP tools (56):** `ci_logs`, `ci_rerun`, `collab_fetch`, `collab_headers`, `collab_post`, `collab_read`, `collab_status`, `delegate_task`, `device_action`, `device_list`, `device_screenshot`, `dispatch_evaluate`, `dispatch_t3`, `lesson_get`, `lesson_list`, `lesson_match`, `lesson_propose`, `lesson_search`, `lesson_status`, `lesson_verify`, `mcp_server_update`, `orchestrator_capabilities`, `pace_status`, `pr_list`, `pr_unwatch`, `pr_watch`, `preview_open`, `preview_screenshot`, `preview_status`, `project_memory_delete`, `project_memory_list`, `project_memory_upsert`, `project_rules`, `queue_status`, `rag_document`, `rag_search`, `request_secret`, `roster_status`, `schedule_delete`, `schedule_list`, `schedule_task`, `task_cancel`, `task_list`, `task_status`, `team_gate`, `thread_interrupt`, `thread_launch`, `thread_list`, `thread_organize`, `thread_read`, `thread_send`, `usage_history`, `usage_status`, `worktree_create`, `worktree_list`, `worktree_remove`
 - **Curated 24/7 loops (16):** `competitor_parity`, `daemon_meter_health`, `design_cohesiveness_auditor`, `disk_grants_guard`, `dispatch_queue_tick`, `docs_links_hygiene`, `model-capability-calibration`, `morning_review_digest`, `online_research`, `oss_competitor_harvest`, `oss_privacy_security`, `polymath_investigation`, `rag_quality`, `smart_glasses_perf`, `ui_design_guide`, `worktree_cleanup`
 - **Desktop panels (31):** `AgentBrainPanel`, `ApprovalInboxPanel`, `ByokByoSubPanel`, `CommercialOpsPanel`, `ConnectorsPanel`, `ContextWindowPanel`, `FleetGraphPanel`, `HardwareResourceGatesPanel`, `LicenseDiagnosticsPanel`, `LiveChatComposerPanel`, `OrbitConstellationPanel`, `PreToolSettingsPanel`, `ProPowerPanel`, `ProRoutingPanel`, `ProSafetyHooksPanel`, `ProjectVisualizerPanel`, `ProviderConnectPanel`, `ProviderPacingAndInstallPanel`, `ProvidersPacingPanel`, `QueueBookmarksPanel`, `RagDirectoryPanel`, `RagVisualizerPanel`, `RefillHookPanel`, `RuleBuilderPanel`, `ScheduledTasksPanel`, `TeamCloudCollaborationPanel`, `ThemeStudioPanel`, `TimelinePanel`, `UpdatesPanel`, `VisualizerPanel`, `XrealGlassesHudPanel`
 
@@ -156,7 +156,7 @@ The repository contains **7 Rust crates**, **51 MCP tools**, **15 CLI commands**
 | `fw-daemon` | Collects state, runs routing/RAG/schedules, and serves the canonical local `/v1/*` API & Web UI |
 | `fleet-watch` | Inspects health, usage, licenses, ops, and diagnostics from the terminal (15 commands) |
 | `fw-hook-shim` | Handles 12 configured agent guard, pacing, RAG, and handoff hook modes |
-| `fw-mcp` | Registers 51 tools over stdio MCP. Availability depends on daemon configuration |
+| `fw-mcp` | Registers 56 tools over stdio MCP. Availability depends on daemon configuration |
 | `fw-core` / `fw-contract` / `fw-meters` | Shared pacing, int8 RAG, skills/safety validators, typed OpenAPI v1 schemas, and usage ledgers |
 | Tauri desktop & Mobile | Presents dashboards, 3D Orbit, Theme Studio, diagnostics, and private Tailscale mobile console |
 

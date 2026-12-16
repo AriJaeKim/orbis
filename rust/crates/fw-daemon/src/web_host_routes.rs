@@ -6219,13 +6219,17 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         let mut smart_prompt = "Build the widgets".to_owned();
         prepend_orbis_delegation_context(&mut smart_prompt, Some("smart"), Some("8"));
         assert!(smart_prompt.starts_with(
-            "[Orbis Auto-Delegate: mode=smart, max_agents=8. Parallel independent subtasks can be delegated via fw-mcp `delegate_task` or `POST /v1/delegates`.]\n\nBuild the widgets"
+            "[Orbis Auto-Delegate: mode=smart, max_agents=8. Parallel independent subtasks can be \
+             delegated via fw-mcp `delegate_task` or `POST /v1/delegates`. Max delegation depth=1: \
+             workers return blockers to you instead of delegating.]\n\nBuild the widgets"
         ));
 
         let mut full_prompt = "Audit all modules".to_owned();
         prepend_orbis_delegation_context(&mut full_prompt, Some("full"), None);
         assert!(full_prompt.starts_with(
-            "[Orbis Auto-Delegate: mode=full, max_agents=unlimited. Parallel independent subtasks can be delegated via fw-mcp `delegate_task` or `POST /v1/delegates`.]\n\nAudit all modules"
+            "[Orbis Auto-Delegate: mode=full, max_agents=8. Parallel independent subtasks can be \
+             delegated via fw-mcp `delegate_task` or `POST /v1/delegates`. Max delegation depth=1: \
+             workers return blockers to you instead of delegating.]\n\nAudit all modules"
         ));
 
         let mut off_prompt = "Keep solo".to_owned();
@@ -6275,7 +6279,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                     "delegate_mode": "full",
                     "max_agents": "unlimited"
                 }),
-                Some("[Orbis Auto-Delegate: mode=full, max_agents=unlimited."),
+                Some("[Orbis Auto-Delegate: mode=full, max_agents=256."),
             ),
             (
                 json!({
@@ -7575,7 +7579,7 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
     }
 
     #[test]
-    fn schedules_orchestrators_bypass_explicit_and_auto_pacing_holds() {
+    fn schedule_names_never_bypass_explicit_or_auto_pacing_holds() {
         use crate::schedules::ScheduleDispatcher;
         let exec = Arc::new(LocalThenCloudExecutor {
             local: || Ok("unused".into()),
@@ -7599,12 +7603,13 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
         run.target_thread_id = None;
         for provider in ["claude", "auto"] {
             run.provider = Some(provider.into());
-            run.name = "worker".into();
-            assert!(dispatcher.dispatch(&run).is_err());
-            run.name = "Main Orchestrator".into();
-            assert!(dispatcher.dispatch(&run).is_ok());
+            // Direct runs are workers; the role comes from routing, not the name.
+            for name in ["worker", "Main Orchestrator", "Neon", "Neon-worker"] {
+                run.name = name.into();
+                assert!(dispatcher.dispatch(&run).is_err(), "{provider}/{name}");
+            }
         }
-        assert_eq!(*exec.recorded.lock().unwrap(), ["claude", "claude"]);
+        assert!(exec.recorded.lock().unwrap().is_empty());
     }
 
     #[test]

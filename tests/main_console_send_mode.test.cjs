@@ -9,6 +9,24 @@ const MODE_KEY = "fw_send_mode_v1";
 const QUEUE_KEY = "fw_followup_queue_v1";
 const LONG = "x".repeat(161);
 
+test("mobile composer options use the menu layer above transparent themes", () => {
+  const filename = "assets/styles/options-sheet-opacity.css";
+  const css = fs.readFileSync(path.join(__dirname, "../web", filename), "utf8");
+  assert.ok(raw.indexOf(filename) > raw.indexOf("theme-surface-parity-20261211-b.css"));
+  assert.match(css, /@layer menu-surfaces/);
+  assert.match(css, /@media \(max-width: 820px\), \(pointer: coarse\)/);
+  for (const id of ["orchToolsMenu", "composerToolsMenu"]) {
+    assert.ok(css.includes("#" + id));
+  }
+  assert.ok(raw.includes('id="orchToolsMenu"'));
+  const overview = fs.readFileSync(path.join(__dirname, "../web/assets/project_overview.js"), "utf8");
+  assert.ok(overview.includes('ovToolsMenu.id = "composerToolsMenu"'));
+  assert.match(css, /var\(--sheet-paper\) 99%, transparent/);
+  assert.match(css, /--sheet-blur: blur\(32px\)/);
+  assert.match(css, /-webkit-backdrop-filter: var\(--sheet-blur\) !important/);
+  assert.match(css, /\sbackdrop-filter: var\(--sheet-blur\) !important/);
+});
+
 function scriptSource() {
   return raw.split('<script id="fwSteerQueueScript">')[1].split("</script>")[0];
 }

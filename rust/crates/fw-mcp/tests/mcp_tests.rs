@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const DEFAULT_TOOL_COUNT: usize = 32;
+const DEFAULT_TOOL_COUNT: usize = 37;
 static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 struct TempDir {
@@ -401,7 +401,7 @@ fn test_initialize_tools_list_ping_and_cancelled_notification() {
     let tools = responses[2]["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
-        &names[..13],
+        &names[..18],
         &[
             "usage_status",
             "queue_status",
@@ -415,7 +415,12 @@ fn test_initialize_tools_list_ping_and_cancelled_notification() {
             "task_status",
             "task_list",
             "task_cancel",
-            "project_rules"
+            "project_rules",
+            "dispatch_evaluate",
+            "dispatch_t3",
+            "project_memory_list",
+            "project_memory_upsert",
+            "project_memory_delete",
         ]
     );
     assert_eq!(names.len(), DEFAULT_TOOL_COUNT);
@@ -433,7 +438,8 @@ fn test_initialize_tools_list_ping_and_cancelled_notification() {
         }
     }
     let action_tools = ["device_screenshot", "device_action", "preview_open", "preview_screenshot"];
-    for t in &tools[26..] {
+    let devices = names.iter().position(|&name| name == "device_list").unwrap();
+    for t in &tools[devices..] {
         let name = t["name"].as_str().unwrap();
         let expected_read_only = !action_tools.contains(&name);
         assert_eq!(t["annotations"]["readOnlyHint"], expected_read_only, "{name}");

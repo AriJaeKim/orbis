@@ -255,6 +255,22 @@ pub fn build_request(
     build_request_with_env(provider, model, effort, prompt, |key| env::var_os(key))
 }
 
+fn worker_prompt(provider: Provider, prompt: &str, effort: Option<&str>) -> String {
+    use crate::family_adapter::{Effort, ModelFamily, WorkerPacket};
+    let family = match provider {
+        Provider::Claude => ModelFamily::Anthropic,
+        Provider::Codex => ModelFamily::OpenAi,
+        Provider::Agy => ModelFamily::Gemini,
+        Provider::Bonsai => unreachable!(),
+    };
+    let packet = WorkerPacket {
+        task: prompt,
+        invariants: "Read only. Do not change files.",
+        ..Default::default()
+    };
+    family.render(&packet, effort.and_then(Effort::parse), "plan").prompt
+}
+
 fn build_request_with_env(
     provider: Provider,
     model: &str,
@@ -293,6 +309,7 @@ fn build_request_with_env(
             });
         }
     };
+    let prompt = worker_prompt(provider, prompt, effort);
     let mut command = prepare_cli_command(program, auth_env, &env_lookup)?;
     let stdin_prompt = match provider {
         Provider::Claude => {
@@ -318,7 +335,7 @@ fn build_request_with_env(
             if let Some(level) = effort {
                 command.args(["--effort", level]);
             }
-            Some(prompt.to_owned())
+            Some(prompt)
         }
         Provider::Codex => {
             command.args([
@@ -335,7 +352,7 @@ fn build_request_with_env(
                 command.args(["-c", &format!("model_reasoning_effort=\"{level}\"")]);
             }
             command.arg("-");
-            Some(prompt.to_owned())
+            Some(prompt)
         }
         Provider::Agy => {
             let suffix = model
@@ -352,8 +369,10 @@ fn build_request_with_env(
             if let Some(level) = effort.or(suffix.map(|(_, level)| level)) {
                 command.args(["--effort", if level == "max" { "xhigh" } else { level }]);
             }
-            command.arg(format!("--print={prompt}"));
-            None
+            let args = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>();
+            let (print, stdin) = crate::family_adapter::agy_print(&args, prompt);
+            command.arg(print);
+            stdin
         }
         Provider::Bonsai => unreachable!(),
     };
@@ -421,7 +440,7 @@ fn build_claude_resume_request_with_env(
     if let Some(level) = effort {
         command.args(["--effort", level]);
     }
-    finalize_cli_request(command, Some(effective_prompt))
+    finalize_cli_request(command, Some(worker_prompt(Provider::Claude, &effective_prompt, effort)))
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -534,6 +553,13 @@ mod tests {
 
     const PROMPT: &str = "--model=\"other\" & echo $HOME\n--help | %PATH% 🪴";
 
+    fn assert_worker_packet(packet: &str, task: &str) {
+        assert!(packet.starts_with("Worker only."));
+        assert!(packet.contains(task));
+        assert!(packet.contains("Read only."));
+        assert!(packet.contains("Return a receipt"));
+    }
+
     #[test]
     fn claude_and_codex_keep_the_prompt_on_stdin() {
         for (provider, expected) in [
@@ -591,7 +617,7 @@ mod tests {
                 Path::new(command.get_program()).file_stem(),
                 Some(OsStr::new(expected_program))
             );
-            assert_eq!(stdin_prompt.as_deref(), Some(PROMPT));
+            assert_worker_packet(stdin_prompt.as_deref().unwrap(), PROMPT);
             assert_eq!(command.get_current_dir(), Some(directory.path()));
             assert_eq!(timeout, CLI_TIMEOUT);
             let unrelated_key = if provider == Provider::Claude {
@@ -601,6 +627,16 @@ mod tests {
             };
             assert!(command.get_envs().all(|(key, _)| key != unrelated_key));
         }
+    }
+
+    #[test]
+    fn long_agy_input_uses_print_mode_with_piped_text() {
+        let prompt = "z".repeat(crate::family_adapter::MAX_AGY_ARGV_PROMPT_BYTES + 1);
+        let DirectRequest::Cli { command, stdin_prompt, .. } =
+            build_request(Provider::Agy, "gemini-4-neon", Some("low"), &prompt).unwrap()
+        else { panic!("expected CLI") };
+        assert_eq!(command.get_args().last().unwrap(), "--print");
+        assert_worker_packet(stdin_prompt.as_deref().unwrap(), &prompt);
     }
 
     #[test]
@@ -620,7 +656,7 @@ mod tests {
                 panic!("expected CLI")
             };
             assert_eq!(
-                command.get_args().collect::<Vec<_>>(),
+                command.get_args().take(8).collect::<Vec<_>>(),
                 [
                     "--output-format",
                     "json",
@@ -630,9 +666,10 @@ mod tests {
                     "gemini-4-neon",
                     "--effort",
                     expected,
-                    &format!("--print={PROMPT}")
                 ]
             );
+            let print = command.get_args().last().unwrap().to_str().unwrap();
+            assert_worker_packet(print.strip_prefix("--print=").unwrap(), PROMPT);
             assert!(stdin_prompt.is_none());
         }
     }
@@ -859,7 +896,7 @@ mod tests {
             let args: Vec<_> = command.get_args().collect();
             assert!(args.windows(2).any(|w| w == ["--resume", "sess_123"]));
             assert!(!args.contains(&OsStr::new("--no-session-persistence")));
-            assert_eq!(stdin_prompt.as_deref(), Some(DEFAULT_CLAUDE_RESUME_PROMPT));
+            assert_worker_packet(stdin_prompt.as_deref().unwrap(), DEFAULT_CLAUDE_RESUME_PROMPT);
             assert_eq!(
                 command_env(&command, CLAUDE_ENABLE_TOOL_SEARCH_ENV),
                 Some(OsString::from(CLAUDE_ENABLE_TOOL_SEARCH_DEFAULT))
@@ -882,7 +919,7 @@ mod tests {
             panic!("expected CLI")
         };
         assert!(command.get_args().any(|a| a == OsStr::new("--continue")));
-        assert_eq!(stdin_prompt.as_deref(), Some("Check the build status"));
+        assert_worker_packet(stdin_prompt.as_deref().unwrap(), "Check the build status");
         assert_eq!(
             command_env(&command, CLAUDE_ENABLE_TOOL_SEARCH_ENV),
             Some(OsString::from("false"))

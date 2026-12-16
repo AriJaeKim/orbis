@@ -2,7 +2,10 @@
 //! Core operations of the authenticated daemon API. Audience describes the
 //! intended consumer, not an access control decision.
 
+pub mod delegation_contract;
+pub mod dispatch;
 pub mod payload;
+pub mod project_memory;
 pub mod settings;
 pub mod work;
 
@@ -51,6 +54,7 @@ const WORKTREES_PRUNE: &str = "/v1/worktrees/prune";
 const COACH_TICK: &str = "/v1/coach/tick";
 const COACH_LESSONS: &str = "/v1/coach/lessons";
 const DISPATCH_EVALUATE: &str = "/v1/dispatch/evaluate";
+const DISPATCH_T3: &str = "/v1/dispatch/t3";
 const CUTOVER_READINESS: &str = "/v1/cutover/readiness";
 const STANDALONE_CUTOVER: &str = "/v1/standalone/cutover";
 
@@ -115,6 +119,7 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route(POST, COACH_TICK, Operator, "Run a Coach tick", true),
     route(GET, COACH_LESSONS, Ui, "List Coach lessons", true),
     route(POST, DISPATCH_EVALUATE, Operator, "Evaluate a dispatch request", true),
+    route(POST, DISPATCH_T3, Operator, "Prepare or record a T3 worker dispatch", true),
     route(GET, CUTOVER_READINESS, Operator, "Check cutover readiness", true),
     route(GET, STANDALONE_CUTOVER, Operator, "Read standalone cutover status", true),
     route("GET", "/v1/custom-scripts/config", Operator, "Read custom script directory policy", true),
@@ -139,6 +144,10 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("GET", "/v1/loops/catalog", Ui, "List available automation loops", true),
     route("GET", "/v1/models/catalog", Ui, "List available models", true),
     route("GET", "/v1/models/registry", Operator, "Read the model registry", true),
+    route("POST", "/v1/models/probe", Operator, "Probe a registered model", true),
+    route("GET", "/v1/models/drift", Operator, "Read model drift telemetry", true),
+    route("PATCH", "/v1/models/drift/config", Operator, "Update drift thresholds", true),
+    route("POST", "/v1/models/drift/outcome", Operator, "Record an observed turn", true),
     route("GET", "/v1/colab/status", Ui, "Read Colab status", true),
     route("GET", "/v1/colab/pacing", Operator, "Read Colab usage pacing", true),
     route("GET", "/v1/threads", Ui, "List threads", true),
@@ -150,6 +159,9 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("GET", "/v1/token-economics", Operator, "Read token economics", true),
     route("GET", "/v1/prs", Operator, "List watched pull requests", true),
     route("POST", "/v1/prs/watch", Operator, "Watch a pull request", true),
+    route("DELETE", "/v1/prs/watch/{id}", Operator, "Stop watching a pull request", true),
+    route("GET", "/v1/prs/{id}/ci-logs", Operator, "Read failed check logs", true),
+    route("POST", "/v1/prs/{id}/ci-rerun", Operator, "Rerun failed jobs", true),
     route("GET", "/v1/license", Ui, "Read daemon license status", true),
     route("POST", "/v1/license/import", Operator, "Import a signed license file", true),
     route("GET", "/v1/updater/status", Ui, "Read updater status", true),
@@ -167,6 +179,10 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("POST", "/v1/mcp/servers", Operator, "Upsert an MCP server entry", true),
     route("GET", "/v1/grants", Ui, "Read standing grants verification status", true),
     route("GET", "/v1/projects", Ui, "List registered projects", true),
+    route("GET", "/v1/projects/{project_id}/memory", Ui, "List or search project memories", true),
+    route("POST", "/v1/projects/{project_id}/memory", Ui, "Create a project memory", true),
+    route("PATCH", "/v1/projects/{project_id}/memory/{id}", Ui, "Edit a project memory", true),
+    route("DELETE", "/v1/projects/{project_id}/memory/{id}", Ui, "Delete a project memory", true),
     route("POST", "/v1/providers/test", Operator, "Run a provider readiness probe", true),
     route("POST", "/v1/diagnostics/export", Operator, "Export a redacted diagnostics archive", true),
     route("POST", "/v1/hook-modules/toggle", Operator, "Toggle a hook guard module", true),

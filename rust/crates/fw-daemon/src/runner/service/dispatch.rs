@@ -8,8 +8,8 @@ use super::super::{
 use super::SessionService;
 use crate::dispatch_mode_limit::{DomainEvent, runtime_mode_ceiling_refusal};
 use crate::threads::{
-    DelegateRun, DelegateState, MAX_SUMMARY_BYTES, NewDelegate, StoreError, validate_id,
-    validate_model,
+    DelegateLineage, DelegateRun, DelegateState, MAX_SUMMARY_BYTES, NewDelegate, StoreError,
+    validate_id, validate_model,
 };
 use crate::wake_inbox::{BatchAdmissionError, DelegateBatch};
 use chrono::{DateTime, Utc};
@@ -80,9 +80,12 @@ impl SessionService {
         Ok(policy)
     }
 
+    /// Persists the run with its verified lineage in one write, before any
+    /// worker starts, so a worker never observes default lineage.
     fn persist_delegate(
         &self,
         mut input: NewDelegate,
+        lineage: Option<DelegateLineage>,
         batch: Option<&DelegateBatch>,
         now: DateTime<Utc>,
     ) -> Result<DelegateRun, ServiceError> {
@@ -94,7 +97,7 @@ impl SessionService {
             return Err(ServiceError::Unavailable("completion_outbox_unavailable"));
         }
         let Some(batch) = batch else {
-            return Ok(store.create_delegate(input, now)?);
+            return Ok(store.create_delegate_with_lineage(input, lineage, now)?);
         };
         let id = match input.id.take() {
             Some(id) => id,
@@ -103,7 +106,9 @@ impl SessionService {
         input.id = Some(id.clone());
         let parent = input.parent_thread_id.clone();
         self.inbox
-            .register_batch_member(&parent, batch, &id, || store.create_delegate(input, now))
+            .register_batch_member(&parent, batch, &id, || {
+                store.create_delegate_with_lineage(input, lineage, now)
+            })
             .map_err(|err| match err {
                 BatchAdmissionError::AtCapacity => {
                     ServiceError::Unavailable("delegate_batch_at_capacity")
@@ -115,9 +120,11 @@ impl SessionService {
             })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_loopback_delegate(
         &self,
         mut input: NewDelegate,
+        lineage: Option<DelegateLineage>,
         prompt: String,
         pinned: Option<(crate::web_host_routes::HarnessPromptExecutor, String)>,
         local_limit: Option<usize>,
@@ -181,7 +188,7 @@ impl SessionService {
             prompt_id: None,
             permission_mode: None,
         };
-        let run = self.persist_delegate(input, batch.as_ref(), now)?;
+        let run = self.persist_delegate(input, lineage, batch.as_ref(), now)?;
         let sink = self.coordinated_sink();
         let worker_sink = sink.clone();
         let mut event = CompletionEvent {
@@ -277,10 +284,10 @@ impl SessionService {
             input.worktree.as_deref(),
             &mut input.prompt,
         )?;
-        self.create_prepared_delegate(input, isolation, effort, batch, now)
+        self.create_prepared_delegate(input, None, isolation, effort, batch, now)
     }
 
-    /// Apply rules once, before automatic admission or route selection. Direct
+    /// Apply rules and scoped memory once, before admission or route selection. Direct
     /// runner callers and HTTP placement share this preparation step.
     pub(crate) fn prepare_delegate_prompt(
         &self,
@@ -289,21 +296,26 @@ impl SessionService {
         worktree: Option<&str>,
         prompt: &mut String,
     ) -> Result<(), ServiceError> {
-        let Some(source) = &self.project_rules else {
-            return Ok(());
-        };
         let id = self.get_thread(parent)?.project_id;
-        let repo = match (id.as_ref(), isolation, &self.worktrees) {
-            (None, Some(options), Some(manager)) => manager.repository(options.repo_path.as_deref())?,
-            _ => worktree.map(PathBuf::from),
-        };
-        source.append(id.as_deref(), repo.as_deref(), prompt);
+        let task_end = truncate_at_char_boundary(prompt, fw_core::project_memory::MAX_QUERY_BYTES).0.len();
+        if let Some(source) = &self.project_rules {
+            let repo = match (id.as_ref(), isolation, &self.worktrees) {
+                (None, Some(options), Some(manager)) => manager.repository(options.repo_path.as_deref())?,
+                _ => worktree.map(PathBuf::from),
+            };
+            source.append(id.as_deref(), repo.as_deref(), prompt);
+        }
+        // Never infer a memory scope from a path, repository name or task text.
+        if let Some(project) = id {
+            self.project_memory.append_to_prompt(&project, task_end, prompt);
+        }
         Ok(())
     }
 
     pub(crate) fn create_prepared_delegate(
         &self,
         mut input: StartDelegateRequest,
+        lineage: Option<DelegateLineage>,
         isolation: Option<WorktreeIsolation>,
         effort: Option<crate::dispatch_eval::EffortLevel>,
         batch: Option<DelegateBatch>,
@@ -387,6 +399,7 @@ impl SessionService {
                 model: input.model,
                 worktree: input.worktree,
             },
+            lineage,
             batch.as_ref(),
             now,
         );

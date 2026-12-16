@@ -96,6 +96,7 @@ pub(super) enum Resource<'a> {
     ModelCatalog,
     ModelRefresh,
     DispatchEvaluate,
+    DispatchT3,
     SchedulePreview,
     /// `GET`/`POST /v1/schedules`.
     Schedules,
@@ -140,6 +141,8 @@ pub(super) enum Resource<'a> {
     ThreadOutput,
     Projects,
     Project(&'a str),
+    ProjectMemories(&'a str),
+    ProjectMemory(&'a str, &'a str),
     ProjectRules(&'a str),
     ProjectDesignDoc(&'a str),
     MemoryFiles,

@@ -473,6 +473,10 @@ impl AutoRouteTier {
 /// Policy and capability constraints applied during `"auto"` route selection.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AutoRoutePolicy {
+    pub(crate) task: Option<crate::dispatch_eval::DispatchEvalRequest>,
+    pub(crate) feedback: crate::model_registry::Feedback,
+    pub(crate) revision: i64,
+    pub(crate) delegate_mode: crate::auto_policy::AutoDelegateMode,
     pub is_high_risk: bool,
     pub requires_action_confirmation: bool,
     pub category: String,
@@ -502,6 +506,10 @@ impl Default for AutoRoutePolicy {
             capability_scores: BTreeMap::new(),
             drift: BTreeMap::new(),
             calibration: Default::default(),
+            task: None,
+            feedback: Default::default(),
+            revision: 0,
+            delegate_mode: Default::default(),
             task_routing_applied: false,
             managed: None,
         }
@@ -554,6 +562,7 @@ impl AutoRoutePolicy {
         let profiles = eval_store.and_then(|s| s.load_profiles().ok());
         let classified = policy.classify_for_auto(policy_store, prompt, touched_paths);
         let mut route = Self::from_classification(&policy, classified, profiles.as_ref());
+        route.task = Some(crate::dispatch_eval::DispatchEvalRequest::inferred(&route.category, touched_paths));
         if policy.auto_adjust_capabilities
             && let Some(store) = eval_store
         {
@@ -591,7 +600,7 @@ impl AutoRoutePolicy {
         Self::from_classification(policy, classified, capabilities)
     }
 
-    fn from_classification(
+    pub(crate) fn from_classification(
         policy: &AutoPolicy,
         classified: AutoClassification,
         capabilities: Option<&ProviderCapabilitiesFile>,
@@ -639,6 +648,10 @@ impl AutoRoutePolicy {
             capability_scores,
             drift: BTreeMap::new(),
             calibration: Default::default(),
+            task: None,
+            feedback: Default::default(),
+            revision: policy.updated_at_ms,
+            delegate_mode: policy.auto_delegate_mode,
             task_routing_applied: false,
             managed: None,
         }
@@ -657,6 +670,10 @@ impl AutoRoutePolicy {
             capability_scores: BTreeMap::new(),
             drift: BTreeMap::new(),
             calibration: Default::default(),
+            task: None,
+            feedback: Default::default(),
+            revision: 0,
+            delegate_mode: Default::default(),
             task_routing_applied: false,
             managed: None,
         }

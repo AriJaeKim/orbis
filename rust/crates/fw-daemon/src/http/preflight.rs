@@ -124,6 +124,7 @@ pub(super) fn preflight_head<'a>(
                 | Resource::FeatureRequest(_)
                 | Resource::Projects
                 | Resource::Project(_) | Resource::ProjectRules(_)
+                | Resource::ProjectMemories(_) | Resource::ProjectMemory(_, _)
                 | Resource::ProjectDesignDoc(_)
                 | Resource::MemoryFiles
                 | Resource::MemoryFile(_)

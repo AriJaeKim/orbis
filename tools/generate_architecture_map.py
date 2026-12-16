@@ -301,7 +301,7 @@ clients’ `src/generated/v1-client.ts` and `src/generated/v1-contract.ts`. Use 
 | `config.json` | The daemon_rag_sync section controls the opt-in incremental ticker. |
 | `daemon/local-api.json` | Local connection discovery. Keep its contents private. |
 | `index/symbols.sqlite3` | Registered roots, files, symbols and FTS5 search. |
-| `index/docs.sqlite3` | Document chunks and lexical lookup. |
+| `index/docs.sqlite3` | Document chunks and lexical lookup. Private project memories use a separate table in this database. |
 
 1. `rag_indexer.rs` scans registered roots. `rag_indexer/purge.rs` removes withdrawn documents and unused managed vectors. Check `GET /v1/rag/sync` for progress and skipped ticks.
 2. `rag_sqlite.rs` reads the SQLite indexes. Keep WAL and shared-memory sidecars with a live database.

@@ -33,7 +33,7 @@ DOMAINS = {
         "Secrets request flow": "secrets",
         "SSE events": "events/stream",
         "Worktrees": "worktrees",
-        "PR watch & CI (Built / Unwired)": "prs",
+        "PR watch & CI logs": "prs",
         "Workspace files & Git": "workspace",
         "Fleet & dashboard": "fleet dashboard live",
         "Import & export": "import export",
@@ -48,7 +48,7 @@ DOMAINS = {
         "Auto-delegation & resource guards": "auto delegates",
         "Prompt router, steering & queue": "prompt orchestrator clarify adhoc",
         "Dispatch evaluation & ledger": "dispatch",
-        "Model drift (API only)": "models/drift",
+        "Model drift": "models/drift",
         "Custom cores": "cores",
         "Multi-provider adapters & models": "providers models local-llm",
         "Custom harnesses": "harness harnesses",
@@ -122,8 +122,13 @@ def declarations():
 def evidence(settings, tools):
     details = defaultdict(list)
     if {"ci_logs", "ci_rerun"} <= tools:
-        details[PLATFORM].append("The MCP server registers `ci_logs` and `ci_rerun`. PR polling requires daemon configuration.")
+        details[PLATFORM].append(
+            "The MCP server registers `ci_logs` and `ci_rerun`. The [PR Watch panel](../web/assets/pr_watch_panel.js) "
+            "shows polling status and failure logs. Polling requires `pr_watch.enabled` on the primary daemon."
+        )
     details[ROUTING].extend([
+        "The [Model Drift panel](../web/assets/model_drift_panel.js) reads health, saves thresholds, "
+        "records observed turns and probes models. Alert acknowledgments last for the browser tab.",
         "Auto routing uses task tiers. Pro rules can be saved and reloaded, but dispatch ignores those rows.",
         "The T3 bridge reads SQLite projections in read-only mode and delivers messages through the installed CLI.",
         "Custom core verification checks an HTTP health endpoint, connects to a Unix socket or checks for an executable binary without launching it.",
@@ -166,6 +171,8 @@ def evidence(settings, tools):
         details[KNOWLEDGE].append("Hybrid RRF combines ranked results with compact int8 vector search.")
     if 'data-proj-card="rules"' in atlas.read(ROOT / "web/index.html"):
         details[KNOWLEDGE].append("The project page exposes **Project Rules**.")
+    if 'data-proj-card="memory"' in atlas.read(ROOT / "web/index.html"):
+        details[KNOWLEDGE].append("In **Project Memory**, search, create, edit, pin or delete entries and attach evidence and a commit SHA.")
     gates = sorted(p.stem for p in (ROOT / "tests").glob("test_oss_*.py"))
     if gates:
         details[GOVERNANCE].append("OSS and privacy gates · " + codes(gates))

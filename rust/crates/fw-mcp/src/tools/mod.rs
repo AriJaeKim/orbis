@@ -2,7 +2,10 @@
 
 pub mod collab_tools;
 mod daemon_client;
+mod delegate_lineage;
 pub mod delegate_tools;
+mod dispatch_evaluate;
+mod dispatch_t3;
 pub mod device_tools;
 pub mod lesson_tools;
 pub mod mcp_manager_tools;
@@ -11,6 +14,7 @@ pub mod pace_status;
 pub mod pr_tools;
 pub mod preview_tools;
 pub mod queue_status;
+mod project_memory;
 mod rag_document;
 pub mod rag_search;
 mod schedule_tools;
@@ -187,6 +191,9 @@ pub fn list_tools(skill_dir: &Path) -> Vec<Value> {
         tools.push(team_gate::descriptor());
     }
     tools.extend(delegate_tools::descriptors());
+    tools.push(dispatch_evaluate::tool());
+    tools.push(dispatch_t3::tool());
+    tools.extend(project_memory::NAMES.iter().map(|name| project_memory::tool(name)));
     tools.push(orchestrator_tools::tool());
     tools.extend(thread_tools::NAMES.iter().map(|name| thread_tools::tool(name)));
     tools.extend(schedule_tools::NAMES.iter().map(|name| schedule_tools::tool(name)));
@@ -222,7 +229,10 @@ pub fn call_tool(
         tool if delegate_tools::is_delegate_tool(tool) => {
             delegate_tools::handle_call(tool, args, skill_dir)
         }
+        "dispatch_t3" => dispatch_t3::handle_call(args, skill_dir),
+        "dispatch_evaluate" => dispatch_evaluate::handle_call(args, skill_dir),
         "orchestrator_capabilities" => orchestrator_tools::handle_call(args, skill_dir),
+        name if project_memory::NAMES.contains(&name) => project_memory::handle_call(name, args, skill_dir),
         name if thread_tools::NAMES.contains(&name) => thread_tools::handle_call(name, args, skill_dir),
         name if schedule_tools::NAMES.contains(&name) => schedule_tools::handle_call(name, args, skill_dir),
         name if worktree_tools::NAMES.contains(&name) => worktree_tools::handle_call(name, args, skill_dir),

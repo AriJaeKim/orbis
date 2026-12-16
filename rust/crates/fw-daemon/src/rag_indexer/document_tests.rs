@@ -21,6 +21,33 @@ fn request() -> Request {
 }
 
 #[test]
+fn project_memory_before_document_import_survives_sync_and_stays_out_of_general_search() {
+    let mut fx = AutoFixture::new("project-memory-sync");
+    let store = crate::project_memory::Store::new(&fx.fw_dir);
+    let input = serde_json::from_value(serde_json::json!({
+        "key":"test", "category":"lesson", "content":TERM
+    }))
+    .unwrap();
+    store.create(PROJECT, input, 1).unwrap();
+    assert!(!fx.path.with_file_name("docs.sqlite3").exists());
+    let index = fx.fw_dir.join("index");
+    let docs = index.join("docs.sqlite3");
+    assert!(docs.is_file());
+    let symbols = index.join("symbols.sqlite3");
+    fs::rename(&fx.path, &symbols).unwrap();
+    fx.path = symbols;
+    fx.sync().unwrap();
+    let store = crate::project_memory::Store::new(&fx.fw_dir);
+    let hits = crate::rag_sqlite::query_terms_native(&fx.path, Some(&docs), &[TERM.to_owned()], 1)
+        .unwrap();
+    assert!(hits.is_empty());
+    assert_eq!(
+        store.query_project_memory(PROJECT, TERM, 1).unwrap()[0].content,
+        TERM
+    );
+}
+
+#[test]
 fn tree_search_fills_limit_despite_repeated_headings() {
     use crate::{rag_sqlite::documents::tree_search, tree_index::MAX_TREE_HITS};
 

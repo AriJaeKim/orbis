@@ -181,6 +181,14 @@ fn compact_settled_delegate_preview_preserves_failed_diagnostics_and_compacts_se
         state,
         summary,
         updated_at: "2026-12-09T12:00:00Z".into(),
+        execution_role: fw_contract::delegation_contract::ExecutionRole::Worker,
+        seat_id: None,
+        root_task_id: None,
+        parent_run_id: None,
+        delegation_depth: fw_contract::delegation_contract::MAX_DELEGATION_DEPTH,
+        capability_grant: fw_contract::delegation_contract::CapabilityGrant::WORKER_DEFAULT,
+        task_packet: None,
+        result_receipt: None,
     };
 
     // 1. Completed delegate with long ASCII summary is compacted to <= SETTLED_PREVIEW_MAX_CHARS.

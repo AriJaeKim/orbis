@@ -138,6 +138,8 @@ fn tools_are_listed_with_closed_schemas_and_mutation_annotations() {
     let tools = list_tools(&skill.0);
     for (name, read_only, destructive) in [
         ("orchestrator_capabilities", true, false),
+        ("dispatch_evaluate", true, false),
+        ("dispatch_t3", false, false),
         ("thread_list", true, false),
         ("thread_read", true, false),
         ("thread_launch", false, false),
@@ -157,6 +159,32 @@ fn tools_are_listed_with_closed_schemas_and_mutation_annotations() {
         assert_eq!(matching[0]["annotations"]["readOnlyHint"], read_only);
         assert_eq!(matching[0]["annotations"]["destructiveHint"], destructive);
     }
+}
+
+#[test]
+fn dispatch_t3_forwards_prepare_and_replay_without_launching_a_second_task() {
+    let args = json!({"operation":"prepare","client_request_id":"r1","can_isolate":true,
+        "task_kind":"fix","risk_level":"medium","prompt":"Adjust the palette"});
+    let payload = json!({"operation":"prepare","client_request_id":"r1","can_isolate":true,
+        "evaluation":{"task_kind":"fix","risk_level":"medium","prompt":"Adjust the palette"}});
+    let plan = json!({"launch":true,"run_id":"t3-a","worktree":true});
+    let replay = json!({"launch":false,"run_id":"t3-a","phase":"submitted"});
+    let (skill, worker) = spawn_daemon(vec![
+        exchange("POST /v1/dispatch/t3", payload.clone(), 200, plan.clone()),
+        exchange("POST /v1/dispatch/t3", payload, 200, replay.clone()),
+    ]);
+    assert_eq!(assert_ok(skill.call("dispatch_t3", args.clone())),plan);
+    assert_eq!(assert_ok(skill.call("dispatch_t3", args)),replay);
+    worker.join().unwrap();
+}
+
+#[test]
+fn dispatch_preview_forwards_the_task_and_returns_the_daemon_plan() {
+    let task = json!({"task_kind":"blind_review", "author_provider":"codex", "risk_level":"medium", "touched_paths":["src/read.rs"]});
+    let plan = json!({"action":"delegate","model_family":"gemini","model_id":"gemini-4-neon","effort":"medium","eligible_fallbacks":[]});
+    let (skill, worker) = spawn_daemon(vec![exchange("POST /v1/dispatch/evaluate", task.clone(), 200, plan.clone())]);
+    assert_eq!(assert_ok(skill.call("dispatch_evaluate", task)), plan);
+    worker.join().unwrap();
 }
 
 #[test]

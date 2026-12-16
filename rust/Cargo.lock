@@ -769,7 +769,7 @@ dependencies = [
 
 [[package]]
 name = "fw-cli"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "caseless",
  "chrono",
@@ -793,7 +793,7 @@ dependencies = [
 
 [[package]]
 name = "fw-contract"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "schemars",
  "serde",
@@ -802,7 +802,7 @@ dependencies = [
 
 [[package]]
 name = "fw-core"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "caseless",
@@ -823,7 +823,7 @@ dependencies = [
 
 [[package]]
 name = "fw-daemon"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "aws-lc-rs",
  "blake3",
@@ -859,10 +859,11 @@ dependencies = [
 
 [[package]]
 name = "fw-hooks"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "caseless",
  "chrono",
+ "fw-contract",
  "fw-core",
  "libc",
  "regex",
@@ -875,10 +876,11 @@ dependencies = [
 
 [[package]]
 name = "fw-mcp"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "caseless",
+ "fw-contract",
  "fw-core",
  "fw-daemon",
  "fw-hooks",
@@ -894,7 +896,7 @@ dependencies = [
 
 [[package]]
 name = "fw-meters"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "criterion",

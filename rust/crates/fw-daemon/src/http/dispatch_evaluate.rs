@@ -1,10 +1,194 @@
 use super::*;
+use crate::{
+    auto_policy::AutoDelegateMode,
+    auto_router::AutoRoutePolicy,
+    dispatch_eval::{DispatchDecision, ProviderKind, TaskKind, TierSelection},
+};
+use fw_core::family_adapter::ModelFamily;
 
+mod t3;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Evaluation {
+    #[serde(default)]
+    prompt: String,
+    #[serde(default)]
+    text_only: bool,
+    #[serde(flatten)]
+    task: DispatchEvalRequest,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Action {
+    Inline,
+    Delegate,
+    Hold,
+    ApprovalRequired,
+}
+
+/// Flatten the legacy decision so existing clients keep their telemetry and fallback fields.
+#[derive(Serialize)]
+struct DispatchPlan {
+    schema_version: u8,
+    action: Action,
+    worker_role: &'static str,
+    model_family: Option<ModelFamily>,
+    model_id: Option<String>,
+    isolation: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    loopback_endpoint: Option<&'static str>,
+    review_panel: Vec<ModelFamily>,
+    reason_codes: Vec<String>,
+    policy_revision: i64,
+    #[serde(flatten)]
+    decision: DispatchDecision,
+}
+
+fn family(provider: ProviderKind) -> ModelFamily {
+    match provider {
+        ProviderKind::Antigravity => ModelFamily::Gemini,
+        ProviderKind::Claude => ModelFamily::Anthropic,
+        ProviderKind::Codex => ModelFamily::OpenAi,
+        ProviderKind::Qwen4 => ModelFamily::LocalQwen,
+        ProviderKind::Bonsai => unreachable!("Bonsai is not a worker transport"),
+    }
+}
+
+impl DispatchPlan {
+    fn new(
+        mut decision: DispatchDecision,
+        policy: &AutoRoutePolicy,
+        task: &DispatchEvalRequest,
+        text_only: bool,
+    ) -> Self {
+        let worker_role = match task.task_kind {
+            TaskKind::Review | TaskKind::BlindReview => "reviewer",
+            TaskKind::Verification => "verifier",
+            TaskKind::Research => "researcher",
+            TaskKind::Mechanical => "worker",
+            TaskKind::Implementation | TaskKind::Fix => "implementer",
+        };
+        let mut reason_codes = vec![decision.reason.clone()];
+        reason_codes.extend(policy.matched_rules.iter().cloned());
+        let action = if !decision.allowed {
+            Action::Hold
+        } else if policy.requires_action_confirmation || policy.is_high_risk {
+            reason_codes.push("auto_delegate_requires_confirmation".into());
+            Action::ApprovalRequired
+        } else if policy.delegate_mode == AutoDelegateMode::Off {
+            reason_codes.push("auto_delegate_disabled".into());
+            Action::Inline
+        } else {
+            Action::Delegate
+        };
+        decision.allowed = matches!(action, Action::Delegate);
+        let writes = task.task_kind.requires_worktree(text_only);
+        let review_panel =
+            if writes && decision.effort == Some(crate::dispatch_eval::EffortLevel::High) {
+                decision
+                    .eligible_fallbacks
+                    .iter()
+                    .filter(|route| Some(route.provider) != task.author_provider)
+                    .map(|route| family(route.provider))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        Self {
+            schema_version: SCHEMA_VERSION,
+            action,
+            worker_role,
+            loopback_endpoint: None,
+            model_family: decision.provider.map(family),
+            model_id: decision.model.clone(),
+            isolation: if writes { "worktree" } else { "none" },
+            review_panel,
+            reason_codes,
+            policy_revision: policy.revision,
+            decision,
+        }
+    }
+}
+
+/// A meter alone is insufficient. Both paths must be able to pin a healthy endpoint.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn preferred_loopback(
+    svc: &SessionService,
+    snap: &Snapshot,
+    policy: &AutoRoutePolicy,
+    rule: &crate::auto_task_routing::AutoRoutingRule,
+    ram: Option<f64>,
+    now: DateTime<Utc>,
+    orchestrator: bool,
+    permitted: impl Fn(&str) -> bool,
+) -> Option<(
+    &'static str,
+    crate::web_host_routes::HarnessPromptExecutor,
+    String,
+)> {
+    if !crate::web_host_routes::allows_text_delegate(rule, policy)
+        || crate::dispatch_eval::is_demo_object(snap.status)
+        || crate::dispatch_eval::resolve_host_memory(snap.status, None)
+            .is_some_and(|m| m.pressure == crate::host::MemoryPressure::Critical)
+    {
+        return None;
+    }
+    svc.loopback_executor
+        .as_ref()?
+        .preferred_text_delegate(policy, |name| {
+            if name == "qwen4" {
+                let ceiling = f64::from(fw_core::policy_eval::compute::LOCAL_RAM_CEILING_PCT);
+                if crate::dispatch_eval::provider_is_disabled(snap.providers, ProviderKind::Qwen4)
+                    || ram.is_none_or(|pct| pct >= ceiling)
+                    || ((snap.status["meters"][name].is_object() || snap.status[name].is_object())
+                        && crate::dispatch_eval::check_local_online(
+                            ProviderKind::Qwen4,
+                            snap.status,
+                            snap.providers,
+                            now,
+                        )
+                        .is_err())
+                {
+                    return false;
+                }
+            }
+            permitted(name)
+                && crate::managed::allows(policy.managed.as_ref(), name)
+                && crate::web_host_routes::schedule_runner::admission::available(
+                    snap.status,
+                    snap.providers,
+                    name,
+                    orchestrator,
+                )
+        })
+}
+
+impl DispatchPlan {
+    fn hold(&mut self, reason: &str) {
+        self.action = Action::Hold;
+        self.decision.allowed = false;
+        self.decision.reason = reason.into();
+        self.reason_codes.insert(0, reason.into());
+    }
+
+    fn hold_for(&mut self, denial: &Response) {
+        let value: Value = serde_json::from_slice(&denial.body).unwrap_or_default();
+        self.hold(value["error"]["code"].as_str().unwrap_or("admission_unavailable"));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn respond_dispatch_evaluate(
     head: &Head<'_>,
     snap: &Snapshot,
     now: DateTime<Utc>,
     host_memory: Option<MemorySnapshot>,
+    store: Option<&AutoPolicyStore>,
+    toggles: Option<&ToggleStore>,
+    sessions: Option<&SessionService>,
+    live: Option<&crate::live_routes::LiveServices>,
 ) -> Response {
     if head.method != "POST" {
         return error_with_allow(
@@ -13,34 +197,132 @@ pub(super) fn respond_dispatch_evaluate(
             Some(allowed_methods(Resource::DispatchEvaluate)),
         );
     }
-    let input: DispatchEvalRequest =
-        match parse_json_body_with_limit(head.body, MAX_DISPATCH_EVAL_BODY_BYTES) {
-            Ok(v) => v,
-            Err(r) => return r,
-        };
-    let Ok(policy) = fw_core::managed_policy::read_system_managed_policy() else {
-        return error(503, crate::managed::UNAVAILABLE);
+    let reserve = |provider: &str| {
+        let svc = sessions.ok_or_else(|| error(503, "sessions_unavailable"))?;
+        delegate_guards::reserve(toggles, svc, live, snap.status, provider, false, now)
     };
-    let decision = crate::dispatch_eval::evaluate_for_tier(
-        &input,
-        snap.status,
-        snap.providers,
-        host_memory,
-        now,
-        Default::default(),
-        |kind| crate::managed::allows(policy.as_ref(), kind.as_str()),
-    );
-    let body = json!({
-        "schema_version": SCHEMA_VERSION,
-        "allowed": decision.allowed,
-        "provider": decision.provider,
-        "model": decision.model,
-        "effort": decision.effort,
-        "effective_risk": decision.effective_risk,
-        "escalated_risk": decision.escalated_risk,
-        "reason": decision.reason,
-        "considered_providers": decision.considered_providers,
-        "fallback": decision.fallback,
-    });
-    json_response(200, &body)
+    let evaluate = |input: Evaluation| -> Result<DispatchPlan, Response> {
+        let task = input.task;
+        if !task.valid_paths() || input.prompt.contains('\0') {
+            return Err(error(400, "invalid_request"));
+        }
+        let admitted = match store.map(AutoPolicyStore::load).transpose() {
+            Ok(policy) => policy.unwrap_or_default(),
+            Err(_) => return Err(error(503, "auto_policy_unavailable")),
+        };
+        let classified = admitted.classify_for_auto(store, &input.prompt, task.paths());
+        let classification = classified.response.clone();
+        let mut policy = AutoRoutePolicy::from_classification(&admitted, classified, None);
+        if let Some(store) = store {
+            match store
+                .frozen_security_flags()
+                .requires_confirmation(&input.prompt, task.paths())
+            {
+                Ok(confirm) => policy.requires_action_confirmation |= confirm,
+                Err((status, code)) => return Err(error(status, code)),
+            }
+        }
+        let Ok(managed) = fw_core::managed_policy::read_system_managed_policy() else {
+            return Err(error(503, crate::managed::UNAVAILABLE));
+        };
+        policy.managed = managed;
+        if admitted.auto_adjust_capabilities
+            && let Some(store) = store
+        {
+            policy.feedback =
+                crate::model_registry::Feedback::load(store.state_dir(), task.task_kind, now);
+        }
+        policy.task = Some(task.clone());
+        let (rules, prefer) = match toggles.map(ToggleStore::load).transpose() {
+            Ok(Some(state)) => (
+                state.auto_routing_rules,
+                state.prefer_local_colab_mesh_delegates,
+            ),
+            Ok(None) => (crate::auto_task_routing::default_rules(), false),
+            Err(_) => return Err(error(503, "auto_routing_unavailable")),
+        };
+        let rule = crate::auto_task_routing::resolve_task(&rules, &input.prompt, &policy);
+        let mut decision = crate::web_host_routes::evaluate_worker(
+            snap,
+            host_memory,
+            now,
+            TierSelection {
+                tier: Some(rule.tier.model_tier()),
+                rule: Some(&rule),
+                policy: Some(&policy),
+                is_orchestrator: false,
+            },
+            false,
+        );
+        let admission = store
+            .ok_or_else(|| error(503, "auto_policy_unavailable"))
+            .and_then(|_| sessions.ok_or_else(|| error(503, "sessions_unavailable")))
+            .and_then(|svc| {
+                delegate_guards::admit(&admitted, &classification, svc, live, now)
+                    .map(|(_, ram)| (svc, ram))
+            });
+        let mut endpoint = None;
+        if prefer
+            && input.text_only
+            && let Ok((svc, ram)) = admission.as_ref()
+            && let Some((name, _, model)) =
+                preferred_loopback(svc, snap, &policy, &rule, Some(*ram), now, false, |_| true)
+        {
+            if let (Some(provider), Some(model), Some(effort)) =
+                (decision.provider, decision.model.take(), decision.effort)
+            {
+                let fallback = crate::dispatch_eval::FallbackRoute {
+                    provider,
+                    model,
+                    effort,
+                };
+                decision.fallback = Some(fallback.clone());
+                decision.eligible_fallbacks.insert(0, fallback);
+            }
+            endpoint = Some(name);
+            // The cloud candidate comparison doesn't describe a loopback selection.
+            decision.shadow = None;
+            decision.provider = Some(ProviderKind::Qwen4);
+            decision.model = Some(model.clone());
+            decision.allowed = true;
+            decision.effort = None;
+            decision.reason = format!("selected_{name}");
+            if let Some(row) = decision
+                .considered_providers
+                .iter_mut()
+                .find(|r| r.provider == ProviderKind::Qwen4)
+            {
+                row.eligible = true;
+                row.reason = "eligible".into();
+                row.model = Some(model);
+                row.effort = None;
+            }
+        }
+        let mut plan = DispatchPlan::new(decision, &policy, &task, input.text_only);
+        plan.loopback_endpoint = endpoint;
+        if matches!(plan.action, Action::Delegate) && let Err(denial) = admission {
+            plan.hold_for(&denial);
+        }
+        Ok(plan)
+    };
+    if head.path == "/v1/dispatch/t3" {
+        let Some(store) = store else {
+            return error(503, "auto_policy_unavailable");
+        };
+        return t3::respond(head.body, store.state_dir(), evaluate, reserve)
+            .unwrap_or_else(|err| err);
+    }
+    match parse_json_body_with_limit(head.body, MAX_DISPATCH_EVAL_BODY_BYTES).and_then(evaluate) {
+        Ok(mut plan) => {
+            if matches!(plan.action, Action::Delegate) {
+                let provider = plan.loopback_endpoint
+                    .unwrap_or_else(|| plan.decision.provider.unwrap().as_str());
+                if let Err(denial) = reserve(provider) {
+                    plan.hold_for(&denial);
+                }
+            }
+            json_response(200, &json!(plan))
+        }
+        Err(response) => response,
+    }
 }

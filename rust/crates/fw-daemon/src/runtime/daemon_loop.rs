@@ -156,6 +156,7 @@ where
     }
     let skill_dir = resolve_skill_dir_for_state_dir(dir).unwrap_or_else(|| PathBuf::from("."));
     let fw_dir = default_runtime_fw_dir().unwrap_or_else(|| skill_dir.clone());
+    let rag_path = detect_local_rag_index(Some(&fw_dir), dir, &skill_dir);
     let rules = crate::project_rules::Source(dir.to_path_buf(), options.workspace_roots.clone());
     let frozen = crate::frozen_context::Store::new(rules.clone());
     let harness_service = http.as_ref().and_then(|server| {
@@ -282,7 +283,7 @@ where
         live_services.bridge_userdata = crate::t3_integration::userdata();
         live_services = live_services.with_fw_dir(&fw_dir);
         let local_rag_backend: Option<Arc<dyn crate::live_routes::RagBackend>> =
-            detect_local_rag_index(Some(&fw_dir), dir, &skill_dir).map(|rag_index| {
+            rag_path.clone().map(|rag_index| {
                 Arc::new(LocalRagBackend::new(rag_index)) as Arc<dyn crate::live_routes::RagBackend>
             });
         if let Some(ref backend) = local_rag_backend {

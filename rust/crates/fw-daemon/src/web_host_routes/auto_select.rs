@@ -44,6 +44,14 @@ pub(super) fn append_workspace_grounding_from(
     }
 }
 
+fn route_request(policy: Option<&AutoRoutePolicy>, risk: RiskLevel) -> DispatchEvalRequest {
+    let mut task = policy
+        .and_then(|p| p.task.clone())
+        .unwrap_or_else(|| DispatchEvalRequest::inferred("", &[]));
+    task.risk_level = task.risk_level.max(risk);
+    task
+}
+
 /// Quota-aware `auto` provider selection skipping capped, held, disabled, and stale
 /// providers. Fails closed when no provider is eligible (never performs blind fallback).
 /// Risk level controls escalation and policy restricts eligible cloud providers.
@@ -83,13 +91,7 @@ pub(crate) fn select_auto_provider_for_policy(
             }
         }
     }
-    let eval_req = DispatchEvalRequest {
-        task_kind: TaskKind::Implementation,
-        risk_level,
-        scope_size: Some(ScopeSize::Medium),
-        author_provider: None,
-        touched_paths: None,
-    };
+    let eval_req = route_request(policy, risk_level);
     let decision = evaluate_for_tier(
         &eval_req,
         status,
@@ -99,9 +101,10 @@ pub(crate) fn select_auto_provider_for_policy(
         TierSelection {
             is_orchestrator: false,
             tier: None,
+            rule: None,
             policy,
         },
-        |_| true,
+        |kind| kind != ProviderKind::Qwen4,
     );
     if !decision.allowed {
         return Err("no_eligible_provider");
@@ -137,7 +140,12 @@ pub(crate) fn select_cloud_candidate(
     if exclude_bonsai {
         disable_provider_in_map(&mut base_providers, "bonsai");
     }
-    let tier = crate::dispatch_eval::select_tier(TaskKind::Implementation, risk_level, ScopeSize::Medium);
+    let req = route_request(policy, risk_level);
+    let tier = crate::dispatch_eval::select_tier(
+        req.task_kind,
+        crate::dispatch_eval::resolve_risk(&req).0,
+        req.effective_scope(),
+    );
     let burn_candidates: Vec<ProviderKind> = [
         ProviderKind::Claude,
         ProviderKind::Codex,
@@ -149,7 +157,10 @@ pub(crate) fn select_cloud_candidate(
     .filter(|&kind| {
         if let Some(state) = toggles
             && let Some((model, _)) = crate::dispatch_eval::model_for(kind, tier)
-            && state.burn_mode_models.keys().any(|id| id.eq_ignore_ascii_case(model))
+            && state
+                .burn_mode_models
+                .keys()
+                .any(|id| id.eq_ignore_ascii_case(model))
         {
             return state.is_model_burn_enabled(kind.as_str(), model);
         }
@@ -192,7 +203,15 @@ pub(crate) fn select_task_route(
     is_orchestrator: bool,
     now: DateTime<Utc>,
 ) -> Result<TaskRoute, &'static str> {
-    select_task_route_from_providers(snap.status, snap.providers, rule, policy, false, is_orchestrator, now)
+    select_task_route_from_providers(
+        snap.status,
+        snap.providers,
+        rule,
+        policy,
+        false,
+        is_orchestrator,
+        now,
+    )
 }
 
 pub(crate) fn select_task_route_from_providers(
@@ -204,43 +223,17 @@ pub(crate) fn select_task_route_from_providers(
     is_orchestrator: bool,
     now: DateTime<Utc>,
 ) -> Result<TaskRoute, &'static str> {
-    let req = DispatchEvalRequest {
-        task_kind: TaskKind::Implementation,
-        risk_level: match rule.tier {
-            TaskTier::Light => RiskLevel::Low,
-            TaskTier::Standard => RiskLevel::Medium,
-            TaskTier::Complex => RiskLevel::High,
-        },
-        scope_size: None,
-        author_provider: None,
-        touched_paths: None,
-    };
-    let pinned = if allow_unpin_on_fallback {
-        None
-    } else {
-        rule.pinned_provider()
-    };
-    let decision = evaluate_for_tier(
-        &req,
-        status,
-        providers,
+    let decision = evaluate_worker(
+        &Snapshot { status, providers },
         None,
         now,
         TierSelection {
             is_orchestrator,
             tier: Some(rule.tier.model_tier()),
+            rule: Some(rule),
             policy,
         },
-        |provider| {
-            matches!(provider, ProviderKind::Claude | ProviderKind::Codex)
-                && schedule_runner::admission::available(status, providers, provider.as_str(), is_orchestrator)
-                && pinned.is_none_or(|wanted| wanted == provider)
-                && policy.is_none_or(|p| {
-                    provider_aliases(provider)
-                        .iter()
-                        .any(|alias| p.allows_endpoint(alias))
-                })
-        },
+        allow_unpin_on_fallback,
     );
     match (decision.allowed, decision.provider, decision.model) {
         (true, Some(provider), Some(model)) => Ok(TaskRoute {
@@ -250,6 +243,46 @@ pub(crate) fn select_task_route_from_providers(
         }),
         _ => Err("no_eligible_provider_for_task_tier"),
     }
+}
+
+pub(crate) fn allows_text_delegate(rule: &AutoRoutingRule, policy: &AutoRoutePolicy) -> bool {
+    rule.pinned_provider().is_none()
+        && rule.tier != TaskTier::Complex
+        && policy.task.as_ref().is_some_and(|task| task.task_kind != crate::dispatch_eval::TaskKind::BlindReview)
+}
+
+/// Preview and execution share admission, task data, ordering and explicit pins.
+/// Loopback selection also needs the live executor and is handled by preferred_loopback.
+pub(crate) fn evaluate_worker(
+    snap: &Snapshot<'_>,
+    memory: Option<crate::host::MemorySnapshot>,
+    now: DateTime<Utc>,
+    selection: TierSelection<'_>,
+    allow_unpin: bool,
+) -> crate::dispatch_eval::DispatchDecision {
+    let policy = selection.policy;
+    let orchestrator = selection.is_orchestrator;
+    let req = route_request(policy, RiskLevel::Low);
+    let pinned = selection.rule.and_then(AutoRoutingRule::pinned_provider);
+    evaluate_for_tier(
+        &req,
+        snap.status,
+        snap.providers,
+        memory,
+        now,
+        selection,
+        |kind| {
+            SCHEDULE_TOOL_CAPABLE_PROVIDERS.contains(&kind)
+                && (allow_unpin || pinned.is_none_or(|wanted| wanted == kind))
+                && policy.is_none_or(|p| p.allows_endpoint(kind.as_str()))
+                && schedule_runner::admission::available(
+                    snap.status,
+                    snap.providers,
+                    kind.as_str(),
+                    orchestrator,
+                )
+        },
+    )
 }
 
 pub(crate) fn configured_task_route_with_rule(
@@ -262,14 +295,29 @@ pub(crate) fn configured_task_route_with_rule(
 ) -> Result<Option<(TaskRoute, AutoRoutingRule)>, &'static str> {
     let orchestrator = config.is_some_and(|c| c.scheduled_turn && c.schedule_orchestrator);
     let store = config.and_then(|config| config.task_routing_toggles.as_ref());
-    if store.is_none() && !orchestrator { return Ok(None); }
-    if policy.matched_rules.iter().any(|rule| rule == "auto_policy_unavailable") {
+    if store.is_none() && !orchestrator {
+        return Ok(None);
+    }
+    if policy
+        .matched_rules
+        .iter()
+        .any(|rule| rule == "auto_policy_unavailable")
+    {
         return Err("auto_policy_unavailable");
     }
     let rules = match store {
-        Some(store) => store.load().map_err(|_| "auto_routing_unavailable")?.auto_routing_rules,
+        Some(store) => {
+            store
+                .load()
+                .map_err(|_| "auto_routing_unavailable")?
+                .auto_routing_rules
+        }
         None => crate::auto_task_routing::default_rules(),
     };
-    let rule = resolve_rule(&rules, prompt, touched_paths, policy.is_high_risk);
+    let rule = if policy.task.is_some() {
+        crate::auto_task_routing::resolve_task(&rules, prompt, policy)
+    } else {
+        resolve_rule(&rules, prompt, touched_paths, policy.is_high_risk)
+    };
     select_task_route(snap, &rule, Some(policy), orchestrator, now).map(|route| Some((route, rule)))
 }

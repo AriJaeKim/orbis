@@ -29,6 +29,8 @@ pub(crate) struct Head<'a> {
     pub(crate) accept: Option<Cow<'a, str>>,
     pub(crate) accept_encoding: Option<Cow<'a, str>>,
     pub(crate) last_event_id: Option<&'a str>,
+    /// `X-FW-Run-Id`: the delegated run that sends this request.
+    pub(crate) fw_run_id: Option<&'a str>,
     pub(crate) content_length: Option<u64>,
     pub(crate) body_start: usize,
     pub(crate) body: &'a [u8],
@@ -78,6 +80,7 @@ pub(crate) fn parse_head(raw: &[u8]) -> Result<Head<'_>, Response> {
     let mut accept: Option<Cow<'_, str>> = None;
     let mut accept_encoding: Option<Cow<'_, str>> = None;
     let mut last_event_id = None;
+    let mut fw_run_id = None;
     let mut content_length = None;
     let mut count = 0;
     for line in lines {
@@ -143,6 +146,11 @@ pub(crate) fn parse_head(raw: &[u8]) -> Result<Head<'_>, Response> {
             if last_event_id.replace(value).is_some() {
                 return Err(error(400, "duplicate_last_event_id"));
             }
+        } else if name.eq_ignore_ascii_case(delegate_lineage::RUN_ID_HEADER) {
+            // One run identity per request; a repeat could hide the real caller.
+            if fw_run_id.replace(value).is_some() {
+                return Err(error(400, "duplicate_fw_run_id"));
+            }
         } else if name.eq_ignore_ascii_case("content-length") {
             let n: u64 = value
                 .parse()
@@ -182,6 +190,7 @@ pub(crate) fn parse_head(raw: &[u8]) -> Result<Head<'_>, Response> {
         accept,
         accept_encoding,
         last_event_id,
+        fw_run_id,
         content_length,
         body_start,
         body,

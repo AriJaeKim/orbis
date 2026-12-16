@@ -1,0 +1,15 @@
+.fw-monitor > summary { cursor: pointer; }
+.fw-monitor :is(fieldset, article, form, details, pre) {
+  min-width: 0;
+  margin: .65rem 0;
+  padding: .6rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  overflow-wrap: anywhere;
+}
+.fw-monitor fieldset { border: none; padding: 0; }
+.fw-monitor :is(form, label) { display: grid; gap: .4rem; }
+.fw-monitor :is(input, select) { min-width: 0; max-width: 100%; }
+.fw-monitor button { margin: .25rem .4rem .25rem 0; }
+.fw-monitor pre { max-height: 22rem; overflow: auto; white-space: pre-wrap; user-select: text; }
+.fw-monitor [data-failed] { color: var(--danger, currentColor); }

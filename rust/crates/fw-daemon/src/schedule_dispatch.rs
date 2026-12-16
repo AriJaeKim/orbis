@@ -403,7 +403,9 @@ impl ScheduleRoutes {
                             schedule_effort: effort,
                             prepared_project: computed.then_some(req.project.as_deref()),
                             inherited_auto: requested_auto && provider != "auto",
-                            is_orchestrator,
+                            // The child is a new worker run: use its role, not the
+                            // requester's (see engine_limits_gate::admit_agent).
+                            is_orchestrator: false,
                             ..Default::default()
                         },
                     )

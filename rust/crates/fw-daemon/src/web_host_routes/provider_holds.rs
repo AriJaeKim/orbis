@@ -49,6 +49,7 @@ pub(super) fn provider_aliases(provider: ProviderKind) -> &'static [&'static str
         ProviderKind::Codex => &["codex", "openai"],
         ProviderKind::Antigravity => &["antigravity", "gemini", "agy"],
         ProviderKind::Bonsai => &["bonsai"],
+        ProviderKind::Qwen4 => provider_name_aliases("qwen4"),
     }
 }
 

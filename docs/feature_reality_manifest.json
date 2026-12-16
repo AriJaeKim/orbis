@@ -14,6 +14,16 @@
       "fwxAdvList",
       "async function saveAdv(id, patch, card)",
       "/v1/toggles"
+    ],
+    "Model Drift": [
+      "modelDriftPanel",
+      "mount(\"modelDriftPanel\", async (content, run)",
+      "/v1/models/drift"
+    ],
+    "PR Watch & CI Logs": [
+      "prWatchPanel",
+      "mount(\"prWatchPanel\", async (content, run)",
+      "/v1/prs"
     ]
   },
   "gaps": [
@@ -36,16 +46,6 @@
       "source": "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
       "source_token": "SessionService::with_optional_runner(store, runner)",
       "note": "Confirm a delegate runner is configured."
-    },
-    {
-      "surface": "API route families",
-      "status": "Built / Unwired",
-      "items": [
-        "/v1/prs"
-      ],
-      "source": "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
-      "source_token": "if options.pr_watch_enabled {",
-      "note": "Confirm PR polling is enabled."
     },
     {
       "surface": "API route families",

@@ -28,6 +28,7 @@ export const V1_ROUTES = Object.freeze({
   postDelegates: "/v1/delegates",
   postDiagnosticsExport: "/v1/diagnostics/export",
   postDispatchEvaluate: "/v1/dispatch/evaluate",
+  postDispatchT3: "/v1/dispatch/t3",
   getFeatureRequests: "/v1/feature-requests",
   postFeatureRequests: "/v1/feature-requests",
   getFilePolicy: "/v1/file-policy",
@@ -55,14 +56,25 @@ export const V1_ROUTES = Object.freeze({
   postMcpServers: "/v1/mcp/servers",
   getMemoryFiles: "/v1/memory-files",
   getModelsCatalog: "/v1/models/catalog",
+  getModelsDrift: "/v1/models/drift",
+  patchModelsDriftConfig: "/v1/models/drift/config",
+  postModelsDriftOutcome: "/v1/models/drift/outcome",
+  postModelsProbe: "/v1/models/probe",
   getModelsRegistry: "/v1/models/registry",
   getPacing: "/v1/pacing",
   getProjects: "/v1/projects",
+  getProjectsProjectIdMemory: "/v1/projects/{project_id}/memory",
+  postProjectsProjectIdMemory: "/v1/projects/{project_id}/memory",
+  deleteProjectsProjectIdMemoryId: "/v1/projects/{project_id}/memory/{id}",
+  patchProjectsProjectIdMemoryId: "/v1/projects/{project_id}/memory/{id}",
   getProviders: "/v1/providers",
   getProvidersAuth: "/v1/providers/auth",
   postProvidersTest: "/v1/providers/test",
   getPrs: "/v1/prs",
   postPrsWatch: "/v1/prs/watch",
+  deletePrsWatchId: "/v1/prs/watch/{id}",
+  getPrsIdCiLogs: "/v1/prs/{id}/ci-logs",
+  postPrsIdCiRerun: "/v1/prs/{id}/ci-rerun",
   getRagContents: "/v1/rag/contents",
   postRagDocument: "/v1/rag/document",
   getRagPolicy: "/v1/rag/policy",
@@ -106,10 +118,17 @@ export const V1_ROUTES = Object.freeze({
 
 /**
  * @param {keyof typeof V1_ROUTES} operation
- * @param {string} [id]
+ * @param {string} [id] First path parameter
+ * @param {string} [itemId] Optional second path parameter
  */
-export function v1Route(operation, id) {
-  const path = V1_ROUTES[operation];
+export function v1Route(operation, id, itemId) {
+  /** @type {string} */
+  let path = V1_ROUTES[operation];
+  if (path.includes("{project_id}")) {
+    if (!id || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(id)) throw new Error("Invalid project identifier");
+    path = path.replace("{project_id}", id);
+    id = itemId;
+  }
   if (!path.includes("{id}")) return path;
   if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid resource identifier");
   return path.replace("{id}", id);

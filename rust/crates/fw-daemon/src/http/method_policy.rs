@@ -125,6 +125,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::Reviews
         | Resource::ModelRefresh
         | Resource::DispatchEvaluate
+        | Resource::DispatchT3
         | Resource::SafeConsoleCheck
         | Resource::SchedulePreview
         | Resource::HarnessPrompt
@@ -170,6 +171,8 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::Review(_) => method == "GET",
         Resource::Worktree(_) => method == "DELETE",
         Resource::Projects => matches!(method, "GET" | "HEAD" | "POST"),
+        Resource::ProjectMemories(_) => matches!(method, "GET" | "HEAD" | "POST"),
+        Resource::ProjectMemory(_, _) => matches!(method, "PATCH" | "DELETE"),
         Resource::ProjectRules(_) => matches!(method, "GET" | "HEAD"),
         Resource::Project(_) => matches!(method, "GET" | "HEAD" | "PATCH" | "DELETE"),
         Resource::ProjectDesignDoc(_) => matches!(method, "GET" | "HEAD" | "PUT" | "POST"),

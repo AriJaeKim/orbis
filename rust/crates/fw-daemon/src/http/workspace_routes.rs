@@ -2,6 +2,9 @@
 
 use super::*;
 
+mod memory;
+pub(super) use memory::MEMORY_BODY_BYTES;
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn respond(
     res: Resource<'_>,
@@ -29,6 +32,23 @@ pub(super) fn respond(
             policy_dir,
             now,
         ),
+        Resource::ProjectMemories(project) | Resource::ProjectMemory(project, _) => {
+            let id = if let Resource::ProjectMemory(_, id) = res {
+                Some(id)
+            } else {
+                None
+            };
+            let state_dir = design_docs.and_then(|docs| docs.root().parent());
+            memory::respond(
+                head,
+                project,
+                id,
+                sessions,
+                state_dir,
+                now.timestamp_millis(),
+            )
+            .unwrap_or_else(|response| response)
+        }
         Resource::ProjectDesignDoc(project_id) => {
             respond_design_doc(head, project_id, design_docs, now)
         }

@@ -52,7 +52,7 @@ pub(crate) use types::{CreateScheduleBody, explicit_schedule_provider};
 
 use cron::compute_next_run_ms;
 use occurrence::{bounded_summary, format_error_outcome, parse_occurrence_id, sanitize_outcome};
-pub(crate) use quota::is_orchestrator;
+pub(crate) use quota::ExecutionRole;
 use quota::quota_recovery_fire_ms;
 use serde::{Deserialize, Serialize};
 use validation::validate_short_label;

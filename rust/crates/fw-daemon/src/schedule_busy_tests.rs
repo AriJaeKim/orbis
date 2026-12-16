@@ -265,7 +265,9 @@
         let service = access.service().unwrap();
         for mode in ["console", "delegate", "direct"] {
             for provider in ["auto", "codex"] {
-                for (name, allowed) in [("ordinary", false), ("Neon", true)] {
+                // Only Console runs on the Main Console are the orchestrator.
+                for name in ["ordinary", "Neon"] {
+                    let allowed = mode == "console";
                     let mut input: Value = serde_json::from_slice(&hourly_schedule(name)).unwrap();
                     input["execution_mode"] = json!(mode);
                     input["provider"] = json!(provider);
@@ -288,5 +290,5 @@
                 }
             }
         }
-        assert_eq!(stub.recorded_runs().len(), 2);
+        assert_eq!(stub.recorded_runs().len(), 0, "delegate-mode runs are workers and stay held");
     }
