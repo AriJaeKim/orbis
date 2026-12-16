@@ -104,6 +104,11 @@ test("#11 App & Connection removes hardcoded v4.0.0 and misleading updater fallb
   assert.equal(ids.fwUpdaterCurrentTag.textContent, "v0.4.0");
   assert.match(ids.settingsCoreBundledStatus.textContent, /fw-core v0\.4\.0/);
 
+  for (const id of ["settingsCoreBundledStatus", "coreBundledStatus"]) {
+    assert.match(ids[id].textContent, /Local IPC unverified.*Cloud relay unknown/);
+  }
+  assert.doesNotMatch(html, /Local IPC ready|Zero cloud relay/);
+
   mode = "check_502";
   await ids.fwCheckUpdatesBtn.click();
   assert.match(ids.fwAppConnStatus.textContent, /Update check failed \(github_unreachable\)/);
@@ -317,4 +322,25 @@ test("Project stages and swimlanes keep failed worktree scans distinct from empt
   assert.equal(stage({ ok: true, items: [] }).count, 0);
   assert.equal(stage({ ok: true, items: [{}], total_count: 20 }).count, 20);
   assert.equal(stage({ ok: false, items: [{}] }).partial, true);
+});
+
+test("Project stages distinguish unavailable snapshots from confirmed zero PRs and merges", () => {
+  const ctx = vm.createContext({window: {fwNormalizeWorktrees: () => ({})}, pmMergedPulseUntil: 0,
+    pmLastMergedCount: null, PM_FLOW_ACTIVE_WINDOW_MS: 100});
+  vm.runInContext(between("function buildPmStages(", "window.renderOrbisFlowchart = function renderPmAnimatedFlowchart"), ctx);
+  const state = (snap, id) => {
+    const {count, status} = ctx.buildPmStages(snap).find(stage => stage.id === id);
+    return [count, status];
+  };
+  for (const source of [undefined, {ok:false, items:[]}, {status:"unavailable", count:null, items:[]},
+    {stale:true, items:[{number:1}]}]) {
+    assert.deepEqual(state({open_prs:source}, "review"), [null, "UNKNOWN"]);
+    assert.deepEqual(state({merged_prs:source}, "merged"), [null, "UNKNOWN"]);
+  }
+  assert.deepEqual(state({open_prs:{ok:true, items:[]}}, "review"), [0, "CLEAR"]);
+  assert.deepEqual(state({open_prs:[{number:1}, {isDraft:true}]}, "review"), [1, "IN REVIEW"]);
+  for (const snap of [{merged_count:0}, {merged_recent:[]}, {merged_prs:{count:0, items:[]}}]) {
+    assert.deepEqual(state(snap, "merged"), [0, "NONE"]);
+  }
+  assert.deepEqual(state({merged_prs:{count:3, items:[]}}, "merged"), [3, "SHIPPED"]);
 });

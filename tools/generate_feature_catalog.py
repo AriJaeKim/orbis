@@ -124,7 +124,8 @@ def evidence(settings, tools):
     if {"ci_logs", "ci_rerun"} <= tools:
         details[PLATFORM].append(
             "The MCP server registers `ci_logs` and `ci_rerun`. The [PR Watch panel](../web/assets/pr_watch_panel.js) "
-            "shows polling status and failure logs. Polling requires `pr_watch.enabled` on the primary daemon."
+            "shows polling status and failure logs. Enable or disable polling in Settings → PR Watch & CI Logs. "
+            "The primary daemon saves `pr_watch.enabled` and applies it immediately."
         )
     details[ROUTING].extend([
         "The [Model Drift panel](../web/assets/model_drift_panel.js) reads health, saves thresholds, "
@@ -172,7 +173,10 @@ def evidence(settings, tools):
     if 'data-proj-card="rules"' in atlas.read(ROOT / "web/index.html"):
         details[KNOWLEDGE].append("The project page exposes **Project Rules**.")
     if 'data-proj-card="memory"' in atlas.read(ROOT / "web/index.html"):
-        details[KNOWLEDGE].append("In **Project Memory**, search, create, edit, pin or delete entries and attach evidence and a commit SHA.")
+        details[KNOWLEDGE].append(
+            "In **Project Memory**, search, create, edit, pin or delete entries and attach evidence and a commit SHA. "
+            "Edits check the last read revision and keep the draft on conflict."
+        )
     gates = sorted(p.stem for p in (ROOT / "tests").glob("test_oss_*.py"))
     if gates:
         details[GOVERNANCE].append("OSS and privacy gates · " + codes(gates))

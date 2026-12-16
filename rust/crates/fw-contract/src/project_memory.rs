@@ -32,6 +32,10 @@ pub struct CreateProjectMemory {
 #[serde(deny_unknown_fields)]
 #[schemars(extend("minProperties" = 1))]
 pub struct PatchProjectMemory {
+    /// Compare against the last read revision when supplied by the client.
+    #[serde(default, deserialize_with = "super::present")]
+    #[schemars(with = "i64")]
+    pub expected_updated_at_ms: Option<i64>,
     #[serde(default, deserialize_with = "super::present")]
     #[schemars(with = "String")]
     pub key: Option<String>,

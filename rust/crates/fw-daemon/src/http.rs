@@ -677,6 +677,7 @@ fn respond_preflighted(
             | Resource::DelegateCancel(_)
             | Resource::WakeInbox
             | Resource::PrWatches
+            | Resource::PrWatchSettings
             | Resource::PrWatchCreate
             | Resource::PrUnwatch(_)
             | Resource::PrCiLogs(_)
@@ -849,6 +850,14 @@ fn respond_preflighted(
     let (mut value, cache) = representation_for(res, head.query, snap, environment, now);
     if res == Resource::Capabilities {
         value["runtime"] = json!(live_services.and_then(|s| s.runtime_capabilities));
+        if let Some(svc) = sessions.filter(|svc| svc.pr_watch_config.is_some()) {
+            let enabled = svc.pr_watcher().is_some();
+            value["runtime"]["prs"] = json!(crate::runtime_capabilities::pr_status(
+                enabled, false, enabled, enabled && panels::gh_available(),
+            ));
+            value["runtime"]["prs"]["enabled"] = json!(enabled);
+            value["runtime"]["prs"]["configurable"] = json!(true);
+        }
     }
     if !demo && res == Resource::Status {
         value["tls_group"] = json!(head.tls_group);

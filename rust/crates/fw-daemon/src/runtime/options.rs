@@ -63,6 +63,8 @@ pub struct Options {
     /// Opt-in `/v1/prs` PR/CI watch with its background `gh` poll
     /// (`pr_watch.enabled: true`; off by default).
     pub pr_watch_enabled: bool,
+    /// Exact source of pr_watch.enabled. Only the primary may persist changes.
+    pub pr_watch_config: Option<PathBuf>,
     /// Resume recorded web prompts after a known provider quota reset (off by default).
     pub usage_limit_recovery: bool,
     /// Initial refill setting. The primary re-reads it on each independent refill tick.
@@ -291,6 +293,10 @@ impl Options {
             delegate_logs_enabled: endpoint_enabled("delegate_logs"),
             verify_endpoint_enabled: endpoint_enabled("verify_endpoint"),
             pr_watch_enabled: endpoint_enabled("pr_watch"),
+            pr_watch_config: args
+                .config
+                .clone()
+                .or_else(|| root.as_ref().map(|dir| dir.join("config.json"))),
             usage_limit_recovery: endpoint_enabled("usage_limit_recovery"),
             slot_refill,
             token_economics_summary,

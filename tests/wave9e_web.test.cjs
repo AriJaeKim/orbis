@@ -181,7 +181,7 @@ test("editor loads through a scoped session, previews inert text and preserves a
   const $ = id => ids[id] ??= node(id);
   const document = { getElementById: $, createElement: node };
   const calls = [];
-  let denied = true, conflict = true;
+  let denied = true, conflict = true, unavailable = false;
   const loaded = { content: "# Original", bytes: 10, path: "SHARED_AGENT_RULES.md", sha256: "a".repeat(64),
     harnesses: ["gemini", "codex", "claude"].map(harness => ({ harness, status: "source_matches" })) };
   const fetch = async (url, init) => {
@@ -190,7 +190,7 @@ test("editor loads through a scoped session, previews inert text and preserves a
     assert.equal(init.headers.Authorization, "Bearer scoped");
     assert.equal(url, "/v1/agent-rules");
     calls.push(init);
-    if (init.method === "GET") return reply(200, loaded);
+    if (init.method === "GET") return unavailable ? reply(503, {}) : reply(200, loaded);
     if (conflict) return reply(409, { error: { code: "agent_rules_changed" } });
     return reply(200, { ...loaded, ...JSON.parse(init.body), sync: { ok: false, error: "missing script" } });
   };
@@ -218,6 +218,31 @@ test("editor loads through a scoped session, previews inert text and preserves a
   await save();
   assert.match($("fwAgentRulesStatus").textContent, /Saved, but sync failed/);
   assert.equal($("fwAgentRulesSave").textContent, "Re-sync");
+  loaded.harnesses.forEach(h => { h.status = "in_sync"; });
+  await reload();
+  assert.equal($("fwAgentRulesBadge").textContent, "In sync");
+  unavailable = true;
+  await reload();
+  assert.match($("fwAgentRulesBadge").textContent, /Stale/);
+  assert.equal($("fwAgentRulesHarness").children.length, 0);
+  assert.match($("fwAgentRulesStatus").textContent, /503/);
+  assert.equal(text.value, loaded.content);
   assert.doesNotMatch(source, /innerHTML/);
   for (const id of Object.keys(ids)) assert.ok(html.includes('id="' + id + '"'), id);
+});
+
+test("rules warnings meet AA on both card backgrounds", () => {
+  const css = read("web/assets/styles/agent-rules-editor.css");
+  const colors = [...css.matchAll(/--rules-warning: #(\w{6})/g)].map(match => match[1]);
+  const cards = [...html.matchAll(/--bg-card: #(\w{6})/g)].map(match => match[1]);
+  function luminance(hex) {
+    const [r,g,b] = hex.match(/../g).map(part => parseInt(part,16) / 255)
+      .map(c => c <= .04045 ? c / 12.92 : ((c + .055) / 1.055) ** 2.4);
+    return .2126 * r + .7152 * g + .0722 * b;
+  }
+  assert.match(css, /data-theme="light".*--rules-warning/);
+  for (const i of [0,1]) {
+    const a = luminance(colors[i]), b = luminance(cards[i]);
+    assert.ok((Math.max(a,b) + .05) / (Math.min(a,b) + .05) >= 4.5);
+  }
 });

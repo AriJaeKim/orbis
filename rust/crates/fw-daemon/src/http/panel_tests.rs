@@ -216,6 +216,56 @@ fn panel_engine_limits_block_growth_and_allow_updates() {
 }
 
 #[test]
+fn pr_watch_settings_require_auth_and_persist_before_changing_the_live_poller() {
+    let (root, mut svc, _) = session_harness();
+    let path = root.join("config.json");
+    let hdr = auth(&format!("Bearer {TOKEN}"));
+    let put = |svc: &SessionService, auth: &str, data: Value| {
+        send_session(
+            Some(svc),
+            &json_request(
+                "PUT",
+                "/v1/prs/settings",
+                auth,
+                &serde_json::to_vec(&data).unwrap(),
+            ),
+        )
+    };
+    let on = json!({"enabled":true});
+    assert_eq!(put(&svc, &hdr, on.clone()).status, 503);
+    svc.pr_watch_config = Some(path.clone());
+    assert_eq!(put(&svc, "", on.clone()).status, 401);
+    assert_eq!(put(&svc, &hdr, on.clone()).status, 503);
+    assert!(!path.exists());
+    std::fs::write(&path, br#"{"other":7,"pr_watch":{"keep":1}}"#).unwrap();
+    for invalid in [json!({"enabled":1}), json!({"enabled":true,"other":1})] {
+        assert_eq!(put(&svc, &hdr, invalid).status, 400);
+    }
+    assert!(svc.pr_watcher().is_none());
+    assert_eq!(put(&svc, &hdr, on.clone()).status, 200);
+    let watcher = svc.pr_watcher().unwrap();
+    let caps = || body(&send_session(Some(&svc), &get("/v1/capabilities", &hdr)));
+    assert_eq!(caps()["runtime"]["prs"]["enabled"], true);
+    assert_eq!(send_session(Some(&svc), &get("/v1/prs", &hdr)).status, 200);
+    assert_eq!(
+        read_existing_json_object(&path).unwrap()["pr_watch"],
+        json!({"keep":1,"enabled":true})
+    );
+    assert_eq!(put(&svc, &hdr, json!({"enabled":false})).status, 200);
+    assert!(svc.pr_watcher().is_none());
+    assert_eq!(caps()["runtime"]["prs"]["status"], "disabled");
+    assert_eq!(send_session(Some(&svc), &get("/v1/prs", &hdr)).status, 503);
+    let saved = read_existing_json_object(&path).unwrap();
+    assert_eq!(saved["other"], 7);
+    assert_eq!(saved["pr_watch"]["enabled"], false);
+    assert_eq!(put(&svc, &hdr, on).status, 200);
+    assert!(std::sync::Arc::ptr_eq(watcher, svc.pr_watcher().unwrap()));
+    std::fs::write(&path, b"bad").unwrap();
+    assert_eq!(put(&svc, &hdr, json!({"enabled":false})).status, 503);
+    assert!(svc.pr_watcher().is_some());
+}
+
+#[test]
 fn panel_capabilities_reflect_the_attached_runner() {
     let mut options = crate::runtime::Options::default();
     options.http.enabled = true;

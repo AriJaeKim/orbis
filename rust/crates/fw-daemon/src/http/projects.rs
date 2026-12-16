@@ -84,6 +84,47 @@ pub(super) fn read_projects(path: &Path) -> Result<Vec<Value>, Response> {
     }
 }
 
+// One writer owns the registry lock. An interrupted delete either left the row
+// intact (cancel the intent) or committed its removal (retry the purge before
+// accepting another mutation, especially a create reusing the same id).
+const DELETE_INTENT: &str = "projects.json.deleting";
+
+fn reconcile_delete(dir: &Path, rows: &[Value]) -> Result<Option<String>, Response> {
+    let marker = dir.join(DELETE_INTENT);
+    let failed = || error(503, "project_delete_pending");
+    if !storage::regular_exists_no_follow(&marker).map_err(|_| failed())? {
+        return Ok(None);
+    }
+    let id = String::from_utf8(storage::read(&marker, 320).map_err(|_| failed())?)
+        .map_err(|_| failed())?;
+    // A missing registry is not evidence that the project was deleted.
+    if !storage::regular_exists_no_follow(&dir.join("projects.json")).map_err(|_| failed())? {
+        return Err(failed());
+    }
+    let removed = !rows.iter().any(|row| row["id"] == id);
+    if removed {
+        crate::project_memory::delete_project_memories(dir, &id)
+            .map_err(|_| error(503, "project_memory_unavailable"))?;
+    }
+    storage::remove_if_present(&marker).map_err(|_| failed())?;
+    Ok(removed.then_some(id))
+}
+
+pub(super) fn commit_delete(
+    dir: &Path,
+    rows: &[Value],
+    id: &str,
+    save: impl FnOnce() -> std::io::Result<()>,
+) -> Response {
+    if storage::atomic(&dir.join(DELETE_INTENT), id.as_bytes(), None).is_err() || save().is_err() {
+        return error(500, "project_write_failed");
+    }
+    match reconcile_delete(dir, rows) {
+        Ok(_) => json_response(200, &json!({"ok":true})),
+        Err(response) => response,
+    }
+}
+
 pub(super) fn respond(
     res: Resource<'_>,
     head: &Head<'_>,
@@ -112,7 +153,7 @@ pub(super) fn respond(
     }
     // WRITE only orders requests within this process. A shared staging daemon
     // must take the same disk lock before reading a revision for mutation.
-    let _writer = if matches!(head.method, "GET" | "HEAD") {
+    let writer = if matches!(head.method, "GET" | "HEAD") {
         None
     } else {
         match lock_writer(dir) {
@@ -124,6 +165,15 @@ pub(super) fn respond(
         Ok(rows) => rows,
         Err(response) => return response,
     };
+    if writer.is_some() {
+        match reconcile_delete(dir, &rows) {
+            Err(response) => return response,
+            Ok(Some(id)) if head.method == "DELETE" && res == Resource::Project(&id) => {
+                return json_response(200, &json!({"ok":true}));
+            }
+            _ => {}
+        }
+    }
     let index = if let Resource::Project(id) | Resource::ProjectRules(id) = res {
         let Some(i) = rows.iter().position(|v| v["id"] == id) else {
             return error(404, "project_not_found");
@@ -144,14 +194,17 @@ pub(super) fn respond(
             ),
         };
     }
-    let result = if let (Some(i), Resource::Project(id), "DELETE") = (index, res, head.method) {
-        // Keep the project registered if the purge fails so deletion can be retried.
-        if crate::project_memory::delete_project_memories(dir, id).is_err() {
-            return error(503, "project_memory_unavailable");
-        }
+    if let (Some(i), Resource::Project(id), "DELETE") = (index, res, head.method) {
         rows.remove(i);
-        json!({"ok":true})
-    } else {
+        let Ok(bytes) = serde_json::to_vec(&rows) else {
+            return error(500, "project_encoding");
+        };
+        if bytes.len() > STORE_LIMIT {
+            return error(413, "project_too_large");
+        }
+        return commit_delete(dir, &rows, id, || storage::atomic(&path, &bytes, None));
+    }
+    let result = {
         let Ok(Value::Object(mut fields)) = parse_json_body_with_limit(head.body, LIMIT) else {
             return error(400, "invalid_project");
         };

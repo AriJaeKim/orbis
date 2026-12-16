@@ -42,6 +42,8 @@ AUDITED_ROUTES = {
     "/v1/models/drift/outcome": {"POST"},
     "/v1/models/probe": {"POST"},
     "/v1/prs": {"GET"},
+    "/v1/prs/settings": {"PUT"},
+    "/v1/updater/check": {"POST"},
     "/v1/prs/watch": {"POST"},
     "/v1/prs/watch/{id}": {"DELETE"},
     "/v1/prs/{id}/ci-logs": {"GET"},

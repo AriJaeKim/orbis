@@ -470,7 +470,6 @@ where
     } else {
         None
     };
-    let mut pr_watcher: Option<Arc<crate::pr_watch::PrWatcher>> = None;
     crate::execution_journal::reconcile(dir)?;
     let sessions = if http.is_some() {
         let store = ThreadStore::open(dir).map_err(|e| invalid(e.to_string()))?;
@@ -491,16 +490,12 @@ where
                 .clone()
                 .map(|service| service as Arc<dyn crate::runner::DelegateWorktrees>),
         );
+        if !options.shared_state && !options.demo_mode {
+            sessions.pr_watch_config = options.pr_watch_config.clone();
+        }
         if options.pr_watch_enabled {
-            let watcher = crate::pr_watch::PrWatcher::new(
-                Arc::new(crate::pr_watch::GhCli::default()),
-                sessions.wake_inbox(),
-                Some(dir),
-            )
-            .map(Arc::new)
-            .map_err(|e| invalid(format!("pr_watch: {e}")))?;
-            sessions.set_pr_watcher(Some(Arc::clone(&watcher)));
-            pr_watcher = Some(watcher);
+            sessions.prepare_pr_watcher()?;
+            *sessions.pr_watch_enabled.get_mut() = true;
         }
         let sessions = Arc::new(sessions);
         if let Some(service) = &worktrees {
@@ -532,7 +527,9 @@ where
         let workers = crate::runtime_capabilities::RuntimeWiring {
             runner_attached: has_runner,
             refill_web_attached: refill_web.is_some(),
-            pr_watcher_attached: pr_watcher.is_some(),
+            pr_watcher_attached: sessions
+                .as_ref()
+                .is_some_and(|svc| svc.pr_watcher().is_some()),
             hook_timer_worker_running: hook_timer_worker.is_some(),
             schedule_executor_attached: schedules_execute,
             scheduler_running: scheduler.is_some(),
@@ -667,7 +664,7 @@ where
         }
         api.serve_one(&status)?;
         if !options.shared_state
-            && let Some(watcher) = &pr_watcher
+            && let Some(watcher) = sessions.as_ref().and_then(|svc| svc.pr_watcher())
         {
             // Bounded and non-blocking: runs `gh` on a worker thread at most once per
             // interval, and only while at least one PR is watched.

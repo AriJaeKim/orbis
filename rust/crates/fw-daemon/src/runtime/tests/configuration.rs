@@ -463,6 +463,7 @@ fn parity_endpoint_config_requires_explicit_boolean_opt_in() {
         assert_eq!(options.delegate_logs_enabled, enabled);
         assert_eq!(options.verify_endpoint_enabled, enabled);
         assert_eq!(options.pr_watch_enabled, enabled);
+        assert_eq!(options.pr_watch_config, Some(skill.join("config.json")));
     }
 }
 

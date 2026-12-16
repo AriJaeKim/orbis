@@ -33,6 +33,10 @@
 #fwAgentRules .fw-ar-table td { padding: 4px 6px; text-align: left; border-bottom: 1px solid var(--line); vertical-align: top; }
 #fwAgentRules .fw-ar-table td.mono { overflow-wrap: anywhere; }
 #fwAgentRules .fw-ar-state.is-in_sync { color: var(--ok, #22c55e); }
+#fwAgentRules { --rules-warning: #fbbf24; }
+[data-theme="light"] #fwAgentRules { --rules-warning: #854400; }
+#fwAgentRules .fw-wave-status.is-warn,
+#fwAgentRules .tag.amber,
 #fwAgentRules .fw-ar-state.is-drift,
 #fwAgentRules .fw-ar-state.is-missing,
-#fwAgentRules .fw-ar-state.is-unreadable { color: var(--warn, #f59e0b); }
+#fwAgentRules .fw-ar-state.is-unreadable { color: var(--rules-warning); }

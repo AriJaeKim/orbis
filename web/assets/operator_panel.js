@@ -24,7 +24,7 @@
     const data = await response.json().catch(() => null);
     if (!response.ok || !data || typeof data !== "object" || data.error) {
       if (data?.error?.code === "pr_watch_unavailable") {
-        throw new Error("PR watching is unavailable. Enable pr_watch.enabled on the primary daemon and restart it.");
+        throw new Error("PR watching is unavailable. Open Settings → PR Watch & CI Logs on the primary daemon.");
       }
       throw new Error("HTTP " + response.status + " · " +
         (data?.error?.message || data?.error?.code || data?.error || "Invalid daemon response"));

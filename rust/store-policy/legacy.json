@@ -539,9 +539,6 @@
   "crates/fw-daemon/src/http/dispatch_pool/tests.rs": [
     "e74be1382cdcb5fbdcc0"
   ],
-  "crates/fw-daemon/src/http/projects.rs": [
-    "bdc2dd67ad1ec81f7722"
-  ],
   "crates/fw-daemon/src/http/retrieval_tests.rs": [
     "e50bf83ea5eb506abe43",
     "5ba466beb0ace2ce8934",

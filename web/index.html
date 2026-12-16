@@ -19028,8 +19028,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                   <code class="core-cmd-code" id="settingsCoreInstallCmd">curl -fsSL https://raw.githubusercontent.com/AriJaeKim/orbis/main/install.sh | sh</code>
                   <button class="mini-btn" id="settingsCopyCoreInstallBtn" type="button">Copy</button>
                 </div>
-                <div class="core-status-msg is-ok" id="settingsCoreBundledStatus" style="margin-top:6px;">
-                  Bundled Rust Core (fw-core) · Local IPC ready · Zero cloud relay
+                <div class="core-status-msg" id="settingsCoreBundledStatus" style="margin-top:6px;">
+                  Bundled Rust Core (fw-core) · Local IPC unverified · Cloud relay unknown
                 </div>
               </div>
 
@@ -19619,8 +19619,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 <code class="core-cmd-code" id="coreInstallCmd">curl -fsSL https://raw.githubusercontent.com/AriJaeKim/orbis/main/install.sh | sh</code>
                 <button class="mini-btn" id="copyCoreInstallBtn" type="button">Copy</button>
               </div>
-              <div class="core-status-msg is-ok" id="coreBundledStatus" style="margin-top:6px;">
-                Bundled Rust Core (fw-core) · Local IPC ready · Zero cloud relay
+              <div class="core-status-msg" id="coreBundledStatus" style="margin-top:6px;">
+                Bundled Rust Core (fw-core) · Local IPC unverified · Cloud relay unknown
               </div>
             </div>
 
@@ -21724,7 +21724,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   // Keep the connected private bearer inside this closure. Never follow redirects.
   window.fwPrivateFetch = (path, options = {}) => {
     const url = new URL(path, location.origin);
-    if (url.origin !== location.origin || !/^\/v1\/(?:wake\/(?:status|inbox|poll|delivery)|harnesses|experiments(?:\/[^/]+)?|reviews(?:\/[^/]+)?|media\/local|workspace\/file)$/.test(url.pathname)) {
+    const controlRoute = /^\/v1\/(?:wake\/(?:status|inbox|poll|delivery)|harnesses|experiments(?:\/[^/]+)?|reviews(?:\/[^/]+)?|media\/local|workspace\/file)$/.test(url.pathname);
+    const panelRoute = /^\/v1\/capabilities$/.test(url.pathname)
+      || /^\/v1\/prs(?:\/(?:settings|watch(?:\/pr_[a-zA-Z0-9_-]+)?|pr_[a-zA-Z0-9_-]+\/ci-(?:logs|rerun)))?$/.test(url.pathname)
+      || /^\/v1\/projects\/[a-z0-9][a-z0-9_-]{0,63}\/memory(?:\/[a-zA-Z0-9_-]+)?$/.test(url.pathname);
+    if (url.origin !== location.origin || !(controlRoute || panelRoute)) {
       throw new Error("Unexpected private API route");
     }
     const headers = new Headers(options.headers);
@@ -31609,8 +31613,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         }
 
         // Pinned three@0.170.0 embedded in the daemon and served same-origin from /vendor/three/ (no CDN request).
+        const VISUALIZER_IMPORT_TIMEOUT_MS = 10_000;
         let loadTimerId = null;
-        const loadTimeout = new Promise((_, reject) => { loadTimerId = setTimeout(() => reject(new Error("local Three.js load timeout")), 10000); });
+        const loadTimeout = new Promise((_, reject) => { loadTimerId = setTimeout(() => reject(new Error("local Three.js load timeout")), VISUALIZER_IMPORT_TIMEOUT_MS); });
         const mods = await Promise.race([Promise.all([import("three"), import("three/addons/controls/OrbitControls.js")]), loadTimeout]).finally(() => { if (loadTimerId !== null) clearTimeout(loadTimerId); });
         THREE = mods[0];
         OrbitControls = mods[1].OrbitControls;
@@ -56952,15 +56957,22 @@ function subsCardPreview(item) {
     });
   }
 
-  async function runThreadRagSearch(q) {
-    const trimmed = String(q || "").trim();
-    ragQuery = trimmed;
-    if (searchClearBtn) searchClearBtn.style.display = trimmed ? "" : "none";
-    if (!trimmed) {
-      renderTree();
-      return;
-    }
+  function updateThreadSearch(q, debounce = false) {
     const seq = ++ragSeq;
+    if (ragDebounce !== null) window.clearTimeout(ragDebounce);
+    ragDebounce = null;
+    ragQuery = String(q || "").trim();
+    if (searchClearBtn) searchClearBtn.style.display = ragQuery ? "" : "none";
+    if (!ragQuery) return renderTree();
+    if (!debounce) return runThreadRagSearch(ragQuery, seq);
+    ragDebounce = window.setTimeout(() => {
+      if (seq !== ragSeq) return;
+      ragDebounce = null;
+      return runThreadRagSearch(ragQuery, seq);
+    }, 220);
+  }
+
+  async function runThreadRagSearch(trimmed, seq) {
     try {
       const res = await fetch("/v1/rag/threads/search?q=" + encodeURIComponent(trimmed) + "&limit=20", { credentials: "same-origin" });
       if (seq !== ragSeq) return;
@@ -56991,21 +57003,19 @@ function subsCardPreview(item) {
 
   if (searchInput) {
     searchInput.addEventListener("input", () => {
-      if (ragDebounce) window.clearTimeout(ragDebounce);
-      ragDebounce = window.setTimeout(() => runThreadRagSearch(searchInput.value), 220);
+      updateThreadSearch(searchInput.value, true);
     });
     searchInput.addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
         e.preventDefault();
-        if (ragDebounce) window.clearTimeout(ragDebounce);
-        runThreadRagSearch(searchInput.value);
+        updateThreadSearch(searchInput.value);
       }
     });
   }
   if (searchClearBtn) {
     searchClearBtn.addEventListener("click", () => {
       if (searchInput) searchInput.value = "";
-      runThreadRagSearch("");
+      updateThreadSearch("");
     });
   }
   let menuHistoryDepth = 0;
@@ -61423,14 +61433,23 @@ function subsCardPreview(item) {
     const d = snap && typeof snap === "object" ? snap : {};
     const now = Date.now();
     const backlog = Array.isArray(d.backlog) ? d.backlog : (Array.isArray(d.backlog?.items) ? d.backlog.items : []);
-    const openPrs = Array.isArray(d.open_prs) ? d.open_prs : (Array.isArray(d.open_prs?.items) ? d.open_prs.items : []);
+    const unavailable = source => source?.ok === false || source?.available === false || source?.stale === true
+      || ["unavailable", "unknown", "stale"].includes(source?.status);
+    const listOrNull = source => unavailable(source) ? null
+      : Array.isArray(source) ? source : Array.isArray(source?.items) ? source.items : null;
+    const knownPrs = listOrNull(d.open_prs);
+    const openPrs = knownPrs ?? [];
     const wtInfo = window.fwNormalizeWorktrees(d.worktrees);
     const wts = wtInfo.items || [];
     const gq = d.gate_queue || {};
     const gRunning = Array.isArray(gq.running) ? gq.running : [];
     const gQueued = Array.isArray(gq.queued) ? gq.queued : [];
-    const mergedRecent = Array.isArray(d.merged_recent) ? d.merged_recent : (Array.isArray(d.merged_prs?.items) ? d.merged_prs.items : []);
-    const mergedCount = typeof d.merged_count === "number" ? d.merged_count : (mergedRecent.length || null);
+    const mergedSource = d.merged_recent ?? d.merged_prs;
+    const mergedRows = listOrNull(mergedSource);
+    const mergedRecent = mergedRows ?? [];
+    const count = d.merged_count ?? d.merged_prs?.count;
+    const mergedCount = unavailable(mergedSource) ? null
+      : Number.isSafeInteger(count) && count >= 0 ? count : mergedRows?.length ?? null;
     if (mergedCount != null && pmLastMergedCount != null && mergedCount > pmLastMergedCount) {
       pmMergedPulseUntil = now + PM_FLOW_ACTIVE_WINDOW_MS;
     }
@@ -61447,7 +61466,7 @@ function subsCardPreview(item) {
     const recentTrace = Boolean(window.__fwOrbitTraceTs && (now - window.__fwOrbitTraceTs) <= PM_FLOW_ACTIVE_WINDOW_MS);
     const liveProgressActive = (activeAgents != null && activeAgents > 0) || subRunning > 0 || promptActive || recentTrace;
     const liveGateActive = gRunning.length > 0;
-    const liveMergedActive = pmMergedPulseUntil > now;
+    const liveMergedActive = mergedCount > 0 && pmMergedPulseUntil > now;
 
     const queueItems = backlog.slice(0, 12).map((b) => ({
       name: b.title || b.id || String(b),
@@ -61504,8 +61523,8 @@ function subsCardPreview(item) {
         step: "03",
         label: "Review",
         accent: "#a78bfa",
-        count: reviewItems.length,
-        status: reviewItems.length >= 6 ? "BACKLOGGED" : (reviewItems.length ? "IN REVIEW" : "CLEAR"),
+        count: knownPrs === null ? null : reviewItems.length,
+        status: knownPrs === null ? "UNKNOWN" : reviewItems.length >= 6 ? "BACKLOGGED" : (reviewItems.length ? "IN REVIEW" : "CLEAR"),
         bottleneck: reviewItems.length >= 6,
         liveActive: liveGateActive && reviewItems.length > 0,
         items: reviewItems
@@ -61527,7 +61546,7 @@ function subsCardPreview(item) {
         label: "Merged / Shipped",
         accent: "#34d399",
         count: mergedCount,
-        status: mergedCount != null ? "SHIPPED" : "UNKNOWN",
+        status: mergedCount == null ? "UNKNOWN" : mergedCount ? "SHIPPED" : "NONE",
         bottleneck: false,
         liveActive: liveMergedActive,
         items: mergedItems
@@ -72540,7 +72559,7 @@ function openServerOrigin(raw) {
     if (updCurrentTag) updCurrentTag.textContent = v;
     ["settingsCoreBundledStatus", "coreBundledStatus"].forEach((id) => {
       const el = document.getElementById(id);
-      if (el) el.textContent = "Bundled Rust Core (fw-core " + v + ") · Local IPC ready · Zero cloud relay";
+      if (el) el.textContent = "Bundled Rust Core (fw-core " + v + ") · Local IPC unverified · Cloud relay unknown";
     });
   }
   function applyUpdaterState(d) {

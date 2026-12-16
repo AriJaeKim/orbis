@@ -152,6 +152,32 @@ mod project_memory {
     }
 
     #[test]
+    fn project_memory_stale_evidence_patch_conflicts_even_in_the_same_millisecond() {
+        let (_root, svc, _) = session_harness();
+        let original = body(&send(&svc, "POST", A, entry("old")))["memory"].clone();
+        let item = format!("{A}/{}", original["id"].as_str().unwrap());
+        let rev = &original["updated_at_ms"];
+        let patch = |data| send(&svc, "PATCH", &item, data);
+        assert_eq!(patch(json!({"expected_updated_at_ms":rev})).status, 400);
+        assert_eq!(
+            patch(json!({"expected_updated_at_ms":null,"pinned":true})).status,
+            400
+        );
+        let edited = patch(json!({"expected_updated_at_ms":rev,"content":"new"}));
+        assert_eq!(edited.status, 200);
+        let next = body(&edited)["memory"]["updated_at_ms"].as_i64().unwrap();
+        assert!(next > rev.as_i64().unwrap());
+        let stale = patch(json!({"expected_updated_at_ms":rev,"evidence_ref":"file:9"}));
+        assert_eq!(stale.status, 409);
+        assert_eq!(code(&stale), "project_memory_changed");
+        let current = body(&send(&svc, "GET", A, Value::Null));
+        assert_eq!(current["memories"][0]["evidence_ref"], "src/lib.rs:8");
+        let saved = patch(json!({"expected_updated_at_ms":next,"evidence_ref":"file:9"}));
+        assert_eq!(body(&saved)["memory"]["content"], "new");
+        assert_eq!(body(&saved)["memory"]["evidence_ref"], "file:9");
+    }
+
+    #[test]
     fn deleting_project_purges_only_its_memories_before_id_reuse() {
         let (root, svc, _) = session_harness();
         let docs = DesignDocStore::new(&root);
@@ -188,6 +214,40 @@ mod project_memory {
         }
         assert_eq!(send("POST", B, entry("other project")).status, 201);
 
+        // Simulate registry replacement failure after the intent was persisted.
+        let registry = root.join("projects.json");
+        let before = std::fs::read(&registry).unwrap();
+        let failed =
+            projects::commit_delete(&root, &[], "a", || Err(std::io::Error::other("full")));
+        assert_eq!(failed.status, 500);
+        assert_eq!(std::fs::read(&registry).unwrap(), before);
+        assert_eq!(
+            body(&send("GET", A, Value::Null))["memories"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        // Retrying via a different mutation must cancel the uncommitted intent.
+        assert_eq!(
+            send("PATCH", "/v1/projects/b", json!({"name":"B"})).status,
+            200
+        );
+        assert_eq!(
+            body(&send("GET", A, Value::Null))["memories"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // Interrupt after the registry commit, then retry the same DELETE.
+        std::fs::write(root.join("projects.json.deleting"), "a").unwrap();
+        let mut rows: Vec<Value> =
+            serde_json::from_slice(&std::fs::read(&registry).unwrap()).unwrap();
+        rows.retain(|row| row["id"] != "a");
+        std::fs::write(&registry, serde_json::to_vec(&rows).unwrap()).unwrap();
+        assert_eq!(send("GET", A, Value::Null).status, 404);
         assert_eq!(send("DELETE", "/v1/projects/a", Value::Null).status, 200);
         assert!(
             svc.project_memory
@@ -198,6 +258,14 @@ mod project_memory {
         assert_eq!(send("POST", A, entry("late write")).status, 404);
         assert_eq!(send("POST", "/v1/projects", project_a).status, 201);
         assert_eq!(body(&send("GET", A, Value::Null))["memories"], json!([]));
+        assert_eq!(send("POST", A, entry("another")).status, 201);
+        assert_eq!(send("DELETE", "/v1/projects/a", Value::Null).status, 200);
+        assert!(
+            svc.project_memory
+                .query_project_memory("a", "", MAX_ENTRIES)
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
             body(&send("GET", B, Value::Null))["memories"][0]["content"],
             "other project"

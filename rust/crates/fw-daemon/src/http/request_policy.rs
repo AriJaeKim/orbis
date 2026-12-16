@@ -189,6 +189,7 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::HookTimerRun(_) => "POST",
         Resource::HookTimerLogs(_) | Resource::ScheduleArtifact(..) => ALLOW,
         Resource::WakeInbox | Resource::PrWatches | Resource::PrCiLogs(_) => ALLOW,
+        Resource::PrWatchSettings => "PUT",
         Resource::PrWatchCreate | Resource::PrCiRerun(_) => "POST",
         Resource::PrUnwatch(_) => "DELETE",
     }
@@ -309,7 +310,9 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         Resource::DeviceScreenshot(_) | Resource::DeviceAction(_) => MAX_DEVICE_BODY_BYTES,
         Resource::PreviewOpen | Resource::PreviewScreenshot => MAX_PREVIEW_BODY_BYTES,
         Resource::PreviewHtmlValidate => crate::html_render_safety::MAX_PAGE_BYTES as usize,
-        Resource::PrWatchCreate | Resource::PrCiRerun(_) => MAX_PR_WATCH_BODY_BYTES,
+        Resource::PrWatchSettings | Resource::PrWatchCreate | Resource::PrCiRerun(_) => {
+            MAX_PR_WATCH_BODY_BYTES
+        }
         _ => MAX_BODY_BYTES,
     }
 }

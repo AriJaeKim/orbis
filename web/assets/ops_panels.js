@@ -19,7 +19,7 @@
   const HINT_NO_HARNESSES = "No custom harnesses registered. Add one in Settings \u2192 Providers \u2192 Custom Harnesses.";
   // Daemon error codes that mean "off / not set up" rather than a transient failure: [tag, setup hint].
   const AVAILABILITY = Object.freeze({
-    pr_watch_unavailable: ["DISABLED", "PR watching is off. Set \"pr_watch\": {\"enabled\": true} in the fw-daemon config and restart it."],
+    pr_watch_unavailable: ["DISABLED", "PR watching is off. Enable it in Settings → PR Watch & CI Logs on the primary daemon."],
     sessions_unavailable: ["UNCONFIGURED", "Delegates need the fw-daemon session service, which is not attached. Restart fw-daemon with sessions enabled."],
     runner_unconfigured: ["UNCONFIGURED", "No delegate runner is configured. Install and sign in to a provider CLI under Settings \u2192 Providers."],
     harness_store_unavailable: ["UNAVAILABLE", "The custom harness registry is unavailable. Check that the fw-daemon state directory exists and is writable."]

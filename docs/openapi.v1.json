@@ -1505,6 +1505,12 @@
               "null"
             ]
           },
+          "expected_updated_at_ms": {
+            "default": null,
+            "description": "Compare against the last read revision when supplied by the client.",
+            "format": "int64",
+            "type": "integer"
+          },
           "key": {
             "default": null,
             "type": "string"
@@ -4503,6 +4509,22 @@
         "x-audience": "Operator"
       }
     },
+    "/v1/prs/settings": {
+      "put": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Enable or disable PR polling",
+        "x-audience": "Operator"
+      }
+    },
     "/v1/prs/watch": {
       "post": {
         "responses": {
@@ -5309,6 +5331,22 @@
         ],
         "summary": "Transcribe prompt audio",
         "x-audience": "Ui"
+      }
+    },
+    "/v1/updater/check": {
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Check for an updater release",
+        "x-audience": "Operator"
       }
     },
     "/v1/updater/remove": {

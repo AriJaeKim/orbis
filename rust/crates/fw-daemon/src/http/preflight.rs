@@ -195,6 +195,7 @@ pub(super) fn preflight_head<'a>(
                 | Resource::PreviewHtmlValidate
                 | Resource::WakeInbox
                 | Resource::PrWatches
+                | Resource::PrWatchSettings
                 | Resource::PrWatchCreate
                 | Resource::PrUnwatch(_)
                 | Resource::PrCiLogs(_)

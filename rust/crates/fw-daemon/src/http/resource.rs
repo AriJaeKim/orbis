@@ -216,6 +216,8 @@ pub(super) enum Resource<'a> {
     WakeInbox,
     /// `GET /v1/prs`.
     PrWatches,
+    /// `PUT /v1/prs/settings`.
+    PrWatchSettings,
     /// `POST /v1/prs/watch`.
     PrWatchCreate,
     /// `DELETE /v1/prs/watch/{id}`.
