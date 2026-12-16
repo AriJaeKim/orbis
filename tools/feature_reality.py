@@ -136,16 +136,15 @@ def family_status(routes, registered, called):
 
 def mounted(entry):
     """Follow relative runtime imports, checking component use at each JSX edge."""
-    entry = entry.resolve()
-    pending, seen, deferred = [entry], {}, []
+    entry, pending, seen, deferred = entry.resolve(), [entry.resolve()], {}, []
     while pending or deferred:
         if not pending:
-            ready = [t for t, names in deferred if t not in seen and any(
-                re.search(rf"<{re.escape(n)}(?=[\s/>])", text) for n in names for text in seen.values())]
+            ready = [t for t, ns in deferred if t not in seen and any(
+                re.search(rf"<{re.escape(n)}(?=[\s/>])", s) for n in ns for s in seen.values())]
             if not ready:
                 break
             pending.extend(ready)
-            deferred = [(t, names) for t, names in deferred if t not in ready]
+            deferred = [(t, ns) for t, ns in deferred if t not in ready]
             continue
         path = pending.pop()
         if path in seen:
@@ -156,34 +155,24 @@ def mounted(entry):
                 r"""["'](\.[\w./-]+)["']""", source):
             names, relative = match.groups()
             base = (path.parent / relative).resolve()
-            extensions = (".tsx", ".ts", ".jsx", ".js")
-            stem = base.with_suffix("") if base.suffix in extensions else base
-            candidates = (Path(f"{prefix}{ext}") for prefix in (stem, base / "index")
-                          for ext in extensions)
-            target = next((file for file in candidates if file.is_file()), None)
-            if not target or not target.is_relative_to(entry.parent) or "__tests__" in target.parts:
-                continue
-            if {"test", "spec"} & set(target.stem.split(".")):
+            exts = (".tsx", ".ts", ".jsx", ".js")
+            stem = base.with_suffix("") if base.suffix in exts else base
+            target = next((f for p in (stem, base / "index") for e in exts if (f := Path(f"{p}{e}")).is_file()), None)
+            if not target or not target.is_relative_to(entry.parent) or "__tests__" in target.parts or ({"test", "spec"} & set(target.stem.split("."))):
                 continue
             if target.suffix in (".tsx", ".jsx"):
                 if match[0].startswith("export"):
-                    # An index can re-export unused siblings. Require JSX in an importer.
                     if not any(re.search(rf"<{target.stem}(?=[\s/>])", text) for text in seen.values()):
                         deferred.append((target, [target.stem]))
                         continue
                     pending.append(target)
                     continue
                 if names:
-                    local = [part.strip().split()[-1] for part in names.strip("{} \n").split(",")
-                             if part.strip() and not part.strip().startswith("type ")]
-                    haystacks = (source,)
+                    local, haystacks = [p.strip().split()[-1] for p in names.strip("{} \n").split(",") if p.strip() and not p.strip().startswith("type ")], (source,)
                 else:
-                    prefix = source[max(0, match.start() - 300):match.start()]
-                    lazy = re.search(r"(export\s+const\s+\{[^;]*?)?Panel:\s*(\w+)[^;]*$", prefix)
-                    local = [lazy[2] if lazy else target.stem]
-                    haystacks = seen.values() if (lazy and lazy[1]) else (source,)
-                if not any(re.search(r"<" + re.escape(name) + r"(?=[\s/>])", text)
-                           for name in local for text in haystacks):
+                    lazy = re.search(r"(export\s+const\s+\{[^;]*?)?Panel:\s*(\w+)[^;]*$", source[max(0, match.start() - 300):match.start()])
+                    local, haystacks = [lazy[2] if lazy else target.stem], (seen.values() if (lazy and lazy[1]) else (source,))
+                if not any(re.search(r"<" + re.escape(n) + r"(?=[\s/>])", t) for n in local for t in haystacks):
                     if not names and lazy and lazy[1]:
                         deferred.append((target, local))
                     continue
