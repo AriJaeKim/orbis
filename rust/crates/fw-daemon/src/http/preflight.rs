@@ -208,6 +208,7 @@ pub(super) fn preflight_head<'a>(
                 | Resource::TeamInvite
                 | Resource::TeamRole
                 | Resource::GlassesHud
+                | Resource::Attachments
         ) && token.is_none()
             || token.is_some_and(|token| !authorized(head, token, web_host_cookie_auth)))
     {

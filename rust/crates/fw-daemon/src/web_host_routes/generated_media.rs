@@ -25,15 +25,26 @@ pub(super) fn collect(images: &mut Vec<PathBuf>, event: &serde_json::Map<String,
 
 fn output(event: &serde_json::Map<String, Value>) -> Option<&str> {
     let item = match event.get("type").or_else(|| event.get("method"))?.as_str()? {
-        "item.completed" => event.get("item")?,
+        "item.completed" | "item_completed" => event.get("item")?,
         "item/completed" => event.get("params")?.get("item")?,
+        "event_msg" => {
+            let payload = event.get("payload")?;
+            if !matches!(payload.get("type")?.as_str()?, "item_completed" | "item.completed") {
+                return None;
+            }
+            payload.get("item")?
+        }
         _ => return None,
     };
-    if !matches!(
+    let is_image = matches!(
         item["type"].as_str()?,
         "imageGeneration" | "image_generation" | "image_generation_call"
-    ) || item.get("status").is_some_and(|v| v != "completed")
-    {
+    ) || (item["type"].as_str()? == "Extension"
+        && matches!(
+            item.get("kind").and_then(Value::as_str),
+            Some("image_gen.generation" | "image_generation")
+        ));
+    if !is_image || item.get("status").is_some_and(|v| v != "completed") {
         return None;
     }
     item.get("savedPath").or_else(|| item.get("saved_path"))?.as_str()
@@ -41,9 +52,19 @@ fn output(event: &serde_json::Map<String, Value>) -> Option<&str> {
 
 fn stage(src: &Path, base: &Path, state: &Path) -> Option<PathBuf> {
     storage::verify_local_path(src, false).ok()?;
-    let rel = src.strip_prefix(base).ok()?;
+    let policy = file_policy::load(Some(state)).ok()?;
+    if !file_policy::visible_path(src, &policy) {
+        return None;
+    }
+    storage::verify_file_no_reparse(src).ok()?;
+    let canonical = std::fs::canonicalize(src).ok()?;
+    let canonical_base = std::fs::canonicalize(base).ok()?;
+    let rel = canonical.strip_prefix(&canonical_base).ok()?;
     if rel.components().count() != 2
-        || src.extension()? != "png"
+        || !canonical
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("png"))
         || rel.iter().any(|s| {
             s.to_str().is_none_or(|name| {
                 name.starts_with('.')
@@ -52,16 +73,6 @@ fn stage(src: &Path, base: &Path, state: &Path) -> Option<PathBuf> {
                         .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
             })
         })
-    {
-        return None;
-    }
-    let policy = file_policy::load(Some(state)).ok()?;
-    if !file_policy::visible_path(src, &policy) {
-        return None;
-    }
-    storage::verify_file_no_reparse(src).ok()?;
-    let canonical = std::fs::canonicalize(src).ok()?;
-    if !canonical.starts_with(std::fs::canonicalize(base).ok()?)
         || !file_policy::visible_path(&canonical, &policy)
     {
         return None;
@@ -186,5 +197,42 @@ mod tests {
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
         std::fs::write(&src, b"not an image").unwrap();
         assert!(stage(&src, &base, temp.path()).is_none());
+    }
+
+    #[test]
+    fn codex_extension_image_gen_event_captures_saved_path() {
+        let direct = serde_json::json!({
+            "type": "item.completed",
+            "item": {
+                "type": "Extension",
+                "kind": "image_gen.generation",
+                "status": "completed",
+                "savedPath": "C:/tmp/a.png"
+            }
+        });
+        assert_eq!(output(direct.as_object().unwrap()), Some("C:/tmp/a.png"));
+        let wrapped = serde_json::json!({
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "item": {
+                    "type": "Extension",
+                    "kind": "image_gen.generation",
+                    "status": "completed",
+                    "savedPath": "C:/tmp/b.png"
+                }
+            }
+        });
+        assert_eq!(output(wrapped.as_object().unwrap()), Some("C:/tmp/b.png"));
+        let other_ext = serde_json::json!({
+            "type": "item.completed",
+            "item": {
+                "type": "Extension",
+                "kind": "other.tool",
+                "status": "completed",
+                "savedPath": "C:/tmp/c.png"
+            }
+        });
+        assert!(output(other_ext.as_object().unwrap()).is_none());
     }
 }
