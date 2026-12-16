@@ -36541,15 +36541,61 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       window.__fwLastPromptText = promptText;
       let detachedAttachments = [];
       const MAX_COMPOSER_ATTACHMENTS = 8;
+      const failedRecoveries = window.__fwFailedAttachmentRecoveries
+        || (window.__fwFailedAttachmentRecoveries = new Map());
+      if (!window.__fwFailedAttachmentRecoveryBound && typeof document !== "undefined" && typeof document.addEventListener === "function") {
+        window.__fwFailedAttachmentRecoveryBound = true;
+        document.addEventListener("click", (ev) => {
+          const btn = ev?.target?.closest?.("[data-fw-failed-attach-action]");
+          if (!btn) return;
+          const id = btn.getAttribute("data-fw-failed-attach-id") || "";
+          const action = btn.getAttribute("data-fw-failed-attach-action") || "";
+          const rec = failedRecoveries.get(id);
+          const row = btn.closest?.(".orch-entry") || btn.parentElement;
+          const pair = row?.querySelectorAll?.(`[data-fw-failed-attach-id="${id}"]`) || [btn];
+          if (!rec) {
+            pair.forEach((el) => { el.disabled = true; });
+            return;
+          }
+          if (action === "restore") {
+            if (Number(state.attachmentUploads) > 0) {
+              window.showToast?.("Wait for current uploads to finish before restoring");
+              return;
+            }
+            if (state.attachments.length + rec.items.length > MAX_COMPOSER_ATTACHMENTS) {
+              window.showToast?.("Remove some attachments first (max " + MAX_COMPOSER_ATTACHMENTS + " files)");
+              return;
+            }
+            failedRecoveries.delete(id);
+            state.attachments = state.attachments.concat(rec.items);
+            if (!String(draft.value || "").trim() && !String(inline.value || "").trim() && rec.promptText) {
+              inline.value = rec.promptText;
+              draft.value = rec.promptText;
+            }
+            renderAttachments();
+            updateGoalClarity();
+            pair.forEach((el) => { el.disabled = true; });
+            btn.textContent = "Restored";
+          } else if (action === "discard") {
+            failedRecoveries.delete(id);
+            window.__fwReleaseAttachments?.(rec.items);
+            pair.forEach((el) => { el.disabled = true; });
+            btn.textContent = "Discarded";
+          }
+        });
+      }
       const restoreOrStashDetachedAttachments = (items, failedPromptText) => {
         if (!items.length) return false;
-        const composerIdle = !String(draft.value || "").trim() && !String(inline.value || "").trim() && !state.attachments.length && !(Number(state.attachmentUploads) > 0);
+        const composerIdle = !String(draft.value || "").trim() && !String(inline.value || "").trim()
+          && !state.attachments.length && !(Number(state.attachmentUploads) > 0);
         if (composerIdle) {
           state.attachments = items.slice();
           renderAttachments();
           return true;
         }
         const saved = items.slice();
+        const recoveryId = "fa_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8);
+        failedRecoveries.set(recoveryId, { items: saved, promptText: failedPromptText || "" });
         const names = saved.map((a) => String(a?.name || "file")).join(", ");
         const entry = typeof addEntry === "function"
           ? addEntry("system", "Attachments", "Send failed; kept separate from your current draft: " + names + " ")
@@ -36559,36 +36605,14 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           restoreBtn.type = "button";
           restoreBtn.className = "mini-btn";
           restoreBtn.textContent = "Restore to composer";
+          restoreBtn.setAttribute("data-fw-failed-attach-id", recoveryId);
+          restoreBtn.setAttribute("data-fw-failed-attach-action", "restore");
           const dismissBtn = document.createElement("button");
           dismissBtn.type = "button";
           dismissBtn.className = "mini-btn";
           dismissBtn.textContent = "Discard";
-          restoreBtn.addEventListener("click", () => {
-            if (Number(state.attachmentUploads) > 0) {
-              window.showToast?.("Wait for current uploads to finish before restoring");
-              return;
-            }
-            if (state.attachments.length + saved.length > MAX_COMPOSER_ATTACHMENTS) {
-              window.showToast?.("Remove some attachments first (max " + MAX_COMPOSER_ATTACHMENTS + " files)");
-              return;
-            }
-            state.attachments = state.attachments.concat(saved);
-            if (!String(draft.value || "").trim() && !String(inline.value || "").trim() && failedPromptText) {
-              inline.value = failedPromptText;
-              draft.value = failedPromptText;
-            }
-            renderAttachments();
-            updateGoalClarity();
-            restoreBtn.disabled = true;
-            dismissBtn.disabled = true;
-            restoreBtn.textContent = "Restored";
-          });
-          dismissBtn.addEventListener("click", () => {
-            window.__fwReleaseAttachments?.(saved);
-            restoreBtn.disabled = true;
-            dismissBtn.disabled = true;
-            dismissBtn.textContent = "Discarded";
-          });
+          dismissBtn.setAttribute("data-fw-failed-attach-id", recoveryId);
+          dismissBtn.setAttribute("data-fw-failed-attach-action", "discard");
           entry.row.append(restoreBtn, " ", dismissBtn);
         }
         window.showToast?.("Previous send failed; its attachments were kept separate from your current draft");
@@ -36607,7 +36631,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           }
           updateGoalClarity();
         }
-        return Promise.resolve(submitComposer(undefined, { promptId, skipNlRoute: true, skipEnsureThread: true, adhoc: true, attachments, livePrompt: promptText, queuedPrompt: opts?.queued ? promptText : undefined }))
+        return Promise.resolve(submitComposer(undefined, {
+          promptId, skipNlRoute: true, skipEnsureThread: true, adhoc: true, attachments,
+          livePrompt: promptText, queuedPrompt: opts?.queued ? promptText : undefined
+        }))
           .catch((err) => ({ ok: false, error: err?.message || "request failed" }))
           .then((result) => {
             const composerIdle = !String(draft.value || "").trim() && !String(inline.value || "").trim() && !state.attachments.length && !(Number(state.attachmentUploads) > 0);

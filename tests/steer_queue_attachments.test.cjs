@@ -441,13 +441,14 @@ test("runLiveOrchPrompt detaches composer attachments before async thread creati
   assert.match(livePromptSrc, /renderAttachments\(\)/);
 });
 
-test("failed async send preserves detached attachments with recovery buttons and does not restore Ad-Hoc caption during active upload", async () => {
+test("failed async send preserves detached attachments with recovery buttons across thread-switch DOM rebuild and guards Ad-Hoc caption", async () => {
   const finishSrc = section("function finishAdhocDispatch(result, promptText, canRestoreDraft) {", "async function runLiveOrchPrompt(message, opts) {");
   const helperSrc = section("const MAX_COMPOSER_ATTACHMENTS = 8;", "if (adhocSend) {");
   const adhocSrc = section("if (adhocSend) {", "if (opts?.overview) openPage(true);");
   const released = [];
   const toasts = [];
   const entries = [];
+  const docListeners = [];
   let rendered = 0;
   let clarity = 0;
   const draft = { value: "Old caption" };
@@ -456,6 +457,32 @@ test("failed async send preserves detached attachments with recovery buttons and
   const oldImg2 = { name: "old2.png", previewUrl: "blob:old2" };
   const state = { attachments: [oldImg], attachmentUploads: 0 };
   let rejectSubmit;
+  const wireDelegatedRow = (row) => {
+    row.querySelectorAll = (sel) => {
+      const m = /data-fw-failed-attach-id="([^"]+)"/.exec(sel);
+      if (!m) return [];
+      return row.children.filter((c) => c && typeof c.getAttribute === "function" && c.getAttribute("data-fw-failed-attach-id") === m[1]);
+    };
+    return row;
+  };
+  const simulateThreadSwitchClone = (row) => {
+    const rebuilt = wireDelegatedRow(makeEl("div"));
+    for (const child of row.children) {
+      if (child && typeof child.getAttribute === "function") {
+        const clone = makeEl("button");
+        clone.textContent = child.textContent;
+        clone.setAttribute("data-fw-failed-attach-id", child.getAttribute("data-fw-failed-attach-id"));
+        clone.setAttribute("data-fw-failed-attach-action", child.getAttribute("data-fw-failed-attach-action"));
+        clone.parentElement = rebuilt;
+        clone.closest = (sel) => (sel === "[data-fw-failed-attach-action]" ? clone : rebuilt);
+        rebuilt.append(clone);
+      }
+    }
+    return rebuilt;
+  };
+  const clickDoc = (el) => {
+    for (const fn of docListeners) fn({ target: el });
+  };
   const ctx = vm.createContext({
     draft,
     inline,
@@ -466,9 +493,12 @@ test("failed async send preserves detached attachments with recovery buttons and
     promptText: "Old caption",
     attachments: [oldImg],
     detachedAttachments: [],
-    document: { createElement: (tag) => makeEl(tag) },
+    document: {
+      createElement: (tag) => makeEl(tag),
+      addEventListener: (type, fn) => { if (type === "click") docListeners.push(fn); }
+    },
     addEntry: (role, label, text) => {
-      const entry = { role, label, text, row: makeEl("div") };
+      const entry = { role, label, text, row: wireDelegatedRow(makeEl("div")) };
       entries.push(entry);
       return entry;
     },
@@ -514,32 +544,37 @@ test("failed async send preserves detached attachments with recovery buttons and
   const recoveryEntries = entries.filter((e) => e.label === "Attachments");
   assert.equal(recoveryEntries.length, 2);
 
+  // Simulate thread-switch HTML serialization/reconstruction (brand-new buttons, no per-element listeners).
+  const rebuilt1 = simulateThreadSwitchClone(recoveryEntries[0].row);
+  const rebuilt2 = simulateThreadSwitchClone(recoveryEntries[1].row);
+  const [restore1, discard1] = rebuilt1.children;
+  const [, discard2] = rebuilt2.children;
+
   // Clicking Restore while uploading is blocked; exceeding 8-file cap is also blocked.
-  const [restore1, discard1] = recoveryEntries[0].row.children.filter((c) => c && typeof c.click === "function");
-  restore1.click();
+  clickDoc(restore1);
   assert.deepEqual(state.attachments, []);
   assert.match(toasts.at(-1), /Wait for current uploads/i);
   state.attachmentUploads = 0;
   state.attachments = Array.from({ length: 8 }, (_, i) => ({ name: "f" + i + ".png" }));
-  restore1.click();
+  clickDoc(restore1);
   assert.equal(state.attachments.length, 8);
   assert.match(toasts.at(-1), /max 8 files/i);
   assert.equal(restore1.disabled, false);
 
   // Once composer has room, Restore recovers oldImg + caption into BOTH inline and draft (survives updateGoalClarity).
   state.attachments = [];
-  restore1.click();
+  clickDoc(restore1);
   assert.deepEqual(state.attachments, [oldImg]);
   assert.equal(inline.value, "Old caption");
   assert.equal(draft.value, "Old caption");
   assert.equal(restore1.disabled, true);
   assert.equal(discard1.disabled, true);
 
-  // Clicking Discard on the second recovery entry releases oldImg2 without touching state.attachments.
-  const [, discard2] = recoveryEntries[1].row.children.filter((c) => c && typeof c.click === "function");
-  discard2.click();
+  // Clicking Discard on the second reconstructed entry releases oldImg2 without touching state.attachments.
+  clickDoc(discard2);
   assert.deepEqual(released, [oldImg2]);
   assert.deepEqual(state.attachments, [oldImg]);
+  assert.equal(ctx.window.__fwFailedAttachmentRecoveries.size, 0);
 });
 
 test("extracted runFollowUp remains compatible without queuedAttachments in scope", async () => {
