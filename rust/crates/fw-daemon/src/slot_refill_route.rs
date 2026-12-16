@@ -10,6 +10,7 @@ pub(super) struct Selection {
     pub model: String,
     pub effort: Option<crate::dispatch_eval::EffortLevel>,
     pub revision: String,
+    pub position: (String, i64),
 }
 
 pub(super) struct Routes<'a> {
@@ -68,8 +69,12 @@ impl<'a> Routes<'a> {
     }
 
     pub fn admission(&self, prompt: &str) -> Option<AutoRoutePolicy> {
+        // Reload mutable grants while retaining the startup-frozen security flags.
+        self.classify(&self.store.load().ok()?, prompt)
+    }
+
+    fn classify(&self, admitted: &AutoPolicy, prompt: &str) -> Option<AutoRoutePolicy> {
         let t = self.toggles;
-        let admitted = self.policy.as_ref()?;
         if t.auto_delegation.as_ref().is_some_and(|d| !d.enabled)
             || admitted.auto_delegate_mode == AutoDelegateMode::Off
             || self.store.frozen_security_flags().requires_confirmation(prompt, &[]).ok()?
@@ -92,11 +97,12 @@ impl<'a> Routes<'a> {
         id: &str,
         prompt: &str,
         revision: String,
+        position: (String, i64),
         snapshot: &SlotSnapshot,
     ) -> Option<String> {
         let t = self.toggles;
         let admitted = self.policy.as_ref()?;
-        let mut policy = self.admission(prompt)?;
+        let mut policy = self.classify(admitted, prompt)?;
         let task = policy.task.take()?;
         let now = chrono::Utc::now();
         if admitted.auto_adjust_capabilities {
@@ -168,6 +174,7 @@ impl<'a> Routes<'a> {
                     model,
                     effort,
                     revision,
+                    position,
                 },
             );
             return Some(provider.to_owned());
