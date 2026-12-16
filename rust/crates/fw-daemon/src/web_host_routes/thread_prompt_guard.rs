@@ -97,14 +97,67 @@ impl Drop for ActiveThreadPrompt<'_> {
     fn drop(&mut self) {
         let mut active = self.config.active_thread_prompts.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(state) = active.remove(&self.id)
-            && state.recorded
-            && let Err(error) = self.config.finish_recorded_prompt(
-                &self.id, crate::restart_continuation::RunStatus::Failed,
-            )
-        {
-            eprintln!("warning: failed to settle recorded prompt: {error}");
+        if let Some(state) = active.remove(&self.id) {
+            if state.recorded
+                && let Err(error) = self.config.finish_recorded_prompt(
+                    &self.id, crate::restart_continuation::RunStatus::Failed,
+                )
+            {
+                eprintln!("warning: failed to settle recorded prompt: {error}");
+            }
+            self.config.active_prompt_count.fetch_sub(1, Ordering::Release);
         }
         PROMPT_INTERRUPT.replace(self.previous.take());
     }
+}
+
+#[test]
+fn thread_prompt_guard_slot_refill_counts_prompts_without_locking_the_map() {
+    use crate::runner::{SessionService, StartDelegateRequest, StubAgentRunner};
+    use crate::threads::NewThread;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let root = crate::storage::tests::TempDir::new("prompt-refill-lock-order");
+    let svc = SessionService::new(ThreadStore::open(root.path()).unwrap(), Arc::new(StubAgentRunner::new()));
+    let now = Utc::now();
+    let parent = svc.create_thread(NewThread {
+        id: None, title: "Refill".into(), provider: "codex".into(),
+        model: "gpt-6.3-astra".into(), project_id: None,
+    }, now).unwrap();
+    let store = svc.thread_store();
+    let web = WebHostConfig::new();
+    let cfg = web.clone().with_prompt_threads(store.clone());
+    let prompt = cfg.begin_thread_prompt(&parent.id).unwrap();
+    assert!(cfg.begin_thread_prompt(&parent.id).is_none());
+    let request = StartDelegateRequest {
+        parent_thread_id: parent.id.clone(), provider: parent.provider, model: parent.model,
+        prompt: "Review docs".into(), ..Default::default()
+    };
+    let (sampled, rx) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let map = cfg.active_thread_prompts.lock().unwrap();
+        let worker = scope.spawn(|| {
+            svc.create_refill_delegate(request, None, &mut |active| {
+                assert_eq!(active, 0);
+                assert!(store.try_lock().is_err());
+                sampled.send(web.active_prompt_count()).unwrap();
+                Ok(())
+            }, now)
+        });
+        // Bound the wait: on regression, unwinding releases the map before joining.
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Some(1));
+        let threads = store.lock().unwrap();
+        assert_eq!(map.len(), 1);
+        drop(threads);
+        drop(map);
+        worker.join().unwrap().unwrap();
+    });
+    drop(prompt);
+    assert_eq!(web.active_prompt_count(), Some(0));
+    let lock = store.lock().unwrap().try_lock_thread_prompt(&parent.id).unwrap().unwrap();
+    let recovered = cfg.begin_thread_prompt_with_lock(&parent.id, Some(lock)).unwrap();
+    assert_eq!(web.active_prompt_count(), Some(1));
+    drop(recovered);
+    assert_eq!(web.active_prompt_count(), Some(0));
 }

@@ -218,3 +218,23 @@ fn check_concurrent_admission(provider_limit: bool, pacing: bool, independent: b
     ));
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn slot_refill_never_admits_a_partial_stream_scan() {
+    let root = crate::storage::tests::TempDir::new("refill-stream-scan");
+    let svc = SessionService::new(ThreadStore::open(root.path()).unwrap(), Arc::new(StubAgentRunner::new()));
+    parent_thread(&svc, "parent");
+    for id in ["one", "two"] {
+        svc.create_delegate(delegate_request(id, "parent"), Utc::now()).unwrap();
+    }
+    let toggles = crate::toggles::ToggleStore::new(root.path());
+    let patch = serde_json::from_value(serde_json::json!({
+        "auto_delegation": {"enabled": true, "mode": "smart", "max_streams": "1", "agent_count": "9"}
+    })).unwrap();
+    toggles.apply_patch(&patch, 1).unwrap();
+    let result = SessionService::check_stream_limits(
+        &svc.thread_store().lock().unwrap(), &toggles.load().unwrap(), "codex",
+        Some(&mut |_| panic!("blocked scan must not report partial occupancy")),
+    );
+    assert!(matches!(result, Err(ServiceError::Runner(RunnerError::AtCapacity { limit: 1 }))));
+}

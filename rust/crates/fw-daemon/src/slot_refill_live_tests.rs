@@ -212,15 +212,27 @@ fn slot_refill_skips_nested_workspace_conflict_for_last_slot() {
             .unwrap()
     };
     enqueue("busy", "P0", "in_progress", Some("workspace"));
-    enqueue("blocked", "P0", "todo", Some("workspace/child"));
+    enqueue("busy-alias", "P0", "in_progress", Some("Other-Checkout"));
+    // The planner folds case on every platform. The claim also rejects nested paths.
+    for i in 0..MAX_CANDIDATES {
+        let path = if i % 2 == 0 { "workspace/child" } else { "other-checkout" };
+        enqueue(&format!("blocked-{i}"), "P0", "todo", Some(path));
+    }
     enqueue("absent", "P0", "todo", None);
     enqueue("missing", "P0", "todo", Some("missing"));
     fs::create_dir_all(root.join("plain")).unwrap();
     enqueue("plain", "P0", "todo", Some("plain"));
     checkout(&dir, "workspace/child");
+    checkout(&dir, "other-checkout");
     checkout(&dir, "free");
     let free = enqueue("free", "P1", "todo", Some("free"));
     set(&dir, true);
+    let t = ToggleStore::new(&dir).load().unwrap();
+    let status = normal();
+    let mut routes = Routes::new(&dir, &t, &status, None);
+    let input = local(&dir, &t, &json!({}), &status, Some(1), Some(40.), &mut routes).unwrap();
+    assert_eq!(input.candidates.len(), 1);
+    assert_eq!(input.candidates[0].task_id, free);
     let runner = Arc::new(StubAgentRunner::new());
     let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
     tick(
@@ -464,7 +476,7 @@ fn slot_refill_caps_burn_and_stops_claims_when_ram_rises() {
     let result = run(&[74.0, 74.0, 75.0]);
     assert_eq!(result["planned_refills"], 2);
     assert_eq!(result["launched"], 1);
-    assert_eq!(result["dispatch_status"], "launched");
+    assert_eq!(result["dispatch_status"], "ram_guard");
     assert!(fw_hooks::auto_refill::advisory(&root).is_none());
     assert_eq!(run(&[74.0, 74.0])["launched"], 1);
     assert_eq!(run(&[74.0])["open_slots"], 0);
@@ -874,4 +886,80 @@ fn slot_refill_canonical_provider_and_sql_failure_cleanup() {
     let runs = runner.recorded_runs();
     assert_eq!(runs[0].provider.as_str(), "agy");
     assert_eq!(svc.get_thread(&runs[0].parent_thread_id).unwrap().provider, "agy");
+}
+
+#[test]
+fn slot_refill_cleans_only_proven_pre_persistence_failures() {
+    use crate::runner::*;
+    use crate::threads::ThreadStore;
+    use std::sync::Arc;
+
+    struct LostRecord(StubAgentRunner, std::path::PathBuf);
+    impl AgentRunner for LostRecord {
+        fn active_delegate_count(&self) -> Option<usize> {
+            self.0.active_delegate_count()
+        }
+
+        fn start(
+            &self,
+            request: &RunRequest,
+            plan: &CommandPlan,
+            sink: Arc<dyn CompletionSink>,
+        ) -> Result<RunHandle, RunnerError> {
+            let handle = self.0.start(request, plan, sink)?;
+            let path = self.1.join(format!("{}.json", request.run_id));
+            fs::rename(&path, path.with_extension("lost")).unwrap();
+            Ok(handle)
+        }
+
+        fn cancel(&self, id: &str) -> Result<CancelOutcome, RunnerError> {
+            self.0.cancel(id)
+        }
+    }
+
+    for before_write in [true, false] {
+        let root = crate::storage::tests::TempDir::new("refill-persistence");
+        let dir = root.path().join("daemon");
+        let mut ledger = crate::backlog::Ledger::open(&dir).unwrap();
+        let id = ledger.upsert(&crate::backlog::Entry {
+            repo: "repo".into(), title: "Review docs".into(),
+            worktree: Some(checkout(&dir, "repo")), branch: Some("docs".into()),
+            ..Default::default()
+        }).unwrap();
+        let db = Connection::open(dir.join("backlog.sqlite3")).unwrap();
+        let revision: String = db.query_row("SELECT updated_at FROM backlog_items WHERE id=?",
+            [&id], |r| r.get(0)).unwrap();
+        let runner = Arc::new(LostRecord(StubAgentRunner::new(), dir.join("sessions/delegates")));
+        let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
+        let initial = svc.list_threads().unwrap();
+        let mut checks = 0;
+        let outcome = ledger.refill(&id, |_| {
+            checks += 1;
+            if before_write && checks == 2 {
+                // Fail the parent reload inside create_delegate_locked with StoreError::Corrupt.
+                let parent = fs::read_dir(dir.join("sessions/threads")).unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .find(|p| p.extension().is_some_and(|ext| ext == "json")
+                        && fs::read_to_string(p).unwrap().contains(&format!("Backlog {id}")))
+                    .unwrap();
+                fs::write(parent, b"{").unwrap();
+            }
+            Ok(())
+        }, &svc, "codex", ("gpt-6.3-astra", None), &revision).unwrap();
+        assert_eq!(checks, 2);
+        let (status, claims): (String, i64) = db.query_row(
+            "SELECT status, (SELECT count(*) FROM refill_claims) FROM backlog_items WHERE id=?",
+            [&id], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        if before_write {
+            assert_eq!((outcome, status.as_str(), claims), ("launch_failed", "todo", 0));
+            assert!(runner.0.recorded_runs().is_empty());
+            assert_eq!(svc.list_threads().unwrap(), initial);
+        } else {
+            assert_eq!((outcome, status.as_str(), claims), ("launch_uncertain", "in_progress", 1));
+            let runs = runner.0.recorded_runs();
+            assert_eq!(runs.len(), 1);
+            assert_eq!(svc.get_thread(&runs[0].parent_thread_id).unwrap().title, format!("Backlog {id}"));
+        }
+    }
 }
