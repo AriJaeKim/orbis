@@ -1179,8 +1179,7 @@
     "b01bdb34c789acfde0a6"
   ],
   "crates/fw-daemon/src/threads/restart.rs": [
-    "4b8e5ff77d6d743af2ea",
-    "a4eebc0cdbcf9522ca4b"
+    "4b8e5ff77d6d743af2ea"
   ],
   "crates/fw-daemon/src/threads/tests/clear.rs": [
     "77b17843df2a469bc994",

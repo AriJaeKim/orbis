@@ -632,30 +632,28 @@ impl ScheduleService {
                 }
             }
         }
-        match self
+        let recovered = match self
             .store
             .reconcile_pending(now_ms, &owned, &expired, report)
         {
-            Ok((failed, active)) => {
+            Ok((failed, active, recovered)) => {
                 report.failed += failed;
-                state
-                    .waiting
-                    .retain(|e| !expired.contains(&e.run.occurrence_id));
+                state.waiting.retain(|e| !expired.contains(&e.run.occurrence_id));
                 for id in &expired {
                     state.busy_since.remove(id);
                 }
                 state.recover_orphans = active;
+                recovered
             }
             Err(err) => {
-                state
-                    .waiting
-                    .retain(|e| !expired.contains(&e.run.occurrence_id));
+                state.waiting.retain(|e| !expired.contains(&e.run.occurrence_id));
                 state.recover_orphans = true;
-                report
-                    .store_error
-                    .get_or_insert_with(|| format_error_outcome(&err));
+                report.store_error.get_or_insert_with(|| format_error_outcome(&err));
+                Vec::new()
             }
-        }
+        };
+        drop((state, pending));
+        self.reconcile_orphan_threads_and_delegates(&recovered, now_ms);
     }
 
     /// Run one scheduler pass: take the manual backlog, collect cadence-due runs

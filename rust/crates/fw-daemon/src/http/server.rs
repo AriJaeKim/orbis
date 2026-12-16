@@ -417,7 +417,7 @@ impl LoopbackServer {
         else {
             return;
         };
-        let Some(held) = self.web_host.take_due_prompt(&store, snap.status, now) else {
+        let Some((held, prompt_lock)) = self.web_host.take_due_prompt(&store, snap.status, now) else {
             return;
         };
         let config = self.web_host.clone()
@@ -431,7 +431,12 @@ impl LoopbackServer {
             .spawn(move || {
                 let _slot = slot;
                 let _shared_slot = shared_slot;
-                recovery.resume(&Snapshot { status: &status, providers: &providers }, &config, now);
+                recovery.resume_with_lock(
+                    &Snapshot { status: &status, providers: &providers },
+                    &config,
+                    now,
+                    Some(prompt_lock),
+                );
             })
             .is_err()
         {

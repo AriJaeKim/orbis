@@ -140,6 +140,27 @@ impl ScheduleService {
         }
     }
 
+    pub(super) fn reconcile_orphan_threads_and_delegates(
+        &self,
+        orphans: &[RecoveredOrphan],
+        now_ms: i64,
+    ) {
+        if orphans.is_empty() {
+            return;
+        }
+        let Some(state_dir) = self.store.path.as_deref().and_then(Path::parent) else {
+            return;
+        };
+        let now = chrono::DateTime::from_timestamp_millis(now_ms).unwrap_or_else(Utc::now);
+        if let Err(err) =
+            crate::threads::ThreadStore::reconcile_orphaned_schedule_runs_in_dir(
+                state_dir, orphans, now,
+            )
+        {
+            eprintln!("warning: orphaned schedule thread/delegate recovery failed: {err}");
+        }
+    }
+
     fn has_manual_orphans(&self) -> bool {
         let retries = self.lock_retries();
         retries.recover_orphans && !retries.manual_occurrences.is_empty()
@@ -211,7 +232,7 @@ impl ScheduleService {
             .filter(|id| state.manual_claims.contains_key(*id))
             .cloned()
             .collect();
-        match self.store.reconcile_scoped_pending(
+        let recovered = match self.store.reconcile_scoped_pending(
             now_ms,
             &targets,
             &self_held,
@@ -219,7 +240,7 @@ impl ScheduleService {
             "interrupted by scheduler restart or panic; outcome unknown, replay suppressed",
             report,
         ) {
-            Ok((failed, active)) => {
+            Ok((failed, active, recovered)) => {
                 report.failed += failed;
                 state
                     .waiting
@@ -235,14 +256,18 @@ impl ScheduleService {
                     }
                 }
                 state.recover_orphans = active;
+                recovered
             }
             Err(err) => {
                 state.recover_orphans = true;
                 report
                     .store_error
                     .get_or_insert_with(|| format_error_outcome(&err));
+                Vec::new()
             }
-        }
+        };
+        drop((state, pending));
+        self.reconcile_orphan_threads_and_delegates(&recovered, now_ms);
     }
 
     /// Settle every remaining `pending`, `retries.waiting`, and orphaned manual
@@ -291,7 +316,7 @@ impl ScheduleService {
             .filter(|id| state.manual_claims.contains_key(*id))
             .cloned()
             .collect();
-        match self.store.reconcile_scoped_pending(
+        let recovered = match self.store.reconcile_scoped_pending(
             now_ms,
             &targets,
             &self_held,
@@ -299,7 +324,7 @@ impl ScheduleService {
             "interrupted by scheduler shutdown; outcome unknown, replay suppressed",
             &mut report,
         ) {
-            Ok((failed, active)) => {
+            Ok((failed, active, recovered)) => {
                 report.failed += failed;
                 for id in &targets {
                     state.busy_since.remove(id);
@@ -310,6 +335,7 @@ impl ScheduleService {
                     }
                 }
                 state.recover_orphans = active;
+                recovered
             }
             Err(err) => {
                 state.manual_occurrences.extend(targets);
@@ -317,8 +343,11 @@ impl ScheduleService {
                 report
                     .store_error
                     .get_or_insert_with(|| format_error_outcome(&err));
+                Vec::new()
             }
-        }
+        };
+        drop((state, pending));
+        self.reconcile_orphan_threads_and_delegates(&recovered, now_ms);
         report
     }
 

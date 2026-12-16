@@ -14,8 +14,9 @@ use std::{
     time::Duration,
 };
 
+mod claims;
 mod runs;
-pub(crate) use runs::live_schedule_claims;
+pub(crate) use claims::{RecoveredOrphan, live_schedule_claims, schedule_delegate_root};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct PersistedSchedules {
@@ -233,6 +234,20 @@ impl ScheduleStore {
         if bytes.len() > MAX_SCHEDULES_FILE_BYTES {
             return Err(ScheduleError::CapacityExceeded);
         }
+        crate::storage::atomic(path, &bytes, None)?;
+        Ok(())
+    }
+
+    pub(super) fn write_claim_metadata(
+        &self,
+        path: &Path,
+        occurrence_id: &str,
+    ) -> Result<(), ScheduleError> {
+        let payload = serde_json::json!({
+            "delegate_root": crate::execution_journal::schedule_root(occurrence_id),
+        });
+        let bytes = serde_json::to_vec(&payload)
+            .map_err(|e| ScheduleError::Io(format!("serialize claim metadata failed: {e}")))?;
         crate::storage::atomic(path, &bytes, None)?;
         Ok(())
     }

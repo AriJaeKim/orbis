@@ -325,6 +325,27 @@ pub(crate) fn lock(path: &Path) -> io::Result<Option<FileLock>> {
     }
 }
 
+/// Probe whether an existing regular file currently holds an active OS lock
+/// without creating it if absent. Fails closed on symlinks or reparse points.
+pub(crate) fn is_locked(path: &Path) -> io::Result<bool> {
+    let file = match regular(
+        path,
+        OpenOptions::new().read(true).write(true).truncate(false),
+    ) {
+        Ok((file, _)) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            Ok(false)
+        }
+        Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+        Err(std::fs::TryLockError::Error(err)) => Err(err),
+    }
+}
+
 pub(crate) fn read_with_permissions(
     path: &Path,
     limit: usize,

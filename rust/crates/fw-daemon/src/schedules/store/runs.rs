@@ -24,6 +24,7 @@ impl Drop for ClaimGuard {
         self.lock.take();
         if let Some(path) = self.remove_on_drop.take() {
             let _ = crate::storage::remove_if_present(&path);
+            let _ = crate::storage::remove_if_present(&path.with_extension("claim"));
         }
     }
 }
@@ -76,6 +77,7 @@ impl ScheduleStore {
                 .ok_or_else(|| ScheduleError::Io("schedule occurrence already claimed".into()))?;
             drop(lock);
             crate::storage::remove_if_present(&marker)?;
+            let _ = crate::storage::remove_if_present(&marker.with_extension("claim"));
             return Ok(ClaimGuard {
                 lock: None,
                 remove_on_drop: None,
@@ -90,10 +92,12 @@ impl ScheduleStore {
         }
         let lock = crate::storage::lock(&marker)?
             .ok_or_else(|| ScheduleError::Io("schedule occurrence already claimed".into()))?;
-        Ok(ClaimGuard {
+        let guard = ClaimGuard {
             lock: Some(lock),
-            remove_on_drop: Some(marker),
-        })
+            remove_on_drop: Some(marker.clone()),
+        };
+        self.write_claim_metadata(&marker.with_extension("claim"), occurrence_id)?;
+        Ok(guard)
     }
 
     /// Record a manual run and, when `preclaim` is set on a file-backed store,
@@ -202,9 +206,7 @@ impl ScheduleStore {
             return Ok(false);
         };
         let marker = schedule_output::output_path(path, id, occurrence)?.with_extension("started");
-        crate::storage::verify_parent_no_reparse(&marker)?;
-        Ok(crate::storage::regular_exists_no_follow(&marker)?
-            && crate::storage::lock(&marker)?.is_none())
+        crate::storage::is_locked(&marker)
     }
 
     /// Settle abandoned occurrences without redispatching their prompts. A
@@ -215,11 +217,13 @@ impl ScheduleStore {
         owned: &BTreeSet<&String>,
         expired: &BTreeSet<String>,
         report: &mut ScheduleTickReport,
-    ) -> Result<(usize, bool), ScheduleError> {
+    ) -> Result<(usize, bool, Vec<RecoveredOrphan>), ScheduleError> {
         self.mutate_and_persist(|records| {
             let mut failed = 0;
             let mut active = false;
+            let mut recovered = Vec::new();
             for record in records.values_mut() {
+                let mut settled = Vec::new();
                 for entry in &mut record.run_history {
                     if entry.status != OccurrenceStatus::Pending
                         || owned.contains(&entry.occurrence_id)
@@ -242,7 +246,8 @@ impl ScheduleStore {
                             continue;
                         }
                     }
-                    let reason = if expired.contains(&entry.occurrence_id) {
+                    let is_expired = expired.contains(&entry.occurrence_id);
+                    let reason = if is_expired {
                         "error: timed out waiting for console admission"
                     } else {
                         "interrupted by scheduler restart or panic; outcome unknown, replay suppressed"
@@ -253,10 +258,16 @@ impl ScheduleStore {
                     if entry.run_number == record.run_count {
                         record.last_outcome = entry.summary.clone();
                     }
+                    if !is_expired {
+                        settled.push(entry.occurrence_id.clone());
+                    }
                     failed += 1;
                 }
+                for occurrence_id in settled {
+                    recovered.push(claims::orphan_record_for(record, &occurrence_id));
+                }
             }
-            Ok((failed > 0, (failed, active)))
+            Ok((failed > 0, (failed, active, recovered)))
         })
     }
 
@@ -270,14 +281,16 @@ impl ScheduleStore {
         expired: &BTreeSet<String>,
         fallback_reason: &str,
         report: &mut ScheduleTickReport,
-    ) -> Result<(usize, bool), ScheduleError> {
+    ) -> Result<(usize, bool, Vec<RecoveredOrphan>), ScheduleError> {
         if targets.is_empty() {
-            return Ok((0, false));
+            return Ok((0, false, Vec::new()));
         }
         self.mutate_and_persist(|records| {
             let mut failed = 0;
             let mut active = false;
+            let mut recovered = Vec::new();
             for record in records.values_mut() {
+                let mut settled = Vec::new();
                 for entry in &mut record.run_history {
                     if entry.status != OccurrenceStatus::Pending
                         || !targets.contains(&entry.occurrence_id)
@@ -300,7 +313,8 @@ impl ScheduleStore {
                             }
                         }
                     }
-                    let reason = if expired.contains(&entry.occurrence_id) {
+                    let is_expired = expired.contains(&entry.occurrence_id);
+                    let reason = if is_expired {
                         "error: timed out waiting for console admission"
                     } else {
                         fallback_reason
@@ -311,10 +325,16 @@ impl ScheduleStore {
                     if entry.run_number == record.run_count {
                         record.last_outcome = entry.summary.clone();
                     }
+                    if !is_expired {
+                        settled.push(entry.occurrence_id.clone());
+                    }
                     failed += 1;
                 }
+                for occurrence_id in settled {
+                    recovered.push(claims::orphan_record_for(record, &occurrence_id));
+                }
             }
-            Ok((failed > 0, (failed, active)))
+            Ok((failed > 0, (failed, active, recovered)))
         })
     }
 
@@ -356,6 +376,7 @@ impl ScheduleStore {
                 }
                 return Ok((true, None));
             }
+            self.write_claim_metadata(&marker.with_extension("claim"), &run.occurrence_id)?;
             Ok((false, Some(lock)))
         })
     }
@@ -596,75 +617,4 @@ impl ScheduleStore {
             Ok((changed, due))
         })
     }
-}
-
-/// Live cross-process schedule claims probed from `schedules.json` and active
-/// `.started` file locks, used during startup/restart thread and delegate recovery.
-#[derive(Debug, Default)]
-pub(crate) struct LiveScheduleClaims {
-    pub(crate) delegate_roots: BTreeSet<String>,
-    pub(crate) threads: BTreeSet<String>,
-}
-
-impl LiveScheduleClaims {
-    pub(crate) fn is_live_delegate(&self, run_id: &str) -> bool {
-        if self.delegate_roots.contains(run_id) {
-            return true;
-        }
-        if let Some((root, suffix)) = run_id.rsplit_once("-cloud-")
-            && !suffix.is_empty()
-            && suffix.bytes().all(|b| b.is_ascii_digit())
-        {
-            return self.delegate_roots.contains(root);
-        }
-        false
-    }
-}
-
-pub(crate) fn live_schedule_claims(state_dir: &Path) -> Result<LiveScheduleClaims, ScheduleError> {
-    let path = state_dir.join(SCHEDULES_FILE_NAME);
-    if !crate::storage::regular_exists_no_follow(&path)? {
-        return Ok(LiveScheduleClaims::default());
-    }
-    let store = ScheduleStore::open(&path)?;
-    let records = store.snapshot(false)?;
-    let mut claims = LiveScheduleClaims::default();
-    for record in records.values() {
-        for entry in &record.run_history {
-            if entry.status != OccurrenceStatus::Pending {
-                continue;
-            }
-            match store.has_active_claim(&record.id, &entry.occurrence_id) {
-                Ok(false) => continue,
-                Ok(true) | Err(_) => {
-                    claims
-                        .delegate_roots
-                        .insert(crate::execution_journal::schedule_root(&entry.occurrence_id));
-                    if record.execution_mode == ExecutionMode::Console
-                        && record.core_id.is_none()
-                        && record.route != RunRoute::Backlog
-                    {
-                        if record.route == RunRoute::WorkThread {
-                            claims
-                                .threads
-                                .insert(crate::threads::scheduled_work_thread_id(&record.id));
-                        } else {
-                            let target = record
-                                .target_thread_id
-                                .as_deref()
-                                .filter(|t| !t.is_empty())
-                                .unwrap_or(crate::threads::MAIN_CONSOLE_THREAD_ID);
-                            claims.threads.insert(target.to_owned());
-                            if record.legacy_target {
-                                claims
-                                    .threads
-                                    .insert(crate::threads::MAIN_CONSOLE_THREAD_ID.to_owned());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(claims)
 }

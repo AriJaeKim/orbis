@@ -279,9 +279,7 @@ impl ThreadStore {
     /// without creating the lock file if absent.
     pub(crate) fn has_active_thread_prompt_lock(&self, id: &str) -> Result<bool, StoreError> {
         let path = self.thread_prompt_lock_path(id);
-        crate::storage::verify_parent_no_reparse(&path)?;
-        Ok(crate::storage::regular_exists_no_follow(&path)?
-            && crate::storage::lock(&path)?.is_none())
+        Ok(crate::storage::is_locked(&path)?)
     }
 
     /// Acquire one of `limit` shared cross-process console prompt admission slots.

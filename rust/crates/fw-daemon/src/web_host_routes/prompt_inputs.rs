@@ -354,6 +354,7 @@ pub fn respond_api_prompt_with_all_stores(
         feature_requests,
         now,
         None,
+        None,
         &mut turn,
     );
     turn.finish(&response);

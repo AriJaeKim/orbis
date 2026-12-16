@@ -457,29 +457,32 @@ impl ScheduleService {
                                     output_path(path, &run.schedule_id, &run.occurrence_id)?
                                         .with_extension("started");
                                 drop(lock);
-                                if crate::storage::regular_exists_no_follow(&marker)?
-                                    && let Err(err) = std::fs::remove_file(&marker)
-                                {
-                                    let text = sanitize_outcome(&format!(
-                                        "{SCHEDULE_OUTCOME_ERROR_PREFIX}{reason}"
-                                    ));
-                                    let summary =
-                                        Some(bounded_summary(&text)).filter(|s| !s.is_empty());
-                                    if let Some(record) = staged.get_mut(&run.schedule_id)
-                                        && let Some(entry) =
-                                            record.run_history.iter_mut().find(|e| {
-                                                e.occurrence_id == run.occurrence_id
-                                                    && e.status == OccurrenceStatus::Pending
-                                            })
-                                    {
-                                        record.last_outcome = Some(text);
-                                        entry.status = OccurrenceStatus::Failed;
-                                        entry.finished_at_ms =
-                                            Some(Utc::now().timestamp_millis().max(now_ms));
-                                        entry.summary = summary;
-                                        return Ok((true, Some(err)));
+                                if crate::storage::regular_exists_no_follow(&marker)? {
+                                    if let Err(err) = std::fs::remove_file(&marker) {
+                                        let text = sanitize_outcome(&format!(
+                                            "{SCHEDULE_OUTCOME_ERROR_PREFIX}{reason}"
+                                        ));
+                                        let summary =
+                                            Some(bounded_summary(&text)).filter(|s| !s.is_empty());
+                                        if let Some(record) = staged.get_mut(&run.schedule_id)
+                                            && let Some(entry) =
+                                                record.run_history.iter_mut().find(|e| {
+                                                    e.occurrence_id == run.occurrence_id
+                                                        && e.status == OccurrenceStatus::Pending
+                                                })
+                                        {
+                                            record.last_outcome = Some(text);
+                                            entry.status = OccurrenceStatus::Failed;
+                                            entry.finished_at_ms =
+                                                Some(Utc::now().timestamp_millis().max(now_ms));
+                                            entry.summary = summary;
+                                            return Ok((true, Some(err)));
+                                        }
+                                        return Ok((false, Some(err)));
                                     }
-                                    return Ok((false, Some(err)));
+                                    let _ = crate::storage::remove_if_present(
+                                        &marker.with_extension("claim"),
+                                    );
                                 }
                                 Ok((false, None))
                             });
@@ -727,18 +730,17 @@ impl ScheduleStore {
                 if crate::storage::verify_parent_no_reparse(&file).is_err() {
                     continue;
                 }
-                for artifact in [
-                    &file,
-                    &file.with_extension("started"),
-                    &file.with_extension("full"),
-                    &file.with_extension("meta"),
-                ] {
-                    if !crate::storage::regular_exists_no_follow(artifact).unwrap_or(false) {
-                        continue;
-                    }
-                    if let Err(e) = crate::storage::remove_if_present(artifact)
-                        && e.kind() != io::ErrorKind::NotFound
-                    {
+                let started = file.with_extension("started");
+                let claim = file.with_extension("claim");
+                // Preserve live-locked `.started` and its `.claim` metadata across schedule deletion/trim.
+                let started_live = crate::storage::is_locked(&started).unwrap_or(true);
+                let artifacts: [&Path; 5] = [
+                    &file, &started, &claim, &file.with_extension("full"), &file.with_extension("meta"),
+                ];
+                for artifact in artifacts {
+                    if started_live && (artifact == started || artifact == claim) { continue; }
+                    if !crate::storage::regular_exists_no_follow(artifact).unwrap_or(false) { continue; }
+                    if let Err(e) = crate::storage::remove_if_present(artifact) && e.kind() != io::ErrorKind::NotFound {
                         eprintln!("fw-daemon: cannot prune schedule output: {e}");
                     }
                 }
