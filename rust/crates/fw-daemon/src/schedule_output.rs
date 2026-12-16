@@ -344,7 +344,22 @@ impl ScheduleService {
                     continue;
                 }
             };
-            let ticket = if durable {
+            let admission_expired = || {
+                self.lock_retries()
+                    .busy_since
+                    .get(&run.occurrence_id)
+                    .is_some_and(|since| {
+                        now_ms
+                            .saturating_add(
+                                i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
+                            )
+                            .saturating_sub(*since)
+                            >= crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis()
+                                as i64
+                    })
+            };
+            let expired_before_reserve = admission_expired();
+            let ticket = if durable && !expired_before_reserve {
                 match self.store.reserve_execution(run) {
                     Ok(Some(ticket)) => Some(ticket),
                     Ok(None) => {
@@ -367,6 +382,12 @@ impl ScheduleService {
             } else { None };
             self.lock_retries().running.insert(run.occurrence_id.clone());
             let dispatched = catch_unwind(AssertUnwindSafe(|| {
+                // Earlier runs and claim I/O can consume the remaining busy
+                // window after the tick's initial reconciliation; check before
+                // core or normal dispatch so deferred retries never run past deadline.
+                if expired_before_reserve || admission_expired() {
+                    return Err(ADMISSION_TIMEOUT_REASON.into());
+                }
                 // Fail closed on a route that the store should never have kept.
                 if run.routing_violation().is_some() {
                     return Err("invalid_routing".into());
@@ -392,18 +413,6 @@ impl ScheduleService {
                         return Err("core_evidence_missing".into());
                     }
                     return Ok(reply);
-                }
-                // Earlier runs and claim I/O can consume the remaining busy
-                // window after the tick's initial reconciliation.
-                if let Some(since) = self.lock_retries().busy_since.get(&run.occurrence_id)
-                    && now_ms
-                        .saturating_add(
-                            i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
-                        )
-                        .saturating_sub(*since)
-                        >= crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as i64
-                {
-                    return Err("timed out waiting for schedule admission".into());
                 }
                 self.dispatcher.dispatch(run)
             }));
@@ -619,6 +628,8 @@ impl ScheduleService {
         report
     }
 }
+
+pub(super) const ADMISSION_TIMEOUT_REASON: &str = "timed out waiting for console admission";
 
 #[path = "schedules/artifacts.rs"]
 mod artifacts;

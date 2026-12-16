@@ -53,7 +53,13 @@ const MARKERS: &[(&str, &[&str])] = &[
             "signed out",
             "unauthorized",
             "sign in",
-            "oauth",
+            "waiting for authentication",
+            "paste the authorization code",
+            "oauth login required",
+            "oauth failed",
+            "oauth refresh failed",
+            "oauth token expired",
+            "invalid_grant",
         ],
     ),
     (
@@ -163,12 +169,28 @@ impl CliExit {
     }
 }
 
+const AUTH_PROMPT_MARKERS: &[&str] = &[
+    "authentication required",
+    "authentication failed",
+    "please log in",
+    "not logged in",
+    "not authenticated",
+    "signed out",
+    "unauthorized",
+    "please sign in",
+    "sign in to",
+    "waiting for authentication",
+    "paste the authorization code",
+    "oauth login required",
+    "oauth failed",
+    "oauth refresh failed",
+    "oauth token expired",
+    "invalid_grant",
+];
+
 pub(crate) fn stderr_indicates_auth_prompt(stderr: &[u8]) -> bool {
     let lower = String::from_utf8_lossy(stderr).to_ascii_lowercase();
-    MARKERS
-        .iter()
-        .find(|(category, _)| *category == "authentication")
-        .is_some_and(|(_, markers)| markers.iter().any(|m| lower.contains(*m)))
+    AUTH_PROMPT_MARKERS.iter().any(|m| lower.contains(*m))
 }
 
 pub(crate) fn cli_exit_failure(
@@ -314,6 +336,32 @@ mod tests {
             assert!(retry_trace_detail(&err).contains(expected_cmd));
             assert!(stderr_indicates_auth_prompt(stderr));
         }
-        assert!(!stderr_indicates_auth_prompt(b"connection reset by peer"));
+        for benign in [
+            b"connection reset by peer" as &[u8],
+            b"OAuth token refreshed successfully",
+            b"oauth token refreshed",
+        ] {
+            assert!(
+                !stderr_indicates_auth_prompt(benign),
+                "benign stderr must not trigger auth fast-fail: {:?}",
+                String::from_utf8_lossy(benign)
+            );
+        }
+        for prompt in [
+            b"Waiting for authentication in browser..." as &[u8],
+            b"Paste the authorization code here:",
+            b"oauth login required",
+            b"oauth failed: token revoked",
+            b"error: invalid_grant",
+        ] {
+            assert!(
+                stderr_indicates_auth_prompt(prompt),
+                "expected auth prompt match for {:?}",
+                String::from_utf8_lossy(prompt)
+            );
+        }
+        let benign_exit = cli_exit_failure("agy", Some(1), b"OAuth token refreshed successfully", b"");
+        let benign_parsed = CliExit::parse(&benign_exit.to_string()).unwrap();
+        assert_eq!(benign_parsed.failure_category, "process_error");
     }
 }

@@ -399,7 +399,11 @@ impl ScheduleRoutes {
                         .and_then(crate::schedules::explicit_schedule_provider)
                         .ok_or("schedule_provider_required")?;
                     body["provider"] = json!(provider);
-                    body["model"] = json!(req.model.as_deref().or(run.model.as_deref()));
+                    body["model"] = json!(pinned_console_model(
+                        provider,
+                        run.model.as_deref(),
+                        req.model.as_deref(),
+                    ));
                 }
                 let mut response = crate::web_host_routes::respond_api_prompt_with_stores(
                     None,
@@ -569,6 +573,19 @@ impl ScheduleRoutes {
             .remove(id);
         result
     }
+}
+
+fn pinned_console_model<'a>(
+    provider: &str,
+    run_model: Option<&'a str>,
+    req_model: Option<&'a str>,
+) -> Option<&'a str> {
+    if let Some(promoted) = req_model
+        && crate::runner::targets::ml_model(provider) == Some(promoted)
+    {
+        return Some(promoted);
+    }
+    run_model
 }
 
 fn should_fallback_ml_auto(
@@ -793,5 +810,45 @@ mod tests {
         assert!(!should_fallback_ml_auto(false, true, false, 409, unrelated));
         assert!(!should_fallback_ml_auto(false, true, false, 409, malformed));
         assert!(!should_fallback_ml_auto(false, true, false, 503, ml_excluded));
+    }
+
+    #[test]
+    fn pinned_console_model_only_forwards_compatible_promoted_models() {
+        // Codex pinned schedule must never inherit a Claude global default model.
+        assert_eq!(
+            pinned_console_model("codex", None, Some("claude-sonnet-5-5")),
+            None
+        );
+        // Compatible ML-promoted model for Codex overrides None or non-ML explicit model.
+        assert_eq!(
+            pinned_console_model("codex", None, Some(crate::dispatch_eval::ASTRA_MODEL)),
+            Some(crate::dispatch_eval::ASTRA_MODEL)
+        );
+        assert_eq!(
+            pinned_console_model(
+                "codex",
+                Some("gpt-6.2-sol"),
+                Some(crate::dispatch_eval::ASTRA_MODEL)
+            ),
+            Some(crate::dispatch_eval::ASTRA_MODEL)
+        );
+        // Non-promoted req.model preserves schedule's explicit run.model.
+        assert_eq!(
+            pinned_console_model("codex", Some("gpt-6.2-sol"), Some("claude-sonnet-5-5")),
+            Some("gpt-6.2-sol")
+        );
+        // Antigravity promoted ML model is forwarded for agy, but never for claude or codex.
+        assert_eq!(
+            pinned_console_model("agy", None, Some("gemini-4-neon")),
+            Some("gemini-4-neon")
+        );
+        assert_eq!(
+            pinned_console_model("codex", None, Some("gemini-4-neon")),
+            None
+        );
+        assert_eq!(
+            pinned_console_model("claude", None, Some(crate::dispatch_eval::ASTRA_MODEL)),
+            None
+        );
     }
 }

@@ -216,3 +216,49 @@ test("blocks javascript:/data: XSS schemes and escapes hostile table/link conten
   assert.equal(richMd.isSafeLocalPath("vbscript:msgbox(1)"), false);
   assert.equal(richMd.isSafeLocalPath("%USERPROFILE%/Documents/collab.md"), true);
 });
+
+test("caps markdown table columns and total rendered cells to prevent DOM amplification", () => {
+  const doc = createMockDocument();
+  const render = loadWebRenderRichText(doc);
+
+  // 1) Wide crafted table (> MAX_TABLE_COLUMNS) falls back cleanly to plain text with 0 table cells.
+  const wideCols = richMd.MAX_TABLE_COLUMNS + 20;
+  const wideHeader = `| ${Array.from({ length: wideCols }, (_, i) => `c${i}`).join(" | ")} |`;
+  const wideSep = `| ${Array.from({ length: wideCols }, () => "---").join(" | ")} |`;
+  const wideRow = `| ${Array.from({ length: wideCols }, () => "x").join(" | ")} |`;
+  assert.equal(richMd.isTableStart([wideHeader, wideSep, wideRow], 0), false);
+
+  const wideContainer = doc.createElement("div");
+  render(wideContainer, [wideHeader, wideSep, wideRow].join("\n"));
+  assert.equal(wideContainer.querySelectorAll("table").length, 0);
+  assert.equal(wideContainer.querySelectorAll("td").length, 0);
+
+  // Direct renderMarkdownTable call on wide table also falls back to plain <pre>.
+  const directWide = richMd.renderMarkdownTable([wideHeader, wideSep, wideRow, "after"], 0, doc, (el, txt) => {
+    el.textContent = txt;
+  });
+  assert.equal(directWide.element.tagName, "PRE");
+  assert.equal(directWide.nextIndex, 3);
+
+  // 2) Tall table exceeding MAX_TABLE_CELLS truncates cleanly with a note and advances past remaining rows.
+  const cols = 20;
+  const totalBodyRows = 250; // 20 * 251 = 5,020 cells > 2,000 cap
+  const tallLines = [
+    `| ${Array.from({ length: cols }, (_, i) => `h${i}`).join(" | ")} |`,
+    `| ${Array.from({ length: cols }, () => "---").join(" | ")} |`,
+    ...Array.from({ length: totalBodyRows }, (_, r) => `| r${r} |`),
+    "",
+    "Trailing paragraph.",
+  ];
+  const tallContainer = doc.createElement("div");
+  render(tallContainer, tallLines.join("\n"));
+  const ths = tallContainer.querySelectorAll("th");
+  const tds = tallContainer.querySelectorAll("td");
+  assert.equal(ths.length, cols);
+  assert.ok(ths.length + tds.length <= richMd.MAX_TABLE_CELLS);
+  assert.equal(ths.length + tds.length, 2000);
+  const notes = tallContainer.querySelectorAll(".fw-md-table-truncated");
+  assert.equal(notes.length, 1);
+  assert.match(notes[0].textContent, /151 more rows omitted/);
+  assert.ok(tallContainer.textContent.includes("Trailing paragraph."));
+});
