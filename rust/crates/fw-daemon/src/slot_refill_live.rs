@@ -16,11 +16,16 @@ fn settings(dir: &Path) -> Option<(ToggleState, SlotRefillPolicy, Value)> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => json!({}),
         Err(_) => return None,
     };
-    let mut policy = fw_hooks::auto_refill::policy(&config)?;
+    let policy = effective_policy(&t, &config)?;
+    Some((t, policy, config))
+}
+
+fn effective_policy(t: &ToggleState, config: &Value) -> Option<SlotRefillPolicy> {
+    let mut policy = fw_hooks::auto_refill::policy(config)?;
     if let Some(engine) = &t.engine_settings {
         engine.slot_refill.apply_to(&mut policy);
     }
-    Some((t, policy, config))
+    Some(policy)
 }
 
 pub(crate) fn enabled(dir: &Path) -> bool {
@@ -127,7 +132,7 @@ fn backlog(dir: &Path, routes: &mut Routes, input: &mut Input) -> Option<()> {
             }
         }
         // Revalidate at claim time too, since a checkout can disappear after planning.
-        let Some(provider) = routes.select(&candidate.task_id, &prompt, revision, &input.snapshot) else {
+        let Some(provider) = routes.select(&candidate.task_id, &prompt, revision, position.clone(), &input.snapshot) else {
             continue;
         };
         let checkout = routes.checks.checkout(path);
@@ -470,37 +475,49 @@ pub(crate) fn tick(
                     if !routes.available(&candidate.provider) {
                         continue;
                     }
+                    let mut approval_held = false;
                     outcome = db
                         .refill_checked(
                             &mut checks,
                             &candidate.task_id,
                             |delegates, locked_settings| {
-                                if locked_settings.is_some_and(|s| {
-                                    !automatic_refill(s) || s.auto_delegation.as_ref().is_some_and(|d| !d.enabled)
-                                }) {
-                                    return Err("refill_disabled");
-                                }
-                                let Some(prompts) = sample_prompts() else {
-                                    current = None;
-                                    return Err("occupancy_unavailable");
-                                };
-                                current = prompts.checked_add(delegates);
-                                if locked_settings.is_none() {
+                                let fresh;
+                                let (limits, cap) = if let Some(settings) = locked_settings {
+                                    if !automatic_refill(settings)
+                                        || settings.auto_delegation.as_ref().is_some_and(|d| !d.enabled)
+                                    {
+                                        return Err("refill_disabled");
+                                    }
+                                    fresh = effective_policy(settings, &config)
+                                        .filter(|p| p.enabled).ok_or("refill_disabled")?;
+                                    let cap = candidate_capacity(settings, &fresh, &snapshot, &candidate.provider);
+                                    (&fresh, cap)
+                                } else {
                                     ram = sample_ram();
-                                }
-                                crate::engine_limits_gate::admit_refill(&policy, candidate_cap, current, ram)
+                                    (&policy, candidate_cap)
+                                };
+                                current = sample_prompts().and_then(|n| n.checked_add(delegates));
+                                crate::engine_limits_gate::admit_refill(limits, cap, current, ram)
                             },
                             svc,
                             &candidate.provider,
                             (&route.model, route.effort),
                             &route.revision,
-                            |prompt| routes.admission(prompt).is_some_and(|policy| {
-                                policy.allows_endpoint(&candidate.provider)
-                                    && (!policy.ml_isolation()
-                                        || crate::runner::targets::ml_target(&candidate.provider, &route.model))
-                            }),
+                            |prompt| {
+                                approval_held = !routes.admission(prompt).is_some_and(|policy| {
+                                    policy.allows_endpoint(&candidate.provider)
+                                        && (!policy.ml_isolation()
+                                            || crate::runner::targets::ml_target(&candidate.provider, &route.model))
+                                });
+                                !approval_held
+                            },
                         )
                         .unwrap_or("ledger_error");
+                    // A bounded scan must eventually reach work behind held projects.
+                    // Short scans can retry immediately after a rules edit.
+                    if approval_held && (routes.checks.exhausted() || checks.exhausted()) {
+                        runtime.cursor = Some(route.position.clone());
+                    }
                     if outcome == "launched" {
                         launched += 1;
                         current = current.map(|n| n.saturating_add(1));

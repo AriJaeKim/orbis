@@ -57,7 +57,7 @@ fn slot_refill_evaluates_pinned_model_with_its_own_effort() {
         t.default_schedule_model = Some(model.into());
         let mut routes = Routes::new(&dir, &t, &status, None);
         let snapshot = local(&dir, &t, &json!({}), &status, Some(0), Some(40.), &mut routes).unwrap().snapshot;
-        let provider = routes.select("id", "Improve documentation", String::new(), &snapshot);
+        let provider = routes.select("id", "Improve documentation", String::new(), Default::default(), &snapshot);
         assert_eq!(provider.as_deref(), expected.map(|_| "codex"));
         assert_eq!(routes.selected.get("id").map(|r| (r.model.as_str(), r.effort)), expected.map(|e| (model, Some(e))));
     }

@@ -317,3 +317,108 @@ fn slot_refill_full_pool_retries_p0_before_p1() {
     let parent = svc.get_thread(&runs[0].parent_thread_id).unwrap();
     assert!(urgent.contains(&parent.title));
 }
+
+#[test]
+fn slot_refill_reloads_policy_before_approving_prepared_prompt() {
+    use crate::auto_policy::{AUTO_POLICY_FILE_NAME, AutoDelegateMode, AutoPolicy};
+    for off in [true, false] {
+        let root = crate::storage::tests::TempDir::new("refill-revoke");
+        let dir = root.path().join("daemon");
+        let (_ledger, db, _, _) = queued(&dir);
+        set(&dir, true);
+        let runner = Arc::new(StubAgentRunner::new());
+        let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
+        let mut samples = 0;
+        tick(&dir, &normal(), Some(epoch_now()), || {
+            samples += 1;
+            if samples == 2 {
+                let mut policy = AutoPolicy::default();
+                if off {
+                    policy.auto_delegate_mode = AutoDelegateMode::Off;
+                } else {
+                    for category in &mut policy.categories {
+                        category.allowed_providers = vec!["local".into()];
+                    }
+                }
+                fs::write(dir.join(AUTO_POLICY_FILE_NAME), serde_json::to_vec(&policy).unwrap()).unwrap();
+            }
+            Some(0)
+        }, Some(&svc), || Some(40.)).unwrap();
+        assert_eq!(samples, 2);
+        assert!(runner.recorded_runs().is_empty());
+        assert_eq!(db.query_row("SELECT count(*) FROM refill_claims", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+}
+
+#[test]
+fn slot_refill_rechecks_locked_concurrency_and_ram_limits() {
+    for expected in ["stream_limit", "ram_guard"] {
+        let root = crate::storage::tests::TempDir::new("refill-tighten");
+        let dir = root.path().join("daemon");
+        let (_ledger, _, _, _) = queued(&dir);
+        set(&dir, true);
+        let store = ToggleStore::new(&dir);
+        let mut engine = json!(store.load().unwrap().engine_settings);
+        engine["limits"]["max_concurrent_agents"] = json!(2);
+        let apply = |engine: &Value| {
+            let patch = serde_json::from_value(json!({"engine_settings":engine})).unwrap();
+            store.apply_patch(&patch, 456).unwrap();
+        };
+        apply(&engine);
+        let runner = Arc::new(StubAgentRunner::new());
+        let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
+        let mut samples = 0;
+        tick(&dir, &normal(), Some(epoch_now()), || {
+            samples += 1;
+            if samples == 2 {
+                if expected == "stream_limit" {
+                    engine["limits"]["max_concurrent_agents"] = json!(1);
+                } else {
+                    engine["slot_refill"]["max_ram_pct"] = json!(35);
+                }
+                apply(&engine);
+            }
+            Some(1)
+        }, Some(&svc), || Some(40.)).unwrap();
+        let doc: Value = serde_json::from_slice(&fs::read(dir.join(OUTPUT_FILE)).unwrap()).unwrap();
+        assert_eq!(doc["summary"]["dispatch_status"], expected);
+        assert!(runner.recorded_runs().is_empty());
+    }
+}
+
+#[test]
+fn slot_refill_resumes_after_approval_held_project_batch() {
+    let root = crate::storage::tests::TempDir::new("refill-held");
+    let dir = root.path().join("daemon");
+    let mut ledger = crate::backlog::Ledger::open(&dir).unwrap();
+    let held = checkout(&dir, "held");
+    for i in 0..8 {
+        ledger.upsert(&crate::backlog::Entry {
+            repo: format!("held-{i}"), title: "Improve documentation".into(),
+            priority: Some("P0".into()), branch: Some(format!("docs-{i}")),
+            worktree: Some(held.clone()), ..Default::default()
+        }).unwrap();
+    }
+    let (_, db, id, _) = queued(&dir);
+    set(&dir, true);
+    let mut runtime = SlotRefillRuntime::new(crate::auto_policy::AutoPolicyStore::new(&dir));
+    let runner = Arc::new(StubAgentRunner::new());
+    let mut svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
+    let mut roots = crate::workspace_routes::WorkspaceRoots::new();
+    roots.insert("held", root.path().join("held"));
+    svc.project_rules = Some(crate::project_rules::Source(dir.clone(), roots));
+    fs::write(dir.join("projects.json"), json!([{
+        "id":"held","name":"Held","workspace":"held",
+        "rules":[{"enabled":true,"text":"Review authentication"}]
+    }]).to_string()).unwrap();
+    for _ in 0..9 {
+        super::super::tick(&mut runtime, &normal(), Some(epoch_now()), || Some(1),
+            Some(&svc), || Some(40.)).unwrap();
+        if !runner.recorded_runs().is_empty() { break; }
+    }
+    let runs = runner.recorded_runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(svc.get_thread(&runs[0].parent_thread_id).unwrap().title, format!("Backlog {id}"));
+    assert_eq!(db.query_row("SELECT count(*) FROM backlog_events WHERE event_kind='auto_refill_failed'",
+        [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+}
