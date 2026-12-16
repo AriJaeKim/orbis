@@ -187,7 +187,10 @@ fn configured_auto_classify_keeps_ml_isolation() {
         fs::write(f.target.join("tokenizer.json"), JSON).unwrap();
         fs::write(f.target.join("model.onnx"), hex::decode(GRAPH).unwrap()).unwrap();
         let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", std::thread::current().name().unwrap()])
+            .args([
+                "--exact",
+                "decision_model::onnx_gliclass::tests::configured_auto_classify_keeps_ml_isolation",
+            ])
             .env(CHILD, "1")
             .env("FW_DECISION_MODEL_DIR", &f.target)
             .output()

@@ -85,6 +85,8 @@ fn markers_are_case_and_separator_independent() {
         "training",
         "Tokenizer",
         "GLiClass",
+        "GLiClassClassifier",
+        "runGLiClass",
         "GliClassClassifier",
         "src/onnx_gliclass.rs",
         "inference",

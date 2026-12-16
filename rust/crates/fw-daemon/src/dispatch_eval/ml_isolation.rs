@@ -93,7 +93,9 @@ fn matches_marker(normalized: &str) -> bool {
                 | "quantization" | "quantisation" | "quantize" | "quantized"
                 | "tensorflow" | "transformers" | "reranker" | "rerankers" | "reranking"
                 | "tokenization" | "model" | "models"
-        ) || word.starts_with("qwen") || word.starts_with("llama")
+        ) || word.starts_with("qwen")
+            || word.starts_with("llama")
+            || word.contains("gliclass")
             || matches!(
                 (prev, word),
                 ("machine" | "deep", "learning")
