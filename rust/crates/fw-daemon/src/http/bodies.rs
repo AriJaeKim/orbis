@@ -61,7 +61,7 @@ fn delegate_author_provider<'de, D: serde::Deserializer<'de>>(
 
     Option::<String>::deserialize(de)?
         .map(|provider| {
-            let normalized = provider.to_ascii_lowercase();
+            let normalized = provider.trim().to_ascii_lowercase();
             let canonical = crate::web_host_routes::provider_name_aliases(&normalized)
                 .first()
                 .copied()

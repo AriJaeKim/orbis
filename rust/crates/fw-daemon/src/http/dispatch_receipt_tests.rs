@@ -1,5 +1,5 @@
 #[test]
-fn delegate_placement_rejects_blind_review_by_author_provider_case_insensitively() {
+fn delegate_placement_rejects_blind_review_by_normalized_author_provider() {
     let (root, svc, stub) = session_harness();
     let hdr = auth(&format!("Bearer {TOKEN}"));
     for (provider, author) in [
@@ -7,6 +7,8 @@ fn delegate_placement_rejects_blind_review_by_author_provider_case_insensitively
         ("codex", "CODEX"),
         ("OPENAI", "codex"),
         ("codex", "OPENAI"),
+        (" CODEX ", "codex"),
+        ("codex", " CODEX "),
         ("AgY", "GEMINI"),
     ] {
         let task = json!({
