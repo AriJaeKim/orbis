@@ -31502,8 +31502,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         }
 
         // Pinned three@0.170.0 embedded in the daemon and served same-origin from /vendor/three/ (no CDN request).
-        const loadTimeout = new Promise((_, reject) => setTimeout(() => reject(new Error("local Three.js load timeout")), 10000));
-        const mods = await Promise.race([Promise.all([import("three"), import("three/addons/controls/OrbitControls.js")]), loadTimeout]);
+        let loadTimerId = null;
+        const loadTimeout = new Promise((_, reject) => { loadTimerId = setTimeout(() => reject(new Error("local Three.js load timeout")), 10000); });
+        const mods = await Promise.race([Promise.all([import("three"), import("three/addons/controls/OrbitControls.js")]), loadTimeout]).finally(() => { if (loadTimerId !== null) clearTimeout(loadTimerId); });
         THREE = mods[0];
         OrbitControls = mods[1].OrbitControls;
 

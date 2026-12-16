@@ -349,6 +349,8 @@ pub(crate) fn is_spa_fallback_path(path: &str) -> bool {
         || path.starts_with(APK_DOWNLOAD_PREFIX)
         || path == "/assets"
         || path.starts_with(WEB_UI_ASSETS_PREFIX)
+        || path == "/vendor/three"
+        || path.starts_with(WEB_UI_VENDOR_THREE_PREFIX)
     {
         return false;
     }

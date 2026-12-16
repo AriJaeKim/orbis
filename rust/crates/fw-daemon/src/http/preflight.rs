@@ -294,7 +294,7 @@ pub(super) fn demo_read(head: &Head<'_>) -> bool {
         && matches!(
             resource(head.path),
             Some(
-                Resource::WebUiIndex | Resource::WebUiAsset(_) | Resource::Health
+                Resource::WebUiIndex | Resource::WebUiAsset(_) | Resource::WebUiVendorThree(_) | Resource::Health
                 | Resource::Healthz | Resource::Ready | Resource::Live | Resource::Status
                 | Resource::Pacing | Resource::Providers | Resource::DashboardSnapshot
             )

@@ -8913,14 +8913,14 @@ echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\"
                 assert_eq!((&entry["sha256"], &entry["bytes"]), (&json!(file.sha256), &json!(file.bytes.len())));
                 assert_eq!(resp.header("Content-Type"), Some("application/javascript; charset=utf-8"));
                 assert_eq!(resp.header("X-Content-Type-Options"), Some("nosniff"));
-                assert_eq!(resp.header("Cache-Control"), Some("public, max-age=31536000, immutable"));
+                assert_eq!(resp.header("Cache-Control"), Some("no-cache"));
                 assert_eq!(resp.header("Content-Length"), Some(file.bytes.len().to_string().as_str()));
                 assert_eq!(resp.header("Content-Encoding"), None);
 
                 let tag = resp.header("ETag").expect("etag").to_string();
                 let cached = send(cfg, "GET", file.name, &format!("If-None-Match: {tag}\r\n"));
                 assert_eq!((cached.status, cached.body.len()), (304, 0));
-                assert_eq!(cached.header("Cache-Control"), Some("public, max-age=31536000, immutable"));
+                assert_eq!(cached.header("Cache-Control"), Some("no-cache"));
 
                 let head = send(cfg, "HEAD", file.name, "");
                 assert_eq!((head.status, head.body.len()), (200, 0));

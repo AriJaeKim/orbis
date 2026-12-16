@@ -80,7 +80,7 @@ pub(crate) fn respond_vendor_three(
         None => (file.bytes, format!("\"{}\"", file.sha256), None),
     };
     let mut headers = vec![
-        ("Cache-Control", WEB_UI_ASSET_CACHE_CONTROL.into()),
+        ("Cache-Control", WEB_UI_INDEX_CACHE_CONTROL.into()),
         ("X-Content-Type-Options", "nosniff".into()),
         ("Connection", "close".into()),
         ("Vary", "Accept-Encoding".into()),
