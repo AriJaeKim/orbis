@@ -571,6 +571,25 @@ impl ScheduleRoutes {
     }
 }
 
+fn should_fallback_ml_auto(
+    computed: bool,
+    use_schedule_provider: bool,
+    blind_review: bool,
+    status: u16,
+    body: &[u8],
+) -> bool {
+    !computed
+        && status == 409
+        && use_schedule_provider
+        && !blind_review
+        && serde_json::from_slice::<Value>(body).is_ok_and(|v| {
+            matches!(
+                v["error"]["code"].as_str(),
+                Some("ml_provider_excluded" | "claude_ml_context_excluded")
+            )
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -775,23 +794,4 @@ mod tests {
         assert!(!should_fallback_ml_auto(false, true, false, 409, malformed));
         assert!(!should_fallback_ml_auto(false, true, false, 503, ml_excluded));
     }
-}
-
-fn should_fallback_ml_auto(
-    computed: bool,
-    use_schedule_provider: bool,
-    blind_review: bool,
-    status: u16,
-    body: &[u8],
-) -> bool {
-    !computed
-        && status == 409
-        && use_schedule_provider
-        && !blind_review
-        && serde_json::from_slice::<Value>(body).is_ok_and(|v| {
-            matches!(
-                v["error"]["code"].as_str(),
-                Some("ml_provider_excluded" | "claude_ml_context_excluded")
-            )
-        })
 }
