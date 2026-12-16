@@ -27,7 +27,11 @@
 .fw-settings-header-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex-shrink: 0; }
 
 /* Section navigation bar: wraps cleanly so labels never clip or overflow */
-.fw-settings-nav { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px; border-radius: var(--fw-set-radius-card); background: var(--panel); border: 1px solid var(--line); min-width: 0; }
+.fw-settings-nav {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px;
+  border-radius: var(--fw-set-radius-card); background: var(--panel);
+  border: 1px solid var(--line); min-width: 0;
+}
 .fw-settings-nav-btn {
   display: inline-flex; align-items: center; gap: 6px; min-height: var(--fw-set-control-min);
   padding: 6px 12px; border-radius: var(--fw-set-radius-pill); border: 1px solid transparent;
