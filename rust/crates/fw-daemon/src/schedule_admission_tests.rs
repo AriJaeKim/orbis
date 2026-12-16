@@ -119,6 +119,31 @@ mod schedule_admission_tests {
     }
 
     #[test]
+    fn schedule_auto_skips_inherited_claude_above_the_managed_ceiling() {
+        let root = temp_dir("scheduled-ceiling");
+        let store = ThreadStore::open(&root).unwrap();
+        let thread = store.create_thread(crate::threads::NewThread {
+            id: Some("restricted".into()), title: "restricted".into(), provider: "claude".into(),
+            model: "claude-sonnet-5-5".into(), project_id: None,
+        }, fixed_now()).unwrap();
+        let exec = Arc::new(ModelRecordingExecutor { calls: Mutex::new(vec![]), missing: vec![] });
+        let policy = root.join("policy.json");
+        write_ceiling_policy(&policy, "approval-required");
+        let mut cfg = WebHostConfig::new().with_managed_policy_path(policy)
+            .with_prompt_threads(Arc::new(Mutex::new(store)))
+            .with_prompt_executor(exec.clone()).for_schedule();
+        cfg.schedule_auto = true;
+        let (status, mut providers) = cloud_snapshot_for_test()().unwrap();
+        providers["antigravity"] = json!({"enabled":false});
+        let payload = json!({"thread_id":thread.id,"prompt":"ping","record_in_thread":true});
+        let raw = http_post("/v1/prompt", payload.to_string().as_bytes(), "");
+        let response = route_with_web_host(&raw, &Snapshot { status:&status, providers:&providers },
+            &cfg, None, fixed_now());
+        assert_eq!(response.status, 200, "{:?}", parse_json_body(&response));
+        assert_eq!(exec.calls.lock().unwrap()[0].0, "codex");
+    }
+
+    #[test]
     fn replan_does_not_probe_or_execute() {
         let dispatcher =
             PromptExecutorScheduleDispatcher::new(Arc::new(StubPromptExecutor::new("unexpected")))

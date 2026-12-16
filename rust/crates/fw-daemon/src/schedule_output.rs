@@ -327,6 +327,7 @@ impl ScheduleService {
                     }
                 }
             } else { None };
+            self.lock_retries().running.insert(run.occurrence_id.clone());
             let dispatched = catch_unwind(AssertUnwindSafe(|| {
                 // Fail closed on a route that the store should never have kept.
                 if run.routing_violation().is_some() {
@@ -367,6 +368,7 @@ impl ScheduleService {
                 }
                 self.dispatcher.dispatch(run)
             }));
+            self.lock_retries().running.remove(&run.occurrence_id);
             if let Some(ticket) = ticket
                 && let Err(e) = receipts::settle(ticket, &dispatched, effective_mode)
             {

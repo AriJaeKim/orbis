@@ -111,6 +111,8 @@ fn general_chat_with_repo_doc_or_conceptual_cues_retains_retrieval() {
     let router = DynamicRagRouter::new(automatic_policy());
     let paths = ["notes.md".to_owned()];
     for (prompt, project, touched_paths, engine) in [
+        ("Tell me about Orbis", None, &[][..], RagEngineKind::Hybrid),
+        ("How does Orbis work?", None, &[][..], RagEngineKind::Hybrid),
         ("Fix this", None, &[][..], RagEngineKind::SymbolAst),
         (
             "Find the earlier thread",
@@ -141,6 +143,20 @@ fn general_chat_with_repo_doc_or_conceptual_cues_retains_retrieval() {
             ..RagRouteInput::for_prompt(prompt)
         });
         assert_eq!(decision.engine, engine, "{prompt}");
+    }
+}
+
+#[test]
+fn orbis_recall_with_inline_context_still_retrieves() {
+    let router = DynamicRagRouter::new(automatic_policy());
+    for (prompt, active) in [("Recall Orbis", true), ("Describe Orbis", false)] {
+        let decision = router.route(&RagRouteInput {
+            has_inline_file_context: true,
+            category: Some(CATEGORY_GENERAL_CHAT),
+            ..RagRouteInput::for_prompt(prompt)
+        });
+        assert_eq!(decision.engine.is_active(), active, "{prompt}");
+        assert_eq!(decision.max_inject_bytes > 0, active, "{prompt}");
     }
 }
 

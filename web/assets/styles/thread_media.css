@@ -1,6 +1,6 @@
 .fw-media-thumb, .fw-media-zoom {
   border: 1px solid var(--line, #ffffff35);
-  background: var(--glass, #151921cc);
+  background: var(--bg-card);
   border-radius: 14px;
   padding: .4rem;
   color: inherit;
@@ -22,3 +22,11 @@
 .fw-media-zoom::backdrop { background: #080d17b8; backdrop-filter: blur(12px); }
 .fw-media-zoom button { display: block; margin: 0 0 .6rem auto; }
 .fw-media-zoom img { max-width: 86vw; max-height: 78dvh; }
+
+.fw-document-preview {
+  overflow: auto;
+  max-height: 70vh;
+  max-width: 85vw;
+  text-align: left;
+  user-select: text;
+}

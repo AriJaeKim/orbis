@@ -188,7 +188,14 @@ impl SessionService {
             prompt_id: None,
             permission_mode: None,
         };
+        // Register before the persisted ID can be cancelled. The worker never
+        // needs the store lock to interrupt an in-flight socket.
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let signals = self.loopback_cancels.clone();
+        let mut pending = signals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let run = self.persist_delegate(input, lineage, batch.as_ref(), now)?;
+        pending.insert(run.id.clone(), cancelled.clone());
+        drop(pending);
         let sink = self.coordinated_sink();
         let worker_sink = sink.clone();
         let mut event = CompletionEvent {
@@ -206,11 +213,27 @@ impl SessionService {
             .spawn(move || {
                 let _permit = permit;
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    executor.execute_via_loopback_with_policy(&request, None, reserved)
+                    executor.execute_loopback(&request, None, reserved, None, &|| {
+                        cancelled.load(std::sync::atomic::Ordering::Acquire)
+                    })
                 }));
+                signals.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&event.run_id);
+                if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                    // cancel_delegate owns the single terminal event.
+                    return;
+                }
                 let mut reply = None;
-                if matches!(result, Ok(Err(PromptError::InvalidInput(_) | PromptError::ForbiddenModel(_)))) {
+                if matches!(result, Ok(Err(PromptError::Timeout(_)))) {
+                    event.summary = Some("loopback_timeout".into());
+                } else if matches!(result, Ok(Err(PromptError::Backend(_)))) {
+                    event.summary = Some("loopback_backend_error".into());
+                } else if matches!(result, Ok(Err(PromptError::InvalidInput(_) | PromptError::ForbiddenModel(_)))) {
                     event.summary = Some("loopback_request_rejected".into());
+                } else if matches!(&result, Ok(Err(err)) if !crate::web_host_routes::schedule_can_fail_over(err))
+                    || matches!(&result, Ok(Ok(output)) if output.reply.trim().is_empty())
+                {
+                    event.summary = Some("loopback_response_failed".into());
                 } else if result.is_err() {
                     event.summary = Some("loopback_worker_failed".into());
                 } else if let Ok(Ok(output)) = result
@@ -229,6 +252,8 @@ impl SessionService {
                 worker_sink.emit_with_reply(event, reply.as_deref());
             });
         if worker.is_err() {
+            self.loopback_cancels.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&run.id);
             sink.emit(spawn_failure);
             return Err(ServiceError::Unavailable("delegate_worker_unavailable"));
         }
@@ -555,6 +580,11 @@ impl SessionService {
             }
         }
 
+        if let Some(cancelled) = self.loopback_cancels.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner).remove(id)
+        {
+            cancelled.store(true, std::sync::atomic::Ordering::Release);
+        }
         let sink = self.coordinated_sink();
         sink.emit(CompletionEvent {
             run_id: current.id.clone(),

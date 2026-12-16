@@ -1055,9 +1055,7 @@
   ],
   "crates/fw-daemon/src/slot_refill_live.rs": [
     "87aa6b9a6b13da92de52",
-    "fab8c1784f0dcf0bca82",
-    "985df59fb6bb87feb37a",
-    "add4f2e4d7985e9ca265"
+    "fab8c1784f0dcf0bca82"
   ],
   "crates/fw-daemon/src/slot_refill_publisher.rs": [
     "75a75baa85c8935de277",

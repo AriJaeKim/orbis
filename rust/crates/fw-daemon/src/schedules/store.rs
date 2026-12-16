@@ -222,7 +222,7 @@ impl ScheduleStore {
         req: CreateScheduleRequest,
         now_ms: i64,
     ) -> Result<ScheduleRecord, ScheduleError> {
-        self.create_reserved(req, now_ms, None)
+        self.create_reserved(req, now_ms, None, false)
     }
 
     pub(crate) fn submit(
@@ -231,8 +231,15 @@ impl ScheduleStore {
         now_ms: i64,
     ) -> Result<ScheduleRecord, ScheduleError> {
         use crate::execution_journal::{Admission, Ticket};
+        if body.auto_retire && (body.schedule.status != Some(ScheduleStatus::Paused)
+            || body.schedule.max_iterations != Some(1))
+        {
+            return Err(ScheduleError::InvalidInput(
+                "auto_retire requires a paused single-run schedule".into(),
+            ));
+        }
         let Some(key) = body.client_request_id else {
-            return self.create(body.schedule, now_ms);
+            return self.create_reserved(body.schedule, now_ms, None, body.auto_retire);
         };
         let dir = self
             .path
@@ -250,9 +257,14 @@ impl ScheduleStore {
         let id = generate_schedule_id(&BTreeMap::new())?;
         let target = schedule_target(&body.schedule)?;
         let scope = format!("schedule/{}", target.as_deref().unwrap_or_default());
-        match Ticket::begin_submitted(dir, &scope, &key, &body.schedule, &id, None)? {
+        let admission = if body.auto_retire {
+            Ticket::begin_submitted(dir, &scope, &key, &(&body.schedule, true), &id, None)?
+        } else {
+            Ticket::begin_submitted(dir, &scope, &key, &body.schedule, &id, None)?
+        };
+        match admission {
             Admission::New(ticket) => {
-                let result = self.create_reserved(body.schedule, now_ms, Some(id));
+                let result = self.create_reserved(body.schedule, now_ms, Some(id), body.auto_retire);
                 match &result {
                     Ok(_) => ticket.confirm(201)?,
                     Err(ScheduleError::Io(_)) => ticket.unknown()?,
@@ -276,6 +288,7 @@ impl ScheduleStore {
         req: CreateScheduleRequest,
         now_ms: i64,
         reserved: Option<String>,
+        auto_retire: bool,
     ) -> Result<ScheduleRecord, ScheduleError> {
         validate_core_id(req.core_id.as_deref())?;
         let name = validate_short_label(&req.name, "name", MAX_NAME_LEN)?;
@@ -297,6 +310,7 @@ impl ScheduleStore {
         let next_run_at_ms = compute_next_run_ms(&req.cadence, now_ms)?;
 
         self.mutate_and_persist(|staged| {
+            staged.retain(|_, record| !record.retired(now_ms));
             if staged.len() >= MAX_SCHEDULES {
                 return Err(ScheduleError::CapacityExceeded);
             }
@@ -306,6 +320,7 @@ impl ScheduleStore {
                 None => generate_schedule_id(staged)?,
             };
             let mut record = ScheduleRecord {
+                auto_retire,
                 stall: None,
                 compute: req.compute,
                 route: req.route,
@@ -387,6 +402,7 @@ impl ScheduleStore {
                 .get_mut(id)
                 .ok_or_else(|| ScheduleError::NotFound(id.to_owned()))?;
             let changed = if record.status == ScheduleStatus::Paused {
+                record.auto_retire = false;
                 record.next_run_at_ms = Some(compute_next_run_ms(&record.cadence, now_ms)?);
                 record.status = ScheduleStatus::Active;
                 true
@@ -394,6 +410,18 @@ impl ScheduleStore {
                 false
             };
             Ok((changed, record.clone()))
+        })
+    }
+
+    pub(super) fn retire_one_shots(&self, now_ms: i64) -> Result<(), ScheduleError> {
+        // Avoid disk reads and writer contention on ordinary idle ticks.
+        if !self.items.lock().is_ok_and(|map| map.values().any(|r| r.retired(now_ms))) {
+            return Ok(());
+        }
+        self.mutate_and_persist(|records| {
+            let before = records.len();
+            records.retain(|_, record| !record.retired(now_ms));
+            Ok((before != records.len(), ()))
         })
     }
 
@@ -489,6 +517,7 @@ impl ScheduleStore {
                 .get_mut(id)
                 .ok_or_else(|| ScheduleError::NotFound(id.to_owned()))?;
             let before = record.clone();
+            record.auto_retire = false; // An explicit edit adopts the temporary record.
             if let Some(model) = model {
                 record.model = model;
             }
@@ -558,6 +587,23 @@ impl ScheduleStore {
             }
             Ok((*record != before, record.clone()))
         })
+    }
+}
+
+impl ScheduleRecord {
+    fn retired(&self, now_ms: i64) -> bool {
+        // Leave time to read the terminal receipt and collect registrations
+        // abandoned before POST /run. Never expire a pending occurrence.
+        const GRACE_MS: i64 = 5 * 60 * 1000;
+        if !self.auto_retire || self.max_iterations != Some(1) {
+            return false;
+        }
+        let since = match (self.run_history.as_slice(), &self.status) {
+            ([], ScheduleStatus::Paused) if self.run_count == 0 => Some(self.created_at_ms),
+            ([run], ScheduleStatus::Completed) if run.status != OccurrenceStatus::Pending => run.finished_at_ms,
+            _ => None,
+        };
+        since.is_some_and(|at| now_ms.saturating_sub(at) >= GRACE_MS)
     }
 }
 

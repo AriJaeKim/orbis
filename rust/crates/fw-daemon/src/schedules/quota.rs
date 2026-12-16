@@ -62,7 +62,6 @@ impl DueScheduleRun {
 /// with a known reset belong in the map. Missing entries leave cadence intact.
 #[derive(Default)]
 pub struct ScheduleQuotaWindows {
-    pub(crate) default_provider: Option<String>,
     pub(crate) reset_by_provider_ms: BTreeMap<String, i64>,
 }
 
@@ -113,8 +112,9 @@ impl ScheduleQuotaWindows {
         let provider = provider
             .map(str::trim)
             .map(str::to_ascii_lowercase)
-            .filter(|provider| !provider.is_empty() && provider != LOOP_PROVIDER_AUTO)
-            .or_else(|| self.default_provider.clone());
+            .filter(|provider| !provider.is_empty());
+        // Settings expresses a preference. Only the aggregate Auto window
+        // (all enabled candidates exhausted) can hold an unpinned occurrence.
         self.reset_by_provider_ms
             .get(provider.as_deref().unwrap_or(LOOP_PROVIDER_AUTO))
             .copied()

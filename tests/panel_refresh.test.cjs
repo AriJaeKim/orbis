@@ -155,7 +155,7 @@ test("Subs paints a placeholder before work, and ignores a superseded open", () 
     renderThreadList: () => events.push("threads"), renderSubsConsoleStream: () => events.push("subs"),
     pollChatList: () => events.push("poll")
   });
-  vm.runInContext(section("async function loadThread(", 'if (String(tid).startsWith("schedule:"))') + "}", ctx);
+  vm.runInContext(require("./chat_thread_selection.cjs")(html) + section("async function loadThread(", 'if (String(tid).startsWith("schedule:"))') + "}", ctx);
   ctx.loadThread("subs-console");
   assert.match(ctx.streamEl.textContent, /Loading/);
   assert.deepEqual(events, []);

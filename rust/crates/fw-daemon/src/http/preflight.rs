@@ -22,13 +22,13 @@ pub(super) fn preflight_head<'a>(
         None => return Err(error(404, "not_found")),
     };
     // Configuration and control routes require the private local API bearer even when
-    // this listener also accepts browser cookies.
-    if matches!(
+    // this listener also accepts browser cookies. CustomHarnesses GET reads are allowed
+    // over authenticated browser sessions; writes remain strictly bearer-only.
+    let bearer_only = matches!(
         res,
         Resource::WorktreePrune
             | Resource::Experiments(_)
             | Resource::ModelDrift(crate::model_drift::routes::DriftRoute::Config)
-            | Resource::CustomHarnesses
             | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
             | Resource::ReviewProcess(_)
             | Resource::WakeStatus
@@ -37,15 +37,15 @@ pub(super) fn preflight_head<'a>(
             | Resource::McpConfigs
             | Resource::McpServers
             | Resource::McpServer(_)
-    ) && !token.is_some_and(|token| token.authorizes(head.authorization))
-    {
+    ) || (res == Resource::CustomHarnesses && head.method != "GET");
+    if bearer_only && !token.is_some_and(|token| token.authorizes(head.authorization)) {
         return Err(error(401, "unauthorized"));
     }
     // Authentication precedes method and body handling so an unauthenticated
     // client cannot force body buffering or probe protected routes.
     if matches!(
         res,
-        Resource::FilePolicy | Resource::FileCheck | Resource::FileSession
+        Resource::FilePolicy | Resource::FileCheck | Resource::FileSession | Resource::AgentRules
     ) {
         if !token.is_some_and(|t| {
             t.authorizes(head.authorization)
@@ -299,4 +299,45 @@ pub(super) fn demo_read(head: &Head<'_>) -> bool {
                 | Resource::Pacing | Resource::Providers | Resource::DashboardSnapshot
             )
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOK: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn custom_harnesses_get_allows_browser_cookie_while_writes_require_bearer() {
+        let token = BearerToken::new(TOK).unwrap();
+        let cookie = format!("Cookie: {}={}\r\n", token.session_cookie(), token.legacy_browser_cookie());
+
+        let get_cookie = format!("GET /v1/harnesses HTTP/1.1\r\nHost: 127.0.0.1:7777\r\n{cookie}\r\n");
+        let head = parse_head(get_cookie.as_bytes()).unwrap();
+        assert!(preflight_head(&head, Some(&token), false, false, true, false).is_ok_and(|r| r == Resource::CustomHarnesses));
+        assert_eq!(preflight_head(&head, Some(&token), false, false, false, false).err().unwrap().status, 401);
+        assert_eq!(preflight_head(&head, None, false, false, true, false).err().unwrap().status, 401);
+
+        // Wrong Authorization header never falls back to a valid cookie.
+        let bad_auth = format!(
+            "GET /v1/harnesses HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nAuthorization: Bearer wrong\r\n{cookie}\r\n"
+        );
+        let bad_head = parse_head(bad_auth.as_bytes()).unwrap();
+        assert_eq!(preflight_head(&bad_head, Some(&token), false, false, true, false).err().unwrap().status, 401);
+
+        // Writes remain strictly bearer-only even with valid cookie + matching Origin.
+        for (method, path) in [("POST", "/v1/harnesses"), ("DELETE", "/v1/harnesses?id=example")] {
+            let raw = format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nOrigin: http://127.0.0.1:7777\r\n{cookie}\r\n"
+            );
+            let head = parse_head(raw.as_bytes()).unwrap();
+            assert_eq!(preflight_head(&head, Some(&token), false, false, true, false).err().unwrap().status, 401, "{method}");
+
+            let bearer_raw = format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nAuthorization: Bearer {TOK}\r\n\r\n"
+            );
+            let bearer_head = parse_head(bearer_raw.as_bytes()).unwrap();
+            assert!(preflight_head(&bearer_head, Some(&token), false, false, true, false).is_ok_and(|r| r == Resource::CustomHarnesses), "{method}");
+        }
+    }
 }

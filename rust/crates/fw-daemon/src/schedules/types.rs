@@ -49,6 +49,9 @@ pub use fw_contract::work::{
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CreateScheduleBody {
+    /// Private one-shot schedules only. Never infer retirement from a name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_retire: bool,
     #[serde(
         default,
         deserialize_with = "crate::http::client_request_id",
@@ -163,6 +166,9 @@ pub struct UpdateScheduleRequest {
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ScheduleRecord {
+    /// Private one-shot schedules only. Never infer retirement from a name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_retire: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) stall: Option<super::stall::StallState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -219,6 +225,8 @@ pub struct ScheduleRecord {
 /// exposes `prompt_len` (UTF-8 byte length) plus a bounded single-line `prompt_preview`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct CompactScheduleRecord {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_retire: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compute: Option<ComputeContext>,
     #[serde(default)]
@@ -351,6 +359,7 @@ impl ScheduleRecord {
     /// Project this record into a compact list row without serializing the full `prompt`.
     pub fn to_compact(&self) -> CompactScheduleRecord {
         CompactScheduleRecord {
+            auto_retire: self.auto_retire,
             core_id: self.core_id.clone(),
             id: self.id.clone(),
             name: self.name.clone(),

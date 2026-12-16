@@ -123,6 +123,11 @@
     gap: 10px; flex-wrap: nowrap; cursor: pointer; padding: 11px 13px;
     transition: border-color 140ms ease, background 140ms ease;
   }
+  @media (max-width: 620px) {
+    .fws-compact-row { flex-wrap: wrap; }
+    .fws-compact-row .list-row-main { flex-basis: 100%; }
+    .fws-compact-row .fws-compact-right { flex-wrap: wrap; max-width: 100%; }
+  }
   .fws-compact-row:hover { border-color: var(--accent, #ec4899); }
   .fws-compact-row .list-row-main { min-width: 0; flex: 1; }
   .fws-compact-row .list-row-title { font-weight: 600; font-size: 13.5px; display: block; }

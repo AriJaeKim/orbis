@@ -58,6 +58,7 @@ pub struct StdCliPromptRunner {
     pub(super) workspace_dir_override: Option<PathBuf>,
     pub(super) scheduled: bool,
     pub(super) managed_policy_path: PathBuf,
+    pub(super) media_state: Option<PathBuf>,
     pub(super) codex_api_dir: Option<PathBuf>,
     pub(super) trace_store: Option<Arc<PromptTraceStore>>,
 }
@@ -79,9 +80,15 @@ impl StdCliPromptRunner {
             workspace_dir_override: None,
             scheduled: false,
             managed_policy_path: managed_policy_path(PolicyPlatform::current()),
+            media_state: None,
             codex_api_dir: None,
             trace_store: None,
         }
+    }
+
+    pub(crate) fn with_media_state(mut self, dir: PathBuf) -> Self {
+        self.media_state = Some(dir);
+        self
     }
 
     pub(crate) fn with_codex_api_dir(mut self, dir: PathBuf) -> Self {
@@ -101,6 +108,7 @@ impl StdCliPromptRunner {
             workspace_dir_override: None,
             scheduled: true,
             managed_policy_path: managed_policy_path(PolicyPlatform::current()),
+            media_state: None,
             codex_api_dir: None,
             trace_store: None,
         }
@@ -288,6 +296,8 @@ fn observe_response(
     }
 }
 
+pub(super) type CliCapture = (Vec<u8>, Vec<PathBuf>);
+
 // Keep the normal parser and overflow sentinel for short streams and plain
 // output. For verbose NDJSON, retain one complete reply frame independently
 // of the trace budget. Never parse the suffix of an oversized line.
@@ -299,7 +309,7 @@ pub(super) fn read_and_stream_stdout(
     on_repetition: impl FnOnce(),
     started: Instant,
     last_activity_ms: &std::sync::atomic::AtomicU64,
-) -> Vec<u8> {
+) -> CliCapture {
     let hard_cap = limit.saturating_add(1);
     let mut guard = RepetitionGuard::default();
     let mut advisory = Some(on_repetition);
@@ -338,9 +348,11 @@ pub(super) fn read_and_stream_stdout(
                 }
             }
         });
-        return out;
+        return (out, Vec::new());
     }
 
+    let mut images = Vec::new();
+    let mut lost_frame = false;
     let mut out = Vec::new();
     let mut line = Vec::new();
     let mut overflowed = false;
@@ -349,6 +361,7 @@ pub(super) fn read_and_stream_stdout(
     let mut saw_text_delta = false;
     let mut finish_line = |line: &[u8], overflowed: bool| {
         if overflowed {
+            lost_frame = true;
             reply.clear();
             return;
         }
@@ -364,6 +377,8 @@ pub(super) fn read_and_stream_stdout(
         }
         trace_remaining = trace_remaining.saturating_sub(line.len() + 1);
         if let Ok(Value::Object(obj)) = serde_json::from_slice(line) {
+            // Keep only bounded paths, independently of the reply and trace budgets.
+            super::generated_media::collect(&mut images, &obj);
             observe_response(&obj, &mut saw_text_delta, &mut observe);
             let kind = obj
                 .get("type")
@@ -409,20 +424,29 @@ pub(super) fn read_and_stream_stdout(
         }
     });
     finish_line(&line, overflowed);
-    if out.len() > limit && !reply.is_empty() {
-        reply
-    } else {
-        out
+    // An image-only completion can have no agent_message at all. Never
+    // use an image to turn a discarded oversized frame into success.
+    if out.len() > limit && (!reply.is_empty() || (!lost_frame && !images.is_empty())) {
+        out = reply;
     }
+    (out, images)
 }
 
 pub(super) enum StdoutMsg {
     Repetition,
     Line(Vec<u8>),
-    Done(Vec<u8>),
+    Done(CliCapture),
 }
 
+#[cfg(test)]
 pub(super) fn extract_cli_stream_reply(raw_out: &str) -> Result<String, PromptError> {
+    extract_cli_stream_reply_with_usage(raw_out, None)
+}
+
+pub(super) fn extract_cli_stream_reply_with_usage(
+    raw_out: &str,
+    mut api_usage: Option<&mut Value>,
+) -> Result<String, PromptError> {
     let trimmed = raw_out.trim();
     if trimmed.is_empty() {
         return Err(PromptError::Backend(CLI_EMPTY_OUTPUT.into()));
@@ -496,6 +520,14 @@ pub(super) fn extract_cli_stream_reply(raw_out: &str) -> Result<String, PromptEr
                         codex_agent_messages.push(text.to_owned());
                         continue;
                     }
+                }
+                Some("turn.completed") => {
+                    // API profiles suppress raw streaming. Carry only numeric turn counters
+                    // into the terminal event after the assembled reply has been scrubbed.
+                    if let Some(fields) = api_usage.as_deref_mut() {
+                        *fields = stream_json_object::turn_usage(&obj);
+                    }
+                    continue;
                 }
                 Some("content_block_delta") => {
                     has_token_deltas = true;
@@ -571,6 +603,24 @@ mod tests {
     use std::sync::atomic::AtomicU64;
 
     #[test]
+    fn noisy_codex_stream_keeps_bounded_images_with_or_without_text() {
+        let limit = MAX_CLI_PROMPT_OUTPUT_BYTES;
+        let status = format!("{{\"type\":\"init\",\"detail\":\"{}\"}}\n", "a".repeat(8192));
+        let noise = status.repeat(limit / status.len() + 1);
+        let image = r#"{"type":"item.completed","item":{"type":"image_generation","savedPath":"one.png"}}"#;
+        let message = r#"{"type":"item.completed","item":{"type":"agent_message","text":"done"}}"#;
+        for tail in ["", message] {
+            let input = format!("{image}\n{noise}{image}\n{tail}");
+            assert!(input.len() > limit);
+            let (bytes, images) = read_and_stream_stdout(
+                input.as_bytes(), limit, true, None, || {}, Instant::now(), &AtomicU64::new(0),
+            );
+            assert_eq!(bytes, tail.as_bytes());
+            assert_eq!(images, [PathBuf::from("one.png")]);
+        }
+    }
+
+    #[test]
     fn normal_chunks_and_repeated_status_frames_are_quiet() {
         let status = "{\"type\":\"status\",\"message\":\"still working\"}\n".repeat(10);
         let text = "Checking the first file.\nPreparing a summary.\nThe final check passed.\n";
@@ -580,7 +630,7 @@ mod tests {
         );
         for (input, json) in [(text, false), (&stream, true)] {
             let (a, b) = input.as_bytes().split_at(input.len() / 2);
-            let out = read_and_stream_stdout(
+            let (out, _) = read_and_stream_stdout(
                 a.chain(b),
                 input.len(),
                 json,
@@ -609,7 +659,7 @@ mod tests {
         let input = format!("{first}{rest}");
         let mut traces = Vec::new();
         let mut warned = false;
-        let out = read_and_stream_stdout(
+        let (out, _) = read_and_stream_stdout(
             first.as_bytes().chain(rest.as_bytes()),
             input.len(),
             true,
@@ -663,7 +713,7 @@ mod tests {
             (format!("{assistant_msg}"), true),
         ] {
             let mut warned = false;
-            let out = read_and_stream_stdout(
+            let (out, _) = read_and_stream_stdout(
                 input.as_bytes(),
                 input.len(),
                 true,
@@ -684,7 +734,7 @@ mod tests {
         let (a, b) = input.as_bytes().split_at(phrase.len() - 2);
         let mut reader = a.chain(b).chain(&b"extra bytes past the capture limit"[..]);
         let mut warned = false;
-        let out = read_and_stream_stdout(
+        let (out, _) = read_and_stream_stdout(
             &mut reader,
             input.len() - 1,
             false,

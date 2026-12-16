@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
+import chatThreadSelection from "./chat_thread_selection.cjs";
 
 const INDEX_HTML_PATH = path.resolve(import.meta.dirname, "..", "web", "index.html");
 const html = fs.readFileSync(INDEX_HTML_PATH, "utf8");
@@ -29,7 +30,7 @@ test("ensureConversationThread does not block POST /v1/prompt on slow links and 
   assert.notEqual(start, -1, "ensureConversationThread must exist");
   const end = html.indexOf("window.__fwEnsureConversationThread = ensureConversationThread;", start);
   assert.notEqual(end, -1, "window.__fwEnsureConversationThread assignment must follow");
-  const fnSource = html.slice(start, end);
+  const fnSource = chatThreadSelection(html) + html.slice(start, end);
 
   let resolveSlowFetch;
   const fetchCalls = [];

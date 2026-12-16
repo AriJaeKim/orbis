@@ -146,7 +146,7 @@
 
   function parseGateQueueCounts(gq) {
     if (!gq || typeof gq !== "object") {
-      return { gqRun: [], gqQ: [], runCount: 0, queuedCount: 0, gqDone: [], gqPassed: null, known: false };
+      return { gqRun: [], gqQ: [], runCount: 0, queuedCount: 0, gqDone: [], gqPassed: null };
     }
     const gqRun = Array.isArray(gq.running) ? gq.running : [];
     const gqQ = Array.isArray(gq.queued) ? gq.queued : [];
@@ -159,7 +159,7 @@
       ? gq.queued.length
       : (typeof gq.queued === "number" ? gq.queued : Number(counts.queued || 0));
     const gqPassed = typeof counts.passed === "number" ? counts.passed : null;
-    return { gqRun, gqQ, runCount, queuedCount, gqDone, gqPassed, known: true };
+    return { gqRun, gqQ, runCount, queuedCount, gqDone, gqPassed };
   }
 
   function buildStageStates() {
@@ -184,10 +184,8 @@
       : null;
     const provs = (ld && ld.providers) ? ld.providers : {};
     const svcs = (ld && ld.services) ? ld.services : {};
-    const wtRaw = ld && ld.worktrees;
-    const wtCount = wtRaw && typeof wtRaw.total_count === "number"
-      ? wtRaw.total_count
-      : (Array.isArray(wtRaw) ? wtRaw.length : (wtRaw && Array.isArray(wtRaw.items) ? wtRaw.items.length : null));
+    const wt = window.fwNormalizeWorktrees?.(ld?.worktrees);
+    const wtCount = wt?.total;
     const agentSummary = collectUnifiedLiveAgents(ld, subSnap, prompting);
     const runningAgents = agentSummary.activeCount;
     const totalAgents = agentSummary.totalCount;
@@ -238,7 +236,9 @@
     // 3. Agents (unified live telemetry across /v1/delegates, /v1/adhoc, __fwOrchSubagents, /v1/live active_agents)
     let agentsTone = "idle";
     let agentsVal = "0 active";
-    let agentsSub = wtCount != null ? (wtCount + " worktree" + (wtCount === 1 ? "" : "s")) : "Standby";
+    let agentsSub = wtCount != null
+      ? wtCount + (wt.partial ? "+" : "") + " worktree" + (wtCount === 1 && !wt.partial ? "" : "s")
+      : (ld ? "Worktrees unavailable" : "Standby");
     if (runningAgents > 0) {
       agentsTone = "active";
       agentsVal = runningAgents + " active";
@@ -306,15 +306,13 @@
       else if (gqPassed != null) pillParts.push(gqPassed + " passed");
       else pillParts.push("Idle");
     }
-    let floatQueueText = "CORE —";
+    let floatQueueText = "";
     if (gqRunCount > 0 && gqQCount > 0) {
       floatQueueText = "CORE " + gqRunCount + " run · " + gqQCount + " q";
     } else if (gqRunCount > 0) {
       floatQueueText = "CORE " + gqRunCount + " run";
     } else if (gqQCount > 0) {
       floatQueueText = "CORE " + gqQCount + " q";
-    } else if (gqInfo.known) {
-      floatQueueText = "CORE idle";
     }
     const recentDone = (subSnap && typeof subSnap.recentFinishedCount === "number")
       ? subSnap.recentFinishedCount
@@ -350,13 +348,12 @@
     const runMatch = /^Agents (\d+) run/.exec(String(info.floatAgentsText || ""));
     const badgeEl = document.getElementById("orchFloatingBadge");
     if (badgeEl) badgeEl.textContent = runMatch ? (runMatch[1] + " running") : "";
-    const badgePill = document.getElementById("orchFloatingPill");
-    if (badgePill) badgePill.dataset.active = runMatch ? "1" : "0";
     if (floatQueueEl) floatQueueEl.textContent = info.floatQueueText;
-    if (floatPillEl && info.agentSummary && info.agentSummary.allActiveNamesTitle) {
-      floatPillEl.title = "Active: " + info.agentSummary.allActiveNamesTitle + " · " + info.floatQueueText;
-    } else if (floatPillEl) {
-      floatPillEl.title = info.floatAgentsText + " · " + info.floatQueueText;
+    if (floatPillEl) {
+      floatPillEl.dataset.active = runMatch ? "1" : "0";
+      const activeNames = info.agentSummary && info.agentSummary.allActiveNamesTitle;
+      const agentTitle = activeNames ? "Active: " + activeNames : info.floatAgentsText;
+      floatPillEl.title = info.floatQueueText ? agentTitle + " · " + info.floatQueueText : agentTitle;
     }
   }
 

@@ -1,4 +1,4 @@
-use super::{Backend, DecisionBackendKind, Question};
+use super::{Backend, DecisionBackendKind, Prediction, Question};
 use serde_json::{Value, json};
 use std::{
     io::{Read, Write},
@@ -21,7 +21,7 @@ pub struct LocalLlmLogprobClassifier {
 impl Backend for LocalLlmLogprobClassifier {
     const KIND: DecisionBackendKind = DecisionBackendKind::LocalLlm;
     const MIN_CONFIDENCE: f64 = super::MIN_CONFIDENCE_THRESHOLD;
-    fn predict(&self, q: &Question) -> Option<(String, f64)> {
+    fn predict(&self, q: &Question) -> Option<Prediction> {
         if self.model.len() > super::MAX_LABEL_BYTES {
             return None;
         }
@@ -95,7 +95,11 @@ impl Backend for LocalLlmLogprobClassifier {
             if let Some((start, end)) = offset
                 && used >= end
             {
-                return decode(&serde_json::from_slice(&buf[start..end]).ok()?);
+                let (label, confidence) = decode(&serde_json::from_slice(&buf[start..end]).ok()?)?;
+                return Some(Prediction {
+                    label,
+                    confidence: Some(confidence),
+                });
             }
         }
     }

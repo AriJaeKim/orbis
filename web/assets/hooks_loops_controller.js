@@ -310,7 +310,7 @@
     }
 
     // Custom loops are native schedules; rebuilt from server records on every load.
-    const isRunNowRecord = rec => String(rec.name || "").startsWith(RUN_NOW_NAME_PREFIX);
+    const isRunNowRecord = rec => rec.auto_retire || String(rec.name || "").startsWith(RUN_NOW_NAME_PREFIX);
     function toCustomLoop(rec) {
       const known = rec.status === STATUS_ACTIVE || rec.status === STATUS_PAUSED;
       return { id: rec.id, name: rec.name, prompt: rec.prompt, cadence: cadenceToText(rec.cadence), provider: rec.provider || DEFAULT_PROVIDER,
@@ -380,13 +380,16 @@
       if (!rec) {
         const created = await call("POST", SCHEDULES_PATH, {
           name, prompt: entry.prompt, cadence: parseCadence(entry.cadence).cadence,
-          provider, category, status: STATUS_PAUSED, max_iterations: ONE_SHOT_RUNS,
+          provider, category, status: STATUS_PAUSED, max_iterations: ONE_SHOT_RUNS, auto_retire: true,
         });
         rec = created.ok && created.data && created.data.schedule;
         if (!isObj(rec) || !rec.id) return created.ok ? fail("missing_schedule_record", created.status) : created;
         state.schedules.push(rec);
       }
-      return Object.assign(await runSchedule(rec.id), { scheduleId: rec.id });
+      const result = await runSchedule(rec.id);
+      // A manual run consumes the only iteration, even while its outcome is pending.
+      if (result.ok) state.schedules = state.schedules.filter(item => item.id !== rec.id);
+      return Object.assign(result, { scheduleId: rec.id });
     }
 
     const reload = () => Promise.all([loadCatalog(), loadSchedules(), listCustomHooks()]);
@@ -410,8 +413,9 @@
   }
 
   function switchButton(doc, checked, disabled, label, onClick) {
+    if (checked === null) return el(doc, "span", { className: "tag mono", textContent: "Unknown" });
     const btn = el(doc, "button", { type: "button", className: "fw-switch", disabled,
-      attrs: { role: "switch", "aria-checked": checked === null ? "mixed" : String(checked), "aria-label": label } });
+      attrs: { role: "switch", "aria-checked": String(checked), "aria-label": label } });
     if (onClick && !disabled) btn.addEventListener("click", onClick);
     return btn;
   }

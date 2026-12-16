@@ -14,6 +14,20 @@ pub(super) fn parse_stream_json_object(
 
     if let Some(ty) = obj.get("type").and_then(Value::as_str) {
         match ty {
+            "turn_context" => {
+                let Some(payload) = obj.get("payload") else { return vec![] };
+                let mut route = json!({});
+                if let Some(model) = payload.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()) {
+                    route["model"] = json!(model);
+                }
+                if let Some(effort) = payload.get("effort").and_then(Value::as_str)
+                    .filter(|v| matches!(*v, "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent"))
+                {
+                    route["effort"] = json!(effort);
+                }
+                return vec![PromptTraceEvent::new("status", "Turn context", "", "running", elapsed_ms)
+                    .with_execution(route)];
+            }
             // Claude CLI `--output-format stream-json --verbose`
             "system" => {
                 let subtype = obj.get("subtype").and_then(Value::as_str).unwrap_or("system");
@@ -29,7 +43,7 @@ pub(super) fn parse_stream_json_object(
                     model,
                     "running",
                     elapsed_ms,
-                )];
+                ).with_execution(json!({"model": model}))];
             }
             // Claude CLI quota telemetry: never raw output. Only a non-"allowed" status is
             // surfaced, as one concise status line.
@@ -230,7 +244,7 @@ pub(super) fn parse_stream_json_object(
                     &detail,
                     if is_error { "error" } else { "ok" },
                     elapsed_ms,
-                )];
+                ).with_execution(turn_usage(obj))];
             }
             // Codex CLI `codex exec --json`
             "thread.started" => {
@@ -266,7 +280,7 @@ pub(super) fn parse_stream_json_object(
                     &usage,
                     "ok",
                     elapsed_ms,
-                )];
+                ).with_execution(turn_usage(obj))];
             }
             "turn.failed" => {
                 let msg = obj
@@ -551,7 +565,7 @@ pub(super) fn parse_stream_json_object(
                     model,
                     "running",
                     elapsed_ms,
-                )];
+                ).with_execution(json!({"model": model}))];
             }
             "step_update" => {
                 let step_obj = obj
@@ -704,7 +718,7 @@ pub(super) fn parse_stream_json_object(
                     &text,
                     if is_err { "error" } else { "ok" },
                     result_ms,
-                )];
+                ).with_execution(turn_usage(obj))];
             }
             "error" => {
                 let msg = obj
@@ -745,7 +759,7 @@ pub(super) fn parse_stream_json_object(
                 &detail,
                 "ok",
                 elapsed_ms,
-            )];
+            ).with_execution(turn_usage(obj))];
         }
     }
 
@@ -762,4 +776,24 @@ pub(super) fn parse_stream_json_object(
         "running",
         elapsed_ms,
     )]
+}
+
+// Only turn-scoped numeric counters. Never copy account limits or arbitrary result fields.
+pub(super) fn turn_usage(obj: &Map<String, Value>) -> Value {
+    let mut usage = json!({});
+    let result = obj.get("result").and_then(Value::as_object);
+    if let Some(source) = obj.get("usage").or_else(|| result?.get("usage")) {
+        for key in ["input_tokens", "cached_input_tokens", "cache_read_input_tokens",
+                    "cache_creation_input_tokens", "cache_read_tokens", "output_tokens", "total_tokens"] {
+            if let Some(count) = source.get(key).and_then(Value::as_u64) {
+                usage[key] = json!(count);
+            }
+        }
+    }
+    if let Some(cost) = obj.get("total_cost_usd").or_else(|| result?.get("total_cost_usd"))
+        .and_then(Value::as_f64).filter(|n| n.is_finite() && *n >= 0.0)
+    {
+        usage["cost_usd"] = json!(cost);
+    }
+    if usage == json!({}) { json!({}) } else { json!({"usage": usage}) }
 }

@@ -27,7 +27,7 @@ use crate::{
         DEFAULT_REQUEST_TIMEOUT, EnvSecretProvider, LoopbackHttpConfig, LoopbackHttpTransport,
         MAX_REQUEST_MESSAGES_BYTES, NativeChatRequest, NativeChatResponse, NativeHarnessError,
         NativeHarnessRunner, NativeProviderTarget, NormalizedTokenUsage,
-        redact_inline_auth_schemes, validate_chat_request,
+        qwen, redact_inline_auth_schemes, validate_chat_request,
     },
     runner::{ServiceError, SessionService},
     sse::{EventBus, LiveEvent},
@@ -665,6 +665,13 @@ impl HarnessService {
             let failure = classify(&err, Duration::ZERO, self.config.request_timeout);
             return Err(error(failure.status, failure.code));
         }
+        if qwen::applies(&input.target, &provider, target.canonical_model())
+            && (!input.tools.is_empty()
+                || input.max_tokens.is_some_and(|n| n > qwen::MAX_COMPLETION_TOKENS)
+                || input.system.as_deref().is_some_and(crate::frozen_context::reserved))
+        {
+            return Err(error(400, "invalid_request"));
+        }
         // Stateless callers that omit `thread_id` never see any thread history; the Main
         // Console is only loaded when explicitly named.
         let target_thread_id = input.thread_id.as_deref();
@@ -749,6 +756,19 @@ impl HarnessService {
     /// Run a prepared prompt and build the response. Emits one started and one finished
     /// event; neither carries prompt or completion text.
     pub fn execute(&self, prompt: PreparedPrompt) -> Response {
+        self.execute_cancellable(prompt, &|| false)
+    }
+
+    fn execute_cancellable(&self, mut prompt: PreparedPrompt, cancelled: &dyn Fn() -> bool) -> Response {
+        let configured = self.config.targets.get(&prompt.target).and_then(HarnessTarget::canonical_model);
+        let local_qwen = qwen::applies(&prompt.target, &prompt.request.target, configured);
+        if local_qwen && let Err(err) = qwen::prepare(&mut prompt.request) {
+            let failure = classify(&err, Duration::ZERO, self.config.request_timeout);
+            return error(failure.status, failure.code);
+        }
+        if cancelled() {
+            return error(409, "prompt_interrupted");
+        }
         let PreparedPrompt {
             request_id,
             target,
@@ -768,7 +788,14 @@ impl HarnessService {
             model: model.clone(),
         });
         let started = Instant::now();
-        let result = self.runner.complete(&request);
+        let result = self.runner.deadline().and_then(|deadline| {
+            self.runner.complete_until(&request, deadline, cancelled)
+        }).and_then(|response| {
+            if local_qwen {
+                qwen::check_reply(&response, local_qwen)?;
+            }
+            Ok(response)
+        });
         drop(request);
         let elapsed = started.elapsed();
         let ms = elapsed_ms(elapsed);
@@ -811,7 +838,11 @@ impl HarnessService {
                 )
             }
             Err(err) => {
-                let failure = classify(&err, elapsed, self.config.request_timeout);
+                let failure = if cancelled() {
+                    Failure { status: 409, code: "prompt_interrupted", upstream_status: None }
+                } else {
+                    classify(&err, elapsed, self.config.request_timeout)
+                };
                 {
                     let mut totals = self.totals.lock().unwrap_or_else(|e| e.into_inner());
                     totals.prompts_failed = totals.prompts_failed.saturating_add(1);
@@ -847,10 +878,12 @@ impl HarnessService {
 
     /// Validate, reserve a slot, and run one request synchronously.
     pub fn handle(self: &Arc<Self>, body: &[u8]) -> Response {
-        self.handle_with_history(body, &[])
+        self.handle_with_history(body, &[], &|| false)
     }
 
-    pub(crate) fn handle_with_history(self: &Arc<Self>, body: &[u8], history: &[ChatMessage]) -> Response {
+    pub(crate) fn handle_with_history(
+        self: &Arc<Self>, body: &[u8], history: &[ChatMessage], cancelled: &dyn Fn() -> bool,
+    ) -> Response {
         let mut prepared = match self.prepare(body) {
             Ok(p) => p,
             Err(r) => return r,
@@ -864,7 +897,7 @@ impl HarnessService {
         let Some(_slot) = self.try_acquire() else {
             return error(429, "harness_busy");
         };
-        self.execute(prepared)
+        self.execute_cancellable(prepared, cancelled)
     }
 }
 

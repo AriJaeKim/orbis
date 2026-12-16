@@ -111,6 +111,7 @@ pub fn respond_prompt_trace(query: Option<&str>, config: Option<&WebHostConfig>)
         obj.insert("rag_engine".to_owned(), json!(rag.rag_engine));
         obj.insert("rag_hits".to_owned(), json!(rag.rag_hits));
         obj.insert("rag_latency_ms".to_owned(), json!(rag.rag_latency_ms));
+        obj.insert("rag_reason".to_owned(), json!(rag.rag_reason));
         obj.insert("rag_status".to_owned(), json!(rag.rag_status));
         if let Ok(rag_val) = serde_json::to_value(rag) {
             obj.insert("rag".to_owned(), rag_val);

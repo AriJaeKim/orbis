@@ -86,39 +86,166 @@ fn backlog(dir: &Path, provider: &str, input: &mut Input) -> Option<()> {
     Some(())
 }
 
-// A hold on any provider alias must also stop work assigned to its canonical name.
+fn flag_not_false(value: &Value) -> bool {
+    !matches!(value, Value::Null | Value::Bool(false))
+}
+
+fn reset_expired_or_invalid(value: &Value, now_epoch_secs: f64) -> bool {
+    let epoch = &value["resets_at_epoch"];
+    if !epoch.is_null() {
+        let Some(ts) = epoch.as_f64().filter(|v| v.is_finite()) else {
+            return true;
+        };
+        if ts <= now_epoch_secs {
+            return true;
+        }
+    }
+    let iso = &value["resets_at"];
+    if !iso.is_null() {
+        let Some(ts) = iso
+            .as_str()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s.trim()).ok())
+            .map(|dt| dt.timestamp() as f64)
+        else {
+            return true;
+        };
+        if ts <= now_epoch_secs {
+            return true;
+        }
+    }
+    false
+}
+
+fn invalid_usage(value: &Value, now_epoch_secs: f64) -> bool {
+    flag_not_false(&value["reset_invalid"])
+        || flag_not_false(&value["reset_passed"])
+        || reset_expired_or_invalid(value, now_epoch_secs)
+        || match &value["limit_reached"] {
+            Value::Null | Value::Bool(false) => false,
+            Value::String(s) => !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("none"),
+            _ => true,
+        }
+}
+
+fn meter_within_caps(meter: &Value, hard_cap: f64, five_h_cap: f64, now_epoch_secs: f64) -> bool {
+    if invalid_usage(meter, now_epoch_secs) {
+        return false;
+    }
+    let mut observed = false;
+    for key in ["five_hour", "weekly", "seven_day", "primary", "secondary"] {
+        let window = &meter[key];
+        if window.is_null() {
+            continue;
+        }
+        if !window.is_object() || invalid_usage(window, now_epoch_secs) {
+            return false;
+        }
+        let cap = match key {
+            "five_hour" => five_h_cap,
+            "primary" | "secondary" if window["window_min"].as_f64() == Some(300.0) => five_h_cap,
+            _ => hard_cap,
+        };
+        if !window["pct"]
+            .as_f64()
+            .is_some_and(|pct| (0.0..cap).contains(&pct))
+        {
+            return false;
+        }
+        observed = true;
+    }
+    observed
+}
+
+#[cfg(test)]
 fn pacing_gate(status: &Value, modes: &Value, provider: &str) -> ProviderGateDecision {
+    pacing_gate_with_toggles(status, modes, None, provider)
+}
+
+fn pacing_gate_with_toggles(
+    status: &Value,
+    modes: &Value,
+    toggles: Option<&ToggleState>,
+    provider: &str,
+) -> ProviderGateDecision {
     use crate::web_host_routes::{endpoint_is_held, provider_name_aliases};
-    if endpoint_is_held(status, &Value::Null, None, provider)
-        || endpoint_is_held(modes, &Value::Null, None, provider)
+    if endpoint_is_held(status, &Value::Null, toggles, provider)
+        || endpoint_is_held(modes, &Value::Null, toggles, provider)
     {
         return ProviderGateDecision::Hold;
     }
-    let mut decision = ProviderGateDecision::Hold;
-    for name in std::iter::once(provider).chain(provider_name_aliases(provider).iter().copied()) {
-        let meter = &status["meters"][name];
-        // Persisted preferences may restrict live evidence, but cannot supply it.
-        for mode in [
-            &status["provider_pacing_modes"][name],
-            &meter["pacing_mode"],
-            &modes["provider_pacing_modes"][name],
-        ] {
-            if matches!(mode.as_str(), Some("slow" | "step_down")) {
-                return ProviderGateDecision::StepDown;
-            }
-        }
-        if meter["hold"] == false
-            || [
-                &status["provider_pacing_modes"][name],
-                &meter["pacing_mode"],
-            ]
+    const DEFAULT_HARD_CAP_PCT: f64 = 85.0;
+    let mut names = std::iter::once(provider).chain(
+        provider_name_aliases(provider)
             .iter()
-            .any(|m| matches!(m.as_str(), Some("normal" | "burn" | "catch_up")))
-        {
-            decision = ProviderGateDecision::Allow;
+            .copied()
+            .filter(|&k| k != provider),
+    );
+    let mut configured_cap: Option<f64> = None;
+    let mut reserve: f64 = 0.0;
+    if let Some(t) = toggles {
+        for pacing in names.clone().filter_map(|k| t.provider_pacing.get(k)) {
+            if pacing.validate().is_err() {
+                return ProviderGateDecision::Hold;
+            }
+            if let Some(cap) = pacing.hard_cap_pct {
+                configured_cap = Some(configured_cap.map_or(cap, |old| old.min(cap)));
+            }
+            reserve = reserve.max(pacing.reserve_5h_pct.unwrap_or_default());
         }
     }
-    decision
+    // Use the same burn authority as the refill snapshot. An alias cannot opt us in.
+    let burn = modes["provider_pacing_modes"][provider] == "burn"
+        || toggles
+            .and_then(|t| t.providers.get(provider))
+            .is_some_and(|p| p.burn_mode);
+    let hard_cap = configured_cap.unwrap_or(DEFAULT_HARD_CAP_PCT).min(if burn {
+        100.0
+    } else {
+        DEFAULT_HARD_CAP_PCT
+    });
+    let five_h_cap = (100.0 - reserve).min(hard_cap);
+
+    let now_epoch_secs = chrono::Utc::now().timestamp() as f64;
+    let mut live = false;
+    let mut step_down = false;
+    for name in names.clone() {
+        let meter = &status["meters"][name];
+        if !meter.is_null() {
+            if !meter.is_object()
+                || meter["ok"] != true
+                || flag_not_false(&meter["stale"])
+                || !meter_within_caps(meter, hard_cap, five_h_cap, now_epoch_secs)
+            {
+                return ProviderGateDecision::Hold;
+            }
+            live = true;
+        }
+        let mode = &status["provider_pacing_modes"][name];
+        step_down |= [
+            mode,
+            &meter["pacing_mode"],
+            &modes["provider_pacing_modes"][name],
+        ]
+        .iter()
+        .any(|m| matches!(m.as_str(), Some("slow" | "step_down")));
+    }
+    if step_down {
+        return ProviderGateDecision::StepDown;
+    }
+    if live {
+        return ProviderGateDecision::Allow;
+    }
+    // Only a live mode can supply evidence in the absence of all alias meters.
+    if names.any(|name| {
+        matches!(
+            status["provider_pacing_modes"][name].as_str(),
+            Some("normal" | "burn" | "catch_up")
+        )
+    }) {
+        ProviderGateDecision::Allow
+    } else {
+        ProviderGateDecision::Hold
+    }
 }
 
 fn refill_provider(t: &ToggleState) -> &str {
@@ -147,7 +274,7 @@ fn local(
         .map(String::as_str)
         .chain(std::iter::once(provider))
     {
-        gates.insert(key.to_owned(), pacing_gate(status, &modes, key));
+        gates.insert(key.to_owned(), pacing_gate_with_toggles(status, &modes, Some(t), key));
     }
     let mut input = Input {
         snapshot: SlotSnapshot {
@@ -342,434 +469,5 @@ pub(crate) fn summary(dir: &Path) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    fn normal() -> Value {
-        json!({"provider_pacing_modes":{"codex":"normal"}})
-    }
-
-    #[test]
-    fn missing_gate_and_failed_or_stale_polls_do_not_grant_capacity() {
-        let dir = crate::storage::tests::temp_root("refill-age").join("daemon");
-        fs::create_dir_all(&dir).unwrap();
-        set(&dir, true);
-        assert_eq!(
-            pacing_gate(&json!({}), &normal(), "codex"),
-            ProviderGateDecision::Hold
-        );
-        let run =
-            |status: &Value, at| tick(&dir, status, at, || Some(0), None, || Some(40.)).unwrap();
-        let now = epoch_now();
-        assert_eq!(run(&json!({}), Some(now)), Outcome::Published);
-        let doc: Value = serde_json::from_slice(&fs::read(dir.join(OUTPUT_FILE)).unwrap()).unwrap();
-        assert_eq!(doc["snapshot"]["provider_gates"]["codex"], "hold");
-        let measured = now - MAX_INPUT_AGE_S / 2.0;
-        assert_eq!(run(&normal(), Some(measured)), Outcome::Published);
-        let doc: Value = serde_json::from_slice(&fs::read(dir.join(OUTPUT_FILE)).unwrap()).unwrap();
-        assert_eq!(doc["observed_at"], measured.floor() as u64);
-        let mut failed = normal();
-        failed["error"] = json!("poll failed");
-        for (status, at) in [
-            (normal(), Some(now - MAX_INPUT_AGE_S - 1.0)),
-            (failed, Some(now)),
-            (normal(), None),
-        ] {
-            assert_eq!(run(&status, at), Outcome::Cleared);
-            assert!(!dir.join(OUTPUT_FILE).exists());
-        }
-        fs::write(
-            dir.parent().unwrap().join("config.json"),
-            r#"{"slot_refill":{"max_ram_pct":"60"}}"#,
-        )
-        .unwrap();
-        assert_eq!(run(&normal(), Some(now)), Outcome::Cleared);
-    }
-
-    fn set(dir: &Path, enabled: bool) {
-        let patch = serde_json::from_value(json!({"engine_settings":{
-            "disk_free_gb":50,"tailscale_enabled":false,"tailscale_hosts":"",
-            "phone_https_bridge":false,"parallel_streams":null,
-            "slot_refill":{"enabled":enabled,"min_active_streams":2},
-            "limits":{"max_concurrent_agents":null,"max_open_prs":5,"max_backlog_items":null}
-        }}))
-        .unwrap();
-        ToggleStore::new(dir).apply_patch(&patch, 123).unwrap();
-    }
-
-    #[test]
-    fn slot_refill_shared_delegate_and_reset_item_still_consume_capacity() {
-        use crate::runner::{SessionService, StubAgentRunner};
-        use crate::threads::ThreadStore;
-        use std::sync::Arc;
-        let dir = crate::storage::tests::temp_root("refill-shared").join("daemon");
-        let mut ledger = crate::backlog::Ledger::open(&dir).unwrap();
-        let mut entry = crate::backlog::Entry {
-            repo: "shared".into(),
-            title: "task".into(),
-            branch: Some("queue".into()),
-            ..Default::default()
-        };
-        let id = ledger.upsert(&entry).unwrap();
-        set(&dir, true);
-        let service = |runner| SessionService::new(ThreadStore::open(&dir).unwrap(), runner);
-        let dev_runner = Arc::new(StubAgentRunner::new());
-        let dev = service(dev_runner.clone());
-        let runner = Arc::new(StubAgentRunner::new());
-        let primary = service(runner.clone());
-        let run = |svc, prompts| {
-            tick(
-                &dir,
-                &normal(),
-                Some(epoch_now()),
-                || Some(prompts),
-                Some(svc),
-                || Some(40.),
-            )
-            .unwrap()
-        };
-        run(&dev, 0);
-        assert_eq!(dev_runner.recorded_runs().len(), 1);
-        entry.status = Some("todo".into());
-        assert_eq!(ledger.upsert(&entry).unwrap(), id);
-        run(&primary, 1);
-        assert_eq!(summary(&dir)["active_slots"], 2);
-        assert_eq!(summary(&dir)["open_slots"], 0);
-        run(&primary, 0);
-        assert_eq!(summary(&dir)["open_slots"], 1);
-        assert_eq!(summary(&dir)["launched"], 0);
-        assert!(runner.recorded_runs().is_empty());
-        run(&dev, 0);
-        assert_eq!(summary(&dir)["active_slots"], 1);
-        assert_eq!(dev_runner.recorded_runs().len(), 1);
-    }
-
-    #[test]
-    fn slot_refill_skips_nested_workspace_conflict_for_last_slot() {
-        use crate::runner::{SessionService, StubAgentRunner};
-        use crate::threads::ThreadStore;
-        use std::sync::Arc;
-        let root = crate::storage::tests::temp_root("refill-nested");
-        let dir = root.join("daemon");
-        let mut ledger = crate::backlog::Ledger::open(&dir).unwrap();
-        let mut enqueue = |repo: &str, priority: &str, status: &str, path: Option<&str>| {
-            ledger
-                .upsert(&crate::backlog::Entry {
-                    repo: repo.into(),
-                    title: repo.into(),
-                    branch: Some("queue".into()),
-                    priority: Some(priority.into()),
-                    status: Some(status.into()),
-                    worktree: path.map(|p| root.join(p).to_string_lossy().into_owned()),
-                    ..Default::default()
-                })
-                .unwrap()
-        };
-        enqueue("busy", "P0", "in_progress", Some("workspace"));
-        enqueue("blocked", "P0", "todo", Some("workspace/child"));
-        let free = enqueue("free", "P1", "todo", None);
-        set(&dir, true);
-        let runner = Arc::new(StubAgentRunner::new());
-        let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
-        tick(
-            &dir,
-            &normal(),
-            Some(epoch_now()),
-            || Some(1),
-            Some(&svc),
-            || Some(40.),
-        )
-        .unwrap();
-        let runs = runner.recorded_runs();
-        assert_eq!(runs.len(), 1);
-        assert_eq!(
-            svc.get_thread(&runs[0].parent_thread_id).unwrap().title,
-            format!("Backlog {free}")
-        );
-    }
-
-    #[test]
-    fn slot_refill_toggle_drives_backlog_hook_and_clear() {
-        let root = crate::storage::tests::temp_root("refill-live");
-        let dir = root.join("daemon");
-        let mut db = crate::backlog::Ledger::open(&dir).unwrap();
-        let id = db
-            .upsert(&crate::backlog::Entry {
-                repo: "repo".into(),
-                title: "private title".into(),
-                branch: Some("queue".into()),
-                ..Default::default()
-            })
-            .unwrap();
-        set(&dir, true);
-        let run =
-            |n, ram| tick(&dir, &normal(), Some(epoch_now()), || Some(n), None, || ram).unwrap();
-        assert_eq!(run(1, Some(40.)), Outcome::Published);
-        let s = summary(&dir);
-        assert_eq!(s["source"], "daemon_live");
-        assert_eq!(s["dispatch_status"], "executor_unavailable");
-        assert_eq!(s["active_slots"], 1);
-        assert_eq!(s["open_slots"], 1);
-        assert_eq!(s["planned_refills"], 1);
-        assert!(
-            fw_hooks::auto_refill::advisory(&root)
-                .unwrap()
-                .to_string()
-                .contains(&id)
-        );
-        let status =
-            json!({"provider_pacing_modes":{"openai":"slow","claude":"hold","gemini":"normal"}});
-        tick(
-            &dir,
-            &status,
-            Some(epoch_now()),
-            || Some(1),
-            None,
-            || Some(42.5),
-        )
-        .unwrap();
-        let published: Value =
-            serde_json::from_slice(&fs::read(dir.join(OUTPUT_FILE)).unwrap()).unwrap();
-        let snapshot: SlotSnapshot = serde_json::from_value(published["snapshot"].clone()).unwrap();
-        assert_eq!(snapshot.current_ram_pct, Some(42.5));
-        assert_eq!(
-            snapshot.provider_gates["codex"],
-            ProviderGateDecision::StepDown
-        );
-        assert_eq!(
-            snapshot.provider_gates["claude"],
-            ProviderGateDecision::Hold
-        );
-        assert_eq!(
-            snapshot.provider_gates["gemini"],
-            ProviderGateDecision::Allow
-        );
-        assert_eq!(published["candidates"][0]["task_id"], id);
-        assert!(fw_hooks::auto_refill::advisory(&root).is_none());
-        let status = json!({"meters":{"openai":{"hold":true}}});
-        tick(
-            &dir,
-            &status,
-            Some(epoch_now()),
-            || Some(1),
-            None,
-            || Some(40.),
-        )
-        .unwrap();
-        assert_eq!(summary(&dir)["planned_refills"], 0);
-        for mode in ["hold", "slow"] {
-            let status = json!({"provider_pacing_modes":{"codex":mode}});
-            tick(
-                &dir,
-                &status,
-                Some(epoch_now()),
-                || Some(1),
-                None,
-                || Some(40.),
-            )
-            .unwrap();
-            assert_eq!(summary(&dir)["planned_refills"], 0);
-        }
-        for (n, ram) in [(2, Some(40.)), (1, None), (1, Some(95.))] {
-            run(n, ram);
-            assert_eq!(summary(&dir)["planned_refills"], 0);
-        }
-        fs::write(
-            root.join("config.json"),
-            r#"{"slot_refill":{"enabled":true}}"#,
-        )
-        .unwrap();
-        set(&dir, false);
-        assert_eq!(run(1, None), Outcome::Cleared);
-        assert!(!dir.join(OUTPUT_FILE).exists());
-        assert_eq!(summary(&dir)["source"], "disabled");
-    }
-
-    #[test]
-    fn slot_refill_caps_burn_and_stops_claims_when_ram_rises() {
-        use crate::runner::{SessionService, StubAgentRunner};
-        use crate::threads::ThreadStore;
-        use std::sync::Arc;
-        let root = crate::storage::tests::temp_root("refill-ceilings");
-        let dir = root.join("daemon");
-        let mut ledger = crate::backlog::Ledger::open(&dir).unwrap();
-        for repo in ["one", "two", "three"] {
-            ledger
-                .upsert(&crate::backlog::Entry {
-                    repo: repo.into(),
-                    title: repo.into(),
-                    branch: Some("queue".into()),
-                    ..Default::default()
-                })
-                .unwrap();
-        }
-        fs::write(
-            root.join("config.json"),
-            r#"{"slot_refill":{"burn_mode_floor":4}}"#,
-        )
-        .unwrap();
-        set(&dir, true);
-        let store = ToggleStore::new(&dir);
-        let mut engine = json!(store.load().unwrap().engine_settings);
-        engine["slot_refill"] =
-            json!({"enabled":true,"min_active_streams":1,"max_active_streams":2,"max_ram_pct":75});
-        let patch = serde_json::from_value(json!({"engine_settings":engine})).unwrap();
-        store.apply_patch(&patch, 456).unwrap();
-        let runner = Arc::new(StubAgentRunner::new());
-        let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
-        let status = json!({"provider_pacing_modes":{"codex":"burn"}});
-        let run = |samples: &[f64]| {
-            let mut samples = samples.iter().copied();
-            tick(
-                &dir,
-                &status,
-                Some(epoch_now()),
-                || Some(0),
-                Some(&svc),
-                || samples.next(),
-            )
-            .unwrap();
-            summary(&dir)
-        };
-        let mut prompts = [0, 2].into_iter();
-        tick(
-            &dir,
-            &status,
-            Some(epoch_now()),
-            || prompts.next(),
-            Some(&svc),
-            || Some(74.0),
-        )
-        .unwrap();
-        assert_eq!(summary(&dir)["dispatch_status"], "stream_limit");
-        assert_eq!(summary(&dir)["active_slots"], 2);
-        assert!(fw_hooks::auto_refill::advisory(&root).is_none());
-        assert_eq!(run(&[75.0])["dispatch_status"], "ram_guard");
-        assert_eq!(run(&[74.0])["dispatch_status"], "ram_guard");
-        assert!(runner.recorded_runs().is_empty());
-        let result = run(&[74.0, 74.0, 75.0]);
-        assert_eq!(result["planned_refills"], 2);
-        assert_eq!(result["launched"], 1);
-        assert_eq!(result["dispatch_status"], "ram_guard");
-        assert!(fw_hooks::auto_refill::advisory(&root).is_none());
-        assert_eq!(run(&[74.0, 74.0])["launched"], 1);
-        assert_eq!(run(&[74.0])["open_slots"], 0);
-        assert_eq!(runner.recorded_runs().len(), 2);
-        assert!(fw_hooks::auto_refill::advisory(&root).is_none());
-    }
-
-    #[test]
-    fn slot_refill_idle_daemon_claims_once_and_recovers_failed_start() {
-        use crate::runner::{SessionService, StubAgentRunner, StubBehavior};
-        use crate::threads::{DelegateState, ThreadStore};
-        use std::sync::Arc;
-        let root = crate::storage::tests::temp_root("refill-idle");
-        let dir = root.join("daemon");
-        let mut ledger = crate::backlog::Ledger::open(&dir).unwrap();
-        let id = ledger
-            .upsert(&crate::backlog::Entry {
-                repo: "repo".into(),
-                title: "task".into(),
-                branch: Some("queue".into()),
-                ..Default::default()
-            })
-            .unwrap();
-        set(&dir, true);
-
-        let runner = Arc::new(StubAgentRunner::new());
-        let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
-        let run = |n, ram| {
-            tick(
-                &dir,
-                &normal(),
-                Some(epoch_now()),
-                || n,
-                Some(&svc),
-                || Some(ram),
-            )
-            .unwrap()
-        };
-        let db = Connection::open(dir.join("backlog.sqlite3")).unwrap();
-        let status = || {
-            db.query_row("SELECT status FROM backlog_items WHERE id=?", [&id], |r| {
-                r.get::<_, String>(0)
-            })
-            .unwrap()
-        };
-        let events = |kind: &str| {
-            db.query_row(
-                "SELECT count(*) FROM backlog_events WHERE item_id=? AND event_kind=?",
-                [&id, kind],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap()
-        };
-        tick(
-            &dir,
-            &normal(),
-            Some(epoch_now()),
-            || prompt_count(None),
-            None,
-            || Some(40.),
-        )
-        .unwrap();
-        assert_eq!(summary(&dir)["dispatch_status"], "occupancy_unavailable");
-        run(prompt_count(None), 40.);
-        assert_eq!(summary(&dir)["launched"], 0);
-        assert!(runner.recorded_runs().is_empty());
-        assert!(summary(&dir)["active_slots"].is_null());
-        assert_eq!(summary(&dir)["dispatch_status"], "occupancy_unavailable");
-        run(Some(0), 90.);
-        assert_eq!(events("auto_refill_claimed"), 0);
-        assert!(runner.recorded_runs().is_empty());
-        run(Some(0), 40.);
-        assert_eq!(summary(&dir)["dispatch_status"], "launched");
-        let published: Value =
-            serde_json::from_slice(&fs::read(dir.join(OUTPUT_FILE)).unwrap()).unwrap();
-        assert_eq!(published["snapshot"]["active_slots_per_pool"]["local"], 1);
-        assert_eq!(published["snapshot"]["active_slots_per_host"]["local"], 1);
-        assert_eq!(published["candidates"], json!([]));
-        assert_eq!(status(), "in_progress");
-        assert_eq!(events("auto_refill_claimed"), 1);
-        let runs = runner.recorded_runs();
-        assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].state, DelegateState::Working);
-        assert_eq!(
-            svc.get_thread(&runs[0].parent_thread_id).unwrap().title,
-            format!("Backlog {id}")
-        );
-        ledger
-            .upsert(&crate::backlog::Entry {
-                repo: "repo".into(),
-                title: "conflict".into(),
-                branch: Some("other".into()),
-                ..Default::default()
-            })
-            .unwrap();
-        run(Some(0), 40.);
-        assert_eq!(runner.recorded_runs().len(), 1);
-        assert_eq!(events("auto_refill_claimed"), 1);
-        runner.set_behavior(StubBehavior::FailStart {
-            message: "offline".into(),
-        });
-        let other = ledger
-            .upsert(&crate::backlog::Entry {
-                repo: "second".into(),
-                title: "failure".into(),
-                branch: Some("other".into()),
-                priority: Some("P0".into()),
-                ..Default::default()
-            })
-            .unwrap();
-        run(Some(0), 40.);
-        assert_eq!(summary(&dir)["dispatch_status"], "launch_failed");
-        assert_eq!(
-            db.query_row(
-                "SELECT status FROM backlog_items WHERE id=?",
-                [other],
-                |r| r.get::<_, String>(0)
-            )
-            .unwrap(),
-            "todo"
-        );
-    }
-}
+#[path = "slot_refill_live_tests.rs"]
+mod tests;

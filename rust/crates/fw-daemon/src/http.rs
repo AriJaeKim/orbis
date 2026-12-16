@@ -692,7 +692,7 @@ fn respond_preflighted(
         return respond_worktree(res, head, worktrees, token, cookie_auth_enabled);
     }
     if matches!(res, Resource::Reviews | Resource::Review(_)) {
-        return respond_review(res, head, worktrees, token, now);
+        return respond_review(res, head, worktrees, token, web_host.is_some_and(WebHostConfig::has_web_ui), now);
     }
     if let Resource::ModelDrift(route) = res {
         let drift = provider_eval.map(ProviderEvalStore::drift);
@@ -780,6 +780,10 @@ fn respond_preflighted(
         return respond_updater(UpdaterRoute::Restore, head, repo_updater, schedules, now);
     }
     let policy_dir = rag_policy.map(RagPolicyStore::state_dir);
+    if res == Resource::AgentRules {
+        let fw_dir = live_services.and_then(|s| s.fw_dir.as_deref());
+        return crate::agent_rules::respond(head, fw_dir, policy_dir);
+    }
     if res == Resource::LocalMedia {
         return local_media::respond(head, workspace_roots, web_host, effective_daemon_dir, policy_dir);
     }
@@ -1856,6 +1860,58 @@ mod tests {
         let bearer = auth(&format!("Bearer {TOKEN}"));
         assert_eq!(send(post(tick, &bearer, b"{}")).status, 200);
         assert_eq!(send(get(list, &cross)).status, 200);
+    }
+
+    #[test]
+    fn agent_rules_requires_api_bearer_or_scoped_file_session_and_origin() {
+        let token = bearer();
+        let web = WebHostConfig::new().with_web_ui_index_path("index.html");
+        let snap = Snapshot {
+            status: &status(),
+            providers: &providers(),
+        };
+        let send = |method, headers: &str, configured: bool| {
+            let raw = json_request(method, crate::agent_rules::PATH, headers, b"");
+            route_full(
+                &raw,
+                &snap,
+                RouteServices {
+                    web_host: Some(&web),
+                    ..Default::default()
+                },
+                configured.then_some(&token),
+                &T3QuotaConfig::default(),
+                at(NOW),
+            )
+            .status
+        };
+        let cookie = format!("Cookie: fw_session={}\r\n", token.legacy_browser_cookie());
+        let scoped = auth(&format!("Bearer {}", file_session(&token)));
+        let session = format!("{cookie}{scoped}");
+        for method in ["GET", "HEAD", "PUT"] {
+            assert_eq!(send(method, "", false), 401);
+            assert_eq!(send(method, "", true), 401);
+            assert_eq!(send(method, &cookie, true), 401);
+            assert_eq!(send(method, &scoped, true), 401);
+            // Authenticated requests reach the missing-state gate.
+            assert_eq!(send(method, &auth(&format!("Bearer {TOKEN}")), true), 503);
+            assert_eq!(
+                send(
+                    method,
+                    &format!("{session}Origin: http://127.0.0.1:7777\r\n"),
+                    true
+                ),
+                503
+            );
+        }
+        assert_eq!(
+            send(
+                "PUT",
+                &format!("{session}Origin: http://127.0.0.1:7778\r\n"),
+                true
+            ),
+            403
+        );
     }
 
     #[test]
@@ -8304,7 +8360,9 @@ mod tests {
             assert_eq!(ran.status, 202);
             assert!(ran.to_bytes().starts_with(b"HTTP/1.1 202 Accepted\r\n"));
             let ran = body(&ran);
-            assert_eq!(ran.as_object().unwrap().len(), 3, "{ran}");
+            assert_eq!(ran.as_object().unwrap().len(), 5, "{ran}");
+            assert_eq!(ran["run_status"], "queued");
+            assert_eq!(ran["occurrence_id"], ran["schedule"]["run_history"][run_number as usize - 1]["occurrence_id"]);
             assert_eq!(ran["schema_version"], 1);
             assert_eq!(ran["queued"], true);
             assert_eq!(ran["schedule"]["id"], id);
@@ -9415,7 +9473,7 @@ mod tests {
     fn live_and_api_live_project_fw_schedules_from_attached_schedule_store() {
         let (access, service) = ready_schedules();
         let dir = crate::storage::tests::temp_root("fw-live-schedules-proj");
-        service
+        let created = service
             .store()
             .create(
                 crate::schedules::CreateScheduleRequest {
@@ -9446,9 +9504,9 @@ mod tests {
             .unwrap()
             .with_rw_options(dir.clone(), dir.clone())
             .with_schedules(access);
+        service.request_run(&created.id, 1_700_000_000_001).unwrap();
 
         {
-
             let path = "/v1/live";
             let (st, live_body) = schedule_socket_exchange(&server, &get(path, &schedule_auth()));
             assert_eq!(st, 200, "path={path} body={live_body}");
@@ -9458,6 +9516,7 @@ mod tests {
             let items = live_body["fw_schedules"]["items"].as_array().unwrap();
             assert_eq!(items.len(), 1);
             assert_eq!(items[0]["name"], "nightly-check");
+            assert_eq!(items[0]["last_run_status"], "queued");
             assert_eq!(items[0]["prompt"], "check fleet health");
         }
 

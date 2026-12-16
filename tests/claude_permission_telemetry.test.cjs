@@ -97,8 +97,8 @@ function routeContext() {
 
 test("Thinking & Telemetry shows the executed provider/model instead of the pre-route guess", () => {
   const ctx = routeContext();
-  // Before the daemon resolves a route, Auto keeps the pre-route estimate.
-  assert.match(ctx.getLiveRoutingTelemetry().modelChip, /^Auto → Gemini \(pace-aware\)$/);
+  // Before the daemon resolves a route, Auto stays pending.
+  assert.match(ctx.getLiveRoutingTelemetry().modelChip, /^Auto · awaiting decision$/);
 
   // `Session · <model>` status event from the stream resolves the executed route.
   const route = ctx.fwRouteFromTraceEvent({ kind: "status", title: "Session · claude-sonnet-5-5", detail: "claude-sonnet-5-5" });

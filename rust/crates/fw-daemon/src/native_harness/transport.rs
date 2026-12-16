@@ -138,6 +138,15 @@ pub trait ChatTransport: Send + Sync {
         &self,
         request: &ChatTransportRequest,
     ) -> Result<ChatTransportResponse, NativeHarnessError>;
+
+    /// Local interactive transports can release a stalled socket before the deadline.
+    fn post_cancellable(
+        &self,
+        request: &ChatTransportRequest,
+        _cancelled: &dyn Fn() -> bool,
+    ) -> Result<ChatTransportResponse, NativeHarnessError> {
+        self.post_chat_completions(request)
+    }
 }
 
 /// Configuration for [`LoopbackHttpTransport`].
@@ -360,6 +369,55 @@ impl LoopbackHttpTransport {
     }
 }
 
+// Reuse the wire reader/writer's absolute phase deadlines. A slice timeout only
+// retries the outstanding bytes, never the HTTP request.
+const INTERRUPT_POLL: Duration = Duration::from_millis(100);
+
+struct CancellableSocket<'a> {
+    socket: TcpStream,
+    cancelled: &'a dyn Fn() -> bool,
+}
+
+impl CancellableSocket<'_> {
+    fn poll(&self, operation: impl FnOnce(&TcpStream) -> io::Result<usize>) -> io::Result<usize> {
+        if (self.cancelled)() {
+            return Err(io::Error::other("prompt interrupted"));
+        }
+        match operation(&self.socket) {
+            Err(err) if matches!(err.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
+                Err(io::ErrorKind::Interrupted.into())
+            }
+            result => result,
+        }
+    }
+}
+
+impl SocketTimeoutControl for CancellableSocket<'_> {
+    fn apply_write_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        self.socket.set_write_timeout(Some(timeout.min(INTERRUPT_POLL)))
+    }
+
+    fn apply_read_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        self.socket.set_read_timeout(Some(timeout.min(INTERRUPT_POLL)))
+    }
+}
+
+impl io::Read for CancellableSocket<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.poll(|mut socket| io::Read::read(&mut socket, buf))
+    }
+}
+
+impl Write for CancellableSocket<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.poll(|mut socket| socket.write(buf))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.socket.flush()
+    }
+}
+
 impl ChatTransport for LoopbackHttpTransport {
     fn forbids_cross_origin_redirects(&self) -> bool {
         true
@@ -373,11 +431,20 @@ impl ChatTransport for LoopbackHttpTransport {
         &self,
         request: &ChatTransportRequest,
     ) -> Result<ChatTransportResponse, NativeHarnessError> {
-        let mut stream = self.connect_loopback(
+        self.post_cancellable(request, &|| false)
+    }
+
+    fn post_cancellable(
+        &self,
+        request: &ChatTransportRequest,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<ChatTransportResponse, NativeHarnessError> {
+        let socket = self.connect_loopback(
             &request.endpoint,
             request.deadline,
             request.authorization_bearer.as_ref(),
         )?;
+        let mut stream = CancellableSocket { socket, cancelled };
         let wire_request = encode_http_request(request)?;
 
         let write_deadline = (Instant::now() + self.config.write_timeout).min(request.deadline);

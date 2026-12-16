@@ -3,6 +3,21 @@
 use super::*;
 
 impl HarnessPromptExecutor {
+    pub(super) fn trace_dispatch(
+        request: &ResolvedPromptRequest,
+        trace_store: Option<&PromptTraceStore>,
+        provider: &str,
+        model: &str,
+    ) {
+        if let (Some(pid), Some(store)) = (request.prompt_id.as_deref(), trace_store) {
+            store.push_event(
+                pid.trim(),
+                PromptTraceEvent::new("status", &format!("Dispatching to {provider}"), model, "running", 0)
+                    .with_execution(json!({"provider": provider, "model": model})),
+            );
+        }
+    }
+
     pub(super) fn execute_with_trace_and_policy(
         &self,
         request: &ResolvedPromptRequest,
@@ -84,6 +99,12 @@ impl HarnessPromptExecutor {
                     return Err(PromptError::ForbiddenModel("forbidden model".into()));
                 }
 
+                let local_qwen = crate::native_harness::qwen::applies(
+                    &request.provider, &target.provider_target(&model), target.canonical_model(),
+                );
+                if local_qwen {
+                    loopback_text::validate(request)?;
+                }
                 let _slot_permit: Option<LocalConcurrencyPermit> =
                     if is_local_provider(&request.provider) {
                         let limit = auto_policy.map_or(
@@ -145,20 +166,12 @@ impl HarnessPromptExecutor {
                 }))
                 .map_err(|e| PromptError::InvalidInput(e.to_string()))?;
 
-                if let (Some(pid), Some(store)) = (trace_prompt_id, trace_store) {
-                    store.push_event(
-                        pid,
-                        PromptTraceEvent::new(
-                            "status",
-                            &format!("Dispatching to {}", request.provider),
-                            &model,
-                            "running",
-                            0,
-                        ),
-                    );
-                }
+                Self::trace_dispatch(request, trace_store, &request.provider, &model);
 
-                let resp = service.handle_with_history(&payload, &request.history);
+                let resp = service.handle_with_history(&payload, &request.history, &thread_prompt_interrupted);
+                if thread_prompt_interrupted() {
+                    return Err(PromptError::InvalidInput("prompt_interrupted".into()));
+                }
                 let parsed: Value = serde_json::from_slice(&resp.body)
                     .map_err(|e| PromptError::Backend(format!("invalid harness response: {e}")))?;
 
@@ -213,6 +226,13 @@ impl HarnessPromptExecutor {
                         ),
                     );
                 }
+                if local_qwen && let Some(status) = parsed["error"]["upstream_status"].as_u64()
+                    .and_then(|n| u16::try_from(n).ok())
+                {
+                    return Err(loopback_text::classify(NativeHarnessError::HttpStatus {
+                        status, message: String::new(),
+                    }));
+                }
                 return match resp.status {
                     400 | 413 => Err(PromptError::InvalidInput(code.to_owned())),
                     403 => Err(PromptError::ForbiddenModel(code.to_owned())),
@@ -235,19 +255,9 @@ impl HarnessPromptExecutor {
             return cli_runner.run_prompt_with_trace(request, trace_store);
         }
 
-        if let (Some(pid), Some(store)) = (trace_prompt_id, trace_store) {
-            store.push_event(
-                pid,
-                PromptTraceEvent::new(
-                    "status",
-                    &format!("Dispatching to {}", request.provider),
-                    "",
-                    "running",
-                    0,
-                ),
-            );
-        }
-        let result = self.execute_via_loopback_with_policy(request, auto_policy, None);
+        let result = self.execute_loopback(
+            request, auto_policy, None, trace_store, &thread_prompt_interrupted,
+        );
         if let (Some(pid), Some(store)) = (trace_prompt_id, trace_store) {
             match &result {
                 Ok(out) => store.push_event(

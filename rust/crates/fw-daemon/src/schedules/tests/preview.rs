@@ -396,6 +396,7 @@ fn preview_saved_reports_halt_reason_when_cadence_would_pause_the_schedule() {
     let persisted = PersistedSchedules {
         version: SCHEDULES_FILE_VERSION,
         items: vec![ScheduleRecord {
+            auto_retire: false,
             stall: None,
             route: Default::default(),
             actions_mode: Default::default(),

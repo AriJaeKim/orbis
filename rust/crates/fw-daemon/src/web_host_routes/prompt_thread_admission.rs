@@ -16,6 +16,7 @@ pub(super) fn admit_thread<'a>(
     snap: &Snapshot<'_>,
     services: PromptServices<'a>,
     recovery: Option<&HeldPrompt>,
+    managed: Option<&fw_core::managed_policy::ManagedPolicy>,
 ) -> Result<ThreadAdmission<'a>, Response> {
     let PromptServices { config, now, .. } = services;
     // Only the private scheduler supplies an explicit pin or pre-admitted compute target.
@@ -70,6 +71,9 @@ pub(super) fn admit_thread<'a>(
         if (pinned || (reads_thread_route && !scheduled_target))
             && config.is_some_and(|cfg| cfg.scheduled_turn)
             && req.provider.as_deref().is_some_and(|provider| {
+                if provider != "auto" && !schedule_runner::admission::scheduled_allowed(provider, managed) {
+                    return true;
+                }
                 if (pinned || orchestrator) && provider != "auto" {
                     schedule_runner::admission::admit_pin(
                         snap,
@@ -93,7 +97,12 @@ pub(super) fn admit_thread<'a>(
                 }
             })
         {
-            return Err(error(503, "scheduled_thread_provider_unavailable"));
+            if !config.is_some_and(|cfg| cfg.schedule_auto) {
+                return Err(error(503, "scheduled_thread_provider_unavailable"));
+            }
+            // The inherited route is unhealthy. Re-select without its model hint.
+            req.provider = Some("auto".into());
+            req.model = None;
         }
         req.resolved_model = None;
         req.project = thread.project_id;

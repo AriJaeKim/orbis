@@ -425,6 +425,10 @@
           "actions_mode": {
             "$ref": "#/components/schemas/ActionsMode"
           },
+          "auto_retire": {
+            "description": "Retire a temporary, paused single-run schedule after its run.",
+            "type": "boolean"
+          },
           "backlog_repo": {
             "type": [
               "string",
@@ -2904,6 +2908,36 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/v1/agent-rules": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read shared agent rules and harness sync status",
+        "x-audience": "Ui"
+      },
+      "put": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Save shared agent rules and sync harness files",
+        "x-audience": "Operator"
+      }
+    },
     "/v1/approvals": {
       "get": {
         "responses": {

@@ -82,3 +82,39 @@ test("reports daemon offline honestly without fake lanes", async () => {
   assert.equal(ids.parallelLanesWtTag.textContent, "Worktrees: off");
   assert.equal(ids.parallelLanesList.children.filter(c => c.className === "lane-card").length, 0);
 });
+
+test("surfaces registered vs active worktree counts and never turns unknown into 0", async () => {
+  const mk = (liveWt, wtReply) => {
+    const ids = Object.fromEntries(
+      ["overviewParallelLanesPanel", "parallelLanesList", "parallelLanesSummary", "parallelLanesWtTag", "parallelLanesHeadroom", "parallelLanesRefreshBtn", "parallelLanesLed"]
+        .map(id => [id, element()])
+    );
+    const norm = raw => {
+      if (Array.isArray(raw)) return { items: raw, total: raw.length, partial: false, unavailable: false };
+      if (raw && typeof raw === "object" && Array.isArray(raw.items)) {
+        const partial = raw.ok === false && raw.items.length > 0;
+        const unavailable = raw.ok === false && raw.items.length === 0;
+        return { items: unavailable ? null : raw.items, total: unavailable ? null : (raw.total_count ?? raw.items.length), partial, unavailable };
+      }
+      return { items: null, total: null, partial: false, unavailable: true };
+    };
+    const window = { liveData: { worktrees: liveWt }, fwNormalizeWorktrees: norm };
+    vm.runInNewContext(script.replace(loader, "Promise.resolve(routes)"), {
+      document: { getElementById: id => ids[id] ?? null, createElement: element, hidden: false },
+      fetch: async url => url === "/v1/worktrees" ? wtReply : url === "/v1/delegates" ? json({ delegates: [] }) : { ok: false, status: 503 },
+      window, routes, fwVisibleInterval: () => 0, encodeURIComponent, String, Array, Promise,
+    });
+    return ids;
+  };
+  const both = mk({ ok: true, total_count: 5, items: [{}] }, json({ worktrees: [{}, {}] }));
+  await idle();
+  assert.equal(both.parallelLanesWtTag.textContent, "Worktrees: 2 reg · 5 active");
+
+  const partialOff = mk({ ok: false, total_count: 3, items: [{}] }, { ok: false, status: 503 });
+  await idle();
+  assert.equal(partialOff.parallelLanesWtTag.textContent, "Worktrees: 3+ active · mgr off");
+
+  const unknownShape = mk({ ok: false, total_count: 0, items: [] }, json({ unexpected: true }));
+  await idle();
+  assert.equal(unknownShape.parallelLanesWtTag.textContent, "Worktrees: ?");
+});

@@ -145,7 +145,7 @@ test("Engine prefill and Apply exclude sample hosts, unrelated forms and routing
 });
 
 // Exercise the real editor, Engine bar and Safety proxy with a delayed daemon and in-memory storage.
-function engineHarness(data = new Map(), reply = jsonRes(200, {ok:true})) {
+function engineHarness(data = new Map(), reply = null) {
   const ids = {}, $ = id => ids[id], posts = [], pending = Promise.withResolvers();
   class Control {
     constructor(id, parent) {
@@ -200,7 +200,7 @@ function engineHarness(data = new Map(), reply = jsonRes(200, {ok:true})) {
     fetch:async (_, opts) => {
       if (opts.method !== "POST") return pending.promise;
       posts.push(JSON.parse(opts.body));
-      return reply;
+      return reply ?? jsonRes(200, {ok:true, toggles:posts.at(-1)});
     }});
   vm.runInContext(between("  function createDefaultProEnv()", "  function normalizeAgentCount") +
     between("  function countActiveProHooks", "  function buildGranularHooksHtml") +
@@ -537,7 +537,7 @@ test("mixed Apply saves only the submitted revision while newer edits remain pen
   h.ap.click();
   h.name().edit("Newer draft");
   h.host.edit("");
-  reply.resolve(jsonRes(200, {ok:true}));
+  reply.resolve(jsonRes(200, {ok:true, toggles:h.posts[0]}));
   await flush();
   h.poll();
   assert.equal(h.host.value, "");
@@ -549,6 +549,18 @@ test("mixed Apply saves only the submitted revision while newer edits remain pen
   h.rs.click();
   assert.equal(h.name().value, "At submission");
   assert.equal(h.host.value, "first");
+});
+
+test("a successful HTTP response without a routing echo keeps the draft pending", async () => {
+  const h = engineHarness(new Map(), jsonRes(200, {ok:true}));
+  await h.hydrate({});
+  h.name().edit("Unverified");
+  h.ap.click();
+  await flush();
+  assert.equal(h.posts.length, 1);
+  assert.equal(h.ap.disabled, false);
+  assert.equal(h.name().value, "Unverified");
+  assert.match(h.$("fwxRoutingCount").textContent, /not saved/);
 });
 
 test("failed saves keep Safety and routing edits pending", async () => {

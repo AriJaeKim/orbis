@@ -12,10 +12,12 @@
 //! Approval safeguards are inspired by NousResearch/hermes-agent (MIT License, see NOTICE).
 #![forbid(unsafe_code)]
 
+mod classification;
+pub(crate) use classification::AutoClassification;
+
 use crate::{
     auto_router::AutoRoutePolicy,
     concurrency::FileMutationQueue,
-    decision_model::DecisionBackendKind,
     http::{Head, Response, SCHEMA_VERSION, error, error_with_allow, json_response},
     runner::PermissionMode,
     storage::{
@@ -858,71 +860,16 @@ impl AutoPolicyStore {
         &self,
         req: &ClassifyPromptRequest,
     ) -> Result<ClassifyPromptResponse, AutoPolicyError> {
-        self.classify_with_backend(req).map(|(result, _)| result)
+        self.classify_with_backend(req).map(|c| c.response)
     }
 
     fn classify_with_backend(
         &self,
         req: &ClassifyPromptRequest,
-    ) -> Result<(ClassifyPromptResponse, DecisionBackendKind), AutoPolicyError> {
+    ) -> Result<AutoClassification, AutoPolicyError> {
         req.validate()?;
         let policy = self.load()?;
-        let classified = policy.classify_for_auto(Some(self), &req.prompt, &req.touched_paths);
-        Ok((classified.response, classified.backend))
-    }
-}
-
-pub(crate) struct AutoClassification {
-    pub response: ClassifyPromptResponse,
-    pub backend: DecisionBackendKind,
-    /// A prediction must also respect the original category's provider restrictions.
-    pub original_category: Option<String>,
-}
-
-impl AutoPolicy {
-    /// Classify against this snapshot, reusing the store's lazily loaded model.
-    pub(crate) fn classify_for_auto(
-        &self,
-        _store: Option<&AutoPolicyStore>,
-        prompt: &str,
-        touched_paths: &[String],
-    ) -> AutoClassification {
-        let result = self.classify_prompt(prompt, touched_paths);
-        // Only normal-risk categories are advisory. DecisionPolicy enforces the
-        // GLiClass confidence floor and abstains on unavailable predictions.
-        #[cfg(feature = "onnx-decision")]
-        if result.risk_level == RiskLevel::Normal
-            && let Some(store) = _store
-        {
-            use crate::decision_model::{
-                DecisionClassifier, DecisionPolicy, OnnxGliClassClassifier, Question,
-            };
-            let model = store.model.get_or_init(OnnxGliClassClassifier::configured);
-            let question = Question {
-                question_id: "auto_category".into(),
-                prompt: prompt.to_owned(),
-                allowed_labels: self.categories.iter().map(|c| c.id.clone()).collect(),
-                escalate_label: CATEGORY_HIGH_RISK_SENSITIVE.into(),
-            };
-            if let Ok(mut decisions) = model.classify(&[question], &DecisionPolicy::default())
-                && let Some(decision) = decisions.pop()
-                && !decision.escalated
-            {
-                return AutoClassification {
-                    original_category: Some(result.suggested_category),
-                    response: ClassifyPromptResponse {
-                        suggested_category: decision.label,
-                        ..result
-                    },
-                    backend: decision.provenance,
-                };
-            }
-        }
-        AutoClassification {
-            response: result,
-            backend: DecisionBackendKind::Deterministic,
-            original_category: None,
-        }
+        Ok(policy.classify_for_auto(Some(self), &req.prompt, &req.touched_paths))
     }
 }
 
@@ -1396,15 +1343,17 @@ pub(crate) fn respond_auto_classify(head: &Head<'_>, store: Option<&AutoPolicySt
         Err(resp) => return resp,
     };
     match store.classify_with_backend(&req) {
-        Ok((result, backend)) => json_response(
+        Ok(classified) => json_response(
             200,
             &json!({
                 "schema_version": SCHEMA_VERSION,
-                "risk_level": result.risk_level,
-                "matched_rules": result.matched_rules,
-                "requires_action_confirmation": result.requires_action_confirmation,
-                "suggested_category": result.suggested_category,
-                "backend": backend,
+                "risk_level": classified.response.risk_level,
+                "matched_rules": classified.response.matched_rules,
+                "requires_action_confirmation": classified.response.requires_action_confirmation,
+                "suggested_category": classified.response.suggested_category,
+                "backend": classified.backend,
+                "confidence": classified.confidence,
+                "fallback_reason": classified.fallback_reason,
             }),
         ),
         Err(err) => map_error(err),
@@ -1412,11 +1361,11 @@ pub(crate) fn respond_auto_classify(head: &Head<'_>, store: Option<&AutoPolicySt
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         http::{BearerToken, LoopbackServer, Snapshot, route_with_auto_policy},
-        storage::tests::{RedirectFixture, temp_root},
+        storage::tests::{RedirectFixture, TempDir, temp_root},
     };
     use std::{
         io::{Read, Write},
@@ -1469,6 +1418,20 @@ mod tests {
 
     fn body_json(resp: &Response) -> serde_json::Value {
         serde_json::from_slice(&resp.body).expect("response body is json")
+    }
+
+    pub(crate) fn post_classify(store: &AutoPolicyStore, payload: &[u8]) -> Response {
+        let (status, providers) = snap_values();
+        route_with_auto_policy(
+            &req_bytes("POST", AUTO_CLASSIFY_PATH, &json_hdr(payload.len()), payload),
+            &Snapshot {
+                status: &status,
+                providers: &providers,
+            },
+            Some(store),
+            Some(&BearerToken::new(TOKEN).unwrap()),
+            Utc::now(),
+        )
     }
 
     #[test]
@@ -1902,28 +1865,26 @@ mod tests {
 
     #[test]
     fn http_classify_missing_model_reports_heuristic_and_preserves_paths() {
-        let dir = temp_root("classify-no-weights");
-        let store = AutoPolicyStore::new(&dir);
+        let dir = TempDir::new("classify-no-weights");
+        let store = AutoPolicyStore::new(dir.path());
         #[cfg(feature = "onnx-decision")]
         store
             .model
             .set(crate::decision_model::OnnxGliClassClassifier::load(
-                &dir, None, None,
+                dir.path(), None, None,
             ))
             .unwrap();
-        let payload =
-            br#"{"prompt":"Fix syntax error in parser","touched_paths":["src/parser.rs"]}"#;
-        let raw = req_bytes(
-            "POST",
-            AUTO_CLASSIFY_PATH,
-            &json_hdr(payload.len()),
-            payload,
-        );
-        let head = crate::http::parse_head(&raw).unwrap();
-        let response = respond_auto_classify(&head, Some(&store));
+        let payload = br#"{"prompt":"notes","touched_paths":["src/parser.rs"]}"#;
+        let response = post_classify(&store, payload);
         assert_eq!(response.status, 200);
         let result = body_json(&response);
+        assert_eq!(result, body_json(&post_classify(&store.clone(), payload)));
         assert_eq!(result["backend"], "deterministic_heuristic");
+        assert_eq!(result.get("confidence"), Some(&serde_json::Value::Null));
+        #[cfg(feature = "onnx-decision")]
+        assert_eq!(result["fallback_reason"], "model_or_runtime_unavailable");
+        #[cfg(not(feature = "onnx-decision"))]
+        assert_eq!(result["fallback_reason"], "onnx_feature_disabled");
         assert_eq!(result["suggested_category"], CATEGORY_CODING_REFACTORING);
         let request: ClassifyPromptRequest = serde_json::from_slice(payload).unwrap();
         let route = AutoRoutePolicy::from_stores(
@@ -1938,14 +1899,48 @@ mod tests {
     }
 
     #[test]
+    fn http_classify_validates_before_inference() {
+        let dir = TempDir::new("classify-invalid");
+        let store = AutoPolicyStore::new(dir.path());
+        for payload in [
+            json!({"prompt": "notes", "backend": "local_onnx"}),
+            json!({"prompt": "notes", "touched_paths": ["\n"]}),
+            json!({"prompt": "x".repeat(MAX_CLASSIFY_PROMPT_LEN + 1)}),
+        ] {
+            let invalid = post_classify(&store, payload.to_string().as_bytes());
+            assert_eq!(invalid.status, 400);
+        }
+        #[cfg(feature = "onnx-decision")]
+        assert!(store.model.get().is_none());
+    }
+
+    #[cfg(feature = "onnx-decision")]
+    #[test]
+    fn http_classify_respects_model_byte_limit_before_loading_artifacts() {
+        let dir = TempDir::new("classify-model-limit");
+        let store = AutoPolicyStore::new(dir.path());
+        let prompt = "é".repeat(crate::decision_model::MAX_PROMPT_BYTES / 2 + 1);
+        let payload = json!({"prompt": prompt, "touched_paths": ["tests/parser.rs"]});
+        let response = post_classify(&store, payload.to_string().as_bytes());
+        assert_eq!(response.status, 200);
+        let result = body_json(&response);
+        assert_eq!(result["suggested_category"], CATEGORY_TESTING_VERIFICATION);
+        assert_eq!(result["fallback_reason"], "model_prompt_too_large");
+        assert_eq!(result["backend"], "deterministic_heuristic");
+        assert_eq!(result.get("confidence"), Some(&serde_json::Value::Null));
+        assert!(store.model.get().is_none());
+    }
+
+    #[test]
     fn auto_classify_and_routing_keep_touched_path_confirmation_authoritative() {
-        let dir = temp_root("classify-risk");
-        let store = AutoPolicyStore::new(&dir);
+        let dir = TempDir::new("classify-risk");
+        let store = AutoPolicyStore::new(dir.path());
         let request = ClassifyPromptRequest {
             prompt: "notes".into(),
             touched_paths: vec!["src/auth.rs".into()],
         };
-        let (result, backend) = store.classify_with_backend(&request).unwrap();
+        let classified = store.classify_with_backend(&request).unwrap();
+        let result = classified.response;
         let route = AutoRoutePolicy::from_stores(
             Some(&store),
             None,
@@ -1953,7 +1948,9 @@ mod tests {
             &request.touched_paths,
             Utc::now(),
         );
-        assert_eq!(backend, DecisionBackendKind::Deterministic);
+        assert_eq!(classified.backend, crate::decision_model::DecisionBackendKind::Deterministic);
+        assert_eq!(classified.fallback_reason, Some("high_risk_policy"));
+        assert_eq!(classified.confidence, None);
         assert_eq!(result.suggested_category, CATEGORY_HIGH_RISK_SENSITIVE);
         assert_eq!(result.suggested_category, route.category);
         assert_eq!(result.matched_rules, ["coder_auth"]);
@@ -2058,28 +2055,22 @@ mod tests {
         // POST /v1/auto/classify classifies high-risk prompt
         let classify_body =
             br#"{"prompt":"Run production deploy via wrangler deploy","touched_paths":["deploy/prod.toml"]}"#;
-        let classify_resp = route_with_auto_policy(
-            &req_bytes(
-                "POST",
-                AUTO_CLASSIFY_PATH,
-                &json_hdr(classify_body.len()),
-                classify_body,
-            ),
-            &snap,
-            Some(&store),
-            Some(&token),
-            now,
-        );
+        let classify_resp = post_classify(&store, classify_body);
         assert_eq!(classify_resp.status, 200);
         let cjson = body_json(&classify_resp);
         assert_eq!(cjson["risk_level"], "high");
         assert_eq!(cjson["backend"], "deterministic_heuristic");
+        assert_eq!(cjson["fallback_reason"], "high_risk_policy");
+        assert_eq!(cjson.get("confidence"), Some(&serde_json::Value::Null));
         assert_eq!(cjson["requires_action_confirmation"], true);
         assert_eq!(cjson["suggested_category"], "high_risk_sensitive");
 
         // Corrupt auto-policy.json fails closed (503) and is NEVER overwritten on PUT
         let corrupt = b"{not valid json";
         std::fs::write(store.policy_path(), corrupt).unwrap();
+        let failed = post_classify(&store, br#"{"prompt":"notes"}"#);
+        assert_eq!(failed.status, 503);
+        assert!(body_json(&failed).get("suggested_category").is_none());
 
         let corrupt_get = route_with_auto_policy(
             &req_bytes("GET", AUTO_POLICY_PATH, &auth_hdr(), b""),

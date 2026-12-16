@@ -230,6 +230,7 @@ pub(super) fn representation_for(
         | Resource::Cores
         | Resource::CoreVerify
         | Resource::Grants
+        | Resource::AgentRules
         | Resource::LoopsCatalog
         | Resource::LoopsToggle
         | Resource::AutoPolicy

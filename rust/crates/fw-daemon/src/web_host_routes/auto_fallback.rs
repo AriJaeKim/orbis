@@ -9,6 +9,7 @@ pub(crate) struct AutoFallbackContext {
     pub(crate) cloud_risk: RiskLevel,
     pub(crate) has_image: bool,
     pub(crate) local_auto_fallback: bool,
+    pub(crate) scheduled_auto: bool,
     pub(crate) requested_model: Option<String>,
     pub(crate) task_rule: Option<AutoRoutingRule>,
     pub(crate) toggles: Option<ToggleState>,
@@ -222,6 +223,9 @@ pub(crate) fn execute_auto_with_fallback(
                 }
                 attempts.push(rec);
                 last_err = Some(err.clone());
+                if ctx.scheduled_auto && !schedule_can_fail_over(&err) {
+                    break;
+                }
 
                 if current_req.provider == "auto" {
                     tried_loopback = true;
@@ -236,6 +240,7 @@ pub(crate) fn execute_auto_with_fallback(
 
                 let current_is_cloud =
                     AutoRouteTier::from_provider(&current_req.provider) == AutoRouteTier::Cloud;
+                let retry_model = loopback_model_override(&ctx.requested_model);
                 let should_try_loopback_now = !tried_loopback
                     && !ctx.has_image
                     && ctx.local_auto_fallback
@@ -243,14 +248,15 @@ pub(crate) fn execute_auto_with_fallback(
                     && ctx.task_rule.is_none()
                     && (ctx.policy.allows_tier(AutoRouteTier::Local)
                         || ctx.policy.allows_tier(AutoRouteTier::Colab))
-                    && err.permits_loopback_retry(current_is_cloud, true);
+                    && err.permits_loopback_retry(current_is_cloud, true)
+                    && executor.loopback_retry_available(&ctx.policy, retry_model.as_deref());
 
                 let next_candidate: Option<(String, Option<String>, Option<String>, bool)> =
                     if should_try_loopback_now {
                         tried_loopback = true;
                         Some((
                             "auto".to_owned(),
-                            loopback_model_override(&ctx.requested_model),
+                            retry_model,
                             current_req.effort.clone(),
                             true,
                         ))
@@ -344,6 +350,7 @@ pub(crate) fn execute_auto_with_fallback(
                             && !no_eligible_cloud_after_loopback
                             && !tried_loopback
                             && ctx.local_auto_fallback
+                            && executor.loopback_retry_available(&ctx.policy, retry_model.as_deref())
                             && !ctx.policy.is_high_risk
                             && (ctx.policy.allows_tier(AutoRouteTier::Local)
                                 || ctx.policy.allows_tier(AutoRouteTier::Colab))
@@ -351,7 +358,7 @@ pub(crate) fn execute_auto_with_fallback(
                             tried_loopback = true;
                             picked = Some((
                                 "auto".to_owned(),
-                                loopback_model_override(&ctx.requested_model),
+                                retry_model,
                                 current_req.effort.clone(),
                                 true,
                             ));

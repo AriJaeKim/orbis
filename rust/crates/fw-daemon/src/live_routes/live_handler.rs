@@ -328,11 +328,16 @@ pub(crate) fn respond_live(
             match service.store().list() {
                 Ok(items) => {
                     let with_status = |status| items.iter().filter(|s| s.status == status).count();
+                    let rows = items.iter().map(|item| {
+                        let mut row = json!(item);
+                        service.annotate_run(&mut row);
+                        row
+                    }).collect::<Vec<_>>();
                     json!({
                         "available": true,
                         "executes": scheduler.executes,
                         "scheduler": scheduler,
-                        "items": items,
+                        "items": rows,
                         "counts": {
                             "total": items.len(),
                             "active": with_status(ScheduleStatus::Active),

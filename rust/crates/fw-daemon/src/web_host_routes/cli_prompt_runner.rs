@@ -239,17 +239,19 @@ impl CliPromptRunner for StdCliPromptRunner {
             }
         };
 
-        push_trace(PromptTraceEvent::new(
-            "status",
-            &format!("Running {} CLI", request.provider),
-            "",
-            "running",
-            0,
-        ));
-
         if thread_prompt_interrupted() {
             return Err(PromptError::InvalidInput("prompt_interrupted".into()));
         }
+        // API profiles run with a private CODEX_HOME set by profile.configure.
+        let image_base = if stream_json && program == "codex" {
+            cmd.get_envs()
+                .find(|(key, _)| *key == "CODEX_HOME")
+                .and_then(|(_, value)| value.map(PathBuf::from))
+                .or_else(|| std::env::home_dir().map(|home| home.join(".codex")))
+                .map(|home| home.join("generated_images"))
+        } else {
+            None
+        };
         let mut child = match ChildGuard::spawn_in_tree(&mut cmd) {
             Ok(child) => child,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -274,6 +276,26 @@ impl CliPromptRunner for StdCliPromptRunner {
                 return Err(PromptError::Unavailable(msg));
             }
         };
+
+        let mut route = json!({"provider": request.provider});
+        if let Some(model) = resolved_model_override.as_ref().or(request.model.as_ref()) {
+            route["model"] = json!(model);
+        }
+        let effort = if is_agy_json {
+            let mut args = cmd.get_args();
+            args.find(|arg| *arg == "--effort")
+                .and_then(|_| normalize_agy_effort(args.next()?.to_str()))
+        } else if matches!(request.provider.as_str(), "codex" | "claude") || api_key.is_some() {
+            request.effort.as_deref().and_then(EffortLevel::parse).map(EffortLevel::as_str)
+        } else {
+            None
+        };
+        if let Some(level) = effort {
+            route["effort"] = json!(level);
+        }
+        push_trace(PromptTraceEvent::new(
+            "status", &format!("Running {} CLI", request.provider), "", "running", 0,
+        ).with_execution(route));
 
         if let Some(prompt_text) = stdin_prompt
             && let Some(mut stdin) = child.child_mut().stdin.take()
@@ -309,10 +331,10 @@ impl CliPromptRunner for StdCliPromptRunner {
             let report_repetition = || {
                 let _ = out_tx.send(StdoutMsg::Repetition);
             };
-            let bytes = read_and_stream_stdout(
+            let capture = read_and_stream_stdout(
                 stdout, max_out, stream_json, on_line, report_repetition, started, &out_activity,
             );
-            let _ = out_tx.send(StdoutMsg::Done(bytes));
+            let _ = out_tx.send(StdoutMsg::Done(capture));
         });
         let (err_tx, err_rx) = mpsc::channel::<Vec<u8>>();
         let err_activity = Arc::clone(&last_activity_ms);
@@ -351,8 +373,8 @@ impl CliPromptRunner for StdCliPromptRunner {
             ));
             PromptError::Timeout(code.into())
         };
-        let out_bytes = (|| -> Result<Vec<u8>, PromptError> {
-            let mut stdout_done: Option<Vec<u8>> = None;
+        let (out_bytes, images) = (|| -> Result<CliCapture, PromptError> {
+            let mut stdout_done: Option<CliCapture> = None;
             let status = loop {
                 if thread_prompt_interrupted() {
                     return Err(PromptError::InvalidInput("prompt_interrupted".into()));
@@ -411,7 +433,7 @@ impl CliPromptRunner for StdCliPromptRunner {
                 }
             };
 
-            let out_bytes = match stdout_done {
+            let (out_bytes, images) = match stdout_done {
                 Some(b) => b,
                 None => loop {
                     let Some((timeout_code, wait_dur)) = remaining_wait() else {
@@ -464,12 +486,20 @@ impl CliPromptRunner for StdCliPromptRunner {
                 return Err(PromptError::Backend("cli_output_too_large".into()));
             }
 
-            Ok(out_bytes)
+            Ok((out_bytes, images))
         })()?;
 
         let raw_out = String::from_utf8_lossy(&out_bytes);
+        let mut api_usage = Value::Null;
         let reply = if stream_json {
-            match extract_cli_stream_reply(&raw_out) {
+            let counters = api_key.is_some().then_some(&mut api_usage);
+            let parsed = extract_cli_stream_reply_with_usage(&raw_out, counters);
+            let parsed = if let (Some(base), Some(state)) = (image_base, self.media_state.as_deref()) {
+                super::generated_media::merge(parsed, &images, &base, state)
+            } else {
+                parsed
+            };
+            match parsed {
                 Ok(text) => text,
                 Err(_) if api_key.is_some() => {
                     let code = "codex_api_reply_failed";
@@ -519,7 +549,7 @@ impl CliPromptRunner for StdCliPromptRunner {
                 &reply,
                 "ok",
                 latency_ms,
-            ));
+            ).with_execution(api_usage));
         }
 
         Ok(PromptExecutionOutput {

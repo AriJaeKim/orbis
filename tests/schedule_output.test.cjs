@@ -1,10 +1,12 @@
 ﻿"use strict";
 const test = require("node:test");
+require("../web/assets/schedule-run.js");
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const html = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/index.html"), "utf8");
 const slice = (a,b) => html.slice(html.indexOf(a),html.indexOf(b,html.indexOf(a)));
-const scheduleSource = slice("function scheduleActivity(", "function collectScheduledItems(")
+const scheduleSource = require("./chat_thread_selection.cjs")(html)
+  + slice("function scheduleActivity(", "function collectScheduledItems(")
   + slice("function openScheduleAsThread(", "function collectSubagentEntries(");
 function el(tag, className, textContent) {
   return { tag, className, textContent, dataset:{}, children:[], style:{}, classList:{toggle(){}},
@@ -39,6 +41,24 @@ test("schedule detail renders complete replies and preserves collapse data and l
   context.fetchChatList=async()=>{throw Error("legacy daemon");};
   await open("daily","");
   assert.equal(streamEl.children[0].dataset.rawMessage,"old");
+});
+test("queued history stays idle until the same occurrence starts running", () => {
+  const stream = el("div");
+  const {renderScheduleHistory, scheduleRunChanged} = vm.runInNewContext(
+    scheduleSource + ";({renderScheduleHistory, scheduleRunChanged})",
+    {document, window:{}, reattachWorkingTurn(){}}
+  );
+  const queued = {run_number:1, status:"pending", run_status:"queued"};
+  renderScheduleHistory(stream, {run_history:[queued]});
+  const [row] = stream.children;
+  assert.match(row.children[0].textContent, /queued/);
+  assert.equal(row.dataset.rawMessage, "Queued");
+  assert.equal(row.dataset.streaming, "false");
+  const running = {...queued, run_status:"running"};
+  assert.equal(scheduleRunChanged(running, queued), true);
+  renderScheduleHistory(stream, {run_history:[running]});
+  assert.equal(stream.children[0].dataset.streaming, "true");
+  assert.match(stream.children[0].dataset.rawMessage, /Currently running/);
 });
 test("drawer schedules load full artifacts without discarding previews or trusting file paths", async () => {
   const streamEl = el("div"), requests = [];
@@ -221,7 +241,7 @@ test("custom schedules filter Delegate providers and keep rejected edits open", 
 test("Schedules opens the linked chat while retaining separate menu and keyboard controls", () => {
   const opened = [], menus = [];
   const ctx = {
-    FWX_W4_DEMO:false, window:{__fwLoadChatThread:(...args)=>opened.push(args)},
+    ScheduleRun, FWX_W4_DEMO:false, window:{__fwLoadChatThread:(...args)=>opened.push(args)},
     fwsBtn:(_label,_cls,click)=>({click}), openScheduleActionMenu:(kind, item)=>menus.push([kind,item])
   };
   const wire = vm.runInNewContext(slice("function wireScheduleRow(", "function openScheduleActionMenu(")+"wireScheduleRow",ctx);
@@ -229,7 +249,7 @@ test("Schedules opens the linked chat while retaining separate menu and keyboard
   for (const [kind, item] of [["fw",native],["t3",t3]]) {
     const row = el("div"), right = el("div");
     wire(row, right, kind, item, "Task");
-    right.children[0].click({stopPropagation(){}});
+    right.children.at(-1).click({stopPropagation(){}});
     row.keydown({target:right.children[0], key:"Enter"});
     row.keydown({target:row, key:"Enter", preventDefault(){}});
     assert.equal(row.dataset.runSchedule, kind === "fw" ? native.id : undefined);
@@ -243,13 +263,14 @@ test("Schedules opens the linked chat while retaining separate menu and keyboard
 test("Fleet keeps full native and T3 names, destinations and run summaries", () => {
   const name = "????".repeat(60), output = "destination".repeat(40), summary = (name + "\n").repeat(6);
   const list = el("div");
-  const context = { el, document, CFG:{schedMax:10}, T3S:{}, FWX_W4_DEMO:true,
+  const context = { el, document, ScheduleRun, idle:false, CFG:{schedMax:10}, T3S:{}, FWX_W4_DEMO:true,
     $:()=>({querySelector:sel=>sel.endsWith("list") ? list : el("span")}),
     t3SchedLabel:()=>"daily", fwsCadenceLabel:()=>"daily", fwsOutputLabel:s=>s.output_thread,
     fwsEnabled:()=>false, fwsIsoFrom:()=>null, FWS:{nameMax:96} };
   vm.runInNewContext(slice("function wireScheduleRow(", "function openScheduleActionMenu("), Object.assign(context, { fwsBtn: el }));
   const render = vm.runInNewContext(slice("function renderSched(st,", "function t3LocalInput(")+"renderSched",context);
   render({items:[{task_id:"t3",title:name,output_thread:output}]});
+  vm.runInNewContext(slice("function fwsStatus(s)", "async function fwsRun("), context);
   const native = vm.runInNewContext(slice("const renderRow = (s) =>", "const validItems = items.filter")+"renderRow",context);
   for (const row of [list.children[0],native({id:"fw",name,output_thread:output})]) {
     const [title,sub] = row.children[0].children;
@@ -258,8 +279,8 @@ test("Fleet keeps full native and T3 names, destinations and run summaries", () 
   }
   for (const isFw of [true,false]) {
     const wrap = el("div");
-    vm.runInNewContext(slice("const summaryText = isFw", 'const acts = el("div", "fws-menu-actions"'),
-      { el, wrap, isFw, item:isFw ? {last_run_summary:summary} : {last_run_error:summary} });
+    vm.runInNewContext(slice("const failed = stv[1]", 'const acts = el("div", "fws-menu-actions"'),
+      { el, wrap, isFw, stv:["", "PAUSED"], item:isFw ? {last_run_summary:summary} : {last_run_error:summary} });
     assert.equal(wrap.children[0].textContent,summary);
   }
 });

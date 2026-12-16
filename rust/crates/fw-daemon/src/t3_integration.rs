@@ -246,7 +246,8 @@ pub(crate) fn status(
         "projects":projects, "leases":GLOBAL_COORDINATOR.snapshot(),
         "quota":{"syncConfirmed":null,"freshness":if online && fresh {"fresh"} else {"unknown"},
                  "updatedAt":if online && fresh {snapshot.get("updated_at")} else {None}},
-        "usage":usage, "t3_projects":inventory["projects"], "t3_leases":inventory["leases"]
+        "usage":usage, "t3_projects":inventory["projects"], "t3_leases":inventory["leases"],
+        "t3_subagents":inventory["subagents"]
     })
 }
 

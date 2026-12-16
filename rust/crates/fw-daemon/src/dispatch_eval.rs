@@ -197,46 +197,31 @@ pub struct DispatchDecision {
 /// Returns `true` when `path` touches any high-risk marker in [`HIGH_RISK_PATH_MARKERS`].
 #[must_use]
 pub fn is_high_risk_path(path: &str) -> bool {
-    let normalized = path.trim().replace('\\', "/").to_ascii_lowercase();
+    // Fold the neon-merge and gate-queue aliases into the canonical markers.
+    let normalized = path.trim().replace('-', "_").to_ascii_lowercase();
     if normalized.is_empty() {
         return false;
     }
-    const SUBSTRING_MARKERS: [&str; 11] = [
-        "updater",
-        "hooks",
-        "secrets",
-        "release",
-        "rollback",
-        "neon_merge",
-        "neon-merge",
-        "gate_queue",
-        "gate-queue",
-        "migrations",
-        "deploy",
-    ];
-    if SUBSTRING_MARKERS.iter().any(|m| normalized.contains(m)) {
+    if HIGH_RISK_PATH_MARKERS.iter().any(|&marker| {
+        !matches!(marker, "auth" | "update" | "updates" | "install") && normalized.contains(marker)
+    }) {
         return true;
     }
     // Check `auth`, `update`/`updates`, and `install`/`installer` at token boundaries so
     // `auth.rs`, `auth/login.ts`, `auth_guard.rs`, `oauth.rs`, `desktop/src-tauri/src/updates.rs`,
     // `self_update.ps1`, `tools/install.py`, `scripts/install_daemon.ps1`, and `src/installer/mod.rs`
     // escalate while unrelated words like `author.rs`, `updated_at.rs`, or `installments.rs` do not.
-    normalized.split(['/', '.', '-', '_']).any(|tok| {
-        matches!(
+    normalized.split(['/', '\\', '.', '_']).any(|tok| {
+        HIGH_RISK_PATH_MARKERS.contains(&tok) || matches!(
             tok,
-            "auth"
-                | "oauth"
+            "oauth"
                 | "oauth2"
                 | "authn"
                 | "authz"
                 | "reauth"
                 | "unauth"
-                | "update"
-                | "updates"
-                | "updater"
                 | "selfupdate"
                 | "autoupdate"
-                | "install"
                 | "installer"
                 | "installers"
                 | "uninstall"
@@ -1442,6 +1427,18 @@ mod tests {
             (reason.as_str(), status),
             ("provider_pacing_hold", json!(false))
         );
+    }
+
+    #[test]
+    fn declared_risk_markers_and_aliases_are_active_on_both_path_styles() {
+        for marker in HIGH_RISK_PATH_MARKERS.into_iter().chain([
+            "neon-merge", "gate-queue", "oauth2", "uninstall", "autoupdate",
+        ]) {
+            let windows = format!(r"SRC\{}\main.rs", marker.to_uppercase());
+            assert!(is_high_risk_path(&windows), "{windows}");
+            assert!(is_high_risk_path(&format!("src/{marker}.rs")), "{marker}");
+        }
+        assert!(!is_high_risk_path("gate/queue.rs"));
     }
 
     #[test]

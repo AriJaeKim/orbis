@@ -27,6 +27,45 @@ test("mobile composer options use the menu layer above transparent themes", () =
   assert.match(css, /\sbackdrop-filter: var\(--sheet-blur\) !important/);
 });
 
+test("Main Console settings fit above the composer as the header and viewport move", () => {
+  const source = fs.readFileSync(path.join(__dirname, "../web/assets/project_create.js"), "utf8");
+  const button = makeEl(), menu = makeEl(), viewport = makeEl(), win = makeEl();
+  const header = { getBoundingClientRect: () => ({ bottom: 72 }) };
+  let bottom = 400, resize;
+  Object.assign(menu, {
+    hidden: true, parentElement: makeEl(), closest: () => ({ querySelector: () => header }),
+    getClientRects: () => [{}], getBoundingClientRect: () => ({ bottom }),
+    style: { setProperty(key, value) { this[key] = value; } }
+  });
+  const document = Object.assign(makeEl(), {
+    getElementById: id => ({ orchToolsPillBtn: button, orchToolsMenu: menu })[id]
+  });
+  win.visualViewport = viewport;
+  vm.runInNewContext(source.slice(source.indexOf("const toolsPillBtn ="), source.indexOf("  mountProjectOverview(")), {
+    document, window: win, setTimeout() {}, ResizeObserver: class {
+      constructor(callback) { resize = callback; }
+      observe() {}
+    }
+  });
+  const toggle = () => button.dispatchEvent({ type: "click", stopPropagation() {} });
+  toggle();
+  assert.equal(menu.style["--orch-tools-max-height"], "320px");
+  viewport.offsetTop = 120;
+  viewport.dispatchEvent({ type: "scroll" });
+  assert.equal(menu.style["--orch-tools-max-height"], "272px");
+  bottom = 305;
+  resize();
+  assert.equal(menu.style["--orch-tools-max-height"], "177px");
+  toggle();
+  bottom = 200;
+  win.dispatchEvent({ type: "resize" });
+  assert.equal(menu.style["--orch-tools-max-height"], "177px");
+  toggle();
+  assert.equal(menu.style["--orch-tools-max-height"], "72px");
+  assert.match(raw, /max-height: var\(--orch-tools-max-height, 60vh\);\s*overflow-y: auto;/);
+  assert.match(raw, /#orchToolsMenu\.orch-t3-quick-bar > \* \{ flex-shrink: 0;/);
+});
+
 function scriptSource() {
   return raw.split('<script id="fwSteerQueueScript">')[1].split("</script>")[0];
 }
@@ -193,6 +232,17 @@ test("steer mode steers (falls through to the composer) and never queues", () =>
   assert.deepEqual(m.queued(), []);
   m.type(LONG + "\nmore");
   assert.equal(m.submit().defaultPrevented, false, "steer mode steers even long multi-line text");
+});
+
+test("the queue leaves the caption and attached files together for the composer", () => {
+  const m = mount({ saved: "queue" });
+  m.win.__fwHasComposerAttachments = () => true;
+  m.type("Describe this photo");
+  m.submit();
+  assert.deepEqual(m.queued(), []);
+  assert.equal(m.draft.value, "Describe this photo");
+  assert.equal(m.calls.submitted, 1);
+  assert.deepEqual(m.calls.steer, []);
 });
 
 test("queue mode always queues and only steers via the explicit Steer now button", () => {

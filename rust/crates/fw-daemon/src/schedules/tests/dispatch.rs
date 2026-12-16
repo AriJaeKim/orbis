@@ -113,6 +113,16 @@ impl ScheduleDispatcher for ReentrantDispatcher {
             .ok_or("service gone")?;
         let listed = service.store().list().map_err(|err| err.to_string())?;
         let pending = service.pending_runs();
+        let mut detail = service.store().detail(&run.schedule_id).unwrap();
+        service.annotate_run(&mut detail);
+        assert_eq!(detail["last_run_status"], "running");
+        detail["run_history"].as_array_mut().unwrap().push(serde_json::json!({
+            "occurrence_id": "queued-later", "status": "pending",
+        }));
+        service.annotate_run(&mut detail);
+        assert_eq!(detail["run_history"][0]["run_status"], "running");
+        assert_eq!(detail["run_history"][1]["run_status"], "queued");
+        assert_eq!(detail["last_run_status"], "queued");
         // Deleting the schedule mid-flight leaves its outcome nowhere to go.
         service
             .store()

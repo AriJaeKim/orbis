@@ -13,7 +13,7 @@ function section(start, end) {
   return html.slice(i, j);
 }
 const script = id => section('<script id="' + id + '">', "</script>").replace(/^[^>]+>/, "");
-const ensure = section("async function ensureConversationThread(", "window.__fwEnsureConversationThread =");
+const ensure = require("./chat_thread_selection.cjs")(html) + section("async function ensureConversationThread(", "window.__fwEnsureConversationThread =");
 const live = section("function isAdhocRoutingActive()", "window.__fwOrchAddEntry =");
 const noop = () => {};
 const topic = { thread_id: "sky", title: "Ocean shaders", project_id: "SkySeas" };

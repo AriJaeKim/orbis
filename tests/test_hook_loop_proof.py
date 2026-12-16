@@ -88,7 +88,8 @@ class HookLoopProofTests(unittest.TestCase):
         self.assertEqual(result["guard_commands"], reality.LIVE, reasons)
         self.assertEqual(result["guard_paths"], reality.LIVE, reasons)
         for file, remove, reason, isolated in (
-            (main, "| COMMANDS", "shim", True),
+            ("fw-hooks/src/cli", "| COMMANDS", "shim", True),
+            (main, "parse_cli(args)", "shim", False),
             (main, "guards::run(&cli)", "shim", False),
             ("fw-hooks/src/registry", "guards::COMMANDS,", "CLI event", True),
             ("fw-hooks/src/registry", "events: &[PRE_TOOL_USE],", "CLI event", False),
@@ -127,6 +128,8 @@ class HookLoopProofTests(unittest.TestCase):
             ("http", "return respond_loops_catalog(", "catalog handler"),
             ("http/preflight", "token.is_some_and(|token| !authorized(head, token, web_host_cookie_auth))", "handler"),
             ("page", 'id="fwLoopEditForm"', "mounted loop editor"),
+            ("web", "const sources = [pending, nativeSched, live,", "mounted loop editor"),
+            ("web", "promptSource?.prompt", "mounted loop editor"),
             ("web", 'apiJsonLive("/v1/loops/catalog")', "catalog and edit calls"),
             ("web", 'body: JSON.stringify({\n            id: loopId,', "catalog and edit calls"),
             ("web", "addCustomLoopBtn.addEventListener", "custom loop creation"),

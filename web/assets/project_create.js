@@ -331,6 +331,14 @@
   const toolsMenu = document.getElementById("orchToolsMenu");
   if (toolsPillBtn && toolsMenu && !toolsPillBtn.__fwWired) {
     toolsPillBtn.__fwWired = true;
+    const consoleHeader = toolsMenu.closest(".orch-page")?.querySelector(".orch-top");
+    const viewport = window.visualViewport;
+    const fitToolsMenu = () => {
+      if (toolsMenu.hidden || !toolsMenu.getClientRects().length) return;
+      const top = Math.max(viewport?.offsetTop ?? 0, consoleHeader?.getBoundingClientRect().bottom ?? 0);
+      const available = toolsMenu.getBoundingClientRect().bottom - top - 8;
+      toolsMenu.style.setProperty("--orch-tools-max-height", `${Math.max(0, Math.floor(available))}px`);
+    };
     const syncToolsActiveDot = () => {
       const clarifyOn = document.getElementById("orchClarify")?.getAttribute("aria-checked") === "true";
       const pcOn = document.getElementById("orchProjectCreate")?.getAttribute("aria-checked") === "true";
@@ -342,8 +350,17 @@
       toolsMenu.hidden = !open;
       toolsMenu.setAttribute("data-menu-open", open ? "true" : "false");
       toolsPillBtn.setAttribute("aria-expanded", String(open));
+      if (open) fitToolsMenu();
       syncToolsActiveDot();
     };
+    window.addEventListener("resize", fitToolsMenu);
+    viewport?.addEventListener("resize", fitToolsMenu);
+    viewport?.addEventListener("scroll", fitToolsMenu);
+    if (typeof ResizeObserver === "function") {
+      const toolsLayout = new ResizeObserver(fitToolsMenu);
+      toolsLayout.observe(toolsMenu.parentElement);
+      if (consoleHeader) toolsLayout.observe(consoleHeader);
+    }
     toolsPillBtn.addEventListener("click", (ev) => {
       ev.stopPropagation();
       setToolsOpen(toolsMenu.hidden);

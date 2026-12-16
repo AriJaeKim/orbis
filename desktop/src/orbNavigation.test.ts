@@ -58,6 +58,8 @@ function setupNavigation(inChats = true, width = 390) {
     'const newBtn = $("chatsNewThreadBtn"), titleEl = $("chatsActiveTitle"), streamEl = $("chatsMessageStream");',
     "let activeThreadId = 'thread'; const orchTitleEl = null, srcTagEl = null, isDockedOrch = false, allThreads = [];",
     "const renderThreadList = () => {}, setDrawerOpen = () => {};",
+    'const mainConsoleBtn = $("chatsMainConsoleBtn"), MAIN_CONSOLE_ID = "main-console";',
+    between("function setActiveChatThread(", "mainConsoleBtn.addEventListener("),
     between("function resetToNewChat()", "if (clearBtn) clearBtn.addEventListener"),
     between("(function initMobileChromeAndSwipeThreads()", "// 2. Top-right Settings") + "})();",
     page.getElementById("fwPass4PhonePolishScript")!.textContent,

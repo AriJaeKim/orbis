@@ -41,7 +41,7 @@ pub struct PromptExecutorScheduleDispatcher {
 /// autonomous loops that need those tools, so they route only to these providers and never to
 /// a toolless loopback chat endpoint (`qwen4`, `local`, `bonsai`, `colab`), which would reply
 /// with invented command output instead of doing the work.
-pub(super) const SCHEDULE_TOOL_CAPABLE_PROVIDERS: [ProviderKind; 3] = [
+pub(crate) const SCHEDULE_TOOL_CAPABLE_PROVIDERS: [ProviderKind; 3] = [
     ProviderKind::Claude,
     ProviderKind::Codex,
     ProviderKind::Antigravity,
@@ -157,15 +157,26 @@ impl PromptExecutorScheduleDispatcher {
             .ok_or_else(no_provider)?;
         let memory = (self.memory_fn)();
         let mut last = None;
-        // Each pass picks the best quota-eligible tool-capable CLI; one whose binary is not
-        // installed is excluded and the next eligible CLI is tried.
-        for _ in 0..SCHEDULE_TOOL_CAPABLE_PROVIDERS.len() {
-            let now = (self.now_fn)();
-            let Some((provider, model)) = schedule_runner::admission::auto_cli(
-                &status, &providers, memory, is_orchestrator, now,
-            ) else { break };
-            // Use the selected provider's own model (or its default when none is chosen);
-            // a per-schedule model only applies when the schedule pins a provider.
+        // A Settings default is preferred only while eligible. Explicit pins bypass Auto.
+        let preferred = (req.provider != "auto").then(|| (req.provider.clone(), req.model.clone()));
+        let mut preferred = preferred.filter(|(provider, model)| {
+            let admitted = schedule_runner::admission::admit_pin(
+                &Snapshot { status: &status, providers: &providers },
+                provider, model.as_deref(), Default::default(),
+                is_orchestrator, memory, (self.now_fn)(),
+            ).is_ok();
+            if !admitted {
+                disable_provider_in_map(&mut providers, provider);
+            }
+            admitted
+        });
+        let attempts = SCHEDULE_TOOL_CAPABLE_PROVIDERS.len() + usize::from(preferred.is_some());
+        for _ in 0..attempts {
+            let Some((provider, model)) = preferred.take().or_else(|| {
+                schedule_runner::admission::auto_cli(
+                    &status, &providers, memory, is_orchestrator, (self.now_fn)(),
+                )
+            }) else { break };
             let cloud_req = ResolvedPromptRequest {
                 provider: provider.clone(),
                 model,
@@ -178,17 +189,30 @@ impl PromptExecutorScheduleDispatcher {
                     Ok(out)
                 }
             });
-            let missing = matches!(&result, Err(PromptError::Unavailable(m)) if m == "cli_not_found");
-            if !missing {
-                return result;
+            let Err(err) = result else { return result };
+            if !schedule_can_fail_over(&err) {
+                return Err(err);
             }
-            last = Some(result);
+            if !matches!(&err, PromptError::Unavailable(m) if m == "cli_not_found") {
+                last = Some(err);
+            }
             disable_provider_in_map(&mut providers, &provider);
         }
-        match last {
-            Some(Err(PromptError::Unavailable(_))) | None => Err(no_provider()),
-            Some(other) => other,
-        }
+        Err(last.unwrap_or_else(no_provider))
+    }
+}
+
+/// A rejected login or unavailable transport may change endpoints within Auto.
+pub(crate) fn schedule_can_fail_over(err: &PromptError) -> bool {
+    match err {
+        PromptError::Unavailable(_) | PromptError::Busy(_) => true,
+        // A quota rejection before launch is safe. A CLI may exhaust quota mid-task.
+        PromptError::QuotaExhausted(raw) => CliExit::parse(raw).is_none(),
+        PromptError::Backend(raw) => CliExit::parse(raw).is_some_and(|exit| {
+            matches!(exit.failure_category.as_str(), "auth_error" | "authentication")
+        }),
+        // Do not replay ambiguous timeouts or invalid requests.
+        _ => false,
     }
 }
 

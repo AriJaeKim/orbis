@@ -5,11 +5,23 @@ const createFleetGraph = ({
   CFG, KIND_LABEL, KIND_COLOR, FWX_W3_DEMO, state
 }) => {
   /* ═════════ Derived live metrics ═════════ */
+  function normalizeWorktrees(raw) {
+    if (typeof window !== "undefined" && window.fwNormalizeWorktrees) return window.fwNormalizeWorktrees(raw);
+    if (Array.isArray(raw)) return { items: raw, total: raw.length, partial: false, unavailable: false };
+    if (raw && typeof raw === "object" && Array.isArray(raw.items)) {
+      const partial = raw.ok === false && raw.items.length > 0;
+      const unavailable = raw.ok === false && raw.items.length === 0;
+      const total = unavailable ? null : (num(raw.total_count) != null ? num(raw.total_count) : raw.items.length);
+      return { items: unavailable ? null : raw.items, total, partial, unavailable };
+    }
+    return { items: null, total: null, partial: false, unavailable: true };
+  }
   function activeAgents(d) {
-    const list = Array.isArray(d && d.worktrees) ? d.worktrees : [];
+    const wt = normalizeWorktrees(d && d.worktrees);
+    const list = wt.items || [];
     const ref = Date.parse(d && d.generated_at) || Date.now();
     return list.filter((w) => {
-      const t = Date.parse(w && w.updated_at);
+      const t = Date.parse(w && (w.modified_at || w.updated_at));
       return isFinite(t) && ref - t <= CFG.agentActiveMin * CFG.msPerMin;
     });
   }
@@ -31,10 +43,13 @@ const createFleetGraph = ({
     const hit = r24 ? num(r24.cache_hit_pct) : num(d && d.token_economics && d.token_economics.totals && d.token_economics.totals.cache_hit_pct);
     const pv = d && d.providers ? ["claude", "codex", "gemini"].map((k) => d.providers[k] && num(d.providers[k].session_pct)).filter((v) => v != null) : [];
     const burn = pv.length ? pv.reduce((s, v) => s + v, 0) / pv.length : null;
+    const wt = normalizeWorktrees(d && d.worktrees);
     return {
       throughput: tpm,
-      concurrency: d && (d.worktrees || d.gate_queue) ? agents.length + gl.running.length : null,
-      agents: d && d.worktrees ? agents.length : null,
+      // A partial or truncated listing cannot establish the total active count.
+      concurrency: wt.unavailable || wt.partial || wt.total > wt.items.length || !gl.available
+        ? null : agents.length + gl.running.length,
+      agents: !wt.unavailable ? agents.length : null,
       gateRunning: gl.available ? gl.running.length : null,
       gateQueued: gl.available ? gl.queued.length : null,
       cacheHit: hit,
@@ -73,8 +88,9 @@ const createFleetGraph = ({
     if (provs.length) { addCat("provider", provs.length); provs.forEach((p) => add("provider", "prov-" + p[0], p[1], p[2], p[3])); }
     const agents = activeAgents(d);
     if (agents.length) {
-      addCat("agent", agents.length);
-      agents.slice(0, CFG.perBucketMax).forEach((w) => add("agent", "agent-" + w.name, w.name, "Agent worktree " + w.name + " · updated " + w.updated_at, "up"));
+      const wt = normalizeWorktrees(d.worktrees);
+      addCat("agent", agents.length + (wt.partial || wt.total > wt.items.length ? "+" : ""));
+      agents.slice(0, CFG.perBucketMax).forEach((w) => add("agent", "agent-" + w.name, w.name, "Agent worktree " + w.name + " · updated " + (w.modified_at || w.updated_at || "unknown"), "up"));
     }
     const prs = d.open_prs && Array.isArray(d.open_prs.items) ? d.open_prs.items : [];
     if (prs.length) {

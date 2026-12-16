@@ -101,6 +101,9 @@ pub enum ScheduleCategory {
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateScheduleRequest {
+    /// Retire a temporary, paused single-run schedule after its run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_retire: bool,
     pub name: String,
     pub prompt: String,
     pub cadence: ScheduleCadence,

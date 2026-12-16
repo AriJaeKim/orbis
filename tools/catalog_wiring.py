@@ -67,16 +67,19 @@ def api_client(script):
 def loop_editor(page, scripts, daemon):
     script = next((s for s in scripts if "function saveLoopFromEditor(" in s), "")
     save = fn(script, "saveLoopFromEditor")
+    merged = fn(script, "resolveMergedLoops")
     editor = (mounted_form(page, script, "fwLoopEditForm", "loopEditForm", "saveLoopFromEditor")
               and has(page, 'id="fwLoopEditPrompt"', 'id="fwImprovementLoopsGrid"', 'id="fwAutopilotLoopsGrid"')
               and has(fn(script, "openLoopEditor"), "loopEditPrompt.value", "item.prompt")
               and "openLoopEditor(item)" in fn(script, "buildLoopCard")
               and "item.opted_in === true" in fn(script, "openLoopEditor")
-              and "live.opted_in" in fn(script, "resolveMergedLoops")
+              and has(merged, "live.opted_in", "opted_in: enabled")
               and has(save, "loopEditPrompt.value", "activeEditingLoop.id")
               and 'loopEditPrompt = document.getElementById("fwLoopEditPrompt")' in script
               and has(fn(script, "renderAllLoops"), "resolveMergedLoops()", "buildLoopCard(it)")
-              and has(fn(script, "resolveMergedLoops"), "Object.keys(loopsLiveMap)", "live.prompt"))
+              and has(merged, "Object.keys(loopsLiveMap)", "const sources = [pending, nativeSched, live,",
+                      "const promptSource = sources.find(source => source.prompt != null",
+                      "const prompt = String(promptSource?.prompt ?? promptSource?.instructions"))
     client = (api_client(script) and 'apiJsonLive = url => fwRetryRead(() => apiJson(url))' in script
               and 'loadLoopsCatalog();' in script and 'fetchLoopsCatalog()' in fn(script, "loadLoopsCatalog")
               and has(fn(script, "fetchLoopsCatalog"), 'apiJsonLive("/v1/loops/catalog")',
@@ -359,7 +362,9 @@ def config_handler(name, daemon):
 
 def hooks(hook, cli, daemon, page, scripts, cli_connected):
     main, guards, registry = hook("main"), hook("guards"), hook("registry")
-    parse, run = fn(main, "parse_cli"), fn(main, "main")
+    parse, run = fn(hook("cli"), "parse_cli"), fn(main, "main")
+    parses_mode = ("pub mod cli;" in hook("lib") and "use fw_hooks::cli::{Mode, parse_cli};" in main
+                   and "Some((module, mode))" in parse and "match parse_cli(args).map(|(_, mode)| mode)" in run)
     aliases = dict(re.findall(r'const (\w+): &str = "(\w+)"', guards))
     aliases.update({"guards::" + k: v for k, v in aliases.items()})
     for module in sorted(set(re.findall(r'(\w+)::MODULE_NAME', parse + registry))):
@@ -403,7 +408,7 @@ def hooks(hook, cli, daemon, page, scripts, cli_connected):
             expected_arg = "config.as_deref(), skill_dir.as_deref()"
         checks = {
             "shim parse and dispatch": (mode and has(parse, '"--module"', '"--config"' if guard else '"--skill-dir"')
-                                        and "match parse_cli(args)" in run and f"{module}::{method}({expected_arg}" in arm
+                                        and parses_mode and f"{module}::{method}({expected_arg}" in arm
                                         and fn(hook(module), method)),
             "compatible CLI event registration": (cli_connected and name in EVENTS and events == set(EVENTS[name].split())
                                                   and "install(args)" in fn(cli, "run")),

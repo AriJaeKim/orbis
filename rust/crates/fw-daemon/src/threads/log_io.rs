@@ -298,6 +298,19 @@ impl ThreadStore {
         input: NewMessage,
         now: DateTime<Utc>,
     ) -> Result<(ThreadMessage, ThreadRecord), StoreError> {
+        self.append_message_with_metadata(thread_id, input, None, now)
+    }
+
+    pub(crate) fn append_message_with_metadata(
+        &self,
+        thread_id: &str,
+        input: NewMessage,
+        metadata: Option<serde_json::Value>,
+        now: DateTime<Utc>,
+    ) -> Result<(ThreadMessage, ThreadRecord), StoreError> {
+        if let Some(meta) = &metadata {
+            validate_message_metadata(meta)?;
+        }
         validate_role(&input.role)?;
         if let Some(reason) = input.finish_reason.as_deref() {
             validate_finish_reason(reason)?;
@@ -323,7 +336,7 @@ impl ThreadStore {
             input.finish_reason,
             input.partial,
             None,
-            None,
+            metadata,
             now,
         )
     }

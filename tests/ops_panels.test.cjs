@@ -388,3 +388,43 @@ test("availability: setup hints for off/unconfigured services, retry, and last-k
   assert.doesNotMatch(text("fwOpsDelegates"), /Retry|last-known/);
   assert.equal(tag("fwOpsPrs"), "STALE", "Retry only refreshes its own card");
 });
+
+test("privateRoute sends Review Receipts through fwPrivateFetch and guards empty IDs", async () => {
+  const monitor = makeNode("section");
+  monitor.id = "tab-monitor";
+  const privateCalls = [];
+  const publicCalls = [];
+  const doc = {
+    readyState: "complete",
+    createElement: makeNode,
+    getElementById(id) { return id === "tab-monitor" ? monitor : findNode(monitor, n => n.id === id); },
+    addEventListener() {}
+  };
+  const reply = async () => ({
+    ok: true, status: 200,
+    json: async () => ({ review: {
+      review_id: "0123456789abcdef0123456789abcdef", status: "recorded",
+      head_sha: "abcd", coverage_complete: true, diff_sha256: "deadbeef"
+    } })
+  });
+  const win = {
+    fwPrivateFetch: async (url, opts) => { privateCalls.push([opts.method || "GET", url]); return reply(); }
+  };
+  vm.runInNewContext(source, {
+    window: win, document: doc,
+    fetch: async (url, opts) => { publicCalls.push([opts.method || "GET", url]); return reply(); },
+    JSON, Number, Object, Set, String, Array, Promise, Error, encodeURIComponent
+  });
+  const api = win.fwOpsPanels.mount(monitor);
+  privateCalls.length = 0;
+  publicCalls.length = 0;
+  await api.lookupReview("0123456789abcdef0123456789abcdef");
+  await api.createReview({ base_ref: "dev", head_sha: "abcd" });
+  assert.deepEqual(privateCalls, [
+    ["GET", "/v1/reviews/0123456789abcdef0123456789abcdef"],
+    ["POST", "/v1/reviews"]
+  ]);
+  assert.deepEqual(publicCalls, []);
+  await api.lookupReview("   ");
+  assert.match(allText(findNode(monitor, n => n.id === "fwOpsReviews")), /missing_review_id/);
+});

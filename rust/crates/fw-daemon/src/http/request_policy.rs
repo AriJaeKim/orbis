@@ -108,7 +108,7 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::ProviderPacingMode
         | Resource::BacklogClose | Resource::RagDocument | Resource::RagSyncConfig => "POST",
         Resource::RagPolicy => "GET, HEAD, PUT, POST",
-        Resource::ContextPolicy | Resource::AutoPolicy | Resource::Grants => {
+        Resource::ContextPolicy | Resource::AutoPolicy | Resource::Grants | Resource::AgentRules => {
             "GET, HEAD, PUT"
         }
         Resource::ThreadMessages(_)
@@ -290,6 +290,7 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         Resource::CoreVerify => crate::cores::VERIFY_LIMIT,
         Resource::Cores => crate::cores::LIMIT,
         Resource::Grants => crate::grants::MAX_BODY_BYTES,
+        Resource::AgentRules => crate::agent_rules::MAX_BODY_BYTES,
         Resource::LoopsToggle => MAX_LOOPS_TOGGLE_BODY_BYTES,
         Resource::AutoPolicy => MAX_AUTO_POLICY_BODY_BYTES,
         Resource::AutoClassify => MAX_AUTO_CLASSIFY_BODY_BYTES,

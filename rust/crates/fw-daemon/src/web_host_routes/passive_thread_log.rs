@@ -102,10 +102,19 @@ impl<'a> PassiveThreadLog<'a> {
         } else {
             (NOTE_ROLE, failure_note(&body, code, response.status))
         };
-        self.append(role, &stored_text(&content), Utc::now());
+        let metadata = (role == "assistant").then(|| {
+            let mut fields = serde_json::Map::new();
+            for key in ["provider", "model", "effort", "usage"] {
+                if let Some(value) = body.get(key) {
+                    fields.insert(key.to_owned(), value.clone());
+                }
+            }
+            Value::Object(fields)
+        });
+        self.append(role, &stored_text(&content), metadata, Utc::now());
     }
 
-    fn append(&self, role: &str, content: &str, now: DateTime<Utc>) {
+    fn append(&self, role: &str, content: &str, metadata: Option<Value>, now: DateTime<Utc>) {
         if content.trim().is_empty() {
             return;
         }
@@ -118,7 +127,9 @@ impl<'a> PassiveThreadLog<'a> {
                     && is_ordinary_chat(&thread) => {}
             _ => return,
         }
-        if let Err(error) = append_thread_prompt_message(&threads, &self.thread_id, role, content, now) {
+        if let Err(error) = super::prompt_inputs::append_prompt_with_metadata(
+            &threads, &self.thread_id, role, content, metadata, now,
+        ) {
             eprintln!("warning: failed to save prompt outcome in thread: {error}");
         }
     }
@@ -231,6 +242,9 @@ mod tests {
         let response = send(&config, logged("hello"));
         assert_eq!(response.status, 200);
         assert_eq!(turns(&thread(&store)), vec![pair("user", "hello"), pair("assistant", "hi there")]);
+        let saved = thread(&store);
+        assert!(saved.messages[0].metadata.is_none());
+        assert_eq!(saved.messages[1].metadata.as_ref().unwrap()["provider"], "claude");
     }
 
     #[test]

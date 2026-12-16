@@ -10,10 +10,18 @@ function section(start, end) {
   return html.slice(i, j);
 }
 const script = id => section('<script id="' + id + '">', "</script>").replace(/^[^>]+>/, "");
-const ensure = section("async function ensureConversationThread(", "window.__fwEnsureConversationThread =");
+const ensure = require("./chat_thread_selection.cjs")(html) + section("async function ensureConversationThread(", "window.__fwEnsureConversationThread =");
 const live = section("function isAdhocRoutingActive()", "window.__fwOrchAddEntry =");
 const noop = () => {};
 const topic = { thread_id: "sky", title: "Ocean shaders", project_id: "SkySeas" };
+
+test("chat startup exits before querying a partial drawer", () => {
+  const init = section("(function initFwChatsWorkspace()", "let allThreads = []") + "})();";
+  for (const missing of ["fwChatsSidebar", "chatsMainConsoleBtn", "chatsThreadList", "chatsMessageStream"]) {
+    const document = { getElementById: id => id === missing ? null : {} };
+    assert.doesNotThrow(() => vm.runInNewContext(init, { document }), missing);
+  }
+});
 
 function setup(storage = new Map(), isolated = false) {
   const calls = [], toasts = [], select = {}, input = {}, auto = {};
@@ -27,7 +35,8 @@ function setup(storage = new Map(), isolated = false) {
     __fwSteerQueue: { currentKey: () => window.__fwActiveChatThreadId } };
   const ctx = vm.createContext({
     fwPanelReadsInvalidate: noop,
-    window, $: noop, updateGoalClarity: noop, document: { getElementById: id => elements[id], createElement: element },
+    window, $: noop, URL, state: { attachments: [] }, updateGoalClarity: noop, renderAttachments: noop,
+    document: { getElementById: id => elements[id], createElement: element },
     localStorage: { getItem: k => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, v) },
     MAIN_CONSOLE_ID: "main-console", activeThreadId: "main-console", allThreads: [topic],
     localThreadsCache: new Map(), titleEl: null, orchTitleEl: null, srcTagEl: null, isDockedOrch: false,
@@ -45,7 +54,8 @@ function setup(storage = new Map(), isolated = false) {
     }
   });
   if (!isolated) vm.runInContext(script("mainConsoleRouteScript") + script("sideChatScript"), ctx);
-  vm.runInContext(ensure + "\nwindow.__fwEnsureConversationThread = ensureConversationThread;\n" + live, ctx);
+  vm.runInContext(ensure + "\nwindow.__fwEnsureConversationThread = ensureConversationThread;\n" + live +
+    section("function removeAttachments(", "function renderAttachments("), ctx);
   return { ctx, window, route: window.__fwMainConsoleRoute, calls, toasts, select, storage, pane, input, auto };
 }
 
@@ -113,6 +123,33 @@ test("Side Chat opens and saves one unsent note without overwriting the existing
   assert.equal(data.draft, "unfinished");
   assert.deepEqual(data.notes.map(n => [n.text, n.state]), [[text, "Draft"]]);
   assert.deepEqual(toasts, ['Routed to Side Chat in "Ocean shaders"']);
+});
+
+test("sends the original picture through a normal chat when the saved route accepts only text", async () => {
+  const { ctx, route, calls } = setup();
+  route.set("auto_side_chat");
+  const photo = { name: "screen.png", upload_id: "att-screen.png" };
+  ctx.state.attachments.push(photo);
+  const submit = ctx.submitComposer;
+  const fetch = ctx.fetch;
+  let resume;
+  ctx.fetch = async (...args) => {
+    await new Promise(resolve => { resume = resolve; });
+    return fetch(...args);
+  };
+  let sent;
+  ctx.submitComposer = (prompt, opts) => {
+    sent = opts.attachments;
+    return submit(prompt, opts);
+  };
+  const pending = ctx.dispatchLiveOrchPrompt("Ocean shaders", { attachments: ctx.state.attachments.slice() });
+  const nextPhoto = { name: "next.png", upload_id: "att-next.png" };
+  ctx.state.attachments.push(nextPhoto);
+  resume();
+  await pending;
+  assert.deepEqual(calls, ["POST /v1/threads", "prompt fresh"]);
+  assert.deepEqual(sent, [photo]);
+  assert.deepEqual(ctx.state.attachments, [nextPhoto]);
 });
 
 test("both automatic modes create and send on no match and leave existing threads alone", async () => {

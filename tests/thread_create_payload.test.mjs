@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
+import chatThreadSelection from "./chat_thread_selection.cjs";
 
 const INDEX_HTML_PATH = path.resolve(import.meta.dirname, "../web/index.html");
 
@@ -12,7 +13,7 @@ function extractEnsureConversationThreadSource() {
   assert.notEqual(start, -1, "ensureConversationThread must exist in web/index.html");
   const end = html.indexOf("window.__fwEnsureConversationThread = ensureConversationThread;", start);
   assert.notEqual(end, -1, "window.__fwEnsureConversationThread assignment must follow ensureConversationThread");
-  return html.slice(start, end);
+  return chatThreadSelection(html) + html.slice(start, end);
 }
 
 test("ensureConversationThread posts CreateThreadBody-compatible payload without unknown source field", async () => {

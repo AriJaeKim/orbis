@@ -43,7 +43,7 @@ pub(crate) fn model_for(
         (ModelTier::MidWeight, ProviderKind::Bonsai | ProviderKind::Qwen4) => None,
 
         (ModelTier::Lightweight, ProviderKind::Qwen4) => Some((
-            crate::native_harness::DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL,
+            crate::native_harness::DEFAULT_QWEN4_LOCAL_MODEL,
             EffortLevel::Low,
         )),
         (ModelTier::Lightweight, ProviderKind::Bonsai) => {

@@ -1,5 +1,5 @@
 //! Operational paths relative to the daemon state directory, except bootstrap
-//! config which lives at the installation root. Session globs match one leaf.
+//! config and operator-managed files. Session and media globs match one leaf.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Authority {
     CanonicalSqlite,
@@ -7,6 +7,9 @@ pub enum Authority {
     BootstrapOnly,
     /// Operator-managed paths outside the daemon state directory.
     ExternalJson,
+    ExternalText,
+    /// Content-addressed artifacts staged for the authenticated media reader.
+    StagedMedia,
     LockOrLog,
     ProjectionReadOnly,
 }
@@ -58,6 +61,9 @@ pub const STORES: &[StoreSpec] = &[
     store!("loops_config", "loops-config.json", CanonicalJson, "modular_choices::store", None),
     store!("custom_hooks", "custom-hooks.json", CanonicalJson, "web_host_routes::hooks_custom", None),
     store!("hook_toggles", "hooks_toggles.json", CanonicalJson, "web_host_routes::hooks_toggle", None),
+    store!("agent_rules", "<fw>/SHARED_AGENT_RULES.md", ExternalText, "agent_rules", None),
+    store!("agent_rules_lock", "<fw>/agent-rules.lock", LockOrLog, "agent_rules", None),
+    store!("generated_media", "media/*.png", StagedMedia, "storage::local_paths", None),
     store!("hook_config", "<fw>/hooks-config.json", ExternalJson, "web_host_routes::hooks_toggle", None),
     store!("skill_config", "<skill>/config.json", ExternalJson, "web_host_routes::hooks_toggle", None),
     store!("warm_budget", "<fw>/<warm-profile>/budget.json", ExternalJson, "colab_clear_lock", None),

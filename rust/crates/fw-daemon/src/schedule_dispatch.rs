@@ -38,32 +38,19 @@ pub(super) fn respond_schedules(
                         "paused": with_status(ScheduleStatus::Paused),
                         "completed": with_status(ScheduleStatus::Completed),
                     });
+                    let rows = schedules.iter().map(|record| {
+                        let mut row = if query.compact { json!(record.to_compact()) } else { json!(record) };
+                        service.annotate_run(&mut row);
+                        row
+                    }).collect::<Vec<_>>();
+                    let mut body = json!({
+                        "schema_version": SCHEMA_VERSION, "counts": counts, "scheduler": scheduler,
+                    });
+                    body["schedules"] = Value::Array(rows);
                     if query.compact {
-                        let compact: Vec<_> = schedules
-                            .iter()
-                            .map(crate::schedules::ScheduleRecord::to_compact)
-                            .collect();
-                        json_response(
-                            200,
-                            &json!({
-                                "schema_version": SCHEMA_VERSION,
-                                "compact": true,
-                                "schedules": compact,
-                                "counts": counts,
-                                "scheduler": scheduler,
-                            }),
-                        )
-                    } else {
-                        json_response(
-                            200,
-                            &json!({
-                                "schema_version": SCHEMA_VERSION,
-                                "schedules": schedules,
-                                "counts": counts,
-                                "scheduler": scheduler,
-                            }),
-                        )
+                        body["compact"] = json!(true);
                     }
+                    json_response(200, &body)
                 }
                 Err(err) => map_schedule_error(err),
             }
@@ -80,7 +67,10 @@ pub(super) fn respond_schedules(
             }
         }
         (Resource::Schedule(id), "GET" | "HEAD") => match service.store().detail(id) {
-            Ok(schedule) => schedule_response(200, "schedule", &schedule),
+            Ok(mut schedule) => {
+                service.annotate_run(&mut schedule);
+                schedule_response(200, "schedule", &schedule)
+            }
             Err(err) => map_schedule_error(err),
         },
         (Resource::ScheduleArtifact(id, number), "GET" | "HEAD") => {
@@ -118,6 +108,8 @@ pub(super) fn respond_schedules(
                         "schema_version": SCHEMA_VERSION,
                         "schedule": schedule,
                         "queued": true,
+                        "run_status": "queued",
+                        "occurrence_id": schedule.run_history.last().map(|row| &row.occurrence_id),
                     }),
                 ),
                 Err(err) => map_schedule_error(err),
@@ -131,13 +123,17 @@ use crate::dispatch_eval::FallbackRoute;
 use crate::runner::{CompletionEvent, CompletionSink};
 use crate::web_host_routes::{HarnessPromptExecutor, ResolvedPromptRequest};
 
-type LoopbackAttempt = (HarnessPromptExecutor, Option<FallbackRoute>);
+#[derive(Clone, Default)]
+pub(crate) struct ComputeAttempts {
+    pub local: Option<HarnessPromptExecutor>,
+    pub alternatives: Vec<FallbackRoute>,
+}
 
 #[derive(Clone)]
 pub(crate) struct ScheduledConsole {
     pub project: Option<String>,
     pub prompt: String,
-    pub loopback: Option<LoopbackAttempt>,
+    pub attempts: ComputeAttempts,
 }
 
 use std::sync::{OnceLock, mpsc};
@@ -236,6 +232,13 @@ impl LoopbackServer {
     }
 }
 
+fn delegate_can_fail_over(summary: &str) -> bool {
+    matches!(summary, "qwen4_unavailable" | "colab_unavailable" | "cli_not_found" | "auth_error" | "authentication")
+        || crate::web_host_routes::schedule_can_fail_over(
+            &crate::web_host_routes::PromptError::Backend(summary.to_owned()),
+        )
+}
+
 fn scheduled_prompt(run: &DueScheduleRun, prompt: &str) -> String {
     format!(
         "[Scheduled: {} | {}]\n{}",
@@ -319,7 +322,7 @@ impl ScheduleRoutes {
         req: &ResolvedPromptRequest,
         requested_auto: bool,
         is_orchestrator: bool,
-        loopback: Option<LoopbackAttempt>,
+        attempts: ComputeAttempts,
         snap: &Snapshot<'_>,
     ) -> Result<String, String> {
         let computed = requested_auto && run.compute.is_some() && req.provider != "auto";
@@ -345,13 +348,14 @@ impl ScheduleRoutes {
                     "prompt_id":id,"rag_auto_inject":true,"ad_hoc":false,"effort":req.effort});
                 let mut configured = self.web.clone();
                 configured.schedule_orchestrator = is_orchestrator;
+                configured.schedule_auto = requested_auto && !run.use_schedule_provider && !computed;
                 if computed {
                     body["provider"] = json!(req.provider);
                     body["model"] = json!(req.model);
                     configured.scheduled_compute = Some(Arc::new(ScheduledConsole {
                         project: req.project.clone(),
                         prompt,
-                        loopback,
+                        attempts,
                     }));
                 } else if run.use_schedule_provider {
                     let provider = run.provider.as_deref()
@@ -386,17 +390,14 @@ impl ScheduleRoutes {
                     .ok_or_else(|| "missing_console_reply".into())
             }
             ExecutionMode::Delegate => {
-                let (exec, fallback) = match loopback {
-                    Some((exec, fallback)) => (Some(exec), fallback),
-                    None => (None, None),
-                };
-                let attempt = |id: &str, provider: &str, model: Option<&str>, effort, exec| {
-                    let body = json!({"id":id,"parent_thread_id":thread,"prompt":prompt,
-                        "provider":provider,"model":model});
+                let exec = attempts.local;
+                let attempt = |child: &str, provider: &str, model: Option<&str>, effort, exec, providers: &Value| {
+                    let body = json!({"id":child,"parent_thread_id":thread,"prompt":prompt,
+                        "provider":provider,"model":model,"text_only": (child != id).then_some(false)});
                     self.delegate(
-                        id,
+                        child,
                         body,
-                        snap,
+                        &Snapshot { status: snap.status, providers },
                         BalanceContext {
                             live: self.live.as_ref(),
                             schedule_loopback: exec,
@@ -415,23 +416,39 @@ impl ScheduleRoutes {
                     .as_deref()
                     .filter(|_| computed)
                     .and_then(crate::dispatch_eval::EffortLevel::parse);
-                let mut event = attempt(&id, &req.provider, req.model.as_deref(), effort, exec)?;
-                // Only a terminal loopback failure may start a second, independently admitted
-                // delegate. Never replay a cancellation, placement refusal or ambiguous timeout.
-                if event.state == crate::threads::DelegateState::Failed
-                    && matches!(
-                        event.summary.as_deref(),
-                        Some("qwen4_unavailable" | "colab_unavailable")
+                let mut remaining = if requested_auto && !computed {
+                    let managed = crate::managed::load(Some(&self.web))
+                        .map_err(|_| crate::managed::UNAVAILABLE)?;
+                    crate::web_host_routes::schedule_runner::admission::auto_providers(
+                        snap, None, false, false, managed.as_ref(),
                     )
-                    && let Some(route) = fallback
-                {
-                    event = attempt(
-                        &format!("{id}-cloud"),
-                        route.provider.as_str(),
-                        Some(&route.model),
-                        Some(route.effort),
-                        None,
-                    )?;
+                } else {
+                    snap.providers.clone()
+                };
+                let mut event = attempt(&id, &req.provider, req.model.as_deref(), effort, exec, &remaining)?;
+                let mut alternatives = attempts.alternatives.iter();
+                // Re-enter placement for each child. Classified runs can only use their
+                // admitted alternatives. An Astra-only decision has none.
+                for index in 1..=crate::web_host_routes::SCHEDULE_TOOL_CAPABLE_PROVIDERS.len() {
+                    if !requested_auto || event.state != crate::threads::DelegateState::Failed
+                        || !event.summary.as_deref().is_some_and(delegate_can_fail_over)
+                    {
+                        break;
+                    }
+                    crate::web_host_routes::disable_provider_in_map(&mut remaining, &event.provider);
+                    let (provider, model, effort) = if computed {
+                        let Some(route) = alternatives.next() else { break };
+                        (route.provider.as_str(), Some(route.model.as_str()), Some(route.effort))
+                    } else {
+                        ("auto", None, None)
+                    };
+                    let child_id = format!("{id}-cloud-{index}");
+                    match attempt(&child_id, provider, model, effort, None, &remaining) {
+                        Ok(next) => event = next,
+                        // Preserve the last provider receipt when Auto has no route left.
+                        Err(reason) if reason.ends_with(": no_eligible_provider_for_task_tier") => break,
+                        Err(reason) => return Err(reason),
+                    }
                 }
                 if event.state == crate::threads::DelegateState::Cancelled {
                     return Err("delegate_cancelled".into());
@@ -489,7 +506,12 @@ impl ScheduleRoutes {
             Ok(DelegatePlacement::Remote { .. }) => {
                 Err("remote schedule placement unavailable".into())
             }
-            Err(response) => Err(failure(response)),
+            // A missing executable emits a failure synchronously before placement returns.
+            // Generic runner errors may follow a launch and must never be replayed.
+            Err(response) => match rx.try_recv() {
+                Ok(event) if event.summary.as_deref() == Some("cli_not_found") => Ok(event),
+                _ => Err(failure(response)),
+            },
         };
         self.completions
             .0
