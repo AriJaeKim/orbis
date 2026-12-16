@@ -213,6 +213,10 @@ pub(super) fn respond_dispatch_evaluate(
         if let Some(packet) = &input.task_packet {
             fw_contract::delegation_contract::validate_task_packet(packet)
                 .map_err(|e| error(400, e.code()))?;
+            task.inspect_packet(packet);
+            if !task.valid_paths() {
+                return Err(error(400, "invalid_request"));
+            }
         }
         if input.text_only && !crate::runner::targets::text_task_allowed(
             Some(task.task_kind), input.task_packet.as_ref(),
@@ -245,9 +249,7 @@ pub(super) fn respond_dispatch_evaluate(
             policy.feedback =
                 crate::model_registry::Feedback::load(store.state_dir(), task.task_kind, now);
         }
-        let ml = crate::runner::targets::delegate_ml_work(
-            &input.prompt, task.paths(), input.task_packet.as_ref(),
-        );
+        let ml = task.has_ml_context();
         policy.apply_delegate_constraints(ml, &task);
         policy.task = Some(task.clone());
         let (rules, prefer) = match toggles.map(ToggleStore::load).transpose() {
@@ -359,7 +361,7 @@ pub(super) fn respond_dispatch_evaluate(
 
 #[cfg(test)]
 #[test]
-fn ml_context_isolation_http_uses_persisted_switch_and_both_prompt_fields() {
+fn ml_isolation_http_uses_persisted_switch_and_both_prompt_fields() {
     use crate::storage::tests::temp_root;
     use chrono::TimeZone;
     let dir = temp_root("dispatch-ml");
@@ -405,5 +407,6 @@ fn ml_context_isolation_http_uses_persisted_switch_and_both_prompt_fields() {
             now.timestamp_millis(),
         )
         .unwrap();
-    assert_eq!(evaluate(r#""touches_ml":true"#), "eligible");
+    // The optional Claude guard cannot disable the worker model allowlist.
+    assert_eq!(evaluate(r#""touches_ml":true"#), "tier_mismatch");
 }

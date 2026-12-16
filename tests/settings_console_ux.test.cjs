@@ -235,3 +235,20 @@ test("always delegation saves both transitions and a registered worker receives 
   assert.deepEqual(calls.at(-1), ["/v1/delegates", { parent_thread_id: "parent", provider: "studio",
     model: "tiny", prompt: "Read this", text_only: true, permission_mode: "read_only" }]);
 });
+
+test("Always Delegate omits inferred Web effort and preserves explicit pins", () => {
+  const field = part("effort: sel.effort &&", "mode: (document.documentElement");
+  const state = { delegation: { enabled: true, always: true } };
+  const sel = { provider: "Auto", model: "Auto", effort: "Auto", resolvedEffort: "Medium" };
+  const send = () => JSON.parse(vm.runInNewContext("JSON.stringify({" + field + "})", { sel, state }));
+  for (const routed of [true, false]) {
+    sel.routed = routed;
+    assert.deepEqual(send(), {});
+  }
+  sel.effort = "High";
+  assert.deepEqual(send(), { effort: "High" });
+  state.delegation.always = false;
+  sel.effort = "Auto";
+  sel.routed = true;
+  assert.deepEqual(send(), { effort: "Medium" });
+});

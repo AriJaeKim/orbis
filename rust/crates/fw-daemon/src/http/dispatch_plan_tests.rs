@@ -60,7 +60,7 @@ fn dispatch_eval_worker_plan_matches_complexity_and_filters_held_or_author_fallb
     for (kind, risk, model, effort) in [
         ("mechanical", "low", "gpt-6-luna", "low"),
         ("fix", "medium", "gpt-6.1-terra", "medium"),
-        ("implementation", "medium", "gpt-6.3-astra", "medium"),
+        ("implementation", "medium", "gpt-6.2-sol", "medium"),
         ("implementation", "high", "gpt-6.3-astra", "high"),
     ] {
         let plan = preview(&status, json!({"task_kind":kind,"risk_level":risk}));
@@ -104,7 +104,7 @@ fn dispatch_eval_preview_and_auto_delegate_use_the_same_path_and_author_constrai
     let (root, svc, stub) = session_harness();
     let store = AutoPolicyStore::new(&root);
     let hdr = auth(&format!("Bearer {TOKEN}"));
-    let parent = br#"{"id":"parent","title":"Review","provider":"codex","model":"gpt-6.3-astra"}"#;
+    let parent = br#"{"id":"parent","title":"Review","provider":"codex","model":"gpt-6.2-sol"}"#;
     assert_eq!(
         send_session(Some(&svc), &post("/v1/threads", &hdr, parent)).status,
         201
@@ -130,7 +130,7 @@ fn dispatch_eval_preview_and_auto_delegate_use_the_same_path_and_author_constrai
     let mut task = json!({"task_kind":"blind_review", "risk_level":"medium",
         "author_provider":"gemini","prompt":"Review the change","touched_paths":["src/reader.rs"]});
     let preview = body(&request("/v1/dispatch/evaluate", &task));
-    assert_eq!(preview["model_id"], "gpt-6.3-astra");
+    assert_eq!(preview["model_id"], "gpt-6.2-sol");
     let delegate = |task: &Value| {
         let mut input = task.clone();
         input["parent_thread_id"] = json!("parent");
@@ -161,6 +161,11 @@ fn dispatch_eval_preview_and_auto_delegate_use_the_same_path_and_author_constrai
             .contains("src/reader.rs")
     );
     stub.finish_success("child", "ok").unwrap();
+    let packet_only = json!({"task_kind":"research","risk_level":"medium","prompt":"Inspect",
+        "task_packet":{"version":1,"task_id":"p","objective":"Inspect","scope":{"write_paths":["src/auth.rs"]}}});
+    let preview = body(&request("/v1/dispatch/evaluate", &packet_only));
+    assert_eq!(preview["action"], "approval_required", "{preview}");
+    assert_eq!(code(&delegate(&packet_only)), "auto_delegate_requires_confirmation");
     for path in ["src/auth.rs", "deploy/config.toml"] {
         task["touched_paths"] = json!([path]);
         let preview = body(&request("/v1/dispatch/evaluate", &task));
@@ -241,6 +246,8 @@ fn delegate_placement_reject_tool_or_write_intent_before_probing_even_with_lower
         "studio",
     ] {
         for extra in [
+            json!({"task_packet":{"version":1,"task_id":"t","objective":"x","task_kind":"fix","constraints":{"isolation":"none"}}}),
+            json!({"task_packet":{"version":1,"task_id":"t","objective":"x","task_kind":"implement","constraints":{"isolation":"none"}}}),
             json!({"permission_mode":"supervised"}),
             json!({"task_kind":"implementation","text_only":true}),
             json!({"task_kind":"fix","text_only":true}),
@@ -356,6 +363,15 @@ fn dispatch_eval_and_delegates_exclude_claude_on_ml_prompt_or_path() {
         assert!(allowed(plan), "{plan}");
         assert!(plan["eligible_fallbacks"].as_array().unwrap().iter().all(allowed), "{plan}");
     };
+    for field in [json!({"touches_ml":true}), json!({"prompt_context":"Bonsai quantization"})] {
+        let mut task = json!({"task_kind":"research","risk_level":"medium","prompt":"Inspect"});
+        task.as_object_mut().unwrap().extend(field.as_object().unwrap().clone());
+        assert_ml_plan(&body(&request("/v1/dispatch/evaluate", &task)));
+        task["provider"] = json!("codex");
+        task["model"] = json!("gpt-6.2-sol");
+        task["parent_thread_id"] = json!("main-console");
+        assert_eq!(code(&request("/v1/delegates", &task)), "ml_provider_excluded");
+    }
     for packet in [
         json!({"version":1,"task_id":"p","objective":"Review model-routing","constraints":{"isolation":"none"}}),
         json!({"version":1,"task_id":"p","objective":"Review","evidence_refs":["docs/ollama.md"],"constraints":{"isolation":"none"}}),
@@ -368,7 +384,7 @@ fn dispatch_eval_and_delegates_exclude_claude_on_ml_prompt_or_path() {
         task["provider"] = json!("claude");
         task["model"] = json!("claude-opus-5-5");
         let denied = request("/v1/delegates", &task);
-        assert_eq!(code(&denied), "ml_provider_excluded", "{}", body(&denied));
+        assert_eq!(code(&denied), "claude_ml_context_excluded", "{}", body(&denied));
         if packet["scope"].is_null() {
             task["provider"] = json!("auto");
             task["model"] = json!("auto");
@@ -378,15 +394,12 @@ fn dispatch_eval_and_delegates_exclude_claude_on_ml_prompt_or_path() {
                 .unwrap();
         }
     }
-    // Claude context isolation runs first. Delegate-only markers still reach
-    // the narrower worker model allowlist.
     let context = (409, "claude_ml_context_excluded");
-    let worker = (400, "ml_provider_excluded");
     for (prompt, file, (status, reason)) in [
         ("Analyze model routing", "src/example.rs", context),
         ("Review the model-routing logic", "src/example.rs", context),
         ("Summarize", "src/model-routing.rs", context),
-        ("Bonsai quantization", "src/output.rs", worker),
+        ("Bonsai quantization", "src/output.rs", context),
         ("Assess the change", "src/rag_index.rs", context),
     ] {
         let mut task = json!({"task_kind":"research","risk_level":"medium","prompt":prompt,"touched_paths":[file]});
@@ -573,9 +586,29 @@ fn delegate_placement_rejects_unverified_agy_before_persisting() {
 }
 
 #[test]
+fn delegate_placement_codex_aliases_reach_project_assignment() {
+    let (root, svc, stub) = session_harness();
+    std::fs::write(root.join("projects.json"), r#"[{"id":"demo","name":"Demo","providers":["claude"]}]"#).unwrap();
+    svc.create_thread(crate::threads::NewThread {
+        id: Some("assigned".into()), title: "Test".into(), provider: "auto".into(),
+        model: "auto".into(), project_id: Some("demo".into()),
+    }, at(NOW)).unwrap();
+    for provider in ["codex", "CODEX", "openai codex"] {
+        let input = json!({"parent_thread_id":"assigned","provider":provider,"model":"gpt-5","prompt":"x"});
+        let res = send_session(Some(&svc), &post("/v1/delegates", &auth(&format!("Bearer {TOKEN}")),
+            input.to_string().as_bytes()));
+        assert_eq!(res.status, 403, "{provider}: {}", body(&res));
+        assert_eq!(code(&res), "project_provider_not_assigned");
+    }
+    assert!(stub.recorded_runs().is_empty());
+}
+
+#[test]
 fn delegate_placement_builtin_aliases_cannot_be_custom_or_text_cli() {
     let (_, svc, stub) = session_harness();
     for id in [
+        "anthropic",
+        "openai",
         "gemini",
         "antigravity",
         "agy",
@@ -705,7 +738,7 @@ fn prompt_dispatch_serve_one_unconfigured_inline_isolates_text_and_keeps_cli_his
     let send = |read_only: bool, key: &str| {
         let raw = post("/v1/prompt", &auth(&format!("Bearer {TOKEN}")), json!({
             "prompt":"Summarize the notes","thread_id":"automatic","provider":"auto",
-            "project":"demo","read_only":read_only,"rag_auto_inject":true,"client_request_id":key,
+            "project":"demo","effort":"Auto","read_only":read_only,"rag_auto_inject":true,"client_request_id":key,
             "history":[{"role":"user","content":"Earlier private turn"}]
         }).to_string().as_bytes());
         let mut socket = TcpStream::connect(server.local_addr().unwrap()).unwrap();
@@ -764,6 +797,8 @@ fn prompt_dispatch_serve_one_unconfigured_inline_isolates_text_and_keeps_cli_his
     drop(captured);
     let first = send(false, "cli");
     assert!(first.get("rag_trace").is_none());
+    // Simulate pruning all expired receipts without waiting five minutes.
+    std::fs::write(root.join("execution-journal.json"), br#"{"version":1,"entries":[]}"#).unwrap();
     let retry = send(false, "cli");
     assert_eq!(retry["replayed"], true);
     assert_eq!(retry["reply"], first["reply"]);

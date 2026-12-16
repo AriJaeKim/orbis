@@ -951,7 +951,10 @@ pub struct LoopbackServer {
 mod tests {
     include!("http/durable_tests.rs");
     include!("http/delegate_lineage_tests.rs");
-    include!("http/dispatch_plan_tests.rs");
+    mod dispatch_plan_tests {
+        use super::*;
+        include!("http/dispatch_plan_tests.rs");
+    }
     include!("http/dispatch_receipt_tests.rs");
     include!("http/project_memory_tests.rs");
     include!("backlog/http_tests.rs");

@@ -17,7 +17,7 @@ it("offers configured text endpoints, blocks executable-only records and keeps b
 });
 
 it("reserves built-in aliases, including aliases hidden from the picker", () => {
-  const aliases = ["gemini", "antigravity", "agy", "claude", "codex", "qwen4", "bonsai", "colab", "auto"];
+  const aliases = ["anthropic", "openai", "gemini", "antigravity", "agy", "claude", "codex", "qwen4", "bonsai", "colab", "auto"];
   const saved = aliases.map(id => providerFromDaemon({
     id, display_name: id, default_model: "imposter", base_url: "http://127.0.0.1:7999",
   })!);

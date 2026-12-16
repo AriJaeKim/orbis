@@ -130,6 +130,9 @@ fn place_admitted_delegate(
     balance: BalanceContext<'_>,
     now: DateTime<Utc>,
 ) -> Result<DelegatePlacement, Response> {
+    if let Ok(provider) = crate::runner::AgentProvider::parse(&input.provider) {
+        input.provider = provider.as_str().into();
+    }
     let mut task = DispatchEvalRequest {
         task_kind: input.task_kind.unwrap_or(crate::dispatch_eval::TaskKind::Implementation),
         risk_level: input.risk_level.unwrap_or(crate::dispatch_eval::RiskLevel::Medium),
@@ -150,7 +153,7 @@ fn place_admitted_delegate(
             return Err(error(409, "blind_review_same_provider"));
         }
     }
-    use crate::runner::{PermissionMode, targets::{built_in_text, delegate_ml_work, ml_target, text_task_allowed}};
+    use crate::runner::{PermissionMode, targets::{built_in_text, ml_target, text_task_allowed}};
     let custom = svc.custom_text_target(&input.provider).map_err(map_service_error)?;
     let explicit_text = built_in_text(&input.provider).is_some() || custom.is_some();
     // Check the original request before lineage/parent ceilings can mask an unsafe mode.
@@ -175,6 +178,12 @@ fn place_admitted_delegate(
     let lineage = delegate_lineage::resolve(svc, &input, balance.caller_run_id)?;
     // The validated packet, not the caller's transport fields, decides isolation
     // and whether the worker may write.
+    if let Some(packet) = &input.task_packet {
+        task.inspect_packet(packet);
+        if !task.valid_paths() {
+            return Err(error(400, "invalid_touched_paths"));
+        }
+    }
     lineage.enforce_on(&mut input)?;
     let mut lineage = lineage.into_lineage();
     if input.worktree.is_none()
@@ -244,7 +253,7 @@ fn place_admitted_delegate(
         return Err(error(400, "invalid_text_only"));
     }
     let mut mode = input.permission_mode.unwrap_or(PermissionMode::Supervised);
-    let ml = delegate_ml_work(&input.prompt, task.paths(), input.task_packet.as_ref());
+    let ml = task.has_ml_context();
     let guarded;
     let mut ram_pct = None;
     let mut live = balance.live;

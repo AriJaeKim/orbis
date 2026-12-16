@@ -25,7 +25,7 @@
 
 pub(crate) mod usage;
 mod models;
-mod ml_isolation;
+pub(crate) mod ml_isolation;
 #[cfg(test)]
 mod ml_isolation_tests;
 mod request;
@@ -1536,7 +1536,7 @@ mod tests {
         assert_eq!(d.effort, Some(EffortLevel::Medium));
         assert!(matches!(
             d.model.as_deref(),
-            Some("gemini-4-neon" | "gpt-6.3-astra" | "claude-sonnet-5-5")
+            Some("gemini-4-neon" | "gpt-6.2-sol" | "claude-sonnet-5-5")
         ));
     }
 
@@ -1603,7 +1603,7 @@ mod tests {
         assert!(d.allowed);
         assert_ne!(d.provider, Some(ProviderKind::Claude));
         assert_eq!(d.provider, Some(ProviderKind::Codex));
-        assert_eq!(d.model.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(d.model.as_deref(), Some("gpt-6.2-sol"));
         assert_eq!(d.effort, Some(EffortLevel::Medium));
         assert_eq!(
             d.fallback.as_ref().map(|f| f.provider),

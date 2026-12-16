@@ -716,7 +716,7 @@ impl AutoRoutePolicy {
     pub fn allows_endpoint(&self, provider: &str) -> bool {
         if !crate::managed::allows(self.managed.as_ref(), provider)
             || self.excludes_ml_endpoint(provider)
-            || (self.ml_isolation() && !matches!(provider, "codex" | "gemini" | "antigravity" | "agy"))
+            || (self.ml_isolation() && crate::runner::targets::ml_model(provider).is_none())
         {
             return false;
         }
@@ -728,6 +728,8 @@ impl AutoRoutePolicy {
 
     pub(crate) fn ml_isolation(&self) -> bool {
         self.matched_rules.iter().any(|rule| rule == "ml_isolation")
+            || (self.claude_ml_context_isolation
+                && self.task.as_ref().is_some_and(crate::dispatch_eval::DispatchEvalRequest::has_ml_context))
     }
 
     pub(crate) fn apply_delegate_constraints(

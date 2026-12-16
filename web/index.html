@@ -24028,7 +24028,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         if (!response.ok) throw new Error();
         for (const row of (await response.json()).providers) {
           const id = row.id?.trim().toLowerCase();
-          if (!id || kinds.has(id) || ["gemini", "antigravity", "freehand", "local", "qwen4_local", "colibri", "qwen4_colab", "colab_t4"].includes(id)) continue;
+          if (!id || kinds.has(id) || ["anthropic", "openai", "gemini", "antigravity", "freehand", "local", "qwen4_local", "colibri", "qwen4_colab", "colab_t4"].includes(id)) continue;
           add(row.id, row.display_name || row.id, row.default_model, true, !row.base_url?.startsWith("http://"));
         }
       } catch (_) { status.textContent = "Could not load custom providers."; }
@@ -37610,7 +37610,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             const s = String(sel.resolvedModel || "").trim();
             return /\s/.test(s) ? "" : s;
           })(),
-          effort: sel.effort && sel.effort !== "Auto" ? sel.effort : (sel.routed ? sel.resolvedEffort : "Auto"),
+          effort: sel.effort && sel.effort !== "Auto" ? sel.effort
+            : sel.provider === "Auto" && sel.model === "Auto" && state.delegation?.always && state.delegation.enabled
+              ? undefined : (sel.routed ? sel.resolvedEffort : "Auto"),
           mode: (document.documentElement.getAttribute("data-mode") || "default").trim(),
           env,
           clarify: clarifyOn,

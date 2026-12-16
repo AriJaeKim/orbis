@@ -636,6 +636,20 @@ fn respond_api_prompt_inner<'a>(
         std::ops::ControlFlow::Continue(validated) => validated,
         std::ops::ControlFlow::Break(response) => return response,
     };
+    let mut context_task = DispatchEvalRequest::inferred("", &req.touched_paths);
+    context_task.touches_ml = req.touches_ml;
+    context_task.prompt_context = req.prompt_context.clone();
+    if let Some(packet) = &req.task_packet {
+        if let Err(err) = fw_contract::delegation_contract::validate_task_packet(packet) {
+            return error(400, err.code());
+        }
+        context_task.inspect_packet(packet);
+        if !context_task.valid_paths() {
+            return error(400, "invalid_touched_paths");
+        }
+        req.touched_paths = context_task.paths().to_vec();
+    }
+    req.touches_ml = Some(context_task.has_ml_context());
     let thread_id = &options.thread_id;
     turn.active = match thread_id.as_deref().zip(config) {
         Some((id, config)) => match config.begin_thread_prompt_with_lock(id, prompt_lock) {
@@ -813,7 +827,7 @@ fn respond_api_prompt_inner<'a>(
     };
 
     let mut explicit = match prompt_dispatch::explicit_policy(
-        auto_route_policy.as_ref(), config, toggle_state.as_ref(), &touched_paths, &raw_prompt, &resolved,
+        auto_route_policy.as_ref(), config, toggle_state.as_ref(), context_task, &raw_prompt, &resolved,
     ) {
         Ok(policy) => policy,
         Err(response) => return response,

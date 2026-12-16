@@ -61,10 +61,10 @@ impl TaskTier {
             })
             .chain(match self {
                 Self::Standard => Some((ProviderKind::Codex, crate::dispatch_eval::TERRA_MODEL)),
-                _ => None,
+                // Preserve existing explicit Sol pins after the flagship upgrade.
+                Self::Complex => Some((ProviderKind::Codex, "gpt-6.2-sol")),
+                Self::Light => None,
             })
-            // Existing explicit Sol pins remain valid on both upgraded tiers.
-            .chain((self != Self::Light).then_some((ProviderKind::Codex, "gpt-6.2-sol")))
     }
 }
 

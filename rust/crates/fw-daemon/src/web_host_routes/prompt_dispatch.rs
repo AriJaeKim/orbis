@@ -31,7 +31,7 @@ pub(super) fn explicit_policy(
     auto: Option<&AutoRoutePolicy>,
     config: Option<&WebHostConfig>,
     toggles: Option<&ToggleState>,
-    paths: &[String],
+    mut task: DispatchEvalRequest,
     raw_prompt: &str,
     resolved: &ResolvedPromptRequest,
 ) -> Result<Option<AutoRoutePolicy>, Response> {
@@ -40,7 +40,6 @@ pub(super) fn explicit_policy(
     }
     let mut policy = AutoRoutePolicy::default();
     policy.sync_ml_isolation(toggles);
-    let mut task = DispatchEvalRequest::inferred(&policy.category, paths);
     task.inspect_prompt(raw_prompt);
     policy.task = Some(task);
     check_explicit(&mut policy, resolved)?;
@@ -55,6 +54,11 @@ pub(super) fn check_explicit(
     resolved.inspect_outbound(policy);
     if policy.excludes_ml_endpoint(&resolved.provider) {
         return Err(error(409, "claude_ml_context_excluded"));
+    }
+    if policy.task.as_ref().is_some_and(DispatchEvalRequest::has_ml_context)
+        && !crate::runner::targets::ml_target(&resolved.provider, resolved.model.as_deref().unwrap_or_default())
+    {
+        return Err(error(409, "ml_provider_excluded"));
     }
     Ok(())
 }
@@ -80,7 +84,7 @@ pub(super) fn automatic_delegate(
         || req
             .effort
             .as_deref()
-            .is_some_and(|e| !e.is_empty() && e != "auto")
+            .is_some_and(|e| !e.is_empty() && !e.eq_ignore_ascii_case("auto"))
         || req.core_id.is_some()
         || !req.attachments.is_empty()
         || req.permission_mode.is_some()
@@ -99,6 +103,7 @@ pub(super) fn automatic_delegate(
     }
     Some(json!({
         "id":turn.delegate_id, "parent_thread_id":parent, "provider":"auto", "touched_paths":req.touched_paths,
+        "touches_ml":req.touches_ml, "prompt_context":req.prompt_context, "task_packet":req.task_packet,
         "permission_mode":if req.read_only == Some(true) { "read_only" } else { "supervised" },
         "text_only":req.read_only == Some(true),
     }))

@@ -16,7 +16,7 @@ export function delegateTargets(saved: SavedProviderPayload[]): DelegateTarget[]
     { provider: "claude", label: "Claude", model: "claude-sonnet-5-5" },
     ...["qwen4", "bonsai", "colab"].map(provider => ({ provider, label: provider, model: "auto", textOnly: true })),
   ];
-  const reserved = new Set([...targets.map(t => t.provider), "gemini", "antigravity", "freehand",
+  const reserved = new Set([...targets.map(t => t.provider), "anthropic", "openai", "gemini", "antigravity", "freehand",
     "local", "qwen4_local", "colibri", "qwen4_colab", "colab_t4"]);
   for (const p of saved) {
     const id = p.providerId.trim().toLowerCase();

@@ -5,94 +5,32 @@ use crate::provider_ingest::{CustomProviderKind, CustomProviderRecord};
 use fw_contract::delegation_contract::{CapabilityGrant, TaskPacket};
 
 pub(crate) fn ml_work(prompt: &str, paths: &[String]) -> bool {
-    std::iter::once(prompt)
-        .chain(paths.iter().map(String::as_str))
-        .any(|value| {
-            let lower = value.to_ascii_lowercase();
-            let words: Vec<_> = lower
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .filter(|word| !word.is_empty())
-                .collect();
-            let normalized = words.join(" ");
-            words.iter().any(|&part| {
-                matches!(
-                    part,
-                    "ml" | "llm"
-                        | "llms"
-                        | "colab"
-                        | "rag"
-                        | "embedding"
-                        | "embeddings"
-                        | "inference"
-                        | "finetuning"
-                        | "finetune"
-                        | "huggingface"
-                        | "pytorch"
-                        | "onnx"
-                        | "gguf"
-                        | "bonsai"
-                        | "ollama"
-                        | "llama"
-                        | "vllm"
-                        | "lora"
-                        | "qlora"
-                        | "quantization"
-                        | "quantisation"
-                        | "quantize"
-                        | "quantized"
-                        | "tensorflow"
-                        | "transformers"
-                        | "reranker"
-                        | "reranking"
-                        | "tokenization"
-                        | "tokenizer"
-                        | "tokenizers"
-                        | "model"
-                        | "models"
-                ) || part.starts_with("qwen")
-                    || part.starts_with("llama")
-            }) || [
-                "machine learning",
-                "fine tun",
-                "vector search",
-                "vector database",
-                "neural network",
-                "deep learning",
-                "hugging face",
-                "retrieval augmented",
-            ]
-            .iter()
-            .any(|marker| normalized.contains(marker))
-        })
-}
-
-pub(crate) fn delegate_ml_work(
-    prompt: &str,
-    paths: &[String],
-    packet: Option<&TaskPacket>,
-) -> bool {
-    ml_work(prompt, paths)
-        || packet.is_some_and(|p| {
-            ml_work(&p.objective, &p.scope.write_paths) || ml_work("", &p.evidence_refs)
-        })
+    crate::dispatch_eval::ml_isolation::marker(prompt)
+        || paths.iter().any(|path| crate::dispatch_eval::ml_isolation::marker(path))
 }
 
 pub(crate) fn text_task_allowed(kind: Option<TaskKind>, packet: Option<&TaskPacket>) -> bool {
     !matches!(kind, Some(TaskKind::Implementation | TaskKind::Fix))
         && packet.is_none_or(|p| {
-            !p.requires_worktree()
+            use fw_contract::delegation_contract::TaskKind as PacketKind;
+            !matches!(p.task_kind, PacketKind::Fix | PacketKind::Implement)
+                && !p.requires_worktree()
                 && p.scope.write_paths.is_empty()
                 && p.constraints.capabilities == CapabilityGrant::NONE
         })
 }
 
-pub(crate) fn ml_target(provider: &str, model: &str) -> bool {
+pub(crate) fn ml_model(provider: &str) -> Option<&'static str> {
     use super::AgentProvider;
-    matches!(
-        (AgentProvider::parse(provider), model),
-        (Ok(AgentProvider::Codex), crate::dispatch_eval::ASTRA_MODEL)
-            | (Ok(AgentProvider::Agy), "gemini-4-neon")
-    )
+    match AgentProvider::parse(provider).ok()? {
+        AgentProvider::Codex => Some(crate::dispatch_eval::ASTRA_MODEL),
+        AgentProvider::Agy => Some("gemini-4-neon"),
+        _ => None,
+    }
+}
+
+pub(crate) fn ml_target(provider: &str, model: &str) -> bool {
+    ml_model(provider) == Some(model)
 }
 
 pub(crate) fn reserved_target(id: &str) -> bool {
@@ -134,6 +72,14 @@ impl SessionService {
         }
         Ok(Some(record))
     }
+}
+
+#[test]
+fn builtin_aliases_are_reserved() {
+    for alias in ["anthropic", "openai", "openai codex", "CODEX"] {
+        assert!(reserved_target(alias));
+    }
+    assert_eq!(super::AgentProvider::parse("openai codex").unwrap(), super::AgentProvider::Codex);
 }
 
 #[test]

@@ -36,7 +36,7 @@ pub(crate) fn model_for(
         (ModelTier::MidWeight, ProviderKind::Antigravity) => {
             Some(("gemini-4-neon", EffortLevel::Medium))
         }
-        (ModelTier::MidWeight, ProviderKind::Codex) => Some((ASTRA_MODEL, EffortLevel::Medium)),
+        (ModelTier::MidWeight, ProviderKind::Codex) => Some(("gpt-6.2-sol", EffortLevel::Medium)),
         (ModelTier::MidWeight, ProviderKind::Claude) => {
             Some(("claude-sonnet-5-5", EffortLevel::Medium))
         }
@@ -99,11 +99,7 @@ pub(super) fn worker_model(
         model
     };
     let model = if ml_isolation && provider.has_weekly_quota() {
-        let approved = match provider {
-            ProviderKind::Codex => ASTRA_MODEL,
-            ProviderKind::Antigravity => "gemini-4-neon",
-            _ => return None,
-        };
+        let approved = crate::runner::targets::ml_model(provider.as_str())?;
         if rule
             .and_then(|r| r.pinned_model())
             .is_some_and(|(kind, pin)| kind == provider && pin != approved)
