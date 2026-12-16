@@ -71515,8 +71515,12 @@ function openServerOrigin(raw) {
     }
   }
 
+  function scheduleItemUrl(id) {
+    return "/v1/schedules/" + encodeURIComponent(id);
+  }
+
   async function cleanupRunNowSchedule(id, checkRun) {
-    const url = "/v1/schedules/" + encodeURIComponent(id);
+    const url = scheduleItemUrl(id);
     // The run endpoint acknowledges the queue, so keep the schedule until the worker records a terminal result.
     while (checkRun) {
       const detail = await apiJsonLive(url);
@@ -71631,7 +71635,7 @@ function openServerOrigin(raw) {
       }
       if (loopEditDeleteBtn) loopEditDeleteBtn.disabled = true;
       try {
-        const res = await apiJson("/v1/schedules/" + encodeURIComponent(id), { method: "DELETE" });
+        const res = await apiJson(scheduleItemUrl(id), { method: "DELETE" });
         if (!res.ok || res.data?.deleted !== true || res.data.id !== id) {
           const detail = res.ok ? "Daemon did not confirm deletion" : formatLoopApiError(res);
           setStatus(loopEditStatusBanner, "Delete failed: " + detail, "is-err");
