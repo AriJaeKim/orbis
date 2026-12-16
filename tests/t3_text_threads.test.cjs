@@ -1,0 +1,151 @@
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const { join } = require("node:path");
+const { createRequire } = require("node:module");
+const { JSDOM } = createRequire(require.resolve("../desktop/package.json"))("jsdom");
+
+const ROOT = join(__dirname, "..");
+const t3 = require("../web/assets/t3_text_threads.js");
+const html = readFileSync(join(ROOT, "web", "index.html"), "utf8");
+
+test("density parses to text by default and flips between text and cards", () => {
+  assert.equal(t3.DEFAULT_DENSITY, "text");
+  assert.equal(t3.parseDensity(null), "text");
+  assert.equal(t3.parseDensity("bogus"), "text");
+  assert.equal(t3.parseDensity("cards"), "cards");
+  assert.equal(t3.otherDensity("text"), "cards");
+  assert.equal(t3.otherDensity("cards"), "text");
+  assert.equal(t3.loadDensity({ getItem: () => { throw new Error("blocked"); } }), "text");
+});
+
+test("formatRelativeAge buckets seconds, minutes, hours, days and rejects bad input", () => {
+  const now = 10_000_000_000;
+  assert.equal(t3.formatRelativeAge(now, now - 12_000), "12s");
+  assert.equal(t3.formatRelativeAge(now, now - 5 * 60_000), "5m");
+  assert.equal(t3.formatRelativeAge(now, now - 3 * 3_600_000), "3h");
+  assert.equal(t3.formatRelativeAge(now, now - 2 * 86_400_000), "2d");
+  assert.equal(t3.formatRelativeAge(now, now + 60_000), "");
+  assert.equal(t3.formatRelativeAge(now, NaN), "");
+  assert.equal(t3.formatRelativeAge(now, 0), "");
+});
+
+test("parseTimestampMs accepts epoch seconds, epoch ms and ISO strings", () => {
+  assert.equal(t3.parseTimestampMs("1700000000"), 1_700_000_000_000);
+  assert.equal(t3.parseTimestampMs(1_700_000_000_000), 1_700_000_000_000);
+  assert.equal(t3.parseTimestampMs("2026-12-16T00:00:00Z"), Date.parse("2026-12-16T00:00:00Z"));
+  assert.ok(Number.isNaN(t3.parseTimestampMs("")));
+  assert.ok(Number.isNaN(t3.parseTimestampMs(null)));
+  assert.ok(Number.isNaN(t3.parseTimestampMs("not a date")));
+});
+
+test("parseSeen drops invalid entries and pruneSeen keeps the newest", () => {
+  assert.deepEqual(t3.parseSeen("{bad json"), {});
+  assert.deepEqual(t3.parseSeen("[1,2]"), {});
+  assert.deepEqual(t3.parseSeen(JSON.stringify({ a: 5, b: "x", c: -1, ["k".repeat(300)]: 9 })), { a: 5 });
+  assert.deepEqual(t3.pruneSeen({ a: 1, b: 3, c: 2 }, 2), { b: 3, c: 2 });
+  const small = { a: 1 };
+  assert.equal(t3.pruneSeen(small, 2), small);
+});
+
+test("isUnread compares updated time to last seen or the baseline and skips the open thread", () => {
+  const seen = { t1: 100 };
+  assert.equal(t3.isUnread(seen, "t1", 150, null, 0), true);
+  assert.equal(t3.isUnread(seen, "t1", 90, null, 0), false);
+  assert.equal(t3.isUnread(seen, "t1", 150, "t1", 0), false);
+  assert.equal(t3.isUnread(seen, "t2", 150, null, 200), false, "older than first-run baseline");
+  assert.equal(t3.isUnread(seen, "t2", 250, null, 200), true);
+  assert.equal(t3.isUnread(seen, "t2", NaN, null, 200), false);
+  assert.equal(t3.isUnread(seen, "", 250, null, 200), false);
+});
+
+test("nextFocusIndex handles arrows, j/k, Home/End and clamps", () => {
+  assert.equal(t3.nextFocusIndex(0, 0, "ArrowDown"), null);
+  assert.equal(t3.nextFocusIndex(3, -1, "ArrowDown"), 0);
+  assert.equal(t3.nextFocusIndex(3, -1, "k"), 2);
+  assert.equal(t3.nextFocusIndex(3, 2, "j"), 2);
+  assert.equal(t3.nextFocusIndex(3, 0, "ArrowUp"), 0);
+  assert.equal(t3.nextFocusIndex(3, 1, "Home"), 0);
+  assert.equal(t3.nextFocusIndex(3, 1, "End"), 2);
+  assert.equal(t3.nextFocusIndex(3, 1, "x"), null);
+});
+
+function makeDom({ storage = {}, now = Date.now() } = {}) {
+  const iso = (ms) => new Date(ms).toISOString();
+  const dom = new JSDOM(`<!doctype html><body>
+    <div class="hdr"><button id="chatsNewThreadBtn">+</button></div>
+    <input id="chatsRagSearchInput">
+    <div id="chatsThreadList">
+      <button data-chat-tid="a" class="is-active" data-chat-updated="${iso(now - 5_000)}"><div class="fw-chats-thread-row1"><span>A</span></div></button>
+      <button data-chat-tid="b" data-chat-updated="${iso(now - 120_000)}"><div class="fw-chats-thread-row1"><span>B</span></div></button>
+      <button data-chat-tid="c" data-chat-updated=""><div class="fw-chats-thread-row1"><span>C</span></div></button>
+    </div></body>`, { url: "https://orbis.local/" });
+  for (const [k, v] of Object.entries(storage)) dom.window.localStorage.setItem(k, v);
+  return dom;
+}
+
+test("controller mounts the toggle, applies body density, decorates rows and persists the switch", () => {
+  const now = Date.now();
+  const dom = makeDom({ now, storage: { [t3.SEEN_KEY + ".baseline"]: String(now - 3_600_000) } });
+  const { document, localStorage } = dom.window;
+  const ctl = t3.createController(document, dom.window);
+  ctl.init();
+
+  assert.ok(document.body.classList.contains("fw-thread-density-text"));
+  const toggle = document.getElementById("chatsDensityToggleBtn");
+  assert.ok(toggle, "toggle mounted");
+  assert.equal(toggle.nextElementSibling.id, "chatsNewThreadBtn");
+  assert.equal(toggle.textContent, "Cards");
+
+  const rowB = document.querySelector('[data-chat-tid="b"]');
+  assert.ok(rowB.classList.contains("is-unread"), "updated after baseline, not open");
+  assert.ok(rowB.querySelector(".fw-t3-row-unread"));
+  assert.equal(rowB.querySelector(".fw-t3-row-age").textContent, "2m");
+  const rowA = document.querySelector('[data-chat-tid="a"]');
+  assert.equal(rowA.classList.contains("is-unread"), false, "open thread is never unread");
+  assert.ok(ctl.seen.a >= now, "open thread marked seen");
+  const rowC = document.querySelector('[data-chat-tid="c"]');
+  assert.equal(rowC.querySelector(".fw-t3-row-age"), null, "no timestamp, no age");
+
+  rowB.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+  assert.equal(rowB.classList.contains("is-unread"), false, "click marks seen");
+  assert.ok(JSON.parse(localStorage.getItem(t3.SEEN_KEY)).b > 0);
+
+  toggle.click();
+  assert.equal(ctl.density, "cards");
+  assert.equal(localStorage.getItem(t3.DENSITY_KEY), "cards");
+  assert.ok(document.body.classList.contains("fw-thread-density-cards"));
+  assert.equal(document.body.classList.contains("fw-thread-density-text"), false);
+  dom.window.close();
+});
+
+test("controller keyboard: arrows move focus between rows, modifiers ignored, '/' focuses search", () => {
+  const dom = makeDom();
+  const { document } = dom.window;
+  t3.createController(document, dom.window).init();
+  const list = document.getElementById("chatsThreadList");
+  const rows = list.querySelectorAll("[data-chat-tid]");
+  const key = (k, extra = {}) => list.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: k, bubbles: true, ...extra }));
+  assert.equal(list.getAttribute("data-keyboard-nav"), "true");
+  rows[0].focus();
+  key("ArrowDown");
+  assert.equal(document.activeElement, rows[1]);
+  key("ArrowDown", { ctrlKey: true });
+  assert.equal(document.activeElement, rows[1]);
+  key("End");
+  assert.equal(document.activeElement, rows[2]);
+  key("k");
+  assert.equal(document.activeElement, rows[1]);
+  key("/");
+  assert.equal(document.activeElement.id, "chatsRagSearchInput");
+  dom.window.close();
+});
+
+test("index.html emits data-chat-updated on thread rows and loads the T3 module and stylesheet", () => {
+  assert.match(html, /const updatedAttr = ' data-chat-updated="' \+ esc\(/);
+  assert.match(html, /isActAttr \+ updatedAttr \+ '>'/);
+  assert.match(html, /<link rel="stylesheet" href="assets\/styles\/t3-text-threads\.css">/);
+  assert.match(html, /<script defer src="assets\/t3_text_threads\.js"><\/script>/);
+  const rs = readFileSync(join(ROOT, "rust", "crates", "fw-daemon", "src", "web_host_routes", "web_ui", "embedded_assets.rs"), "utf8");
+  assert.ok(rs.includes('"t3_text_threads.js"'), "JS registered for embedded installs");
+});

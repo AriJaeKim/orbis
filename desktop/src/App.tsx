@@ -96,6 +96,7 @@ import {
 import { FleetSettingsView } from "./settings/FleetSettingsView";
 import { ProvidersSettingsSection } from "./settings/ProvidersSettingsSection";
 import { SafetySettingsView } from "./settings/SafetySettingsView";
+import { useThreadDensity } from "./threadDensity";
 
 export type View = "overview" | "providers" | "graph" | "flowchart" | "diagnostics" | "updates" | "schedules" | "panels";
 
@@ -906,6 +907,7 @@ export function App(
   }));
   const activeDelegateDraft = selectedThreadId ? (delegateDrafts[selectedThreadId]?.text ?? "") : "";
   const activeDelegateBusy = selectedThreadId ? (delegateBusyByThread[selectedThreadId] ?? 0) > 0 : false;
+  const [threadDensity, setThreadDensity] = useThreadDensity();
   const threadsDrawerProps = {
     delegateTargets: delegateTargets(savedProviders), delegateTarget, onTarget: setDelegateTarget,
     open: threadsOpen,
@@ -928,6 +930,7 @@ export function App(
     delegateBusy: activeDelegateBusy,
     statusText: sseStatusText,
     errorText: workspace.error,
+    density: threadDensity, onDensityChange: setThreadDensity,
   };
 
   const selectView = (id: View) => {

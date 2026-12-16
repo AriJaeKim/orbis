@@ -271,9 +271,13 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
       + "and Codex configs and saves enabled agent files to daemon agent memory. "
       + "The daemon stores skill settings. Coach decisions and memory notes stay local."),
   def("live-chat", "Chat composer", "agents", "Draft a prompt with attachments, voice and context controls.",
-    () => import("../components/live-chat/LiveChatComposerPanel")
-      .then(({ LiveChatComposerPanel }) => ({
-        default: () => <LiveChatComposerPanel threadId="workbench-draft" onSend={(request) => sendLiveChatTurn(request)} />,
+    () => Promise.all([import("../components/live-chat/LiveChatComposerPanel"), import("../components/live-chat/LiveChatDensityFrame")])
+      .then(([{ LiveChatComposerPanel }, { LiveChatDensityFrame }]) => ({
+        default: () => (
+          <LiveChatDensityFrame>
+            <LiveChatComposerPanel threadId="workbench-draft" onSend={(request) => sendLiveChatTurn(request)} />
+          </LiveChatDensityFrame>
+        ),
       })),
     "Messages go to the daemon's native harness. Choose a configured provider and model. Effort and delegation must stay on Auto. Clarify and Save to Backlog must stay off."),
   def("queue-bookmarks", "Queue and bookmarks", "agents", "Queued work and bookmarked verdicts by track.",

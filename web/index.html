@@ -66840,8 +66840,9 @@ function fwRecentWork(host, work) {
         : ' data-chat-is-sched="1" data-run-schedule="' + esc(scheduleId) + '" title="Hold to run now"';
       const isDelAttr = t._isDelegateEntry ? ' data-chat-is-delegate="1" data-chat-delegate-id="' + esc(t._delegateId || "") + '" data-chat-delegate-tid="' + esc(t._delegateThreadId || "") + '"' : '';
       const isActAttr = t._isActivePrompt ? ' data-chat-is-active-prompt="1"' : '';
+      const updatedAttr = ' data-chat-updated="' + esc(String((record && (record.updated_at || record.created_at)) || t.updated_at || t.created_at || "")) + '"';
       return (
-        '<button class="fw-chats-thread-item' + activeCls + '" type="button" aria-haspopup="dialog" data-chat-tid="' + esc(tid) + '"' + isSchedAttr + isDelAttr + isActAttr + '>' +
+        '<button class="fw-chats-thread-item' + activeCls + '" type="button" aria-haspopup="dialog" data-chat-tid="' + esc(tid) + '"' + isSchedAttr + isDelAttr + isActAttr + updatedAttr + '>' +
         '<div class="fw-chats-thread-row1"><span class="led ' + led + '"></span><span class="fw-chats-thread-title">' + esc(title) + '</span>' + markers + '</div>' +
         (snippet ? '<div class="fw-chats-thread-snippet">' + esc(snippet) + '</div>' : '') +
         '<div class="fw-chats-thread-meta"><span>' + esc(src) + '</span><span>·</span><span>' + esc(st) + '</span></div>' +
@@ -84206,6 +84207,7 @@ html body #orchToolsMenu #orchSuggestBtn.fw-tools-suggest[aria-pressed="true"] {
 <link id="fwAgentRulesEditorCss" rel="stylesheet" href="assets/styles/agent-rules-editor.css">
 <link rel="stylesheet" href="assets/styles/operator-panels.css">
 <link rel="stylesheet" href="assets/styles/options-sheet-opacity.css">
+<link rel="stylesheet" href="assets/styles/t3-text-threads.css">
 <style>
 .reply-toggle {
   background: transparent;
@@ -85082,5 +85084,6 @@ import("./assets/generated/v1-routes.js").then(({ V1_ROUTES }) => {
 <script defer src="assets/runtime_badges.js"></script>
 <script id="fwAgentRulesEditorScript" defer src="assets/agent_rules_editor.js"></script>
 <script defer src="assets/safety_guardrails_panel.js"></script>
+<script defer src="assets/t3_text_threads.js"></script>
 </body>
 </html>

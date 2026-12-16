@@ -156,6 +156,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/styles/options-sheet-opacity.css"),
     ),
     (
+        "styles/t3-text-threads.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/t3-text-threads.css"),
+    ),
+    (
         "model_catalog_panel.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/model_catalog_panel.js"),
@@ -454,5 +459,10 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         "safety_guardrails_panel.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/safety_guardrails_panel.js"),
+    ),
+    (
+        "t3_text_threads.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/t3_text_threads.js"),
     ),
 ];
