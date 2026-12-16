@@ -109,14 +109,14 @@ impl Ledger {
                 return Ok(None);
             }
             {
-                use crate::workspace_lease::workspace_key;
+                use crate::workspace_lease::{workspace_key, workspace_keys_overlap};
                 let key = workspace_key(Path::new(&worktree));
                 let mut active = tx.prepare(
                     "SELECT worktree FROM backlog_items WHERE status='in_progress' AND worktree IS NOT NULL"
                 )?;
                 for row in active.query_map([], |r| r.get::<_, String>(0))? {
                     let other = workspace_key(Path::new(&row?));
-                    if key.starts_with(&other) || other.starts_with(&key) {
+                    if workspace_keys_overlap(&key, &other) {
                         return Ok(None);
                     }
                 }
@@ -161,6 +161,7 @@ impl Ledger {
             return Ok(denied.unwrap_or("conflict"));
         };
         let mut parent_id = None;
+        let mut persisted = false;
         let result = svc
             .create_thread(
                 NewThread {
@@ -194,16 +195,22 @@ impl Ledger {
                         })
                     },
                     now,
-                )
+                ).map_err(|failure| {
+                    persisted = failure.persisted;
+                    failure.error
+                })
             });
         if result.is_ok() {
             return Ok("launched");
         }
         // A post-start store failure must never make a possibly running job retryable.
-        let mut uncertain = matches!(result, Err(ServiceError::Internal(_)))
-            || svc
-                .get_delegate(&run_id)
-                .is_ok_and(|run| !run.state.is_terminal());
+        // A failed atomic write can still leave a record (e.g. directory sync).
+        // Only confirmed absence before persistence permits cleanup on Internal.
+        let mut uncertain = match svc.get_delegate(&run_id) {
+            Ok(run) => !run.state.is_terminal() || matches!(result, Err(ServiceError::Internal(_))),
+            Err(ServiceError::NotFound(_)) => persisted,
+            Err(_) => true,
+        };
         let at_capacity = denied.is_some() || matches!(
             result,
             Err(ServiceError::Runner(crate::runner::RunnerError::AtCapacity { .. }))

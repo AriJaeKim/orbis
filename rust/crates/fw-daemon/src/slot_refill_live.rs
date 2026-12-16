@@ -58,6 +58,17 @@ fn backlog(dir: &Path, routes: &mut Routes, input: &mut Input) -> Option<()> {
         .ok()?
         .collect::<rusqlite::Result<_>>()
         .ok()?;
+    use crate::workspace_lease::{workspace_key, workspace_keys_overlap};
+    if input.snapshot.active_conflict_keys.len() > MAX_KEYS {
+        return None;
+    }
+    // Match both the planner's normalized keys and the claim's physical paths.
+    let busy: Vec<_> = input.snapshot.active_conflict_keys.iter()
+        .map(|path| workspace_key(Path::new(path)))
+        .collect();
+    let planner_keys = input.snapshot.active_conflict_keys.iter()
+        .map(|key| normalize_conflict_key(key))
+        .collect::<Option<std::collections::BTreeSet<_>>>()?;
     let mut rows = tx
         .prepare(
             "SELECT id,priority,worktree,updated_at,repo,title,coalesce(notes,''),coalesce(branch,'') FROM backlog_items q
@@ -96,14 +107,24 @@ fn backlog(dir: &Path, routes: &mut Routes, input: &mut Input) -> Option<()> {
             break;
         }
         let (mut candidate, prompt, revision) = row.ok()?;
-        if !crate::backlog::retry_allowed(&tx, &candidate.task_id, chrono::Utc::now()).ok()? {
+        let path = candidate.conflict_key.as_deref()?;
+        let Some(normalized) = normalize_conflict_key(path) else {
+            continue;
+        };
+        if planner_keys.contains(&normalized)
+            || !crate::backlog::retry_allowed(&tx, &candidate.task_id, chrono::Utc::now()).ok()?
+        {
             continue;
         }
+        let path = Path::new(path);
+        if !busy.is_empty() {
+            let key = workspace_key(path);
+            if busy.iter().any(|other| workspace_keys_overlap(&key, other)) {
+                continue;
+            }
+        }
         // Revalidate at claim time too, since a checkout can disappear after planning.
-        if candidate.conflict_key.as_deref()
-            .and_then(|path| crate::worktrees::refill_checkout(Path::new(path)))
-            .is_none()
-        {
+        if crate::worktrees::refill_checkout(path).is_none() {
             continue;
         }
         if let Some(provider) = routes.select(&candidate.task_id, &prompt, revision, &input.snapshot) {
@@ -453,7 +474,7 @@ pub(crate) fn tick(
                         break;
                     }
                 }
-                if launched > 0 {
+                if launched > 0 && matches!(outcome, "conflict" | "stream_limit") {
                     "launched"
                 } else {
                     outcome

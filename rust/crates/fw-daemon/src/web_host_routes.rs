@@ -460,6 +460,7 @@ pub struct WebHostConfig {
     pub prompt_trace_store: Arc<PromptTraceStore>,
     pub prompt_steer_queue: Arc<PromptSteerQueue>,
     active_thread_prompts: Arc<Mutex<BTreeMap<String, ThreadPromptState>>>,
+    active_prompt_count: Arc<std::sync::atomic::AtomicUsize>,
     scheduled_turn: bool,
     pub(crate) schedule_orchestrator: bool,
     pub(crate) schedule_auto: bool,

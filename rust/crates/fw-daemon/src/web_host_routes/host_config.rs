@@ -50,10 +50,13 @@ impl WebHostConfig {
         if active.contains_key(id) {
             return None;
         }
+        // Always lock prompt map -> store, including recovery with a prelocked file.
+        // Keep the store through publication so refill's count + Starting write
+        // cannot interleave with prompt admission.
+        let store = self.prompt_threads.as_ref().map(|s| s.lock()).transpose().ok()?;
         let file_lock = if let Some(lock) = prelocked {
             Some(lock)
-        } else if let Some(store) = &self.prompt_threads {
-            let store = store.lock().ok()?;
+        } else if let Some(store) = &store {
             match store.try_lock_thread_prompt(id) {
                 Ok(Some(lock)) => Some(lock),
                 Ok(None) => return None,
@@ -69,6 +72,7 @@ impl WebHostConfig {
             return None;
         };
         let signal = Arc::new(AtomicU8::new(PROMPT_RUNNING));
+        self.active_prompt_count.fetch_add(1, Ordering::Release);
         entry.insert(ThreadPromptState {
             signal: Arc::clone(&signal),
             recorded: false,
@@ -134,10 +138,9 @@ impl WebHostConfig {
     }
 
     pub(crate) fn active_prompt_count(&self) -> Option<usize> {
-        self.active_thread_prompts
-            .lock()
-            .ok()
-            .map(|active| active.len())
+        // Called with ThreadStore held. Never take the prompt map lock here.
+        let count = self.active_prompt_count.load(Ordering::Acquire);
+        (!self.active_thread_prompts.is_poisoned()).then_some(count)
     }
 
     pub(super) fn is_thread_prompt_active(&self, id: &str) -> bool {
@@ -231,6 +234,7 @@ impl WebHostConfig {
             prompt_trace_store: Arc::new(PromptTraceStore::new()),
             prompt_steer_queue: Arc::new(PromptSteerQueue::new()),
             active_thread_prompts: Arc::default(),
+            active_prompt_count: Arc::default(),
             scheduled_turn: false,
             schedule_orchestrator: false,
             schedule_auto: false,

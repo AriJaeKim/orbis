@@ -19,6 +19,15 @@ use std::path::PathBuf;
 
 type RefillAdmission<'a> = &'a mut dyn FnMut(usize) -> Result<(), ServiceError>;
 
+/// The callback runs before the write. The flag is set only after the write succeeds.
+type RefillDispatch<'a> = (RefillAdmission<'a>, &'a mut bool);
+
+#[derive(Debug)]
+pub(crate) struct RefillFailure {
+    pub error: ServiceError,
+    pub persisted: bool,
+}
+
 impl SessionService {
     pub(crate) fn check_stream_limits(
         store: &crate::threads::ThreadStore,
@@ -53,11 +62,12 @@ impl SessionService {
                     blocked.is_none()
                 },
             )?;
-            if let Some(admit) = refill_admission {
-                admit(active)?;
-            }
             if let Some(limit) = blocked {
                 return Err(ServiceError::Runner(super::super::RunnerError::AtCapacity { limit }));
+            }
+            // Only a complete scan may supply occupancy to refill admission.
+            if let Some(admit) = refill_admission {
+                admit(active)?;
             }
         }
         Ok(())
@@ -348,9 +358,11 @@ impl SessionService {
         effort: Option<crate::dispatch_eval::EffortLevel>,
         admit: RefillAdmission<'_>,
         now: DateTime<Utc>,
-    ) -> Result<(DelegateRun, CommandPlan), ServiceError> {
-        self.start_delegate(input, None, effort, None, Some(admit), now)
+    ) -> Result<(DelegateRun, CommandPlan), RefillFailure> {
+        let mut persisted = false;
+        self.start_delegate(input, None, effort, None, Some((admit, &mut persisted)), now)
             .map(|(run, plan, _)| (run, plan))
+            .map_err(|error| RefillFailure { error, persisted })
     }
 
     /// Like [`Self::create_delegate`], optionally provisioning a dedicated Git
@@ -375,7 +387,7 @@ impl SessionService {
         isolation: Option<WorktreeIsolation>,
         effort: Option<crate::dispatch_eval::EffortLevel>,
         batch: Option<DelegateBatch>,
-        refill_admission: Option<RefillAdmission<'_>>,
+        refill: Option<RefillDispatch<'_>>,
         now: DateTime<Utc>,
     ) -> Result<(DelegateRun, CommandPlan, Option<ProvisionedWorktree>), ServiceError> {
         validate_delegate_fields(&input.provider, &input.model, &input.prompt)?;
@@ -385,7 +397,7 @@ impl SessionService {
             input.worktree.as_deref(),
             &mut input.prompt,
         )?;
-        self.create_prepared_delegate(input, None, isolation, effort, batch, refill_admission, now)
+        self.create_prepared_delegate(input, None, isolation, effort, batch, refill, now)
     }
 
     /// Apply rules and scoped memory once, before admission or route selection. Direct
@@ -421,7 +433,7 @@ impl SessionService {
         isolation: Option<WorktreeIsolation>,
         effort: Option<crate::dispatch_eval::EffortLevel>,
         batch: Option<DelegateBatch>,
-        refill_admission: Option<RefillAdmission<'_>>,
+        refill: Option<RefillDispatch<'_>>,
         now: DateTime<Utc>,
     ) -> Result<(DelegateRun, CommandPlan, Option<ProvisionedWorktree>), ServiceError> {
         let Some(runner) = self.runner.as_ref() else {
@@ -495,6 +507,7 @@ impl SessionService {
             }
         };
 
+        let (admission, persisted) = refill.unzip();
         let created = self.persist_delegate(
             NewDelegate {
                 id: input.id,
@@ -505,7 +518,7 @@ impl SessionService {
             },
             lineage,
             batch.as_ref(),
-            refill_admission,
+            admission,
             now,
         );
         let created = match created {
@@ -515,6 +528,10 @@ impl SessionService {
                 return Err(err);
             }
         };
+
+        if let Some(persisted) = persisted {
+            *persisted = true;
+        }
 
         let request = RunRequest {
             run_id: created.id.clone(),
