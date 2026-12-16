@@ -119,16 +119,15 @@ fn backlog(
                 conflict_key: row.get(2)?,
             }, prompt, row.get::<_,String>(3)?, (row.get(1)?, row.get(8)?)))
         }).ok()?;
+    let mut skipped_for_capacity = false;
+    let mut last_position = None;
     for row in rows {
         if routes.checks.exhausted() || input.candidates.len() >= MAX_CANDIDATES {
             break;
         }
         let (mut candidate, prompt, revision, position) = row.ok()?;
         routes.rows_left -= 1;
-        // Even rejected rows consume the tick budget, including during refresh.
-        if routes.rows_left == 0 && input.candidates.is_empty() {
-            routes.cursor = Some(position.clone());
-        }
+        last_position = Some(position.clone());
         let path = candidate.conflict_key.as_deref()?;
         let Some(normalized) = normalize_conflict_key(path) else {
             continue;
@@ -153,13 +152,14 @@ fn backlog(
             && let Some(policy) = policy
             && active.is_some_and(|n| n >= candidate_capacity(t, policy, &input.snapshot, &provider))
         {
+            skipped_for_capacity = true;
             routes.selected.remove(&candidate.task_id);
             continue;
         }
         let checkout = routes.checks.checkout(path);
         // Resume only past an entirely invalid batch. A full pool must retry
         // the highest priority valid candidate when a slot opens.
-        if routes.checks.exhausted() && checkout.is_none() && input.candidates.is_empty() {
+        if routes.checks.exhausted() && checkout.is_none() && input.candidates.is_empty() && !skipped_for_capacity {
             routes.cursor = Some(position);
         }
         if checkout.is_none() {
@@ -169,6 +169,11 @@ fn backlog(
         routes.cursor = None;
         candidate.provider = provider;
         input.candidates.push(candidate);
+    }
+    // Even rejected rows consume the tick budget, including during refresh,
+    // unless a higher-priority valid candidate was skipped solely for capacity.
+    if routes.rows_left == 0 && input.candidates.is_empty() && !skipped_for_capacity {
+        routes.cursor = last_position;
     }
     Some(())
 }
