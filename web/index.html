@@ -63351,7 +63351,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       state.delay = Math.min(MAX_SWEEP_RETRY_MS, state.delay * 2);
     }
   }
-  fwOnReconnect(() => {
+  if (typeof fwOnReconnect === "function") fwOnReconnect(() => {
     for (const [id, state] of pendingSweeps) {
       if (!state.running) sweep(id, state.threadKey);
     }
