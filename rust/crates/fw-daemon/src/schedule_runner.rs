@@ -154,6 +154,7 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
         } else {
             None
         };
+        let mut fallback_auto = requested_auto;
         let pin = !is_auto && !direct_auto
             && (direct || run.use_schedule_provider || run.execution_mode == crate::schedules::ExecutionMode::Delegate);
         if pin {
@@ -169,9 +170,17 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
                 (self.memory_fn)(),
                 (self.now_fn)(),
             );
-            if requested_auto && admitted.is_err() {
+            let ml_excluded = matches!(
+                admitted.as_ref(),
+                Err(code) if matches!(code.as_str(), "claude_ml_context_excluded" | "ml_provider_excluded")
+            );
+            let blind_review = run.compute.is_some_and(|c| c.blind_review);
+            if (requested_auto && admitted.is_err())
+                || (!direct && !blind_review && run.use_schedule_provider && ml_excluded)
+            {
                 req.provider = "auto".into();
                 req.model = None;
+                fallback_auto = true;
             } else {
                 admitted?;
             }
@@ -182,7 +191,7 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
             return route.dispatch(
                 run,
                 &req,
-                requested_auto,
+                fallback_auto,
                 is_orchestrator,
                 Default::default(),
                 &Snapshot {

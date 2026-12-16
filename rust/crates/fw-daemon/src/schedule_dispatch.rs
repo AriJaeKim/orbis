@@ -380,7 +380,10 @@ impl ScheduleRoutes {
                     "prompt_id":id,"rag_auto_inject":true,"ad_hoc":false,"effort":req.effort});
                 let mut configured = self.web.clone();
                 configured.schedule_orchestrator = is_orchestrator;
-                configured.schedule_auto = requested_auto && !run.use_schedule_provider && !computed;
+                let ml_auto_fallback =
+                    requested_auto && run.use_schedule_provider && req.provider == "auto" && !computed;
+                configured.schedule_auto =
+                    requested_auto && (!run.use_schedule_provider || ml_auto_fallback) && !computed;
                 if computed {
                     body["provider"] = json!(req.provider);
                     body["model"] = json!(req.model);
@@ -389,6 +392,8 @@ impl ScheduleRoutes {
                         prompt,
                         attempts,
                     }));
+                } else if ml_auto_fallback {
+                    body["provider"] = json!("auto");
                 } else if run.use_schedule_provider {
                     let provider = run.provider.as_deref()
                         .and_then(crate::schedules::explicit_schedule_provider)
@@ -405,18 +410,16 @@ impl ScheduleRoutes {
                     self.eval.as_ref(),
                     Utc::now(),
                 );
-                if response.status == 409
-                    && run.use_schedule_provider
-                    && serde_json::from_slice::<Value>(&response.body).is_ok_and(|v| {
-                        matches!(
-                            v["error"]["code"].as_str(),
-                            Some("ml_provider_excluded" | "claude_ml_context_excluded")
-                        )
-                    })
-                {
+                if should_fallback_ml_auto(
+                    computed,
+                    run.use_schedule_provider,
+                    run.compute.is_some_and(|c| c.blind_review),
+                    response.status,
+                    &response.body,
+                ) {
                     configured.schedule_auto = true;
+                    body["provider"] = json!("auto");
                     if let Some(obj) = body.as_object_mut() {
-                        obj.remove("provider");
                         obj.remove("model");
                     }
                     response = crate::web_host_routes::respond_api_prompt_with_stores(
@@ -754,4 +757,41 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn schedule_ml_auto_fallback_guard_checks_exclusion_codes_and_blind_review() {
+        let ml_excluded = br#"{"error":{"code":"ml_provider_excluded"}}"#;
+        let claude_ml = br#"{"error":{"code":"claude_ml_context_excluded"}}"#;
+        let unrelated = br#"{"error":{"code":"thread_prompt_already_running"}}"#;
+        let malformed = b"{not-json";
+
+        assert!(should_fallback_ml_auto(false, true, false, 409, ml_excluded));
+        assert!(should_fallback_ml_auto(false, true, false, 409, claude_ml));
+        assert!(!should_fallback_ml_auto(false, true, true, 409, ml_excluded));
+        assert!(!should_fallback_ml_auto(false, true, true, 409, claude_ml));
+        assert!(!should_fallback_ml_auto(true, true, false, 409, ml_excluded));
+        assert!(!should_fallback_ml_auto(false, false, false, 409, ml_excluded));
+        assert!(!should_fallback_ml_auto(false, true, false, 409, unrelated));
+        assert!(!should_fallback_ml_auto(false, true, false, 409, malformed));
+        assert!(!should_fallback_ml_auto(false, true, false, 503, ml_excluded));
+    }
+}
+
+fn should_fallback_ml_auto(
+    computed: bool,
+    use_schedule_provider: bool,
+    blind_review: bool,
+    status: u16,
+    body: &[u8],
+) -> bool {
+    !computed
+        && status == 409
+        && use_schedule_provider
+        && !blind_review
+        && serde_json::from_slice::<Value>(body).is_ok_and(|v| {
+            matches!(
+                v["error"]["code"].as_str(),
+                Some("ml_provider_excluded" | "claude_ml_context_excluded")
+            )
+        })
 }

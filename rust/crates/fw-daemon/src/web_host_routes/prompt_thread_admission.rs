@@ -21,7 +21,8 @@ pub(super) fn admit_thread<'a>(
     let PromptServices { config, now, .. } = services;
     // Only the private scheduler supplies an explicit pin or pre-admitted compute target.
     let orchestrator = config.is_some_and(|cfg| cfg.scheduled_turn && cfg.schedule_orchestrator);
-    let scheduled_target = config.is_some_and(|cfg| cfg.scheduled_turn) && req.provider.is_some();
+    let scheduled_target = config.is_some_and(|cfg| cfg.scheduled_turn)
+        && req.provider.as_deref().is_some_and(|p| p != "auto");
     let pinned = scheduled_target && config.is_some_and(|cfg| cfg.scheduled_compute.is_none());
     let log_in_thread = req.log_in_thread && !req.record_in_thread && recovery.is_none();
     let recording = if req.record_in_thread {
@@ -52,7 +53,7 @@ pub(super) fn admit_thread<'a>(
         // Project feeds carry a role and a placeholder model. Use the selected
         // project target, subject to the normal prompt validation below.
         let reads_thread_route = thread.role.as_deref() != Some(crate::threads::PROJECT_FEED_ROLE);
-        if reads_thread_route && !scheduled_target {
+        if reads_thread_route && !scheduled_target && req.provider.as_deref() != Some("auto") {
             req.provider = Some(thread.provider);
             req.model = Some(thread.model);
         }
