@@ -194,7 +194,7 @@ test("Mika computeCompanionMood never fabricates failed count, validates PR meta
   assert.match(missingFail.line, /fail count unknown/);
   assert.doesNotMatch(missingFail.line, /\(1 fail\)/);
 
-  // Zero failed count -> must NOT fabricate "(1 fail)"
+  // Zero failed count -> distinguished from unknown and must NOT fabricate "(1 fail)"
   const zeroFail = ctx.computeCompanionMood({
     gate_queue: {
       running: [],
@@ -202,7 +202,20 @@ test("Mika computeCompanionMood never fabricates failed count, validates PR meta
       recent_completed: [{ pr: 408, state: "failed", failed: 0, completed_at: new Date(now - 60 * 1000).toISOString() }],
     },
   });
+  assert.equal(zeroFail.mood, "alert");
+  assert.match(zeroFail.line, /\(0 test failures\)/);
+  assert.doesNotMatch(zeroFail.line, /fail count unknown/);
   assert.doesNotMatch(zeroFail.line, /\(1 fail\)/);
+
+  // Future timestamp -> must NOT trigger a live alert
+  const futureFail = ctx.computeCompanionMood({
+    gate_queue: {
+      running: [],
+      queued: [],
+      recent_completed: [{ pr: 408, state: "failed", failed: 2, completed_at: new Date(now + 10 * 60 * 1000).toISOString() }],
+    },
+  });
+  assert.notEqual(futureFail.mood, "alert");
 
   // Real positive failed count -> reported accurately
   const realFail = ctx.computeCompanionMood({
@@ -403,4 +416,180 @@ test("BL-0191 Web Settings consolidates everyday controls first, collapses advan
   onInput();
   assert.equal(fold.open, false);
   assert.equal(fold.dataset.fwSearchOpened, undefined);
+});
+
+test("select tooltip reads only wrapping label text and ignores child option text", () => {
+  const tipScript = section(" function labelText(lbl){", " const MUTATION_BATCH_MS=60;");
+  const ctx = vm.createContext({ ids: {}, actions: {} });
+  vm.runInContext(tipScript, ctx);
+  const optionNodes = ["Balanced", "Max Quality", "Min Cost", "Optimal (Cost-Aware)"].map((t) => ({
+    nodeType: 1,
+    matches: (s) => s.includes("option"),
+    childNodes: [{ nodeType: 3, nodeValue: t }],
+    textContent: t,
+  }));
+  const selectNode = {
+    nodeType: 1,
+    id: "",
+    dataset: {},
+    name: "profile",
+    getAttribute: () => null,
+    matches: (s) => s.includes("select"),
+    childNodes: optionNodes,
+    textContent: "BalancedMax QualityMin CostOptimal (Cost-Aware)",
+  };
+  const labelNode = {
+    nodeType: 1,
+    childNodes: [{ nodeType: 3, nodeValue: "Goal " }, selectNode],
+    textContent: "Goal BalancedMax QualityMin CostOptimal (Cost-Aware)",
+  };
+  selectNode.labels = [labelNode];
+  assert.equal(ctx.describe(selectNode), "Choose Goal.");
+});
+
+test("pace goal labels cross-provider API price as cheapest API alternative and wraps Reset Auto on mobile", () => {
+  const paceJs = fs.readFileSync(path.join(ROOT, "web", "assets", "pace_goal.js"), "utf8");
+  assert.match(paceJs, /"cheapest API alternative: "\s*\+\s*api\.provider\s*\+\s*" "\s*\+\s*api\.detail/);
+  assert.doesNotMatch(paceJs, /api\.provider\s*\+\s*" API "\s*\+\s*api\.detail/);
+
+  const mobileIdx = html.lastIndexOf("#tab-constellation .orb-bezel-top {");
+  assert.ok(mobileIdx > 0, "expected <= 859px mobile panel-head block");
+  const mobileBlock = html.slice(mobileIdx, mobileIdx + 800);
+  assert.match(mobileBlock, /\.panel-head\s*>\s*\.fw-head-right\s*\{[^}]*flex-wrap:\s*wrap\s*!important[^}]*justify-content:\s*flex-start\s*!important/s);
+  assert.match(mobileBlock, /\.panel-head\s*>\s*\.fw-head-right\s*>\s*\.keycap-btn\s*\{[^}]*max-width:\s*100%[^}]*flex-shrink:\s*0/s);
+});
+
+test("What Usage Mode Is Doing stays Unavailable offline and hydrates read-only live daemon state", () => {
+  const levers = ["symbol_rag", "local_embeddings", "review_packets", "local_offload", "step_down_pacing", "bounded_workers"];
+  const buttons = levers.map((k) => {
+    const attrs = { "data-usage-lever": k, "aria-checked": "true" };
+    return {
+      disabled: false,
+      title: "",
+      getAttribute: (a) => attrs[a] ?? null,
+      setAttribute: (a, v) => { attrs[a] = String(v); },
+    };
+  });
+  const tag = { textContent: "", className: "" };
+  const win = {};
+  const ctx = vm.createContext({
+    window: win,
+    document: {
+      getElementById: (id) => (id === "usageEffActiveTag" ? tag : null),
+      querySelectorAll: (sel) => (sel === "#usageEffLeversList [data-usage-lever]" ? buttons : []),
+    },
+  });
+  vm.runInContext(section("(function initUsageEffLevers()", "  // Place the disclosure"), ctx);
+
+  // Offline / unhydrated -> Unavailable + all disabled & false
+  assert.equal(tag.textContent, "Unavailable");
+  assert.ok(buttons.every((b) => b.disabled && b.getAttribute("aria-checked") === "false"));
+
+  // Hydrated live daemon state -> reflects live capabilities read-only
+  win.syncUsageEffLevers(
+    {
+      rag: { healthy: true, vectors: 1200, backend: "sqlite_fts5" },
+      services: { bonsai: { up: true } },
+      gate_queue: { available: true, running: [], queued: [] },
+      toggles: { gate_queue_enabled: true },
+    },
+    { enabled: true, modules: { cacheBatch: true, glidePath: true, spillover: true } }
+  );
+  assert.equal(tag.textContent, "6/6 Active");
+  assert.equal(tag.className, "tag ok mono");
+  assert.ok(buttons.every((b) => b.disabled && b.getAttribute("aria-checked") === "true"));
+
+  // Partial live state -> accurate subset count
+  win.syncUsageEffLevers(
+    {
+      rag: { healthy: true, vectors: 0, vector_collections: [], backend: "" },
+      services: { bonsai: { up: false } },
+      gate_queue: { available: true },
+      toggles: { gate_queue_enabled: true },
+    },
+    { enabled: false, modules: { cacheBatch: true, glidePath: true, spillover: false } }
+  );
+  assert.equal(tag.textContent, "2/6 Active");
+  assert.equal(buttons[0].getAttribute("aria-checked"), "true");
+  assert.equal(buttons[1].getAttribute("aria-checked"), "false");
+  assert.equal(buttons[5].getAttribute("aria-checked"), "true");
+});
+
+test("assistant chat bubble header wraps model label and Collapse button cleanly without collision", () => {
+  for (const css of [html, editorialCss]) {
+    assert.match(css, /\.orch-entry-head\s*\{[^}]*display:\s*flex[^}]*flex-wrap:\s*wrap[^}]*gap:\s*8px/s);
+    assert.match(css, /\.orch-entry-head\s*>\s*\.reply-toggle\s*\{[^}]*flex-shrink:\s*0/s);
+  }
+
+  function makeEl(tag) {
+    const node = {
+      tagName: tag.toUpperCase(),
+      className: "",
+      dataset: {},
+      children: [],
+      attrs: {},
+      hidden: false,
+      disabled: false,
+      textContent: "",
+      parentNode: null,
+      classList: {
+        contains: (c) => node.className.split(/\s+/).includes(c),
+      },
+      setAttribute: (k, v) => { node.attrs[k] = String(v); },
+      addEventListener() {},
+      closest: () => null,
+      get firstElementChild() { return node.children[0] || null; },
+      append(...items) {
+        for (const it of items) {
+          if (it.parentNode) {
+            const idx = it.parentNode.children.indexOf(it);
+            if (idx >= 0) it.parentNode.children.splice(idx, 1);
+          }
+          it.parentNode = node;
+          node.children.push(it);
+        }
+      },
+      before(...items) {
+        const idx = node.parentNode.children.indexOf(node);
+        for (let i = 0; i < items.length; i++) {
+          items[i].parentNode = node.parentNode;
+          node.parentNode.children.splice(idx + i, 0, items[i]);
+        }
+      },
+      after(...items) {
+        const idx = node.parentNode.children.indexOf(node);
+        for (let i = 0; i < items.length; i++) {
+          items[i].parentNode = node.parentNode;
+          node.parentNode.children.splice(idx + 1 + i, 0, items[i]);
+        }
+      },
+    };
+    return node;
+  }
+
+  const row = makeEl("article");
+  row.className = "orch-entry";
+  row.dataset.kind = "assistant";
+  const label = makeEl("strong");
+  label.textContent = "codex · gpt-6.2-sol";
+  const body = makeEl("div");
+  body.className = "fw-md";
+  body.textContent = "Reply text";
+  row.append(label, body);
+  row.querySelector = () => body;
+
+  const toolbar = makeEl("button");
+  const stream = { querySelectorAll: () => [row] };
+  const scriptSrc = html.match(/<script id="orchReplyDisclosure">([\s\S]*?)<\/script>/)[1];
+  vm.runInNewContext(scriptSrc, {
+    document: { createElement: makeEl, getElementById: (id) => (id === "orchStream" ? stream : toolbar) },
+    window: {},
+    MutationObserver: class { observe() {} },
+  });
+
+  assert.equal(row.children[0].className, "orch-entry-head");
+  assert.equal(row.children[0].children[0], label);
+  assert.equal(row.children[0].children[1].className, "reply-toggle");
+  assert.equal(row.children[1].className, "reply-preview");
+  assert.equal(row.children[2], body);
 });

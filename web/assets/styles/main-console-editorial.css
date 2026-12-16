@@ -20,7 +20,8 @@
   padding: 13px 16px !important;
 }
 
-#orchPage.is-docked-main #orchStream .orch-entry[data-kind="assistant"][data-editorial="1"] > strong:first-child {
+#orchPage.is-docked-main #orchStream .orch-entry[data-kind="assistant"][data-editorial="1"] > strong:first-child,
+#orchPage.is-docked-main #orchStream .orch-entry[data-kind="assistant"][data-editorial="1"] > .orch-entry-head > strong:first-child {
   display: none;
 }
 
@@ -190,12 +191,37 @@
   outline: none;
 }
 
-#orchPage.is-docked-main #orchStream .orch-entry[data-kind="assistant"]:not(.fw-subs-card) > .reply-toggle {
+#orchPage.is-docked-main #orchStream .orch-entry[data-kind="assistant"]:not(.fw-subs-card) > .orch-entry-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+#orchPage.is-docked-main #orchStream .orch-entry[data-kind="assistant"]:not(.fw-subs-card) > .orch-entry-head > strong,
+#orchPage.is-docked-main #orchStream .orch-entry[data-kind="assistant"]:not(.fw-subs-card) > .orch-entry-head > .orch-entry-meta {
+  min-width: 0;
+  max-width: 100%;
+  margin-bottom: 0;
+  overflow-wrap: anywhere;
+}
+
+#orchPage.is-docked-main #orchStream .orch-entry[data-kind="assistant"]:not(.fw-subs-card) > .reply-toggle,
+#orchPage.is-docked-main #orchStream .orch-entry[data-kind="assistant"]:not(.fw-subs-card) > .orch-entry-head > .reply-toggle {
   margin: 0 0 6px 0;
   padding: 2px 8px;
   font-size: 11.5px;
   color: var(--ink-3, #94a3b8);
   border-color: var(--line, rgba(148, 163, 184, 0.22));
+  flex-shrink: 0;
+}
+
+#orchPage.is-docked-main #orchStream .orch-entry[data-kind="assistant"]:not(.fw-subs-card) > .orch-entry-head > .reply-toggle {
+  margin: 0;
 }
 
 /* Match the title and transcript without changing worker cards or other threads. */
