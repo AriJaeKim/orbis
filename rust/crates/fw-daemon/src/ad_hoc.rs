@@ -892,6 +892,31 @@ impl AdHocStore {
         if has_image && !is_vision_provider(&provider) {
             return Err(AdHocError::Vision(vision_unavailable()));
         }
+        let category = auto_route_policy.as_ref().map(|policy| policy.category.clone());
+        let is_high_risk = auto_route_policy.as_ref().is_some_and(|policy| policy.is_high_risk);
+        let route = if let Some(policy) = auto_route_policy {
+            DetachedRoute::Auto(Box::new(AutoFallbackContext {
+                scheduled_auto: false,
+                status: snap.status.clone(),
+                providers: snap.providers.clone(),
+                policy,
+                cloud_risk,
+                has_image,
+                local_auto_fallback,
+                requested_model,
+                task_rule: configured_rule,
+                toggles: toggle_state,
+                now,
+            }))
+        } else {
+            let mut explicit = AutoRoutePolicy::default();
+            explicit.sync_ml_isolation(toggle_state.as_ref());
+            explicit.set_task_context(&prompt, &req.touched_paths);
+            if explicit.excludes_ml_endpoint(&provider) {
+                return Err(AdHocError::ManagedPolicy(409, "claude_ml_context_excluded"));
+            }
+            DetachedRoute::Explicit(Box::new(explicit))
+        };
         let mut worker_guard = self.try_reserve_worker_slot()?;
         let (attachments, mut uploads) = stage_prompt_attachments(
             req.attachments,
@@ -914,8 +939,8 @@ impl AdHocStore {
             status: AdHocStatus::Running,
             reply: None,
             error: None,
-            category: auto_route_policy.as_ref().map(|p| p.category.clone()),
-            is_high_risk: auto_route_policy.as_ref().is_some_and(|p| p.is_high_risk),
+            category: category.clone(),
+            is_high_risk,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
             finished_at_ms: None,
@@ -924,8 +949,8 @@ impl AdHocStore {
         self.insert_running(record.clone())?;
         *mutated = true;
 
-        let rag_category = match auto_route_policy.as_ref() {
-            Some(policy) => policy.category.clone(),
+        let rag_category = match category {
+            Some(category) => category,
             None => auto_policy
                 .and_then(|store| store.load().ok())
                 .unwrap_or_default()
@@ -950,19 +975,6 @@ impl AdHocStore {
             permission_mode: None,
         };
         core.attach(&mut resolved_req, Some(&thread_id), String::new(), false);
-        let fallback_ctx = auto_route_policy.clone().map(|policy| AutoFallbackContext {
-            scheduled_auto: false,
-            status: snap.status.clone(),
-            providers: snap.providers.clone(),
-            policy,
-            cloud_risk,
-            has_image,
-            local_auto_fallback,
-            requested_model,
-            task_rule: configured_rule,
-            toggles: toggle_state,
-            now,
-        });
         let store_clone = self.clone();
         let spawn_result = thread::Builder::new()
             .name(ADHOC_WORKER_THREAD_NAME.to_owned())
@@ -995,7 +1007,7 @@ impl AdHocStore {
                         executor.as_ref(),
                         &worker_req,
                         trace_store.as_deref(),
-                        fallback_ctx,
+                        route,
                         &mut || uploads.commit(),
                     )
                 }));
@@ -1070,18 +1082,30 @@ impl AdHocStore {
     }
 }
 
+enum DetachedRoute {
+    Auto(Box<AutoFallbackContext>),
+    Explicit(Box<AutoRoutePolicy>),
+}
+
 fn run_detached_worker(
     executor: &dyn PromptExecutor,
     resolved: &ResolvedPromptRequest,
     trace_store: Option<&PromptTraceStore>,
-    fallback_ctx: Option<AutoFallbackContext>,
+    route: DetachedRoute,
     handoff: &mut dyn FnMut(),
 ) -> Result<crate::web_host_routes::PromptExecutionOutput, PromptError> {
-    match fallback_ctx {
-        Some(ctx) => dispatch_auto(executor, resolved, trace_store, ctx, handoff)
+    match route {
+        DetachedRoute::Auto(ctx) => dispatch_auto(executor, resolved, trace_store, *ctx, handoff)
             .map(|success| success.output)
             .map_err(|failure| failure.error),
-        None => executor.execute_with_handoff(resolved, trace_store, None, handoff),
+        DetachedRoute::Explicit(mut policy) => {
+            // Retrieval and workspace grounding can introduce ML context after admission.
+            resolved.inspect_outbound(&mut policy);
+            if policy.excludes_ml_endpoint(&resolved.provider) {
+                return Err(PromptError::Unavailable("claude_ml_context_excluded".into()));
+            }
+            executor.execute_with_handoff(resolved, trace_store, None, handoff)
+        }
     }
 }
 

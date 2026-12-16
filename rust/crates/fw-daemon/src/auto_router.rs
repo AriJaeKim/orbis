@@ -622,7 +622,7 @@ impl AutoRoutePolicy {
             && self.task.as_ref().is_some_and(|task| task.excludes_claude_endpoint(provider))
     }
 
-    fn set_task_context(&mut self, prompt: &str, touched_paths: &[String]) {
+    pub(crate) fn set_task_context(&mut self, prompt: &str, touched_paths: &[String]) {
         let mut task = crate::dispatch_eval::DispatchEvalRequest::inferred(&self.category, touched_paths);
         task.inspect_prompt(prompt);
         self.task = Some(task);

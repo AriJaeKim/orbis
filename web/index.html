@@ -56966,11 +56966,11 @@ function classifySubStatus(item) {
       return { bucket: "in_progress", label, tone: "accent" };
     case "queued": case "waiting": case "pending": case "todo": case "to_do": case "idle":
       return { bucket: "waiting", label, tone: "amber" };
-    case "failed": case "error": case "errored":
+    case "blocked": case "failed": case "error": case "errored":
       return { bucket: "done", label, tone: "danger" };
     case "cancelled": case "canceled":
       return { bucket: "done", label, tone: "muted" };
-    case "done": case "completed": case "finished": case "succeeded": case "success":
+    case "no_change": case "done": case "completed": case "finished": case "succeeded": case "success":
       return { bucket: "done", label, tone: "ok" };
     default:
       return { bucket: "unknown", label, tone: "muted" };
@@ -57110,7 +57110,11 @@ function subsCardPreview(item) {
   const secondsPerMinute = 60;
   const minutesPerHour = 60;
   const activeStates = new Set(["running", "working", "starting", "active", "in_progress"]);
-  const statusLabels = { working: "Working", completed: "Completed", failed: "Failed", waiting: "Waiting", cancelled: "Cancelled" };
+  const statusLabels = {
+    working: "Working", completed: "Completed", failed: "Failed", waiting: "Waiting",
+    cancelled: "Cancelled", blocked: "Blocked", no_change: "No change"
+  };
+  const terminalAgentStates = new Set(["completed", "failed", "cancelled", "blocked", "no_change"]);
   const agentProviders = [
     [/codex|openai/i, "CO", "Codex"],
     [/claude|anthropic/i, "CL", "Claude"],
@@ -57315,8 +57319,8 @@ function subsCardPreview(item) {
 
   function statusTone(st) {
     const s = String(st || "").toLowerCase();
-    if (s === "running" || s === "starting") return "ok";
-    if (s === "failed" || s === "error") return "danger";
+    if (s === "running" || s === "starting" || s === "no_change") return "ok";
+    if (s === "failed" || s === "error" || s === "blocked") return "danger";
     if (s === "cancelled" || s === "aborted") return "amber";
     return "muted";
   }
@@ -57394,11 +57398,12 @@ function subsCardPreview(item) {
   }
 
   function agentStatus(node) {
-    const status = String(node.status || node.state || "").toLowerCase();
+    const status = String(node.status || node.state || "").trim().toLowerCase();
     if (activeStates.has(status)) return "working";
-    if (["failed", "error", "errored"].includes(status)) return "failed";
-    if (["cancelled", "canceled", "aborted"].includes(status)) return "cancelled";
-    if (["completed", "complete", "done", "finished", "succeeded", "success"].includes(status)) return "completed";
+    if (terminalAgentStates.has(status)) return status;
+    if (["error", "errored"].includes(status)) return "failed";
+    if (["canceled", "aborted"].includes(status)) return "cancelled";
+    if (["complete", "done", "finished", "succeeded", "success"].includes(status)) return "completed";
     if (!status && Array.isArray(node.messages)) {
       const latest = node.messages[node.messages.length - 1];
       if (latest && latest.role === "assistant" && !latest.partial) return "completed";
@@ -57502,7 +57507,7 @@ function subsCardPreview(item) {
     const metaRow = span("fw-agent-meta");
     metaRow.append(badge, metadata);
     open.append(header, metaRow);
-    if (status === "completed" || status === "failed") {
+    if (terminalAgentStates.has(status) && status !== "cancelled") {
       const messages = Array.isArray(node.messages) ? node.messages : [];
       const latest = messages.slice().reverse().find((message) => message.role === "assistant");
       const summary = redactAgentPreview(node.summary || (latest && (latest.content || latest.text)));
@@ -57572,7 +57577,7 @@ function subsCardPreview(item) {
       .filter(({ node, status }) => currentFilter === "all"
         || (currentFilter === "scheduled" && isScheduledNode(node))
         || (currentFilter === "running" && status === "working")
-        || (currentFilter === "completed" && ["completed", "failed", "cancelled"].includes(status)))
+        || (currentFilter === "completed" && terminalAgentStates.has(status)))
       .sort((a, b) => Number(b.status === "working") - Number(a.status === "working"));
     if (!list.length) {
       const empty = document.createElement("div");

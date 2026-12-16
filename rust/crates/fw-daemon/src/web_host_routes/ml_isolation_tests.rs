@@ -69,3 +69,116 @@ fn auto_prompt_excludes_claude_for_ml_models_paths_and_vision_retries() {
     }
     let _ = fs::remove_dir_all(uploads);
 }
+
+#[test]
+fn ml_isolation_explicit_prompt_preserves_paths_and_history() {
+    let status = quota_status_with_meters(5.0, 5.0, 20.0, 20.0, 40.0, 40.0, json!({}));
+    let providers = json!({"claude": {"enabled": true}});
+    let snap = Snapshot { status: &status, providers: &providers };
+    let exec = Arc::new(StubPromptExecutor::new("ok"));
+    let cfg = WebHostConfig::new().with_prompt_executor(exec.clone());
+    for (path, history) in [
+        ("src/dynamic_rag/index.rs", "Review the view"),
+        ("src/view.rs", "Explain Qwen embeddings"),
+    ] {
+        let payload = json!({
+            "provider": "claude", "prompt": "Format the file", "touched_paths": [path],
+            "history": [{"role": "user", "content": history}]
+        });
+        let req = http_post("/v1/prompt", &serde_json::to_vec(&payload).unwrap(), "");
+        let resp = route_with_web_host(&req, &snap, &cfg, None, fixed_now());
+        assert_eq!(resp.status, 409, "{path}: {}", parse_json_body(&resp));
+        assert_eq!(parse_json_body(&resp)["error"]["code"], "claude_ml_context_excluded");
+    }
+    assert!(exec.recorded.lock().unwrap().is_empty());
+}
+
+#[test]
+fn ml_isolation_explicit_adhoc_checks_before_spawn_and_after_retrieval() {
+    use crate::ad_hoc::{AdHocStatus, AdHocStore, respond_adhoc_collection};
+    use crate::dynamic_rag::{DynamicRagStage, RagHitItem, RagPolicyConfig};
+
+    let dir = temp_dir("adhoc-ml-isolation");
+    let store = AdHocStore::new(&dir);
+    let status = quota_status_with_meters(5.0, 5.0, 20.0, 20.0, 40.0, 40.0, json!({}));
+    let providers = json!({"claude": {"enabled": true}});
+    let snap = Snapshot { status: &status, providers: &providers };
+    let exec = Arc::new(StubPromptExecutor::new("ok"));
+    let retriever = StubRagRetrieverForTrace {
+        hits: vec![RagHitItem {
+            source: "symbol_index".into(),
+            path_or_id: "src/view.rs".into(),
+            kind: "fn".into(),
+            score: 0.94,
+            snippet: "Review Qwen embeddings".into(),
+        }],
+    };
+    let stage = DynamicRagStage::with_static_policy(
+        RagPolicyConfig { rag_auto_inject: true, ..Default::default() },
+        Some(Arc::new(retriever)),
+    );
+    let mut cfg = WebHostConfig::new()
+        .with_prompt_executor(exec.clone())
+        .with_dynamic_rag(Arc::new(stage));
+    let submit = |cfg: &WebHostConfig, via_prompt: bool, prompt: &str, path: &str| {
+        let mut payload = json!({
+            "provider": "claude", "prompt": prompt, "touched_paths": [path], "mode": "engineer"
+        });
+        if via_prompt {
+            payload["ad_hoc"] = json!(true);
+            respond_api_prompt_with_all_stores(
+                None, &serde_json::to_vec(&payload).unwrap(), &snap, Some(cfg), None, None,
+                Some(&store), None, fixed_now(),
+            )
+        } else {
+            let req = http_post("/v1/adhoc", &serde_json::to_vec(&payload).unwrap(), "");
+            let head = crate::http::parse_head(&req).unwrap();
+            respond_adhoc_collection(&head, &snap, Some(&store), Some(cfg), None, None, fixed_now())
+        }
+    };
+    let wait_for_result = |resp: Response| {
+        let body = parse_json_body(&resp);
+        assert_eq!(resp.status, 202, "{body}");
+        let id = body["thread"]["id"].as_str().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while store.active_workers() > 0 {
+            assert!(Instant::now() < deadline, "worker did not finish");
+            thread::sleep(Duration::from_millis(10));
+        }
+        store.get(id).unwrap()
+    };
+    for via_prompt in [false, true] {
+        for (prompt, path) in [
+            ("Review embeddings", "src/view.rs"),
+            ("Format the file", "src/dynamic_rag/index.rs"),
+        ] {
+            let resp = submit(&cfg, via_prompt, prompt, path);
+            assert_eq!(resp.status, 409, "{}", parse_json_body(&resp));
+            assert_eq!(parse_json_body(&resp)["error"]["code"], "claude_ml_context_excluded");
+        }
+    }
+    assert_eq!(store.active_workers(), 0);
+    assert!(store.list(None, None).unwrap().0.is_empty());
+
+    let prompt = "Explain the architecture spec for web_host_routes.rs";
+    for via_prompt in [false, true] {
+        let record = wait_for_result(submit(&cfg, via_prompt, prompt, "src/view.rs"));
+        assert_eq!(record.status, AdHocStatus::Failed);
+        assert!(record.error.unwrap().contains("claude_ml_context_excluded"));
+    }
+    assert!(exec.recorded.lock().unwrap().is_empty());
+
+    // A disabled guard must allow both the original path and the retrieved context.
+    let toggles = ToggleStore::new(&dir);
+    let patch = serde_json::from_value(json!({
+        "safety_guardrails": {"claude_ml_context_isolation": false}
+    })).unwrap();
+    toggles.apply_patch(&patch, 1).unwrap();
+    cfg.task_routing_toggles = Some(toggles);
+    let record = wait_for_result(submit(&cfg, false, prompt, "src/dynamic_rag/index.rs"));
+    assert_eq!(record.status, AdHocStatus::Completed);
+    let calls = exec.recorded.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].prompt.contains("Review Qwen embeddings"));
+    fs::remove_dir_all(dir).unwrap();
+}

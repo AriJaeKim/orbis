@@ -785,6 +785,7 @@ fn respond_api_prompt_inner<'a>(
         return vision_error_response(&vision_unavailable());
     }
 
+    let touched_paths = req.touched_paths.clone();
     let (mut resolved, mut augmentation) = match prepare_prompt(
         req,
         services,
@@ -807,6 +808,7 @@ fn respond_api_prompt_inner<'a>(
         Err(response) => return response,
     };
     let dispatch = prompt_dispatch::Dispatch {
+        touched_paths: &touched_paths,
         executor, snap, managed: managed.as_ref(), assignment: assignment.as_deref(),
         toggle_state, toggle_unavailable, orchestrator, has_image, local_auto_fallback,
         requested_model, cloud_risk, configured_rule,

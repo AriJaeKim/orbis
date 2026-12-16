@@ -39,6 +39,15 @@ describe("delegateTask", () => {
     expect(task.label).toBe("Fix tests");
   });
 
+  it.each(["blocked", "no_change"] as const)("ends a %s bar at completion", (state) => {
+    const task = delegateTask(run({ state }), NOW)!;
+    expect(task.status).toBe("done");
+    expect(task.label).toBe("d1 (" + state.replace("_", " ") + ")");
+    expect(task.widthPct).toBeCloseTo((30 / 360) * 100);
+    expect(task.etaLabel).toBeUndefined();
+    expect(buildDelegateSwimlanes([run({ state })], NOW)[0].ledTone).toBe(state === "blocked" ? "danger" : "idle");
+  });
+
   it("marks failed and cancelled runs in the label", () => {
     expect(delegateTask(run({ state: "failed" }), NOW)!.label).toBe("d1 (failed)");
     expect(delegateTask(run({ state: "cancelled" }), NOW)!.label).toBe("d1 (cancelled)");

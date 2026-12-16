@@ -126,8 +126,10 @@ function normalizeRunState(value: unknown): ThreadRunState {
       return "working";
     case "waiting":
       return "waiting";
+    case "no_change":
     case "completed":
       return "completed";
+    case "blocked":
     case "failed":
       return "failed";
     case "cancelled":

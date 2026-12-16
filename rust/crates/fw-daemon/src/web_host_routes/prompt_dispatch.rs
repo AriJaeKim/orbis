@@ -5,6 +5,7 @@ use super::*;
 use fw_core::managed_policy::ManagedPolicy;
 
 pub(super) struct Dispatch<'a> {
+    pub touched_paths: &'a [String],
     pub executor: &'a dyn PromptExecutor,
     pub snap: &'a Snapshot<'a>,
     pub managed: Option<&'a ManagedPolicy>,
@@ -35,6 +36,7 @@ pub(super) fn dispatch(
 ) -> Result<Outcome, Response> {
     let PromptServices { config, now, .. } = services;
     let Dispatch {
+        touched_paths,
         executor,
         snap,
         managed,
@@ -57,7 +59,7 @@ pub(super) fn dispatch(
             services.auto_policy,
             services.provider_eval,
             &resolved.prompt,
-            &[],
+            touched_paths,
             now,
         );
         policy.sync_ml_isolation(toggle_state.as_ref());
@@ -67,6 +69,7 @@ pub(super) fn dispatch(
     let mut explicit = AutoRoutePolicy::default();
     if auto_route_policy.is_none() && inherited.is_none() {
         explicit.sync_ml_isolation(toggle_state.as_ref());
+        explicit.task = Some(DispatchEvalRequest::inferred(&explicit.category, touched_paths));
         resolved.inspect_outbound(&mut explicit);
         if explicit.excludes_ml_endpoint(&resolved.provider) {
             return Err(error(409, "claude_ml_context_excluded"));

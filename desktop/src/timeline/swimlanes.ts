@@ -22,11 +22,15 @@ const STATE_STATUS: Record<DaemonDelegateRun["state"], SwimlaneTaskStatus> = {
   starting: "active",
   working: "active",
   completed: "done",
+  blocked: "done",
+  no_change: "done",
   failed: "done",
   cancelled: "done",
 };
 
 const STATE_SUFFIX: Partial<Record<DaemonDelegateRun["state"], string>> = {
+  blocked: " (blocked)",
+  no_change: " (no change)",
   failed: " (failed)",
   cancelled: " (cancelled)",
 };
@@ -73,7 +77,7 @@ export function delegateTask(run: DaemonDelegateRun, nowMs: number): SwimlaneTas
 }
 
 function laneTone(runs: readonly DaemonDelegateRun[]): SwimlaneLedTone {
-  if (runs.some((run) => run.state === "failed")) return "danger";
+  if (runs.some((run) => run.state === "failed" || run.state === "blocked")) return "danger";
   if (runs.some((run) => STATE_STATUS[run.state] === "active")) return "ok";
   return "idle";
 }
