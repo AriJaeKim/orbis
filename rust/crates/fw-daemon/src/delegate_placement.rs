@@ -552,6 +552,7 @@ fn place_admitted_delegate(
         isolation,
         effort,
         batch,
+        None,
         now,
     ) {
         Ok((delegate, command_plan, provisioned)) => {

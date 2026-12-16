@@ -103,7 +103,7 @@ fn durable_refill_boundary_kill_before_spawn_releases_only_owned_revision() {
     ).unwrap();
     for _ in 0..2 {
         f.ledger
-            .refill(&f.item, |_| Ok(()), &svc, "codex", ("gpt-6.2-sol", None), &revision)
+            .refill(&f.item, |_| Ok(1), &svc, "codex", ("gpt-6.2-sol", None), &revision)
             .unwrap();
         reconcile_refills(&f.store).unwrap();
     }
@@ -111,7 +111,7 @@ fn durable_refill_boundary_kill_before_spawn_releases_only_owned_revision() {
     // An explicit edit releases the item. A second claim cannot launch a duplicate.
     f.ledger.write(|tx| event(tx, &f.item, &Utc::now().to_rfc3339(), "upsert")).unwrap();
     for _ in 0..2 {
-        f.ledger.refill(&f.item, |_| Ok(()), &svc, "codex", ("gpt-6.2-sol", None), &revision).unwrap();
+        f.ledger.refill(&f.item, |_| Ok(1), &svc, "codex", ("gpt-6.2-sol", None), &revision).unwrap();
     }
     assert_eq!(stub.recorded_runs().len(), 1);
     let edited = Fixture::claim();

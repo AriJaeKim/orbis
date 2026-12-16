@@ -44,7 +44,7 @@ impl<'a> Routes<'a> {
         self.sessions.is_none_or(|svc| {
             svc.delegate_policy(Some(provider)).is_ok()
                 && svc.thread_store().lock().is_ok_and(|store| {
-                    SessionService::check_stream_limits(&store, self.toggles, provider).is_ok()
+                    SessionService::check_stream_limits(&store, self.toggles, provider, None).is_ok()
                 })
         })
     }
