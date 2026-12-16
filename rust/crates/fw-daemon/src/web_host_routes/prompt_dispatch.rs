@@ -31,6 +31,7 @@ pub(super) fn dispatch(
     auto_route_policy: Option<&AutoRoutePolicy>,
     services: PromptServices<'_>,
     turn: &mut PromptTurn<'_>,
+    augmentation: &mut prompt_preparation::PromptAugmentation,
 ) -> Result<Outcome, Response> {
     let PromptServices { config, now, .. } = services;
     let Dispatch {
@@ -63,7 +64,13 @@ pub(super) fn dispatch(
         policy
     });
     let started = Instant::now();
-    turn.dispatched = true;
+    let prompt_id = resolved.prompt_id.clone();
+    let mut handoff = || {
+        if !turn.dispatched {
+            turn.dispatched = true;
+            augmentation.handoff(config, prompt_id.as_deref());
+        }
+    };
     let (exec_result, exec_attempts): (
         Result<PromptExecutionOutput, PromptError>,
         Vec<PromptAttemptRecord>,
@@ -89,7 +96,8 @@ pub(super) fn dispatch(
             toggles: toggle_state,
             now,
         };
-        match execute_auto_with_fallback(executor, resolved, trace_store, &fallback_ctx) {
+        match auto_fallback::dispatch_auto(executor, resolved, trace_store, &fallback_ctx, &mut handoff)
+        {
             Ok(success) => (Ok(success.output), success.attempts),
             Err(failure) => {
                 if failure.no_eligible_cloud_after_loopback && !thread_prompt_interrupted() {
@@ -109,6 +117,7 @@ pub(super) fn dispatch(
             resolved,
             trace_store,
             &compute.attempts,
+            &mut handoff,
             |name| {
                 schedule_runner::admission::scheduled_allowed(name, managed)
                     && !toggle_unavailable
@@ -125,7 +134,7 @@ pub(super) fn dispatch(
         ));
     } else {
         (
-            executor.execute_with_trace(resolved, trace_store),
+            executor.execute_with_handoff(resolved, trace_store, None, &mut handoff),
             Vec::new(),
         )
     };
@@ -143,6 +152,7 @@ fn dispatch_classified(
     resolved: &mut ResolvedPromptRequest,
     store: Option<&PromptTraceStore>,
     plan: &crate::http::schedule_dispatch::ComputeAttempts,
+    handoff: &mut dyn FnMut(),
     allowed: impl Fn(&str) -> bool,
 ) -> Outcome {
     let started = Instant::now();
@@ -157,9 +167,9 @@ fn dispatch_classified(
         let start = Instant::now();
         let result = match local.take() {
             Some(exec) => {
-                exec.execute_loopback(resolved, None, None, store, &thread_prompt_interrupted)
+                exec.execute_loopback_with_handoff(resolved, None, None, store, &thread_prompt_interrupted, handoff)
             }
-            None => executor.execute_with_trace(resolved, store),
+            None => executor.execute_with_handoff(resolved, store, None, handoff),
         }
         .and_then(|out| {
             if out.reply.trim().is_empty() {
@@ -289,7 +299,7 @@ mod tests {
                 permission_mode: None,
             };
             let outcome =
-                dispatch_classified(&FailedFirst(success), &mut req, Some(&store), &plan, |_| {
+                dispatch_classified(&FailedFirst(success), &mut req, Some(&store), &plan, &mut || {}, |_| {
                     true
                 });
             assert_eq!(outcome.result.is_ok(), success);

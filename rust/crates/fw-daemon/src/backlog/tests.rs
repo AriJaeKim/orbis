@@ -256,7 +256,7 @@ fn backlog_field_byte_limits_and_composer() {
     let dir = crate::storage::tests::temp_root("backlog-prompt");
     let store = crate::feature_requests::FeatureRequestStore::new(&dir);
     assert_eq!(
-        save_prompt(&store, "fw".into(), "x".repeat(MAX_TITLE_BYTES + 1), None).status,
+        save_prompt(&mut false, &store, "fw".into(), "x".repeat(MAX_TITLE_BYTES + 1), None).status,
         400
     );
 }

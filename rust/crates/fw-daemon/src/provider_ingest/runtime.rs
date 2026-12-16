@@ -37,6 +37,7 @@ fn send(
     env: Option<&str>,
     body: Option<Value>,
     timeout: Duration,
+    handoff: &mut dyn FnMut(),
 ) -> Result<TransportResponse, Error> {
     let base = validate_provider_base_url(kind, base).map_err(|_| Error::Failed)?;
     let key = match env {
@@ -51,15 +52,16 @@ fn send(
         ),
         None => (HttpMethod::Get, ingest::build_models_url(&base), Vec::new()),
     };
+    let request = TransportRequest {
+        method,
+        url,
+        body,
+        headers: ingest::build_auth_headers(kind, key.as_deref()),
+        timeout,
+        max_response_bytes: MAX_TRANSPORT_RESPONSE_BYTES,
+    };
     let mut response = LoopbackIngestTransport
-        .execute(&TransportRequest {
-            method,
-            url,
-            body,
-            headers: ingest::build_auth_headers(kind, key.as_deref()),
-            timeout,
-            max_response_bytes: MAX_TRANSPORT_RESPONSE_BYTES,
-        })
+        .execute_with_handoff(&request, handoff)
         .map_err(|_| Error::Failed)?;
     if !(200..300).contains(&response.status) {
         return Err(Error::Failed);
@@ -70,6 +72,25 @@ fn send(
             .into_bytes();
     }
     Ok(response)
+}
+
+#[cfg(test)]
+#[test]
+fn rejected_or_refused_provider_never_takes_ownership() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let refused = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    for base in ["invalid", &refused] {
+        let result = send(
+            CustomProviderKind::OpenaiCompatible,
+            base,
+            None,
+            Some(json!({})),
+            Duration::from_secs(3),
+            &mut || panic!("no request write attempted"),
+        );
+        assert!(result.is_err());
+    }
 }
 
 impl ModelProbeRunner for CatalogProbe {
@@ -84,6 +105,7 @@ impl ModelProbeRunner for CatalogProbe {
                 p.api_key_env.as_deref(),
                 None,
                 budget.timeout,
+                &mut || {},
             )?
         } else {
             let endpoints = crate::web_host_routes::default_loopback_prompt_endpoints();
@@ -104,6 +126,7 @@ impl ModelProbeRunner for CatalogProbe {
                 None,
                 None,
                 budget.timeout,
+                &mut || {},
             )?
         };
         let hint = discovery::extract_models_from_response(&response.body)
@@ -137,6 +160,16 @@ pub(crate) struct CustomPrompt<'a> {
 
 impl PromptExecutor for CustomPrompt<'_> {
     fn execute(&self, r: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
+        self.execute_with_handoff(r, None, None, &mut || {})
+    }
+
+    fn execute_with_handoff(
+        &self,
+        r: &ResolvedPromptRequest,
+        _trace: Option<&crate::web_host_routes::PromptTraceStore>,
+        _policy: Option<&crate::auto_router::AutoRoutePolicy>,
+        handoff: &mut dyn FnMut(),
+    ) -> Result<PromptExecutionOutput, PromptError> {
         let failed = || PromptError::Unavailable("custom_provider_failed".into());
         let model = r
             .model
@@ -159,6 +192,7 @@ impl PromptExecutor for CustomPrompt<'_> {
             self.record.api_key_env.as_deref(),
             Some(body),
             Duration::from_secs(30),
+            handoff,
         )
         .map_err(|_| failed())?;
         let v: Value = serde_json::from_slice(&resp.body).map_err(|_| failed())?;

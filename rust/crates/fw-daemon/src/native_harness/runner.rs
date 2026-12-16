@@ -189,7 +189,7 @@ impl NativeHarnessRunner {
         &self,
         request: &NativeChatRequest,
     ) -> Result<NativeChatResponse, NativeHarnessError> {
-        self.complete_until(request, self.deadline()?, &|| false)
+        self.complete_until(request, self.deadline()?, &|| false, &mut || {})
     }
 
     pub(crate) fn deadline(&self) -> Result<Instant, NativeHarnessError> {
@@ -204,6 +204,7 @@ impl NativeHarnessRunner {
         request: &NativeChatRequest,
         deadline: Instant,
         cancelled: &dyn Fn() -> bool,
+        handoff: &mut dyn FnMut(),
     ) -> Result<NativeChatResponse, NativeHarnessError> {
         let endpoint = request
             .target
@@ -263,7 +264,7 @@ impl NativeHarnessRunner {
         }
         let resp = self
             .transport
-            .post_cancellable(&transport_req, cancelled)
+            .post_with_handoff(&transport_req, cancelled, handoff)
             .map_err(|err| sanitize_error(err, transport_req.authorization_bearer.as_ref()))?;
 
         // Fail closed on a transport that ignored the byte limit or deadline, before the

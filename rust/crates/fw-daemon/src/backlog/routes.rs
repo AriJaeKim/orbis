@@ -58,6 +58,7 @@ fn with_ledger<T>(
     action(&mut db)
 }
 pub(crate) fn save_prompt(
+    mutated: &mut bool,
     store: &crate::feature_requests::FeatureRequestStore,
     repo: String,
     title: String,
@@ -70,15 +71,17 @@ pub(crate) fn save_prompt(
         notes: thread,
         ..Entry::default()
     };
-    add(Some(store), e, 202).unwrap_or_else(failure)
+    add(Some(store), e, 202, mutated).unwrap_or_else(failure)
 }
 fn add(
     store: Option<&crate::feature_requests::FeatureRequestStore>,
     e: Entry,
     status: u16,
+    mutated: &mut bool,
 ) -> Result<Response> {
     let (id, item) = with_ledger(store, |db| {
         let id = db.upsert(&e)?;
+        *mutated = true;
         let item = snapshot::item(&db.0, &id)?;
         Ok((id, item))
     })?;
@@ -134,7 +137,7 @@ fn handle(
         }
         let e = parse_json_body_with_limit(head.body, limit).map_err(|_| Error::Invalid)?;
         let change = match e {
-            Mutation::Create(entry) => return add(store, *entry, 200),
+            Mutation::Create(entry) => return add(store, *entry, 200, &mut false),
             Mutation::Transition(change) => change,
         };
         let (from, to) = match change.action.as_str() {

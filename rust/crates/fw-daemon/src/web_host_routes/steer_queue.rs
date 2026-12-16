@@ -2,6 +2,11 @@
 
 use super::*;
 
+// A late retry can recover the original IDs until space is needed.
+// Polling alone never renews a lease.
+const STEER_CLAIM_LEASE: Duration = Duration::from_secs(300);
+const STEER_IDLE_TTL: Duration = Duration::from_secs(3600);
+
 /// One queued mid-turn steer message waiting to be read by the active or next turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromptSteerItem {
@@ -15,14 +20,54 @@ pub struct PromptSteerItem {
 #[derive(Debug, Default)]
 pub(super) struct SteerBucket {
     items: VecDeque<PromptSteerItem>,
-    updated_seq: u64,
+    // Reserved items count against both bounds until the executor takes ownership.
+    reserved: usize,
+    awaiting_ack: VecDeque<PromptSteerItem>,
+    claimed_at: Option<Instant>,
+    last_activity: Option<Instant>,
+}
+
+impl SteerBucket {
+    fn expired_claim(&self, now: Instant) -> bool {
+        self.claimed_at.is_some_and(|start| now.duration_since(start) >= STEER_CLAIM_LEASE)
+    }
+
+    fn reclaimable(&self, now: Instant) -> bool {
+        self.reserved == 0
+            && (self.awaiting_ack.is_empty() || self.expired_claim(now))
+            && (self.items.is_empty()
+                || self.last_activity.is_some_and(|last| now.duration_since(last) >= STEER_IDLE_TTL))
+    }
+
+    fn len(&self) -> usize {
+        self.items.len() + self.reserved + self.awaiting_ack.len()
+    }
 }
 
 #[derive(Debug, Default)]
 pub(super) struct SteerQueueInner {
     buckets: BTreeMap<String, SteerBucket>,
     submissions: SubmissionDeduplicator,
-    seq_counter: u64,
+}
+
+impl SteerQueueInner {
+    fn make_room(&mut self, target: &str) -> bool {
+        if self.buckets.contains_key(target) || self.buckets.len() < MAX_STEER_QUEUES {
+            return true;
+        }
+        let now = Instant::now();
+        let Some(victim) = self
+            .buckets
+            .iter()
+            .filter(|(_, bucket)| bucket.reclaimable(now))
+            .min_by_key(|(_, bucket)| (bucket.len() != 0, bucket.last_activity))
+            .map(|(id, _)| id.clone())
+        else {
+            return false;
+        };
+        self.buckets.remove(&victim);
+        true
+    }
 }
 
 /// Thread-safe, bounded in-memory mid-turn steer queue keyed by `prompt_id` or `thread_id`.
@@ -100,31 +145,28 @@ impl PromptSteerQueue {
         if when_idle.rejects(target_active) {
             return Err((409, "thread_idle"));
         }
-        if !inner.buckets.contains_key(target_id) && inner.buckets.len() >= MAX_STEER_QUEUES
-            && let Some(evict_key) = inner
-                .buckets
-                .iter()
-                .min_by_key(|(_, b)| (!b.items.is_empty(), b.updated_seq))
-                .map(|(k, _)| k.clone())
-        {
-            inner.buckets.remove(&evict_key);
+        if !inner.make_room(target_id) {
+            return Err((429, "steer_queue_full"));
         }
-        inner.seq_counter = inner.seq_counter.saturating_add(1);
-        let seq = inner.seq_counter;
         let bucket = inner.buckets.entry(target_id.to_owned()).or_default();
-        if bucket.items.len() >= MAX_QUEUED_STEERS {
+        if bucket.len() >= MAX_QUEUED_STEERS && bucket.expired_claim(admitted_at) {
+            bucket.awaiting_ack.clear();
+            bucket.claimed_at = None;
+        }
+        if bucket.len() >= MAX_QUEUED_STEERS {
             return Err((429, "steer_queue_full"));
         }
         let item = PromptSteerItem {
-            id: format!("steer_{seq}"),
+            // An acknowledgement from a prior daemon lifetime must never match a new item.
+            id: crate::threads::generate_id("steer").map_err(|_| (500, "steer_id_failed"))?,
             target_id: target_id.to_owned(),
             message: bounded_msg,
             status: "waiting".to_owned(),
             created_at: now.to_rfc3339(),
         };
         bucket.items.push_back(item.clone());
-        bucket.updated_seq = seq;
-        let count = bucket.items.len();
+        bucket.last_activity = Some(Instant::now());
+        let count = bucket.len();
         if let Some(id) = request_id {
             inner
                 .submissions
@@ -160,28 +202,72 @@ impl PromptSteerQueue {
         bucket.items.drain(..).collect()
     }
 
-    /// Append queued input in delivery order and return the steers applied to this turn.
-    /// The active-thread guard serializes turns for the same thread.
-    pub(super) fn apply_to_prompt(
-        &self,
-        thread_id: &str,
-        inbox: &WakeInbox,
-        prompt: &mut String,
-    ) -> (Vec<PromptSteerItem>, std::collections::HashSet<u64>) {
+    /// Transfer delivery to the client. Repeat the same IDs until persistence is acknowledged.
+    /// While outstanding, a thread turn must not also consume these messages.
+    pub(super) fn claim(&self, target_id: &str) -> Vec<PromptSteerItem> {
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut empty = VecDeque::new();
+        let Some(bucket) = inner.buckets.get_mut(target_id) else {
+            return Vec::new();
+        };
+        if !bucket.items.is_empty() {
+            bucket.claimed_at = Some(Instant::now());
+            bucket.awaiting_ack.append(&mut bucket.items);
+        }
+        bucket.awaiting_ack.iter().cloned().collect()
+    }
+
+    pub(super) fn acknowledge(&self, target_id: &str, ids: &[String]) -> usize {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(bucket) = inner.buckets.get_mut(target_id) else {
+            return 0;
+        };
+        let before = bucket.awaiting_ack.len();
+        bucket.awaiting_ack.retain(|item| !ids.contains(&item.id));
+        if bucket.awaiting_ack.is_empty() {
+            bucket.claimed_at = None;
+        }
+        before - bucket.awaiting_ack.len()
+    }
+
+    /// Append queued input in delivery order and return the steers applied to this turn.
+    /// The active-thread guard serializes turns for the same thread.
+    pub(super) fn apply_to_prompt(
+        self: &Arc<Self>,
+        thread_id: &str,
+        inbox: &WakeInbox,
+        prompt: &mut String,
+    ) -> (SteerReservation, std::collections::HashSet<u64>) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut reservation = SteerReservation {
+            queue: Arc::clone(self),
+            target: thread_id.to_owned(),
+            items: Vec::new(),
+        };
         let steers = inner
             .buckets
             .get_mut(thread_id)
-            .map_or(&mut empty, |bucket| &mut bucket.items);
+            .map(|bucket| {
+                bucket.reserved += bucket.items.len();
+                std::mem::take(&mut bucket.items)
+            })
+            .unwrap_or_default();
+        drop(inner);
+        reservation.items = steers.into_iter().collect();
         let wakes = inbox.pending_for_prompt(thread_id);
         let requested_at_ms = |timestamp: &str| {
             DateTime::parse_from_rfc3339(timestamp).map_or(0, |time| time.timestamp_millis())
         };
-        let runs: Vec<_> = steers
+        let runs: Vec<_> = reservation
+            .items
             .iter()
             .enumerate()
             .map(|(position, steer)| QueuedRun {
@@ -207,7 +293,7 @@ impl PromptSteerQueue {
             }))
             .collect();
         if runs.is_empty() {
-            return (Vec::new(), std::collections::HashSet::new());
+            return (reservation, std::collections::HashSet::new());
         }
 
         prompt.push_str(if wakes.is_empty() {
@@ -215,15 +301,13 @@ impl PromptSteerQueue {
         } else {
             "\n\n[Queued thread updates]:\n"
         });
-        let mut applied_steers = Vec::new();
         let mut applied_wakes = std::collections::HashSet::new();
         for run in queued_runs_in_delivery_order(&runs) {
             if run.lane == Lane::UserFollowUp {
-                let steer = steers.pop_front().expect("ordered steer is still queued");
+                let steer = &reservation.items[run.ordinal as usize];
                 prompt.push_str("- ");
                 prompt.push_str(&steer.message);
                 prompt.push('\n');
-                applied_steers.push(steer);
             } else {
                 if applied_wakes.len() == MAX_QUEUED_WAKE_NOTICES_PER_PROMPT {
                     continue;
@@ -248,14 +332,14 @@ impl PromptSteerQueue {
                 applied_wakes.insert(wake.sequence);
             }
         }
-        (applied_steers, applied_wakes)
+        (reservation, applied_wakes)
     }
 
-    /// Move every steer queued under `from` to the front of `to`, keeping FIFO order.
+    /// Move the oldest steers that fit from `from` to the front of `to`, keeping FIFO order.
     ///
     /// CLI executors cannot read stdin mid-turn, so steers that arrive while a turn runs are
     /// carried to the thread's queue and applied by its next turn instead of being dropped.
-    /// Carried items were already admitted under the per-target cap, so none are rejected here.
+    /// Overflow stays recoverable under the prompt ID, including while a turn holds reservations.
     pub fn carry_over(&self, from: &str, to: &str) -> usize {
         if from == to {
             return 0;
@@ -264,23 +348,272 @@ impl PromptSteerQueue {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(source) = inner.buckets.remove(from) else {
+        let Some(source) = inner.buckets.get(from) else {
             return 0;
         };
-        let mut moved = source.items;
-        if moved.is_empty() {
+        let occupied = inner.buckets.get(to).map_or(0, SteerBucket::len);
+        let count = source.items.len().min(MAX_QUEUED_STEERS.saturating_sub(occupied));
+        if count == 0 {
             return 0;
         }
-        let count = moved.len();
-        inner.seq_counter = inner.seq_counter.saturating_add(1);
-        let seq = inner.seq_counter;
+        let mut moved = if count == source.len() {
+            inner.buckets.remove(from).unwrap().items
+        } else {
+            // Overflow, a client claim or an in-flight reservation pins the source bucket.
+            // Leave the rest recoverable under the original ID if all slots are in use.
+            inner.buckets.get_mut(from).unwrap().last_activity = Some(Instant::now());
+            if !inner.make_room(to) {
+                return 0;
+            }
+            inner.buckets.get_mut(from).unwrap().items.drain(..count).collect()
+        };
         let bucket = inner.buckets.entry(to.to_owned()).or_default();
         for item in &mut moved {
             to.clone_into(&mut item.target_id);
         }
         moved.extend(bucket.items.drain(..));
         bucket.items = moved;
-        bucket.updated_seq = seq;
+        bucket.last_activity = Some(Instant::now());
         count
+    }
+}
+
+/// Owned by preparation until the first actual executor call.
+pub(super) struct SteerReservation {
+    queue: Arc<PromptSteerQueue>,
+    target: String,
+    items: Vec<PromptSteerItem>,
+}
+
+impl SteerReservation {
+    pub(super) fn commit(mut self) -> Vec<PromptSteerItem> {
+        self.release(false);
+        std::mem::take(&mut self.items)
+    }
+
+    fn release(&mut self, restore: bool) {
+        if self.items.is_empty() {
+            return;
+        }
+        let mut inner = self
+            .queue
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bucket = inner
+            .buckets
+            .get_mut(&self.target)
+            .expect("reserved bucket is pinned");
+        bucket.reserved -= self.items.len();
+        if restore {
+            bucket.last_activity = Some(Instant::now());
+            for item in self.items.drain(..).rev() {
+                bucket.items.push_front(item);
+            }
+        }
+    }
+}
+
+impl Drop for SteerReservation {
+    fn drop(&mut self) {
+        self.release(true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_preparation_restores_fifo_ahead_of_concurrent_arrivals() {
+        let queue = Arc::new(PromptSteerQueue::new());
+        let now = Utc::now();
+        let first = queue.enqueue("thread", "one", now).unwrap().0;
+        let second = queue.enqueue("thread", "two", now).unwrap().0;
+        let inbox = WakeInbox::new();
+        let (batch, _) = queue.apply_to_prompt("thread", &inbox, &mut String::new());
+        assert!(queue.claim("thread").is_empty());
+        let third = thread::scope(|scope| {
+            scope
+                .spawn(|| queue.enqueue("thread", "three", now).unwrap().0)
+                .join()
+                .unwrap()
+        });
+        drop(batch);
+        let expected = vec![first, second, third];
+        assert_eq!(queue.list("thread"), expected);
+        let (retry, _) = queue.apply_to_prompt("thread", &inbox, &mut String::new());
+        assert_eq!(retry.commit(), expected);
+        assert!(queue.list("thread").is_empty());
+    }
+
+    #[test]
+    fn expired_claims_and_abandoned_targets_yield_capacity_only_under_pressure() {
+        for claimed in [true, false] {
+            let queue = PromptSteerQueue::new();
+            let now = Utc::now();
+            for i in 0..MAX_STEER_QUEUES {
+                let target = format!("p{i}");
+                queue.enqueue(&target, "lost", now).unwrap();
+                if claimed {
+                    assert_eq!(queue.claim(&target).len(), 1);
+                }
+            }
+            assert_eq!(queue.enqueue("next", "new", now), Err((429, "steer_queue_full")));
+            for bucket in queue.inner.lock().unwrap().buckets.values_mut() {
+                if claimed {
+                    bucket.claimed_at = Some(Instant::now() - STEER_CLAIM_LEASE);
+                } else {
+                    bucket.last_activity = Some(Instant::now() - STEER_IDLE_TTL);
+                }
+            }
+            queue.enqueue("next", "new", now).unwrap();
+            assert_eq!(queue.inner.lock().unwrap().buckets.len(), MAX_STEER_QUEUES);
+            assert_eq!((0..MAX_STEER_QUEUES)
+                .map(|i| queue.claim(&format!("p{i}")).len()).sum::<usize>(), MAX_STEER_QUEUES - 1);
+        }
+    }
+
+    #[test]
+    fn saturated_target_can_reuse_expired_claim_capacity() {
+        let queue = PromptSteerQueue::new();
+        for _ in 0..MAX_QUEUED_STEERS {
+            queue.enqueue("t", "old", Utc::now()).unwrap();
+        }
+        assert_eq!(queue.claim("t").len(), MAX_QUEUED_STEERS);
+        assert_eq!(queue.enqueue("t", "late", Utc::now()), Err((429, "steer_queue_full")));
+        queue.inner.lock().unwrap().buckets.get_mut("t").unwrap().claimed_at =
+            Some(Instant::now() - STEER_CLAIM_LEASE);
+        let latest = queue.enqueue("t", "late", Utc::now()).unwrap().0;
+        assert_eq!(queue.claim("t"), vec![latest]);
+    }
+
+    #[test]
+    fn full_queue_preserves_all_targets_and_rejected_request_is_retryable() {
+        let queue = Arc::new(PromptSteerQueue::new());
+        let now = Utc::now();
+        let originals: Vec<_> = (0..MAX_STEER_QUEUES)
+            .map(|i| queue.enqueue(&format!("t{i}"), "keep", now).unwrap().0)
+            .collect();
+        let submit = || {
+            queue.enqueue_submission(
+                "overflow",
+                "new",
+                now,
+                Some("retry"),
+                IdleDispatchMode::Queue,
+                false,
+            )
+        };
+        assert_eq!(submit(), Err((429, "steer_queue_full")));
+        let (batch, _) = queue.apply_to_prompt("t0", &WakeInbox::new(), &mut String::new());
+        assert_eq!(submit(), Err((429, "steer_queue_full")));
+        drop(batch);
+        for item in originals {
+            assert_eq!(queue.list(&item.target_id), vec![item]);
+        }
+        let pending = queue.claim("t0");
+        assert_eq!(submit(), Err((429, "steer_queue_full")));
+        assert_eq!(queue.acknowledge("t0", &[pending[0].id.clone()]), 1);
+        assert!(submit().is_ok());
+        assert_eq!(submit(), Err((409, "duplicate_request_id")));
+    }
+
+    #[test]
+    fn carry_over_counts_reservations_and_claims_and_keeps_overflow_in_order() {
+        let queue = Arc::new(PromptSteerQueue::new());
+        let now = Utc::now();
+        queue.enqueue("thread", "reserved", now).unwrap();
+        let (reservation, _) = queue.apply_to_prompt("thread", &WakeInbox::new(), &mut String::new());
+        queue.enqueue("thread", "claimed", now).unwrap();
+        let claim = queue.claim("thread");
+        for _ in 0..MAX_QUEUED_STEERS - 3 {
+            queue.enqueue("thread", "existing", now).unwrap();
+        }
+        let first = queue.enqueue("source", "first", now).unwrap().0;
+        let second = queue.enqueue("source", "second", now).unwrap().0;
+        let third = queue.enqueue("source", "third", now).unwrap().0;
+        assert_eq!(queue.carry_over("source", "thread"), 1);
+        assert_eq!(queue.list("thread")[0].id, first.id);
+        assert_eq!(queue.carry_over("source", "thread"), 0);
+        assert_eq!(queue.list("source"), vec![second, third]);
+        drop(reservation);
+        assert_eq!(queue.list("thread")[0].message, "reserved");
+        assert_eq!(queue.acknowledge("thread", &[claim[0].id.clone()]), 1);
+        assert_eq!(queue.carry_over("source", "thread"), 1);
+        assert_eq!(queue.list("source")[0].message, "third");
+        assert_eq!(queue.list("thread").len(), MAX_QUEUED_STEERS);
+    }
+
+    #[test]
+    fn carry_over_preserves_outstanding_claim_and_never_exceeds_target_bound() {
+        let queue = PromptSteerQueue::new();
+        let now = Utc::now();
+        let first = queue.enqueue("source", "claimed", now).unwrap().0;
+        assert_eq!(queue.claim("source"), vec![first.clone()]);
+        let next = queue.enqueue("source", "later", now).unwrap().0;
+        for i in 1..MAX_STEER_QUEUES {
+            queue.enqueue(&format!("t{i}"), "keep", now).unwrap();
+        }
+        assert_eq!(queue.carry_over("source", "new"), 0);
+        assert_eq!(queue.list("source"), vec![next.clone()]);
+        assert_eq!(queue.drain("t1").len(), 1);
+        assert_eq!(queue.carry_over("source", "new"), 1);
+        assert_eq!(queue.list("new")[0].id, next.id);
+        assert_eq!(queue.claim("source"), vec![first]);
+    }
+
+    #[test]
+    fn head_cannot_claim_and_lost_drain_replays_until_exact_ack() {
+        let cfg = WebHostConfig::new();
+        let now = Utc::now();
+        let queue = &cfg.prompt_steer_queue;
+        let first = queue.enqueue("thread", "one", now).unwrap().0;
+        let get = |method| {
+            let response =
+                respond_prompt_steer(method, Some("id=thread&drain=1"), &[], Some(&cfg), now);
+            assert_eq!(response.status, 200);
+            serde_json::from_slice::<Value>(&response.body).unwrap()
+        };
+        let snap = Snapshot {
+            status: &json!({}),
+            providers: &json!({}),
+        };
+        let response = crate::http::route_with_web_host(
+            b"HEAD /v1/prompt/steer?id=thread&drain=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            &snap,
+            &cfg,
+            None,
+            now,
+        );
+        assert_eq!(response.status, 200);
+        assert!(response.body.is_empty());
+        assert_eq!(get("HEAD")["drained"], false);
+        assert_eq!(queue.list("thread"), vec![first.clone()]);
+        let lost = get("GET");
+        assert_eq!(lost["steers"][0]["id"], first.id);
+        assert_eq!(get("GET"), lost);
+        let next = queue.enqueue("thread", "two", now).unwrap().0;
+        let ack = |body: Value| {
+            respond_prompt_steer("POST", None, body.to_string().as_bytes(), Some(&cfg), now)
+        };
+        assert_eq!(
+            ack(json!({"id":"thread","ack_ids":[first.id],"text":"bad"})).status,
+            400
+        );
+        assert_eq!(
+            ack(json!({"id":"thread","ack_ids":vec![first.id.clone(); MAX_QUEUED_STEERS + 1]})).status,
+            400
+        );
+        assert_eq!(get("GET")["steers"].as_array().unwrap().len(), 2);
+        for (target, count) in [("wrong", 0), ("thread", 1), ("thread", 0)] {
+            let response = ack(json!({"id":target, "ack_ids":[first.id]}));
+            assert_eq!(response.status, 200);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&response.body).unwrap()["acknowledged"],
+                count
+            );
+        }
+        assert_eq!(get("GET")["steers"], json!([next]));
     }
 }

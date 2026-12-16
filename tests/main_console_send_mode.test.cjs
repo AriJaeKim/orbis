@@ -126,13 +126,15 @@ function mount({ saved = null, formId = "orchForm", running = true, thread = "t1
   const byId = { [formId]: form, orchDraft: draft };
   if (menu) byId.orchToolsMenu = menu;
   const calls = { steer: [], toasts: [], submitted: 0 };
+  const timers = new Map();
   const win = {
+    ...makeEl(),
     __fwActiveChatThreadId: thread,
     __fwOrchRunningThreadId: runningThread,
     __fwOrchIsRunning: () => ctx.running,
     showToast: (m) => calls.toasts.push(m),
-    addEventListener() {},
-    setTimeout() { return 0; }
+    clearTimeout(fn) { timers.delete(fn); },
+    setTimeout(fn, ms) { timers.set(fn, ms); return fn; }
   };
   if (steer) win.__fwOrchSteer = (text) => calls.steer.push(text);
   const ctx = vm.createContext({
@@ -145,6 +147,8 @@ function mount({ saved = null, formId = "orchForm", running = true, thread = "t1
       removeItem: (k) => session.delete(k)
     },
     fwVisibleInterval() {},
+    fwOnReconnect(fn) { win.addEventListener("online", fn); },
+    fwTimedRequest(ms, run) { return run(); },
     Event: function (type) { this.type = type; },
     running
   });
@@ -171,8 +175,155 @@ function mount({ saved = null, formId = "orchForm", running = true, thread = "t1
     const stored = JSON.parse(session.get(QUEUE_KEY) || "null");
     return stored && stored.threads && stored.threads[thread] ? stored.threads[thread].items.map((i) => i.text) : [];
   };
-  return { ctx, win, form, draft, menu, bar, local, calls, type, submit, queued, barButtons: () => modeButtons(bar), menuButtons: () => modeButtons(menu) };
+  return { ctx, win, timers, form, draft, menu, bar, local, calls, type, submit, queued, barButtons: () => modeButtons(bar), menuButtons: () => modeButtons(menu) };
 }
+
+test("sweep persists before ack, deduplicates inline claims and retries previously seen IDs", async () => {
+  const m = mount();
+  const steer = { id: "steer_one", message: "keep this" };
+  const posts = [];
+  m.ctx.fetch = async (url, opts) => {
+    if (opts.method !== "POST") return { ok: true, json: async () => ({ ack_required: true, steers: [steer] }) };
+    posts.push({ url, body: JSON.parse(opts.body), saved: m.queued() });
+    if (posts.length === 1) throw Error("lost ack");
+    return { ok: true };
+  };
+  const sweep = m.win.__fwSteerQueue.sweep;
+  const save = m.ctx.sessionStorage.setItem;
+  m.ctx.sessionStorage.setItem = () => { throw Error("quota"); };
+  await sweep("pid", "t1");
+  assert.deepEqual(posts, []);
+  m.ctx.sessionStorage.setItem = save;
+  await sweep("pid", "t1", [steer], true);
+  await sweep("pid", "t1");
+  const expected = { url: "/v1/prompt/steer", body: { id: "pid", ack_ids: [steer.id] }, saved: [steer.message] };
+  assert.deepEqual(posts, [expected, expected]);
+  assert.deepEqual(m.queued(), [steer.message]);
+});
+
+test("failed turn-end drain retries on reconnect for the original thread", async () => {
+  const m = mount();
+  let reads = 0;
+  const posts = [];
+  m.ctx.fetch = async (url, opts) => {
+    if (opts.method === "POST") {
+      posts.push(JSON.parse(opts.body));
+      return { ok: true };
+    }
+    reads++;
+    if (reads === 1) return { ok: false };
+    return { ok: true, json: async () => ({ ack_required: true, steers: [{ id: "steer_late", message: "later" }] }) };
+  };
+  m.win.dispatchEvent({ type: "fw:orch-turn-ended", detail: { promptId: "pid", threadKey: "t1" } });
+  await new Promise(setImmediate);
+  assert.equal(reads, 1);
+  m.win.__fwActiveChatThreadId = "other";
+  m.win.dispatchEvent({ type: "online" });
+  await new Promise(setImmediate);
+  assert.deepEqual(m.queued(), ["later"]);
+  assert.deepEqual(posts, [{ id: "pid", ack_ids: ["steer_late"] }]);
+  m.win.dispatchEvent({ type: "online" });
+  await new Promise(setImmediate);
+  assert.equal(reads, 2);
+  assert.ok([...m.timers.values()].every(ms => ms < 1000));
+});
+
+test("storage failure retains inline claims and retries with capped backoff until saved", async () => {
+  const m = mount();
+  const save = m.ctx.sessionStorage.setItem;
+  m.ctx.sessionStorage.setItem = () => { throw Error("quota"); };
+  const posts = [];
+  m.ctx.fetch = async (url, opts) => {
+    if (opts.method !== "POST") return { ok: true, json: async () => ({ steers: [] }) };
+    posts.push({ body: JSON.parse(opts.body), saved: m.queued() });
+    return { ok: true };
+  };
+  await m.win.__fwSteerQueue.sweep("pid", "t1", [{ id: "steer_inline", message: "keep me" }], true);
+  const delays = [1000, 2000, 4000, 8000, 16000, 30000, 30000];
+  for (const [attempt, ms] of delays.entries()) {
+    assert.deepEqual(posts, []);
+    const retries = [...m.timers].filter(([, delay]) => delay >= 1000);
+    assert.equal(retries.length, 1);
+    const [[retry, delay]] = retries;
+    assert.equal(delay, ms);
+    m.timers.delete(retry);
+    if (attempt === delays.length - 1) m.ctx.sessionStorage.setItem = save;
+    await retry();
+  }
+  assert.deepEqual(posts, [{ body: { id: "pid", ack_ids: ["steer_inline"] }, saved: ["keep me"] }]);
+  assert.deepEqual(m.queued(), ["keep me"]);
+  assert.ok([...m.timers.values()].every(ms => ms < 1000));
+});
+
+test("a failed 350ms drain cannot release a late steer before recovery persists it", async () => {
+  const m = mount({ running: false });
+  const queue = m.win.__fwSteerQueue;
+  const steer = { id: "steer_late", message: "keep me" };
+  const posts = [], attempts = [];
+  const fire = async ms => {
+    const timer = [...m.timers].find(([, delay]) => delay === ms)?.[0];
+    assert.ok(timer, "expected timer at " + ms);
+    m.timers.delete(timer);
+    await timer();
+  };
+  m.form.requestSubmit = () => { attempts.push(m.draft.value); throw Error("rejected"); };
+  m.win.dispatchEvent({ type: "fw:orch-turn-ended", detail: { threadKey: "t1" } });
+  await new Promise(setImmediate);
+  const save = m.ctx.sessionStorage.setItem;
+  m.ctx.sessionStorage.setItem = () => { throw Error("quota"); };
+  let reads = 0;
+  m.ctx.fetch = async (url, opts) => {
+    if (opts.method !== "POST") {
+      const steers = ++reads === 1 ? [steer] : [];
+      return { ok: true, json: async () => ({ steers, ack_required: true }) };
+    }
+    posts.push({ body: JSON.parse(opts.body), saved: m.queued() });
+    return { ok: true };
+  };
+  await queue.addLateSteer("pid", "t1", steer.message, steer.id);
+  await fire(350);
+  await fire(1000);
+  assert.deepEqual(posts, []);
+  assert.deepEqual(attempts, []);
+  m.ctx.sessionStorage.setItem = save;
+  await fire(2000);
+  assert.deepEqual(posts, [{ body: { id: "pid", ack_ids: [steer.id] }, saved: [steer.message] }]);
+  assert.deepEqual(m.queued(), [steer.message]);
+});
+
+test("a late steer during recovery gets a second drain without overlapping requests", async () => {
+  const m = mount();
+  let release;
+  let reads = 0;
+  const first = new Promise(resolve => { release = resolve; });
+  m.ctx.fetch = async () => {
+    reads++;
+    if (reads === 1) await first;
+    const steers = reads === 1 ? [] : [{ id: "steer_late", message: "second" }];
+    return { ok: true, json: async () => ({ steers }) };
+  };
+  const pending = m.win.__fwSteerQueue.sweep("pid", "t1");
+  await m.win.__fwSteerQueue.sweep("pid", "t1", [{ id: "steer_inline", message: "first" }]);
+  assert.equal(reads, 1);
+  release();
+  await pending;
+  assert.equal(reads, 2);
+  assert.deepEqual(m.queued(), ["first", "second"]);
+});
+
+test("large steer recoveries acknowledge at most one queue per request", async () => {
+  const m = mount();
+  const steers = Array.from({ length: 256 }, (_, i) => ({ id: "steer_" + String(i).padStart(32, "0"), message: String(i) }));
+  const batches = [];
+  m.ctx.fetch = async (url, opts) => {
+    if (opts.method !== "POST") return { ok: true, json: async () => ({ steers, ack_required: true }) };
+    batches.push(JSON.parse(opts.body).ack_ids);
+    return { ok: true };
+  };
+  await m.win.__fwSteerQueue.sweep("pid", "t1");
+  assert.deepEqual(batches.flat(), steers.map(s => s.id));
+  assert.ok(batches.every(ids => ids.length <= 16));
+});
 
 const order = (buttons) => buttons.map((b) => b.dataset.fwSendMode);
 const pressed = (buttons) => buttons.filter((b) => b.getAttribute("aria-pressed") === "true").map((b) => b.dataset.fwSendMode);

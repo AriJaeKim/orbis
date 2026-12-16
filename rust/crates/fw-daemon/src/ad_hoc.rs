@@ -25,8 +25,8 @@ use crate::{
     web_host_routes::{
         AutoFallbackContext, PromptError, PromptExecutor, PromptTraceStore, ResolvedPromptRequest,
         WebHostConfig, append_workspace_grounding, apply_pacing_holds_to_policy, auto_project,
-        configured_task_route_with_rule, execute_auto_with_fallback, is_image_attachment,
-        is_vision_provider, prepare_prompt_attachments, select_cloud_candidate,
+        configured_task_route_with_rule, dispatch_auto, is_image_attachment,
+        is_vision_provider, stage_prompt_attachments, select_cloud_candidate,
         select_vision_candidate_from_map, vision_error_response, vision_unavailable,
     },
 };
@@ -599,6 +599,20 @@ impl AdHocStore {
         provider_eval: Option<&ProviderEvalStore>,
         now: DateTime<Utc>,
     ) -> Result<AdHocThreadRecord, AdHocError> {
+        self.spawn_tracked(req, snap, config, auto_policy, provider_eval, now, &mut false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_tracked(
+        &self,
+        req: AdHocCreateRequest,
+        snap: &Snapshot<'_>,
+        config: Option<&WebHostConfig>,
+        auto_policy: Option<&AutoPolicyStore>,
+        provider_eval: Option<&ProviderEvalStore>,
+        now: DateTime<Utc>,
+        mutated: &mut bool,
+    ) -> Result<AdHocThreadRecord, AdHocError> {
         let mut prompt = req.prompt.trim().to_owned();
         if prompt.is_empty() {
             return Err(AdHocError::InvalidInput("empty_prompt"));
@@ -877,7 +891,7 @@ impl AdHocStore {
             return Err(AdHocError::Vision(vision_unavailable()));
         }
         let mut worker_guard = self.try_reserve_worker_slot()?;
-        let (attachments, _) = prepare_prompt_attachments(
+        let (attachments, mut uploads) = stage_prompt_attachments(
             req.attachments,
             config.and_then(|cfg| cfg.uploads_dir.as_deref()),
             now,
@@ -906,6 +920,7 @@ impl AdHocStore {
             duration_ms: None,
         };
         self.insert_running(record.clone())?;
+        *mutated = true;
 
         let rag_category = match auto_route_policy.as_ref() {
             Some(policy) => policy.category.clone(),
@@ -979,8 +994,10 @@ impl AdHocStore {
                         &worker_req,
                         trace_store.as_deref(),
                         fallback_ctx.as_ref(),
+                        &mut || uploads.commit(),
                     )
                 }));
+                drop(uploads);
                 let elapsed_ms =
                     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 match outcome {
@@ -1056,12 +1073,13 @@ fn run_detached_worker(
     resolved: &ResolvedPromptRequest,
     trace_store: Option<&PromptTraceStore>,
     fallback_ctx: Option<&AutoFallbackContext>,
+    handoff: &mut dyn FnMut(),
 ) -> Result<crate::web_host_routes::PromptExecutionOutput, PromptError> {
     match fallback_ctx {
-        Some(ctx) => execute_auto_with_fallback(executor, resolved, trace_store, ctx)
+        Some(ctx) => dispatch_auto(executor, resolved, trace_store, ctx, handoff)
             .map(|success| success.output)
             .map_err(|failure| failure.error),
-        None => executor.execute_with_trace(resolved, trace_store),
+        None => executor.execute_with_handoff(resolved, trace_store, None, handoff),
     }
 }
 
@@ -1235,10 +1253,24 @@ pub fn spawn_adhoc_from_prompt(
     provider_eval: Option<&ProviderEvalStore>,
     now: DateTime<Utc>,
 ) -> Response {
+    spawn_adhoc_tracked(&mut false, store, req, snap, web_host, auto_policy, provider_eval, now)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_adhoc_tracked(
+    mutated: &mut bool,
+    store: Option<&AdHocStore>,
+    req: AdHocCreateRequest,
+    snap: &Snapshot<'_>,
+    web_host: Option<&WebHostConfig>,
+    auto_policy: Option<&AutoPolicyStore>,
+    provider_eval: Option<&ProviderEvalStore>,
+    now: DateTime<Utc>,
+) -> Response {
     let Some(store) = store else {
         return error(503, "adhoc_unavailable");
     };
-    match store.spawn_detached(req, snap, web_host, auto_policy, provider_eval, now) {
+    match store.spawn_tracked(req, snap, web_host, auto_policy, provider_eval, now, mutated) {
         Ok(thread) => json_response(
             202,
             &json!({
@@ -1367,6 +1399,36 @@ mod tests {
                 assert_eq!(err.to_string(), vision_unavailable().to_string());
             }
         }
+    }
+
+    #[test]
+    fn detached_uploads_rollback_on_insert_failure_and_worker_rejection() {
+        let dir = crate::storage::tests::temp_root("adhoc-rollback");
+        let store = AdHocStore::new(&dir);
+        let (status, providers) = dummy_snap();
+        let snap = Snapshot { status: &status, providers: &providers };
+        let uploads = dir.join("uploads");
+        let cfg = WebHostConfig::new().with_uploads_dir(&uploads)
+            .with_prompt_executor(Arc::new(crate::web_host_routes::HarnessPromptExecutor::unavailable()));
+        let req: AdHocCreateRequest = serde_json::from_value(json!({
+            "prompt":"go", "provider":"claude",
+            "attachments":[{"data_url":"data:text/plain;base64,dGVzdA=="}]
+        })).unwrap();
+        let spawn = || store.spawn_detached(req.clone(), &snap, Some(&cfg), None, None, Utc::now());
+        std::fs::write(store.store_path(), b"invalid").unwrap();
+        assert!(matches!(spawn(), Err(AdHocError::StoreUnavailable(_))));
+        assert_eq!(std::fs::read_dir(&uploads).unwrap().count(), 0);
+        std::fs::remove_file(store.store_path()).unwrap();
+        let record = spawn().unwrap();
+        for _ in 0..100 {
+            if store.get(&record.id).unwrap().status.is_terminal() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(store.get(&record.id).unwrap().status, AdHocStatus::Failed);
+        assert_eq!(std::fs::read_dir(&uploads).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

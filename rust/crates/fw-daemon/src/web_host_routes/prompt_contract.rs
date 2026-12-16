@@ -358,6 +358,22 @@ pub trait PromptExecutor: Send + Sync {
         self.execute_with_trace(request, trace_store)
     }
 
+    /// Report submission only after local admission. Opaque executors are treated
+    /// conservatively: once called, a transport failure may have followed delivery.
+    fn execute_with_handoff(
+        &self,
+        request: &ResolvedPromptRequest,
+        trace: Option<&PromptTraceStore>,
+        policy: Option<&AutoRoutePolicy>,
+        handoff: &mut dyn FnMut(),
+    ) -> Result<PromptExecutionOutput, PromptError> {
+        handoff();
+        match policy {
+            Some(policy) => self.execute_auto_with_context(request, trace, policy),
+            None => self.execute_with_trace(request, trace),
+        }
+    }
+
     /// Whether this executor supports direct `"auto"` loopback fallback when cloud
     /// quota evaluation yields no eligible cloud provider (e.g. unconfigured or all
     /// cloud providers capped/held). Defaults to `false` so generic/cloud executors

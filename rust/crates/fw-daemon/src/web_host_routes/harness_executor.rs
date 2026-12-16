@@ -357,9 +357,21 @@ impl HarnessPromptExecutor {
         &self,
         request: &ResolvedPromptRequest,
         auto_policy: Option<&AutoRoutePolicy>,
+        reserved: Option<LocalConcurrencyPermit>,
+        trace: Option<&PromptTraceStore>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<PromptExecutionOutput, PromptError> {
+        self.execute_loopback_with_handoff(request, auto_policy, reserved, trace, cancelled, &mut || {})
+    }
+
+    pub(super) fn execute_loopback_with_handoff(
+        &self,
+        request: &ResolvedPromptRequest,
+        auto_policy: Option<&AutoRoutePolicy>,
         mut reserved: Option<LocalConcurrencyPermit>,
         trace: Option<&PromptTraceStore>,
         cancelled: &dyn Fn() -> bool,
+        handoff: &mut dyn FnMut(),
     ) -> Result<PromptExecutionOutput, PromptError> {
         let started = Instant::now();
         let Some(runner) = self.loopback_runner.as_ref() else {
@@ -483,7 +495,7 @@ impl HarnessPromptExecutor {
             }
             check()?;
             Self::trace_dispatch(request, trace, &endpoint.provider, chat_req.target.model());
-            let result = runner.complete_until(&chat_req, deadline, cancelled);
+            let result = runner.complete_until(&chat_req, deadline, cancelled, handoff);
             // The runner enforces the transport deadline. A completed reply survives
             // expiry during parsing, but cancellation always wins.
             if cancelled() {
@@ -583,7 +595,7 @@ impl PromptExecutor for HarnessPromptExecutor {
         request: &ResolvedPromptRequest,
         trace_store: Option<&PromptTraceStore>,
     ) -> Result<PromptExecutionOutput, PromptError> {
-        self.execute_with_trace_and_policy(request, trace_store, None)
+        self.execute_with_handoff(request, trace_store, None, &mut || {})
     }
 
     fn execute_auto_with_context(
@@ -592,6 +604,16 @@ impl PromptExecutor for HarnessPromptExecutor {
         trace_store: Option<&PromptTraceStore>,
         auto_policy: &AutoRoutePolicy,
     ) -> Result<PromptExecutionOutput, PromptError> {
-        self.execute_with_trace_and_policy(request, trace_store, Some(auto_policy))
+        self.execute_with_handoff(request, trace_store, Some(auto_policy), &mut || {})
+    }
+
+    fn execute_with_handoff(
+        &self,
+        request: &ResolvedPromptRequest,
+        trace_store: Option<&PromptTraceStore>,
+        policy: Option<&AutoRoutePolicy>,
+        handoff: &mut dyn FnMut(),
+    ) -> Result<PromptExecutionOutput, PromptError> {
+        self.execute_with_trace_and_policy(request, trace_store, policy, handoff)
     }
 }

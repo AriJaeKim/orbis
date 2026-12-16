@@ -756,10 +756,15 @@ impl HarnessService {
     /// Run a prepared prompt and build the response. Emits one started and one finished
     /// event; neither carries prompt or completion text.
     pub fn execute(&self, prompt: PreparedPrompt) -> Response {
-        self.execute_cancellable(prompt, &|| false)
+        self.execute_cancellable(prompt, &|| false, &mut || {})
     }
 
-    fn execute_cancellable(&self, mut prompt: PreparedPrompt, cancelled: &dyn Fn() -> bool) -> Response {
+    fn execute_cancellable(
+        &self,
+        mut prompt: PreparedPrompt,
+        cancelled: &dyn Fn() -> bool,
+        handoff: &mut dyn FnMut(),
+    ) -> Response {
         let configured = self.config.targets.get(&prompt.target).and_then(HarnessTarget::canonical_model);
         let local_qwen = qwen::applies(&prompt.target, &prompt.request.target, configured);
         if local_qwen && let Err(err) = qwen::prepare(&mut prompt.request) {
@@ -789,7 +794,7 @@ impl HarnessService {
         });
         let started = Instant::now();
         let result = self.runner.deadline().and_then(|deadline| {
-            self.runner.complete_until(&request, deadline, cancelled)
+            self.runner.complete_until(&request, deadline, cancelled, handoff)
         }).and_then(|response| {
             if local_qwen {
                 qwen::check_reply(&response, local_qwen)?;
@@ -878,11 +883,12 @@ impl HarnessService {
 
     /// Validate, reserve a slot, and run one request synchronously.
     pub fn handle(self: &Arc<Self>, body: &[u8]) -> Response {
-        self.handle_with_history(body, &[], &|| false)
+        self.handle_with_history(body, &[], &|| false, &mut || {})
     }
 
     pub(crate) fn handle_with_history(
         self: &Arc<Self>, body: &[u8], history: &[ChatMessage], cancelled: &dyn Fn() -> bool,
+        handoff: &mut dyn FnMut(),
     ) -> Response {
         let mut prepared = match self.prepare(body) {
             Ok(p) => p,
@@ -897,7 +903,7 @@ impl HarnessService {
         let Some(_slot) = self.try_acquire() else {
             return error(429, "harness_busy");
         };
-        self.execute_cancellable(prepared, cancelled)
+        self.execute_cancellable(prepared, cancelled, handoff)
     }
 }
 

@@ -142,6 +142,16 @@ impl ProviderIngestTransport for LoopbackIngestTransport {
         &self,
         request: &TransportRequest,
     ) -> Result<TransportResponse, IngestTransportError> {
+        self.execute_with_handoff(request, &mut || {})
+    }
+}
+
+impl LoopbackIngestTransport {
+    pub(super) fn execute_with_handoff(
+        &self,
+        request: &TransportRequest,
+        handoff: &mut dyn FnMut(),
+    ) -> Result<TransportResponse, IngestTransportError> {
         let parsed = parse_validated_url(&request.url)
             .map_err(|code| IngestTransportError::UnsupportedScheme(code.to_owned()))?;
         if parsed.scheme != UrlScheme::Http || !parsed.is_loopback {
@@ -233,6 +243,7 @@ impl ProviderIngestTransport for LoopbackIngestTransport {
         stream
             .set_write_timeout(Some(remaining))
             .map_err(|e| IngestTransportError::Io(e.to_string()))?;
+        handoff();
         stream
             .write_all(&wire_bytes)
             .and_then(|()| stream.flush())
