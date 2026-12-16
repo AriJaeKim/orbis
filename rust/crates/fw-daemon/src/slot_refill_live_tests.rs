@@ -340,6 +340,49 @@ fn slot_refill_toggle_drives_backlog_hook_and_clear() {
 }
 
 #[test]
+fn slot_refill_dispatch_rechecks_normal_capacity_after_claim_sample() {
+    use crate::runner::{SessionService, StubAgentRunner};
+    use crate::threads::{MAIN_CONSOLE_THREAD_ID, NewDelegate, ThreadStore};
+    use std::sync::Arc;
+
+    let dir = crate::storage::tests::temp_root("refill-race").join("daemon");
+    let mut ledger = crate::backlog::Ledger::open(&dir).unwrap();
+    let id = ledger.upsert(&crate::backlog::Entry {
+        repo: "repo".into(),
+        worktree: Some(checkout(&dir, "repo")),
+        title: "task".into(),
+        branch: Some("queue".into()),
+        ..Default::default()
+    }).unwrap();
+    set(&dir, true); // Two normal slots, one occupied by a prompt.
+    let runner = Arc::new(StubAgentRunner::new());
+    let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
+    let peer = ThreadStore::open(&dir).unwrap();
+    let mut samples = 0;
+    tick(&dir, &normal(), Some(epoch_now()), || {
+        samples += 1;
+        if samples == 2 {
+            // The claim has already counted delegates. A peer takes the last slot.
+            peer.create_delegate(NewDelegate {
+                id: Some("peer".into()),
+                parent_thread_id: MAIN_CONSOLE_THREAD_ID.into(),
+                provider: "codex".into(),
+                model: "gpt-5.3-codex".into(),
+                worktree: None,
+            }, chrono::Utc::now()).unwrap();
+        }
+        Some(1)
+    }, Some(&svc), || Some(40.)).unwrap();
+    assert!(peer.get_delegate("peer").is_ok());
+    assert!(runner.recorded_runs().is_empty());
+    assert_eq!(svc.refill_delegate_count(None), Some(1));
+    let db = Connection::open(dir.join("backlog.sqlite3")).unwrap();
+    let status: String = db.query_row("SELECT status FROM backlog_items WHERE id=?", [&id],
+        |r| r.get(0)).unwrap();
+    assert_eq!(status, "todo");
+}
+
+#[test]
 fn slot_refill_caps_burn_and_stops_claims_when_ram_rises() {
     use crate::runner::{SessionService, StubAgentRunner};
     use crate::threads::ThreadStore;

@@ -22,8 +22,11 @@ impl SessionService {
         store: &crate::threads::ThreadStore,
         settings: &crate::toggles::ToggleState,
         target: &str,
+        refill_limit: Option<usize>,
     ) -> Result<(), ServiceError> {
-        let global = settings.auto_delegation.as_ref().and_then(|d| d.max_streams.parse::<usize>().ok());
+        let global = settings.auto_delegation.as_ref()
+            .and_then(|d| d.max_streams.parse::<usize>().ok())
+            .into_iter().chain(refill_limit).min();
         let aliases = crate::web_host_routes::provider_name_aliases(target);
         let matches_provider = |id: &str| id == target || aliases.contains(&id);
         let provider = settings.provider_granularity.iter()
@@ -125,6 +128,7 @@ impl SessionService {
         mut input: NewDelegate,
         lineage: Option<DelegateLineage>,
         batch: Option<&DelegateBatch>,
+        refill_limit: Option<usize>,
         now: DateTime<Utc>,
     ) -> Result<DelegateRun, ServiceError> {
         let store = self
@@ -141,7 +145,7 @@ impl SessionService {
                 let settings = crate::toggles::ToggleStore::new(store.state_dir())
                     .load()
                     .map_err(|_| ServiceError::Unavailable("toggle_store_unavailable"))?;
-                Self::check_stream_limits(&store, &settings, provider)
+                Self::check_stream_limits(&store, &settings, provider, refill_limit)
             })
         };
         let Some(batch) = batch else {
@@ -240,7 +244,7 @@ impl SessionService {
         let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let signals = self.loopback_cancels.clone();
         let mut pending = signals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let run = self.persist_delegate(input, lineage, batch.as_ref(), now)?;
+        let run = self.persist_delegate(input, lineage, batch.as_ref(), None, now)?;
         pending.insert(run.id.clone(), cancelled.clone());
         drop(pending);
         let sink = self.coordinated_sink();
@@ -330,30 +334,44 @@ impl SessionService {
         input: StartDelegateRequest,
         now: DateTime<Utc>,
     ) -> Result<(DelegateRun, CommandPlan), ServiceError> {
-        self.create_delegate_with_effort(input, None, now)
-    }
-
-    pub(crate) fn create_delegate_with_effort(
-        &self,
-        input: StartDelegateRequest,
-        effort: Option<crate::dispatch_eval::EffortLevel>,
-        now: DateTime<Utc>,
-    ) -> Result<(DelegateRun, CommandPlan), ServiceError> {
-        self.create_delegate_isolated(input, None, effort, None, now)
+        self.create_delegate_isolated(input, None, None, None, now)
             .map(|(run, plan, _)| (run, plan))
     }
 
-    /// Like [`Self::create_delegate_with_effort`], optionally provisioning a dedicated Git
+    pub(crate) fn create_refill_delegate(
+        &self,
+        input: StartDelegateRequest,
+        effort: Option<crate::dispatch_eval::EffortLevel>,
+        delegate_limit: usize,
+        now: DateTime<Utc>,
+    ) -> Result<(DelegateRun, CommandPlan), ServiceError> {
+        self.start_delegate(input, None, effort, None, Some(delegate_limit), now)
+            .map(|(run, plan, _)| (run, plan))
+    }
+
+    /// Like [`Self::create_delegate`], optionally provisioning a dedicated Git
     /// worktree (`isolation: "worktree"`) whose path becomes the delegate's working directory.
     /// The worktree id equals the delegate id and the branch is `fw-delegate/<id>`. It is
     /// released again when the delegate cannot be persisted or started, and kept after the
     /// run finishes so the parent can review the child's changes.
     pub(crate) fn create_delegate_isolated(
         &self,
+        input: StartDelegateRequest,
+        isolation: Option<WorktreeIsolation>,
+        effort: Option<crate::dispatch_eval::EffortLevel>,
+        batch: Option<DelegateBatch>,
+        now: DateTime<Utc>,
+    ) -> Result<(DelegateRun, CommandPlan, Option<ProvisionedWorktree>), ServiceError> {
+        self.start_delegate(input, isolation, effort, batch, None, now)
+    }
+
+    fn start_delegate(
+        &self,
         mut input: StartDelegateRequest,
         isolation: Option<WorktreeIsolation>,
         effort: Option<crate::dispatch_eval::EffortLevel>,
         batch: Option<DelegateBatch>,
+        refill_limit: Option<usize>,
         now: DateTime<Utc>,
     ) -> Result<(DelegateRun, CommandPlan, Option<ProvisionedWorktree>), ServiceError> {
         validate_delegate_fields(&input.provider, &input.model, &input.prompt)?;
@@ -363,7 +381,7 @@ impl SessionService {
             input.worktree.as_deref(),
             &mut input.prompt,
         )?;
-        self.create_prepared_delegate(input, None, isolation, effort, batch, now)
+        self.create_prepared_delegate(input, None, isolation, effort, batch, refill_limit, now)
     }
 
     /// Apply rules and scoped memory once, before admission or route selection. Direct
@@ -391,6 +409,7 @@ impl SessionService {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_prepared_delegate(
         &self,
         mut input: StartDelegateRequest,
@@ -398,6 +417,7 @@ impl SessionService {
         isolation: Option<WorktreeIsolation>,
         effort: Option<crate::dispatch_eval::EffortLevel>,
         batch: Option<DelegateBatch>,
+        refill_limit: Option<usize>,
         now: DateTime<Utc>,
     ) -> Result<(DelegateRun, CommandPlan, Option<ProvisionedWorktree>), ServiceError> {
         let Some(runner) = self.runner.as_ref() else {
@@ -481,6 +501,7 @@ impl SessionService {
             },
             lineage,
             batch.as_ref(),
+            refill_limit,
             now,
         );
         let created = match created {

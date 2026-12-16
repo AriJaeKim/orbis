@@ -129,18 +129,21 @@ pub(super) fn live_profiles(dir: &Path) -> BTreeMap<String, ColabProfileSummary>
 }
 
 fn project_t4(profiles: &mut BTreeMap<String, ColabProfileSummary>, health: &str) {
-    let (status, reason) = match health {
-        "healthy" => ("ready", None),
-        "authorization required" => ("running", Some("Server responding; authorization required".into())),
-        _ => {
-            if let Some(profile) = profiles.get_mut("t4-abliterated")
+    // The UI can fall back to the legacy profile when the primary is absent.
+    if health != "healthy" {
+        for key in ["t4-abliterated", "t4"] {
+            if let Some(profile) = profiles.get_mut(key)
                 && profile.status.as_deref() == Some("ready")
             {
                 profile.status = Some("unknown".into());
                 profile.reason = Some(format!("Server probe: {health}"));
             }
-            return;
         }
+    }
+    let (status, reason) = match health {
+        "healthy" => ("ready", None),
+        "authorization required" => ("running", Some("Server responding; authorization required".into())),
+        _ => return,
     };
     let profile = profiles.entry("t4-abliterated".into()).or_default();
     if profile.status.as_deref() != Some("starting") {
@@ -168,6 +171,26 @@ fn colab_t4_live_projection_supersedes_stopped_without_inventing_readiness_or_cu
     profiles.clear();
     project_t4(&mut profiles, "healthy");
     assert_eq!(profiles[key].settled_cu, None);
+}
+
+#[test]
+fn colab_t4_failed_probe_revokes_fallback_with_or_without_primary() {
+    for health in ["unreachable", "unavailable", "unverified", "authorization required"] {
+        for include_primary in [false, true] {
+            let mut profiles = BTreeMap::new();
+            for key in ["t4", "t4-abliterated"].into_iter().take(1 + usize::from(include_primary)) {
+                profiles.insert(key.into(), ColabProfileSummary {
+                    status: Some("ready".into()), settled_cu: Some(1.5), ..Default::default()
+                });
+            }
+            project_t4(&mut profiles, health);
+            assert_eq!(profiles["t4"].status.as_deref(), Some("unknown"));
+            assert_eq!(profiles["t4"].settled_cu, Some(1.5));
+            if health != "authorization required" {
+                assert_eq!(profiles.contains_key("t4-abliterated"), include_primary);
+            }
+        }
+    }
 }
 
 #[test]

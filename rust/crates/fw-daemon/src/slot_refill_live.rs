@@ -416,9 +416,16 @@ pub(crate) fn tick(
                         .refill(
                             &candidate.task_id,
                             |delegates| {
-                                current = sample_prompts().and_then(|n| n.checked_add(delegates));
+                                let Some(prompts) = sample_prompts() else {
+                                    current = None;
+                                    return Err("occupancy_unavailable");
+                                };
+                                current = prompts.checked_add(delegates);
                                 ram = sample_ram();
-                                crate::engine_limits_gate::admit_refill(&policy, candidate_cap, current, ram)
+                                crate::engine_limits_gate::admit_refill(&policy, candidate_cap, current, ram)?;
+                                // The creation lock protects delegates only. Reserve the
+                                // prompt occupancy sampled for this candidate's claim.
+                                Ok(candidate_cap - prompts)
                             },
                             svc,
                             &candidate.provider,

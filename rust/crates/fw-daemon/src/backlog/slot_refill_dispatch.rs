@@ -68,7 +68,7 @@ impl Ledger {
     pub(crate) fn refill(
         &mut self,
         id: &str,
-        admit: impl FnOnce(usize) -> std::result::Result<(), &'static str>,
+        admit: impl FnOnce(usize) -> std::result::Result<usize, &'static str>,
         svc: &SessionService,
         provider: &str,
         (model, effort): (&str, Option<crate::dispatch_eval::EffortLevel>),
@@ -120,10 +120,13 @@ impl Ledger {
             let Some(delegates) = svc.refill_delegate_count(Some(id)) else {
                 return Ok(None);
             };
-            if let Err(reason) = admit(delegates) {
-                denied = reason;
-                return Ok(None);
-            }
+            let delegate_limit = match admit(delegates) {
+                Ok(limit) => limit,
+                Err(reason) => {
+                    denied = reason;
+                    return Ok(None);
+                }
+            };
             let changed = tx.execute(
                 "UPDATE backlog_items AS q SET status='in_progress', updated_at=?
                  WHERE id=? AND updated_at=? AND worktree=? AND status='todo' AND terminal_receipt_json IS NULL
@@ -149,9 +152,9 @@ impl Ledger {
             tx.execute("INSERT INTO refill_claims(item_id,run_id,claimed_at,owner_pid,owner_start,epoch,heartbeat_ms)
                 VALUES (?,?,?,?,?,?,?)", params![id,run_id,stamp,owner.pid,owner.start_s.map(i64::try_from).transpose().map_err(|_|Error::Invalid)?,owner.epoch,owner.heartbeat_ms])?;
             event(tx, id, &stamp, "auto_refill_claimed")?;
-            Ok(Some(task))
+            Ok(Some((task, delegate_limit)))
         })?;
-        let Some(prompt) = claim else {
+        let Some((prompt, delegate_limit)) = claim else {
             return Ok(denied);
         };
         let result = svc
@@ -166,7 +169,7 @@ impl Ledger {
                 now,
             )
             .and_then(|parent| {
-                svc.create_delegate_with_effort(
+                svc.create_refill_delegate(
                     StartDelegateRequest {
                         id: Some(run_id.clone()),
                         parent_thread_id: parent.id,
@@ -177,6 +180,7 @@ impl Ledger {
                         ..Default::default()
                     },
                     effort,
+                    delegate_limit,
                     now,
                 )
             });
