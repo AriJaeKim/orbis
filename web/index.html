@@ -36540,6 +36540,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const promptId = opts?.promptId || ("p_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8));
       window.__fwLastPromptText = promptText;
       let detachedAttachments = [];
+      const sendThreadKey = String(window.__fwActiveChatThreadId || "");
+      const isSameComposerThread = () => String(window.__fwActiveChatThreadId || "") === sendThreadKey;
       const MAX_COMPOSER_ATTACHMENTS = 8;
       const failedRecoveries = window.__fwFailedAttachmentRecoveries
         || (window.__fwFailedAttachmentRecoveries = new Map());
@@ -36586,7 +36588,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       }
       const restoreOrStashDetachedAttachments = (items, failedPromptText) => {
         if (!items.length) return false;
-        const composerIdle = !String(draft.value || "").trim() && !String(inline.value || "").trim()
+        const composerIdle = isSameComposerThread()
+          && !String(draft.value || "").trim() && !String(inline.value || "").trim()
           && !state.attachments.length && !(Number(state.attachmentUploads) > 0);
         if (composerIdle) {
           state.attachments = items.slice();
@@ -36595,6 +36598,12 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         }
         const saved = items.slice();
         const recoveryId = "fa_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8);
+        while (failedRecoveries.size >= 8) {
+          const oldestKey = failedRecoveries.keys().next().value;
+          const oldest = failedRecoveries.get(oldestKey);
+          failedRecoveries.delete(oldestKey);
+          if (oldest?.items?.length) window.__fwReleaseAttachments?.(oldest.items);
+        }
         failedRecoveries.set(recoveryId, { items: saved, promptText: failedPromptText || "" });
         const names = saved.map((a) => String(a?.name || "file")).join(", ");
         const entry = typeof addEntry === "function"
@@ -36637,7 +36646,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         }))
           .catch((err) => ({ ok: false, error: err?.message || "request failed" }))
           .then((result) => {
-            const composerIdle = !String(draft.value || "").trim() && !String(inline.value || "").trim() && !state.attachments.length && !(Number(state.attachmentUploads) > 0);
+            const composerIdle = isSameComposerThread()
+              && !String(draft.value || "").trim() && !String(inline.value || "").trim()
+              && !state.attachments.length && !(Number(state.attachmentUploads) > 0);
             let restored = false;
             if (attachments.length) {
               if (result?.ok) {
@@ -36710,7 +36721,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           if (!opts?.queued && !userEntry.row.isConnected) {
             const restoredAttachments = detachedAttachments.length ? restoreOrStashDetachedAttachments(detachedAttachments, promptText) : false;
             detachedAttachments = [];
-            if (!String(draft.value || "").trim() && !String(inline.value || "").trim() && (restoredAttachments || (!state.attachments.length && !(Number(state.attachmentUploads) > 0)))) {
+            if (isSameComposerThread() && !String(draft.value || "").trim() && !String(inline.value || "").trim()
+              && (restoredAttachments || (!state.attachments.length && !(Number(state.attachmentUploads) > 0)))) {
               inline.value = promptText;
               draft.value = promptText;
             }

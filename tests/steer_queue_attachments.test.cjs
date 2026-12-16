@@ -443,7 +443,7 @@ test("runLiveOrchPrompt detaches composer attachments before async thread creati
 
 test("failed async send preserves detached attachments with recovery buttons across thread-switch DOM rebuild and guards Ad-Hoc caption", async () => {
   const finishSrc = section("function finishAdhocDispatch(result, promptText, canRestoreDraft) {", "async function runLiveOrchPrompt(message, opts) {");
-  const helperSrc = section("const MAX_COMPOSER_ATTACHMENTS = 8;", "if (adhocSend) {");
+  const helperSrc = section("const sendThreadKey = String(window.__fwActiveChatThreadId || \"\");", "if (adhocSend) {");
   const adhocSrc = section("if (adhocSend) {", "if (opts?.overview) openPage(true);");
   const released = [];
   const toasts = [];
@@ -513,6 +513,7 @@ test("failed async send preserves detached attachments with recovery buttons acr
       rejectSubmit = () => resolve({ ok: false, error: "network down" });
     }),
     window: {
+      __fwActiveChatThreadId: "thread-a",
       __fwReleaseAttachments: (items) => released.push(...items),
       showToast: (msg) => toasts.push(msg)
     }
@@ -575,6 +576,17 @@ test("failed async send preserves detached attachments with recovery buttons acr
   assert.deepEqual(released, [oldImg2]);
   assert.deepEqual(state.attachments, [oldImg]);
   assert.equal(ctx.window.__fwFailedAttachmentRecoveries.size, 0);
+
+  // Switching to another thread with an empty composer must NOT auto-restore the original thread's files.
+  state.attachments = [];
+  inline.value = "";
+  draft.value = "";
+  ctx.window.__fwActiveChatThreadId = "thread-b";
+  const oldImg3 = { name: "old3.png", previewUrl: "blob:old3" };
+  assert.equal(ctx.restoreOrStashDetachedAttachments([oldImg3], "Thread A caption"), false);
+  assert.deepEqual(state.attachments, []);
+  assert.equal(draft.value, "");
+  assert.equal(inline.value, "");
 });
 
 test("extracted runFollowUp remains compatible without queuedAttachments in scope", async () => {
