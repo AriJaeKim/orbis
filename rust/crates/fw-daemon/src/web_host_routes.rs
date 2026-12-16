@@ -774,7 +774,7 @@ fn respond_api_prompt_inner<'a>(
         return vision_error_response(&vision_unavailable());
     }
 
-    let (mut resolved, augmentation) = match prepare_prompt(
+    let (mut resolved, mut augmentation) = match prepare_prompt(
         req,
         services,
         &raw_prompt,
@@ -801,7 +801,7 @@ fn respond_api_prompt_inner<'a>(
         requested_model, cloud_risk, configured_rule,
     };
     let outcome = match prompt_dispatch::dispatch(
-        dispatch, &mut resolved, auto_route_policy.as_ref(), services, turn,
+        dispatch, &mut resolved, auto_route_policy.as_ref(), services, turn, &mut augmentation,
     ) {
         Ok(outcome) => outcome,
         Err(response) => return response,

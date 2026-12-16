@@ -42,6 +42,7 @@ pub(super) fn execution_response(
         applied_wakes,
         rag_trace,
         rag_trace_payload,
+        ..
     } = augmentation;
     let prompt_id = &options.prompt_id;
     let thread_id = &options.thread_id;
@@ -101,6 +102,7 @@ pub(super) fn execution_response(
                 .map(|(store, id)| store.execution(id, &out.provider)).unwrap_or_default();
             execution.insert("provider".into(), json!(out.provider));
             execution.entry("model").or_insert_with(|| json!(out.model));
+            let mut settlement_pending = false;
             let thread_reply_truncated = match recording {
                 Some((store, id)) => {
                     let Ok(store) = store.lock() else {
@@ -117,20 +119,12 @@ pub(super) fn execution_response(
                         return error(500, "thread_reply_save_failed");
                     };
                     drop(store);
-                    if let Some(config) = config {
-                        match config.finish_recorded_prompt(
-                            id,
-                            crate::restart_continuation::RunStatus::Completed,
-                        ) {
-                            Ok(()) => {
-                                if let Some(active_prompt) = turn.active.as_ref() {
-                                    active_prompt.clear_recorded();
-                                }
-                            }
-                            Err(error) => {
-                                eprintln!("warning: failed to settle completed prompt: {error}");
-                            }
-                        }
+                    if let Some(active) = turn.active.as_ref() {
+                        // finish() has already excluded interrupts. A durable reply must
+                        // never fall through to the guard's Failed settlement.
+                        settlement_pending = !settle_reply(active, |status| {
+                            active.config.finish_recorded_prompt(id, status)
+                        });
                     }
                     message.partial
                 }
@@ -160,6 +154,9 @@ pub(super) fn execution_response(
             body_obj.insert("reply".to_owned(), Value::String(out.reply));
             if let Some((_, id)) = recording {
                 body_obj.insert("thread_id".to_owned(), json!(id));
+                if settlement_pending {
+                    body_obj.insert("thread_run_settlement_pending".to_owned(), json!(true));
+                }
                 body_obj.insert(
                     "thread_reply_truncated".to_owned(),
                     json!(thread_reply_truncated),
@@ -301,4 +298,18 @@ pub(super) fn execution_response(
         Err(PromptError::Timeout(raw)) => cli_error_response(504, json!({"code":"prompt_timeout"}), &raw),
         Err(PromptError::Backend(raw)) => prompt_backend_error_response(&raw),
     }
+}
+
+/// Retry only the terminal write. The reply is durable and execution must not be repeated.
+pub(super) fn settle_reply(
+    active: &ActiveThreadPrompt<'_>,
+    mut finish: impl FnMut(crate::restart_continuation::RunStatus) -> Result<(), StoreError>,
+) -> bool {
+    use crate::restart_continuation::RunStatus;
+    active.clear_recorded();
+    if let Err(error) = finish(RunStatus::Completed).or_else(|_| finish(RunStatus::Completed)) {
+        eprintln!("warning: failed to settle completed prompt: {error}");
+        return false;
+    }
+    true
 }

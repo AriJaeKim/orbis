@@ -148,6 +148,34 @@ pub(crate) fn prepare_prompt_attachments(
     uploads_dir: Option<&Path>,
     now: DateTime<Utc>,
 ) -> Result<(Vec<Value>, Vec<PathBuf>), Response> {
+    let (processed, mut uploads) = stage_prompt_attachments(attachments, uploads_dir, now)?;
+    uploads.commit();
+    Ok((processed, std::mem::take(&mut uploads.paths)))
+}
+
+#[derive(Default)]
+pub(super) struct StagedUploads {
+    pub(super) paths: Vec<PathBuf>,
+    owned: usize,
+}
+
+impl StagedUploads {
+    pub(super) fn commit(&mut self) {
+        self.owned = 0;
+    }
+}
+
+impl Drop for StagedUploads {
+    fn drop(&mut self) {
+        cleanup_saved_uploads(&self.paths[..self.owned]);
+    }
+}
+
+pub(super) fn stage_prompt_attachments(
+    attachments: Vec<Value>,
+    uploads_dir: Option<&Path>,
+    now: DateTime<Utc>,
+) -> Result<(Vec<Value>, StagedUploads), Response> {
     if attachments.len() > MAX_PROMPT_ATTACHMENTS {
         return Err(error(400, "too_many_attachments"));
     }
@@ -155,7 +183,7 @@ pub(crate) fn prepare_prompt_attachments(
         return Err(error(400, "invalid_attachment"));
     }
     let mut processed_attachments = Vec::with_capacity(attachments.len());
-    let mut saved_paths = Vec::new();
+    let mut uploads = StagedUploads::default();
     let mut extra_attachment_paths: Vec<PathBuf> = Vec::new();
     for att in attachments {
         match att {
@@ -167,7 +195,6 @@ pub(crate) fn prepare_prompt_attachments(
                     .and_then(Value::as_str)
                     .map(str::to_owned)
                 else {
-                    cleanup_saved_uploads(&saved_paths);
                     return Err(error(400, "invalid_attachment"));
                 };
                 let Some(dir) = uploads_dir else {
@@ -176,7 +203,6 @@ pub(crate) fn prepare_prompt_attachments(
                         Err(ImageAttachmentError::TooLarge) => error(413, "payload_too_large"),
                         Err(_) => error(400, "invalid_attachment"),
                     };
-                    cleanup_saved_uploads(&saved_paths);
                     return Err(resp);
                 };
                 match save_attachment(dir, &data_url, now) {
@@ -184,11 +210,11 @@ pub(crate) fn prepare_prompt_attachments(
                         let path_str = saved_path.display().to_string();
                         map.remove("data_url");
                         map.insert("saved_path".to_owned(), Value::String(path_str));
-                        saved_paths.push(saved_path);
+                        uploads.paths.push(saved_path);
+                        uploads.owned += 1;
                         processed_attachments.push(Value::Object(map));
                     }
                     Err(err) => {
-                        cleanup_saved_uploads(&saved_paths);
                         return Err(match err {
                             ImageAttachmentError::TooLarge => error(413, "payload_too_large"),
                             ImageAttachmentError::UnsafePath(_) => error(403, "uploads_forbidden"),
@@ -219,7 +245,6 @@ pub(crate) fn prepare_prompt_attachments(
                         processed_attachments.push(Value::Object(map));
                     }
                     Err(resp) => {
-                        cleanup_saved_uploads(&saved_paths);
                         return Err(resp);
                     }
                 }
@@ -232,9 +257,9 @@ pub(crate) fn prepare_prompt_attachments(
             other => processed_attachments.push(other),
         }
     }
-    saved_paths.extend(extra_attachment_paths);
+    uploads.paths.extend(extra_attachment_paths);
 
-    Ok((processed_attachments, saved_paths))
+    Ok((processed_attachments, uploads))
 }
 
 /// Handle `POST /v1/prompt` with optional [`AutoPolicyStore`] and [`ProviderEvalStore`]
@@ -310,21 +335,20 @@ pub(super) fn append_prompt_with_metadata(
     metadata: Option<Value>,
     now: DateTime<Utc>,
 ) -> Result<ThreadMessage, StoreError> {
-    let bounded = truncate_utf8_bytes(content, MAX_MESSAGE_CONTENT_BYTES);
-    let partial = bounded.len() != content.len();
-    let (message, _) = threads.append_message_with_metadata(
-        id,
-        NewMessage {
-            id: None,
-            role: role.to_owned(),
-            content: bounded.to_owned(),
-            finish_reason: None,
-            partial,
-        },
-        metadata,
-        now,
-    )?;
+    let (message, _) =
+        threads.append_message_with_metadata(id, prompt_message(role, content), metadata, now)?;
     Ok(message)
+}
+
+pub(super) fn prompt_message(role: &str, content: &str) -> NewMessage {
+    let bounded = truncate_utf8_bytes(content, MAX_MESSAGE_CONTENT_BYTES);
+    NewMessage {
+        id: None,
+        role: role.to_owned(),
+        content: bounded.to_owned(),
+        finish_reason: None,
+        partial: bounded.len() != content.len(),
+    }
 }
 
 /// Handle `POST /v1/prompt` with optional [`AutoPolicyStore`], [`ProviderEvalStore`],

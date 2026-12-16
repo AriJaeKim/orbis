@@ -150,6 +150,7 @@ pub(super) struct PromptSteerRequest {
     pub(super) text: Option<String>,
     #[serde(rename = "requestId")]
     pub(super) request_id: Option<String>,
+    pub(super) ack_ids: Option<Vec<String>>,
     #[serde(default, rename = "whenIdle")]
     pub(super) when_idle: IdleDispatchMode,
 }
@@ -216,6 +217,8 @@ pub(super) fn parse_prompt_steer_query(query: Option<&str>) -> Result<(&str, boo
 }
 
 /// Handle `GET` / `HEAD` / `POST` `/v1/prompt/steer`.
+/// A draining GET claims the batch. Repeat to recover a lost response. After durable
+/// persistence, POST the same target and ack_ids to release only those claimed items.
 /// POST accepts `requestId` for retry deduplication and `whenIdle: "reject"` for thread targets.
 pub fn respond_prompt_steer(
     method: &str,
@@ -233,8 +236,9 @@ pub fn respond_prompt_steer(
                 Ok(parsed) => parsed,
                 Err(code) => return error(400, code),
             };
+            let drain = drain && method == "GET";
             let steers = if drain {
-                cfg.prompt_steer_queue.drain(target_id)
+                cfg.prompt_steer_queue.claim(target_id)
             } else {
                 cfg.prompt_steer_queue.list(target_id)
             };
@@ -245,6 +249,7 @@ pub fn respond_prompt_steer(
                     "schema_version": SCHEMA_VERSION,
                     "id": target_id,
                     "drained": drain,
+                    "ack_required": drain && !steers.is_empty(),
                     "queued_count": steers.len(),
                     "steers": steers,
                 }),
@@ -284,6 +289,29 @@ pub fn respond_prompt_steer(
                 Ok(id) => id,
                 Err((status, code)) => return error(status, code),
             };
+            if let Some(ids) = req.ack_ids {
+                if !is_valid_thread_output_id(target_id)
+                    || ids.is_empty()
+                    || ids
+                        .iter()
+                        .any(|id| !id.starts_with("steer_") || validate_id(id).is_err())
+                    || req.message.is_some()
+                    || req.prompt.is_some()
+                    || req.text.is_some()
+                    || req.request_id.is_some()
+                    || req.when_idle != IdleDispatchMode::Queue
+                {
+                    return error(400, "invalid_steer_ack");
+                }
+                let acknowledged = cfg.prompt_steer_queue.acknowledge(target_id, &ids);
+                return json_response(
+                    200,
+                    &json!({
+                        "ok": true, "schema_version": SCHEMA_VERSION,
+                        "id": target_id, "acknowledged": acknowledged,
+                    }),
+                );
+            }
             let raw_message = match pick_single_non_empty_field(
                 [
                     req.message.as_deref(),

@@ -17,44 +17,36 @@ pub(super) fn record_prompt<'a>(
 ) -> Result<Option<ThreadMessage>, Response> {
     let mut generation = String::new();
     let user_message = match admission.recording {
-        Some((store, id)) => {
-            let Ok(store) = store.lock() else {
-                return Err(error(503, "threads_unavailable"));
-            };
-            let Ok(thread) = store.get_thread(id) else {
-                return Err(error(500, "thread_read_failed"));
-            };
-            if let Some(recovery) = recovery
-                && (!recovery.matches_thread(&thread)
-                    || !store.allows_limit_recovery(id, now.timestamp_millis()))
-            {
-                return Err(error(409, "recovery_superseded"));
-            }
-            match crate::harness_api::recorded_history(
-                &store,
-                &thread,
-                resolved,
-                core.len(),
-                &mut generation,
-            ) {
-                Ok(Some(history)) => resolved.history = history,
-                Ok(None) => {}
-                Err(response) => return Err(response),
-            }
-            let Ok(message) = append_thread_prompt_message(&store, id, "user", raw_prompt, now)
-            else {
-                return Err(error(500, "thread_user_message_save_failed"));
-            };
-            drop(store);
+        Some((_, id)) => {
             let active = turn
                 .active
                 .as_ref()
                 .expect("recording requires an active thread prompt");
-            match active.record_run(message.id.clone(), now) {
-                Ok(true) => Some(message),
-                Ok(false) => return Err(error(409, "prompt_interrupted")),
-                Err(_) => return Err(error(500, "thread_run_save_failed")),
-            }
+            Some(
+                active.record_run(raw_prompt, now, &mut turn.receipt, |store| {
+                    let Ok(thread) = store.get_thread(id) else {
+                        return Err(error(500, "thread_read_failed"));
+                    };
+                    if let Some(recovery) = recovery
+                        && (!recovery.matches_thread(&thread)
+                            || !store.allows_limit_recovery(id, now.timestamp_millis()))
+                    {
+                        return Err(error(409, "recovery_superseded"));
+                    }
+                    match crate::harness_api::recorded_history(
+                        store,
+                        &thread,
+                        resolved,
+                        core.len(),
+                        &mut generation,
+                    ) {
+                        Ok(Some(history)) => resolved.history = history,
+                        Ok(None) => {}
+                        Err(response) => return Err(response),
+                    }
+                    Ok(())
+                })?,
+            )
         }
         None => {
             // Only a request that passed validation and owns the thread's
@@ -75,4 +67,202 @@ pub(super) fn record_prompt<'a>(
         held.remove(id);
     }
     Ok(user_message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::restart_continuation::RunStatus;
+    use std::fs;
+
+    const ID: &str = "admission";
+
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<String>>);
+
+    impl PromptExecutor for Recorder {
+        fn execute(
+            &self,
+            req: &ResolvedPromptRequest,
+        ) -> Result<PromptExecutionOutput, PromptError> {
+            self.0.lock().unwrap().push(req.prompt.clone());
+            Ok(PromptExecutionOutput {
+                provider: req.provider.clone(),
+                model: req.model.clone().unwrap(),
+                reply: "stored".into(),
+                latency_ms: None,
+            })
+        }
+    }
+
+    fn fixture() -> (PathBuf, WebHostConfig, Arc<Recorder>) {
+        let root = crate::storage::tests::temp_root("prompt-admission");
+        let store = ThreadStore::open(&root).unwrap();
+        store
+            .create_thread(
+                crate::threads::NewThread {
+                    id: Some(ID.into()),
+                    title: ID.into(),
+                    provider: "claude".into(),
+                    model: "claude-sonnet-4-5".into(),
+                    project_id: None,
+                },
+                Utc::now(),
+            )
+            .unwrap();
+        let executor = Arc::new(Recorder::default());
+        let cfg = WebHostConfig::new()
+            .with_prompt_threads(Arc::new(Mutex::new(store)))
+            .with_prompt_executor(executor.clone())
+            .with_uploads_dir(root.join("uploads"));
+        (root, cfg, executor)
+    }
+
+    fn run_record(root: &Path) -> Value {
+        let path = root.join("sessions/restart-runs/admission.json");
+        let data: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        data["runs"][0].clone()
+    }
+
+    #[test]
+    fn failed_run_write_preserves_steers_history_and_existing_upload_then_retries_once() {
+        let (root, cfg, executor) = fixture();
+        let now = Utc::now();
+        let dir = root.join("uploads");
+        let url = "data:text/plain;base64,dGVzdA==";
+        let old = save_attachment(&dir, url, now).unwrap();
+        let steer = cfg
+            .prompt_steer_queue
+            .enqueue(ID, "keep this", now)
+            .unwrap()
+            .0;
+        let snap = Snapshot {
+            status: &json!({}),
+            providers: &json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}}),
+        };
+        let body = json!({
+            "prompt":"do it","thread_id":ID,"record_in_thread":true,"prompt_id":"p1",
+            "client_request_id":"retry-recording",
+            "attachments":[{"upload_id":old.file_name().unwrap().to_str().unwrap()}, {"data_url":url}]
+        }).to_string();
+        let send = || respond_api_prompt(None, body.as_bytes(), &snap, Some(&cfg), now);
+        let blocked = root.join("sessions/restart-runs");
+        fs::write(&blocked, b"fixture").unwrap();
+        let failed = send();
+        assert_eq!(
+            failed.status,
+            500,
+            "{}",
+            String::from_utf8_lossy(&failed.body)
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&failed.body).unwrap()["error"]["code"],
+            "thread_run_save_failed"
+        );
+        assert!(executor.0.lock().unwrap().is_empty());
+        assert_eq!(cfg.prompt_steer_queue.list(ID), vec![steer]);
+        assert!(
+            cfg.prompt_trace_store
+                .snapshot("p1", None)
+                .events
+                .iter()
+                .all(|event| !event.title.starts_with("Applied "))
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(fs::read(&old).unwrap(), b"test");
+        let history = || {
+            ThreadStore::open(&root)
+                .unwrap()
+                .get_thread(ID)
+                .unwrap()
+                .messages
+        };
+        assert!(history().is_empty());
+
+        fs::remove_file(blocked).unwrap();
+        let retried = send();
+        assert_eq!(
+            retried.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&retried.body)
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        let calls = executor.0.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].matches("keep this").count(), 1);
+        assert!(cfg.prompt_steer_queue.list(ID).is_empty());
+        let messages = history();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(run_record(&root)["id"], messages[0].id);
+        assert_eq!(run_record(&root)["status"], "Completed");
+    }
+
+    #[test]
+    fn interrupted_admission_and_rejected_append_leave_history_unchanged() {
+        let (root, cfg, _) = fixture();
+        let active = cfg.begin_thread_prompt(ID).unwrap();
+        assert_eq!(cfg.interrupt_thread_prompt(ID).status, 202);
+        assert_eq!(
+            active
+                .record_run("never sent", Utc::now(), &mut None, |_| Ok(()))
+                .unwrap_err()
+                .status,
+            409
+        );
+        drop(active);
+        assert!(!root.join("sessions/restart-runs/admission.json").exists());
+        let active = cfg.begin_thread_prompt(ID).unwrap();
+        assert_eq!(
+            active
+                .record_run("", Utc::now(), &mut None, |_| Ok(()))
+                .unwrap_err()
+                .status,
+            500
+        );
+        drop(active);
+        assert_eq!(run_record(&root)["status"], "Failed");
+        let reopened = ThreadStore::open(&root).unwrap();
+        reopened.reconcile_interrupted_runs(Utc::now()).unwrap();
+        assert!(reopened.get_thread(ID).unwrap().messages.is_empty());
+    }
+
+    #[test]
+    fn saved_reply_retries_only_completed_and_never_drops_to_failed() {
+        for permanent in [false, true] {
+            let (root, cfg, _) = fixture();
+            let active = cfg.begin_thread_prompt(ID).unwrap();
+            active
+                .record_run("turn", Utc::now(), &mut None, |_| Ok(()))
+                .unwrap();
+            assert!(active.finish());
+            let store = cfg.prompt_threads.as_ref().unwrap();
+            append_thread_prompt_message(
+                &store.lock().unwrap(),
+                ID,
+                "assistant",
+                "saved",
+                Utc::now(),
+            )
+            .unwrap();
+            let mut writes = Vec::new();
+            let settled = prompt_execution_response::settle_reply(&active, |status| {
+                writes.push(status);
+                if permanent || writes.len() == 1 {
+                    return Err(io::Error::other("injected write failure").into());
+                }
+                cfg.finish_recorded_prompt(ID, status)
+            });
+            drop(active);
+            assert_eq!(settled, !permanent);
+            assert_eq!(writes, [RunStatus::Completed; 2]);
+            assert_eq!(
+                run_record(&root)["status"],
+                if permanent { "Running" } else { "Completed" }
+            );
+            let reopened = ThreadStore::open(&root).unwrap();
+            reopened.reconcile_interrupted_runs(Utc::now()).unwrap();
+            assert_eq!(reopened.get_thread(ID).unwrap().messages.len(), 2);
+        }
+    }
 }

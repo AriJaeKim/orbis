@@ -241,3 +241,44 @@ fn post_toggles_accepts_ui_provider_pacing_with_burn_mode_aliases() {
 
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn streams_patch_round_trip_preserves_fractional_reserve_mode_and_saved_cap() {
+    let root = temp_root("partial-pacing");
+    let store = ToggleStore::new(&root);
+    for mode in ["normal", "slow"] {
+        let baseline = json!({"provider_pacing":{"codex":{
+            "mode":mode, "reserve_5h_pct":75.5, "hard_cap_pct":85
+        }}});
+        store
+            .apply_patch(
+                &parse_toggle_patch(baseline.to_string().as_bytes()).unwrap(),
+                1,
+            )
+            .unwrap();
+        let update = ProviderPacingPatch {
+            max_streams: Some(Some(3)),
+            ..Default::default()
+        };
+        let patch = json!({"provider_pacing":{"codex":update}});
+        assert_eq!(patch["provider_pacing"]["codex"], json!({"max_streams":3}));
+        let saved = store
+            .apply_patch(
+                &parse_toggle_patch(patch.to_string().as_bytes()).unwrap(),
+                2,
+            )
+            .unwrap();
+        let persisted = ToggleStore::new(&root).load().unwrap();
+        assert_eq!(saved.provider_pacing, persisted.provider_pacing);
+        let settings = &persisted.provider_pacing["codex"];
+        assert_eq!(settings.hard_cap_pct, Some(85.0));
+        assert_eq!(settings.reserve_5h_pct, Some(75.5));
+        assert_eq!(settings.mode.as_deref(), Some(mode));
+        assert_eq!(settings.max_streams, Some(3));
+    }
+    let clear = ProviderPacingPatch {
+        hard_cap_pct: Some(None),
+        ..Default::default()
+    };
+    assert_eq!(json!(clear), json!({"hard_cap_pct":null}));
+}

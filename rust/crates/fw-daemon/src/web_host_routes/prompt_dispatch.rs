@@ -31,6 +31,7 @@ pub(super) fn dispatch(
     auto_route_policy: Option<&AutoRoutePolicy>,
     services: PromptServices<'_>,
     turn: &mut PromptTurn<'_>,
+    augmentation: &mut prompt_preparation::PromptAugmentation,
 ) -> Result<Outcome, Response> {
     let PromptServices { config, now, .. } = services;
     let Dispatch {
@@ -63,7 +64,10 @@ pub(super) fn dispatch(
         policy
     });
     let started = Instant::now();
-    turn.dispatched = true;
+    let mut handoff = || {
+        augmentation.handoff(config, resolved.prompt_id.as_deref());
+        turn.dispatched = true;
+    };
     let (exec_result, exec_attempts): (
         Result<PromptExecutionOutput, PromptError>,
         Vec<PromptAttemptRecord>,
@@ -89,7 +93,8 @@ pub(super) fn dispatch(
             toggles: toggle_state,
             now,
         };
-        match execute_auto_with_fallback(executor, resolved, trace_store, &fallback_ctx) {
+        match auto_fallback::dispatch_auto(executor, resolved, trace_store, &fallback_ctx, handoff)
+        {
             Ok(success) => (Ok(success.output), success.attempts),
             Err(failure) => {
                 if failure.no_eligible_cloud_after_loopback && !thread_prompt_interrupted() {
@@ -104,6 +109,7 @@ pub(super) fn dispatch(
             Vec::new(),
         )
     } else if let Some(compute) = config.and_then(|cfg| cfg.scheduled_compute.as_ref()) {
+        handoff();
         return Ok(dispatch_classified(
             executor,
             resolved,
@@ -124,6 +130,7 @@ pub(super) fn dispatch(
             },
         ));
     } else {
+        handoff();
         (
             executor.execute_with_trace(resolved, trace_store),
             Vec::new(),

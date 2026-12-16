@@ -4,10 +4,42 @@ use super::prompt_provider_selection::PromptTarget;
 use super::*;
 
 pub(super) struct PromptAugmentation {
+    uploads: prompt_inputs::StagedUploads,
+    reservation: Option<SteerReservation>,
     pub applied_steers: Vec<PromptSteerItem>,
     pub applied_wakes: std::collections::HashSet<u64>,
     pub rag_trace: RagTraceRecord,
     pub rag_trace_payload: RagTracePayload,
+}
+
+impl PromptAugmentation {
+    pub(super) fn handoff(&mut self, config: Option<&WebHostConfig>, prompt_id: Option<&str>) {
+        self.uploads.commit();
+        let Some(reservation) = self.reservation.take() else {
+            return;
+        };
+        self.applied_steers = reservation.commit();
+        if !self.applied_steers.is_empty()
+            && let Some((cfg, pid)) = config.zip(prompt_id)
+        {
+            let summary = self
+                .applied_steers
+                .iter()
+                .map(|s| s.message.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            cfg.prompt_trace_store.push_event(
+                pid,
+                PromptTraceEvent::new(
+                    "status",
+                    &format!("Applied {} queued steer(s)", self.applied_steers.len()),
+                    &summary,
+                    "running",
+                    0,
+                ),
+            );
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -33,8 +65,9 @@ pub(super) fn prepare_prompt(
     let max_agents = options.max_agents.as_deref();
     let device_tier_override = options.device_tier_override;
     let uploads_dir = config.and_then(|cfg| cfg.uploads_dir.as_deref());
-    let (processed_attachments, saved_paths) =
-        prepare_prompt_attachments(req.attachments, uploads_dir, now)?;
+    let (processed_attachments, uploads) =
+        prompt_inputs::stage_prompt_attachments(req.attachments, uploads_dir, now)?;
+    let saved_paths = &uploads.paths;
     let mut prompt_text = req.prompt;
     if let Some(len) = truncate_to {
         prompt_text.truncate(len);
@@ -42,7 +75,7 @@ pub(super) fn prepare_prompt(
     prepend_orbis_delegation_context(&mut prompt_text, delegate_mode, max_agents);
     if !saved_paths.is_empty() {
         prompt_text.push_str("\n\nAttached files:\n");
-        for path in &saved_paths {
+        for path in saved_paths {
             // Reference by daemon-issued file name only; never embed the host's absolute path.
             let label = path
                 .file_name()
@@ -54,34 +87,14 @@ pub(super) fn prepare_prompt(
         }
     }
 
-    let mut applied_steers = Vec::new();
-    let mut applied_wakes = std::collections::HashSet::new();
-    if let (Some(tid), Some(cfg)) = (thread_id, config) {
-        let (drained, wakes) =
+    let (reservation, applied_wakes) = if let Some((tid, cfg)) = thread_id.zip(config) {
+        let (batch, wakes) =
             cfg.prompt_steer_queue
                 .apply_to_prompt(tid, &cfg.prompt_wake_inbox, &mut prompt_text);
-        applied_wakes = wakes;
-        if !drained.is_empty() {
-            if let Some(pid) = prompt_id {
-                let summary = drained
-                    .iter()
-                    .map(|s| s.message.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                cfg.prompt_trace_store.push_event(
-                    pid,
-                    PromptTraceEvent::new(
-                        "status",
-                        &format!("Applied {} queued steer(s)", drained.len()),
-                        &summary,
-                        "running",
-                        0,
-                    ),
-                );
-            }
-            applied_steers = drained;
-        }
-    }
+        (Some(batch), wakes)
+    } else {
+        (None, Default::default())
+    };
 
     let resolved_project = req.project;
 
@@ -140,7 +153,9 @@ pub(super) fn prepare_prompt(
     Ok((
         resolved,
         PromptAugmentation {
-            applied_steers,
+            reservation,
+            uploads,
+            applied_steers: Vec::new(),
             applied_wakes,
             rag_trace: rag_result.trace,
             rag_trace_payload,

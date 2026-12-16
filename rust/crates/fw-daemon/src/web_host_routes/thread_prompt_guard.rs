@@ -39,18 +39,57 @@ impl ActiveThreadPrompt<'_> {
         ).is_ok()
     }
 
-    pub(super) fn record_run(&self, message_id: String, now: DateTime<Utc>) -> Result<bool, StoreError> {
+    /// Follow the interrupt path's lock order. Stage the restart ID before appending
+    /// history, so a rejected interrupt or failed run write cannot leave an unsent turn.
+    pub(super) fn record_run(
+        &self,
+        raw_prompt: &str,
+        now: DateTime<Utc>,
+        receipt: &mut Option<crate::execution_journal::Ticket>,
+        prepare: impl FnOnce(&ThreadStore) -> Result<(), Response>,
+    ) -> Result<ThreadMessage, Response> {
         let mut active = self.config.active_thread_prompts.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.signal.load(Ordering::Acquire) == PROMPT_INTERRUPTED {
-            return Ok(false);
+            return Err(error(409, "prompt_interrupted"));
         }
-        let state = active.get_mut(&self.id).expect("active prompt owns its map entry");
-        let store = self.config.prompt_threads.as_ref().expect("recording requires a thread store");
-        store.lock().map_err(|_| io::Error::other("thread store lock poisoned"))?
-            .begin_recorded_run(&self.id, message_id, now)?;
+        let state = active
+            .get_mut(&self.id)
+            .expect("active prompt owns its map entry");
+        let store = self
+            .config
+            .prompt_threads
+            .as_ref()
+            .expect("recording requires a thread store");
+        let store = store
+            .lock()
+            .map_err(|_| error(503, "threads_unavailable"))?;
+        prepare(&store)?;
+        let message_id = crate::threads::generate_id("msg")
+            .map_err(|_| error(500, "thread_user_message_save_failed"))?;
+        if store
+            .begin_recorded_run(&self.id, message_id.clone(), now)
+            .is_err()
+        {
+            drop(store);
+            drop(active);
+            // This failure predates both history append and provider handoff. A keyed
+            // retry must not get stuck behind an outcome-unknown execution receipt.
+            if let Some(ticket) = receipt.take()
+                && let Err(err) = ticket.release()
+            {
+                eprintln!("warning: failed to release unsubmitted prompt receipt: {err}");
+            }
+            return Err(error(500, "thread_run_save_failed"));
+        }
+        // An append failure leaves the guard responsible for settling this ID as failed.
         state.recorded = true;
-        Ok(true)
+        let mut message = prompt_inputs::prompt_message("user", raw_prompt);
+        message.id = Some(message_id);
+        store
+            .append_message(&self.id, message, now)
+            .map(|(message, _)| message)
+            .map_err(|_| error(500, "thread_user_message_save_failed"))
     }
 
     pub(super) fn clear_recorded(&self) {
