@@ -1180,8 +1180,13 @@ mod tests {
         fs::write(fx.root.join("two.py"), "def second(): pass").unwrap();
         fx.wait("new file indexed", |f| f.files() == 2);
         fx.wait_unchanged_tick(2);
-        assert_eq!(fx.skipped(), None);
         worker.shutdown();
+        // A periodic tick can legitimately skip while the previous scan is still running.
+        // Check the skip reason after an uncontended tick with the timer stopped.
+        fx.wait("idle indexer", |f| !f.job().1);
+        fx.tick(Some(10.0));
+        assert_eq!(fx.skipped(), None);
+        fx.wait_unchanged_tick(2);
     }
 
     #[test]

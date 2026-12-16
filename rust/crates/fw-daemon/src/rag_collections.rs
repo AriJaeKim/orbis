@@ -1,6 +1,7 @@
 //! Local embedding exchange for indexers and retrieval clients. A project selects
 //! a physical shard, never a post-filter over a shared top-K.
 use crate::{
+    concurrency::FileMutationQueue,
     dynamic_rag::{RagEngineKind, RagPolicyStore, validate_label, validate_slug_id},
     http::{Head, Response, json_response},
     live_routes::{system_time_to_rfc3339, vector_file_stats},
@@ -18,7 +19,7 @@ use std::{
     collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::LazyLock,
     time::{Duration, Instant},
 };
 
@@ -34,7 +35,7 @@ const CATALOG_VERSION: u8 = 1;
 const CATALOG: &str = "collections.json";
 const UNAVAILABLE: &str = "collection_unavailable";
 const INVALID: &str = "invalid_collection";
-static LOCK: Mutex<()> = Mutex::new(());
+static ROOTS: LazyLock<FileMutationQueue> = LazyLock::new(FileMutationQueue::new);
 type Result<T> = std::result::Result<T, &'static str>;
 
 // Local subset of the RAG migration manifest. A capability is routing
@@ -325,7 +326,7 @@ pub(crate) fn prune_shards(
     domain: &str,
     mut prune: impl FnMut(&Path, Option<&str>) -> Result<()>,
 ) -> Result<()> {
-    let _guard = LOCK.lock().map_err(|_| UNAVAILABLE)?;
+    let _guard = ROOTS.lock_file(root).map_err(|_| UNAVAILABLE)?;
     let mut entries = Catalog::load(root)?.inventory(root)?;
     // A project failure must leave all shared global shards untouched.
     entries.sort_by_key(|entry| entry.key.project_id.is_none());
@@ -799,31 +800,10 @@ pub(crate) fn search_sharded_until(
     if project.is_some_and(|id| !slug(id)) {
         return Err(ShardSearchError::NoShards);
     }
-    let _guard = loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(ShardSearchError::DeadlineExceeded);
-        }
-        match LOCK.try_lock() {
-            Ok(guard) => break guard,
-            Err(std::sync::TryLockError::Poisoned(_)) => return Err(ShardSearchError::Failed),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                std::thread::sleep(left.min(Duration::from_millis(1)));
-            }
-        }
-    };
-    search_locked(root, project, cross_project, scope, vector, top_k, deadline)
-}
-
-fn search_locked(
-    root: &Path,
-    project: Option<&str>,
-    cross_project: bool,
-    scope: &str,
-    vector: &[f32],
-    top_k: usize,
-    deadline: Instant,
-) -> std::result::Result<Vec<ShardHit>, ShardSearchError> {
+    let _guard = ROOTS
+        .lock_file_until(root, deadline)
+        .map_err(|_| ShardSearchError::Failed)?
+        .ok_or(ShardSearchError::DeadlineExceeded)?;
     let catalog = Catalog::load(root).map_err(|_| ShardSearchError::NoShards)?;
     let mut entries = if cross_project {
         catalog.inventory(root)
@@ -884,7 +864,7 @@ pub(crate) fn put_for_test(
 }
 
 fn execute(root: &Path, request: Option<Request>, personal_enabled: bool) -> Result<Value> {
-    let _guard = LOCK.lock().map_err(|_| UNAVAILABLE)?;
+    let _guard = ROOTS.lock_file(root).map_err(|_| UNAVAILABLE)?;
     let mut catalog = Catalog::load(root)?;
     match request {
         None => {
@@ -1489,11 +1469,14 @@ mod tests {
         query: &[f32],
         top_k: usize,
     ) -> Vec<(String, f32)> {
-        // This fixture measures ranking, independently of concurrent writers
-        // in unrelated tests. Admission timeout is exercised separately.
-        let _guard = LOCK.lock().unwrap();
-        let deadline = Instant::now() + Duration::from_millis(SQLITE_QUERY_DEADLINE_MS);
-        search_locked(
+        // Unoptimized parallel runs measure ranking parity, not the release latency budget.
+        let budget = if cfg!(debug_assertions) {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_millis(SQLITE_QUERY_DEADLINE_MS)
+        };
+        let deadline = Instant::now() + budget;
+        search_sharded_until(
             root,
             project,
             cross_project,
@@ -1719,9 +1702,23 @@ mod tests {
 
 #[test]
 fn expired_search_does_not_wait_for_collection_lock() {
-    let _busy = LOCK.lock().unwrap();
+    let root = crate::storage::tests::temp_root("busy-collection");
+    let _busy = ROOTS.lock_file(&root).unwrap();
+    let other = root.join("independent-collection");
+    assert!(matches!(
+        search_sharded_until(
+            &other,
+            None,
+            false,
+            "model",
+            &[1.0],
+            1,
+            Instant::now() + Duration::from_secs(2)
+        ),
+        Err(ShardSearchError::NoShards)
+    ));
     let result = search_sharded_until(
-        Path::new("."),
+        &root.join("."),
         None,
         false,
         "model",
@@ -1730,4 +1727,5 @@ fn expired_search_does_not_wait_for_collection_lock() {
         Instant::now() + Duration::from_millis(3),
     );
     assert_eq!(result.err(), Some(ShardSearchError::DeadlineExceeded));
+    fs::remove_dir(root).unwrap();
 }

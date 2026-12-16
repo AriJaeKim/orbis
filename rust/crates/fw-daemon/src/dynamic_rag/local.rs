@@ -14,7 +14,7 @@ use std::{
     collections::BTreeSet,
     fmt,
     path::{Path, PathBuf},
-    sync::{Arc, mpsc},
+    sync::{Arc, atomic::AtomicUsize, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -35,6 +35,7 @@ pub struct CompositeLocalRagRetriever {
     store: Arc<std::sync::OnceLock<ThreadStore>>,
     rag_backend: Option<Arc<dyn RagBackend>>,
     vectors: Option<Arc<dyn RagVectorProvider>>,
+    vector_workers: Arc<AtomicUsize>,
     #[cfg(test)]
     vector_stage_timeout: Duration,
     federated: Option<Arc<dyn RagRetriever>>,
@@ -60,6 +61,7 @@ impl CompositeLocalRagRetriever {
             store: Default::default(),
             rag_backend: None,
             vectors: None,
+            vector_workers: Default::default(),
             #[cfg(test)]
             vector_stage_timeout: Duration::from_millis(VECTOR_STAGE_TIMEOUT_MS),
             federated: None,
@@ -323,8 +325,15 @@ impl RagRetriever for CompositeLocalRagRetriever {
                     let cap = self.vector_stage_timeout;
                     let budget = cap.min(timeout.saturating_sub(started.elapsed()));
                     let top_k = max_hits.max(1);
-                    let result =
-                        run_vector_stage(provider, query, project, metadata_only, top_k, budget);
+                    let result = run_vector_stage(
+                        &self.vector_workers,
+                        provider,
+                        query,
+                        project,
+                        metadata_only,
+                        top_k,
+                        budget,
+                    );
                     if let VectorSearch::Verified { hits, stale } = &result {
                         times.retrieval.stale_excluded_count = *stale;
                         if *stale > 0 || !hits.is_empty() {
@@ -380,21 +389,21 @@ impl RagRetriever for CompositeLocalRagRetriever {
 // An uncooperative third-party provider may outlive its receiver. Charge
 // admission until the actual worker exits, including panic and spawn failure.
 const MAX_VECTOR_WORKERS: usize = 8;
-struct WorkerSlot<'a>(&'a std::sync::atomic::AtomicUsize);
+struct WorkerSlot(Arc<AtomicUsize>);
 
-impl<'a> WorkerSlot<'a> {
-    fn acquire(active: &'a std::sync::atomic::AtomicUsize) -> Result<Self, VectorFallbackReason> {
+impl WorkerSlot {
+    fn acquire(active: &Arc<AtomicUsize>) -> Result<Self, VectorFallbackReason> {
         use std::sync::atomic::Ordering::Relaxed;
         #[allow(deprecated)] // try_update is newer than the daemon's Rust 1.89 minimum.
         active
             .fetch_update(Relaxed, Relaxed, |n| {
                 (n < MAX_VECTOR_WORKERS).then_some(n + 1)
             })
-            .map(|_| Self(active))
+            .map(|_| Self(Arc::clone(active)))
             .map_err(|_| VectorFallbackReason::WorkerSaturated)
     }
 }
-impl Drop for WorkerSlot<'_> {
+impl Drop for WorkerSlot {
     fn drop(&mut self) {
         self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -402,6 +411,7 @@ impl Drop for WorkerSlot<'_> {
 
 /// Run one vector search on a worker so a slow embedder or shard scan cannot stall the turn.
 fn run_vector_stage(
+    active: &Arc<AtomicUsize>,
     provider: &Arc<dyn RagVectorProvider>,
     query: &str,
     project: Option<&str>,
@@ -412,9 +422,8 @@ fn run_vector_stage(
     if budget.is_zero() {
         return VectorSearch::Fallback(VectorFallbackReason::StageTimeout);
     }
-    static ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let deadline = Instant::now() + budget;
-    let slot = match WorkerSlot::acquire(&ACTIVE) {
+    let slot = match WorkerSlot::acquire(active) {
         Ok(slot) => slot,
         Err(reason) => return VectorSearch::Fallback(reason),
     };
@@ -498,18 +507,21 @@ mod tests {
 
     #[test]
     fn eight_busy_workers_report_saturation_without_charging_a_ninth_slot() {
-        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-        let active = AtomicUsize::new(0);
+        use std::sync::atomic::Ordering::Relaxed;
+        let retriever = CompositeLocalRagRetriever::new();
+        let active = &retriever.vector_workers;
         let mut workers: Vec<_> = (0..8)
-            .map(|_| WorkerSlot::acquire(&active).unwrap())
+            .map(|_| WorkerSlot::acquire(active).unwrap())
             .collect();
         assert!(matches!(
-            WorkerSlot::acquire(&active),
+            WorkerSlot::acquire(&retriever.clone().vector_workers),
             Err(VectorFallbackReason::WorkerSaturated)
         ));
         assert_eq!(active.load(Relaxed), 8);
+        let other = CompositeLocalRagRetriever::new();
+        assert!(WorkerSlot::acquire(&other.vector_workers).is_ok());
         workers.pop();
-        assert!(WorkerSlot::acquire(&active).is_ok());
+        assert!(WorkerSlot::acquire(active).is_ok());
         drop(workers);
         assert_eq!(active.load(Relaxed), 0);
     }
