@@ -21794,6 +21794,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 <script src="assets/schedule-run.js"></script>
 <link rel="stylesheet" href="assets/styles/thread_media.css">
 <script src="assets/thread_media.js"></script>
+<script src="assets/rich_text_markdown.js"></script>
 <script src="assets/model_catalog_panel.js"></script>
 <script src="assets/operator_panel.js"></script>
 <script src="assets/model_drift_panel.js"></script>
@@ -57444,9 +57445,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
 
   function appendInlineRich(parent, text) {
     const src = String(text || "");
+    const localPathSrc = window.fwRichMarkdown?.LOCAL_PATH_LINK_SOURCE || /(?:file:\/\/\/|[A-Za-z]:[\\/]|%[A-Za-z_][A-Za-z0-9_]*%[\\/]|~[\\/]|\$HOME[\\/]|\.{1,2}[\\/]|\/(?!\/))[^)\n]+/.source;
     const pattern = new RegExp("(" + [
       /`[^`\n]+?`|!\[([^\]\n]*)\]\(([^)\n]+)\)/.source,
-      /\[([^\]\n]+)\]\((orbis-thread:\/\/([A-Za-z0-9][\w.:-]{0,95})|https?:\/\/[^\s)]+|(?:file:\/\/\/|[A-Za-z]:[\\/]|\/(?!\/))[^)\n]+)\)/.source,
+      "\\[([^\\]\\n]+)\\]\\((orbis-thread:\\/\\/([A-Za-z0-9][\\w.:-]{0,95})|https?:\\/\\/[^\\s)]+|" + localPathSrc + ")\\)",
       /\*\*[^*\n]+?\*\*|\*[^*\n]+?\*|\bthread:([A-Za-z0-9][\w.:-]{1,95})/.source
     ].join("|") + ")", "g");
     let last = 0, match;
@@ -57490,9 +57492,14 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         } else {
           if (window.fwThreadMedia?.append(parent, href, label)) { last = pattern.lastIndex; continue; }
           if (window.fwThreadMedia?.documentLink?.(parent, href, label)) { last = pattern.lastIndex; continue; }
-          const path = document.createElement("code");
-          path.textContent = label; path.title = href;
-          parent.appendChild(path);
+          if (window.fwRichMarkdown?.createPathChipEl) {
+            parent.appendChild(window.fwRichMarkdown.createPathChipEl(document, label, href));
+          } else {
+            const path = document.createElement("span");
+            path.className = "fw-md-path-chip";
+            path.textContent = label; path.title = href;
+            parent.appendChild(path);
+          }
         }
       } else if (token.startsWith("**") && token.endsWith("**")) {
         const strong = document.createElement("strong");
@@ -57565,6 +57572,12 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         i++;
         continue;
       }
+      if (window.fwRichMarkdown?.isTableStart(lines, i)) {
+        const tbl = window.fwRichMarkdown.renderMarkdownTable(lines, i, document, appendInlineRich);
+        container.appendChild(tbl.element);
+        i = tbl.nextIndex;
+        continue;
+      }
       if (/^\s*[-*•]\s+/.test(line)) {
         const ul = document.createElement("ul");
         while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
@@ -57594,7 +57607,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         !lines[i].trim().startsWith("```") &&
         !/^(#{1,3})\s+/.test(lines[i].trim()) &&
         !/^\s*[-*•]\s+/.test(lines[i]) &&
-        !/^\s*\d+\.\s+/.test(lines[i])
+        !/^\s*\d+\.\s+/.test(lines[i]) &&
+        !(window.fwRichMarkdown?.isTableStart(lines, i))
       ) {
         paraLines.push(lines[i]);
         i++;

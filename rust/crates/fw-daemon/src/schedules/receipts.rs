@@ -36,7 +36,7 @@ pub(super) fn settle(
 ) -> std::io::Result<()> {
     match result {
         Ok(Ok(_)) => ticket.confirm(200),
-        Ok(Err(reason)) if mode == ExecutionMode::Console && reason == CONSOLE_BUSY => {
+        Ok(Err(reason)) if is_deferrable_admission(mode, reason) => {
             ticket.release()
         }
         _ => ticket.unknown(),

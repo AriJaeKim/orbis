@@ -399,7 +399,7 @@ impl ScheduleRoutes {
                         .and_then(crate::schedules::explicit_schedule_provider)
                         .ok_or("schedule_provider_required")?;
                     body["provider"] = json!(provider);
-                    body["model"] = json!(run.model);
+                    body["model"] = json!(req.model.as_deref().or(run.model.as_deref()));
                 }
                 let mut response = crate::web_host_routes::respond_api_prompt_with_stores(
                     None,

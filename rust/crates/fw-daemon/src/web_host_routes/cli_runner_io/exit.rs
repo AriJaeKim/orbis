@@ -45,11 +45,15 @@ const MARKERS: &[(&str, &[&str])] = &[
     (
         "authentication",
         &[
-            "unauthorized",
+            "authentication required",
             "authentication failed",
+            "please log in",
             "not logged in",
-            "signed out",
             "not authenticated",
+            "signed out",
+            "unauthorized",
+            "sign in",
+            "oauth",
         ],
     ),
     (
@@ -130,12 +134,41 @@ impl CliExit {
         self.valid().then_some(self)
     }
 
+    pub(crate) fn actionable_message(&self) -> Option<&'static str> {
+        if !matches!(self.failure_category.as_str(), "authentication" | "auth_error") {
+            return None;
+        }
+        Some(match self.provider.as_str() {
+            "agy" => {
+                "Antigravity CLI is signed out — run `agy login` on the host machine, or pick another model."
+            }
+            "gemini" => {
+                "Gemini CLI is signed out — run `gemini` to sign in on the host machine, or pick another model."
+            }
+            "claude" => {
+                "Claude CLI is signed out — run `claude login` on the host machine, or pick another model."
+            }
+            "codex" => {
+                "Codex CLI is signed out — run `codex login` on the host machine, or pick another model."
+            }
+            _ => "The provider's CLI is signed out — sign in on the host machine, or pick another model.",
+        })
+    }
+
     pub(crate) fn summary(&self) -> String {
         format!(
             "{PREFIX}{}",
             serde_json::to_string(self).expect("CLI receipt")
         )
     }
+}
+
+pub(crate) fn stderr_indicates_auth_prompt(stderr: &[u8]) -> bool {
+    let lower = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    MARKERS
+        .iter()
+        .find(|(category, _)| *category == "authentication")
+        .is_some_and(|(_, markers)| markers.iter().any(|m| lower.contains(*m)))
 }
 
 pub(crate) fn cli_exit_failure(
@@ -249,5 +282,38 @@ mod tests {
             forged[field] = json!("secret");
             assert!(CliExit::from_error(&forged).is_none());
         }
+    }
+
+    #[test]
+    fn cli_auth_errors_surface_actionable_provider_messages() {
+        use crate::web_host_routes::prompt_contract::retry_trace_detail;
+        for (provider, stderr, expected_cmd) in [
+            ("agy", b"Error: Authentication required (OAuth token expired)" as &[u8], "agy login"),
+            ("agy", b"Please log in to continue", "agy login"),
+            ("gemini", b"Please sign in to your account", "gemini"),
+            ("claude", b"Not logged in. Run login.", "claude login"),
+            ("codex", b"HTTP 401 Unauthorized", "codex login"),
+            ("codex", b"oauth refresh failed", "codex login"),
+        ] {
+            let err = cli_exit_failure(provider, Some(1), stderr, b"");
+            let response = prompt_backend_error_response(&err.to_string());
+            assert_eq!(response.status, 502);
+            let body: Value = serde_json::from_slice(&response.body).unwrap();
+            let msg = body["error"]["message"].as_str().unwrap();
+            assert!(
+                msg.contains(expected_cmd),
+                "provider={provider} stderr={:?} got message={msg:?}",
+                String::from_utf8_lossy(stderr)
+            );
+            assert!(
+                !msg.contains("updating or signed out"),
+                "should not return generic CLI failure message: {msg:?}"
+            );
+            assert_eq!(body["error"]["failure_category"], "authentication");
+            assert_eq!(body["error"]["detail"], "authentication");
+            assert!(retry_trace_detail(&err).contains(expected_cmd));
+            assert!(stderr_indicates_auth_prompt(stderr));
+        }
+        assert!(!stderr_indicates_auth_prompt(b"connection reset by peer"));
     }
 }
