@@ -50,12 +50,17 @@ pub(super) struct RetryState {
     /// First refused admission, preserved across repeated busy responses.
     pub(super) busy_since: BTreeMap<String, i64>,
     pub(super) recover_orphans: bool,
+    orphan_retries: BTreeMap<String, RecoveredOrphan>,
     /// Occurrences that already used their retry.
     pub(super) attempted: BTreeSet<String>,
     /// Completed outcomes awaiting retry of store persistence (never re-dispatched).
     pub(super) pending_commits: Vec<(DispatchedOccurrenceOutcome, super::schedule_output::Output)>,
     /// Output files whose atomic write failed and should be retried without re-dispatching.
     pub(super) pending_outputs: Vec<(String, String, super::schedule_output::Output)>,
+    /// Manual occurrences enqueued on this service via `request_manual_run` (scoped recovery).
+    pub(super) manual_occurrences: BTreeSet<String>,
+    /// Pre-acquired `.started` locks held by this service for its own manual occurrences.
+    pub(super) manual_claims: BTreeMap<String, crate::storage::FileLock>,
 }
 
 pub(super) struct RetryEntry {
@@ -139,9 +144,7 @@ impl ScheduleService {
     }
 
     pub(super) fn lock_retries(&self) -> MutexGuard<'_, RetryState> {
-        self.retries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.retries.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Queue the one retry of a transiently failed occurrence. `false` means the
@@ -198,7 +201,13 @@ impl ScheduleService {
         let config = OnceCell::new();
         state.waiting.sort_by_key(|entry| entry.ready_at_ms);
         for mut entry in std::mem::take(&mut state.waiting) {
-            if entry.ready_at_ms > now_ms {
+            // A failed timeout commit leaves the expired run queued for settlement only.
+            if entry.ready_at_ms > now_ms
+                || state.busy_since.get(&entry.run.occurrence_id).is_some_and(|start| {
+                    now_ms.saturating_sub(*start)
+                        >= crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as i64
+                })
+            {
                 state.waiting.push(entry);
                 continue;
             }
@@ -246,6 +255,9 @@ impl ScheduleService {
                 }
             } else if matches!(self.store.get(&run.schedule_id), Ok(None)) {
                 state.attempted.remove(&run.occurrence_id);
+                state.busy_since.remove(&run.occurrence_id);
+                state.manual_claims.remove(&run.occurrence_id);
+                state.manual_occurrences.remove(&run.occurrence_id);
                 continue;
             }
             if ram_blocked() {
@@ -346,9 +358,7 @@ impl ScheduleService {
 
     // The backlog is plain data, so a poisoned lock still holds a usable queue.
     fn lock_pending(&self) -> MutexGuard<'_, VecDeque<DueScheduleRun>> {
-        self.pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub(crate) fn annotate_run(&self, schedule: &mut serde_json::Value) {
@@ -384,7 +394,8 @@ impl ScheduleService {
 
     // Acquire before creating any Pending record, including manual requests
     // before the first tick. Keep ownership through busy waits and shutdown.
-    // Edit-only services never enqueue or tick, so they never take this lock.
+    // Edit-only services never run background ticks or orphan recovery, so
+    // they never take this lock.
     fn ensure_worker(&self) -> Result<(), ScheduleError> {
         let Some(path) = &self.store.path else {
             return Ok(());
@@ -413,16 +424,44 @@ impl ScheduleService {
         Ok(pending)
     }
 
+    fn enqueue_manual_run(
+        &self,
+        id: &str,
+        now_ms: i64,
+        preclaim: bool,
+    ) -> Result<ScheduleRecord, ScheduleError> {
+        let mut pending = self.reserve_pending()?;
+        let (record, run, claim) = self.store.run_now_with_claim(id, now_ms, preclaim)?;
+        if preclaim {
+            let mut retries = self.lock_retries();
+            retries.manual_occurrences.insert(run.occurrence_id.clone());
+            if let Some(lock) = claim {
+                retries.manual_claims.insert(run.occurrence_id.clone(), lock);
+            }
+        }
+        pending.push_back(run);
+        self.wake.notify_all();
+        Ok(record)
+    }
+
     /// Record a manual run and queue it for the next tick. Never dispatches on
     /// the caller's thread. Fails with [`ScheduleError::Backlogged`] when the
     /// backlog is full, before anything is recorded.
     pub fn request_run(&self, id: &str, now_ms: i64) -> Result<ScheduleRecord, ScheduleError> {
         self.ensure_worker()?;
-        let mut pending = self.reserve_pending()?;
-        let (record, run) = self.store.run_now(id, now_ms)?;
-        pending.push_back(run);
-        self.wake.notify_all();
-        Ok(record)
+        self.enqueue_manual_run(id, now_ms, false)
+    }
+
+    /// Record a manual run and queue it without taking the primary scheduler's
+    /// worker lock (used by `EditOnly` / `--shared-state` daemons alongside a
+    /// live primary scheduler). Acquires the occurrence claim atomically with
+    /// persistence so a restarting primary sees live ownership immediately.
+    pub fn request_manual_run(
+        &self,
+        id: &str,
+        now_ms: i64,
+    ) -> Result<ScheduleRecord, ScheduleError> {
+        self.enqueue_manual_run(id, now_ms, true)
     }
 
     fn collect_due_catalog_loops<'a>(
@@ -546,7 +585,7 @@ impl ScheduleService {
     fn reconcile_pending(&self, now_ms: i64, report: &mut ScheduleTickReport) {
         let pending = self.lock_pending();
         let mut state = self.lock_retries();
-        if !state.recover_orphans && state.busy_since.is_empty() {
+        if !state.recover_orphans && state.busy_since.is_empty() && self.store.path.is_none() {
             return;
         }
         let timeout = crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as i64;
@@ -557,22 +596,22 @@ impl ScheduleService {
         } = &mut *state;
         let queued: BTreeSet<_> = waiting.iter().map(|e| &e.run.occurrence_id).collect();
         busy_since.retain(|id, _| queued.contains(id));
-        let expired: BTreeSet<_> = state
+        let mut expired: BTreeSet<_> = state
             .busy_since
             .iter()
             .filter(|(_, start)| now_ms.saturating_sub(**start) >= timeout)
             .map(|(id, _)| id.clone())
             .collect();
-        if !state.recover_orphans && expired.is_empty() {
-            return;
-        }
-        state
-            .waiting
-            .retain(|e| !expired.contains(&e.run.occurrence_id));
         let owned: BTreeSet<_> = pending
             .iter()
             .map(|run| &run.occurrence_id)
-            .chain(state.waiting.iter().map(|e| &e.run.occurrence_id))
+            .chain(
+                state
+                    .waiting
+                    .iter()
+                    .filter(|e| !expired.contains(&e.run.occurrence_id))
+                    .map(|e| &e.run.occurrence_id),
+            )
             .chain(
                 state
                     .pending_commits
@@ -580,21 +619,33 @@ impl ScheduleService {
                     .map(|(outcome, _)| &outcome.occurrence_id),
             )
             .collect();
-        match self
-            .store
-            .reconcile_pending(now_ms, &owned, &expired, report)
-        {
-            Ok((failed, active)) => {
+        // Deleted claims and deferred reconciliation can outlive pending history.
+        let (unowned, mut recovered) = self.store.recovery_candidates(&owned).unwrap_or_else(|err| {
+            report.store_error.get_or_insert_with(|| format_error_outcome(&err));
+            (false, Vec::new())
+        });
+        if !unowned && !state.recover_orphans && expired.is_empty() {
+            drop((state, pending));
+            self.reconcile_orphan_threads_and_delegates(recovered, now_ms);
+            return;
+        }
+        match self.store.reconcile_pending(now_ms, &owned, &mut expired, report) {
+            Ok((failed, active, settled)) => {
                 report.failed += failed;
+                state.waiting.retain(|e| !expired.contains(&e.run.occurrence_id));
+                for id in &expired {
+                    state.busy_since.remove(id);
+                }
                 state.recover_orphans = active;
+                recovered.extend(settled);
             }
             Err(err) => {
                 state.recover_orphans = true;
-                report
-                    .store_error
-                    .get_or_insert_with(|| format_error_outcome(&err));
+                report.store_error.get_or_insert_with(|| format_error_outcome(&err));
             }
         }
+        drop((state, pending));
+        self.reconcile_orphan_threads_and_delegates(recovered, now_ms);
     }
 
     /// Run one scheduler pass: take the manual backlog, collect cadence-due runs

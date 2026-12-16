@@ -254,6 +254,49 @@ impl ThreadStore {
         Ok(file)
     }
 
+    fn thread_prompt_lock_path(&self, id: &str) -> PathBuf {
+        if validate_id(id).is_ok() {
+            self.threads_dir.join(format!("{id}.prompt.lock"))
+        } else {
+            let digest = blake3::hash(id.as_bytes()).to_hex();
+            self.threads_dir
+                .join(format!("ext-{}.prompt.lock", &digest[..32]))
+        }
+    }
+
+    /// Acquire a non-blocking cross-process lock for executing a prompt on `id`.
+    /// Returns `Ok(None)` when another daemon (e.g. DEV or PROD on shared state)
+    /// already holds the lock for this thread.
+    pub(crate) fn try_lock_thread_prompt(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::storage::FileLock>, StoreError> {
+        let path = self.thread_prompt_lock_path(id);
+        Ok(crate::storage::lock(&path)?)
+    }
+
+    /// Probe whether another process currently holds the prompt lock for `id`,
+    /// without creating the lock file if absent.
+    pub(crate) fn has_active_thread_prompt_lock(&self, id: &str) -> Result<bool, StoreError> {
+        let path = self.thread_prompt_lock_path(id);
+        Ok(crate::storage::is_locked(&path)?)
+    }
+
+    /// Acquire one of `limit` shared cross-process console prompt admission slots.
+    /// Returns `Ok(None)` when all slots are currently held across shared-state daemons.
+    pub(crate) fn try_lock_console_slot(
+        &self,
+        limit: usize,
+    ) -> Result<Option<crate::storage::FileLock>, StoreError> {
+        for slot in 0..limit {
+            let path = self.threads_dir.join(format!(".prompt-slot-{slot}.lock"));
+            if let Some(lock) = crate::storage::lock(&path)? {
+                return Ok(Some(lock));
+            }
+        }
+        Ok(None)
+    }
+
     /// Create and atomically persist a new thread.
     pub fn create_thread(
         &self,

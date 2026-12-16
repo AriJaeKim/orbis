@@ -395,6 +395,7 @@ fn preview_saved_reports_halt_reason_when_cadence_would_pause_the_schedule() {
     let due_ms = rfc3339_ms("2027-03-13T00:00:00Z");
     let persisted = PersistedSchedules {
         version: SCHEDULES_FILE_VERSION,
+        orphan_retries: BTreeMap::new(),
         items: vec![ScheduleRecord {
             auto_retire: false,
             stall: None,

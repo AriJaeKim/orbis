@@ -110,7 +110,7 @@ const EMPTY_ENGINE = {
   limits: { max_open_prs: null, max_concurrent_agents: null, max_backlog_items: null },
 };
 
-async function toggles(payload?: Json) {
+export async function toggles(payload?: Json) {
   const reply = shouldUseBrowserDaemonTransport(isLiveTauri())
     ? await browserDaemonFetchJson({
       method: payload ? "PATCH" : "GET", path: TOGGLES, body: payload, requireSchemaVersion: true,

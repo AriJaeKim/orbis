@@ -31,13 +31,40 @@ impl fmt::Debug for WebHostConfig {
 }
 
 impl WebHostConfig {
+    #[cfg(test)]
     pub(super) fn begin_thread_prompt(&self, id: &str) -> Option<ActiveThreadPrompt<'_>> {
+        self.begin_thread_prompt_with_lock(id, None)
+    }
+
+    pub(super) fn begin_thread_prompt_with_lock(
+        &self,
+        id: &str,
+        prelocked: Option<crate::storage::FileLock>,
+    ) -> Option<ActiveThreadPrompt<'_>> {
         use std::collections::btree_map::Entry;
 
         let mut active = self
             .active_thread_prompts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if active.contains_key(id) {
+            return None;
+        }
+        let file_lock = if let Some(lock) = prelocked {
+            Some(lock)
+        } else if let Some(store) = &self.prompt_threads {
+            let store = store.lock().ok()?;
+            match store.try_lock_thread_prompt(id) {
+                Ok(Some(lock)) => Some(lock),
+                Ok(None) => return None,
+                Err(error) => {
+                    eprintln!("warning: thread prompt lock failed for {id}: {error}");
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
         let Entry::Vacant(entry) = active.entry(id.to_owned()) else {
             return None;
         };
@@ -52,6 +79,7 @@ impl WebHostConfig {
             id: id.to_owned(),
             signal,
             previous,
+            _file_lock: file_lock,
         })
     }
 
@@ -65,23 +93,35 @@ impl WebHostConfig {
         store: &Mutex<ThreadStore>,
         status: &Value,
         now: DateTime<Utc>,
-    ) -> Option<HeldPrompt> {
+    ) -> Option<(HeldPrompt, crate::storage::FileLock)> {
         use crate::usage_limit_recovery::{LimitRecoveryCommand, limit_recovery_command};
 
         let mut held = self.held_prompts.as_ref()?.lock().ok()?;
-        let (id, _) = held.iter().find(|(id, prompt)| {
-            !self.is_thread_prompt_active(id)
-                && matches!(
+        let mut picked = None;
+        for (id, prompt) in held.iter() {
+            if self.is_thread_prompt_active(id)
+                || !matches!(
                     limit_recovery_command(&prompt.candidate, true, now.timestamp_millis(), false),
                     Some(LimitRecoveryCommand::Resume { .. })
                 )
-                && crate::dispatch_eval::exhausted_reset_ms(status, &prompt.provider, now).is_none()
-                && store
-                    .lock()
-                    .is_ok_and(|store| store.allows_limit_recovery(id, now.timestamp_millis()))
-        })?;
-        let id = id.clone();
-        held.remove(&id)
+                || crate::dispatch_eval::exhausted_reset_ms(status, &prompt.provider, now).is_some()
+            {
+                continue;
+            }
+            let Ok(store) = store.lock() else {
+                continue;
+            };
+            if !store.allows_limit_recovery(id, now.timestamp_millis()) {
+                continue;
+            }
+            if let Ok(Some(lock)) = store.try_lock_thread_prompt(id) {
+                picked = Some((id.clone(), lock));
+                break;
+            }
+        }
+        let (id, lock) = picked?;
+        let prompt = held.remove(&id)?;
+        Some((prompt, lock))
     }
 
     pub(crate) fn restore_held_prompt(&self, prompt: HeldPrompt) {

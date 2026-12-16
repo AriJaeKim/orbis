@@ -1,6 +1,7 @@
 // Pure state model, validation, secret guards, and fail-closed status normalization
 // for Fleet Watch Desktop's Provider Connect & Setup panel (Quick Connect + Advanced Granularity).
 
+import { MAX_PARALLEL_STREAMS } from "../provider-pacing/providerPacingModel";
 import { looksLikeLocalPath, looksLikeRawSecret } from "../../providerConfig";
 import { ENV_NAME } from "../../registry";
 import {
@@ -38,7 +39,7 @@ export const REASONING_EFFORTS: readonly ReasoningEffort[] = ["low", "medium", "
 export const PACING_OVERRIDES: readonly PacingOverride[] = ["auto", "burn", "hold"];
 
 export const MIN_PARALLEL_STREAMS = 1;
-export const MAX_PARALLEL_STREAMS = 32;
+export { MAX_PARALLEL_STREAMS };
 
 export const CONNECT_STATUS_LABELS: Readonly<Record<ConnectProviderStatus, string>> = {
   connected: "Connected",

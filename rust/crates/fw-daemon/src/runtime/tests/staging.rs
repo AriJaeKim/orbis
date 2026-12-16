@@ -175,6 +175,85 @@ fn shared_state_serves_separate_bundles_and_shares_edits_without_dispatch() {
 }
 
 #[test]
+fn shared_state_with_harness_executes_manual_run_now_without_background_ticks() {
+    let root = temp_root("shared-state-run-now");
+    let dir = root.join("daemon");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(root.join("prod.html"), "<html>primary</html>").unwrap();
+    fs::write(root.join("dev.html"), "<html>dev</html>").unwrap();
+    let config = json!({
+        "daemon_http": {"enabled": true, "port": 39180},
+        "daemon_web_host": {"enabled": true, "index_html_path": "prod.html"},
+        "daemon_schedules": {"enabled": true},
+        "native_harness": {"enabled": true}
+    });
+    fs::write(root.join("config.json"), config.to_string()).unwrap();
+    let mut primary = Options::for_daemon_dir(&dir).unwrap();
+    assert!(primary.schedules.enabled && primary.harness.enabled);
+    primary.http.port = 0;
+    let args = RunOverrides {
+        staging: true,
+        shared_state: true,
+        port: Some(0),
+        web_index: Some(root.join("dev.html")),
+        ..RunOverrides::default()
+    };
+    let dev = Options::for_run(&dir, &args).unwrap();
+    assert!(!dev.schedules.enabled && dev.harness.enabled && dev.shared_state);
+
+    with_live_daemon(&dir, primary, |prod, prod_token| {
+        with_live_daemon(&dir, dev, |stage, stage_token| {
+            let (code, body) = http_exchange(
+                stage,
+                "POST",
+                "/v1/schedules",
+                Some(stage_token),
+                r#"{"name":"DevManual","prompt":"ship it","route":"backlog","backlog_repo":"owner/repo","cadence":{"kind":"interval","interval_secs":3600}}"#,
+            );
+            assert_eq!(code, 201, "{body}");
+            let id = body["schedule"]["id"].as_str().unwrap().to_owned();
+
+            // Scheduler status stays honest: edit_only, background ticks off, manual Run Now noted.
+            let (list_code, list) =
+                http_exchange(stage, "GET", "/v1/schedules", Some(stage_token), "");
+            assert_eq!(list_code, 200, "{list}");
+            assert_eq!(list["scheduler"]["mode"], "edit_only", "{list}");
+            assert_eq!(list["scheduler"]["executes"], false, "{list}");
+            assert!(
+                list["scheduler"]["reason"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("Run Now")),
+                "{list}"
+            );
+
+            // Manual Run Now on shared-state DEV succeeds even while PROD holds worker.lock.
+            let run_path = format!("/v1/schedules/{id}/run");
+            let (run_code, run_body) =
+                http_exchange(stage, "POST", &run_path, Some(stage_token), "");
+            assert_eq!(run_code, 202, "{run_body}");
+            assert_eq!(run_body["queued"], true, "{run_body}");
+
+            // Wait for DEV's manual-only worker to execute the backlog-routed run to completion.
+            let detail_path = format!("/v1/schedules/{id}");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut settled = false;
+            while Instant::now() < deadline {
+                let (d_code, detail) =
+                    http_exchange(prod, "GET", &detail_path, Some(prod_token), "");
+                assert_eq!(d_code, 200, "{detail}");
+                if detail["schedule"]["run_history"][0]["status"] == "succeeded" {
+                    settled = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            assert!(settled, "manual Run Now on shared-state DEV should settle");
+        });
+    });
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn custom_config_controls_web_index_and_port_without_changing_the_state_root() {
     let root = temp_root("shared-state-config");
     let path = root.join("alternate.json");

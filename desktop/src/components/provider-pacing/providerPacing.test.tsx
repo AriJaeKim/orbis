@@ -22,17 +22,17 @@ describe("provider pacing", () => {
     expect(createDefaultProviderPacing().claude.mode).toBe("auto");
   });
 
-  it.each([0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1])(
+  it.each([0, -1, 1.5, 65, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1])(
     "rejects %s as a stream limit",
     (maxParallelStreams) => {
       expect(validateProviderPacing({ ...createDefaultProviderPacing().claude, maxParallelStreams }))
-        .toContain("Max parallel streams must be a positive whole number or unlimited.");
+        .toContain("Max parallel streams must be a whole number from 1 to 64 or unlimited.");
     },
   );
 
-  it("accepts equal caps and a positive integer stream limit", () => {
+  it.each([1, 37, 64])("accepts equal caps and %s streams", (maxParallelStreams) => {
     expect(validateProviderPacing({
-      mode: "catch_up", reserve5hPct: 50, hardCapPct: 50, maxParallelStreams: 1,
+      mode: "catch_up", reserve5hPct: 50, hardCapPct: 50, maxParallelStreams,
     })).toEqual([]);
   });
 

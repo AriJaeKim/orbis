@@ -146,6 +146,7 @@ class HookLoopProofTests(unittest.TestCase):
             (service, "runs.extend(loop_runs)", "due collection"),
             (service, "self.dispatch_runs(runs,", "due collection"),
             ("schedule_output", "self.dispatcher.dispatch(run)", "executing prompt dispatcher"),
+            (runtime, "        open_schedules()\n", "executing prompt dispatcher"),
             (runtime, "PromptExecutorScheduleDispatcher::for_harness", "executing prompt dispatcher"),
             ("schedule_runner", "self.executor.execute(&req)", "executing prompt dispatcher"),
         ):

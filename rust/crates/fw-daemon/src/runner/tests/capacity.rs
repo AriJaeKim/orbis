@@ -127,3 +127,56 @@ fn capacity_rejection_does_not_persist_delegate_or_emit_failure_wake_and_allows_
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn saved_stream_limit_serializes_admission_across_parents_and_releases_on_completion() {
+    use crate::toggles::{TogglePatch, ToggleStore};
+    use std::sync::Barrier;
+
+    let root = temp_root("fw-delegate-streams");
+    let runner = Arc::new(CappedStubRunner::new(8));
+    let svc = SessionService::new(ThreadStore::open(&root).unwrap(), runner.clone());
+    let toggles = ToggleStore::new(&root);
+    let set = |streams: &str, agents: &str| {
+        let patch: TogglePatch = serde_json::from_value(serde_json::json!({
+            "auto_delegation": {
+                "enabled": true, "mode": "smart", "max_streams": streams, "agent_count": agents
+            }
+        })).unwrap();
+        toggles.apply_patch(&patch, 1).unwrap();
+    };
+    set("1", "9");
+    parent_thread(&svc, "first");
+    parent_thread(&svc, "second");
+    let barrier = Barrier::new(2);
+    let start = |id, parent| {
+        barrier.wait();
+        svc.create_delegate(delegate_request(id, parent), Utc::now())
+    };
+    let (a, b) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| start("a", "first"));
+        let b = start("b", "second");
+        (a.join().unwrap(), b)
+    });
+    let (winner, rejected, retry) = match (a, b) {
+        (Ok((run, _)), Err(err)) => (run, err, delegate_request("b", "second")),
+        (Err(err), Ok((run, _))) => (run, err, delegate_request("a", "first")),
+        _ => panic!("exactly one delegate must be admitted"),
+    };
+    assert!(matches!(rejected, ServiceError::Runner(RunnerError::AtCapacity { limit: 1 })));
+    assert!(svc.wakeup_events().is_empty());
+    runner.finish_success(&winner.id, "done").unwrap();
+    svc.create_delegate(retry, Utc::now()).unwrap();
+
+    // One agent per prompt is not a global concurrency limit.
+    for (streams, id) in [("2", "c"), ("auto", "d"), ("unlimited", "e"), ("64", "f")] {
+        set(streams, "1");
+        svc.create_delegate(delegate_request(id, "first"), Utc::now()).unwrap();
+    }
+    set("2", "64");
+    assert!(matches!(
+        svc.create_delegate(delegate_request("g", "second"), Utc::now()),
+        Err(ServiceError::Runner(RunnerError::AtCapacity { limit: 2 }))
+    ));
+    let _ = fs::remove_dir_all(&root);
+}

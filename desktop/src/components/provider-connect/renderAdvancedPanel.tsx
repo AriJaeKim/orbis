@@ -1,3 +1,4 @@
+import { StreamInput, type useProviderLimits } from "../streamSettings";
 import {
   CONNECT_AUTH_METHODS,
   CONNECT_AUTH_METHOD_LABELS,
@@ -25,6 +26,7 @@ function fieldErrorsFor(
 }
 
 export function renderAdvancedPanel({
+  limits,
   advancedPanelId,
   advancedTabId,
   baseId,
@@ -33,6 +35,7 @@ export function renderAdvancedPanel({
   focusedProviderId,
   applyAction,
 }: {
+  limits?: ReturnType<typeof useProviderLimits>;
   advancedPanelId: string;
   advancedTabId: string;
   baseId: string;
@@ -259,12 +262,16 @@ export function renderAdvancedPanel({
                 </div>
 
                 <div className="field">
+                  {limits ? <StreamInput label="Max Parallel Streams Cap" allowUnlimited
+                    value={limits.values?.[row.id] ?? "unlimited"} disabled={!limits.values}
+                    onCommit={n => limits.save(row.id, n)} /> : <>
                   <label htmlFor={`${fieldBase}-streams`}>Max Parallel Streams Cap</label>
                   <input
                     id={`${fieldBase}-streams`}
                     type="number"
                     min={MIN_PARALLEL_STREAMS}
                     max={MAX_PARALLEL_STREAMS}
+                    step={1}
                     value={row.config.maxParallelStreams}
                     onChange={(e) =>
                       applyAction({
@@ -274,6 +281,7 @@ export function renderAdvancedPanel({
                       })
                     }
                   />
+                  </>}
                   <p className="muted small">
                     Concurrent stream cap ({MIN_PARALLEL_STREAMS}–{MAX_PARALLEL_STREAMS}).
                   </p>

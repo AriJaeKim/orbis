@@ -242,6 +242,26 @@ impl LoopbackServer {
                     write_response(&mut stream, error(429, "prompt_busy"));
                     return;
                 };
+                let shared_slot = if let Some(sessions) = sessions {
+                    let store = sessions.thread_store();
+                    let Ok(guard) = store.lock() else {
+                        write_response(&mut stream, error(503, "threads_unavailable"));
+                        return;
+                    };
+                    match guard.try_lock_console_slot(MAX_CONCURRENT_WEB_PROMPTS) {
+                        Ok(Some(lock)) => Some(lock),
+                        Ok(None) => {
+                            write_response(&mut stream, error(429, "prompt_busy"));
+                            return;
+                        }
+                        Err(_) => {
+                            write_response(&mut stream, error(503, "threads_unavailable"));
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
                 let status_owned = snap.status.clone();
                 let providers_owned = snap.providers.clone();
                 let mut web_host_owned = self.web_host.clone();
@@ -265,6 +285,7 @@ impl LoopbackServer {
                     .spawn(move || {
                         let _conn_slot = conn_slot;
                         let _slot = slot;
+                        let _shared_slot = shared_slot;
                         let response = match parse_head(&raw_owned) {
                             Ok(parsed_head) => {
                                 let worker_snap = Snapshot {

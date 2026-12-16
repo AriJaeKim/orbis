@@ -152,9 +152,30 @@ fn auto_delegation_round_trip_and_bounds() {
     });
     let patch = parse_toggle_patch(valid.to_string().as_bytes()).unwrap();
     store.apply_patch(&patch, 1).unwrap();
-    assert_eq!(store.load().unwrap().auto_delegation, patch.auto_delegation);
+    assert_eq!(
+        serde_json::to_value(store.load().unwrap().auto_delegation).unwrap(),
+        valid["auto_delegation"]
+    );
+
+    // Another client disables delegation and changes the agent count before
+    // the original client submits its stream-only edit.
+    for edit in [
+        json!({"enabled": false, "mode": "off", "agent_count": "9"}),
+        json!({"max_streams": "3"}),
+    ] {
+        let patch = parse_toggle_patch(json!({"auto_delegation": edit}).to_string().as_bytes()).unwrap();
+        store.apply_patch(&patch, 2).unwrap();
+    }
+    assert_eq!(
+        serde_json::to_value(store.load().unwrap().auto_delegation).unwrap(),
+        json!({"enabled": false, "mode": "off", "agent_count": "9", "max_streams": "3"})
+    );
 
     for invalid in [
+        json!({"auto_delegation": {}}),
+        json!({"auto_delegation": {"mode": "off"}}),
+        json!({"auto_delegation": {"enabled": false}}),
+        json!({"auto_delegation": {"max_streams": null}}),
         json!({"auto_delegation": {"enabled": true, "mode": "off", "max_streams": "auto", "agent_count": "auto"}}),
         json!({"auto_delegation": {"enabled": false, "mode": "smart", "max_streams": "auto", "agent_count": "auto"}}),
         json!({"auto_delegation": {"enabled": true, "mode": "bogus", "max_streams": "auto", "agent_count": "auto"}}),

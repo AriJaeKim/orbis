@@ -96,14 +96,14 @@ export function formatEntryTimestamp(createdAt?: string): string | null {
 }
 
 /** "auto" lets the orchestrator choose the stream count. */
-export type DelegateStreams = number | "auto";
+export type DelegateStreams = number | "auto" | "unlimited";
 
 export interface DelegateSetting {
   mode: DelegateMode;
   streams: DelegateStreams;
 }
 
-export const DELEGATE_STREAM_OPTIONS: readonly DelegateStreams[] = ["auto", 2, 4, 6, 8] as const;
+export const DELEGATE_STREAM_OPTIONS: readonly DelegateStreams[] = ["auto", 2, 4, 6, 8, "unlimited"] as const;
 
 export interface PromptRequest {
   text: string;
@@ -142,7 +142,7 @@ export function formatDelegateLabel(d: DelegateSetting): string {
   const mode = DELEGATE_MODES.find((m) => m.value === d.mode)?.label ?? "Off";
   return d.mode === "off"
     ? "Auto-Delegate: Off"
-    : `Auto-Delegate: ${mode} · ${d.streams === "auto" ? "Auto" : `${d.streams}x`}`;
+    : `Auto-Delegate: ${mode} · ${typeof d.streams === "number" ? `${d.streams}x` : formatStreamsOption(d.streams)}`;
 }
 
 export function formatClarifyLabel(on: boolean): string {
@@ -195,7 +195,7 @@ export function saveDraft(text: string, storage: StorageLike | undefined = defau
 }
 
 export function formatStreamsOption(s: DelegateStreams): string {
-  return s === "auto" ? "Auto" : String(s);
+  return s === "auto" ? "Auto" : s === "unlimited" ? "Unlimited" : String(s);
 }
 
 /** Escape closes the delegate menu first; only with the menu closed does it go back. */
