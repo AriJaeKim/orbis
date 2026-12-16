@@ -152,7 +152,7 @@ test("Main Console is pinned after filters and only its active transcript receiv
   document.head.append(css);
   sidebar.nextElementSibling.append($("orchPage"));
   $("orchPage").classList.add("is-docked-main");
-  $("orchStream").innerHTML = '<article class="orch-entry" data-kind="assistant"><div class="fw-md"><p>Text</p><pre>code</pre></div></article>';
+  $("orchStream").innerHTML = '<article class="orch-entry" data-kind="assistant"><div class="fw-md"><p>Text</p><pre><code>code</code></pre></div></article>';
   ctx.setActiveChatThread("main-console");
   assert.equal(button.getAttribute("aria-current"), "page");
   const style = sel => window.getComputedStyle(document.querySelector("#orchStream " + sel));
@@ -161,7 +161,12 @@ test("Main Console is pinned after filters and only its active transcript receiv
   const entry = $("orchStream").firstElementChild;
   for (const kind of ["system", "delegate", "user", "assistant"]) {
     entry.dataset.kind = kind;
-    assert.equal(style("p").lineHeight === "1.6", ["user", "assistant"].includes(kind), kind);
+    const editorial = ["user", "assistant"].includes(kind);
+    assert.equal(style("p").lineHeight === "1.6", editorial, kind);
+    assert.equal(style("pre").lineHeight === "1.5", editorial, kind + " pre");
+    for (const tag of ["pre", "code"]) {
+      assert.equal(style(tag).fontVariantNumeric === "tabular-nums", editorial, kind + " " + tag);
+    }
   }
   ctx.setActiveChatThread("other");
   assert.equal(button.hasAttribute("aria-current"), false);

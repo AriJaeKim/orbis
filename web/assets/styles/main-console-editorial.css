@@ -183,12 +183,12 @@
 #fwChatsSidebar:has(#chatsMainConsoleBtn[aria-current]) + .fw-chats-main #orchStream .orch-entry:is([data-kind="assistant"], [data-kind="user"]):not(.fw-subs-card) .fw-md p:not(:last-child) {
   margin: 0 0 0.65em;
 }
-#fwChatsSidebar:has(#chatsMainConsoleBtn[aria-current]) + .fw-chats-main #orchStream .fw-md :is(pre, code),
+#fwChatsSidebar:has(#chatsMainConsoleBtn[aria-current]) + .fw-chats-main #orchStream .orch-entry:is([data-kind="assistant"], [data-kind="user"]):not(.fw-subs-card) .fw-md :is(pre, code),
 #fwChatsSidebar:has(#chatsMainConsoleBtn[aria-current]) + .fw-chats-main .orch-subtitle {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
-#fwChatsSidebar:has(#chatsMainConsoleBtn[aria-current]) + .fw-chats-main #orchStream .fw-md pre {
+#fwChatsSidebar:has(#chatsMainConsoleBtn[aria-current]) + .fw-chats-main #orchStream .orch-entry:is([data-kind="assistant"], [data-kind="user"]):not(.fw-subs-card) .fw-md pre {
   font-size: 0.8125rem;
   line-height: 1.5;
   overflow-x: auto;

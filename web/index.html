@@ -34770,7 +34770,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       }
       if (turn.wrap) return;
       fwResolvedRoute = null;
-      showRouteDecision("");
+      if (typeof showRouteDecision === "function") showRouteDecision("");
       const info = getLiveRoutingTelemetry();
       if (typeof window.fwOrbitEmitRealTrace === "function") {
         try {
@@ -36215,7 +36215,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             const explanation = [route || "Route unknown", auto ? policy?.category || "Automatic selection" : "Direct provider",
               policy?.routed_tier, ...(Array.isArray(policy?.matched_rules) ? policy.matched_rules : []),
               result.attempts?.length > 1 ? result.attempts.length + " attempts" : ""].filter(Boolean).join(" · ");
-            showRouteDecision(explanation);
+            if (typeof showRouteDecision === "function") showRouteDecision(explanation);
             fwResolvedRoute = { provider: provName, model: modName, effort: execution.effort };
             addEntry("assistant", label, result.reply, {
               ...execution,
