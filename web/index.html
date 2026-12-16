@@ -35954,8 +35954,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         if (stopInlineBtn) stopInlineBtn.hidden = true;
         return;
       }
-      const hasSteerText = Boolean(draft.value.trim());
-      if (hasSteerText) {
+      const hasAttachments = Boolean(window.__fwHasComposerAttachments?.());
+      const attachmentsUploading = Boolean(state.attachmentUploads);
+      const hasSendableContent = Boolean(draft.value.trim()) || hasAttachments;
+      if (hasSendableContent) {
         const queueMode = typeof window.__fwSteerQueueMode === "function" && window.__fwSteerQueueMode() === "queue";
         send.classList.remove("is-stop");
         send.classList.add("is-steer");
@@ -35963,7 +35965,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         send.setAttribute("aria-label", queueMode ? "Queue follow-up" : "Steer active turn");
         send.title = queueMode ? "Queue follow-up (Enter)" : "Steer active turn (Enter)";
         send.innerHTML = queueMode ? "+" : "↪";
-        send.disabled = false;
+        send.disabled = attachmentsUploading;
         if (stopInlineBtn) stopInlineBtn.hidden = false;
       } else {
         send.classList.remove("is-steer");
@@ -35975,6 +35977,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         send.disabled = false;
         if (stopInlineBtn) stopInlineBtn.hidden = true;
       }
+      window.__fwSteerQueue?.render?.();
     }
 
     // `threadId` names the thread whose turn starts or ends; the demo has no turn and uses the viewed thread.
@@ -36418,7 +36421,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
         event.preventDefault();
         if (!window.__fwCurrentT3?.() && (liveRunning() || demoRunning)) {
-          if (draft.value.trim()) form.requestSubmit();
+          if (draft.value.trim() || (state.attachments.length && !state.attachmentUploads)) form.requestSubmit();
           return;
         }
         if (!send.disabled) form.requestSubmit();
@@ -36481,7 +36484,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     }
     // Surfaces a detached Ad-Hoc thread in the sidebar without leaving the Main Console, so the
     // user can keep sending; on failure the prompt goes back into an empty composer.
-    function finishAdhocDispatch(result, promptText) {
+    function finishAdhocDispatch(result, promptText, canRestoreDraft) {
       if (result && result.ok && result.handled) {
         addEntry("system", "Fleet Watch", result.reply || "Done.");
         return result;
@@ -36502,7 +36505,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       }
       const errMsg = (result && result.error) || "request failed";
       addEntry("system", "Ad-Hoc", "Ad-Hoc thread not started: " + errMsg);
-      if (!draft.value.trim()) {
+      const allowRestore = canRestoreDraft === undefined
+        ? (!String(draft.value || "").trim() && !String(inline.value || "").trim() && !state.attachments.length && !(Number(state.attachmentUploads) > 0))
+        : !!canRestoreDraft;
+      if (allowRestore && !String(draft.value || "").trim() && !String(inline.value || "").trim()) {
+        inline.value = promptText;
         draft.value = promptText;
         updateGoalClarity();
       }
@@ -36532,20 +36539,141 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const adhocSend = !opts?.targetThreadId && !opts?.sideChat && !createdProject && !window.FW_PROJECTS_API?.forThread?.(window.__fwActiveChatThreadId) && isAdhocRoutingActive();
       const promptId = opts?.promptId || ("p_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8));
       window.__fwLastPromptText = promptText;
+      let detachedAttachments = [];
+      const sendThreadKey = String(window.__fwActiveChatThreadId || "");
+      const isSameComposerThread = () => String(window.__fwActiveChatThreadId || "") === sendThreadKey;
+      const MAX_COMPOSER_ATTACHMENTS = 8;
+      const failedRecoveries = window.__fwFailedAttachmentRecoveries
+        || (window.__fwFailedAttachmentRecoveries = new Map());
+      if (!window.__fwFailedAttachmentRecoveryBound && typeof document !== "undefined" && typeof document.addEventListener === "function") {
+        window.__fwFailedAttachmentRecoveryBound = true;
+        document.addEventListener("click", (ev) => {
+          const btn = ev?.target?.closest?.("[data-fw-failed-attach-action]");
+          if (!btn) return;
+          const id = btn.getAttribute("data-fw-failed-attach-id") || "";
+          const action = btn.getAttribute("data-fw-failed-attach-action") || "";
+          const rec = failedRecoveries.get(id);
+          const row = btn.closest?.(".orch-entry") || btn.parentElement;
+          const pair = row?.querySelectorAll?.(`[data-fw-failed-attach-id="${id}"]`) || [btn];
+          if (!rec) {
+            pair.forEach((el) => { el.disabled = true; });
+            return;
+          }
+          if (action === "restore") {
+            if (Number(state.attachmentUploads) > 0) {
+              window.showToast?.("Wait for current uploads to finish before restoring");
+              return;
+            }
+            if (state.attachments.length + rec.items.length > MAX_COMPOSER_ATTACHMENTS) {
+              window.showToast?.("Remove some attachments first (max " + MAX_COMPOSER_ATTACHMENTS + " files)");
+              return;
+            }
+            failedRecoveries.delete(id);
+            state.attachments = state.attachments.concat(rec.items);
+            if (!String(draft.value || "").trim() && !String(inline.value || "").trim() && rec.promptText) {
+              inline.value = rec.promptText;
+              draft.value = rec.promptText;
+            }
+            renderAttachments();
+            updateGoalClarity();
+            pair.forEach((el) => { el.disabled = true; });
+            btn.textContent = "Restored";
+          } else if (action === "discard") {
+            failedRecoveries.delete(id);
+            window.__fwReleaseAttachments?.(rec.items);
+            pair.forEach((el) => { el.disabled = true; });
+            btn.textContent = "Discarded";
+          }
+        });
+      }
+      const restoreOrStashDetachedAttachments = (items, failedPromptText) => {
+        if (!items.length) return false;
+        const composerIdle = isSameComposerThread()
+          && !String(draft.value || "").trim() && !String(inline.value || "").trim()
+          && !state.attachments.length && !(Number(state.attachmentUploads) > 0);
+        if (composerIdle) {
+          state.attachments = items.slice();
+          renderAttachments();
+          return true;
+        }
+        const saved = items.slice();
+        const recoveryId = "fa_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8);
+        while (failedRecoveries.size >= 8) {
+          const oldestKey = failedRecoveries.keys().next().value;
+          const oldest = failedRecoveries.get(oldestKey);
+          failedRecoveries.delete(oldestKey);
+          if (oldest?.items?.length) window.__fwReleaseAttachments?.(oldest.items);
+        }
+        failedRecoveries.set(recoveryId, { items: saved, promptText: failedPromptText || "" });
+        const names = saved.map((a) => String(a?.name || "file")).join(", ");
+        const entry = typeof addEntry === "function"
+          ? addEntry("system", "Attachments", "Send failed; kept separate from your current draft: " + names + " ")
+          : null;
+        if (entry?.row && typeof document !== "undefined") {
+          const restoreBtn = document.createElement("button");
+          restoreBtn.type = "button";
+          restoreBtn.className = "mini-btn";
+          restoreBtn.textContent = "Restore to composer";
+          restoreBtn.setAttribute("data-fw-failed-attach-id", recoveryId);
+          restoreBtn.setAttribute("data-fw-failed-attach-action", "restore");
+          const dismissBtn = document.createElement("button");
+          dismissBtn.type = "button";
+          dismissBtn.className = "mini-btn";
+          dismissBtn.textContent = "Discard";
+          dismissBtn.setAttribute("data-fw-failed-attach-id", recoveryId);
+          dismissBtn.setAttribute("data-fw-failed-attach-action", "discard");
+          entry.row.append(restoreBtn, " ", dismissBtn);
+        }
+        window.showToast?.("Previous send failed; its attachments were kept separate from your current draft");
+        return false;
+      };
       if (adhocSend) {
         if (!opts?.queued) {
-          inline.value = promptText;
+          inline.value = "";
           draft.value = "";
+          if (attachments.length) {
+            detachedAttachments = attachments.filter((item) => state.attachments.includes(item));
+            if (detachedAttachments.length) {
+              state.attachments = state.attachments.filter((item) => !detachedAttachments.includes(item));
+              renderAttachments();
+            }
+          }
           updateGoalClarity();
         }
-        return Promise.resolve(submitComposer(undefined, { promptId, skipNlRoute: true, skipEnsureThread: true, adhoc: true, attachments, queuedPrompt: opts?.queued ? promptText : undefined }))
+        return Promise.resolve(submitComposer(undefined, {
+          promptId, skipNlRoute: true, skipEnsureThread: true, adhoc: true, attachments,
+          livePrompt: promptText, queuedPrompt: opts?.queued ? promptText : undefined
+        }))
           .catch((err) => ({ ok: false, error: err?.message || "request failed" }))
-          .then((result) => finishAdhocDispatch(result, promptText));
+          .then((result) => {
+            const composerIdle = isSameComposerThread()
+              && !String(draft.value || "").trim() && !String(inline.value || "").trim()
+              && !state.attachments.length && !(Number(state.attachmentUploads) > 0);
+            let restored = false;
+            if (attachments.length) {
+              if (result?.ok) {
+                if (!opts?.queued) window.__fwReleaseAttachments?.(attachments);
+              } else if (!opts?.queued && detachedAttachments.length) {
+                restored = restoreOrStashDetachedAttachments(detachedAttachments, promptText);
+                detachedAttachments = [];
+              } else if (!opts?.queued) {
+                window.__fwReleaseAttachments?.(attachments);
+              }
+            }
+            return finishAdhocDispatch(result, promptText, restored || composerIdle);
+          });
       }
       if (opts?.overview) openPage(true);
       if (!opts?.queued && !opts?.sideChat && !opts?.existingEntry) {
         inline.value = "";
         draft.value = "";
+        if (attachments.length) {
+          detachedAttachments = attachments.filter((item) => state.attachments.includes(item));
+          if (detachedAttachments.length) {
+            state.attachments = state.attachments.filter((item) => !detachedAttachments.includes(item));
+            renderAttachments();
+          }
+        }
         afterSendPaint(() => {
           if (!inline.value && !draft.value) updateGoalClarity();
         });
@@ -36580,12 +36708,24 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       if (!createdProject && !opts?.skipEnsureThread) {
         try {
           const target = await window.__fwEnsureConversationThread?.(promptText, userEntry.row, afterSendPaint, attachments.length > 0);
-          if (target?.routedToSideChat) return { ok: true, handled: true, ...target };
+          if (target?.routedToSideChat) {
+            if (detachedAttachments.length) {
+              restoreOrStashDetachedAttachments(detachedAttachments, "");
+              detachedAttachments = [];
+            }
+            return { ok: true, handled: true, ...target };
+          }
           if (target?.stayedInConsole || opts?.queued) stayTargetId = String(target?.threadId || "");
           if (opts?.queued && stayTargetId) opts.onTarget?.(stayTargetId);
         } catch (err) {
-          if (!opts?.queued && !userEntry.row.isConnected && !draft.value) {
-            draft.value = promptText;
+          if (!opts?.queued && !userEntry.row.isConnected) {
+            const restoredAttachments = detachedAttachments.length ? restoreOrStashDetachedAttachments(detachedAttachments, promptText) : false;
+            detachedAttachments = [];
+            if (isSameComposerThread() && !String(draft.value || "").trim() && !String(inline.value || "").trim()
+              && (restoredAttachments || (!state.attachments.length && !(Number(state.attachmentUploads) > 0)))) {
+              inline.value = promptText;
+              draft.value = promptText;
+            }
             updateGoalClarity();
             window.showToast?.(err.message);
           }
@@ -36614,13 +36754,22 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         return !originThreadId || v === originThreadId || (Boolean(stayTargetId) && (!v || v === "main-console"));
       };
       setStatus("Running", "running", $("composerFamily")?.value || "Auto", "live");
-      if (attachments.length) removeAttachments(attachments);
+      if (attachments.length && state.attachments.some((item) => attachments.includes(item))) {
+        state.attachments = state.attachments.filter((item) => !attachments.includes(item));
+        renderAttachments();
+      }
       return Promise.resolve(submitComposer(undefined, {
         promptId, skipNlRoute: true, skipEnsureThread: true, livePrompt: promptText, receipt,
         sideChat: opts?.sideChat, afterSendPaint, project: createdProject,
         targetThreadId: stayTargetId || undefined, attachments,
       })).then((result) => {
-        if (result?.ok || result?.aborted) receipt.textContent = result.aborted ? "Stopped" : "Sent";
+        if (result?.ok || result?.aborted) {
+          receipt.textContent = result.aborted ? "Stopped" : "Sent";
+          if (!opts?.queued && attachments.length) {
+            window.__fwReleaseAttachments?.(attachments);
+            detachedAttachments = [];
+          }
+        }
         if (result && result.aborted) {
           if (onOrigin()) {
             addEntry("system", "Fleet Watch", "Prompt stopped.");
@@ -36674,6 +36823,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           if (!result?.ok) {
             const reason = result?.networkError ? "Delivery unknown. Check the thread before retrying." : (result?.error || "Request failed");
             fail(reason, originThreadId);
+            if (!opts?.queued && !userEntry.row.isConnected && attachments.length) {
+              restoreOrStashDetachedAttachments(attachments, promptText);
+              detachedAttachments = [];
+            }
           }
           if (onOrigin()) setStatus("Ready", "ok", "local", "live");
           try {
@@ -36686,6 +36839,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       }).catch((err) => {
         const errMsg = err?.message || "request failed";
         fail(errMsg, originThreadId);
+        if (!opts?.queued && !userEntry.row.isConnected && attachments.length) {
+          restoreOrStashDetachedAttachments(attachments, promptText);
+          detachedAttachments = [];
+        }
         if (onOrigin()) setStatus("Error", "blocked", "local", "n/a");
         return { ok: false, error: errMsg };
       }).then((outcome) => {
@@ -36981,6 +37138,23 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     return ok;
   }
 
+  window.__fwAttachmentsUploading = () => Boolean(state.attachmentUploads);
+  function releaseAttachments(items) {
+    if (!Array.isArray(items)) return;
+    items.forEach((item) => {
+      if (item && item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+    });
+  }
+  function takeComposerAttachments() {
+    if (!state.attachments.length) return [];
+    const taken = state.attachments.slice();
+    state.attachments = [];
+    renderAttachments();
+    return taken;
+  }
+  window.__fwTakeComposerAttachments = takeComposerAttachments;
+  window.__fwReleaseAttachments = releaseAttachments;
+
   function removeAttachments(items) {
     state.attachments = state.attachments.filter((item) => {
       if (!items.includes(item)) return true;
@@ -36992,6 +37166,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
 
   function renderAttachments() {
     window.__fwSyncComposerButtons?.();
+    window.__fwSteerQueue?.render?.();
     [$("composerChips"), $("orchAttachChips")].forEach((host) => {
       if (!host) return;
       host.innerHTML = "";
@@ -63625,6 +63800,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   let itemSeq = 0;
   let draining = false;
   const delivering = new Set();
+  const queuedAttachments = new Map();
   let lastRenderSig = "";
 
   function persist() {
@@ -63651,10 +63827,25 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     if (!store.threads[k]) store.threads[k] = { items: [], paused: false };
     return store.threads[k];
   }
-  function newItem(text, steerId) {
+  function newItem(text, steerId, attachmentMeta) {
     itemSeq += 1;
     if (steerId) seenSteerIds.add(steerId);
-    return { id: "fq_" + Date.now().toString(36) + "_" + itemSeq, text, steerId: steerId || "" };
+    const item = { id: "fq_" + Date.now().toString(36) + "_" + itemSeq, text, steerId: steerId || "" };
+    if (Array.isArray(attachmentMeta) && attachmentMeta.length) item.attachmentMeta = attachmentMeta;
+    return item;
+  }
+  function hasAttachmentsNow() {
+    return Boolean(window.__fwHasComposerAttachments?.());
+  }
+  function attachmentsUploadingNow() {
+    return Boolean(window.__fwAttachmentsUploading?.());
+  }
+  function formatAttachmentSummary(meta) {
+    if (!Array.isArray(meta) || !meta.length) return "";
+    return meta.length === 1 ? ("📎 " + (meta[0]?.name || "file")) : ("📎 " + meta.length + " files");
+  }
+  function hasMissingAttachments(entry) {
+    return Boolean(entry?.attachmentMeta?.length) && !(queuedAttachments.get(entry.id)?.length);
   }
   // Follow-ups queue behind the turn of the thread on screen only; other threads' turns never hold them back.
   function isRunActive() {
@@ -63674,6 +63865,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   // Effective action for a message sent while a turn runs: "steer" or "queue".
   function effectiveMode(text) {
     if (!isRunHere()) return "queue";
+    if (hasAttachmentsNow()) return "queue";
     if (sendMode !== "auto") return sendMode;
     if (typeof window.__fwOrchSteer !== "function") return "queue";
     const clean = String(text == null ? draft.value : text).trim();
@@ -63748,8 +63940,14 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     const running = isRunActive();
     const runHere = isRunHere();
     const hasText = Boolean((draft.value || "").trim());
+    const hasAttach = hasAttachmentsNow();
+    const uploading = attachmentsUploadingNow();
     const effective = effectiveMode();
-    const sig = [key, running, runHere, hasText, sendMode, effective, t.paused, t.items.map((i) => i.id).join(",")].join("|");
+    const sig = [
+      key, running, runHere, hasText, hasAttach, uploading, sendMode, effective,
+      t.paused, t.pauseReason || "",
+      t.items.map((i) => i.id + ":" + (delivering.has(i.id) ? 1 : 0) + ":" + (hasMissingAttachments(i) ? 1 : 0)).join(",")
+    ].join("|");
     if (sig === lastRenderSig) return;
     lastRenderSig = sig;
 
@@ -63766,7 +63964,13 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         ? "Queue · Enter queues the message after the turn"
         : AUTO_HINT;
     if (!runHere) {
-      hint.textContent = "Another thread is running · Enter queues here";
+      hint.textContent = hasAttach
+        ? "Another thread is running · attachments queue here"
+        : "Another thread is running · Enter queues here";
+    } else if (hasAttach) {
+      hint.textContent = uploading
+        ? "Uploading attachments…"
+        : "Attachments queue for the next turn";
     } else if (sendMode === "auto") {
       hint.textContent = AUTO_HINT;
     } else {
@@ -63774,15 +63978,25 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         ? "Enter steers the running turn"
         : "Enter queues after this turn";
     }
-    const altSteers = runHere && effective === "queue" && typeof window.__fwOrchSteer === "function";
-    altBtn.hidden = !runHere;
-    altBtn.textContent = altSteers ? "Steer now ↪" : "Queue instead";
-    altBtn.title = altSteers ? "Send this message into the running turn" : "Run this message after the turn finishes";
-    altBtn.disabled = !hasText;
+    const canSteerFn = typeof window.__fwOrchSteer === "function";
+    if (hasAttach) {
+      const canSteerTextOnly = runHere && hasText && canSteerFn;
+      altBtn.hidden = !canSteerTextOnly;
+      altBtn.textContent = "Steer text only ↪";
+      altBtn.title = "Send only the text into the running turn and keep attachments in the composer";
+      altBtn.disabled = !canSteerTextOnly;
+    } else {
+      const altSteers = runHere && effective === "queue" && canSteerFn;
+      altBtn.hidden = !runHere;
+      altBtn.textContent = altSteers ? "Steer now ↪" : "Queue instead";
+      altBtn.title = altSteers ? "Send this message into the running turn" : "Run this message after the turn finishes";
+      altBtn.disabled = !hasText;
+    }
 
     qHead.hidden = !t.items.length;
+    const needsReattach = t.pauseReason === "reattach" || t.items.some(hasMissingAttachments);
     qTitle.textContent = t.paused
-      ? "Queued messages (" + t.items.length + ") · paused after stop"
+      ? ("Queued messages (" + t.items.length + ") · " + (needsReattach ? "re-attach file before resuming" : "paused after stop"))
       : "Queued messages (" + t.items.length + ")";
     qResume.hidden = !t.paused;
     qList.replaceChildren();
@@ -63791,15 +64005,19 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       item.className = "fw-sq-item";
       const lbl = document.createElement("span");
       lbl.className = "fw-sq-item-text";
-      lbl.textContent = (idx + 1) + ". " + (entry.steerId ? "↪ " : "") + entry.text;
-      lbl.title = entry.text;
+      const attachSummary = formatAttachmentSummary(entry.attachmentMeta);
+      const missing = hasMissingAttachments(entry);
+      const display = [entry.text, attachSummary, missing ? "(re-attach file)" : ""].filter(Boolean).join(" · ");
+      lbl.textContent = (idx + 1) + ". " + (entry.steerId ? "↪ " : "") + display;
+      lbl.title = display;
       const acts = document.createElement("span");
       acts.className = "fw-sq-item-actions";
       const sendNow = document.createElement("button");
       sendNow.type = "button";
       sendNow.className = "fw-sq-mini";
-      sendNow.textContent = runHere ? "Send now (Steer)" : "Send now";
-      sendNow.disabled = delivering.has(entry.id) || (running && !runHere);
+      const hasEntryAttach = Boolean(entry.attachmentMeta?.length);
+      sendNow.textContent = (runHere && !hasEntryAttach) ? "Send now (Steer)" : "Send now";
+      sendNow.disabled = delivering.has(entry.id) || missing || (running && (!runHere || hasEntryAttach));
       if (delivering.has(entry.id)) sendNow.textContent = "Sending…";
       sendNow.addEventListener("click", () => sendItemNow(key, entry.id));
       const rm = document.createElement("button");
@@ -63831,6 +64049,16 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   function removeItem(key, itemId) {
     if (delivering.has(itemId)) return;
     const removed = takeItem(key, itemId);
+    const released = queuedAttachments.get(itemId);
+    if (released) {
+      queuedAttachments.delete(itemId);
+      window.__fwReleaseAttachments?.(released);
+    }
+    const t = bucket(key);
+    if (!t.items.some(hasMissingAttachments)) {
+      t.pauseReason = "";
+      persist();
+    }
     if (removed?.sideId) window.__fwSideChat?.update(key, removed.sideId, "Draft");
     refresh();
   }
@@ -63841,8 +64069,12 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     }
     const picked = bucket(key).items.find(item => item.id === itemId);
     if (!picked || delivering.has(itemId) || key !== currentKey()) return;
+    if (hasMissingAttachments(picked)) {
+      toast("Re-attach file before resuming");
+      return;
+    }
     if (!isRunActive()) return runFollowUp(key, picked);
-    if (!isRunHere()) return;
+    if (!isRunHere() || picked.attachmentMeta?.length) return;
     if (picked.sideId) window.__fwSideChat?.steer(key, picked.sideId);
     else {
       delivering.add(itemId);
@@ -63865,14 +64097,20 @@ html[data-mode="default"] .fw-inline-traces.is-active {
 
   function addFollowUp(threadKey, text, opts) {
     const clean = String(text || "").trim();
-    if (!clean) return false;
+    const attachments = Array.isArray(opts?.attachments) ? opts.attachments.slice() : [];
+    if (!clean && !attachments.length) return false;
     const steerId = (opts && opts.steerId) || "";
     if (steerId && seenSteerIds.has(steerId)) return true;
     const t = bucket(threadKey);
     // Recovered steers bypass the cap: a user's steering message is never dropped.
     if (!steerId && !(opts && opts.front) && t.items.length >= MAX_QUEUED_FOLLOWUPS) return false;
-    const entry = newItem(clean, steerId);
+    const meta = attachments.map((a) => ({
+      name: String((typeof a === "string" ? a : a?.name) || "file"),
+      size: Number(a?.size || 0)
+    }));
+    const entry = newItem(clean, steerId, meta);
     if (opts?.sideId) entry.sideId = opts.sideId;
+    if (attachments.length) queuedAttachments.set(entry.id, attachments);
     if (opts && opts.front) {
       const firstPlain = t.items.findIndex((i) => !i.steerId);
       t.items.splice(firstPlain < 0 ? t.items.length : firstPlain, 0, entry);
@@ -63881,6 +64119,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     }
     if (!persist() && steerId) {
       t.items.splice(t.items.indexOf(entry), 1);
+      queuedAttachments.delete(entry.id);
       seenSteerIds.delete(steerId);
       return false;
     }
@@ -64003,6 +64242,16 @@ html[data-mode="default"] .fw-inline-traces.is-active {
 
   async function runFollowUp(key, item) {
     if (delivering.has(item.id) || key !== currentKey()) return;
+    const attachments = typeof queuedAttachments !== "undefined" ? (queuedAttachments.get(item.id) || []) : [];
+    if (item.attachmentMeta?.length && !attachments.length) {
+      const t = bucket(key);
+      t.paused = true;
+      t.pauseReason = "reattach";
+      persist();
+      toast("Re-attach file before resuming");
+      refresh();
+      return;
+    }
     delivering.add(item.id);
     refresh();
     const side = item.sideId && window.__fwSideChat;
@@ -64011,12 +64260,17 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     try {
       result = await window.__fwOrchDispatchPrompt?.(item.text, {
         sideChat: !!side, queued: true, skipEnsureThread: true, skipNlRoute: true,
-        targetThreadId: window.__fwActiveChatThreadId, attachments: [], promptId: item.id
+        targetThreadId: window.__fwActiveChatThreadId, attachments, promptId: item.id
       });
     } catch { result = null; }
     delivering.delete(item.id);
     if (result?.ok === true && !result.aborted) {
       takeItem(key, item.id);
+      if (typeof queuedAttachments !== "undefined") {
+        const released = queuedAttachments.get(item.id);
+        queuedAttachments.delete(item.id);
+        if (released?.length) window.__fwReleaseAttachments?.(released);
+      }
       if (side) side.update(key, item.sideId, "Sent");
     } else {
       item.failed = true;
@@ -64040,6 +64294,14 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     const head = t.items[0];
     try {
       if (delivering.has(head.id)) return;
+      if (hasMissingAttachments(head)) {
+        t.paused = true;
+        t.pauseReason = "reattach";
+        persist();
+        toast("Re-attach file before resuming");
+        refresh();
+        return;
+      }
       if (head.sideId && key.startsWith("adhoc_")) {
         const response = await fetch("/v1/adhoc/" + encodeURIComponent(key), {
           credentials: "same-origin", cache: "no-store"
@@ -64075,7 +64337,33 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     refresh();
   }
   qResume.addEventListener("click", () => {
-    bucket(currentKey()).paused = false;
+    const t = bucket(currentKey());
+    const missingItem = t.items.find(hasMissingAttachments);
+    if (missingItem && attachmentsUploadingNow()) {
+      t.paused = true;
+      t.pauseReason = "reattach";
+      persist();
+      toast("Wait for the replacement attachments to finish uploading");
+      refresh();
+      return;
+    }
+    if (missingItem && hasAttachmentsNow() && typeof window.__fwTakeComposerAttachments === "function") {
+      const replacement = window.__fwTakeComposerAttachments();
+      if (replacement.length) {
+        queuedAttachments.set(missingItem.id, replacement);
+        missingItem.attachmentMeta = replacement.map((a) => ({ name: String(a?.name || "file"), size: Number(a?.size || 0) }));
+      }
+    }
+    if (t.items.length && hasMissingAttachments(t.items[0])) {
+      t.paused = true;
+      t.pauseReason = "reattach";
+      persist();
+      toast("Attach replacement file(s) in the composer or remove the item to resume");
+      refresh();
+      return;
+    }
+    t.paused = false;
+    t.pauseReason = t.items.some(hasMissingAttachments) ? "reattach" : "";
     persist();
     refresh();
     scheduleDrain();
@@ -64087,18 +64375,24 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     draft.dispatchEvent(new Event("input", { bubbles: true }));
     return text;
   }
-  function queueDraft(text) {
-    if (addFollowUp(currentKey(), text)) {
+  function queueDraft(text, attachments) {
+    if (addFollowUp(currentKey(), text, attachments?.length ? { attachments } : undefined)) {
       toast("Queued (#" + bucket(currentKey()).items.length + ") · sends when the turn finishes");
       return;
     }
-    draft.value = text;
-    draft.dispatchEvent(new Event("input", { bubbles: true }));
+    if (text) {
+      draft.value = text;
+      draft.dispatchEvent(new Event("input", { bubbles: true }));
+    }
     toast("Queue is full (" + MAX_QUEUED_FOLLOWUPS + ") · message kept in the composer");
   }
   altBtn.addEventListener("click", () => {
-    if (window.__fwHasComposerAttachments?.()) {
-      toast("Send attachments with a new turn");
+    if (hasAttachmentsNow()) {
+      if (!isRunHere() || typeof window.__fwOrchSteer !== "function") return;
+      const text = takeDraft();
+      if (!text) return;
+      window.__fwOrchSteer(text);
+      refresh();
       return;
     }
     const steersNow = effectiveMode() === "queue" && isRunHere() && typeof window.__fwOrchSteer === "function";
@@ -64110,19 +64404,36 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   });
 
   form.addEventListener("submit", (ev) => {
-    if (!isRunActive() || window.__fwHasComposerAttachments?.()) return;
-    if (!(draft.value || "").trim()) return;
+    if (!isRunActive()) return;
+    const hasAttach = hasAttachmentsNow();
+    const hasText = Boolean((draft.value || "").trim());
+    if (!hasText && !hasAttach) return;
+    if (hasAttach && attachmentsUploadingNow()) {
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      toast("Wait for the attachments to finish uploading");
+      return;
+    }
     // Steering (Steer, or Auto for a short follow-up) falls through to the composer's steer handler.
-    if (isRunHere() && effectiveMode() === "steer") return;
+    if (!hasAttach && isRunHere() && effectiveMode() === "steer") return;
     ev.preventDefault();
     ev.stopImmediatePropagation();
-    queueDraft(takeDraft());
+    if (bucket(currentKey()).items.length >= MAX_QUEUED_FOLLOWUPS) {
+      toast("Queue is full (" + MAX_QUEUED_FOLLOWUPS + ") · message kept in the composer");
+      return;
+    }
+    const attachments = hasAttach && typeof window.__fwTakeComposerAttachments === "function"
+      ? window.__fwTakeComposerAttachments()
+      : [];
+    if (!hasText && !attachments.length) return;
+    queueDraft(takeDraft(), attachments);
   }, true);
   draft.addEventListener("input", render);
 
   window.addEventListener("fw:orch-turn-stopped", (ev) => {
     const key = threadKeyOf(ev.detail && ev.detail.threadKey);
     bucket(key).paused = true;
+    bucket(key).pauseReason = "";
     persist();
     refresh();
   });
@@ -64133,8 +64444,13 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       endedPrompts.add(d.promptId);
       if (endedPrompts.size > MAX_TRACKED_PROMPTS) endedPrompts.delete(endedPrompts.values().next().value);
     }
-    if (d.stopped) bucket(key).paused = true;
-    else if (!d.offline && store.threads[key] && !store.threads[key].items.some(i => i.failed)) store.threads[key].paused = false;
+    if (d.stopped) {
+      bucket(key).paused = true;
+      bucket(key).pauseReason = "";
+    } else if (!d.offline && store.threads[key] && !store.threads[key].items.some(i => i.failed || hasMissingAttachments(i))) {
+      store.threads[key].paused = false;
+      store.threads[key].pauseReason = "";
+    }
     persist();
     refresh();
     Promise.resolve(d.promptId ? sweep(d.promptId, key, d.drainedSteers, d.ackRequired) : null).finally(scheduleDrain);
@@ -64142,7 +64458,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
 
   window.__fwSteerQueueMode = () => effectiveMode();
   window.__fwSteerQueuePref = () => sendMode;
-  window.__fwSteerQueue = { addFollowUp, addLateSteer, trackSteer, sweep, currentKey, isRunHere };
+  window.__fwSteerQueue = { addFollowUp, addLateSteer, trackSteer, sweep, currentKey, isRunHere, render, tryDrain };
 
   // Run state and the active thread change outside this script; re-render and drain on change.
   fwVisibleInterval(() => {

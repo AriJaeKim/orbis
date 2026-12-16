@@ -385,14 +385,18 @@ test("steer mode steers (falls through to the composer) and never queues", () =>
   assert.equal(m.submit().defaultPrevented, false, "steer mode steers even long multi-line text");
 });
 
-test("the queue leaves the caption and attached files together for the composer", () => {
+test("the queue takes the caption and attached files together instead of steering", () => {
   const m = mount({ saved: "queue" });
-  m.win.__fwHasComposerAttachments = () => true;
+  const attached = [{ name: "photo.jpg", size: 1024, data_url: "data:image/jpeg;base64,AAA" }];
+  m.win.__fwHasComposerAttachments = () => attached.length > 0;
+  m.win.__fwTakeComposerAttachments = () => attached.splice(0);
   m.type("Describe this photo");
-  m.submit();
-  assert.deepEqual(m.queued(), []);
-  assert.equal(m.draft.value, "Describe this photo");
-  assert.equal(m.calls.submitted, 1);
+  const ev = m.submit();
+  assert.equal(ev.defaultPrevented, true);
+  assert.deepEqual(m.queued(), ["Describe this photo"]);
+  assert.equal(m.draft.value, "");
+  assert.equal(attached.length, 0);
+  assert.equal(m.calls.submitted, 0);
   assert.deepEqual(m.calls.steer, []);
 });
 
