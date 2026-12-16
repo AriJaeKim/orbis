@@ -208,14 +208,16 @@
       return r;
     }
     function renderUnavailable(label, error) {
-      return el("div", { className: "setting-desc mono" }, [
-        el("strong", { textContent: label + " unavailable (?) — " }),
-        el("span", { textContent: error || "daemon endpoint unreachable" }),
+      const off = label === "Hook timers"
+        && /\b(hook_timers_disabled|endpoint_unavailable)\b/i.test(String(error || ""));
+      const hint = "Enable hook_timers in fw-daemon config (--enable-hook-timers), then Refresh.";
+      return el("div", { className: off ? "setting-desc" : "setting-desc mono" }, [
+        el("strong", { textContent: off ? "Hook timers disabled — " : label + " unavailable (?) — " }),
+        el("span", { textContent: off ? hint : error || "daemon endpoint unreachable" }),
       ]);
     }
     function renderHooks() {
-      const s = state.hooks;
-      const nodes = [];
+      const s = state.hooks, nodes = [];
       if (!s.ok) nodes.push(renderUnavailable("Hook timers", s.error));
       else if (!s.items.length) nodes.push(el("div", { className: "setting-desc", textContent: "No hook timers configured (0)." }));
       else for (const t of s.items) {
@@ -262,8 +264,7 @@
       bodyEl.replaceChildren(...nodes);
     }
     function renderScripts() {
-      const s = state.scripts;
-      const nodes = [];
+      const s = state.scripts, nodes = [];
       if (!s.ok) nodes.push(renderUnavailable("Custom scripts", s.error));
       else if (!s.items.length) nodes.push(el("div", { className: "setting-desc", textContent: "No custom scripts registered (0)." }));
       else for (const sc of s.items) {
@@ -307,8 +308,7 @@
       bodyEl.replaceChildren(...nodes);
     }
     function renderMemory() {
-      const s = state.memory;
-      const nodes = [];
+      const s = state.memory, nodes = [];
       if (!s.ok) nodes.push(renderUnavailable("Memory files", s.error));
       else if (!s.items.length) nodes.push(el("div", { className: "setting-desc", textContent: "No memory files saved yet (0)." }));
       else for (const f of s.items) {

@@ -52,16 +52,43 @@
   }
 
   const inspectorControls = document.querySelector("#orbInspectorPanel .fw-head-right");
+  const FAB_CLEARANCE_PX = 6;
+  function rectValid(r) {
+    return !!(r && r.width > 0 && r.bottom > r.top);
+  }
+  function orbHitsRect(x, y, scale, r, pad = 0) {
+    return x * scale < r.right + pad && (x + ORB_SIZE) * scale > r.left - pad &&
+      y * scale < r.bottom + pad && (y + ORB_SIZE) * scale > r.top - pad;
+  }
   function clampOrbPos(x, y, { vw, vh, scale } = orbViewport()) {
+    const minY = ORB_MARGIN + 44;
     const maxX = Math.max(ORB_MARGIN, vw - ORB_SIZE - ORB_MARGIN);
-    const maxY = Math.max(ORB_MARGIN + 44, vh - ORB_SIZE - ORB_MARGIN);
+    const maxY = Math.max(minY, vh - ORB_SIZE - ORB_MARGIN);
     x = Math.round(Math.min(maxX, Math.max(ORB_MARGIN, x)));
-    y = Math.round(Math.min(maxY, Math.max(ORB_MARGIN + 44, y)));
+    y = Math.round(Math.min(maxY, Math.max(minY, y)));
     // Use the inspector header's reserved end padding only when the bubble would cover its buttons.
     const r = inspectorControls?.getBoundingClientRect();
-    if (r?.width && x * scale < r.right && (x + ORB_SIZE) * scale > r.left &&
-        y * scale < r.bottom && (y + ORB_SIZE) * scale > r.top) {
-      x = Math.round(maxX) * scale >= r.right ? Math.round(maxX) : Math.max(ORB_MARGIN, Math.floor(r.left / scale) - ORB_SIZE - 4);
+    if (rectValid(r) && orbHitsRect(x, y, scale, r)) {
+      const fitsEnd = Math.round(maxX) * scale >= r.right;
+      x = fitsEnd ? Math.round(maxX) : Math.max(ORB_MARGIN, Math.floor(r.left / scale) - ORB_SIZE - 4);
+    }
+    // Keep the bubble clear of visible Queue instead (.fw-sq-alt) and composer controls.
+    const targets = [
+      document.querySelector(".fw-sq-alt"),
+      document.querySelector("#orchCompose .fw-sq-row"),
+      document.getElementById("orchCompose"),
+    ];
+    for (const el of targets) {
+      if (!el || el.hidden) continue;
+      const box = el.getBoundingClientRect?.();
+      if (!rectValid(box) || !orbHitsRect(x, y, scale, box, FAB_CLEARANCE_PX)) continue;
+      const aboveY = Math.floor((box.top - FAB_CLEARANCE_PX) / scale) - ORB_SIZE;
+      if (aboveY >= minY) {
+        y = Math.max(minY, Math.min(maxY, aboveY));
+      } else {
+        const leftX = Math.floor((box.left - FAB_CLEARANCE_PX) / scale) - ORB_SIZE;
+        if (leftX >= ORB_MARGIN) x = leftX;
+      }
     }
     return { x, y };
   }
@@ -309,6 +336,14 @@
     const ro = new ResizeObserver(syncComposerHeight);
     ro.observe(compose);
     if (inspectorControls) ro.observe(inspectorControls);
+  }
+  if (compose && typeof MutationObserver === "function") {
+    new MutationObserver(syncComposerHeight).observe(compose, {
+      attributes: true,
+      attributeFilter: ["hidden", "class", "style"],
+      childList: true,
+      subtree: true,
+    });
   }
   document.addEventListener("scroll", (ev) => {
     if (savedRatio && ev.target.contains(inspectorControls)) syncSavedOrbPos();

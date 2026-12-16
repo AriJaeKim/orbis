@@ -308,13 +308,22 @@
     box-shadow: 0 1px 4px rgba(0,0,0,0.45);
   }
 }
-@media (max-width: 640px) {
-  /* Scroll the tools with Projects so the hint and header stay clear. */
-  body:has(#tab-quotas.is-active) .fw-mobile-corner-tools {
+@media (max-width: 768px) {
+  /* Keep corner tools in reserved top clearance on mobile tabs so panel actions never overlap. */
+  body:not(.fw-on-chats-tab) .fw-mobile-corner-tools {
     position: absolute;
   }
-  #tab-quotas {
-    padding-top: 50px;
+  #tab-quotas,
+  #tab-constellation,
+  #tab-monitor,
+  #tab-fleet {
+    padding-top: calc(env(safe-area-inset-top, 0px) + 56px);
+  }
+  #tab-fleet .panel-head,
+  #tab-fleet .fw-section-head,
+  #tab-monitor .panel-head {
+    flex-wrap: wrap;
+    gap: 8px;
   }
 }
 @media (min-width: 1024px) {
