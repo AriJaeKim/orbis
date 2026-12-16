@@ -163,3 +163,65 @@ fn slot_refill_routes_before_git_and_shares_probe_limit_across_refresh() {
     .unwrap();
     assert!(next.candidates.is_empty());
 }
+
+#[test]
+fn slot_refill_checks_prepared_project_rules_against_startup_policy() {
+    use crate::auto_policy::{AUTO_POLICY_FILE_NAME, AutoPolicy, AutoPolicyStore};
+    let root = crate::storage::tests::TempDir::new("refill-frozen-rules");
+    let dir = root.path().join("daemon");
+    let (_ledger, db, _, _) = queued(&dir);
+    set(&dir, true);
+    let mut policy = AutoPolicy::default();
+    policy.high_risk_rules[0].patterns.push("specialreview".into());
+    let file = dir.join(AUTO_POLICY_FILE_NAME);
+    fs::write(&file, serde_json::to_vec(&policy).unwrap()).unwrap();
+    let mut runtime = SlotRefillRuntime::new(AutoPolicyStore::new(&dir));
+    fs::write(&file, serde_json::to_vec(&AutoPolicy::default()).unwrap()).unwrap();
+
+    let runner = Arc::new(StubAgentRunner::new());
+    let mut svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
+    let mut roots = crate::workspace_routes::WorkspaceRoots::new();
+    roots.insert("repo", root.path().join("repo"));
+    svc.project_rules = Some(crate::project_rules::Source(dir.clone(), roots));
+    let before = svc.list_threads().unwrap();
+    for rule in ["specialreview", "Review authentication", "Use concise prose"] {
+        fs::write(dir.join("projects.json"), json!([{
+            "id":"demo","name":"Demo","workspace":"repo","rules":[{"enabled":true,"text":rule}]
+        }]).to_string()).unwrap();
+        super::super::tick(&mut runtime, &normal(), Some(epoch_now()), || Some(0), Some(&svc), || Some(40.)).unwrap();
+        if rule != "Use concise prose" {
+            assert!(runner.recorded_runs().is_empty());
+            assert_eq!(svc.list_threads().unwrap(), before);
+            assert_eq!(db.query_row("SELECT count(*) FROM refill_claims", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        }
+    }
+    assert_eq!(runner.recorded_runs().len(), 1);
+}
+
+#[test]
+fn slot_refill_resumes_after_invalid_git_probe_budget() {
+    let root = crate::storage::tests::TempDir::new("refill-cursor");
+    let dir = root.path().join("daemon");
+    let mut ledger = crate::backlog::Ledger::open(&dir).unwrap();
+    for i in 0..8 {
+        let path = root.path().join(format!("bad-{i}"));
+        fs::create_dir_all(path.join(".git")).unwrap();
+        ledger.upsert(&crate::backlog::Entry {
+            repo: format!("bad-{i}"), title: "Improve documentation".into(),
+            branch: Some("docs".into()), worktree: Some(path.to_string_lossy().into_owned()),
+            ..Default::default()
+        }).unwrap();
+    }
+    let (_, _, id, _) = queued(&dir);
+    set(&dir, true);
+    let mut runtime = SlotRefillRuntime::new(crate::auto_policy::AutoPolicyStore::new(&dir));
+    for attempt in 0..9 {
+        super::super::tick(&mut runtime, &normal(), Some(epoch_now()), || Some(0), None, || Some(40.)).unwrap();
+        let result: Value = serde_json::from_slice(&fs::read(dir.join(OUTPUT_FILE)).unwrap()).unwrap();
+        if result["candidates"][0]["task_id"] == id {
+            assert!(attempt > 0);
+            return;
+        }
+    }
+    panic!("valid checkout starved behind invalid Git roots");
+}

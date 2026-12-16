@@ -14,6 +14,7 @@ pub(super) struct Selection {
 
 pub(super) struct Routes<'a> {
     store: AutoPolicyStore,
+    pub cursor: Option<(String, i64)>,
     policy: Option<AutoPolicy>,
     toggles: &'a ToggleState,
     status: &'a Value,
@@ -23,16 +24,26 @@ pub(super) struct Routes<'a> {
 }
 
 impl<'a> Routes<'a> {
+    #[cfg(test)]
     pub fn new(
         dir: &Path,
         toggles: &'a ToggleState,
         status: &'a Value,
         sessions: Option<&'a SessionService>,
     ) -> Self {
-        let store = AutoPolicyStore::new(dir);
+        Self::with_store(AutoPolicyStore::new(dir), toggles, status, sessions)
+    }
+
+    pub fn with_store(
+        store: AutoPolicyStore,
+        toggles: &'a ToggleState,
+        status: &'a Value,
+        sessions: Option<&'a SessionService>,
+    ) -> Self {
         let policy = store.load().ok();
         Self {
             store,
+            cursor: None,
             policy,
             toggles,
             status,
@@ -56,22 +67,12 @@ impl<'a> Routes<'a> {
         })
     }
 
-    pub fn select(
-        &mut self,
-        id: &str,
-        prompt: &str,
-        revision: String,
-        snapshot: &SlotSnapshot,
-    ) -> Option<String> {
+    pub fn admission(&self, prompt: &str) -> Option<AutoRoutePolicy> {
         let t = self.toggles;
         let admitted = self.policy.as_ref()?;
         if t.auto_delegation.as_ref().is_some_and(|d| !d.enabled)
             || admitted.auto_delegate_mode == AutoDelegateMode::Off
-            || self
-                .store
-                .frozen_security_flags()
-                .requires_confirmation(prompt, &[])
-                .ok()?
+            || self.store.frozen_security_flags().requires_confirmation(prompt, &[]).ok()?
         {
             return None;
         }
@@ -82,9 +83,21 @@ impl<'a> Routes<'a> {
         let mut task = policy.task.take()?;
         task.task_kind = TaskKind::Implementation;
         policy.apply_delegate_constraints(task.has_ml_context(), &task);
-        if policy.needs_delegate_approval() {
-            return None;
-        }
+        policy.task = Some(task);
+        (!policy.needs_delegate_approval()).then_some(policy)
+    }
+
+    pub fn select(
+        &mut self,
+        id: &str,
+        prompt: &str,
+        revision: String,
+        snapshot: &SlotSnapshot,
+    ) -> Option<String> {
+        let t = self.toggles;
+        let admitted = self.policy.as_ref()?;
+        let mut policy = self.admission(prompt)?;
+        let task = policy.task.take()?;
         let now = chrono::Utc::now();
         if admitted.auto_adjust_capabilities {
             policy.feedback =

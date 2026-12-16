@@ -356,11 +356,12 @@ impl SessionService {
         &self,
         input: StartDelegateRequest,
         effort: Option<crate::dispatch_eval::EffortLevel>,
+        approve_prompt: impl FnOnce(&str) -> bool,
         admit: RefillAdmission<'_>,
         now: DateTime<Utc>,
     ) -> Result<(DelegateRun, CommandPlan), RefillFailure> {
         let mut persisted = false;
-        self.start_delegate(input, None, effort, None, Some((admit, &mut persisted)), now)
+        self.start_delegate(input, None, effort, None, Some((admit, &mut persisted)), approve_prompt, now)
             .map(|(run, plan, _)| (run, plan))
             .map_err(|error| RefillFailure { error, persisted })
     }
@@ -378,9 +379,10 @@ impl SessionService {
         batch: Option<DelegateBatch>,
         now: DateTime<Utc>,
     ) -> Result<(DelegateRun, CommandPlan, Option<ProvisionedWorktree>), ServiceError> {
-        self.start_delegate(input, isolation, effort, batch, None, now)
+        self.start_delegate(input, isolation, effort, batch, None, |_| true, now)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_delegate(
         &self,
         mut input: StartDelegateRequest,
@@ -388,6 +390,7 @@ impl SessionService {
         effort: Option<crate::dispatch_eval::EffortLevel>,
         batch: Option<DelegateBatch>,
         refill: Option<RefillDispatch<'_>>,
+        approve_prompt: impl FnOnce(&str) -> bool,
         now: DateTime<Utc>,
     ) -> Result<(DelegateRun, CommandPlan, Option<ProvisionedWorktree>), ServiceError> {
         validate_delegate_fields(&input.provider, &input.model, &input.prompt)?;
@@ -397,6 +400,9 @@ impl SessionService {
             input.worktree.as_deref(),
             &mut input.prompt,
         )?;
+        if !approve_prompt(&input.prompt) {
+            return Err(ServiceError::Unavailable("refill_requires_approval"));
+        }
         self.create_prepared_delegate(input, None, isolation, effort, batch, refill, now)
     }
 

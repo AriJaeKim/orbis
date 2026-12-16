@@ -71,16 +71,19 @@ fn backlog(dir: &Path, routes: &mut Routes, input: &mut Input) -> Option<()> {
         .collect::<Option<std::collections::BTreeSet<_>>>()?;
     let mut rows = tx
         .prepare(
-            "SELECT id,priority,worktree,updated_at,repo,title,coalesce(notes,''),coalesce(branch,'') FROM backlog_items q
+            "SELECT id,priority,worktree,updated_at,repo,title,coalesce(notes,''),coalesce(branch,''),seq FROM backlog_items q
         WHERE status='todo' AND terminal_receipt_json IS NULL
         AND worktree IS NOT NULL AND trim(worktree)!=''
         AND NOT EXISTS (SELECT 1 FROM backlog_items a
             WHERE a.status='in_progress' AND a.repo=q.repo COLLATE NOCASE)
+        AND (priority,seq) > (?1,?2)
         ORDER BY priority,seq",
         )
         .ok()?;
+    // Resume after the last probe even if its row was removed between ticks.
+    let cursor = routes.cursor.take().unwrap_or_default();
     let rows = rows
-        .query_map([], |row| {
+        .query_map(rusqlite::params![cursor.0, cursor.1], |row| {
             let id: String = row.get(0)?;
             let repo: String = row.get(4)?;
             let title: String = row.get(5)?;
@@ -100,13 +103,13 @@ fn backlog(dir: &Path, routes: &mut Routes, input: &mut Input) -> Option<()> {
                 is_heavy_local: false,
                 remote_eligible: false,
                 conflict_key: row.get(2)?,
-            }, prompt, row.get::<_,String>(3)?))
+            }, prompt, row.get::<_,String>(3)?, (row.get(1)?, row.get(8)?)))
         }).ok()?;
     for row in rows {
         if routes.checks.exhausted() || input.candidates.len() >= MAX_CANDIDATES {
             break;
         }
-        let (mut candidate, prompt, revision) = row.ok()?;
+        let (mut candidate, prompt, revision, position) = row.ok()?;
         let path = candidate.conflict_key.as_deref()?;
         let Some(normalized) = normalize_conflict_key(path) else {
             continue;
@@ -127,7 +130,11 @@ fn backlog(dir: &Path, routes: &mut Routes, input: &mut Input) -> Option<()> {
         let Some(provider) = routes.select(&candidate.task_id, &prompt, revision, &input.snapshot) else {
             continue;
         };
-        if routes.checks.checkout(path).is_none() {
+        let checkout = routes.checks.checkout(path);
+        if routes.checks.exhausted() {
+            routes.cursor = Some(position);
+        }
+        if checkout.is_none() {
             routes.selected.remove(&candidate.task_id);
             continue;
         }
@@ -353,14 +360,26 @@ fn candidate_capacity(
     crate::engine_limits_gate::refill_capacity(t, policy, snapshot.burn_mode_providers.contains(provider))
 }
 
+pub(crate) struct SlotRefillRuntime {
+    store: crate::auto_policy::AutoPolicyStore,
+    cursor: Option<(String, i64)>,
+}
+
+impl SlotRefillRuntime {
+    pub(crate) fn new(store: crate::auto_policy::AutoPolicyStore) -> Self {
+        Self { store, cursor: None }
+    }
+}
+
 pub(crate) fn tick(
-    dir: &Path,
+    runtime: &mut SlotRefillRuntime,
     status: &Value,
     status_observed_at: Option<f64>,
     mut sample_prompts: impl FnMut() -> Option<usize>,
     sessions: Option<&crate::runner::SessionService>,
     mut sample_ram: impl FnMut() -> Option<f64>,
 ) -> io::Result<Outcome> {
+    let dir = runtime.store.state_dir();
     crate::execution_journal::reconcile(dir)?;
     if let Some(svc) = sessions {
         let store = svc.thread_store().lock().map_err(|_| io::Error::other("store poisoned"))?.clone();
@@ -382,7 +401,8 @@ pub(crate) fn tick(
         .engine_settings
         .as_ref()
         .is_some_and(|e| e.slot_refill.enabled);
-    let mut routes = Routes::new(dir, &t, status, sessions);
+    let mut routes = Routes::with_store(runtime.store.clone(), &t, status, sessions);
+    routes.cursor = runtime.cursor.take();
     let sample = (!automatic)
         .then(|| fresh_input(dir, now))
         .flatten()
@@ -398,6 +418,7 @@ pub(crate) fn tick(
                 "daemon_live",
             ))
         });
+    runtime.cursor = routes.cursor.take();
     let Some(((snapshot, candidates), at, source)) = sample else {
         clear(dir)?;
         return Ok(Outcome::Cleared);
@@ -448,7 +469,7 @@ pub(crate) fn tick(
                     }
                     let mut claim_sample = true;
                     outcome = db
-                        .refill(
+                        .refill_checked(
                             &mut checks,
                             &candidate.task_id,
                             |delegates| {
@@ -467,6 +488,9 @@ pub(crate) fn tick(
                             &candidate.provider,
                             (&route.model, route.effort),
                             &route.revision,
+                            |prompt| routes.admission(prompt).is_some_and(|policy| {
+                                !policy.ml_isolation() || crate::runner::targets::ml_target(&candidate.provider, &route.model)
+                            }),
                         )
                         .unwrap_or("ledger_error");
                     if outcome == "launched" {

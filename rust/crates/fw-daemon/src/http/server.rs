@@ -273,6 +273,10 @@ impl LoopbackServer {
         self.rag_policy = Some(store);
         self
     }
+    pub(crate) fn auto_policy_store(&self) -> Option<&AutoPolicyStore> {
+        self.auto_policy.as_ref()
+    }
+
     /// Attach an [`AutoPolicyStore`] backing `/v1/auto/policy` and `/v1/auto/classify`.
     pub fn with_auto_policy(mut self, store: AutoPolicyStore) -> Self {
         self.auto_policy = Some(store);
