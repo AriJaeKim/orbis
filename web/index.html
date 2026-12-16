@@ -36652,11 +36652,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             let restored = false;
             if (attachments.length) {
               if (result?.ok) {
-                window.__fwReleaseAttachments?.(attachments);
+                if (!opts?.queued) window.__fwReleaseAttachments?.(attachments);
               } else if (!opts?.queued && detachedAttachments.length) {
                 restored = restoreOrStashDetachedAttachments(detachedAttachments, promptText);
                 detachedAttachments = [];
-              } else {
+              } else if (!opts?.queued) {
                 window.__fwReleaseAttachments?.(attachments);
               }
             }
@@ -36754,16 +36754,22 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         return !originThreadId || v === originThreadId || (Boolean(stayTargetId) && (!v || v === "main-console"));
       };
       setStatus("Running", "running", $("composerFamily")?.value || "Auto", "live");
-      if (attachments.length) {
-        removeAttachments(attachments);
-        window.__fwReleaseAttachments?.(attachments);
+      if (attachments.length && state.attachments.some((item) => attachments.includes(item))) {
+        state.attachments = state.attachments.filter((item) => !attachments.includes(item));
+        renderAttachments();
       }
       return Promise.resolve(submitComposer(undefined, {
         promptId, skipNlRoute: true, skipEnsureThread: true, livePrompt: promptText, receipt,
         sideChat: opts?.sideChat, afterSendPaint, project: createdProject,
         targetThreadId: stayTargetId || undefined, attachments,
       })).then((result) => {
-        if (result?.ok || result?.aborted) receipt.textContent = result.aborted ? "Stopped" : "Sent";
+        if (result?.ok || result?.aborted) {
+          receipt.textContent = result.aborted ? "Stopped" : "Sent";
+          if (!opts?.queued && attachments.length) {
+            window.__fwReleaseAttachments?.(attachments);
+            detachedAttachments = [];
+          }
+        }
         if (result && result.aborted) {
           if (onOrigin()) {
             addEntry("system", "Fleet Watch", "Prompt stopped.");
@@ -36817,6 +36823,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           if (!result?.ok) {
             const reason = result?.networkError ? "Delivery unknown. Check the thread before retrying." : (result?.error || "Request failed");
             fail(reason, originThreadId);
+            if (!opts?.queued && !userEntry.row.isConnected && attachments.length) {
+              restoreOrStashDetachedAttachments(attachments, promptText);
+              detachedAttachments = [];
+            }
           }
           if (onOrigin()) setStatus("Ready", "ok", "local", "live");
           try {
@@ -36829,6 +36839,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       }).catch((err) => {
         const errMsg = err?.message || "request failed";
         fail(errMsg, originThreadId);
+        if (!opts?.queued && !userEntry.row.isConnected && attachments.length) {
+          restoreOrStashDetachedAttachments(attachments, promptText);
+          detachedAttachments = [];
+        }
         if (onOrigin()) setStatus("Error", "blocked", "local", "n/a");
         return { ok: false, error: errMsg };
       }).then((outcome) => {

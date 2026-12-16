@@ -614,3 +614,89 @@ test("extracted runFollowUp remains compatible without queuedAttachments in scop
   assert.equal(calls[0].text, "A");
   assert.equal(calls[0].opts.attachments.length, 0);
 });
+
+test("standard dispatch defers attachment release until submit settles and stashes on detached-row failure", async () => {
+  const dispatchTail = section('setStatus("Running", "running"', 'window.__fwOrchAddEntry = addEntry;');
+
+  const runCase = async ({ submitResult, rejectWith, rowConnected, queued }) => {
+    const released = [];
+    const stashed = [];
+    const failed = [];
+    const item = { name: "shot.png", previewUrl: "blob:shot" };
+    const state = { attachments: queued ? [] : [item] };
+    const ctx = vm.createContext({
+      $: () => ({ value: "Auto" }),
+      state,
+      attachments: [item],
+      detachedAttachments: queued ? [] : [item],
+      opts: { queued: !!queued },
+      promptId: "p-1",
+      promptText: "Check this screenshot",
+      originThreadId: "thread-a",
+      stayTargetId: "",
+      startClearMarker: "",
+      createdProject: null,
+      afterSendPaint: (fn) => fn?.(),
+      receipt: { textContent: "" },
+      userEntry: { row: { isConnected: !!rowConnected } },
+      liveTurn: null,
+      chatPromptId: "",
+      fwResolvedRoute: null,
+      turnOutcome: null,
+      onOrigin: () => true,
+      setStatus() {},
+      renderAttachments() {},
+      addEntry() {},
+      setOrchSendRunning() {},
+      fail(reason) { failed.push(reason); },
+      restoreOrStashDetachedAttachments(items, text) { stashed.push({ items, text }); return false; },
+      submitComposer: () => rejectWith ? Promise.reject(rejectWith) : Promise.resolve(submitResult),
+      CustomEvent: class CustomEvent { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+      window: {
+        __fwActivePromptId: "p-1",
+        __fwOrchRunningThreadId: "thread-a",
+        __fwReleaseAttachments: (items) => released.push(...items),
+        dispatchEvent() {},
+      },
+    });
+    vm.runInContext(
+      "function runDispatch() {\n" + dispatchTail + "\nthis.runDispatch = runDispatch;",
+      ctx
+    );
+    await ctx.runDispatch();
+    return { released, stashed, failed, stateAttachments: state.attachments };
+  };
+
+  // 1. Success releases attachments (non-queued).
+  const okRes = await runCase({ submitResult: { ok: true, reply: "Done" }, rowConnected: true, queued: false });
+  assert.equal(okRes.released.length, 1);
+  assert.equal(okRes.stashed.length, 0);
+  assert.equal(okRes.stateAttachments.length, 0);
+
+  // 2. Abort releases attachments (non-queued).
+  const abortRes = await runCase({ submitResult: { ok: false, aborted: true }, rowConnected: true, queued: false });
+  assert.equal(abortRes.released.length, 1);
+  assert.equal(abortRes.stashed.length, 0);
+
+  // 3. Failure with connected row keeps attachments unreleased for Retry button.
+  const retryRes = await runCase({ submitResult: { ok: false, error: "500" }, rowConnected: true, queued: false });
+  assert.equal(retryRes.released.length, 0);
+  assert.equal(retryRes.stashed.length, 0);
+  assert.equal(retryRes.failed.length, 1);
+
+  // 4. Failure with detached row stashes attachments instead of releasing or dropping them.
+  const detachedRes = await runCase({ submitResult: { ok: false, error: "500" }, rowConnected: false, queued: false });
+  assert.equal(detachedRes.released.length, 0);
+  assert.equal(detachedRes.stashed.length, 1);
+  assert.equal(detachedRes.stashed[0].text, "Check this screenshot");
+
+  // 5. Rejected submit with detached row also stashes without releasing.
+  const catchRes = await runCase({ rejectWith: new Error("boom"), rowConnected: false, queued: false });
+  assert.equal(catchRes.released.length, 0);
+  assert.equal(catchRes.stashed.length, 1);
+
+  // 6. Queued dispatch never releases or stashes (follow-up queue owns lifecycle).
+  const queuedFail = await runCase({ submitResult: { ok: false, error: "offline" }, rowConnected: false, queued: true });
+  assert.equal(queuedFail.released.length, 0);
+  assert.equal(queuedFail.stashed.length, 0);
+});
