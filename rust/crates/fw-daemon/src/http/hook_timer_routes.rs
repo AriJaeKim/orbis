@@ -84,7 +84,16 @@ pub(super) fn respond_hook_timers(
     now: DateTime<Utc>,
 ) -> Response {
     let service = match access {
-        None | Some(HookTimerAccess::Disabled) => return error(503, "endpoint_unavailable"),
+        None => return error(503, "endpoint_unavailable"),
+        Some(HookTimerAccess::Disabled) => {
+            return json_response(503, &json!({
+                "schema_version": SCHEMA_VERSION,
+                "error": {
+                    "code": "hook_timers_disabled",
+                    "message": crate::runtime_capabilities::ENABLE_TIMERS,
+                },
+            }));
+        }
         Some(HookTimerAccess::StoreUnavailable) => {
             return error(503, "hook_timers_store_unavailable");
         }

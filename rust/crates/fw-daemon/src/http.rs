@@ -9103,7 +9103,40 @@ mod tests {
     }
 
     #[test]
-    fn wake_router_routes_require_bearer_and_reject_invalid_requests() {
+    fn preflight_dashboard_session_reads_and_private_mutations() {
+        let dir = crate::storage::tests::temp_root("dashboard-reads");
+        let config = crate::wake_router::WakeConfig::from_config(&json!({"daemon_wake_router": {
+            "enabled": true, "channels": {"team": "channel.md"}, "subscribers": {"review": {}}
+        }}), &dir).unwrap();
+        let router = crate::wake_router::WakeRouter::open(config, &dir).unwrap();
+        let live = crate::live_routes::LiveServices::new().with_daemon_dir(&dir);
+        let web = WebHostConfig::new().with_web_ui_index_path(dir.join("index.html"));
+        let token = bearer();
+        let cookie = format!("Cookie: fw_session={}\r\n", token.legacy_browser_cookie());
+        let (s, p) = (status(), providers());
+        let snap = Snapshot { status: &s, providers: &p };
+        let send = |raw: &[u8]| route_full(raw, &snap, RouteServices {
+            web_host: Some(&web), wake_router: router.as_ref(), live_services: Some(&live),
+            ..RouteServices::default()
+        }, Some(&token), &T3QuotaConfig::default(), at(NOW));
+        for path in ["/v1/wake/status", "/v1/experiments", "/v1/experiments/settings"] {
+            assert_eq!(send(&get(path, &cookie)).status, 200, "{path}");
+            assert_eq!(send(&get(path, "")).status, 401);
+            assert_eq!(route(&get(path, &cookie), &snap).status, 401);
+        }
+        for (method, path) in [
+            ("POST", "/v1/wake/poll"), ("POST", "/v1/wake/delivery"),
+            ("POST", "/v1/experiments"), ("PUT", "/v1/experiments/settings"),
+            ("DELETE", "/v1/experiments/test"), ("POST", "/v1/experiments/test/record-epoch"),
+        ] {
+            assert_eq!(send(&json_request(method, path, &cookie, b"")).status, 401, "{path}");
+        }
+        drop(router);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn wake_router_routes_reject_invalid_requests() {
         let token = bearer();
         let hdr = schedule_auth();
         let (s, p) = (status(), providers());
@@ -9826,8 +9859,9 @@ mod tests {
             now,
         );
         assert_eq!(disabled_list.status, 503);
-        assert_eq!(body(&disabled_list)["error"]["code"], "endpoint_unavailable");
+        assert_eq!(body(&disabled_list)["error"]["code"], "hook_timers_disabled");
 
+        assert_eq!(body(&disabled_list)["error"]["message"], crate::runtime_capabilities::ENABLE_TIMERS);
         let disabled_run = route_with_hook_timers(
             &post_json("/v1/hook-timers/ht-0123456789abcdef/run", &hdr, &json!({})),
             &snap,
@@ -9836,7 +9870,7 @@ mod tests {
             now,
         );
         assert_eq!(disabled_run.status, 503);
-        assert_eq!(body(&disabled_run)["error"]["code"], "endpoint_unavailable");
+        assert_eq!(body(&disabled_run)["error"]["code"], "hook_timers_disabled");
 
         // StoreUnavailable returns 503.
         let unavail = route_with_hook_timers(

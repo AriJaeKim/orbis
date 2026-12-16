@@ -14,6 +14,7 @@ pub(super) fn respond(
     Some(match res {
         Resource::Attachments | Resource::Transcribe => crate::attachments_routes::respond(
             res == Resource::Transcribe,
+            head.content_type,
             head.query,
             head.body,
             web_host,

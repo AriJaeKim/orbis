@@ -175,6 +175,7 @@ pub(crate) fn stage_prompt_attachments(
     let mut processed_attachments = Vec::with_capacity(attachments.len());
     let mut uploads = StagedUploads::default();
     let mut extra_attachment_paths: Vec<PathBuf> = Vec::new();
+    let mut batch = None;
     for att in attachments {
         match att {
             Value::Object(mut map)
@@ -195,7 +196,14 @@ pub(crate) fn stage_prompt_attachments(
                     };
                     return Err(resp);
                 };
-                match save_attachment(dir, &data_url, now) {
+                let saved = decode_attachment_data_url(&data_url).and_then(|(ext, bytes)| {
+                    let writer = match &mut batch {
+                        Some(writer) => writer,
+                        None => batch.insert(UploadBatch::begin(dir)?),
+                    };
+                    writer.save(ext, &bytes, now)
+                });
+                match saved {
                     Ok(saved_path) => {
                         let path_str = saved_path.display().to_string();
                         map.remove("data_url");
