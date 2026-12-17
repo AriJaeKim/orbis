@@ -40,7 +40,12 @@ pub fn mcp_tool_enabled(skill_dir: &Path) -> bool {
 pub fn descriptor() -> Value {
     json!({
         "name": "mcp_server_update",
-        "description": "List local CLI MCP registrations with redacted secrets, upsert a stdio/http/sse registration, toggle enabled state, or remove a registration. Select targets explicitly for upsert. List, toggle, and remove apply across targets when omitted.",
+        "description": concat!(
+            "List local CLI MCP registrations with redacted secrets, ",
+            "upsert a stdio/http/sse registration, toggle enabled state, or remove a registration. ",
+            "Select targets explicitly for upsert. ",
+            "List, toggle, and remove apply across targets when omitted."
+        ),
         "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
