@@ -483,4 +483,33 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].provider, "antigravity");
     }
+
+    #[test]
+    fn pinned_codex_blind_review_preserves_pin_on_quota_exhausted() {
+        let exec = Arc::new(QuotaFallbackExecutor {
+            fail_provider: Some("codex"),
+            recorded: Mutex::new(Vec::new()),
+        });
+        let (mut status, providers) = test_snapshot();
+        status["meters"]["codex"]["weekly"]["pct"] = json!(100.0);
+        let dispatcher = PromptExecutorScheduleDispatcher::new(exec.clone())
+            .with_schedule_test_memory()
+            .with_now_fn(test_now)
+            .with_cloud_fallback_snapshot(Arc::new(move || Some((status.clone(), providers.clone()))));
+        let mut run = test_run("codex", "Blind review PR #469");
+        run.compute = Some(fw_core::policy_eval::compute::ComputeContext {
+            blind_review: true,
+            author_provider: Some(fw_core::policy_eval::compute::ProviderKind::Claude),
+            ..Default::default()
+        });
+
+        let err = dispatcher
+            .dispatch(&run)
+            .expect_err("blind review must not fall back to auto");
+        assert!(
+            err.contains("hard_cap") || err.contains("quota_exhausted"),
+            "expected quota refusal, got: {err}"
+        );
+        assert!(exec.recorded.lock().unwrap().is_empty());
+    }
 }

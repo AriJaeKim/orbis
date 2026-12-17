@@ -425,6 +425,7 @@ impl ScheduleRoutes {
                 );
                 let quota_fallback = should_fallback_quota_auto(
                     computed,
+                    requested_auto,
                     run.use_schedule_provider,
                     blind_review,
                     response.status,
@@ -545,13 +546,19 @@ impl ScheduleRoutes {
                             && !computed
                             && !blind_review
                             && req.provider != "auto"
-                            && err.contains("quota_exhausted") =>
+                            && is_prelaunch_delegate_quota_exhausted(&err) =>
                     {
                         eprintln!(
                             "[schedule_dispatch] schedule {} delegate pinned provider '{}' returned quota_exhausted; falling back to auto",
                             run.schedule_id, req.provider
                         );
-                        crate::web_host_routes::disable_provider_in_map(&mut remaining, &req.provider);
+                        let managed = crate::managed::load(Some(&self.web))
+                            .map_err(|_| crate::managed::UNAVAILABLE)?;
+                        remaining = delegate_auto_fallback_providers(
+                            snap,
+                            managed.as_ref(),
+                            &req.provider,
+                        );
                         let fallback_id = format!("{id}-quota-auto");
                         match attempt(&fallback_id, "auto", None, None, None, &remaining) {
                             Ok(next) => next,
@@ -686,19 +693,39 @@ fn should_fallback_ml_auto(
         })
 }
 
+fn is_prelaunch_delegate_quota_exhausted(err: &str) -> bool {
+    err == "schedule dispatch HTTP 503: quota_exhausted"
+}
+
+fn delegate_auto_fallback_providers(
+    snap: &Snapshot<'_>,
+    managed: Option<&fw_core::managed_policy::ManagedPolicy>,
+    pinned_provider: &str,
+) -> Value {
+    let mut remaining = crate::web_host_routes::schedule_runner::admission::auto_providers(
+        snap, None, false, false, managed,
+    );
+    crate::web_host_routes::disable_provider_in_map(&mut remaining, pinned_provider);
+    remaining
+}
+
 fn should_fallback_quota_auto(
     computed: bool,
+    requested_auto: bool,
     use_schedule_provider: bool,
     blind_review: bool,
     status: u16,
     body: &[u8],
 ) -> bool {
     !computed
+        && !requested_auto
         && status == 503
         && use_schedule_provider
         && !blind_review
-        && serde_json::from_slice::<Value>(body)
-            .is_ok_and(|v| v["error"]["code"].as_str() == Some("quota_exhausted"))
+        && serde_json::from_slice::<Value>(body).is_ok_and(|v| {
+            v["error"]["code"].as_str() == Some("quota_exhausted")
+                && crate::web_host_routes::CliExit::from_error(&v["error"]).is_none()
+        })
 }
 
 #[cfg(test)]

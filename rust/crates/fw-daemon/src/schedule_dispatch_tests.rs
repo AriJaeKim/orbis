@@ -254,16 +254,72 @@ fn pinned_console_model_only_forwards_compatible_promoted_models() {
 }
 
 #[test]
-fn schedule_quota_auto_fallback_guard_checks_status_code_and_blind_review() {
+fn schedule_quota_auto_fallback_guard_checks_status_code_cli_exit_and_blind_review() {
     let quota_exhausted = br#"{"error":{"code":"quota_exhausted"}}"#;
+    let post_launch_cli_exit = br#"{"error":{"code":"quota_exhausted","provider":"codex","exit_code":1,"failure_category":"quota_exhausted","diagnostic":"usage limit"}}"#;
     let unrelated = br#"{"error":{"code":"endpoint_unavailable"}}"#;
     let malformed = b"{not-json";
 
-    assert!(should_fallback_quota_auto(false, true, false, 503, quota_exhausted));
-    assert!(!should_fallback_quota_auto(false, true, true, 503, quota_exhausted));
-    assert!(!should_fallback_quota_auto(true, true, false, 503, quota_exhausted));
-    assert!(!should_fallback_quota_auto(false, false, false, 503, quota_exhausted));
-    assert!(!should_fallback_quota_auto(false, true, false, 503, unrelated));
-    assert!(!should_fallback_quota_auto(false, true, false, 503, malformed));
-    assert!(!should_fallback_quota_auto(false, true, false, 409, quota_exhausted));
+    assert!(should_fallback_quota_auto(false, false, true, false, 503, quota_exhausted));
+    assert!(!should_fallback_quota_auto(false, false, true, false, 503, post_launch_cli_exit));
+    assert!(!should_fallback_quota_auto(false, true, true, false, 503, quota_exhausted));
+    assert!(!should_fallback_quota_auto(false, false, true, true, 503, quota_exhausted));
+    assert!(!should_fallback_quota_auto(true, false, true, false, 503, quota_exhausted));
+    assert!(!should_fallback_quota_auto(false, false, false, false, 503, quota_exhausted));
+    assert!(!should_fallback_quota_auto(false, false, true, false, 503, unrelated));
+    assert!(!should_fallback_quota_auto(false, false, true, false, 503, malformed));
+    assert!(!should_fallback_quota_auto(false, false, true, false, 409, quota_exhausted));
+}
+
+#[test]
+fn delegate_quota_fallback_trigger_rejects_post_launch_cli_exit_and_loose_errors() {
+    let prelaunch = failure(json_response(
+        503,
+        &json!({"error": {"code": "quota_exhausted"}}),
+    ));
+    assert!(is_prelaunch_delegate_quota_exhausted(&prelaunch));
+
+    let post_launch = failure(json_response(
+        503,
+        &json!({
+            "error": {
+                "code": "quota_exhausted",
+                "provider": "codex",
+                "exit_code": 1,
+                "failure_category": "quota_exhausted",
+                "diagnostic": "usage limit"
+            }
+        }),
+    ));
+    assert!(!is_prelaunch_delegate_quota_exhausted(&post_launch));
+    assert!(!is_prelaunch_delegate_quota_exhausted("runner failed: quota_exhausted"));
+}
+
+#[test]
+fn delegate_auto_fallback_providers_filters_bonsai_ineligible_and_pinned() {
+    let status = json!({
+        "ok": true,
+        "stale": false,
+        "meters": {
+            "codex": { "ok": true },
+            "claude": { "ok": true, "auth_ok": false },
+            "antigravity": { "ok": true }
+        }
+    });
+    let providers = json!({
+        "bonsai": { "enabled": true, "available": true, "installed": true, "authenticated": true },
+        "codex": { "enabled": true, "available": true, "installed": true, "authenticated": true },
+        "claude": { "enabled": true, "available": true, "installed": true, "authenticated": true },
+        "antigravity": { "enabled": true, "available": true, "installed": true, "authenticated": true },
+        "agy": { "enabled": true, "available": true, "installed": true, "authenticated": true }
+    });
+    let snap = Snapshot {
+        status: &status,
+        providers: &providers,
+    };
+    let filtered = delegate_auto_fallback_providers(&snap, None, "codex");
+    assert_eq!(filtered["bonsai"]["enabled"], false);
+    assert_eq!(filtered["codex"]["enabled"], false);
+    assert_eq!(filtered["claude"]["enabled"], false);
+    assert_eq!(filtered["antigravity"]["enabled"], true);
 }
