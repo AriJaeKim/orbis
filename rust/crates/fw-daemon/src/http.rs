@@ -6545,7 +6545,7 @@ mod tests {
         assert_eq!(b["provider"], "antigravity");
         assert_eq!(b["model"], "gemini-4-hydrogen");
         assert_eq!(b["effort"], "low");
-        assert_ne!(b["model"], "gemini-4-carbon");
+        assert_ne!(b["model"], "gemini-4-blocked");
 
         // 3. 5h 85% review reserve holds implementation while allowing blind_review.
         let st_reserve = dispatch_status(87.0, 90.0, 86.0);

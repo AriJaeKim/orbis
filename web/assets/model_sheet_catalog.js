@@ -70,7 +70,7 @@ const fwSheetCatalog = (() => {
           const grp = String(p.name || p.id || "Custom");
           pModels.forEach((mid) => {
             const idStr = String(mid || "").trim();
-            if (!idStr || idStr.toLowerCase().includes("carbon")) return;
+            if (!idStr) return;
             const k = grp + "::" + idStr;
             if (!seen.has(k)) {
               base.push({

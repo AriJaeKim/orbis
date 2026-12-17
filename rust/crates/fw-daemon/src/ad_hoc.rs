@@ -1539,7 +1539,7 @@ mod tests {
                 AdHocCreateRequest {
                     prompt: "hello".to_owned(),
                     provider: Some("antigravity".to_owned()),
-                    model: Some("gemini-4-carbon".to_owned()),
+                    model: Some("gemini-4-blocked".to_owned()),
                     effort: None,
                     project: None,
                     attachments: Vec::new(),

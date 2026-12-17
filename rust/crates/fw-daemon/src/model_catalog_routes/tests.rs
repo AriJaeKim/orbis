@@ -4,6 +4,24 @@ use std::cell::RefCell;
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[test]
+fn carbon_catalog_and_registry_limit_thought_level() {
+    let discovery = project_t3(&json!({
+        "enabled": true, "installed": true, "status": "ready",
+        "checkedAt": "2026-12-07T10:00:00Z",
+        "models": [{"slug": "gemini-4-carbon", "capabilities": {
+            "optionDescriptors": [{"id": "thought_level", "options": [{"id": "xhigh"}]}]
+        }}]
+    })).unwrap();
+    let model = &discovery.models[0];
+    assert_eq!(model.label, "Gemini 4 Carbon");
+    assert_eq!(model.supported_effort_levels, ["low", "medium", "high"]);
+    let mut row = json!(model);
+    crate::model_registry::apply_model_options(&model.id, &mut row);
+    assert_eq!(row["default_effort"], "high");
+    assert_eq!(row["option_key"], "thought_level");
+}
+
 #[derive(Default)]
 struct FakeProbe(RefCell<Vec<String>>);
 
@@ -21,8 +39,8 @@ impl ModelCatalogProbe for FakeProbe {
             "status": "ready",
             "checkedAt": "2026-12-07T10:00:00Z",
             "models": [
-                {"slug": "models/Gemini-4-Carbon"},
-                {"slug": "google/gemini-4-carbon:latest"},
+                {"slug": "models/Gemini-4-Blocked"},
+                {"slug": "google/gemini-4-blocked:latest"},
                 {
                     "slug": "observed",
                     "name": "Observed",
@@ -140,7 +158,7 @@ fn denylist_enforced_even_if_custom_probe_returns_forbidden_model() {
             Some(ProviderDiscovery {
                 models: vec![
                     DiscoveredModel {
-                        id: "gemini-4-carbon".to_owned(),
+                        id: "gemini-4-blocked".to_owned(),
                         label: "Blocked".to_owned(),
                         supported_effort_levels: vec!["high".to_owned()],
                         tier: Some("flagship".to_owned()),
@@ -191,7 +209,7 @@ fn runtime_formats_preserve_tags_and_filter_denied_models() {
         "example:7b"
     );
     assert_eq!(
-        runtime_models(&json!({"data":[{"id":"example"},{"id":"gemini-4-carbon"}]})).len(),
+        runtime_models(&json!({"data":[{"id":"example"},{"id":"gemini-4-blocked"}]})).len(),
         1
     );
 }
@@ -242,7 +260,7 @@ fn local_probe_reads_t3_and_codex_caches_from_disk() {
                     "visibility": "hide"
                 },
                 {
-                    "slug": "gemini-4-carbon",
+                    "slug": "gemini-4-blocked",
                     "display_name": "Blocked",
                     "visibility": "list"
                 }

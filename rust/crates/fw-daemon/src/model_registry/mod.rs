@@ -111,6 +111,16 @@ fn family(provider: &str, id: &str) -> String {
     .into()
 }
 
+pub(crate) fn apply_model_options(id: &str, row: &mut Value) {
+    use fw_core::direct_cli_runner::{CARBON_DEFAULT, CARBON_EFFORTS, is_carbon};
+    if is_carbon(id) {
+        row["label"] = json!("Gemini 4 Carbon");
+        row["supported_effort_levels"] = json!(CARBON_EFFORTS);
+        row["default_effort"] = json!(CARBON_DEFAULT);
+        row["option_key"] = json!("thought_level");
+    }
+}
+
 impl Model {
     fn new(provider: &str, id: &str, now: DateTime<Utc>) -> Self {
         let family = family(provider, id);
@@ -148,6 +158,7 @@ impl Model {
     fn view(&self) -> Value {
         let mut v = json!(self);
         v.as_object_mut().unwrap().remove("samples");
+        apply_model_options(&self.model_id, &mut v);
         v
     }
 }

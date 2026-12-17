@@ -3,7 +3,7 @@
 use super::*;
 
 /// Returns `true` when `model` matches any entry in the forbidden model denylist
-/// (case-insensitive, including provider-prefixed forms like `antigravity/gemini-4-carbon`).
+/// (case-insensitive, including provider-prefixed forms).
 #[must_use]
 pub fn is_forbidden_model(model: &str) -> bool {
     let normalized = model.trim().to_ascii_lowercase();

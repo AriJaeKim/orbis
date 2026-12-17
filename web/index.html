@@ -19294,6 +19294,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <label>Parent thread ID <input id="delegateParent" required></label>
               <label>Provider <select id="delegateTarget"></select></label>
               <label>Model <input id="delegateModel" maxlength="128"></label>
+              <datalist id="delegateAgyModels">
+                <option value="gemini-4-neon">Gemini 4 Neon</option>
+                <option value="gemini-4-carbon">Gemini 4 Carbon</option>
+              </datalist>
               <label>Task <textarea id="delegateTask" required></textarea></label>
               <button type="button" class="mini-btn" id="delegateLaunch">Delegate</button>
               <div class="setting-desc" role="status" id="delegateStatus">Add providers in Settings. Custom targets need a loopback text endpoint.</div>
@@ -21819,11 +21823,13 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   const GEMINI_DEFAULT_MODELS = [
     "gemini-4-neon",
     "gemini-4-hydrogen",
+    "gemini-4-carbon",
     "claude-opus-5-5"
   ];
   const MODEL_DISPLAY_LABELS = {
     "gemini-4-neon": "Gemini 4 Neon",
     "gemini-4-hydrogen": "Gemini 4 Hydrogen",
+    "gemini-4-carbon": "Gemini 4 Carbon",
     "claude-opus-5-5": "Claude Opus 5.5",
     "claude-sonnet-5-5": "Claude Sonnet 5.5",
     "claude-fable-5-2": "Claude Fable 5.2",
@@ -21838,6 +21844,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   const DEFAULT_T3_MODEL_CATALOG = [
     { id: "gemini-4-neon", provider: "Antigravity", provider_group: "Gemini", label: "Gemini 4 Neon", favorite: true, efforts: ["auto", "low", "medium", "high", "xhigh"], default_effort: "high", badge: "Live" },
     { id: "gemini-4-hydrogen", provider: "Antigravity", provider_group: "Gemini", label: "Gemini 4 Hydrogen", favorite: true, efforts: ["auto", "low", "medium", "high", "xhigh"], default_effort: "high", badge: "Live" },
+    { id: "gemini-4-carbon", provider: "Antigravity", provider_group: "Gemini", label: "Gemini 4 Carbon",
+      favorite: true, efforts: ["auto", "low", "medium", "high"], default_effort: "high", badge: "Live" },
     { id: "claude-opus-5-5", provider: "Antigravity", provider_group: "Gemini", label: "Claude Opus 5.5 (Antigravity)", favorite: true, efforts: ["auto", "low", "medium", "high"], default_effort: "medium", badge: "Live" },
     { id: "gpt-6.2-sol", provider: "Codex", provider_group: "Codex", label: "GPT-6.2 Sol", favorite: true, efforts: ["auto", "low", "medium", "high", "xhigh", "max", "ultra"], default_effort: "low", badge: "Live" },
     { id: "gpt-6.2-astra", provider: "Codex", provider_group: "Codex", label: "GPT-6.2 Astra", favorite: true, efforts: ["auto", "low", "medium", "high", "xhigh", "max", "ultra"], default_effort: "low", badge: "Live" },
@@ -21879,6 +21887,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     return k ? (k.charAt(0).toUpperCase() + k.slice(1)) : "Auto";
   }
   window.fwFormatEffortLabel = formatEffortLabel;
+  function isCarbonModelId(raw) {
+    const tail = String(raw || "").trim().split("/").pop().split(":")[0].toLowerCase().replace(/-(?:low|medium|high|xhigh|max)$/, "");
+    return tail === "gemini-4-carbon";
+  }
   window.fwModelDisplayLabel = (prov, slug) => {
     const p = String(prov || "").trim();
     const s = String(slug || "").trim();
@@ -21907,6 +21919,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       });
       return out.length ? out : ["Auto"];
     }
+    if (isCarbonModelId(mod)) return ["Auto", "Low", "Medium", "High"];
     const lowFam = fam.toLowerCase();
     if (lowFam.includes("bonsai")) return ["Auto"];
     if (lowFam.includes("claude")) return ["Auto", "Low", "Medium", "High", "XHigh", "Max"];
@@ -21919,7 +21932,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       colab: "Colab", freehand: "Freehand", qwen4: "Local", ollama: "Ollama", codex_api: "Codex API Key"
   }));
 
-  function collectModelRows(data, registry, capabilities, custom, instanceIds, includeUnavailable = false) {
+  function collectModelRows(data, registry, capabilities, custom, instanceIds) {
     const aliases = modelAliases;
     const blocked = new Set((Array.isArray(data.providers) ? data.providers : [])
       .filter(p => p.available === false).map(p => p.provider));
@@ -21936,11 +21949,16 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           || (instanceIds.has(family) && instanceIds.get(family) !== key))) family += " (" + key + ")";
       const raw = typeof model === "string" ? model : model?.id || model?.slug;
       const id = typeof raw === "string" ? raw.trim() : "";
-      if (!family || !id || id === "Auto" || (!includeUnavailable && /gemini-4-carbon/i.test(id)) || Object.hasOwn(Object.prototype, family)) return;
+      if (!family || !id || id === "Auto" || Object.hasOwn(Object.prototype, family)) return;
       if (!aliases.has(key)) instanceIds.set(family, key);
       if (!rows.has(family)) rows.set(family, new Map());
       const models = rows.get(family);
       if (models.has(id)) return;
+      if (isCarbonModelId(id)) {
+        const carbon = DEFAULT_T3_MODEL_CATALOG.find(m => m.id === "gemini-4-carbon");
+        models.set(id, { ...carbon, id, provider: family, provider_group: family });
+        return;
+      }
       const levels = model.supported_effort_levels || model.efforts;
       const efforts = Array.isArray(levels) && levels.length ? levels : ["auto"];
       models.set(id, { provider: family, provider_group: family, id,
@@ -22759,6 +22777,14 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       model: "gemini-4-hydrogen",
       toastText: "Switched model to Hydrogen (antigravity \u00b7 gemini-4-hydrogen)"
     },
+    carbon: {
+      key: "carbon",
+      display: "Carbon",
+      provider: "Antigravity",
+      apiProvider: "antigravity",
+      model: "gemini-4-carbon",
+      toastText: "Switched model to Carbon (antigravity \u00b7 gemini-4-carbon)"
+    },
     claude: {
       key: "claude",
       display: "Claude",
@@ -22806,6 +22832,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     "hydrogen": "hydrogen",
     "gemini-4-hydrogen": "hydrogen",
     "gemini 4 hydrogen": "hydrogen",
+    "carbon": "carbon",
+    "gemini-4-carbon": "carbon",
+    "gemini 4 carbon": "carbon",
     "claude": "claude",
     "codex": "codex",
     "gemini": "gemini",
@@ -22818,7 +22847,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   function parseNlModelRoute(rawText) {
     const text = String(rawText || "").trim();
     if (!text) return { matched: false };
-    const re = /^(?:(?:please|can\s+you|could\s+you|hey)\s+)?(route(?:\s+me)?\s+to|switch(?:\s+me)?\s+to|change(?:\s+model)?\s+to|set(?:\s+model)?\s+to|use|select|pick|go\s+to)\s+(?:the\s+)?(?:model\s+)?(gemini[- ]?4[- ]?neon|gemini[- ]?4[- ]?hydrogen|hydrogen|claude|codex|gemini|qwen4|qwen|local|auto)(?:\s+model)?(?:\s*(?:,|;|:|\.|!|\?|-|\u2014|\band\b|\bthen\b|\bto\b)\s*|\s+|$)([\s\S]*)$/i;
+    const re = new RegExp(
+      String.raw`^(?:(?:please|can\s+you|could\s+you|hey)\s+)?` +
+      String.raw`(route(?:\s+me)?\s+to|switch(?:\s+me)?\s+to|change(?:\s+model)?\s+to|set(?:\s+model)?\s+to|use|select|pick|go\s+to)\s+(?:the\s+)?(?:model\s+)?` +
+      String.raw`(gemini[- ]?4[- ]?neon|gemini[- ]?4[- ]?hydrogen|hydrogen|gemini[- ]?4[- ]?carbon|carbon|claude|codex|gemini|qwen4|qwen|local|auto)` +
+      String.raw`(?:\s+model)?(?:\s*(?:,|;|:|\.|!|\?|-|\u2014|\band\b|\bthen\b|\bto\b)\s*|\s+|$)([\s\S]*)$`, "i");
     const m = re.exec(text);
     if (!m) return { matched: false };
     const verb = String(m[1] || "").toLowerCase();
@@ -23712,17 +23745,12 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     complex: "Complex (Pro Mode) — Full telemetry, pace/burn math, custom Core, hooks, and encryption-at-rest"
   };
 
-  // The native harness rejects Carbon even if a provider advertises it.
-  function unavailableFallback(id) {
-    return /gemini[-_]4[-_]carbon/i.test(id);
-  }
-
   let fallbackCatalog = DEFAULT_T3_MODEL_CATALOG;
   function refreshFallbackCatalog(custom) {
     if (!fallbackSources) fallbackSources = {data: {}, registry: {}, capabilities: {}, custom: {}};
     if (custom) fallbackSources.custom = {providers: custom};
     const {data, registry, capabilities} = fallbackSources;
-    const rows = collectModelRows(data, registry, capabilities, fallbackSources.custom, new Map(), true);
+    const rows = collectModelRows(data, registry, capabilities, fallbackSources.custom, new Map());
     fallbackCatalog = DEFAULT_T3_MODEL_CATALOG.filter(m => !rows.has(m.provider));
     for (const models of rows.values()) fallbackCatalog.push(...models.values());
     renderFallbackModels();
@@ -23761,8 +23789,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       function option(parent, id, label) {
         const item = document.createElement("option");
         item.value = id;
-        item.disabled = unavailableFallback(id);
-        item.textContent = label + (item.disabled ? " (unavailable)" : "");
+        item.textContent = label;
         parent.append(item);
       }
       option(options, "Auto", "Auto (Best Available)");
@@ -23801,7 +23828,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     form.addEventListener("submit", event => {
       event.preventDefault();
       const id = input.value.trim();
-      if (!id || id.length > 256 || /[\u0000-\u001f\u007f<>]/.test(id) || unavailableFallback(id)) {
+      if (!id || id.length > 256 || /[\u0000-\u001f\u007f<>]/.test(id)) {
         input.setCustomValidity("Enter an available model ID of up to 256 characters.");
         input.reportValidity();
         return;
@@ -24255,6 +24282,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     function choose() {
       model.value = kinds.get(target.value)?.defaultModel || "";
       model.disabled = target.value === "auto";
+      if (target.value === "agy") model.setAttribute("list", "delegateAgyModels");
+      else model.removeAttribute("list");
     }
     target.addEventListener("change", choose);
     $("manualDelegate").addEventListener("toggle", async () => {
@@ -45457,7 +45486,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
 
   /* ───────────────────────── model catalog ───────────────────────── */
 
-  var MODEL_CATALOG = ["claude-opus", "claude-sonnet", "codex", "gemini-neon", "gemini-hydrogen", "local-bonsai", "ollama", "colab-t4"];
+  var MODEL_CATALOG = ["claude-opus", "claude-sonnet", "codex", "gemini-neon", "gemini-hydrogen", "gemini-carbon", "local-bonsai", "ollama", "colab-t4"];
 
   /* ───────────────────────── rule schemas (deterministic) ───────────────────────── */
 
@@ -45691,7 +45720,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       var fl = lc.match(/(?:below|under|floor of|floor)\D{0,6}(\d{1,3})/);
       if (trigger === "queue_below_floor") spec.floor = fl ? Number(fl[1]) : 3;
     } else if (tabId === "routing") {
-      var map = [["opus", "claude-opus"], ["sonnet", "claude-sonnet"], ["codex", "codex"], ["neon", "gemini-neon"], ["hydrogen", "gemini-hydrogen"],
+      var map = [["opus", "claude-opus"], ["sonnet", "claude-sonnet"], ["codex", "codex"], ["neon", "gemini-neon"], ["hydrogen", "gemini-hydrogen"], ["carbon", "gemini-carbon"],
         ["bonsai", "local-bonsai"], ["ollama", "ollama"], ["colab", "colab-t4"], ["t4", "colab-t4"]];
       var found = [];
       map.forEach(function (pair) { var at = lc.indexOf(pair[0]); if (at >= 0 && found.map(function (f) { return f.m; }).indexOf(pair[1]) < 0) found.push({ at: at, m: pair[1] }); });
@@ -51087,9 +51116,13 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const promptHint = el("span", "fws-hint mono", "");
     const provider = el("select", "fws-input");
     FWS.providers.forEach((p) => { const o = el("option", "", FWS.providerLabels[p] || p); o.value = p; provider.appendChild(o); });
+    const geminiPresets = [
+      ["gemini-4-hydrogen", "Gemini 4 Hydrogen (fast)"], ["gemini-4-neon", "Gemini 4 Neon"], ["gemini-4-carbon", "Gemini 4 Carbon"]
+    ];
     const FWS_MODEL_PRESETS = {
-      auto: [["", "Auto (cheapest / local Bonsai)"], ["bonsai-27b", "Bonsai 27B (local, zero quota)"], ["qwen4-35b", "Qwen4-35B (local :8096)"], ["gemini-4-hydrogen", "Gemini 4 Hydrogen (fast)"], ["gemini-4-neon", "Gemini 4 Neon"], ["claude-sonnet-4-6", "Claude Sonnet 4.6"], ["gpt-5.4", "GPT-5.4"]],
-      gemini: [["", "Provider default"], ["gemini-4-hydrogen", "Gemini 4 Hydrogen (fast)"], ["gemini-4-neon", "Gemini 4 Neon"]],
+      auto: [["", "Auto (cheapest / local Bonsai)"], ["bonsai-27b", "Bonsai 27B (local, zero quota)"], ["qwen4-35b", "Qwen4-35B (local :8096)"],
+        ...geminiPresets, ["claude-sonnet-4-6", "Claude Sonnet 4.6"], ["gpt-5.4", "GPT-5.4"]],
+      gemini: [["", "Provider default"], ...geminiPresets],
       claude: [["", "Provider default"], ["claude-haiku-5-5", "Claude Haiku 5.5 (fast)"], ["claude-sonnet-4-6", "Claude Sonnet 4.6"], ["claude-opus-5-5", "Claude Opus 5.5"]],
       codex: [["", "Provider default"], ["gpt-6-luna", "GPT-6 Luna (fast)"], ["gpt-5.4", "GPT-5.4"], ["gpt-6.2-sol", "GPT-6.2 Sol"], ["gpt-6.3-astra", "GPT-6.3 Astra"]],
       bonsai: [["", "Bonsai 27B (local :8089)"], ["bonsai-27b", "bonsai-27b"], ["qwen4-35b", "qwen4-35b (local :8096)"]],
