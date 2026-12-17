@@ -68,6 +68,15 @@ export function handleThreadListKeyDown(event: KeyboardEvent<HTMLElement>) {
   const rows = Array.from(event.currentTarget.querySelectorAll<HTMLElement>("button[data-thread-id]"));
   const current = rows.findIndex((row) => row === event.target);
   if (current < 0) return;
+  if (event.key === "/") {
+    const search = event.currentTarget.closest(".threads-workspace-drawer")
+      ?.querySelector<HTMLInputElement>(".threads-search");
+    if (search) {
+      event.preventDefault();
+      search.focus();
+    }
+    return;
+  }
   const next = nextThreadFocusIndex(rows.length, current, event.key);
   if (next === null) return;
   event.preventDefault();

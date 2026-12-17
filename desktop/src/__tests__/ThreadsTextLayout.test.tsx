@@ -107,6 +107,17 @@ describe("keyboard navigation", () => {
     expect(document.activeElement).toBe(rows[1]);
   });
 
+  it("focuses the local search only for an unmodified slash on a row", () => {
+    render(<ThreadsWorkspaceDrawer threads={threads} selectedThreadId={null} nowEpochS={NOW}
+      onSearchChange={vi.fn()} onSelectThread={vi.fn()} onCreateThread={vi.fn()} />);
+    const row = document.querySelector<HTMLButtonElement>("button[data-thread-id]")!;
+    row.focus();
+    expect(fireEvent.keyDown(row, { key: "/", ctrlKey: true })).toBe(true);
+    expect(document.activeElement).toBe(row);
+    expect(fireEvent.keyDown(row, { key: "/" })).toBe(false);
+    expect(document.activeElement).toBe(screen.getByLabelText("Search threads"));
+  });
+
   it("clears the quick filter on Escape", () => {
     const onSearch = vi.fn();
     render(<ThreadsWorkspaceDrawer threads={threads} selectedThreadId={null} nowEpochS={NOW} searchQuery="abc"
@@ -222,11 +233,23 @@ describe("text-first conversation layout", () => {
     expect(drawer.querySelector(".threads-row-unread")).toBeNull();
     expect(drawer.querySelector(".threads-row-meta")).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: "Edit custom thread layout" }));
+    const edit = screen.getByRole("button", { name: "Edit custom thread layout" });
+    fireEvent.click(edit);
+    expect(edit.getAttribute("aria-expanded")).toBe("true");
+    const name = screen.getByLabelText("Layout name");
+    expect(document.activeElement).toBe(name);
+    fireEvent.change(name, { target: { value: "Discard" } });
+    fireEvent.keyDown(name, { key: "Escape" });
+    expect(onCustom).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(edit);
+    expect(edit.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(edit);
+    expect(screen.getByDisplayValue("Compact Focus")).toBe(document.activeElement);
     fireEvent.change(screen.getByLabelText("Layout name"), { target: { value: "Review Cards" } });
     fireEvent.change(screen.getByLabelText("Base density"), { target: { value: "cards" } });
     fireEvent.click(screen.getByLabelText("Show meta"));
     fireEvent.click(screen.getByRole("button", { name: "Save layout" }));
+    expect(document.activeElement).toBe(edit);
     expect(onCustom).toHaveBeenCalledWith({
       name: "Review Cards", base: "cards", showAge: false, showUnread: false, showMeta: true,
     });
