@@ -224,6 +224,30 @@ impl ThreadStore {
         Ok(runs.into_values().collect())
     }
 
+    pub(crate) fn latest_delegates_for_parent(
+        &self,
+        parent_thread_id: &str,
+        limit: usize,
+    ) -> Result<Vec<DelegateRun>, StoreError> {
+        let mut runs = std::collections::BTreeMap::new();
+        self.all_delegates(
+            || true,
+            |run| {
+                if run.parent_thread_id == parent_thread_id {
+                    runs.insert(
+                        (std::cmp::Reverse(run.updated_at.clone()), run.id.clone()),
+                        run,
+                    );
+                    if runs.len() > limit {
+                        runs.pop_last();
+                    }
+                }
+                true
+            },
+        )?;
+        Ok(runs.into_values().collect())
+    }
+
     /// Stream records without sorting. An incomplete scan never authorizes cleanup.
     pub(crate) fn all_delegates(
         &self,

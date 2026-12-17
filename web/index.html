@@ -57811,7 +57811,14 @@ function delegatePreview(value, skipTelemetry = false) {
   if (text.startsWith("{")) {
     try {
       const data = JSON.parse(text);
+      const obj = data && typeof data.result === "object" && data.result !== null ? data.result : data;
       if (typeof data.result === "string" && data.result.trim()) return data.result.trim();
+      if (obj && typeof obj.response === "string") {
+        if (obj.response.trim()) return obj.response.trim();
+        if ("status" in obj || "usage" in obj || "conversation_id" in obj) {
+          return skipTelemetry ? "" : "Empty response";
+        }
+      }
       if (skipTelemetry && ("duration_api_ms" in data || "stop_reason" in data)) return "";
     } catch (_) {
       if (skipTelemetry && /^\{\s*"(duration_api_ms|stop_reason)"\s*:/.test(text)) return "";
@@ -58350,16 +58357,35 @@ function subsCardPreview(item) {
       if (output?.ok) return output;
     }
     const fallback = await fwReadThread(threadId);
-    if (!fallback.ok) return null;
-    const data = await fallback.json();
-    const t = data.thread || data;
+    if (fallback.ok) {
+      const data = await fallback.json();
+      const t = data.thread || data;
+      return {
+        ...t, ok: true, thread_id: t.thread_id || t.id || threadId,
+        title: t.title || fallbackThread?.title || threadId,
+        status: t.status || "unknown", children: t.children || [],
+        messages: (data.messages || t.messages || []).map(m => ({
+          role: m.role || "assistant", time: m.created_at || m.time || null, content: m.text || m.content || ""
+        }))
+      };
+    }
+    const delRes = await fetch("/v1/delegates/" + encodeURIComponent(threadId), {
+      credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(4000)
+    }).catch(() => null);
+    if (!delRes || !delRes.ok) return null;
+    const delData = await delRes.json();
+    const d = delData.delegate || delData;
+    const summary = delegatePreview(d.summary);
     return {
-      ...t, ok: true, thread_id: t.thread_id || t.id || threadId,
-      title: t.title || fallbackThread?.title || threadId,
-      status: t.status || "unknown", children: t.children || [],
-      messages: (data.messages || t.messages || []).map(m => ({
-        role: m.role || "assistant", time: m.created_at || m.time || null, content: m.text || m.content || ""
-      }))
+      ...d, ok: true, thread_id: d.id || threadId,
+      parent_thread_id: d.parent_thread_id || fallbackThread?.parent_thread_id,
+      title: d.title || d.role || fallbackThread?.title || d.id || threadId,
+      status: agentStatus(d),
+      summary,
+      started_at: d.started_at || d.created_at || fallbackThread?.started_at,
+      completed_at: d.updated_at || fallbackThread?.completed_at,
+      children: [],
+      messages: summary ? [{ role: "assistant", time: d.updated_at || null, content: summary }] : []
     };
   }
 
@@ -68469,9 +68495,12 @@ function fwRecentWork(host, work) {
         targetStream.appendChild(row);
       });
       delegates.forEach(d => {
+        const delegateId = d.id || d.run_id || d.thread_id || "";
         const open = isT3 && d.child_thread_id
           ? () => loadThread("t3:" + d.child_thread_id, null, { id: d.child_thread_id, title: d.title, model: d.model })
-          : openInspector;
+          : () => (typeof window.__fwOpenSubagentInspector === "function"
+            ? window.__fwOpenSubagentInspector(delegateId || null)
+            : openInspector());
         targetStream.appendChild(window.fwThreadTranscript.subagentCard(d, subStatusLabel(d), classifySubStatus(d).tone, open));
       });
       targetStream.scrollTop = targetStream.scrollHeight;

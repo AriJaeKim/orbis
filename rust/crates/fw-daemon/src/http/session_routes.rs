@@ -167,12 +167,7 @@ pub(super) fn respond_session(
             }
             match svc.get_thread(&id) {
                 Ok(thread) => {
-                    let subagents: Vec<_> = svc
-                        .list_delegates(40)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter(|d| d.parent_thread_id == id)
-                        .collect();
+                    let subagents = svc.list_delegates_for_parent(&id, 40).unwrap_or_default();
                     json_response(
                         200,
                         &json!({
@@ -218,24 +213,34 @@ pub(super) fn respond_session(
                 Err(code) => return error(400, code),
             };
             match svc.get_thread(id) {
-                Ok(thread) => match paging {
-                    Some((max_bytes, cursor)) => match thread_page(thread, max_bytes, cursor.as_deref()) {
-                        Ok(page) => json_etag_response(
+                Ok(thread) => {
+                    let delegates = svc.list_delegates_for_parent(id, 100).unwrap_or_default();
+                    match paging {
+                        Some((max_bytes, cursor)) => {
+                            match thread_page(thread, max_bytes, cursor.as_deref()) {
+                                Ok(page) => json_etag_response(
+                                    &json!({
+                                        "schema_version": SCHEMA_VERSION,
+                                        "thread": page["thread"],
+                                        "delegates": delegates,
+                                        "older_cursor": page["older_cursor"],
+                                        "has_more": page["has_more"],
+                                    }),
+                                    head,
+                                ),
+                                Err(response) => response,
+                            }
+                        }
+                        None => json_etag_response(
                             &json!({
                                 "schema_version": SCHEMA_VERSION,
-                                "thread": page["thread"],
-                                "older_cursor": page["older_cursor"],
-                                "has_more": page["has_more"],
+                                "thread": thread,
+                                "delegates": delegates,
                             }),
                             head,
                         ),
-                        Err(response) => response,
-                    },
-                    None => json_etag_response(
-                        &json!({"schema_version": SCHEMA_VERSION, "thread": thread}),
-                        head,
-                    ),
-                },
+                    }
+                }
                 Err(e) => map_service_error(e),
             }
         }
@@ -499,6 +504,78 @@ mod tail_and_promoted_v1_tests {
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0]["id"], m1.id);
         assert_eq!(tail_json["has_more"], false);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn v1_thread_get_includes_parent_delegates_only() {
+        use crate::threads::{DelegateState, NewDelegate};
+
+        let root = temp_root("fw-thread-delegates");
+        let store = ThreadStore::open(&root).unwrap();
+        let now = Utc::now();
+        for (id, title) in [("thr_parent", "Parent"), ("thr_other", "Other")] {
+            store
+                .create_thread(
+                    NewThread {
+                        id: Some(id.into()),
+                        title: title.into(),
+                        provider: "agy".into(),
+                        model: "gemini-4-neon".into(),
+                        project_id: None,
+                    },
+                    now,
+                )
+                .unwrap();
+        }
+        store
+            .create_delegate(
+                NewDelegate {
+                    id: Some("del_for_parent".into()),
+                    parent_thread_id: "thr_parent".into(),
+                    provider: "agy".into(),
+                    model: "gemini-4-neon".into(),
+                    worktree: None,
+                },
+                now,
+            )
+            .unwrap();
+        store
+            .transition_delegate(
+                "del_for_parent",
+                DelegateState::Completed,
+                Some("Worker completed cleanly".into()),
+                now,
+            )
+            .unwrap();
+        store
+            .create_delegate(
+                NewDelegate {
+                    id: Some("del_for_other".into()),
+                    parent_thread_id: "thr_other".into(),
+                    provider: "codex".into(),
+                    model: "gpt-6.3-astra".into(),
+                    worktree: None,
+                },
+                now,
+            )
+            .unwrap();
+
+        let svc = SessionService::with_optional_runner(store, None);
+        let tok = BearerToken::new(TOK).unwrap();
+        let empty = json!({});
+        let snap = Snapshot { status: &empty, providers: &empty };
+
+        for path in ["/v1/threads/thr_parent", "/v1/threads/thr_parent?max_bytes=4096"] {
+            let res = route_with_sessions(&authed_get(path), &snap, Some(&svc), Some(&tok), now);
+            assert_eq!(res.status, 200, "path={path}");
+            let body: Value = serde_json::from_slice(&res.body).unwrap();
+            let delegates = body["delegates"].as_array().expect("delegates array");
+            assert_eq!(delegates.len(), 1, "path={path}");
+            assert_eq!(delegates[0]["id"], "del_for_parent");
+            assert_eq!(delegates[0]["parent_thread_id"], "thr_parent");
+            assert_eq!(delegates[0]["summary"], "Worker completed cleanly");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
