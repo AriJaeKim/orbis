@@ -170,8 +170,7 @@ export const V1_CLIENT = Object.freeze({
                 target = f"bind({target}, id)"
                 parameters += ", id: string"
             client += f'''  async {name}<T>(request: Request<"{verb}", string, T>{parameters}) {{
-    return request("{verb}", {target});
-  }},
+    return request("{verb}", {target}); }},
 '''
             continue
         client += f'''  async {name}<T>(request: Request<"{verb}", typeof V1_ROUTES.{name}, T>) {{
