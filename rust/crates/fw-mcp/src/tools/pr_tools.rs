@@ -1,4 +1,4 @@
-//! Pull-request watch tools (`pr_watch`, `pr_unwatch`, `pr_list`, `ci_logs`, `ci_rerun`).
+//! Pull-request watches and CI tools, including legacy pr_watch and pr_unwatch.
 //!
 //! Thin, strictly validated clients for the loopback fw-daemon `/v1/prs` routes. The daemon
 //! owns GitHub access (`gh`), persistence, and the background tick that wakes the watching
@@ -18,7 +18,11 @@ pub const PR_UNWATCH: &str = "pr_unwatch";
 pub const PR_LIST: &str = "pr_list";
 pub const CI_LOGS: &str = "ci_logs";
 pub const CI_RERUN: &str = "ci_rerun";
-pub const TOOL_NAMES: [&str; 5] = [PR_WATCH, PR_UNWATCH, PR_LIST, CI_LOGS, CI_RERUN];
+pub const WATCH_PULL_REQUEST: &str = "watch_pull_request";
+pub const UNWATCH_PULL_REQUEST: &str = "unwatch_pull_request";
+pub const TOOL_NAMES: [&str; 7] = [
+    PR_WATCH, PR_UNWATCH, PR_LIST, CI_LOGS, CI_RERUN, WATCH_PULL_REQUEST, UNWATCH_PULL_REQUEST,
+];
 
 /// `config.json` block that opts the tools in.
 pub const CONFIG_KEY: &str = "pr_watch";
@@ -72,17 +76,17 @@ fn run_id_schema(description: &str) -> Value {
     json!({"type": "integer", "minimum": 1, "description": description})
 }
 
-/// Compact `tools/list` descriptors for the five PR tools.
+/// Compact `tools/list` descriptors for the PR tools.
 pub fn descriptors() -> Vec<Value> {
-    vec![
+    let watch = |name: &str, required: &[&str]| {
         json!({
-            "name": PR_WATCH,
-            "description": "Watch a GitHub pull request. fw-daemon polls it in the background and wakes the thread when checks finish, reviews change, or it merges or closes (merged/closed PRs are unwatched automatically). Idempotent per PR and thread.",
+            "name": name,
+            "description": "Watch a GitHub pull request. fw-daemon polls it in the background and wakes the thread when checks finish, conflicts arise, reviews change, or it merges or closes (merged/closed PRs are unwatched automatically). Idempotent per PR and thread.",
             "annotations": mutating_annotations(false, true, true),
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["url"],
+                "required": required,
                 "properties": {
                     "url": {
                         "type": "string",
@@ -93,18 +97,24 @@ pub fn descriptors() -> Vec<Value> {
                     "thread_id": id_schema("Thread to wake on updates.")
                 }
             }
-        }),
+        })
+    };
+    let unwatch = |name: &str| {
         json!({
-            "name": PR_UNWATCH,
+            "name": name,
             "description": "Stop watching a pull request by watch id.",
             "annotations": mutating_annotations(true, true, false),
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["id"],
-                "properties": {"id": id_schema("Watch id from pr_watch or pr_list.")}
+                "properties": {"id": id_schema("Watch id from watch_pull_request, pr_watch or pr_list.")}
             }
-        }),
+        })
+    };
+    vec![
+        watch(PR_WATCH, &["url"]),
+        unwatch(PR_UNWATCH),
         json!({
             "name": PR_LIST,
             "description": "List watched pull requests with their last observed checks, review and lifecycle state.",
@@ -150,6 +160,8 @@ pub fn descriptors() -> Vec<Value> {
                 }
             }
         }),
+        watch(WATCH_PULL_REQUEST, &["url", "thread_id"]),
+        unwatch(UNWATCH_PULL_REQUEST),
     ]
 }
 
@@ -209,7 +221,7 @@ fn optional_u64(
 /// Validate arguments for `name` and build the daemon request.
 pub fn build_request(name: &str, args: &Map<String, Value>) -> Result<PrRequest, BadArguments> {
     match name {
-        PR_WATCH => {
+        PR_WATCH | WATCH_PULL_REQUEST => {
             reject_unknown(args, &["url", "thread_id"])?;
             let url = args
                 .get("url")
@@ -223,8 +235,8 @@ pub fn build_request(name: &str, args: &Map<String, Value>) -> Result<PrRequest,
             let mut body = Map::new();
             body.insert("url".into(), json!(url));
             match args.get("thread_id") {
-                None | Some(Value::Null) => {}
-                Some(_) => {
+                None | Some(Value::Null) if name == PR_WATCH => {}
+                _ => {
                     let thread = required_id(
                         args,
                         "thread_id",
@@ -240,7 +252,7 @@ pub fn build_request(name: &str, args: &Map<String, Value>) -> Result<PrRequest,
                 timeout: GH_TIMEOUT,
             })
         }
-        PR_UNWATCH => {
+        PR_UNWATCH | UNWATCH_PULL_REQUEST => {
             reject_unknown(args, &["id"])?;
             let id = required_id(args, "id", "id must be a watch id")?;
             Ok(PrRequest {
@@ -449,6 +461,21 @@ mod tests {
         assert_eq!(tools[4]["annotations"]["idempotentHint"], false);
         assert!(TOOL_NAMES.iter().all(|n| is_pr_tool(n)));
         assert!(!is_pr_tool("rag_search"));
+    }
+
+    #[test]
+    fn named_watches_require_an_owner_and_share_legacy_routes() {
+        let url = "https://github.com/a/b/pull/1";
+        for input in [json!({"url":url}), json!({"url":url,"thread_id":null})] {
+            assert!(build_request(WATCH_PULL_REQUEST, &args(input)).is_err());
+        }
+        let input = args(json!({"url":url,"thread_id":"thr_1"}));
+        assert_eq!(build_request(WATCH_PULL_REQUEST, &input).unwrap(),
+                   build_request(PR_WATCH, &input).unwrap());
+        let id = args(json!({"id":"pr_1"}));
+        assert_eq!(build_request(UNWATCH_PULL_REQUEST, &id).unwrap(),
+                   build_request(PR_UNWATCH, &id).unwrap());
+        assert_eq!(descriptors()[5]["inputSchema"]["required"], json!(["url","thread_id"]));
     }
 
     #[test]

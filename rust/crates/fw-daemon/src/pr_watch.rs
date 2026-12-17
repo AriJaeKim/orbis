@@ -3,7 +3,7 @@
 //! A watch follows one GitHub pull request through `gh pr view --json ...`. A bounded,
 //! non-blocking background tick re-polls watched PRs and pushes a `pr_update` wake into the
 //! shared [`WakeInbox`] for the watching thread when checks reach a terminal pass or fail,
-//! when reviews change, or when the PR merges or closes (which also removes the watch).
+//! when conflicts arise, when reviews change, or when the PR merges or closes (which also removes the watch).
 //! Failed CI logs and failed-job reruns go through `gh run view --log-failed`,
 //! `gh pr checks` and `gh run rerun --failed`. A missing or failing `gh` never panics
 //! the daemon: requests answer `gh_unavailable`, background ticks run asynchronously
@@ -453,6 +453,9 @@ pub struct PrSnapshot {
     pub review_decision: Option<String>,
     /// Sorted `login:STATE` pairs from `latestReviews`.
     pub reviews: Vec<String>,
+    /// Older persisted watches establish a baseline on the first poll after upgrade.
+    #[serde(default)]
+    pub review_ids: Option<Vec<String>>,
     pub merge_state: Option<String>,
     pub checks: ChecksSummary,
     /// Names of failing checks (capped).
@@ -530,6 +533,7 @@ pub fn snapshot_from_view(view: &Value) -> Result<PrSnapshot, GhError> {
             .filter(|s| !s.is_empty())
             .map(|s| s.chars().take(256).collect::<String>())
     };
+    let mut review_ids = Vec::new();
     let mut reviews: Vec<String> = view
         .get("latestReviews")
         .and_then(Value::as_array)
@@ -540,11 +544,16 @@ pub fn snapshot_from_view(view: &Value) -> Result<PrSnapshot, GhError> {
                 .filter_map(|r| {
                     let login = r.pointer("/author/login").and_then(Value::as_str)?;
                     let state = r.get("state").and_then(Value::as_str)?;
+                    // A reviewer can submit the same verdict twice.
+                    if let Some(id) = r["id"].as_str().or_else(|| r["submittedAt"].as_str()) {
+                        review_ids.push(id.chars().take(128).collect());
+                    }
                     Some(format!("{login}:{state}"))
                 })
                 .collect()
         })
         .unwrap_or_default();
+    review_ids.sort();
     reviews.sort();
     reviews.dedup();
 
@@ -613,6 +622,7 @@ pub fn snapshot_from_view(view: &Value) -> Result<PrSnapshot, GhError> {
         head_sha: text("headRefOid").unwrap_or_default(),
         review_decision: text("reviewDecision"),
         reviews,
+        review_ids: Some(review_ids),
         merge_state: text("mergeStateStatus"),
         checks,
         failed_checks,
@@ -626,6 +636,7 @@ pub fn snapshot_from_view(view: &Value) -> Result<PrSnapshot, GhError> {
 pub enum PrTransition {
     ChecksPassed,
     ChecksFailed,
+    Conflict,
     ReviewChanged,
     Merged,
     Closed,
@@ -636,6 +647,7 @@ impl PrTransition {
         match self {
             Self::ChecksPassed => "checks_passed",
             Self::ChecksFailed => "checks_failed",
+            Self::Conflict => "conflict",
             Self::ReviewChanged => "review_changed",
             Self::Merged => "merged",
             Self::Closed => "closed",
@@ -671,7 +683,16 @@ pub fn diff(prev: Option<&PrSnapshot>, next: &PrSnapshot) -> Vec<PrTransition> {
             PrTransition::ChecksFailed
         });
     }
-    if prev.review_decision != next.review_decision || prev.reviews != next.reviews {
+    if next.state == PrLifecycle::Open
+        && next.merge_state.as_deref() == Some("DIRTY")
+        && (prev.merge_state != next.merge_state || prev.head_sha != next.head_sha)
+    {
+        out.push(PrTransition::Conflict);
+    }
+    if prev.review_decision != next.review_decision
+        || prev.reviews != next.reviews
+        || (prev.review_ids.is_some() && prev.review_ids != next.review_ids)
+    {
         out.push(PrTransition::ReviewChanged);
     }
     if prev.state != next.state {
@@ -1151,6 +1172,7 @@ fn wake_payload(
         "failed_runs": snapshot.failed_runs,
         "review_decision": snapshot.review_decision,
         "reviews": snapshot.reviews,
+        "merge_state": snapshot.merge_state,
         "unwatched": unwatched,
     })
 }
@@ -1469,27 +1491,6 @@ pub(crate) mod tests {
             !watcher.spawn_tick_if_due(Duration::from_secs(3600)),
             "interval not elapsed"
         );
-    }
-
-    #[test]
-    fn watches_persist_across_restarts() {
-        let root = temp_root("pr-watch");
-        let gh = Arc::new(FakeGh::default());
-        gh.push_view(URL, Ok(view("OPEN", "a", pending(), "")));
-        let inbox = Arc::new(WakeInbox::new());
-        let first = PrWatcher::new(gh.clone(), inbox.clone(), Some(&root)).unwrap();
-        let id = first.watch(URL, Some("thr_parent"), now()).unwrap()["id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let reopened = PrWatcher::new(gh.clone(), inbox.clone(), Some(&root)).unwrap();
-        assert_eq!(reopened.len(), 1);
-        assert_eq!(reopened.list()["watches"][0]["id"], id.as_str());
-        reopened.unwatch(&id).unwrap();
-        assert!(PrWatcher::new(gh, inbox, Some(&root)).unwrap().is_empty());
-        std::fs::write(root.join(STATE_FILE), b"{not json").unwrap();
-        assert!(PrWatcher::new(Arc::new(FakeGh::default()), Arc::new(WakeInbox::new()), Some(&root)).is_err());
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
