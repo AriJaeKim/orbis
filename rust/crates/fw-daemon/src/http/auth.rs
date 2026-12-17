@@ -1,4 +1,4 @@
-//! Browser sessions are checked once per request before normal API preflight.
+//! Browser sessions are checked before API preflight and periodically during SSE.
 //! Never turn a browser login into a bearer credential.
 #![forbid(unsafe_code)]
 use super::{BearerToken, Head, Response, RuntimeEnvironment, error, json_response, parse};
@@ -357,6 +357,61 @@ mod tests {
         let deadline = START + EXPECTED_TTL_SECS;
         assert!(active(&root, pair, deadline - 1));
         assert!(!active(&root, pair, deadline));
+    }
+
+    #[test]
+    fn cookie_sse_closes_events_on_logout_and_prompt_trace_on_reset() {
+        use crate::http::{LoopbackServer, Snapshot};
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpStream;
+        use std::time::Duration;
+
+        let root = crate::storage::tests::temp_root("cookie-sse");
+        auth_store::init(&root, "owner", "test").unwrap();
+        let token = BearerToken::new("0123456789abcdef0123456789abcdef").unwrap();
+        let server = LoopbackServer::bind(0, Some(token)).unwrap()
+            .with_web_ui_index_path(root.join("index.html"))
+            .with_rw_options(root.clone(), root.join("skills"));
+        let empty = json!({});
+        let snap = Snapshot { status: &empty, providers: &empty };
+        let now = || chrono::Utc::now().timestamp() as u64;
+        let open = |path: &str| {
+            let login = post(&root, LOGIN, REMEMBER, "", false, now());
+            let pair = set_cookie(&login).split_once(';').unwrap().0.to_owned();
+            let mut stream = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+            write!(stream, "GET {path} HTTP/1.1\r\nHost: localhost\r\nCookie: {pair}\r\n\r\n").unwrap();
+            assert!(server.serve_one(&snap).unwrap());
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with("HTTP/1.1 200"), "{line}");
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            (pair, reader)
+        };
+        let (pair, mut events) = open("/v1/events/stream");
+        let (other, mut trace) = open("/v1/prompt/trace?id=live&stream=1");
+        assert_eq!(post(&root, LOGOUT, "", &pair, true, now()).status, 200);
+        assert_eq!(events.read(&mut [0]).unwrap(), 0);
+        assert!(active(&root, &other, now()));
+        server.web_host.prompt_trace_store.push_event(
+            "live",
+            crate::web_host_routes::PromptTraceEvent::new("thinking", "Still live", "", "running", 0),
+        );
+        let mut frame = String::new();
+        while !frame.ends_with("\n\n") {
+            assert_ne!(trace.read_line(&mut frame).unwrap(), 0);
+        }
+        assert!(frame.contains("Still live"));
+        auth_store::reset_password(&root, "replacement").unwrap();
+        assert_eq!(trace.read(&mut [0]).unwrap(), 0);
+        assert_eq!(server.event_bus().subscriber_count(), 0);
     }
 
     #[test]
