@@ -252,3 +252,105 @@ fn settings_and_targeted_stop_over_authenticated_routes() {
     assert_eq!(resp.status, 409);
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn can_dispatch_accepts_healthy_funded_and_fails_closed_on_unhealthy_or_unfunded() {
+    let (root, c, _) = setup();
+    let mut status = settings(&c, 2, 20.).unwrap();
+    status.daily_settled_cu = Some(4.);
+    let url = status.fleet.as_ref().unwrap().runtimes[0]
+        .endpoint_url
+        .clone()
+        .unwrap();
+
+    // Baseline fresh managed runtime ("ready") dispatches.
+    assert!(status.fleet.as_ref().unwrap().can_dispatch(&status, &url));
+
+    // Live-probed "healthy" funded managed runtime also dispatches.
+    status.fleet.as_mut().unwrap().runtimes[0].endpoint_health = "healthy".into();
+    assert!(status.fleet.as_ref().unwrap().can_dispatch(&status, &url));
+    assert!(status.fleet.as_ref().unwrap().can_dispatch(&status, ""));
+
+    // Unauthorized, stale, unknown, and probe-error health states fail closed.
+    for health in [
+        "authorization required",
+        "stale",
+        "unknown",
+        "unreachable",
+        "unavailable",
+        "unverified",
+    ] {
+        status.fleet.as_mut().unwrap().runtimes[0].endpoint_health = health.into();
+        assert!(
+            !status.fleet.as_ref().unwrap().can_dispatch(&status, &url),
+            "expected fail-closed for health={health}"
+        );
+    }
+
+    // Restore healthy, then verify funding, commitment, and lease guards fail closed.
+    status.fleet.as_mut().unwrap().runtimes[0].endpoint_health = "healthy".into();
+    status.daily_cu_cap = Some(9.); // 4 settled + 6 committed > 9
+    assert!(!status.fleet.as_ref().unwrap().can_dispatch(&status, &url));
+    status.daily_cu_cap = None;
+    assert!(!status.fleet.as_ref().unwrap().can_dispatch(&status, &url));
+    status.daily_cu_cap = Some(20.);
+    status.fleet.as_mut().unwrap().runtimes[0].committed_cu = None;
+    assert!(!status.fleet.as_ref().unwrap().can_dispatch(&status, &url));
+    status.fleet.as_mut().unwrap().runtimes[0].committed_cu = Some(6.);
+    status.fleet.as_mut().unwrap().runtimes[0].lease_id = None;
+    assert!(!status.fleet.as_ref().unwrap().can_dispatch(&status, &url));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn can_dispatch_preserves_legacy_unprobed_and_healthy_while_blocking_auth_and_stale() {
+    let url = probe::endpoint(GpuTier::T4).to_owned();
+    let mut status = ColabStatus {
+        status: ColabRuntimeState::Running,
+        gpu_tier: Some(GpuTier::T4),
+        fleet: Some(RuntimeFleet {
+            max_concurrent_runtimes: 1,
+            runtimes: vec![RuntimeInfo {
+                runtime_id: PIN.into(),
+                tier: GpuTier::T4,
+                status: ColabRuntimeState::Running,
+                endpoint_url: Some(url.clone()),
+                endpoint_health: "unknown".into(),
+                pinned: true,
+                lease_id: None,
+                job: None,
+                busy: None,
+                idle_timeout_s: None,
+                settled_cu: 0.,
+                committed_cu: None,
+                cu_per_hour: None,
+                teardown_verified: false,
+            }],
+            cu_per_hour: None,
+            committed_cu: None,
+            active_workers: None,
+        }),
+        ..ColabStatus::unknown()
+    };
+
+    for health in ["unknown", "ready", "healthy"] {
+        status.fleet.as_mut().unwrap().runtimes[0].endpoint_health = health.into();
+        assert!(
+            status.fleet.as_ref().unwrap().can_dispatch(&status, &url),
+            "expected legacy dispatch for health={health}"
+        );
+    }
+    for health in [
+        "authorization required",
+        "stale",
+        "unreachable",
+        "unavailable",
+        "unverified",
+    ] {
+        status.fleet.as_mut().unwrap().runtimes[0].endpoint_health = health.into();
+        assert!(
+            !status.fleet.as_ref().unwrap().can_dispatch(&status, &url),
+            "expected legacy fail-closed for health={health}"
+        );
+    }
+}
