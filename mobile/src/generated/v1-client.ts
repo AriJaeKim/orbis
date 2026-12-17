@@ -15,6 +15,7 @@ export const V1_ROUTES = Object.freeze({
   getBacklogBookmarks: "/v1/backlog/bookmarks",
   putBacklogBookmarks: "/v1/backlog/bookmarks",
   getBacklogStatusSummary: "/v1/backlog/status-summary",
+  postBacklogIdClose: "/v1/backlog/{id}/close",
   getCapabilities: "/v1/capabilities",
   postClarify: "/v1/clarify",
   getCoachLessons: "/v1/coach/lessons",
@@ -77,6 +78,7 @@ export const V1_ROUTES = Object.freeze({
   postProjectsProjectIdMemory: "/v1/projects/{project_id}/memory",
   deleteProjectsProjectIdMemoryId: "/v1/projects/{project_id}/memory/{id}",
   patchProjectsProjectIdMemoryId: "/v1/projects/{project_id}/memory/{id}",
+  postPrompt: "/v1/prompt",
   getProviders: "/v1/providers",
   getProvidersAuth: "/v1/providers/auth",
   postProvidersTest: "/v1/providers/test",
@@ -88,6 +90,8 @@ export const V1_ROUTES = Object.freeze({
   postPrsIdCiRerun: "/v1/prs/{id}/ci-rerun",
   getRagContents: "/v1/rag/contents",
   postRagDocument: "/v1/rag/document",
+  getRagEngine: "/v1/rag/engine",
+  postRagEngine: "/v1/rag/engine",
   getRagPolicy: "/v1/rag/policy",
   postRagPolicy: "/v1/rag/policy",
   putRagPolicy: "/v1/rag/policy",
@@ -97,9 +101,12 @@ export const V1_ROUTES = Object.freeze({
   getRagRebuild: "/v1/rag/rebuild",
   postRagRebuild: "/v1/rag/rebuild",
   getRagTelemetry: "/v1/rag/telemetry",
+  getRagThreadsSearch: "/v1/rag/threads/search",
+  postRagThreadsSearch: "/v1/rag/threads/search",
   getReady: "/v1/ready",
   getSchedules: "/v1/schedules",
   postSchedules: "/v1/schedules",
+  postSchedulesIdRun: "/v1/schedules/{id}/run",
   getSecretsPending: "/v1/secrets/pending",
   postSecretsIdCancel: "/v1/secrets/{id}/cancel",
   postSecretsIdSubmit: "/v1/secrets/{id}/submit",
@@ -115,6 +122,9 @@ export const V1_ROUTES = Object.freeze({
   getThreadOutput: "/v1/thread-output",
   getThreads: "/v1/threads",
   postThreads: "/v1/threads",
+  deleteThreadsId: "/v1/threads/{id}",
+  getThreadsId: "/v1/threads/{id}",
+  patchThreadsId: "/v1/threads/{id}",
   getToggles: "/v1/toggles",
   patchToggles: "/v1/toggles",
   postToggles: "/v1/toggles",
@@ -168,6 +178,8 @@ export const V1_CLIENT = Object.freeze({
     return request("PUT", V1_ROUTES.putBacklogBookmarks); },
   async getBacklogStatusSummary<T>(request: Request<"GET", typeof V1_ROUTES.getBacklogStatusSummary, T>) {
     return request("GET", V1_ROUTES.getBacklogStatusSummary); },
+  async postBacklogIdClose<T>(request: Request<"POST", string, T>, id: string) {
+    return request("POST", bind(V1_ROUTES.postBacklogIdClose, id)); },
   async getCapabilities<T>(request: Request<"GET", typeof V1_ROUTES.getCapabilities, T>) {
     return request("GET", V1_ROUTES.getCapabilities); },
   async postClarify<T>(request: Request<"POST", typeof V1_ROUTES.postClarify, T>) {
@@ -292,6 +304,8 @@ export const V1_CLIENT = Object.freeze({
     return request("DELETE", bind(bind(V1_ROUTES.deleteProjectsProjectIdMemoryId, projectId, true), id)); },
   async patchProjectsProjectIdMemoryId<T>(request: Request<"PATCH", string, T>, projectId: string, id: string) {
     return request("PATCH", bind(bind(V1_ROUTES.patchProjectsProjectIdMemoryId, projectId, true), id)); },
+  async postPrompt<T>(request: Request<"POST", typeof V1_ROUTES.postPrompt, T>) {
+    return request("POST", V1_ROUTES.postPrompt); },
   async getProviders<T>(request: Request<"GET", typeof V1_ROUTES.getProviders, T>) {
     return request("GET", V1_ROUTES.getProviders); },
   async getProvidersAuth<T>(request: Request<"GET", typeof V1_ROUTES.getProvidersAuth, T>) {
@@ -314,6 +328,10 @@ export const V1_CLIENT = Object.freeze({
     return request("GET", V1_ROUTES.getRagContents); },
   async postRagDocument<T>(request: Request<"POST", typeof V1_ROUTES.postRagDocument, T>) {
     return request("POST", V1_ROUTES.postRagDocument); },
+  async getRagEngine<T>(request: Request<"GET", typeof V1_ROUTES.getRagEngine, T>) {
+    return request("GET", V1_ROUTES.getRagEngine); },
+  async postRagEngine<T>(request: Request<"POST", typeof V1_ROUTES.postRagEngine, T>) {
+    return request("POST", V1_ROUTES.postRagEngine); },
   async getRagPolicy<T>(request: Request<"GET", typeof V1_ROUTES.getRagPolicy, T>) {
     return request("GET", V1_ROUTES.getRagPolicy); },
   async postRagPolicy<T>(request: Request<"POST", typeof V1_ROUTES.postRagPolicy, T>) {
@@ -332,12 +350,18 @@ export const V1_CLIENT = Object.freeze({
     return request("POST", V1_ROUTES.postRagRebuild); },
   async getRagTelemetry<T>(request: Request<"GET", typeof V1_ROUTES.getRagTelemetry, T>) {
     return request("GET", V1_ROUTES.getRagTelemetry); },
+  async getRagThreadsSearch<T>(request: Request<"GET", typeof V1_ROUTES.getRagThreadsSearch, T>) {
+    return request("GET", V1_ROUTES.getRagThreadsSearch); },
+  async postRagThreadsSearch<T>(request: Request<"POST", typeof V1_ROUTES.postRagThreadsSearch, T>) {
+    return request("POST", V1_ROUTES.postRagThreadsSearch); },
   async getReady<T>(request: Request<"GET", typeof V1_ROUTES.getReady, T>) {
     return request("GET", V1_ROUTES.getReady); },
   async getSchedules<T>(request: Request<"GET", typeof V1_ROUTES.getSchedules, T>) {
     return request("GET", V1_ROUTES.getSchedules); },
   async postSchedules<T>(request: Request<"POST", typeof V1_ROUTES.postSchedules, T>) {
     return request("POST", V1_ROUTES.postSchedules); },
+  async postSchedulesIdRun<T>(request: Request<"POST", string, T>, id: string) {
+    return request("POST", bind(V1_ROUTES.postSchedulesIdRun, id)); },
   async getSecretsPending<T>(request: Request<"GET", typeof V1_ROUTES.getSecretsPending, T>) {
     return request("GET", V1_ROUTES.getSecretsPending); },
   async postSecretsIdCancel<T>(request: Request<"POST", string, T>, id: string) {
@@ -368,6 +392,12 @@ export const V1_CLIENT = Object.freeze({
     return request("GET", V1_ROUTES.getThreads); },
   async postThreads<T>(request: Request<"POST", typeof V1_ROUTES.postThreads, T>) {
     return request("POST", V1_ROUTES.postThreads); },
+  async deleteThreadsId<T>(request: Request<"DELETE", string, T>, id: string) {
+    return request("DELETE", bind(V1_ROUTES.deleteThreadsId, id)); },
+  async getThreadsId<T>(request: Request<"GET", string, T>, id: string) {
+    return request("GET", bind(V1_ROUTES.getThreadsId, id)); },
+  async patchThreadsId<T>(request: Request<"PATCH", string, T>, id: string) {
+    return request("PATCH", bind(V1_ROUTES.patchThreadsId, id)); },
   async getToggles<T>(request: Request<"GET", typeof V1_ROUTES.getToggles, T>) {
     return request("GET", V1_ROUTES.getToggles); },
   async patchToggles<T>(request: Request<"PATCH", typeof V1_ROUTES.patchToggles, T>) {

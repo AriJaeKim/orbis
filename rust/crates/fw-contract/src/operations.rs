@@ -1,0 +1,408 @@
+//! Wire schemas for thread, prompt, search and manual work operations.
+use crate::{
+    delegation_contract::TaskPacket,
+    work::{BacklogItem, Schedule},
+};
+use schemars::JsonSchema;
+use serde_json::Value;
+
+#[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadRagQuery {
+    pub query: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub include_delegates: Option<bool>,
+}
+
+#[derive(JsonSchema)]
+pub struct ThreadRagHit {
+    pub kind: String,
+    pub thread_id: String,
+    pub thread_title: String,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub starred: bool,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delegate_id: Option<String>,
+    pub role: String,
+    pub created_at: String,
+    pub score: f64,
+    pub matched_terms: Vec<String>,
+    pub snippet: String,
+}
+
+#[derive(JsonSchema)]
+pub struct ThreadRagSearchResult {
+    pub schema_version: u8,
+    pub ok: bool,
+    pub query: String,
+    pub indexed_threads: usize,
+    pub indexed_messages: usize,
+    pub indexed_delegates: usize,
+    pub total_matches: usize,
+    pub hits: Vec<ThreadRagHit>,
+}
+
+#[derive(JsonSchema)]
+pub enum RagEngineType {
+    #[serde(rename = "hybrid_bge_small")]
+    HybridBgeSmall,
+    #[serde(rename = "binary_compact_1bit")]
+    BinaryCompact1Bit,
+    #[serde(rename = "fts5_keyword_only")]
+    Fts5KeywordOnly,
+    #[serde(rename = "external_http")]
+    ExternalHttp,
+    #[serde(rename = "tree_index")]
+    TreeIndex,
+    #[serde(rename = "hybrid")]
+    Hybrid,
+    #[serde(rename = "off")]
+    Off,
+}
+
+#[derive(JsonSchema)]
+pub struct RagEngineOption {
+    pub id: RagEngineType,
+    pub label: String,
+    pub description: String,
+    pub requires_url: bool,
+    pub is_default: bool,
+}
+
+#[derive(JsonSchema)]
+pub struct RagEngineConfig {
+    pub schema_version: u8,
+    pub engine: RagEngineType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_url: Option<String>,
+    pub updated_at_ms: i64,
+}
+
+#[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RagEngineUpdate {
+    pub engine: RagEngineType,
+    #[serde(default)]
+    pub external_url: Option<String>,
+}
+
+#[derive(JsonSchema)]
+pub struct RagEngineResponse {
+    pub schema_version: u8,
+    pub engine: RagEngineType,
+    pub external_url: Option<String>,
+    pub updated_at_ms: i64,
+    pub config: RagEngineConfig,
+    pub choices: Vec<RagEngineOption>,
+}
+
+#[derive(JsonSchema)]
+pub struct RagEngineUpdated {
+    #[serde(flatten)]
+    pub state: RagEngineResponse,
+    pub ok: bool,
+}
+
+#[derive(JsonSchema)]
+pub struct ThreadMessage {
+    pub id: String,
+    pub role: String,
+    pub content: String,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+}
+
+#[derive(JsonSchema)]
+pub struct ThreadClearEvent {
+    pub cleared_at: String,
+    pub cleared_count: usize,
+    pub handoff_message_id: String,
+}
+
+#[derive(JsonSchema)]
+pub struct ThreadRecord {
+    pub id: String,
+    pub title: String,
+    pub provider: String,
+    pub model: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub messages: Vec<ThreadMessage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clear_events: Vec<ThreadClearEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub settled: bool,
+    #[serde(default)]
+    pub starred: bool,
+    #[serde(default)]
+    pub archived: bool,
+}
+
+#[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadPatch {
+    pub title: Option<String>,
+    pub pinned: Option<bool>,
+    pub settled: Option<bool>,
+    pub starred: Option<bool>,
+    pub archived: Option<bool>,
+}
+
+#[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PromptRequest {
+    #[serde(default)]
+    #[schemars(with = "String", extend("pattern" = "^[A-Za-z0-9._-]{1,128}$"))]
+    pub client_request_id: Option<String>,
+    #[serde(default)]
+    pub core_id: Option<String>,
+    pub prompt: String,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub permission_mode: Option<String>,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<Value>,
+    #[serde(default)]
+    pub history: Option<Vec<Value>>,
+    #[serde(default)]
+    pub resolved_model: Option<String>,
+    #[serde(default)]
+    pub env: Option<String>,
+    #[serde(default)]
+    pub clarify: Option<bool>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub read_only: Option<bool>,
+    #[serde(default)]
+    pub prompt_id: Option<String>,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub record_in_thread: bool,
+    #[serde(default)]
+    pub log_in_thread: bool,
+    #[serde(default)]
+    pub touched_paths: Vec<String>,
+    #[serde(default)]
+    pub touches_ml: Option<bool>,
+    #[serde(default)]
+    pub prompt_context: Option<String>,
+    #[serde(default)]
+    pub task_packet: Option<TaskPacket>,
+    #[serde(default)]
+    pub ad_hoc: Option<bool>,
+    #[serde(default)]
+    pub save_to_backlog: Option<bool>,
+    #[serde(default)]
+    pub rag_auto_inject: Option<bool>,
+    #[serde(default)]
+    pub device_tier: Option<String>,
+    #[serde(default)]
+    pub delegate_mode: Option<String>,
+    #[serde(default)]
+    pub max_agents: Option<String>,
+}
+
+#[derive(JsonSchema)]
+pub struct ThreadResponse {
+    pub schema_version: u8,
+    pub thread: ThreadRecord,
+    pub older_cursor: Option<String>,
+    pub has_more: Option<bool>,
+}
+
+#[derive(JsonSchema)]
+pub struct ThreadMetadata {
+    pub id: String,
+    pub title: String,
+    pub pinned: bool,
+    pub settled: bool,
+    pub starred: bool,
+    pub archived: bool,
+}
+
+#[derive(JsonSchema)]
+pub struct ThreadPatched {
+    pub schema_version: u8,
+    pub thread: ThreadMetadata,
+}
+
+#[derive(JsonSchema)]
+pub struct ThreadDeleted {
+    pub schema_version: u8,
+    pub ok: bool,
+}
+
+#[derive(JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AdHocStatus {
+    Running,
+    Completed,
+    Failed,
+}
+
+#[derive(JsonSchema)]
+pub struct AdHocThreadRecord {
+    pub id: String,
+    pub prompt_id: String,
+    pub prompt_preview: String,
+    pub project: Option<String>,
+    pub provider: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub status: AdHocStatus,
+    pub reply: Option<String>,
+    pub error: Option<String>,
+    pub category: Option<String>,
+    pub is_high_risk: bool,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub finished_at_ms: Option<i64>,
+    pub duration_ms: Option<u64>,
+}
+
+/// A journal replay can return a phase before a reply exists.
+#[derive(JsonSchema)]
+#[serde(untagged)]
+pub enum PromptResponse {
+    Completed {
+        ok: bool,
+        reply: String,
+        provider: String,
+        model: String,
+        latency_ms: u64,
+        prompt_id: Option<String>,
+        thread_id: Option<String>,
+        usage: Option<Value>,
+        rag: Option<Value>,
+        rag_trace: Option<Value>,
+        attempts: Option<Vec<Value>>,
+        thread_run_settlement_pending: Option<bool>,
+        thread_reply_truncated: Option<bool>,
+        applied_steers: Option<Vec<Value>>,
+        ack_required: Option<bool>,
+        drained_steers: Option<Vec<Value>>,
+        carried_steers: Option<usize>,
+        pending_steers: Option<usize>,
+        auto_classification: Option<Value>,
+        rag_context_preview: Option<String>,
+    },
+    Backlogged {
+        ok: bool,
+        backlogged: bool,
+        item: BacklogItem,
+        id: String,
+    },
+    Detached {
+        ok: bool,
+        detached: bool,
+        ad_hoc: bool,
+        thread_id: String,
+        prompt_id: String,
+        status: AdHocStatus,
+        provider: String,
+        model: Option<String>,
+        thread: AdHocThreadRecord,
+    },
+    Replay {
+        schema_version: u8,
+        prompt_id: String,
+        phase: String,
+        replayed: bool,
+        run_id: Option<String>,
+        ok: Option<bool>,
+        reply: Option<String>,
+    },
+}
+
+#[derive(JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseStatus {
+    Done,
+    Dropped,
+}
+
+#[derive(JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiptKind {
+    MergedPr,
+    AlreadyMergedHistory,
+    DroppedByOwner,
+    SupersededBy,
+}
+
+#[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalReceipt {
+    pub kind: ReceiptKind,
+    pub reference: String,
+    #[schemars(extend("format" = "date-time"))]
+    pub at: String,
+    pub note: String,
+}
+
+#[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CloseBacklogRequest {
+    /// Done requires merged_pr or already_merged_history. Dropped requires
+    /// dropped_by_owner or superseded_by.
+    pub status: CloseStatus,
+    /// The daemon also accepts terminal_receipt and terminal_receipt_json.
+    pub receipt: TerminalReceipt,
+}
+
+#[derive(JsonSchema)]
+pub struct BacklogClosed {
+    pub ok: bool,
+    pub id: String,
+}
+
+#[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunScheduleRequest {}
+
+#[derive(JsonSchema)]
+pub struct ScheduleQueued {
+    pub schema_version: u8,
+    pub schedule: Schedule,
+    pub queued: bool,
+    pub run_status: String,
+    pub occurrence_id: Option<String>,
+}
