@@ -330,8 +330,67 @@ describe("live workbench writes", () => {
     const setting = await loadPacing();
     expect(setting.value.codex.reserve5hPct).toBe(73);
     await setting.save({ ...setting.value, codex: { ...setting.value.codex, mode: "auto", hardCapPct: 90 } });
-    expect(setMode).toHaveBeenCalledWith("codex", "normal");
+    expect(setMode).not.toHaveBeenCalled();
     expect(patches).toEqual([{ provider_pacing: { codex: { mode: "normal", hard_cap_pct: 90 } } }]);
+  });
+
+  it("keeps a hold and a tighter cap together when the daemon rejects the second provider", async () => {
+    vi.spyOn(api, "providersPacing").mockRejectedValue(Error("offline"));
+    const setMode = vi.spyOn(api, "setPacingMode");
+    const patches: unknown[] = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
+      if (init?.method === "PATCH") {
+        patches.push(JSON.parse(String(init.body)));
+        throw Error("gemini rejected");
+      }
+      return Response.json({ schema_version: 1, toggles: { provider_pacing: {
+        codex: { mode: "hold", hard_cap_pct: 95 }, gemini: { mode: "slow" },
+      } } });
+    });
+    const setting = await loadPacing();
+    await expect(setting.save({ ...setting.value,
+      codex: { ...setting.value.codex, mode: "auto", hardCapPct: 85 },
+      gemini: { ...setting.value.gemini, mode: "burn" },
+    })).rejects.toThrow();
+    expect(patches).toEqual([{ provider_pacing: {
+      codex: { mode: "normal", hard_cap_pct: 85 }, gemini: { mode: "burn" },
+    } }]);
+    expect(setMode).not.toHaveBeenCalled();
+    expect(fetchSpy.mock.calls.map(([, init]) => init?.method)).toEqual(["GET", "PATCH", "GET"]);
+  });
+
+  it.each([true, false])("retains a separate hold after saving when registry refresh succeeds=%s", async refresh => {
+    daemon({ provider_pacing: { codex: { mode: "hold", hard_cap_pct: 95 } } });
+    const registry = vi.spyOn(api, "providersPacing").mockResolvedValue({
+      pacing: [{ provider_id: "codex", mode: "hold" }], effective_verified: true,
+    } as Awaited<ReturnType<typeof api.providersPacing>>);
+    const setting = await loadPacing();
+    if (!refresh) registry.mockRejectedValue(Error("offline"));
+    const result = await setting.save({ ...setting.value,
+      codex: { ...setting.value.codex, mode: "auto", hardCapPct: 85 },
+    });
+    expect(result.value.codex).toMatchObject({ mode: "hold", hardCapPct: 85 });
+    expect(result.note).toContain(refresh ? "codex is still in Hold" : "codex was last seen in Hold");
+    if (!refresh) expect(result.note).toContain("could not be verified");
+  });
+
+  it.each(["write response", "refresh"])("reconciles a lost %s without replaying the patch", async failure => {
+    vi.spyOn(api, "providersPacing").mockRejectedValue(Error("offline"));
+    let writes = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
+      if (init?.method === "PATCH") {
+        writes++;
+        if (failure === "write response") throw Error("connection lost");
+      } else if (writes && failure === "refresh") throw Error("refresh failed");
+      return Response.json({ schema_version: 1, ok: true, toggles: { provider_pacing: {
+        codex: { mode: "hold", hard_cap_pct: writes ? 85 : 95 },
+      } } });
+    });
+    const setting = await loadPacing();
+    const result = await setting.save({ ...setting.value, codex: { ...setting.value.codex, hardCapPct: 85 } });
+    expect(result.value.codex).toMatchObject({ mode: "hold", hardCapPct: 85 });
+    expect(result.note).toContain(failure === "refresh" ? "saved. Refresh failed" : "Save unconfirmed");
+    expect(writes).toBe(1);
   });
 
   it("writes RAG policy without replaying personal paths or overwriting other profiles", async () => {

@@ -40,7 +40,8 @@ pub(super) fn tool() -> Value {
             "Prepare with prompt, task_kind, risk_level and can_isolate. ",
             "Launch once only if launch=true using transport and the original task. ",
             "On ambiguous launch repeat prepare and reconcile by run_id. ",
-            "Report started with run_id, worker_id, provider, model and worktree. ",
+            "Report started before start_deadline_ms (Unix milliseconds) with run_id, worker_id, provider, model and worktree. ",
+            "Do not launch after expiry. If acknowledgement fails, reconcile the original run before doing more work. ",
             "Repeat those fields with complete, http_status, success and measured counters."
         ),
         properties,

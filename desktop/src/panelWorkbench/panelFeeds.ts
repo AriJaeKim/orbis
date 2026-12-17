@@ -21,7 +21,7 @@ import { normalizeHardwareGatesConfig, type HardwareGatesConfig } from "../compo
 import { taskTiers, type RoutingRule } from "../components/auto-task-routing/autoTaskRoutingClient";
 import { DEFAULT_FLEET_LIMITS, sortRulesByPriority, type ProRoutingConfig } from "../components/pro-routing/proRoutingModel";
 import {
-  createDefaultProviderPacing, providerIds, paceModes, type ProviderPacingConfig,
+  createDefaultProviderPacing, isProviderPacingDirty, providerIds, paceModes, type ProviderPacingConfig,
 } from "../components/provider-pacing/providerPacingModel";
 
 /// Daemon feeds for the Panels and Schedules views. Every read is a real daemon request: the Tauri shell sends
@@ -277,8 +277,17 @@ function routingSetting(state: Json): Setting<ProRoutingConfig> {
 }
 export const loadRouting = async () => routingSetting(await toggles());
 
-export async function loadPacing(): Promise<Setting<ProviderPacingConfig>> {
+type PacingRegistry = Awaited<ReturnType<typeof api.providersPacing>>;
+
+export const loadPacing = () => readPacing(null);
+
+async function readPacing(previous: PacingRegistry | null): Promise<Setting<ProviderPacingConfig>> {
   const [state, registry] = await Promise.all([toggles(), api.providersPacing().catch(() => null)]);
+  // A failed registry refresh must not make a known independent hold disappear.
+  return pacingSetting(state, registry ?? (previous && { ...previous, effective_verified: false }));
+}
+
+function pacingSetting(state: Json, registry: PacingRegistry | null): Setting<ProviderPacingConfig> {
   const pacing = object(state.provider_pacing);
   if (state.provider_pacing !== pacing) throw new Error("Invalid provider pacing");
   const value = createDefaultProviderPacing();
@@ -286,7 +295,7 @@ export async function loadPacing(): Promise<Setting<ProviderPacingConfig>> {
   for (const id of providerIds) {
     const row = registry?.pacing.find(p => p.provider_id === id) ??
       registry?.pacing.find(p => id === "claude" && p.provider_id === "anthropic");
-    const key = row?.provider_id ?? id;
+    const key = row?.provider_id ?? (id === "claude" && pacing.anthropic ? "anthropic" : id);
     ids.set(id, key);
     const saved = object(pacing[key] ?? pacing[id]);
     const mode = row?.mode === "hold" ? "hold" : saved.mode ?? row?.mode ?? "auto";
@@ -301,6 +310,8 @@ export async function loadPacing(): Promise<Setting<ProviderPacingConfig>> {
   }
   return {
     value,
+    note: !registry || registry.effective_verified === false
+      ? "Effective pacing could not be verified. Separate holds may still apply." : undefined,
     async save(next) {
       const changes: Json = {};
       for (const id of providerIds) {
@@ -310,16 +321,42 @@ export async function loadPacing(): Promise<Setting<ProviderPacingConfig>> {
         if (before.reserve5hPct !== after.reserve5hPct) patch.reserve_5h_pct = after.reserve5hPct;
         if (before.hardCapPct !== after.hardCapPct) patch.hard_cap_pct = after.hardCapPct;
         if (before.maxParallelStreams !== after.maxParallelStreams) patch.max_streams = after.maxParallelStreams;
-        if (before.mode !== after.mode) {
-          const mode = after.mode === "auto" ? "normal" : after.mode;
-          // The native command and browser client both POST /v1/providers/pacing-mode.
-          await api.setPacingMode(key, mode);
-          patch.mode = mode;
-        }
+        if (before.mode !== after.mode) patch.mode = after.mode === "auto" ? "normal" : after.mode;
         if (Object.keys(patch).length) changes[key] = patch;
       }
-      await toggles({ provider_pacing: changes });
-      return loadPacing();
+      // ToggleStore validates and commits the entire map in one revision. A separate
+      // pacing-mode POST would also overwrite independent config.json holds.
+      let committed: Json;
+      try {
+        committed = await toggles({ provider_pacing: changes });
+      } catch (error) {
+        // A lost response can follow a successful commit. Never replay the write.
+        const current = await readPacing(registry);
+        if (!isProviderPacingDirty(value, current.value)) throw error;
+        return { ...current, note: ["Save unconfirmed. Showing reloaded pacing settings.", current.note].join(" ").trim() };
+      }
+      let current: Setting<ProviderPacingConfig>;
+      try {
+        current = await readPacing(registry);
+      } catch {
+        return { ...pacingSetting(committed, registry),
+          note: "Pacing settings saved. Refresh failed. Showing saved limits and last known modes. Check holds before resuming work." };
+      }
+      const notes = current.note ? [`Pacing settings saved. ${current.note}`] : [];
+      for (const id of providerIds) {
+        const patch = object(changes[ids.get(id) ?? id]);
+        const actual = current.value[id];
+        if (patch.mode && actual.mode !== (patch.mode === "normal" ? "auto" : patch.mode)) {
+          const status = current.note ? "was last seen in" : "is still in";
+          notes.push(`${id} ${status} ${paceModes[actual.mode]} mode. Check separate provider holds.`);
+        }
+        if (("hard_cap_pct" in patch && actual.hardCapPct !== patch.hard_cap_pct) ||
+            ("reserve_5h_pct" in patch && actual.reserve5hPct !== patch.reserve_5h_pct) ||
+            ("max_streams" in patch && actual.maxParallelStreams !== patch.max_streams)) {
+          notes.push(`${id} limits differ from the request. Showing reloaded values.`);
+        }
+      }
+      return { ...current, note: notes.join(" ") };
     },
   };
 }
@@ -423,13 +460,26 @@ export const decideApproval: SubmitDecisionHandler = async (id, decision, { revi
   return result;
 };
 
-export const reconcileApproval: ReconcileDecisionHandler = async (id, { attemptId, revision }) => {
+export const reconcileApproval: ReconcileDecisionHandler = async (id, { attemptId, revision, decision }) => {
+  const unknown = { status: "unconfirmed", attemptId, revision };
+  if (!revision) return unknown;
   const pending = await loadApprovals();
   const item = pending.find((entry: Record<string, unknown>) => entry?.id === id);
-  if (item && item.revision === revision) {
-    return { status: "pending", attemptId, revision };
+  if (item) {
+    if (typeof item.revision !== "string" || !item.revision.trim()) return unknown;
+    return item.revision === revision
+      ? { status: "pending", attemptId, revision }
+      : { status: "stale", attemptId, revision, currentRevision: item.revision };
   }
-  return { status: "rejected", attemptId, revision };
+  // The list omits every resolved request. Replay only the original attempt.
+  // A competing decision, pruned receipt or lost reply cannot prove rejection.
+  try {
+    const receipt = object(await decideApproval(id, decision, { attemptId, revision }));
+    return receipt.status === "confirmed" && receipt.decision === decision &&
+      receipt.attemptId === attemptId && receipt.revision === revision ? receipt : unknown;
+  } catch {
+    return unknown;
+  }
 };
 
 export async function loadQueue() {

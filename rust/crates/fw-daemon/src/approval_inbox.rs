@@ -125,9 +125,9 @@ pub struct ApprovalRecord {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct InboxFile {
+struct InboxFile<T = Vec<ApprovalRecord>> {
     schema_version: u8,
-    items: Vec<ApprovalRecord>,
+    items: T,
 }
 
 impl ApprovalRecord {
@@ -262,17 +262,48 @@ impl ApprovalInboxStore {
         }
     }
 
-    fn save(&self, items: Vec<ApprovalRecord>) -> Result<(), ApprovalError> {
+    // Both writers append the new request or receipt last. Protect it even if
+    // the clock went backwards, and preserve insertion order for equal times.
+    fn save(&self, mut items: Vec<ApprovalRecord>) -> Result<(), ApprovalError> {
         ensure_dir_no_reparse(&self.state_dir).map_err(unavailable)?;
         let path = self.path();
         regular_exists_no_follow(&path).map_err(unavailable)?;
-        let file = InboxFile {
-            schema_version: APPROVAL_INBOX_SCHEMA_VERSION,
-            items,
+        let encode = |rows: &[ApprovalRecord]| {
+            serde_json::to_vec_pretty(&InboxFile {
+                schema_version: APPROVAL_INBOX_SCHEMA_VERSION,
+                items: rows,
+            })
+            .map_err(unavailable)
         };
-        let bytes = serde_json::to_vec_pretty(&file).map_err(unavailable)?;
-        if bytes.len() > MAX_APPROVAL_INBOX_FILE_BYTES {
-            return Err(ApprovalError::StoreUnavailable);
+        let mut bytes = encode(&items)?;
+        if items.len() > MAX_APPROVAL_RECORDS || bytes.len() > MAX_APPROVAL_INBOX_FILE_BYTES {
+            let (_, history) = items.split_last_mut().ok_or(ApprovalError::QueueFull)?;
+            history.sort_by_key(|r| {
+                (
+                    r.decided.is_none(),
+                    r.decided.as_ref().map(|d| d.decided_at_ms),
+                )
+            });
+            let eligible = history.partition_point(|r| r.decided.is_some());
+            // Find the smallest removable prefix using exact escaped UTF-8
+            // sizes. The sentinel above eligible means no safe fit.
+            let mut low = items.len().saturating_sub(MAX_APPROVAL_RECORDS).max(1);
+            let mut high = eligible + 1;
+            // Most writes need only one eviction.
+            let mut mid = low;
+            while low < high {
+                let candidate = encode(&items[mid..])?;
+                if candidate.len() > MAX_APPROVAL_INBOX_FILE_BYTES {
+                    low = mid + 1;
+                } else {
+                    high = mid;
+                    bytes = candidate;
+                }
+                mid = low + (high - low) / 2;
+            }
+            if low > eligible {
+                return Err(ApprovalError::QueueFull);
+            }
         }
         atomic(&path, &bytes, None).map_err(unavailable)
     }
@@ -358,11 +389,6 @@ impl ApprovalInboxStore {
             decided: None,
         };
         items.push(record.clone());
-        // The pending cap sits below the record cap, so a decided record is always prunable.
-        if items.len() > MAX_APPROVAL_RECORDS {
-            let oldest = items.iter().position(|r| r.decided.is_some());
-            items.remove(oldest.ok_or(ApprovalError::QueueFull)?);
-        }
         self.save(items)?;
         Ok(record)
     }
@@ -378,10 +404,11 @@ impl ApprovalInboxStore {
         validate_decision(input)?;
         let _guard = write_lock();
         let mut items = self.load()?;
-        let record = items
-            .iter_mut()
-            .find(|r| r.id == id)
+        let index = items
+            .iter()
+            .position(|r| r.id == id)
             .ok_or(ApprovalError::NotFound)?;
+        let record = &mut items[index];
         if let Some(done) = &record.decided {
             let replay = done.attempt_id == input.attempt_id
                 && done.decision == input.decision
@@ -404,6 +431,7 @@ impl ApprovalInboxStore {
             decided_at_ms: now_ms,
         });
         let decided = record.clone();
+        items[index..].rotate_left(1);
         self.save(items)?;
         Ok(decided)
     }

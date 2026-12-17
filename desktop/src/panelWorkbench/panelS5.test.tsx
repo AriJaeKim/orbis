@@ -3,7 +3,8 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { V1_ROUTES } from "../generated/v1-client";
 import { PanelWorkbench } from "./PanelWorkbench";
-import { decideApproval, inviteTeammate, loadHud, loadRagSnapshot, loadTeam, updateRole } from "./panelFeeds";
+import { createDecisionController } from "../components/approval-inbox/approvalInboxModel";
+import { decideApproval, inviteTeammate, loadHud, loadRagSnapshot, loadTeam, reconcileApproval, updateRole } from "./panelFeeds";
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
@@ -22,6 +23,36 @@ function daemon() {
 }
 
 describe("S5 daemon panels", () => {
+  it("recovers a committed approval after losing its reply using exactly the original attempt", async () => {
+    const writes: unknown[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_, options) => {
+      if (options?.method === "GET") return Response.json({ schema_version: 1, ok: true, pending: [] });
+      const body = JSON.parse(String(options?.body));
+      writes.push(body);
+      if (writes.length === 1) throw new Error("response lost after commit");
+      return Response.json({ schema_version: 1, ok: true, id: "apr-one", status: "confirmed", ...body });
+    });
+    const controller = createDecisionController({ onDecision: decideApproval, reconcileDecision: reconcileApproval });
+    expect(await controller.submit("apr-one", "approve", "r1")).toBe("confirmed");
+    expect(writes).toHaveLength(2);
+    expect(writes[1]).toEqual(writes[0]);
+  });
+
+  it("distinguishes a replacement from an absent or conflicting receipt", async () => {
+    const { replies, writes } = daemon();
+    const meta = { revision: "r1", attemptId: "a1", decision: "approve" } as const;
+    replies.set(V1_ROUTES.getApprovals, { ok: true, pending: [{ id: "apr-one", revision: "r2" }] });
+    await expect(reconcileApproval("apr-one", meta)).resolves.toMatchObject({ status: "stale", currentRevision: "r2" });
+    expect(writes).toHaveLength(0);
+    replies.set(V1_ROUTES.getApprovals, { ok: true, pending: [] });
+    await expect(reconcileApproval("apr-one", meta)).resolves.toMatchObject({ status: "unconfirmed" });
+    const path = V1_ROUTES.postApprovalsIdDecide.replace("{id}", "apr-one");
+    for (const mismatch of [{ decision: "reject" }, { attemptId: "a2" }, { revision: "r2" }, { id: "apr-other" }]) {
+      replies.set(path, { ok: true, id: "apr-one", status: "confirmed", ...meta, ...mismatch });
+      await expect(reconcileApproval("apr-one", meta)).resolves.toMatchObject({ status: "unconfirmed" });
+    }
+  });
+
   it("submits only the selected approval revision and attempt", async () => {
     const { replies, writes } = daemon();
     const path = V1_ROUTES.postApprovalsIdDecide.replace("{id}", "apr-one");
