@@ -100,9 +100,11 @@ fn recent_claim_survives_restart_and_refuses_a_different_target() {
 fn policy_patch_preserves_disabled_peer_sharing_on_ram_edit() {
     let root = crate::storage::tests::temp_root("fw-balance-policy-patch");
     let balancer = WorkloadBalancer::new(root.clone());
-    let mut initial = BalancePolicy::default();
-    initial.max_ram_pct = 80.0;
-    initial.local_capabilities = vec!["os:linux".into(), "provider:codex".into()];
+    let initial = BalancePolicy {
+        max_ram_pct: 80.0,
+        local_capabilities: vec!["os:linux".into(), "provider:codex".into()],
+        ..BalancePolicy::default()
+    };
     balancer.replace_policy(&initial).unwrap();
 
     // Disable provider:codex sharing via partial patch.
