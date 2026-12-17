@@ -51,9 +51,13 @@ impl Poller {
 
     pub(crate) fn tick(&mut self) -> io::Result<()> {
         let claude = self.claude.clone();
+        let skill = self.dir.parent().map(Path::to_path_buf);
         self.refresh(epoch_now(), Instant::now(), || {
             let exe = executable(claude.as_deref())
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Claude CLI unavailable"))?;
+            let mut command = Command::new(exe);
+            let _home = skill.as_deref().map(crate::t3_quota::T3QuotaConfig::load)
+                .transpose()?.map(|q| crate::t3_provider::configure(&mut command, "claude", &q)).transpose()?;
             let dir = env::temp_dir().join(format!("fw-meter-probe-{}", storage::nonce()?));
             let builder = fs::DirBuilder::new();
             #[cfg(unix)]
@@ -64,7 +68,6 @@ impl Poller {
                 builder
             };
             builder.create(&dir)?;
-            let mut command = Command::new(exe);
             command
                 .args(FLAGS)
                 .current_dir(&dir)

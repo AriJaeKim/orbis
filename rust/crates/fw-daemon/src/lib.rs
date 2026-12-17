@@ -126,6 +126,7 @@ mod execution_journal;
 pub mod store_registry;
 pub mod subprocess_runner;
 mod t3_integration;
+mod t3_provider;
 pub mod t3_quota;
 pub mod tailscale;
 pub mod team_collab;

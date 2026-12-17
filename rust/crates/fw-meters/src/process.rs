@@ -15,10 +15,11 @@ use crate::meter::MeterError;
 pub(crate) fn codex(
     executable: &Path,
     timeout: Duration,
+    codex_home: Option<&Path>,
 ) -> Result<(Vec<u8>, Duration), MeterError> {
     let start = Instant::now();
     let deadline = deadline(start, timeout)?;
-    let mut child = ChildGuard::new(spawn(executable, &["app-server"], Stdio::piped())?);
+    let mut child = ChildGuard::new(spawn(executable, &["app-server"], Stdio::piped(), codex_home)?);
     let mut input = child.child.stdin.take().ok_or(MeterError::Unavailable)?;
     let stdout = child.child.stdout.take().ok_or(MeterError::Unavailable)?;
     let (sender, receiver) = sync_channel(4);
@@ -139,7 +140,7 @@ pub(crate) fn antigravity(
             "json",
         ]
     };
-    let mut child = ChildGuard::new(spawn(executable, args, Stdio::null())?);
+    let mut child = ChildGuard::new(spawn(executable, args, Stdio::null(), None)?);
     let stdout = child.child.stdout.take().ok_or(MeterError::Unavailable)?;
     let (sender, receiver) = sync_channel(1);
     thread::Builder::new()
@@ -191,7 +192,7 @@ fn deadline(start: Instant, timeout: Duration) -> Result<Instant, MeterError> {
     start.checked_add(timeout).ok_or(MeterError::InvalidClock)
 }
 
-fn spawn(executable: &Path, args: &[&str], stdin: Stdio) -> Result<Child, MeterError> {
+fn spawn(executable: &Path, args: &[&str], stdin: Stdio, codex_home: Option<&Path>) -> Result<Child, MeterError> {
     // Use explicit native binaries. A Windows batch wrapper would require a shell.
     if !executable.is_absolute()
         || (cfg!(windows)
@@ -203,6 +204,9 @@ fn spawn(executable: &Path, args: &[&str], stdin: Stdio) -> Result<Child, MeterE
         return Err(MeterError::Unavailable);
     }
     let mut cmd = Command::new(executable);
+    if let Some(home) = codex_home {
+        cmd.env("CODEX_HOME", home);
+    }
     cmd.args(args)
         .stdin(stdin)
         .stdout(Stdio::piped())

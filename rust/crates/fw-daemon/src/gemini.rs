@@ -205,7 +205,7 @@ pub(crate) trait Cli {
     fn usage(&mut self, exe: &Path, now: f64) -> Result<UsageReport, MeterError>;
 }
 
-pub(crate) struct SystemCli;
+pub(crate) struct SystemCli(pub(crate) Option<crate::t3_quota::T3QuotaConfig>);
 
 fn is_valid_cli_executable(exe: &Path) -> bool {
     exe.is_absolute()
@@ -236,6 +236,8 @@ impl Cli for SystemCli {
         }
         let mut command = Command::new(exe);
         command.args(["usage", "--output-format", "json"]);
+        let _home = self.0.as_ref().map(|q| crate::t3_provider::configure(&mut command, "agy", q))
+            .transpose().map_err(|_| MeterError::Unavailable)?;
         run_usage(command, now)
     }
 }
@@ -630,8 +632,8 @@ pub(crate) struct Prober<C: Cli = SystemCli> {
 }
 
 impl Prober<SystemCli> {
-    pub(crate) fn system() -> Self {
-        Self::new(SystemCli, state_file())
+    pub(crate) fn system(quota: Option<crate::t3_quota::T3QuotaConfig>) -> Self {
+        Self::new(SystemCli(quota), state_file())
     }
 }
 

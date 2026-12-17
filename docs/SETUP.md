@@ -208,6 +208,20 @@ For clients using `mcpServers`, replace both example paths with your executable 
 
 For Gemini on Windows, add `"gemini"` to `meters`. The daemon uses `AGY_BIN` exclusively when set. Otherwise it checks `%LOCALAPPDATA%\agy\bin\agy.exe` and then searches its PATH for `agy.exe`. Restart the daemon after changing its environment.
 
+### T3 Code sign-in
+
+Orbis uses explicit CLI environment settings and standalone sign-ins first.
+If those are absent, it looks under `.t3/userdata/providers` in your home directory
+for an Antigravity, Codex subscription or Claude file-based sign-in. Use
+`t3_provider_instance_ids` in Orbis to select a specific T3 instance.
+The model list comes from T3's local discovery cache. The provider CLI still needs to be installed.
+
+For each CLI call, Orbis stages only the credential in a private temporary home
+outside T3 and removes that home when the call ends. Changes made by the CLI,
+including refreshed credentials, do not sync back to T3. A forced daemon exit
+can leave a `.orbis-cli-*` directory in your home folder. Keychain-only sign-ins
+and Codex API profiles use their existing setup.
+
 ## Hook and review settings
 
 Installing the shim does not register client events. Check the client's hook

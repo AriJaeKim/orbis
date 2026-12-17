@@ -27,7 +27,7 @@ pub use ledger::{
 };
 pub use meter::{
     Meter, MeterError, MeterLimits, MeterSource, Provider, Window, poll, poll_antigravity_usage,
-    read_codex_rate_limits,
+    read_codex_rate_limits, read_codex_rate_limits_with_home,
 };
 pub use process::ChildGuard;
 pub use transcript_reader::{

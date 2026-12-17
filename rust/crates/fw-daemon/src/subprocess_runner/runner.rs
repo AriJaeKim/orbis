@@ -39,7 +39,7 @@ fn scheduled_reply(run_id: &str, state: DelegateState, stdout: &str) -> Option<S
 fn verified_agy(exe: &std::path::Path) -> bool {
     use crate::gemini::{Cli, SystemCli};
     exe.file_stem().is_some_and(|stem| stem.eq_ignore_ascii_case("agy"))
-        && SystemCli.help(exe).is_ok_and(|(ok, help)| ok && advertises_agy_modes(&help))
+        && SystemCli(None).help(exe).is_ok_and(|(ok, help)| ok && advertises_agy_modes(&help))
 }
 
 fn advertises_agy_modes(help: &str) -> bool {
@@ -227,6 +227,16 @@ impl AgentRunner for SubprocessAgentRunner {
             plan_env.as_ref(),
             request.permission_mode,
         );
+        // Never hand subscription state to an alternate allowlisted program.
+        let private_home = if plan.program == request.provider.as_str() && plan.provider == request.provider {
+            crate::t3_provider::configure(&mut cmd, &plan.program, &self.config.t3_quota)
+                .map_err(|_| {
+                    abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
+                    RunnerError::ExecutionFailed("provider home unavailable".into())
+                })?
+        } else {
+            None
+        };
         if let Err(e) = sink.worker_launching(&request.run_id) {
             abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
             return Err(RunnerError::ExecutionFailed(format!("worker launch: {e}")));
@@ -401,7 +411,7 @@ impl AgentRunner for SubprocessAgentRunner {
         let runs_weak = Arc::downgrade(&self.runs);
 
         // Keep a second reference until monitor startup succeeds or abort reaps the child.
-        let workspace = Arc::new(workspace);
+        let workspace = Arc::new((workspace, private_home));
         let monitor_workspace = Arc::clone(&workspace);
         let monitor_entry = Arc::clone(&entry);
         let monitor_spawn = thread::Builder::new()

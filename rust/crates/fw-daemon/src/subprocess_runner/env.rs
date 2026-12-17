@@ -87,6 +87,8 @@ pub(crate) fn provider_allowed_env_vars(provider: AgentProvider) -> &'static [&'
             "GEMINI_API_KEY",
             "GOOGLE_API_KEY",
             "GOOGLE_CLOUD_PROJECT",
+            "GEMINI_HOME",
+            "ANTIGRAVITY_APP_DATA_DIR",
             "AGY_HOME",
             "AGY_CONFIG_DIR",
         ],
