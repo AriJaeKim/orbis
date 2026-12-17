@@ -130,7 +130,7 @@ def evidence(settings, tools):
         )
     peer_wiring = (
         ("web/index.html", "/assets/peer_nodes.js"),
-        ("web/assets/peer_nodes.js", 'const path = "/v1/peers"'),
+        ("web/assets/peer_nodes.js", "V1_ROUTES.postPeers"),
         ("rust/crates/fw-daemon/src/http.rs", "peers::respond("),
         ("rust/crates/fw-daemon/src/delegate_placement.rs", "filtered_snapshot("),
         ("rust/crates/fw-daemon/src/http/session_routes.rs", "extend_delegates("),

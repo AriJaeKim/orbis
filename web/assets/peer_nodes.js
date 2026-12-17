@@ -1,4 +1,6 @@
 ﻿// Peer sessions live on the daemon. The page only receives node and worker metadata.
+import { V1_ROUTES } from "./generated/v1-routes.js";
+
 (() => {
   "use strict";
   const panel = document.getElementById("overviewParallelLanesPanel");
@@ -33,8 +35,7 @@
   const status = section.querySelector("[role=status]");
   const list = section.querySelector("[data-linked]");
   const boxes = Array.from(share.querySelectorAll("input"));
-  const path = "/v1/peers";
-  const policyPath = "/v1/delegation/balance";
+  const policyPath = V1_ROUTES.getDelegationBalance;
   const intervalMs = 10000;
   let busy = false;
   let generation = 0;
@@ -94,7 +95,7 @@
     generation++;
     status.textContent = "Connecting…";
     try {
-      const result = await request(path, body);
+      const result = await request(V1_ROUTES.postPeers, body);
       render(result.peers);
       status.textContent = result.revoked === false ? "Unlinked locally. Remote sign-out unconfirmed." :
         body.action === "link" ? "Computer linked." : "Unlinked.";
@@ -114,7 +115,7 @@
     if (busy || !section.open || document.hidden) return;
     const current = ++generation;
     try {
-      const result = await request(path);
+      const result = await request(V1_ROUTES.getPeers);
       if (current === generation) render(result.peers);
     } catch {
       if (current === generation) list.replaceChildren(element("p", "Peer status unavailable.", "lane-sub"));
@@ -127,7 +128,7 @@
       const managed = boxes.map(box => "provider:" + box.value);
       const caps = policy.local_capabilities.filter(key => !managed.includes(key));
       for (const box of boxes) if (box.checked) caps.push("provider:" + box.value);
-      await request(policyPath + "/policy", {...policy, local_capabilities: caps}, "PUT");
+      await request(V1_ROUTES.putDelegationBalancePolicy, {...policy, local_capabilities: caps}, "PUT");
       status.textContent = "Shared providers saved.";
     } catch { status.textContent = "Could not save shared providers."; }
   };

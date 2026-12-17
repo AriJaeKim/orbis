@@ -28,6 +28,8 @@ export const V1_ROUTES = Object.freeze({
   getDashboardSnapshot: "/v1/dashboard/snapshot",
   getDelegates: "/v1/delegates",
   postDelegates: "/v1/delegates",
+  getDelegationBalance: "/v1/delegation/balance",
+  putDelegationBalancePolicy: "/v1/delegation/balance/policy",
   postDiagnosticsExport: "/v1/diagnostics/export",
   postDispatchEvaluate: "/v1/dispatch/evaluate",
   postDispatchT3: "/v1/dispatch/t3",
@@ -64,6 +66,8 @@ export const V1_ROUTES = Object.freeze({
   postModelsProbe: "/v1/models/probe",
   getModelsRegistry: "/v1/models/registry",
   getPacing: "/v1/pacing",
+  getPeers: "/v1/peers",
+  postPeers: "/v1/peers",
   getProjects: "/v1/projects",
   getProjectsProjectIdMemory: "/v1/projects/{project_id}/memory",
   postProjectsProjectIdMemory: "/v1/projects/{project_id}/memory",
@@ -207,6 +211,12 @@ export const V1_CLIENT = Object.freeze({
   async postDelegates<T>(request: Request<"POST", typeof V1_ROUTES.postDelegates, T>) {
     return request("POST", V1_ROUTES.postDelegates);
   },
+  async getDelegationBalance<T>(request: Request<"GET", typeof V1_ROUTES.getDelegationBalance, T>) {
+    return request("GET", V1_ROUTES.getDelegationBalance);
+  },
+  async putDelegationBalancePolicy<T>(request: Request<"PUT", typeof V1_ROUTES.putDelegationBalancePolicy, T>) {
+    return request("PUT", V1_ROUTES.putDelegationBalancePolicy);
+  },
   async postDiagnosticsExport<T>(request: Request<"POST", typeof V1_ROUTES.postDiagnosticsExport, T>) {
     return request("POST", V1_ROUTES.postDiagnosticsExport);
   },
@@ -314,6 +324,12 @@ export const V1_CLIENT = Object.freeze({
   },
   async getPacing<T>(request: Request<"GET", typeof V1_ROUTES.getPacing, T>) {
     return request("GET", V1_ROUTES.getPacing);
+  },
+  async getPeers<T>(request: Request<"GET", typeof V1_ROUTES.getPeers, T>) {
+    return request("GET", V1_ROUTES.getPeers);
+  },
+  async postPeers<T>(request: Request<"POST", typeof V1_ROUTES.postPeers, T>) {
+    return request("POST", V1_ROUTES.postPeers);
   },
   async getProjects<T>(request: Request<"GET", typeof V1_ROUTES.getProjects, T>) {
     return request("GET", V1_ROUTES.getProjects);

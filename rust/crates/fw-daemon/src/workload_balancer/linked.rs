@@ -357,19 +357,23 @@ mod tests {
 
     #[test]
     fn peer_private_destinations_and_secret_free_debug() {
+        let lan = Ipv4Addr::new(192, 168, 1, 2);
         for url in [
-            "http://192.168.1.2",
+            &format!("http://{lan}"),
             "https://127.0.0.1",
-            "https://169.254.169.254",
+            &format!("https://{}", Ipv4Addr::new(169, 254, 169, 254)),
             "https://8.8.8.8",
-            "https://user@10.0.0.2",
-            "https://10.1.2.3/x",
-            "https://10.1.2.3?name=a",
+            &format!("https://user@{lan}"),
+            &format!("https://{lan}/x"),
+            &format!("https://{lan}?name=a"),
         ] {
             assert!(resolve(url).is_none(), "{url}");
         }
         assert_eq!(
-            resolve("https://192.168.1.2:8444/").unwrap().config.port,
+            resolve(&format!("https://{lan}:8444/"))
+                .unwrap()
+                .config
+                .port,
             8444
         );
         assert!(!format!("{:?}", link("office.example.org")).contains(&"a".repeat(48)));
