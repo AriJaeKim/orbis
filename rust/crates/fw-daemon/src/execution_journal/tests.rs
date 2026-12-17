@@ -322,7 +322,7 @@ fn recovery_probe_only_blocks_while_submitted_and_recent() {
         else {
             panic!("expected new probe");
         };
-        (ticket.assign(t3_assignment(true)).unwrap().is_some(), ticket)
+        (ticket.assign(t3_assignment(true)).unwrap(), ticket)
     };
     let (assigned, orphan) = assign("orphan");
     assert!(assigned);
@@ -343,7 +343,7 @@ fn recovery_probe_only_blocks_while_submitted_and_recent() {
 }
 
 #[test]
-fn start_deadline_releases_only_unbound_slots_and_fences_late_acknowledgements() {
+fn host_reconciles_lost_prepare_and_lost_started_after_daemon_restart() {
     let dir = crate::storage::tests::temp_root("t3-start-deadline");
     let prepare = |id| {
         Ticket::begin_submitted(&dir, worker::SCOPE, id, &"review", id, None).unwrap()
@@ -355,28 +355,44 @@ fn start_deadline_releases_only_unbound_slots_and_fences_late_acknowledgements()
         model: "gpt-6.2-sol".into(),
         worktree: false,
     };
-    for id in ["lost", "running"] {
+    for id in ["lost", "running", "late"] {
         let Admission::New(ticket) = prepare(id) else { panic!("expected new reservation") };
-        let deadline = ticket.assign(t3_assignment(false)).unwrap().unwrap();
-        assert!(deadline > Utc::now().timestamp_millis());
+        assert!(ticket.assign(t3_assignment(false)).unwrap());
     }
     worker::report(&dir, "running", binding("running"), None).unwrap().unwrap();
-    assert_eq!(worker::active_count(&dir).unwrap(), 2);
     mutate(&dir, |rows, now| {
         for row in rows {
+            row.owner.start_s = Some(1);
             row.prepared_ms = now - 86_400_000;
             row.submitted_ms = Some(row.prepared_ms);
         }
         Ok(((), true))
     }).unwrap();
-    // A late report can arrive before any periodic reconciliation.
-    assert!(worker::report(&dir, "lost", binding("lost"), None).unwrap().is_none());
     reconcile(&dir).unwrap();
-    assert_eq!(worker::active_count(&dir).unwrap(), 1);
-    assert!(matches!(prepare("lost"), Admission::Replay(r) if r.phase == Phase::OutcomeUnknown));
-    assert!(matches!(prepare("running"), Admission::Replay(r) if r.phase == Phase::Submitted));
+    assert_eq!(worker::active_count(&dir).unwrap(), 3);
+    assert!(matches!(prepare("lost"), Admission::Replay(r) if r.phase == Phase::Submitted));
+    worker::report(&dir, "late", binding("late"), None).unwrap().unwrap();
+    reconcile(&dir).unwrap();
+    assert_eq!(worker::active_count(&dir).unwrap(), 3);
+    for (id, run) in [("late", "late"), ("running", "running"), ("lost", "other")] {
+        assert!(worker::not_started(&dir, id, run).unwrap().is_none());
+    }
+    for _ in 0..2 {
+        let row = worker::not_started(&dir, "lost", "lost").unwrap().unwrap();
+        assert_eq!(row.status, Some(204));
+    }
+    assert_eq!(worker::active_count(&dir).unwrap(), 2);
+    assert!(matches!(prepare("lost"), Admission::Replay(r) if r.phase == Phase::Confirmed));
     assert!(worker::report(&dir, "lost", binding("lost"), None).unwrap().is_none());
+    mutate(&dir, |rows, now| {
+        rows.iter_mut().find(|r| r.root == "lost").unwrap().finished_ms = Some(now - TTL_MS - 1);
+        Ok(((), true))
+    }).unwrap();
     assert!(matches!(prepare("other"), Admission::New(_)));
+    mutate(&dir, |rows, _| {
+        assert!(!rows.iter().any(|r| r.root == "lost"));
+        Ok(((), false))
+    }).unwrap();
 }
 
 #[test]
@@ -388,7 +404,7 @@ fn reported_gateway_failure_survives_ttl_and_can_be_reconciled() {
     let Admission::New(ticket) = prepare("original", "first") else {
         panic!("expected new assignment");
     };
-    assert!(ticket.assign(t3_assignment(false)).unwrap().is_some());
+    assert!(ticket.assign(t3_assignment(false)).unwrap());
     let binding = || worker::Binding {
         run_id: "first".into(),
         worker_id: "worker-1".into(),

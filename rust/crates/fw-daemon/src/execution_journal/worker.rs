@@ -5,22 +5,6 @@ use crate::model_registry::{ModelRegistry, WorkerOutcome};
 
 pub(crate) const SCOPE: &str = "dispatch-t3";
 const RECOVERY_PROBE_TIMEOUT_MS: i64 = Duration::from_secs(300).as_millis() as i64;
-const START_ACK_TIMEOUT_MS: i64 = Duration::from_secs(300).as_millis() as i64;
-
-// Called under the journal lock before counting, replaying or binding. A lost
-// prepare reply must not hold a slot forever. Keep the receipt as a fence:
-// expiry grants neither another launch nor a late first binding.
-pub(super) fn expire_unbound(row: &mut Receipt, now: i64) -> bool {
-    if row.phase != Phase::Submitted
-        || !row.worker.as_ref().is_some_and(|w| w.worker_id.is_none())
-        || !row.submitted_ms.is_some_and(|t| now.saturating_sub(t) >= START_ACK_TIMEOUT_MS)
-    {
-        return false;
-    }
-    row.phase = Phase::OutcomeUnknown;
-    row.finished_ms = Some(now.max(row.owner.heartbeat_ms));
-    true
-}
 
 pub(crate) fn valid_worker_id(id: &str) -> bool {
     const MAX_WORKER_ID_BYTES: usize = 256;
@@ -56,10 +40,36 @@ pub(crate) struct Binding {
 fn active_assignment(row: &Receipt, now: i64) -> Option<&Assignment> {
     row.worker.as_deref().filter(|worker| {
         row.phase == Phase::Submitted
-            && (!worker.probe
+            && (worker.worker_id.is_some() || !worker.probe
                 || row.submitted_ms.is_some_and(|submitted| {
                     now.saturating_sub(submitted) < RECOVERY_PROBE_TIMEOUT_MS
                 }))
+    })
+}
+
+// Serialize a definitive negative launch acknowledgement with started and
+// complete. Never infer non-launch from elapsed time or daemon liveness.
+pub(crate) fn not_started(dir: &Path, id: &str, run: &str) -> io::Result<Option<Receipt>> {
+    let key = digest(&(SCOPE, id))?;
+    mutate(dir, |rows, now| {
+        let Some(row) = rows.iter_mut().find(|r| r.key == key && r.root == run) else {
+            return Ok((None, false));
+        };
+        if row.phase == Phase::Confirmed && row.status == Some(204) && row.worker.is_none() {
+            return Ok((Some(row.clone()), false));
+        }
+        if !matches!(row.phase, Phase::Submitted | Phase::OutcomeUnknown)
+            || !row.worker.as_ref().is_some_and(|w| w.worker_id.is_none())
+        {
+            return Ok((None, false));
+        }
+        // Retain the deduplication key through the ordinary receipt TTL.
+        // No worker ran, so there is no outcome to project into model health.
+        row.worker = None;
+        row.phase = Phase::Confirmed;
+        row.status = Some(204);
+        row.finished_ms = Some(now.max(row.owner.heartbeat_ms));
+        Ok((Some(row.clone()), true))
     })
 }
 
@@ -74,7 +84,7 @@ pub(crate) fn active_count(dir: &Path) -> io::Result<usize> {
 
 impl Ticket {
     /// Persist the selected plan before revealing launch authority to the caller.
-    pub(crate) fn assign(&self, assignment: Assignment) -> io::Result<Option<i64>> {
+    pub(crate) fn assign(&self, assignment: Assignment) -> io::Result<bool> {
         mutate(&self.dir, |rows, now| {
             if assignment.probe
                 && rows.iter().any(|row| {
@@ -82,16 +92,14 @@ impl Ticket {
                         .is_some_and(|w| w.provider == assignment.provider && w.probe)
                 })
             {
-                return Ok((None, false));
+                return Ok((false, false));
             }
             let row = self.owned(rows)?;
             if row.phase != Phase::Submitted || row.worker.is_some() {
                 return Err(storage::invalid("invalid worker claim"));
             }
-            let submitted = now.max(row.prepared_ms);
-            row.submitted_ms = Some(submitted);
             row.worker = Some(Box::new(assignment));
-            Ok((Some(submitted.saturating_add(START_ACK_TIMEOUT_MS)), true))
+            Ok((true, true))
         })
     }
 }
@@ -123,8 +131,7 @@ pub(crate) fn report(
         let Some(worker) = row.worker.as_mut() else {
             return Ok((None, false));
         };
-        if (worker.worker_id.is_none() && row.phase != Phase::Submitted)
-            || worker.provider != binding.provider
+        if worker.provider != binding.provider
             || worker.model != binding.model
             || worker.worktree != binding.worktree
             || worker

@@ -8,7 +8,7 @@ use std::path::Path;
 pub(super) fn tool() -> Value {
     use super::daemon_client::{client_request_id, integer};
     let mut properties = task_properties();
-    properties["operation"] = json!({"type":"string","enum":["prepare","started","complete"]});
+    properties["operation"] = json!({"type":"string","enum":["prepare","started","complete","not_started"]});
     properties["prompt"] = string(MAX_BODY_BYTES);
     for name in ["client_request_id", "run_id"] {
         properties[name] = client_request_id();
@@ -40,8 +40,10 @@ pub(super) fn tool() -> Value {
             "Prepare with prompt, task_kind, risk_level and can_isolate. ",
             "Launch once only if launch=true using transport and the original task. ",
             "On ambiguous launch repeat prepare and reconcile by run_id. ",
-            "Report started before start_deadline_ms (Unix milliseconds) with run_id, worker_id, provider, model and worktree. ",
-            "Do not launch after expiry. If acknowledgement fails, reconcile the original run before doing more work. ",
+            "Only after the host confirms no launch occurred and prevents any late launch, ",
+            "send not_started with the original client_request_id and run_id to release capacity. ",
+            "Never send not_started on timeout alone. ",
+            "Report started with run_id, worker_id, provider, model and worktree. ",
             "Repeat those fields with complete, http_status, success and measured counters."
         ),
         properties,
@@ -66,6 +68,11 @@ fn t3_payload(args: &Map<String, Value>) -> Result<Value, BadArguments> {
         take("can_isolate");
         take("recovery_probe");
         payload["evaluation"] = Value::Object(extra);
+    } else if args["operation"] == "not_started" {
+        take("run_id");
+        if !args.contains_key("run_id") || !extra.is_empty() {
+            return Err(BadArguments("expected only client_request_id and run_id".into()));
+        }
     } else {
         let mut binding = json!({});
         for name in ["worker_id", "run_id", "provider", "model", "worktree"] {
@@ -105,4 +112,14 @@ fn t3_receipt_separates_worker_binding_and_observed_counters() {
     assert_eq!(payload["binding"]["worker_id"], "worker");
     assert_eq!(payload["outcome"]["http_status"], 502);
     assert!(payload["outcome"].get("input_tokens").is_none());
+}
+
+#[test]
+fn negative_launch_report_requires_exact_run_and_no_outcome() {
+    let mut args = json!({"operation":"not_started","client_request_id":"abc"});
+    assert!(t3_payload(args.as_object().unwrap()).is_err());
+    args["run_id"] = json!("run");
+    assert_eq!(t3_payload(args.as_object().unwrap()).unwrap(), args);
+    args["success"] = json!(false);
+    assert!(t3_payload(args.as_object().unwrap()).is_err());
 }

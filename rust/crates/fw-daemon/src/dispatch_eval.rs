@@ -530,6 +530,18 @@ fn quota_window_reset_ms(
         .into_iter()
         .filter_map(|key| {
             let window = &meter[key];
+            // Unlabelled rate-limit resets are permitted, but a labelled
+            // generic slot must describe a window this provider actually uses.
+            if matches!(key, "primary" | "secondary") && window.get("window_min").is_some() {
+                let expected = if key == "secondary" || selected.weekly_only_codex {
+                    WEEKLY_WINDOW_MINS
+                } else {
+                    SESSION_WINDOW_MINS
+                };
+                if window["window_min"].as_u64() != Some(expected) {
+                    return None;
+                }
+            }
             if !matches!(read_window(window, None, now_s), WindowReading::Valid(_)) {
                 return None;
             }
@@ -1431,6 +1443,9 @@ mod tests {
             Some(reset * 1000)
         );
         assert_eq!(exhausted_reset_ms(&status, "codex", now), None);
+        status["meters"]["codex"]["primary"]["window_min"] = json!(30);
+        assert_eq!(schedule_quota_reset_ms(&status, "codex", now), None);
+        status["meters"]["codex"]["primary"]["window_min"] = json!(300);
         status["meters"]["codex"]["secondary"] = json!({"pct": 10, "resets_at_epoch": reset + 60});
         assert_eq!(schedule_quota_reset_ms(&status, "codex", now), None);
         status["meters"]["codex"]["secondary"] = Value::Null;

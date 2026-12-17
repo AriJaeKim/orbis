@@ -359,6 +359,21 @@ describe("live workbench writes", () => {
     expect(fetchSpy.mock.calls.map(([, init]) => init?.method)).toEqual(["GET", "PATCH", "GET"]);
   });
 
+  it.each([["codex", "openai"], ["gemini", "antigravity"], ["gemini", "agy"], ["claude", "anthropic"]] as const)(
+    "keeps %s held when %s has an independent hold", async (id, alias) => {
+      daemon({ provider_pacing: { [id]: { mode: "normal" } } });
+      vi.spyOn(api, "providersPacing").mockResolvedValue({
+        pacing: [{ provider_id: id, mode: "normal" }, { provider_id: alias, mode: "hold" }],
+        effective_verified: true,
+      } as Awaited<ReturnType<typeof api.providersPacing>>);
+      const setting = await loadPacing();
+      expect(setting.value[id].mode).toBe("hold");
+      const result = await setting.save({ ...setting.value, [id]: { ...setting.value[id], mode: "auto" } });
+      expect(result.value[id].mode).toBe("hold");
+      expect(result.note).toContain("still in Hold");
+    },
+  );
+
   it.each([true, false])("retains a separate hold after saving when registry refresh succeeds=%s", async refresh => {
     daemon({ provider_pacing: { codex: { mode: "hold", hard_cap_pct: 95 } } });
     const registry = vi.spyOn(api, "providersPacing").mockResolvedValue({
