@@ -208,7 +208,7 @@ fn colab_t4_failed_probe_revokes_persisted_readiness() {
     }
 }
 
-pub(super) fn build_live_colab_pacing(
+pub(crate) fn build_live_colab_pacing(
     fw_dir: Option<&Path>,
     daemon_dir: Option<&Path>,
     toggles: Option<&crate::toggles::ToggleState>,

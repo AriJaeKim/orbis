@@ -1,0 +1,154 @@
+"""Single-use protocol for the installed, authenticated Qwen managers.
+
+Only the Rust adapter chooses a branch. Never use a generic HTTP client, model
+router, lifecycle action on Colab, or a prompt from argv/environment.
+"""
+import json
+import math
+import os
+from pathlib import Path
+import sys
+import threading
+import time
+
+
+def require(ok):
+    if not ok:
+        raise RuntimeError("unavailable")
+
+
+def emit(value):
+    print(json.dumps(value, separators=(",", ":"), allow_nan=False), flush=True)
+
+
+def packet(model):
+    data = sys.stdin.buffer.read(2049)
+    require(0 < len(data) <= 2048)
+    body = json.loads(data)
+    require(body["model"] == model and body["max_tokens"] == 256 and body["stream"] is False)
+    return body
+
+
+def t4():
+    import hashlib
+    home = Path.home()
+    grant = home / "Documents/GitHub/playmusic-integrations/.collab/ref/grants.md"
+    digest = home / ".claude/c-watchdog/grants_approved.sha256"
+    require(hashlib.sha256(grant.read_bytes()).hexdigest() == digest.read_text().strip().lower())
+    import qwen4_colab_warm_server as warm
+    warm.use_profile("t4-qwen4-abliterated")
+    require(warm.HOST == "127.0.0.1" and warm.PORT == 8099 and warm.GPU == "T4")
+    require(warm.MODEL == "qwen4-35b-abliterated-ud-iq2-xs")
+    root = warm.ROOT
+    warm._guard_root(root)
+    today = warm._today_utc_date()
+    ledger = warm.load_ledger(root)
+    active = ledger["active"]
+    require(active["session"].startswith(warm.PROFILE["session_prefix"]) and active["lock"])
+    cw = warm.bench.cw
+
+    def verify():
+        require(not os.path.lexists(warm.MARKER) and warm._plain_file(cw.admission_path()))
+        lock = cw.admission_read()
+        require(lock["token"] == active["lock"] and lock["session"] == active["session"])
+        require(lock["owner"] == warm.PROFILE["session_prefix"].rstrip("-"))
+        require(lock.get("status") in (None, "active") and not lock.get("unverified"))
+        require(warm._configured_cap(strict=True) == warm.CAP)
+        return warm._daily_total(root, today, ledger)
+
+    daily = verify()
+    status = warm.local_request(root, 8099, "/status")
+    if status["status"] != "ready":
+        emit({"ready": False})
+        return
+    require(status["model"] == warm.MODEL)
+    require(warm.valid_number(status["estimated_cumulative_cu"]) and warm.valid_number(active["before"]))
+    require(status["cap_cu"] == warm.CAP and status["settled_cu"] == ledger["spent"])
+    require(status["gpu"]["gpu"] == "Tesla T4" and not status.get("reason"))
+    # The global lease is exclusive. Include unsettled runtime cost plus the
+    # worst-case occurrence, teardown time, and a whole provider meter tick.
+    spent = status["estimated_cumulative_cu"] - ledger["spent"]
+    require(math.isfinite(spent) and spent >= 0 and warm.RATE > 0)
+    committed = spent + warm.RATE * (240 + warm.RESERVE) / 3600 + 0.01
+    if active["before"] <= committed or daily + committed >= warm.CAP:
+        emit({"ready": False})
+        return
+    emit(dict(provider="colab", profile=warm.PROFILE_NAME, url="http://127.0.0.1:8099",
+              ready=True, busy=False, model=warm.MODEL, gpu=status["gpu"]["gpu"],
+              cap_cu=warm.CAP, daily_cu=daily, committed_cu=committed, lease_verified=True))
+    body = packet(warm.MODEL)
+    require(verify() == daily)
+    # Authenticated same-connection challenge, no redirect or auto-start.
+    # The manager atomically rejects contention (429) before forwarding.
+    try:
+        emit(warm.local_request(root, 8099, "/v1/chat/completions", body, timeout=240))
+    except warm.GuardError as exc:
+        if str(exc) != "Local proxy HTTP 429":
+            raise
+        emit({"busy": True})
+
+
+def check_load(warm):
+    require(max(warm.check_ram()) < 85)
+
+
+def local():
+    import qwen4_local_warm_server as warm
+    require(warm.HOST == "127.0.0.1" and warm.PORT == 8096 and warm.BACKEND == "colibri")
+    require(warm.MODEL == "qwen4-35b-a3b-colibri")
+    check_load(warm)
+    swap = warm.swap
+
+    def no_eviction(rows, *_):
+        require(not rows and swap.gpu_sample()[1] >= 9000)
+        check_load(warm)
+
+    status = warm.status()
+    if not status["alive"]:
+        # Guard again under the manager's transition lock. A scheduled job may
+        # never evict Bonsai or another owner to make room for a cold start.
+        swap.release_bonsai = no_eviction
+        no_eviction(swap.processes())
+        warm.start()
+        status = warm.status()
+    require(status["alive"] and status["healthy"] and status["model"] == warm.MODEL)
+    require(status["port"] == 8096 and warm.check_ready())
+
+    def idle():
+        rows = swap.processes()
+        require(len(rows) == 1 and rows[0]["ProcessId"] == status["pid"])
+        code, health = warm.request("/health", auth=False)
+        require(code == 200)
+        return swap.colibri_activity(health)[0] == 0
+
+    if not idle():
+        emit({"busy": True})
+        return
+    emit(dict(provider="qwen4", profile="colibri", url="http://127.0.0.1:8096",
+              model=warm.MODEL, ready=True, busy=False, slot=0,
+              owner_verified=True, resources_ok=True))
+    body = packet(warm.MODEL)
+    if not idle():
+        emit({"busy": True})
+        return
+    check_load(warm)
+
+    def monitor():
+        while True:
+            time.sleep(1)
+            try:
+                warm.check_ram()  # refuses unknown or >=90% physical or committed
+            except Exception:
+                os._exit(1)
+
+    threading.Thread(target=monitor, daemon=True).start()
+    code, result = warm.request("/v1/chat/completions", body, timeout=240)
+    require(code in (200, 429))
+    emit(result if code == 200 else {"busy": True})
+
+
+if __name__ == "__main__":
+    # Rust checks the manager file and all directory components before spawn.
+    require(Path.cwd() == Path.home() / ".fleet-watch" / "tools")
+    sys.path.insert(0, ".")
+    {"local": local, "t4": t4}[sys.argv[1]]()

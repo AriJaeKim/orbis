@@ -6,7 +6,7 @@
 
 mod backlog_schedules;
 mod coach_stores;
-mod colab;
+pub(crate) mod colab;
 mod fleet_peers;
 mod gate_queue;
 mod hardware;

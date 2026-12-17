@@ -102,18 +102,14 @@ impl ScheduleStore {
                     run.occurrence_id == occurrence_id && run.status == OccurrenceStatus::Pending
                 }) {
                     if let Some(output) = output {
-                        publications.push((
-                            schedule_id.to_owned(),
-                            occurrence_id.to_owned(),
-                            output,
-                        ));
+                        publications.push((schedule_id.to_owned(), occurrence_id.to_owned(), output));
                     }
                     run.status = status;
                     run.finished_at_ms = Some(finished_at_ms);
                     run.summary = summary;
                     let number = run.run_number;
+                    record.last_outcome = Some(cleaned.clone());
                     stall::terminal(record, number, status, &cleaned);
-                    record.last_outcome = Some(cleaned);
                     changed = true;
                 }
             }
@@ -428,6 +424,10 @@ impl ScheduleService {
                 }
             }
             let (status, outcome) = match dispatched {
+                Ok(Ok(detail)) if crate::web_host_routes::schedule_runner::bounded_text::is_skip(run, &detail) => {
+                    outputs.push(Output::new(&detail));
+                    (OccurrenceStatus::Skipped, detail)
+                }
                 Ok(Ok(detail)) => {
                     report.succeeded += 1;
                     outputs.push(Output::new(&detail));

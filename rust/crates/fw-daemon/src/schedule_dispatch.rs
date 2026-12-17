@@ -271,6 +271,9 @@ fn scheduled_prompt(run: &DueScheduleRun, prompt: &str) -> String {
 }
 
 impl ScheduleRoutes {
+    pub(crate) fn active_heavy_jobs(&self) -> Option<usize> {
+        self.sessions.active_delegate_count()
+    }
     fn target_thread(&self, run: &DueScheduleRun) -> Result<String, String> {
         if run.routing.route == crate::schedules::RunRoute::WorkThread {
             // A work-thread schedule owns its thread; it never borrows main-console.

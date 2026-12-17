@@ -70,6 +70,21 @@ pub(super) fn terminal(
     status: OccurrenceStatus,
     text: &str,
 ) {
+    if record.category == ScheduleCategory::CustomLoopAutopilot
+        && record.execution_mode == ExecutionMode::Direct
+        && number == record.run_count && status == OccurrenceStatus::Failed
+        && text.trim_start_matches(SCHEDULE_OUTCOME_ERROR_PREFIX).starts_with("bounded_")
+        && record.run_history.iter().any(|previous| {
+            previous.run_number.checked_add(1) == Some(number)
+                && previous.status == OccurrenceStatus::Failed
+                && previous.summary.as_deref() == Some(text)
+        })
+    {
+        record.status = ScheduleStatus::Paused;
+        record.next_run_at_ms = None;
+        record.last_outcome = Some("replan_required".into());
+        return;
+    }
     let Some(context) = record.compute.as_mut() else {
         return;
     };

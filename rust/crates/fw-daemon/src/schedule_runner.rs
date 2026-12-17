@@ -4,6 +4,8 @@ use super::*;
 pub(crate) mod admission;
 #[path = "schedule_compute.rs"]
 mod compute;
+#[path = "bounded_text/mod.rs"]
+pub(crate) mod bounded_text;
 
 impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
     fn durable_claim(&self) -> bool {
@@ -48,6 +50,10 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
     }
 
     fn dispatch(&self, run: &crate::schedules::DueScheduleRun) -> Result<String, String> {
+        // Resolve device-only work before defaults, compute, Auto or console routing.
+        if let Some(result) = bounded_text::dispatch(self, run) {
+            return result;
+        }
         let calibration = run.category == crate::schedules::ScheduleCategory::ModelCalibration;
         if calibration {
             crate::calibration::check_memory((self.memory_fn)())?;
