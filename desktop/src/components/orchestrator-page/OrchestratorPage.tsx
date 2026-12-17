@@ -1,3 +1,4 @@
+import { ThreadRouteFields, type RouteChoice } from "./ThreadRouteFields";
 import { type ReplyToggle, useReplyDisclosure } from "../ReplyDisclosure";
 import { memo, useEffect, useRef, useState, type KeyboardEvent, type RefObject } from "react";
 import "./orchestratorPage.css";
@@ -46,6 +47,9 @@ import {
 } from "./orchestratorPageModel";
 
 export interface OrchestratorPageViewProps {
+  route?: RouteChoice;
+  changeRoute?: (patch: RouteChoice) => void;
+  modelPinned?: boolean;
   layout: "fullscreen" | "split";
   state: OrchestratorState;
   entries: readonly StreamEntry[];
@@ -87,6 +91,7 @@ export interface OrchestratorPageViewProps {
 
 export interface OrchestratorPageProps {
   syncDelegation?: boolean;
+  routeThread?: { id: string; model: string; provider: string };
   state: OrchestratorState;
   entries: readonly StreamEntry[];
   /** Host-injected write path. Absent => fail-closed read-only. */
@@ -257,6 +262,8 @@ export function OrchestratorPageView(p: OrchestratorPageViewProps) {
           <button type="button" className="orch-pill-btn" aria-pressed={p.clarify} onClick={p.onToggleClarify} disabled={p.readOnly}>
             {formatClarifyLabel(p.clarify)}
           </button>
+          {!lockedAuto && p.changeRoute && !p.readOnly &&
+            <ThreadRouteFields route={p.route} changeRoute={p.changeRoute} modelPinned={p.modelPinned} />}
           <span className="orch-delegate-wrap">
             {lockedAuto ? (
               <span
@@ -323,6 +330,10 @@ export function OrchestratorPageView(p: OrchestratorPageViewProps) {
 
 export function OrchestratorPage(props: OrchestratorPageProps) {
   const readOnly = isReadOnly(props.onSendPrompt);
+  const [choices, setChoices] = useState<Record<string, RouteChoice>>({});
+  const thread = props.routeThread;
+  const id = thread && ["auto", "codex", "claude", "agy", "gemini"].includes(thread.provider) ? thread.id : undefined;
+  const route = id ? choices[id] : undefined;
   const [draft, setDraft] = useState<string>(() => loadDraft()); // restore only; never auto-sends
   const [clarify, setClarify] = useState(false);
   const lockedAuto = props.experienceMode !== undefined && isOrchestratorLockedAutomatic(props.experienceMode);
@@ -365,7 +376,10 @@ export function OrchestratorPage(props: OrchestratorPageProps) {
       const effectiveDelegate = lockedAuto
         ? { mode: "smart" as DelegateMode, streams: "auto" as DelegateStreams, ...(always ? { always } : {}) }
         : { mode, streams, ...(always ? { always } : {}) };
-      const res = await handler({ text: sentDraft.trim(), clarify, delegate: effectiveDelegate });
+      const res = await handler({ text: sentDraft.trim(), clarify, delegate: effectiveDelegate,
+        ...(!lockedAuto && route?.model?.trim() ? { model: route.model.trim() } : {}),
+        ...(!lockedAuto && route?.effort ? { effort: route.effort } : {}),
+      });
       if (dead.current) return;
       if (res.accepted) { if (draftRef.current === sentDraft) change(""); }
       else {
@@ -441,6 +455,9 @@ export function OrchestratorPage(props: OrchestratorPageProps) {
     <OrchestratorPageView
       layout={pageLayout(props.viewportWidthPx ?? width)}
       state={props.state}
+      route={route}
+      modelPinned={thread?.model !== "auto"}
+      changeRoute={id ? patch => setChoices(prev => ({ ...prev, [id]: { ...prev[id], ...patch } })) : undefined}
       entries={props.entries}
       draft={draft}
       clarify={clarify}

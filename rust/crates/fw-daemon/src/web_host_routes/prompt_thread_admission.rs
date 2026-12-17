@@ -58,7 +58,9 @@ pub(super) fn admit_thread<'a>(
             && req.provider.as_deref() == Some("auto");
         if reads_thread_route && !scheduled_target && !scheduled_auto_fallback {
             req.provider = Some(thread.provider);
-            req.model = Some(thread.model);
+            if !thread.model.eq_ignore_ascii_case("auto") {
+                req.model = Some(thread.model);
+            }
         }
         // Use the latest project configuration even for clients sending just a thread ID.
         // Scheduler pins and recovery have their own route and admission rules.

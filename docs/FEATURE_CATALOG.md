@@ -276,13 +276,13 @@ Panels are components whose names end in `Panel`. Paths are relative to `desktop
 | components/operator-controls | `ContextWindowPanel`, `HardwareResourceGatesPanel`, `ProSafetyHooksPanel` |
 | components/orbis-flowchart | `OrbisFlowchartView` |
 | components/orbit | `OrbitAndFleetGuideModal`, `OrbitConstellationPanel` |
-| components/orchestrator-page | `CopyEntryButton`, `DelegateActivityRow`, `OrchestratorPage`, `SideChatsStrip` |
+| components/orchestrator-page | `CopyEntryButton`, `DelegateActivityRow`, `OrchestratorPage`, `SideChatsStrip`, `ThreadRouteFields` |
 | components/pretool-settings | `PreToolSettingsPanel` |
 | components/pro-power | `AirGapAndRollbackCard`, `DaemonUpdaterCard`, `ProPowerPanel`, `QuietHoursAutonomyCard`, `StorageSweeperCard`, `TokenEfficiencyAndResetsCard` |
 | components/pro-routing | `ModelPickers`, `ProRoutingPanel` |
 | components/project-create | `NewProjectModal` |
 | components/project-visualizer | `ProjectVisualizerPanel` |
-| components/provider-connect | `ProviderConnectPanel` |
+| components/provider-connect | `ProviderConnectPanel`, `ProviderDefaults` |
 | components/provider-pacing | `ProviderPacingAndInstallPanel` |
 | components/rag-directory | `RagDirectoryPanel`, `RagDirectoryRows` |
 | components/rag-trace | `RagTraceCard` |

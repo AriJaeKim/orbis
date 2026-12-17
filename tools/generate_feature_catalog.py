@@ -130,7 +130,7 @@ def evidence(settings, tools):
     delegation_wiring = (
         ("web/index.html", "persistDelegationToDaemon({ always_delegate:"),
         ("desktop/src/components/streamSettings.tsx", "always_delegate: change.always"),
-        ("desktop/src/prompterShell.ts", "await sendAutomaticTurn("),
+        ("desktop/src/prompterShell.ts", "await sendRecordedTurn("),
         ("desktop/src/prompterShell.ts", "webPrompt: sendDaemonWebPrompt"),
         ("desktop/src/daemonThreads.ts", "daemon_web_prompt"),
         ("desktop/src-tauri/src/daemon_client.rs", 'api, "POST", "/v1/prompt"'),

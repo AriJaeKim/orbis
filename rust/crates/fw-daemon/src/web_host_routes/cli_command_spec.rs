@@ -2,6 +2,18 @@
 
 use super::*;
 
+// The dispatch classifier has three tiers. Explicit CLI choices also support xhigh and max.
+fn append_prompt_effort(request: &ResolvedPromptRequest, args: &mut Vec<String>) {
+    let Some(level) = request.effort.as_deref().filter(|s| valid_effort(s) && *s != "auto") else {
+        return;
+    };
+    match request.provider.as_str() {
+        "claude" => args.extend(["--effort".into(), level.into()]),
+        "codex" => args.extend(["-c".into(), format!("model_reasoning_effort=\"{level}\"")]),
+        _ => {}
+    }
+}
+
 pub(super) fn validate_cli_prompt_and_model(
     request: &ResolvedPromptRequest,
 ) -> Result<Option<String>, PromptError> {
@@ -152,7 +164,7 @@ pub(crate) fn build_cli_command_spec_for_mode(
     } else {
         cli_prompt_with_image_names(request)?
     };
-    let effort = request.effort.as_deref().and_then(EffortLevel::parse);
+
 
     match request.provider.as_str() {
         "claude" => {
@@ -166,9 +178,7 @@ pub(crate) fn build_cli_command_spec_for_mode(
                 args.push("--model".to_owned());
                 args.push(model);
             }
-            if let Some(effort) = effort {
-                effort.append_cli_args("claude", &mut args);
-            }
+            append_prompt_effort(request, &mut args);
             push_claude_permission_mode(request, &mut args);
             Ok(("claude", args))
         }
@@ -181,9 +191,7 @@ pub(crate) fn build_cli_command_spec_for_mode(
                 args.push("--model".to_owned());
                 args.push(model);
             }
-            if let Some(effort) = effort {
-                effort.append_cli_args("codex", &mut args);
-            }
+            append_prompt_effort(request, &mut args);
             for path in cli_image_paths(request)? {
                 args.extend(["--image".to_owned(), path.to_owned()]);
             }
@@ -225,7 +233,7 @@ pub(crate) fn build_cli_stdin_command_spec_for_mode(
     } else {
         cli_prompt_with_image_names(request)?
     };
-    let effort = request.effort.as_deref().and_then(EffortLevel::parse);
+
 
     match request.provider.as_str() {
         "claude" => {
@@ -239,9 +247,7 @@ pub(crate) fn build_cli_stdin_command_spec_for_mode(
                 args.push("--model".to_owned());
                 args.push(model);
             }
-            if let Some(effort) = effort {
-                effort.append_cli_args("claude", &mut args);
-            }
+            append_prompt_effort(request, &mut args);
             push_claude_permission_mode(request, &mut args);
             Ok(("claude", args, stdin_prompt))
         }
@@ -254,9 +260,7 @@ pub(crate) fn build_cli_stdin_command_spec_for_mode(
                 args.push("--model".to_owned());
                 args.push(model);
             }
-            if let Some(effort) = effort {
-                effort.append_cli_args("codex", &mut args);
-            }
+            append_prompt_effort(request, &mut args);
             for path in cli_image_paths(request)? {
                 args.extend(["--image".to_owned(), path.to_owned()]);
             }
@@ -275,5 +279,25 @@ pub(crate) fn build_cli_stdin_command_spec_for_mode(
             "no cli fallback for provider {}",
             request.provider
         ))),
+    }
+}
+
+#[test]
+fn prompt_effort_matches_cli_arguments_and_validator() {
+    for provider in ["codex", "claude"] {
+        for level in ["low", "medium", "high", "xhigh", "max", "auto", "ultra", "persistent", "ultrathink"] {
+            let request = ResolvedPromptRequest {
+                prompt: "hello".into(), provider: provider.into(), model: None,
+                effort: Some(level.into()), project: None, attachments: vec![],
+                history: vec![], prompt_id: None, permission_mode: None,
+            };
+            let expected = matches!(level, "low" | "medium" | "high" | "xhigh" | "max");
+            assert_eq!(valid_effort(level), expected || level == "auto");
+            let (_, args) = build_cli_command_spec_for_mode(&request, false).unwrap();
+            let (_, stdin, _) = build_cli_stdin_command_spec_for_mode(&request, true).unwrap();
+            for argv in [args, stdin] {
+                assert_eq!(argv.iter().any(|arg| arg.contains(level)), expected, "{argv:?}");
+            }
+        }
     }
 }

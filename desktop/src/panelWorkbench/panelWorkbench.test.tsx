@@ -317,10 +317,12 @@ describe("live workbench writes", () => {
   it("preserves task tier, effort and keywords on rule edits", async () => {
     const rule = { id: "standard", label: "Review", tier: "standard", effort: "medium",
       match_keywords: ["review", "review changes"], model: "auto", enabled: true };
-    const patches = daemon({ auto_routing_rules: [rule] });
+    const pro = { id: "custom-1", task_match: "docs", primary: "codex", fallbacks: ["gemini"] };
+    const patches = daemon({ auto_routing_rules: [pro, rule] });
     const setting = await loadRouting();
+    expect(setting.value.rules.map(row => row.id)).toEqual(["standard"]);
     await setting.save({ ...setting.value, rules: [{ ...setting.value.rules[0], enabled: false }] });
-    expect(patches).toEqual([{ auto_routing_rules: [{ ...rule, enabled: false }] }]);
+    expect(patches).toEqual([{ auto_routing_rules: [{ ...rule, enabled: false }, pro] }]);
   });
 
   it("only patches edited provider fields and persists the pacing mode", async () => {

@@ -1,3 +1,4 @@
+import { providerDefaults, resolveThreadRoute } from "./threadRoute";
 import { sha256Hex } from "./sha256Hex";
 import { isTokenLimitFinishReason } from "./prompterStream";
 export * from "./prompterStream";
@@ -35,8 +36,8 @@ import type { DashboardSnapshot } from "./types";
 
 export const PROMPTER_LABEL = "Prompter";
 export const PROMPTER_MODEL_UNKNOWN = "n/a";
-export const DEFAULT_THREAD_PROVIDER = "claude";
-export const DEFAULT_THREAD_MODEL = "claude-sonnet-4-6";
+export const DEFAULT_THREAD_PROVIDER = "auto";
+export const DEFAULT_THREAD_MODEL = "auto";
 
 export interface PrompterShellState {
   open: boolean;
@@ -348,6 +349,7 @@ export interface DaemonClientDeps {
   getDelegate: (id: string) => Promise<DaemonDelegateRun>;
   cancelDelegate: (id: string, reason?: string) => Promise<DaemonDelegateRun>;
   webPrompt?: typeof sendDaemonWebPrompt;
+  providerDefaults?: (id: string) => Promise<{ model?: string; effort?: string }>;
   harnessPrompt: (payload: HarnessPromptRequest) => Promise<HarnessPromptResponse>;
 }
 
@@ -362,6 +364,7 @@ export const DEFAULT_DAEMON_DEPS: DaemonClientDeps = {
   cancelDelegate: cancelDaemonDelegate,
   harnessPrompt: sendDaemonHarnessPrompt,
   webPrompt: sendDaemonWebPrompt,
+  providerDefaults,
 };
 
 export interface SendPromptResult {
@@ -386,9 +389,11 @@ export function promptUpdateMaySelectThread(
 // In restricted webviews sessionStorage may be unavailable.
 const pendingTurns = new Map<string, string>();
 
-async function sendAutomaticTurn(thread: DaemonThreadRecord, request: PromptRequest, deps: DaemonClientDeps) {
+async function sendRecordedTurn(thread: DaemonThreadRecord, request: PromptRequest, deps: DaemonClientDeps,
+  model?: string, effort?: string) {
   const body = {
     thread_id: thread.id, record_in_thread: true, prompt: request.text,
+    ...(model ? { model } : {}), ...(effort ? { effort } : {}),
     delegate_mode: request.delegate.mode === "all" ? "full" : request.delegate.mode,
   };
   const key = "orbis.pendingTurn." + await sha256Hex(new TextEncoder().encode(JSON.stringify(body)));
@@ -419,6 +424,7 @@ export async function sendPromptToDaemonThread(
     request: PromptRequest;
     provider?: string;
     model?: string;
+    effort?: string;
     onThreadUpdated?: (thread: DaemonThreadRecord, stage: PromptThreadUpdateStage) => void;
   },
   deps: DaemonClientDeps = DEFAULT_DAEMON_DEPS,
@@ -433,8 +439,10 @@ export async function sendPromptToDaemonThread(
     options.onThreadUpdated?.(thread, "created");
   }
 
-  if (thread.provider === "auto" || thread.role === "project_feed") {
-    thread = await sendAutomaticTurn(thread, options.request, deps);
+  const { automatic, selected, effort } = await resolveThreadRoute(
+    thread, options.request, deps.providerDefaults, options.model, options.effort);
+  if (automatic || effort) {
+    thread = await sendRecordedTurn(thread, options.request, deps, selected, effort);
     options.onThreadUpdated?.(thread, "updated");
     return { accepted: true, thread };
   }
@@ -448,7 +456,7 @@ export async function sendPromptToDaemonThread(
 
   const reply = await deps.harnessPrompt({
     target: thread.provider || provider,
-    model: thread.model || model,
+    model: selected || model,
     prompt: options.request.text,
     thread_id: thread.id,
   });
