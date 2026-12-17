@@ -193,6 +193,8 @@ The project page exposes **Project Rules**.
 
 In **Project Memory**, search, create, edit, pin or delete entries and attach evidence and a commit SHA. Edits check the last read revision and keep the draft on conflict.
 
+**Context packets and routine memory (Live & Wired).** Authenticated browser prompts can save explicit formatting preferences. Project memory search includes archived task preferences. Supplemental limits are 22 KiB for orchestration, 16 KiB for delegates and 8 KiB for local text workers. Peer dispatch excludes local grounding.
+
 ## Governance, Safety & Review
 
 | Capability | API entry points |

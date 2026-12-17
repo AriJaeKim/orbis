@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// Only a signed-in browser session can originate automatic preferences.
+/// Private API tokens, legacy UI cookies and worker requests carry no such provenance.
+pub(super) fn user_input(head: &Head<'_>, token: Option<&BearerToken>) -> bool {
+    head.fw_run_id.is_none() && head.authorization.is_none()
+        && token.is_some_and(|t| matches!(t.browser, auth::Browser::Session(_))
+            && t.authorizes_cookie(head.cookie))
+}
+
 pub(crate) struct PromptDelegation<'a> {
     pub sessions: &'a SessionService,
     pub live: Option<&'a crate::live_routes::LiveServices>,
@@ -50,6 +58,9 @@ pub(super) fn respond(
                     .with_prompt_threads(sessions.thread_store())
                     .with_prompt_wake_inbox(sessions.wake_inbox())
             });
+            if let Some(cfg) = web_with_threads.as_mut() {
+                cfg.authenticated_user = user_input(head, token);
+            }
             if token.is_some_and(|t| t.authorizes(head.authorization))
                 && let (Some(config), Some(store)) = (web_host, custom_providers)
             {

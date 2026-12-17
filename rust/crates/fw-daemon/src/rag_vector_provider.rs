@@ -519,7 +519,7 @@ impl CompactCollectionVectorProvider {
         Some(Self::new(root, embedder, dbs))
     }
 
-    /// Also merge the global scope and every other project's shards into one ranking.
+    /// Include sanitized pattern shards from other projects alongside exact-scope hits.
     #[must_use]
     pub fn with_cross_project(mut self, enabled: bool) -> Self {
         self.cross_project = enabled;
@@ -533,6 +533,9 @@ impl CompactCollectionVectorProvider {
         deadline: Instant,
     ) -> Option<HashMap<String, ChunkPreview>> {
         let mut found = HashMap::new();
+        if digests.is_empty() {
+            return Some(found);
+        }
         let marks = vec!["?"; digests.len()].join(",");
         let mut checked = false;
         for db in &self.chunk_dbs {
@@ -625,6 +628,8 @@ impl RagVectorProvider for CompactCollectionVectorProvider {
         let Ok(left) = time_left(deadline) else {
             return VectorSearch::Fallback(Reason::StageTimeout);
         };
+        let clean = fw_core::secrets::redact_rule(text);
+        let text=clean.as_str();
         let embedding = match self.embedder.embed(
             text,
             left.min(Duration::from_millis(VECTOR_STAGE_TIMEOUT_MS)),
@@ -655,12 +660,12 @@ impl RagVectorProvider for CompactCollectionVectorProvider {
             }
             Err(ShardSearchError::Failed) => return VectorSearch::Fallback(Reason::SearchFailed),
         };
-        let digests: Vec<String> = shard_hits.iter().map(|hit| hit.digest.clone()).collect();
-        if digests.is_empty() {
+        let digests: Vec<String> = shard_hits.iter().filter(|h|!h.pattern).map(|hit| hit.digest.clone()).collect();
+        if shard_hits.is_empty() {
             return VectorSearch::Hits(Vec::new());
         }
         let Some(previews) =
-            self.previews(&digests, project.filter(|_| !self.cross_project), deadline)
+            self.previews(&digests, project, deadline)
         else {
             return VectorSearch::Fallback(if Instant::now() >= deadline {
                 Reason::StageTimeout
@@ -670,12 +675,16 @@ impl RagVectorProvider for CompactCollectionVectorProvider {
         };
         let stale = shard_hits
             .iter()
-            .filter(|h| !previews.contains_key(&h.digest))
+            .filter(|h| !h.pattern && !previews.contains_key(&h.digest))
             .count();
         let terms = extract_query_terms(text);
         let mut hits: Vec<RagHitItem> = shard_hits
             .into_iter()
             .filter_map(|hit| {
+                if hit.pattern {
+                    return Some(RagHitItem{source:"memory_patterns".into(),path_or_id:hit.digest.clone(),
+                        kind:"pattern".into(),score:f64::from(hit.score),snippet:hit.digest})
+                }
                 let chunk = previews.get(&hit.digest)?;
                 let weight = rag_sqlite::path_weight(&chunk.file, &terms);
                 Some(RagHitItem {

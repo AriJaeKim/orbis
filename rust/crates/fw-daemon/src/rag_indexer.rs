@@ -730,6 +730,7 @@ fn sync(
                 }
             }
             while let Some(dir) = dirs.pop() {
+                if !allowed(&dir)? {continue;}
                 storage::verify_dir_no_reparse(&dir).map_err(io_error)?;
                 for entry in fs::read_dir(&dir).map_err(io_error)? {
                     entries += 1;

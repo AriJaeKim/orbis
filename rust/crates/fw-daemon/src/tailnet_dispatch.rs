@@ -55,7 +55,7 @@ pub(crate) fn dispatch(
     endpoint: &PeerEndpoint,
     id: &str,
     parent: &str,
-    input: &impl serde::Serialize,
+    input: &crate::http::peer_export::Export,
     before_send: impl FnOnce() -> Result<(), Response>,
 ) -> Response {
     let mut admission = None;
@@ -89,10 +89,10 @@ fn lookup_response(result: Option<(u16, Vec<u8>)>, endpoint: &PeerEndpoint, id: 
         && let Ok(data) = serde_json::from_slice::<Value>(&bytes)
         && data["schema_version"] == SCHEMA_VERSION
         && data["delegate"]["id"] == id && data["delegate"]["parent_thread_id"] == parent {
-        return json_response(HTTPS_OK, &json!({
-            "schema_version":SCHEMA_VERSION, "delegate":data["delegate"],
-            "target_node":endpoint.name, "replayed":true
-        }));
+        let mut safe=crate::http::peer_export::receipt(&data);
+        safe["target_node"]=json!(endpoint.name);
+        safe["replayed"]=json!(true);
+        return json_response(HTTPS_OK,&safe);
     }
     dispatch_error(502, "peer_dispatch_outcome_unknown", endpoint, id)
 }
@@ -120,7 +120,7 @@ fn map_dispatch_response(
         return dispatch_error(502, "peer_dispatch_outcome_unknown", endpoint, id);
     }
     // Older peers may still serialize their private runner packet.
-    response["command_plan"] = Value::Null;
+    response = crate::http::peer_export::receipt(&response);
     response["target_node"] = json!(endpoint.name);
     response["routing_reason"] = json!("prefer_mesh_peer");
     json_response(HTTPS_CREATED, &response)

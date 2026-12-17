@@ -226,6 +226,13 @@ def evidence(settings, tools):
             "In **Project Memory**, search, create, edit, pin or delete entries and attach evidence and a commit SHA. "
             "Edits check the last read revision and keep the draft on conflict."
         )
+    if (ROOT / "rust/crates/fw-daemon/src/context_packet.rs").is_file():
+        details[KNOWLEDGE].append(
+            "**Context packets and routine memory (Live & Wired).** Authenticated browser prompts "
+            "can save explicit formatting preferences. Project memory search includes archived task "
+            "preferences. Supplemental limits are 22 KiB for orchestration, 16 KiB for delegates "
+            "and 8 KiB for local text workers. Peer dispatch excludes local grounding."
+        )
     gates = sorted(p.stem for p in (ROOT / "tests").glob("test_oss_*.py"))
     if gates:
         details[GOVERNANCE].append("OSS and privacy gates · " + codes(gates))

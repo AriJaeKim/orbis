@@ -290,8 +290,8 @@ pub(super) fn documents(
         if tx.table_exists(None, crate::project_memory::TABLE)?
             && !tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table'
-                 AND name != ? AND name NOT GLOB 'sqlite_*')",
-                [crate::project_memory::TABLE],
+                 AND name NOT IN (?,?) AND name NOT GLOB 'sqlite_*')",
+                [crate::project_memory::TABLE, crate::project_memory::routine::TABLE_NAME],
                 |row| row.get::<_, bool>(0),
             )?
         {

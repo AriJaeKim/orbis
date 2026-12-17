@@ -795,7 +795,7 @@ fn read_bounded<R: Read>(mut reader: R, max_bytes: usize) -> std::io::Result<(Ve
     }
 }
 
-fn run_git_bounded(root_dir: &Path, args: &[&str]) -> Option<(String, bool)> {
+pub(crate) fn run_git_bounded(root_dir: &Path, args: &[&str]) -> Option<(String, bool)> {
     let mut cmd = build_readonly_git_command(root_dir, args);
     let mut child = cmd.spawn().ok()?;
     let stdout_pipe = child.stdout.take()?;

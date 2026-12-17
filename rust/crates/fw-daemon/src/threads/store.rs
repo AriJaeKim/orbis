@@ -616,6 +616,10 @@ impl ThreadStore {
         preferences.pinned = patch.pinned.unwrap_or(preferences.pinned);
         preferences.starred = patch.starred.unwrap_or(preferences.starred);
         preferences.archived = patch.archived.unwrap_or(preferences.archived);
+        if preferences.archived {
+            crate::project_memory::Store::new(self.state_dir()).archive_task(id)
+                .map_err(|_| io::Error::other("task archive unavailable"))?;
+        }
         let bytes = serde_json::to_vec(&preferences).map_err(io::Error::other)?;
         atomic(&self.preferences_path(id), &bytes, None)?;
         thread.pinned = preferences.pinned;

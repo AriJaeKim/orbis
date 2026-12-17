@@ -19,6 +19,7 @@ use std::thread;
 
 mod dispatch;
 mod delivery;
+mod packet;
 
 /// Per-subscriber bounded queue capacity for live [`OutputChunk`] fan-out.
 /// Slow or permanently blocking subscribers drop excess chunks rather than

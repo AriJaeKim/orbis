@@ -180,6 +180,8 @@ pub(super) fn delegate_turn<'a>(
         Ok(worker) => worker,
         Err(response) => return response,
     };
+    turn.worker = Some(worker.id.clone());
+    turn.handoff_memory();
     turn.dispatched = true;
     let reply = receipt(&worker);
     if let Some((cfg, id)) = config.zip(options.prompt_id.as_deref()) {
@@ -268,6 +270,7 @@ pub(super) fn dispatch(
     let mut handoff = || {
         if !turn.dispatched {
             turn.dispatched = true;
+            turn.handoff_memory();
             augmentation.handoff(config, prompt_id.as_deref());
         }
     };
