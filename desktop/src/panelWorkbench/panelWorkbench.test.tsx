@@ -350,7 +350,7 @@ describe("live workbench writes", () => {
     const setting = await loadPacing();
     expect(setting.value.codex.mode).toBe("burn");
     const result = await setting.save({ ...setting.value, codex: { ...setting.value.codex, mode: "auto" } });
-    expect(patches).toEqual([{ provider_pacing: { codex: { mode: "normal" } } }]);
+    expect(patches).toEqual([{ provider_pacing: { codex: { mode: "auto" } } }]);
     expect(result.value.codex.mode).toBe("auto");
     expect(result.note).toBeUndefined();
   });
@@ -380,7 +380,7 @@ describe("live workbench writes", () => {
     expect(setting.value.codex.reserve5hPct).toBe(73);
     await setting.save({ ...setting.value, codex: { ...setting.value.codex, mode: "auto", hardCapPct: 90 } });
     expect(setMode).not.toHaveBeenCalled();
-    expect(patches).toEqual([{ provider_pacing: { codex: { mode: "normal", hard_cap_pct: 90 } } }]);
+    expect(patches).toEqual([{ provider_pacing: { codex: { mode: "auto", hard_cap_pct: 90 } } }]);
   });
 
   it("keeps a hold and a tighter cap together when the daemon rejects the second provider", async () => {
@@ -402,7 +402,7 @@ describe("live workbench writes", () => {
       gemini: { ...setting.value.gemini, mode: "burn" },
     })).rejects.toThrow();
     expect(patches).toEqual([{ provider_pacing: {
-      codex: { mode: "normal", hard_cap_pct: 85 }, gemini: { mode: "burn" },
+      codex: { mode: "auto", hard_cap_pct: 85 }, gemini: { mode: "burn" },
     } }]);
     expect(setMode).not.toHaveBeenCalled();
     expect(fetchSpy.mock.calls.map(([, init]) => init?.method)).toEqual(["GET", "PATCH", "GET"]);

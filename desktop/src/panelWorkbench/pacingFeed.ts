@@ -57,18 +57,18 @@ function pacingSetting(state: Json, registry: PacingRegistry | null): PacingSett
     if (refillBurn && mode !== "burn") {
       warnings.push(`${refillBurn} has a separate Burn switch enabled. Refill can still use Burn capacity.`);
     }
-    const burnAlias = aliases.find(alias => alias !== owners.mode && (
+    const burnAlias = aliases.find(alias => alias !== owners.mode && alias !== refillBurn && (
       object(pacing[alias]).mode === "burn" || registry?.persisted_modes?.[alias] === "burn" ||
       rows.some(p => p.provider_id === alias && p.mode === "burn") ||
       object(providers[alias]).burn_mode === true));
     if (burnAlias && mode !== "burn") {
       warnings.push(`${burnAlias} Burn can still prioritize ${id} in cloud routing. Refill uses its own provider mode.`);
     }
-    if (mode !== "normal" && (typeof mode !== "string" || !Object.prototype.hasOwnProperty.call(paceModes, mode))) {
+    if (typeof mode !== "string" || !Object.prototype.hasOwnProperty.call(paceModes, mode)) {
       throw new Error("Unsupported provider mode");
     }
     const config = value[id];
-    config.mode = mode === "normal" ? "auto" : mode as keyof typeof paceModes;
+    config.mode = mode as keyof typeof paceModes;
     config.reserve5hPct = typeof saved.reserve_5h_pct === "number" ? saved.reserve_5h_pct : config.reserve5hPct;
     config.hardCapPct = typeof saved.hard_cap_pct === "number" ? saved.hard_cap_pct : config.hardCapPct;
     config.maxParallelStreams = count(saved.max_streams);
@@ -86,7 +86,7 @@ function pacingSetting(state: Json, registry: PacingRegistry | null): PacingSett
         if (before.reserve5hPct !== after.reserve5hPct) patch.reserve_5h_pct = after.reserve5hPct;
         if (before.hardCapPct !== after.hardCapPct) patch.hard_cap_pct = after.hardCapPct;
         if (before.maxParallelStreams !== after.maxParallelStreams) patch.max_streams = after.maxParallelStreams;
-        if (before.mode !== after.mode) patch.mode = after.mode === "auto" ? "normal" : after.mode;
+        if (before.mode !== after.mode) patch.mode = after.mode;
         edits.set(id, patch);
         for (const [field, setting] of Object.entries(patch)) {
           const key = owners[field];
@@ -115,7 +115,7 @@ function pacingSetting(state: Json, registry: PacingRegistry | null): PacingSett
       for (const id of providerIds) {
         const patch = edits.get(id)!;
         const actual = current.value[id];
-        if (patch.mode && actual.mode !== (patch.mode === "normal" ? "auto" : patch.mode)) {
+        if (patch.mode && actual.mode !== patch.mode) {
           const status = current.unverified ? "was last seen in" : "is still in";
           notes.push(`${id} ${status} ${paceModes[actual.mode]} mode. Check separate provider holds.`);
         }
