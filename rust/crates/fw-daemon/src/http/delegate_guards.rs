@@ -17,7 +17,7 @@ impl FleetPeersBackend for Eligible {
     }
 }
 
-fn open_count(services: &LiveServices, now: DateTime<Utc>) -> Option<u32> {
+pub(super) fn open_count(services: &LiveServices, now: DateTime<Utc>) -> Option<u32> {
     services.pr_snapshot.as_ref().and_then(|p| {
         let prs = p
             .pr_snapshot(services.daemon_dir.as_deref(), now, false)

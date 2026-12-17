@@ -343,6 +343,7 @@ fn delegate_placement_always_toggle_changes_real_prompt_dispatch_and_honors_off(
     let store = ToggleStore::new(&root);
     web.task_routing_toggles = Some(store.clone());
     let policy = AutoPolicyStore::new(&root);
+    let prs = std::cell::Cell::new(0);
     let request = |raw: &[u8]| {
         route_full(
             raw,
@@ -355,7 +356,7 @@ fn delegate_placement_always_toggle_changes_real_prompt_dispatch_and_honors_off(
                 web_host: Some(&web),
                 toggles: Some(&store),
                 auto_policy: Some(&policy),
-                live_services: Some(&delegate_guards::healthy()),
+                live_services: Some(&delegate_guards::sample(Some(20.), Some(200.), Some(prs.get()))),
                 ..Default::default()
             },
             Some(&bearer()),
@@ -384,6 +385,12 @@ fn delegate_placement_always_toggle_changes_real_prompt_dispatch_and_honors_off(
         assert_eq!(result.status, 200, "{}", body(&result));
         assert_eq!(stub.recorded_runs().len(), expected);
         if always && mode != "off" {
+            prs.set(30);
+            let capped = request(&post("/v1/prompt", &hdr, br#"{"thread_id":"main-console","project":"orbis","prompt":"Explain the tests","provider":"auto"}"#));
+            assert_eq!(capped.status, 200, "{}", body(&capped));
+            assert_eq!(body(&capped)["reply"], "inline");
+            assert_eq!(stub.recorded_runs().len(), expected);
+            prs.set(0);
             let protected =
                 br#"{"id":"protected","title":"Protected","provider":"claude","model":"claude-sonnet-4-5"}"#;
             assert_eq!(request(&post("/v1/threads", &hdr, protected)).status, 201);

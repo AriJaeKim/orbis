@@ -36515,9 +36515,22 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       handleStopRequest();
     });
     stopInlineBtn?.addEventListener("click", handleStopRequest);
+    function selectedDestination() {
+      const route = window.__fwPromptRouting;
+      if (route?.projectMode !== "existing" || !route.existingProject || window.__fwSaveBacklogOn) return;
+      const current = window.__fwActiveChatThreadId;
+      if (current && current !== "main-console" && !window.FW_PROJECT_CREATE?.pendingChoice?.()) return;
+      const project = window.FW_PROJECTS_API?.list?.().find(p => !p.archived && p.id === route.existingProject);
+      const mainThreadId = project?.orchestrator_thread_id || project?.mainThreadId;
+      return mainThreadId ? { ...project, mainThreadId } : null;
+    }
+    window.__fwSelectedDestination = selectedDestination;
+
     function isAdhocRoutingActive() {
       try {
         if (window.__fwSaveBacklogOn) return false;
+        const destination = window.__fwSelectedDestination?.();
+        if (destination !== undefined) return destination === null;
         const r = window.__fwPromptRouting;
         if (r && typeof r.adhocMode === "string") return r.adhocMode === "adhoc";
         const am = localStorage.getItem("fw_orch_adhoc_mode_v1") || "auto";
@@ -36549,6 +36562,17 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     }
     // Surfaces a detached Ad-Hoc thread in the sidebar without leaving the Main Console, so the
     // user can keep sending; on failure the prompt goes back into an empty composer.
+    window.__fwShowDestination = (id, label) => {
+      if (!id) return;
+      const entry = addEntry("system", "Thread", "");
+      const link = document.createElement("button");
+      link.type = "button";
+      link.className = "mini-btn";
+      link.textContent = label;
+      link.addEventListener("click", () => window.__fwLoadChatThread?.(id));
+      entry.row.append(link);
+      jumpToLatest();
+    };
     function finishAdhocDispatch(result, promptText, canRestoreDraft) {
       if (result && result.ok && result.handled) {
         addEntry("system", "Fleet Watch", result.reply || "Done.");
@@ -36563,7 +36587,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           model: result.model || ""
         };
         if (typeof window.__fwRegisterAdhocThread === "function") {
-          window.__fwRegisterAdhocThread(ahThread, false);
+          window.__fwRegisterAdhocThread(ahThread, typeof getAskClarify === "function" && getAskClarify());
+          window.__fwShowDestination?.(ahThread.id || result.thread_id, "Open new thread \u00b7 " + promptText.slice(0, 48));
         }
         if (!(typeof liveRunning === "function" ? liveRunning() : liveRunning)) setStatus("Ad-Hoc thread started", "ok", result.model || result.provider || "ad-hoc", "live");
         return result;
@@ -36597,11 +36622,25 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         }
       }
       let createdProject = opts?.project;
+      const destination = !opts?.targetThreadId && !opts?.sideChat && !createdProject
+        ? window.__fwSelectedDestination?.() : undefined;
+      if (destination) {
+        if (typeof getAskClarify === "function" && getAskClarify()) {
+          await window.__fwLoadChatThread?.(destination.mainThreadId);
+          if (window.__fwActiveChatThreadId !== destination.mainThreadId) {
+            return { ok: false, error: "Project thread unavailable" };
+          }
+        }
+        createdProject = destination;
+        const finishChoice = window.FW_PROJECT_CREATE?.pendingChoice?.();
+        finishChoice?.();
+      }
       if (!opts?.targetThreadId && !opts?.sideChat && !createdProject && window.__fwPromptRouting?.projectMode === "create") {
         try { createdProject = await window.FW_PROJECT_CREATE?.preparePrompt?.(promptText); }
         catch (err) { return { ok: false, error: err.message }; }
       }
-      const adhocSend = !opts?.targetThreadId && !opts?.sideChat && !createdProject && !window.FW_PROJECTS_API?.forThread?.(window.__fwActiveChatThreadId) && isAdhocRoutingActive();
+      const adhocSend = !opts?.targetThreadId && !opts?.sideChat && !createdProject &&
+        (destination === null || (!window.FW_PROJECTS_API?.forThread?.(window.__fwActiveChatThreadId) && isAdhocRoutingActive()));
       const promptId = opts?.promptId || ("p_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8));
       window.__fwLastPromptText = promptText;
       let detachedAttachments = [];
@@ -36719,6 +36758,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         return false;
       };
       if (adhocSend) {
+        const finishChoice = window.FW_PROJECT_CREATE?.pendingChoice?.();
         if (!opts?.queued) {
           inline.value = "";
           draft.value = "";
@@ -36751,6 +36791,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
                 window.__fwReleaseAttachments?.(attachments);
               }
             }
+            if (result?.ok && finishChoice) finishChoice();
             return finishAdhocDispatch(result, promptText, restored || composerIdle);
           });
       }
@@ -36795,7 +36836,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         receipt.append(retry);
         return { ok: false, error: reason };
       };
-      let stayTargetId = opts?.targetThreadId || "";
+      let stayTargetId = createdProject?.mainThreadId || opts?.targetThreadId || "";
+      if (destination) {
+        window.__fwShowDestination?.(stayTargetId, "Project orchestrator \u00b7 " + destination.name);
+      }
       if (!createdProject && !opts?.skipEnsureThread) {
         try {
           const target = await window.__fwEnsureConversationThread?.(promptText, userEntry.row, afterSendPaint, attachments.length > 0);
@@ -37958,8 +38002,13 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         prompt = routed.trailingPrompt;
       }
     }
-    if (!fromOrbit && !submitOpts?.skipEnsureThread && !/^\/(ui|cmd)\b/i.test(prompt) && window.__fwOrchDispatchPrompt) {
-      return window.__fwOrchDispatchPrompt?.(prompt, { overview: true, skipNlRoute: true, promptId: activePromptId, attachments: sentAttachments });
+    if ((!fromOrbit || window.__fwSelectedDestination?.() !== undefined) &&
+        !submitOpts?.skipEnsureThread && !/^\/(ui|cmd)\b/i.test(prompt) && window.__fwOrchDispatchPrompt) {
+      const result = await window.__fwOrchDispatchPrompt?.(prompt, {
+        overview: true, skipNlRoute: true, promptId: activePromptId, attachments: sentAttachments
+      });
+      if (fromOrbit && result?.ok && $("orbitPromptInput")?.value.trim() === prompt) $("orbitPromptInput").value = "";
+      return result;
     }
     let project = submitOpts?.project;
     let stayTargetId = String(submitOpts?.targetThreadId || "");
@@ -38184,6 +38233,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
               return extra;
             } catch (_) { return {}; }
           })()),
+          ...(adhocDispatch ? { ad_hoc: true } : {}),
           ...(project?.mainThreadId ? { project: project.ragProjectId || project.id, thread_id: project.mainThreadId,
             record_in_thread: true, ad_hoc: false } : {}),
           // Ordinary chats: the daemon saves the prompt and its reply or error in the thread.
@@ -38244,6 +38294,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       if (!data.ad_hoc && !data.detached) window.chatContext?.finish(activePromptId, data);
       if (data && data.ok && (data.ad_hoc || data.detached)) {
         const ahId = String(data.thread_id || (data.thread && data.thread.id) || "");
+        if (!adhocDispatch && ahId) {
+          window.__fwRegisterAdhocThread?.(data.thread || { id: ahId, prompt_preview: prompt, status: data.status }, clarifyOn);
+          window.__fwShowDestination?.(ahId, "Open new thread \u00b7 " + prompt.slice(0, 48));
+        }
         $("composerOutputMeta").textContent = "Ad-Hoc Thread · " + (data.thread?.status || data.status || "unknown");
         $("composerOutputBody").textContent = ahId
           ? ("Started separate Ad-Hoc thread (" + ahId + ").")
@@ -62191,8 +62245,10 @@ function subsCardPreview(item) {
    try { tip.showPopover(); } catch (_) {}
    const r = e.getBoundingClientRect(), b = tip.getBoundingClientRect();
    tip.style.left = Math.max(6, Math.min(innerWidth - b.width - 6, r.left + (r.width - b.width) / 2)) + "px";
+   const pill = e.id === "orchDraft" && document.getElementById("orchPipelineTogglePill")?.getBoundingClientRect();
+   const top = pill?.height ? Math.min(r.top, pill.top) : r.top;
    tip.style.top = Math.max(6, Math.min(innerHeight - b.height - 6,
-    r.top > b.height + 10 ? r.top - b.height - 6 : r.bottom + 6)) + "px";
+    top > b.height + 10 ? top - b.height - 6 : r.bottom + 6)) + "px";
   };
   if (immediate) { renderTip(); } else { timer = setTimeout(renderTip, HOVER_TOOLTIP_DELAY_MS); }
  }
@@ -66127,9 +66183,9 @@ function fwRecentWork(host, work) {
     const out = [];
     const seen = new Set();
 
-    // 1. Active prompt thread (when orchestrator prompt is live)
-    if (window.__fwOrchPromptActive) {
-      const curTid = String(window.__fwWorkingTurn?.threadId || window.__fwOrchRunningThreadId || MAIN_CONSOLE_ID);
+    // A failed foreground send can leave other threads working. Use their own IDs.
+    for (const turn of window.__fwWorkingTurns?.values() || []) {
+      const curTid = String(turn.threadId || MAIN_CONSOLE_ID);
       const matched = curTid ? (allThreads || []).find((t) => String(t && (t.thread_id || t.id) || "") === curTid) : null;
       if (matched) {
         const tid = String(matched.thread_id || matched.id || "");
@@ -66142,9 +66198,7 @@ function fwRecentWork(host, work) {
       } else {
         const activeKey = curTid || "active-prompt";
         seen.add("id:" + bareSubagentId(activeKey));
-        const liveTitle = (orchTitleEl && orchTitleEl.textContent && orchTitleEl.textContent.trim())
-          || (titleEl && titleEl.textContent && titleEl.textContent.trim())
-          || "Main Console";
+        const liveTitle = curTid === MAIN_CONSOLE_ID ? "Main Console" : curTid;
         out.push({
           id: activeKey,
           thread_id: curTid || "",
@@ -67418,10 +67472,12 @@ function fwRecentWork(host, work) {
     const firstLine = String(promptText || "").trim().split(/\r?\n/)[0].trim().replace(/\s+/g, " ");
     const autoTitle = firstLine.length > 48 ? (firstLine.slice(0, 47).trimEnd() + "\u2026") : (firstLine || "New Chat");
     const route = cur === MAIN_CONSOLE_ID && window.__fwMainConsoleRoute;
+    // Clarification answers belong in an open conversation, never a side-chat draft.
+    const clarify = document.getElementById("orchClarify")?.getAttribute?.("aria-checked") === "true";
     const mode = !finishChoice && route && route.get();
-    const stay = cur === MAIN_CONSOLE_ID && route?.stayInConsole?.() === true;
+    const stay = !clarify && cur === MAIN_CONSOLE_ID && route?.stayInConsole?.() === true;
     const STAY_NOTE = " \u00b7 staying in Main Console";
-    if (mode === "auto_thread" || (mode === "auto_side_chat" && !hasAttachments)) {
+    if (mode === "auto_thread" || (mode === "auto_side_chat" && !hasAttachments && !clarify)) {
       const match = route.matchThread(promptText, allThreads, { project_id });
       if (match) {
         const threadId = String(match.thread_id || match.id);
@@ -67484,7 +67540,7 @@ function fwRecentWork(host, work) {
     if (initialMessage) createBody.initial_message = initialMessage;
     let createdThread = null;
     // An explicit choice needs a confirmed project thread before the prompt can run.
-    const isSlowLink = !finishChoice && typeof window.__fwIsSlowConnection === "function" && window.__fwIsSlowConnection();
+    const isSlowLink = !clarify && !finishChoice && typeof window.__fwIsSlowConnection === "function" && window.__fwIsSlowConnection();
     const requestThreadCreate = (clientId) => {
       const payload = clientId ? Object.assign({ id: clientId }, createBody) : createBody;
       return fetch("/v1/threads", {
@@ -67515,7 +67571,7 @@ function fwRecentWork(host, work) {
           const data = await resp.json().catch(() => null);
           const t = (data && (data.thread || data)) || null;
           if (t && (t.id || t.thread_id)) {
-            createdThread = Object.assign({ title: autoTitle, project_id, status: "running", source: "Native", persisted: true, messages: [] }, t);
+            createdThread = Object.assign({ title: autoTitle, project_id, status: "idle", source: "Native", persisted: true, messages: [] }, t);
           }
         }
       } catch (_) {}
@@ -67531,7 +67587,7 @@ function fwRecentWork(host, work) {
         thread_id: localId,
         project_id,
         title: autoTitle,
-        status: "running",
+        status: "idle",
         source: "Native",
         persisted: false,
         updated_at: new Date().toISOString(),
@@ -75323,7 +75379,7 @@ function openServerOrigin(raw) {
     const guards = policy.resource_guards || {
       max_ram_pct: 90,
       min_disk_free_gb: 25,
-      max_open_prs_per_repo: 10,
+      max_open_prs_per_repo: 30,
       max_concurrent_local_requests: 1
     };
 

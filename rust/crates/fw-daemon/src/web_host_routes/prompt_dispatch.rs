@@ -75,7 +75,7 @@ pub(super) fn automatic_delegate(
 ) -> Option<Value> {
     let settings = state?.auto_delegation.as_ref()?;
     let parent = options.thread_id.as_deref()?;
-    turn.delegation.as_ref()?;
+    let host = turn.delegation.as_ref()?;
     if !settings.enabled
         || !settings.always_delegate
         || !is_auto
@@ -96,8 +96,13 @@ pub(super) fn automatic_delegate(
             .resolved_model
             .as_deref()
             .is_some_and(|m| !m.is_empty() && m != "auto")
-        || services.auto_policy?.load().ok()?.auto_delegate_mode
-            == crate::auto_policy::AutoDelegateMode::Off
+    {
+        return None;
+    }
+    // Decide before recording the turn. At capacity, chat stays inline and creates no worker.
+    let policy = services.auto_policy?.load().ok()?;
+    if policy.auto_delegate_mode == crate::auto_policy::AutoDelegateMode::Off
+        || host.at_pr_limit(&policy, services.now)
     {
         return None;
     }

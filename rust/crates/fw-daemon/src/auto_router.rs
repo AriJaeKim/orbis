@@ -1533,7 +1533,7 @@ mod tests {
         assert_eq!(d_disk.reason, "disk_space_low");
 
         let pr_cap = AutoDelegateResources {
-            open_prs_in_repo: Some(10),
+            open_prs_in_repo: Some(30),
             ..healthy
         };
         let d_pr = evaluate_auto_delegate(&policy, &pr_cap, &normal_code, &peers);
