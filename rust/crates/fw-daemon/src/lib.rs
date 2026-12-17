@@ -145,6 +145,7 @@ mod workload_balancer;
 pub mod tls;
 pub mod toggles;
 mod tokens;
+pub mod ui_theme;
 pub mod updater;
 pub mod usage_limit_recovery;
 pub mod user_facing_errors;

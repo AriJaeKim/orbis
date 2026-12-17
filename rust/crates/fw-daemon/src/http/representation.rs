@@ -88,7 +88,7 @@ pub(super) fn representation_for(
                 )
             }
         }
-        Resource::Approvals | Resource::ApprovalDecide(_) | Resource::Bookmarks | Resource::Skills | Resource::RagTelemetry
+        Resource::Approvals | Resource::ApprovalDecide(_) | Resource::Bookmarks | Resource::Skills | Resource::UiTheme | Resource::RagTelemetry
         | Resource::TeamRoster | Resource::TeamInvite | Resource::TeamRole | Resource::GlassesHud
         | Resource::DashboardSnapshot
         | Resource::Ready

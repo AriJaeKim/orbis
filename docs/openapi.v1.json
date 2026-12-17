@@ -5531,6 +5531,36 @@
         "x-audience": "Ui"
       }
     },
+    "/v1/ui/theme": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read UI theme and sidebar row preferences",
+        "x-audience": "Ui"
+      },
+      "patch": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Update UI theme and sidebar row preferences",
+        "x-audience": "Ui"
+      }
+    },
     "/v1/updater/check": {
       "post": {
         "responses": {

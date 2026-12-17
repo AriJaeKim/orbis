@@ -27459,6 +27459,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     if (!o.skipSave) saveLivePrefs();
     return resolved;
   }
+  window.__fwApplyTheme = applyTheme;
 
   function getActiveResolvedTheme() {
     if (state.themeId === "custom" && state.customTheme) {
@@ -39769,6 +39770,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         try { localStorage.setItem("fw.designTheme", th); } catch (_) {}
       }
     }
+    window.__fwApplyDesignTheme = applyDesignTheme;
     let savedDesignTheme = "glass";
     try { savedDesignTheme = localStorage.getItem("fw.designTheme") || "glass"; } catch (_) {}
     applyDesignTheme(savedDesignTheme, false);
@@ -85387,5 +85389,6 @@ import("./assets/generated/v1-routes.js").then(({ V1_ROUTES }) => {
 <script id="fwAgentRulesEditorScript" defer src="assets/agent_rules_editor.js"></script>
 <script defer src="assets/safety_guardrails_panel.js"></script>
 <script defer src="assets/t3_text_threads.js"></script>
+<script defer src="assets/ui_theme_sync.js"></script>
 </body>
 </html>

@@ -27,6 +27,7 @@ fn panel_routes_auth_and_persisted_round_trips() {
         "/v1/approvals/apr-x/decide",
         "/v1/backlog/bookmarks",
         "/v1/skills",
+        "/v1/ui/theme",
         "/v1/rag/telemetry",
         "/v1/team/roster",
         "/v1/team/invite",
@@ -83,6 +84,20 @@ fn panel_routes_auth_and_persisted_round_trips() {
     let saved = write("PUT", "/v1/backlog/bookmarks", list.clone());
     assert_eq!(saved["bookmarks"], list["bookmarks"]);
     assert_eq!(read("/v1/backlog/bookmarks"), saved);
+    let ui_theme_default = read("/v1/ui/theme");
+    assert_eq!(ui_theme_default["theme_preset"], "obsidian");
+    assert_eq!(ui_theme_default["interface_style"], "glass");
+    let ui_theme_patch = json!({
+        "theme_preset": "midnight-neon",
+        "interface_style": "instrument",
+        "sidebar_rows": { "density": "compact", "show_snippet": false }
+    });
+    let ui_theme_saved = write("PATCH", "/v1/ui/theme", ui_theme_patch);
+    assert_eq!(ui_theme_saved["theme_preset"], "midnight-neon");
+    assert_eq!(ui_theme_saved["interface_style"], "instrument");
+    assert_eq!(ui_theme_saved["sidebar_rows"]["density"], "compact");
+    assert_eq!(ui_theme_saved["sidebar_rows"]["show_snippet"], false);
+    assert_eq!(read("/v1/ui/theme"), ui_theme_saved);
     let skills = "/v1/skills";
     assert_eq!(read(skills)["configured"], false);
     let entry = json!({"id":"skill-a","name":"a","path":".agents/skills/a/SKILL.md","triggerDescription":"A","enabled":true});

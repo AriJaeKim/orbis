@@ -8,6 +8,7 @@ pub(super) enum Resource<'a> {
     ApprovalDecide(&'a str),
     Bookmarks,
     Skills,
+    UiTheme,
     RagTelemetry,
     TeamRoster,
     TeamInvite,

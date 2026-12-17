@@ -203,7 +203,7 @@ pub(super) fn preflight_head<'a>(
                 | Resource::PrCiRerun(_)
                 | Resource::Approvals
                 | Resource::ApprovalDecide(_)
-                | Resource::Bookmarks | Resource::Skills
+                | Resource::Bookmarks | Resource::Skills | Resource::UiTheme
                 | Resource::RagTelemetry
                 | Resource::TeamRoster
                 | Resource::TeamInvite

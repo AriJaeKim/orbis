@@ -22,6 +22,7 @@ pub mod rag_search;
 mod schedule_tools;
 pub mod secret_tools;
 pub mod team_gate;
+pub mod theme_tools;
 mod thread_tools;
 pub mod usage_history;
 pub mod usage_status;
@@ -204,6 +205,7 @@ pub fn list_tools(skill_dir: &Path) -> Vec<Value> {
     tools.extend(device_tools::descriptors());
     tools.extend(preview_tools::descriptors());
     tools.extend(html_render_tools::descriptors());
+    tools.push(theme_tools::descriptor());
     if pr_tools::enabled(skill_dir) {
         tools.extend(pr_tools::descriptors());
     }
@@ -226,6 +228,7 @@ pub fn call_tool(
         "rag_document" => rag_document::handle_call(skill_dir, args),
         "rag_search" => rag_search::handle_call(skill_dir, args),
         "request_secret" => secret_tools::handle_call(skill_dir, args),
+        "theme_set" => theme_tools::handle_call(skill_dir, args),
         "mcp_server_update" if mcp_manager_tools::mcp_tool_enabled(skill_dir) => {
             mcp_manager_tools::handle_call(skill_dir, args)
         }

@@ -200,6 +200,8 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("POST", "/v1/local-llm/stop", Operator, "Stop the local LLM runtime", true),
     route("PUT", "/v1/local-llm/config", Operator, "Update local LLM runtime configuration", true),
     route("GET", "/v1/thread-output", Ui, "Read bounded redacted thread output", true),
+    route("GET", "/v1/ui/theme", Ui, "Read UI theme and sidebar row preferences", true),
+    route("PATCH", "/v1/ui/theme", Ui, "Update UI theme and sidebar row preferences", true),
 ];
 
 #[test]
