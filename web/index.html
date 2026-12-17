@@ -39943,18 +39943,20 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     }
     async function persistProEnvPolicyToDaemon() {
       try {
-        const base = _proEnvPolicyCache ? { ..._proEnvPolicyCache } : {};
-        base.max_ram_pct = Number(state.proEnv.gates.ramGatePct) || 90;
-        base.max_cpu_pct = state.proEnv.gates.cpuGatePct === "off" ? 100 : (Number(state.proEnv.gates.cpuGatePct) || 85);
-        base.max_heavy_jobs = Number(state.proEnv.gates.maxHeavyJobs) || 2;
+        const patch = {
+          max_ram_pct: Number(state.proEnv.gates.ramGatePct) || 90,
+          max_cpu_pct: state.proEnv.gates.cpuGatePct === "off" ? 100 : (Number(state.proEnv.gates.cpuGatePct) || 85),
+          max_heavy_jobs: Number(state.proEnv.gates.maxHeavyJobs) || 2
+        };
         const r = await fetch("/v1/delegation/balance/policy", {
           method: "PUT",
           credentials: "same-origin",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(base)
+          body: JSON.stringify(patch)
         });
         if (r.ok) {
-          _proEnvPolicyCache = base;
+          const data = await r.json().catch(() => null);
+          if (data && data.policy) _proEnvPolicyCache = data.policy;
         } else {
           showToast("Pro envelope policy save failed (HTTP " + r.status + ")");
         }

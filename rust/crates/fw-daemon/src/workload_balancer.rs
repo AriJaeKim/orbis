@@ -106,7 +106,43 @@ pub(crate) fn valid_capabilities(values: &[String]) -> bool {
         })
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BalancePolicyPatch {
+    pub max_ram_pct: Option<f64>,
+    pub max_cpu_pct: Option<f64>,
+    pub max_heavy_jobs: Option<usize>,
+    pub anti_pin_spread_penalty: Option<f64>,
+    pub node_weights: Option<BTreeMap<String, f64>>,
+    pub local_capabilities: Option<Vec<String>>,
+    pub peers: Option<BTreeMap<String, PeerConfig>>,
+}
+
 impl BalancePolicy {
+    fn apply_patch(&mut self, patch: BalancePolicyPatch) {
+        if let Some(v) = patch.max_ram_pct {
+            self.max_ram_pct = v;
+        }
+        if let Some(v) = patch.max_cpu_pct {
+            self.max_cpu_pct = v;
+        }
+        if let Some(v) = patch.max_heavy_jobs {
+            self.max_heavy_jobs = v;
+        }
+        if let Some(v) = patch.anti_pin_spread_penalty {
+            self.anti_pin_spread_penalty = v;
+        }
+        if let Some(v) = patch.node_weights {
+            self.node_weights = v;
+        }
+        if let Some(v) = patch.local_capabilities {
+            self.local_capabilities = v;
+        }
+        if let Some(v) = patch.peers {
+            self.peers = v;
+        }
+    }
+
     fn valid(&self) -> bool {
         valid_pct(self.max_ram_pct)
             && self.max_ram_pct > 0.0
@@ -362,6 +398,7 @@ impl WorkloadBalancer {
         Ok(policy)
     }
 
+    #[cfg(test)]
     fn replace_policy(&self, policy: &BalancePolicy) -> io::Result<()> {
         let _write = self
             .policy_write
@@ -370,6 +407,20 @@ impl WorkloadBalancer {
         verify_dir_no_reparse(&self.state_dir)?;
         let bytes = serde_json::to_vec(policy).map_err(io::Error::other)?;
         atomic(&self.state_dir.join(POLICY_FILE), &bytes, None)
+    }
+
+    pub(crate) fn patch_policy(&self, patch: BalancePolicyPatch) -> Result<BalancePolicy, Response> {
+        let unavailable = || error(503, "balance_policy_unavailable");
+        let _write = self.policy_write.lock().map_err(|_| unavailable())?;
+        let mut policy = self.policy().map_err(|_| unavailable())?;
+        policy.apply_patch(patch);
+        if !policy.valid() {
+            return Err(error(400, "invalid_balance_policy"));
+        }
+        verify_dir_no_reparse(&self.state_dir).map_err(|_| unavailable())?;
+        let bytes = serde_json::to_vec(&policy).map_err(|_| unavailable())?;
+        atomic(&self.state_dir.join(POLICY_FILE), &bytes, None).map_err(|_| unavailable())?;
+        Ok(policy)
     }
 
     /// Pin outbound request IDs before sending. An ambiguous response must not cause
@@ -677,19 +728,16 @@ pub(crate) fn respond(
         if head.query.is_some() {
             return error(400, "invalid_balance_query");
         }
-        let policy: BalancePolicy = match parse_json_body_with_limit(head.body, MAX_POLICY_BYTES) {
-            Ok(policy) => policy,
+        let patch: BalancePolicyPatch = match parse_json_body_with_limit(head.body, MAX_POLICY_BYTES) {
+            Ok(patch) => patch,
             Err(response) => return response,
         };
-        if !policy.valid() {
-            return error(400, "invalid_balance_policy");
-        }
-        return match balancer.replace_policy(&policy) {
-            Ok(()) => json_response(
+        return match balancer.patch_policy(patch) {
+            Ok(policy) => json_response(
                 200,
                 &json!({"schema_version": SCHEMA_VERSION, "policy": policy}),
             ),
-            Err(_) => error(503, "balance_policy_unavailable"),
+            Err(response) => response,
         };
     }
     let local_only = match head.query {
