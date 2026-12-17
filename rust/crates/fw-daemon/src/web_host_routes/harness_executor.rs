@@ -28,10 +28,7 @@ impl ColabAvailabilityChecker for SharedColab {
         self.0.status().is_ok_and(|status| {
             check_cu_cap(&status).is_ok()
                 && status.fleet.as_ref().is_some_and(|fleet| {
-                    (fleet.max_concurrent_runtimes == 1 && fleet.runtimes.iter().all(|r|r.lease_id.is_none())
-                        || fleet.has_headroom(&status))
-                        && fleet.runtimes.iter().any(|r| r.status == ColabRuntimeState::Running
-                            && (url.is_empty() || r.endpoint_url.as_deref()==Some(url)))
+                    fleet.can_dispatch(&status, url)
                 })
         })
     }

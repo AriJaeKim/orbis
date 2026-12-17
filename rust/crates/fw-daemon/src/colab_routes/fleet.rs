@@ -55,6 +55,21 @@ impl RuntimeFleet {
             (Some(spent),Some(reserved),Some(cap)) if spent + reserved < cap)
     }
 
+    pub(crate) fn can_dispatch(&self, status: &ColabStatus, url: &str) -> bool {
+        let legacy = self.max_concurrent_runtimes == 1
+            && self.runtimes.iter().all(|r| r.lease_id.is_none());
+        // Inference consumes an existing reservation. Only new starts need spare CU.
+        let funded = matches!(
+            (status.daily_settled_cu, self.committed_cu, status.daily_cu_cap),
+            (Some(spent), Some(reserved), Some(cap)) if spent + reserved <= cap
+        );
+        self.runtimes.iter().any(|r| {
+            r.status == ColabRuntimeState::Running
+                && (url.is_empty() || r.endpoint_url.as_deref() == Some(url))
+                && (legacy || (funded && r.endpoint_health == "ready" && r.committed_cu.is_some()))
+        })
+    }
+
     pub(super) fn admit(&self, id: &str, status: &ColabStatus) -> Result<(), ColabError> {
         let active: Vec<_> = self.runtimes.iter().filter(|r| r.active()).collect();
         if active.iter().any(|r| r.runtime_id == id)

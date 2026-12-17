@@ -4,6 +4,7 @@ from pathlib import Path
 import math
 import os
 import re
+import secrets
 import sys
 import threading
 import time
@@ -37,6 +38,7 @@ def meter(pilot):
 
 def verify(pilot, members):
     """Prove the exact survivor set AND rate. Count and absence alone are insufficient."""
+    require(all("rate_ticks" in a for a in members.values()))
     expected = {a["session"] for a in members.values()}
     rate = sum(a["rate_ticks"] for a in members.values())
     for attempt in range(METER_TRIES):
@@ -73,9 +75,10 @@ def totals(w, day):
             continue
         require(a["session"] == profile["session_prefix"] + a["lease_id"]
                 and re.fullmatch("[a-f0-9]{32}", a["lease_id"])
-                and type(a["rate_ticks"]) is int and a["rate_ticks"] > 0
                 and w.valid_number(a["committed_cu"]) and a["committed_cu"] > 0
-                and a["cu_per_hour"] == a["rate_ticks"] / 100)
+                and (("rate_ticks" not in a and "cu_per_hour" not in a)
+                     or (type(a.get("rate_ticks")) is int and a["rate_ticks"] > 0
+                         and a.get("cu_per_hour") == a["rate_ticks"] / 100)))
         members[name] = a
         reserved += a["committed_cu"]
     require(math.isfinite(daily + reserved))
@@ -112,6 +115,10 @@ def install(w, cap, limit, job):
     class LeaseHandler(w.Handler):
         def do_POST(self):
             if self.path.startswith("/stop"):
+                if not secrets.compare_digest(self.headers.get("Authorization", "").encode(),
+                                              ("Bearer " + self.server.key).encode()):
+                    self.close_connection = True
+                    return self.reply(401, {"error": "Unauthorized"})
                 lease = getattr(self.server.warm, "lease", None)
                 if not lease or self.path != "/stop/" + lease or w.PORT == 8099:
                     self.close_connection = True
@@ -157,6 +164,7 @@ def install(w, cap, limit, job):
                     self.deadline = self.began + self.allowance()
                     require(self.remaining() > w.ALLOC_TIMEOUT + w.METER_TIMEOUT + w.SAMPLE)
                     require(self.phase == "starting")
+                    self.launch_uncertain = False
                     self.lease = uuid.uuid4().hex
                     t.pilot.NAME = w.PROFILE["session_prefix"] + self.lease
                     a = dict(lease_id=self.lease, session=t.pilot.NAME, lock=t.lock, job=job,
@@ -171,7 +179,10 @@ def install(w, cap, limit, job):
                         require(self.phase == "starting" and self.budget_day == w._today_utc_date()
                                 and self.remaining() > w.ALLOC_TIMEOUT + w.METER_TIMEOUT + w.SAMPLE)
 
+                        self.launch_uncertain = True
+
                     t.allocate(before_launch=recheck)
+                    self.launch_uncertain = False
                     for attempt in range(METER_TRIES):
                         names, ticks, _ = meter(t.pilot)
                         require(names == {x["session"] for x in members.values()} | {t.pilot.NAME})
@@ -196,10 +207,11 @@ def install(w, cap, limit, job):
                 # The owned name is generated, never supplied by an HTTP caller.
                 a = self.ledger["active"]
                 require(t.pilot.NAME == w.PROFILE["session_prefix"] + self.lease)
+                # A timed-out launch can still appear later. Only retire that lease
+                # after observing its unique session and proving its removal.
+                if self.launch_uncertain:
+                    require(t.pilot.NAME in meter(t.pilot)[0])
                 t.pilot.colab("stop", "--session", t.pilot.NAME, timeout=30, check=False)
-                if "rate_ticks" not in a:
-                    # A timed-out allocation may materialize late. Retain the lock and lease.
-                    raise ValueError("Allocation not confirmed")
                 _, _, members = totals(w, w._today_utc_date())
                 require(members.pop(w.PROFILE_NAME) == a)
                 end = verify(t.pilot, members)
@@ -226,7 +238,10 @@ def install(w, cap, limit, job):
             with transition(w) as path:
                 daily, reserved, members = totals(w, w._today_utc_date())
                 baseline = w._strict_object(path)
-                balance = verify(self.transport.pilot, members)
+                # Pending leases still consume slots and CU. Only an exact match
+                # to the confirmed roster and rate can keep survivors running.
+                confirmed = {k: a for k, a in members.items() if "rate_ticks" in a}
+                balance = verify(self.transport.pilot, confirmed)
                 require(balance <= baseline["balance"] and balance > 0
                         and baseline["balance"] - balance <= reserved
                         and daily + reserved <= w._configured_cap(strict=True) + 1e-8)

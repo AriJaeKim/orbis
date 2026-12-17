@@ -203,7 +203,10 @@ pub fn evaluate_keepwarm(
 
     match status.status {
         ColabRuntimeState::Running if status.fleet.as_ref().is_some_and(|f| {
-            f.max_concurrent_runtimes > 1 && preferred_tiers.first().is_some_and(|tier| {
+            f.max_concurrent_runtimes > 1
+                && f.runtimes.iter().filter(|r| r.active()).count() < usize::from(f.max_concurrent_runtimes)
+                && f.has_headroom(status)
+                && preferred_tiers.first().is_some_and(|tier| {
                 !f.runtimes.iter().any(|r| r.tier == *tier && r.active())
             })
         }) => {}

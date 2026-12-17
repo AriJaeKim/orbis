@@ -98,6 +98,34 @@ fn admission_defaults_to_one_and_uses_persisted_limit() {
 }
 
 #[test]
+fn fully_reserved_colab_endpoints_still_serve_inference() {
+    use crate::colab_keepwarm::{KeepWarmDecision, evaluate_keepwarm};
+    let (root, c, _) = setup();
+    profile(&root, "t4", "standing", 1.32, 50.);
+    profile(&root, "l4", "worker", 2., 50.);
+    let mut status = settings(&c, 3, 100.).unwrap();
+    status.daily_settled_cu = Some(0.);
+    status.always_active = true;
+    let fleet = status.fleet.as_ref().unwrap();
+    assert_eq!(fleet.committed_cu, Some(100.));
+    assert!(!fleet.has_headroom(&status));
+    assert!(check_cu_cap(&status).is_ok());
+    for runtime in fleet.runtimes.iter().filter(|r| r.active()) {
+        assert!(fleet.can_dispatch(&status, runtime.endpoint_url.as_deref().unwrap()));
+    }
+    assert!(!fleet.can_dispatch(&status, "unknown"));
+    let keepwarm = |s: &ColabStatus| evaluate_keepwarm(s, Some(200.), &[GpuTier::A100], 1.);
+    assert_eq!(keepwarm(&status), KeepWarmDecision::Healthy);
+    status.daily_settled_cu = Some(1.);
+    assert!(!fleet.can_dispatch(&status, ""));
+    status.daily_cu_cap = Some(120.);
+    assert_eq!(keepwarm(&status), KeepWarmDecision::StartTier(GpuTier::A100));
+    status.fleet.as_mut().unwrap().max_concurrent_runtimes = 2;
+    assert_eq!(keepwarm(&status), KeepWarmDecision::Healthy);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn all_active_commitments_and_daily_spend_gate_third_runtime() {
     let (root, c, runner) = setup();
     profile(&root, "l4", "worker", 2., 4.);

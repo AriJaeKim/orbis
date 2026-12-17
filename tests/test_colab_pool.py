@@ -26,7 +26,7 @@ class Provider:
         if action == "stop":
             assert args[0] == "--session"
             self.stops.append(args[1])
-            del self.sessions[args[1]]
+            self.sessions.pop(args[1], None)
             return
         if action == "sessions":
             text = "\n".join(f"[{name}] abc | Hardware: T4 | Shape: Standard | Variant: GPU"
@@ -98,7 +98,7 @@ def fake_runner(root, provider, profile, rate):
                         RUST_TOGGLES_PATH=root / "settings", MARKER=root / "unknown",
                         Handler=object, Warm=Warm, Colab=Transport, date=datetime.date,
                         ALLOC_TIMEOUT=300, METER_TIMEOUT=15, SAMPLE=5, RATE=10,
-                        _today_utc_date=lambda: day, _require_daily_cap=lambda cap: None,
+                        _configured_cap=lambda strict: 100., _today_utc_date=lambda: day, _require_daily_cap=lambda cap: None,
                         _plain_parents=lambda p: True, _plain_path=lambda p, **kw: p.exists(),
                         _plain_file=Path.is_file, _strict_object=read, _save_json=put,
                         _settled_ledger=settle, _write_colab_balance=lambda _: None,
@@ -154,3 +154,59 @@ class PoolTests(unittest.TestCase):
                 return SimpleNamespace(stdout=bad(text) if cmd == action else text)
             with self.assertRaises(ValueError):
                 pool.meter(SimpleNamespace(colab=call))
+
+    def test_failed_worker_before_rate_preserves_pin_and_releases_last_lock(self):
+        self.worker.settle()
+        self.worker.phase = "starting"
+        with patch.object(self.worker.transport, "allocate", side_effect=OSError("launch failed")):
+            with self.assertRaises(OSError):
+                self.worker.reserve()
+        self.pin.sample()
+        self.worker.settle()
+        self.assertEqual(self.api.sessions, {self.pin.transport.pilot.NAME: 132})
+        self.assertTrue(self.api.lock)
+        self.pin.sample()
+        self.pin.settle()
+        self.assertIsNone(self.api.lock)
+
+    def test_failed_confirmation_stops_only_observed_worker(self):
+        self.worker.settle()
+        self.worker.phase = "starting"
+        original = self.worker.transport.allocate
+
+        def timeout(before_launch):
+            original(before_launch)
+            raise TimeoutError
+
+        with patch.object(self.worker.transport, "allocate", timeout), self.assertRaises(TimeoutError):
+            self.worker.reserve()
+        self.worker.settle()
+        self.pin.sample()
+        self.assertEqual(self.api.sessions, {self.pin.transport.pilot.NAME: 132})
+        self.pin.settle()
+        self.assertIsNone(self.api.lock)
+
+    def test_stop_requires_auth_before_lease_lookup(self):
+        w = SimpleNamespace(Handler=object, Warm=object, Colab=object)
+        pool.install(w, 100., 2, "test")
+        handler = w.Handler()
+        handler.server = SimpleNamespace(key="synthetic")
+        handler.path = "/stop/stale"
+        handler.headers = {}
+        handler.reply = lambda code, body: code
+        self.assertEqual(handler.do_POST(), 401)
+
+    def test_timeout_with_no_observed_session_keeps_reservation(self):
+        self.worker.settle()
+        self.worker.phase = "starting"
+
+        def timeout(before_launch):
+            before_launch()
+            raise TimeoutError
+        with patch.object(self.worker.transport, "allocate", timeout), self.assertRaises(TimeoutError):
+            self.worker.reserve()
+        with self.assertRaises(ValueError):
+            self.worker.settle()
+        self.pin.sample()
+        self.assertTrue(self.api.lock)
+        self.assertTrue(read(self.worker.root / "budget.json")["active"])
