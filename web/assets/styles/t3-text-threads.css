@@ -1,0 +1,118 @@
+/* T3-style text-first threads (body.fw-thread-density-text, the default). Cards keeps the earlier look.
+ * Decorations (age, unread dot, toggle) come from assets/t3_text_threads.js. */
+
+.fw-t3-density-toggle { color: var(--ink-3); }
+.fw-t3-row-age {
+  flex: none;
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}
+.fw-t3-row-unread {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.fw-chats-thread-item.is-unread .fw-chats-thread-title { font-weight: 600; }
+
+/* Compact thread list. */
+body.fw-thread-density-text .fw-chats-thread-list { gap: 1px; padding: 2px 6px 10px; }
+body.fw-thread-density-text #tab-overview .fw-chats-thread-item,
+body.fw-thread-density-text .fw-chats-thread-item {
+  gap: 1px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border-color: transparent;
+}
+body.fw-thread-density-text #tab-overview .fw-chats-thread-item.is-active,
+body.fw-thread-density-text .fw-chats-thread-item.is-active {
+  background: var(--bg-raised);
+  border-color: transparent;
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+body.fw-thread-density-text .fw-chats-thread-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+body.fw-thread-density-text .fw-chats-thread-row1 { gap: 6px; }
+body.fw-thread-density-text .fw-chats-thread-row1 .led { width: 6px; height: 6px; flex: none; }
+body.fw-thread-density-text .fw-chats-thread-title { font-size: 13px; }
+body.fw-thread-density-text .fw-chats-thread-item .fw-chats-thread-row1 .tag {
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-3);
+}
+body.fw-thread-density-text .fw-chats-thread-snippet { display: none; }
+body.fw-thread-density-text .fw-chats-thread-meta { padding-left: 12px; font-size: 10.5px; gap: 4px; }
+body.fw-thread-density-text .fw-chats-sb-filters .fw-chats-chip { padding: 2px 8px; font-size: 11.5px; }
+
+/* Text-first conversation: readable measure, light user turns, plain assistant text. */
+body.fw-thread-density-text .fw-chat-msg { gap: 2px; }
+body.fw-thread-density-text .fw-chat-msg.is-assistant .fw-chat-bubble {
+  max-width: 76ch;
+  font-size: 14.5px;
+  line-height: 1.68;
+}
+body.fw-thread-density-text .fw-chat-msg.is-user .fw-chat-bubble {
+  max-width: min(76ch, 82%);
+  border-color: transparent;
+  border-radius: 10px;
+  padding: 8px 12px;
+}
+body.fw-thread-density-text .fw-chat-msg-meta { opacity: 0.8; }
+
+/* Compact tool / subagent activity rows. */
+body.fw-thread-density-text .fw-chat-subagent-card {
+  padding: 3px 0 3px 10px;
+  margin-top: 2px;
+  border: 0;
+  border-left: 2px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+  font-size: 12.5px;
+  color: var(--ink-3);
+}
+body.fw-thread-density-text .fw-chat-subagent-card:hover {
+  background: transparent;
+  border-left-color: var(--accent-line);
+  color: var(--ink);
+}
+body.fw-thread-density-text .fw-trace-row {
+  border: 0;
+  border-left: 2px solid var(--gem-line, var(--line));
+  border-radius: 0;
+  background: transparent;
+}
+body.fw-thread-density-text .fw-trace-row[open] { border-left-color: var(--gem-line-strong, var(--line-strong)); }
+body.fw-thread-density-text .fw-trace-row.is-error,
+body.fw-thread-density-text .fw-trace-row[data-status="error"] {
+  border-left-color: rgba(248, 113, 113, 0.6);
+  background: transparent;
+}
+body.fw-thread-density-text .fw-trace-row-sum { padding: 3px 8px; font-size: 12px; color: var(--ink-3); }
+
+/* Sticky compact composer. */
+body.fw-thread-density-text .fw-chats-composer-dock {
+  position: sticky;
+  bottom: 0;
+  z-index: 3;
+  padding: 6px 12px 10px;
+  background: var(--bg, inherit);
+}
+
+@media (max-width: 1023px) {
+  body.fw-thread-density-text .fw-chats-thread-item { min-height: 40px; }
+}
+
+@media (forced-colors: active) {
+  .fw-t3-row-unread { forced-color-adjust: none; background: CanvasText; }
+  body.fw-thread-density-text #tab-overview .fw-chats-thread-item.is-active,
+  body.fw-thread-density-text .fw-chats-thread-item.is-active { outline: 2px solid CanvasText; box-shadow: none; }
+}

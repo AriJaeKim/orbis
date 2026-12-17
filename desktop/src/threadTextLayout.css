@@ -1,0 +1,167 @@
+/* T3-style text-first Threads drawer (density "text", the default). Cards density keeps inline styles. */
+
+.threads-workspace-drawer.threads-density-text {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  max-width: 380px;
+  padding: 10px 8px;
+  border-radius: var(--radius, 12px);
+  border: 1px solid var(--line, #243049);
+  background: var(--panel, transparent);
+  color: var(--text, inherit);
+  font-size: 13px;
+}
+
+.threads-density-text .threads-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 4px;
+}
+.threads-density-text .threads-head > div { flex: 1; min-width: 0; }
+.threads-density-text .threads-head h2 { font-size: 13px !important; font-weight: 600; letter-spacing: 0.01em; }
+
+.threads-density-text .threads-new-btn,
+.threads-density-toggle {
+  padding: 3px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--line, #243049);
+  background: transparent;
+  color: var(--text, inherit);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  cursor: pointer;
+}
+.threads-density-text .threads-new-btn { border-color: var(--accent, currentColor); color: var(--accent, inherit); }
+.threads-density-toggle { color: var(--muted, inherit); }
+
+.threads-density-text .threads-filters {
+  display: flex;
+  gap: 2px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding: 0 2px;
+}
+.threads-density-text .threads-filters::-webkit-scrollbar { display: none; }
+.threads-density-text .threads-filter {
+  flex: none;
+  padding: 2px 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted, inherit);
+  font-size: 12px;
+  cursor: pointer;
+}
+.threads-density-text .threads-filter[aria-pressed="true"] {
+  background: var(--panel-2, rgba(255, 255, 255, 0.06));
+  color: var(--text, inherit);
+  font-weight: 600;
+}
+
+.threads-density-text .threads-search {
+  width: 100%;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line, #243049);
+  background: var(--panel-2, transparent);
+  color: var(--text, inherit);
+  font-size: 12.5px;
+}
+
+.threads-density-text .threads-list,
+.threads-density-text .threads-child-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.threads-density-text .threads-child-list {
+  margin-left: 12px;
+  padding-left: 6px;
+  border-left: 1px solid var(--line, #243049);
+}
+
+.threads-row {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  width: 100%;
+  min-height: 32px;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text, inherit);
+  text-align: left;
+  cursor: pointer;
+}
+.threads-row:hover { background: var(--panel-2, rgba(255, 255, 255, 0.04)); }
+.threads-row.selected {
+  background: var(--panel-2, rgba(255, 255, 255, 0.08));
+  box-shadow: inset 2px 0 0 var(--accent, currentColor);
+}
+.threads-row:focus-visible { outline: 2px solid var(--accent, currentColor); outline-offset: -2px; }
+
+.threads-row-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.threads-row-dot { flex: none; font-size: 9px; line-height: 1; }
+.threads-row-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+}
+.threads-row.is-unread .threads-row-title,
+.threads-row.selected .threads-row-title { font-weight: 600; }
+.threads-row-tag {
+  flex: none;
+  font-size: 10.5px;
+  color: var(--muted, inherit);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.threads-row-unread {
+  flex: none;
+  min-width: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent, #38d39f);
+  color: var(--accent-ink, #06231a);
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+}
+.threads-row-age {
+  flex: none;
+  font-size: 11.5px;
+  color: var(--muted, inherit);
+  font-variant-numeric: tabular-nums;
+}
+.threads-row-meta {
+  display: block;
+  padding-left: 15px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  color: var(--muted, inherit);
+}
+.threads-row.child { min-height: 28px; padding-top: 3px; padding-bottom: 3px; }
+
+@media (max-width: 640px) {
+  .threads-workspace-drawer.threads-density-text { max-width: none; }
+  .threads-row { min-height: 40px; }
+}
+
+@media (forced-colors: active) {
+  .threads-row.selected { outline: 2px solid CanvasText; box-shadow: none; }
+  .threads-row-unread { border: 1px solid CanvasText; }
+}
