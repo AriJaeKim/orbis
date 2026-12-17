@@ -968,6 +968,8 @@ pub struct ProvidersPacingView {
     pub registry: ProviderRegistryEnvelopeV1,
     /// One row per registry provider, in registry (id) order; empty when the registry is blocked.
     pub pacing: Vec<ProviderPacing>,
+    /// Preserve daemon modes even for providers without a registry row.
+    pub persisted_modes: BTreeMap<String, PacingMode>,
     /// Always true: modes are written through the daemon (`POST /v1/providers/pacing-mode`) and read back from it, so
     /// every surface (Web, Desktop, dispatch) sees the same value.
     pub overrides_persisted: bool,
@@ -1029,7 +1031,7 @@ pub fn pacing_view(registry: ProviderRegistryEnvelopeV1, persisted: &BTreeMap<St
     } else {
         Vec::new()
     };
-    ProvidersPacingView { registry, pacing, overrides_persisted: true, effective_verified: true }
+    ProvidersPacingView { registry, pacing, persisted_modes: persisted.clone(), overrides_persisted: true, effective_verified: true }
 }
 
 // ---------------------------------------------------------------------------------------------- tests
@@ -1330,6 +1332,9 @@ mod tests {
     fn unregistered_alias_hold_wins_over_registered_auto() {
         let registry = validate_providers(&doc_example(), &no_env, Some(SOURCE_PRESENT));
         assert!(!registry.providers.contains_key("claude"));
+        assert!(!registry.providers.contains_key("openai") && !registry.providers.contains_key("codex"));
+        let orphan = pacing_view(registry.clone(), &BTreeMap::from([("openai".into(), PacingMode::Hold)]));
+        assert_eq!(orphan.persisted_modes.get("openai"), Some(&PacingMode::Hold));
         let modes = modes_from_config(&json!({"provider_pacing_modes": {"claude": "hold", "anthropic": "auto"}}));
         let view = pacing_view(registry, &modes);
         let row = view.pacing.iter().find(|p| p.provider_id == "anthropic").unwrap();

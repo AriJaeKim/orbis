@@ -18,6 +18,11 @@ import {
 } from "./types";
 
 export const PACING_MODES: PacingMode[] = ["auto", "normal", "catch_up", "slow", "burn", "hold"];
+const aliasGroups = [["claude", "anthropic"], ["codex", "openai"], ["gemini", "antigravity", "agy"]];
+export function pacingAliases(id: string): readonly string[] {
+  return aliasGroups.find(group => group.includes(id)) ?? [id];
+}
+
 const AUTH_MODES: RegistryAuthMode[] = ["subscription", "api_key", "local"];
 const PROTOCOLS: RegistryProtocol[] = ["anthropic", "openai", "gemini", "cli", "custom"];
 const BURN_MODEL_POLICIES: BurnModelPolicy[] = ["task_aligned", "higher_effort", "highest"];
@@ -131,7 +136,15 @@ export function sanitizeView(v: unknown): ProvidersPacingView {
   if (!isObject(v) || !Array.isArray(v.pacing)) throw SCHEMA_MISMATCH;
   const registry = sanitizeRegistry(v.registry);
   const pacing = registry.ok ? v.pacing.map((row) => pacingRow(row, registry)) : [];
+  const persisted: Record<string, PacingMode> = {};
+  if (isObject(v.persisted_modes)) {
+    for (const id of [...aliasGroups.flat(), "bonsai", "ollama"]) {
+      const mode = v.persisted_modes[id];
+      if (typeof mode === "string" && PACING_MODES.includes(mode as PacingMode)) persisted[id] = mode as PacingMode;
+    }
+  }
   return {
+    ...(Object.keys(persisted).length ? { persisted_modes: persisted } : {}),
     registry, pacing, overrides_persisted: v.overrides_persisted === true,
     ...(v.effective_verified === false ? { effective_verified: false } : {}),
   };

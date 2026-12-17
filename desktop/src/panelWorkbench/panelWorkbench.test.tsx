@@ -353,7 +353,8 @@ describe("live workbench writes", () => {
     expect(setting.value.codex.mode).toBe("burn");
     const result = await setting.save({ ...setting.value, codex: { ...setting.value.codex, mode: "auto" } });
     expect(patches).toEqual([{ provider_pacing: { codex: { mode: "normal" } } }]);
-    expect(result.note).toContain("still in Burn");
+    expect(result.value.codex.mode).toBe("auto");
+    expect(result.note).toBeUndefined();
   });
 
   it("edits the effective cap and reserve under their existing aliases in one patch", async () => {
