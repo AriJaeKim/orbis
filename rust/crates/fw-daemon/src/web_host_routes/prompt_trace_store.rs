@@ -314,6 +314,7 @@ impl PromptTraceStore {
         mut stream: crate::tls::HttpStream,
         prompt_id: &str,
         after: Option<usize>,
+        mut session: Option<crate::auth_store::StreamSession>,
         shutdown: Option<&AtomicBool>,
     ) {
         if stream
@@ -340,6 +341,7 @@ impl PromptTraceStore {
         loop {
             if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire))
                 || started.elapsed() >= MAX_PROMPT_TRACE_SSE_DURATION
+                || session.as_mut().is_some_and(|s| s.revoked())
             {
                 break;
             }
@@ -352,7 +354,9 @@ impl PromptTraceStore {
                         continue;
                     };
                     let frame = format!("id: {seq}\nevent: trace\ndata: {payload}\n\n");
-                    if stream.write_all(frame.as_bytes()).is_err() {
+                    if session.as_mut().is_some_and(|s| s.revoked())
+                        || stream.write_all(frame.as_bytes()).is_err()
+                    {
                         return;
                     }
                 }

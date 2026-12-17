@@ -12,9 +12,10 @@
 //! - Bounded directory listings (`MAX_WORKSPACE_TREE_ENTRIES = 500`), bounded file reads
 //!   (`MAX_WORKSPACE_FILE_BYTES = 128 KiB`), binary detection, and secret redaction via
 //!   [`crate::harness_api::redact_text`] (backed by `fw_core::secrets`).
-//! - Shell-free, bounded-timeout, bounded-output `git status --short --branch` and
-//!   `git log -n 10 --oneline` with `CREATE_NO_WINDOW` on Windows.
+//! - Bounded, shell-free Git status and history, filtered by workspace path rules.
 #![forbid(unsafe_code)]
+
+mod git_metadata;
 
 use crate::{
     harness_api::redact_text,
@@ -778,34 +779,29 @@ fn build_readonly_git_command(root_dir: &Path, args: &[&str]) -> Command {
     cmd
 }
 
-fn read_bounded<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
+fn read_bounded<R: Read>(mut reader: R, max_bytes: usize) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut truncated = false;
     let mut buf = Vec::new();
     let mut chunk = [0u8; GIT_READ_CHUNK_BYTES];
     loop {
-        match reader.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                if buf.len() < max_bytes {
-                    let take = n.min(max_bytes - buf.len());
-                    buf.extend_from_slice(&chunk[..take]);
-                }
-                // Keep draining until EOF so the child never blocks on a full pipe buffer.
-            }
-            Err(_) => break,
+        let n = reader.read(&mut chunk)?;
+        if n == 0 {
+            return Ok((buf, truncated));
         }
+        let take = n.min(max_bytes - buf.len());
+        buf.extend_from_slice(&chunk[..take]);
+        // Drain through EOF, even if the cap lands exactly between records.
+        truncated |= take < n;
     }
-    buf
 }
 
-pub(crate) fn run_git_bounded(root_dir: &Path, args: &[&str]) -> Option<String> {
+pub(crate) fn run_git_bounded(root_dir: &Path, args: &[&str]) -> Option<(String, bool)> {
     let mut cmd = build_readonly_git_command(root_dir, args);
     let mut child = cmd.spawn().ok()?;
-    let stdout_pipe = child.stdout.take();
+    let stdout_pipe = child.stdout.take()?;
     let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || {
-        let out = stdout_pipe
-            .map(|p| read_bounded(p, MAX_GIT_OUTPUT_BYTES))
-            .unwrap_or_default();
+        let out = read_bounded(stdout_pipe, MAX_GIT_OUTPUT_BYTES);
         let _ = tx.send(out);
     });
 
@@ -831,8 +827,8 @@ pub(crate) fn run_git_bounded(root_dir: &Path, args: &[&str]) -> Option<String> 
     if !status.success() {
         return None;
     }
-    let bytes = rx.recv_timeout(GIT_PIPE_JOIN_GRACE).ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    let (bytes, truncated) = rx.recv_timeout(GIT_PIPE_JOIN_GRACE).ok()?.ok()?;
+    Some((String::from_utf8_lossy(&bytes).into_owned(), truncated))
 }
 
 pub(crate) fn respond_git(
@@ -877,7 +873,10 @@ pub(crate) fn respond_git(
         return error(403, "symlink_blocked");
     }
 
-    let Some(status_stdout) = run_git_bounded(root_dir, &["status", "--short", "--branch"]) else {
+    let Some((status_stdout, truncated)) = run_git_bounded(
+        root_dir,
+        &["status", "--porcelain=v1", "-z", "--branch", "--untracked-files=all"],
+    ) else {
         return json_response(
             200,
             &json!({
@@ -894,45 +893,35 @@ pub(crate) fn respond_git(
         );
     };
 
-    let lines: Vec<&str> = status_stdout
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .collect();
+    let header = status_stdout.split_once('\0');
     let mut branch: Option<String> = None;
     let mut ahead: u32 = 0;
     let mut behind: u32 = 0;
     let mut dirty: u32 = 0;
     let mut status_lines: Vec<String> = Vec::new();
 
-    if let Some(first) = lines.first()
+    if let Some((first, body)) = header
         && let Some(hdr) = first.strip_prefix("## ")
     {
         let raw_branch = hdr.split("...").next().unwrap_or(hdr).trim();
         let cleaned = raw_branch
             .strip_prefix("No commits yet on ")
             .unwrap_or(raw_branch);
-        branch = Some(cleaned.chars().take(MAX_BRANCH_LEN).collect());
+        if git_metadata::visible_path(roots, cleaned) {
+            branch = Some(cleaned.chars().take(MAX_BRANCH_LEN).collect());
+        }
         ahead = parse_bracket_count(hdr, "ahead ");
         behind = parse_bracket_count(hdr, "behind ");
-        let body = &lines[1..];
-        dirty = body.len() as u32;
-        status_lines = body
-            .iter()
-            .take(MAX_GIT_STATUS_ENTRIES)
-            .map(|line| redact_text(line))
-            .collect();
+        (dirty, status_lines) = git_metadata::status(roots, body);
     }
 
     let log_limit = MAX_GIT_LOG_ENTRIES.to_string();
-    let log_lines: Vec<String> = run_git_bounded(root_dir, &["log", "-n", &log_limit, "--oneline"])
-        .map(|out| {
-            out.lines()
-                .filter(|l| !l.trim().is_empty())
-                .take(MAX_GIT_LOG_ENTRIES)
-                .map(redact_text)
-                .collect()
-        })
-        .unwrap_or_default();
+    let log_lines = run_git_bounded(root_dir, &[
+        "log", "--root", "-n", &log_limit, "-z", "--format=%x00%h %s", "--name-only",
+        "--no-renames", "--no-notes", "--no-show-signature", "--diff-merges=first-parent",
+    ])
+    .map(|(out, _)| git_metadata::log(roots, &out))
+    .unwrap_or_default();
 
     json_response(
         200,
@@ -941,7 +930,7 @@ pub(crate) fn respond_git(
             "ok": true,
             "root": rname,
             "branch": branch,
-            "dirty": dirty,
+            "dirty": (!truncated).then_some(dirty),
             "ahead": ahead,
             "behind": behind,
             "status": status_lines,
@@ -1291,29 +1280,28 @@ mod tests {
         let _ = fs::remove_dir_all(&outside);
     }
 
-    #[test]
-    fn git_route_returns_branch_dirty_status_and_log() {
-        let dir = make_temp_dir("git");
-        let run = |args: &[&str]| {
-            let mut cmd = Command::new("git");
-            cmd.args(args).current_dir(&dir);
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(CREATE_NO_WINDOW);
-            }
-            cmd.output().expect("git command runs")
-        };
+    fn run_git(dir: &Path, args: &[&str]) -> std::process::Output {
+        let mut cmd = Command::new("git");
+        cmd.args(args).current_dir(dir);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd.output().expect("git command runs")
+    }
+
+    fn init_git(dir: &Path) {
+        let run = |args: &[&str]| run_git(dir, args);
         assert!(run(&["init", "-b", "main"]).status.success());
         assert!(run(&["config", "user.email", "test@example.com"]).status.success());
         assert!(run(&["config", "user.name", "Test User"]).status.success());
-        fs::write(dir.join("README.md"), "# Hello\n").unwrap();
-        assert!(run(&["add", "README.md"]).status.success());
-        assert!(run(&["commit", "-m", "initial commit"]).status.success());
-        fs::write(dir.join("dirty.txt"), "untracked\n").unwrap();
+    }
 
+    fn git_response(dir: &Path) -> Value {
         let mut roots = WorkspaceRoots::new();
-        roots.insert("demo", dir.clone());
+        roots.add_protected_dir("private vault");
+        roots.insert("demo", dir.to_path_buf());
         let empty = json!({});
         let snap = Snapshot {
             status: &empty,
@@ -1334,6 +1322,66 @@ mod tests {
         assert_eq!(v["ok"], true);
         assert_eq!(v["root"], "demo");
         assert_eq!(v["branch"], "main");
+        v
+    }
+
+    #[test]
+    fn git_route_hides_protected_root_when_show_root_is_disabled() {
+        let dir = make_temp_dir("git-root");
+        init_git(&dir);
+        fs::create_dir(dir.join("Private Vault")).unwrap();
+        fs::write(dir.join("Private Vault/notes.txt"), "private").unwrap();
+        for args in [
+            &["config", "log.showRoot", "false"][..],
+            &["add", "-f", "Private Vault"],
+            &["commit", "-m", "confidential subject"],
+        ] {
+            assert!(run_git(&dir, args).status.success());
+        }
+        let v = git_response(&dir);
+        assert_eq!(v["log"], json!([]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_route_reports_unknown_dirty_when_protected_entries_fill_the_cap() {
+        let dir = make_temp_dir("git-cap");
+        init_git(&dir);
+        let hidden = dir.join("Private Vault");
+        fs::create_dir(&hidden).unwrap();
+        let prefix = "a".repeat(100);
+        for i in 0..=MAX_GIT_OUTPUT_BYTES / prefix.len() {
+            fs::write(hidden.join(format!("{prefix}{i}.txt")), "").unwrap();
+        }
+        fs::write(dir.join("zzz-visible.txt"), "").unwrap();
+        let v = git_response(&dir);
+        assert_eq!(v.get("dirty"), Some(&Value::Null));
+        assert_eq!(v["status"], json!([]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_route_returns_branch_dirty_status_and_log() {
+        let dir = make_temp_dir("git");
+        let run = |args: &[&str]| run_git(&dir, args);
+        init_git(&dir);
+        fs::write(dir.join("README.md"), "# Hello\n").unwrap();
+        assert!(run(&["add", "README.md"]).status.success());
+        assert!(run(&["commit", "-m", "initial commit"]).status.success());
+        let hidden = dir.join("nested/Private Vault");
+        fs::create_dir_all(&hidden).unwrap();
+        fs::write(hidden.join("hidden.txt"), "original\n").unwrap();
+        assert!(run(&["add", "nested"]).status.success());
+        assert!(run(&["commit", "-m", "Update hidden.txt"]).status.success());
+        fs::write(dir.join("README.md"), "public\n").unwrap();
+        assert!(run(&["commit", "-am", "Mention PRIVATE VAULT/other.txt"]).status.success());
+        fs::write(hidden.join("hidden.txt"), "modified\n").unwrap();
+        fs::write(dir.join(".env"), "blocked\n").unwrap();
+        fs::create_dir_all(dir.join("other/dist")).unwrap();
+        fs::write(dir.join("other/dist/hidden.txt"), "blocked\n").unwrap();
+        fs::write(dir.join("dirty.txt"), "untracked\n").unwrap();
+
+        let v = git_response(&dir);
         assert_eq!(v["dirty"], 1);
         assert_eq!(v["ahead"], 0);
         assert_eq!(v["behind"], 0);

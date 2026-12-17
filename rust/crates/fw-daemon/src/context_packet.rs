@@ -57,7 +57,10 @@ impl Packet {
         // Only a configured root may run Git. Never resolve a caller-supplied path here.
         let git = |args: &[&str]| {
             let root = root?;
-            let value = crate::workspace_routes::run_git_bounded(root, args)?;
+            let (value, truncated) = crate::workspace_routes::run_git_bounded(root, args)?;
+            if truncated {
+                return None;
+            }
             let value = value.trim();
             (!value.is_empty() && value.len() <= 256)
                 .then(|| fw_core::secrets::redact_string(value))

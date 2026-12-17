@@ -215,7 +215,7 @@ test("direct composer returns before the prompt API on a Side Chat match", async
   assert.deepEqual(calls, ["load sky"]);
 });
 
-function mountProjectPicker(ctx) {
+function mountProjectPicker(ctx, selectExisting = true) {
   ctx.window.FW_PROJECT_CREATE = {};
   const src = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/assets/project_create.js"), "utf8");
   const listeners = {};
@@ -223,7 +223,7 @@ function mountProjectPicker(ctx) {
   ctx.window.FW_PROJECTS_API = { list: () => projects };
   ctx.window.addEventListener = (name, fn) => { listeners[name] = fn; };
   ctx.quickBar = { appendChild: noop };
-  ctx.projectCreateOn = false;
+  ctx.pcListeners = [];
   ctx.setProjectCreate = noop;
   ctx.document.querySelector = noop;
   ctx.document.createElement = () => ({
@@ -240,7 +240,7 @@ function mountProjectPicker(ctx) {
     addEventListener(name, fn) { this[name] = fn; }
   });
   vm.runInContext(src.slice(src.indexOf("const pmKey ="), src.indexOf("pmWrap.append(")) +
-    "syncAll(); projGroup.children[1].children[1].click({stopPropagation(){}}); existingSel.value = 'SkySeas'; existingSel.change();", ctx);
+    (selectExisting ? "syncAll(); projGroup.children[1].children[1].click({stopPropagation(){}}); existingSel.value = 'SkySeas'; existingSel.change();" : "syncAll();"), ctx);
   return next => { if (next) projects = next; listeners["fw:projects-updated"](); };
 }
 
@@ -294,4 +294,15 @@ test("a project change during creation stops dispatch and preserves the new choi
   assert.deepEqual(calls, ["POST /v1/threads"]);
   await ctx.dispatchLiveOrchPrompt("try again");
   assert.equal(ctx.allThreads[0].project_id, "api-service");
+});
+
+test("a saved Create mode cannot arm the next chat after reload", () => {
+  const { ctx, storage, window } = setup();
+  storage.set("fw_orch_project_mode_v1", "create");
+  storage.set("fw_project_create_v1", "1");
+  mountProjectPicker(ctx, false);
+  assert.equal(window.__fwPromptRouting.projectMode, "none");
+  vm.runInContext("projGroup.children[1].children[0].click({stopPropagation(){}})", ctx);
+  assert.equal(window.__fwPromptRouting.projectMode, "create");
+  assert.equal(storage.get("fw_orch_project_mode_v1"), "none");
 });

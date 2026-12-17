@@ -1,6 +1,8 @@
 //! Optional single-owner browser login. The host CLI and daemon serialize all
 //! read/modify/write transactions under the same OS file lock.
 #![forbid(unsafe_code)]
+mod stream_session;
+pub(crate) use stream_session::StreamSession;
 use crate::http::RuntimeEnvironment;
 use crate::storage::{self, invalid};
 use aws_lc_rs::{
@@ -214,6 +216,14 @@ impl State {
             AuthResult::Locked
         }
     }
+    fn session_index(&self, environment: RuntimeEnvironment, hash: &Hash, at: Option<u64>) -> Option<usize> {
+        self.sessions.iter().position(|v| {
+            v.environment == Some(environment)
+                && equal(&v.digest, hash).is_ok()
+                && at.is_none_or(|now| self.active(v, now))
+        })
+    }
+
     fn active(&self, s: &Session, now: u64) -> bool {
         if s.epoch != self.session_epoch || s.last < s.start || now < s.last {
             return false;
@@ -495,15 +505,7 @@ pub(crate) fn session(
     let remaining = s.remaining(digest(source), now);
     if let Some(id) = id {
         let hash = digest(id);
-        if let Some(index) = s
-            .sessions
-            .iter()
-            .position(|v| {
-                v.environment == Some(environment)
-                    && equal(&v.digest, &hash).is_ok()
-                    && (logout || s.active(v, now))
-            })
-        {
+        if let Some(index) = s.session_index(environment, &hash, (!logout).then_some(now)) {
             if logout {
                 s.sessions.remove(index);
             } else if now.saturating_sub(s.sessions[index].last) < SESSION_TOUCH_INTERVAL_SECS {

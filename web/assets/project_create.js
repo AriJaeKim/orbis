@@ -3,15 +3,8 @@
   const PC_KEY = "fw_project_create_v1";
   const ORCH_KEY = "fw_default_proj_orch_v1";
 
-  // Default: OFF so normal prompts never auto-create projects unless Project -> Create is explicitly selected.
-  function loadProjectCreate() {
-    try {
-      const v = localStorage.getItem(PC_KEY);
-      return v === "1" || v === "true";
-    } catch (_) {}
-    return false;
-  }
-  let projectCreateOn = loadProjectCreate();
+  // Creating a project is a one-send action. Never restore consent from storage.
+  let projectCreateOn = false;
   const pcListeners = [];
   function setProjectCreate(on) {
     projectCreateOn = !!on;
@@ -94,12 +87,17 @@
     }
   }
 
+  function isChatPing(goal) {
+    const compact = goal.toLowerCase().replace(/[\s\p{P}\p{S}]/gu, "");
+    return !compact || /^(?:(?:hi|hey|hello)(?:there)?|ping|pong|yo|thanks|ok|areyouthere|(?:just)?test(?:ing)?(?:it|this|123)?)$/.test(compact);
+  }
+
   async function createFromPrompt(promptText, clarifications) {
     if (!projectCreateOn) return null;
     const mode = getCurrentMode();
     const allowMs = modeAllowsMilestones(mode);
     const cleanPrompt = String(promptText || "").trim();
-    if (!cleanPrompt) return null;
+    if (isChatPing(cleanPrompt)) return null;
 
     const firstLine = cleanPrompt.split(/\r?\n/)[0].trim();
     const title = firstLine.length > 48 ? firstLine.slice(0, 47) + "…" : firstLine;
@@ -180,7 +178,8 @@
       const ahKey = "fw_orch_adhoc_mode_v1";
       const epKey = "fw_orch_existing_project_v1";
       let projMode = localStorage.getItem(pmKey);
-      if (projectCreateOn !== (projMode === "create")) setProjectCreate(projMode === "create");
+      if (projMode === "create") projMode = "none";
+
       let adhocMode = localStorage.getItem(ahKey) || "auto";
       let existingProj = localStorage.getItem(epKey) || "";
       // Only a user choice starts a new conversation. Refreshes and saved defaults are passive.
@@ -271,7 +270,7 @@
         projMode = v;
         if (v === "existing") chooseExisting();
         else pendingChoice = null;
-        try { localStorage.setItem(pmKey, v); } catch (_) {}
+        try { localStorage.setItem(pmKey, v === "create" ? "none" : v); } catch (_) {}
         setProjectCreate(v === "create");
       });
       const adhocGroup = mkGroup("Ad-Hoc", [["adhoc", "Ad-Hoc"], ["auto", "Auto"], ["off", "Off"]], () => adhocMode, (v) => {
@@ -320,6 +319,12 @@
         workspace.hidden = projMode !== "create";
         window.__fwPromptRouting = { projectMode: projMode, existingProject: existingSel.value, adhocMode: adhocMode, delegateMode: delMode, maxAgents: delAgents };
       }
+      pcListeners.push(on => {
+        if (!on && projMode === "create") {
+          projMode = "none";
+          syncAll();
+        }
+      });
       window.FW_PROJECT_CREATE.pendingChoice = () => pendingChoice;
       const workspace = document.createElement("select");
       workspace.id = "orchProjectWorkspace";
@@ -402,6 +407,10 @@
     // Extract Clarifications block if folded in by Clarify
     const parts = text.split(/\n\nClarifications:\n/);
     const origGoal = parts[0].trim();
+    if (isChatPing(origGoal)) {
+      setProjectCreate(false);
+      return null;
+    }
     const qa = [];
     if (parts[1]) {
       const blocks = parts[1].split(/\n(?=\d+\.\s)/);
