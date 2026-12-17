@@ -69,7 +69,7 @@ pub(super) fn load(dir: &Path, run: &DueScheduleRun, task: Task) -> Checked<Pack
                 "event":"Visitor rings the bell","edge":edge,"flags":{"door_open":false,"reward":false}})
         }
         (Task::Coach, "device_deidentified", Some(text))
-        | (Task::Sweep, "orbis_snapshot" | "pmi_snapshot", Some(text))
+        | (Task::Sweep, "orbis_snapshot" | "repo_snapshot", Some(text))
             if !text.trim().is_empty() && !text.contains('\0') =>
         {
             json!({"id":id,"evidence":text})

@@ -104,10 +104,11 @@ impl Ledger {
             Err(_) => return Ok(crate::managed::UNAVAILABLE),
         }
         let now = Utc::now();
-        let Some((path, old_branch, repo)) = self.0.query_row(
-            "SELECT worktree,branch,repo FROM backlog_items WHERE id=? AND updated_at=?",
+        let Some((path, old_branch, repo, head, pr, imported)) = self.0.query_row(
+            "SELECT worktree,branch,repo,head_sha,pr_number IS NOT NULL,
+            EXISTS(SELECT 1 FROM queue_links WHERE item_id=backlog_items.id) FROM backlog_items WHERE id=? AND updated_at=?",
             params![id,revision], |row| Ok((row.get::<_, Option<String>>(0)?,
-                row.get::<_, Option<String>>(1)?, row.get::<_, String>(2)?))
+                row.get::<_, Option<String>>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?, row.get::<_, bool>(4)?, row.get::<_, bool>(5)?))
         ).optional()? else {
             return Ok("conflict");
         };
@@ -117,10 +118,13 @@ impl Ledger {
         let (worktree, plan) = match path.as_deref().filter(|p| !p.trim().is_empty()) {
             Some(p) => {
                 let Some(verified) = checks.checkout(Path::new(p)) else { return Ok("conflict") };
+                if imported && !checks.repos.owns(&repo, Path::new(&verified)) {
+                    return Ok("conflict");
+                }
                 (verified, None)
             }
             None => {
-                let Some(plan) = checks.repos.plan(&repo, id) else { return Ok("conflict") };
+                let Some(plan) = checks.repos.plan(&repo, id, old_branch.as_deref(), head.as_deref(), pr) else { return Ok("conflict") };
                 (plan.path.clone(), Some(plan))
             }
         };

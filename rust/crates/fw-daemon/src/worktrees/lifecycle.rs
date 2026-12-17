@@ -192,7 +192,7 @@ pub fn create_worktree(
         worktree_root,
         worktree_id,
         branch_name,
-        base_ref,
+        Some(base_ref),
         None,
         DEFAULT_GIT_TIMEOUT,
     )
@@ -203,13 +203,13 @@ pub(super) fn create_worktree_with_timeout(
     worktree_root: &Path,
     worktree_id: &str,
     branch_name: &str,
-    base_ref: &str,
+    base_ref: Option<&str>,
     bridge_db: Option<&Path>,
     timeout: Duration,
 ) -> Result<WorktreeInfo, WorktreeError> {
     validate_worktree_id(worktree_id)?;
     validate_branch_name(branch_name)?;
-    validate_base_ref(base_ref)?;
+    if let Some(base) = base_ref { validate_base_ref(base)?; }
 
     let canonical_root = validate_worktree_root(worktree_root)?;
     let canonical_repo = validate_repo_path(repo_path, &canonical_root)?;
@@ -257,7 +257,7 @@ fn create_worktree_locked(
     candidate: &Path,
     worktree_id: &str,
     branch_name: &str,
-    base_ref: &str,
+    base_ref: Option<&str>,
     timeout: Duration,
 ) -> Result<WorktreeInfo, WorktreeError> {
     verify_repo_root(canonical_repo, timeout)?;
@@ -277,13 +277,16 @@ fn create_worktree_locked(
         Err(err) => return Err(WorktreeError::Io(err)),
     }
 
+    // None attaches an existing local branch without creating or resetting a ref.
+    let local_ref = format!("refs/heads/{branch_name}");
+    let verify_ref = base_ref.unwrap_or(&local_ref);
     // Verify base_ref resolves to a commit before attempting worktree creation.
     let mut verify_cmd = git_command(canonical_repo);
     verify_cmd.args([
         "rev-parse",
         "--verify",
         "--end-of-options",
-        &format!("{base_ref}^{{commit}}"),
+        &format!("{verify_ref}^{{commit}}"),
     ]);
     let verify_out = run_git_bounded_with_timeout(verify_cmd, 1024, MAX_STDERR_BYTES, timeout)?;
     if !verify_out.status.success() {
@@ -298,10 +301,13 @@ fn create_worktree_locked(
     collect_filter_drivers(git_command(canonical_repo), &mut drivers, timeout)?;
     let mut add_cmd = git_command(canonical_repo);
     neutralize_filter_drivers(&mut add_cmd, &drivers);
-    add_cmd
-        .args(["worktree", "add", "--no-checkout", "-b", branch_name, "--"])
+    add_cmd.args(["worktree", "add", "--no-checkout"]);
+    if base_ref.is_some() {
+        add_cmd.args(["-b", branch_name]);
+    }
+    add_cmd.arg("--")
         .arg(path_for_git(candidate))
-        .arg(base_ref);
+        .arg(base_ref.unwrap_or(branch_name));
     let add_out =
         run_git_bounded_with_timeout(add_cmd, MAX_COMMAND_STDOUT_BYTES, MAX_STDERR_BYTES, timeout)?;
     if !add_out.status.success() {

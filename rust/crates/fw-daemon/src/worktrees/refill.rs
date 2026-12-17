@@ -22,6 +22,8 @@ pub(crate) struct RefillPlan {
     id: String,
     pub path: String,
     pub branch: String,
+    requested: bool,
+    head: Option<String>,
 }
 
 fn probe(repo: &Path, args: &[&str]) -> Option<String> {
@@ -71,7 +73,7 @@ impl RefillRepos {
         Self(Some(Arc::new(Repositories { service, entries })))
     }
 
-    pub fn plan(&self, key: &str, item: &str) -> Option<RefillPlan> {
+    fn resolve(&self, key: &str) -> Option<(&Repositories, &PathBuf)> {
         let repos = self.0.as_ref()?;
         let key = key.replace('\\', "/");
         let mut matches = repos.entries.iter().filter(|(path, name)| {
@@ -81,6 +83,43 @@ impl RefillRepos {
         if matches.next().is_some() {
             return None;
         }
+        Some((repos, repo))
+    }
+
+    pub fn owns(&self, key: &str, path: &Path) -> bool {
+        let Some((repos, repo)) = self.resolve(key) else {
+            return false;
+        };
+        let Ok(root) = super::validation::validate_existing_safe_dir(path, "worktree") else {
+            return false;
+        };
+        let timeout = repos.service.git_timeout();
+        let Ok(common) = git::resolve_repo_common_git_dir(repo, timeout) else {
+            return false;
+        };
+        git::verify_repo_root(&root, timeout).is_ok()
+            && git::resolve_repo_common_git_dir(&root, timeout).is_ok_and(|dir| dir == common)
+    }
+
+    pub fn plan(
+        &self,
+        key: &str,
+        item: &str,
+        branch: Option<&str>,
+        head: Option<&str>,
+        pr: bool,
+    ) -> Option<RefillPlan> {
+        let (repos, repo) = self.resolve(key)?;
+        if pr && branch.is_none() {
+            return None;
+        }
+        if let Some(name) = branch {
+            super::validate_branch_name(name).ok()?;
+        }
+        if let Some(sha) = head {
+            (matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then_some(())?;
+        }
         let id = format!("refill-{item}");
         let path = path_for_git(repos.service.worktree_root())
             .join(&id)
@@ -89,10 +128,12 @@ impl RefillRepos {
         Some(RefillPlan {
             service: repos.service.clone(),
             repo: repo.clone(),
-            key,
+            key: key.replace('\\', "/"),
             id,
             path,
-            branch: format!("refill/{item}"),
+            branch: branch.map_or_else(|| format!("refill/{item}"), str::to_owned),
+            requested: branch.is_some(),
+            head: head.map(str::to_ascii_lowercase),
         })
     }
 }
@@ -104,15 +145,7 @@ impl RefillPlan {
         {
             return Err(WorktreeError::Conflict("repository changed".into()));
         }
-        let base = [
-            "refs/remotes/origin/dev",
-            "refs/remotes/origin/HEAD",
-            "refs/heads/main",
-            "refs/heads/master",
-            "HEAD",
-        ]
-        .iter()
-        .find_map(|r| {
+        let resolve = |r: &str| {
             probe(
                 &repo,
                 &[
@@ -122,8 +155,44 @@ impl RefillPlan {
                     &format!("{r}^{{commit}}"),
                 ],
             )
-        })
-        .ok_or_else(|| WorktreeError::Conflict("missing refill base".into()))?;
+        };
+        if self.requested {
+            let local = resolve(&format!("refs/heads/{}", self.branch));
+            let tip = local
+                .clone()
+                .or_else(|| resolve(&format!("refs/remotes/origin/{}", self.branch)))
+                .or_else(|| self.head.clone())
+                .ok_or_else(|| WorktreeError::Conflict("missing requested branch".into()))?;
+            if self.head.as_ref().is_some_and(|sha| *sha != tip) {
+                return Err(WorktreeError::Conflict("requested branch changed".into()));
+            }
+            let info = self.service.checkout_branch(
+                &self.id,
+                &self.branch,
+                local.is_none().then_some(tip.as_str()),
+                Some(&repo),
+            )?;
+            if info.head_sha != tip {
+                self.rollback(&info)?;
+                return Err(WorktreeError::Conflict("requested branch moved".into()));
+            }
+            return Ok(info);
+        }
+        let base = self
+            .head
+            .clone()
+            .or_else(|| {
+                [
+                    "refs/remotes/origin/dev",
+                    "refs/remotes/origin/HEAD",
+                    "refs/heads/main",
+                    "refs/heads/master",
+                    "HEAD",
+                ]
+                .iter()
+                .find_map(|r| resolve(r))
+            })
+            .ok_or_else(|| WorktreeError::Conflict("missing refill base".into()))?;
         self.service
             .create(&self.id, &self.branch, Some(&base), Some(&repo))
     }
@@ -156,6 +225,10 @@ impl RefillPlan {
                 super::lifecycle::remove_worktree_locked(
                     &repo, &root, &target, &self.id, false, timeout,
                 )?;
+                // Requested refs belong to the operator, even after launch failure.
+                if self.requested {
+                    return Ok(());
+                }
                 let mut cmd = git::git_command(&repo);
                 cmd.args([
                     "update-ref",

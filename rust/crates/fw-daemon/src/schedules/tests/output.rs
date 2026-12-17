@@ -473,7 +473,7 @@ fn expired_core_and_durable_schedules_do_not_dispatch_or_mark_journal_unknown() 
     assert!(
         row.last_outcome
             .unwrap()
-            .contains("timed out waiting for console admission")
+            .contains("timed out waiting for schedule admission")
     );
     // Unsubmitted admission expiry must never leave an OutcomeUnknown ticket in execution-journal.json.
     let journal_file = dir.join("execution-journal.json");
@@ -493,7 +493,7 @@ fn expired_core_and_durable_schedules_do_not_dispatch_or_mark_journal_unknown() 
         .unwrap()
         .expect("fresh ticket");
     let expired: std::thread::Result<Result<String, String>> =
-        Ok(Err(schedule_output::ADMISSION_TIMEOUT_REASON.into()));
+        Ok(Err(schedule_output::admission_timeout(ExecutionMode::Direct).into()));
     receipts::settle(ticket, &expired, ExecutionMode::Direct).unwrap();
     let jtext = std::fs::read_to_string(&journal_file).unwrap_or_default();
     assert!(

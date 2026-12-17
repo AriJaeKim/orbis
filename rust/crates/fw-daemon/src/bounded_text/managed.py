@@ -31,10 +31,13 @@ def packet(model):
 
 def t4():
     import hashlib
-    home = Path.home()
-    grant = home / "Documents/GitHub/playmusic-integrations/.collab/ref/grants.md"
-    digest = home / ".claude/c-watchdog/grants_approved.sha256"
-    require(hashlib.sha256(grant.read_bytes()).hexdigest() == digest.read_text().strip().lower())
+    grant = Path(os.environ.get("ORBIS_GRANT_PATH", ""))
+    digest = Path(os.environ.get("ORBIS_GRANT_DIGEST_PATH", ""))
+    require(grant.is_absolute() and digest.is_absolute())
+    try:
+        require(hashlib.sha256(grant.read_bytes()).hexdigest() == digest.read_text(encoding="utf-8").strip().lower())
+    except (OSError, UnicodeError):
+        raise RuntimeError("unavailable") from None
     import qwen4_colab_warm_server as warm
     warm.use_profile("t4-qwen4-abliterated")
     require(warm.HOST == "127.0.0.1" and warm.PORT == 8099 and warm.GPU == "T4")

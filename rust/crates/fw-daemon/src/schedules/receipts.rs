@@ -38,7 +38,7 @@ pub(super) fn settle(
         Ok(Ok(_)) => ticket.confirm(200),
         Ok(Err(reason))
             if is_deferrable_admission(mode, reason)
-                || reason == schedule_output::ADMISSION_TIMEOUT_REASON =>
+                || reason == schedule_output::admission_timeout(mode) =>
         {
             ticket.release()
         }

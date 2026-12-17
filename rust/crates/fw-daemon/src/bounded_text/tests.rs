@@ -247,7 +247,7 @@ fn five_tasks_make_only_one_bounded_message_and_scored_receipts() {
         ),
         (
             Task::Sweep,
-            "orbis_snapshot",
+            "repo_snapshot",
             Some("secret-marker"),
             1,
             json!([{"id":"c1","kind":"duplicate","confidence":"low","extra":"secret-marker"}]),

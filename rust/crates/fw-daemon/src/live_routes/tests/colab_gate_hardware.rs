@@ -410,6 +410,9 @@ fn live_route_includes_colab_pacing_under_providers_and_top_level() {
         assert_eq!(p_colab["ok"], true);
         assert_eq!(p_colab["provider"], "colab");
         assert_eq!(p_colab["used_cu"], 24.5);
+        assert_eq!(p_colab["committed_cu"], 5.0);
+        assert_eq!(p_colab["coverage_complete"], false);
+        assert_eq!(p_colab["dispatch_recommended"], false);
         assert_eq!(p_colab["daily_cu_cap"], 123.0);
         assert_eq!(p_colab["always_active"], true);
         assert_eq!(p_colab["active_runtimes"], 1);

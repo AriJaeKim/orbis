@@ -29,7 +29,7 @@ scan repositories, read transcripts or create schedules.
 | --- | --- | --- | --- |
 | canary, rag, quest | colab / qwen4-35b-abliterated-ud-iq2-xs | synthetic | Omit evidence. Positive revision selects a built-in fixture. |
 | coach | qwen4 / qwen4-35b-a3b-colibri | device_deidentified | One de-identified rule and excerpt |
-| sweep | qwen4 / qwen4-35b-a3b-colibri | orbis_snapshot or pmi_snapshot | One approved evidence item |
+| sweep | qwen4 / qwen4-35b-a3b-colibri | orbis_snapshot or repo_snapshot | One approved evidence item |
 
 Missing, withdrawn and previously scored cases skip. A private digest marker records each
 scored input. Replacing a revision with identical evidence cannot cause a replay. The
@@ -51,3 +51,5 @@ The single message is limited to 896 UTF-8 bytes including the exact instruction
 serialized record, leaving a 128-token template allowance for the pinned models.
 A held or busy endpoint skips the occurrence. Two consecutive identical bounded failures
 pause the schedule with `replan_required`. No manager call is made without a valid new case.
+
+T4 requires absolute paths in `ORBIS_GRANT_PATH` and `ORBIS_GRANT_DIGEST_PATH`. Missing files or a mismatched SHA-256 digest block admission before manager access.

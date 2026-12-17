@@ -13,7 +13,7 @@ pub(crate) struct QueueSync {
 }
 
 impl QueueSync {
-    pub fn refresh(&mut self, dir: &Path) -> Result<()> {
+    pub fn refresh(&mut self, dir: &Path, repos: &crate::worktrees::RefillRepos) -> Result<()> {
         let Some(root) = &self.root else {
             return Ok(());
         };
@@ -45,7 +45,10 @@ impl QueueSync {
             }
             BTreeMap::new()
         } else {
-            parse(fw_core::json::parse_strict(&bytes, limits).map_err(|_| Error::Invalid)?)?
+            parse(
+                repos,
+                fw_core::json::parse_strict(&bytes, limits).map_err(|_| Error::Invalid)?,
+            )?
         };
         if ledger.write(|tx| apply(tx, entries))? {
             self.last = Some(digest);
@@ -54,7 +57,7 @@ impl QueueSync {
     }
 }
 
-fn parse(doc: Value) -> Result<BTreeMap<String, Entry>> {
+fn parse(repos: &crate::worktrees::RefillRepos, doc: Value) -> Result<BTreeMap<String, Entry>> {
     let items = doc["items"].as_array().ok_or(Error::Invalid)?;
     if doc["schema_version"] != 1 {
         return Err(Error::Invalid);
@@ -95,7 +98,14 @@ fn parse(doc: Value) -> Result<BTreeMap<String, Entry>> {
         }
         let entry: Entry =
             serde_json::from_value(Value::Object(fields)).map_err(|_| Error::Invalid)?;
-        validate_entry(&entry)?;
+        let repo = validate_entry(&entry)?;
+        if entry
+            .worktree
+            .as_deref()
+            .is_some_and(|p| !repos.owns(&repo, Path::new(p)))
+        {
+            continue;
+        }
         todos.insert(id.into(), entry);
     }
     Ok(todos)

@@ -382,7 +382,7 @@ impl ScheduleService {
                 // window after the tick's initial reconciliation; check before
                 // core or normal dispatch so deferred retries never run past deadline.
                 if expired_before_reserve || admission_expired() {
-                    return Err(ADMISSION_TIMEOUT_REASON.into());
+                    return Err(admission_timeout(effective_mode).into());
                 }
                 // Fail closed on a route that the store should never have kept.
                 if run.routing_violation().is_some() {
@@ -405,7 +405,7 @@ impl ScheduleService {
                         false,
                     )?;
                     if admission_expired() {
-                        return Err(ADMISSION_TIMEOUT_REASON.into());
+                        return Err(admission_timeout(effective_mode).into());
                     }
                     let reply = self.dispatcher.dispatch(&task)?;
                     if evidence && !crate::cores::verified(&reply) {
@@ -632,7 +632,12 @@ impl ScheduleService {
     }
 }
 
-pub(super) const ADMISSION_TIMEOUT_REASON: &str = "timed out waiting for console admission";
+pub(super) fn admission_timeout(mode: ExecutionMode) -> &'static str {
+    match mode {
+        ExecutionMode::Console => "timed out waiting for console admission",
+        ExecutionMode::Direct | ExecutionMode::Delegate => "timed out waiting for schedule admission",
+    }
+}
 
 #[path = "schedules/artifacts.rs"]
 mod artifacts;

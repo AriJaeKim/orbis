@@ -136,6 +136,7 @@ fn slot_refill_failed_launch_rolls_back_branch_checkout_and_claim_and_backs_off(
             ..Default::default()
         })
         .unwrap();
+    run_test_git(&f.git.repo, &["branch", "prior"]);
     f.runner.set_behavior(StubBehavior::FailStart {
         message: "offline".into(),
     });
@@ -143,6 +144,10 @@ fn slot_refill_failed_launch_rolls_back_branch_checkout_and_claim_and_backs_off(
     assert_eq!(f.count("SELECT count(*) FROM refill_claims"), 0);
     assert_eq!(f.count("SELECT count(*) FROM backlog_items WHERE status='todo' AND branch='prior' AND worktree='  '"),1);
     assert!(!f.git.worktree_root.join("refill-BL-0001").exists());
+    assert_eq!(
+        run_test_git(&f.git.repo, &["branch", "--list", "prior"]).trim(),
+        "prior"
+    );
     assert!(run_test_git(&f.git.repo, &["branch", "--list", "refill/*"]).is_empty());
     assert!(
         !run_test_git(&f.git.repo, &["worktree", "list", "--porcelain"]).contains("refill-BL-0001")
@@ -228,7 +233,7 @@ fn slot_refill_refuses_documents_and_unknown_repositories() {
     let service = WorktreeService::new(&root, &f.git.repo).unwrap();
     assert!(
         crate::worktrees::RefillRepos::new(Arc::new(service))
-            .plan("sample/project", "BL-0001")
+            .plan("sample/project", "BL-0001", None, None, false)
             .is_none()
     );
     let mut ledger = crate::backlog::Ledger::open(&f.git.base.join("daemon")).unwrap();
@@ -280,4 +285,58 @@ fn slot_refill_queue_invalid_snapshot_preserves_import_and_blocks_stale_dispatch
         1
     );
     assert!(f.runner.recorded_runs().is_empty());
+}
+
+#[test]
+fn slot_refill_queue_rejects_unrelated_repo_even_with_same_origin() {
+    let mut f = Fixture::new();
+    let other = TempGitFixture::new("unrelated-refill");
+    run_test_git(
+        &other.repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "git@github.com:Sample/Project.git",
+        ],
+    );
+    let path = f.git.base.join("backlog-queue.json");
+    for (repo, count) in [(&other.repo, 0), (&f.git.repo.clone(), 1)] {
+        fs::write(
+            &path,
+            json!({"schema_version":1,"items":[{"id":"BL-0001","status":"todo",
+            "repo":"Sample/Project","title":"Improve documentation","worktree_path":repo}]})
+            .to_string(),
+        )
+        .unwrap();
+        f.run(99.);
+        assert_eq!(f.count("SELECT count(*) FROM queue_links"), count);
+    }
+}
+
+#[test]
+fn slot_refill_queue_uses_existing_pr_branch_and_tip() {
+    let mut f = Fixture::new();
+    run_test_git(&f.git.repo, &["branch", "review/topic"]);
+    let tip = run_test_git(&f.git.repo, &["rev-parse", "HEAD"]);
+    run_test_git(&f.git.repo, &["commit", "--allow-empty", "-m", "unrelated"]);
+    fs::write(
+        f.git.base.join("backlog-queue.json"),
+        json!({"schema_version":1,"items":[{
+        "id":"BL-0001","status":"todo","repo":"Sample/Project","title":"Improve documentation",
+        "branch":"review/topic","pr_number":17,"head_sha":tip.trim()}]})
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(f.run(40.)["launched"], 1);
+    let wt = f.git.worktree_root.join("refill-BL-0001");
+    assert_eq!(
+        run_test_git(&wt, &["branch", "--show-current"]).trim(),
+        "review/topic"
+    );
+    assert_eq!(run_test_git(&wt, &["rev-parse", "HEAD"]), tip);
+    assert_eq!(
+        f.count("SELECT count(*) FROM backlog_items WHERE branch='review/topic'"),
+        1
+    );
 }

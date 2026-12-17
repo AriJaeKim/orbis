@@ -3,7 +3,8 @@ use super::helpers::{KIB_BYTES, has_parent_dir, read_bounded_json_object, round_
 use crate::{
     colab_keepwarm::read_colab_balance_for_dir,
     colab_pacing::{
-        ColabPacingConfig, default_budget_paths_in, evaluate_colab_pacing, read_budget_files,
+        ColabPacingConfig, default_budget_paths_in, evaluate_colab_pacing_snapshot, period_id_utc,
+        live_budget_snapshot,
     },
     storage::{regular_exists_no_follow, verify_dir_no_reparse, verify_parent_no_reparse},
 };
@@ -214,6 +215,7 @@ pub(crate) fn build_live_colab_pacing(
     toggles: Option<&crate::toggles::ToggleState>,
     now: DateTime<Utc>,
 ) -> Value {
+    let mut expected = 0;
     let mut verified_paths = Vec::new();
     if let Some(dir) = fw_dir
         && !dir.as_os_str().is_empty()
@@ -221,6 +223,7 @@ pub(crate) fn build_live_colab_pacing(
         && verify_dir_no_reparse(dir).is_ok()
     {
         for candidate in default_budget_paths_in(dir) {
+            expected += 1;
             if verify_parent_no_reparse(&candidate).is_ok()
                 && regular_exists_no_follow(&candidate).unwrap_or(false)
                 && std::fs::symlink_metadata(&candidate)
@@ -231,32 +234,44 @@ pub(crate) fn build_live_colab_pacing(
         }
     }
     let refs: Vec<&Path> = verified_paths.iter().map(PathBuf::as_path).collect();
-    let (ledger_used_cu, active_runtimes) = if refs.is_empty() {
-        (0.0, 0)
-    } else {
-        read_budget_files(&refs)
-    };
+    let mut snapshot = live_budget_snapshot(&refs, &period_id_utc(now));
+    snapshot.coverage_complete &=
+        refs.len() == expected && snapshot.sources_out_of_period.is_empty();
+    snapshot.commitment_coverage_complete &= snapshot.coverage_complete;
+    // Never expose absolute ledger paths through the live route.
+    snapshot.sources_included.clear();
+    snapshot.sources_missing_or_unreadable.clear();
     let verified_balance_cu = daemon_dir.and_then(read_colab_balance_for_dir);
     let mut config = ColabPacingConfig::default();
     let (effective_used_cu, balance_source) = if let Some(bal) = verified_balance_cu {
         if bal > config.monthly_banked_cu {
             config.monthly_banked_cu = bal;
         }
-        ((config.monthly_banked_cu - bal).max(0.0), "colab_balance_json")
+        (
+            (config.monthly_banked_cu - bal).max(0.0),
+            "colab_balance_json",
+        )
     } else {
-        (ledger_used_cu, "local_budget_ledgers")
+        (snapshot.used_cu, "local_budget_ledgers")
     };
-    let report = evaluate_colab_pacing(effective_used_cu, active_runtimes, &config, now);
-    let day_elapsed_pct =
-        round_dp((f64::from(now.num_seconds_from_midnight()) / 86_400.0) * 100.0, 1)
-            .unwrap_or(0.0);
+    snapshot.used_cu = effective_used_cu;
+    let report = evaluate_colab_pacing_snapshot(&snapshot, &config, now);
+    let day_elapsed_pct = round_dp(
+        (f64::from(now.num_seconds_from_midnight()) / 86_400.0) * 100.0,
+        1,
+    )
+    .unwrap_or(0.0);
     let daily_used_cu = if report.used_cu > 0.0 {
         round_dp(report.used_cu.min(report.daily_target_cu), 2).unwrap_or(0.0)
     } else {
         0.0
     };
     let daily_used_pct = if report.daily_target_cu > 0.0 {
-        round_dp(((daily_used_cu / report.daily_target_cu) * 100.0).min(100.0), 1).unwrap_or(0.0)
+        round_dp(
+            ((daily_used_cu / report.daily_target_cu) * 100.0).min(100.0),
+            1,
+        )
+        .unwrap_or(0.0)
     } else {
         0.0
     };
@@ -279,4 +294,37 @@ pub(crate) fn build_live_colab_pacing(
         }
     }
     val
+}
+
+#[test]
+fn live_colab_pacing_requires_all_ledgers_and_counts_active_commitments() {
+    let root = crate::storage::tests::temp_root("live-colab-coverage");
+    let now = Utc::now();
+    let report = || build_live_colab_pacing(Some(&root), None, None, now);
+    let paths = default_budget_paths_in(&root);
+    for path in &paths {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            path,
+            json!({"period_id":period_id_utc(now),"spent":0}).to_string(),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        &paths[0],
+        json!({"period_id":period_id_utc(now),"spent":1,
+        "active":{"committed_cu":1.25}})
+        .to_string(),
+    )
+    .unwrap();
+    let live = report();
+    assert_eq!(live["coverage_complete"], true);
+    assert_eq!(live["committed_cu"], 1.25);
+    assert_eq!(live["active_runtimes"], 1);
+    std::fs::remove_file(&paths[1]).unwrap();
+    let partial = report();
+    assert_eq!(partial["coverage_complete"], false);
+    assert_eq!(partial["commitment_coverage_complete"], false);
+    assert_eq!(partial["dispatch_recommended"], false);
+    assert!(partial["available_headroom_cu"].is_null());
 }

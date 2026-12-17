@@ -86,7 +86,7 @@ fn backlog(
     let mut rows = tx
         .prepare(
             "SELECT id,priority,worktree,updated_at,repo,title,coalesce(notes,''),coalesce(branch,''),seq,
-            coalesce(queue_id,id) FROM backlog_items q LEFT JOIN queue_links ON item_id=id
+            coalesce(queue_id,id),head_sha,pr_number IS NOT NULL,queue_id IS NOT NULL FROM backlog_items q LEFT JOIN queue_links ON item_id=id
         WHERE status='todo' AND terminal_receipt_json IS NULL
         AND NOT EXISTS (SELECT 1 FROM backlog_items a
             WHERE a.status='in_progress' AND a.repo=q.repo COLLATE NOCASE)
@@ -106,7 +106,7 @@ fn backlog(
             let mut branch: String = row.get(7)?;
             let mut path = row.get::<_, Option<String>>(2)?.filter(|s| !s.trim().is_empty());
             let provision = path.is_none();
-            if provision && automatic && let Some(plan) = repos.plan(&repo, &id) {
+            if provision && automatic && let Some(plan) = repos.plan(&repo, &id, (!branch.is_empty()).then_some(branch.as_str()), row.get::<_,Option<String>>(10)?.as_deref(), row.get(11)?) {
                 branch = plan.branch;
                 path = Some(plan.path);
             }
@@ -124,7 +124,7 @@ fn backlog(
                 is_heavy_local: false,
                 remote_eligible: false,
                 conflict_key: path,
-            }, provision, prompt, row.get::<_,String>(3)?, (row.get(1)?, row.get(8)?)))
+            }, provision, row.get::<_,bool>(12)?.then_some(repo), prompt, row.get::<_,String>(3)?, (row.get(1)?, row.get(8)?)))
         }).ok()?;
     let mut skipped_for_capacity = false;
     let mut last_position = None;
@@ -132,7 +132,7 @@ fn backlog(
         if routes.checks.exhausted() || input.candidates.len() >= MAX_CANDIDATES {
             break;
         }
-        let (mut candidate, provision, prompt, revision, position) = row.ok()?;
+        let (mut candidate, provision, imported, prompt, revision, position) = row.ok()?;
         routes.rows_left -= 1;
         last_position = Some(position.clone());
         let Some(path) = candidate.conflict_key.as_deref() else { continue };
@@ -163,7 +163,8 @@ fn backlog(
             routes.selected.remove(&candidate.task_id);
             continue;
         }
-        let checkout = provision || routes.checks.checkout(path).is_some();
+        let checkout = provision || (routes.checks.checkout(path).is_some()
+            && imported.is_none_or(|repo| repos.owns(&repo, path)));
         // Resume only past an entirely invalid batch. A full pool must retry
         // the highest priority valid candidate when a slot opens.
         if routes.checks.exhausted() && !checkout && input.candidates.is_empty() && !skipped_for_capacity {
@@ -480,12 +481,12 @@ pub(crate) fn tick(
     let automatic = automatic_refill(&t);
     let mut routes = Routes::with_store(runtime.store.clone(), &t, status, &runtime.providers, sessions);
     if automatic {
-        if runtime.queue.refresh(dir).is_err() {
-            clear(dir)?;
-            return Err(io::Error::other("backlog queue sync failed"));
-        }
         if let Some(service) = runtime.worktrees.take() {
             runtime.repos = crate::worktrees::RefillRepos::new(service);
+        }
+        if runtime.queue.refresh(dir, &runtime.repos).is_err() {
+            clear(dir)?;
+            return Err(io::Error::other("backlog queue sync failed"));
         }
         routes.checks.repos = runtime.repos.clone();
     }

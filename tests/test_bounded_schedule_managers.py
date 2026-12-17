@@ -25,10 +25,8 @@ class Bounded(unittest.TestCase):
         root = tempfile.TemporaryDirectory()
         self.addCleanup(root.cleanup)
         home = Path(root.name)
-        grant = home / "Documents/GitHub/playmusic-integrations/.collab/ref/grants.md"
-        digest = home / ".claude/c-watchdog/grants_approved.sha256"
-        grant.parent.mkdir(parents=True)
-        digest.parent.mkdir(parents=True)
+        grant = home / "policy.md"
+        digest = home / "approved.sha256"
         grant.write_bytes(b"fixture")
         digest.write_text(hashlib.sha256(b"fixture").hexdigest())
         self.lock = dict(owner="t4", session="t4-fixture", token="fixture")
@@ -55,7 +53,7 @@ class Bounded(unittest.TestCase):
         self.local.status.return_value = self.alive
         self.sent = []
         for guard in [
-            patch.object(Path, "home", return_value=home),
+            patch.dict(bridge.os.environ, ORBIS_GRANT_PATH=str(grant), ORBIS_GRANT_DIGEST_PATH=str(digest)),
             patch.dict(sys.modules, qwen4_local_warm_server=self.local, qwen4_colab_warm_server=self.t4),
             patch.object(bridge, "emit", side_effect=self.sent.append),
             patch.object(bridge, "packet", side_effect=packet),
@@ -64,6 +62,13 @@ class Bounded(unittest.TestCase):
         ]:
             guard.start()
             self.addCleanup(guard.stop)
+
+    def test_t4_requires_verified_operator_policy(self):
+        for path in ("", "relative", bridge.os.environ["ORBIS_GRANT_PATH"]):
+            with patch.dict(bridge.os.environ, ORBIS_GRANT_DIGEST_PATH=path):
+                with self.assertRaises(RuntimeError):
+                    bridge.t4()
+        self.t4.use_profile.assert_not_called()
 
     def test_t4_one_authenticated_manager_request_after_status(self):
         # Only a public fixture is passed to this endpoint.
