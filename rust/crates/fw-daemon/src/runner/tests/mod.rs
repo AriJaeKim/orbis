@@ -13,6 +13,7 @@ mod commands;
 mod isolation;
 mod lifecycle;
 mod policy;
+mod restart_launch;
 mod subscribers;
 
 fn sample_request(provider: AgentProvider, model: &str) -> RunRequest {

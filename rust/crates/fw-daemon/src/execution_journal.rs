@@ -296,7 +296,7 @@ impl Ticket {
         let mut owner = Owner::new()?;
         mutate(dir, |rows, now| {
             rows.retain(|r| {
-                (r.phase == Phase::OutcomeUnknown && (r.delegate || r.worker.is_some()))
+                r.phase == Phase::OutcomeUnknown // Age cannot prove an effect did not happen.
                     || r.worker.as_ref().is_some_and(|w| !w.projected)
                     || r.finished_ms.is_none_or(|time| now.saturating_sub(time) < TTL_MS)
             });

@@ -224,7 +224,11 @@ pub(super) fn abort_reserved_run(
 ) {
     kill_and_reap(&entry.child);
     if let Ok(mut ctrl) = entry.control.lock() {
-        ctrl.terminal_state = Some(DelegateState::Failed);
+        ctrl.terminal_state = Some(if ctrl.cancel_requested {
+            DelegateState::Cancelled
+        } else {
+            DelegateState::Failed
+        });
         ctrl.done = true;
         entry.cvar.notify_all();
     }

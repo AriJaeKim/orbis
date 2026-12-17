@@ -66,6 +66,7 @@ impl SubscriberSlot {
 }
 
 pub(super) struct CoordinatedSink {
+    managed_policy_path: PathBuf,
     store: Arc<Mutex<ThreadStore>>,
     wakeups: Arc<Mutex<Vec<CompletionEvent>>>,
     subscribers: Arc<Mutex<Vec<SubscriberSlot>>>,
@@ -79,6 +80,12 @@ impl CompletionSink for CoordinatedSink {
             .state_dir().to_owned();
         crate::toggles::ToggleStore::new(dir).load()
             .map_or(true, |t| t.safety_guardrails.mutation_and_drift_canaries)
+    }
+
+    fn launch_guard(&self, request: &super::RunRequest) -> std::io::Result<Option<std::fs::File>> {
+        self.guard_launch(
+            &request.run_id, &request.parent_thread_id, request.provider.as_str(), request.permission_mode,
+        ).map(Some).map_err(std::io::Error::other)
     }
 
     fn worker_launching(&self, id: &str) -> std::io::Result<()> {
@@ -322,6 +329,7 @@ impl SessionService {
 
     pub(super) fn coordinated_sink(&self) -> Arc<CoordinatedSink> {
         Arc::new(CoordinatedSink {
+            managed_policy_path: self.managed_policy_path.clone(),
             store: self.store.clone(),
             wakeups: self.wakeups.clone(),
             subscribers: self.subscribers.clone(),

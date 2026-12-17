@@ -50,6 +50,11 @@ pub trait CompletionSink: Send + Sync {
         true
     }
 
+    /// Hold the shared store lock across spawn for persisted delegates.
+    fn launch_guard(&self, _request: &RunRequest) -> std::io::Result<Option<std::fs::File>> {
+        Ok(None)
+    }
+
     /// Fence argv-based launches before the child can execute.
     fn worker_launching(&self, _id: &str) -> std::io::Result<()> { Ok(()) }
 

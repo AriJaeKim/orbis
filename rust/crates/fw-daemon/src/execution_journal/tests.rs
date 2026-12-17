@@ -233,6 +233,17 @@ fn durable_crash_after_effect_leaves_unknown_receipt() {
     assert_eq!(child.status.code(), Some(EXIT_AFTER_EFFECT));
     assert_eq!(std::fs::read(dir.join("effect")).unwrap(), b"once");
     reconcile(&dir).unwrap();
+    mutate(&dir, |rows, now| {
+        let row = &mut rows[0];
+        let expired = now - TTL_MS;
+        row.prepared_ms = expired;
+        row.submitted_ms = Some(expired);
+        row.finished_ms = Some(expired);
+        row.owner.heartbeat_ms = expired;
+        Ok(((), true))
+    })
+    .unwrap();
+    reconcile(&dir).unwrap();
     assert!(
         matches!(Ticket::begin_submitted(&dir,"test","crash",&"payload","root",None).unwrap(),
         Admission::Replay(r) if r.phase==Phase::OutcomeUnknown)

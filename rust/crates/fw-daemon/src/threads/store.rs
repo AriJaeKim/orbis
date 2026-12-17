@@ -556,7 +556,12 @@ impl ThreadStore {
     /// Read the server-owned permission ceiling for an existing parent thread.
     /// Missing or malformed state is an error so delegation fails closed.
     pub fn permission_ceiling(&self, id: &str) -> Result<String, StoreError> {
-        let _ = self.get_thread(id)?;
+        self.locked_permission_ceiling(id).map(|(_, mode)| mode)
+    }
+
+    pub(crate) fn locked_permission_ceiling(&self, id: &str) -> Result<(File, String), StoreError> {
+        let guard = self.thread_lock()?;
+        self.load_thread(id, &self.thread_path(id)?)?;
         let path = self.permission_ceiling_path(id)?;
         let bytes = read(&path, 64 * 1024).map_err(|error| match error.kind() {
             io::ErrorKind::NotFound => {
@@ -572,7 +577,7 @@ impl ThreadStore {
                 stored.schema_version
             )));
         }
-        Ok(stored.permission_ceiling)
+        Ok((guard, stored.permission_ceiling))
     }
 
     /// Fetch one persisted thread by ID. Fails closed on malformed JSON or unsafe IDs.
