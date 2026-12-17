@@ -206,6 +206,8 @@ impl AgentRunner for StubAgentRunner {
         };
 
         {
+            let _guard = sink.launch_guard(request)
+                .map_err(|e| RunnerError::ExecutionFailed(format!("worker launch: {e}")))?;
             let mut runs = self
                 .runs
                 .lock()

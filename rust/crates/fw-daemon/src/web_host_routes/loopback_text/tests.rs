@@ -498,3 +498,23 @@ fn configured_harness_cannot_bypass_qwen_packet_policy() {
         PromptError::ForbiddenModel("loopback_forbidden".into())
     );
 }
+
+#[test]
+fn rejected_loopback_launch_leaves_terminal_delivery_to_cancellation() {
+    use crate::runner::{SessionService, StubAgentRunner};
+    use crate::threads::{DelegateState, MAIN_CONSOLE_THREAD_ID, NewDelegate, ThreadStore};
+    let root = crate::storage::tests::temp_root("loopback-guard");
+    let svc = SessionService::new(ThreadStore::open(&root).unwrap(), Arc::new(StubAgentRunner::new()));
+    svc.mark_cancelling("child");
+    let executor = HarnessPromptExecutor::loopback_only(
+        vec![], Arc::new(default_loopback_prompt_runner(Duration::from_secs(1))),
+    );
+    assert!(svc.create_loopback_delegate(NewDelegate {
+        id: Some("child".into()), parent_thread_id: MAIN_CONSOLE_THREAD_ID.into(),
+        provider: "qwen4".into(), model: "auto".into(), worktree: None,
+    }, None, None, "test".into(), Some((executor, DEFAULT_QWEN4_LOCAL_MODEL.into())),
+        None, None, Utc::now()).is_err());
+    assert!(svc.wakeup_events().is_empty());
+    assert_eq!(svc.cancel_delegate("child", None, Utc::now()).unwrap().state, DelegateState::Cancelled);
+    assert_eq!(svc.wakeup_events().len(), 1);
+}

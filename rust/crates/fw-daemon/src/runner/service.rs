@@ -66,6 +66,7 @@ impl SubscriberSlot {
 }
 
 pub(super) struct CoordinatedSink {
+    managed_policy_path: PathBuf,
     store: Arc<Mutex<ThreadStore>>,
     wakeups: Arc<Mutex<Vec<CompletionEvent>>>,
     subscribers: Arc<Mutex<Vec<SubscriberSlot>>>,
@@ -79,6 +80,12 @@ impl CompletionSink for CoordinatedSink {
             .state_dir().to_owned();
         crate::toggles::ToggleStore::new(dir).load()
             .map_or(true, |t| t.safety_guardrails.mutation_and_drift_canaries)
+    }
+
+    fn launch_guard(&self, request: &super::RunRequest) -> std::io::Result<Option<super::LaunchGuard>> {
+        self.guard_launch(
+            &request.run_id, &request.parent_thread_id, request.provider.as_str(), request.permission_mode,
+        ).map(Some).map_err(std::io::Error::other)
     }
 
     fn worker_launching(&self, id: &str) -> std::io::Result<()> {
@@ -105,8 +112,8 @@ impl CompletionSink for CoordinatedSink {
 
     fn emit_with_reply(&self, mut event: CompletionEvent, reply: Option<&str>) {
         if event.state == DelegateState::Cancelled
-            && let Ok(mut reasons) = self.cancel_reasons.lock()
-            && let Some(reason) = reasons.remove(&event.run_id)
+            && let Ok(reasons) = self.cancel_reasons.lock()
+            && let Some(reason) = reasons.get(&event.run_id).cloned()
         {
             event.summary = Some(reason);
         }
@@ -322,6 +329,7 @@ impl SessionService {
 
     pub(super) fn coordinated_sink(&self) -> Arc<CoordinatedSink> {
         Arc::new(CoordinatedSink {
+            managed_policy_path: self.managed_policy_path.clone(),
             store: self.store.clone(),
             wakeups: self.wakeups.clone(),
             subscribers: self.subscribers.clone(),
@@ -517,6 +525,17 @@ impl SessionService {
 fn redact_title(mut input: NewThread) -> NewThread {
     input.title = crate::harness_api::redact_text(&input.title);
     input
+}
+
+#[cfg(test)]
+impl SessionService {
+    pub(crate) fn test_launch_sink(&self) -> Arc<dyn CompletionSink> {
+        self.coordinated_sink()
+    }
+
+    pub(crate) fn mark_cancelling(&self, id: &str) {
+        self.cancel_reasons.lock().unwrap().insert(id.into(), "stop".into());
+    }
 }
 
 #[cfg(test)]

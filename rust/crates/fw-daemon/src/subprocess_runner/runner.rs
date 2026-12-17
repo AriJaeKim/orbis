@@ -240,7 +240,14 @@ impl AgentRunner for SubprocessAgentRunner {
             abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
             return Err(RunnerError::ExecutionFailed(format!("worker launch: {e}")));
         }
-        let mut child_guard = match ChildGuard::spawn_in_tree(&mut cmd) {
+        let spawned = sink.launch_guard(request).and_then(|guard| {
+            let control = entry.control.lock().map_err(|_| std::io::Error::other("control poisoned"))?;
+            if control.cancel_requested {
+                return Err(std::io::Error::other("delegate cancelled before spawn"));
+            }
+            ChildGuard::spawn_in_tree(&mut cmd).map(|child| (child, guard.map(|g| g.live)))
+        });
+        let (mut child_guard, live) = match spawned {
             Ok(guard) => guard,
             Err(err) => {
                 abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
@@ -412,10 +419,13 @@ impl AgentRunner for SubprocessAgentRunner {
         // Keep a second reference until monitor startup succeeds or abort reaps the child.
         let workspace = Arc::new((workspace, private_home));
         let monitor_workspace = Arc::clone(&workspace);
+        let live = Arc::new(live);
+        let monitor_live = Arc::clone(&live);
         let monitor_entry = Arc::clone(&entry);
         let monitor_spawn = thread::Builder::new()
             .name(format!("fw-subproc-mon-{}", truncate_utf8_str(&run_id, 16)))
             .spawn(move || {
+                let _live = monitor_live;
                 let _completion_guard = MonitorCompletionGuard {
                     run_id: run_id.clone(),
                     seq,

@@ -85,8 +85,7 @@ impl SessionService {
                 .store
                 .lock()
                 .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
-            let ceiling =
-                store
+            store
                     .permission_ceiling(parent_thread_id)
                     .map_err(|error| match error {
                         StoreError::Corrupt(ref message)
@@ -95,45 +94,13 @@ impl SessionService {
                             ServiceError::Conflict("parent_ceiling_uninitialized".into())
                         }
                         other => ServiceError::from(other),
-                    })?;
-            PermissionMode::parse(&ceiling).map_err(|e| {
-                ServiceError::InvalidInput(format!("invalid stored parent permission ceiling: {e}"))
-            })?
+                    })?
         };
-        // `parent_permission_ceiling` remains for request compatibility, but authority comes
-        // from the server-owned parent record so callers cannot raise the ceiling.
-        let permission_mode = PermissionMode::enforce_ceiling(requested_mode, Some(parent_ceiling))
-            .map_err(|e| ServiceError::InvalidInput(e.to_string()))?;
-
-        if let Some(policy) = self.delegate_policy(provider)?
-            && let Some(ceiling) = policy.limits.max_runtime_mode
-        {
-            let thread_id = parent_thread_id.to_owned();
-            let events = [DomainEvent::RunCreated {
-                thread_id: thread_id.clone(),
-            }];
-            let modes = HashMap::from([(
-                thread_id.clone(),
-                permission_mode.dispatch_modes().runtime_mode,
-            )]);
-            if runtime_mode_ceiling_refusal(ceiling, &events, &modes).is_some() {
-                return Err(ServiceError::RuntimeModeCeiling);
-            }
-        }
-
-        Ok(permission_mode)
+        authorized_mode(&self.managed_policy_path, parent_thread_id, requested_mode, provider, parent_ceiling)
     }
 
-    pub(crate) fn delegate_policy(
-        &self,
-        provider: Option<&str>,
-    ) -> Result<Option<ManagedPolicy>, ServiceError> {
-        let policy = read_managed_policy_file(&self.managed_policy_path)
-            .map_err(|_| ServiceError::Unavailable(crate::managed::UNAVAILABLE))?;
-        if provider.is_some_and(|id| !crate::managed::allows(policy.as_ref(), id)) {
-            return Err(ServiceError::ManagedProviderDenied);
-        }
-        Ok(policy)
+    pub(crate) fn delegate_policy(&self, provider: Option<&str>) -> Result<Option<ManagedPolicy>, ServiceError> {
+        delegate_policy(&self.managed_policy_path, provider)
     }
 
     /// Persists the run with its verified lineage in one write, before any
@@ -281,9 +248,13 @@ impl SessionService {
             emitted_at: now.to_rfc3339(),
         };
         let spawn_failure = event.clone();
-        let worker = std::thread::Builder::new()
+        let guard = sink.guard_launch(
+            &run.id, &run.parent_thread_id, &run.provider, PermissionMode::ReadOnly,
+        );
+        let worker = guard.map_err(std::io::Error::other).and_then(|guard| std::thread::Builder::new()
             .name("loopback-delegate".into())
             .spawn(move || {
+                let _live = guard.live;
                 let _permit = permit;
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let stopped = || cancelled.load(std::sync::atomic::Ordering::Acquire);
@@ -330,11 +301,13 @@ impl SessionService {
                 }
                 event.emitted_at = Utc::now().to_rfc3339();
                 worker_sink.emit_with_reply(event, reply.as_deref());
-            });
+            }));
         if worker.is_err() {
             self.loopback_cancels.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&run.id);
-            sink.emit(spawn_failure);
+            if !self.cancellation_pending(&run.id) {
+                sink.emit(spawn_failure);
+            }
             return Err(ServiceError::Unavailable("delegate_worker_unavailable"));
         }
         let store = self
@@ -608,6 +581,10 @@ impl SessionService {
             }
             Err(err) => {
                 release_provisioned(&provisioned);
+                // Cancellation owns the terminal event even if it raced runner registration.
+                if self.cancellation_pending(&created.id) {
+                    return Err(ServiceError::Runner(err));
+                }
                 let mut msg = err.to_string();
                 let mut end = msg.len().min(MAX_SUMMARY_BYTES);
                 while !msg.is_char_boundary(end) {
@@ -626,6 +603,10 @@ impl SessionService {
                 Err(ServiceError::Runner(err))
             }
         }
+    }
+
+    fn cancellation_pending(&self, id: &str) -> bool {
+        self.cancel_reasons.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains_key(id)
     }
 
     /// Cancel an active delegate run, persisting `cancelled` and emitting a parent wakeup
@@ -666,36 +647,30 @@ impl SessionService {
             reasons.insert(id.to_owned(), summary.clone());
         }
 
-        // Ask runner to stop the live process/handle. Even if no runner is configured or
-        // the runner reports NotFound (e.g. after a daemon restart), we still transition
-        // the persisted record and emit a wakeup event so the run cannot stay orphaned in
-        // `working`.
-        if let Some(runner) = self.runner.as_ref() {
-            match runner.cancel(id) {
-                Ok(CancelOutcome::Cancelled | CancelOutcome::NotFound) => {}
-                Ok(CancelOutcome::AlreadyTerminal(DelegateState::Cancelled)) => {}
-                Ok(CancelOutcome::AlreadyTerminal(other)) => {
-                    if let Ok(mut reasons) = self.cancel_reasons.lock() {
-                        reasons.remove(id);
-                    }
-                    return Err(ServiceError::Conflict(format!(
-                        "delegate {id} is already {other}"
-                    )));
-                }
-                Err(err) => {
-                    if let Ok(mut reasons) = self.cancel_reasons.lock() {
-                        reasons.remove(id);
-                    }
-                    return Err(ServiceError::Runner(err));
-                }
-            }
-        }
-
-        if let Some(cancelled) = self.loopback_cancels.lock()
+        // Fence a concurrent launch through terminal persistence when no local
+        // handle exists. A peer holding the lease must cancel its own child.
+        let outcome = if let Some(cancelled) = self.loopback_cancels.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner).remove(id)
         {
             cancelled.store(true, std::sync::atomic::Ordering::Release);
-        }
+            Ok(CancelOutcome::Cancelled)
+        } else {
+            self.runner.as_ref().map_or(Ok(CancelOutcome::NotFound), |r| r.cancel(id))
+        };
+        let reservation = match outcome {
+            Ok(CancelOutcome::NotFound) => self.reserve_orphan_cancel(id).map(Some),
+            Ok(CancelOutcome::Cancelled | CancelOutcome::AlreadyTerminal(DelegateState::Cancelled)) => Ok(None),
+            Ok(CancelOutcome::AlreadyTerminal(other)) => Err(ServiceError::Conflict(format!(
+                "delegate {id} is already {other}"
+            ))),
+            Err(err) => Err(ServiceError::Runner(err)),
+        };
+        let _live = reservation.inspect_err(|_| {
+            if let Ok(mut reasons) = self.cancel_reasons.lock() {
+                reasons.remove(id);
+            }
+        })?;
+
         let sink = self.coordinated_sink();
         sink.emit(CompletionEvent {
             run_id: current.id.clone(),
@@ -707,10 +682,92 @@ impl SessionService {
             emitted_at: now.to_rfc3339(),
         });
 
+        let persisted = self.get_delegate(id)?;
+        if !persisted.state.is_terminal() {
+            return Err(ServiceError::Internal("cancellation persistence failed".into()));
+        }
         if let Ok(mut reasons) = self.cancel_reasons.lock() {
             reasons.remove(id);
         }
+        Ok(persisted)
+    }
 
-        self.get_delegate(id)
+    fn reserve_orphan_cancel(&self, id: &str) -> Result<crate::storage::FileLock, ServiceError> {
+        let store = self.store.lock().map_err(|_| ServiceError::Internal("store poisoned".into()))?;
+        crate::storage::lock(&store.delegate_live_path(id)?)
+            .map_err(crate::threads::StoreError::Io)?
+            .ok_or_else(|| ServiceError::Conflict(format!("delegate {id} has a live owner")))
+    }
+}
+
+
+fn authorized_mode(
+    path: &std::path::Path,
+    parent_thread_id: &str,
+    requested_mode: Option<PermissionMode>,
+    provider: Option<&str>,
+    ceiling: String,
+) -> Result<PermissionMode, ServiceError> {
+    let parent_ceiling = PermissionMode::parse(&ceiling).map_err(|e| {
+        ServiceError::InvalidInput(format!("invalid stored parent permission ceiling: {e}"))
+    })?;
+    // `parent_permission_ceiling` remains for request compatibility, but authority comes
+    // from the server-owned parent record so callers cannot raise the ceiling.
+    let permission_mode = PermissionMode::enforce_ceiling(requested_mode, Some(parent_ceiling))
+        .map_err(|e| ServiceError::InvalidInput(e.to_string()))?;
+
+    if let Some(policy) = delegate_policy(path, provider)?
+        && let Some(ceiling) = policy.limits.max_runtime_mode
+    {
+        let thread_id = parent_thread_id.to_owned();
+        let events = [DomainEvent::RunCreated {
+            thread_id: thread_id.clone(),
+        }];
+        let modes = HashMap::from([(
+            thread_id.clone(),
+            permission_mode.dispatch_modes().runtime_mode,
+        )]);
+        if runtime_mode_ceiling_refusal(ceiling, &events, &modes).is_some() {
+            return Err(ServiceError::RuntimeModeCeiling);
+        }
+    }
+
+    Ok(permission_mode)
+}
+
+fn delegate_policy(
+    path: &std::path::Path,
+    provider: Option<&str>,
+) -> Result<Option<ManagedPolicy>, ServiceError> {
+    let policy = read_managed_policy_file(path)
+        .map_err(|_| ServiceError::Unavailable(crate::managed::UNAVAILABLE))?;
+    if provider.is_some_and(|id| !crate::managed::allows(policy.as_ref(), id)) {
+        return Err(ServiceError::ManagedProviderDenied);
+    }
+    Ok(policy)
+}
+
+
+impl super::CoordinatedSink {
+    pub(super) fn guard_launch(
+        &self, id: &str, parent: &str, provider: &str, mode: PermissionMode,
+    ) -> Result<crate::runner::LaunchGuard, ServiceError> {
+        let store = self.store.lock().map_err(|_| ServiceError::Internal("store poisoned".into()))?;
+        // Keep recovery and terminal writes excluded until the OS accepts the spawn.
+        let (guard, ceiling) = store.locked_permission_ceiling(parent)?;
+        let run = store.get_delegate(id)?;
+        if run.state != DelegateState::Starting || run.parent_thread_id != parent
+            || run.provider != provider
+            || self.cancel_reasons.lock().map_err(|_| ServiceError::Internal("cancel lock poisoned".into()))?.contains_key(id)
+        {
+            return Err(ServiceError::Conflict("delegate no longer launchable".into()));
+        }
+        if authorized_mode(&self.managed_policy_path, parent, Some(mode), Some(provider), ceiling)? != mode {
+            return Err(ServiceError::RuntimeModeCeiling);
+        }
+        let live = crate::storage::lock(&store.delegate_live_path(id)?)
+            .map_err(crate::threads::StoreError::Io)?
+            .ok_or_else(|| ServiceError::Conflict("delegate already launching".into()))?;
+        Ok(crate::runner::LaunchGuard { _store: guard, live })
     }
 }

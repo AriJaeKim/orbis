@@ -277,6 +277,30 @@ pub(crate) struct Ticket {
     epoch: String,
 }
 
+// Inline outcomes have no secondary index or reconciliation writer. Spill them
+// by digest under the journal lock. Publish first so a crash can only leave
+// two identical copies, never an unprotected retry.
+fn overflow_path(dir: &Path, key: &str) -> PathBuf {
+    dir.join(format!("execution-unknown-{key}.json"))
+}
+
+fn archived(dir: &Path, key: &str) -> io::Result<Option<Receipt>> {
+    let bytes = match storage::read(&overflow_path(dir, key), MAX_BYTES) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let receipt: Receipt = serde_json::from_slice(&bytes)?;
+    if receipt.key != key || !receipt.valid() || !inline_unknown(&receipt) {
+        return Err(storage::invalid("invalid archived execution receipt"));
+    }
+    Ok(Some(receipt))
+}
+
+fn inline_unknown(r: &Receipt) -> bool {
+    r.phase == Phase::OutcomeUnknown && !r.delegate && r.peer.is_none() && r.worker.is_none()
+}
+
 impl Ticket {
     /// Lock covers both comparison and reservation across daemon instances.
     /// Never evict an active claim or an unexpired idempotency guarantee.
@@ -296,14 +320,16 @@ impl Ticket {
         let mut owner = Owner::new()?;
         mutate(dir, |rows, now| {
             rows.retain(|r| {
-                (r.phase == Phase::OutcomeUnknown && (r.delegate || r.worker.is_some()))
+                r.phase == Phase::OutcomeUnknown // Age cannot prove an effect did not happen.
                     || r.worker.as_ref().is_some_and(|w| !w.projected)
                     || r.finished_ms.is_none_or(|time| now.saturating_sub(time) < TTL_MS)
             });
-            if let Some(r) = rows.iter().find(|r| r.key == key) {
+            if let Some(r) = rows.iter().find(|r| r.key == key).cloned().map_or_else(
+                || archived(dir, &key), |row| Ok(Some(row)),
+            )? {
                 return Ok((
                     if r.fingerprint == fingerprint {
-                        Admission::Replay(r.clone())
+                        Admission::Replay(r)
                     } else {
                         Admission::Conflict
                     },
@@ -326,13 +352,19 @@ impl Ticket {
             if delegate && rows.iter().any(|r| r.delegate && r.root == root) {
                 return Ok((Admission::Conflict, false));
             }
-            if rows.len() >= MAX_TRACKED_REQUEST_IDS
-                || loop_key.is_some()
+            if loop_key.is_some()
                     && rows
                         .iter()
                         .any(|r| r.loop_key == loop_key && r.finished_ms.is_none())
             {
                 return Ok((Admission::Busy, false));
+            }
+            if rows.len() >= MAX_TRACKED_REQUEST_IDS {
+                let Some(index) = rows.iter().position(inline_unknown) else {
+                    return Ok((Admission::Busy, false));
+                };
+                let row = rows.swap_remove(index);
+                storage::atomic(&overflow_path(dir, &row.key), &serde_json::to_vec(&row)?, None)?;
             }
             let ticket = Ticket {
                 dir: dir.into(),

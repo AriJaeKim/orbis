@@ -35,6 +35,12 @@ pub struct OutputChunk {
     pub text: String,
 }
 
+/// The store lock fences spawn. The per-run lock follows the live worker.
+pub struct LaunchGuard {
+    pub(crate) _store: std::fs::File,
+    pub(crate) live: crate::storage::FileLock,
+}
+
 /// Receiver for delegate output and completion events.
 pub trait CompletionSink: Send + Sync {
     fn emit(&self, event: CompletionEvent);
@@ -48,6 +54,11 @@ pub trait CompletionSink: Send + Sync {
 
     fn intentional_exits_enabled(&self) -> bool {
         true
+    }
+
+    /// Hold the shared store lock across spawn for persisted delegates.
+    fn launch_guard(&self, _request: &RunRequest) -> std::io::Result<Option<LaunchGuard>> {
+        Ok(None)
     }
 
     /// Fence argv-based launches before the child can execute.
