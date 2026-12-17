@@ -68301,6 +68301,10 @@ function fwRecentWork(host, work) {
       saveMainConsoleSnapshot();
     }
     nativeT3 = null;
+    if (loadThread._abort) {
+      try { loadThread._abort.abort("superseded"); } catch (_) {}
+      loadThread._abort = null;
+    }
     setActiveChatThread(tid);
     window.__fwSyncComposerButtons?.();
     window.chatContext?.select(known);
@@ -68370,20 +68374,58 @@ function fwRecentWork(host, work) {
       if (fastSub && renderSubagentThreadFallback(fastSub, tsDirect)) return;
     }
     let work = known, last = localThreadsCache.get(tid)?.at(-1) || known?.messages?.at(-1);
-    if (tsDirect && prevTid !== tid) tsDirect.textContent = "Loading conversation…";
+    const THREAD_LOAD_MAX_BYTES = 768 * 1024;
+    const THREAD_LOAD_TIMEOUT_MS = 15_000;
+    const cursor = opts && typeof opts.cursor === "string" && opts.cursor ? opts.cursor : null;
+    const maxBytes = (opts && Number(opts.maxBytes) > 0) ? Math.floor(Number(opts.maxBytes)) : THREAD_LOAD_MAX_BYTES;
+    const timeoutMs = (opts && Number(opts.timeoutMs) > 0) ? Number(opts.timeoutMs) : THREAD_LOAD_TIMEOUT_MS;
+    if (!cursor && tsDirect && (prevTid !== tid || tsDirect.querySelector?.(".fw-thread-load-error"))) {
+      tsDirect.textContent = "Loading conversation…";
+    }
     reattachWorkingTurn(tsDirect, work, last);
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    let timedOut = false;
+    let timeoutId = null;
+    if (ctrl) {
+      loadThread._abort = ctrl;
+      if (typeof setTimeout === "function") {
+        timeoutId = setTimeout(() => {
+          timedOut = true;
+          try { ctrl.abort("timeout"); } catch (_) {}
+        }, timeoutMs);
+      }
+    }
     try {
-      const resp = await fetch("/v1/threads/" + encodeURIComponent(tid), { credentials: "same-origin" });
-      if (!resp.ok) throw new Error("HTTP " + resp.status);
+      const threadUrl = "/v1/threads/" + encodeURIComponent(tid) + "?max_bytes=" + maxBytes + (cursor ? "&cursor=" + encodeURIComponent(cursor) : "");
+      const fetchInit = ctrl ? { credentials: "same-origin", signal: ctrl.signal } : { credentials: "same-origin" };
+      const resp = await fetch(threadUrl, fetchInit);
+      if (ctrl && loadThread._abort !== ctrl) return;
+      if (!resp.ok) {
+        if (cursor && resp.status === 409) {
+          if (timeoutId !== null && typeof clearTimeout === "function") clearTimeout(timeoutId);
+          if (ctrl && loadThread._abort === ctrl) loadThread._abort = null;
+          return loadThread(tid, null, null, { silent: true, maxBytes, timeoutMs });
+        }
+        const err = new Error(resp.status === 413 ? "Message exceeds page size limit (HTTP 413)" : ("HTTP " + resp.status));
+        err.status = resp.status;
+        throw err;
+      }
       const data = await resp.json();
-      if (activeThreadId !== tid) return;
+      if (activeThreadId !== tid || (ctrl && loadThread._abort !== ctrl)) return;
       const thread = data.thread || data;
       const serverMsgs = Array.isArray(data.messages) ? data.messages : (Array.isArray(thread.messages) ? thread.messages : []);
       window.chatContext?.refresh(thread);
       const cachedMsgs = localThreadsCache.get(String(tid)) || [];
-      const msgs = fwPickThreadMessages(serverMsgs, cachedMsgs, thread);
+      let msgs;
+      if (cursor && Array.isArray(opts?.prependTo)) {
+        const seenIds = new Set(opts.prependTo.map((m) => m && m.id).filter(Boolean));
+        const older = serverMsgs.filter((m) => !m || !m.id || !seenIds.has(m.id));
+        msgs = older.concat(opts.prependTo);
+      } else {
+        msgs = fwPickThreadMessages(serverMsgs, cachedMsgs, thread);
+      }
       if (msgs !== cachedMsgs) fwSyncThreadCache(localThreadsCache, tid, msgs);
-      if (msgs === serverMsgs) budgetConfirmedHistory(tid);
+      if (msgs === serverMsgs || cursor) budgetConfirmedHistory(tid);
       if (Array.isArray(thread.clear_events) && thread.clear_events.length > 0) {
         const lastClear = thread.clear_events[thread.clear_events.length - 1];
         const marker = String(lastClear?.handoff_message_id || lastClear?.cleared_at || thread.clear_events.length);
@@ -68394,47 +68436,104 @@ function fwRecentWork(host, work) {
       work = { ...(thread.status || thread.state ? thread : work), messages: msgs };
       last = msgs.at(-1);
       renderConversation(tid, thread, msgs, delegates, false, data.traces || thread.traces);
+      const olderCursor = data.has_more === true && typeof data.older_cursor === "string" && data.older_cursor ? data.older_cursor : null;
+      if (olderCursor && tsDirect && typeof document !== "undefined" && typeof document.createElement === "function") {
+        const olderBar = document.createElement("div");
+        olderBar.className = "live-empty-note fw-thread-older-bar";
+        const olderBtn = document.createElement("button");
+        olderBtn.type = "button";
+        olderBtn.className = "mini-btn fw-thread-older-btn";
+        olderBtn.textContent = "Load older messages";
+        olderBtn.addEventListener("click", () => {
+          olderBtn.disabled = true;
+          olderBtn.textContent = "Loading older messages…";
+          void loadThread(tid, null, null, { cursor: olderCursor, prependTo: msgs, silent: true, maxBytes, timeoutMs });
+        });
+        olderBar.appendChild(olderBtn);
+        if (typeof tsDirect.prepend === "function") tsDirect.prepend(olderBar);
+        else if (typeof tsDirect.insertBefore === "function") tsDirect.insertBefore(olderBar, tsDirect.firstChild || null);
+        else tsDirect.appendChild(olderBar);
+      }
     } catch (e) {
-      if (activeThreadId !== tid) return;
+      if (activeThreadId !== tid || (ctrl && loadThread._abort !== ctrl)) return;
       if (tid === MAIN_CONSOLE_ID) { restoreMainConsoleView(); return; }
       const ts = (isDockedOrch && orchStream) ? orchStream : streamEl;
-      if (localThreadsCache.has(String(tid))) {
+      if (!cursor && localThreadsCache.has(String(tid))) {
         const localThr = (allThreads || []).find((t) => String(t && (t.thread_id || t.id) || "") === String(tid));
         const localMsgs = localThreadsCache.get(String(tid)) || [];
         if (ts) renderConversation(tid, localThr || {}, localMsgs, []);
         return;
       }
-      const subMatch = typeof findSubagentById === "function" ? findSubagentById(tid) : null;
-      if (subMatch && renderSubagentThreadFallback(subMatch, ts)) { work = subMatch; last = null; return; }
-      const schedMatch = (allSchedules || []).find((s) => s && (String(s.thread_id || "") === String(tid) || String(s.output_thread_id || "") === String(tid) || String(s.target_thread_id || "") === String(tid) || String(s.id || "") === String(tid)));
-      if (schedMatch) {
-        return loadThread("schedule:" + (schedMatch.id || schedMatch.schedule_id || schedMatch.name || tid));
+      if (!cursor) {
+        const subMatch = typeof findSubagentById === "function" ? findSubagentById(tid) : null;
+        if (subMatch && renderSubagentThreadFallback(subMatch, ts)) { work = subMatch; last = null; return; }
+        const schedMatch = (allSchedules || []).find(
+          (s) =>
+            s &&
+            (String(s.thread_id || "") === String(tid) ||
+              String(s.output_thread_id || "") === String(tid) ||
+              String(s.target_thread_id || "") === String(tid) ||
+              String(s.id || "") === String(tid))
+        );
+        if (schedMatch) {
+          return loadThread("schedule:" + (schedMatch.id || schedMatch.schedule_id || schedMatch.name || tid));
+        }
       }
-      const knownThr = (allThreads || []).concat(archivedThreads || []).find((t) => t && String(t.thread_id || t.id || "") === String(tid));
-      if (knownThr && ts) {
+      const errMsg = timedOut
+        ? "Timed out loading conversation. The request took too long."
+        : ("Could not load conversation: " + String(e && e.message ? e.message : e));
+      const knownThr = (allThreads || []).concat(typeof archivedThreads !== "undefined" && archivedThreads ? archivedThreads : []).find((t) => t && String(t.thread_id || t.id || "") === String(tid));
+      if (knownThr && !cursor) {
         const kTitle = String(knownThr.title || knownThr.name || tid);
         if (titleEl) titleEl.textContent = kTitle;
         if (orchTitleEl) orchTitleEl.textContent = kTitle;
         if (srcTagEl) srcTagEl.textContent = formatThreadSource(knownThr);
-        ts.innerHTML = "";
-        if (knownThr.snippet || knownThr.preview) {
-          const row = document.createElement("article");
-          row.className = "orch-entry";
-          row.dataset.kind = "assistant";
-          const h = document.createElement("strong");
-          h.textContent = kTitle;
-          const b = document.createElement("div");
-          b.className = "fw-md";
-          b.textContent = String(knownThr.snippet || knownThr.preview);
-          row.append(h, b);
-          ts.appendChild(row);
-        } else {
-          ts.innerHTML = '<div class="fw-gemini-empty"><div class="fw-gemini-sub">' + esc(kTitle) + '</div><div class="live-empty-note">Ready for your next message.</div></div>';
-        }
-        return;
       }
-      if (ts) ts.innerHTML = '<div class="live-empty-note">Could not load thread: ' + esc(e && e.message ? e.message : e) + '</div>';
+      if (ts) {
+        if (typeof document !== "undefined" && typeof document.createElement === "function" && typeof ts.replaceChildren === "function") {
+          const errBox = document.createElement("div");
+          errBox.className = "live-empty-note fw-thread-load-error";
+          errBox.setAttribute("role", "alert");
+          const msgSpan = document.createElement("span");
+          msgSpan.textContent = errMsg + " ";
+          const retryBtn = document.createElement("button");
+          retryBtn.type = "button";
+          retryBtn.className = "mini-btn fw-thread-retry-btn";
+          retryBtn.textContent = "Retry";
+          retryBtn.addEventListener("click", () => {
+            void loadThread(tid, null, null, cursor ? { cursor, prependTo: opts?.prependTo, silent: true, maxBytes, timeoutMs } : { maxBytes, timeoutMs });
+          });
+          errBox.append(msgSpan, retryBtn);
+          if (cursor) {
+            ts.querySelector?.(".fw-thread-older-bar")?.remove?.();
+            ts.querySelector?.(".fw-thread-load-error")?.remove?.();
+            if (typeof ts.prepend === "function") ts.prepend(errBox);
+            else if (typeof ts.insertBefore === "function") ts.insertBefore(errBox, ts.firstChild || null);
+            else ts.appendChild(errBox);
+          } else {
+            const nodes = [errBox];
+            if (knownThr && (knownThr.snippet || knownThr.preview)) {
+              const row = document.createElement("article");
+              row.className = "orch-entry";
+              row.dataset.kind = "assistant";
+              const h = document.createElement("strong");
+              h.textContent = String(knownThr.title || knownThr.name || tid);
+              const b = document.createElement("div");
+              b.className = "fw-md";
+              b.textContent = String(knownThr.snippet || knownThr.preview);
+              row.append(h, b);
+              nodes.push(row);
+            }
+            ts.replaceChildren(...nodes);
+          }
+        } else {
+          const safeMsg = typeof esc === "function" ? esc(errMsg) : errMsg;
+          ts.innerHTML = '<div class="live-empty-note fw-thread-load-error" role="alert">' + safeMsg + '</div>';
+        }
+      }
     } finally {
+      if (timeoutId !== null && typeof clearTimeout === "function") clearTimeout(timeoutId);
+      if (ctrl && loadThread._abort === ctrl) loadThread._abort = null;
       if (activeThreadId === tid) reattachWorkingTurn(tsDirect, work, last);
     }
   }
