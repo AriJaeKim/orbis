@@ -36849,7 +36849,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       }
       return Promise.resolve(submitComposer(undefined, {
         promptId, skipNlRoute: true, skipEnsureThread: true, livePrompt: promptText, receipt,
-        sideChat: opts?.sideChat, afterSendPaint, project: createdProject,
+        steerModel: opts?.steerModel, sideChat: opts?.sideChat, afterSendPaint, project: createdProject,
         targetThreadId: stayTargetId || undefined, attachments,
       })).then((result) => {
         if (result?.ok || result?.aborted) {
@@ -37018,6 +37018,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           keepAsFollowUp(STEER_STATE_FOLLOW_UP, data.steer.id);
           return true;
         }
+        setSteerState("Queued for the next turn");
         if (sq) sq.trackSteer(promptId, threadKey, data.steer.id);
         return true;
       }).catch(uncertain);
@@ -38089,6 +38090,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       window.chatContext?.begin(activePromptId);
       const promptPayload = {
           prompt_id: activePromptId,
+          ...(submitOpts?.livePrompt && window.__fwSteerQueue ? { client_steer_followup: true } : {}),
           ...(submitOpts?.livePrompt && replyThreadId ? { thread_id: replyThreadId } : {}),
           prompt,
           history: historyPayload,
@@ -38196,6 +38198,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         delete promptPayload.model;
         delete promptPayload.resolved_model;
         if (sel.effort === "Auto") delete promptPayload.effort;
+      }
+      if (submitOpts?.steerModel === "gpt-6.3-astra") {
+        Object.assign(promptPayload, { provider: "codex", model: submitOpts.steerModel, effort: "Auto" });
+        delete promptPayload.resolved_model;
       }
       // Claude-only permission mode: omitted for ad-hoc, backlog and explicit non-Claude sends.
       const promptBody = JSON.stringify({
@@ -64384,6 +64390,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     let result;
     try {
       result = await window.__fwOrchDispatchPrompt?.(item.text, {
+        steerModel: item.steerId && /^\s*(?:please\s+)?(?:use|switch to)\s+(?:gpt-6\.3-)?astra\b/i.test(item.text)
+          ? "gpt-6.3-astra" : undefined,
         sideChat: !!side, queued: true, skipEnsureThread: true, skipNlRoute: true,
         targetThreadId: window.__fwActiveChatThreadId, attachments, promptId: item.id
       });

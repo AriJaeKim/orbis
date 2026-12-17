@@ -6885,6 +6885,17 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
         assert_ne!(resp.status, 200);
         assert_eq!(queue.list("pr_solo_err")[0].message, MID_TURN_STEER);
 
+        // Web clients recover by prompt ID even when recording to a thread.
+        let (resp, _) = run(false, json!({
+            "prompt": "go", "provider": "codex", "thread_id": "thr_web",
+            "prompt_id": "pr_web", "client_steer_followup": true
+        }));
+        let web = parse_json_body(&resp);
+        assert_eq!(web["ack_required"], true);
+        assert_eq!(web["drained_steers"][0]["message"], MID_TURN_STEER);
+        assert_eq!(json!(queue.claim("pr_web")), web["drained_steers"]);
+        assert!(queue.list("thr_web").is_empty());
+
         // Thread turn: the steer is carried to the thread and applied by its next turn.
         let (resp, _) = run(false, json!({
             "prompt": "go", "provider": "claude", "thread_id": "thr_carry", "prompt_id": "pr_thr_1"

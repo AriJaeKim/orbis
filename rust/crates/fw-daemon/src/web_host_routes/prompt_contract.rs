@@ -39,6 +39,9 @@ pub struct PromptRequest {
     pub read_only: Option<bool>,
     #[serde(default)]
     pub prompt_id: Option<String>,
+    /// The client persists and acknowledges unread prompt steers before resubmitting.
+    #[serde(default)]
+    pub client_steer_followup: bool,
     #[serde(default)]
     pub thread_id: Option<String>,
     /// Dispatch using the stored thread's settings/history and save the turn there.

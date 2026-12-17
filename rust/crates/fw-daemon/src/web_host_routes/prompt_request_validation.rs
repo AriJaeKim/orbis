@@ -22,6 +22,8 @@ pub(super) struct PromptOptions {
     pub max_agents: Option<String>,
     pub device_tier_override: Option<DeviceTier>,
     pub prompt_id: Option<String>,
+    /// The client persists and acknowledges unread prompt steers before resubmitting.
+    pub client_steer_followup: bool,
     pub thread_id: Option<String>,
 }
 
@@ -305,6 +307,7 @@ pub(super) fn validate_prompt(
         None => None,
     };
 
+    let client_steer_followup = req.client_steer_followup;
     Continue(ValidatedPrompt {
         req,
         options: PromptOptions {
@@ -312,6 +315,7 @@ pub(super) fn validate_prompt(
             max_agents,
             device_tier_override,
             prompt_id,
+            client_steer_followup,
             thread_id,
         },
     })

@@ -176,6 +176,25 @@ function mountComposer({ savedMode = "auto", initialQueue = null, running = true
   };
 }
 
+test("unread Astra steer persists once, acknowledges and dispatches on its thread", async () => {
+  const m = mountComposer({ running: false });
+  const steers = [{ id: "steer_1", message: "Use Astra for the analysis" }];
+  const acks = [];
+  m.ctx.fetch = async (_, opts) => {
+    if (opts.method === "POST") {
+      assert.equal(m.storedItems().length, 1);
+      acks.push(JSON.parse(opts.body));
+    }
+    return { ok: true, json: async () => ({ steers, ack_required: true }) };
+  };
+  await m.win.__fwSteerQueue.sweep("p1", "t1", steers, true);
+  assert.deepEqual(acks, [{ id: "p1", ack_ids: ["steer_1"] }]);
+  await m.fireTimers();
+  assert.equal(m.calls.dispatches.length, 1);
+  assert.equal(m.calls.dispatches[0].opts.targetThreadId, "t1");
+  assert.equal(m.calls.dispatches[0].opts.steerModel, "gpt-6.3-astra");
+});
+
 test("running turn + empty composer keeps Stop button and hides inline Stop", () => {
   const m = mountComposer({ running: true });
   assert.equal(m.send.innerHTML, "■");

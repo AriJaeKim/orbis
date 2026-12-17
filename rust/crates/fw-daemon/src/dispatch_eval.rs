@@ -970,6 +970,10 @@ pub(crate) fn evaluate_for_tier(
         effective_risk = RiskLevel::High;
         escalated_risk = true;
     }
+    let prefer_astra = selection.policy.is_some_and(|p| {
+        p.category == crate::auto_policy::CATEGORY_RESEARCH_ANALYSIS
+            && p.is_candidate_capable("codex", ASTRA_MODEL)
+    }) && selection.rule.and_then(|r| r.pinned_provider()).is_none();
     let tier = selection
         .tier
         .unwrap_or_else(|| select_tier(req.task_kind, effective_risk, req.effective_scope()));
@@ -987,7 +991,10 @@ pub(crate) fn evaluate_for_tier(
     let mut ranked = Vec::new();
 
     for provider in ProviderKind::ALL {
-        let model_pair = worker_model(provider, tier, req, selection.rule, selection.policy.is_some_and(|p| p.ml_isolation()));
+        let model_pair = worker_model(
+            provider, tier, req, selection.rule,
+            selection.policy.is_some_and(|p| p.ml_isolation()), prefer_astra,
+        );
         let (model_name, effort) = match model_pair {
             Some((m, e)) => (Some(m.to_owned()), Some(e)),
             None => (None, None),
@@ -1150,6 +1157,7 @@ pub(crate) fn evaluate_for_tier(
     let priority = |c: &RankedChoice| {
         (
             !c.auto_burn,
+            prefer_astra && c.model != ASTRA_MODEL,
             c.is_metered,
             c.effective_util_bps,
             c.session_bps,
@@ -1355,6 +1363,24 @@ mod tests {
             touches_ml: None,
             prompt_context: None,
         }
+    }
+
+    #[test]
+    fn research_auto_prefers_astra_only_after_admission() {
+        let mut policy = crate::auto_router::AutoRoutePolicy::default();
+        policy.category = crate::auto_policy::CATEGORY_RESEARCH_ANALYSIS.into();
+        let route = |usage| evaluate_for_tier(
+            &req(TaskKind::Research, RiskLevel::Medium),
+            &healthy_meters(20.0, usage, 10.0),
+            &json!({}), None, now(),
+            TierSelection {
+                is_orchestrator: false, tier: Some(ModelTier::MidWeight),
+                rule: None, policy: Some(&policy),
+            },
+            |kind| matches!(kind, ProviderKind::Codex | ProviderKind::Antigravity),
+        );
+        assert_eq!(route(35.0).model.as_deref(), Some(ASTRA_MODEL));
+        assert_eq!(route(90.0).provider, Some(ProviderKind::Antigravity));
     }
 
     #[test]

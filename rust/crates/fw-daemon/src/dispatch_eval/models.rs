@@ -83,6 +83,7 @@ pub(super) fn worker_model(
     req: &DispatchEvalRequest,
     rule: Option<&crate::auto_task_routing::AutoRoutingRule>,
     ml_isolation: bool,
+    prefer_astra: bool,
 ) -> Option<(&'static str, EffortLevel)> {
     let (model, effort) = model_for(provider, tier)?;
     let model = if let Some((_, pinned)) = rule
@@ -90,6 +91,8 @@ pub(super) fn worker_model(
         .filter(|(kind, _)| *kind == provider)
     {
         pinned
+    } else if prefer_astra && provider == ProviderKind::Codex {
+        ASTRA_MODEL
     } else if provider == ProviderKind::Codex
         && tier == ModelTier::MidWeight
         && req.task_kind == TaskKind::Fix

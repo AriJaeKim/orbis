@@ -79,6 +79,37 @@ impl RagVectorProvider for GoldenIndex {
 }
 
 #[test]
+fn slow_vectors_leave_time_to_return_scoped_lexical_hits() {
+    struct Slow;
+    impl RagVectorProvider for Slow {
+        fn query(&self, _: &str, _: Option<&str>, _: bool) -> Option<CompactQuery> {
+            std::thread::sleep(Duration::from_millis(500));
+            None
+        }
+    }
+    let retriever = CompositeLocalRagRetriever::new()
+        .with_rag_backend(Arc::new(GoldenIndex))
+        .with_vectors(Arc::new(Slow))
+        .with_vector_stage_timeout(Duration::from_secs(1));
+    let stage = DynamicRagStage::with_static_policy(
+        RagPolicyConfig { stage_timeout_ms: 250, ..automatic_policy() },
+        Some(Arc::new(retriever)),
+    );
+    let prompt = "Explain how the overall architecture compares local and cloud routing";
+    let mut input = RagRouteInput::for_prompt(prompt);
+    input.category = Some(crate::auto_policy::CATEGORY_RESEARCH_ANALYSIS);
+    input.project = Some("demo");
+    let result = stage.execute(&input, prompt);
+    assert_eq!(result.decision.engine, RagEngineKind::Hybrid);
+    assert_eq!(result.trace.rag_status, "ok");
+    assert!(result.trace.rag_hits > 0 && result.trace.injected_bytes > 0);
+    assert_eq!(
+        result.trace.stage_timings.vector_fallback_reason,
+        Some(VectorFallbackReason::StageTimeout)
+    );
+}
+
+#[test]
 fn hybrid_compact_consensus_and_skipped_stages() {
     let retriever = CompositeLocalRagRetriever::new()
         .with_rag_backend(Arc::new(GoldenIndex))

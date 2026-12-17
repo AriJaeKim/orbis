@@ -44,11 +44,12 @@ pub(super) fn execution_response(
     let thread_id = &options.thread_id;
     let trace_store = config.map(|cfg| cfg.prompt_trace_store.as_ref());
     // Steers posted against this prompt_id mid-turn were never read by the CLI. Never drop them:
+    // Clients with durable follow-up queues retain prompt ownership. For other clients,
     // carry them to the thread queue (applied by the next turn, on every outcome) or, without a
     // thread, return them as `drained_steers` on success and otherwise leave them queued for
     // `GET /v1/prompt/steer?id=<prompt_id>&drain=1`.
     let carried_steers = match (prompt_id.as_deref(), thread_id.as_deref(), config) {
-        (Some(pid), Some(tid), Some(cfg)) => {
+        (Some(pid), Some(tid), Some(cfg)) if !options.client_steer_followup => {
             let carried = cfg.prompt_steer_queue.carry_over(pid, tid);
             if carried > 0 {
                 cfg.prompt_trace_store.push_event(
@@ -173,7 +174,9 @@ pub(super) fn execution_response(
                 body_obj.insert("applied_steers".to_owned(), val);
             }
             let drained_prompt_steers = match (prompt_id.as_deref(), thread_id.as_deref(), config) {
-                (Some(pid), None, Some(cfg)) => cfg.prompt_steer_queue.claim(pid),
+                (Some(pid), thread, Some(cfg)) if thread.is_none() || options.client_steer_followup => {
+                    cfg.prompt_steer_queue.claim(pid)
+                }
                 _ => Vec::new(),
             };
             if !drained_prompt_steers.is_empty()

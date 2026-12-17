@@ -36,6 +36,7 @@ pub struct CompositeLocalRagRetriever {
     rag_backend: Option<Arc<dyn RagBackend>>,
     vectors: Option<Arc<dyn RagVectorProvider>>,
     vector_workers: Arc<AtomicUsize>,
+    history_workers: Arc<AtomicUsize>,
     #[cfg(test)]
     vector_stage_timeout: Duration,
     federated: Option<Arc<dyn RagRetriever>>,
@@ -62,6 +63,7 @@ impl CompositeLocalRagRetriever {
             rag_backend: None,
             vectors: None,
             vector_workers: Default::default(),
+            history_workers: Default::default(),
             #[cfg(test)]
             vector_stage_timeout: Duration::from_millis(VECTOR_STAGE_TIMEOUT_MS),
             federated: None,
@@ -292,14 +294,36 @@ impl RagRetriever for CompositeLocalRagRetriever {
                 }
             }
             RagEngineKind::Hybrid => 'hybrid: {
-                // An optional backend may be absent. A failed scan cannot yield complete hits.
-                let Ok(threads) = self.query_threads(query, project, max_hits, metadata_only)
-                else {
-                    times.lexical_ms = Some(elapsed_ms(started));
-                    break 'hybrid RagRetrievalOutcome::Unavailable;
-                };
+                // Run the full history scan alongside SQLite. Keep worker admission
+                // charged until the scan exits, even when the caller stops waiting.
+                let history = self.thread_state_dir.as_ref().and_then(|_| {
+                    let slot = WorkerSlot::acquire(&self.history_workers).ok()?;
+                    let (tx, rx) = mpsc::channel();
+                    let local = self.clone();
+                    let text = query.to_owned();
+                    let scope = project.map(str::to_owned);
+                    thread::Builder::new()
+                        .name(RAG_STAGE_WORKER_THREAD_NAME.to_owned())
+                        .spawn(move || {
+                            let _slot = slot;
+                            let _ = tx.send(local.query_threads(
+                                &text, scope.as_deref(), max_hits, metadata_only,
+                            ));
+                        }).ok()?;
+                    Some(rx)
+                });
                 let probe = self.query_index_probe(query, max_hits, false, project);
                 let tree = self.query_tree(query, project, max_hits, metadata_only);
+                let threads = match history.map(|rx| {
+                    rx.recv_timeout((timeout / 2).saturating_sub(started.elapsed()))
+                }) {
+                    Some(Ok(Ok(hits))) => hits,
+                    Some(Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected)) => {
+                        times.lexical_ms = Some(elapsed_ms(started));
+                        break 'hybrid RagRetrievalOutcome::Unavailable;
+                    }
+                    _ => None,
+                };
                 let available = probe.is_some() || threads.is_some() || tree.is_some();
                 let mut hits = tree.unwrap_or_default();
                 for hit in probe.unwrap_or_default() {
@@ -323,7 +347,8 @@ impl RagRetriever for CompositeLocalRagRetriever {
                     let cap = Duration::from_millis(VECTOR_STAGE_TIMEOUT_MS);
                     #[cfg(test)]
                     let cap = self.vector_stage_timeout;
-                    let budget = cap.min(timeout.saturating_sub(started.elapsed()));
+                    // Reserve time for visibility filtering and the outer stage response.
+                    let budget = cap.min((timeout - timeout / 5).saturating_sub(started.elapsed()));
                     let top_k = max_hits.max(1);
                     let result = run_vector_stage(
                         &self.vector_workers,
