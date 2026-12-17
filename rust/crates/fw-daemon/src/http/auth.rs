@@ -57,9 +57,8 @@ pub(super) fn scoped(
     let mut scoped = token.clone();
     scoped.browser = Browser::Denied;
     if let Some(id) = peer_id(head)
-        && matches!((head.method, head.path, head.query),
-            ("GET", "/v1/peers", Some("scope=local")) |
-            ("POST", "/v1/peers", Some("scope=delegate")))
+        && head.path == "/v1/peers" && head.cookie.is_none() && head.origin.is_none()
+        && super::peers::peer_scope(head)
         && let Ok((true, _)) = auth_store::check_session(root, token.environment, source, now, Some(id), false, true)
     {
         scoped.browser = Browser::Peer(Sha256::digest(id).into());
@@ -366,6 +365,11 @@ mod tests {
         };
         assert!(allowed("GET","/v1/peers?scope=local"));
         assert!(allowed("POST","/v1/peers?scope=delegate"));
+        assert!(allowed("POST","/v1/peers?scope=handoff"));
+        assert!(allowed("GET","/v1/peers?scope=projects"));
+        assert!(allowed("GET","/v1/peers?scope=result&id=one"));
+        assert!(!allowed("GET","/v1/peers?scope=result&id=one&id=two"));
+        assert!(!allowed("POST","/v1/peers?scope=projects"));
         for path in ["/v1/peers","/v1/threads","/v1/delegates","/v1/toggles"] {
             assert!(!allowed("GET",path),"{path}");
         }

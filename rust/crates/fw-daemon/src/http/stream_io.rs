@@ -103,11 +103,16 @@ impl LoopbackServer {
             .spawn(move || {
                 let _guards = (conn_slot, slot);
                 let response = parse_head(&raw).map(|head| {
-                    let mut response = peers::change(head.body, &balancer).unwrap_or_else(|err| err);
-                    if (200..300).contains(&response.status) && let Some(live) = live {
+                    let mut response = if let Some(id) = head.path.strip_prefix("/v1/delegates/") {
+                        peers::remote_result(&balancer, id)
+                    } else {
+                        peers::change(head.body, &balancer).unwrap_or_else(|err| err)
+                    };
+                    if head.method == "POST" && (200..300).contains(&response.status) && let Some(live) = live {
                         live.invalidate_live_cache();
                     }
                     encode_api_json(&head, &mut response);
+                    if head.method == "HEAD" { response.body.clear(); }
                     response
                 }).unwrap_or_else(|err| err);
                 write_response(&mut reply, response);

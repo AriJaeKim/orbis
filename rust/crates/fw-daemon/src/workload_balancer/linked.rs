@@ -4,6 +4,175 @@ use crate::tailnet_dispatch;
 use serde_json::Value;
 use std::net::{Ipv4Addr, ToSocketAddrs};
 
+mod results {
+    //! Wire types shared by both ends. Never deserialize a remote delegate as a local run.
+    use super::*;
+    use crate::http::peer_export::portable;
+    use crate::threads::{DelegateRun, DelegateState};
+    use fw_contract::delegation_contract::ReceiptStatus;
+
+    const MAX_OUTPUT_BYTES: usize = 8192;
+
+    #[derive(Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct SharedProject {
+        pub id: String,
+        pub name: String,
+        #[serde(rename = "repoTag")]
+        pub repo_tag: String,
+    }
+
+    impl SharedProject {
+        pub(crate) fn valid(&self) -> bool {
+            crate::design_docs::validate_project_id(&self.id).is_ok()
+                && crate::threads::validate_project_id(&self.id).is_ok()
+                && !self.name.trim().is_empty()
+                && [&self.id, &self.name, &self.repo_tag]
+                    .iter()
+                    .all(|s| s.len() <= 320 && !s.chars().any(char::is_control) && portable(s))
+        }
+    }
+
+    #[derive(Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Receipt {
+        status: ReceiptStatus,
+        summary: String,
+        duration_ms: Option<u64>,
+    }
+
+    #[derive(Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct WorkerResult {
+        schema_version: u8,
+        delegate: Agent,
+        summary: Option<String>,
+        result_receipt: Option<Receipt>,
+        transcript: Option<String>,
+        truncated: bool,
+        error: Option<DelegateState>,
+        exit_code: Option<i32>,
+    }
+
+    fn output(text: &str) -> String {
+        let clean = crate::harness_api::redact_text(text);
+        // Check the entire value before truncation. A boundary can split a credential.
+        if !portable(&clean) {
+            return "[redacted]".into();
+        }
+        clean
+            .chars()
+            .scan(0, |n, c| {
+                *n += c.len_utf8();
+                (*n <= MAX_OUTPUT_BYTES).then_some(c)
+            })
+            .collect()
+    }
+
+    impl WorkerResult {
+        pub(crate) fn new(
+            delegate: Agent,
+            run: &DelegateRun,
+            logs: Option<(String, bool)>,
+        ) -> Self {
+            Self {
+                schema_version: SCHEMA_VERSION,
+                transcript: logs.as_ref().map(|(text, _)| output(text)),
+                truncated: logs.is_some_and(|(text, gap)| gap || text.len() > MAX_OUTPUT_BYTES),
+                error: matches!(
+                    run.state,
+                    DelegateState::Failed | DelegateState::Blocked | DelegateState::Cancelled
+                )
+                .then_some(run.state),
+                exit_code: None,
+                delegate,
+                summary: run.summary.as_deref().map(output),
+                result_receipt: run.result_receipt.as_ref().map(|r| Receipt {
+                    status: r.status,
+                    summary: output(&r.summary),
+                    duration_ms: r.duration_ms,
+                }),
+            }
+        }
+
+        pub(super) fn decode(bytes: &[u8], id: &str) -> Option<Self> {
+            let mut r: Self = serde_json::from_slice(bytes).ok()?;
+            if r.schema_version != SCHEMA_VERSION || r.delegate.id != id || !r.delegate.valid() {
+                return None;
+            }
+            r.summary = r.summary.as_deref().map(output);
+            r.transcript = r.transcript.as_deref().map(output);
+            if let Some(receipt) = &mut r.result_receipt {
+                receipt.summary = output(&receipt.summary);
+            }
+            Some(r)
+        }
+
+        pub(super) fn project(self, name: &str) -> Value {
+            let mut row = project(name, &self.delegate);
+            row["summary"] = json!(self.summary);
+            row["result_receipt"] = json!(self.result_receipt);
+            // The runner persists terminal state, but no numeric process exit code.
+            row["exit_code"] = json!(self.exit_code);
+            row["transcript"] = json!(self.transcript);
+            row["truncated"] = json!(self.truncated);
+            row["error"] = match self.delegate.state {
+                DelegateState::Failed | DelegateState::Blocked | DelegateState::Cancelled => {
+                    json!(self.delegate.state)
+                }
+                _ => Value::Null,
+            };
+            row
+        }
+    }
+
+    impl Agent {
+        pub(crate) fn valid(&self) -> bool {
+            crate::threads::validate_id(&self.id).is_ok()
+                && crate::threads::validate_id(&self.parent_thread_id).is_ok()
+                && self.updated_at.parse::<DateTime<Utc>>().is_ok()
+                && self.provider.len() <= 64
+                && self.model.len() <= 256
+                && portable(&self.id)
+                && portable(&self.provider)
+                && portable(&self.model)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn peer_result_rejects_unrelated_ids_and_extra_fields_and_scrubs_remote_text() {
+            let mut wire = json!({"schema_version":SCHEMA_VERSION,"delegate":{
+            "id":"worker","parent_thread_id":"peer_123","provider":"codex","model":"example",
+            "state":"failed","updated_at":"2026-12-17T10:00:00Z"
+        },"summary":"answer","transcript":"password=hunter22","truncated":false,"error":"failed"});
+            let bytes = serde_json::to_vec(&wire).unwrap();
+            assert!(WorkerResult::decode(&bytes, "other").is_none());
+            let result = WorkerResult::decode(&bytes, "worker")
+                .unwrap()
+                .project("office.test");
+            assert_eq!(result["id"], "office.test:worker");
+            assert_eq!(result["summary"], "answer");
+            assert_eq!(result["error"], "failed");
+            assert!(!result.to_string().contains("hunter22"));
+            wire["command_plan"] = json!({});
+            assert!(WorkerResult::decode(&serde_json::to_vec(&wire).unwrap(), "worker").is_none());
+        }
+
+        #[test]
+        fn peer_output_is_bounded_and_fails_closed_before_truncation() {
+            let text = "例".repeat(MAX_OUTPUT_BYTES);
+            assert_eq!(output(&text).len(), 8190);
+            assert_eq!(output(&format!("{text} C:\\private\\key")), "[redacted]");
+            assert!(!output("password=hunter22").contains("hunter22"));
+        }
+    }
+}
+
+pub(crate) use results::{SharedProject, WorkerResult};
+
 pub(crate) const MAX_AGENTS: usize = 128;
 
 /// A process nonce rejects self-links even behind a reverse proxy or DNS alias.
@@ -36,6 +205,10 @@ pub(crate) struct Report {
     pub capacity: Capacity,
     pub models: BTreeMap<String, Vec<String>>,
     pub agents: Vec<Agent>,
+    #[serde(default)]
+    pub projects: Vec<SharedProject>,
+    #[serde(default)]
+    pub results: bool,
 }
 
 impl Report {
@@ -65,13 +238,9 @@ fn decode(bytes: &[u8]) -> Option<Report> {
     (r.schema_version == SCHEMA_VERSION
         && valid_capabilities(&r.capacity.capabilities)
         && r.agents.len() <= MAX_AGENTS
-        && r.agents.iter().all(|a| {
-            crate::threads::validate_id(&a.id).is_ok()
-                && crate::threads::validate_id(&a.parent_thread_id).is_ok()
-                && a.updated_at.parse::<DateTime<Utc>>().is_ok()
-                && a.provider.len() <= 64
-                && a.model.len() <= 256
-        })
+        && r.agents.iter().all(Agent::valid)
+        && r.projects.len() <= 64
+        && r.projects.iter().all(SharedProject::valid)
         && r.models.len() <= MAX_CAPABILITIES
         && r.models.iter().all(|(p, ids)| {
             p.len() <= 64 && ids.len() <= MAX_AGENTS && ids.iter().all(|m| m.len() <= 256)
@@ -255,25 +424,45 @@ impl WorkloadBalancer {
             json!({"node_id":name,"port":endpoint.config.port,
                 "status":if endpoint.session.is_none() {"login_required"} else if report.is_some() {"online"} else {"offline"},
                 "capacity":report.map(|r| &r.capacity), "models":report.map(|r| &r.models),
-                "agents":report.map(|r| &r.agents)})
+                "agents":report.map(|r| &r.agents), "projects":report.map(|r| &r.projects),
+                "results":report.is_some_and(|r| r.results)})
         }).collect()
     }
 
     pub(crate) fn remote_status(&self, name: &str, id: &str) -> Result<Value, Response> {
-        self.refresh_links();
-        let cache = self.cache();
-        if !cache.links.contains_key(name) {
-            return Err(error(404, "unknown_peer"));
+        let endpoint = {
+            let cache = self.cache();
+            let endpoint = cache
+                .links
+                .get(name)
+                .ok_or_else(|| error(404, "unknown_peer"))?;
+            if let Some(report) = cache.fresh(name).filter(|r| !r.results) {
+                let agent = report
+                    .agents
+                    .iter()
+                    .find(|a| a.id == id)
+                    .ok_or_else(|| error(404, "unknown_delegate"))?;
+                return Ok(project(name, agent));
+            }
+            endpoint.clone()
+        };
+        let store = crate::toggles::ToggleStore::new(&self.state_dir);
+        let reply = tailnet_dispatch::result(&store, &endpoint, id);
+        if self.cache().links.get(name) != Some(&endpoint) {
+            return Err(error(409, "peer_link_changed"));
         }
-        let report = cache
-            .fresh(name)
-            .ok_or_else(|| error(503, "peer_unavailable"))?;
-        let agent = report
-            .agents
-            .iter()
-            .find(|a| a.id == id)
-            .ok_or_else(|| error(404, "unknown_delegate"))?;
-        Ok(project(name, agent))
+        match reply {
+            Some((200, bytes)) => WorkerResult::decode(&bytes, id)
+                .map(|r| r.project(name))
+                .ok_or_else(|| error(502, "invalid_peer_result")),
+            Some((401, _)) => {
+                self.reject_session(&endpoint);
+                Err(error(401, "peer_login_required"))
+            }
+            Some((404, _)) => Err(error(404, "unknown_delegate")),
+            Some((403, _)) => Err(error(403, "peer_result_forbidden")),
+            _ => Err(error(503, "peer_unavailable")),
+        }
     }
 
     pub(crate) fn reject_session(&self, endpoint: &PeerEndpoint) {
@@ -321,10 +510,11 @@ pub(crate) fn lookup(
     let (200, bytes) = tailnet_dispatch::report(store, endpoint)? else {
         return None;
     };
+    let expected = remote_parent(endpoint.session.as_ref()?.raw_token(), id, parent);
     let mut agent = decode(&bytes)?
         .agents
         .into_iter()
-        .find(|a| a.id == id && a.parent_thread_id == remote_parent(parent))?;
+        .find(|a| a.id == id && a.parent_thread_id == expected)?;
     agent.parent_thread_id = parent.into();
     Some(json_response(
         200,
@@ -332,9 +522,32 @@ pub(crate) fn lookup(
     ))
 }
 
-pub(crate) fn remote_parent(parent: &str) -> String {
+// One synthetic parent per session and worker. The suffix binds retry reconciliation
+// to the original sender thread. Neither the credential nor its login digest is stored.
+fn owner_prefix(owner: &str, id: &str) -> String {
     use sha2::{Digest, Sha256};
-    format!("peer_{}", &hex::encode(Sha256::digest(parent))[..32])
+    let digest = Sha256::new()
+        .chain_update(b"orbis.peer.worker.v2\0")
+        .chain_update(id)
+        .chain_update(b"\0")
+        .chain_update(owner)
+        .finalize();
+    format!("peer_{}_", &hex::encode(digest)[..32])
+}
+
+pub(crate) fn owned(owner: &str, run: &crate::threads::DelegateRun) -> bool {
+    run.parent_thread_id
+        .strip_prefix(&owner_prefix(owner, &run.id))
+        .is_some_and(|suffix| suffix.len() == 24 && suffix.bytes().all(|v| v.is_ascii_hexdigit()))
+}
+
+pub(crate) fn remote_parent(owner: &str, id: &str, parent: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!(
+        "{}{}",
+        owner_prefix(owner, id),
+        &hex::encode(Sha256::digest(parent))[..24]
+    )
 }
 
 #[cfg(test)]
@@ -377,10 +590,19 @@ mod tests {
             cache.links.insert(e.name.clone(), e.clone());
             let (_, bytes) = sample(12.0).unwrap();
             let mut report = decode(&bytes).unwrap();
+            report.results = true;
+            report.projects.push(SharedProject {
+                id: "shared".into(),
+                name: "Library".into(),
+                repo_tag: "books".into(),
+            });
             report.capacity.capabilities.push("provider:agy".into());
             report.models = BTreeMap::from([
                 ("agy".into(), vec!["gemini-4-neon".into()]),
-                ("codex".into(), vec!["gpt-6.2-sol".into(), "gpt-6.3-astra".into()]),
+                (
+                    "codex".into(),
+                    vec!["gpt-6.2-sol".into(), "gpt-6.3-astra".into()],
+                ),
             ]);
             cache.observe(e, Some((200, serde_json::to_vec(&report).unwrap())));
         }

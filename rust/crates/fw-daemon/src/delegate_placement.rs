@@ -190,7 +190,9 @@ fn place_admitted_delegate(
         }
     }
     // Check caller intent before the lineage ceiling can turn a write request into read-only.
-    let requested_link = input.target_node.as_deref() == Some("auto")
+    let handoff = input.remote_project_id.is_some();
+    let implicit_link = input.provider == "auto" && input.target_node.is_none();
+    let requested_link = (handoff || implicit_link || input.target_node.as_deref() == Some("auto"))
         && peers::portable_request(&input);
     lineage.enforce_on(&mut input)?;
     let mut lineage = lineage.into_lineage();
@@ -216,7 +218,8 @@ fn place_admitted_delegate(
     use crate::workload_balancer::{BalanceDecision, PlacementScope, valid_capabilities};
     match input.target_node.as_deref() {
         None if input.required_capabilities.is_empty() => {}
-        Some("auto" | "local") if valid_capabilities(&input.required_capabilities) => {
+        Some(node) if valid_capabilities(&input.required_capabilities)
+            && (matches!(node, "auto" | "local") || (handoff && crate::workload_balancer::linked::valid_host(node))) => {
             if !balance.authenticated {
                 return Err(error(401, "unauthorized"));
             }
@@ -231,6 +234,7 @@ fn place_admitted_delegate(
     }
     // Do not append project files or scoped memories to a text-only packet.
     let packet_prompt = input.prompt.clone();
+    let implicit_portable = !implicit_link || (requested_link && peer_export::filter(&mut input.clone()).is_ok());
     let mut local_rules = balance.prepared_project.is_some();
     if balance.prepared_project.is_none() && !explicit_text && input.text_only != Some(true) {
         local_rules = svc.packet(&input.parent_thread_id, isolation.as_ref(), input.worktree.as_deref(),
@@ -337,12 +341,17 @@ fn place_admitted_delegate(
         }
         &Snapshot { status: snap.status, providers: &restricted }
     };
-    // Until linked workers can return results, never send implicit requests to them.
-    let can_link = requested_link && parent.project_id.is_none()
+    let can_link = requested_link && implicit_portable && !local_rules
+        && (handoff || parent.project_id.is_none())
         && !link_kind.requires_worktree(false)
         && isolation.is_none() && input.worktree.is_none() && input.repo_path.is_none()
         && batch.is_none() && input.parent_run_id.is_none() && balance.caller_run_id.is_none()
         && input.text_only != Some(true) && input.base_branch.is_none();
+    if handoff && (!can_link || input.target_node.as_deref().is_none_or(|node| !crate::workload_balancer::linked::valid_host(node))
+        || input.task_kind.is_none() || input.provider == "auto" || explicit_text
+        || parent.archived || input.id.is_none()) {
+        return Err(error(403, "peer_handoff_not_permitted"));
+    }
     let link_allowed = |name: &str| can_link && link_policy.as_ref().is_none_or(|(p,c)|
         crate::workload_balancer::linked::permitted(p, c, name));
     let mut preferred_peer = None;
@@ -383,7 +392,8 @@ fn place_admitted_delegate(
             let requirements = delegate_requirements(&input.required_capabilities, provider)?;
             let peers = balancer.filtered_snapshot(
                 live, Some(svc), balance.telemetry, PlacementScope::Peers, &requirements,
-                |name, report| link_allowed(name) && report.supports(provider, &route.model),
+                |name, report| link_allowed(name) && (!implicit_link || report.results)
+                    && report.supports(provider, &route.model),
             )?;
             if matches!(peers.decision, BalanceDecision::Selected { .. }) {
                 preferred_peer = Some(peers);
@@ -471,12 +481,14 @@ fn place_admitted_delegate(
             || input.repo_path.is_some()
             || batch.is_some();
         let requirements = delegate_requirements(&input.required_capabilities, runner_provider)?;
-        let scope = if local_only || prefer { PlacementScope::Local } else { PlacementScope::Fleet };
+        let scope = if handoff { PlacementScope::Peers } else if local_only || prefer { PlacementScope::Local } else { PlacementScope::Fleet };
         let placement = match preferred_peer {
             Some(placement) => placement,
             None => balancer.filtered_snapshot(
-                live, Some(svc), balance.telemetry, scope, &requirements,
-                |name, report| link_allowed(name) && report.supports(runner_provider, &model),
+                if handoff { None } else { live }, Some(svc), balance.telemetry, scope, &requirements,
+                |name, report| link_allowed(name) && report.supports(runner_provider, &model)
+                    && (!handoff || (name == target && report.results && report.projects.iter()
+                        .any(|p| Some(&p.id) == input.remote_project_id.as_ref()))),
             )?,
         };
         match placement.decision {
@@ -493,6 +505,9 @@ fn place_admitted_delegate(
                 let Some(endpoint) = placement.endpoints.get(&node_id) else {
                     return Err(error(503, "balance_peer_unavailable"));
                 };
+                if handoff && (endpoint.session.is_none() || node_id != target) {
+                    return Err(error(403, "peer_handoff_not_permitted"));
+                }
                 crate::runner::validate_delegate_fields(runner_provider, &model, &input.prompt)
                     .map_err(map_service_error)?;
                 match svc.authorized_delegate_mode(&input.parent_thread_id, Some(mode), Some(runner_provider)) {

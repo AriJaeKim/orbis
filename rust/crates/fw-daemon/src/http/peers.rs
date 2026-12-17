@@ -1,4 +1,4 @@
-//! The peer wire surface exposes local capacity and bounded worker metadata only.
+//! Only export this session’s workers and explicitly shared local projects.
 //! Never forward a local session, or aggregate remote rows into the outbound report.
 use super::*;
 use crate::live_routes::LiveServices;
@@ -6,8 +6,67 @@ use crate::model_catalog_routes::{LocalProbe, ModelCatalogProbe};
 use crate::resource_telemetry::ResourceTelemetry;
 use crate::workload_balancer::{
     PlacementScope, WorkloadBalancer,
-    linked::{Agent, MAX_AGENTS, Report, remote_parent},
+    linked::{Agent, MAX_AGENTS, Report, SharedProject, WorkerResult, owned, remote_parent},
 };
+
+pub(super) fn remote_result(b: &WorkloadBalancer, id: &str) -> Response {
+    let Some((node, remote)) = id.split_once(':') else {
+        return error(400, "invalid_id");
+    };
+    if !crate::workload_balancer::linked::valid_host(node) || validate_id(remote).is_err() {
+        return error(400, "invalid_id");
+    }
+    match b.remote_status(node, remote) {
+        Ok(delegate) => json_response(
+            200,
+            &json!({"schema_version": SCHEMA_VERSION, "delegate":delegate}),
+        ),
+        Err(e) => e,
+    }
+}
+
+fn result_id(query: &str) -> Option<&str> {
+    query
+        .strip_prefix("scope=result&id=")
+        .filter(|id| validate_id(id).is_ok())
+}
+
+pub(super) fn peer_scope(head: &Head<'_>) -> bool {
+    match (head.method, head.query) {
+        ("GET", Some("scope=local" | "scope=projects"))
+        | ("POST", Some("scope=delegate" | "scope=handoff")) => true,
+        ("GET", Some(query)) => result_id(query).is_some(),
+        _ => false,
+    }
+}
+
+fn shared_projects(
+    store: Option<&ToggleStore>,
+    ids: &[String],
+) -> Result<Vec<SharedProject>, Response> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let dir = store
+        .ok_or_else(|| error(503, "projects_unavailable"))?
+        .state_dir();
+    let rows = projects::read_projects(&dir.join("projects.json"))?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            let id = row["id"].as_str()?;
+            if row["archived"] == true || !ids.iter().any(|v| v == id) {
+                return None;
+            }
+            let p = SharedProject {
+                id: id.into(),
+                name: row["name"].as_str()?.into(),
+                repo_tag: row["repoTag"].as_str().unwrap_or_default().into(),
+            };
+            p.valid().then_some(p)
+        })
+        .collect())
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, tag = "action", rename_all = "snake_case")]
@@ -54,7 +113,9 @@ pub(super) fn portable_request(input: &CreateDelegateBody) -> bool {
         .task_packet
         .as_ref()
         .is_some_and(|p| p.requires_worktree())
-        && !input.capability_grant.is_some_and(|grant| grant.edit)
+        && !input.capability_grant.is_some_and(|grant| {
+            grant.edit || grant.delegate || grant.publish || grant.merge || grant.test
+        })
 }
 
 fn metadata(run: crate::threads::DelegateRun) -> Agent {
@@ -69,6 +130,8 @@ fn metadata(run: crate::threads::DelegateRun) -> Agent {
 }
 
 fn report(
+    owner: &str,
+    projects: Vec<SharedProject>,
     snap: &Snapshot<'_>,
     b: &WorkloadBalancer,
     svc: &SessionService,
@@ -113,10 +176,11 @@ fn report(
         }
     }
     let agents = svc
-        .list_peer_delegates(MAX_AGENTS)
+        .list_peer_delegates(MAX_AGENTS, owner)
         .map_err(map_service_error)?
         .into_iter()
         .map(metadata)
+        .filter(Agent::valid)
         .collect();
     Ok(json_response(
         200,
@@ -124,6 +188,8 @@ fn report(
             schema_version: SCHEMA_VERSION,
             capacity: snapshot.local,
             models,
+            projects,
+            results: true,
             agents
         }),
     ))
@@ -131,7 +197,9 @@ fn report(
 
 #[allow(clippy::too_many_arguments)]
 fn receive(
-    body: &[u8],
+    head: &Head<'_>,
+    owner: &str,
+    project_ids: &[String],
     b: &WorkloadBalancer,
     svc: &SessionService,
     snap: &Snapshot<'_>,
@@ -141,7 +209,18 @@ fn receive(
     telemetry: Option<&ResourceTelemetry>,
     now: DateTime<Utc>,
 ) -> Result<Response, Response> {
-    let mut input: CreateDelegateBody = parse_json_body(body)?;
+    let mut input: CreateDelegateBody = parse_json_body(head.body)?;
+    let handoff = head.query == Some("scope=handoff");
+    if handoff != input.remote_project_id.is_some() || head.fw_run_id.is_some() {
+        return Err(error(403, "peer_task_not_permitted"));
+    }
+    if handoff
+        && !shared_projects(toggles, project_ids)?
+            .iter()
+            .any(|p| Some(&p.id) == input.remote_project_id.as_ref())
+    {
+        return Err(error(403, "peer_project_not_shared"));
+    }
     input.provider = provider_key(&input.provider).into();
     // Never attach peer work to an arbitrary existing local project or worktree.
     if input.target_node.as_deref() != Some("local")
@@ -172,8 +251,10 @@ fn receive(
         .ok_or_else(|| error(400, "missing_delegate_id"))?;
     validate_id(&id).map_err(|_| error(400, "invalid_delegate_id"))?;
     validate_id(&input.parent_thread_id).map_err(|_| error(400, "invalid_parent_thread_id"))?;
+    peer_export::filter(&mut input)?;
+    let project_id = input.remote_project_id.take();
     let original = input.parent_thread_id;
-    input.parent_thread_id = remote_parent(&original);
+    input.parent_thread_id = remote_parent(owner, &id, &original);
     input.capability_grant = Some(fw_contract::delegation_contract::CapabilityGrant::NONE);
     let title = "Peer workers";
     match svc.get_thread(&input.parent_thread_id) {
@@ -187,16 +268,31 @@ fn receive(
                         .model
                         .clone()
                         .ok_or_else(|| error(400, "missing_model"))?,
-                    project_id: None,
+                    project_id: project_id.clone(),
                 },
                 now,
             )
             .map_err(map_service_error)?;
         }
-        Ok(t) if t.project_id.is_none() && t.title == title => {}
+        Ok(t) if t.project_id == project_id && t.title == title && !t.archived => {}
         _ => return Err(error(409, "peer_parent_conflict")),
     }
+    // Do not ground untrusted tasks with this machine's personal or project
+    // memories. A mandatory local rule cannot be dropped or shown to the peer.
+    if svc
+        .packet(
+            &input.parent_thread_id,
+            None,
+            None,
+            &mut input.prompt,
+            Some(0),
+        )
+        .map_err(map_service_error)?
+    {
+        return Err(error(409, "peer_requires_local_policy"));
+    }
     let balance = BalanceContext {
+        prepared_project: Some(project_id.as_deref()),
         balancer: Some(b),
         live,
         telemetry,
@@ -238,10 +334,13 @@ pub(super) fn respond(
     let Some(b) = balancer else {
         return error(503, "balance_unavailable");
     };
-    if head.query.is_some() && !crate::toggles::FleetSharingConfig::from_store(toggles).services {
+    let sharing = crate::toggles::FleetSharingConfig::from_store(toggles);
+    if head.query.is_some() && !sharing.services {
         return error(403, "service_sharing_disabled");
     }
     let handle = || -> Result<Response, Response> {
+        let owner = || auth::peer_id(head).ok_or_else(|| error(403, "peer_session_required"));
+        let service = || sessions.ok_or_else(|| error(503, "sessions_unavailable"));
         match (head.method, head.query) {
             ("GET", None) => Ok(json_response(
                 200,
@@ -249,14 +348,60 @@ pub(super) fn respond(
             )),
             // Direct in-process callers. Socket requests use the bounded worker.
             ("POST", None) => change(head.body, b),
+            ("GET", Some("scope=projects")) => {
+                owner()?;
+                if sharing.shared_project_ids.is_empty() {
+                    return Err(error(403, "peer_projects_disabled"));
+                }
+                let projects = shared_projects(toggles, &sharing.shared_project_ids)?;
+                Ok(json_response(
+                    200,
+                    &json!({"schema_version":SCHEMA_VERSION,"projects":projects}),
+                ))
+            }
+            ("GET", Some(q)) if result_id(q).is_some() => {
+                let owner = owner()?;
+                let missing = || error(404, "unknown_delegate");
+                let run = service()?
+                    .get_delegate(result_id(q).unwrap())
+                    .map_err(|_| missing())?;
+                if !owned(owner, &run) {
+                    return Err(missing());
+                }
+                let agent = metadata(run.clone());
+                if !agent.valid() {
+                    return Err(missing());
+                }
+                let svc = service()?;
+                let logs = svc
+                    .delegate_logs_enabled
+                    .then(|| {
+                        svc.delegate_log_page(
+                            &run.id,
+                            None,
+                            crate::runner::DelegateLogTail::MAX_BYTES,
+                        )
+                        .ok()?
+                        .into_tail()
+                    })
+                    .flatten();
+                Ok(json_response(
+                    200,
+                    &json!(WorkerResult::new(agent, &run, logs)),
+                ))
+            }
             ("GET", Some("scope=local")) => report(
+                owner()?,
+                shared_projects(toggles, &sharing.shared_project_ids)?,
                 snap,
                 b,
                 sessions.ok_or_else(|| error(503, "sessions_unavailable"))?,
                 telemetry,
             ),
-            ("POST", Some("scope=delegate")) => receive(
-                head.body,
+            ("POST", Some("scope=delegate" | "scope=handoff")) => receive(
+                head,
+                owner()?,
+                &sharing.shared_project_ids,
                 b,
                 sessions.ok_or_else(|| error(503, "sessions_unavailable"))?,
                 snap,

@@ -90,7 +90,14 @@ fn peer_delegates_filter_before_limiting() {
     let root = temp_root("peer-top-k");
     let store = ThreadStore::open(&root).unwrap();
     let now = Utc::now();
-    for (offset, parent) in ["peer_old", "peer_recent", "local"].into_iter().enumerate() {
+    use crate::workload_balancer::linked::remote_parent;
+    let parents = [
+        remote_parent("a", "run-0", "old"),
+        remote_parent("a", "run-1", "recent"),
+        remote_parent("b", "run-2", "recent"),
+        "local".into(),
+    ];
+    for (offset, parent) in parents.iter().map(String::as_str).enumerate() {
         new_thread(&store, parent);
         store
             .create_delegate(
@@ -105,8 +112,8 @@ fn peer_delegates_filter_before_limiting() {
             )
             .unwrap();
     }
-    assert_eq!(store.latest_delegates(1).unwrap()[0].id, "run-2");
-    let page = store.latest_peer_delegates(1).unwrap();
+    assert_eq!(store.latest_delegates(1).unwrap()[0].id, "run-3");
+    let page = store.latest_peer_delegates(1, "a").unwrap();
     assert_eq!(page.len(), 1);
     assert_eq!(page[0].id, "run-1");
     let _ = fs::remove_dir_all(root);

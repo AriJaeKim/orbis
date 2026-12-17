@@ -4,7 +4,7 @@ use super::*;
 use fw_core::{redact::scrub_for_export, secrets::redact_rule};
 
 const MAX_DELTA_BYTES: usize = 4096;
-fn portable(text: &str) -> bool {
+pub(crate) fn portable(text: &str) -> bool {
     if redact_rule(text) != text || scrub_for_export(text, None) != text {
         return false;
     }
@@ -81,6 +81,7 @@ pub(super) fn filter(input: &mut CreateDelegateBody) -> Result<(), Response> {
         Some(&input.provider),
         Some(&input.parent_thread_id),
         input.id.as_ref(),
+        input.remote_project_id.as_ref(),
         input.client_request_id.as_ref(),
         input.model.as_ref(),
         input.batch_group_id.as_ref(),
@@ -121,6 +122,10 @@ pub(super) fn filter(input: &mut CreateDelegateBody) -> Result<(), Response> {
 #[serde(transparent)]
 pub(crate) struct Export(CreateDelegateBody);
 impl Export {
+    pub(crate) fn handoff(&self) -> bool {
+        self.0.remote_project_id.is_some()
+    }
+
     pub(super) fn checked(mut input: CreateDelegateBody) -> Result<Self, Response> {
         filter(&mut input)?;
         Ok(Self(input))

@@ -77,9 +77,11 @@ fn delegate_author_provider<'de, D: serde::Deserializer<'de>>(
         .transpose()
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CreateDelegateBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) remote_project_id: Option<String>,
     #[serde(
         default,
         deserialize_with = "client_request_id",

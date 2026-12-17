@@ -372,14 +372,8 @@ pub(super) fn respond_session(
             _,
         ) => respond_pr_watch(res, head, svc, now),
         (Resource::Delegate(id), "GET" | "HEAD") => {
-            if let Some((node, remote)) = id.split_once(':')
-                && let Some(b) = balancer
-                && crate::workload_balancer::linked::valid_host(node) && validate_id(remote).is_ok()
-            {
-                return match b.remote_status(node,remote) {
-                    Ok(delegate) => json_response(200, &json!({"schema_version": SCHEMA_VERSION, "delegate":delegate})),
-                    Err(e) => e,
-                };
+            if id.contains(':') && let Some(b) = balancer {
+                return peers::remote_result(b, id);
             }
             if validate_id(id).is_err() {
                 return error(400, "invalid_id");

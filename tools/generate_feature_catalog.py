@@ -131,6 +131,10 @@ def evidence(settings, tools):
     peer_wiring = (
         ("web/index.html", "/assets/peer_nodes.js"),
         ("web/assets/peer_nodes.js", "V1_ROUTES.postPeers"),
+        ("web/assets/peer_nodes.js", "V1_ROUTES.postDelegates"),
+        ("web/assets/peer_nodes.js", "V1_ROUTES.getDelegates"),
+        ("rust/crates/fw-daemon/src/http/peers.rs", "shared_projects("),
+        ("rust/crates/fw-daemon/src/workload_balancer/linked.rs", "tailnet_dispatch::result("),
         ("rust/crates/fw-daemon/src/http.rs", "peers::respond("),
         ("rust/crates/fw-daemon/src/delegate_placement.rs", "filtered_snapshot("),
         ("rust/crates/fw-daemon/src/http/session_routes.rs", "extend_delegates("),
@@ -144,7 +148,8 @@ def evidence(settings, tools):
         "on the sender. Link in both directions for reciprocal work. Links last for the daemon session. "
         "GET /v1/peers reports capacity and worker metadata. POST /v1/delegates with target_node "
         "set to auto and permission_mode set to read_only can place portable tasks from project-free threads. "
-        "Linked workers run read-only. See [peer setup](PEER_NODES.md)."
+        "Full Fleet with mesh preference also supports implicit auto placement. "
+        "Choose shared projects on the receiver. Hand off a read-only task or view a worker result on its peer card. See [peer setup](PEER_NODES.md)."
     )
     delegation_wiring = (
         ("web/index.html", "persistDelegationToDaemon({ always_delegate:"),

@@ -215,6 +215,11 @@ pub(super) fn preflight_head<'a>(
     {
         return Err(error(401, "unauthorized"));
     }
+    if res == Resource::Peers && head.query.is_some()
+        && !matches!(token.map(|t| &t.browser), Some(auth::Browser::Peer(_)))
+    {
+        return Err(error(403, "peer_session_required"));
+    }
     // Scoped browser bearers also rely on the session cookie. Only the
     // primary API bearer can authorize a mutation independently of Origin.
     if web_host_cookie_auth
