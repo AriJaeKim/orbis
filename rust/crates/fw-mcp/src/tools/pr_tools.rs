@@ -81,7 +81,7 @@ pub fn descriptors() -> Vec<Value> {
     let watch = |name: &str, required: &[&str]| {
         json!({
             "name": name,
-            "description": "Watch a GitHub pull request. fw-daemon polls it in the background and wakes the thread when checks finish, conflicts arise, reviews change, or it merges or closes (merged/closed PRs are unwatched automatically). Idempotent per PR and thread.",
+            "description": "Watch a GitHub PR per thread. Wake on check results, conflicts, reviews, merge or closure. Merged and closed PRs are unwatched automatically.",
             "annotations": mutating_annotations(false, true, true),
             "inputSchema": {
                 "type": "object",
