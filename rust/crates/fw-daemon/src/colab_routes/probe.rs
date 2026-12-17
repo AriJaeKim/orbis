@@ -61,6 +61,34 @@ pub(super) fn runtime_health(tier: GpuTier) -> &'static str {
     )
 }
 
+#[cfg(test)]
+pub(super) fn cached_runtime_health(_tier: GpuTier) -> &'static str {
+    "unknown"
+}
+
+#[cfg(not(test))]
+pub(super) fn cached_runtime_health(tier: GpuTier) -> &'static str {
+    use std::collections::HashMap;
+    static CACHE: Mutex<Option<HashMap<&'static str, (Instant, &'static str)>>> = Mutex::new(None);
+    let Ok(mut guard) = CACHE.lock() else {
+        return "unknown";
+    };
+    let key = endpoint(tier);
+    let map = guard.get_or_insert_with(HashMap::new);
+    if let Some(&(at, result)) = map.get(key)
+        && at.elapsed() < Duration::from_secs(5)
+    {
+        return result;
+    }
+    let result = endpoint_health(
+        tier,
+        &crate::provider_ingest::LoopbackIngestTransport,
+        Duration::from_millis(250),
+    );
+    map.insert(key, (Instant::now(), result));
+    result
+}
+
 fn endpoint_health(
     tier: GpuTier,
     transport: &dyn ProviderIngestTransport,

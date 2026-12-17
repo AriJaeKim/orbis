@@ -759,6 +759,9 @@ fn respond_preflighted(
     if res == Resource::ColabPacing {
         let report = crate::colab_pacing::evaluate_colab_pacing_from_paths(colab_budget_paths, now);
         let mut value = serde_json::to_value(&report).expect("serializable colab pacing report");
+        if let Some(obj) = value.as_object_mut() {
+            crate::colab_pacing::insert_daily_and_total_cu_fields(obj, &report, now);
+        }
         crate::colab_routes::project_fleet(&mut value,colab);
         return json_response(200, &value);
     }

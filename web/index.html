@@ -42225,9 +42225,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         const colabSetRuntime = (next) => { window.__fwColabRuntime = next; colabRerender(); };
         const colabPatch = (extra) => colabSetRuntime(Object.assign({}, window.__fwColabRuntime || {}, extra));
         const colabHasStatus = (b) => Boolean(b && typeof b === "object" && typeof b.status === "string" && b.status.trim());
-        // Trust only keys a body carries: missing last_error clears the old one; missing status never means "running".
+        // Trust only keys a body carries: missing last_error/fleet clears the old one; missing status never means "running".
         const colabMerge = function(prev, body, extra) {
-          const next = Object.assign({}, prev, body, extra || {}); if (!body || !Object.prototype.hasOwnProperty.call(body, "last_error")) delete next.last_error;
+          const next = Object.assign({}, prev, body, extra || {});
+          if (!body || !Object.prototype.hasOwnProperty.call(body, "last_error")) delete next.last_error;
+          if (!body || !Object.prototype.hasOwnProperty.call(body, "fleet")) delete next.fleet;
           if (!colabHasStatus(body)) next.status = "unknown"; return next;
         }; window.__fwFormatColabErr = function(data, status) {
           const e = data && data.error, eo = Boolean(e) && typeof e === "object";
@@ -42456,14 +42458,19 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
               else colabPatch({action_error: "Could not save the runtime limit"});
             });
           }); root.querySelectorAll("[data-colab-action]").forEach((btn) => {
-            const worker = window.__fwColabRuntime?.fleet?.runtimes?.[btn.getAttribute("data-worker")];
             btn.addEventListener("click", (e) => {
-              e.stopPropagation(); if (btn.disabled || window.__fwColabActionBusy) return; const action = btn.getAttribute("data-colab-action"); btn.disabled = true;
-              if (action === "start") window.__fwColabStartAction(window.__fwColabSelectedTier || "t4");
-              else if (action === "stop") window.__fwColabStopAction();
-              else if (action === "worker" && worker?.lease_id && !worker.pinned)
-                window.__fwColabStopAction({runtime_id: worker.runtime_id, lease_id: worker.lease_id});
-              else if (action === "clear-lock") window.__fwColabClearLockAction();
+              e.stopPropagation(); if (btn.disabled || window.__fwColabActionBusy) return; const action = btn.getAttribute("data-colab-action");
+              if (action === "start") { btn.disabled = true; window.__fwColabStartAction(window.__fwColabSelectedTier || "t4"); }
+              else if (action === "stop") { btn.disabled = true; window.__fwColabStopAction(); }
+              else if (action === "worker") {
+                const idx = Number(btn.getAttribute("data-worker"));
+                const worker = Number.isInteger(idx) ? window.__fwColabRuntime?.fleet?.runtimes?.[idx] : null;
+                if (worker && worker.lease_id && !worker.pinned) {
+                  btn.disabled = true;
+                  window.__fwColabStopAction({runtime_id: worker.runtime_id, lease_id: worker.lease_id});
+                }
+              }
+              else if (action === "clear-lock") { btn.disabled = true; window.__fwColabClearLockAction(); }
             });
           });
         };
@@ -42629,7 +42636,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           : (clbLevel === "at_cap" ? "danger"
           : (clbLevel === "over_pace" ? "amber" : "ok"));
         const clbTotal = clb.ok && clb.coverage_complete !== false
-          ? ("Remaining CUs: " + (clb.remaining_cu ?? clb.banked_cu ?? "?") + " / Total CUs: " + (clb.total_cu ?? "?"))
+          ? ("Remaining CUs: " + (clb.remaining_cu ?? clb.banked_cu ?? "?") + " / Total CUs: " + (clb.total_cu ?? clb.banked_cu ?? "?"))
           : "Total CUs: unknown";
         const clbDaily = clbOk
           ? ("~" + Math.round(Number(clb.daily_target_cu || 0)) + " CU/day · " + Math.round(Number(clb.days_remaining || 0)) + "d left")

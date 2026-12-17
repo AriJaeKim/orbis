@@ -3,12 +3,12 @@ use super::helpers::{KIB_BYTES, has_parent_dir, read_bounded_json_object, round_
 use crate::{
     colab_keepwarm::read_colab_balance_for_dir,
     colab_pacing::{
-        ColabPacingConfig, default_budget_paths_in, evaluate_colab_pacing_snapshot, period_id_utc,
-        live_budget_snapshot,
+        ColabPacingConfig, default_budget_paths_in, evaluate_colab_pacing_snapshot,
+        insert_daily_and_total_cu_fields, live_budget_snapshot, period_id_utc,
     },
     storage::{regular_exists_no_follow, verify_dir_no_reparse, verify_parent_no_reparse},
 };
-use chrono::{DateTime, Timelike, Utc};
+use chrono::{DateTime, Utc};
 use fw_core::secrets::redact_string;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -258,25 +258,6 @@ pub(crate) fn build_live_colab_pacing(
     };
     snapshot.used_cu = effective_used_cu;
     let report = evaluate_colab_pacing_snapshot(&snapshot, &config, now);
-    let day_elapsed_pct = round_dp(
-        (f64::from(now.num_seconds_from_midnight()) / 86_400.0) * 100.0,
-        1,
-    )
-    .unwrap_or(0.0);
-    let daily_used_cu = if report.used_cu > 0.0 {
-        round_dp(report.used_cu.min(report.daily_target_cu), 2).unwrap_or(0.0)
-    } else {
-        0.0
-    };
-    let daily_used_pct = if report.daily_target_cu > 0.0 {
-        round_dp(
-            ((daily_used_cu / report.daily_target_cu) * 100.0).min(100.0),
-            1,
-        )
-        .unwrap_or(0.0)
-    } else {
-        0.0
-    };
     let mut val = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
     if let Some(obj) = val.as_object_mut() {
         obj.insert("ok".into(), json!(true));
@@ -286,10 +267,7 @@ pub(crate) fn build_live_colab_pacing(
             json!(settings.map(|(active, _)| active)),
         );
         obj.insert("daily_cu_cap".into(), json!(settings.map(|(_, cap)| cap)));
-        obj.insert("total_cu".into(), Value::Null);
-        obj.insert("day_elapsed_pct".into(), json!(day_elapsed_pct));
-        obj.insert("daily_used_cu".into(), json!(daily_used_cu));
-        obj.insert("daily_used_pct".into(), json!(daily_used_pct));
+        insert_daily_and_total_cu_fields(obj, &report, now);
         obj.insert("balance_source".into(), json!(balance_source));
         if let Some(bal) = verified_balance_cu {
             obj.insert("verified_provider_balance_cu".into(), json!(bal));
