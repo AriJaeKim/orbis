@@ -356,10 +356,84 @@ pub(super) fn dispatch(
             },
         ));
     } else {
-        (
-            executor.execute_with_handoff(resolved, trace_store, None, &mut handoff),
-            Vec::new(),
-        )
+        let first = executor.execute_with_handoff(resolved, trace_store, None, &mut handoff);
+        if config.is_some_and(|cfg| cfg.schedule_pinned_quota_fallback)
+            && let Err(PromptError::QuotaExhausted(ref raw)) = first
+            && CliExit::parse(raw).is_none()
+            && !thread_prompt_interrupted()
+        {
+            eprintln!(
+                "[prompt_dispatch] pinned scheduled console provider '{}' returned quota_exhausted; falling back to auto in-turn",
+                resolved.provider
+            );
+            let mut fallback_providers = schedule_runner::admission::auto_providers(
+                snap,
+                assignment,
+                orchestrator,
+                toggle_unavailable,
+                managed,
+            );
+            disable_provider_in_map(&mut fallback_providers, &resolved.provider);
+            let mut policy = AutoRoutePolicy::from_stores(
+                services.auto_policy,
+                services.provider_eval,
+                &resolved.prompt,
+                touched_paths,
+                now,
+            );
+            policy.sync_ml_isolation(toggle_state.as_ref());
+            policy.managed = managed.cloned();
+            let effective_risk = if policy.is_high_risk {
+                RiskLevel::High
+            } else {
+                cloud_risk
+            };
+            if let Ok((next_provider, next_model)) = select_cloud_candidate(
+                snap.status,
+                &fallback_providers,
+                effective_risk,
+                Some(&policy),
+                toggle_state.as_ref(),
+                true,
+                now,
+            ) {
+                resolved.provider = next_provider;
+                resolved.model = next_model;
+                let fallback_ctx = AutoFallbackContext {
+                    status: snap.status.clone(),
+                    providers: fallback_providers,
+                    scheduled_auto: true,
+                    policy,
+                    cloud_risk: effective_risk,
+                    has_image,
+                    local_auto_fallback: false,
+                    requested_model: None,
+                    task_rule: configured_rule,
+                    toggles: toggle_state,
+                    now,
+                };
+                match auto_fallback::dispatch_auto(
+                    executor,
+                    resolved,
+                    trace_store,
+                    fallback_ctx,
+                    &mut handoff,
+                ) {
+                    Ok(success) => (Ok(success.output), success.attempts),
+                    Err(failure) => {
+                        if failure.no_eligible_cloud_after_loopback && !thread_prompt_interrupted() {
+                            (first, Vec::new())
+                        } else {
+                            (Err(failure.error), Vec::new())
+                        }
+                    }
+                }
+            } else {
+                (first, Vec::new())
+            }
+        } else {
+            (first, Vec::new())
+        }
     };
     Ok(Outcome {
         result: exec_result,

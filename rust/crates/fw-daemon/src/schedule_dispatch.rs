@@ -380,10 +380,17 @@ impl ScheduleRoutes {
                     "prompt_id":id,"rag_auto_inject":true,"ad_hoc":false,"effort":req.effort});
                 let mut configured = self.web.clone();
                 configured.schedule_orchestrator = is_orchestrator;
+                let blind_review = run.compute.is_some_and(|c| c.blind_review);
                 let ml_auto_fallback =
                     requested_auto && run.use_schedule_provider && req.provider == "auto" && !computed;
                 configured.schedule_auto =
                     requested_auto && (!run.use_schedule_provider || ml_auto_fallback) && !computed;
+                configured.schedule_pinned_quota_fallback = allow_pinned_console_quota_fallback(
+                    computed,
+                    requested_auto,
+                    run.use_schedule_provider,
+                    blind_review,
+                );
                 if computed {
                     body["provider"] = json!(req.provider);
                     body["model"] = json!(req.model);
@@ -415,7 +422,6 @@ impl ScheduleRoutes {
                     self.eval.as_ref(),
                     Utc::now(),
                 );
-                let blind_review = run.compute.is_some_and(|c| c.blind_review);
                 let ml_fallback = should_fallback_ml_auto(
                     computed,
                     run.use_schedule_provider,
@@ -423,67 +429,21 @@ impl ScheduleRoutes {
                     response.status,
                     &response.body,
                 );
-                let quota_fallback = should_fallback_quota_auto(
-                    computed,
-                    requested_auto,
-                    run.use_schedule_provider,
-                    blind_review,
-                    response.status,
-                    &response.body,
-                );
-                if ml_fallback || quota_fallback {
-                    let mut fallback_providers = snap.providers.clone();
-                    if quota_fallback
-                        && let Some(pinned) = run
-                            .provider
-                            .as_deref()
-                            .and_then(crate::schedules::explicit_schedule_provider)
-                    {
-                        eprintln!(
-                            "[schedule_dispatch] schedule {} console pinned provider '{}' returned quota_exhausted; falling back to auto",
-                            run.schedule_id, pinned
-                        );
-                        crate::web_host_routes::disable_provider_in_map(
-                            &mut fallback_providers,
-                            pinned,
-                        );
-                    }
-                    let original_response = if quota_fallback {
-                        Some(response)
-                    } else {
-                        None
-                    };
+                if ml_fallback {
                     configured.schedule_auto = true;
                     body["provider"] = json!("auto");
                     if let Some(obj) = body.as_object_mut() {
                         obj.remove("model");
                     }
-                    let fallback_snap = Snapshot {
-                        status: snap.status,
-                        providers: &fallback_providers,
-                    };
-                    let retry_response = crate::web_host_routes::respond_api_prompt_with_stores(
+                    response = crate::web_host_routes::respond_api_prompt_with_stores(
                         None,
                         body.to_string().as_bytes(),
-                        &fallback_snap,
+                        snap,
                         Some(&configured),
                         self.policy.as_ref(),
                         self.eval.as_ref(),
                         Utc::now(),
                     );
-                    response = if retry_response.status != 200
-                        && let Some(orig) = original_response
-                        && serde_json::from_slice::<Value>(&retry_response.body).is_ok_and(|v| {
-                            matches!(
-                                v["error"]["code"].as_str(),
-                                Some("no_eligible_provider" | "no_eligible_provider_for_task_tier" | "no_tool_capable_provider")
-                            )
-                        })
-                    {
-                        orig
-                    } else {
-                        retry_response
-                    };
                 }
                 if response.status != 200 {
                     if response.status == 409
@@ -709,23 +669,13 @@ fn delegate_auto_fallback_providers(
     remaining
 }
 
-fn should_fallback_quota_auto(
+fn allow_pinned_console_quota_fallback(
     computed: bool,
     requested_auto: bool,
     use_schedule_provider: bool,
     blind_review: bool,
-    status: u16,
-    body: &[u8],
 ) -> bool {
-    !computed
-        && !requested_auto
-        && status == 503
-        && use_schedule_provider
-        && !blind_review
-        && serde_json::from_slice::<Value>(body).is_ok_and(|v| {
-            v["error"]["code"].as_str() == Some("quota_exhausted")
-                && crate::web_host_routes::CliExit::from_error(&v["error"]).is_none()
-        })
+    !computed && !requested_auto && use_schedule_provider && !blind_review
 }
 
 #[cfg(test)]
