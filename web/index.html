@@ -20571,7 +20571,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         <div class="orch-pipeline-stages" id="orchPipelineStages" role="list"></div>
       </section>
       <div class="orch-floating-bar">
-        <button type="button" id="sideToggle" class="orch-floating-pill" aria-controls="sideChat" aria-expanded="false">Side Chat</button>
+        <button type="button" id="sideToggle" class="orch-floating-pill" aria-controls="sideChat" aria-expanded="false" aria-label="Toggle ad-hoc side chat" title="Toggle ad-hoc side chat">ad-hoc</button>
         <button class="orch-floating-pill" id="orchFloatingPill" type="button" title="Inspect active and recent subagents">
           <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
           <span id="orchFloatingAgents">Subagents</span>
@@ -65100,7 +65100,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
 @media (max-width: 800px) {
   #sideChat { inset:auto 0 0; width:100%; height:min(100%,65dvh); border-radius:16px 16px 0 0 }
   #sideChat:not([hidden]) ~ #orchStream { margin-inline-end:0 }
-  #orchPage.is-docked-main #sideToggle, #sideToggle, #sideChat button, #sideChat label { min-height:44px !important; min-width:44px !important; flex-shrink:0 !important }
+  #sideChat button, #sideChat label { min-height:44px !important; min-width:44px !important; flex-shrink:0 !important }
   #sideChat textarea { font-size:16px }
 }
 </style>

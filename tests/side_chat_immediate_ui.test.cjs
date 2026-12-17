@@ -243,3 +243,19 @@ test("unrelated finished thread does not fabricate a side chat bubble", () => {
     "unrelated finished thread must not create a side chat bubble"
   );
 });
+
+test("bottom-left side chat toggle is an ad-hoc pill matching orch-floating-pill without 44px override", () => {
+  const html = fs.readFileSync(path.join(__dirname, "..", "web", "index.html"), "utf8");
+  const btnMatch = html.match(/<button\b[^>]*\bid="sideToggle"[^>]*>([^<]*)<\/button>/);
+  assert.ok(btnMatch, "sideToggle button must exist in web/index.html");
+  assert.equal(btnMatch[1].trim(), "ad-hoc", "sideToggle label must read 'ad-hoc'");
+  assert.match(btnMatch[0], /\bclass="[^"]*\borch-floating-pill\b[^"]*"/, "sideToggle must use orch-floating-pill class");
+  assert.match(btnMatch[0], /\baria-controls="sideChat"/, "sideToggle must preserve aria-controls='sideChat'");
+  assert.match(btnMatch[0], /\baria-label="[^"]*ad-hoc[^"]*"/i, "sideToggle must keep clear ad-hoc aria-label");
+  assert.match(btnMatch[0], /\btitle="[^"]*ad-hoc[^"]*"/i, "sideToggle must keep clear ad-hoc tooltip");
+  assert.doesNotMatch(
+    html,
+    /#sideToggle[^{]*\{\s*min-height\s*:\s*44px\s*!important/,
+    "sideToggle must not be forced to 44px min-height on mobile"
+  );
+});
