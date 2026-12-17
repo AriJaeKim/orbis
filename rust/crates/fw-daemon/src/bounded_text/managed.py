@@ -7,6 +7,7 @@ import json
 import math
 import os
 from pathlib import Path
+import subprocess
 import sys
 import threading
 import time
@@ -47,6 +48,9 @@ def t4():
     today = warm._today_utc_date()
     ledger = warm.load_ledger(root)
     active = ledger["active"]
+    require(set(ledger) == {"spent", "active", "daily_date", "daily_spent"})
+    require(warm.valid_number(ledger["spent"]) and warm.valid_number(ledger["daily_spent"]))
+    require(ledger["daily_spent"] <= ledger["spent"])
     cw = warm.bench.cw
 
     def checked_lock():
@@ -61,6 +65,7 @@ def t4():
         checked_lock()
         emit({"ready": False})
         return
+    require(set(active) == {"session", "lock", "before"})
     require(active["session"].startswith(warm.PROFILE["session_prefix"]) and active["lock"])
 
     def verify():
@@ -72,6 +77,7 @@ def t4():
         return warm._daily_total(root, today, ledger)
 
     daily = verify()
+    require(warm.valid_number(daily) and warm.valid_number(active["before"]))
     try:
         status = warm.local_request(root, 8099, "/status")
     except ConnectionRefusedError:
@@ -95,6 +101,7 @@ def t4():
         return
     emit(dict(provider="colab", profile=warm.PROFILE_NAME, url="http://127.0.0.1:8099",
               ready=True, busy=False, model=warm.MODEL, gpu=status["gpu"]["gpu"],
+              period_id=today[:7], balance_before_cu=active["before"],
               cap_cu=warm.CAP, daily_cu=daily, committed_cu=committed, lease_verified=True))
     body = packet(warm.MODEL)
     require(verify() == daily)
@@ -116,6 +123,52 @@ class GpuBusy(Exception):
     pass
 
 
+def heavy_job_count(rows):
+    # Count job roots, even when the build or test was started outside Orbis.
+    # Keep command lines inside the CIM filter. Only IDs and flags cross the pipe.
+    require(isinstance(rows, list) and rows)
+    parents = {r["pid"]: r["parent"] for r in rows}
+    require(len(parents) == len(rows))
+    heavy = {r["pid"] for r in rows if r["heavy"]}
+    roots = 0
+    for pid in heavy:
+        seen = {pid}
+        parent = parents[pid]
+        while parent and parent in parents:
+            require(parent not in seen)
+            if parent in heavy:
+                break
+            seen.add(parent)
+            parent = parents[parent]
+        else:
+            roots += 1
+    return roots
+
+
+def active_heavy_jobs():
+    query = r"""
+    $ErrorActionPreference = 'Stop'
+    $rows = @(Get-CimInstance Win32_Process | ForEach-Object {
+        $heavy = $_.Name -match '^(rustc|cl|msbuild|ninja|cmake|nvcc|ffmpeg|llama-bench)\.exe$' -or
+            ($_.Name -match '^cargo.*\.exe$' -and $_.CommandLine -match '\b(build|check|test|clippy|bench|run|rustc)\b') -or
+            $_.Name -match '^(pytest|torchrun)\.exe$' -or
+            ($_.Name -match '^python[\d.]*\.exe$' -and
+                $_.CommandLine -notmatch '\s-c\s' -and
+                $_.CommandLine -match '(?:^|[\s\\/"])(verify\.py|pytest|unittest|train\.py|torchrun)(?:["\s]|$)') -or
+            ($_.Name -eq 'node.exe' -and
+                $_.CommandLine -match '[\\/](vitest|jest|webpack|tsc|vite)(?:[.\\/"\s]|$)|npm-cli\.js"?\s+(run\s+)?(build|test)\b') -or
+            ($_.Name -eq 'java.exe' -and $_.CommandLine -match 'GradleWrapperMain|GradleMain') -or
+            ($_.Name -eq 'dotnet.exe' -and $_.CommandLine -match '\s(build|test|publish)\b')
+        [pscustomobject]@{pid=$_.ProcessId; parent=$_.ParentProcessId; heavy=$heavy}
+    })
+    ConvertTo-Json -Compress -InputObject $rows
+    """
+    data = subprocess.check_output(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", query],
+        timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
+    return heavy_job_count(json.loads(data))
+
+
 def check_load(warm):
     try:
         readings = warm.check_ram()
@@ -126,6 +179,9 @@ def check_load(warm):
         raise ResourceHold from exc
     if max(readings) >= 85:
         raise ResourceHold
+    jobs = active_heavy_jobs()
+    if jobs >= 2:
+        raise GpuBusy
 
 
 def local():
@@ -170,7 +226,7 @@ def _local():
     if not idle():
         emit({"busy": True})
         return
-    emit(dict(provider="qwen4", profile="colibri", url="http://127.0.0.1:8096",
+    emit(dict(heavy_jobs=active_heavy_jobs(), provider="qwen4", profile="colibri", url="http://127.0.0.1:8096",
               model=warm.MODEL, ready=True, busy=False, slot=0,
               owner_verified=True, resources_ok=True))
     body = packet(warm.MODEL)

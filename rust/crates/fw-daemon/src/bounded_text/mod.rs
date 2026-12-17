@@ -196,27 +196,19 @@ fn execute(
         .map_err(|_| HELD)?
         .ok_or(BUSY)?;
     let packet = packet::load(dir, run, task)?;
-    let capacity = || {
-        let jobs = dispatcher
-            .routes
-            .get()
-            .and_then(|routes| routes.active_heavy_jobs());
-        check_capacity(endpoint, jobs)
-    };
-    capacity()?;
     let mut bridge = bridge::Managed::open(endpoint, root, start + LIMIT)?;
     let ready = bridge.receive()?;
     let probed_at = Instant::now();
-    capacity()?;
     let state = check_host(dispatcher, endpoint)?;
-    let pacing = (endpoint == Endpoint::T4).then(|| {
-        crate::live_routes::colab::build_live_colab_pacing(
-            Some(root),
-            Some(dir),
-            Some(&state),
+    let pacing = if endpoint == Endpoint::T4 {
+        manager_pacing(
+            &ready,
+            crate::colab_routes::colab_settings(&state).1,
             (dispatcher.now_fn)(),
         )
-    });
+    } else {
+        None
+    };
     if probed_at.elapsed() > Duration::from_secs(10) {
         return Err(HELD);
     }
@@ -236,6 +228,25 @@ fn execute(
         .provider_reply(provider, model, &format!("{url} {metrics}")))
 }
 
+// The exclusive manager validates every daily ledger and the active lease twice.
+// Its "spent" is lifetime spend. Use the provider balance measured at acquisition
+// for monthly pacing and charge the outstanding reservation exactly once in admit.
+fn manager_pacing(ready: &Value, cap: f64, now: chrono::DateTime<chrono::Utc>) -> Option<Value> {
+    use crate::colab_pacing::{ColabPacingConfig, evaluate_colab_pacing, period_id_utc};
+    if ready["lease_verified"] != true || ready["period_id"] != period_id_utc(now) {
+        return None;
+    }
+    let balance = ready["balance_before_cu"]
+        .as_f64()
+        .filter(|b| b.is_finite() && *b > 0.0)?;
+    let mut config = ColabPacingConfig::default();
+    config.monthly_banked_cu = config.monthly_banked_cu.max(balance);
+    let report = evaluate_colab_pacing(config.monthly_banked_cu - balance, 1, &config, now);
+    let mut value = serde_json::to_value(report).ok()?;
+    value["daily_cu_cap"] = json!(cap);
+    Some(value)
+}
+
 // Readiness comes from this occurrence's authenticated challenge, never a cached meter.
 // The manager enforces the session lease and reports its unsettled CU plus teardown reserve.
 fn admit(endpoint: Endpoint, ready: &Value, pacing: Option<&Value>) -> Checked<()> {
@@ -252,6 +263,10 @@ fn admit(endpoint: Endpoint, ready: &Value, pacing: Option<&Value>) -> Checked<(
         return Err(HELD);
     }
     if endpoint == Endpoint::Local {
+        check_capacity(
+            endpoint,
+            ready["heavy_jobs"].as_u64().and_then(|n| n.try_into().ok()),
+        )?;
         return (ready["profile"] == "colibri"
             && ready["slot"] == 0
             && ready["owner_verified"] == true

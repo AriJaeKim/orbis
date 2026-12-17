@@ -73,21 +73,21 @@ impl RefillRepos {
         Self(Some(Arc::new(Repositories { service, entries })))
     }
 
-    fn resolve(&self, key: &str) -> Option<(&Repositories, &PathBuf)> {
+    fn resolve(&self, key: &str) -> Option<(&Repositories, &PathBuf, Option<&str>)> {
         let repos = self.0.as_ref()?;
         let key = key.replace('\\', "/");
         let mut matches = repos.entries.iter().filter(|(path, name)| {
             name.as_ref() == Some(&key) || local_name(path).as_ref() == Some(&key)
         });
-        let (repo, _) = matches.next()?;
+        let (repo, name) = matches.next()?;
         if matches.next().is_some() {
             return None;
         }
-        Some((repos, repo))
+        Some((repos, repo, name.as_deref()))
     }
 
     pub fn owns(&self, key: &str, path: &Path) -> bool {
-        let Some((repos, repo)) = self.resolve(key) else {
+        let Some((repos, repo, expected)) = self.resolve(key) else {
             return false;
         };
         let Ok(root) = super::validation::validate_existing_safe_dir(path, "worktree") else {
@@ -99,6 +99,27 @@ impl RefillRepos {
         };
         git::verify_repo_root(&root, timeout).is_ok()
             && git::resolve_repo_common_git_dir(&root, timeout).is_ok_and(|dir| dir == common)
+            && slug(&root).as_deref() == expected
+            && (root == *repo || slug(repo).as_deref() == expected)
+    }
+
+    pub fn matches_checkout(
+        &self,
+        key: &str,
+        path: &Path,
+        branch: Option<&str>,
+        head: Option<&str>,
+    ) -> bool {
+        self.owns(key, path)
+            && branch.is_none_or(|name| {
+                super::validate_branch_name(name).is_ok()
+                    && probe(path, &["symbolic-ref", "--quiet", "HEAD"])
+                        == Some(format!("refs/heads/{name}"))
+            })
+            && head.is_none_or(|sha| {
+                probe(path, &["rev-parse", "--verify", "HEAD^{commit}"])
+                    .is_some_and(|tip| tip.eq_ignore_ascii_case(sha))
+            })
     }
 
     pub fn plan(
@@ -109,7 +130,7 @@ impl RefillRepos {
         head: Option<&str>,
         pr: bool,
     ) -> Option<RefillPlan> {
-        let (repos, repo) = self.resolve(key)?;
+        let (repos, repo, _) = self.resolve(key)?;
         if pr && branch.is_none() {
             return None;
         }

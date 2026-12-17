@@ -118,7 +118,9 @@ impl Ledger {
         let (worktree, plan) = match path.as_deref().filter(|p| !p.trim().is_empty()) {
             Some(p) => {
                 let Some(verified) = checks.checkout(Path::new(p)) else { return Ok("conflict") };
-                if imported && !checks.repos.owns(&repo, Path::new(&verified)) {
+                if imported && !checks.repos.matches_checkout(
+                    &repo, Path::new(&verified), old_branch.as_deref(), head.as_deref(),
+                ) {
                     return Ok("conflict");
                 }
                 (verified, None)

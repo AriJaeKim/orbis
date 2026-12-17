@@ -34,7 +34,7 @@ fn ready(endpoint: Endpoint) -> Value {
     let mut v = json!({"provider":provider,"model":model,"url":url,"ready":true,"busy":false});
     let fields = match endpoint {
         Endpoint::Local => {
-            json!({"profile":"colibri","owner_verified":true,"slot":0,"resources_ok":true})
+            json!({"profile":"colibri","heavy_jobs":1,"owner_verified":true,"slot":0,"resources_ok":true})
         }
         Endpoint::T4 => {
             json!({"profile":"t4-qwen4-abliterated","gpu":"Tesla T4","lease_verified":true,
@@ -50,6 +50,26 @@ fn ready(endpoint: Endpoint) -> Value {
 fn budget() -> Value {
     json!({"daily_cu_cap":10.0,"available_headroom_cu":5.0,"active_runtimes":1,
         "coverage_complete":true,"commitment_coverage_complete":true,"dispatch_recommended":true})
+}
+
+#[test]
+fn t4_manager_receipt_uses_verified_balance_and_current_period() {
+    let now = "2026-12-17T00:00:00Z".parse().unwrap();
+    let mut live = ready(Endpoint::T4);
+    live["period_id"] = json!("2026-12");
+    live["balance_before_cu"] = json!(2900.0);
+    let report = manager_pacing(&live, 10.0, now).unwrap();
+    assert_eq!(admit(Endpoint::T4, &live, Some(&report)), Ok(()));
+    live["balance_before_cu"] = json!(1.0);
+    let report = manager_pacing(&live, 10.0, now).unwrap();
+    assert_eq!(admit(Endpoint::T4, &live, Some(&report)), Err(HELD));
+    for bad in [json!(-1), Value::Null, json!("2900")] {
+        live["balance_before_cu"] = bad;
+        assert!(manager_pacing(&live, 10.0, now).is_none());
+    }
+    live["balance_before_cu"] = json!(2900.0);
+    live["period_id"] = json!("2026-11");
+    assert!(manager_pacing(&live, 10.0, now).is_none());
 }
 
 #[test]
@@ -99,6 +119,7 @@ fn local_needs_no_cloud_quota_but_must_be_idle_owned_and_safe() {
     let live = ready(Endpoint::Local);
     assert!(admit(Endpoint::Local, &live, None).is_ok());
     for key in [
+        "heavy_jobs",
         "resources_ok",
         "owner_verified",
         "slot",
@@ -111,6 +132,9 @@ fn local_needs_no_cloud_quota_but_must_be_idle_owned_and_safe() {
         assert_eq!(admit(Endpoint::Local, &bad, None), Err(HELD));
     }
     let mut busy = live;
+    busy["heavy_jobs"] = json!(2);
+    assert_eq!(admit(Endpoint::Local, &busy, None), Err(BUSY));
+    busy["heavy_jobs"] = json!(0);
     busy["busy"] = json!(true);
     assert_eq!(admit(Endpoint::Local, &busy, None), Err(BUSY));
 }

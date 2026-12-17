@@ -20,6 +20,27 @@ def packet(model):
             "messages": [{"role": "user", "content": "private-marker"}]}
 
 
+class WindowsProcessFilter(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "win32", "Windows CIM adapter")
+    def test_classify_local_work_without_counting_light_delegates(self):
+        fixture = """
+        function Get-CimInstance {
+            [pscustomobject]@{Name='node.exe'; CommandLine='node codex.js build and test'; ProcessId=1; ParentProcessId=0}
+            [pscustomobject]@{Name='cargo.exe'; CommandLine='cargo test'; ProcessId=2; ParentProcessId=1}
+            [pscustomobject]@{Name='rustc.exe'; CommandLine='rustc'; ProcessId=3; ParentProcessId=2}
+            [pscustomobject]@{Name='python.exe'; CommandLine='python tools/verify.py'; ProcessId=4; ParentProcessId=0}
+            [pscustomobject]@{Name='claude.exe'; CommandLine='claude'; ProcessId=5; ParentProcessId=0}
+        }
+        """
+        run = bridge.subprocess.check_output
+
+        def synthetic(args, **kwargs):
+            return run([*args[:-1], fixture + args[-1]], **kwargs)
+
+        with patch.object(bridge.subprocess, "check_output", side_effect=synthetic):
+            self.assertEqual(bridge.active_heavy_jobs(), 2)
+
+
 class Bounded(unittest.TestCase):
     def setUp(self):
         root = tempfile.TemporaryDirectory()
@@ -29,18 +50,20 @@ class Bounded(unittest.TestCase):
         digest = home / "approved.sha256"
         grant.write_bytes(b"fixture")
         digest.write_text(hashlib.sha256(b"fixture").hexdigest())
-        self.lock = dict(owner="t4", session="t4-fixture", token="fixture")
+        self.lock = dict(owner="qwen4-ablit-t4", session="qwen4-ablit-t4-" + "a" * 32, token="fixture")
+        self.ledger = dict(spent=5, daily_date="2026-12-17", daily_spent=5,
+                           active=dict(session=self.lock["session"], lock="fixture", before=2900))
         cw = SimpleNamespace(admission_path=lambda: home / "lock", admission_read=lambda: self.lock)
         self.status = dict(status="ready", gpu={"gpu": "Tesla T4"}, cap_cu=10,
                            model="qwen4-35b-abliterated-ud-iq2-xs", settled_cu=5, estimated_cumulative_cu=6)
         self.t4 = SimpleNamespace(
             MODEL=self.status["model"], HOST="127.0.0.1", PORT=8099, GPU="T4", RATE=1, RESERVE=120,
-            PROFILE={"session_prefix": "t4-"}, PROFILE_NAME="t4-qwen4-abliterated",
+            PROFILE={"session_prefix": "qwen4-ablit-t4-"}, PROFILE_NAME="t4-qwen4-abliterated",
             use_profile=Mock(), ROOT=home, _guard_root=Mock(), _today_utc_date=lambda: "2026-12-17",
             MARKER=home / "marker", CAP=10, bench=SimpleNamespace(cw=cw), _plain_file=Mock(return_value=True),
             _configured_cap=Mock(return_value=10), _daily_total=Mock(return_value=5),
             valid_number=lambda v: isinstance(v, (float, int)) and v >= 0,
-            load_ledger=lambda _: dict(spent=5, active=dict(session="t4-fixture", lock="fixture", before=20)),
+            load_ledger=lambda _: self.ledger,
             local_request=Mock(side_effect=[self.status, {"completion": True}]), GuardError=ValueError)
         self.swap = SimpleNamespace(NO_WINDOW=0, gpu_sample=lambda: ("fixture", 9000),
                                     processes=Mock(return_value=[{"ProcessId": 1}]),
@@ -55,6 +78,7 @@ class Bounded(unittest.TestCase):
         for guard in [
             patch.dict(bridge.os.environ, ORBIS_GRANT_PATH=str(grant), ORBIS_GRANT_DIGEST_PATH=str(digest)),
             patch.dict(sys.modules, qwen4_local_warm_server=self.local, qwen4_colab_warm_server=self.t4),
+            patch.object(bridge, "active_heavy_jobs", return_value=0),
             patch.object(bridge, "emit", side_effect=self.sent.append),
             patch.object(bridge, "packet", side_effect=packet),
             patch.object(bridge.threading, "Thread"),
@@ -78,11 +102,45 @@ class Bounded(unittest.TestCase):
         calls = self.t4.local_request.call_args_list
         self.assertEqual([c.args[1:3] for c in calls], [(8099, "/status"), (8099, "/v1/chat/completions")])
         self.assertGreater(self.sent[0]["committed_cu"], 1)
+        self.assertEqual(self.sent[0]["period_id"], "2026-12")
+        self.assertEqual(self.sent[0]["balance_before_cu"], 2900)
+        self.assertNotIn("lock", self.sent[0])
         self.assertNotIn("private-marker", str(calls))
         self.local.request.assert_not_called()
 
+    def test_manager_daily_schema_rejects_missing_or_corrupt_budget(self):
+        for key in ("daily_date", "daily_spent", "spent"):
+            with patch.dict(self.ledger):
+                del self.ledger[key]
+                with self.assertRaises(RuntimeError):
+                    bridge.t4()
+        self.ledger["daily_spent"] = -1
+        with self.assertRaises(RuntimeError):
+            bridge.t4()
+        self.t4.local_request.assert_not_called()
+
+    def test_heavy_job_roots_exclude_light_delegates_and_include_external_jobs(self):
+        rows = [dict(pid=1, parent=0, heavy=False), dict(pid=2, parent=1, heavy=False),
+                dict(pid=3, parent=2, heavy=True), dict(pid=4, parent=3, heavy=False),
+                dict(pid=5, parent=4, heavy=True)]
+        self.assertEqual(bridge.heavy_job_count(rows), 1)
+        rows.append(dict(pid=6, parent=0, heavy=True))
+        bridge.active_heavy_jobs.return_value = bridge.heavy_job_count(rows)
+        bridge.local()
+        self.assertEqual(self.sent, [{"busy": True}])
+        self.local.status.assert_not_called()
+        with self.assertRaises(RuntimeError):
+            bridge.heavy_job_count([])
+
+    def test_local_rechecks_heavy_jobs_before_forwarding(self):
+        bridge.active_heavy_jobs.side_effect = [0, 1, 2]
+        bridge.local()
+        self.assertEqual(self.sent[0]["heavy_jobs"], 1)
+        self.assertEqual(self.sent[1:], [{"busy": True}])
+        self.assertEqual([c.args[0] for c in self.local.request.call_args_list], ["/health"] * 2)
+
     def test_stopped_t4_holds_without_contacting_proxy(self):
-        self.t4.load_ledger = lambda _: {"active": None}
+        self.ledger["active"] = None
         self.t4._plain_file.return_value = False
         bridge.t4()
         self.assertEqual(self.sent, [{"ready": False}])
@@ -90,7 +148,7 @@ class Bounded(unittest.TestCase):
         bridge.packet.assert_not_called()
 
     def test_stopped_t4_still_rejects_unverified_teardown(self):
-        self.t4.load_ledger = lambda _: {"active": None}
+        self.ledger["active"] = None
         self.t4.MARKER.touch()
         with self.assertRaises(RuntimeError):
             bridge.t4()

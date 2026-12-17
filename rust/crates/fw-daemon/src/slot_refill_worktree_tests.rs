@@ -315,6 +315,51 @@ fn slot_refill_queue_rejects_unrelated_repo_even_with_same_origin() {
 }
 
 #[test]
+fn slot_refill_existing_checkout_requires_requested_branch_and_commit() {
+    let mut f = Fixture::new();
+    let tip = run_test_git(&f.git.repo, &["rev-parse", "HEAD"]);
+    let path = f.git.base.join("backlog-queue.json");
+    fs::write(
+        &path,
+        json!({"schema_version":1,"items":[{"id":"BL-0001","status":"todo",
+            "repo":"Sample/Project","title":"Improve documentation","worktree_path":f.git.repo,
+            "branch":"review/topic","head_sha":tip.trim()}]})
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(f.run(40.)["launched"], 0);
+    assert_eq!(f.count("SELECT count(*) FROM queue_links"), 1);
+    run_test_git(&f.git.repo, &["checkout", "-b", "review/topic"]);
+    run_test_git(&f.git.repo, &["commit", "--allow-empty", "-m", "moved"]);
+    assert_eq!(f.run(40.)["launched"], 0);
+    assert_eq!(f.count("SELECT count(*) FROM refill_claims"), 0);
+    run_test_git(&f.git.repo, &["checkout", "--detach", tip.trim()]);
+    assert_eq!(f.run(40.)["launched"], 0);
+    run_test_git(&f.git.repo, &["checkout", "-B", "review/topic", tip.trim()]);
+    assert_eq!(f.run(40.)["launched"], 1);
+}
+
+#[test]
+fn slot_refill_existing_checkout_rechecks_origin_after_startup() {
+    let f = Fixture::new();
+    let repos = crate::worktrees::RefillRepos::new(f.runtime.worktrees.clone().unwrap());
+    let owns = || repos.owns("sample/project", &f.git.repo);
+    assert!(owns());
+    run_test_git(
+        &f.git.repo,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/other/project",
+        ],
+    );
+    assert!(!owns());
+    run_test_git(&f.git.repo, &["remote", "remove", "origin"]);
+    assert!(!owns());
+}
+
+#[test]
 fn slot_refill_queue_uses_existing_pr_branch_and_tip() {
     let mut f = Fixture::new();
     run_test_git(&f.git.repo, &["branch", "review/topic"]);
