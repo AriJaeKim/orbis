@@ -326,6 +326,23 @@ describe("live workbench writes", () => {
     expect(patches).toEqual([{ auto_routing_rules: [{ ...rule, enabled: false }, pro] }]);
   });
 
+  it("edits the effective cap and reserve under their existing aliases in one patch", async () => {
+    const patches = daemon({ provider_pacing: {
+      codex: { hard_cap_pct: 80, reserve_5h_pct: 5 }, openai: { hard_cap_pct: 90, reserve_5h_pct: 12 },
+    } });
+    vi.spyOn(api, "providersPacing").mockResolvedValue({
+      pacing: [{ provider_id: "openai", mode: "normal" }], effective_verified: true,
+    } as Awaited<ReturnType<typeof api.providersPacing>>);
+    const setting = await loadPacing();
+    expect(setting.value.codex).toMatchObject({ hardCapPct: 80, reserve5hPct: 12 });
+    const result = await setting.save({ ...setting.value,
+      codex: { ...setting.value.codex, hardCapPct: 85, reserve5hPct: 10 } });
+    expect(patches).toEqual([{ provider_pacing: {
+      codex: { hard_cap_pct: 85 }, openai: { reserve_5h_pct: 10 },
+    } }]);
+    expect(result.value.codex).toMatchObject({ hardCapPct: 85, reserve5hPct: 10 });
+  });
+
   it("only patches edited provider fields and persists the pacing mode", async () => {
     const patches = daemon({ provider_pacing: { codex: { reserve_5h_pct: 73, mode: "burn" } } });
     vi.spyOn(api, "providersPacing").mockRejectedValue(new Error("No registry"));

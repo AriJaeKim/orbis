@@ -75,6 +75,10 @@ describe("daemon payload mapping", () => {
   it("keeps only valid persisted pacing modes and overlays them on the registry rows", () => {
     expect(parsePacingModes({ a: "hold", b: "turbo", c: "catch_up", d: "auto", e: "slow" })).toEqual({ a: "hold", c: "catch_up", d: "auto", e: "slow" });
     expect(parsePacingModes(null)).toEqual({});
+    const single = { ...DEMO_PROVIDERS_PACING, pacing: [
+      { ...DEMO_PROVIDERS_PACING.pacing[0], provider_id: "anthropic" },
+    ] };
+    expect(withPersistedModes(single, { anthropic: "auto", claude: "hold" }).pacing[0].mode).toBe("hold");
     const view = withPersistedModes(DEMO_PROVIDERS_PACING, { "local-lm": "burn" });
     expect(view.overrides_persisted).toBe(true);
     expect(view.pacing.find((r) => r.provider_id === "local-lm")).toMatchObject({ mode: "burn", session_override: true });

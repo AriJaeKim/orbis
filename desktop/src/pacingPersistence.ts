@@ -11,6 +11,11 @@ import type { PacingMode, ProvidersPacingView } from "./types";
 export const ROUTE_PACING_MODE = "/v1/providers/pacing-mode";
 export const ROUTE_STATUS = "/v1/status";
 
+const aliasGroups = [["claude", "anthropic"], ["codex", "openai"], ["gemini", "antigravity", "agy"]];
+export function pacingAliases(id: string): readonly string[] {
+  return aliasGroups.find(group => group.includes(id)) ?? [id];
+}
+
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 /** Persisted modes from a daemon `provider_pacing_modes` object; entries with an unknown mode are skipped. */
@@ -29,7 +34,8 @@ export function withPersistedModes(view: ProvidersPacingView, modes: Record<stri
     ...view,
     overrides_persisted: true,
     pacing: view.pacing.map((row) => {
-      const mode = modes[row.provider_id] ?? row.configured_mode;
+      const mode = pacingAliases(row.provider_id).some(id => modes[id] === "hold")
+        ? "hold" : modes[row.provider_id] ?? row.configured_mode;
       return { ...row, mode, session_override: mode !== row.configured_mode };
     }),
   };
