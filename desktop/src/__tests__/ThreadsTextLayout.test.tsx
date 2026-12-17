@@ -294,4 +294,26 @@ describe("text-first conversation layout", () => {
     expect(childBtn?.querySelector("[data-relative-age]")?.textContent).toBe("2m");
     expect(childBtn?.querySelector(".thread-unread-pill")?.getAttribute("data-unread-count")).toBe("2");
   });
+
+  it("renders pinned threads above newer T3 threads in DOM order across layouts", () => {
+    const ordered = [
+      thread("t3-newest", { title: "T3 Newest", provider: "t3", model: "codex", updatedAtEpochS: NOW - 5 }),
+      thread("pinned-older", { title: "Pinned Older", pinned: true, updatedAtEpochS: NOW - 500 }),
+      thread("regular-mid", { title: "Regular Mid", updatedAtEpochS: NOW - 100 }),
+    ];
+    render(
+      <ThreadsWorkspaceDrawer
+        threads={ordered}
+        selectedThreadId={null}
+        nowEpochS={NOW}
+        onSelectThread={() => undefined}
+        onCreateThread={() => undefined}
+      />,
+    );
+    const rows = Array.from(document.querySelectorAll<HTMLButtonElement>("button[data-thread-id]"));
+    expect(rows.map((row) => row.dataset.threadId)).toEqual(["pinned-older", "t3-newest", "regular-mid"]);
+    rows[0].focus();
+    fireEvent.keyDown(rows[0], { key: "ArrowDown" });
+    expect(document.activeElement).toBe(rows[1]);
+  });
 });

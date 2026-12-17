@@ -66723,6 +66723,14 @@ function fwRecentWork(host, work) {
   }
   function t3Recent() {
     const previous = listEl.querySelectorAll("[data-t3-recent]");
+    const pinned = listEl.querySelectorAll('[data-chat-pinned="1"]');
+    const anchor = pinned.length ? pinned[pinned.length - 1] : null;
+    const placeRows = (nodes) => {
+      if (!nodes.length) return;
+      if (!anchor) { listEl.prepend(...nodes); return; }
+      const before = anchor.nextSibling;
+      for (const node of nodes) listEl.insertBefore(node, before);
+    };
     let recent = [];
     if (!searchInput.value && activeFilter === "running") {
       const shown = new Set(Array.from(listEl.querySelectorAll("[data-chat-tid]"),
@@ -66737,6 +66745,8 @@ function fwRecentWork(host, work) {
     if (previous.length === recent.length && versions.every((v, i) => previous[i]._fwVersion === v)) {
       // The click must still open the latest thread metadata.
       recent.forEach((thread, i) => { previous[i].onclick = () => loadThread("t3:" + thread.id, null, thread); });
+      let expected = anchor ? anchor.nextElementSibling : listEl.firstElementChild;
+      if (!Array.from(previous).every((n) => { const ok = n === expected; expected = n.nextElementSibling; return ok; })) placeRows(previous);
       return;
     }
     previous.forEach(row => row.remove());
@@ -66745,7 +66755,7 @@ function fwRecentWork(host, work) {
       row.dataset.t3Recent = "true";
       row._fwVersion = versions[i];
     });
-    if (rows.length) listEl.prepend(...rows);
+    placeRows(rows);
   }
   function t3Render() {
     if (activeFilter !== "t3") return;
@@ -66974,9 +66984,12 @@ function fwRecentWork(host, work) {
         : ' data-chat-is-sched="1" data-run-schedule="' + esc(scheduleId) + '" title="Hold to run now"';
       const isDelAttr = t._isDelegateEntry ? ' data-chat-is-delegate="1" data-chat-delegate-id="' + esc(t._delegateId || "") + '" data-chat-delegate-tid="' + esc(t._delegateThreadId || "") + '"' : '';
       const isActAttr = t._isActivePrompt ? ' data-chat-is-active-prompt="1"' : '';
+      const pinnedAttr = (isSubs || (record?.role || t.role) === "project_feed" || Boolean(flags.pinned)) ? ' data-chat-pinned="1"' : '';
       const updatedAttr = ' data-chat-updated="' + esc(String((record && (record.updated_at || record.created_at)) || t.updated_at || t.created_at || "")) + '"';
       return (
-        '<button class="fw-chats-thread-item' + activeCls + '" type="button" aria-haspopup="dialog" data-chat-tid="' + esc(tid) + '"' + isSchedAttr + isDelAttr + isActAttr + updatedAttr + '>' +
+        '<button class="fw-chats-thread-item' + activeCls +
+        '" type="button" aria-haspopup="dialog" data-chat-tid="' + esc(tid) + '"' +
+        pinnedAttr + isSchedAttr + isDelAttr + isActAttr + updatedAttr + '>' +
         '<div class="fw-chats-thread-row1"><span class="led ' + led + '"></span><span class="fw-chats-thread-title">' + esc(title) + '</span>' + markers + '</div>' +
         (snippet ? '<div class="fw-chats-thread-snippet">' + esc(snippet) + '</div>' : '') +
         '<div class="fw-chats-thread-meta"><span>' + esc(src) + '</span><span>·</span><span>' + esc(st) + '</span></div>' +
