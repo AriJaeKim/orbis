@@ -22040,9 +22040,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   function harnessHeaders() {
     return { "Content-Type": "application/json", Authorization: "Bearer " + harnessBearer };
   }
-  window.fwFetchWorkspaceFile = (path, root) => {
+  window.fwFetchWorkspaceFile = (path, root, signal) => {
     const query = root == null ? "?" : "?root=" + encodeURIComponent(root) + "&";
-    return fwPrivateFetch("/v1/workspace/file" + query + "path=" + encodeURIComponent(path), { cache: "no-store" });
+    return fwPrivateFetch("/v1/workspace/file" + query + "path=" + encodeURIComponent(path), signal ? { cache: "no-store", signal } : { cache: "no-store" });
   };
   // Keep the connected private bearer inside this closure. Never follow redirects.
   window.fwPrivateFetch = (path, options = {}) => {

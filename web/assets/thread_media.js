@@ -89,11 +89,16 @@
     const dialog = document.createElement("dialog");
     dialog.className = "fw-media-zoom";
     dialog.setAttribute("aria-label", path);
+    const controller = new AbortController();
     const close = document.createElement("button");
     close.type = "button";
     close.textContent = "Close";
     close.addEventListener("click", () => dialog.close());
-    dialog.addEventListener("close", () => { dialog.remove(); button.focus(); }, { once: true });
+    dialog.addEventListener("close", () => {
+      controller.abort();
+      dialog.remove();
+      button.focus();
+    }, { once: true });
     const body = document.createElement("pre");
     body.className = "fw-document-preview";
     body.textContent = "Loading…";
@@ -101,9 +106,11 @@
     document.body.append(dialog);
     dialog.showModal();
     try {
-      const response = await window.fwFetchWorkspaceFile(path);
+      const response = await window.fwFetchWorkspaceFile(path, null, controller.signal);
+      if (controller.signal.aborted) return;
       if (!response.ok) throw new Error();
       const data = await response.json();
+      if (controller.signal.aborted) return;
       if (!data.ok || data.binary || typeof data.content !== "string") throw new Error();
       const lines = data.content.split("\n");
       body.textContent = "";
@@ -117,7 +124,10 @@
         body.textContent = (line ? "Line outside preview\n" : "") + data.content;
       }
       if (data.truncated) body.append("\n[Preview truncated]");
-    } catch { body.textContent = "Document unavailable or blocked by file policy."; }
+    } catch {
+      if (controller.signal.aborted) return;
+      body.textContent = "Document unavailable or blocked by file policy.";
+    }
   }
 
   function documentLink(parent, raw, label) {
