@@ -66,7 +66,7 @@ impl CapabilitySlot {
 // and threads share an engine, but must never resolve to the same file.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum Domain {
+pub(crate) enum Domain {
     #[serde(alias = "code_ast")]
     Symbols,
     #[serde(alias = "docs_spec")]
@@ -106,9 +106,9 @@ impl Domain {
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Key {
-    project_id: Option<String>,
-    domain: Domain,
+pub(crate) struct Key {
+    pub(crate) project_id: Option<String>,
+    pub(crate) domain: Domain,
     id: Option<String>,
 }
 
@@ -769,8 +769,9 @@ fn search<'a>(
     Ok(best.hits)
 }
 
-/// One compact-shard match, still keyed by the chunk digest the indexer wrote.
+/// A digest is only meaningful in its originating collection.
 pub(crate) struct ShardHit {
+    pub(crate) key: Key,
     pub(crate) digest: String,
     pub(crate) score: f32,
 }
@@ -785,18 +786,24 @@ pub(crate) enum ShardSearchError {
     Failed,
 }
 
-/// Search every enabled non-personal shard of one project (or, with `cross_project`,
+pub(crate) struct ShardSelection<'a> {
+    pub project: Option<&'a str>,
+    pub cross_project: bool,
+    pub domains: &'a [Domain],
+}
+
+/// Search enabled non-personal shards of one project (or, with `cross_project`,
 /// of the global scope plus every project) and merge by cosine score. A project
 /// selects physical shards; it is never a post-filter over a shared top-K.
 pub(crate) fn search_sharded_until(
     root: &Path,
-    project: Option<&str>,
-    cross_project: bool,
+    selection: ShardSelection<'_>,
     scope: &str,
     vector: &[f32],
     top_k: usize,
     deadline: Instant,
 ) -> std::result::Result<Vec<ShardHit>, ShardSearchError> {
+    let ShardSelection { project, cross_project, domains } = selection;
     if project.is_some_and(|id| !slug(id)) {
         return Err(ShardSearchError::NoShards);
     }
@@ -811,7 +818,10 @@ pub(crate) fn search_sharded_until(
         Ok(catalog.for_project(project))
     }
     .map_err(|_| ShardSearchError::NoShards)?;
-    entries.retain(|e| e.enabled && e.key.domain != Domain::Personal);
+    // Filter before top K so unrelated domains cannot displace usable candidates.
+    entries.retain(|e| {
+        e.enabled && e.key.domain != Domain::Personal && domains.contains(&e.key.domain)
+    });
     entries.sort_by(|a, b| a.key.cmp(&b.key));
     // Missing shard files are the normal "never indexed" case, not a search failure.
     let mut populated = false;
@@ -831,6 +841,7 @@ pub(crate) fn search_sharded_until(
         .map(|hits| {
             hits.into_iter()
                 .map(|hit| ShardHit {
+                    key: hit.key.clone(),
                     digest: hit.digest,
                     score: hit.score,
                 })
@@ -1478,8 +1489,7 @@ mod tests {
         let deadline = Instant::now() + budget;
         search_sharded_until(
             root,
-            project,
-            cross_project,
+            ShardSelection { project, cross_project, domains: &Domain::ALL },
             "model",
             query,
             top_k,
@@ -1591,8 +1601,7 @@ mod tests {
         assert_eq!(
             search_sharded_until(
                 &root,
-                Some("missing"),
-                false,
+                ShardSelection { project: Some("missing"), cross_project: false, domains: &Domain::ALL },
                 "model",
                 &query,
                 3,
@@ -1708,8 +1717,7 @@ fn expired_search_does_not_wait_for_collection_lock() {
     assert!(matches!(
         search_sharded_until(
             &other,
-            None,
-            false,
+            ShardSelection { project: None, cross_project: false, domains: &Domain::ALL },
             "model",
             &[1.0],
             1,
@@ -1719,8 +1727,7 @@ fn expired_search_does_not_wait_for_collection_lock() {
     ));
     let result = search_sharded_until(
         &root.join("."),
-        None,
-        false,
+        ShardSelection { project: None, cross_project: false, domains: &Domain::ALL },
         "model",
         &[1.0],
         1,

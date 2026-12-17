@@ -517,7 +517,18 @@ impl AutoPolicy {
         prompt: &str,
         touched_paths: &[String],
     ) -> ClassifyPromptResponse {
+        self.classify_risk_text(prompt, prompt, touched_paths)
+    }
+
+    fn classify_risk_text(
+        &self,
+        prompt: &str,
+        risk_text: &str,
+        touched_paths: &[String],
+    ) -> ClassifyPromptResponse {
         let prompt_lower = prompt.to_ascii_lowercase();
+        let expanded = (risk_text != prompt).then(|| risk_text.to_ascii_lowercase());
+        let risk_lower = expanded.as_deref().unwrap_or(&prompt_lower);
         let paths_lower: Vec<String> = touched_paths
             .iter()
             .map(|p| p.to_ascii_lowercase())
@@ -526,7 +537,7 @@ impl AutoPolicy {
         let mut matched_rules = Vec::new();
         let mut requires_action_confirmation = false;
         for rule in &self.high_risk_rules {
-            if rule.matches(&prompt_lower, &paths_lower) {
+            if rule.matches(risk_lower, &paths_lower) {
                 matched_rules.push(rule.id.clone());
                 if rule.action == RiskAction::EscalateAndConfirm {
                     requires_action_confirmation = true;
@@ -732,7 +743,7 @@ impl AutoPolicyStore {
         &self,
         session: &str,
         prompt: &str,
-        task: Option<(&crate::dispatch_eval::DispatchEvalRequest, bool)>,
+        task: Option<(&crate::dispatch_eval::DispatchEvalRequest, &str)>,
         verify_active_session: impl FnOnce() -> Result<(), (u16, &'static str)>,
     ) -> Result<(AutoRoutePolicy, AutoPolicy, ClassifyPromptResponse), (u16, &'static str)> {
         let mut breaker = self
@@ -747,14 +758,14 @@ impl AutoPolicyStore {
         // with a decision that would put a removed session back into the table.
         verify_active_session()?;
         breaker.check(session, AUTO_DELEGATE_ACTOR)?;
-        let paths = task.map_or(&[][..], |(t, _)| t.paths());
-        let launch_confirmation = self.security.requires_confirmation(prompt, paths)?;
-        let classified = policy.classify_for_auto(Some(self), prompt, paths);
+        let (paths, risk_text) = task.map_or((&[][..], prompt), |(t, text)| (t.paths(), text));
+        let launch_confirmation = self.security.requires_confirmation(risk_text, paths)?;
+        let classified = policy.classify_for_dispatch(Some(self), prompt, risk_text, paths);
         let response = classified.response.clone();
         let mut routing = AutoRoutePolicy::from_classification(&policy, classified, None);
         routing.requires_action_confirmation |= launch_confirmation;
-        if let Some((task, ml)) = task {
-            routing.apply_delegate_constraints(ml, task);
+        if let Some((task, _)) = task {
+            routing.apply_delegate_constraints(task.has_ml_context(), task);
         }
         if self.security.forbid_unsafe_auto_approve() && routing.needs_delegate_approval()
         {

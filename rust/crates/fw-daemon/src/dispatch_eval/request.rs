@@ -19,6 +19,27 @@ impl DispatchEvalRequest {
         }
     }
 
+    /// Keep fields separate for phrase matching without changing the worker prompt.
+    pub(crate) fn risk_text<'a>(
+        &self,
+        prompt: &'a str,
+        packet: Option<&fw_contract::delegation_contract::TaskPacket>,
+    ) -> std::borrow::Cow<'a, str> {
+        let mut text = std::borrow::Cow::Borrowed(prompt);
+        for field in [
+            packet.map(|p| p.objective.as_str()),
+            self.prompt_context.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.is_empty())
+        {
+            text.to_mut().push('\n');
+            text.to_mut().push_str(field);
+        }
+        text
+    }
+
     pub(crate) fn paths(&self) -> &[String] {
         self.touched_paths.as_deref().unwrap_or_default()
     }

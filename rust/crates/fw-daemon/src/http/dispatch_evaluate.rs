@@ -227,13 +227,14 @@ pub(super) fn respond_dispatch_evaluate(
             Ok(policy) => policy.unwrap_or_default(),
             Err(_) => return Err(error(503, "auto_policy_unavailable")),
         };
-        let classified = admitted.classify_for_auto(store, &input.prompt, task.paths());
+        let risk_text = task.risk_text(&input.prompt, input.task_packet.as_ref());
+        let classified = admitted.classify_for_dispatch(store, &input.prompt, &risk_text, task.paths());
         let classification = classified.response.clone();
         let mut policy = AutoRoutePolicy::from_classification(&admitted, classified, None);
         if let Some(store) = store {
             match store
                 .frozen_security_flags()
-                .requires_confirmation(&input.prompt, task.paths())
+                .requires_confirmation(&risk_text, task.paths())
             {
                 Ok(confirm) => policy.requires_action_confirmation |= confirm,
                 Err((status, code)) => return Err(error(status, code)),
