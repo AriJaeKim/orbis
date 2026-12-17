@@ -88,6 +88,7 @@ pub(super) fn preflight_head<'a>(
             Resource::T3Threads | Resource::T3Read(_) | Resource::T3Send(_) | Resource::IntegrationStatus
                 | Resource::TokenEconomics
                 | Resource::TelemetryResources
+                | Resource::Peers
                 | Resource::DelegationBalance
                 | Resource::DelegationBalancePolicy
                 | Resource::TailscaleStatus

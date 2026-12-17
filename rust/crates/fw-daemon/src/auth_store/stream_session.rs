@@ -36,7 +36,7 @@ impl StreamSession {
         let now = chrono::Utc::now().timestamp().max(0) as u64;
         self.next_check = Instant::now() + Self::CHECK_INTERVAL;
         tx.state
-            .session_index(self.environment, &self.hash, Some(now))
+            .session_index(self.environment, &self.hash, Some(now), false)
             .is_none()
     }
 }
@@ -45,6 +45,24 @@ impl StreamSession {
 mod tests {
     use super::*;
     use RuntimeEnvironment::{Production, Staging};
+
+    #[test]
+    fn peer_session_never_authorizes_browser_streams() {
+        let root = storage::tests::temp_root("stream-peer");
+        init(&root, "owner", "test").unwrap();
+        let now = chrono::Utc::now().timestamp() as u64;
+        let AuthResult::Granted(id) =
+            issue(&root, Production, "a", now, "owner", "test", None).unwrap()
+        else {
+            panic!("peer login failed");
+        };
+        assert!(
+            check_session(&root, Production, "a", now, Some(&id), false, true)
+                .unwrap()
+                .0
+        );
+        assert!(StreamSession::new(&root, Production, digest(&id)).revoked());
+    }
 
     #[test]
     fn stream_session_observes_idle_expiry_without_touching_the_store() {

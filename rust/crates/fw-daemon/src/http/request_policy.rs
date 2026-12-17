@@ -7,6 +7,7 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::ApprovalDecide(_) | Resource::TeamInvite | Resource::TeamRole => "POST",
         Resource::Bookmarks | Resource::Skills => "GET, HEAD, PUT",
         Resource::Approvals | Resource::RagTelemetry | Resource::TeamRoster | Resource::GlassesHud => ALLOW,
+        Resource::Peers => "GET, POST",
         Resource::DelegationBalancePolicy => "PUT",
         Resource::Health
         | Resource::Capabilities
@@ -206,6 +207,7 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         Resource::ApprovalDecide(_) => crate::approval_inbox::MAX_APPROVAL_DECIDE_BODY_BYTES,
         Resource::TeamInvite | Resource::TeamRole => crate::team_collab::MAX_BODY_BYTES,
         Resource::Bookmarks => crate::backlog_bookmarks::MAX_BODY_BYTES,
+        Resource::Peers => MAX_BODY_BYTES,
         Resource::DelegationBalancePolicy => crate::workload_balancer::MAX_POLICY_BYTES,
         Resource::ModelRefresh => crate::model_catalog_routes::MAX_MODEL_REFRESH_BODY_BYTES,
         Resource::DispatchEvaluate | Resource::DispatchT3 => MAX_DISPATCH_EVAL_BODY_BYTES,

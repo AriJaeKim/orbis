@@ -86,6 +86,33 @@ fn scoped_reads_skip_unchanged_unrelated_parses_but_detect_corruption() {
 }
 
 #[test]
+fn peer_delegates_filter_before_limiting() {
+    let root = temp_root("peer-top-k");
+    let store = ThreadStore::open(&root).unwrap();
+    let now = Utc::now();
+    for (offset, parent) in ["peer_old", "peer_recent", "local"].into_iter().enumerate() {
+        new_thread(&store, parent);
+        store
+            .create_delegate(
+                NewDelegate {
+                    id: Some(format!("run-{offset}")),
+                    parent_thread_id: parent.into(),
+                    provider: "codex".into(),
+                    model: "m".into(),
+                    worktree: None,
+                },
+                now + chrono::Duration::seconds(offset as i64),
+            )
+            .unwrap();
+    }
+    assert_eq!(store.latest_delegates(1).unwrap()[0].id, "run-2");
+    let page = store.latest_peer_delegates(1).unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].id, "run-1");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn globally_limited_delegates_validate_every_file() {
     let root = temp_root("delegate-top-k");
     let store = ThreadStore::open(&root).unwrap();

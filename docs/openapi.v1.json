@@ -3579,6 +3579,38 @@
         "x-audience": "Internal"
       }
     },
+    "/v1/delegation/balance": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read node capacity and balance policy",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/delegation/balance/policy": {
+      "put": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Update the balance policy",
+        "x-audience": "Ui"
+      }
+    },
     "/v1/diagnostics/export": {
       "post": {
         "responses": {
@@ -4207,6 +4239,36 @@
           }
         ],
         "summary": "Read usage pacing",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/peers": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read linked computers and workers",
+        "x-audience": "Ui"
+      },
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Manage peer links and submit scoped work",
         "x-audience": "Ui"
       }
     },

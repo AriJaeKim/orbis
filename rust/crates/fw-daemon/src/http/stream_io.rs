@@ -73,7 +73,51 @@ pub(super) fn read_request_body(
     Ok(())
 }
 
+const MAX_CONCURRENT_PEER_DISPATCHES: usize = 2;
+
 impl LoopbackServer {
+    // Share the outbound worker budget with dispatch. DNS and TLS can block.
+    pub(super) fn serve_peer_change(
+        &self,
+        stream: &mut crate::tls::HttpStream,
+        conn_slot: ActiveSlotGuard,
+        raw: Vec<u8>,
+    ) {
+        let Some(balancer) = self.workload_balancer.clone() else {
+            write_response(stream, error(503, "balance_unavailable"));
+            return;
+        };
+        let live = self.live_services.clone();
+        let Some(slot) =
+            try_acquire_slot(&self.active_peer_dispatches, MAX_CONCURRENT_PEER_DISPATCHES)
+        else {
+            write_response(stream, error(429, "peer_dispatch_busy"));
+            return;
+        };
+        let Ok(mut reply) = stream.try_clone() else {
+            write_response(stream, error(503, "peer_dispatch_unavailable"));
+            return;
+        };
+        if std::thread::Builder::new()
+            .name("fw-peer-change".into())
+            .spawn(move || {
+                let _guards = (conn_slot, slot);
+                let response = parse_head(&raw).map(|head| {
+                    let mut response = peers::change(head.body, &balancer).unwrap_or_else(|err| err);
+                    if (200..300).contains(&response.status) && let Some(live) = live {
+                        live.invalidate_live_cache();
+                    }
+                    encode_api_json(&head, &mut response);
+                    response
+                }).unwrap_or_else(|err| err);
+                write_response(&mut reply, response);
+            })
+            .is_err()
+        {
+            write_response(stream, error(503, "peer_dispatch_unavailable"));
+        }
+    }
+
     pub(super) fn serve_peer_dispatch(
         &self,
         stream: &mut crate::tls::HttpStream,
@@ -83,7 +127,6 @@ impl LoopbackServer {
         input: CreateDelegateBody,
         mut pending: PendingPeer,
     ) {
-        const MAX_CONCURRENT_PEER_DISPATCHES: usize = 2;
         let Some(slot) =
             try_acquire_slot(&self.active_peer_dispatches, MAX_CONCURRENT_PEER_DISPATCHES)
         else {
@@ -134,6 +177,9 @@ impl LoopbackServer {
                     })
                 };
                 drop(pending);
+                if response.status == 401 {
+                    balancer.reject_session(&endpoint);
+                }
                 if let Some(ticket) = ticket && !(lookup_only && response.status == 502) {
                     let result = if response.status == 502 {
                         ticket.unknown()

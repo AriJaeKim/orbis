@@ -28,6 +28,8 @@ export const V1_ROUTES = Object.freeze({
   getDashboardSnapshot: "/v1/dashboard/snapshot",
   getDelegates: "/v1/delegates",
   postDelegates: "/v1/delegates",
+  getDelegationBalance: "/v1/delegation/balance",
+  putDelegationBalancePolicy: "/v1/delegation/balance/policy",
   postDiagnosticsExport: "/v1/diagnostics/export",
   postDispatchEvaluate: "/v1/dispatch/evaluate",
   postDispatchT3: "/v1/dispatch/t3",
@@ -64,6 +66,8 @@ export const V1_ROUTES = Object.freeze({
   postModelsProbe: "/v1/models/probe",
   getModelsRegistry: "/v1/models/registry",
   getPacing: "/v1/pacing",
+  getPeers: "/v1/peers",
+  postPeers: "/v1/peers",
   getProjects: "/v1/projects",
   getProjectsProjectIdMemory: "/v1/projects/{project_id}/memory",
   postProjectsProjectIdMemory: "/v1/projects/{project_id}/memory",
@@ -124,6 +128,11 @@ export const V1_ROUTES = Object.freeze({
 export type { V1Requests, V1Responses, ErrorEnvelope } from "./v1-contract";
 type Request<M, P, T> = (method: M, path: P) => Promise<T>;
 
+const bind = (path: string, id: string, project = false): string => {
+  const valid = project ? /^[a-z0-9][a-z0-9_-]{0,63}$/ : /^[a-zA-Z0-9_-]+$/;
+  if (!id || !valid.test(id)) throw new Error(project ? "Invalid project identifier" : "Invalid resource identifier");
+  return path.replace(project ? "{project_id}" : "{id}", id);
+};
 export const V1_CLIENT = Object.freeze({
   async getAgentRules<T>(request: Request<"GET", typeof V1_ROUTES.getAgentRules, T>) {
     return request("GET", V1_ROUTES.getAgentRules);
@@ -135,8 +144,7 @@ export const V1_CLIENT = Object.freeze({
     return request("GET", V1_ROUTES.getApprovals);
   },
   async postApprovalsIdDecide<T>(request: Request<"POST", string, T>, id: string) {
-    if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid resource identifier");
-    return request("POST", V1_ROUTES.postApprovalsIdDecide.replace("{id}", id));
+    return request("POST", bind(V1_ROUTES.postApprovalsIdDecide, id));
   },
   async postAttachments<T>(request: Request<"POST", typeof V1_ROUTES.postAttachments, T>) {
     return request("POST", V1_ROUTES.postAttachments);
@@ -206,6 +214,12 @@ export const V1_CLIENT = Object.freeze({
   },
   async postDelegates<T>(request: Request<"POST", typeof V1_ROUTES.postDelegates, T>) {
     return request("POST", V1_ROUTES.postDelegates);
+  },
+  async getDelegationBalance<T>(request: Request<"GET", typeof V1_ROUTES.getDelegationBalance, T>) {
+    return request("GET", V1_ROUTES.getDelegationBalance);
+  },
+  async putDelegationBalancePolicy<T>(request: Request<"PUT", typeof V1_ROUTES.putDelegationBalancePolicy, T>) {
+    return request("PUT", V1_ROUTES.putDelegationBalancePolicy);
   },
   async postDiagnosticsExport<T>(request: Request<"POST", typeof V1_ROUTES.postDiagnosticsExport, T>) {
     return request("POST", V1_ROUTES.postDiagnosticsExport);
@@ -315,30 +329,26 @@ export const V1_CLIENT = Object.freeze({
   async getPacing<T>(request: Request<"GET", typeof V1_ROUTES.getPacing, T>) {
     return request("GET", V1_ROUTES.getPacing);
   },
+  async getPeers<T>(request: Request<"GET", typeof V1_ROUTES.getPeers, T>) {
+    return request("GET", V1_ROUTES.getPeers);
+  },
+  async postPeers<T>(request: Request<"POST", typeof V1_ROUTES.postPeers, T>) {
+    return request("POST", V1_ROUTES.postPeers);
+  },
   async getProjects<T>(request: Request<"GET", typeof V1_ROUTES.getProjects, T>) {
     return request("GET", V1_ROUTES.getProjects);
   },
   async getProjectsProjectIdMemory<T>(request: Request<"GET", string, T>, projectId: string) {
-    if (!projectId || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(projectId)) throw new Error("Invalid project identifier");
-    const path = V1_ROUTES.getProjectsProjectIdMemory.replace("{project_id}", projectId);
-    return request("GET", path);
+    return request("GET", bind(V1_ROUTES.getProjectsProjectIdMemory, projectId, true));
   },
   async postProjectsProjectIdMemory<T>(request: Request<"POST", string, T>, projectId: string) {
-    if (!projectId || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(projectId)) throw new Error("Invalid project identifier");
-    const path = V1_ROUTES.postProjectsProjectIdMemory.replace("{project_id}", projectId);
-    return request("POST", path);
+    return request("POST", bind(V1_ROUTES.postProjectsProjectIdMemory, projectId, true));
   },
   async deleteProjectsProjectIdMemoryId<T>(request: Request<"DELETE", string, T>, projectId: string, id: string) {
-    if (!projectId || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(projectId)) throw new Error("Invalid project identifier");
-    const path = V1_ROUTES.deleteProjectsProjectIdMemoryId.replace("{project_id}", projectId);
-    if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid resource identifier");
-    return request("DELETE", path.replace("{id}", id));
+    return request("DELETE", bind(bind(V1_ROUTES.deleteProjectsProjectIdMemoryId, projectId, true), id));
   },
   async patchProjectsProjectIdMemoryId<T>(request: Request<"PATCH", string, T>, projectId: string, id: string) {
-    if (!projectId || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(projectId)) throw new Error("Invalid project identifier");
-    const path = V1_ROUTES.patchProjectsProjectIdMemoryId.replace("{project_id}", projectId);
-    if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid resource identifier");
-    return request("PATCH", path.replace("{id}", id));
+    return request("PATCH", bind(bind(V1_ROUTES.patchProjectsProjectIdMemoryId, projectId, true), id));
   },
   async getProviders<T>(request: Request<"GET", typeof V1_ROUTES.getProviders, T>) {
     return request("GET", V1_ROUTES.getProviders);
@@ -359,16 +369,13 @@ export const V1_CLIENT = Object.freeze({
     return request("POST", V1_ROUTES.postPrsWatch);
   },
   async deletePrsWatchId<T>(request: Request<"DELETE", string, T>, id: string) {
-    if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid resource identifier");
-    return request("DELETE", V1_ROUTES.deletePrsWatchId.replace("{id}", id));
+    return request("DELETE", bind(V1_ROUTES.deletePrsWatchId, id));
   },
   async getPrsIdCiLogs<T>(request: Request<"GET", string, T>, id: string) {
-    if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid resource identifier");
-    return request("GET", V1_ROUTES.getPrsIdCiLogs.replace("{id}", id));
+    return request("GET", bind(V1_ROUTES.getPrsIdCiLogs, id));
   },
   async postPrsIdCiRerun<T>(request: Request<"POST", string, T>, id: string) {
-    if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid resource identifier");
-    return request("POST", V1_ROUTES.postPrsIdCiRerun.replace("{id}", id));
+    return request("POST", bind(V1_ROUTES.postPrsIdCiRerun, id));
   },
   async getRagContents<T>(request: Request<"GET", typeof V1_ROUTES.getRagContents, T>) {
     return request("GET", V1_ROUTES.getRagContents);
@@ -416,12 +423,10 @@ export const V1_CLIENT = Object.freeze({
     return request("GET", V1_ROUTES.getSecretsPending);
   },
   async postSecretsIdCancel<T>(request: Request<"POST", string, T>, id: string) {
-    if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid resource identifier");
-    return request("POST", V1_ROUTES.postSecretsIdCancel.replace("{id}", id));
+    return request("POST", bind(V1_ROUTES.postSecretsIdCancel, id));
   },
   async postSecretsIdSubmit<T>(request: Request<"POST", string, T>, id: string) {
-    if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid resource identifier");
-    return request("POST", V1_ROUTES.postSecretsIdSubmit.replace("{id}", id));
+    return request("POST", bind(V1_ROUTES.postSecretsIdSubmit, id));
   },
   async getSkills<T>(request: Request<"GET", typeof V1_ROUTES.getSkills, T>) {
     return request("GET", V1_ROUTES.getSkills);

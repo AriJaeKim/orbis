@@ -15,6 +15,7 @@ use super::{
 const MAX_BODY: u64 = 8 * 1024;
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Browser {
+    Peer([u8; auth_store::DIGEST_BYTES]),
     Legacy,
     Denied,
     Session([u8; auth_store::DIGEST_BYTES]),
@@ -55,7 +56,14 @@ pub(super) fn scoped(
     let root = root?;
     let mut scoped = token.clone();
     scoped.browser = Browser::Denied;
-    if !token.authorizes(head.authorization)
+    if let Some(id) = peer_id(head)
+        && matches!((head.method, head.path, head.query),
+            ("GET", "/v1/peers", Some("scope=local")) |
+            ("POST", "/v1/peers", Some("scope=delegate")))
+        && let Ok((true, _)) = auth_store::check_session(root, token.environment, source, now, Some(id), false, true)
+    {
+        scoped.browser = Browser::Peer(Sha256::digest(id).into());
+    } else if !token.authorizes(head.authorization)
         && let Some(id) = credential(head.cookie, token.session_cookie())
         && let Ok((true, _)) = auth_store::session(root, token.environment, source, now, Some(id), false)
     {
@@ -63,6 +71,10 @@ pub(super) fn scoped(
     }
     Some(scoped)
 }
+pub(super) fn peer_id<'a>(head: &Head<'a>) -> Option<&'a str> {
+    head.authorization?.strip_prefix("Peer ").filter(|id| id.len() <= 128 && super::bearer::is_token68(id))
+}
+
 const GATE_JS: &str = "/auth_gate.js";
 pub(super) fn is_route(path: &str) -> bool {
     matches!(path, STATUS | LOGIN | LOGOUT | RESET | GATE_JS)
@@ -208,6 +220,19 @@ fn handle(
             )
         }
         LOGIN => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct PeerLogin { username: String, password: String, scope: String }
+            if let Ok(c) = serde_json::from_slice::<PeerLogin>(head.body) {
+                if c.scope != "peer" || head.cookie.is_some() || head.origin.is_some() {
+                    return Ok(error(400, "invalid_login"));
+                }
+                return Ok(match auth_store::issue(root, environment, source, now, &c.username, &c.password, None)? {
+                    AuthResult::Granted(id) => json_response(200, &json!({"peer_session":id, "instance":crate::workload_balancer::linked::instance()})),
+                    AuthResult::Denied => error(401, "unauthorized"),
+                    AuthResult::Locked => error(429, "locked"),
+                });
+            }
             let Ok(c) = serde_json::from_slice::<LoginRequest>(head.body) else {
                 return Ok(error(400, "invalid_login"));
             };
@@ -233,6 +258,10 @@ fn handle(
             }
         }
         LOGOUT => {
+            if let Some(peer) = peer_id(head) {
+                auth_store::check_session(root, environment, source, now, Some(peer), true, true)?;
+                return Ok(json_response(200, &json!({"authenticated":false})));
+            }
             auth_store::session(root, environment, source, now, id, true)?;
             let mut r = json_response(200, &json!(SessionResponse { authenticated: false }));
             cookie(&mut r, cookie_name, "", secure, Some(0));
@@ -310,6 +339,39 @@ mod tests {
         assert_eq!(response.status, 200);
         let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
         body["authenticated"].as_bool().unwrap()
+    }
+
+    #[test]
+    fn peer_login_is_scoped_to_reports_and_dispatch_and_revocable() {
+        let root = crate::storage::tests::temp_root("peer-auth");
+        auth_store::init(&root, "owner", "test").unwrap();
+        let login = |password: &str| {
+            let body = json!({"username":"owner","password":password,"scope":"peer"}).to_string();
+            let raw = format!("POST {LOGIN} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len());
+            respond(raw.as_bytes(),Some(&root),"a",START,true,Production)
+        };
+        assert_eq!(login("bad").status,401);
+        let reply = login("test");
+        assert_eq!(reply.status,200);
+        assert!(reply.header("Set-Cookie").is_none());
+        let body:serde_json::Value=serde_json::from_slice(&reply.body).unwrap();
+        let id=body["peer_session"].as_str().unwrap();
+        assert!(!active(&root,&format!("{}={id}",Production.session_cookie()),START));
+        let token=BearerToken::new(&"b".repeat(64)).unwrap();
+        let allowed=|method:&str,path:&str| {
+            let raw=format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Peer {id}\r\nContent-Length: 0\r\n\r\n");
+            let head=parse(raw.as_bytes()).unwrap();
+            let scoped=scoped(&token,Some(&root),&head,"a",START).unwrap();
+            super::super::preflight_head(&head,Some(&scoped),false,false,true,false).is_ok()
+        };
+        assert!(allowed("GET","/v1/peers?scope=local"));
+        assert!(allowed("POST","/v1/peers?scope=delegate"));
+        for path in ["/v1/peers","/v1/threads","/v1/delegates","/v1/toggles"] {
+            assert!(!allowed("GET",path),"{path}");
+        }
+        let logout=format!("POST {LOGOUT} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Peer {id}\r\nContent-Length: 0\r\n\r\n");
+        assert_eq!(respond(logout.as_bytes(),Some(&root),"a",START,true,Production).status,200);
+        assert!(!allowed("GET","/v1/peers?scope=local"));
     }
 
     #[test]

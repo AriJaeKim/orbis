@@ -8,15 +8,15 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | --- | --- |
 | Workspace crates | 7 |
 | API route families | 62 |
-| API paths | 231 |
-| API operations (excluding HEAD) | 299 |
+| API paths | 232 |
+| API operations (excluding HEAD) | 301 |
 | MCP tools | 56 |
 | CLI commands | 15 |
 | Web tabs | 5 |
 | Settings groups | 54 |
 | Desktop views | 8 |
 | Desktop panels | 31 |
-| Test suites (files) | 391 |
+| Test suites (files) | 392 |
 
 Workspace · `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
 
@@ -26,7 +26,7 @@ Route families follow the architecture map. Each namespace groups single-segment
 
 These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. Tauri commands need registration and a reachable literal call (including known bridges). Caller-only names indicate drift. API families need dispatch and a client request for each client-facing literal or prefix. A prefix match does not establish use of each action or HTTP method. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Hook modes need shim dispatch, compatible CLI events, matching config consumption, an authenticated handler, a mounted editor and custom creation. Curated loops need a resolved Rust prompt, persisted opt-in, authenticated editing and custom creation, and a scheduler that collects due work and executes prompts. Record-only dispatch cannot qualify. Legacy includes duplicate controls and aliases that may still serve callers.
 
-Found client requests for **197 of 205** distinct literals or dynamic prefixes across the full API. **31 of 31** desktop panels have reachable mounts before behavioral overrides. The scorecard uses registered, called successors for /api/(root). The legacy URLs have no callers. Static checks determine **298** entries. Manifest overrides determine **9** entries.
+Found client requests for **197 of 206** distinct literals or dynamic prefixes across the full API. **31 of 31** desktop panels have reachable mounts before behavioral overrides. The scorecard uses registered, called successors for /api/(root). The legacy URLs have no callers. Static checks determine **298** entries. Manifest overrides determine **9** entries.
 
 | Surface | Live & Wired | Built / Unwired | Partially Wired / Drifted | Dead / Legacy | Total |
 | --- | --- | --- | --- | --- | --- |
@@ -130,6 +130,8 @@ Source · [auth_store](../rust/crates/fw-daemon/src/auth_store.rs), [tailscale](
 | Threads & output | `/api/thread`, `/api/thread-output`, `/v1/thread-output`, `/v1/threads`, `/v1/threads/import-handoff`, `/v1/threads/{id}`, `/v1/threads/{id}/archive`, `/v1/threads/{id}/clear`, `/v1/threads/{id}/handoff`, `/v1/threads/{id}/interrupt`, `/v1/threads/{id}/messages`, `/v1/threads/{id}/tail` |
 | Wake delivery | `/v1/wake/delivery`, `/v1/wake/inbox`, `/v1/wake/poll`, `/v1/wake/status` |
 
+**Peer computers** · Live & Wired. Open Parallel Work Lanes, then Peer computers. Choose providers on the receiving computer. Enter its private HTTPS address and Orbis login on the sender. Link in both directions for reciprocal work. Links last for the daemon session. GET /v1/peers reports capacity and worker metadata. POST /v1/delegates with target_node set to auto and permission_mode set to read_only can place portable tasks from project-free threads. Linked workers run read-only. See [peer setup](PEER_NODES.md).
+
 The [Model Drift panel](../web/assets/model_drift_panel.js) reads health, saves thresholds, records observed turns and probes models. Alert acknowledgments last for the browser tab.
 
 **Always delegate while on** · Live & Wired. Web and Desktop save `auto_delegation.always_delegate` through /v1/toggles. When enabled, eligible thread prompts launch a worker through the [delegate admission path](../rust/crates/fw-daemon/src/delegate_placement.rs). Off keeps the turn inline. Requires a configured delegate runner. Web and Desktop preserve provider pins. Schedules stay separate.
@@ -158,6 +160,7 @@ Source · [http/delegate_guards](../rust/crates/fw-daemon/src/http/delegate_guar
 
 | Capability | API entry points |
 | --- | --- |
+| Authenticated peer computers | `/v1/peers` |
 | Colab pacing | `/v1/colab/pacing` |
 | Colab probe & runtime | `/v1/colab/clear-lock`, `/v1/colab/probe`, `/v1/colab/settings`, `/v1/colab/start`, `/v1/colab/status`, `/v1/colab/stop` |
 | Delegation balance policy | `/v1/delegation/balance`, `/v1/delegation/balance/policy` |
@@ -214,7 +217,7 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 | Suite | Files | Discovery |
 | --- | --- | --- |
 | Python | 68 | `tests/test_*.py` |
-| Web | 91 | `tests/*.test.*` |
+| Web | 92 | `tests/*.test.*` |
 | Android web settings | 1 | `tests/fw_android/*.test.js` |
 | Rust integration | 50 | `rust/crates/*/tests/*.rs` |
 | Desktop | 172 | `desktop/src/**/*.test.*` |

@@ -12,6 +12,7 @@ pub(super) fn respond_session(
     toggles: Option<&ToggleStore>,
     auto_policy: Option<&AutoPolicyStore>,
     now: DateTime<Utc>,
+    balancer: Option<&crate::workload_balancer::WorkloadBalancer>,
 ) -> Response {
     let Some(svc) = sessions else {
         return error(503, "sessions_unavailable");
@@ -327,12 +328,17 @@ pub(super) fn respond_session(
                 Err(code) => return error(400, code),
             };
             match svc.list_delegates(limit) {
-                Ok(delegates) => tagged_json(
+                Ok(delegates) => {
+                    let mut delegates: Vec<_> = delegates.into_iter().map(|d| json!(d)).collect();
+                    if let Some(b) = balancer.filter(|b| b.linked()) {
+                        b.extend_delegates(&mut delegates, limit);
+                    }
+                    tagged_json(
                     head,
                     serde_json::to_vec(&sanitize(&json!({"schema_version": SCHEMA_VERSION, "delegates": delegates})))
                         .expect("serializable delegate list"),
                     "private, no-cache",
-                ),
+                )},
                 Err(e) => map_service_error(e),
             }
         }
@@ -366,6 +372,15 @@ pub(super) fn respond_session(
             _,
         ) => respond_pr_watch(res, head, svc, now),
         (Resource::Delegate(id), "GET" | "HEAD") => {
+            if let Some((node, remote)) = id.split_once(':')
+                && let Some(b) = balancer
+                && crate::workload_balancer::linked::valid_host(node) && validate_id(remote).is_ok()
+            {
+                return match b.remote_status(node,remote) {
+                    Ok(delegate) => json_response(200, &json!({"schema_version": SCHEMA_VERSION, "delegate":delegate})),
+                    Err(e) => e,
+                };
+            }
             if validate_id(id).is_err() {
                 return error(400, "invalid_id");
             }

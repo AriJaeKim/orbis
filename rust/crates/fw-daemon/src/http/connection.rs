@@ -551,6 +551,10 @@ impl LoopbackServer {
                 }
                 return;
             }
+            if res == Resource::Peers && head.method == "POST" && head.query.is_none() {
+                self.serve_peer_change(&mut stream, conn_slot, raw);
+                return;
+            }
             if res == Resource::Delegates && head.method == "POST" {
                 let response = match sessions {
                     Some(svc) => place_delegate(

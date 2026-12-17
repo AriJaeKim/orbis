@@ -106,6 +106,8 @@ fn wrap(bytes: &[u8], _: bool) -> io::Result<Vec<u8>> {
 
 #[derive(Serialize, Deserialize)]
 struct Session {
+    #[serde(default)]
+    peer: bool,
     // Legacy records have no trusted issuer. Keep the store readable but require a new login.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     environment: Option<RuntimeEnvironment>,
@@ -216,9 +218,9 @@ impl State {
             AuthResult::Locked
         }
     }
-    fn session_index(&self, environment: RuntimeEnvironment, hash: &Hash, at: Option<u64>) -> Option<usize> {
+    fn session_index(&self, environment: RuntimeEnvironment, hash: &Hash, at: Option<u64>, peer: bool) -> Option<usize> {
         self.sessions.iter().position(|v| {
-            v.environment == Some(environment)
+            v.peer == peer && v.environment == Some(environment)
                 && equal(&v.digest, hash).is_ok()
                 && at.is_none_or(|now| self.active(v, now))
         })
@@ -423,6 +425,14 @@ pub(crate) fn login(
     password: &str,
     stay_logged_in: bool,
 ) -> io::Result<AuthResult<String>> {
+    issue(root, environment, source, now, username, password, Some(stay_logged_in))
+}
+
+/// None selects a peer-only session. Browser sessions never match peer requests.
+pub(crate) fn issue(
+    root: &Path, environment: RuntimeEnvironment, source: &str, now: u64,
+    username: &str, password: &str, browser: Option<bool>,
+) -> io::Result<AuthResult<String>> {
     let mut tx = Transaction::load(root)?;
     let s = &mut tx.state;
     let source = digest(source);
@@ -454,7 +464,8 @@ pub(crate) fn login(
         epoch: s.session_epoch,
         start: now,
         last: now,
-        stay_logged_in,
+        peer: browser.is_none(),
+        stay_logged_in: browser.unwrap_or(false),
     });
     tx.save()?;
     Ok(AuthResult::Granted(id))
@@ -493,19 +504,22 @@ pub(crate) fn recover(
     Ok(AuthResult::Granted(codes))
 }
 pub(crate) fn session(
-    root: &Path,
-    environment: RuntimeEnvironment,
-    source: &str,
-    now: u64,
-    id: Option<&str>,
-    logout: bool,
+    root: &Path, environment: RuntimeEnvironment, source: &str, now: u64,
+    id: Option<&str>, logout: bool,
+) -> io::Result<(bool, u64)> {
+    check_session(root, environment, source, now, id, logout, false)
+}
+
+pub(crate) fn check_session(
+    root: &Path, environment: RuntimeEnvironment, source: &str, now: u64,
+    id: Option<&str>, logout: bool, peer: bool,
 ) -> io::Result<(bool, u64)> {
     let mut tx = Transaction::load(root)?;
     let s = &mut tx.state;
     let remaining = s.remaining(digest(source), now);
     if let Some(id) = id {
         let hash = digest(id);
-        if let Some(index) = s.session_index(environment, &hash, (!logout).then_some(now)) {
+        if let Some(index) = s.session_index(environment, &hash, (!logout).then_some(now), peer) {
             if logout {
                 s.sessions.remove(index);
             } else if now.saturating_sub(s.sessions[index].last) < SESSION_TOUCH_INTERVAL_SECS {
