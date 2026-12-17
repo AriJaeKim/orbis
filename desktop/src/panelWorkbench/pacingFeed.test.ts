@@ -9,11 +9,11 @@ import { toggles } from "./panelFeeds";
 
 vi.mock("./panelFeeds", () => ({ toggles: vi.fn() }));
 
-function setup(modes: Record<string, PacingMode>, registered = true) {
+function setup(modes: Record<string, PacingMode>, registered = true, providers = {}) {
   const pacing = Object.fromEntries(Object.entries(modes).map(([id, mode]) => [id, { mode }]));
   vi.mocked(toggles).mockImplementation(async patch => {
     Object.assign(pacing, patch?.provider_pacing);
-    return { provider_pacing: structuredClone(pacing) };
+    return { provider_pacing: structuredClone(pacing), providers };
   });
   return vi.spyOn(api, "providersPacing").mockResolvedValue({
     ...DEMO_PROVIDERS_PACING, effective_verified: true,
@@ -49,6 +49,17 @@ describe("pacing reconciliation", () => {
     const updated = await before.save({ ...before.value, codex: { ...before.value.codex, mode: "auto" } });
     expect(updated.value.codex.mode).toBe("auto");
     expect(updated.note).toContain("openai Burn can still prioritize codex");
+  });
+
+  it("warns that the separate provider Burn switch survives a save to Auto", async () => {
+    setup({ codex: "burn" }, true, { codex: { burn_mode: true } });
+    const before = await loadPacing();
+    expect(before.value.codex.mode).toBe("burn");
+    const updated = await before.save({ ...before.value, codex: { ...before.value.codex, mode: "auto" } });
+    expect(updated.value.codex.mode).toBe("auto");
+    expect(updated.note).toContain("codex has a separate Burn switch enabled");
+    expect(updated.note).toContain("Refill can still use Burn capacity");
+    expect(toggles).toHaveBeenCalledWith({ provider_pacing: { codex: { mode: "normal" } } });
   });
 
   it("retains a daemon hold even when neither alias has a registry row", async () => {
