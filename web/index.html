@@ -51436,7 +51436,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     mode.addEventListener("change", () => syncScheduleProviders(modelSel.value));
     pinProvider.addEventListener("change", () => syncScheduleProviders(modelSel.value));
     const targetThread = el("input", "fws-input");
-    targetThread.placeholder = "main-console";
+    targetThread.placeholder = "dedicated work thread (auto)";
     targetThread.maxLength = 64;
     // Where each run goes; new schedules get their own thread so they never take over main-console.
     const route = el("select", "fws-input");
@@ -51539,7 +51539,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const payload = { name: name.value.trim(), prompt: prompt.value.trim(), provider: provider.value, model: modelSel.value,
         execution_mode: mode.value, route: route.value,
         status: enabled.checked ? "active" : "paused", cadence: cadencePayload() };
-      if (route.value === "thread") payload.target_thread_id = targetThread.value.trim() || "main-console";
+      if (route.value === "thread") {
+        const t = targetThread.value.trim();
+        if (t && t.toLowerCase() !== "main-console") payload.target_thread_id = t;
+      }
       payload.actions_mode = actions.disabled ? "off" : actions.value;
       if (!repoField.hidden) payload.backlog_repo = backlogRepo.value.trim();
       if (route.value === "backlog" && !payload.backlog_repo) { err.textContent = "Backlog repo is required."; backlogRepo.focus(); return; }
@@ -51600,7 +51603,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       wasPinned = s?.use_schedule_provider === true;
       pinProvider.checked = wasPinned;
       syncScheduleProviders(s && s.model ? String(s.model) : "");
-      targetThread.value = s?.target_thread_id || "main-console";
+      targetThread.value = (s?.target_thread_id && String(s.target_thread_id).toLowerCase() !== "main-console") ? s.target_thread_id : "";
       route.value = s ? (s.route || "thread") : "work_thread";
       actions.value = s?.actions_mode || "off";
       backlogRepo.value = s?.backlog_repo || "";
@@ -74668,7 +74671,7 @@ function openServerOrigin(raw) {
           labels: { console: "Main Console (uses target thread's provider and model)", delegate: "Subagent (Delegate)", direct: "Direct CLI" } },
         { key: "route", label: "Route", type: "select", half: true, defaultVal: "work_thread", options: ["work_thread", "backlog", "thread"],
           labels: { work_thread: "Dedicated Work Thread", backlog: "Backlog (No AI run)", thread: "Specific Thread (Legacy)" } },
-        { key: "target_thread_id", label: "Target Thread (Specific Thread route)", type: "text", half: true, defaultVal: "main-console" },
+        { key: "target_thread_id", label: "Target Thread (Specific Thread route)", type: "text", half: true, defaultVal: "" },
         { key: "actions_mode", label: "Actions", type: "select", half: true, defaultVal: "off", options: ["off", "backlog", "review"],
           labels: { off: "Off", backlog: "Materialize to Backlog", review: "Queue for Review" } },
         { key: "backlog_repo", label: "Backlog Repo (route or actions)", type: "text", half: true, placeholder: "owner/repo" },
@@ -75186,10 +75189,10 @@ function openServerOrigin(raw) {
         const body = {
           name: values.name, provider: values.provider || "auto", prompt: values.prompt,
           cadence: cadenceObj, category: "custom", status: enabled ? "active" : "paused",
-          execution_mode: values.execution_mode, route: values.route || "thread"
+          execution_mode: values.execution_mode, route: values.route || "work_thread"
         };
         if (compute) compute.apply(body, hasDaemonId);
-        if (body.route === "thread") body.target_thread_id = values.target_thread_id || "main-console";
+        if (body.route === "thread" && values.target_thread_id && String(values.target_thread_id).trim().toLowerCase() !== "main-console") body.target_thread_id = values.target_thread_id.trim();
         body.actions_mode = body.route === "backlog" ? "off" : (values.actions_mode || "off");
         if (body.route === "backlog" || body.actions_mode !== "off") body.backlog_repo = values.backlog_repo || "";
 

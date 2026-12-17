@@ -39,16 +39,19 @@
 
         service.request_run(id, 1).unwrap();
         assert_eq!(service.drain_pending(1).succeeded, 1);
-        let first = svc.get_thread("main-console").unwrap();
+        let sched_tid = crate::threads::scheduled_work_thread_id(id);
+        let first = svc.get_thread(&sched_tid).unwrap();
         assert_eq!(first.messages[1].content, "codex/default");
         assert_eq!(first.provider, thread.provider);
+        assert!(svc.get_thread("main-console").unwrap().messages.is_empty());
         assert_eq!(patch(&access, id, json!({"use_schedule_provider":false})).status, 200);
         let reopened = ScheduleStore::open(&path).unwrap();
         assert!(!reopened.get(id).unwrap().unwrap().use_schedule_provider);
         service.request_run(id, 2).unwrap();
         assert_eq!(service.drain_pending(2).succeeded, 1);
-        let second = svc.get_thread("main-console").unwrap();
+        let second = svc.get_thread(&sched_tid).unwrap();
         assert_eq!(second.messages[3].content, format!("{}/{}", thread.provider, thread.model));
+        assert!(svc.get_thread("main-console").unwrap().messages.is_empty());
     }
 
     #[test]
@@ -71,16 +74,17 @@
         let id = row["id"].as_str().unwrap();
         assert_eq!(patch(&access, id, json!({"provider": "auto"})).status, 400);
         let due = service.store().get(id).unwrap().unwrap().next_run_at_ms.unwrap();
-        let guard = web.hold_schedule_test_prompt("main-console");
+        let sched_tid = crate::threads::scheduled_work_thread_id(id);
+        let guard = web.hold_schedule_test_prompt(&sched_tid);
         assert_eq!(service.tick(due).deferred_busy, 1);
         assert!(svc.get_thread("main-console").unwrap().messages.is_empty());
         drop(guard);
         assert_eq!(service.tick(due + 1).succeeded, 1);
         assert_eq!(service.tick(due + 2).succeeded, 0);
-        let thread = svc.get_thread("main-console").unwrap();
-        assert_ne!(thread.provider, "codex");
+        let thread = svc.get_thread(&sched_tid).unwrap();
         assert_eq!(thread.messages.len(), 2);
         assert_eq!(thread.messages[1].content, "codex/gpt-5.4");
+        assert!(svc.get_thread("main-console").unwrap().messages.is_empty());
         let reopened = ScheduleStore::open(dir.join(SCHEDULES_FILE_NAME)).unwrap();
         let saved = reopened.get(id).unwrap().unwrap();
         assert!(saved.use_schedule_provider);
@@ -108,7 +112,8 @@
         let now = at(NOW).timestamp_millis();
         let queued = service.request_run(id, now).unwrap();
         let marker = dir.join("schedule-outputs").join(id).join("1.started");
-        let guard = web.hold_schedule_test_prompt("main-console");
+        let sched_tid = crate::threads::scheduled_work_thread_id(id);
+        let guard = web.hold_schedule_test_prompt(&sched_tid);
         for i in 0..3 {
             if i == 2 {
                 server
@@ -129,7 +134,8 @@
         assert_eq!(service.tick(now + 3).succeeded, 1);
         assert_eq!(service.tick(now + 4).succeeded, 0);
         assert!(marker.exists());
-        let messages = svc.get_thread("main-console").unwrap().messages;
+        let messages = svc.get_thread(&sched_tid).unwrap().messages;
+        assert!(svc.get_thread("main-console").unwrap().messages.is_empty());
         assert_eq!(messages.len(), 2);
         assert!(
             messages[0]
@@ -152,7 +158,8 @@
         let service = access.service().unwrap();
         let row = create_schedule(&access, &hourly_schedule("backlog"));
         let id = row["id"].as_str().unwrap();
-        let guard = web.hold_schedule_test_prompt("main-console");
+        let sched_tid = crate::threads::scheduled_work_thread_id(id);
+        let guard = web.hold_schedule_test_prompt(&sched_tid);
         for i in 0..MAX_RUN_HISTORY {
             service.request_run(id, i as i64).unwrap();
         }
@@ -163,7 +170,8 @@
         assert_eq!(service.store().get(id).unwrap().unwrap(), queued);
         drop(guard);
         assert_eq!(service.tick(due + 1).succeeded, MAX_RUN_HISTORY);
-        let messages = svc.get_thread("main-console").unwrap().messages;
+        let messages = svc.get_thread(&sched_tid).unwrap().messages;
+        assert!(svc.get_thread("main-console").unwrap().messages.is_empty());
         assert_eq!(messages.len(), MAX_RUN_HISTORY * 2);
         for run in queued.run_history {
             assert_eq!(messages.iter().filter(|m| m.content.contains(&run.occurrence_id)).count(), 1);
@@ -194,7 +202,8 @@
         let direct = create_schedule(&access, input.to_string().as_bytes());
         let id = direct["id"].as_str().unwrap();
         let due = service.store().get(id).unwrap().unwrap().next_run_at_ms.unwrap();
-        let _guard = web.hold_schedule_test_prompt("main-console");
+        let console_tid = crate::threads::scheduled_work_thread_id(console["id"].as_str().unwrap());
+        let _guard = web.hold_schedule_test_prompt(&console_tid);
         service.request_run(console["id"].as_str().unwrap(), due - 1).unwrap();
         assert_eq!(service.tick(due - 1).deferred_busy, 1);
         for now in [due, due + 60_000] {
@@ -275,7 +284,8 @@
                     input["use_schedule_provider"] = json!(mode == "console" && provider == "codex");
                     let item = create_schedule(&access, input.to_string().as_bytes());
                     let id = item["id"].as_str().unwrap();
-                    let messages = || svc.get_thread("main-console").unwrap().messages.len();
+                    let sched_tid = crate::threads::scheduled_work_thread_id(id);
+                    let messages = || svc.get_thread(&sched_tid).map(|t| t.messages.len()).unwrap_or(0);
                     let before = messages();
                     service.request_run(id, 1).unwrap();
                     let report = service.drain_pending(1);
@@ -283,6 +293,7 @@
                     if mode == "console" {
                         const MESSAGES_PER_TURN: usize = 2;
                         assert_eq!(messages() - before, MESSAGES_PER_TURN * usize::from(allowed));
+                        assert!(svc.get_thread("main-console").unwrap().messages.is_empty());
                     }
                     let outcome = service.store().get(id).unwrap().unwrap().last_outcome;
                     assert_eq!(report.succeeded, usize::from(allowed),
@@ -356,8 +367,24 @@
             ScheduleAccess::open_with_dispatcher(&dir, Box::new(dev_disp)).into_edit_only();
         let dev_sched = dev_access.manual_run_service().unwrap();
 
-        let job_a = create_schedule(&prod_access, &hourly_schedule("prod-console"));
-        let job_b = create_schedule(&prod_access, &hourly_schedule("dev-console"));
+        prod_svc
+            .create_thread(
+                crate::threads::NewThread {
+                    id: Some("shared-work".into()),
+                    title: "Shared Work".into(),
+                    provider: "claude".into(),
+                    model: "claude-opus-5-5".into(),
+                    project_id: None,
+                },
+                at(NOW),
+            )
+            .unwrap();
+        let mut sched_a: Value = serde_json::from_slice(&hourly_schedule("prod-console")).unwrap();
+        sched_a["target_thread_id"] = json!("shared-work");
+        let mut sched_b: Value = serde_json::from_slice(&hourly_schedule("dev-console")).unwrap();
+        sched_b["target_thread_id"] = json!("shared-work");
+        let job_a = create_schedule(&prod_access, sched_a.to_string().as_bytes());
+        let job_b = create_schedule(&prod_access, sched_b.to_string().as_bytes());
         let id_a = job_a["id"].as_str().unwrap().to_owned();
         let id_b = job_b["id"].as_str().unwrap().to_owned();
 
@@ -366,17 +393,17 @@
         let prod_bg = Arc::clone(prod_sched);
         let prod_handle = std::thread::spawn(move || prod_bg.drain_pending(now));
 
-        // Wait until PROD is actively mid-execution on `main-console` with its restart record saved.
+        // Wait until PROD is actively mid-execution on `shared-work` with its restart record saved.
         entered.wait();
         assert_eq!(prod_calls.load(Ordering::SeqCst), 1);
 
         // DEV has its own separate process-local active_thread_prompts & active_web_prompts,
-        // yet cross-process thread lock must reject concurrent admission on `main-console`.
+        // yet cross-process thread lock must reject concurrent admission on `shared-work`.
         dev_sched.request_manual_run(&id_b, now + 1).unwrap();
         let dev_busy = dev_sched.drain_manual(now + 1);
         assert_eq!((dev_busy.deferred_busy, dev_busy.succeeded, dev_busy.failed), (1, 0, 0));
 
-        // An interactive prompt through DEV's separate WebHostConfig must also get 409.
+        // An interactive prompt through DEV's separate WebHostConfig must also get 409 on `shared-work`.
         let dev_interactive = dev_web
             .with_prompt_threads(dev_svc.thread_store())
             .with_prompt_wake_inbox(dev_svc.wake_inbox());
@@ -384,7 +411,7 @@
         let providers_json = json!({});
         let resp = crate::web_host_routes::respond_api_prompt_with_stores(
             None,
-            br#"{"thread_id":"main-console","prompt":"collide","record_in_thread":true}"#,
+            br#"{"thread_id":"shared-work","prompt":"collide","record_in_thread":true}"#,
             &Snapshot {
                 status: &status_json,
                 providers: &providers_json,
@@ -407,10 +434,11 @@
         let dev_done = dev_sched.drain_manual(now + 2);
         assert_eq!((dev_done.succeeded, dev_done.failed), (1, 0));
 
-        let messages = prod_svc.get_thread("main-console").unwrap().messages;
+        let messages = prod_svc.get_thread("shared-work").unwrap().messages;
         assert_eq!(messages.len(), 4);
         assert_eq!(messages[1].content, "prod-turn-done");
         assert_eq!(messages[3].content, "dev-turn-done");
+        assert!(prod_svc.get_thread("main-console").unwrap().messages.is_empty());
 
         // Shared cross-process console slot cap: holding all slots blocks DEV even on a free thread.
         let held_slots: Vec<_> = (0..MAX_CONCURRENT_WEB_PROMPTS)
@@ -434,4 +462,103 @@
         let dev_after_slot = dev_sched.drain_manual(now + 4);
         assert_eq!((dev_after_slot.succeeded, dev_after_slot.failed), (1, 0));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scheduled_run_isolates_from_main_console_and_never_blocks_interactive_prompt() {
+        use std::sync::Barrier;
+
+        struct BlockingSchedExec {
+            entered: Arc<Barrier>,
+            release: Arc<Barrier>,
+        }
+        impl crate::web_host_routes::PromptExecutor for BlockingSchedExec {
+            fn execute(
+                &self,
+                request: &crate::web_host_routes::ResolvedPromptRequest,
+            ) -> Result<
+                crate::web_host_routes::PromptExecutionOutput,
+                crate::web_host_routes::PromptError,
+            > {
+                self.entered.wait();
+                self.release.wait();
+                Ok(crate::web_host_routes::PromptExecutionOutput {
+                    reply: "scheduled-done".into(),
+                    provider: request.provider.clone(),
+                    model: request.model.clone().unwrap_or_default(),
+                    latency_ms: None,
+                })
+            }
+        }
+
+        let (dir, svc, _) = session_harness();
+        let svc = Arc::new(svc);
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let sched_exec = Arc::new(BlockingSchedExec {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+        let server = LoopbackServer::bind(0, Some(bearer())).unwrap();
+        let sched_web = WebHostConfig::default().with_prompt_executor(sched_exec.clone());
+        let dispatcher = schedule_fixture(sched_exec);
+        server.attach_schedule_routes(&dispatcher.routes, svc.clone(), Some(sched_web));
+        let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
+        let service = access.service().unwrap();
+
+        // Even a legacy schedule targeting "main-console" must isolate to its own sched-* thread.
+        let mut input: Value = serde_json::from_slice(&hourly_schedule("Daily Coach Loop")).unwrap();
+        input["route"] = json!("thread");
+        input["target_thread_id"] = json!("main-console");
+        let row = create_schedule(&access, input.to_string().as_bytes());
+        let id = row["id"].as_str().unwrap().to_owned();
+        let expected_tid = crate::threads::scheduled_work_thread_id(&id);
+        assert_ne!(expected_tid, "main-console");
+
+        let now = at(NOW).timestamp_millis();
+        service.request_run(&id, now).unwrap();
+        let sched_bg = Arc::clone(service);
+        let handle = std::thread::spawn(move || sched_bg.drain_pending(now));
+
+        // Wait until the scheduled run is actively executing.
+        entered.wait();
+
+        // Interactive Main Console prompt must succeed immediately (not 409 / queued).
+        let interactive_web = WebHostConfig::default()
+            .with_prompt_executor(Arc::new(Reply("cat-reply".into())))
+            .with_prompt_threads(svc.thread_store())
+            .with_prompt_wake_inbox(svc.wake_inbox());
+        let status_json = json!({});
+        let providers_json = json!({});
+        let resp = crate::web_host_routes::respond_api_prompt_with_stores(
+            None,
+            br#"{"thread_id":"main-console","prompt":"Generate me a cat","record_in_thread":true}"#,
+            &Snapshot {
+                status: &status_json,
+                providers: &providers_json,
+            },
+            Some(&interactive_web),
+            None,
+            None,
+            at(NOW),
+        );
+        assert_eq!(resp.status, 200, "main-console prompt must not be blocked by scheduled run");
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body["reply"], "cat-reply");
+
+        // Release the scheduled run and verify messages landed in separate threads.
+        release.wait();
+        let report = handle.join().unwrap();
+        assert_eq!((report.succeeded, report.failed), (1, 0));
+
+        let main_msgs = svc.get_thread("main-console").unwrap().messages;
+        assert_eq!(main_msgs.len(), 2);
+        assert_eq!(main_msgs[0].content, "Generate me a cat");
+        assert_eq!(main_msgs[1].content, "cat-reply");
+        assert!(!main_msgs.iter().any(|m| m.content.contains("[Scheduled:")));
+
+        let sched_msgs = svc.get_thread(&expected_tid).unwrap().messages;
+        assert_eq!(sched_msgs.len(), 2);
+        assert!(sched_msgs[0].content.contains("[Scheduled: Daily Coach Loop"));
+        assert_eq!(sched_msgs[1].content, "scheduled-done");
     }
