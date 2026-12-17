@@ -6,10 +6,14 @@ import { ThreadsWorkspaceDrawer } from "../ThreadsWorkspace";
 import { ThreadDensityToggle } from "../ThreadDensityToggle";
 import {
   DEFAULT_THREAD_DENSITY,
+  THREAD_CUSTOM_LAYOUT_STORAGE_KEY,
   THREAD_DENSITY_STORAGE_KEY,
+  loadCustomThreadLayout,
   loadThreadDensity,
   nextThreadFocusIndex,
+  parseCustomThreadLayout,
   parseThreadDensity,
+  saveCustomThreadLayout,
   saveThreadDensity,
   useThreadDensity,
 } from "../threadDensity";
@@ -183,5 +187,88 @@ describe("text-first conversation layout", () => {
     expect(frame.className).toBe("lc-density-frame lc-density-text");
     fireEvent.click(screen.getByRole("button", { name: "Switch to Cards layout" }));
     expect(onDensity).toHaveBeenCalledWith("cards");
+  });
+
+  it("supports a named editable custom thread layout with base density and row options", () => {
+    expect(parseThreadDensity("custom")).toBe("custom");
+    expect(parseCustomThreadLayout("{bad")).toEqual({
+      name: "Custom", base: "text", showAge: true, showUnread: true, showMeta: true,
+    });
+    saveCustomThreadLayout({ name: "Compact Focus", base: "text", showAge: false, showUnread: false, showMeta: false });
+    expect(JSON.parse(window.localStorage.getItem(THREAD_CUSTOM_LAYOUT_STORAGE_KEY) || "{}")).toMatchObject({
+      name: "Compact Focus", showAge: false, showUnread: false, showMeta: false,
+    });
+    expect(loadCustomThreadLayout().name).toBe("Compact Focus");
+
+    const onDensity = vi.fn();
+    const onCustom = vi.fn();
+    render(
+      <ThreadsWorkspaceDrawer
+        threads={threads}
+        selectedThreadId={null}
+        nowEpochS={NOW}
+        density="custom"
+        customLayout={{ name: "Compact Focus", base: "text", showAge: false, showUnread: false, showMeta: false }}
+        onDensityChange={onDensity}
+        onCustomLayoutChange={onCustom}
+        onSelectThread={() => undefined}
+        onCreateThread={() => undefined}
+      />,
+    );
+    const drawer = screen.getByRole("region", { name: "Threads workspace" });
+    expect(drawer.getAttribute("data-density")).toBe("custom");
+    expect(drawer.getAttribute("data-layout-name")).toBe("Compact Focus");
+    expect(drawer.querySelector(".threads-row-age")).toBeNull();
+    expect(drawer.querySelector(".threads-row-unread")).toBeNull();
+    expect(drawer.querySelector(".threads-row-meta")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit custom thread layout" }));
+    fireEvent.change(screen.getByLabelText("Layout name"), { target: { value: "Review Cards" } });
+    fireEvent.change(screen.getByLabelText("Base density"), { target: { value: "cards" } });
+    fireEvent.click(screen.getByLabelText("Show meta"));
+    fireEvent.click(screen.getByRole("button", { name: "Save layout" }));
+    expect(onCustom).toHaveBeenCalledWith({
+      name: "Review Cards", base: "cards", showAge: false, showUnread: false, showMeta: true,
+    });
+    expect(onDensity).toHaveBeenCalledWith("custom");
+  });
+
+  it("applies customLayout to child rows and keeps card age/unread visible when showMeta is false", () => {
+    const parentAndChild = [
+      ...threads,
+      {
+        id: "t-child",
+        title: "Child worker",
+        provider: "codex",
+        model: "gpt-6.3-astra",
+        runState: "working" as const,
+        createdAtEpochS: NOW - 300,
+        updatedAtEpochS: NOW - 120,
+        messageCount: 4,
+        unreadCount: 2,
+        parentThreadId: threads[0].id,
+      },
+    ];
+    render(
+      <ThreadsWorkspaceDrawer
+        threads={parentAndChild}
+        selectedThreadId={null}
+        nowEpochS={NOW}
+        density="custom"
+        customLayout={{ name: "Clean Cards", base: "cards", showAge: true, showUnread: true, showMeta: false }}
+        onDensityChange={() => undefined}
+        onCustomLayoutChange={() => undefined}
+        onSelectThread={() => undefined}
+        onCreateThread={() => undefined}
+      />,
+    );
+    const childBtn = document.querySelector<HTMLElement>('button[data-thread-id="t-child"]');
+    expect(childBtn).not.toBeNull();
+    // Child row uses card layout (not threads-row) and hides meta while keeping age & unread
+    expect(childBtn?.classList.contains("threads-row")).toBe(false);
+    expect(childBtn?.querySelector(".thread-provider-model")).toBeNull();
+    expect(childBtn?.querySelector("[data-message-count]")).toBeNull();
+    expect(childBtn?.querySelector("[data-relative-age]")?.textContent).toBe("2m");
+    expect(childBtn?.querySelector(".thread-unread-pill")?.getAttribute("data-unread-count")).toBe("2");
   });
 });

@@ -252,6 +252,108 @@ test("pace controls preserve fractional values, serialize field patches and inva
   assert.match(w.document.body.textContent, /Not saved/);
 });
 
+test("pace controls allow unrelated edits with a saved stream cap > 64 and render saved/registered custom keys", async t => {
+  const w = dom(t), jobs = new Map(), writes = [];
+  let seq = 0;
+  const ctx = { root: w, isObj: v => !!v && typeof v === "object" && !Array.isArray(v), isDemo: () => false, hashBase36: () => "id",
+    ensureStyle() {}, describeResult: () => "Saved", clearTimeout: id => jobs.delete(id),
+    setTimeout: fn => { jobs.set(++seq, fn); return seq; },
+    postToggles: async payload => {
+      writes.push(JSON.parse(JSON.stringify(payload.provider_pacing)));
+      return { ok: true, toggles: payload };
+    }};
+  vm.runInNewContext(section("function h(tag, attrs, kids)", "var STYLE_ID") +
+    section("var PACING_PROVIDERS =", "var INSTALL ="), ctx);
+  const view = ctx.mountProviderPacing(
+    w.document.body,
+    {
+      codex: { mode: "slow", reserve_5h_pct: 80, hard_cap_pct: 95, max_streams: 65 },
+      openrouter: { mode: "burn", reserve_5h_pct: 70, hard_cap_pct: 90, max_streams: 3 },
+    },
+    null,
+    null,
+    ["local_vllm"],
+  );
+  // Both saved custom key ("openrouter") and registered key ("local_vllm") are rendered alongside defaults.
+  assert.ok(w.document.querySelector('[data-provider="openrouter"]'), "saved custom provider card rendered");
+  assert.ok(w.document.querySelector('[data-provider="local_vllm"]'), "registered provider card rendered");
+  assert.equal(view.getValue().openrouter.mode, "burn");
+
+  const input = (prov, suffix) => w.document.getElementById("fw4-pc-" + prov + "-id-" + suffix);
+  const edit = (prov, key, n) => { input(prov, key).value = n; input(prov, key).dispatchEvent(new w.Event("input")); };
+  const flush = async () => { for (const fn of jobs.values()) fn(); jobs.clear(); await tick(); };
+
+  // Editing reserve_5h_pct on codex succeeds despite saved max_streams === 65, sending sparse patch.
+  edit("codex", "r", "77");
+  await flush();
+  assert.deepEqual(writes[0], { codex: { reserve_5h_pct: 77 } });
+
+  // Editing max_streams itself to 66 is still rejected.
+  edit("codex", "s", "66");
+  await flush();
+  assert.equal(writes.length, 1, "out-of-range edit to max_streams is blocked");
+
+  // Editing the custom key persists under its own key.
+  edit("openrouter", "c", "92");
+  await flush();
+  assert.deepEqual(writes[1], { openrouter: { hard_cap_pct: 92 } });
+});
+
+test("initPacing normalizes keyed BTreeMap and array payloads from GET /v1/providers", async t => {
+  for (const [label, provPayload, expected] of [
+    [
+      "registry map",
+      {
+        schema_version: 1,
+        providers: {
+          local_vllm: { id: "local_vllm", schema_version: 1, enabled: true },
+          antigravity: { id: "antigravity", schema_version: 1, enabled: true },
+          fallback_key: { schema_version: 1, enabled: true },
+        },
+      },
+      ["local_vllm", "fallback_key"],
+    ],
+    [
+      "array payload",
+      { providers: [{ id: "array_prov" }, { provider_id: "legacy_prov" }, { id: "antigravity" }] },
+      ["array_prov", "legacy_prov"],
+    ],
+  ]) {
+    const w = dom(t, '<div class="pro-only"><div id="paceGoal"></div></div>');
+    const mounted = [];
+    const initSrc = section("async function initPacing()", "/* ═════════ 6. QUICK CONNECT")
+      .replace('await import("./assets/generated/v1-routes.js")', '({ V1_ROUTES: { getProviders: "/v1/providers" } })');
+    const ctx = {
+      window: w,
+      document: w.document,
+      $: id => w.document.getElementById(id),
+      el: (tag, cls, txt) => {
+        const node = w.document.createElement(tag);
+        if (cls) node.className = cls;
+        if (txt != null) node.textContent = txt;
+        return node;
+      },
+      FWX_W4_DEMO: false,
+      W4: {
+        mountProviderPacing(host, initial, onSave, resetBurn, registeredIds) {
+          mounted.push({ initial, registeredIds });
+          return { updateResetBurn() {} };
+        },
+      },
+      fetch: async url => {
+        if (url === "/v1/toggles") return reply({ ok: true, toggles: { provider_pacing: { codex: { mode: "slow" } } } });
+        if (url === "/v1/pacing") return reply({ ok: true, pacing: {} });
+        if (url === "/v1/providers") return reply(provPayload);
+        throw new Error("unexpected url: " + url);
+      },
+    };
+    vm.runInNewContext(initSrc + "; this.initPacing = initPacing;", ctx);
+    await ctx.initPacing();
+    assert.equal(mounted.length, 1, label);
+    assert.deepEqual([...mounted[0].registeredIds], expected, label);
+  }
+});
+
 test("Safety asks before deleting and guards against a second activation across rerenders", async t => {
   const w = dom(t), document = w.document, gate = Promise.withResolvers();
   let allowed = false, count = 0;

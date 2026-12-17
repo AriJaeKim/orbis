@@ -587,6 +587,27 @@ test("failed async send preserves detached attachments with recovery buttons acr
   assert.deepEqual(state.attachments, []);
   assert.equal(draft.value, "");
   assert.equal(inline.value, "");
+
+  // Ninth failed attachment recovery evicts the oldest entry, releases its files, and disables/marks its controls Expired immediately.
+  assert.match(html, /const MAX_FAILED_ATTACHMENT_RECOVERIES = 8;/);
+  ctx.window.__fwFailedAttachmentRecoveries.clear();
+  released.length = 0;
+  entries.length = 0;
+  const stashedRows = [];
+  for (let i = 1; i <= 9; i++) {
+    const img = { name: "batch-" + i + ".png", previewUrl: "blob:b" + i };
+    assert.equal(ctx.restoreOrStashDetachedAttachments([img], "Prompt " + i), false);
+    stashedRows.push(entries.at(-1).row);
+  }
+  assert.equal(ctx.window.__fwFailedAttachmentRecoveries.size, 8);
+  assert.equal(released.length, 1);
+  assert.equal(released[0].name, "batch-1.png");
+  const [firstRestore, firstDiscard] = stashedRows[0].children.filter((c) => c && typeof c === "object");
+  assert.equal(firstRestore.disabled, true, "evicted 1st entry Restore button disabled immediately");
+  assert.equal(firstRestore.textContent, "Expired");
+  assert.equal(firstDiscard.disabled, true, "evicted 1st entry Discard button disabled immediately");
+  const [ninthRestore] = stashedRows[8].children.filter((c) => c && typeof c === "object");
+  assert.equal(ninthRestore.disabled, false, "newest entry remains active");
 });
 
 test("extracted runFollowUp remains compatible without queuedAttachments in scope", async () => {

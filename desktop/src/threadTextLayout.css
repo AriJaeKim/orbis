@@ -37,6 +37,22 @@
 }
 .threads-density-text .threads-new-btn { border-color: var(--accent, currentColor); color: var(--accent, inherit); }
 .threads-density-toggle { color: var(--muted, inherit); }
+.threads-layout-controls { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.threads-layout-edit-btn[data-custom-active="true"] {
+  border-color: var(--accent, currentColor);
+  color: var(--accent, inherit);
+}
+.threads-layout-editor {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--line, #243049);
+  background: var(--panel-2, transparent);
+  font-size: 12px;
+}
 
 .threads-density-text .threads-filters {
   display: flex;

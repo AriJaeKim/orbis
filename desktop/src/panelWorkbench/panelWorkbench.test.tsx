@@ -459,6 +459,55 @@ describe("live workbench writes", () => {
     expect(writes).toBe(1);
   });
 
+  it("includes registered and saved custom provider pacing keys alongside defaults and persists edits", async () => {
+    const patches = daemon({
+      provider_pacing: {
+        codex: { reserve_5h_pct: 75, max_streams: 65 },
+        openrouter: { mode: "slow", reserve_5h_pct: 68, hard_cap_pct: 88, max_streams: 3 },
+      },
+    });
+    vi.spyOn(api, "providersPacing").mockResolvedValue({
+      pacing: [
+        { provider_id: "local_vllm", mode: "normal" } as Awaited<ReturnType<typeof api.providersPacing>>["pacing"][number],
+      ],
+    } as Awaited<ReturnType<typeof api.providersPacing>>);
+    const setMode = vi.spyOn(api, "setPacingMode").mockResolvedValue({} as Awaited<ReturnType<typeof api.setPacingMode>>);
+    const setting = await loadPacing();
+    expect(setting.value.openrouter).toMatchObject({ mode: "slow", reserve5hPct: 68, hardCapPct: 88, maxParallelStreams: 3 });
+    expect(setting.value.local_vllm).toMatchObject({ mode: "normal", reserve5hPct: 80, hardCapPct: 95, maxParallelStreams: null });
+    expect(setting.value.codex.maxParallelStreams).toBe(65);
+    await setting.save({
+      ...setting.value,
+      codex: { ...setting.value.codex, hardCapPct: 92 },
+      openrouter: { ...setting.value.openrouter, mode: "burn", hardCapPct: 91 },
+    });
+    expect(setMode).not.toHaveBeenCalled();
+    expect(patches).toEqual([{
+      provider_pacing: {
+        codex: { hard_cap_pct: 92 },
+        openrouter: { mode: "burn", hard_cap_pct: 91 },
+      },
+    }]);
+  });
+
+  it("aliases antigravity to gemini so Desktop does not render a duplicate antigravity card", async () => {
+    daemon({
+      provider_pacing: {
+        gemini: { reserve_5h_pct: 72 },
+        antigravity: { reserve_5h_pct: 60 },
+      },
+    });
+    vi.spyOn(api, "providersPacing").mockResolvedValue({
+      pacing: [
+        { provider_id: "antigravity", mode: "slow" } as Awaited<ReturnType<typeof api.providersPacing>>["pacing"][number],
+      ],
+    } as Awaited<ReturnType<typeof api.providersPacing>>);
+    const setting = await loadPacing();
+    expect(setting.value.gemini).toBeDefined();
+    expect(setting.value.antigravity).toBeUndefined();
+    expect(setting.value.gemini.mode).toBe("slow");
+  });
+
   it("writes RAG policy without replaying personal paths or overwriting other profiles", async () => {
     const profile = { default_engine: "hybrid", auto_select: true, allow_custom_sources: false,
       max_tokens: 1500, max_inject_bytes: 6144 };

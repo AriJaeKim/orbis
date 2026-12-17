@@ -2,7 +2,13 @@
 // earlier card rows (density "cards"). Hook-free so they render via renderToStaticMarkup.
 
 import type { CSSProperties, KeyboardEvent } from "react";
-import { nextThreadFocusIndex, type ThreadDensity } from "./threadDensity";
+import {
+  nextThreadFocusIndex,
+  resolveThreadDensityPreset,
+  resolveThreadRowOptions,
+  type CustomThreadLayout,
+  type ThreadDensity,
+} from "./threadDensity";
 import { THREAD_STATUS_META, formatRelativeAge, type ThreadSummaryView } from "./threadsWorkspaceModel";
 import { BADGE_PILL_STYLE, HEADER_ROW_STYLE, STATUS_COLOR } from "./threadsWorkspaceStyles";
 
@@ -48,10 +54,12 @@ export interface ThreadRowProps {
   onSelect: (threadId: string) => void;
   hasActions?: boolean;
   density?: ThreadDensity;
+  customLayout?: CustomThreadLayout;
 }
 
 export function ThreadRow(props: ThreadRowProps) {
-  return props.density === "cards" ? <ThreadCardRow {...props} /> : <ThreadTextRow {...props} />;
+  const preset = resolveThreadDensityPreset(props.density ?? "text", props.customLayout);
+  return preset === "cards" ? <ThreadCardRow {...props} /> : <ThreadTextRow {...props} />;
 }
 
 /** Arrow/Home/End (and j/k) move focus between thread rows; Enter/Space select natively. */
@@ -83,7 +91,7 @@ function unreadOf(thread: ThreadSummaryView): number {
 }
 
 /** Compact T3-style row: status dot, title, unread dot, relative age, one muted meta line. */
-function ThreadTextRow({ thread, selected, isChild, nowEpochS, onSelect, hasActions }: ThreadRowProps) {
+function ThreadTextRow({ thread, selected, isChild, nowEpochS, onSelect, hasActions, density = "text", customLayout }: ThreadRowProps) {
   const status = THREAD_STATUS_META[thread.runState] ?? THREAD_STATUS_META.idle;
   const runState = THREAD_STATUS_META[thread.runState] ? thread.runState : "idle";
   const statusColor = STATUS_COLOR[thread.runState] ?? STATUS_COLOR.idle;
@@ -91,16 +99,17 @@ function ThreadTextRow({ thread, selected, isChild, nowEpochS, onSelect, hasActi
   const messageCount = messageCountOf(thread);
   const messageLabel = messageLabelOf(messageCount);
   const unread = unreadOf(thread);
+  const rowOpts = resolveThreadRowOptions(density, customLayout);
   const providerModel = `${thread.provider} / ${thread.model}`;
   return (
     <button
       type="button"
-      className={`threads-item threads-row${selected ? " selected" : ""}${isChild ? " child" : ""}${unread > 0 ? " is-unread" : ""}`}
+      className={`threads-item threads-row${selected ? " selected" : ""}${isChild ? " child" : ""}${rowOpts.showUnread && unread > 0 ? " is-unread" : ""}`}
       aria-current={selected ? "true" : undefined}
       aria-haspopup={hasActions ? "dialog" : undefined}
       data-thread-id={thread.id}
       data-thread-level={isChild ? "child" : "root"}
-      data-density="text"
+      data-density={density}
       title={`${thread.title} · ${providerModel} · ${messageLabel}`}
       onClick={() => onSelect(thread.id)}
     >
@@ -118,31 +127,36 @@ function ThreadTextRow({ thread, selected, isChild, nowEpochS, onSelect, hasActi
         {thread.orchestratorProject && <span className="threads-row-tag">Orchestrator · {thread.orchestratorProject}</span>}
         {thread.pinned && <span className="threads-row-tag">Pinned</span>}
         {thread.starred && <span className="threads-row-tag">Starred</span>}
-        {unread > 0 && (
+        {rowOpts.showUnread && unread > 0 && (
           <span className="threads-row-unread thread-unread-pill" data-unread-count={unread}>
             {unread}<span className="sr-only"> unread</span>
           </span>
         )}
-        <span className="threads-row-age" data-relative-age={age}>{age}</span>
+        {rowOpts.showAge && <span className="threads-row-age" data-relative-age={age}>{age}</span>}
       </span>
-      <span className="threads-row-meta">
-        <span className="thread-provider-model" data-provider-model={`${thread.provider}/${thread.model}`}>
-          {providerModel}
+      {rowOpts.showMeta && (
+        <span className="threads-row-meta">
+          <span className="thread-provider-model" data-provider-model={`${thread.provider}/${thread.model}`}>
+            {providerModel}
+          </span>
+          {thread.category && <span className="thread-category">{` · ${thread.category}`}</span>}
+          <span data-message-count={messageCount === null ? "unknown" : messageCount}>{` · ${messageLabel}`}</span>
         </span>
-        {thread.category && <span className="thread-category">{` · ${thread.category}`}</span>}
-        <span data-message-count={messageCount === null ? "unknown" : messageCount}>{` · ${messageLabel}`}</span>
-      </span>
+      )}
     </button>
   );
 }
 
-function ThreadCardRow({ thread, selected, isChild, nowEpochS, onSelect, hasActions }: ThreadRowProps) {
+function ThreadCardRow({ thread, selected, isChild, nowEpochS, onSelect, hasActions, density = "cards", customLayout }: ThreadRowProps) {
   const status = THREAD_STATUS_META[thread.runState] ?? THREAD_STATUS_META.idle;
   const statusColor = STATUS_COLOR[thread.runState] ?? STATUS_COLOR.idle;
   const age = formatRelativeAge(nowEpochS, thread.updatedAtEpochS);
   const messageCount = messageCountOf(thread);
   const messageLabel = messageLabelOf(messageCount);
   const unread = unreadOf(thread);
+  const rowOpts = resolveThreadRowOptions(density, customLayout);
+  const showUnreadPill = rowOpts.showUnread && unread > 0;
+  const showFooterRow = rowOpts.showMeta || rowOpts.showAge || showUnreadPill;
 
   return (
     <button
@@ -152,7 +166,7 @@ function ThreadCardRow({ thread, selected, isChild, nowEpochS, onSelect, hasActi
       aria-haspopup={hasActions ? "dialog" : undefined}
       data-thread-id={thread.id}
       data-thread-level={isChild ? "child" : "root"}
-      data-density="cards"
+      data-density={density}
       onClick={() => onSelect(thread.id)}
       style={threadCardButtonStyle(selected, isChild)}
     >
@@ -181,39 +195,45 @@ function ThreadCardRow({ thread, selected, isChild, nowEpochS, onSelect, hasActi
           <span>{status.label}</span>
         </span>
       </div>
-      <div style={META_ROW_STYLE}>
-        <span style={PILL_GROUP_STYLE}>
-          <span
-            className="chip thread-provider-model"
-            data-provider-model={`${thread.provider}/${thread.model}`}
-            style={{ ...BADGE_PILL_STYLE, borderColor: "var(--line, currentColor)", fontWeight: 500 }}
-          >
-            {thread.provider} / {thread.model}
+      {showFooterRow && (
+        <div style={META_ROW_STYLE}>
+          {rowOpts.showMeta && (
+            <span style={PILL_GROUP_STYLE}>
+              <span
+                className="chip thread-provider-model"
+                data-provider-model={`${thread.provider}/${thread.model}`}
+                style={{ ...BADGE_PILL_STYLE, borderColor: "var(--line, currentColor)", fontWeight: 500 }}
+              >
+                {thread.provider} / {thread.model}
+              </span>
+              {thread.category && (
+                <span
+                  className="chip thread-category"
+                  style={{ ...BADGE_PILL_STYLE, borderColor: "var(--line, currentColor)", fontWeight: 500 }}
+                >
+                  {thread.category}
+                </span>
+              )}
+            </span>
+          )}
+          <span style={PILL_GROUP_STYLE}>
+            {rowOpts.showMeta && (
+              <span data-message-count={messageCount === null ? "unknown" : messageCount}>{messageLabel}</span>
+            )}
+            {rowOpts.showMeta && rowOpts.showAge && <span aria-hidden="true">·</span>}
+            {rowOpts.showAge && <span data-relative-age={age}>{age}</span>}
+            {showUnreadPill && (
+              <span
+                className="badge thread-unread-pill"
+                data-unread-count={unread}
+                style={{ ...BADGE_PILL_STYLE, color: "var(--info, currentColor)" }}
+              >
+                {unread} unread
+              </span>
+            )}
           </span>
-          {thread.category && (
-            <span
-              className="chip thread-category"
-              style={{ ...BADGE_PILL_STYLE, borderColor: "var(--line, currentColor)", fontWeight: 500 }}
-            >
-              {thread.category}
-            </span>
-          )}
-        </span>
-        <span style={PILL_GROUP_STYLE}>
-          <span data-message-count={messageCount === null ? "unknown" : messageCount}>{messageLabel}</span>
-          <span aria-hidden="true">·</span>
-          <span data-relative-age={age}>{age}</span>
-          {unread > 0 && (
-            <span
-              className="badge thread-unread-pill"
-              data-unread-count={unread}
-              style={{ ...BADGE_PILL_STYLE, color: "var(--info, currentColor)" }}
-            >
-              {unread} unread
-            </span>
-          )}
-        </span>
-      </div>
+        </div>
+      )}
     </button>
   );
 }

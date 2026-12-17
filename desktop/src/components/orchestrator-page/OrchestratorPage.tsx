@@ -12,7 +12,7 @@ import {
 import { SideChatsStrip, type SideChatItem } from "./SideChatsStrip";
 import { DelegateActivityRow } from "./DelegateActivityRow";
 import { ThreadDensityToggle } from "../../ThreadDensityToggle";
-import { useThreadDensity, type ThreadDensity } from "../../threadDensity";
+import { resolveThreadDensityPreset, useCustomThreadLayout, useThreadDensity, type CustomThreadLayout, type ThreadDensity } from "../../threadDensity";
 import {
   canSend,
   capStream,
@@ -86,7 +86,7 @@ export interface OrchestratorPageViewProps {
   onInspectSubagents?: () => void;
   /** Active UI mode: Default/Creative/Vibe locks Orchestrator to Automatic without manual picker. */
   experienceMode?: UiComplexityMode;
-  density?: ThreadDensity; onDensityChange?: (density: ThreadDensity) => void; // "text" (default) | "cards"
+  density?: ThreadDensity; onDensityChange?: (density: ThreadDensity) => void; customLayout?: CustomThreadLayout; // "text" (default) | "cards" | "custom"
 }
 
 export interface OrchestratorPageProps {
@@ -153,10 +153,11 @@ export function OrchestratorPageView(p: OrchestratorPageViewProps) {
   const stageCollapsed = Boolean(p.stageCollapsed);
   const stageTitle = stage?.title || ORCHESTRATOR_PAGE_CONFIG.defaultStageTitle;
   const lockedAuto = p.experienceMode !== undefined && isOrchestratorLockedAutomatic(p.experienceMode);
-  const density: ThreadDensity = p.density === "cards" ? "cards" : "text";
+  const density: ThreadDensity = p.density ?? "text";
+  const preset = resolveThreadDensityPreset(density, p.customLayout);
   return (
     <section
-      className={`orch-page orch-${p.layout} orch-density-${density}`}
+      className={`orch-page orch-${p.layout} orch-density-${preset}`}
       role="dialog"
       aria-modal={p.layout === "fullscreen" ? "true" : undefined}
       aria-label="Orchestrator"
@@ -167,7 +168,7 @@ export function OrchestratorPageView(p: OrchestratorPageViewProps) {
         <strong>Orchestrator</strong>
         <span className={`orch-pill orch-${p.state.status}`} role="status">● {formatStatusPill(p.state)}</span>
         {output.toolbar}
-        {p.onDensityChange && <ThreadDensityToggle density={density} onChange={p.onDensityChange} className="orch-density-toggle" />}
+        {p.onDensityChange && <ThreadDensityToggle density={density} onChange={p.onDensityChange} customLayout={p.customLayout} className="orch-density-toggle" />}
       </header>
       {p.threadPills && p.threadPills.length > 0 && (
         <div className="orch-thread-strip" role="tablist" aria-label="Chat threads">
@@ -198,7 +199,7 @@ export function OrchestratorPageView(p: OrchestratorPageViewProps) {
       )}
       <ol className="orch-stream" aria-live="polite" aria-label="Orchestrator events" ref={p.streamRef} onScroll={p.onStreamScroll}>
         {entries.map(e => (
-          <StreamRow key={e.replyId ?? e.seq} entry={e} density={density} {...output.props(replyKey(e))} />
+          <StreamRow key={e.replyId ?? e.seq} entry={e} density={preset} {...output.props(replyKey(e))} />
         ))}
       </ol>
       {p.error && (
@@ -394,6 +395,7 @@ export function OrchestratorPage(props: OrchestratorPageProps) {
 
   const [menuOpen, setMenuOpen] = useState(false);
   const [density, setDensity] = useThreadDensity();
+  const [customLayout] = useCustomThreadLayout();
   const [atBottom, setAtBottom] = useState(true);
   const [unread, setUnread] = useState(0);
   const streamRef = useRef<HTMLOListElement>(null);
@@ -490,7 +492,7 @@ export function OrchestratorPage(props: OrchestratorPageProps) {
       activeSideChatId={props.activeSideChatId}
       onSelectSideChat={props.onSelectSideChat}
       onInspectSubagents={props.onInspectSubagents}
-      experienceMode={props.experienceMode} density={density} onDensityChange={setDensity}
+      experienceMode={props.experienceMode} density={density} onDensityChange={setDensity} customLayout={customLayout}
     />
   );
 }

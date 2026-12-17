@@ -3,7 +3,8 @@ import { api } from "../api";
 import { count, object } from "./panelFeedModels";
 import { toggles, type Setting } from "./panelFeeds";
 import {
-  createDefaultProviderPacing, isProviderPacingDirty, providerIds, paceModes, type ProviderPacingConfig,
+  createDefaultProviderPacing, createDefaultProviderPacingEntry, isProviderPacingDirty, providerIds, paceModes,
+  type ProviderPacingConfig,
 } from "../components/provider-pacing/providerPacingModel";
 
 type Json = Record<string, unknown>;
@@ -25,7 +26,19 @@ function pacingSetting(state: Json, registry: PacingRegistry | null): PacingSett
   const unverified = !registry || registry.effective_verified === false;
   const warnings = unverified ? ["Effective pacing could not be verified. Separate holds may still apply."] : [];
   const ids = new Map<string, Record<string, string>>();
-  for (const id of providerIds) {
+  const claimedKeys = new Set<string>(providerIds.flatMap(pacingAliases));
+  const allIds: string[] = [...providerIds];
+  const claim = (raw: unknown) => {
+    if (typeof raw !== "string") return;
+    const pid = raw.trim();
+    if (!pid || claimedKeys.has(pid)) return;
+    claimedKeys.add(pid);
+    allIds.push(pid);
+  };
+  for (const row of registry?.pacing ?? []) claim(row?.provider_id);
+  for (const key of Object.keys(object(registry?.registry?.providers))) claim(key);
+  for (const key of Object.keys(pacing)) claim(key);
+  for (const id of allIds) {
     const aliases = pacingAliases(id);
     const rows = registry?.pacing.filter(p => aliases.includes(p.provider_id)) ?? [];
     const row = rows.find(p => p.provider_id === id) ?? rows[0];
@@ -67,7 +80,7 @@ function pacingSetting(state: Json, registry: PacingRegistry | null): PacingSett
     if (typeof mode !== "string" || !Object.prototype.hasOwnProperty.call(paceModes, mode)) {
       throw new Error("Unsupported provider mode");
     }
-    const config = value[id];
+    const config = value[id] ?? (value[id] = createDefaultProviderPacingEntry());
     config.mode = mode as keyof typeof paceModes;
     config.reserve5hPct = typeof saved.reserve_5h_pct === "number" ? saved.reserve_5h_pct : config.reserve5hPct;
     config.hardCapPct = typeof saved.hard_cap_pct === "number" ? saved.hard_cap_pct : config.hardCapPct;
@@ -79,9 +92,10 @@ function pacingSetting(state: Json, registry: PacingRegistry | null): PacingSett
     async save(next) {
       const changes: Json = {};
       const edits = new Map<string, Json>();
-      for (const id of providerIds) {
+      for (const id of allIds) {
         const owners = ids.get(id)!;
         const before = value[id], after = next[id];
+        if (!before || !after) continue;
         const patch: Json = {};
         if (before.reserve5hPct !== after.reserve5hPct) patch.reserve_5h_pct = after.reserve5hPct;
         if (before.hardCapPct !== after.hardCapPct) patch.hard_cap_pct = after.hardCapPct;
@@ -112,9 +126,10 @@ function pacingSetting(state: Json, registry: PacingRegistry | null): PacingSett
         return { ...fallback, note: `Pacing settings saved. Refresh failed. ${fallback.note}` };
       }
       const notes = current.note ? [`Pacing settings saved. ${current.note}`] : [];
-      for (const id of providerIds) {
-        const patch = edits.get(id)!;
+      for (const id of allIds) {
+        const patch = edits.get(id);
         const actual = current.value[id];
+        if (!patch || !actual) continue;
         if (patch.mode && actual.mode !== patch.mode) {
           const status = current.unverified ? "was last seen in" : "is still in";
           notes.push(`${id} ${status} ${paceModes[actual.mode]} mode. Check separate provider holds.`);
