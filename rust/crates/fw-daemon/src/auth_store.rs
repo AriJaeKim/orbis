@@ -108,6 +108,8 @@ fn wrap(bytes: &[u8], _: bool) -> io::Result<Vec<u8>> {
 struct Session {
     #[serde(default)]
     peer: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    peer_source: Option<Hash>,
     // Legacy records have no trusted issuer. Keep the store readable but require a new login.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     environment: Option<RuntimeEnvironment>,
@@ -523,6 +525,7 @@ fn grant_session(mut tx: Transaction, environment: RuntimeEnvironment, source: H
         start: now,
         last: now,
         peer: browser.is_none(),
+        peer_source: browser.is_none().then_some(source),
         stay_logged_in: browser.unwrap_or(false),
     });
     tx.save()?;
@@ -578,6 +581,10 @@ pub(crate) fn check_session(
     if let Some(id) = id {
         let hash = digest(id);
         if let Some(index) = s.session_index(environment, &hash, (!logout).then_some(now), peer) {
+            // Legacy peer credentials must pair again. Never bind on first use.
+            if peer && !logout && s.sessions[index].peer_source != Some(digest(source)) {
+                return Ok((false, remaining));
+            }
             if logout {
                 s.sessions.remove(index);
             } else if now.saturating_sub(s.sessions[index].last) < SESSION_TOUCH_INTERVAL_SECS {

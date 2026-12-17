@@ -216,7 +216,7 @@ pub(super) fn preflight_head<'a>(
         return Err(error(401, "unauthorized"));
     }
     if res == Resource::Peers && head.query.is_some()
-        && !matches!(token.map(|t| &t.browser), Some(auth::Browser::Peer(_)))
+        && !matches!(token.map(|t| &t.browser), Some(auth::Browser::Peer(..)))
     {
         return Err(error(403, "peer_session_required"));
     }

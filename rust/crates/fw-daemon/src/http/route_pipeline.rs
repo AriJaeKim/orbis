@@ -114,9 +114,9 @@ pub(super) fn route_full(
                     services.preview_sessions,
                     services.environment,
                     now,
-                    None,
-                    None,
-                    None,
+                    services.host_memory,
+                    services.resource_telemetry,
+                    services.workload_balancer,
                 )
             }
         }

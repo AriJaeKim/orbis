@@ -18,7 +18,7 @@ use super::{
 const MAX_BODY: u64 = 8 * 1024;
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Browser {
-    Peer([u8; auth_store::DIGEST_BYTES]),
+    Peer([u8; auth_store::DIGEST_BYTES], Option<std::net::IpAddr>),
     Legacy,
     Denied,
     Session([u8; auth_store::DIGEST_BYTES]),
@@ -64,7 +64,10 @@ pub(super) fn scoped(
         && super::peers::peer_scope(head)
         && let Ok((true, _)) = auth_store::check_session(root, token.environment, source, now, Some(id), false, true)
     {
-        scoped.browser = Browser::Peer(Sha256::digest(id).into());
+        scoped.browser = Browser::Peer(Sha256::digest(id).into(), match source {
+            "loopback" => Some(std::net::Ipv4Addr::LOCALHOST.into()),
+            _ => source.parse().ok(),
+        });
     } else if !token.authorizes(head.authorization)
         && let Some(id) = credential(head.cookie, token.session_cookie())
         && let Ok((true, _)) = auth_store::session(root, token.environment, source, now, Some(id), false)
@@ -500,6 +503,10 @@ mod tests {
             &root, Production, "other", chrono::Utc::now().timestamp() as u64, peer, logout, scoped,
         ).unwrap().0;
         assert!(check(false, true));
+        assert!(!auth_store::check_session(
+            &root, Production, "different-source", chrono::Utc::now().timestamp() as u64,
+            peer, false, true,
+        ).unwrap().0);
         assert!(!check(false, false));
         check(true, true);
         assert!(!check(false, true));

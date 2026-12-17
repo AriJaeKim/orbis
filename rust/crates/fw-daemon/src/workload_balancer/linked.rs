@@ -329,6 +329,13 @@ impl WorkloadBalancer {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    pub(crate) fn linked_names_at(&self, ip: &str) -> Vec<String> {
+        self.cache().links.values()
+            .filter(|endpoint| endpoint.ip == ip)
+            .map(|endpoint| endpoint.name.clone())
+            .collect()
+    }
+
     pub(crate) fn connect(
         &self,
         url: &str,
