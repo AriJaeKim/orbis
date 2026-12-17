@@ -170,34 +170,53 @@ pub(super) fn hex_decode(value: &str) -> Option<Vec<u8>> {
     }).collect()
 }
 
-pub(super) fn thread_page(thread: crate::threads::ThreadRecord, max_bytes: usize, cursor: Option<&str>) -> Result<serde_json::Value, Response> {
-    let generation = thread.clear_events.last().map(|event| event.handoff_message_id.as_str()).unwrap_or("");
-    let before_id = if let Some(encoded) = cursor {
-        let bytes = hex_decode(encoded).ok_or_else(|| error(400, "invalid_thread_page_cursor"))?;
-        let cursor: ThreadPageCursor = serde_json::from_slice(&bytes).map_err(|_| error(400, "invalid_thread_page_cursor"))?;
-        if cursor.thread_id != thread.id { return Err(error(409, "cursor_thread_mismatch")); }
-        if cursor.clear_generation != generation { return Err(error(409, "cursor_expired")); }
-        if !thread.messages.iter().any(|message| message.id == cursor.before_id) { return Err(error(409, "cursor_expired")); }
-        Some(cursor.before_id)
-    } else { None };
-    let end = before_id.as_deref().and_then(|id| thread.messages.iter().position(|message| message.id == id)).unwrap_or(thread.messages.len());
-    let mut start = end;
-    let mut used = 0usize;
-    while start > 0 {
-        let message = &thread.messages[start - 1];
-        let bytes = serde_json::to_vec(message).expect("thread message serializes").len();
-        if used + bytes > max_bytes { break; }
-        used += bytes;
-        start -= 1;
+pub(super) fn decode_thread_page_cursor(
+    thread_id: &str,
+    encoded: &str,
+) -> Result<ThreadPageCursor, Response> {
+    let bytes = hex_decode(encoded).ok_or_else(|| error(400, "invalid_thread_page_cursor"))?;
+    let cursor: ThreadPageCursor =
+        serde_json::from_slice(&bytes).map_err(|_| error(400, "invalid_thread_page_cursor"))?;
+    if cursor.thread_id != thread_id {
+        return Err(error(409, "cursor_thread_mismatch"));
     }
-    if start == end && end > 0 { return Err(error(413, "thread_message_exceeds_page_limit")); }
-    let messages = thread.messages[start..end].to_vec();
-    let has_more = start > 0;
-    let older_cursor = if has_more {
-        let value = ThreadPageCursor { thread_id: thread.id.clone(), clear_generation: generation.to_owned(), before_id: messages[0].id.clone() };
-        Some(hex_encode(&serde_json::to_vec(&value).expect("thread page cursor serializes")))
-    } else { None };
-    let mut page_thread = thread;
-    page_thread.messages = messages;
-    Ok(json!({"thread": page_thread, "older_cursor": older_cursor, "has_more": has_more}))
+    if validate_id(&cursor.before_id).is_err() {
+        return Err(error(409, "cursor_expired"));
+    }
+    Ok(cursor)
+}
+
+pub(super) fn thread_page_from_tail(
+    page: crate::threads::ThreadTailPage,
+    cursor: Option<&ThreadPageCursor>,
+) -> Result<serde_json::Value, Response> {
+    let generation = page
+        .thread
+        .clear_events
+        .last()
+        .map(|event| event.handoff_message_id.as_str())
+        .unwrap_or("");
+    if let Some(cursor) = cursor {
+        if cursor.clear_generation != generation {
+            return Err(error(409, "cursor_expired"));
+        }
+    }
+    let older_cursor = if page.has_more {
+        page.oldest_message_id.as_ref().map(|before_id| {
+            let value = ThreadPageCursor {
+                thread_id: page.thread.id.clone(),
+                clear_generation: generation.to_owned(),
+                before_id: before_id.clone(),
+            };
+            hex_encode(&serde_json::to_vec(&value).expect("thread page cursor serializes"))
+        })
+    } else {
+        None
+    };
+    Ok(json!({
+        "schema_version": SCHEMA_VERSION,
+        "thread": page.thread,
+        "older_cursor": older_cursor,
+        "has_more": page.has_more,
+    }))
 }

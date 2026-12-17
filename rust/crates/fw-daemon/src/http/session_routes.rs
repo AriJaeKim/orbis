@@ -218,26 +218,41 @@ pub(super) fn respond_session(
                 Ok(paging) => paging,
                 Err(code) => return error(400, code),
             };
-            match svc.get_thread(id) {
-                Ok(thread) => match paging {
-                    Some((max_bytes, cursor)) => match thread_page(thread, max_bytes, cursor.as_deref()) {
-                        Ok(page) => json_etag_response(
-                            &json!({
-                                "schema_version": SCHEMA_VERSION,
-                                "thread": page["thread"],
-                                "older_cursor": page["older_cursor"],
-                                "has_more": page["has_more"],
-                            }),
-                            head,
-                        ),
-                        Err(response) => response,
-                    },
-                    None => json_etag_response(
+            match paging {
+                Some((max_bytes, encoded_cursor)) => {
+                    let decoded_cursor = match encoded_cursor {
+                        Some(encoded) => match decode_thread_page_cursor(id, &encoded) {
+                            Ok(cursor) => Some(cursor),
+                            Err(response) => return response,
+                        },
+                        None => None,
+                    };
+                    let before_id = decoded_cursor.as_ref().map(|c| c.before_id.as_str());
+                    match svc.get_thread_tail_page(id, max_bytes, before_id) {
+                        Ok(page) => match thread_page_from_tail(page, decoded_cursor.as_ref()) {
+                            Ok(body) => json_etag_response(&body, head),
+                            Err(response) => response,
+                        },
+                        Err(ServiceError::NotFound(msg))
+                            if decoded_cursor.is_some() && msg.starts_with("message ") =>
+                        {
+                            error(409, "cursor_expired")
+                        }
+                        Err(ServiceError::InvalidInput(msg))
+                            if msg.contains("exceeds max_bytes") =>
+                        {
+                            error(413, "thread_message_exceeds_page_limit")
+                        }
+                        Err(e) => map_service_error(e),
+                    }
+                }
+                None => match svc.get_thread(id) {
+                    Ok(thread) => json_etag_response(
                         &json!({"schema_version": SCHEMA_VERSION, "thread": thread}),
                         head,
                     ),
+                    Err(e) => map_service_error(e),
                 },
-                Err(e) => map_service_error(e),
             }
         }
         (Resource::Thread(id), "PATCH") | (Resource::ThreadArchive(id), "POST") => {
@@ -521,5 +536,102 @@ mod tail_and_promoted_v1_tests {
         assert!(resource("/v1/local-llm/config") == Some(Resource::LocalLlmConfig));
         assert!(resource("/v1/thread-output") == Some(Resource::ThreadOutput));
         assert!(resource("/v1/threads/thr_1/tail") == Some(Resource::ThreadTail("thr_1")));
+    }
+
+    #[test]
+    fn get_thread_bounds_default_and_paged_tail() {
+        let now = Utc::now();
+        let root = std::env::temp_dir().join(format!(
+            "fw-bl0219-default-tail-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = ThreadStore::open(&root.join("threads")).unwrap();
+        store
+            .create_thread(
+                NewThread {
+                    id: Some("thr_large_legacy".into()),
+                    title: "Large legacy thread".into(),
+                    provider: "claude".into(),
+                    model: "claude-opus-5-5".into(),
+                    project_id: Some("orbis".into()),
+                },
+                now,
+            )
+            .unwrap();
+        let big_payload = "x".repeat(100 * 1024);
+        for i in 1..=10 {
+            store
+                .append_message(
+                    "thr_large_legacy",
+                    NewMessage {
+                        id: Some(format!("msg_{i}")),
+                        role: if i % 2 == 1 { "user".into() } else { "assistant".into() },
+                        content: format!("turn-{i}:{big_payload}"),
+                        finish_reason: None,
+                        partial: false,
+                    },
+                    now + chrono::Duration::seconds(i as i64),
+                )
+                .unwrap();
+        }
+
+        let svc = SessionService::with_optional_runner(store, None);
+        let tok = BearerToken::new(TOK).unwrap();
+        let empty = json!({});
+        let snap = Snapshot { status: &empty, providers: &empty };
+
+        // Paged GET /v1/threads/{id}?max_bytes=... uses bounded tail seek without full load.
+        let paged_res = route_with_sessions(
+            &authed_get(&format!(
+                "/v1/threads/thr_large_legacy?max_bytes={THREAD_PAGE_MAX_BYTES}"
+            )),
+            &snap,
+            Some(&svc),
+            Some(&tok),
+            now,
+        );
+        assert_eq!(paged_res.status, 200);
+        let paged_json: Value = serde_json::from_slice(&paged_res.body).unwrap();
+        let msgs = paged_json["thread"]["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 7, "10x100KiB messages should cap to 7 newest under 768KiB limit");
+        assert_eq!(msgs[0]["id"], "msg_4");
+        assert_eq!(msgs[6]["id"], "msg_10");
+        assert_eq!(paged_json["has_more"], true);
+        let older_cursor = paged_json["older_cursor"].as_str().expect("older_cursor present");
+
+        // Follow older_cursor to fetch the remaining older page.
+        let older_res = route_with_sessions(
+            &authed_get(&format!(
+                "/v1/threads/thr_large_legacy?max_bytes={THREAD_PAGE_MAX_BYTES}&cursor={older_cursor}"
+            )),
+            &snap,
+            Some(&svc),
+            Some(&tok),
+            now,
+        );
+        assert_eq!(older_res.status, 200);
+        let older_json: Value = serde_json::from_slice(&older_res.body).unwrap();
+        let older_msgs = older_json["thread"]["messages"].as_array().unwrap();
+        assert_eq!(older_msgs.len(), 3);
+        assert_eq!(older_msgs[0]["id"], "msg_1");
+        assert_eq!(older_msgs[2]["id"], "msg_3");
+        assert_eq!(older_json["has_more"], false);
+        assert!(older_json["older_cursor"].is_null());
+
+        // Single message exceeding max_bytes returns 413.
+        let too_small_res = route_with_sessions(
+            &authed_get("/v1/threads/thr_large_legacy?max_bytes=1"),
+            &snap,
+            Some(&svc),
+            Some(&tok),
+            now,
+        );
+        assert_eq!(too_small_res.status, 413);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
