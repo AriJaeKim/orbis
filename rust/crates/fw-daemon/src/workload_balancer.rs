@@ -364,7 +364,7 @@ impl WorkloadBalancer {
         let config = PeerConfig { port: 9000 };
         let mut policy = BalancePolicy::default();
         policy.peers.insert(name.clone(), config.clone());
-        self.replace_policy(&policy).unwrap();
+        self.replace_policy_for_test(&policy).unwrap();
         let mut cache = self.peers.lock().unwrap();
         cache.fleet_refresh.running = true; // Never contact the synthetic host.
         cache.observations.insert(name.clone(), PeerObservation {
