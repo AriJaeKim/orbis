@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { loadHardware, loadRefill, loadRouting, loadPacing, mapRagPolicy } from "./panelFeeds";
+import { loadHardware, loadRefill, loadRouting, mapRagPolicy } from "./panelFeeds";
+import { loadPacing } from "./pacingFeed";
 import { api } from "../api";
 import { App } from "../App";
 import type { DataSourceKind } from "../daemonApi";

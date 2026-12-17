@@ -189,3 +189,25 @@ mod schedule_admission_tests {
         assert_eq!(dispatcher.dispatch(&run).unwrap_err(), "replan_required");
     }
 }
+
+#[test]
+fn schedule_auto_stays_available_when_alternate_has_unused_canonical_quota() {
+    use crate::schedules::ScheduleDispatcher;
+    let now = fixed_now();
+    let mut status = quota_status_with_meters(100.0, 10.0, 15.0, 20.0, 100.0, 30.0, json!({}));
+    status["meters"]["codex"]["primary"] = json!({
+        "pct": 100, "window_min": 30, "resets_at_epoch": now.timestamp() + 900
+    });
+    status["meters"]["antigravity"]["age_min"] = json!(240);
+    let providers = json!({"antigravity":{"enabled":false}});
+    let dispatcher = PromptExecutorScheduleDispatcher::new(Arc::new(LocalThenCloudExecutor {
+        local: || Ok("unused".into()),
+        recorded: Mutex::new(Vec::new()),
+    }))
+    .with_cloud_fallback_snapshot(Arc::new(move || Some((status.clone(), providers.clone()))));
+    let quota = dispatcher.quota_windows(now.timestamp_millis());
+    assert!(quota.reset_by_provider_ms.contains_key("claude"));
+    for provider in ["codex", "openai", "antigravity", "auto"] {
+        assert!(!quota.reset_by_provider_ms.contains_key(provider), "{provider}");
+    }
+}
