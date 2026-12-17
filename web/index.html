@@ -57502,7 +57502,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           if (window.fwRichMarkdown?.createPathChipEl) {
             parent.appendChild(window.fwRichMarkdown.createPathChipEl(document, label, href));
           } else {
-            const path = document.createElement("span");
+            const path = document.createElement("code");
             path.className = "fw-md-path-chip";
             path.textContent = label; path.title = href;
             parent.appendChild(path);
