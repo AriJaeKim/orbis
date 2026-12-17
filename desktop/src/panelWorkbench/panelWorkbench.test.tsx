@@ -326,6 +326,18 @@ describe("live workbench writes", () => {
     expect(patches).toEqual([{ auto_routing_rules: [{ ...rule, enabled: false }, pro] }]);
   });
 
+  it("keeps registered Burn authoritative over an alias with normal pacing", async () => {
+    const patches = daemon({ provider_pacing: { openai: { mode: "normal" } } });
+    vi.spyOn(api, "providersPacing").mockResolvedValue({
+      pacing: [{ provider_id: "codex", mode: "burn" }], effective_verified: true,
+    } as Awaited<ReturnType<typeof api.providersPacing>>);
+    const setting = await loadPacing();
+    expect(setting.value.codex.mode).toBe("burn");
+    const result = await setting.save({ ...setting.value, codex: { ...setting.value.codex, mode: "auto" } });
+    expect(patches).toEqual([{ provider_pacing: { codex: { mode: "normal" } } }]);
+    expect(result.note).toContain("still in Burn");
+  });
+
   it("edits the effective cap and reserve under their existing aliases in one patch", async () => {
     const patches = daemon({ provider_pacing: {
       codex: { hard_cap_pct: 80, reserve_5h_pct: 5 }, openai: { hard_cap_pct: 90, reserve_5h_pct: 12 },

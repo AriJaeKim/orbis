@@ -45,16 +45,18 @@ export function createDefaultProviderPacing(): ProviderPacingConfig {
   };
 }
 
-export function validateProviderPacing(pacing: ProviderPacing): string[] {
+export function validateProviderPacing(pacing: ProviderPacing, saved?: ProviderPacing): string[] {
   const { mode, reserve5hPct, hardCapPct, maxParallelStreams } = pacing;
   const errors: string[] = [];
   if (!Object.hasOwnProperty.call(paceModes, mode)) errors.push("Select a pace mode.");
-  if (!(reserve5hPct >= 50 && reserve5hPct <= 99)) {
+  // The daemon accepts a wider range than the editor. Only validate percentages
+  // that this patch will write, so a saved alias limit cannot block a hold.
+  if (reserve5hPct !== saved?.reserve5hPct && !(reserve5hPct >= 50 && reserve5hPct <= 99)) {
     errors.push("5h reserve must be between 50% and 99%.");
   }
-  if (!(hardCapPct >= 50 && hardCapPct <= 100)) {
+  if (hardCapPct !== saved?.hardCapPct && !(hardCapPct >= 50 && hardCapPct <= 100)) {
     errors.push("Hard cap must be between 50% and 100%.");
-  } else if (hardCapPct < reserve5hPct) {
+  } else if ((hardCapPct !== saved?.hardCapPct || reserve5hPct !== saved?.reserve5hPct) && hardCapPct < reserve5hPct) {
     errors.push("Hard cap must be at least the 5h reserve.");
   }
   if (maxParallelStreams !== null &&

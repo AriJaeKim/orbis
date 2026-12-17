@@ -105,7 +105,7 @@ export function ProviderPacingAndInstallPanel({
   const saved = value ?? localValue;
   const draft = suppliedDraft ?? localDraft ?? saved;
   const dirty = isProviderPacingDirty(saved, draft);
-  const valid = providerIds.every((id) => validateProviderPacing(draft[id]).length === 0);
+  const valid = providerIds.every((id) => validateProviderPacing(draft[id], saved[id]).length === 0);
 
   function setDraft(next: ProviderPacingConfig) {
     setLocalDraft(next);
@@ -126,7 +126,7 @@ export function ProviderPacingAndInstallPanel({
       <h2 id={heading}>Provider pacing and setup</h2>
       {providerIds.map((id) => {
         const pacing = draft[id];
-        const errors = validateProviderPacing(pacing);
+        const errors = validateProviderPacing(pacing, saved[id]);
         const { command } = buildProviderInstallScript(id, platform);
         const update = (patch: Partial<ProviderPacing>) => setDraft({ ...draft, [id]: { ...pacing, ...patch } });
         return (

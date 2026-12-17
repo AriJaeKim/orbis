@@ -27,9 +27,9 @@ function pacingSetting(state: Json, registry: PacingRegistry | null): Setting<Pr
     const row = rows.find(p => p.provider_id === id) ?? rows[0];
     // Preserve field ownership when registry and toggle IDs differ. Refill uses
     // the tightest cap and largest reserve across all aliases.
-    const owners: Record<string, string> = {};
+    const owners: Record<string, string> = { mode: row?.provider_id ?? id };
     const saved: Json = {};
-    for (const field of ["mode", "hard_cap_pct", "reserve_5h_pct", "max_streams"]) {
+    for (const field of ["hard_cap_pct", "reserve_5h_pct", "max_streams"]) {
       owners[field] = row?.provider_id ?? id;
       for (const alias of aliases) {
         const candidate = object(pacing[alias])[field];
@@ -44,7 +44,8 @@ function pacingSetting(state: Json, registry: PacingRegistry | null): Setting<Pr
     ids.set(id, owners);
     const held = rows.some(p => p.mode === "hold") ||
       aliases.some(alias => object(pacing[alias]).mode === "hold");
-    const mode = held ? "hold" : saved.mode ?? row?.mode ?? "auto";
+    // Holds apply across aliases. Burn authority belongs to the exact provider.
+    const mode = held ? "hold" : row?.mode ?? object(pacing[owners.mode]).mode ?? "auto";
     if (mode !== "normal" && (typeof mode !== "string" || !Object.prototype.hasOwnProperty.call(paceModes, mode))) {
       throw new Error("Unsupported provider mode");
     }
