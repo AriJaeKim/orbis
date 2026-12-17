@@ -3,14 +3,17 @@
 #![forbid(unsafe_code)]
 use super::{BearerToken, Head, Response, RuntimeEnvironment, error, json_response, parse};
 use crate::auth_store::{self, AuthResult};
-use fw_contract::payload::{AuthStatus, LoginRequest, SessionResponse};
+use fw_contract::payload::{
+    AuthInitRequest, AuthInitResponse, AuthStatus, LoginRequest, SessionResponse,
+};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::{io, path::Path};
+use std::{io, net::IpAddr, path::Path};
 
 use super::{
-    AUTH_PAIRING as PAIRING, AUTH_LOGIN as LOGIN, AUTH_LOGOUT as LOGOUT, AUTH_RESET as RESET, AUTH_STATUS as STATUS,
+    AUTH_INIT as INIT, AUTH_PAIRING as PAIRING, AUTH_LOGIN as LOGIN, AUTH_LOGOUT as LOGOUT,
+    AUTH_RESET as RESET, AUTH_STATUS as STATUS,
 };
 const MAX_BODY: u64 = 8 * 1024;
 #[derive(Clone, PartialEq, Eq)]
@@ -76,7 +79,7 @@ pub(super) fn peer_id<'a>(head: &Head<'a>) -> Option<&'a str> {
 
 const GATE_JS: &str = "/auth_gate.js";
 pub(super) fn is_route(path: &str) -> bool {
-    matches!(path, STATUS | LOGIN | LOGOUT | RESET | GATE_JS | PAIRING)
+    matches!(path, STATUS | INIT | LOGIN | LOGOUT | RESET | GATE_JS | PAIRING)
 }
 pub(super) fn preflight(head: &Head<'_>) -> Result<usize, Response> {
     let expected = if matches!(head.path, STATUS | GATE_JS) { "GET" } else { "POST" };
@@ -129,6 +132,32 @@ pub(super) fn check_origin(head: &Head<'_>) -> Result<(), Response> {
     Err(error(403, "origin_mismatch"))
 }
 
+fn is_loopback_source(source: &str) -> bool {
+    source.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn has_forwarded_or_tailscale_header(head_bytes: &[u8]) -> bool {
+    head_bytes.split(|&b| b == b'\n').skip(1).any(|line| {
+        let Ok(line) = std::str::from_utf8(line) else {
+            return false;
+        };
+        let Some((name, _)) = line.split_once(':') else {
+            return false;
+        };
+        let name = name.trim();
+        name.eq_ignore_ascii_case("forwarded")
+            || name.eq_ignore_ascii_case("x-real-ip")
+            || name.eq_ignore_ascii_case("x-client-ip")
+            || name.eq_ignore_ascii_case("true-client-ip")
+            || name.eq_ignore_ascii_case("cf-connecting-ip")
+            || name.eq_ignore_ascii_case("x-original-forwarded-for")
+            || name.eq_ignore_ascii_case("via")
+            || name.get(..12).is_some_and(|p| p.eq_ignore_ascii_case("x-forwarded-"))
+            || name.get(..10).is_some_and(|p| p.eq_ignore_ascii_case("tailscale-"))
+            || name.get(..12).is_some_and(|p| p.eq_ignore_ascii_case("x-tailscale-"))
+    })
+}
+
 pub(super) fn respond(
     raw: &[u8],
     root: Option<&Path>,
@@ -136,6 +165,7 @@ pub(super) fn respond(
     now: u64,
     tls: bool,
     environment: RuntimeEnvironment,
+    token: Option<&BearerToken>,
 ) -> Response {
     let mut head = match parse(raw) {
         Ok(h) => h,
@@ -187,17 +217,101 @@ pub(super) fn respond(
             body,
         };
     }
-    handle(&head, root, source, now, head.secure_cookie, environment)
+    handle(&head, &raw[..head.body_start], root, source, now, head.secure_cookie, environment, token)
         .unwrap_or_else(|_| error(503, "auth_unavailable"))
 }
-fn handle(
+#[allow(clippy::too_many_arguments)]
+fn handle_init(
     head: &Head<'_>,
+    head_bytes: &[u8],
     root: Option<&Path>,
     source: &str,
     now: u64,
     secure: bool,
     environment: RuntimeEnvironment,
+    token: Option<&BearerToken>,
 ) -> io::Result<Response> {
+    if !is_loopback_source(source)
+        || !super::is_strict_loopback_host(head.host)
+        || has_forwarded_or_tailscale_header(head_bytes)
+    {
+        return Ok(error(403, "loopback_only"));
+    }
+    let authorized = token.is_some_and(|t| {
+        let env_token;
+        let effective = if t.environment == environment {
+            t
+        } else {
+            env_token = BearerToken { environment, ..t.clone() };
+            &env_token
+        };
+        if head.authorization.is_some() {
+            effective.authorizes(head.authorization)
+        } else {
+            effective.authorizes_cookie(head.cookie)
+        }
+    });
+    if !authorized {
+        return Ok(error(401, "unauthorized"));
+    }
+    let Some(root) = root else {
+        return Ok(error(503, "auth_unavailable"));
+    };
+    if auth_store::enabled(root)? {
+        return Ok(error(409, "auth_already_enabled"));
+    }
+    let Ok(c) = serde_json::from_slice::<AuthInitRequest>(head.body) else {
+        return Ok(error(400, "invalid_init"));
+    };
+    if c.username.trim().is_empty() || c.username.len() > auth_store::MAX_USERNAME_BYTES {
+        return Ok(error(400, "invalid_username"));
+    }
+    if c.password.is_empty() || c.password.len() > auth_store::MAX_PASSWORD_BYTES {
+        return Ok(error(400, "invalid_password"));
+    }
+    let recovery_codes = match auth_store::init(root, &c.username, &c.password) {
+        Ok(codes) => codes,
+        Err(e)
+            if e.kind() == io::ErrorKind::InvalidInput
+                && e.to_string().contains("already enabled") =>
+        {
+            return Ok(error(409, "auth_already_enabled"));
+        }
+        Err(e) => return Err(e),
+    };
+    let mut r = json_response(
+        200,
+        &json!(AuthInitResponse {
+            enabled: true,
+            recovery_codes,
+        }),
+    );
+    let cookie_name = environment.session_cookie();
+    if (head.origin.is_some() || credential(head.cookie, cookie_name).is_some())
+        && let AuthResult::Granted(id) =
+            auth_store::login(root, environment, source, now, &c.username, &c.password, false)?
+    {
+        cookie(&mut r, cookie_name, &id, secure, None);
+    }
+    Ok(r)
+}
+#[allow(clippy::too_many_arguments)]
+fn handle(
+    head: &Head<'_>,
+    head_bytes: &[u8],
+    root: Option<&Path>,
+    source: &str,
+    now: u64,
+    secure: bool,
+    environment: RuntimeEnvironment,
+    token: Option<&BearerToken>,
+) -> io::Result<Response> {
+    match head.path {
+        INIT => {
+            return handle_init(head, head_bytes, root, source, now, secure, environment, token);
+        }
+        _ => {}
+    }
     let Some(root) = root.filter(|p| !matches!(auth_store::enabled(p), Ok(false))) else {
         return Ok(if head.path == STATUS {
             json_response(
@@ -330,6 +444,7 @@ mod tests {
             now,
             tls,
             Production,
+            None,
         )
     }
 
@@ -352,6 +467,7 @@ mod tests {
             now,
             true,
             Production,
+            None,
         );
         assert_eq!(response.status, 200);
         let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
@@ -372,7 +488,7 @@ mod tests {
         assert_eq!(grant["pairing_code"].as_str().unwrap().len(), 32);
         let body = json!({"scope":"peer","pairing_code":grant["pairing_code"]}).to_string();
         let raw = format!("POST {LOGIN} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
-        let redeem = || respond(raw.as_bytes(), Some(&root), "other", start, true, Production);
+        let redeem = || respond(raw.as_bytes(), Some(&root), "other", start, true, Production, None);
         let response = redeem();
         assert_eq!(response.status, 200);
         assert!(response.header("Set-Cookie").is_none());
@@ -395,7 +511,7 @@ mod tests {
         let login = |password: &str| {
             let body = json!({"username":"owner","password":password,"scope":"peer"}).to_string();
             let raw = format!("POST {LOGIN} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len());
-            respond(raw.as_bytes(),Some(&root),"a",START,true,Production)
+            respond(raw.as_bytes(),Some(&root),"a",START,true,Production,None)
         };
         assert_eq!(login("bad").status,401);
         let reply = login("test");
@@ -422,7 +538,7 @@ mod tests {
             assert!(!allowed("GET",path),"{path}");
         }
         let logout=format!("POST {LOGOUT} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Peer {id}\r\nContent-Length: 0\r\n\r\n");
-        assert_eq!(respond(logout.as_bytes(),Some(&root),"a",START,true,Production).status,200);
+        assert_eq!(respond(logout.as_bytes(),Some(&root),"a",START,true,Production,None).status,200);
         assert!(!allowed("GET","/v1/peers?scope=local"));
     }
 
@@ -553,5 +669,88 @@ mod tests {
         let reset = post(&root, RESET, &body, "", true, now);
         assert!(set_cookie(&reset).ends_with("; Secure; Max-Age=0"));
         assert!(!active(&root, &second, now));
+    }
+
+    #[test]
+    fn auth_init_is_loopback_only_requires_auth_and_fails_closed_when_enabled() {
+        let root = crate::storage::tests::temp_root("auth-init");
+        let token = BearerToken::new(&"a".repeat(64)).unwrap();
+        let body = r#"{"username":"owner","password":"initial-password-123"}"#;
+        let send = |host: &str, source: &str, extra_headers: &str, payload: &str| {
+            let raw = format!(
+                "POST {INIT} HTTP/1.1\r\nHost: {host}\r\n{extra_headers}\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+                payload.len()
+            );
+            respond(
+                raw.as_bytes(),
+                Some(&root),
+                source,
+                START,
+                false,
+                Production,
+                Some(&token),
+            )
+        };
+        let bearer_hdr = format!("Authorization: Bearer {}\r\n", token.raw_token());
+        let cookie_hdr = format!(
+            "Origin: http://127.0.0.1:39180\r\nCookie: {}={}\r\n",
+            token.session_cookie(),
+            token.legacy_browser_cookie()
+        );
+
+        // Non-loopback or synthetic unverified source is rejected.
+        assert_eq!(send("127.0.0.1:39180", "100.64.0.2", &bearer_hdr, body).status, 403);
+        assert_eq!(send("127.0.0.1:39180", "loopback", &bearer_hdr, body).status, 403);
+        assert_eq!(send("127.0.0.1:39180", "unverified", &bearer_hdr, body).status, 403);
+        // Non-loopback Host (Tailscale MagicDNS / CGNAT) is rejected.
+        assert_eq!(send("box.tail1234.ts.net:8444", "127.0.0.1", &bearer_hdr, body).status, 403);
+        assert_eq!(send("100.64.0.1:39180", "127.0.0.1", &bearer_hdr, body).status, 403);
+        // Forwarded / Tailscale / CDN proxy headers are rejected even on loopback.
+        for proxy_hdr in [
+            "X-Forwarded-For: 100.64.0.9\r\n",
+            "X-Forwarded-Proto: https\r\n",
+            "Forwarded: for=100.64.0.9\r\n",
+            "Tailscale-User-Login: user@example.com\r\n",
+            "X-Real-IP: 100.64.0.9\r\n",
+            "X-Client-IP: 100.64.0.9\r\n",
+            "True-Client-IP: 100.64.0.9\r\n",
+            "CF-Connecting-IP: 100.64.0.9\r\n",
+            "X-Original-Forwarded-For: 100.64.0.9\r\n",
+        ] {
+            let hdrs = format!("{bearer_hdr}{proxy_hdr}");
+            assert_eq!(send("127.0.0.1:39180", "127.0.0.1", &hdrs, body).status, 403, "{proxy_hdr}");
+        }
+        // Unauthenticated loopback request is rejected; invalid Authorization never falls back to cookie.
+        assert_eq!(send("127.0.0.1:39180", "127.0.0.1", "", body).status, 401);
+        let bad_bearer_with_cookie = format!("Authorization: Bearer wrong\r\n{cookie_hdr}");
+        assert_eq!(
+            send("127.0.0.1:39180", "127.0.0.1", &bad_bearer_with_cookie, body).status,
+            401
+        );
+        assert!(!auth_store::enabled(&root).unwrap());
+
+        // Valid loopback request with legacy fw_session cookie initializes auth once.
+        let ok = send("127.0.0.1:39180", "::1", &cookie_hdr, body);
+        assert_eq!(ok.status, 200);
+        assert_eq!(ok.header("Cache-Control"), Some("no-store"));
+        assert!(ok.header("Set-Cookie").is_some());
+        let parsed: serde_json::Value = serde_json::from_slice(&ok.body).unwrap();
+        assert_eq!(parsed["enabled"], true);
+        assert_eq!(parsed["recovery_codes"].as_array().unwrap().len(), 10);
+        assert!(auth_store::enabled(&root).unwrap());
+
+        // Subsequent init fails closed with 409 Conflict and never overwrites.
+        let second = send(
+            "127.0.0.1:39180",
+            "127.0.0.1",
+            &bearer_hdr,
+            r#"{"username":"attacker","password":"hijacked-password"}"#,
+        );
+        assert_eq!(second.status, 409);
+        assert_eq!(
+            post(&root, LOGIN, r#"{"username":"owner","password":"initial-password-123"}"#, "", false, START).status,
+            200
+        );
     }
 }

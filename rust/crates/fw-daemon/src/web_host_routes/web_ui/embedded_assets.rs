@@ -91,6 +91,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/oss_onboarding.js"),
     ),
     (
+        "auth_init_card.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/auth_init_card.js"),
+    ),
+    (
         "backlog_panel.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/backlog_panel.js"),

@@ -6,6 +6,7 @@ export const V1_ROUTES = Object.freeze({
   getApprovals: "/v1/approvals",
   postApprovalsIdDecide: "/v1/approvals/{id}/decide",
   postAttachments: "/v1/attachments",
+  postAuthInit: "/v1/auth/init",
   postAuthLogin: "/v1/auth/login",
   postAuthLogout: "/v1/auth/logout",
   getAuthStatus: "/v1/auth/status",

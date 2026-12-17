@@ -41,6 +41,7 @@ use Audience::*;
 const GET: &str = "GET";
 const POST: &str = "POST";
 pub const AUTH_STATUS: &str = "/v1/auth/status";
+pub const AUTH_INIT: &str = "/v1/auth/init";
 pub const AUTH_LOGIN: &str = "/v1/auth/login";
 pub const AUTH_LOGOUT: &str = "/v1/auth/logout";
 const RAG_QUERY: &str = "/v1/rag/query";
@@ -106,6 +107,7 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("PATCH", "/v1/toggles", Ui, "Update feature toggles", true),
     route("POST", "/v1/toggles", Ui, "Apply feature toggle changes", true),
     route(GET, AUTH_STATUS, Ui, "Check browser session and lockout status", false),
+    route(POST, AUTH_INIT, Ui, "Initialize first-time owner login credentials on loopback", true),
     route(POST, AUTH_LOGIN, Ui, "Start a browser session", false),
     route(POST, AUTH_LOGOUT, Ui, "Clear the browser session cookie and revoke its session if present", false),
     route(GET, RAG_QUERY, Ui, "Search the retrieval index using query parameters", true),

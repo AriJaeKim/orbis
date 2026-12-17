@@ -10,6 +10,14 @@ export type ApprovalsResponse = {
   pending: Array<PendingApproval>;
   schema_version: number;
 };
+export type AuthInitRequest = {
+  password: string;
+  username: string;
+};
+export type AuthInitResponse = {
+  enabled: boolean;
+  recovery_codes: Array<string>;
+};
 export type AuthStatus = {
   authenticated: boolean;
   enabled: boolean;
@@ -440,6 +448,7 @@ export type TogglesResponse = {
 
 export type V1Requests = {
   postApprovalsIdDecide: DecisionInput;
+  postAuthInit: AuthInitRequest;
   postAuthLogin: LoginRequest;
   postBacklog: BacklogRequest;
   postDelegates: DelegateRequest;
@@ -454,6 +463,7 @@ export type V1Requests = {
 export type V1Responses = {
   getApprovals: ApprovalsResponse;
   postApprovalsIdDecide: DecisionResponse;
+  postAuthInit: AuthInitResponse;
   postAuthLogin: SessionResponse;
   postAuthLogout: SessionResponse;
   getAuthStatus: AuthStatus;

@@ -264,6 +264,9 @@ where
     let mut refill_web = None;
     let has_runner = runner.is_some();
     let mut schedule_web = None;
+    let pr_snapshot: Arc<dyn crate::live_routes::PrSnapshotBackend> = Arc::new(
+        crate::live_routes::LocalPrSnapshotBackend::with_gh(),
+    );
     let mut http = http.map(|server| {
         let license = options
             .license
@@ -274,9 +277,7 @@ where
             .with_daemon_dir(dir.to_path_buf())
             .with_skill_dir(skill_dir.clone())
             .with_skills_dirs(default_skills_dirs(&skill_dir))
-            .with_pr_snapshot(Arc::new(
-                crate::live_routes::LocalPrSnapshotBackend::with_gh(),
-            ))
+            .with_pr_snapshot(Arc::clone(&pr_snapshot))
             .with_fleet_peers(Arc::new(TailscalePeersBackend::new_warmed_with_toggles(
                 crate::toggles::ToggleStore::new(dir),
             )));
@@ -419,6 +420,7 @@ where
         options.providers.clone(),
     );
     refill.queue.root = Some(fw_dir.clone());
+    refill.pr_snapshot = Some(pr_snapshot);
     let mut phone_pwa_worker = phone_pwa.map(PhonePwaWorker::spawn).transpose()?;
     let mut hook_timer_worker = hook_timer_access
         .service()

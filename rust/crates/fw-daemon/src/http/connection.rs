@@ -40,7 +40,7 @@ impl LoopbackServer {
             let until = Instant::now() + IO_DEADLINE;
             if read_request_body(&mut stream, &mut raw, start, length, until).is_ok() {
                 let response = auth::respond(
-                    &raw, root, &source, seconds, secure, self.environment,
+                    &raw, root, &source, seconds, secure, self.environment, self.token.as_ref(),
                 );
                 write_response(&mut stream, response);
             }
