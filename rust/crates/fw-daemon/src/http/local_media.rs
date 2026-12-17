@@ -13,7 +13,7 @@ use std::{
 
 const MAX_LOCAL_MEDIA_BYTES: usize = 15 * 1024 * 1024;
 const MEDIA_CACHE: &str = "private, no-store";
-const MEDIA_DIRS: [&str; 3] = ["media", "scratch", "reports"];
+const MEDIA_DIRS: [&str; 5] = ["media", "scratch", "reports", "artifacts", "output"];
 
 pub(super) fn respond(
     head: &Head<'_>,
@@ -70,7 +70,7 @@ pub(super) fn respond(
         .map(Path::to_path_buf)
         .chain(dirs)
         .chain(roots.project_paths().cloned());
-    let Some(root) = allowed.find(|base| base.parent().is_some() && path.starts_with(base)) else {
+    let Some(root) = allowed.find(|base| base.parent().is_some() && path_within_root(path, base)) else {
         return error(403, "media_denied");
     };
     let Some((mime, body)) = read_image(path, &root, roots, policy_dir) else {
@@ -90,6 +90,32 @@ pub(super) fn respond(
 fn safe_relative(path: &str) -> bool {
     !path.is_empty() && !path.contains([':', '\\'])
         && Path::new(path).components().all(|part| matches!(part, Component::Normal(_)))
+}
+
+fn path_within_root(path: &Path, base: &Path) -> bool {
+    #[cfg(not(windows))]
+    {
+        path.starts_with(base)
+    }
+    #[cfg(windows)]
+    {
+        if path.starts_with(base) {
+            return true;
+        }
+        if path.is_absolute() && base.is_absolute() {
+            let mut p_it = path.components();
+            for b in base.components() {
+                let Some(p) = p_it.next() else {
+                    return false;
+                };
+                if !p.as_os_str().eq_ignore_ascii_case(b.as_os_str()) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        false
+    }
 }
 
 fn read_image(
@@ -345,5 +371,44 @@ mod tests {
         assert!(read_image(&valid, &root, &roots, None).is_some());
         fs::write(dir.path().join("file-policy.json"), b"{}invalid").unwrap();
         assert!(read_image(&valid, &root, &roots, Some(dir.path())).is_none());
+    }
+
+    #[test]
+    fn generated_images_in_workspace_output_and_daemon_artifacts_are_allowed() {
+        let dir = TempDir::new("fw-gen-media");
+        let project = dir.path().join("project");
+        let imagegen = project.join("output").join("imagegen");
+        let daemon = dir.path().join("daemon");
+        let artifacts = daemon.join("artifacts");
+        fs::create_dir_all(&imagegen).unwrap();
+        fs::create_dir_all(&artifacts).unwrap();
+        let gen_img = imagegen.join("chart.png");
+        let art_img = artifacts.join("render.png");
+        fs::write(&gen_img, PNG).unwrap();
+        fs::write(&art_img, PNG).unwrap();
+
+        let token = BearerToken::new(TOKEN).unwrap();
+        let auth = format!("Authorization: Bearer {TOKEN}\r\n");
+        let web = WebHostConfig::new();
+        let mut roots = WorkspaceRoots::new();
+        roots.insert("repo", project);
+
+        // Relative output/imagegen path in single-root workspace
+        let rel_resp = request(Path::new("output/imagegen/chart.png"), &roots, &web, Some(&token), &auth);
+        assert_eq!(rel_resp.status, 200);
+        assert_eq!(rel_resp.body, PNG);
+
+        // Absolute path to workspace output/imagegen
+        let abs_resp = request(&gen_img, &roots, &web, Some(&token), &auth);
+        assert_eq!(abs_resp.status, 200);
+        assert_eq!(abs_resp.body, PNG);
+
+        // Daemon artifacts directory via respond()
+        let encoded = art_img.to_str().unwrap().replace('\\', "/");
+        let raw_art = format!("GET /v1/media/local?path={encoded} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        let head = super::super::head::parse_head(raw_art.as_bytes()).unwrap();
+        let art_resp = respond(&head, Some(&roots), Some(&web), Some(&daemon), None);
+        assert_eq!(art_resp.status, 200);
+        assert_eq!(art_resp.body, PNG);
     }
 }
