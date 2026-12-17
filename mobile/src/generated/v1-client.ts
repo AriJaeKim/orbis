@@ -138,211 +138,143 @@ const bind = (path: string, id: string, project = false): string => {
 };
 export const V1_CLIENT = Object.freeze({
   async getAgentRules<T>(request: Request<"GET", typeof V1_ROUTES.getAgentRules, T>) {
-    return request("GET", V1_ROUTES.getAgentRules);
-  },
+    return request("GET", V1_ROUTES.getAgentRules); },
   async putAgentRules<T>(request: Request<"PUT", typeof V1_ROUTES.putAgentRules, T>) {
-    return request("PUT", V1_ROUTES.putAgentRules);
-  },
+    return request("PUT", V1_ROUTES.putAgentRules); },
   async getApprovals<T>(request: Request<"GET", typeof V1_ROUTES.getApprovals, T>) {
-    return request("GET", V1_ROUTES.getApprovals);
-  },
+    return request("GET", V1_ROUTES.getApprovals); },
   async postApprovalsIdDecide<T>(request: Request<"POST", string, T>, id: string) {
     return request("POST", bind(V1_ROUTES.postApprovalsIdDecide, id)); },
   async postAttachments<T>(request: Request<"POST", typeof V1_ROUTES.postAttachments, T>) {
-    return request("POST", V1_ROUTES.postAttachments);
-  },
+    return request("POST", V1_ROUTES.postAttachments); },
   async postAuthLogin<T>(request: Request<"POST", typeof V1_ROUTES.postAuthLogin, T>) {
-    return request("POST", V1_ROUTES.postAuthLogin);
-  },
+    return request("POST", V1_ROUTES.postAuthLogin); },
   async postAuthLogout<T>(request: Request<"POST", typeof V1_ROUTES.postAuthLogout, T>) {
-    return request("POST", V1_ROUTES.postAuthLogout);
-  },
+    return request("POST", V1_ROUTES.postAuthLogout); },
   async getAuthStatus<T>(request: Request<"GET", typeof V1_ROUTES.getAuthStatus, T>) {
-    return request("GET", V1_ROUTES.getAuthStatus);
-  },
+    return request("GET", V1_ROUTES.getAuthStatus); },
   async getBacklog<T>(request: Request<"GET", typeof V1_ROUTES.getBacklog, T>) {
-    return request("GET", V1_ROUTES.getBacklog);
-  },
+    return request("GET", V1_ROUTES.getBacklog); },
   async postBacklog<T>(request: Request<"POST", typeof V1_ROUTES.postBacklog, T>) {
-    return request("POST", V1_ROUTES.postBacklog);
-  },
+    return request("POST", V1_ROUTES.postBacklog); },
   async getBacklogBookmarks<T>(request: Request<"GET", typeof V1_ROUTES.getBacklogBookmarks, T>) {
-    return request("GET", V1_ROUTES.getBacklogBookmarks);
-  },
+    return request("GET", V1_ROUTES.getBacklogBookmarks); },
   async putBacklogBookmarks<T>(request: Request<"PUT", typeof V1_ROUTES.putBacklogBookmarks, T>) {
-    return request("PUT", V1_ROUTES.putBacklogBookmarks);
-  },
+    return request("PUT", V1_ROUTES.putBacklogBookmarks); },
   async getBacklogStatusSummary<T>(request: Request<"GET", typeof V1_ROUTES.getBacklogStatusSummary, T>) {
-    return request("GET", V1_ROUTES.getBacklogStatusSummary);
-  },
+    return request("GET", V1_ROUTES.getBacklogStatusSummary); },
   async getCapabilities<T>(request: Request<"GET", typeof V1_ROUTES.getCapabilities, T>) {
-    return request("GET", V1_ROUTES.getCapabilities);
-  },
+    return request("GET", V1_ROUTES.getCapabilities); },
   async postClarify<T>(request: Request<"POST", typeof V1_ROUTES.postClarify, T>) {
-    return request("POST", V1_ROUTES.postClarify);
-  },
+    return request("POST", V1_ROUTES.postClarify); },
   async getCoachLessons<T>(request: Request<"GET", typeof V1_ROUTES.getCoachLessons, T>) {
-    return request("GET", V1_ROUTES.getCoachLessons);
-  },
+    return request("GET", V1_ROUTES.getCoachLessons); },
   async postCoachTick<T>(request: Request<"POST", typeof V1_ROUTES.postCoachTick, T>) {
-    return request("POST", V1_ROUTES.postCoachTick);
-  },
+    return request("POST", V1_ROUTES.postCoachTick); },
   async getColabPacing<T>(request: Request<"GET", typeof V1_ROUTES.getColabPacing, T>) {
-    return request("GET", V1_ROUTES.getColabPacing);
-  },
+    return request("GET", V1_ROUTES.getColabPacing); },
   async getColabStatus<T>(request: Request<"GET", typeof V1_ROUTES.getColabStatus, T>) {
-    return request("GET", V1_ROUTES.getColabStatus);
-  },
+    return request("GET", V1_ROUTES.getColabStatus); },
   async postCoresVerify<T>(request: Request<"POST", typeof V1_ROUTES.postCoresVerify, T>) {
-    return request("POST", V1_ROUTES.postCoresVerify);
-  },
+    return request("POST", V1_ROUTES.postCoresVerify); },
   async getCustomScripts<T>(request: Request<"GET", typeof V1_ROUTES.getCustomScripts, T>) {
-    return request("GET", V1_ROUTES.getCustomScripts);
-  },
+    return request("GET", V1_ROUTES.getCustomScripts); },
   async postCustomScripts<T>(request: Request<"POST", typeof V1_ROUTES.postCustomScripts, T>) {
-    return request("POST", V1_ROUTES.postCustomScripts);
-  },
+    return request("POST", V1_ROUTES.postCustomScripts); },
   async getCustomScriptsConfig<T>(request: Request<"GET", typeof V1_ROUTES.getCustomScriptsConfig, T>) {
-    return request("GET", V1_ROUTES.getCustomScriptsConfig);
-  },
+    return request("GET", V1_ROUTES.getCustomScriptsConfig); },
   async getCutoverReadiness<T>(request: Request<"GET", typeof V1_ROUTES.getCutoverReadiness, T>) {
-    return request("GET", V1_ROUTES.getCutoverReadiness);
-  },
+    return request("GET", V1_ROUTES.getCutoverReadiness); },
   async getDashboardSnapshot<T>(request: Request<"GET", typeof V1_ROUTES.getDashboardSnapshot, T>) {
-    return request("GET", V1_ROUTES.getDashboardSnapshot);
-  },
+    return request("GET", V1_ROUTES.getDashboardSnapshot); },
   async getDelegates<T>(request: Request<"GET", typeof V1_ROUTES.getDelegates, T>) {
-    return request("GET", V1_ROUTES.getDelegates);
-  },
+    return request("GET", V1_ROUTES.getDelegates); },
   async postDelegates<T>(request: Request<"POST", typeof V1_ROUTES.postDelegates, T>) {
-    return request("POST", V1_ROUTES.postDelegates);
-  },
+    return request("POST", V1_ROUTES.postDelegates); },
   async getDelegationBalance<T>(request: Request<"GET", typeof V1_ROUTES.getDelegationBalance, T>) {
-    return request("GET", V1_ROUTES.getDelegationBalance);
-  },
+    return request("GET", V1_ROUTES.getDelegationBalance); },
   async putDelegationBalancePolicy<T>(request: Request<"PUT", typeof V1_ROUTES.putDelegationBalancePolicy, T>) {
-    return request("PUT", V1_ROUTES.putDelegationBalancePolicy);
-  },
+    return request("PUT", V1_ROUTES.putDelegationBalancePolicy); },
   async postDiagnosticsExport<T>(request: Request<"POST", typeof V1_ROUTES.postDiagnosticsExport, T>) {
-    return request("POST", V1_ROUTES.postDiagnosticsExport);
-  },
+    return request("POST", V1_ROUTES.postDiagnosticsExport); },
   async postDispatchEvaluate<T>(request: Request<"POST", typeof V1_ROUTES.postDispatchEvaluate, T>) {
-    return request("POST", V1_ROUTES.postDispatchEvaluate);
-  },
+    return request("POST", V1_ROUTES.postDispatchEvaluate); },
   async postDispatchT3<T>(request: Request<"POST", typeof V1_ROUTES.postDispatchT3, T>) {
-    return request("POST", V1_ROUTES.postDispatchT3);
-  },
+    return request("POST", V1_ROUTES.postDispatchT3); },
   async getFeatureRequests<T>(request: Request<"GET", typeof V1_ROUTES.getFeatureRequests, T>) {
-    return request("GET", V1_ROUTES.getFeatureRequests);
-  },
+    return request("GET", V1_ROUTES.getFeatureRequests); },
   async postFeatureRequests<T>(request: Request<"POST", typeof V1_ROUTES.postFeatureRequests, T>) {
-    return request("POST", V1_ROUTES.postFeatureRequests);
-  },
+    return request("POST", V1_ROUTES.postFeatureRequests); },
   async getFilePolicy<T>(request: Request<"GET", typeof V1_ROUTES.getFilePolicy, T>) {
-    return request("GET", V1_ROUTES.getFilePolicy);
-  },
+    return request("GET", V1_ROUTES.getFilePolicy); },
   async postFilePolicy<T>(request: Request<"POST", typeof V1_ROUTES.postFilePolicy, T>) {
-    return request("POST", V1_ROUTES.postFilePolicy);
-  },
+    return request("POST", V1_ROUTES.postFilePolicy); },
   async getFleetPeers<T>(request: Request<"GET", typeof V1_ROUTES.getFleetPeers, T>) {
-    return request("GET", V1_ROUTES.getFleetPeers);
-  },
+    return request("GET", V1_ROUTES.getFleetPeers); },
   async getGlassesHud<T>(request: Request<"GET", typeof V1_ROUTES.getGlassesHud, T>) {
-    return request("GET", V1_ROUTES.getGlassesHud);
-  },
+    return request("GET", V1_ROUTES.getGlassesHud); },
   async getGrants<T>(request: Request<"GET", typeof V1_ROUTES.getGrants, T>) {
-    return request("GET", V1_ROUTES.getGrants);
-  },
+    return request("GET", V1_ROUTES.getGrants); },
   async getHarnesses<T>(request: Request<"GET", typeof V1_ROUTES.getHarnesses, T>) {
-    return request("GET", V1_ROUTES.getHarnesses);
-  },
+    return request("GET", V1_ROUTES.getHarnesses); },
   async postHarnesses<T>(request: Request<"POST", typeof V1_ROUTES.postHarnesses, T>) {
-    return request("POST", V1_ROUTES.postHarnesses);
-  },
+    return request("POST", V1_ROUTES.postHarnesses); },
   async getHealth<T>(request: Request<"GET", typeof V1_ROUTES.getHealth, T>) {
-    return request("GET", V1_ROUTES.getHealth);
-  },
+    return request("GET", V1_ROUTES.getHealth); },
   async postHookModulesToggle<T>(request: Request<"POST", typeof V1_ROUTES.postHookModulesToggle, T>) {
-    return request("POST", V1_ROUTES.postHookModulesToggle);
-  },
+    return request("POST", V1_ROUTES.postHookModulesToggle); },
   async getHookTimers<T>(request: Request<"GET", typeof V1_ROUTES.getHookTimers, T>) {
-    return request("GET", V1_ROUTES.getHookTimers);
-  },
+    return request("GET", V1_ROUTES.getHookTimers); },
   async postHookTimers<T>(request: Request<"POST", typeof V1_ROUTES.postHookTimers, T>) {
-    return request("POST", V1_ROUTES.postHookTimers);
-  },
+    return request("POST", V1_ROUTES.postHookTimers); },
   async getIntegrationsT3<T>(request: Request<"GET", typeof V1_ROUTES.getIntegrationsT3, T>) {
-    return request("GET", V1_ROUTES.getIntegrationsT3);
-  },
+    return request("GET", V1_ROUTES.getIntegrationsT3); },
   async getLicense<T>(request: Request<"GET", typeof V1_ROUTES.getLicense, T>) {
-    return request("GET", V1_ROUTES.getLicense);
-  },
+    return request("GET", V1_ROUTES.getLicense); },
   async postLicenseImport<T>(request: Request<"POST", typeof V1_ROUTES.postLicenseImport, T>) {
-    return request("POST", V1_ROUTES.postLicenseImport);
-  },
+    return request("POST", V1_ROUTES.postLicenseImport); },
   async getLive<T>(request: Request<"GET", typeof V1_ROUTES.getLive, T>) {
-    return request("GET", V1_ROUTES.getLive);
-  },
+    return request("GET", V1_ROUTES.getLive); },
   async putLocalLlmConfig<T>(request: Request<"PUT", typeof V1_ROUTES.putLocalLlmConfig, T>) {
-    return request("PUT", V1_ROUTES.putLocalLlmConfig);
-  },
+    return request("PUT", V1_ROUTES.putLocalLlmConfig); },
   async postLocalLlmStart<T>(request: Request<"POST", typeof V1_ROUTES.postLocalLlmStart, T>) {
-    return request("POST", V1_ROUTES.postLocalLlmStart);
-  },
+    return request("POST", V1_ROUTES.postLocalLlmStart); },
   async getLocalLlmStatus<T>(request: Request<"GET", typeof V1_ROUTES.getLocalLlmStatus, T>) {
-    return request("GET", V1_ROUTES.getLocalLlmStatus);
-  },
+    return request("GET", V1_ROUTES.getLocalLlmStatus); },
   async postLocalLlmStop<T>(request: Request<"POST", typeof V1_ROUTES.postLocalLlmStop, T>) {
-    return request("POST", V1_ROUTES.postLocalLlmStop);
-  },
+    return request("POST", V1_ROUTES.postLocalLlmStop); },
   async getLoopsCatalog<T>(request: Request<"GET", typeof V1_ROUTES.getLoopsCatalog, T>) {
-    return request("GET", V1_ROUTES.getLoopsCatalog);
-  },
+    return request("GET", V1_ROUTES.getLoopsCatalog); },
   async postLoopsToggle<T>(request: Request<"POST", typeof V1_ROUTES.postLoopsToggle, T>) {
-    return request("POST", V1_ROUTES.postLoopsToggle);
-  },
+    return request("POST", V1_ROUTES.postLoopsToggle); },
   async getMcp<T>(request: Request<"GET", typeof V1_ROUTES.getMcp, T>) {
-    return request("GET", V1_ROUTES.getMcp);
-  },
+    return request("GET", V1_ROUTES.getMcp); },
   async postMcpServers<T>(request: Request<"POST", typeof V1_ROUTES.postMcpServers, T>) {
-    return request("POST", V1_ROUTES.postMcpServers);
-  },
+    return request("POST", V1_ROUTES.postMcpServers); },
   async getMemoryFiles<T>(request: Request<"GET", typeof V1_ROUTES.getMemoryFiles, T>) {
-    return request("GET", V1_ROUTES.getMemoryFiles);
-  },
+    return request("GET", V1_ROUTES.getMemoryFiles); },
   async getModelsCatalog<T>(request: Request<"GET", typeof V1_ROUTES.getModelsCatalog, T>) {
-    return request("GET", V1_ROUTES.getModelsCatalog);
-  },
+    return request("GET", V1_ROUTES.getModelsCatalog); },
   async getModelsDrift<T>(request: Request<"GET", typeof V1_ROUTES.getModelsDrift, T>) {
-    return request("GET", V1_ROUTES.getModelsDrift);
-  },
+    return request("GET", V1_ROUTES.getModelsDrift); },
   async patchModelsDriftConfig<T>(request: Request<"PATCH", typeof V1_ROUTES.patchModelsDriftConfig, T>) {
-    return request("PATCH", V1_ROUTES.patchModelsDriftConfig);
-  },
+    return request("PATCH", V1_ROUTES.patchModelsDriftConfig); },
   async postModelsDriftOutcome<T>(request: Request<"POST", typeof V1_ROUTES.postModelsDriftOutcome, T>) {
-    return request("POST", V1_ROUTES.postModelsDriftOutcome);
-  },
+    return request("POST", V1_ROUTES.postModelsDriftOutcome); },
   async postModelsProbe<T>(request: Request<"POST", typeof V1_ROUTES.postModelsProbe, T>) {
-    return request("POST", V1_ROUTES.postModelsProbe);
-  },
+    return request("POST", V1_ROUTES.postModelsProbe); },
   async getModelsRegistry<T>(request: Request<"GET", typeof V1_ROUTES.getModelsRegistry, T>) {
-    return request("GET", V1_ROUTES.getModelsRegistry);
-  },
+    return request("GET", V1_ROUTES.getModelsRegistry); },
   async getPacing<T>(request: Request<"GET", typeof V1_ROUTES.getPacing, T>) {
-    return request("GET", V1_ROUTES.getPacing);
-  },
+    return request("GET", V1_ROUTES.getPacing); },
   async getPeers<T>(request: Request<"GET", typeof V1_ROUTES.getPeers, T>) {
-    return request("GET", V1_ROUTES.getPeers);
-  },
+    return request("GET", V1_ROUTES.getPeers); },
   async postPeers<T>(request: Request<"POST", typeof V1_ROUTES.postPeers, T>) {
-    return request("POST", V1_ROUTES.postPeers);
-  },
+    return request("POST", V1_ROUTES.postPeers); },
   async postPeersPairingCode<T>(request: Request<"POST", typeof V1_ROUTES.postPeersPairingCode, T>) {
-    return request("POST", V1_ROUTES.postPeersPairingCode);
-  },
+    return request("POST", V1_ROUTES.postPeersPairingCode); },
   async getProjects<T>(request: Request<"GET", typeof V1_ROUTES.getProjects, T>) {
-    return request("GET", V1_ROUTES.getProjects);
-  },
+    return request("GET", V1_ROUTES.getProjects); },
   async getProjectsProjectIdMemory<T>(request: Request<"GET", string, T>, projectId: string) {
     return request("GET", bind(V1_ROUTES.getProjectsProjectIdMemory, projectId, true)); },
   async postProjectsProjectIdMemory<T>(request: Request<"POST", string, T>, projectId: string) {
@@ -352,23 +284,17 @@ export const V1_CLIENT = Object.freeze({
   async patchProjectsProjectIdMemoryId<T>(request: Request<"PATCH", string, T>, projectId: string, id: string) {
     return request("PATCH", bind(bind(V1_ROUTES.patchProjectsProjectIdMemoryId, projectId, true), id)); },
   async getProviders<T>(request: Request<"GET", typeof V1_ROUTES.getProviders, T>) {
-    return request("GET", V1_ROUTES.getProviders);
-  },
+    return request("GET", V1_ROUTES.getProviders); },
   async getProvidersAuth<T>(request: Request<"GET", typeof V1_ROUTES.getProvidersAuth, T>) {
-    return request("GET", V1_ROUTES.getProvidersAuth);
-  },
+    return request("GET", V1_ROUTES.getProvidersAuth); },
   async postProvidersTest<T>(request: Request<"POST", typeof V1_ROUTES.postProvidersTest, T>) {
-    return request("POST", V1_ROUTES.postProvidersTest);
-  },
+    return request("POST", V1_ROUTES.postProvidersTest); },
   async getPrs<T>(request: Request<"GET", typeof V1_ROUTES.getPrs, T>) {
-    return request("GET", V1_ROUTES.getPrs);
-  },
+    return request("GET", V1_ROUTES.getPrs); },
   async putPrsSettings<T>(request: Request<"PUT", typeof V1_ROUTES.putPrsSettings, T>) {
-    return request("PUT", V1_ROUTES.putPrsSettings);
-  },
+    return request("PUT", V1_ROUTES.putPrsSettings); },
   async postPrsWatch<T>(request: Request<"POST", typeof V1_ROUTES.postPrsWatch, T>) {
-    return request("POST", V1_ROUTES.postPrsWatch);
-  },
+    return request("POST", V1_ROUTES.postPrsWatch); },
   async deletePrsWatchId<T>(request: Request<"DELETE", string, T>, id: string) {
     return request("DELETE", bind(V1_ROUTES.deletePrsWatchId, id)); },
   async getPrsIdCiLogs<T>(request: Request<"GET", string, T>, id: string) {
@@ -376,127 +302,87 @@ export const V1_CLIENT = Object.freeze({
   async postPrsIdCiRerun<T>(request: Request<"POST", string, T>, id: string) {
     return request("POST", bind(V1_ROUTES.postPrsIdCiRerun, id)); },
   async getRagContents<T>(request: Request<"GET", typeof V1_ROUTES.getRagContents, T>) {
-    return request("GET", V1_ROUTES.getRagContents);
-  },
+    return request("GET", V1_ROUTES.getRagContents); },
   async postRagDocument<T>(request: Request<"POST", typeof V1_ROUTES.postRagDocument, T>) {
-    return request("POST", V1_ROUTES.postRagDocument);
-  },
+    return request("POST", V1_ROUTES.postRagDocument); },
   async getRagPolicy<T>(request: Request<"GET", typeof V1_ROUTES.getRagPolicy, T>) {
-    return request("GET", V1_ROUTES.getRagPolicy);
-  },
+    return request("GET", V1_ROUTES.getRagPolicy); },
   async postRagPolicy<T>(request: Request<"POST", typeof V1_ROUTES.postRagPolicy, T>) {
-    return request("POST", V1_ROUTES.postRagPolicy);
-  },
+    return request("POST", V1_ROUTES.postRagPolicy); },
   async putRagPolicy<T>(request: Request<"PUT", typeof V1_ROUTES.putRagPolicy, T>) {
-    return request("PUT", V1_ROUTES.putRagPolicy);
-  },
+    return request("PUT", V1_ROUTES.putRagPolicy); },
   async getRagProbe<T>(request: Request<"GET", typeof V1_ROUTES.getRagProbe, T>) {
-    return request("GET", V1_ROUTES.getRagProbe);
-  },
+    return request("GET", V1_ROUTES.getRagProbe); },
   async getRagQuery<T>(request: Request<"GET", typeof V1_ROUTES.getRagQuery, T>) {
-    return request("GET", V1_ROUTES.getRagQuery);
-  },
+    return request("GET", V1_ROUTES.getRagQuery); },
   async postRagQuery<T>(request: Request<"POST", typeof V1_ROUTES.postRagQuery, T>) {
-    return request("POST", V1_ROUTES.postRagQuery);
-  },
+    return request("POST", V1_ROUTES.postRagQuery); },
   async getRagRebuild<T>(request: Request<"GET", typeof V1_ROUTES.getRagRebuild, T>) {
-    return request("GET", V1_ROUTES.getRagRebuild);
-  },
+    return request("GET", V1_ROUTES.getRagRebuild); },
   async postRagRebuild<T>(request: Request<"POST", typeof V1_ROUTES.postRagRebuild, T>) {
-    return request("POST", V1_ROUTES.postRagRebuild);
-  },
+    return request("POST", V1_ROUTES.postRagRebuild); },
   async getRagTelemetry<T>(request: Request<"GET", typeof V1_ROUTES.getRagTelemetry, T>) {
-    return request("GET", V1_ROUTES.getRagTelemetry);
-  },
+    return request("GET", V1_ROUTES.getRagTelemetry); },
   async getReady<T>(request: Request<"GET", typeof V1_ROUTES.getReady, T>) {
-    return request("GET", V1_ROUTES.getReady);
-  },
+    return request("GET", V1_ROUTES.getReady); },
   async getSchedules<T>(request: Request<"GET", typeof V1_ROUTES.getSchedules, T>) {
-    return request("GET", V1_ROUTES.getSchedules);
-  },
+    return request("GET", V1_ROUTES.getSchedules); },
   async postSchedules<T>(request: Request<"POST", typeof V1_ROUTES.postSchedules, T>) {
-    return request("POST", V1_ROUTES.postSchedules);
-  },
+    return request("POST", V1_ROUTES.postSchedules); },
   async getSecretsPending<T>(request: Request<"GET", typeof V1_ROUTES.getSecretsPending, T>) {
-    return request("GET", V1_ROUTES.getSecretsPending);
-  },
+    return request("GET", V1_ROUTES.getSecretsPending); },
   async postSecretsIdCancel<T>(request: Request<"POST", string, T>, id: string) {
     return request("POST", bind(V1_ROUTES.postSecretsIdCancel, id)); },
   async postSecretsIdSubmit<T>(request: Request<"POST", string, T>, id: string) {
     return request("POST", bind(V1_ROUTES.postSecretsIdSubmit, id)); },
   async getSkills<T>(request: Request<"GET", typeof V1_ROUTES.getSkills, T>) {
-    return request("GET", V1_ROUTES.getSkills);
-  },
+    return request("GET", V1_ROUTES.getSkills); },
   async putSkills<T>(request: Request<"PUT", typeof V1_ROUTES.putSkills, T>) {
-    return request("PUT", V1_ROUTES.putSkills);
-  },
+    return request("PUT", V1_ROUTES.putSkills); },
   async getStandaloneCutover<T>(request: Request<"GET", typeof V1_ROUTES.getStandaloneCutover, T>) {
-    return request("GET", V1_ROUTES.getStandaloneCutover);
-  },
+    return request("GET", V1_ROUTES.getStandaloneCutover); },
   async getStatus<T>(request: Request<"GET", typeof V1_ROUTES.getStatus, T>) {
-    return request("GET", V1_ROUTES.getStatus);
-  },
+    return request("GET", V1_ROUTES.getStatus); },
   async getTailscaleStatus<T>(request: Request<"GET", typeof V1_ROUTES.getTailscaleStatus, T>) {
-    return request("GET", V1_ROUTES.getTailscaleStatus);
-  },
+    return request("GET", V1_ROUTES.getTailscaleStatus); },
   async postTeamInvite<T>(request: Request<"POST", typeof V1_ROUTES.postTeamInvite, T>) {
-    return request("POST", V1_ROUTES.postTeamInvite);
-  },
+    return request("POST", V1_ROUTES.postTeamInvite); },
   async postTeamRole<T>(request: Request<"POST", typeof V1_ROUTES.postTeamRole, T>) {
-    return request("POST", V1_ROUTES.postTeamRole);
-  },
+    return request("POST", V1_ROUTES.postTeamRole); },
   async getTeamRoster<T>(request: Request<"GET", typeof V1_ROUTES.getTeamRoster, T>) {
-    return request("GET", V1_ROUTES.getTeamRoster);
-  },
+    return request("GET", V1_ROUTES.getTeamRoster); },
   async getTelemetryResources<T>(request: Request<"GET", typeof V1_ROUTES.getTelemetryResources, T>) {
-    return request("GET", V1_ROUTES.getTelemetryResources);
-  },
+    return request("GET", V1_ROUTES.getTelemetryResources); },
   async getThreadOutput<T>(request: Request<"GET", typeof V1_ROUTES.getThreadOutput, T>) {
-    return request("GET", V1_ROUTES.getThreadOutput);
-  },
+    return request("GET", V1_ROUTES.getThreadOutput); },
   async getThreads<T>(request: Request<"GET", typeof V1_ROUTES.getThreads, T>) {
-    return request("GET", V1_ROUTES.getThreads);
-  },
+    return request("GET", V1_ROUTES.getThreads); },
   async postThreads<T>(request: Request<"POST", typeof V1_ROUTES.postThreads, T>) {
-    return request("POST", V1_ROUTES.postThreads);
-  },
+    return request("POST", V1_ROUTES.postThreads); },
   async getToggles<T>(request: Request<"GET", typeof V1_ROUTES.getToggles, T>) {
-    return request("GET", V1_ROUTES.getToggles);
-  },
+    return request("GET", V1_ROUTES.getToggles); },
   async patchToggles<T>(request: Request<"PATCH", typeof V1_ROUTES.patchToggles, T>) {
-    return request("PATCH", V1_ROUTES.patchToggles);
-  },
+    return request("PATCH", V1_ROUTES.patchToggles); },
   async postToggles<T>(request: Request<"POST", typeof V1_ROUTES.postToggles, T>) {
-    return request("POST", V1_ROUTES.postToggles);
-  },
+    return request("POST", V1_ROUTES.postToggles); },
   async getTokenEconomics<T>(request: Request<"GET", typeof V1_ROUTES.getTokenEconomics, T>) {
-    return request("GET", V1_ROUTES.getTokenEconomics);
-  },
+    return request("GET", V1_ROUTES.getTokenEconomics); },
   async postTranscribe<T>(request: Request<"POST", typeof V1_ROUTES.postTranscribe, T>) {
-    return request("POST", V1_ROUTES.postTranscribe);
-  },
+    return request("POST", V1_ROUTES.postTranscribe); },
   async getUiTheme<T>(request: Request<"GET", typeof V1_ROUTES.getUiTheme, T>) {
-    return request("GET", V1_ROUTES.getUiTheme);
-  },
+    return request("GET", V1_ROUTES.getUiTheme); },
   async patchUiTheme<T>(request: Request<"PATCH", typeof V1_ROUTES.patchUiTheme, T>) {
-    return request("PATCH", V1_ROUTES.patchUiTheme);
-  },
+    return request("PATCH", V1_ROUTES.patchUiTheme); },
   async postUpdaterCheck<T>(request: Request<"POST", typeof V1_ROUTES.postUpdaterCheck, T>) {
-    return request("POST", V1_ROUTES.postUpdaterCheck);
-  },
+    return request("POST", V1_ROUTES.postUpdaterCheck); },
   async postUpdaterRemove<T>(request: Request<"POST", typeof V1_ROUTES.postUpdaterRemove, T>) {
-    return request("POST", V1_ROUTES.postUpdaterRemove);
-  },
+    return request("POST", V1_ROUTES.postUpdaterRemove); },
   async postUpdaterRestore<T>(request: Request<"POST", typeof V1_ROUTES.postUpdaterRestore, T>) {
-    return request("POST", V1_ROUTES.postUpdaterRestore);
-  },
+    return request("POST", V1_ROUTES.postUpdaterRestore); },
   async getUpdaterStatus<T>(request: Request<"GET", typeof V1_ROUTES.getUpdaterStatus, T>) {
-    return request("GET", V1_ROUTES.getUpdaterStatus);
-  },
+    return request("GET", V1_ROUTES.getUpdaterStatus); },
   async getWakeInbox<T>(request: Request<"GET", typeof V1_ROUTES.getWakeInbox, T>) {
-    return request("GET", V1_ROUTES.getWakeInbox);
-  },
+    return request("GET", V1_ROUTES.getWakeInbox); },
   async postWorktreesPrune<T>(request: Request<"POST", typeof V1_ROUTES.postWorktreesPrune, T>) {
-    return request("POST", V1_ROUTES.postWorktreesPrune);
-  },
+    return request("POST", V1_ROUTES.postWorktreesPrune); },
 });

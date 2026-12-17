@@ -174,8 +174,7 @@ export const V1_CLIENT = Object.freeze({
 '''
             continue
         client += f'''  async {name}<T>(request: Request<"{verb}", typeof V1_ROUTES.{name}, T>) {{
-    return request("{verb}", V1_ROUTES.{name});
-  }},
+    return request("{verb}", V1_ROUTES.{name}); }},
 '''
     client += "});\n"
     for target, content in (
