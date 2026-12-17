@@ -296,35 +296,40 @@ pub(crate) fn build_live_colab_pacing(
     val
 }
 
-#[test]
-fn live_colab_pacing_requires_all_ledgers_and_counts_active_commitments() {
-    let root = crate::storage::tests::temp_root("live-colab-coverage");
-    let now = Utc::now();
-    let report = || build_live_colab_pacing(Some(&root), None, None, now);
-    let paths = default_budget_paths_in(&root);
-    for path in &paths {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_colab_pacing_requires_all_ledgers_and_counts_active_commitments() {
+        let root = crate::storage::tests::temp_root("live-colab-coverage");
+        let now = Utc::now();
+        let report = || build_live_colab_pacing(Some(&root), None, None, now);
+        let paths = default_budget_paths_in(&root);
+        for path in &paths {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(
+                path,
+                json!({"period_id":period_id_utc(now),"spent":0}).to_string(),
+            )
+            .unwrap();
+        }
         std::fs::write(
-            path,
-            json!({"period_id":period_id_utc(now),"spent":0}).to_string(),
+            &paths[0],
+            json!({"period_id":period_id_utc(now),"spent":1,
+            "active":{"committed_cu":1.25}})
+            .to_string(),
         )
         .unwrap();
+        let live = report();
+        assert_eq!(live["coverage_complete"], true);
+        assert_eq!(live["committed_cu"], 1.25);
+        assert_eq!(live["active_runtimes"], 1);
+        std::fs::remove_file(&paths[1]).unwrap();
+        let partial = report();
+        assert_eq!(partial["coverage_complete"], false);
+        assert_eq!(partial["commitment_coverage_complete"], false);
+        assert_eq!(partial["dispatch_recommended"], false);
+        assert!(partial["available_headroom_cu"].is_null());
     }
-    std::fs::write(
-        &paths[0],
-        json!({"period_id":period_id_utc(now),"spent":1,
-        "active":{"committed_cu":1.25}})
-        .to_string(),
-    )
-    .unwrap();
-    let live = report();
-    assert_eq!(live["coverage_complete"], true);
-    assert_eq!(live["committed_cu"], 1.25);
-    assert_eq!(live["active_runtimes"], 1);
-    std::fs::remove_file(&paths[1]).unwrap();
-    let partial = report();
-    assert_eq!(partial["coverage_complete"], false);
-    assert_eq!(partial["commitment_coverage_complete"], false);
-    assert_eq!(partial["dispatch_recommended"], false);
-    assert!(partial["available_headroom_cu"].is_null());
 }
