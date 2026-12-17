@@ -71,6 +71,16 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/eight_item_polish.js"),
     ),
     (
+        "settings_sections.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/settings_sections.js"),
+    ),
+    (
+        "remote_access_status.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/remote_access_status.js"),
+    ),
+    (
         "collapsible_bottom_nav.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/collapsible_bottom_nav.js"),
@@ -369,6 +379,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         "styles/polish-batch-8items.css",
         WEB_UI_CONTENT_TYPE_CSS,
         include_bytes!("../../../../../../web/assets/styles/polish-batch-8items.css"),
+    ),
+    (
+        "styles/settings-overhaul.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/settings-overhaul.css"),
     ),
     (
         "styles/routing-rules-glass.css",

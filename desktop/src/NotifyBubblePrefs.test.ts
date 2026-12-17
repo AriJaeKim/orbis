@@ -26,7 +26,7 @@ function mount(saved = "{}", blocked = false) {
     if (!source) throw new Error("Missing script " + id);
     new Function("window", "document", "localStorage", "setTimeout", source)(app, document, localStorage, vi.fn());
   }
-  const settings = html.match(/<div class="setting-group" id="fwReplySettings">[\s\S]*?<!-- End reply settings -->/);
+  const settings = html.match(/<div class="setting-group" id="fwReplySettings"[^>]*>[\s\S]*?<!-- End reply settings -->/);
   document.body.innerHTML = (settings?.[0] || "") + '<div id="project"></div>';
   run("fwNotifyBubblePrefs");
   return { app, document, run, ui: Reflect.get(app, "fwReplySettings"), saved: () => saved, resolve: Reflect.get(app, "resolveNotifyBubblePolicy") };

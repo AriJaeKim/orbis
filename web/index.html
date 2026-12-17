@@ -18036,7 +18036,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
           <div class="fw-settings-tier-head">Everyday</div>
           <!-- Experience Tier (4-in-row) -->
-          <div class="setting-group">
+          <div class="setting-group" data-settings-open
+            data-settings-subtitle="Quick presets for how Orbis looks and behaves.">
             <div class="setting-group-label">Experience Presets</div>
             <div class="setting-stack">
               <div>
@@ -18128,7 +18129,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             </div>
           </div>
 
-          <div class="setting-group" id="fwReplySettings">
+          <div class="setting-group" id="fwReplySettings"
+            data-settings-subtitle="Reply alerts and chat bubbles.">
             <div class="setting-group-label">Reply defaults</div>
             <div class="setting-desc">On this device, chat settings take priority over project settings. Projects use these defaults.</div>
             <label class="setting-row">
@@ -18148,7 +18150,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           <!-- End reply settings -->
 
           <!-- Maximize Token Mode -->
-          <div class="setting-group" id="settingsMaxUsageGroup">
+          <div class="setting-group" id="settingsMaxUsageGroup"
+            data-settings-subtitle="Usage caps that pause new work.">
             <div class="setting-row" style="padding-bottom:2px; gap:8px; flex-wrap:wrap;">
               <div class="setting-group-label" style="margin:0;">Subscription Optimization</div>
               <div style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;">
@@ -18178,7 +18181,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
           <div class="fw-settings-tier-head">Advanced &amp; Connection</div>
           <!-- Wave D + Wave C: App & Connection (Server URL, GitHub Repo Auto-Updater, 1-Button Removal, Reload Page) -->
-          <div class="setting-group" id="fwAppConnectionCard">
+          <div class="setting-group" id="fwAppConnectionCard"
+            data-settings-subtitle="Server URL, updates and reload.">
             <div class="setting-row" style="padding-bottom:2px; gap:8px; flex-wrap:wrap;">
               <div class="setting-group-label" style="margin:0;">App &amp; Connection</div>
               <span class="tag ok mono" id="fwCurrentOriginTag">—</span>
@@ -18196,7 +18200,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <button class="mini-btn is-accent" id="fwServerUrlOpenBtn" type="button" hidden>Switch &amp; Open</button>
               <button class="mini-btn is-accent" id="fwCheckUpdatesBtn" type="button">Check for Updates</button>
               <button class="mini-btn" id="fwReloadPageBtn" type="button">↻ Reload Page</button>
-              <button class="mini-btn" id="fwGeneralViewJsonBtn" type="button" data-json-subsystem="hooks">View JSON</button>
             </div>
             <div class="setting-desc mono" id="fwAppConnStatus" role="status" aria-live="polite" style="margin-top:6px;">Origin active</div>
 
@@ -18244,11 +18247,28 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           </div>
 
           <!-- Overview Visibility Blocks (synced 2-way with Customize FW) -->
-          <div class="setting-group is-fold-card" id="settingsOverviewBlocksGroup">
+          <div class="setting-group" id="settingsLoginAccessGroup" data-settings-open
+            data-settings-subtitle="Login status and what remote (Tailscale) access needs.">
+            <div class="setting-row">
+              <div class="setting-group-label" style="margin:0;">Login &amp; Remote Access</div>
+              <span class="tag mono" id="fwLoginAccessTag" role="status" aria-live="polite">Checking…</span></div>
+            <div class="setting-desc" id="fwLoginAccessDetail">Reading /v1/auth/status…</div>
+            <div class="setting-desc" id="fwLoginAccessHelp" hidden>
+              On the host machine, run <code class="mono">fleet-watch auth init</code>
+              and enter one password line. Then sign in from this device.</div>
+            <div class="setting-row">
+              <span class="setting-desc mono" id="fwLoginAccessOrigin"></span>
+              <button class="mini-btn" id="fwLoginAccessRefreshBtn" type="button">
+                Check again
+              </button>
+            </div>
+          </div>
+          <div class="setting-group is-fold-card" id="settingsOverviewBlocksGroup"
+            data-settings-subtitle="Which cards show on Overview, and in what order.">
             <details class="settings-fold" id="settingsOverviewBlocksFold">
-              <summary>Overview Cards &amp; Visibility</summary>
+              <summary><span class="setting-group-label">Overview Blocks</span>
+                </summary>
               <div class="settings-fold-body">
-                <div class="setting-group-label" style="margin:0 0 4px;">Overview Blocks</div>
                 <div class="setting-row" style="padding-bottom:2px;">
                   <div class="setting-desc" style="margin:0;">Show or hide Overview cards such as Open PRs, CORE Gate Queue, and Backlog.</div>
                   <button class="mini-btn" id="settingsResetCustomizeBtn" type="button" aria-label="Reset Overview Blocks and Provider Blocks to defaults">Reset Defaults</button>
@@ -18258,11 +18278,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             </details>
           </div>
 
-          <div class="setting-group is-fold-card" id="fileVisibility">
+          <div class="setting-group is-fold-card" id="fileVisibility"
+            data-settings-subtitle="Rules for which files agents can see.">
             <details class="settings-fold" id="settingsFileVisibilityFold">
-              <summary>File Access &amp; Visibility Rules</summary>
+              <summary><span class="setting-group-label">File Visibility &amp; Access</span>
+                </summary>
               <div class="settings-fold-body">
-                <div class="setting-group-label" style="margin:0 0 4px;">File Visibility &amp; Access</div>
             <strong id="visibilityActive" role="status">Checking saved access...</strong>
             <p class="setting-desc">Specific requires an allowed path. An empty list blocks everything. Exclusions apply in both restricted modes. Workspace and system safety checks always apply.</p>
             <fieldset disabled style="border:0;padding:0;min-width:0">
@@ -18288,7 +18309,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           </div>
 
           <!-- Quick Jump & Live Commands (synced with Customize FW) -->
-          <div class="setting-group is-fold-card" id="settingsQuickJumpGroup">
+          <div class="setting-group is-fold-card" id="settingsQuickJumpGroup"
+            data-settings-subtitle="Jump straight to a Settings section.">
             <details class="settings-fold" id="settingsQuickJumpFold">
               <summary>Quick Jump &amp; Live Commands</summary>
               <div class="settings-fold-body">
@@ -18305,7 +18327,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           </div>
 
           <!-- Phone Settings (Android app bridge: window.FleetWatchPhone) -->
-          <div class="setting-group" id="fwPhoneSettingsGroup" hidden>
+          <div class="setting-group" id="fwPhoneSettingsGroup"
+            data-settings-subtitle="Phone-only layout options." hidden>
             <div class="setting-row" style="padding-bottom:2px; gap:8px; flex-wrap:wrap;">
               <div class="setting-group-label" style="margin:0;">Phone Settings</div>
               <span class="tag mono" id="fwPhoneEnvTag">Browser</span>
@@ -18373,7 +18396,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
           <div class="fw-settings-tier-head">Everyday</div>
           <!-- Component Design Style (Gallery / Instrument / Glass) -->
-          <div class="setting-group" id="settingsDesignThemeGroup">
+          <div class="setting-group" id="settingsDesignThemeGroup" data-settings-open
+            data-settings-subtitle="Overall interface style.">
             <div class="setting-row" style="padding-bottom:2px;">
               <div class="setting-group-label" style="margin:0;">Interface Style</div>
               <span class="tag mono" id="settingsDesignThemeBadge">Glass</span>
@@ -18395,7 +18419,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             </div>
           </div>
 
-          <div class="setting-group" id="settingsThemeGalleryGroup">
+          <div class="setting-group" id="settingsThemeGalleryGroup"
+            data-settings-open
+            data-settings-subtitle="Color theme for this device.">
             <div class="setting-row" style="padding-bottom:2px;">
               <div class="setting-group-label" style="margin:0;">Theme Presets</div>
               <span class="tag mono" id="settingsActiveThemeBadge">Obsidian</span>
@@ -18459,7 +18485,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           </div>
 
           <!-- Font Size (fwScaleControls; saved in localStorage fw_ui_scale_v1) -->
-          <div class="setting-group fw-scale-group" id="settingsFontSizeGroup" data-fw-scale="font">
+          <div class="setting-group fw-scale-group" id="settingsFontSizeGroup"
+            data-settings-subtitle="Text size on this device." data-fw-scale="font">
             <div class="setting-row" style="padding-bottom:2px;">
               <div class="setting-group-label" style="margin:0;" id="settingsFontSizeGroupLabel">Font Size</div>
               <span class="tag mono" data-fw-scale-badge>100%</span>
@@ -18474,7 +18501,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           </div>
 
           <!-- Menu Size (fwScaleControls; saved in localStorage fw_ui_scale_v1) -->
-          <div class="setting-group fw-scale-group" id="settingsMenuSizeGroup" data-fw-scale="menu">
+          <div class="setting-group fw-scale-group" id="settingsMenuSizeGroup"
+            data-settings-subtitle="Menu and control size on this device."
+            data-fw-scale="menu">
             <div class="setting-row" style="padding-bottom:2px;">
               <div class="setting-group-label" style="margin:0;" id="settingsMenuSizeGroupLabel">Menu Size</div>
               <span class="tag mono" data-fw-scale-badge>100%</span>
@@ -18489,7 +18518,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           </div>
 
           <!-- 5 Backgrounds + Local Wallpaper + Blur/Dim -->
-          <div class="setting-group" id="settingsBackgroundsGroup">
+          <div class="setting-group" id="settingsBackgroundsGroup"
+            data-settings-subtitle="Background image and effects.">
             <div class="setting-row" style="padding-bottom:2px;">
               <div class="setting-group-label" style="margin:0;">Backgrounds &amp; Local Wallpaper</div>
               <span class="tag mono" id="settingsBgStyleTag">Solid</span>
@@ -18525,7 +18555,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           </div>
 
           <!-- Opt-In Companion Widget Settings -->
-          <div class="setting-group" id="settingsCompanionGroup">
+          <div class="setting-group" id="settingsCompanionGroup"
+            data-settings-subtitle="On-screen companion options.">
             <div class="setting-row">
               <div>
                 <div class="setting-name">Opt-In Companion Widget</div>
@@ -18562,11 +18593,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           </div>
 
           <div class="fw-settings-tier-head">Advanced &amp; Custom Themes</div>
-          <section class="setting-group is-fold-card" id="themeStudio">
+          <section class="setting-group is-fold-card" id="themeStudio"
+            data-settings-subtitle="Build a custom palette color by color.">
             <details class="settings-fold" id="settingsThemeStudioFold">
-              <summary>Theme Studio (Custom Palette Builder)</summary>
+              <summary><span class="setting-group-label">Theme Studio</span>
+                </summary>
               <div class="settings-fold-body">
-                <div class="setting-group-label" style="margin:0 0 4px;">Theme studio</div>
             <div class="studio-row">
               <label>Harmony <select class="tool-select" id="studioHarmony"></select></label>
               <button type="button" class="mini-btn" id="studioGenerate">Generate Theme</button>
@@ -18594,11 +18626,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           </section>
 
           <!-- "Vibe a Theme" Prompt Bar -->
-          <div class="setting-group is-fold-card" id="settingsVibeThemeGroup">
+          <div class="setting-group is-fold-card" id="settingsVibeThemeGroup"
+            data-settings-subtitle="Describe a palette in words; checked for contrast.">
             <details class="settings-fold" id="settingsVibeThemeFold">
-              <summary><span>Vibe a Theme (Describe a Palette)</span><span class="tag ok mono" id="vibeContrastBadge">WCAG AA</span></summary>
+              <summary><span class="setting-group-label">Vibe a Theme</span>
+                <span class="tag ok mono" id="vibeContrastBadge">WCAG AA</span>
+                </summary>
               <div class="settings-fold-body">
-                <div class="setting-group-label" style="margin:0 0 4px;">Vibe a Theme</div>
             <div class="setting-desc">Describe any aesthetic — synthesizes a contrast-guarded palette, matching background &amp; Orbis rings locally.</div>
             <div class="settings-prompt-row">
               <input class="settings-input" id="vibeThemeInput" type="text" maxlength="100" placeholder="e.g. cyberpunk tokyo rain, cozy autumn library, dieter rams" aria-label="Describe your desired theme vibe">
@@ -18625,7 +18659,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           </div>
 
           <!-- Custom Color Pickers + Flashy Mode -->
-          <div class="setting-group is-fold-card" id="settingsCustomColorsGroup">
+          <div class="setting-group is-fold-card" id="settingsCustomColorsGroup"
+            data-settings-subtitle="Pick individual colors; saved themes.">
             <details class="settings-fold" id="settingsCustomColorsFold">
               <summary>Custom Colors, Flashy Visuals &amp; Saved Themes</summary>
               <div class="settings-fold-body">
@@ -18665,11 +18700,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           </div>
 
           <!-- Live Background & Wallpaper (GPU-light presets + IndexedDB custom media) -->
-          <div class="setting-group is-fold-card" id="settingsLiveWallpaperGroup">
+          <div class="setting-group is-fold-card" id="settingsLiveWallpaperGroup"
+            data-settings-subtitle="Animated background or video wallpaper.">
             <details class="settings-fold" id="settingsLiveWallpaperFold">
-              <summary><span>Live Animated Background &amp; Video Wallpaper</span><span class="tag mono" id="fwLiveBgBadge">Off</span></summary>
+              <summary><span class="setting-group-label">Live Background &amp; Wallpaper</span>
+                <span class="tag mono" id="fwLiveBgBadge">Off</span>
+                </summary>
               <div class="settings-fold-body">
-                <div class="setting-group-label" style="margin:0 0 4px;">Live Background &amp; Wallpaper</div>
             <div class="setting-desc">Subtle animated meshes, low-CPU bokeh particles, or your own MP4, WebM, GIF, WebP, PNG, or JPG stored locally in IndexedDB.</div>
             <label class="studio-row">Motion speed <input id="studioSpeed" type="range" min="25" max="200" step="5"><output for="studioSpeed"></output></label>
             <div class="fw-live-bg-presets" id="fwLiveBgPresetGroup" role="group" aria-label="Live background preset">
@@ -18710,11 +18747,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             </details>
           </div>
 
-          <div class="setting-group is-fold-card" id="t3DisplaySettings">
+          <div class="setting-group is-fold-card" id="t3DisplaySettings"
+            data-settings-subtitle="How T3 Code threads display.">
             <details class="settings-fold" id="settingsT3DisplayFold">
-              <summary>T3 Code Thread Display</summary>
+              <summary><span class="setting-group-label">T3 Code</span></summary>
               <div class="settings-fold-body">
-                <div class="setting-group-label" style="margin:0 0 4px;">T3 Code</div>
             <label class="setting-row">Output T3 threads to Main Console <input type="checkbox" id="t3Console"></label>
             <div class="setting-desc">Show recent threads with their latest message preview and status. Select a thread to open it.</div>
             <label class="setting-row">Show T3 threads under Running <input type="checkbox" id="t3Running"></label>
@@ -18731,7 +18768,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
           <div class="fw-settings-tier-head">Everyday</div>
           <!-- Providers & Models (Synced to Composer & Orbit Prompter) -->
-          <div class="setting-group" id="settingsProvidersGroup">
+          <div class="setting-group" id="settingsProvidersGroup" data-settings-open
+            data-settings-subtitle="Which providers are on and their limits.">
             <div class="setting-row" style="padding-bottom:2px;">
               <div class="setting-group-label" style="margin:0;">Providers &amp; Models</div>
               <span style="display:inline-flex;align-items:center;gap:6px;">
@@ -18897,7 +18935,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             </details>
           </div>
 
-          <div class="setting-group">
+          <div class="setting-group"
+            data-settings-subtitle="What the main console shows.">
             <div class="setting-group-label">Main Console</div>
             <div class="setting-row">
               <div>
@@ -18930,7 +18969,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           <div class="setting-group" id="modelCatalogPanel"></div>
           <details class="setting-group fw-monitor" id="modelDriftPanel"><summary class="setting-group-label">Model Drift</summary></details>
           <details class="setting-group fw-monitor" id="prWatchPanel"><summary class="setting-group-label">PR Watch &amp; CI Logs</summary></details>
-          <div class="setting-group">
+          <div class="setting-group"
+            data-settings-subtitle="Default model for text generation.">
             <div class="setting-group-label">Default Text-Gen / Local Model</div>
             <div class="setting-row">
               <div>
@@ -18949,7 +18989,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
           <div class="fw-settings-tier-head">Custom Providers &amp; Overview Cards</div>
           <!-- Wave A: Universal + Add Any Provider + Optional Model Capability Ingestion -->
-          <div class="setting-group fw-wave-card" id="fwWaveAProvidersCard">
+          <div class="setting-group fw-wave-card" id="fwWaveAProvidersCard"
+            data-settings-subtitle="Per-provider routing details.">
             <div class="setting-row" style="padding-bottom:2px; gap:8px; flex-wrap:wrap;">
               <div style="display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap;">
                 <div class="setting-group-label" style="margin:0;">Universal Providers (+ Add Any Provider)</div>
@@ -19052,7 +19093,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           </div>
 
           <!-- Provider & Compute Blocks on Overview (synced 2-way with Customize FW) -->
-          <div class="setting-group is-fold-card" id="settingsOverviewProvidersGroup">
+          <div class="setting-group is-fold-card" id="settingsOverviewProvidersGroup"
+            data-settings-subtitle="Provider rows shown on Overview.">
             <details class="settings-fold" id="settingsOverviewProvidersFold">
               <summary>Overview Compute &amp; Provider Cards</summary>
               <div class="settings-fold-body">
@@ -19236,7 +19278,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         <div class="settings-page" id="settingsPageOrbit" role="tabpanel" aria-labelledby="settingsTabOrbit" data-settings-page-panel="orbit">
 
           <!-- Orbit Visibility & Node Behavior -->
-          <div class="setting-group" id="settingsOrbitBehaviorGroup">
+          <div class="setting-group" id="settingsOrbitBehaviorGroup"
+            data-settings-open
+            data-settings-subtitle="How the Orbis view behaves.">
             <div class="setting-group-label">Orbis Display &amp; Nodes</div>
             <div class="setting-stack" style="margin-bottom:8px;">
               <div>
@@ -19266,11 +19310,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
           <div class="fw-settings-tier-head">Advanced</div>
           <!-- Orbit Ring Order (Settings Only) -->
-          <div class="setting-group is-fold-card" id="settingsOrbitRingOrderGroup">
+          <div class="setting-group is-fold-card" id="settingsOrbitRingOrderGroup"
+            data-settings-subtitle="Order of the inner, mid and outer rings.">
             <details class="settings-fold" id="settingsOrbitRingOrderFold">
-              <summary>Customize Ring Order (Inner · Mid · Outer)</summary>
+              <summary><span class="setting-group-label">Orbis Ring Order</span>
+                </summary>
               <div class="settings-fold-body">
-                <div class="setting-group-label" style="margin:0 0 4px;">Orbis Ring Order</div>
             <div class="setting-row" style="padding-bottom:2px;">
               <div class="setting-desc" style="margin:0;">Reorder Inner, Mid, and Outer ring groups in 2D/3D Orbis.</div>
               <button class="mini-btn" id="settingsOrbitRingResetBtn" type="button" aria-label="Reset Orbis Ring Order to default">Reset Default</button>
@@ -19336,7 +19381,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
           <div class="fw-settings-tier-head">Everyday</div>
           <!-- Auto Task Delegation -->
-          <div class="setting-group" id="settingsDelegationGroup">
+          <div class="setting-group" id="settingsDelegationGroup" data-settings-open
+            data-settings-subtitle="Where delegated work goes.">
             <div class="setting-row" style="padding-bottom:2px;">
               <div class="setting-group-label" style="margin:0;">Auto Task Delegation</div>
               <span class="tag mono" id="settingsDelegationSyncTag">Syncing…</span>
@@ -19406,7 +19452,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           </div>
 
           <!-- Wave B (Engine Mirror): Continuous Improvement & 24/7 Autopilot Loops -->
-          <div class="setting-group fw-wave-card" id="fwEngineLoopsGroup">
+          <div class="setting-group fw-wave-card" id="fwEngineLoopsGroup"
+            data-settings-subtitle="Background loops and their schedules.">
             <div class="setting-row" style="padding-bottom:2px; gap:8px; flex-wrap:wrap;">
               <div style="display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap;">
                 <div class="setting-group-label" style="margin:0;">Improvement &amp; 24/7 Autopilot Loops</div>
@@ -19427,7 +19474,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           </div>
 
           <!-- Wave B (Engine Mirror): RAG Engine Type Selector -->
-          <div class="setting-group fw-wave-card" id="fwEngineRagEngineGroup">
+          <div class="setting-group fw-wave-card" id="fwEngineRagEngineGroup"
+            data-settings-subtitle="Retrieval index status.">
             <div class="setting-row" style="padding-bottom:2px; gap:8px; flex-wrap:wrap;">
               <div class="setting-group-label" style="margin:0;">RAG Engine Type</div>
               <span class="tag mono" id="fwEngineRagActiveTag">—</span>
@@ -19451,7 +19499,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           </div>
 
           <!-- Customizability Prompt Box -->
-          <div class="setting-group">
+          <div class="setting-group"
+            data-settings-subtitle="Describe behavior changes in plain English.">
             <div class="setting-group-label">Customizability Prompt</div>
             <div class="setting-desc">Describe how Fleet Watch should behave in plain English. Changes apply live.</div>
             <div class="settings-prompt-row">
@@ -19469,7 +19518,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
           <div class="fw-settings-tier-head">Advanced &amp; Developer</div>
           <!-- Install / Connect Your Own Core (synced 2-way with Customize FW) -->
-          <div class="setting-group is-fold-card" id="settingsCoreGroup">
+          <div class="setting-group is-fold-card" id="settingsCoreGroup"
+            data-settings-subtitle="Core daemon options.">
             <details class="settings-fold" id="settingsCoreFold">
               <summary><span>Local Engine Core (Bundled or Custom Daemon)</span><span class="tag ok mono" id="settingsCoreModeStatusTag">Bundled fw-core</span></summary>
               <div class="settings-fold-body">
@@ -19530,7 +19580,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           </details>
 
           <!-- Safety & Hooks (Under the Hood) -->
-          <div class="setting-group" id="settingsEngineSafetyGroup">
+          <div class="setting-group" id="settingsEngineSafetyGroup"
+            data-settings-subtitle="Guards and hooks that block risky actions.">
             <details class="fwx-routing-details" id="fwxSafetyHooksDetails">
               <summary class="fwx-routing-summary">
                 <span class="fwx-routing-summary-left">
@@ -19604,12 +19655,13 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             </details>
           </div>
 
-          <div class="setting-group" id="settingsAutomationGroup">
+          <div class="setting-group is-fold-card" id="settingsAutomationGroup"
+            data-settings-subtitle="Hook timers and custom scripts.">
             <details class="settings-fold">
-              <summary>Hook Timers &amp; Custom Scripts</summary>
+              <summary><span class="setting-group-label">Hook Timers &amp; Custom Scripts</span>
+                </summary>
               <div class="settings-fold-body">
             <section id="automationPanel" style="display:grid;gap:10px;margin:16px 0">
-              <div class="setting-group-label">Hook Timers &amp; Custom Scripts</div>
               <div class="setting-desc">Dashboard session · Run only trusted files. Settings and arguments use plain text. Network and read-only flags are advisory. Output is capped and redacted.</div>
               <div><button class="mini-btn" type="button" id="automationRefresh">Refresh</button></div>
               <div id="scriptRows"></div>
@@ -19645,7 +19697,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           </div>
 
           <!-- Pass #6: Pro Operator Envelope (Fleet, Resource Gates & Tailscale) -->
-          <div class="setting-group" id="settingsProEnvGroup">
+          <div class="setting-group" id="settingsProEnvGroup"
+            data-settings-subtitle="Advanced environment settings.">
             <div class="setting-row" style="padding-bottom:2px;">
               <div class="setting-group-label" style="margin:0;">Pro Operator Envelope</div>
               <span class="tag mono" id="settingsProEnvSummaryTag">3/5 fleet · RAM 90%</span>
@@ -19808,11 +19861,12 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             </details>
           </div>
 
-          <div class="setting-group is-fold-card" id="fwEngineJsonGroup">
+          <div class="setting-group is-fold-card" id="fwEngineJsonGroup"
+            data-settings-subtitle="Raw JSON for each subsystem.">
             <details class="settings-fold" id="settingsJsonInspectorFold">
-              <summary>Live Subsystem JSON Inspector</summary>
+              <summary><span class="setting-group-label">Live Subsystem JSON Inspector</span>
+                </summary>
               <div class="settings-fold-body">
-            <div class="setting-group-label" style="margin:0 0 4px;">Live Subsystem JSON Inspector</div>
             <div class="setting-row" style="padding-bottom:2px; gap:8px; flex-wrap:wrap;">
               <div class="setting-desc" style="margin:0;">Inspect live (redacted) daemon JSON payloads.</div>
               <button class="mini-btn is-accent fw-view-json-pill" id="engineViewJsonBtn" type="button" data-json-subsystem="hooks">{ } View JSON</button>
@@ -19833,7 +19887,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           </div>
 
           <!-- Diagnostics & Reset + About & Honor License -->
-          <div class="setting-group" id="settingsDiagnosticsGroup">
+          <div class="setting-group" id="settingsDiagnosticsGroup"
+            data-settings-subtitle="Logs and health checks.">
             <div class="setting-group-label">Diagnostics &amp; Reset</div>
             <div class="setting-row">
               <div>
@@ -19850,7 +19905,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
              PAGE 6: ABOUT (Guide & License)
              ══════════════════════════════════════════════════ -->
         <div class="settings-page" id="settingsPageAbout" role="tabpanel" aria-labelledby="settingsTabAbout" data-settings-page-panel="about">
-          <div class="setting-group">
+          <div class="setting-group" data-settings-open
+            data-settings-subtitle="How to use Orbis.">
             <div class="setting-group-label">Guide &amp; Help</div>
             <div class="setting-row">
               <div>
@@ -19868,7 +19924,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             </div>
           </div>
 
-          <div class="setting-group">
+          <div class="setting-group"
+            data-settings-subtitle="Version, build and license.">
             <div class="setting-group-label">License &amp; Build</div>
             <div class="trust-pill" data-trust-pill="settings"><span class="led ok"></span><span>100% Local · Zero Phone-Home</span></div>
             <div class="setting-row">
@@ -41858,7 +41915,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const ageEl = $("fwTailscaleReconnectAge");
     const refMs = liveLastOkMs || liveCachedSavedAtMs;
     if (textEl) {
-      textEl.textContent = "Reconnecting to Tailscale…";
+      textEl.textContent = window.fwRemoteAccess?.pillText?.() || "Reconnecting to Tailscale…";
     }
     if (ageEl) {
       ageEl.textContent = refMs ? formatCachedAgeLabel(refMs) : "Retrying";
@@ -44145,6 +44202,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       liveLastDurationMs = Date.now() - fetchStartedAt;
       liveConsecutiveErrors += 1;
       liveFetchErr = String(err && err.message ? err.message : err);
+      window.fwRemoteAccess?.checkLiveFailure?.(liveFetchErr);
       liveRenderFp.snapshot = liveRenderFp.safety = null;
       renderGuardSettings();
       const browserOffline = typeof navigator !== "undefined" && navigator.onLine === false;
@@ -44159,7 +44217,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           window.dispatchEvent(new CustomEvent("fw:live-disconnected", { detail: { error: liveFetchErr } }));
         } catch (_) {}
       }
-      if (force) showToast("Reconnecting to Tailscale (" + liveFetchErr + ")");
+      if (force) showToast(window.fwRemoteAccess?.pillText?.() || "Reconnecting to Tailscale (" + liveFetchErr + ")");
     } finally {
       if (request === liveInFlight) {
         liveInFlight = false;
@@ -83489,6 +83547,7 @@ html body #orchToolsMenu #orchSuggestBtn.fw-tools-suggest[aria-pressed="true"] {
 <link id="fwEightItemPolish20261210Css" rel="stylesheet"
   href="assets/styles/polish-batch-8items.css">
 <script id="fwEightItemPolish20261210Script" src="assets/eight_item_polish.js"></script>
+<script id="fwSettingsSectionsScript" src="assets/settings_sections.js"></script>
 <style id="studioStyles">
 .studio-row, #fwThinkingAnimSeg, #fwSurfaceStyleSeg {
   display:flex; align-items:center; flex-wrap:wrap; gap:10px; margin-block:10px;
@@ -85450,5 +85509,7 @@ import("./assets/generated/v1-routes.js").then(({ V1_ROUTES }) => {
 <script defer src="assets/safety_guardrails_panel.js"></script>
 <script defer src="assets/t3_text_threads.js"></script>
 <script defer src="assets/ui_theme_sync.js"></script>
+<link id="fwSettingsOverhaulCss" rel="stylesheet" href="assets/styles/settings-overhaul.css">
+<script id="fwRemoteAccessStatusScript" defer src="assets/remote_access_status.js"></script>
 </body>
 </html>
