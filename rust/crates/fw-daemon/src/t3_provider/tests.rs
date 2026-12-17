@@ -2,7 +2,8 @@ use super::*;
 use crate::storage::tests::{RedirectGuard, TempDir};
 use serde_json::json;
 
-const CODEX: &[u8] = br#"{"auth_mode":"chatgpt","tokens":{"access_token":"fixture"}}"#;
+const CODEX: &[u8] =
+    br#"{"auth_mode":"chatgpt","tokens":{"access_token":"fixture","id_token":"identity"}}"#;
 
 fn put(path: &Path, bytes: &[u8]) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -176,16 +177,15 @@ fn codex_and_claude_stage_only_the_selected_subscription() {
         assert_eq!(setting(&cmd, key).as_deref(), Some(guard.path()));
         assert_eq!(cmd.get_envs().count(), 1);
         let staged = fs::read_to_string(guard.path().join(file)).unwrap();
-        for forbidden in [
-            "refresh_token",
-            "refreshToken",
-            "single-use",
-            "id_token",
-            "identity",
-        ] {
-            assert!(!staged.contains(forbidden));
+        assert!(!staged.contains("single-use"));
+        let staged: serde_json::Value = serde_json::from_str(&staged).unwrap();
+        let mut expected: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        if program == "codex" {
+            assert_eq!(staged["tokens"]["id_token"], "identity");
+            assert_eq!(staged["tokens"]["refresh_token"], "");
+            expected["tokens"]["refresh_token"] = json!("");
         }
-        assert_eq!(staged.as_bytes(), bytes);
+        assert_eq!(staged, expected);
         assert_eq!(fs::read(dir.join(file)).unwrap(), original);
         assert!(!guard.path().join("config.toml").exists());
         assert!(resolve(home, program, &Default::default(), |k| k == key).is_none());
@@ -364,6 +364,32 @@ fn cache(home: &Path, name: &str, id: &str, kind: &str, enabled: bool) {
 }
 
 #[test]
+fn cache_auth_types_are_provider_specific() {
+    let tmp = TempDir::new("t3-types");
+    let path = tmp.path().join(".t3/caches/one.json");
+    for (kind, allowed) in [
+        ("oauth-personal", "gemini"),
+        ("OAuth-Business", "gemini"),
+        ("Claude Team", "claude"),
+        ("claude.ai", "claude"),
+        ("ChatGPT", "codex"),
+        ("apiKey", ""),
+        ("customEndpoint", ""),
+        ("agent-platform", ""),
+        ("unknown", ""),
+    ] {
+        cache(tmp.path(), "one", "one", kind, true);
+        for provider in ["gemini", "claude", "codex"] {
+            assert_eq!(
+                eligible_cache(provider, &path, "one"),
+                provider == allowed,
+                "{kind} {provider}"
+            );
+        }
+    }
+}
+
+#[test]
 fn only_subscriptions_are_ready_for_probes_and_staging() {
     let tmp = TempDir::new("t3-eligibility");
     let home = tmp.path();
@@ -377,9 +403,11 @@ fn only_subscriptions_are_ready_for_probes_and_staging() {
     let auth = find(home, "codex").unwrap();
     assert!(auth.oauth_ready());
     for bytes in [
-        br#"{"auth_mode":"apikey","tokens":{"access_token":"a"}}"#.as_slice(),
-        br#"{"OPENAI_API_KEY":"a","tokens":{"access_token":"a"}}"#,
-        br#"{"tokens":{"access_token":""}}"#,
+        br#"{"auth_mode":"apikey","tokens":{"access_token":"a","id_token":"id"}}"#.as_slice(),
+        br#"{"OPENAI_API_KEY":"a","tokens":{"access_token":"a","id_token":"id"}}"#,
+        br#"{"tokens":{"access_token":"","id_token":"id"}}"#,
+        br#"{"tokens":{"access_token":"a"}}"#,
+        br#"{"tokens":{"access_token":"a","id_token":" "}}"#,
         b"invalid",
     ] {
         put(&file, bytes);
@@ -483,6 +511,9 @@ fn startup_sweep_preserves_active_unrelated_and_redirected_directories() {
     let tmp = TempDir::new("t3-sweep");
     let home = tmp.path();
     let active = PrivateHome::create(home, "codex").unwrap();
+    let lock = active.path().with_extension("lock");
+    assert!(storage::is_locked(&lock).unwrap());
+    assert_eq!(fs::read_dir(active.path()).unwrap().count(), 0);
     put(&active.path().join("auth.json"), CODEX);
     let parent = active.path().parent().unwrap();
     let stale = parent.join(format!(".orbis-cli-{}", storage::nonce().unwrap()));
@@ -496,9 +527,11 @@ fn startup_sweep_preserves_active_unrelated_and_redirected_directories() {
     sweep_stale(home);
     assert!(active.path().join("auth.json").exists());
     assert!(!stale.exists());
+    assert!(!stale.with_extension("lock").exists());
     assert!(other.join("keep").exists());
     let root = active.path().to_owned();
     drop(active);
+    assert!(!lock.exists());
     assert!(!root.exists());
 }
 

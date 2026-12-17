@@ -219,12 +219,15 @@ impl LocalProviderTester {
     ) -> ProviderTestResult {
         let agy = provider == "gemini" && crate::gemini::cli_path().is_some();
         let installed = agy || binaries.iter().any(|bin| find_on_path(bin));
-        let oauth_ready = installed && match self.skill_dir.as_deref() {
-            Some(dir) => crate::http::provider_cli_oauth_ready(dir, provider),
-            None => (provider != "gemini" || agy || find_on_path("agy"))
-                && crate::t3_provider::discover(provider, Some(&Default::default()))
-                    .is_ok_and(|auth| auth.is_some_and(|a| a.oauth_ready())),
-        };
+        let skill = self.skill_dir.as_deref();
+        let oauth_ready = installed
+            && (provider != "gemini" || agy || find_on_path("agy"))
+            && skill.is_none_or(|dir| crate::http::provider_cli_oauth_ready(dir, provider))
+            && skill.map(crate::t3_quota::T3QuotaConfig::load).transpose()
+                .is_ok_and(|quota| {
+                    crate::t3_provider::discover(provider, Some(&quota.unwrap_or_default()))
+                        .is_ok_and(|auth| auth.is_some_and(|a| a.oauth_ready()))
+                });
         let env_set = std::env::var_os(env_var).is_some_and(|v| !v.is_empty());
         probe_cli_presence(
             provider,

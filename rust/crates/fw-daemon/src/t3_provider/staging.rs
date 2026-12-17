@@ -4,7 +4,6 @@ use super::*;
 
 const PARENT: &str = ".orbis-provider-homes";
 const PREFIX: &str = ".orbis-cli-";
-const ACTIVE: &str = ".active.lock";
 const CREDENTIALS: &[&str] = &[
     "auth.json",
     ".credentials.json",
@@ -16,7 +15,31 @@ const CREDENTIALS: &[&str] = &[
 pub(crate) struct PrivateHome {
     root: PathBuf,
     provider: &'static str,
-    _active: storage::FileLock,
+    _active: HomeLock,
+}
+
+// Keep the lock outside the tree so Windows can remove the entire home
+// while it is protected. A failed directory creation also drops this guard.
+struct HomeLock {
+    path: PathBuf,
+    lock: Option<storage::FileLock>,
+}
+
+impl HomeLock {
+    fn acquire(root: &Path) -> io::Result<Option<Self>> {
+        let path = root.with_extension("lock");
+        Ok(storage::lock(&path)?.map(|lock| Self {
+            path,
+            lock: Some(lock),
+        }))
+    }
+}
+
+impl Drop for HomeLock {
+    fn drop(&mut self) {
+        drop(self.lock.take());
+        report(fs::remove_file(&self.path));
+    }
 }
 
 impl PrivateHome {
@@ -53,9 +76,9 @@ impl PrivateHome {
         let parent = home.join(PARENT);
         storage::private_dir(&parent, true)?;
         let root = parent.join(format!("{PREFIX}{}", storage::nonce()?));
+        let active =
+            HomeLock::acquire(&root)?.ok_or_else(|| storage::invalid("provider home busy"))?;
         storage::private_dir(&root, false)?;
-        let active = storage::lock(&root.join(ACTIVE))?
-            .ok_or_else(|| storage::invalid("provider home busy"))?;
         Ok(Self {
             root,
             provider,
@@ -144,7 +167,7 @@ pub(crate) fn sweep_stale(home: &Path) {
             continue;
         }
         // Take the lock even if a partial cleanup removed the lock file.
-        match storage::lock(&root.join(ACTIVE)) {
+        match HomeLock::acquire(&root) {
             Ok(Some(_exclusive)) => cleanup(&root),
             Ok(None) => (),
             Err(e) => warn(e),

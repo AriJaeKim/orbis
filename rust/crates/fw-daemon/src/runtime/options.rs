@@ -176,7 +176,7 @@ impl Options {
         let http = HttpConfig::from_config(&config)?;
         let phone_pwa = PhonePwaRuntimeConfig::from_config(&config)?;
         let t3_quota = if http.enabled {
-            T3QuotaConfig::from_config(&config)?
+            T3QuotaConfig::from_config(&config).unwrap_or_else(|_| T3QuotaConfig::disabled())
         } else {
             T3QuotaConfig::default()
         };

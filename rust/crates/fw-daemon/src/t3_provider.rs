@@ -111,7 +111,7 @@ fn instance_source(
         {
             continue;
         }
-        if !eligible_cache(&caches.join(format!("{name}.json")), &name) {
+        if !eligible_cache(provider, &caches.join(format!("{name}.json")), &name) {
             return None;
         }
         if single.replace(path).is_some() {
@@ -121,16 +121,30 @@ fn instance_source(
     single
 }
 
-fn eligible_cache(path: &Path, id: &str) -> bool {
+fn subscription_type(provider: &str, kind: &serde_json::Value) -> bool {
+    let kind = match kind {
+        serde_json::Value::Null => "",
+        serde_json::Value::String(s) => s,
+        _ => return false,
+    };
+    match kind.to_ascii_lowercase().as_str() {
+        "" | "oauth" => true,
+        "oauth-personal" | "oauth-business" => provider == "gemini",
+        "subscription" => matches!(provider, "codex" | "claude"),
+        "chatgpt" => provider == "codex",
+        "claude.ai" | "claude pro" | "claude max" | "claude team" | "claude enterprise" => {
+            provider == "claude"
+        }
+        _ => false,
+    }
+}
+
+fn eligible_cache(provider: &str, path: &Path, id: &str) -> bool {
     crate::model_catalog_routes::read_json(path).is_some_and(|record| {
         let auth = &record["auth"];
         record["instanceId"] == id
             && auth["status"] == "authenticated"
-            && (auth["type"].is_null()
-                || matches!(
-                    auth["type"].as_str(),
-                    Some("oauth" | "subscription" | "chatgpt")
-                ))
+            && subscription_type(provider, &auth["type"])
             && crate::model_catalog_routes::ready(&record)
     })
 }
@@ -226,7 +240,7 @@ fn resolve(
     let cache = t3.join("caches").join(format!("{id}.json"));
     storage::verify_parent_no_reparse(&cache).ok()?;
     let has_cache = storage::regular_exists_no_follow(&cache).ok()?;
-    if has_cache && !eligible_cache(&cache, id) {
+    if has_cache && !eligible_cache(provider, &cache, id) {
         return None;
     }
     let legacy = !has_cache && id == T3QuotaConfig::default().provider_instance_id(provider);
@@ -332,7 +346,7 @@ fn subscription(provider: &str, bytes: &[u8]) -> Option<Vec<u8>> {
             (
                 "tokens",
                 "access_token",
-                &["access_token", "account_id"],
+                &["access_token", "account_id", "id_token"],
                 &["auth_mode", "last_refresh"],
             )
         }
@@ -363,6 +377,13 @@ fn subscription(provider: &str, bytes: &[u8]) -> Option<Vec<u8>> {
                     && v.as_array()
                         .is_some_and(|a| a.iter().all(serde_json::Value::is_string))))
     });
+    if provider == "codex" {
+        // Codex TokenData requires both fields, even without refresh authority.
+        if auth["tokens"]["id_token"].as_str()?.trim().is_empty() {
+            return None;
+        }
+        auth["tokens"]["refresh_token"] = "".into();
+    }
     serde_json::to_vec(&auth).ok()
 }
 

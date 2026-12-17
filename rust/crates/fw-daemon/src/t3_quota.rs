@@ -73,6 +73,14 @@ impl Default for T3QuotaConfig {
 }
 
 impl T3QuotaConfig {
+    /// Missing keys select defaults. Explicit empty IDs disable cache lookup.
+    pub(crate) fn disabled() -> Self {
+        let mut config = Self::default();
+        config.provider_instance_ids.values_mut().for_each(String::clear);
+        config.provider_instance_ids.insert(fw_core::providers::CODEX_API.into(), String::new());
+        config
+    }
+
     /// Parse optional `t3_provider_instance_ids` (top-level, under `daemon_http`, or
     /// `t3_quota_source.provider_instances`) from a parsed `config.json`. Invalid
     /// shapes or values fail closed with an error.
