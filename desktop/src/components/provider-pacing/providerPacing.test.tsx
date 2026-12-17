@@ -67,6 +67,18 @@ describe("provider pacing panel SSR", () => {
     expect(html).not.toContain("provider-pacing-actions");
   });
 
+  it("allows a hold with an unchanged daemon reserve outside the editor range", () => {
+    const value = createDefaultProviderPacing();
+    value.codex.reserve5hPct = 12;
+    const draft = structuredClone(value);
+    draft.claude.mode = "hold";
+    const html = renderToStaticMarkup(<ProviderPacingAndInstallPanel value={value} draft={draft} />);
+    expect(html).toContain('<button type="button">Apply</button>');
+    draft.codex.reserve5hPct = 11;
+    expect(renderToStaticMarkup(<ProviderPacingAndInstallPanel value={value} draft={draft} />))
+      .toContain('<button type="button" disabled="">Apply</button>');
+  });
+
   it("renders Apply and Reset for a valid dirty draft", () => {
     const draft = createDefaultProviderPacing();
     draft.gemini.mode = "burn";
