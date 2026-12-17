@@ -51123,7 +51123,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     if (s.execution_mode) {
       if (s.execution_mode === "direct") return "Direct CLI";
       const prefix = s.execution_mode === "delegate" ? "Delegate · " : "";
-      return prefix + (s.target_thread_id || "Dedicated thread");
+      const tid = String(s.target_thread_id || "").trim();
+      return prefix + (tid && !/^main-console$/i.test(tid) ? tid : "Dedicated thread");
     }
     if (s.output_thread) return s.output_thread;
     const p = String(s.prompt || "");
@@ -66827,7 +66828,8 @@ function fwRecentWork(host, work) {
       seen.add(key);
       const enabled = s.enabled !== false && s.paused !== true;
       const cadence = String(s.cron || s.schedule || s.expression || "scheduled");
-      const targetTid = String(s.thread_id || s.output_thread_id || s.target_thread_id || "");
+      const rawTargetTid = String(s.thread_id || s.output_thread_id || s.target_thread_id || "").trim();
+      const targetTid = /^main-console$/i.test(rawTargetTid) ? "" : rawTargetTid;
       const liveHist = Array.isArray(s.run_history) ? s.run_history : (Array.isArray(s.history) ? s.history : null);
       const liveLastRun = liveHist && liveHist.length ? liveHist[liveHist.length - 1] : (s.lastRun && typeof s.lastRun === "object" ? s.lastRun : null);
       out.push({
