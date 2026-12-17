@@ -149,7 +149,7 @@ test("renders %USERPROFILE% and local Windows/POSIX path links as safe path chip
     "Artifacts: [Benchmark](%USERPROFILE%/.fleet-watch/scratch/bench.md),",
     "[Collab note](%USERPROFILE%/Documents/collab.md),",
     "[Home config](~/.fleet-watch/config.json),",
-    "[Windows path](C:/Users/rockw/Documents/notes.md),",
+    "[Windows path](C:/work/project/notes.md),",
     "[POSIX path](/var/log/orbis.log),",
     "and [Docs](https://example.com/docs).",
   ].join(" ");
@@ -164,7 +164,7 @@ test("renders %USERPROFILE% and local Windows/POSIX path links as safe path chip
       ["SPAN", "Benchmark", "%USERPROFILE%/.fleet-watch/scratch/bench.md"],
       ["SPAN", "Collab note", "%USERPROFILE%/Documents/collab.md"],
       ["SPAN", "Home config", "~/.fleet-watch/config.json"],
-      ["SPAN", "Windows path", "C:/Users/rockw/Documents/notes.md"],
+      ["SPAN", "Windows path", "C:/work/project/notes.md"],
       ["SPAN", "POSIX path", "/var/log/orbis.log"],
     ],
   );
