@@ -169,12 +169,19 @@ test("Workers tab and manual refresh both request the combined source", () => {
 });
 
 test("assistant messages omit empty execution metadata", () => {
-  const render = new Function("msgs", "window", "esc", "isT3",
-    section("let html = msgs.map((m) => {", "if (delegates.length)") + "return html;");
-  const thread = render([{ role: "assistant", text: "One" }, { role: "assistant", model: "sol" }],
-    { fwChatExecution: execution }, String, false);
-  assert.equal(thread.match(/fw-chat-msg-meta/g).length, 1);
-  assert.match(thread, /fw-chat-msg-meta">sol</);
+  const { JSDOM } = require("node:module").createRequire(require.resolve("../desktop/package.json"))("jsdom");
+  const { window } = new JSDOM("<main></main>");
+  const stream = window.document.querySelector("main");
+  window.fwChatExecution = execution;
+  vm.runInNewContext(require("./chat_thread_rows.cjs")(html), {
+    window, document: window.document, createReplyActivityDetails: () => null,
+  });
+  for (const model of ["", "sol"]) {
+    stream.append(window.__fwCreateChatEntry(stream, "assistant", model || "Fleet Watch", "One", { model }, {}));
+  }
+  assert.equal(stream.querySelectorAll(".fw-md-usage").length, 1);
+  assert.equal(stream.querySelector(".fw-md-usage").textContent, "sol");
+  window.close();
 });
 
 test("schedule list without output polls only active detail and keeps the stream during refresh", async () => {

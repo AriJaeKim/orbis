@@ -51,10 +51,11 @@ test("Qwen4 shows independent host and commit measurements and keeps port in foo
 });
 
 function nativeChat(fetch) {
-  const stream = { children: [], appendChild(node) { this.children.push(node); }, querySelector() { return null; } };
+  const stream = { children: [], appendChild(node) { this.children.push(node); }, querySelector() { return null; },
+    replaceChildren() { this.children = []; }, querySelectorAll() { return []; }, addEventListener() {} };
   const ctx = vm.createContext({
     fetch, AbortSignal, URL, state: { attachments: [] }, renderAttachments() {},
-    window: {}, activeThreadId: null, MAIN_CONSOLE_ID: "main-console",
+    window: {}, createReplyActivityDetails() { return null; }, activeThreadId: null, MAIN_CONSOLE_ID: "main-console",
     allThreads: [], titleEl: {}, orchTitleEl: {}, srcTagEl: {}, isDockedOrch: true, orchStream: stream,
     document: { getElementById() {}, createElement: () => ({
       dataset: {}, style: {}, children: [],
@@ -69,7 +70,7 @@ function nativeChat(fetch) {
     section("function fwThreadMessageKind(role) {", "window.__fwRecordLocalThreadMessage =") +
     section("async function sendT3Draft(", "function renderAttachments(") +
     section("const T3_ROOT =", "function t3List(") +
-    section("let nativeT3 =", "window.__fwLoadChatThread =") +
+    require("./chat_thread_rows.cjs")(html) + section("let nativeT3 =", "window.__fwLoadChatThread =") +
     section("async function submitComposer(", "    if (!(submitOpts && submitOpts.skipNlRoute)") +
     "throw Error('Unexpected overview dispatch'); }" +
     "async function submit() {" + section("let message = draft.value.trim();", "// With Ad-Hoc on") +
@@ -235,7 +236,7 @@ test("native wake summaries hide encoded IDs and preserve escaped details in bot
   ].map(content => ({ role: "user", content }));
   const ctx = nativeChat(async () => ({ ok: true, json: async () => ({ messages }) }));
   await ctx.loadThread("t3:events", null, { id: "events" });
-  const bodies = ctx.orchStream.children.map(row => row.children.at(-1));
+  const bodies = ctx.orchStream.children.map(row => row.children.find(el => el.className === "fw-md"));
   assert.match(bodies[0].innerHTML, /^<details class="fw-t3-wake"><summary>Delegate completed · Slice &lt;two&gt;<\/summary>/);
   assert.match(bodies[0].innerHTML, /command%3Amcp%3Aabc.*\n&lt;img onerror=bad&gt;/);
   assert.match(bodies[1].innerHTML, /<summary>PR #175 update<\/summary>/);
@@ -245,13 +246,12 @@ test("native wake summaries hide encoded IDs and preserve escaped details in bot
   ctx.MAIN_CONSOLE_TITLE = "Main";
   const rich = [];
   ctx.window.fwRenderRichText = (_, text) => rich.push(text);
-  ctx.streamEl = { querySelectorAll: selector => selector.includes("fw-chat-bubble")
-    ? bodies.map(body => ({ querySelector: () => body.innerHTML })) : [] };
+  ctx.streamEl = { ...ctx.orchStream, children: [] };
   ctx.renderConversation("t3:events", {}, messages, [], true);
-  assert.ok(ctx.streamEl.innerHTML.includes(bodies[0].innerHTML));
+  assert.equal(ctx.streamEl.children[0].children[1].innerHTML, bodies[0].innerHTML);
   assert.deepEqual(rich, [messages.at(-1).content]);
   ctx.renderConversation("other", {}, messages, []);
-  assert.doesNotMatch(ctx.streamEl.innerHTML, /<details/);
+  assert.deepEqual(rich.slice(1), messages.map(m => m.content));
 });
 
 const CHILD = "thread:delegated-task:abc123";
@@ -298,7 +298,7 @@ test("delegate wake escapes hostile titles and thread ids and drops unsafe ids",
   assert.doesNotMatch(ctx.t3WakeMarkup(wakeHeader("Ok", "completed", "thread:<b>")), /fw-t3-wake-link/);
 });
 
-test("both message Copy handlers copy the raw text and reset after the same delay", async () => {
+test("one delegated message Copy handler copies raw text and resets after the feedback delay", async () => {
   const ctx = wakeCtx();
   const handlers = [], writes = [], timers = [];
   ctx.stream = {
@@ -310,19 +310,17 @@ test("both message Copy handlers copy the raw text and reset after the same dela
   vm.runInContext(section("const COPY_FEEDBACK_DURATION_MS =", "(function () {") +
     section("if (!stream.__fwDelegatedCopyBound)", "const ts = document.createElement("), ctx);
   ctx.bindT3WakeLinks(ctx.stream);
-  assert.equal(handlers.length, 2);
-  for (const click of handlers) {
-    const entry = { dataset: { rawMessage: "**raw**" } };
-    const button = { textContent: "Copy", closest: sel => sel === ".orch-entry" ? entry : null };
-    click({ target: { closest: sel => sel === ".fw-md-copy" ? button : null } });
-    await Promise.resolve();
-    assert.equal(button.textContent, "Copied");
-    const timer = timers.shift();
-    assert.equal(timer.ms, 1400);
-    timer.reset();
-    assert.equal(button.textContent, "Copy");
-  }
-  assert.deepEqual(writes, ["**raw**", "**raw**"]);
+  assert.equal(handlers.length, 2); // wake navigation and message copy
+  const entry = { dataset: { rawMessage: "**raw**" } };
+  const button = { textContent: "Copy", closest: sel => sel === ".orch-entry" ? entry : null };
+  for (const click of handlers) click({ target: { closest: sel => sel === ".fw-md-copy" ? button : null } });
+  await Promise.resolve();
+  assert.equal(button.textContent, "Copied");
+  const timer = timers.shift();
+  assert.equal(timer.ms, 1400);
+  timer.reset();
+  assert.equal(button.textContent, "Copy");
+  assert.deepEqual(writes, ["**raw**"]);
 });
 
 test("delegate wake link opens the child T3 thread without toggling the details", () => {
@@ -357,6 +355,6 @@ test("delegate wake link renders in the docked stream and binds the stream once"
   ctx.orchStream.addEventListener = () => { binds++; };
   await ctx.loadThread("t3:events", null, { id: "events" });
   await ctx.loadThread("t3:events", null, { id: "events" });
-  assert.equal(binds, 1);
-  assert.match(ctx.orchStream.children[0].children.at(-1).innerHTML, /class="fw-t3-wake-link"/);
+  assert.equal(binds, 2); // one wake handler and one copy handler, across both loads
+  assert.match(ctx.orchStream.children[0].children.find(el => el.className === "fw-md").innerHTML, /class="fw-t3-wake-link"/);
 });

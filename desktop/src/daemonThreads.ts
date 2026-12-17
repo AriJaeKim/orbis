@@ -47,6 +47,8 @@ export interface DaemonThreadClearEvent {
 
 export interface DaemonThreadRecord {
   id: string;
+  source?: string;
+  traces?: readonly unknown[];
   project_id?: string | null;
   title: string;
   provider: string;

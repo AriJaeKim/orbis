@@ -67,7 +67,7 @@ function harness(initial = {}) {
     section("const fwWorkingTurns =", "function getTraceIconMeta(") +
     section("function syncOrchWorkingBubble(", "function syncRunningComposerButtons(") +
     require("./chat_thread_selection.cjs")(html) +
-    section("let nativeT3 =", "window.__fwLoadChatThread ="), ctx);
+    require("./chat_thread_rows.cjs")(html) + section("let nativeT3 =", "window.__fwLoadChatThread ="), ctx);
   ctx.syncOrchWorkingBubble(true, "p");
   return { ctx, window, stream, store: window.PromptTraceStore,
     advance() { now += 7000; window.tick(); },

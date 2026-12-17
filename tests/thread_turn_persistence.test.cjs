@@ -84,11 +84,12 @@ test("daemon notes render as system rows, not replies", () => {
   assert.equal(kind("user"), "user");
   assert.equal(kind("assistant"), "assistant");
   assert.equal(kind(undefined), "assistant");
-  assert.equal((html.match(/const kind = fwThreadMessageKind\(/g) || []).length, 2, "both thread renderers use it");
+  assert.match(html, /renderConversation\(tid, localThr \|\| \{\}, localMsgs, \[\]\)/);
+  assert.match(html, /const kind = fwThreadMessageKind\(m.role\)/);
 });
 
 test("failure and stop notes are never sent back to the model as history", () => {
-  const start = html.indexOf("const historyPayload = (() => {");
+  const start = html.indexOf("const historyPayload = submitOpts?.history ?? (() => {");
   assert.notEqual(start, -1);
   const end = html.indexOf("})();", start) + "})();".length;
   const source = html.slice(start, end);
@@ -104,7 +105,7 @@ test("failure and stop notes are never sent back to the model as history", () =>
     row("assistant", "an answer"),
   ];
   const document = { querySelectorAll: () => rows };
-  const history = new Function("document", "prompt", `${source} return historyPayload;`)(document, "next question");
+  const history = new Function("document", "prompt", "submitOpts", `${source} return historyPayload;`)(document, "next question");
   assert.deepEqual(history, [
     { role: "user", content: "first question" },
     { role: "user", content: "try again" },

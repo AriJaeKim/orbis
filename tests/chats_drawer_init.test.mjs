@@ -22,6 +22,9 @@ const slice = (start, end) => {
   return html.slice(i, j);
 };
 scripts.push(
+  new vm.Script(createRequire(import.meta.url)("./chat_thread_rows.cjs")(html) +
+    slice("const FW_PROVIDER_LABELS =", "function getLiveRoutingTelemetry(") +
+    slice("function getTraceIconMeta(", "function syncOrchWorkingBubble(")),
   new vm.Script(slice("(function initMobileChromeAndSwipeThreads()", "// 1. Drawer header actions") + "})();"),
   new vm.Script(fs.readFileSync(new URL("../web/assets/schedule-run.js", import.meta.url), "utf8")),
   new vm.Script("(() => {" + slice("const FWS = {", "function fwsWhenAbs(") +
@@ -310,6 +313,9 @@ test("T3 work keeps the latest five nonempty messages, safely and in order on re
     await tick();
   };
   await deliver();
+  const recent = get(".fw-remote-work details");
+  assert.equal(recent.open, false);
+  recent.open = true;
   const lines = () => get(".fw-remote-work .fw-recent-work").textContent.split("\n");
   assert.deepEqual(lines().slice(0, 4), ["two", "three", "four", "<img src=x>"].map(s => "assistant · " + s));
   assert.equal(lines().length, 5);
@@ -319,6 +325,7 @@ test("T3 work keeps the latest five nonempty messages, safely and in order on re
   await tick();
   messages.push({ role: "tool", content: "next" });
   await deliver();
+  assert.ok(get(".fw-remote-work details").open);
   assert.equal(lines()[0], "assistant · three");
   assert.equal(lines().at(-1), "tool · next");
 });

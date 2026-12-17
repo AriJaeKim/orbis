@@ -115,7 +115,7 @@ function ThreadTextRow({ thread, selected, isChild, nowEpochS, onSelect, hasActi
         </span>
         <span className="threads-row-title">{thread.title}</span>
         {thread.isMain && <span className="threads-row-tag thread-main-pill" data-main-pill="true">Main</span>}
-        {thread.orchestratorProject && <span className="threads-row-tag">Orchestrator ? {thread.orchestratorProject}</span>}
+        {thread.orchestratorProject && <span className="threads-row-tag">Orchestrator · {thread.orchestratorProject}</span>}
         {thread.pinned && <span className="threads-row-tag">Pinned</span>}
         {thread.starred && <span className="threads-row-tag">Starred</span>}
         {unread > 0 && (
@@ -169,7 +169,7 @@ function ThreadCardRow({ thread, selected, isChild, nowEpochS, onSelect, hasActi
             Main
           </span>
         )}
-        {thread.orchestratorProject && <span style={BADGE_PILL_STYLE}>Orchestrator ? {thread.orchestratorProject}</span>}
+        {thread.orchestratorProject && <span style={BADGE_PILL_STYLE}>Orchestrator · {thread.orchestratorProject}</span>}
         {thread.pinned && <span style={BADGE_PILL_STYLE}>Pinned</span>}
         {thread.starred && <span style={BADGE_PILL_STYLE}>Starred</span>}
         <span
