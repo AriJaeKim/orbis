@@ -73,6 +73,7 @@ pub(super) struct CoordinatedSink {
     subscribers: Arc<Mutex<Vec<SubscriberSlot>>>,
     cancel_reasons: Arc<Mutex<HashMap<String, String>>>,
     inbox: Arc<WakeInbox>,
+    retry: std::sync::Weak<SyncSender<()>>,
 }
 
 impl CompletionSink for CoordinatedSink {
@@ -122,8 +123,12 @@ impl CompletionSink for CoordinatedSink {
             Ok(delivery::Delivery::Saved) => self.remember(event.clone()),
             Ok(delivery::Delivery::Duplicate) => return,
             // A verified terminal run can still wake its live waiters.
-            Ok(delivery::Delivery::Pending(e)) => eprintln!("completion pending retry: {e}"),
+            Ok(delivery::Delivery::Pending(e)) => {
+                self.request_retry();
+                eprintln!("completion pending retry: {e}");
+            }
             Err(e) => {
+                self.request_retry();
                 eprintln!("delegate completion delivery failed: {e}");
                 return;
             }
@@ -167,6 +172,7 @@ pub struct SessionService {
     subscribers: Arc<Mutex<Vec<SubscriberSlot>>>,
     cancel_reasons: Arc<Mutex<HashMap<String, String>>>,
     inbox: Arc<WakeInbox>,
+    retry: delivery::RetryWorker,
     worktrees: Option<Arc<dyn DelegateWorktrees>>,
     pr_watcher: std::sync::OnceLock<Arc<crate::pr_watch::PrWatcher>>,
     pub(crate) pr_watch_config: Option<PathBuf>,
@@ -192,7 +198,8 @@ impl SessionService {
             eprintln!("completion outbox unavailable: {e}");
             WakeInbox::unavailable()
         });
-        let service = Self {
+        let (retry, requests) = delivery::RetryWorker::new();
+        let mut service = Self {
             delegate_registry: crate::provider_ingest::CustomProviderStore::new(store.state_dir()),
             project_memory: crate::project_memory::Store::new(store.state_dir()),
             store: Arc::new(Mutex::new(store)),
@@ -207,11 +214,14 @@ impl SessionService {
             cancel_reasons: Arc::new(Mutex::new(HashMap::new())),
             loopback_cancels: Arc::default(),
             inbox: Arc::new(inbox),
+            retry,
             worktrees: None,
             pr_watcher: Default::default(),
             pr_watch_config: None,
             pr_watch_enabled: Default::default(),
         };
+        let sink = service.coordinated_sink();
+        service.retry.start(requests, sink);
         if let Err(e) = service.recover_completions() {
             eprintln!("completion recovery failed: {e}");
         }
@@ -336,6 +346,7 @@ impl SessionService {
             subscribers: self.subscribers.clone(),
             cancel_reasons: self.cancel_reasons.clone(),
             inbox: self.inbox.clone(),
+            retry: self.retry.sender(),
         })
     }
 
