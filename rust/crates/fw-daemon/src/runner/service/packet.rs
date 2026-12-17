@@ -13,7 +13,7 @@ impl SessionService {
         worktree: Option<&str>,
         prompt: &mut String,
     ) -> Result<(), ServiceError> {
-        self.packet(parent, isolation, worktree, prompt, false)
+        self.packet(parent, isolation, worktree, prompt, None)
             .map(|_| ())
     }
 
@@ -24,7 +24,7 @@ impl SessionService {
         isolation: Option<&WorktreeIsolation>,
         worktree: Option<&str>,
         prompt: &mut String,
-        local: bool,
+        text_envelope_bytes: Option<usize>,
     ) -> Result<bool, ServiceError> {
         let id = self.get_thread(parent)?.project_id;
         let project = id.as_deref();
@@ -44,7 +44,7 @@ impl SessionService {
             .unwrap_or_default();
         let mut data = String::new();
         let mut routine = String::new();
-        if !local {
+        if text_envelope_bytes.is_none() {
             routine = self.project_memory.preferences(project, Some(parent));
             if let Some(id) = project {
                 let query = crate::dynamic_rag::truncate_utf8_bytes(
@@ -60,7 +60,7 @@ impl SessionService {
         if source.is_none() && project.is_none() && routine.is_empty() {
             return Ok(false);
         }
-        let audience = if local {
+        let audience = if text_envelope_bytes.is_some() {
             Audience::Local
         } else {
             Audience::Delegate
@@ -69,10 +69,15 @@ impl SessionService {
         let extra = packet
             .build(
                 &rules,
-                2,
+                text_envelope_bytes.unwrap_or(2),
                 &[("routine", &routine), ("project_memory", &data)],
             )
             .map_err(invalid)?;
+        // The local packet is an admission check. The isolated worker receives only
+        // the task and its fixed no-tools envelope, never private project context.
+        if text_envelope_bytes.is_some() {
+            return Ok(!rules.is_empty());
+        }
         if !rules.is_empty() {
             prompt.push_str("\n\n");
             prompt.push_str(&rules);

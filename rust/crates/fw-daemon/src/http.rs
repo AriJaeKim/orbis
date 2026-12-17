@@ -287,6 +287,7 @@ struct BalanceContext<'a> {
     // Trusted scheduler metadata only. HTTP input cannot opt out of admission.
     inherited_auto: bool,
     prepared_project: Option<Option<&'a str>>,
+    scheduled_request_bytes: Option<usize>,
     // Supplied only by an admitted interactive prompt. Never serialize thread history to a text target.
     prompt_fingerprint: Option<&'a str>,
     prompt_history: &'a [crate::native_harness::ChatMessage],

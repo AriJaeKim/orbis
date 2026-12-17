@@ -81,19 +81,18 @@ pub(crate) fn assemble(
     let prefs = crate::project_memory::Store::new(&store.source.0).preferences(project, thread);
     let packet = Packet::new(Audience::Orchestrator, project, Some(&store.source), None);
     core.include_packet(store, project, "");
-    let spent = request.prompt.len().saturating_sub(raw.len());
+    let mut spent = request.prompt.len().saturating_sub(raw.len());
+    // Reserve every protected system message before selecting optional preferences.
+    for item in &request.history {
+        if item.role == crate::native_harness::ChatRole::System {
+            spent = spent.saturating_add(item.content.len());
+        }
+    }
     let block = packet
         .build(core.text(), spent, &[("routine", &prefs)])
         .map_err(|e| error(413, e))?;
     let mut remaining = Audience::Orchestrator.bytes() - spent - core.len() - block.len();
     // Keep protected system messages. Select only complete turns, newest first.
-    for item in &request.history {
-        if item.role == crate::native_harness::ChatRole::System {
-            remaining = remaining
-                .checked_sub(item.content.len())
-                .ok_or_else(|| error(413, "protected_context_too_large"))?;
-        }
-    }
     request.history.reverse();
     request.history.retain(|item| {
         if item.role == crate::native_harness::ChatRole::System {
