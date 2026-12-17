@@ -272,3 +272,129 @@ fn http_method_query_and_missing_store_guards() {
     let none = respond_approval_decide("POST", None, &id, &body, None, NOW_MS);
     assert_eq!(none.status, HTTP_UNAVAILABLE);
 }
+
+fn capacity_rows(s: &ApprovalInboxStore, count: usize, pending: usize) -> Vec<ApprovalRecord> {
+    let mut template = s
+        .enqueue_approval(new_approval(ApprovalRisk::Low, "Change"), NOW_MS)
+        .unwrap();
+    template.summary.clear();
+    (0..count)
+        .map(|i| {
+            let mut row = template.clone();
+            row.id = format!("apr-{i}");
+            if i >= pending {
+                // The first request was decided last. Other decisions tie.
+                row.decided = Some(DecisionRecord {
+                    decision: ApprovalDecision::Approve,
+                    attempt_id: format!("attempt-{i}"),
+                    actor: "ariel".into(),
+                    note: Some("looks good".into()),
+                    decided_at_ms: if i == pending { NOW_MS + 3 } else { NOW_MS + 2 },
+                });
+            }
+            row
+        })
+        .collect()
+}
+
+fn seed_exact_byte_limit(s: &ApprovalInboxStore, mut rows: Vec<ApprovalRecord>) {
+    let initial = serde_json::to_vec_pretty(&InboxFile {
+        schema_version: APPROVAL_INBOX_SCHEMA_VERSION,
+        items: &rows,
+    })
+    .unwrap();
+    let mut remaining = MAX_APPROVAL_INBOX_FILE_BYTES - initial.len();
+    for row in &mut rows {
+        let wide = (remaining / 4).min(MAX_APPROVAL_SUMMARY_LEN);
+        let narrow = (remaining - wide * 4).min(MAX_APPROVAL_SUMMARY_LEN - wide);
+        row.summary = "\u{1f680}".repeat(wide) + &"x".repeat(narrow);
+        remaining -= row.summary.len();
+    }
+    assert_eq!(remaining, 0);
+    s.save(rows.clone()).unwrap();
+    assert_eq!(
+        std::fs::read(s.path()).unwrap().len(),
+        MAX_APPROVAL_INBOX_FILE_BYTES
+    );
+    assert_eq!(s.load().unwrap(), rows);
+}
+
+#[test]
+fn full_inbox_compacts_for_multibyte_decision_and_replays_after_restart() {
+    let s = store("fw-approval-bytes");
+    seed_exact_byte_limit(&s, capacity_rows(&s, 900, 2));
+    let before = s.load().unwrap();
+    let body = serde_json::to_vec(&json!({
+        "decision": "approve", "revision": before[0].revision, "attemptId": "lost",
+        "actor": "ariel", "note": "\u{1f680}".repeat(MAX_APPROVAL_NOTE_LEN)
+    }))
+    .unwrap();
+    assert_eq!(decide(&s, "apr-0", &body).status, HTTP_OK);
+
+    let reopened = ApprovalInboxStore::new(s.state_dir.clone());
+    let saved = std::fs::read(s.path()).unwrap();
+    assert!(saved.len() <= MAX_APPROVAL_INBOX_FILE_BYTES);
+    assert_eq!(reopened.list_pending().unwrap(), vec![before[1].clone()]);
+    // The new receipt predates all prior receipts by clock time. Only the
+    // two oldest eligible receipts are needed to accommodate its note.
+    assert_eq!(reopened.load().unwrap().len(), before.len() - 2);
+    for id in ["apr-3", "apr-4"] {
+        assert_eq!(reopened.get(id), Err(ApprovalError::NotFound));
+    }
+    let recent = decide_body("approve", &before[2].revision, "attempt-2");
+    assert_eq!(decide(&reopened, "apr-2", &recent).status, HTTP_OK);
+    assert_eq!(decide(&reopened, "apr-0", &body).status, HTTP_OK);
+    assert_eq!(decide(&reopened, "apr-0", &recent).status, HTTP_CONFLICT);
+    assert_eq!(std::fs::read(s.path()).unwrap(), saved);
+}
+
+#[test]
+fn exact_byte_limit_allows_short_decision_or_enqueue_with_one_eviction() {
+    for enqueue in [false, true] {
+        let s = store("fw-approval-single-eviction");
+        let rows = capacity_rows(&s, 900, 1);
+        let body = decide_body("approve", &rows[0].revision, "short");
+        seed_exact_byte_limit(&s, rows);
+        if enqueue {
+            let added = s
+                .enqueue_approval(new_approval(ApprovalRisk::Low, "Next"), NOW_MS)
+                .unwrap();
+            assert_eq!(s.get(&added.id).unwrap(), added);
+            assert_eq!(s.list_pending().unwrap().len(), 2);
+            assert_eq!(s.load().unwrap().len(), 900);
+        } else {
+            assert_eq!(decide(&s, "apr-0", &body).status, HTTP_OK);
+            assert_eq!(s.load().unwrap().len(), 899);
+        }
+        assert_eq!(s.get("apr-2"), Err(ApprovalError::NotFound));
+        assert!(s.get("apr-1").is_ok());
+    }
+}
+
+#[test]
+fn enqueue_at_record_limit_evicts_by_decision_time_then_file_order() {
+    let s = store("fw-approval-count");
+    s.save(capacity_rows(&s, MAX_APPROVAL_RECORDS, 1)).unwrap();
+    let added = s
+        .enqueue_approval(new_approval(ApprovalRisk::Low, "Next"), NOW_MS)
+        .unwrap();
+    assert_eq!(s.load().unwrap().len(), MAX_APPROVAL_RECORDS);
+    assert_eq!(s.get("apr-2"), Err(ApprovalError::NotFound));
+    assert!(s.get("apr-1").is_ok());
+    assert!(s.get("apr-3").is_ok());
+    assert_eq!(s.list_pending().unwrap()[1], added);
+}
+
+#[test]
+fn no_eligible_receipts_returns_capacity_without_overwriting_pending() {
+    let s = store("fw-approval-no-room");
+    // A preexisting file can exceed the enqueue cap and still pass load.
+    let rows = capacity_rows(&s, 900, 900);
+    let body = decide_body("approve", &rows[0].revision, "no-room");
+    seed_exact_byte_limit(&s, rows);
+    let original = std::fs::read(s.path()).unwrap();
+    let response = decide(&s, "apr-0", &body);
+    assert_eq!(response.status, HTTP_TOO_MANY_REQUESTS);
+    assert_eq!(body_json(&response)["error"]["code"], "approval_queue_full");
+    assert_eq!(std::fs::read(s.path()).unwrap(), original);
+}

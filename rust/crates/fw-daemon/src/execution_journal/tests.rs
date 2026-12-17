@@ -322,7 +322,7 @@ fn recovery_probe_only_blocks_while_submitted_and_recent() {
         else {
             panic!("expected new probe");
         };
-        (ticket.assign(t3_assignment(true)).unwrap(), ticket)
+        (ticket.assign(t3_assignment(true)).unwrap().is_some(), ticket)
     };
     let (assigned, orphan) = assign("orphan");
     assert!(assigned);
@@ -343,6 +343,43 @@ fn recovery_probe_only_blocks_while_submitted_and_recent() {
 }
 
 #[test]
+fn start_deadline_releases_only_unbound_slots_and_fences_late_acknowledgements() {
+    let dir = crate::storage::tests::temp_root("t3-start-deadline");
+    let prepare = |id| {
+        Ticket::begin_submitted(&dir, worker::SCOPE, id, &"review", id, None).unwrap()
+    };
+    let binding = |id: &str| worker::Binding {
+        run_id: id.into(),
+        worker_id: format!("worker-{id}"),
+        provider: crate::dispatch_eval::ProviderKind::Codex,
+        model: "gpt-6.2-sol".into(),
+        worktree: false,
+    };
+    for id in ["lost", "running"] {
+        let Admission::New(ticket) = prepare(id) else { panic!("expected new reservation") };
+        let deadline = ticket.assign(t3_assignment(false)).unwrap().unwrap();
+        assert!(deadline > Utc::now().timestamp_millis());
+    }
+    worker::report(&dir, "running", binding("running"), None).unwrap().unwrap();
+    assert_eq!(worker::active_count(&dir).unwrap(), 2);
+    mutate(&dir, |rows, now| {
+        for row in rows {
+            row.prepared_ms = now - 86_400_000;
+            row.submitted_ms = Some(row.prepared_ms);
+        }
+        Ok(((), true))
+    }).unwrap();
+    // A late report can arrive before any periodic reconciliation.
+    assert!(worker::report(&dir, "lost", binding("lost"), None).unwrap().is_none());
+    reconcile(&dir).unwrap();
+    assert_eq!(worker::active_count(&dir).unwrap(), 1);
+    assert!(matches!(prepare("lost"), Admission::Replay(r) if r.phase == Phase::OutcomeUnknown));
+    assert!(matches!(prepare("running"), Admission::Replay(r) if r.phase == Phase::Submitted));
+    assert!(worker::report(&dir, "lost", binding("lost"), None).unwrap().is_none());
+    assert!(matches!(prepare("other"), Admission::New(_)));
+}
+
+#[test]
 fn reported_gateway_failure_survives_ttl_and_can_be_reconciled() {
     let dir = crate::storage::tests::temp_root("t3-gateway-unknown");
     let prepare = |id, root| {
@@ -351,7 +388,7 @@ fn reported_gateway_failure_survives_ttl_and_can_be_reconciled() {
     let Admission::New(ticket) = prepare("original", "first") else {
         panic!("expected new assignment");
     };
-    assert!(ticket.assign(t3_assignment(false)).unwrap());
+    assert!(ticket.assign(t3_assignment(false)).unwrap().is_some());
     let binding = || worker::Binding {
         run_id: "first".into(),
         worker_id: "worker-1".into(),

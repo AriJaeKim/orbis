@@ -325,19 +325,21 @@ fn read_window(window: &Value, expected_min: Option<u64>, now_s: f64) -> WindowR
     }
 }
 
-/// Extract the countdown from a window that has passed `read_window`. If the two
-/// timestamp encodings disagree, the usage percentage still applies to normal pacing.
-fn reset_countdown_s(window: &Value, now_s: f64, duration_mins: u64) -> Option<f64> {
+/// Conflicting timestamps leave the percentage usable for normal pacing.
+fn window_reset_s(window: &Value) -> Option<f64> {
     let epoch = window["resets_at_epoch"].as_f64();
     let timestamp = parse_timestamp_s(&window["resets_at"]);
-    let reset_at = match (epoch, timestamp) {
+    match (epoch, timestamp) {
         (Some(epoch), Some(timestamp)) => {
             ((epoch - timestamp).abs() <= RESET_ROUNDING_TOLERANCE_S)
                 .then_some(epoch.max(timestamp))
         }
         _ => epoch.or(timestamp),
-    }?;
-    let seconds = reset_at - now_s;
+    }
+}
+
+fn reset_countdown_s(window: &Value, now_s: f64, duration_mins: u64) -> Option<f64> {
+    let seconds = window_reset_s(window)? - now_s;
     (seconds <= duration_mins as f64 * SECONDS_PER_MINUTE).then_some(seconds)
 }
 
@@ -495,130 +497,98 @@ fn quota_window_reset_ms(
     now: DateTime<Utc>,
     allow_reported_rate_limit: bool,
 ) -> Option<i64> {
-    let meters = &status["meters"];
-    let meter = match provider {
-        "claude" | "codex" => meters.get(provider)?,
-        "antigravity" => meters.get("antigravity")
-            .or_else(|| meters.get("gemini"))
-            .or_else(|| status.get("gemini_meter"))?,
-        _ => return None,
-    };
-    if is_demo_object(status)
-        || meter["ok"] != true
-        || meter["stale"] == true
-        || meter["reset_invalid"] == true
-        || is_demo_object(meter)
-        || is_timestamp_stale(&meter["as_of"], now)
-    {
+    if is_demo_object(status) {
         return None;
     }
+    let provider = match provider {
+        "claude" => ProviderKind::Claude,
+        "codex" => ProviderKind::Codex,
+        "antigravity" => ProviderKind::Antigravity,
+        _ => return None,
+    };
+    let meter = cloud_meter(status, provider)?;
+    let selected = select_quota_windows(meter, provider, now).ok()?;
     let now_s = now.timestamp_millis() as f64 / MILLIS_PER_SECOND;
-    let windows = ["five_hour", "seven_day", "weekly", "primary", "secondary"]
-        .iter()
-        .filter_map(|key| {
-            let window = &meter[*key];
-            let WindowReading::Valid(pct) = read_window(window, None, now_s) else {
-                return None;
-            };
-            let epoch = window.get("resets_at_epoch").and_then(Value::as_f64);
-            let timestamp = parse_timestamp_s(&window["resets_at"]);
-            let reset = match (epoch, timestamp) {
-                (Some(epoch), Some(timestamp))
-                    if (epoch - timestamp).abs() > RESET_ROUNDING_TOLERANCE_S =>
-                {
-                    return None;
-                }
-                (Some(epoch), Some(timestamp)) => Some(epoch.max(timestamp)),
-                _ => epoch.or(timestamp),
-            };
-            let reset = fw_core::providers::known_reset_at(reset)?;
-            Some((pct, (reset * MILLIS_PER_SECOND).ceil() as i64))
-        });
-    // Exhausted windows take precedence over the provider-level rate-limit
-    // flag, which does not identify the window or the cause of the limit.
-    let mut exhausted = None;
-    let mut reported = None;
-    let mut conflicting = false;
-    for (pct, reset) in windows {
-        if pct >= QUOTA_EXHAUSTED_PCT {
-            exhausted = Some(exhausted.map_or(reset, |previous: i64| previous.max(reset)));
-        }
-        conflicting |= reported.is_some_and(|previous| previous != reset);
-        reported = Some(reset);
+    // A known exhausted window can establish a hold even when its peer is
+    // missing or unusable. Dispatch still requires all applicable windows.
+    let exhausted = [selected.session, selected.weekly]
+        .into_iter()
+        .filter_map(|result| result.ok().flatten())
+        .filter(|window| window.pct >= QUOTA_EXHAUSTED_PCT)
+        .filter_map(|window| reset_ms(window.reset_in_s.map(|seconds| now_s + seconds)))
+        .max();
+    if exhausted.is_some()
+        || !allow_reported_rate_limit
+        || meter["limit_reached"] != "rate_limit_reached"
+    {
+        return exhausted;
     }
-    exhausted.or_else(|| {
-        (allow_reported_rate_limit
-            && !conflicting
-            && meter["limit_reached"] == "rate_limit_reached")
-            .then_some(reported)
-            .flatten()
-    })
+
+    // An explicit provider limit can report an unlabeled reset (e.g. Codex
+    // primary without window_min). Only use it when all known resets agree.
+    let mut resets = ["five_hour", "seven_day", "weekly", "primary", "secondary"]
+        .into_iter()
+        .filter_map(|key| {
+            let window = &meter[key];
+            if !matches!(read_window(window, None, now_s), WindowReading::Valid(_)) {
+                return None;
+            }
+            reset_ms(window_reset_s(window))
+        });
+    let first = resets.next()?;
+    resets.all(|reset| reset == first).then_some(first)
 }
 
-fn read_cloud_meter(status: &Value, provider: ProviderKind, now: DateTime<Utc>) -> MeterReading {
-    let meters_obj = status.get("meters").and_then(Value::as_object);
-    let meter: Option<&Value> = match (meters_obj, provider) {
-        (Some(meters), ProviderKind::Claude) => meters.get("claude"),
-        (Some(meters), ProviderKind::Codex) => meters.get("codex"),
-        (Some(meters), ProviderKind::Antigravity) => meters
+fn reset_ms(reset_s: Option<f64>) -> Option<i64> {
+    fw_core::providers::known_reset_at(reset_s)
+        .map(|reset| (reset * MILLIS_PER_SECOND).ceil() as i64)
+}
+
+fn cloud_meter(status: &Value, provider: ProviderKind) -> Option<&Value> {
+    let meters = &status["meters"];
+    match provider {
+        ProviderKind::Antigravity => meters
             .get("antigravity")
             .or_else(|| meters.get("gemini"))
             .or_else(|| status.get("gemini_meter")),
-        (None, ProviderKind::Claude) => {
-            // Minimal legacy status without `meters` map: accept top-level Claude
-            // `session_pct` only when status has no error, is not stale, and is not demo.
-            if !status["error"].is_null()
-                || status["stale"] == Value::Bool(true)
-                || status["reset_invalid"] == Value::Bool(true)
-            {
-                return MeterReading::Unusable("unknown_telemetry");
-            }
-            if is_timestamp_stale(&status["snapshot_at"], now) {
-                return MeterReading::Unusable("stale_telemetry");
-            }
-            let Some(session_pct) = valid_pct(&status["session_pct"]) else {
-                return MeterReading::Unusable("unknown_telemetry");
-            };
-            let weekly_pct = valid_pct(&status["weekly_pct"]);
-            if provider.has_weekly_quota() && weekly_pct.is_none() {
-                return MeterReading::Unusable("unknown_telemetry");
-            }
-            return MeterReading::Known {
-                session: Some(QuotaWindow::without_reset(session_pct)),
-                weekly: weekly_pct.map(QuotaWindow::without_reset),
-                limit_reached: false,
-            };
-        }
-        (None, ProviderKind::Antigravity) => status.get("gemini_meter"),
-        (None, ProviderKind::Codex) => None,
-        (_, ProviderKind::Bonsai | ProviderKind::Qwen4) => unreachable!("local provider"),
-    };
+        _ => meters.get(provider.as_str()),
+    }
+    .filter(|meter| meter.is_object())
+}
 
-    let Some(meter) = meter.filter(|v| v.is_object()) else {
-        return MeterReading::Unusable("unknown_telemetry");
-    };
+struct SelectedQuotaWindows {
+    session: Result<Option<QuotaWindow>, &'static str>,
+    weekly: Result<Option<QuotaWindow>, &'static str>,
+    weekly_only_codex: bool,
+}
+
+fn select_quota_windows(
+    meter: &Value,
+    provider: ProviderKind,
+    now: DateTime<Utc>,
+) -> Result<SelectedQuotaWindows, &'static str> {
     if is_demo_object(meter) {
-        return MeterReading::Unusable("demo_telemetry");
+        return Err("demo_telemetry");
     }
     if meter["stale"] == Value::Bool(true) {
-        return MeterReading::Unusable("stale_telemetry");
+        return Err("stale_telemetry");
     }
     if meter["ok"] != Value::Bool(true) || meter["reset_invalid"] == Value::Bool(true) {
-        return MeterReading::Unusable("unknown_telemetry");
+        return Err("unknown_telemetry");
     }
     if is_timestamp_stale(&meter["as_of"], now) {
-        return MeterReading::Unusable("stale_telemetry");
+        return Err("stale_telemetry");
     }
     if let Some(age_min) = meter.get("age_min").and_then(Value::as_f64)
         && (!age_min.is_finite()
             || age_min * 60.0 > DEFAULT_MAX_TELEMETRY_AGE_S
             || age_min * 60.0 < -FUTURE_SKEW_S)
     {
-        return MeterReading::Unusable("stale_telemetry");
+        return Err("stale_telemetry");
     }
 
-    let now_s = now.timestamp_millis() as f64 / 1000.0;
-    let (session_pct, weekly_only_codex) = match resolve_window_group(
+    let now_s = now.timestamp_millis() as f64 / MILLIS_PER_SECOND;
+    let session = resolve_window_group(
         &[
             (&meter["five_hour"], None),
             (&meter["primary"], Some(SESSION_WINDOW_MINS)),
@@ -626,17 +596,12 @@ fn read_cloud_meter(status: &Value, provider: ProviderKind, now: DateTime<Utc>) 
         &meter["session_pct"],
         SESSION_WINDOW_MINS,
         now_s,
-    ) {
-        Ok(Some(pct)) => (Some(pct), false),
-        Ok(None) if provider == ProviderKind::Codex && is_confirmed_weekly_only_codex(meter) => {
-            (None, true)
-        }
-        Ok(None) => return MeterReading::Unusable("unknown_telemetry"),
-        Err(why) => return MeterReading::Unusable(why),
-    };
-
-    let weekly_pct = if weekly_only_codex {
-        match resolve_window_group(
+    );
+    let weekly_only_codex = matches!(session, Ok(None))
+        && provider == ProviderKind::Codex
+        && is_confirmed_weekly_only_codex(meter);
+    let weekly = if weekly_only_codex {
+        resolve_window_group(
             &[
                 (&meter["weekly"], Some(WEEKLY_WINDOW_MINS)),
                 (&meter["primary"], Some(WEEKLY_WINDOW_MINS)),
@@ -645,12 +610,9 @@ fn read_cloud_meter(status: &Value, provider: ProviderKind, now: DateTime<Utc>) 
             &Value::Null,
             WEEKLY_WINDOW_MINS,
             now_s,
-        ) {
-            Ok(pct) => pct,
-            Err(why) => return MeterReading::Unusable(why),
-        }
+        )
     } else {
-        match resolve_window_group(
+        resolve_window_group(
             &[
                 (&meter["seven_day"], None),
                 (&meter["weekly"], None),
@@ -659,10 +621,58 @@ fn read_cloud_meter(status: &Value, provider: ProviderKind, now: DateTime<Utc>) 
             &meter["weekly_pct"],
             WEEKLY_WINDOW_MINS,
             now_s,
-        ) {
-            Ok(pct) => pct,
-            Err(why) => return MeterReading::Unusable(why),
+        )
+    };
+    Ok(SelectedQuotaWindows {
+        session,
+        weekly,
+        weekly_only_codex,
+    })
+}
+
+fn read_cloud_meter(status: &Value, provider: ProviderKind, now: DateTime<Utc>) -> MeterReading {
+    if provider == ProviderKind::Claude && !status["meters"].is_object() {
+        // Minimal legacy status without `meters` map: accept top-level Claude
+        // `session_pct` only when status has no error, is not stale, and is not demo.
+        if !status["error"].is_null()
+            || status["stale"] == Value::Bool(true)
+            || status["reset_invalid"] == Value::Bool(true)
+        {
+            return MeterReading::Unusable("unknown_telemetry");
         }
+        if is_timestamp_stale(&status["snapshot_at"], now) {
+            return MeterReading::Unusable("stale_telemetry");
+        }
+        let Some(session_pct) = valid_pct(&status["session_pct"]) else {
+            return MeterReading::Unusable("unknown_telemetry");
+        };
+        let weekly_pct = valid_pct(&status["weekly_pct"]);
+        if provider.has_weekly_quota() && weekly_pct.is_none() {
+            return MeterReading::Unusable("unknown_telemetry");
+        }
+        return MeterReading::Known {
+            session: Some(QuotaWindow::without_reset(session_pct)),
+            weekly: weekly_pct.map(QuotaWindow::without_reset),
+            limit_reached: false,
+        };
+    }
+    let Some(meter) = cloud_meter(status, provider) else {
+        return MeterReading::Unusable("unknown_telemetry");
+    };
+    let selected = match select_quota_windows(meter, provider, now) {
+        Ok(selected) => selected,
+        Err(why) => return MeterReading::Unusable(why),
+    };
+    let session_pct = match selected.session {
+        Ok(None) if !selected.weekly_only_codex => {
+            return MeterReading::Unusable("unknown_telemetry");
+        }
+        Ok(pct) => pct,
+        Err(why) => return MeterReading::Unusable(why),
+    };
+    let weekly_pct = match selected.weekly {
+        Ok(pct) => pct,
+        Err(why) => return MeterReading::Unusable(why),
     };
     if provider.has_weekly_quota() && weekly_pct.is_none() {
         return MeterReading::Unusable("unknown_telemetry");
@@ -1315,6 +1325,117 @@ mod tests {
                 }
             }
         })
+    }
+
+    #[test]
+    fn quota_resets_use_dispatch_freshness_and_window_priority() {
+        let now = now();
+        let reset = now.timestamp() + 7200;
+        let mut status = healthy_meters(100.0, 5.0, 5.0);
+        status["meters"]["claude"]["five_hour"]["resets_at_epoch"] = json!(reset);
+        for age in [240, -240] {
+            status["meters"]["claude"]["age_min"] = json!(age);
+            assert!(matches!(
+                read_cloud_meter(&status, ProviderKind::Claude, now),
+                MeterReading::Unusable("stale_telemetry")
+            ));
+            assert_eq!(schedule_quota_reset_ms(&status, "claude", now), None);
+            assert_eq!(exhausted_reset_ms(&status, "claude", now), None);
+        }
+
+        let mut status = healthy_meters(15.0, 5.0, 5.0);
+        for (key, minutes) in [
+            ("primary", 30),
+            ("primary", 300),
+            ("weekly", 10080),
+            ("secondary", 10080),
+        ] {
+            status["meters"]["claude"][key] =
+                json!({"pct": 100, "window_min": minutes, "resets_at_epoch": reset});
+            assert!(matches!(
+                read_cloud_meter(&status, ProviderKind::Claude, now),
+                MeterReading::Known { session: Some(s), weekly: Some(w), .. }
+                    if s.pct == 15.0 && w.pct == 35.0
+            ));
+            assert_eq!(schedule_quota_reset_ms(&status, "claude", now), None);
+            assert_eq!(exhausted_reset_ms(&status, "claude", now), None);
+        }
+        status["meters"]["claude"]["five_hour"] = json!({"reset_passed": true});
+        assert_eq!(schedule_quota_reset_ms(&status, "claude", now), None);
+    }
+
+    #[test]
+    fn quota_resets_keep_independent_evidence_and_latest_exhaustion() {
+        let now = now();
+        let session = now.timestamp() + 900;
+        let weekly = now.timestamp() + 86400;
+        let mut status = healthy_meters(5.0, 5.0, 100.0);
+        status["meters"]["gemini"]["primary"]["resets_at_epoch"] = json!(session);
+        status["meters"]["gemini"]["secondary"] = Value::Null;
+        let check = |status: &Value, reset: i64| {
+            let expected = Some(reset * 1000);
+            assert_eq!(schedule_quota_reset_ms(status, "antigravity", now), expected);
+            assert_eq!(exhausted_reset_ms(status, "antigravity", now), expected);
+        };
+        check(&status, session);
+        status["meters"]["gemini"]["secondary"] =
+            json!({"pct": 100, "window_min": 10080, "resets_at_epoch": weekly});
+        check(&status, weekly);
+        status["meters"]["gemini"]["primary"]["reset_invalid"] = json!(true);
+        check(&status, weekly);
+
+        // Wrong-duration generic slots alone are not quota evidence either.
+        status["meters"]["gemini"]["primary"] =
+            json!({"pct": 100, "window_min": 30, "resets_at_epoch": session});
+        status["meters"]["gemini"]["secondary"]["window_min"] = json!(300);
+        assert_eq!(schedule_quota_reset_ms(&status, "antigravity", now), None);
+    }
+
+    #[test]
+    fn quota_resets_recognize_weekly_only_codex_primary_with_plan_evidence() {
+        let now = now();
+        let reset = now.timestamp() + 86400;
+        let mut meter = codex_from_app_server(json!({
+            "rateLimitsByLimitId": {"codex": {
+                "limitId": "codex", "planType": "pro",
+                "primary": {"windowDurationMins": 10080, "usedPercent": 100, "resetsAt": reset},
+                "secondary": null
+            }}
+        }));
+        assert_eq!(meter["five_hour_applicable"], false);
+        // Keep just the original generic slot, without the normalized alias.
+        meter["weekly"] = Value::Null;
+        let mut status = json!({"meters": {"codex": meter}});
+        assert!(matches!(
+            read_cloud_meter(&status, ProviderKind::Codex, now),
+            MeterReading::Known { session: None, weekly: Some(w), .. } if w.pct == 100.0
+        ));
+        assert_eq!(
+            schedule_quota_reset_ms(&status, "codex", now),
+            Some(reset * 1000)
+        );
+        status["meters"]["codex"]["plan_type"] = json!("unknown");
+        assert_eq!(schedule_quota_reset_ms(&status, "codex", now), None);
+    }
+
+    #[test]
+    fn reported_limit_requires_an_unambiguous_reset_and_only_holds_schedules() {
+        let now = now();
+        let reset = now.timestamp() + 900;
+        let mut status = json!({"meters": {"codex": {
+            "ok": true, "as_of": now.timestamp(), "limit_reached": "rate_limit_reached",
+            "primary": {"pct": 80, "resets_at_epoch": reset}
+        }}});
+        assert_eq!(
+            schedule_quota_reset_ms(&status, "codex", now),
+            Some(reset * 1000)
+        );
+        assert_eq!(exhausted_reset_ms(&status, "codex", now), None);
+        status["meters"]["codex"]["secondary"] = json!({"pct": 10, "resets_at_epoch": reset + 60});
+        assert_eq!(schedule_quota_reset_ms(&status, "codex", now), None);
+        status["meters"]["codex"]["secondary"] = Value::Null;
+        status["meters"]["codex"]["limit_reached"] = json!("workspace_limit_reached");
+        assert_eq!(schedule_quota_reset_ms(&status, "codex", now), None);
     }
 
     pub(super) fn req(task_kind: TaskKind, risk_level: RiskLevel) -> DispatchEvalRequest {

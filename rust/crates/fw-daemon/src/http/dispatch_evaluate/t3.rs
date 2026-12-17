@@ -130,14 +130,14 @@ pub(super) fn respond(
                     outcome: None,
                     projected: false,
                 };
-                let assigned = match reserve(provider.as_str()) {
+                let deadline = match reserve(provider.as_str()) {
                     Ok(_reservation) => ticket.assign(assignment).map_err(unavailable)?,
                     Err(denial) => {
                         plan.hold_for(&denial);
-                        false
+                        None
                     }
                 };
-                if assigned {
+                if let Some(start_deadline_ms) = deadline {
                     let (driver, option) = match provider {
                         ProviderKind::Claude => ("claudeAgent", "effort"),
                         ProviderKind::Codex => ("codex", "reasoningEffort"),
@@ -155,6 +155,7 @@ pub(super) fn respond(
                         200,
                         &json!({
                             "schema_version":SCHEMA_VERSION, "run_id": run_id, "launch":true,
+                            "start_deadline_ms":start_deadline_ms,
                             "provider":provider, "model":model, "worktree":worktree, "recovery_probe":recovery_probe,
                             "transport":{"clientRequestId":run_id,"role":role,
                                 "isolation":if worktree {"worktree"} else {"shared"},
