@@ -65810,10 +65810,11 @@ function fwRecentWork(host, work) {
       const revise = rows => rows.flatMap(t => "t3:" + t.id !== id ? [t] : deleting ? [] : [{ ...t, ...result.thread, id: t.id }]);
       t3Page = revise(t3Page);
       t3Snapshot = revise(t3Snapshot);
+      if (deleting) await window.FW_PROJECTS_API?.sync();
       window.__fwT3Threads = bridgeRows();
       t3Render();
     }
-    if (deleting) window.FW_PROJECTS_API?.sync();
+    if (deleting && !id.startsWith("t3:")) window.FW_PROJECTS_API?.sync();
     threadPolls.clear();
     const matches = (thread) => String(thread.thread_id || thread.id || "") === id;
     const existing = allThreads.find(matches) || archivedThreads.find(matches);
@@ -66765,7 +66766,7 @@ function fwRecentWork(host, work) {
   }
   const T3_RECENT_ROWS = 3;
   function bridgeRows() {
-    const rows = new Map([...t3Page, ...t3Snapshot].map(t => [t.id, { ...t, id: "t3:" + t.id, source: "T3" }]));
+    const rows = new Map([...t3Snapshot, ...t3Page].map(t => [t.id, { ...t, id: "t3:" + t.id, source: "T3" }]));
     for (const p of window.FW_PROJECTS_API?.list() || []) {
       const id = p.orchestrator_thread_id;
       if (id?.startsWith("t3:") && !rows.has(id.slice(3))) rows.set(id.slice(3), { id, title: p.name, source: "T3" });
@@ -66903,11 +66904,11 @@ function fwRecentWork(host, work) {
     const runningIds = collectRunningIdSet();
     const viewingArchive = activeFilter === "archived";
     const external = window.__fwT3Threads || [];
-    if (!isSearch && (activeFilter === "all" || viewingArchive)) items = (items || []).concat(external);
+    if (!isSearch && activeFilter === "all") items = (items || []).concat(external);
     const persistedById = new Map(
       allThreads.concat(archivedThreads, external).map((thread) => [String(thread.thread_id || thread.id || ""), thread])
     );
-    if (!isSearch && viewingArchive) items = archivedThreads;
+    if (!isSearch && viewingArchive) items = archivedThreads.concat(external);
     let filtered;
     if (!isSearch && activeFilter === "scheduled") {
       filtered = collectScheduledItems();
