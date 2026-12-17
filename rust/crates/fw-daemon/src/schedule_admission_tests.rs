@@ -87,6 +87,9 @@ mod schedule_admission_tests {
         ] {
             let exec = Arc::new(StubPromptExecutor::new("ok"));
             let (mut status, mut providers) = cloud_snapshot_for_test()().unwrap();
+            // Disable other providers so quota-exhausted pins cannot fall back to another provider.
+            providers["claude"]["enabled"] = json!(false);
+            providers["antigravity"] = json!({ "enabled": false });
             match case {
                 "reserve" => status["meters"]["codex"]["five_hour"]["pct"] = json!(90),
                 "cap" => status["meters"]["codex"]["weekly"]["pct"] = json!(100),
