@@ -13,7 +13,7 @@ function element() {
 }
 
 test("project preview reads the saved conversation and ignores a late previous project", async () => {
-  const window = {};
+  const window = { V1_ROUTES: { getThreads: "/v1/threads" } };
   const requests = new Map();
   vm.runInNewContext(source, { window, document: { createElement: element },
     fetch: url => new Promise(resolve => requests.set(url, resolve)) });

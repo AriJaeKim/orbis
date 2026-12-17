@@ -7,7 +7,12 @@
     container.replaceChildren();
     if (!id) return;
     try {
-      const response = await fetch("/v1/threads/" + encodeURIComponent(id), { credentials: "same-origin" });
+      const response = typeof window.fwReadThread === "function"
+        ? await window.fwReadThread(id)
+        : await (async () => {
+            const routes = window.V1_ROUTES || (await import("./generated/v1-routes.js")).V1_ROUTES;
+            return fetch(routes.getThreads + "/" + encodeURIComponent(id), { credentials: "same-origin" });
+          })();
       if (!response.ok) throw new Error("Thread unavailable");
       const data = await response.json();
       if (pending.get(container) !== ticket) return;
