@@ -222,7 +222,7 @@ pub fn parse_patch_body(body: &[u8]) -> Result<UiThemePatch, UiThemeError> {
     if let Some(ref style) = patch.interface_style {
         validate_interface_style(style)?;
     }
-    if let Some(ref density) = patch.sidebar_rows.as_ref().and_then(|s| s.density.as_ref()) {
+    if let Some(density) = patch.sidebar_rows.as_ref().and_then(|s| s.density.as_ref()) {
         validate_sidebar_density(density)?;
     }
     Ok(patch)
