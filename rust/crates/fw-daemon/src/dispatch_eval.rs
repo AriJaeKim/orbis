@@ -20,7 +20,7 @@
 //!   `hooks`, `auth`, `secrets`, `install`, `neon_merge`, `gate_queue`,
 //!   `migrations`, `deploy`) automatically escalates `risk_level` to `high`.
 //! - **Task-aligned model catalog:** eliminates "always flagship high" habits
-//!   and never recommends forbidden models such as `gemini-4-carbon`.
+//!   and never recommends forbidden models.
 #![forbid(unsafe_code)]
 
 pub(crate) mod usage;
@@ -70,7 +70,11 @@ const MILLIS_PER_SECOND: f64 = 1000.0;
 const RESET_ROUNDING_TOLERANCE_S: f64 = 1.0;
 
 /// Models that must never be recommended by the deterministic evaluator.
-pub const FORBIDDEN_MODELS: [&str; 1] = ["gemini-4-carbon"];
+#[cfg(not(test))]
+pub const FORBIDDEN_MODELS: &[&str] = &[];
+// Keep denylist regression coverage independent of real provider availability.
+#[cfg(test)]
+pub const FORBIDDEN_MODELS: &[&str] = &["gemini-4-blocked"];
 
 /// Path markers that automatically escalate `risk_level` to `high`.
 pub const HIGH_RISK_PATH_MARKERS: [&str; 13] = [
@@ -1792,7 +1796,7 @@ mod tests {
     }
 
     #[test]
-    fn gemini_4_carbon_is_never_recommended_for_any_input() {
+    fn gemini_4_blocked_is_never_recommended_for_any_input() {
         let snap = healthy_meters(95.0, 95.0, 5.0);
         for task_kind in [
             TaskKind::Review,
@@ -1815,12 +1819,12 @@ mod tests {
                         prompt_context: None,
                     };
                     let d = evaluate_at(&r, &snap, &json!({}), None, now());
-                    assert_ne!(d.model.as_deref(), Some("gemini-4-carbon"));
+                    assert_ne!(d.model.as_deref(), Some("gemini-4-blocked"));
                     if let Some(fb) = &d.fallback {
-                        assert_ne!(fb.model, "gemini-4-carbon");
+                        assert_ne!(fb.model, "gemini-4-blocked");
                     }
                     for c in &d.considered_providers {
-                        assert_ne!(c.model.as_deref(), Some("gemini-4-carbon"));
+                        assert_ne!(c.model.as_deref(), Some("gemini-4-blocked"));
                     }
                 }
             }

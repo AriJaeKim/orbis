@@ -324,6 +324,11 @@ pub(super) fn select_provider(
         None
     };
 
+    let effort = match resolved_model.as_deref() {
+        Some(model) if fw_core::direct_cli_runner::is_carbon(model) =>
+            fw_core::direct_cli_runner::agy_effort(model, effort.as_deref()).map(str::to_owned),
+        _ => effort,
+    };
     Ok(SelectedProvider {
         target: PromptTarget {
             provider,

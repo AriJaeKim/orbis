@@ -39,8 +39,10 @@ function setup(storage = new Map()) {
   vm.runInContext([
     'const instanceIds = new Map(), apiProfiles = new Map(), CUSTOMIZE_STORAGE_KEY = "prefs";',
     section("  const BUILTIN_COMPOSER_PROVIDERS =", "  let discovered = {}") + "let discovered = {};",
+    section("  function formatEffortLabel(", "  const modelAliases ="),
+    section("  const NL_ROUTE_TARGETS =", "  window.__fwHandleNlModelRoute ="),
     section("  const modelAliases =", '  window.__fwReloadModelCatalog ='),
-    section("  function unavailableFallback(", "  function renderProvidersModelsSettings("),
+    section("  let fallbackCatalog =", "  function renderProvidersModelsSettings("),
     section("  function saveCustomization()", "  function applySavedProviderCustomization("),
     "loadCustomization(); wireFallbackModels();",
   ].join("\n"), ctx);
@@ -52,6 +54,22 @@ function setup(storage = new Map()) {
   const group = label => select.children.find(c => c.label === label)?.children || [];
   return {ctx, select, input, form, state, group, choose, document, window};
 }
+
+test("Carbon quick switch, schedule presets and stale discovery use the same model", () => {
+  const {window, ctx} = setup();
+  for (const alias of ["carbon", "Gemini 4 Carbon", "gemini-4-carbon"]) {
+    const {target} = window.__fwParseNlModelRoute("switch to " + alias);
+    assert.equal(target.model, "gemini-4-carbon");
+    assert.equal(target.provider, "Antigravity");
+  }
+  const presets = vm.runInContext(section("    const geminiPresets =", "    const modelSel =") + "FWS_MODEL_PRESETS", ctx);
+  for (const family of ["gemini", "auto"]) {
+    assert.ok(presets[family].some(([id, label]) => id === "gemini-4-carbon" && label === "Gemini 4 Carbon"));
+  }
+  ctx.mergeModelCatalog({providers: [{provider: "antigravity", available: true,
+    models: [{id: "gemini-4-carbon", supported_effort_levels: ["xhigh"]}]}]});
+  assert.deepEqual([...window.fwModelEfforts("Gemini", "gemini-4-carbon")], ["Auto", "Low", "Medium", "High"]);
+});
 
 test("live catalog, registry, profiles, custom and local models share the fallback picker", () => {
   const {ctx, select, group, state, window} = setup();
@@ -66,7 +84,12 @@ test("live catalog, registry, profiles, custom and local models share the fallba
   assert.ok(select.children.flatMap(c => c.children).length > 4);
   assert.equal(group("Codex")[0].textContent, "GPT-6.3 Astra");
   assert.equal(group("Claude")[1].textContent, "Claude Haiku 5.5");
-  assert.equal(group("Antigravity / Gemini")[0].disabled, true);
+  const carbon = group("Antigravity / Gemini").find(o => o.value === "gemini-4-carbon");
+  assert.equal(carbon.textContent, "Gemini 4 Carbon");
+  assert.ok(!carbon.disabled);
+  const row = window.FW_T3_MODEL_CATALOG.find(m => m.id === carbon.value);
+  assert.deepEqual([...row.efforts], ["auto", "low", "medium", "high"]);
+  assert.equal(row.default_effort, "high");
   assert.ok(group("Local LLM").some(o => o.value === "bonsai-2.5-27b"));
   assert.ok(group("Colab").some(o => o.textContent.includes("Colab T4")));
   assert.equal(group("My provider")[0].value, "org/my-model");
@@ -100,7 +123,7 @@ test("custom draft is preserved during refresh and only valid trimmed IDs persis
   const storage = new Map();
   const {ctx, choose, input, form, document, select} = setup(storage);
   choose("");
-  for (const value of ["  ", "<script>", "a".repeat(257), "x\u0001y", "gemini-4-carbon"]) {
+  for (const value of ["  ", "<script>", "a".repeat(257), "x\u0001y"]) {
     input.value = value;
     input.fire("input");
     form.fire("submit");

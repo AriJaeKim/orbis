@@ -1,3 +1,4 @@
+import { CARBON } from "../../carbon";
 import type { RagTraceData } from "../rag-trace";
 
 export type ProviderFamily = "auto" | "claude" | "codex" | "codex_api" | "gemini" | "antigravity" | "openrouter";
@@ -40,6 +41,7 @@ export const MODELS_BY_FAMILY: Readonly<Record<ProviderFamily, readonly { value:
   antigravity: [
     { value: "auto", label: "Auto" },
     { value: "gemini-4-neon", label: "Gemini 4 Neon" },
+    CARBON,
   ],
   openrouter: [
     { value: "auto", label: "Auto" },

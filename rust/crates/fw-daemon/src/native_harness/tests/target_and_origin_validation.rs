@@ -51,13 +51,13 @@ fn security_validation_rejects_cleartext_remote_non_loopback_local_and_forbidden
         );
     }
 
-    // 3. gemini-4-carbon unconditionally rejected across all targets & casings.
+    // 3. gemini-4-blocked unconditionally rejected across all targets & casings.
     for bad_model in [
-        "gemini-4-carbon",
-        "GEMINI-4-CARBON",
-        "google/gemini-4-carbon",
-        "models/gemini-4-carbon-exp",
-        "gemini_4_carbon",
+        "gemini-4-blocked",
+        "GEMINI-4-BLOCKED",
+        "google/gemini-4-blocked",
+        "models/gemini-4-blocked-exp",
+        "gemini_4_blocked",
     ] {
         let target = NativeProviderTarget::GeminiVertexByok {
             base_url: "https://generativelanguage.googleapis.com/v1beta/openai".into(),
@@ -560,7 +560,7 @@ fn qwen4_abliterated_loopback_targets_validate_ports_aliases_and_reject_non_loop
     // Forbidden model stays blocked fail-closed.
     let forbidden = NativeProviderTarget::qwen4_abliterated_validated(
         DEFAULT_QWEN4_ABLITERATED_BASE_URL,
-        "gemini-4-carbon",
+        "gemini-4-blocked",
     )
     .expect_err("forbidden model must fail closed");
     assert!(matches!(forbidden, NativeHarnessError::ForbiddenModel(_)));

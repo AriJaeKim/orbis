@@ -183,7 +183,7 @@ fn validates_compaction_offload_model_tokens_and_rearm_bounds() {
 
     // Forbidden model rejected fail-closed.
     let forbidden = ContextPolicy {
-        compaction_model: Some("gemini-4-carbon".into()),
+        compaction_model: Some("gemini-4-blocked".into()),
         ..base.clone()
     };
     assert!(forbidden.validate().is_err());

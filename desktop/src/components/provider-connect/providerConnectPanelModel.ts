@@ -1,3 +1,4 @@
+import { modelEffort } from "../../carbon";
 // Pure state model, validation, secret guards, and fail-closed status normalization
 // for Fleet Watch Desktop's Provider Connect & Setup panel (Quick Connect + Advanced Granularity).
 
@@ -429,7 +430,7 @@ export function sanitizeProviderConfig(
     apiKeyEnv: safeEnv,
     baseUrl: safeUrl,
     defaultModel: safeModel,
-    reasoningEffort,
+    reasoningEffort: modelEffort(safeModel, reasoningEffort),
     // Preserve legacy limits across hydration and unrelated saves. The reducer bounds edits.
     maxParallelStreams: typeof candidate.maxParallelStreams === "number"
       && Number.isSafeInteger(candidate.maxParallelStreams) && candidate.maxParallelStreams >= MIN_PARALLEL_STREAMS
@@ -755,7 +756,10 @@ export function providerConnectPanelReducer(
         secretRejectionFields: nextFields,
         configs: {
           ...state.configs,
-          [action.id]: { ...current, [action.field]: action.value },
+          [action.id]: {
+            ...current, [action.field]: action.value,
+            reasoningEffort: modelEffort(action.field === "defaultModel" ? action.value : current.defaultModel, current.reasoningEffort),
+          },
         },
       };
     }
@@ -767,7 +771,7 @@ export function providerConnectPanelReducer(
         ...state,
         configs: {
           ...state.configs,
-          [action.id]: { ...current, reasoningEffort: action.reasoningEffort },
+          [action.id]: { ...current, reasoningEffort: modelEffort(current.defaultModel, action.reasoningEffort) },
         },
       };
     }

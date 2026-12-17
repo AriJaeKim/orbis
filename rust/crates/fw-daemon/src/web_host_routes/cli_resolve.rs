@@ -331,6 +331,7 @@ pub(crate) fn build_agy_command_args_for_mode(
     let lower = model.to_ascii_lowercase();
     for (suffix, eff) in [
         ("-xhigh", "xhigh"),
+        ("-max", "xhigh"),
         ("-medium", "medium"),
         ("-high", "high"),
         ("-low", "low"),
@@ -344,6 +345,7 @@ pub(crate) fn build_agy_command_args_for_mode(
         }
     }
 
+    let effort = fw_core::direct_cli_runner::agy_effort(&model, effort);
     let agy_ceiling = cli_activity_hard_ceiling(timeout);
     let print_timeout_s = agy_ceiling
         .as_secs()

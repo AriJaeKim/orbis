@@ -1,3 +1,4 @@
+import { modelEffort } from "../../carbon";
 import { ProviderDefaults } from "./ProviderDefaults";
 import { StreamInput, type useProviderLimits } from "../streamSettings";
 import {
@@ -255,13 +256,13 @@ export function renderAdvancedPanel({
                       })
                     }
                   >
-                    {REASONING_EFFORTS.map((effort) => (
+                    {REASONING_EFFORTS.filter(level => modelEffort(row.config.defaultModel, level) === level).map((effort) => (
                       <option key={effort} value={effort}>
                         {REASONING_EFFORT_LABELS[effort]}
                       </option>
                     ))}
                   </select>
-                  <p className="muted small">Default reasoning depth: low, medium, high, or xhigh.</p>
+                  <p className="muted small">Default reasoning depth: low, medium, high{modelEffort(row.config.defaultModel, "xhigh") === "xhigh" && ", or xhigh"}.</p>
                 </div>
 
                 </>}

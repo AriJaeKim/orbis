@@ -164,6 +164,12 @@ fn build_model(
             supported_effort_levels.push(trimmed.to_owned());
         }
     }
+    let label = if fw_core::direct_cli_runner::is_carbon(id) {
+        supported_effort_levels = fw_core::direct_cli_runner::CARBON_EFFORTS.map(str::to_owned).to_vec();
+        "Gemini 4 Carbon"
+    } else {
+        label
+    };
     let tier = tier
         .map(str::trim)
         .filter(|t| !t.is_empty())
@@ -554,7 +560,11 @@ pub(crate) fn discover(
                         "available": true,
                         "source": if d.live { "live_probe" } else { "cached" },
                         "fetched_at": d.fetched_at,
-                        "models": allowed_models,
+                        "models": allowed_models.iter().map(|model| {
+                            let mut row = json!(model);
+                            crate::model_registry::apply_model_options(&model.id, &mut row);
+                            row
+                        }).collect::<Vec<_>>(),
                     })
                 }
                 None => json!({

@@ -270,7 +270,7 @@ fn malformed_or_incomplete_responses_never_become_successes() {
     let mut error = reply("ignore me");
     error["error"] = json!({"message":"untrusted"});
     let mut wrong = reply("ignore me");
-    wrong["model"] = json!("gemini-4-carbon");
+    wrong["model"] = json!("gemini-4-blocked");
     for bad in [
         json!({"choices":[{"message":{"role":"assistant","content":"missing model"}}]}),
         tool,

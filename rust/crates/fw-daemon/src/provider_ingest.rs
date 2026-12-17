@@ -17,7 +17,7 @@
 //! - Strict URL scheme validation: only `http://` (strictly canonical loopback
 //!   `127.0.0.1`, `localhost`, `[::1]`) and `https://` (non-unspecified, non-link-local,
 //!   non-multicast, no embedded credentials, no query/fragment, no path traversal).
-//! - Model denylist (`gemini-4-carbon`, etc.) is enforced on defaults and ingestion.
+//! - Model denylist is enforced on defaults and ingestion.
 //! - Ingestion is strictly bounded (`sample_models <= 5`, capped response bytes,
 //!   bounded timeouts).
 #![forbid(unsafe_code)]

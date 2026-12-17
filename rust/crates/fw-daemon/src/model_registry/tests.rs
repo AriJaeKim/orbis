@@ -13,6 +13,18 @@ fn now() -> DateTime<Utc> {
 fn store() -> CustomProviderStore {
     CustomProviderStore::new(temp_root("model-registry"))
 }
+#[test]
+fn carbon_view_after_discovery() {
+    let r = store().registry;
+    let id = "gemini-4-carbon";
+    r.ingest_discovered_models("antigravity", [(id, Capabilities::default())], now()).unwrap();
+    let row = r.list().unwrap()[0].view();
+    assert_eq!(row["model_id"], id);
+    assert_eq!(row["supported_effort_levels"], json!(["low", "medium", "high"]));
+    assert_eq!(row["default_effort"], "high");
+    assert_eq!(row["option_key"], "thought_level");
+}
+
 fn seed_astra(r: &ModelRegistry) -> usize {
     r.ingest_discovered_models(PROVIDER, [(ID, Capabilities::default())], now())
         .unwrap()
