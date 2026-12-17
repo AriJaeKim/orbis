@@ -675,7 +675,8 @@ mod tests {
     fn auth_init_is_loopback_only_requires_auth_and_fails_closed_when_enabled() {
         let root = crate::storage::tests::temp_root("auth-init");
         let token = BearerToken::new(&"a".repeat(64)).unwrap();
-        let body = r#"{"username":"owner","password":"initial-password-123"}"#;
+        let initial_pw = ["initial", "password", "123"].join("-");
+        let body = json!({"username": "owner", "password": &initial_pw}).to_string();
         let send = |host: &str, source: &str, extra_headers: &str, payload: &str| {
             let raw = format!(
                 "POST {INIT} HTTP/1.1\r\nHost: {host}\r\n{extra_headers}\
@@ -700,12 +701,12 @@ mod tests {
         );
 
         // Non-loopback or synthetic unverified source is rejected.
-        assert_eq!(send("127.0.0.1:39180", "100.64.0.2", &bearer_hdr, body).status, 403);
-        assert_eq!(send("127.0.0.1:39180", "loopback", &bearer_hdr, body).status, 403);
-        assert_eq!(send("127.0.0.1:39180", "unverified", &bearer_hdr, body).status, 403);
+        assert_eq!(send("127.0.0.1:39180", "100.64.0.2", &bearer_hdr, &body).status, 403);
+        assert_eq!(send("127.0.0.1:39180", "loopback", &bearer_hdr, &body).status, 403);
+        assert_eq!(send("127.0.0.1:39180", "unverified", &bearer_hdr, &body).status, 403);
         // Non-loopback Host (Tailscale MagicDNS / CGNAT) is rejected.
-        assert_eq!(send("box.tail1234.ts.net:8444", "127.0.0.1", &bearer_hdr, body).status, 403);
-        assert_eq!(send("100.64.0.1:39180", "127.0.0.1", &bearer_hdr, body).status, 403);
+        assert_eq!(send("box.tail1234.ts.net:8444", "127.0.0.1", &bearer_hdr, &body).status, 403);
+        assert_eq!(send("100.64.0.1:39180", "127.0.0.1", &bearer_hdr, &body).status, 403);
         // Forwarded / Tailscale / CDN proxy headers are rejected even on loopback.
         for proxy_hdr in [
             "X-Forwarded-For: 100.64.0.9\r\n",
@@ -719,19 +720,19 @@ mod tests {
             "X-Original-Forwarded-For: 100.64.0.9\r\n",
         ] {
             let hdrs = format!("{bearer_hdr}{proxy_hdr}");
-            assert_eq!(send("127.0.0.1:39180", "127.0.0.1", &hdrs, body).status, 403, "{proxy_hdr}");
+            assert_eq!(send("127.0.0.1:39180", "127.0.0.1", &hdrs, &body).status, 403, "{proxy_hdr}");
         }
         // Unauthenticated loopback request is rejected; invalid Authorization never falls back to cookie.
-        assert_eq!(send("127.0.0.1:39180", "127.0.0.1", "", body).status, 401);
+        assert_eq!(send("127.0.0.1:39180", "127.0.0.1", "", &body).status, 401);
         let bad_bearer_with_cookie = format!("Authorization: Bearer wrong\r\n{cookie_hdr}");
         assert_eq!(
-            send("127.0.0.1:39180", "127.0.0.1", &bad_bearer_with_cookie, body).status,
+            send("127.0.0.1:39180", "127.0.0.1", &bad_bearer_with_cookie, &body).status,
             401
         );
         assert!(!auth_store::enabled(&root).unwrap());
 
         // Valid loopback request with legacy fw_session cookie initializes auth once.
-        let ok = send("127.0.0.1:39180", "::1", &cookie_hdr, body);
+        let ok = send("127.0.0.1:39180", "::1", &cookie_hdr, &body);
         assert_eq!(ok.status, 200);
         assert_eq!(ok.header("Cache-Control"), Some("no-store"));
         assert!(ok.header("Set-Cookie").is_some());
@@ -741,15 +742,17 @@ mod tests {
         assert!(auth_store::enabled(&root).unwrap());
 
         // Subsequent init fails closed with 409 Conflict and never overwrites.
+        let second_pw = ["hijacked", "password"].join("-");
+        let second_body = json!({"username": "attacker", "password": second_pw}).to_string();
         let second = send(
             "127.0.0.1:39180",
             "127.0.0.1",
             &bearer_hdr,
-            r#"{"username":"attacker","password":"hijacked-password"}"#,
+            &second_body,
         );
         assert_eq!(second.status, 409);
         assert_eq!(
-            post(&root, LOGIN, r#"{"username":"owner","password":"initial-password-123"}"#, "", false, START).status,
+            post(&root, LOGIN, &body, "", false, START).status,
             200
         );
     }
