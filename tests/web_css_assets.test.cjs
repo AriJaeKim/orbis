@@ -54,6 +54,7 @@ test("BL-0015 wave 3 stylesheets (ui-polish-pass2 deferred: its removal makes th
 test("Waves 4 through 6 keep the original IDs, synchronous scripts and embedded dashboard assets", () => {
   const assets = [
     ["paceGoalScript", "pace_goal.js"],
+    ["fwAiRoutingScript", "ai_routing.js"],
     ["fwNotifyBubblePrefs", "notify_bubble_prefs.js"],
     ["fwModelSheetAndMobileFixCss", "styles/model-sheet-and-mobile-fix.css"],
     ["fwPinnedBlocksScript", "pinned_blocks.js"],
