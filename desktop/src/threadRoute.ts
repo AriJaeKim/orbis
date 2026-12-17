@@ -12,11 +12,17 @@ export async function providerDefaults(id: string) {
 export async function resolveThreadRoute(thread: DaemonThreadRecord, request: RouteChoice,
   load?: (id: string) => Promise<RouteChoice>, model?: string, overrideEffort?: string) {
   const automatic = thread.provider === "auto" || thread.role === "project_feed";
-  const defaults = automatic || !["claude", "codex", "agy", "gemini", "bonsai"].includes(thread.provider)
-    ? undefined : await load?.(thread.provider === "agy" ? "gemini" : thread.provider);
+  let defaults: RouteChoice | undefined;
+  if (!automatic && ["claude", "codex", "agy", "gemini", "bonsai"].includes(thread.provider)) {
+    try {
+      defaults = await load?.(thread.provider === "agy" ? "gemini" : thread.provider);
+    } catch {
+      // Saved defaults are optional. Keep the thread and request choices available offline.
+    }
+  }
   const explicit = (value?: string) => value && value.toLowerCase() !== "auto" ? value : undefined;
   const selected = thread.role === "project_feed" ? undefined : explicit(thread.model)
     ?? explicit(request.model) ?? explicit(model) ?? explicit(defaults?.model);
-  const effort = explicit(request.effort) ?? explicit(thread.effort) ?? explicit(overrideEffort) ?? defaults?.effort;
+  const effort = explicit(request.effort) ?? explicit(thread.effort) ?? explicit(overrideEffort) ?? explicit(defaults?.effort);
   return { automatic, selected, effort };
 }

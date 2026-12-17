@@ -24,6 +24,10 @@ export interface RoutingRule {
 
 export type StoredRule = RoutingRule | { id: string; task_match: string; [key: string]: unknown };
 
+export function isProRule(rule: StoredRule): rule is Exclude<StoredRule, RoutingRule> {
+  return !!rule && typeof rule === "object" && "task_match" in rule;
+}
+
 export interface RoutingSettings {
   toggles: { auto_routing_rules: StoredRule[] };
   auto_routing_models: Record<TaskTier, string[]>;

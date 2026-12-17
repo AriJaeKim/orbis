@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { formatDaemonError } from "../../prompterShell";
 import {
-  autoTaskRoutingClient, effortsByTier, taskTiers,
+  autoTaskRoutingClient, effortsByTier, isProRule, taskTiers,
   type Effort, type RoutingClient, type RoutingRule, type RoutingSettings, type TaskTier,
 } from "./autoTaskRoutingClient";
 import "../../settingsLayout.css";
@@ -11,7 +11,7 @@ type DraftRule = Omit<RoutingRule, "match_keywords"> & { keywords: string };
 const tierLabel: Record<TaskTier, string> = { light: "Light", standard: "Standard", complex: "Complex" };
 
 function toDraft(settings: RoutingSettings): DraftRule[] {
-  return settings.toggles.auto_routing_rules.filter((r): r is RoutingRule => !("task_match" in r) && Array.isArray(r.match_keywords)).map(({ match_keywords, ...rule }) => ({
+  return settings.toggles.auto_routing_rules.filter((r): r is RoutingRule => !isProRule(r) && Array.isArray(r.match_keywords)).map(({ match_keywords, ...rule }) => ({
     ...rule, keywords: match_keywords.join("\n"),
   }));
 }
@@ -50,8 +50,10 @@ export function AutoTaskRoutingSettings({ client = autoTaskRoutingClient }: { cl
 
   function addRule() {
     setDraft((rules) => {
+      const pro = saved?.toggles.auto_routing_rules.filter(isProRule) ?? [];
+      const ids = new Set([...rules, ...pro].map(rule => rule.id));
       let index = 1;
-      while (rules.some((rule) => rule.id === `custom-${index}`)) index += 1;
+      while (ids.has(`custom-${index}`)) index += 1;
       return [...rules, {
         id: `custom-${index}`, label: "Custom rule", tier: "standard", model: "auto",
         effort: "medium", keywords: "", enabled: true,
@@ -71,7 +73,7 @@ export function AutoTaskRoutingSettings({ client = autoTaskRoutingClient }: { cl
         ...rule, label: rule.label.trim(),
         match_keywords: keywords.split("\n").map((keyword) => keyword.trim()).filter(Boolean),
       }));
-      const pro = saved!.toggles.auto_routing_rules.filter(r => "task_match" in r);
+      const pro = saved!.toggles.auto_routing_rules.filter(isProRule);
       const settings = await client.save([...rules, ...pro]);
       setSaved(settings);
       setDraft(toDraft(settings));

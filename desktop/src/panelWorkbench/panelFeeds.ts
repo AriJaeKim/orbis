@@ -18,7 +18,7 @@ import {
   validateMaxActiveStreams, validateRamCeilingPct, type SlotRefillWireConfig,
 } from "../components/refill-hook/refillHookModel";
 import { normalizeHardwareGatesConfig, type HardwareGatesConfig } from "../components/operator-controls/hardwareGatesState";
-import { taskTiers, type RoutingRule } from "../components/auto-task-routing/autoTaskRoutingClient";
+import { isProRule, taskTiers, type RoutingRule, type StoredRule } from "../components/auto-task-routing/autoTaskRoutingClient";
 import { DEFAULT_FLEET_LIMITS, sortRulesByPriority, type ProRoutingConfig } from "../components/pro-routing/proRoutingModel";
 import {
   createDefaultProviderPacing, providerIds, paceModes, type ProviderPacingConfig,
@@ -164,7 +164,7 @@ type Engine = {
   limits: Record<keyof typeof EMPTY_ENGINE.limits, number | null>;
 };
 
-async function patchEngine(state: Json, next: Engine, rules?: RoutingRule[]) {
+async function patchEngine(state: Json, next: Engine, rules?: StoredRule[]) {
   const current = await toggles();
   if (JSON.stringify(current.engine_settings) !== JSON.stringify(state.engine_settings) ||
       (rules && JSON.stringify(current.auto_routing_rules) !== JSON.stringify(state.auto_routing_rules))) {
@@ -238,7 +238,9 @@ export async function loadHardware() {
 function routingSetting(state: Json): Setting<ProRoutingConfig> {
   const engine = engineSettings(state);
   if (!Array.isArray(state.auto_routing_rules)) throw new Error("Missing routing rules");
-  const rules: RoutingRule[] = state.auto_routing_rules;
+  const stored: StoredRule[] = state.auto_routing_rules;
+  const pro = stored.filter(isProRule);
+  const rules = stored.filter((rule): rule is RoutingRule => !isProRule(rule));
   if (!rules.every(r => r && text(r.id) && text(r.label) && text(r.model) && typeof r.enabled === "boolean" &&
     taskTiers.includes(r.tier) && text(r.effort) && Array.isArray(r.match_keywords) && r.match_keywords.every(text))) {
     throw new Error("Invalid routing rules");
@@ -271,7 +273,7 @@ function routingSetting(state: Json): Setting<ProRoutingConfig> {
       return routingSetting(await patchEngine(state, { ...engine, limits: {
         max_open_prs: limits.maxOpenPrs, max_concurrent_agents: limits.maxConcurrentAgents,
         max_backlog_items: limits.maxBacklogItems,
-      } }, updated));
+      } }, [...updated, ...pro]));
     },
   };
 }

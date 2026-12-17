@@ -337,6 +337,25 @@ it("honors a thread pin despite stale always and reuses the daemon key on receip
   expect(webPrompt.mock.calls[2][0].client_request_id).not.toBe(first.client_request_id);
 });
 
+it.each(["auto", "unavailable"])("keeps the harness send when default effort is %s", async (mode) => {
+  const thread = { id: "pinned", title: "Pinned", provider: "codex", model: "auto",
+    created_at: "", updated_at: "", messages: [] };
+  const deps: DaemonClientDeps = {
+    listThreads: vi.fn(), listDelegates: vi.fn(), createThread: vi.fn(), getThread: vi.fn(),
+    appendMessage: vi.fn().mockResolvedValue({ thread }), getDelegate: vi.fn(), cancelDelegate: vi.fn(),
+    webPrompt: vi.fn(), createDelegate: vi.fn(), harnessPrompt: vi.fn().mockResolvedValue({ content: "ok" }),
+    providerDefaults: mode === "auto" ? vi.fn().mockResolvedValue({ model: "gpt-6-luna", effort: "auto" })
+      : vi.fn().mockRejectedValue(new Error("toggles unavailable")),
+  };
+  const request = { text: "Review", clarify: false, delegate: { mode: "off", streams: "auto" } } as const;
+  await sendPromptToDaemonThread({ thread, request }, deps);
+  expect(deps.providerDefaults).toHaveBeenCalledWith("codex");
+  expect(deps.harnessPrompt).toHaveBeenCalledWith(expect.objectContaining({
+    target: "codex", ...(mode === "auto" && { model: "gpt-6-luna" }),
+  }));
+  expect(deps.webPrompt).not.toHaveBeenCalled();
+});
+
 it("sends daemon defaults and prioritizes thread model and effort on recorded turns", async () => {
   const thread = { id: "pinned", title: "Pinned", provider: "codex", model: "auto",
     created_at: "", updated_at: "", messages: [] };

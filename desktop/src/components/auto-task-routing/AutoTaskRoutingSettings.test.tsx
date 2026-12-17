@@ -10,7 +10,7 @@ function fixture() {
   let settings: RoutingSettings = {
     toggles: {
       auto_routing_rules: [
-        { id: "pro", task_match: "docs", primary: "codex", fallbacks: ["gemini"] },
+        { id: "custom-1", task_match: "docs", primary: "codex", fallbacks: ["gemini"] },
         { id: "light", label: "Light", tier: "light", model: "auto", effort: "low", match_keywords: ["docs"], enabled: true },
         { id: "standard", label: "Standard", tier: "standard", model: "auto", effort: "medium", match_keywords: ["test"], enabled: true },
         { id: "complex", label: "Complex", tier: "complex", model: "auto", effort: "high", match_keywords: ["auth"], enabled: true },
@@ -50,9 +50,9 @@ describe("Auto-Mode Task Routing", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save routing rules" }));
     await screen.findByText("Routing rules saved.");
     expect(client.save.mock.calls[0][0]).toEqual(expect.arrayContaining([
-      { id: "pro", task_match: "docs", primary: "codex", fallbacks: ["gemini"] },
+      { id: "custom-1", task_match: "docs", primary: "codex", fallbacks: ["gemini"] },
       { id: "standard", label: "Standard", tier: "standard", model: "claude-sonnet-5-5", effort: "low", match_keywords: ["review", "integration tests"], enabled: false },
-      { id: "custom-1", label: "Theme edits", tier: "light", model: "gpt-6-luna", effort: "low", match_keywords: ["palette"], enabled: true },
+      { id: "custom-2", label: "Theme edits", tier: "light", model: "gpt-6-luna", effort: "low", match_keywords: ["palette"], enabled: true },
     ]));
 
     unmount();
@@ -60,7 +60,7 @@ describe("Auto-Mode Task Routing", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Delete Theme edits rule" }));
     fireEvent.click(screen.getByRole("button", { name: "Save routing rules" }));
     await screen.findByText("Routing rules saved.");
-    expect(client.save.mock.calls[1][0].map((rule) => rule.id)).toEqual(["light", "standard", "complex", "pro"]);
+    expect(client.save.mock.calls[1][0].map((rule) => rule.id)).toEqual(["light", "standard", "complex", "custom-1"]);
   });
 
   it("keeps the draft and offers another save after a daemon error", async () => {

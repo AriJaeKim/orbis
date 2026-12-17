@@ -145,8 +145,9 @@ test("Auto omits preview fields and preserves explicit and custom intent", () =>
   const route = {source:"auto", model:"preview", effort:"Low"};
   const auto = {provider:"Auto", model:"Auto", effort:"Auto", routed:route};
   const serialize = sel => vm.runInNewContext(section("      // Auto previews", "      // Claude-only permission mode: omitted")
-    + "JSON.stringify(promptPayload)", {sel, promptPayload:{provider:"auto",model:"preview",resolved_model:"preview",effort:"Low"}});
+    + "JSON.stringify(promptPayload)", {sel, promptPayload:{provider:"auto",model:"preview",resolved_model:"preview",effort:sel.effort === "Auto" ? route.effort : sel.effort}});
   assert.deepEqual(JSON.parse(serialize(auto)), {provider:"auto"});
+  assert.deepEqual(JSON.parse(serialize({...auto, effort:"High"})), {provider:"auto", effort:"High"});
   assert.equal(JSON.parse(serialize({...auto, model:"preview"})).model, "preview");
   assert.equal(JSON.parse(serialize({...auto, routed:{...route,source:"custom"}})).effort, "Low");
   const fields = vm.runInNewContext(section("  function requestFields(route)", "  async function run(taskId") + "requestFields");

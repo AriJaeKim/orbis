@@ -38141,10 +38141,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           attachments: attachmentsPayload,
         };
       // Auto previews are informational. Only a saved custom route pins the preview.
-      if (sel.provider === "Auto" && sel.model === "Auto" && sel.effort === "Auto" && sel.routed?.source !== "custom") {
+      if (sel.provider === "Auto" && sel.model === "Auto" && sel.routed?.source !== "custom") {
         delete promptPayload.model;
         delete promptPayload.resolved_model;
-        delete promptPayload.effort;
+        if (sel.effort === "Auto") delete promptPayload.effort;
       }
       // Claude-only permission mode: omitted for ad-hoc, backlog and explicit non-Claude sends.
       const promptBody = JSON.stringify({
