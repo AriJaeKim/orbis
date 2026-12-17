@@ -8,13 +8,13 @@ fn pairing_code_expires_rotates_and_respects_lockout_and_logout() {
     let owner = issue(&root);
     let mint = || pairing_code(&root, Production, 1, &owner).unwrap().unwrap();
     let redeem = |code: &str, now, source: &str| redeem_pairing(
-        &root, Production, source, now, code,
+        &root, Production, source, || now, code,
     ).unwrap();
     let old = mint();
     let code = mint();
     assert!(matches!(redeem(&old, 1, "a"), AuthResult::Denied));
     assert!(matches!(redeem(&code, 1 + PAIRING_TTL_SECS, "b"), AuthResult::Denied));
-    assert!(matches!(redeem_pairing(&root, Staging, "c", 1, &code).unwrap(), AuthResult::Denied));
+    assert!(matches!(redeem_pairing(&root, Staging, "c", || 1, &code).unwrap(), AuthResult::Denied));
     for _ in 0..LOCKOUT_THRESHOLD {
         let _ = redeem("bad", 1, "d");
     }
@@ -176,6 +176,27 @@ fn grouped_digest_accepts_unhyphenated_paste() {
         AuthResult::Granted(_)
     ));
 }
+#[test]
+fn concurrent_pairing_redemption_has_one_winner() {
+    let (root, _) = fixture();
+    let owner = issue(&root);
+    let code = pairing_code(&root, Production, 1, &owner).unwrap().unwrap().to_ascii_uppercase();
+    let barrier = std::sync::Barrier::new(2);
+    let redeem = || {
+        barrier.wait();
+        redeem_pairing(&root, Production, "peer", || 2, &code).unwrap()
+    };
+    std::thread::scope(|scope| {
+        let other = scope.spawn(redeem);
+        assert!(matches!((redeem(), other.join().unwrap()),
+            (AuthResult::Granted(_), AuthResult::Denied) |
+            (AuthResult::Denied, AuthResult::Granted(_))));
+    });
+    let tx = Transaction::load(&root).unwrap();
+    assert_eq!(tx.state.sessions.iter().filter(|s| s.peer).count(), 1);
+    assert!(tx.state.pairing.is_none());
+}
+
 #[test]
 fn concurrent_recovery_has_one_winner() {
     let (root, codes) = fixture();

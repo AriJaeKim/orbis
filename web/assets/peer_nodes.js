@@ -35,9 +35,11 @@
         if (current === version) output.textContent = "Sign in to Orbis and try again.";
       } finally { button.disabled = false; }
     };
-    new MutationObserver(() => {
-      if (!backdrop.classList.contains("is-open")) clearCode();
-    }).observe(backdrop, {attributes:true, attributeFilter:["class"]});
+    if (backdrop) {
+      new MutationObserver(() => {
+        if (!backdrop.classList.contains("is-open")) clearCode();
+      }).observe(backdrop, {attributes:true, attributeFilter:["class"]});
+    }
     window.addEventListener("pagehide", clearCode);
   }
   const panel = document.getElementById("overviewParallelLanesPanel");

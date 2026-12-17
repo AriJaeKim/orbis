@@ -439,10 +439,12 @@ pub(crate) fn pairing_code(
 }
 
 pub(crate) fn redeem_pairing(
-    root: &Path, environment: RuntimeEnvironment, source: &str, now: u64, code: &str,
+    root: &Path, environment: RuntimeEnvironment, source: &str, clock: impl FnOnce() -> u64, code: &str,
 ) -> io::Result<AuthResult<String>> {
     // Validate, consume and issue under the same auth-store lock and atomic save.
     let mut tx = Transaction::load(root)?;
+    // Time spent waiting for the store lock counts toward the pairing TTL.
+    let now = clock();
     let s = &mut tx.state;
     let source = digest(source);
     if s.remaining(source, now) > 0 {
@@ -450,7 +452,7 @@ pub(crate) fn redeem_pairing(
     }
     if !s.pairing.as_ref().is_some_and(|grant| {
         now.checked_sub(grant.created).is_some_and(|age| age < PAIRING_TTL_SECS)
-            && equal(&grant.digest, &digest(code)).is_ok()
+            && equal(&grant.digest, &digest(&code.to_ascii_lowercase())).is_ok()
             && s.session_index(environment, &grant.issuer, Some(now), false).is_some()
     }) {
         let result = s.fail(source, now);

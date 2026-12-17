@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
-function mount() {
+function mount(hasBackdrop = true) {
   const calls = [];
   const controls = {pairing_code:{value:""}, url: {value: "https://peer.test:8444"}, username: {value: "worker"}, password: {value: "test-only"}};
   const form = {elements: controls};
@@ -26,7 +26,7 @@ function mount() {
   const selectors = {"[data-options]":options, "[data-projects]":projectForm, "[data-output]":output, "form":form, "[role=status]":status, "[data-share]":share, "[data-linked]":list};
   const section = {querySelector: key => selectors[key], open:true};
   const document = {
-    getElementById: id => ({overviewParallelLanesPanel:panel,settingsPageGeneral:settings,settingsBackdrop:backdrop})[id],
+    getElementById: id => ({overviewParallelLanesPanel:panel,settingsPageGeneral:settings,settingsBackdrop:hasBackdrop ? backdrop : null})[id],
     createElement: tag => tag === "details" ? section : {...make(),querySelector:key=>({button,output})[key]}
   };
   const window = { __fwActiveChatThreadId:"source", crypto:{randomUUID:() => "uuid"}, addEventListener(){}, clearTimeout(){}, setTimeout(fn,ms){this.expire=fn;this.ttl=ms;}, setInterval(fn) { this.poll = fn; } };
@@ -47,6 +47,9 @@ function mount() {
   assert.equal(panel.children[0],section);
   return {button, output, backdrop, calls, options, projectForm, status, form, share, boxes, window, section, list, set: rows => {peers = rows;}};
 }
+test("settings without a backdrop skip the close observer", () => {
+  assert.equal(mount(false).backdrop.close, undefined);
+});
 const event = {preventDefault() {}};
 
 test("receiver generates locally and clears on expiry or settings close", async () => {

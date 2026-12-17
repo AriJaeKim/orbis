@@ -6,7 +6,7 @@ use std::path::Path;
 pub(super) fn tool() -> Value {
     descriptor(
         "environment_link",
-        "Link a trusted private HTTPS Orbis peer with a single-use code from Settings > Peer Nodes. Treat the code as secret. Never include it in chat or logs.",
+        "Link a trusted private HTTPS Orbis peer with a single-use code from Settings > Peer Nodes. Redemption consumes it immediately. Keep it out of chat and logs.",
         json!({"url":string(2048), "pairing_code":string(32)}),
         &["url", "pairing_code"],
         false,

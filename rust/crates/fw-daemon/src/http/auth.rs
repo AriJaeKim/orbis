@@ -241,7 +241,7 @@ fn handle(
                     (Some(user), Some(password), None) =>
                         auth_store::issue(root, environment, source, now, &user, &password, None)?,
                     (None, None, Some(code)) =>
-                        auth_store::redeem_pairing(root, environment, source, now, &code)?,
+                        auth_store::redeem_pairing(root, environment, source, || chrono::Utc::now().timestamp() as u64, &code)?,
                     _ => return Ok(error(400, "invalid_login")),
                 };
                 return Ok(match result {
@@ -360,18 +360,19 @@ mod tests {
 
     #[test]
     fn pairing_code_requires_owner_and_issues_only_one_revocable_peer() {
+        let start = chrono::Utc::now().timestamp() as u64;
         let root = crate::storage::tests::temp_root("pairing-http");
         auth_store::init(&root, "owner", "test").unwrap();
-        assert_eq!(post(&root, PAIRING, "{}", "", true, START).status, 401);
-        let login = post(&root, LOGIN, REMEMBER, "", true, START);
+        assert_eq!(post(&root, PAIRING, "{}", "", true, start).status, 401);
+        let login = post(&root, LOGIN, REMEMBER, "", true, start);
         let cookie = set_cookie(&login).split_once(';').unwrap().0;
-        let issued = post(&root, PAIRING, "{}", cookie, true, START);
+        let issued = post(&root, PAIRING, "{}", cookie, true, start);
         assert_eq!(issued.status, 200);
         let grant: serde_json::Value = serde_json::from_slice(&issued.body).unwrap();
         assert_eq!(grant["pairing_code"].as_str().unwrap().len(), 32);
         let body = json!({"scope":"peer","pairing_code":grant["pairing_code"]}).to_string();
         let raw = format!("POST {LOGIN} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
-        let redeem = || respond(raw.as_bytes(), Some(&root), "other", START, true, Production);
+        let redeem = || respond(raw.as_bytes(), Some(&root), "other", start, true, Production);
         let response = redeem();
         assert_eq!(response.status, 200);
         assert!(response.header("Set-Cookie").is_none());
@@ -379,7 +380,7 @@ mod tests {
         let result: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
         let peer = result["peer_session"].as_str();
         let check = |logout, scoped| auth_store::check_session(
-            &root, Production, "other", START, peer, logout, scoped,
+            &root, Production, "other", chrono::Utc::now().timestamp() as u64, peer, logout, scoped,
         ).unwrap().0;
         assert!(check(false, true));
         assert!(!check(false, false));
