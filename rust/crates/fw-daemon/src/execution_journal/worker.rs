@@ -37,7 +37,8 @@ pub(crate) struct Binding {
 }
 
 fn active_assignment(row: &Receipt) -> Option<&Assignment> {
-    row.worker.as_deref().filter(|_| row.phase == Phase::Submitted)
+    // Older daemon restarts and gateway failures can leave a live worker unknown.
+    row.worker.as_deref().filter(|_| matches!(row.phase, Phase::Submitted | Phase::OutcomeUnknown))
 }
 
 // Serialize a definitive negative launch acknowledgement with started and
