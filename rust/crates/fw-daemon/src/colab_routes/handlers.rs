@@ -4,8 +4,67 @@ pub(crate) fn status_json_response(status: ColabStatus) -> Response {
     status_response(status, false)
 }
 
+pub(crate) fn apply_live_runtime_probes(
+    status: &mut ColabStatus,
+    probe_runtime: bool,
+    probe_fn: impl Fn(GpuTier) -> &'static str,
+) -> Option<&'static str> {
+    let mut live_health: Option<(&'static str, GpuTier)> = None;
+    if let Some(fleet) = status.fleet.as_mut() {
+        for runtime in &mut fleet.runtimes {
+            if runtime.endpoint_url.is_none() {
+                continue;
+            }
+            let health = probe_fn(runtime.tier);
+            if matches!(health, "healthy" | "authorization required") {
+                runtime.endpoint_health = health.into();
+                if runtime.status != ColabRuntimeState::Starting {
+                    runtime.status = ColabRuntimeState::Running;
+                }
+                if live_health.is_none() {
+                    live_health = Some((health, runtime.tier));
+                }
+            } else if probe_runtime && runtime.status == ColabRuntimeState::Running {
+                runtime.endpoint_health = health.into();
+            }
+        }
+        if matches!(
+            status.status,
+            ColabRuntimeState::Unknown | ColabRuntimeState::Stopped
+        ) && let Some(running) = fleet
+            .runtimes
+            .iter()
+            .find(|r| r.status == ColabRuntimeState::Running)
+        {
+            status.status = ColabRuntimeState::Running;
+            status.gpu_tier = Some(running.tier);
+        }
+    }
+    if live_health.is_none()
+        && matches!(
+            status.status,
+            ColabRuntimeState::Unknown | ColabRuntimeState::Stopped
+        )
+    {
+        let health = probe_fn(GpuTier::T4);
+        if matches!(health, "healthy" | "authorization required") {
+            status.status = ColabRuntimeState::Running;
+            status.gpu_tier = Some(GpuTier::T4);
+            live_health = Some((health, GpuTier::T4));
+        }
+    }
+    live_health.map(|(h, _)| h)
+}
+
 fn status_response(status: ColabStatus, probe_runtime: bool) -> Response {
-    let status = status.sanitized();
+    let mut status = status.sanitized();
+    let live_health = apply_live_runtime_probes(&mut status, probe_runtime, |tier| {
+        if probe_runtime {
+            probe::runtime_health(tier)
+        } else {
+            probe::cached_runtime_health(tier)
+        }
+    });
     let endpoint = status.gpu_tier.map(probe::endpoint);
     let mut payload = json!({
         "schema_version": SCHEMA_VERSION,
@@ -20,14 +79,7 @@ fn status_response(status: ColabStatus, probe_runtime: bool) -> Response {
         "idle_timeout_s": status.idle_timeout_s,
         "always_active": status.always_active,
     });
-    if let Some(mut fleet) = status.fleet.clone() {
-        if probe_runtime {
-            for runtime in &mut fleet.runtimes {
-                if runtime.status == ColabRuntimeState::Running && runtime.endpoint_url.is_some() {
-                    runtime.endpoint_health = probe::runtime_health(runtime.tier).into();
-                }
-            }
-        }
+    if let Some(fleet) = status.fleet.clone() {
         payload["fleet"] = json!(fleet);
     }
     if probe_runtime {
@@ -35,6 +87,8 @@ fn status_response(status: ColabStatus, probe_runtime: bool) -> Response {
             &status,
             &crate::provider_ingest::LoopbackIngestTransport,
         ));
+    } else if let Some(health) = live_health {
+        payload["endpoint_health"] = json!(health);
     }
     if let Some(last_error) = status.last_error
         && let Some(obj) = payload.as_object_mut()
@@ -266,5 +320,57 @@ pub(crate) fn respond_colab_settings(
     match controller.update_settings(&req) {
         Ok(status) => status_json_response(status),
         Err(err) => map_colab_error(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_probe_promotes_unknown_t4_runtime_and_status_to_running_healthy() {
+        let mut status = ColabStatus {
+            status: ColabRuntimeState::Unknown,
+            gpu_tier: Some(GpuTier::T4),
+            fleet: Some(RuntimeFleet {
+                max_concurrent_runtimes: 1,
+                runtimes: vec![RuntimeInfo {
+                    runtime_id: "t4-qwen4-abliterated".into(),
+                    tier: GpuTier::T4,
+                    status: ColabRuntimeState::Unknown,
+                    endpoint_url: Some(probe::endpoint(GpuTier::T4).into()),
+                    endpoint_health: "unknown".into(),
+                    pinned: true,
+                    lease_id: None,
+                    job: None,
+                    busy: None,
+                    idle_timeout_s: None,
+                    settled_cu: 1.5,
+                    committed_cu: None,
+                    cu_per_hour: None,
+                    teardown_verified: false,
+                }],
+                cu_per_hour: None,
+                committed_cu: None,
+                active_workers: None,
+            }),
+            ..ColabStatus::unknown()
+        };
+
+        let unreachable = apply_live_runtime_probes(&mut status, false, |_| "unreachable");
+        assert_eq!(unreachable, None);
+        assert_eq!(status.status, ColabRuntimeState::Unknown);
+        assert_eq!(
+            status.fleet.as_ref().unwrap().runtimes[0].status,
+            ColabRuntimeState::Unknown
+        );
+
+        let healthy = apply_live_runtime_probes(&mut status, false, |_| "healthy");
+        assert_eq!(healthy, Some("healthy"));
+        assert_eq!(status.status, ColabRuntimeState::Running);
+        assert_eq!(status.gpu_tier, Some(GpuTier::T4));
+        let rt = &status.fleet.as_ref().unwrap().runtimes[0];
+        assert_eq!(rt.status, ColabRuntimeState::Running);
+        assert_eq!(rt.endpoint_health, "healthy");
     }
 }
