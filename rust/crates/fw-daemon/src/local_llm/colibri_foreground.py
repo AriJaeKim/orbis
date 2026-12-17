@@ -8,7 +8,7 @@ def main():
 
     # The command runs in the validated Fleet Watch home, in isolated mode.
     tools = Path.cwd() / "tools"
-    sys.path.append(str(tools))
+    sys.path.append("tools")
     import qwen4_local_warm_server as manager
 
     if Path(manager.__file__) != tools / "qwen4_local_warm_server.py":
