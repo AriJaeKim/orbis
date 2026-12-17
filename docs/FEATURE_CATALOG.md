@@ -136,7 +136,9 @@ The [Model Drift panel](../web/assets/model_drift_panel.js) reads health, saves 
 
 Delegate targets include Claude, Codex and Gemini (Agy). Qwen4/Colibri, Bonsai, Colab and registered loopback HTTP providers receive bounded text only. Text-only requests never fall back to a CLI. Custom CLIs need a loopback text bridge. Add endpoints under Providers and select a worker in Web delegation settings or Desktop Threads.
 
-Auto routing uses task tiers. Pro rules can be saved and reloaded, but dispatch ignores those rows.
+Interactive Codex turns send queued text through `turn/steer`. Only a matching turn acknowledgment removes the message. Unaccepted input stays available for the next turn.
+
+Auto routing uses task tiers. Unpinned Codex research uses Astra 6.3. Pro rules can be saved and reloaded, but dispatch ignores those rows.
 
 The T3 bridge reads SQLite projections in read-only mode and delivers messages through the installed CLI.
 
@@ -167,6 +169,8 @@ Source · [http/rw_options](../rust/crates/fw-daemon/src/http/rw_options.rs), [m
 Web Settings includes **Subscription Optimization**.
 
 ## RAG, Knowledge & Memory
+
+Hybrid retrieval searches conversations and the code index concurrently. Slow conversation scans yield to indexed results within the existing stage budget.
 
 | Capability | API entry points |
 | --- | --- |

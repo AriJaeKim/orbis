@@ -35348,6 +35348,12 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         let title = String(raw.title || raw.stage || raw.name || (kind === "delta" ? "Streaming output" : kind)).trim();
         let detail = String(raw.detail ?? raw.text ?? raw.delta ?? "");
         const evId = raw.call_id || raw.tool_call_id || raw.id || raw.event_id || "";
+        if (title === "Steer accepted" && kind === "status" && status === "ok") {
+          (turn.acceptedSteers ??= new Set()).add(detail);
+          turn.steerLabels?.get(detail)?.("accepted by Codex");
+          detail = "";
+        }
+        if (kind === "tool_result") detail = window.fwThreadMedia?.shellText?.(title, detail) ?? detail;
         if (kind === "rag") {
           const outcome = String(raw.rag_status || detail.match(/\bstatus=(\w+)/i)?.[1] || status).toLowerCase();
           status = ["ok", "running", "timeout"].includes(outcome) ? outcome : "warn";
@@ -35359,9 +35365,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           const key = JSON.stringify([status, title, detail]);
           if (completionKeys.has(key)) return;
           completionKeys.add(key);
-          const previous = traceEvents.at(-1);
-          if (previous?.kind === "delta" && (previous.detail === detail ||
-              traceEvents.filter(e => e.kind === "delta" && e.title === "Response").map(e => e.detail).join("") === detail)) detail = "";
+          const responses = traceEvents.filter(e => e.kind === "delta" && e.title === "Response").map(e => e.detail);
+          if (responses.at(-1) === detail || responses.join("") === detail || responses.join("\n") === detail) detail = "";
         }
         if (kind === "tool_call" || kind === "tool_result") {
           const exit = title.match(/ \(exit (-?\d+)\)$/);
@@ -36988,6 +36993,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           keepAsFollowUp(STEER_STATE_FOLLOW_UP, data.steer.id);
           return true;
         }
+        if (turn?.acceptedSteers?.has(data.steer.id)) setSteerState("accepted by Codex");
+        else if (turn) (turn.steerLabels ??= new Map()).set(data.steer.id, setSteerState);
         if (sq) sq.trackSteer(promptId, threadKey, data.steer.id);
         return true;
       }).catch(uncertain);
@@ -63703,6 +63710,9 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       if (threadMatch) {
         const tid = threadMatch[1];
         return '<button type="button" class="fw-md-thread-chip" data-fw-thread-id="' + escHtml(tid) + '" title="Open thread ' + escHtml(tid) + '">' + label + '</button>';
+      }
+      if (window.fwThreadMedia?.parseDocument?.(href.replace(/&amp;/g, "&"))) {
+        return '<button type="button" class="fw-md-file-chip" data-fw-doc="' + href + '">' + label + '</button>';
       }
       if (/^file:\/\//i.test(href)) {
         return '<span class="fw-md-file-chip" title="' + href + '">' + label + '</span>';

@@ -244,3 +244,13 @@ test("equivalent terminal events with distinct sequence numbers render once per 
   emit(2, { ...done });
   assert.deepEqual(Array.from(window.__fwWorkingTurn.snapshot.traceEvents, e => e.detail), ["Finished tests"]);
 });
+
+test("Done does not repeat joined responses after an intervening status", () => {
+  const { window, emit } = harness();
+  emit(1, { kind: "delta", title: "Response", detail: "first", status: "ok" });
+  emit(2, { kind: "delta", title: "Response", detail: "last", status: "ok" });
+  emit(3, { kind: "status", title: "Steer accepted", detail: "steer_1", status: "ok" });
+  emit(4, { kind: "done", title: "Done", detail: "first\nlast", status: "ok" });
+  assert.ok(window.__fwWorkingTurn.acceptedSteers.has("steer_1"));
+  assert.equal(window.__fwWorkingTurn.snapshot.traceEvents.at(-1).detail, "");
+});

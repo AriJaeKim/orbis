@@ -19,6 +19,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod thread_search;
+
 const SCORE_FALLBACK_PROBE: f64 = 1.0;
 
 const STOP_WORDS: &[&str] = &[
@@ -35,6 +37,7 @@ pub struct CompositeLocalRagRetriever {
     store: Arc<std::sync::OnceLock<ThreadStore>>,
     rag_backend: Option<Arc<dyn RagBackend>>,
     vectors: Option<Arc<dyn RagVectorProvider>>,
+    thread_workers: Arc<AtomicUsize>,
     vector_workers: Arc<AtomicUsize>,
     #[cfg(test)]
     vector_stage_timeout: Duration,
@@ -61,6 +64,7 @@ impl CompositeLocalRagRetriever {
             store: Default::default(),
             rag_backend: None,
             vectors: None,
+            thread_workers: Default::default(),
             vector_workers: Default::default(),
             #[cfg(test)]
             vector_stage_timeout: Duration::from_millis(VECTOR_STAGE_TIMEOUT_MS),
@@ -293,13 +297,14 @@ impl RagRetriever for CompositeLocalRagRetriever {
             }
             RagEngineKind::Hybrid => 'hybrid: {
                 // An optional backend may be absent. A failed scan cannot yield complete hits.
-                let Ok(threads) = self.query_threads(query, project, max_hits, metadata_only)
-                else {
+                let pending = self.start_thread_search(query, project, max_hits, metadata_only);
+                let probe = self.query_index_probe(query, max_hits, false, project);
+                let tree = self.query_tree(query, project, max_hits, metadata_only);
+                let budget = (timeout * 3 / 4).saturating_sub(started.elapsed());
+                let Ok(threads) = pending.finish(budget) else {
                     times.lexical_ms = Some(elapsed_ms(started));
                     break 'hybrid RagRetrievalOutcome::Unavailable;
                 };
-                let probe = self.query_index_probe(query, max_hits, false, project);
-                let tree = self.query_tree(query, project, max_hits, metadata_only);
                 let available = probe.is_some() || threads.is_some() || tree.is_some();
                 let mut hits = tree.unwrap_or_default();
                 for hit in probe.unwrap_or_default() {
@@ -323,7 +328,7 @@ impl RagRetriever for CompositeLocalRagRetriever {
                     let cap = Duration::from_millis(VECTOR_STAGE_TIMEOUT_MS);
                     #[cfg(test)]
                     let cap = self.vector_stage_timeout;
-                    let budget = cap.min(timeout.saturating_sub(started.elapsed()));
+                    let budget = cap.min((timeout * 9 / 10).saturating_sub(started.elapsed()));
                     let top_k = max_hits.max(1);
                     let result = run_vector_stage(
                         &self.vector_workers,

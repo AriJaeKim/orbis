@@ -265,6 +265,11 @@ pub(super) fn dispatch(
     let explicit = explicit.unwrap_or_default();
     let started = Instant::now();
     let prompt_id = resolved.prompt_id.clone();
+    let _live = cli_prompt_runner::live::Scope::enter(
+        config.filter(|cfg| !cfg.scheduled_turn),
+        turn.active.as_ref().map(|active| active.id.clone()),
+        prompt_id.clone(),
+    );
     let mut handoff = || {
         if !turn.dispatched {
             turn.dispatched = true;
