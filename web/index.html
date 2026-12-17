@@ -36866,7 +36866,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         renderAttachments();
       }
       return Promise.resolve(submitComposer(undefined, {
-        promptId, skipNlRoute: true, skipEnsureThread: true, livePrompt: promptText, receipt,
+        promptId, skipNlRoute: true, skipEnsureThread: true, livePrompt: promptText, displayText: userEntry.row.dataset?.rawMessage, receipt,
         sideChat: opts?.sideChat, afterSendPaint, project: createdProject,
         targetThreadId: stayTargetId || undefined, attachments,
       })).then((result) => {
@@ -38097,7 +38097,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             turns.push({ role: k, content: txt.slice(0, 1400) });
           }
           const current = String(prompt || "").trim();
-          const shown = window.fwThreadMedia?.withUploads(current, sentAttachments) ?? current;
+          const shown = submitOpts?.displayText ?? current;
           const last = turns.at(-1);
           if (last?.role === "user" && last.content === shown.slice(0, 1400)) {
             turns.pop();
