@@ -6,9 +6,10 @@ import { LiveFeed } from "./LiveFeed";
 import {
   decideApproval, inviteTeammate, loadApprovals, loadHud, loadQueue, loadRagSnapshot, loadTeam, reconcileApproval,
   saveBookmarks, updateRole,
-  loadAirGap, loadContextPolicy, loadHardware, loadPacing, loadProviderAuth, loadRagFeed,
+  loadAirGap, loadContextPolicy, loadHardware, loadProviderAuth, loadRagFeed,
   loadRefill, loadRouting, type Setting,
 } from "./panelFeeds";
+import { loadPacing } from "./pacingFeed";
 import { HostSummary } from "./HostSummary";
 import {
   ORBIT_POLL_INTERVAL_MS, loadFilePolicyFeed, loadSafetyHostFeed, loadSweeperTelemetry, loadTokenEconomics, orbitGraph,
