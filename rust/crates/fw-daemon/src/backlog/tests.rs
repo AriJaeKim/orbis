@@ -64,7 +64,7 @@ fn terminal_requires_consistent_complete_receipt() {
         ("bogus", "x", "y"),
         ("merged_pr", " ", "y"),
         ("merged_pr", "x", ""),
-        ("dropped_by_ariel", "x", "y"),
+        ("dropped_by_owner", "x", "y"),
     ] {
         let mut c = close();
         c.receipt.kind = kind.into();
@@ -75,7 +75,7 @@ fn terminal_requires_consistent_complete_receipt() {
     assert_eq!(events(&db), 1);
     let mut c = close();
     c.status = "dropped".into();
-    c.receipt.kind = "dropped_by_ariel".into();
+    c.receipt.kind = "dropped_by_owner".into();
     db.close(&id, c).unwrap();
     assert_eq!(db.close(&id, close()), Err(Error::Conflict));
     assert!(
@@ -514,4 +514,46 @@ fn poisoned_cache_is_cleared_only_once() {
     assert!(!Arc::ptr_eq(&first, &recovered));
     let reused = Ledger::shared_in(root.path(), &cache, Ledger::open_validated).unwrap();
     assert!(Arc::ptr_eq(&recovered, &reused));
+}
+
+#[test]
+fn upgrades_legacy_drop_constraint_without_rewriting_history() {
+    let root = TempDir::new("backlog-legacy-drop");
+    let path = validate_ledger_dir(root.path()).unwrap();
+    let mut db = Ledger(Connection::open(path).unwrap());
+    db.0.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    db.0.execute_batch(&schema::SCHEMA.replace("'dropped_by_owner',", ""))
+        .unwrap();
+    let old = db.upsert(&entry("old")).unwrap();
+    let receipt = serde_json::to_string(&close().receipt)
+        .unwrap()
+        .replace("merged_pr", "dropped_by_ariel");
+    db.0.execute(
+        "UPDATE backlog_items SET status='dropped',terminal_receipt_json=?1 WHERE id=?2",
+        params![receipt, old],
+    )
+    .unwrap();
+    drop(db);
+    let mut db = Ledger::open(root.path()).unwrap();
+    schema::initialize(&db.0).unwrap();
+    assert_eq!(events(&db), 1);
+    assert_eq!(
+        db.0.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i32>(0))
+            .unwrap(),
+        1
+    );
+    let item = serde_json::to_value(snapshot::item(&db.0, &old).unwrap()).unwrap();
+    assert_eq!(item["terminal_receipt_json"]["kind"], "dropped_by_owner");
+    assert_eq!(
+        db.0.query_row("SELECT terminal_receipt_json FROM backlog_items", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        receipt
+    );
+    let new = db.upsert(&entry("new")).unwrap();
+    assert_eq!(new, "BL-0002");
+    let mut c = close();
+    c.status = "dropped".into();
+    c.receipt.kind = "dropped_by_owner".into();
+    db.close(&new, c).unwrap();
 }

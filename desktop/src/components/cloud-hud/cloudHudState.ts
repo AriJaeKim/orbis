@@ -1,3 +1,6 @@
+import { TAILSCALE_ONBOARDING_STEPS } from "./tailscaleSteps";
+export * from "./tailscaleSteps";
+
 // Pure state, validation, honest-quota formatting, and localStorage persistence
 // for Fleet Watch Desktop Slice 8: Team Cloud Collaboration & XREAL 1S Smart Glasses HUD.
 
@@ -104,45 +107,6 @@ export interface PooledProviderQuota {
   resetLabel: string | null;
 }
 
-export interface TailscaleChecklistStep {
-  readonly id: string;
-  readonly stepNumber: number;
-  readonly title: string;
-  readonly detail: string;
-  readonly command: string;
-}
-
-export const TAILSCALE_ONBOARDING_STEPS: readonly TailscaleChecklistStep[] = [
-  {
-    id: "enable_tailscale",
-    stepNumber: 1,
-    title: "Enable Tailscale on workstation & phones",
-    detail: "Sign every team workstation and companion phone into the same private Tailscale Tailnet.",
-    command: "tailscale up --accept-routes",
-  },
-  {
-    id: "share_acl_tag",
-    stepNumber: 2,
-    title: "Share Tailnet / ACL tag tag:fleet-watch",
-    detail: "Apply the ACL tag so only authorized Fleet Watch team devices can reach the daemon.",
-    command: "tailscale set --advertise-tags=tag:fleet-watch",
-  },
-  {
-    id: "serve_magicdns_8444",
-    stepNumber: 3,
-    title: "Serve private MagicDNS HTTPS :8444",
-    detail: "Expose the local Fleet Watch daemon privately inside your Tailnet over MagicDNS TLS.",
-    command: "tailscale serve --https=8444 http://127.0.0.1:8444",
-  },
-  {
-    id: "verify_zero_funnel",
-    stepNumber: 4,
-    title: "Verify zero public Funnel exposure",
-    detail: "Confirm Tailscale Funnel is disabled so no Fleet Watch endpoint is reachable from the public internet.",
-    command: "tailscale funnel status",
-  },
-] as const;
-
 export interface TeamCloudState {
   mode: TeamCollabMode;
   workspaceName: string;
@@ -185,8 +149,8 @@ export function defaultTeamCloudState(): TeamCloudState {
     roster: [
       {
         id: "tm-founder",
-        name: "Ariel",
-        handle: "ariel@fleet-watch.team",
+        name: "Demo Owner",
+        handle: "ts:owner-example",
         role: "Owner",
         presence: "online",
         lastSeenLabel: "Active now",
@@ -194,8 +158,8 @@ export function defaultTeamCloudState(): TeamCloudState {
       },
       {
         id: "tm-ops",
-        name: "Maya Chen",
-        handle: "maya@fleet-watch.team",
+        name: "Demo Maintainer",
+        handle: "ts:maintainer-example",
         role: "Maintainer",
         presence: "online",
         lastSeenLabel: "2m ago",
@@ -203,8 +167,8 @@ export function defaultTeamCloudState(): TeamCloudState {
       },
       {
         id: "tm-rev",
-        name: "Devon Park",
-        handle: "devon@fleet-watch.team",
+        name: "Demo Reviewer",
+        handle: "ts:reviewer-example",
         role: "Reviewer",
         presence: "away",
         lastSeenLabel: "18m ago",

@@ -9,7 +9,7 @@ import unittest
 
 GUARD = Path(__file__).resolve().parents[1] / "tools" / "check_coauthors.py"
 BAD = "Co-authored-by: Automation <orbis-automation@users.noreply.github.com>"
-GOOD = "Co-authored-by: Ariel <213836805+AriJaeKim@users.noreply.github.com>"
+GOOD = "Co-authored-by: Example Owner <123456+owner-example@users.noreply.github.com>"
 
 
 class CoauthorTests(unittest.TestCase):
@@ -31,7 +31,10 @@ class CoauthorTests(unittest.TestCase):
 
     def check(self, head, expected):
         result = subprocess.run(
-            [sys.executable, "-I", str(GUARD), "--base-sha", self.base, "--head-sha", head],
+            [sys.executable, "-I", "-c",
+             "import sys; sys.path.insert(0, sys.argv.pop(1)); import check_coauthors; "
+             "check_coauthors.FOUNDER = '123456+owner-example@users.noreply.github.com'; "
+             "sys.exit(check_coauthors.main())", str(GUARD.parent), "--base-sha", self.base, "--head-sha", head],
             cwd=self.repo, capture_output=True, text=True)
         self.assertEqual(result.returncode, expected, result.stderr)
         return result.stderr

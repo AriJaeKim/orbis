@@ -204,7 +204,7 @@ test('backlog quick-view, approve, and close match canonical /v1/backlog routes 
     if (parsed.pathname === '/v1/backlog/BL-0001/close' && init.method === 'POST') {
       const payload = JSON.parse(init.body!) as { status: string; receipt: { kind: string; note: string } };
       assert.equal(payload.status, 'dropped');
-      assert.equal(payload.receipt.kind, 'dropped_by_ariel');
+      assert.equal(payload.receipt.kind, 'dropped_by_owner');
       assert.equal(payload.receipt.note, 'Superseded');
       return response({ ok: true, id: 'BL-0001' });
     }

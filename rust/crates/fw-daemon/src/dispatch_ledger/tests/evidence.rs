@@ -75,9 +75,9 @@ fn evidence_gated_close_deserializes_python_ledger_and_enforces_gate_entry() {
     let receipt_str = receipt_path.to_string_lossy().to_string();
     fx.write_bound_evidence(&BoundEvidenceSpec {
         receipt_path: &receipt_path,
-        entry_repo: "AriJaeKim/fleet-watch",
+        entry_repo: "example/project",
         slot: "core_custom",
-        sidecar_repo: "AriJaeKim/fleet-watch",
+        sidecar_repo: "example/project",
         sidecar_suite: "core",
         entry_base: fx.base_sha,
         entry_merge: fx.merge_sha,
@@ -184,7 +184,7 @@ fn evidence_gated_close_refuses_wrong_mapped_suite() {
             "state_subdir": "gates",
             "slots": { "core": "gui" },
             "gate_queue": {
-                "github_repo": "AriJaeKim/fleet-watch",
+                "github_repo": "example/project",
                 "queue_file": "queue.json",
                 "receipt_subdir": "receipts"
             }
@@ -192,9 +192,9 @@ fn evidence_gated_close_refuses_wrong_mapped_suite() {
     }));
     fx.write_bound_evidence(&BoundEvidenceSpec {
         receipt_path: &receipt_path,
-        entry_repo: "AriJaeKim/fleet-watch",
+        entry_repo: "example/project",
         slot: "core",
-        sidecar_repo: "AriJaeKim/fleet-watch",
+        sidecar_repo: "example/project",
         sidecar_suite: "gui",
         entry_base: fx.base_sha,
         entry_merge: fx.merge_sha,
@@ -227,9 +227,9 @@ fn evidence_gated_close_refuses_out_of_tree_and_relative_receipt_paths() {
     let outside_str = outside_receipt.to_string_lossy().to_string();
     fx.write_bound_evidence(&BoundEvidenceSpec {
         receipt_path: &outside_receipt,
-        entry_repo: "AriJaeKim/fleet-watch",
+        entry_repo: "example/project",
         slot: "core",
-        sidecar_repo: "AriJaeKim/fleet-watch",
+        sidecar_repo: "example/project",
         sidecar_suite: "core",
         entry_base: fx.base_sha,
         entry_merge: fx.merge_sha,
@@ -262,9 +262,9 @@ fn evidence_gated_close_refuses_out_of_tree_and_relative_receipt_paths() {
         .to_string();
     fx.write_bound_evidence(&BoundEvidenceSpec {
         receipt_path: &outside_receipt,
-        entry_repo: "AriJaeKim/fleet-watch",
+        entry_repo: "example/project",
         slot: "core",
-        sidecar_repo: "AriJaeKim/fleet-watch",
+        sidecar_repo: "example/project",
         sidecar_suite: "core",
         entry_base: fx.base_sha,
         entry_merge: fx.merge_sha,
@@ -290,9 +290,9 @@ fn evidence_gated_close_refuses_out_of_tree_and_relative_receipt_paths() {
     let valid_receipt = fx.receipts_dir.join("core-1482.json");
     fx.write_bound_evidence(&BoundEvidenceSpec {
         receipt_path: &valid_receipt,
-        entry_repo: "AriJaeKim/fleet-watch",
+        entry_repo: "example/project",
         slot: "core",
-        sidecar_repo: "AriJaeKim/fleet-watch",
+        sidecar_repo: "example/project",
         sidecar_suite: "core",
         entry_base: fx.base_sha,
         entry_merge: fx.merge_sha,
@@ -326,9 +326,9 @@ fn evidence_gated_close_refuses_mismatched_base_and_merge_commits() {
     // Mismatched `tested_base` between queue entry and sidecar.
     fx.write_bound_evidence(&BoundEvidenceSpec {
         receipt_path: &receipt_path,
-        entry_repo: "AriJaeKim/fleet-watch",
+        entry_repo: "example/project",
         slot: "core",
-        sidecar_repo: "AriJaeKim/fleet-watch",
+        sidecar_repo: "example/project",
         sidecar_suite: "core",
         entry_base: fx.base_sha,
         entry_merge: fx.merge_sha,
@@ -353,9 +353,9 @@ fn evidence_gated_close_refuses_mismatched_base_and_merge_commits() {
     // Mismatched `tested_merge` between queue entry and sidecar.
     fx.write_bound_evidence(&BoundEvidenceSpec {
         receipt_path: &receipt_path,
-        entry_repo: "AriJaeKim/fleet-watch",
+        entry_repo: "example/project",
         slot: "core",
-        sidecar_repo: "AriJaeKim/fleet-watch",
+        sidecar_repo: "example/project",
         sidecar_suite: "core",
         entry_base: fx.base_sha,
         entry_merge: other_sha,
@@ -380,9 +380,9 @@ fn evidence_gated_close_refuses_mismatched_base_and_merge_commits() {
     // Mismatched `tested_merge` vs receipt `head`.
     fx.write_bound_evidence(&BoundEvidenceSpec {
         receipt_path: &receipt_path,
-        entry_repo: "AriJaeKim/fleet-watch",
+        entry_repo: "example/project",
         slot: "core",
-        sidecar_repo: "AriJaeKim/fleet-watch",
+        sidecar_repo: "example/project",
         sidecar_suite: "core",
         entry_base: fx.base_sha,
         entry_merge: fx.merge_sha,
@@ -413,9 +413,9 @@ fn evidence_gated_close_refuses_missing_or_malformed_gate_queue_config() {
     let receipt_str = receipt_path.to_string_lossy().to_string();
     fx.write_bound_evidence(&BoundEvidenceSpec {
         receipt_path: &receipt_path,
-        entry_repo: "AriJaeKim/fleet-watch",
+        entry_repo: "example/project",
         slot: "core",
-        sidecar_repo: "AriJaeKim/fleet-watch",
+        sidecar_repo: "example/project",
         sidecar_suite: "core",
         entry_base: fx.base_sha,
         entry_merge: fx.merge_sha,
@@ -474,9 +474,9 @@ fn evidence_gated_close_refuses_relative_and_traversal_state_dir() {
     let receipt_str = receipt_path.to_string_lossy().to_string();
     fx.write_bound_evidence(&BoundEvidenceSpec {
         receipt_path: &receipt_path,
-        entry_repo: "AriJaeKim/fleet-watch",
+        entry_repo: "example/project",
         slot: "core",
-        sidecar_repo: "AriJaeKim/fleet-watch",
+        sidecar_repo: "example/project",
         sidecar_suite: "core",
         entry_base: fx.base_sha,
         entry_merge: fx.merge_sha,
@@ -494,7 +494,7 @@ fn evidence_gated_close_refuses_relative_and_traversal_state_dir() {
             "state_subdir": "gates",
             "slots": { "core": "core" },
             "gate_queue": {
-                "github_repo": "AriJaeKim/fleet-watch",
+                "github_repo": "example/project",
                 "queue_file": "queue.json",
                 "receipt_subdir": "receipts"
             }
@@ -529,7 +529,7 @@ fn evidence_gated_close_refuses_relative_and_traversal_state_dir() {
             "state_subdir": "gates",
             "slots": { "core": "core" },
             "gate_queue": {
-                "github_repo": "AriJaeKim/fleet-watch",
+                "github_repo": "example/project",
                 "queue_file": "queue.json",
                 "receipt_subdir": "receipts"
             }

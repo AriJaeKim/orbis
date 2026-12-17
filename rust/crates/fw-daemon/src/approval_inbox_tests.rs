@@ -21,7 +21,7 @@ fn new_approval(risk: ApprovalRisk, title: &str) -> NewApproval {
 fn decide_body(decision: &str, revision: &str, attempt: &str) -> Vec<u8> {
     serde_json::to_vec(&json!({
         "decision": decision, "revision": revision, "attemptId": attempt,
-        "actor": "ariel", "note": "looks good",
+        "actor": "owner-example", "note": "looks good",
     }))
     .unwrap()
 }
@@ -79,7 +79,7 @@ fn approve_confirms_and_removes_from_pending() {
     assert_eq!(body["revision"], rec.revision.as_str());
     assert!(s.list_pending().unwrap().is_empty());
     let stored = s.get(&rec.id).unwrap().decided.unwrap();
-    assert_eq!(stored.actor, "ariel");
+    assert_eq!(stored.actor, "owner-example");
     assert_eq!(stored.note.as_deref(), Some("looks good"));
     assert_eq!(stored.decided_at_ms, NOW_MS + 1);
 }
@@ -168,7 +168,7 @@ fn persistence_survives_reload_from_a_new_store() {
         decision: ApprovalDecision::Reject,
         revision: a.revision.clone(),
         attempt_id: "a:1".into(),
-        actor: "ariel".into(),
+        actor: "owner-example".into(),
         note: None,
     };
     first.decide_approval(&a.id, &input, NOW_MS).unwrap();
@@ -287,7 +287,7 @@ fn capacity_rows(s: &ApprovalInboxStore, count: usize, pending: usize) -> Vec<Ap
                 row.decided = Some(DecisionRecord {
                     decision: ApprovalDecision::Approve,
                     attempt_id: format!("attempt-{i}"),
-                    actor: "ariel".into(),
+                    actor: "owner-example".into(),
                     note: Some("looks good".into()),
                     decided_at_ms: if i == pending { NOW_MS + 3 } else { NOW_MS + 2 },
                 });
@@ -326,7 +326,7 @@ fn full_inbox_compacts_for_multibyte_decision_and_replays_after_restart() {
     let before = s.load().unwrap();
     let body = serde_json::to_vec(&json!({
         "decision": "approve", "revision": before[0].revision, "attemptId": "lost",
-        "actor": "ariel", "note": "\u{1f680}".repeat(MAX_APPROVAL_NOTE_LEN)
+        "actor": "owner-example", "note": "\u{1f680}".repeat(MAX_APPROVAL_NOTE_LEN)
     }))
     .unwrap();
     assert_eq!(decide(&s, "apr-0", &body).status, HTTP_OK);

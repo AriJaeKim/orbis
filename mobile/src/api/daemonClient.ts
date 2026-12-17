@@ -142,7 +142,7 @@ export function createDaemonClient(connection: Connection, transport: DaemonFetc
         body: {
           status: 'dropped',
           receipt: {
-            kind: 'dropped_by_ariel',
+            kind: 'dropped_by_owner',
             reference: 'mobile-console',
             at: new Date().toISOString(),
             note,

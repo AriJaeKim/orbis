@@ -305,7 +305,7 @@ pub(super) mod tests {
                 Close {
                     status: "dropped".into(),
                     receipt: TerminalReceipt {
-                        kind: "dropped_by_ariel".into(),
+                        kind: "dropped_by_owner".into(),
                         reference: "manual".into(),
                         at: Utc::now(),
                         note: "not needed".into(),

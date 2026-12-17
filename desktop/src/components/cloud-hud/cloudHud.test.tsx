@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
 import {
+  onboardingSteps,
   ROLE_APPROVAL_POLICIES,
   TAILSCALE_ONBOARDING_STEPS,
   TEAM_CLOUD_STORAGE_KEY,
@@ -123,7 +124,7 @@ describe("TeamCloudCollaborationPanel — Cloud Team <-> Guided Tailscale Team",
     expect(tailscaleHtml).toContain("Operator guidance");
     expect(tailscaleHtml).toContain("manual self-reported checklist");
     expect(tailscaleHtml).toContain("tailscale set --advertise-tags=tag:fleet-watch");
-    expect(tailscaleHtml).toContain("tailscale serve --https=8444 http://127.0.0.1:8444");
+    expect(tailscaleHtml).toContain("tailscale serve --https=8444 http://127.0.0.1:39180");
     expect(tailscaleHtml).toContain("tailscale funnel status");
   });
 
@@ -338,6 +339,13 @@ describe("TeamCloudCollaborationPanel — Cloud Team <-> Guided Tailscale Team",
   it("persists Tailscale 4-step checklist completion under fw_desktop_team_cloud_v1", () => {
     const storage = new MemoryStorage();
     expect(TAILSCALE_ONBOARDING_STEPS).toHaveLength(4);
+    const step = onboardingSteps("8447", "39280")[2];
+    expect(step.title).toContain(":8447");
+    expect(step.command).toBe("tailscale serve --https=8447 http://127.0.0.1:39280");
+    for (const bad of ["0", "65536", "80; exit"]) {
+      expect(() => onboardingSteps(bad)).toThrow();
+      expect(() => onboardingSteps(undefined, bad)).toThrow();
+    }
 
     let state = setTeamCollabMode(defaultTeamCloudState(), "tailscale_team");
     state = toggleTailscaleStep(state, "enable_tailscale");
