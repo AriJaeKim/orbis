@@ -1,7 +1,8 @@
 //! Deterministic per-project thread and backlog queue counts for `/v1/projects`.
 use super::SessionService;
 use crate::{
-    storage::{regular_exists_no_follow, verify_dir_no_reparse},
+    backlog::{ActiveBacklogRow, Ledger},
+    storage::regular_exists_no_follow,
     threads::ThreadRecord,
 };
 use serde::Serialize;
@@ -30,14 +31,6 @@ struct ProjectMatcher {
     manual_queue_titles: HashSet<String>,
     manual_threads_count: usize,
     manual_queue_count: usize,
-}
-
-#[derive(Debug, Clone)]
-struct BacklogRow {
-    id: String,
-    title: String,
-    repo: String,
-    worktree: Option<String>,
 }
 
 fn push_slug_variants(out: &mut HashSet<String>, raw: &str) {
@@ -189,7 +182,7 @@ fn match_thread_to_project(thread: &ThreadRecord, matchers: &[ProjectMatcher]) -
     matched
 }
 
-fn match_backlog_to_project(item: &BacklogRow, matchers: &[ProjectMatcher]) -> Option<usize> {
+fn match_backlog_to_project(item: &ActiveBacklogRow, matchers: &[ProjectMatcher]) -> Option<usize> {
     let repo_low = item.repo.trim().to_ascii_lowercase();
     let repo_leaf = repo_low
         .rsplit_once('/')
@@ -248,45 +241,14 @@ fn match_backlog_to_project(item: &BacklogRow, matchers: &[ProjectMatcher]) -> O
     title_match
 }
 
-fn read_active_backlog_rows(dir: &Path) -> Vec<BacklogRow> {
-    use rusqlite::{Connection, OpenFlags};
-    let path = dir.join("backlog.sqlite3");
-    if !matches!(regular_exists_no_follow(&path), Ok(true)) {
+fn read_active_backlog_rows(dir: &Path) -> Vec<ActiveBacklogRow> {
+    if !matches!(regular_exists_no_follow(&dir.join("backlog.sqlite3")), Ok(true)) {
         return Vec::new();
     }
-    if verify_dir_no_reparse(dir).is_err() {
-        return Vec::new();
-    }
-    for suffix in ["-wal", "-shm", "-journal"] {
-        if regular_exists_no_follow(&dir.join(format!("backlog.sqlite3{suffix}"))).is_err() {
-            return Vec::new();
-        }
-    }
-    let Ok(db) = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    ) else {
+    let Ok(ledger) = Ledger::open(dir) else {
         return Vec::new();
     };
-    let _ = db.busy_timeout(std::time::Duration::ZERO);
-    let Ok(mut stmt) = db.prepare(
-        "SELECT id, title, repo, worktree FROM backlog_items
-         WHERE terminal_receipt_json IS NULL
-           AND LOWER(COALESCE(status, 'todo')) NOT IN ('done', 'dropped', 'cancelled', 'completed')",
-    ) else {
-        return Vec::new();
-    };
-    let Ok(rows) = stmt.query_map([], |row| {
-        Ok(BacklogRow {
-            id: row.get(0)?,
-            title: row.get(1)?,
-            repo: row.get(2)?,
-            worktree: row.get(3)?,
-        })
-    }) else {
-        return Vec::new();
-    };
-    rows.flatten().collect()
+    ledger.active_rows().unwrap_or_default()
 }
 
 pub(crate) fn compute(
@@ -412,24 +374,38 @@ mod tests {
             )
             .unwrap();
 
-        let db = rusqlite::Connection::open(dir.join("backlog.sqlite3")).unwrap();
-        db.execute_batch(
-            "CREATE TABLE backlog_items (
-                id TEXT PRIMARY KEY,
-                title TEXT NOT NULL,
-                status TEXT NOT NULL,
-                repo TEXT NOT NULL,
-                worktree TEXT,
-                terminal_receipt_json TEXT
-            );
-            INSERT INTO backlog_items VALUES
-                ('BL-1', 'Fix project counts', 'todo', 'AriJaeKim/orbis', NULL, NULL),
-                ('BL-2', 'Done item', 'done', 'AriJaeKim/orbis', NULL, NULL),
-                ('BL-3', 'Terminal item', 'todo', 'AriJaeKim/orbis', NULL, '{\"ok\":true}'),
-                ('BL-4', 'Elnath map gen', 'in_progress', 'elnath', NULL, NULL);",
-        )
-        .unwrap();
-        drop(db);
+        let mut ledger = Ledger::open(&dir).unwrap();
+        ledger
+            .upsert(&crate::backlog::Entry {
+                repo: "AriJaeKim/orbis".into(),
+                title: "Fix project counts".into(),
+                priority: Some("P2".into()),
+                status: Some("todo".into()),
+                owner: None,
+                source: Some("test".into()),
+                branch: None,
+                worktree: None,
+                pr_number: None,
+                head_sha: None,
+                notes: None,
+            })
+            .unwrap();
+        ledger
+            .upsert(&crate::backlog::Entry {
+                repo: "elnath".into(),
+                title: "Elnath map gen".into(),
+                priority: Some("P2".into()),
+                status: Some("in_progress".into()),
+                owner: None,
+                source: Some("test".into()),
+                branch: None,
+                worktree: None,
+                pr_number: None,
+                head_sha: None,
+                notes: None,
+            })
+            .unwrap();
+        drop(ledger);
 
         let rows = vec![
             json!({

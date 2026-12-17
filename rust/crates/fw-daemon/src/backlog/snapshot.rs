@@ -227,6 +227,33 @@ pub struct Document {
     pub id: String,
     pub text: String,
 }
+
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveBacklogRow {
+    pub id: String,
+    pub title: String,
+    pub repo: String,
+    pub worktree: Option<String>,
+}
+
+impl Ledger {
+    pub(crate) fn active_rows(&self) -> Result<Vec<ActiveBacklogRow>> {
+        let mut stmt = self.0.prepare(
+            "SELECT id, title, repo, worktree FROM backlog_items
+             WHERE terminal_receipt_json IS NULL
+               AND LOWER(COALESCE(status, 'todo')) NOT IN ('done', 'dropped', 'cancelled', 'completed')",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(ActiveBacklogRow {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                repo: row.get(2)?,
+                worktree: row.get(3)?,
+            })
+        })?;
+        Ok(rows.flatten().collect())
+    }
+}
 pub fn backlog_documents(ledger: &Ledger) -> Result<Vec<Document>> {
     items(&ledger.0, &Filter::default(), MAX_RAG_BACKLOG_DOCS)?
         .into_iter()
