@@ -1128,6 +1128,7 @@ mod tests {
             ("DELETE", "/v1/harnesses?id=example", Resource::CustomHarnesses),
             ("GET", "/v1/mcp", Resource::McpConfigs),
             ("POST", "/v1/mcp/servers", Resource::McpServers),
+            ("PATCH", "/v1/mcp/servers/example", Resource::McpServer("example")),
             (
                 "DELETE",
                 "/v1/mcp/servers/example?targets=codex",

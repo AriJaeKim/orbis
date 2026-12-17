@@ -58,6 +58,8 @@ export const V1_ROUTES = Object.freeze({
   postLoopsToggle: "/v1/loops/toggle",
   getMcp: "/v1/mcp",
   postMcpServers: "/v1/mcp/servers",
+  deleteMcpServersId: "/v1/mcp/servers/{id}",
+  patchMcpServersId: "/v1/mcp/servers/{id}",
   getMemoryFiles: "/v1/memory-files",
   getModelsCatalog: "/v1/models/catalog",
   getModelsDrift: "/v1/models/drift",
@@ -251,6 +253,10 @@ export const V1_CLIENT = Object.freeze({
     return request("GET", V1_ROUTES.getMcp); },
   async postMcpServers<T>(request: Request<"POST", typeof V1_ROUTES.postMcpServers, T>) {
     return request("POST", V1_ROUTES.postMcpServers); },
+  async deleteMcpServersId<T>(request: Request<"DELETE", string, T>, id: string) {
+    return request("DELETE", bind(V1_ROUTES.deleteMcpServersId, id)); },
+  async patchMcpServersId<T>(request: Request<"PATCH", string, T>, id: string) {
+    return request("PATCH", bind(V1_ROUTES.patchMcpServersId, id)); },
   async getMemoryFiles<T>(request: Request<"GET", typeof V1_ROUTES.getMemoryFiles, T>) {
     return request("GET", V1_ROUTES.getMemoryFiles); },
   async getModelsCatalog<T>(request: Request<"GET", typeof V1_ROUTES.getModelsCatalog, T>) {

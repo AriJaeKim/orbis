@@ -343,6 +343,7 @@ impl Auth {
             _ => return Err(storage::invalid("unknown provider")),
         };
         storage::atomic_private_local(&target, &bytes)?;
+        crate::mcp_manager::stage_enabled_for_provider(home, provider, root)?;
         Ok(guard)
     }
 }

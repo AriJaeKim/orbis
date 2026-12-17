@@ -480,6 +480,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/t3_text_threads.js"),
     ),
+    (
+        "mcp_servers_panel.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/mcp_servers_panel.js"),
+    ),
 ];
 
 #[cfg(test)]
