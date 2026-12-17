@@ -128,11 +128,11 @@ export const V1_ROUTES = Object.freeze({
 export type { V1Requests, V1Responses, ErrorEnvelope } from "./v1-contract";
 type Request<M, P, T> = (method: M, path: P) => Promise<T>;
 
-function bind(path: string, id: string, project = false): string {
+const bind = (path: string, id: string, project = false): string => {
   const valid = project ? /^[a-z0-9][a-z0-9_-]{0,63}$/ : /^[a-zA-Z0-9_-]+$/;
   if (!id || !valid.test(id)) throw new Error(project ? "Invalid project identifier" : "Invalid resource identifier");
   return path.replace(project ? "{project_id}" : "{id}", id);
-}
+};
 export const V1_CLIENT = Object.freeze({
   async getAgentRules<T>(request: Request<"GET", typeof V1_ROUTES.getAgentRules, T>) {
     return request("GET", V1_ROUTES.getAgentRules);
