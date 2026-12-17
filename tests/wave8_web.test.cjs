@@ -203,10 +203,16 @@ test("Monitor sends a connected private bearer only to same-origin control route
   await panels.refreshAll();
   await panels.lookupReview("0123456789abcdef0123456789abcdef");
   await panels.createReview({ base_ref: "dev", head_sha: "abcd" });
-  for (const path of ["/v1/wake/status", "/v1/wake/inbox", "/v1/harnesses", "/v1/experiments", "/v1/reviews/0123456789abcdef0123456789abcdef", "/v1/reviews"]) {
+  for (const path of ["/v1/harnesses", "/v1/reviews/0123456789abcdef0123456789abcdef", "/v1/reviews"]) {
     assert.equal(calls.get(path), "Bearer synthetic", path);
   }
-  assert.equal(calls.get("/v1/prs"), null);
+  for (const path of ["/v1/prs", "/v1/wake/status", "/v1/wake/inbox", "/v1/experiments"]) {
+    assert.equal(calls.get(path), null, path);
+  }
+  for (const [method, path] of [["POST", "/v1/wake/poll"], ["POST", "/v1/wake/delivery"], ["PUT", "/v1/experiments/settings"]]) {
+    await window.fwPrivateFetch(path, { method });
+    assert.equal(calls.get(path), "Bearer synthetic", path);
+  }
   for (const path of ["/v1/capabilities", "/v1/prs", "/v1/prs/settings", "/v1/prs/watch",
     "/v1/prs/watch/pr_abc", "/v1/prs/pr_abc/ci-logs", "/v1/prs/pr_abc/ci-rerun",
     "/v1/projects/app/memory?q=test", "/v1/projects/app/memory/mem_123"]) {
