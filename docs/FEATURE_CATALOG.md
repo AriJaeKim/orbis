@@ -170,8 +170,6 @@ Web Settings includes **Subscription Optimization**.
 
 ## RAG, Knowledge & Memory
 
-Hybrid retrieval searches conversations and the code index concurrently. Slow conversation scans yield to indexed results within the existing stage budget.
-
 | Capability | API entry points |
 | --- | --- |
 | Context policy | `/v1/context-policy` |
@@ -186,6 +184,8 @@ Source · [rag_indexer](../rust/crates/fw-daemon/src/rag_indexer.rs), [rag_sqlit
 SQLite FTS5 supports lexical lookup.
 
 Hybrid RRF combines ranked results with compact int8 vector search.
+
+Hybrid retrieval searches conversations and the code index concurrently. Slow conversation scans yield to indexed results within the existing stage budget.
 
 Each project has a pinned **Orchestrator** thread. Project Prompter and Chat share its history on web, mobile and desktop.
 
