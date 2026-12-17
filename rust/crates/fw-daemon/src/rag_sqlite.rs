@@ -418,6 +418,30 @@ pub(crate) fn vector_stats(db_path: &Path) -> Option<VectorStats> {
     Some(stats)
 }
 
+fn infer_language_from_path(path: &Path) -> Option<&'static str> {
+    Some(
+        match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+            "md" | "markdown" => "markdown",
+            "txt" => "text",
+            "rst" => "rst",
+            "rs" => "rust",
+            "py" => "python",
+            "ts" | "tsx" => "typescript",
+            "js" | "jsx" | "mjs" | "cjs" => "javascript",
+            "kt" => "kotlin",
+            "java" => "java",
+            "json" => "json",
+            "yaml" | "yml" => "yaml",
+            "toml" => "toml",
+            "html" | "htm" => "html",
+            "css" => "css",
+            "sql" => "sql",
+            "sh" | "ps1" => "shell",
+            _ => return None,
+        },
+    )
+}
+
 /// Inspect SQLite index metadata stats in-process without unbounded full-table `GROUP BY` scans.
 pub(crate) fn probe_sqlite_stats_native(db_path: &Path) -> Option<RagSqliteStats> {
     let deadline = Instant::now() + Duration::from_millis(SQLITE_STATS_DEADLINE_MS);
@@ -506,6 +530,9 @@ pub(crate) fn probe_sqlite_stats_native_until(
     if has_files {
         stats.files_indexed = query_u64_scalar(&conn, "SELECT COUNT(*) FROM \"files\"");
 
+        let src_col = first_col(&fcols, &["repo", "root"]);
+        let path_col = first_col(&fcols, &["file", "path"]);
+
         if has_col(&fcols, "language") {
             let lang_sql = "SELECT \"language\", COUNT(*) FROM \"files\" WHERE \"language\" != '' GROUP BY \"language\" ORDER BY \"language\" LIMIT ?";
             if let Ok(mut stmt) = conn.prepare(lang_sql)
@@ -519,10 +546,24 @@ pub(crate) fn probe_sqlite_stats_native_until(
                     }
                 }
             }
+        } else if let Some(pcol) = path_col {
+            let ext_sql = format!("SELECT COALESCE(\"{pcol}\", '') FROM \"files\" LIMIT ?");
+            if let Ok(mut stmt) = conn.prepare(&ext_sql)
+                && let Ok(rows) = stmt.query_map([MAX_UNINDEXED_GROUP_ROWS as i64], |row| {
+                    row.get::<_, String>(0)
+                })
+            {
+                for p in rows.flatten() {
+                    if let Some(lang) = infer_language_from_path(Path::new(&p)) {
+                        if stats.languages.contains_key(lang)
+                            || stats.languages.len() < MAX_STATS_LANGUAGES
+                        {
+                            *stats.languages.entry(lang.to_owned()).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
         }
-
-        let src_col = first_col(&fcols, &["repo", "root"]);
-        let path_col = first_col(&fcols, &["file", "path"]);
 
         // Precompute table/index capabilities for bounded per-file and per-source chunk counts.
         let (detail_table, detail_src_col, detail_path_col, detail_indexes, detail_total) =
@@ -696,10 +737,15 @@ pub(crate) fn probe_sqlite_stats_native_until(
                         } else {
                             0
                         };
+                        let resolved_lang = if lang.is_empty() {
+                            infer_language_from_path(Path::new(p_key)).unwrap_or("")
+                        } else {
+                            lang.as_str()
+                        };
                         json!({
                             "path": redact_string(p_key),
                             "source": redact_string(s_key),
-                            "language": redact_string(lang),
+                            "language": redact_string(resolved_lang),
                             "chunks": chunks_cnt,
                         })
                     })
