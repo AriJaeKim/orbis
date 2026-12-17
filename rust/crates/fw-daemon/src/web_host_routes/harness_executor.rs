@@ -17,37 +17,20 @@ pub(super) fn default_loopback_prompt_runner(timeout: Duration) -> NativeHarness
         .with_request_timeout(total_timeout.min(timeout))
 }
 
-pub(super) struct FsColabAvailabilityChecker {
-    pub(super) fw_dir: PathBuf,
-    pub(super) toggles_path: PathBuf,
-}
+struct SharedColab(Arc<dyn ColabController>);
 
-impl FsColabAvailabilityChecker {
-    pub(super) fn for_fw_dir(fw_dir: PathBuf) -> Self {
-        let personal_live_toggles = fw_dir.join("personal-live").join("toggles.json");
-        let toggles_path = if personal_live_toggles.exists() {
-            personal_live_toggles
-        } else {
-            fw_dir.join("toggles.json")
-        };
-        Self {
-            fw_dir,
-            toggles_path,
-        }
-    }
-}
-
-impl ColabAvailabilityChecker for FsColabAvailabilityChecker {
+impl ColabAvailabilityChecker for SharedColab {
     fn is_colab_available(&self) -> bool {
-        let ctrl = LocalColabController::new(
-            &self.fw_dir,
-            &self.toggles_path,
-            Arc::new(StdColabProcessRunner),
-        );
-        let Ok(status) = ctrl.status() else {
-            return false;
-        };
-        status.status == ColabRuntimeState::Running && check_cu_cap(&status).is_ok()
+        self.endpoint_available("")
+    }
+
+    fn endpoint_available(&self,url:&str)->bool {
+        self.0.status().is_ok_and(|status| {
+            check_cu_cap(&status).is_ok()
+                && status.fleet.as_ref().is_some_and(|fleet| {
+                    fleet.can_dispatch(&status, url)
+                })
+        })
     }
 }
 
@@ -102,9 +85,6 @@ impl HarnessPromptExecutor {
     pub fn from_service(harness: Arc<HarnessService>) -> Self {
         let timeout = harness.config().request_timeout;
         let fw_dir = default_fw_dir();
-        let colab_checker = fw_dir
-            .clone()
-            .map(|dir| Arc::new(FsColabAvailabilityChecker::for_fw_dir(dir)) as Arc<dyn ColabAvailabilityChecker>);
         Self {
             harness: Some(harness),
             loopback_runner: Some(Arc::new(default_loopback_prompt_runner(timeout))),
@@ -116,7 +96,7 @@ impl HarnessPromptExecutor {
             health_probe: Some(Arc::new(CachedLoopbackHealthProbe::with_defaults(Arc::new(
                 TcpLoopbackHealthProbe,
             )))),
-            colab_checker,
+            colab_checker: None,
         }
     }
 
@@ -186,7 +166,6 @@ impl HarnessPromptExecutor {
     #[must_use]
     pub fn with_fw_dir(mut self, fw_dir: impl Into<PathBuf>) -> Self {
         let dir = fw_dir.into();
-        self.colab_checker = Some(Arc::new(FsColabAvailabilityChecker::for_fw_dir(dir.clone())));
         self.fw_dir = Some(dir);
         self
     }
@@ -196,6 +175,10 @@ impl HarnessPromptExecutor {
     pub fn with_health_probe(mut self, probe: Arc<CachedLoopbackHealthProbe>) -> Self {
         self.health_probe = Some(probe);
         self
+    }
+
+    pub(crate) fn with_colab_controller(self, controller: Arc<dyn ColabController>) -> Self {
+        self.with_colab_checker(Arc::new(SharedColab(controller)))
     }
 
     /// Override the Colab availability checker used by `"auto"` routing.
@@ -327,7 +310,7 @@ impl HarnessPromptExecutor {
     ) -> Option<(Self, String)> {
         self.loopback_runner.as_ref()?;
         if endpoint.provider == COLAB_PROVIDER
-            && self.colab_checker.as_ref().is_some_and(|checker| !checker.is_colab_available())
+            && self.colab_checker.as_ref().is_some_and(|checker| !checker.endpoint_available(&endpoint.base_url))
         {
             return None;
         }
@@ -440,7 +423,7 @@ impl HarnessPromptExecutor {
                 }
                 if endpoint.provider == COLAB_PROVIDER
                     && let Some(checker) = self.colab_checker.as_ref()
-                    && !checker.is_colab_available()
+                    && !checker.endpoint_available(&endpoint.base_url)
                 {
                     if last_err.is_none() {
                         last_err = Some(PromptError::Unavailable("colab_unavailable_or_capped".into()));

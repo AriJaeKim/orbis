@@ -68,7 +68,7 @@ DOMAINS = {
         "Delegation balance policy": "delegation/balance",
         "Authenticated peer computers": "peers",
         "Colab pacing": "colab/pacing",
-        "Colab probe & runtime": "colab",
+        "Colab runtime pool, leases & aggregate CU": "colab",
     },
     KNOWLEDGE: {
         "Retrieval & collections": "rag",

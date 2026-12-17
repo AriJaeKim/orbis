@@ -16,7 +16,7 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | Settings groups | 54 |
 | Desktop views | 8 |
 | Desktop panels | 31 |
-| Test suites (files) | 393 |
+| Test suites (files) | 394 |
 
 Workspace · `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
 
@@ -162,7 +162,7 @@ Source · [http/delegate_guards](../rust/crates/fw-daemon/src/http/delegate_guar
 | --- | --- |
 | Authenticated peer computers | `/v1/peers` |
 | Colab pacing | `/v1/colab/pacing` |
-| Colab probe & runtime | `/v1/colab/clear-lock`, `/v1/colab/probe`, `/v1/colab/settings`, `/v1/colab/start`, `/v1/colab/status`, `/v1/colab/stop` |
+| Colab runtime pool, leases & aggregate CU | `/v1/colab/clear-lock`, `/v1/colab/probe`, `/v1/colab/settings`, `/v1/colab/start`, `/v1/colab/status`, `/v1/colab/stop` |
 | Delegation balance policy | `/v1/delegation/balance`, `/v1/delegation/balance/policy` |
 | Pacing modes | `/v1/pacing`, `/v1/providers/pacing-mode` |
 | Usage meters & token economics | `/v1/token-economics` |
@@ -216,7 +216,7 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 
 | Suite | Files | Discovery |
 | --- | --- | --- |
-| Python | 68 | `tests/test_*.py` |
+| Python | 69 | `tests/test_*.py` |
 | Web | 93 | `tests/*.test.*` |
 | Android web settings | 1 | `tests/fw_android/*.test.js` |
 | Rust integration | 50 | `rust/crates/*/tests/*.rs` |

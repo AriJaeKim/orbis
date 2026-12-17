@@ -755,7 +755,8 @@ fn respond_preflighted(
     }
     if res == Resource::ColabPacing {
         let report = crate::colab_pacing::evaluate_colab_pacing_from_paths(colab_budget_paths, now);
-        let value = serde_json::to_value(&report).expect("serializable colab pacing report");
+        let mut value = serde_json::to_value(&report).expect("serializable colab pacing report");
+        crate::colab_routes::project_fleet(&mut value,colab);
         return json_response(200, &value);
     }
     if res == Resource::RegressionSummary {

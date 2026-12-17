@@ -195,6 +195,9 @@ fn execute(
     let _lease = storage::lock(&root.join(format!("bounded-{provider}.lock")))
         .map_err(|_| HELD)?
         .ok_or(BUSY)?;
+    if endpoint == Endpoint::T4 && exec.colab_checker.as_ref().is_some_and(|c| !c.endpoint_available(url)) {
+        return Err(HELD);
+    }
     let packet = packet::load(dir, run, task)?;
     let mut bridge = bridge::Managed::open(endpoint, root, start + LIMIT)?;
     let ready = bridge.receive()?;

@@ -170,6 +170,15 @@ where
             None
         }
     });
+    let colab_fw_dir = options
+        .colab_fw_dir
+        .clone()
+        .unwrap_or_else(|| skill_dir.clone());
+    let colab = Arc::new(LocalColabController::new(
+        colab_fw_dir,
+        dir.join("toggles.json"),
+        Arc::new(StdColabProcessRunner),
+    ));
     let shared_local_concurrency = Arc::new(crate::auto_router::LocalConcurrencyTracker::default());
     let shared_harness = harness_service.as_ref().map(|service| {
         let mut executor = HarnessPromptExecutor::from_service(Arc::clone(service))
@@ -179,6 +188,7 @@ where
                     .with_codex_api_dir(skill_dir.clone()),
             ))
             .with_fw_dir(&fw_dir)
+            .with_colab_controller(colab.clone())
             .with_local_concurrency(Arc::clone(&shared_local_concurrency));
         executor.project_rules = Some(rules.clone());
         Arc::new(executor)
@@ -192,6 +202,7 @@ where
             if let Some(ref service) = harness_service {
                 let mut dispatcher =
                     PromptExecutorScheduleDispatcher::for_harness(Arc::clone(service), &fw_dir)
+                        .with_colab_controller(colab.clone())
                         .with_local_concurrency(Arc::clone(&shared_local_concurrency))
                         .with_toggle_store(ToggleStore::new(dir))
                         .with_cloud_fallback_snapshot(schedule_cloud_snapshot(
@@ -258,15 +269,6 @@ where
             .license
             .clone()
             .unwrap_or_else(|| LicenseConfig::for_skill_dir(&skill_dir));
-        let colab_fw_dir = options
-            .colab_fw_dir
-            .clone()
-            .unwrap_or_else(|| skill_dir.clone());
-        let colab = Arc::new(LocalColabController::new(
-            colab_fw_dir,
-            dir.join("toggles.json"),
-            Arc::new(StdColabProcessRunner),
-        ));
         let mut live_services = LiveServices::new()
             .with_hardware_prober(Arc::new(crate::live_routes::LocalHardwareProber))
             .with_daemon_dir(dir.to_path_buf())
@@ -278,6 +280,7 @@ where
             .with_fleet_peers(Arc::new(TailscalePeersBackend::new_warmed_with_toggles(
                 crate::toggles::ToggleStore::new(dir),
             )));
+        live_services.colab = Some(colab.clone());
         live_services.coach = coach.clone();
         live_services.bridge_userdata = crate::t3_integration::userdata();
         live_services = live_services.with_fw_dir(&fw_dir);

@@ -27,7 +27,7 @@ use crate::{
     },
     auto_task_routing::{AutoRoutingRule, TaskTier, resolve_rule},
     colab_routes::{
-        ColabController, ColabRuntimeState, LocalColabController, StdColabProcessRunner,
+        ColabController,
         check_cu_cap,
     },
     dispatch_eval::{

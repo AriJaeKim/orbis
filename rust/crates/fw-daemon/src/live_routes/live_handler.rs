@@ -277,12 +277,13 @@ pub(crate) fn respond_live(
     let colab_profiles = effective_fw_dir
         .map(live_profiles)
         .unwrap_or_default();
-    let colab_pacing = build_live_colab_pacing(
+    let mut colab_pacing = build_live_colab_pacing(
         effective_fw_dir,
         effective_daemon_dir,
         toggle_state.as_ref().ok().and_then(Option::as_ref),
         now,
     );
+    crate::colab_routes::project_fleet(&mut colab_pacing,live.and_then(|s|s.colab.as_ref()));
     let mut providers_val = snap.providers.clone();
     if let Some(map) = providers_val.as_object_mut()
         && (!map.contains_key("colab") || map.get("colab").is_some_and(Value::is_null))

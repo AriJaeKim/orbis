@@ -658,3 +658,24 @@ test("a second pointer outside the root cancels the hold; the document listener 
   h.down({ pointerId: 3 }); h.up({ pointerId: 3 });
   assert.equal(h.doc.listeners.filter((l) => l.type === "pointerdown").length, 0, "released: listener removed");
 });
+
+test("managed workers render one targeted stop and preserve the standing lease", async () => {
+  const h = colabHarness();
+  const fleet = {max_concurrent_runtimes: 2, cu_per_hour: 3.32, committed_cu: 12,
+    runtimes: [
+      {tier: "t4", runtime_id: "standing", pinned: true, lease_id: "keep", status: "running"},
+      {tier: "l4", runtime_id: "worker", lease_id: "current", job: "<build>", status: "running"}
+    ]};
+  h.ctx.__fwColabRuntime = {status: "running", fleet};
+  const markup = h.html();
+  assert.match(markup, /3.32 CU\/hr/);
+  assert.match(markup, /&lt;build&gt;/);
+  assert.match(markup, /data-colab-limit/);
+  assert.match(markup, /data-worker="1"/);
+  assert.doesNotMatch(markup, /data-worker="0"|data-colab-action="stop"|data-colab-action="start"/);
+  h.routes["/v1/colab/stop"].push(jsonResponse(200, {status: "running", fleet}));
+  h.routes["/v1/colab/status"].push(jsonResponse(200, {status: "running", fleet}));
+  const target = {runtime_id: "worker", lease_id: "current"};
+  await h.ctx.__fwColabStopAction(target);
+  assert.deepEqual(JSON.parse(h.calls[0].body), target);
+});

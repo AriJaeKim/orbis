@@ -27,20 +27,38 @@ pub(super) fn health(
     endpoint_health(tier, transport, HEALTH_TIMEOUT)
 }
 
+#[cfg(test)]
+pub(crate) fn t4_server_health() -> &'static str {
+    "unknown"
+}
+
+#[cfg(not(test))]
 pub(crate) fn t4_server_health() -> &'static str {
     // Bound repeated /v1/live requests, including when the local tunnel is down.
     static CACHE: Mutex<Option<(Instant, &'static str)>> = Mutex::new(None);
-    let Ok(mut cache) = CACHE.lock() else { return "unknown" };
+    let Ok(mut cache) = CACHE.lock() else {
+        return "unknown";
+    };
     if let Some((at, result)) = *cache
         && at.elapsed() < Duration::from_secs(5)
     {
         return result;
     }
     let result = endpoint_health(
-        GpuTier::T4, &crate::provider_ingest::LoopbackIngestTransport, Duration::from_millis(250),
+        GpuTier::T4,
+        &crate::provider_ingest::LoopbackIngestTransport,
+        Duration::from_millis(250),
     );
     *cache = Some((Instant::now(), result));
     result
+}
+
+pub(super) fn runtime_health(tier: GpuTier) -> &'static str {
+    endpoint_health(
+        tier,
+        &crate::provider_ingest::LoopbackIngestTransport,
+        Duration::from_millis(350),
+    )
 }
 
 fn endpoint_health(

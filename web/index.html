@@ -42134,7 +42134,49 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             '<option value="' + t + '"' + (selTier === t ? ' selected' : '') + '>' + t.toUpperCase() + '</option>').join("");
           const startLabel = isStarting ? "Starting…" : (isRunning && activeTier && activeTier !== selTier
             ? ("▶ Start " + selTier.toUpperCase()) : (isFailed ? "▶ Retry Colab" : "▶ Start Colab"));
-          const showStart = !isRunning || (activeTier && activeTier !== selTier), alwaysActive = Boolean(rt.always_active);
+          const fleet = rt.fleet;
+          const rows = Array.isArray(fleet?.runtimes) ? fleet.runtimes : [];
+          const active = rows.filter(r => r.status !== "stopped");
+          const showStart = fleet
+            ? active.length < fleet.max_concurrent_runtimes &&
+              !active.some(r => r.tier === selTier)
+            : !isRunning || (activeTier && activeTier !== selTier);
+          const alwaysActive = Boolean(rt.always_active);
+          const cu = n => Number.isFinite(n) ? n.toFixed(2) : "unknown";
+          const runtimeRow = (r, i) => {
+            const fields = [
+              r.runtime_id,
+              r.status,
+              r.pinned ? "Pinned" : "Worker",
+              r.endpoint_url,
+              r.endpoint_health,
+              r.job,
+              r.busy === true ? "Busy" : r.busy === false ? "Idle" : null,
+              r.teardown_verified ? "Teardown verified" : null,
+              cu(r.cu_per_hour) + " CU/hr",
+              r.lease_id && Number.isFinite(r.committed_cu)
+                ? cu(r.committed_cu) + " CU reserved" : null
+            ];
+            const summary = escapeHtml(fields.filter(Boolean).join(" \u00b7 "));
+            const stop = r.lease_id && !r.pinned && r.status !== "stopped"
+              ? ' <button type="button" class="mini-btn" data-colab-action="worker"' +
+                ' data-worker="' + i + '">Stop worker</button>'
+              : '';
+            return '<div style="margin-top:6px">' + summary + stop + '</div>';
+          };
+          const fleetHtml = !fleet ? "" :
+            '<div style="flex-basis:100%;font-size:12px;overflow-wrap:anywhere">' +
+            '<label>Runtime limit <select data-colab-limit class="tool-select">' +
+            [1, 2, 3, 4, 5].map(n => {
+              const selected = n === fleet.max_concurrent_runtimes;
+              return '<option' + (selected ? ' selected' : '') + '>' + n + '</option>';
+            }).join("") +
+            '</select></label> \u00b7 ' +
+            cu(fleet.cu_per_hour) + ' CU/hr \u00b7 ' +
+            cu(rt.daily_settled_cu) + ' spent today \u00b7 ' +
+            cu(fleet.committed_cu) + ' reserved \u00b7 ' +
+            cu(rt.daily_cu_cap) + ' CU/day' +
+            rows.map(runtimeRow).join("") + '</div>';
           const btnStyle = "min-height:26px;padding:0 10px;border-radius:999px;font-size:11px;font-weight:600;cursor:pointer;";
           const noteStyle = "flex-basis:100%;font-size:11px;line-height:1.35;overflow-wrap:anywhere;"; return (
             '<div class="colab-ctrl-row" data-colab-ctrl-row style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:8px;padding-top:8px;border-top:1px solid rgba(255,255,255,0.08);">' +
@@ -42150,12 +42192,12 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
                 '</select>' +
                 (showStart ? '<button type="button" class="mini-btn is-accent" data-colab-action="start"' +
                   (isStarting || isStopping ? ' disabled aria-busy="true"' : '') + ' style="' + btnStyle + '">' + escapeHtml(startLabel) + '</button>' : '') +
-                (isRunning ? '<button type="button" class="mini-btn" data-colab-action="stop"' + (isStopping ? ' disabled aria-busy="true"' : '') +
+                (isRunning && !active.some(r => r.pinned || r.lease_id) ? '<button type="button" class="mini-btn" data-colab-action="stop"' + (isStopping ? ' disabled aria-busy="true"' : '') +
                   ' style="' + btnStyle + 'border-color:rgba(248,113,113,0.45);color:#fca5a5;">' + (isStopping ? "Stopping…" : "■ Stop Colab") + '</button>' : '') +
                 (lockHeld ? '<button type="button" class="mini-btn" data-colab-action="clear-lock" style="' + btnStyle +
                   '" title="Remove a stale Colab admission/teardown lock (refused while a local runner is active)">Clear Lock</button>' : '') +
               '</div>' +
-              (lastError ? '<div data-colab-last-error role="alert" style="' + noteStyle + 'color:#fca5a5;">' + escapeHtml(lastError) + '</div>' : '') +
+              fleetHtml + (lastError ? '<div data-colab-last-error role="alert" style="' + noteStyle + 'color:#fca5a5;">' + escapeHtml(lastError) + '</div>' : '') +
               (statusError ? '<div data-colab-status-error role="status" style="' + noteStyle + 'color:var(--amber, #fbbf24);">' + escapeHtml(statusError) + '</div>' : '') +
             '</div>'
           );
@@ -42189,9 +42231,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           }
           if (watch) window.__fwWatchColabStart(tier);
           else await window.__fwRefreshColabStatus(true); return true;
-        }; window.__fwColabStopAction = async function() {
+        }; window.__fwColabStopAction = async function(target) {
           if (window.__fwColabActionBusy) return false; window.__fwColabActionBusy = "stop"; window.__fwStopColabWatch(); const prev = Object.assign({}, window.__fwColabRuntime || {});
-          colabSetRuntime(Object.assign({}, prev, { busy: "stopping", action_error: null })); colabToast("Stopping Colab…"); const { res, data } = await request("/v1/colab/stop");
+          colabSetRuntime(Object.assign({}, prev, { busy: "stopping", action_error: null })); colabToast(target ? "Stopping worker..." : "Stopping Colab\u2026");
+          const { res, data } = await request("/v1/colab/stop", target);
           window.__fwColabActionBusy = false; const after = Object.assign({}, prev, { busy: false });
           if (!colabFail("Stop", "stop Colab", "/v1/colab/stop", after, res, data) && !colabHasStatus(data)) {
             const why = "Colab stop returned no status (HTTP " + res.status + "); checking /v1/colab/status"; colabSetRuntime(Object.assign(after, { status: "unknown", status_error: why }));
@@ -42214,12 +42257,14 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             window.__fwColabStatusAt = Date.now(); colabSetRuntime(colabMerge(prev, data, { busy: false, status_error: null, action_error: null })); colabToast("Colab lock cleared");
           }
           await window.__fwRefreshColabStatus(true); return true;
-        }; window.__fwBindColabControls = function(root) {
+        };
+        const saveColabSettings = patch => request("/v1/colab/settings", patch, "PATCH");
+        window.__fwBindColabControls = function(root) {
           if (!root) return; root.querySelectorAll("[data-colab-always-active]").forEach((cb) => {
             cb.addEventListener("click", (e) => e.stopPropagation()); cb.addEventListener("change", async (e) => {
               e.stopPropagation(); const nextVal = Boolean(cb.checked), prevVal = Boolean((window.__fwColabRuntime || {}).always_active);
               cb.disabled = true; window.__fwColabRuntime = Object.assign({}, window.__fwColabRuntime, { always_active: nextVal });
-              const { res, data } = await request("/v1/colab/settings", { always_active: nextVal }, "PATCH");
+              const { res, data } = await saveColabSettings({ always_active: nextVal });
               const body = data || {};
               if (res && res.ok && body.always_active === nextVal) {
                 window.__fwColabRuntime = Object.assign({}, window.__fwColabRuntime, body);
@@ -42236,11 +42281,24 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             sel.addEventListener("change", (e) => {
               window.__fwColabSelectedTier = String(e.target.value || "t4").toLowerCase(); window.__fwColabTierUserPicked = true; colabRerender();
             });
+          }); root.querySelectorAll("[data-colab-limit]").forEach(sel => {
+            sel.addEventListener("change", async e => {
+              e.stopPropagation();
+              sel.disabled = true;
+              const {res, data} = await saveColabSettings({
+                max_concurrent_runtimes: Number(sel.value)
+              });
+              if (res?.ok) colabPatch(data);
+              else colabPatch({action_error: "Could not save the runtime limit"});
+            });
           }); root.querySelectorAll("[data-colab-action]").forEach((btn) => {
+            const worker = window.__fwColabRuntime?.fleet?.runtimes?.[btn.getAttribute("data-worker")];
             btn.addEventListener("click", (e) => {
               e.stopPropagation(); if (btn.disabled || window.__fwColabActionBusy) return; const action = btn.getAttribute("data-colab-action"); btn.disabled = true;
               if (action === "start") window.__fwColabStartAction(window.__fwColabSelectedTier || "t4");
               else if (action === "stop") window.__fwColabStopAction();
+              else if (action === "worker" && worker?.lease_id && !worker.pinned)
+                window.__fwColabStopAction({runtime_id: worker.runtime_id, lease_id: worker.lease_id});
               else if (action === "clear-lock") window.__fwColabClearLockAction();
             });
           });
