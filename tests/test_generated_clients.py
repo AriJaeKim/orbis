@@ -35,6 +35,9 @@ LITERAL = re.compile(
 
 # Independent of the generated spec so a dropped operation cannot pass by regenerating all clients.
 AUDITED_ROUTES = {
+    "/v1/peers": {"GET", "POST"},
+    "/v1/delegation/balance": {"GET"},
+    "/v1/delegation/balance/policy": {"PUT"},
     "/v1/projects/{project_id}/memory": {"GET", "POST"},
     "/v1/projects/{project_id}/memory/{id}": {"PATCH", "DELETE"},
     "/v1/models/drift": {"GET"},

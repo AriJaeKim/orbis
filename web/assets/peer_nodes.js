@@ -1,6 +1,4 @@
 ﻿// Peer sessions live on the daemon. The page only receives node and worker metadata.
-import { V1_ROUTES } from "./generated/v1-routes.js";
-
 (() => {
   "use strict";
   const panel = document.getElementById("overviewParallelLanesPanel");
@@ -35,7 +33,7 @@ import { V1_ROUTES } from "./generated/v1-routes.js";
   const status = section.querySelector("[role=status]");
   const list = section.querySelector("[data-linked]");
   const boxes = Array.from(share.querySelectorAll("input"));
-  const policyPath = V1_ROUTES.getDelegationBalance;
+  const routes = () => import("./generated/v1-routes.js");
   const intervalMs = 10000;
   let busy = false;
   let generation = 0;
@@ -95,6 +93,7 @@ import { V1_ROUTES } from "./generated/v1-routes.js";
     generation++;
     status.textContent = "Connecting…";
     try {
+      const { V1_ROUTES } = await routes();
       const result = await request(V1_ROUTES.postPeers, body);
       render(result.peers);
       status.textContent = result.revoked === false ? "Unlinked locally. Remote sign-out unconfirmed." :
@@ -115,6 +114,7 @@ import { V1_ROUTES } from "./generated/v1-routes.js";
     if (busy || !section.open || document.hidden) return;
     const current = ++generation;
     try {
+      const { V1_ROUTES } = await routes();
       const result = await request(V1_ROUTES.getPeers);
       if (current === generation) render(result.peers);
     } catch {
@@ -124,7 +124,8 @@ import { V1_ROUTES } from "./generated/v1-routes.js";
   share.onsubmit = async event => {
     event.preventDefault();
     try {
-      const {policy} = await request(policyPath);
+      const { V1_ROUTES } = await routes();
+      const {policy} = await request(V1_ROUTES.getDelegationBalance);
       const managed = boxes.map(box => "provider:" + box.value);
       const caps = policy.local_capabilities.filter(key => !managed.includes(key));
       for (const box of boxes) if (box.checked) caps.push("provider:" + box.value);
@@ -138,7 +139,8 @@ import { V1_ROUTES } from "./generated/v1-routes.js";
     const save = share.querySelector("button");
     save.disabled = true;
     try {
-      const {policy} = await request(policyPath);
+      const { V1_ROUTES } = await routes();
+      const {policy} = await request(V1_ROUTES.getDelegationBalance);
       for (const box of boxes) box.checked = policy.local_capabilities.includes("provider:" + box.value);
       save.disabled = false;
     } catch { status.textContent = "Shared provider settings unavailable."; }

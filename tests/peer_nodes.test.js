@@ -29,10 +29,10 @@ function mount() {
     calls.push({url,opts});
     return {ok:true, json:async () => ({peers, policy:{local_capabilities:["os:linux","provider:codex"], max_heavy_jobs:2}})};
   };
-  const code = fs.readFileSync(path.resolve(__dirname, "../web/assets/peer_nodes.js"), "utf8");
-  const routes = fs.readFileSync(path.resolve(__dirname, "../web/assets/generated/v1-routes.js"), "utf8");
-  const source = code.replace('import { V1_ROUTES } from "./generated/v1-routes.js";', routes.replaceAll("export ", ""));
-  vm.runInNewContext(source, {window, document, fetch});
+  const filename = path.resolve(__dirname, "../web/assets/peer_nodes.js");
+  vm.runInNewContext(fs.readFileSync(filename, "utf8"), {window, document, fetch}, {
+    filename, importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER
+  });
   assert.equal(panel.children[0],section);
   return {calls, form, share, boxes, window, section, list, set: rows => {peers = rows;}};
 }

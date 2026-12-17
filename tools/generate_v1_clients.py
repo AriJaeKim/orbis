@@ -152,28 +152,25 @@ export function v1Route(operation, id, itemId) {
 export type { V1Requests, V1Responses, ErrorEnvelope } from "./v1-contract";
 type Request<M, P, T> = (method: M, path: P) => Promise<T>;
 
+function bind(path: string, id: string, project = false): string {
+  const valid = project ? /^[a-z0-9][a-z0-9_-]{0,63}$/ : /^[a-zA-Z0-9_-]+$/;
+  if (!id || !valid.test(id)) throw new Error(project ? "Invalid project identifier" : "Invalid resource identifier");
+  return path.replace(project ? "{project_id}" : "{id}", id);
+}
 export const V1_CLIENT = Object.freeze({
 """
     for name, (verb, path) in routes.items():
-        if "{project_id}" in path:
-            item = "{id}" in path
-            signature = ", id: string" if item else ""
-            client += f'''  async {name}<T>(request: Request<"{verb}", string, T>, projectId: string{signature}) {{
-    if (!projectId || !/^[a-z0-9][a-z0-9_-]{{0,63}}$/.test(projectId)) throw new Error("Invalid project identifier");
-    const path = V1_ROUTES.{name}.replace("{{project_id}}", projectId);
-'''
-            if item:
-                client += '''    if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid resource identifier");
-'''
-            target = 'path.replace("{id}", id)' if item else 'path'
-            client += f'''    return request("{verb}", {target});
-  }},
-'''
-            continue
-        if "{id}" in path:
-            client += f'''  async {name}<T>(request: Request<"{verb}", string, T>, id: string) {{
-    if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid resource identifier");
-    return request("{verb}", V1_ROUTES.{name}.replace("{{id}}", id));
+        if "{project_id}" in path or "{id}" in path:
+            target = f"V1_ROUTES.{name}"
+            parameters = ""
+            if "{project_id}" in path:
+                target = f"bind({target}, projectId, true)"
+                parameters += ", projectId: string"
+            if "{id}" in path:
+                target = f"bind({target}, id)"
+                parameters += ", id: string"
+            client += f'''  async {name}<T>(request: Request<"{verb}", string, T>{parameters}) {{
+    return request("{verb}", {target});
   }},
 '''
             continue
