@@ -474,14 +474,14 @@ describe("live workbench writes", () => {
     const setMode = vi.spyOn(api, "setPacingMode").mockResolvedValue({} as Awaited<ReturnType<typeof api.setPacingMode>>);
     const setting = await loadPacing();
     expect(setting.value.openrouter).toMatchObject({ mode: "slow", reserve5hPct: 68, hardCapPct: 88, maxParallelStreams: 3 });
-    expect(setting.value.local_vllm).toMatchObject({ mode: "auto", reserve5hPct: 80, hardCapPct: 95, maxParallelStreams: null });
+    expect(setting.value.local_vllm).toMatchObject({ mode: "normal", reserve5hPct: 80, hardCapPct: 95, maxParallelStreams: null });
     expect(setting.value.codex.maxParallelStreams).toBe(65);
     await setting.save({
       ...setting.value,
       codex: { ...setting.value.codex, hardCapPct: 92 },
       openrouter: { ...setting.value.openrouter, mode: "burn", hardCapPct: 91 },
     });
-    expect(setMode).toHaveBeenCalledWith("openrouter", "burn");
+    expect(setMode).not.toHaveBeenCalled();
     expect(patches).toEqual([{
       provider_pacing: {
         codex: { hard_cap_pct: 92 },

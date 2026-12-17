@@ -50307,10 +50307,13 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         if (pacing.ok) resetBurn = (await pacing.json()).pacing?.pre_reset_burn;
         if (providersRes && providersRes.ok) {
           const provJson = await providersRes.json().catch(() => null);
-          const rows = Array.isArray(provJson?.providers) ? provJson.providers : [];
-          registeredIds = rows
-            .map((p) => (typeof p?.id === "string" ? p.id : typeof p?.provider_id === "string" ? p.provider_id : ""))
-            .filter((id) => id && id !== "antigravity");
+          const raw = provJson?.providers;
+          const entries = Array.isArray(raw)
+            ? raw.map((p) => (typeof p === "string" ? p : typeof p?.id === "string" ? p.id : typeof p?.provider_id === "string" ? p.provider_id : ""))
+            : raw && typeof raw === "object"
+              ? Object.entries(raw).map(([key, p]) => (typeof p?.id === "string" && p.id.trim() ? p.id : typeof p?.provider_id === "string" && p.provider_id.trim() ? p.provider_id : key))
+              : [];
+          registeredIds = entries.map((id) => String(id || "").trim()).filter((id) => id && id !== "antigravity");
         }
       } catch {
         const retry = el("button", "mini-btn", "Pace controls unavailable · Retry");
