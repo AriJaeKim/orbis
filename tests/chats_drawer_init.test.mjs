@@ -491,3 +491,43 @@ test("bold text renders inline code and file labels remain non-navigable", t => 
   assert.equal(root.querySelector("a"), null);
   assert.equal(root.querySelector("p > code").title, "file:///C:/some folder/app.js");
 });
+
+test("All opens a nested delegate run and returns to its native parent", async t => {
+  const sub = { id: "del_2", parent_thread_id: "a", state: "completed", summary: "Verified child result" };
+  const { w, get, pending } = await navigation(t, { delegates: [sub] });
+  get('[data-chat-filter="all"]').click();
+  await tick();
+  const child = get('#chatsThreadList [data-chat-tid="delegate:del_2"]');
+  assert.equal(child.previousElementSibling.dataset.chatTid, "a");
+  child.click();
+  await tick();
+  assert.equal(w.__fwActiveChatThreadId, "delegate:del_2");
+  assert.match(get("#orchStream").textContent, /Verified child result/);
+  findCard(w, "#orchStream button", "Open parent thread").click();
+  await tick();
+  assert.ok(pending.has("/v1/threads/a"));
+});
+
+test("a T3 trace opens an encoded child transcript and links back", async t => {
+  const { w, get, pending } = await navigation(t);
+  const child = "thread:delegated-task:command%3A1";
+  get("[data-t3-recent]").click();
+  pending.get("/v1/integrations/t3/threads/test%2Fa")(response(200, {
+    messages: [], traces: [{ id: "step", type: "dynamic_tool", task_title: "Review",
+      child_thread_id: child, provider: "codex", model: "astra" }],
+  }));
+  await tick();
+  const row = get("#orchStream .fw-trace-row");
+  row.querySelector("summary").click();
+  row.querySelector(".orch-starter-chip").click();
+  await tick();
+  assert.equal(w.__fwActiveChatThreadId, "t3:" + child);
+  pending.get("/v1/integrations/t3/threads/thread%3Adelegated-task%3Acommand%253A1")(response(200, {
+    parent_thread_id: "test/a", messages: [{ role: "assistant", content: "Child finished" }],
+  }));
+  await tick();
+  assert.match(get("#orchStream").textContent, /Child finished/);
+  findCard(w, "#orchStream button", "Open parent thread").click();
+  await tick();
+  assert.equal(w.__fwActiveChatThreadId, "t3:test/a");
+});
