@@ -142,8 +142,7 @@ mod schedule_routes {
             result
         };
         assert!(run().contains("codex gpt-6.3-astra high"));
-        let sched_tid = crate::threads::scheduled_work_thread_id(id);
-        assert_eq!(svc.get_thread(&sched_tid).unwrap().messages.len(), 2);
+        assert_eq!(svc.get_thread(&crate::threads::scheduled_work_thread_id(id)).unwrap().messages.len(), 2);
         assert!(svc.get_thread("main-console").unwrap().messages.is_empty());
         assert_eq!(patch(&access, id, json!({"execution_mode":"delegate","compute":{"merge_conflict":true}})).status, 200);
         run();
@@ -352,8 +351,7 @@ mod schedule_routes {
             }
             service.request_run(id, 1).unwrap();
             assert_eq!(service.drain_pending(1).succeeded, 1);
-            let sched_tid = crate::threads::scheduled_work_thread_id(id);
-            assert_eq!(svc.get_thread(&sched_tid).unwrap().messages.len(), 2);
+            assert_eq!(svc.get_thread(&crate::threads::scheduled_work_thread_id(id)).unwrap().messages.len(), 2);
         }
         assert!(svc.get_thread("main-console").unwrap().messages.is_empty());
     }
@@ -766,13 +764,11 @@ mod schedule_routes {
         for thread in [sched_tid.as_str(), "second"] {
             let messages = svc.get_thread(thread).unwrap().messages;
             assert_eq!(messages.len(), 2);
-            assert!(messages[0].content.contains("Scheduled: daily"));
-            assert!(messages[0].content.contains("sweep the queue"));
+            assert!(messages[0].content.contains("Scheduled: daily") && messages[0].content.contains("sweep the queue"));
             assert_eq!(messages[1].content, text);
         }
         assert!(svc.get_thread("main-console").unwrap().messages.is_empty());
-        let first_msg = &svc.get_thread(&sched_tid).unwrap().messages[0].content;
-        assert!(first_msg.contains(&queued.run_history[0].occurrence_id));
+        assert!(svc.get_thread(&sched_tid).unwrap().messages[0].content.contains(&queued.run_history[0].occurrence_id));
         stub.set_behavior(crate::runner::StubBehavior::CompleteImmediately {
             summary: "delegate\nreply".into(),
         });

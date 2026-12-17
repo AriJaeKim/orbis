@@ -51120,7 +51120,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   function fwsOutputLabel(s) {
     if (s.route === "backlog") return "Backlog · " + (s.backlog_repo || "?");
     if (s.route === "work_thread") return (s.execution_mode === "delegate" ? "Delegate · " : "") + "Dedicated Work Thread";
-    if (s.execution_mode) return s.execution_mode === "direct" ? "Direct CLI" : (s.execution_mode === "delegate" ? "Delegate · " : "") + (s.target_thread_id || "main-console");
+    if (s.execution_mode) {
+      if (s.execution_mode === "direct") return "Direct CLI";
+      const prefix = s.execution_mode === "delegate" ? "Delegate · " : "";
+      return prefix + (s.target_thread_id || "Dedicated thread");
+    }
     if (s.output_thread) return s.output_thread;
     const p = String(s.prompt || "");
     if (/t3_thread_send|2915274ba83b0f4af5c9ccfeeee0060a7c88d1e2a213321ba4801b5ddab895d7/i.test(p)) return "Main Orchestrator (queued)";
