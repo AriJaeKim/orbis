@@ -32,15 +32,28 @@ describe("pacing reconciliation", () => {
     expect(updated.note).toBeUndefined();
   });
 
+  it.each([["auto", "normal"], ["normal", "auto"]] as const)(
+    "round trips %s to %s without collapsing the selection", async (initial, target) => {
+      setup({ codex: initial });
+      const before = await loadPacing();
+      expect(before.value.codex.mode).toBe(initial);
+      const updated = await before.save({ ...before.value, codex: { ...before.value.codex, mode: target } });
+      expect(toggles).toHaveBeenCalledWith({ provider_pacing: { codex: { mode: target } } });
+      expect(updated.value.codex.mode).toBe(target);
+      expect(updated.note).toBeUndefined();
+      expect((await loadPacing()).value.codex.mode).toBe(target);
+    },
+  );
+
   it("can undo confirmed Burn while the registry remains offline", async () => {
-    const registry = setup({});
+    const registry = setup({ codex: "auto" });
     const before = await loadPacing();
     registry.mockRejectedValue(Error("offline"));
     const updated = await before.save({ ...before.value, codex: { ...before.value.codex, mode: "burn" } });
     expect(updated.value.codex.mode).toBe("burn");
     expect(updated.note).toContain("could not be verified");
     expect((await updated.save(before.value)).value.codex.mode).toBe("auto");
-    expect(toggles).toHaveBeenCalledWith({ provider_pacing: { codex: { mode: "normal" } } });
+    expect(toggles).toHaveBeenCalledWith({ provider_pacing: { codex: { mode: "auto" } } });
   });
 
   it("warns about cloud Burn after clearing a hold without changing refill mode", async () => {
@@ -59,7 +72,7 @@ describe("pacing reconciliation", () => {
     expect(updated.value.codex.mode).toBe("auto");
     expect(updated.note).toContain("codex has a separate Burn switch enabled");
     expect(updated.note).toContain("Refill can still use Burn capacity");
-    expect(toggles).toHaveBeenCalledWith({ provider_pacing: { codex: { mode: "normal" } } });
+    expect(toggles).toHaveBeenCalledWith({ provider_pacing: { codex: { mode: "auto" } } });
   });
 
   it("retains a daemon hold even when neither alias has a registry row", async () => {
