@@ -404,6 +404,9 @@ impl ScheduleService {
                         &mut task.model,
                         false,
                     )?;
+                    if admission_expired() {
+                        return Err(ADMISSION_TIMEOUT_REASON.into());
+                    }
                     let reply = self.dispatcher.dispatch(&task)?;
                     if evidence && !crate::cores::verified(&reply) {
                         return Err("core_evidence_missing".into());

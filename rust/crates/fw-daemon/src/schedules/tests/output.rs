@@ -475,21 +475,32 @@ fn expired_core_and_durable_schedules_do_not_dispatch_or_mark_journal_unknown() 
             .unwrap()
             .contains("timed out waiting for console admission")
     );
-    // Unsubmitted admission expiry must never leave an OutcomeUnknown ticket in the journal.
-    let journal_dir = dir.join("execution-journal");
-    if journal_dir.exists() {
-        let entries: Vec<_> = std::fs::read_dir(&journal_dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .collect();
-        for entry in entries {
-            let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
-            assert!(
-                !text.contains("outcome_unknown") && !text.contains("OutcomeUnknown"),
-                "unexpected OutcomeUnknown in journal file {:?}: {text}",
-                entry.path()
-            );
-        }
+    // Unsubmitted admission expiry must never leave an OutcomeUnknown ticket in execution-journal.json.
+    let journal_file = dir.join("execution-journal.json");
+    if journal_file.exists() {
+        let text = std::fs::read_to_string(&journal_file).unwrap_or_default();
+        assert!(
+            !text.contains("outcome_unknown") && !text.contains("OutcomeUnknown"),
+            "unexpected OutcomeUnknown in execution-journal.json: {text}"
+        );
     }
+    // Also exercise post-reservation ticket release directly via store.reserve_execution + receipts::settle.
+    let mut run2 = run.clone();
+    run2.occurrence_id = "occ-expire-after-reserve".into();
+    let ticket = svc
+        .store()
+        .reserve_execution(&run2)
+        .unwrap()
+        .expect("fresh ticket");
+    let expired: std::thread::Result<Result<String, String>> =
+        Ok(Err(schedule_output::ADMISSION_TIMEOUT_REASON.into()));
+    receipts::settle(ticket, &expired, ExecutionMode::Direct).unwrap();
+    let jtext = std::fs::read_to_string(&journal_file).unwrap_or_default();
+    assert!(
+        !jtext.contains("outcome_unknown")
+            && !jtext.contains("OutcomeUnknown")
+            && !jtext.contains("occ-expire-after-reserve"),
+        "ticket should be released on admission timeout, got: {jtext}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
