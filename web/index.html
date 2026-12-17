@@ -42755,11 +42755,21 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     ];
 
     const refillStatus = document.getElementById("fwxRefillStatus"), refillState = data?.slot_refill;
-    if (refillStatus && refillState) refillStatus.textContent = refillState.enabled
-      ? (refillState.source === "external_input" ? "External input" : "Daemon") + " | " +
-        (refillState.active_slots ?? "unknown") + " active / " + refillState.min_active_streams + " target | " +
-        (refillState.open_slots ?? "unknown") + " open | " + (refillState.planned_refills ?? "unknown") + " planned | " + (refillState.dispatch_status ?? "unknown")
-      : "Refill disabled";
+    if (refillStatus && refillState) {
+      const refillSummary = refillState.summary && typeof refillState.summary === "object" ? refillState.summary : refillState;
+      const refillEnabled = refillSummary.enabled ?? refillState.enabled;
+      const refillSource = refillSummary.source ?? refillState.source;
+      const refillActive = refillSummary.active_slots ?? refillState.active_slots ?? "unknown";
+      const refillTarget = refillSummary.min_active_streams ?? refillState.min_active_streams ?? "unknown";
+      const refillOpen = refillSummary.open_slots ?? refillState.open_slots ?? "unknown";
+      const refillPlanned = refillSummary.planned_refills ?? refillState.planned_refills ?? "unknown";
+      const refillDispatch = refillSummary.dispatch_status ?? refillState.dispatch_status ?? "unknown";
+      refillStatus.textContent = refillEnabled
+        ? (refillSource === "external_input" ? "External input" : "Daemon") + " | " +
+          refillActive + " active / " + refillTarget + " target | " +
+          refillOpen + " open | " + refillPlanned + " planned | " + refillDispatch
+        : "Refill disabled";
+    }
 
     // Apply explicit persisted provider_pacing overrides from /v1/toggles
     const savedPacing = (data && data.toggles && data.toggles.provider_pacing && typeof data.toggles.provider_pacing === "object")

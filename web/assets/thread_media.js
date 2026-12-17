@@ -42,7 +42,7 @@
 
   function standalone(parent, line) {
     const path = line.trim();
-    return /^(?:file:\/\/\/|workspace:\/\/|[a-z]:[\\/]|\/(?![\\/])|uploads\/|\.\/)/i.test(path)
+    return /^(?:file:\/\/\/|workspace:\/\/|[a-z]:[\\/]|\/(?![\\/])|uploads\/|output\/|\.\/)/i.test(path)
       && append(parent, path, "Local image");
   }
 

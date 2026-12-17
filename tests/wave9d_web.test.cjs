@@ -202,8 +202,9 @@ test("agent image paths handle workspace names, relative files, and standalone p
   appendInlineRich(root, "![x](workspace://repo/images/photo.jpg)");
   appendInlineRich(root, "![x](./images/photo.webp)");
   assert.ok(window.fwThreadMedia.standalone(root, "C:\\workspace\\a b.png"));
+  assert.ok(window.fwThreadMedia.standalone(root, "output/imagegen/chart.png"));
   assert.deepEqual(root.children.map(b => b.children[0].src),
-    ["workspace://repo/images/photo.jpg", "images/photo.webp", "C:/workspace/a b.png"]
+    ["workspace://repo/images/photo.jpg", "images/photo.webp", "C:/workspace/a b.png", "output/imagegen/chart.png"]
       .map(path => "/v1/media/local?path=" + encodeURIComponent(path)));
   for (const path of ["file://host/share.png", "//host/share.png", "/v1/uploads/../secret.png",
     "workspace://repo/%2e%2e/x.png", "https://bad/a.jpg", "file:///bad%zz.png", "x.svg"]) {
