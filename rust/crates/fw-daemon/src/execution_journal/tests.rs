@@ -324,11 +324,19 @@ fn recovery_probe_blocks_until_host_reconciles() {
         };
         (ticket.assign(t3_assignment(true)).unwrap(), ticket)
     };
-    let (assigned, _orphan) = assign("orphan");
+    let (assigned, orphan) = assign("orphan");
     assert!(assigned);
     let (assigned, held) = assign("held");
     assert!(!assigned);
     held.release().unwrap();
+    // A previous daemon could mark an unacknowledged probe unknown on restart.
+    orphan.unknown().unwrap();
+    assert_eq!(worker::active_count(&dir).unwrap(), 1);
+    let Admission::New(other) =
+        Ticket::begin_submitted(&dir, worker::SCOPE, "other", &"different probe", "other", None).unwrap()
+    else { panic!("expected distinct request") };
+    assert!(!other.assign(t3_assignment(true)).unwrap());
+    other.release().unwrap();
     assert!(worker::not_started(&dir, "orphan", "orphan").unwrap().is_some());
     let (assigned, expired) = assign("expired");
     assert!(assigned);
@@ -447,7 +455,9 @@ fn reported_gateway_failure_survives_ttl_and_can_be_reconciled() {
         assert_eq!(row.phase, Phase::OutcomeUnknown);
         assert_eq!(row.root, "first");
     }
+    assert_eq!(worker::active_count(&dir).unwrap(), 1);
     let row = worker::report(&dir, "original", binding(), Some(outcome(200)))
         .unwrap().unwrap();
+    assert_eq!(worker::active_count(&dir).unwrap(), 0);
     assert_eq!(row.phase, Phase::Confirmed);
 }
