@@ -149,7 +149,7 @@ mod schedule_admission_tests {
             assert!(dispatcher.dispatch(&run).is_err());
         }
         run.compute = None;
-        run.model = Some("gemini-4-carbon".into());
+        run.model = Some("gemini-4-blocked".into());
         assert_eq!(dispatcher.dispatch(&run).unwrap_err(), "forbidden_model");
         assert!(exec.recorded.lock().unwrap().is_empty());
     }

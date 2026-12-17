@@ -16,7 +16,7 @@
 //!   `allowed_origins`), unconditionally reject loopback/private/link-local hosts, require
 //!   transports to forbid cross-origin redirects and validate resolved peer IP addresses, and
 //!   resolve credentials solely via an explicit [`SecretProvider`] using an env-var name.
-//! - `gemini-4-carbon` is unconditionally rejected.
+//! - Denylisted models are rejected.
 //! - Secret material is wrapped in [`SecretValue`], never serialized, redacted in all
 //!   `Debug`/`Display` output, and scrubbed from all error variants via
 //!   [`sanitize_error_text`].

@@ -20,7 +20,7 @@ pub struct ContextPolicy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compact_rearm_pct: Option<u8>,
     /// Optional dedicated cheap/local model ID used for housekeeping compaction summaries.
-    /// Rejects forbidden models (e.g. `gemini-4-carbon`) fail-closed.
+    /// Rejects forbidden models fail-closed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_model: Option<String>,
     /// Provider-specific models for background summarization. Foreground selection is independent.

@@ -240,7 +240,7 @@ fn default_worker_tiers() -> BTreeMap<String, Vec<String>> {
     );
     m.insert(
         "gemini".to_owned(),
-        vec!["gemini-4-neon".to_owned(), "gemini-4-hydrogen".to_owned()],
+        vec!["gemini-4-neon".to_owned(), "gemini-4-hydrogen".to_owned(), "gemini-4-carbon".to_owned()],
     );
     m
 }

@@ -297,6 +297,9 @@ pub(super) fn map_effort_levels(
     supports_thinking: bool,
     hinted: Option<Vec<String>>,
 ) -> Vec<String> {
+    if fw_core::direct_cli_runner::is_carbon(model_id) {
+        return fw_core::direct_cli_runner::CARBON_EFFORTS.map(str::to_owned).to_vec();
+    }
     if let Some(levels) = hinted
         && !levels.is_empty()
     {

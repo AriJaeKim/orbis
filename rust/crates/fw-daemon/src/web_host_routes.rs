@@ -7,7 +7,7 @@
 //! - `GET /healthz` — lightweight liveness probe returning `pid`, engine name, and
 //!   package version.
 //! - `POST /v1/prompt` — bounded (64 KiB, max 8 attachments) prompt dispatch with
-//!   model denylist enforcement (never `gemini-4-carbon`), quota-aware `auto`
+//!   model denylist enforcement, quota-aware `auto`
 //!   provider selection skipping capped/held providers (no blind fallback), and an
 //!   injectable [`PromptExecutor`] trait.
 //! - `GET /api/thread-output?id=<thread_id>` — strict thread ID validation rejecting
@@ -2032,11 +2032,11 @@ pub(crate) mod tests {
         assert_eq!(body["model"], "claude-sonnet-4-5");
         assert_eq!(body["latency_ms"], 17);
 
-        // Forbidden model `gemini-4-carbon` is rejected in every casing/prefix.
+        // Forbidden model `gemini-4-blocked` is rejected in every casing/prefix.
         for forbidden in [
-            "gemini-4-carbon",
-            "GEMINI-4-CARBON",
-            "antigravity/gemini-4-carbon",
+            "gemini-4-blocked",
+            "GEMINI-4-BLOCKED",
+            "antigravity/gemini-4-blocked",
         ] {
             let bad = serde_json::to_vec(&json!({
                 "prompt": "test",
@@ -3326,7 +3326,7 @@ pub(crate) mod tests {
 
         // 5. Forbidden model fails closed with ForbiddenModel.
         let bad_model = ResolvedPromptRequest {
-            model: Some("gemini-4-carbon".into()),
+            model: Some("gemini-4-blocked".into()),
             ..base_req
         };
         assert!(matches!(
@@ -3822,7 +3822,7 @@ pub(crate) mod tests {
         let bad_payload = serde_json::to_vec(&json!({
             "prompt": "bad",
             "provider": "gemini",
-            "model": "gemini-4-carbon"
+            "model": "gemini-4-blocked"
         }))
         .unwrap();
         let bad = send_loopback_request(
@@ -4622,7 +4622,7 @@ pub(crate) mod tests {
         let bad_resolved = serde_json::to_vec(&json!({
             "prompt": "test",
             "provider": "auto",
-            "resolved_model": "gemini-4-carbon"
+            "resolved_model": "gemini-4-blocked"
         }))
         .unwrap();
         let resp_forb = route_with_web_host(
@@ -4893,7 +4893,7 @@ pub(crate) mod tests {
 
         // Rejects forbidden model, flag-like model, and NUL bytes.
         let bad_forb = ResolvedPromptRequest {
-            model: Some("gemini-4-carbon".into()),
+            model: Some("gemini-4-blocked".into()),
             ..req_claude.clone()
         };
         assert!(matches!(
@@ -5430,8 +5430,18 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
         assert_eq!(s_model, "gemini-4-neon");
         assert!(s_args.contains(&"xhigh".to_owned()));
 
+        for effort in [None, Some("xhigh"), Some("max")] {
+            let carbon = ResolvedPromptRequest {
+                model: Some("gemini-4-carbon".into()),
+                effort: effort.map(str::to_owned),
+                ..req.clone()
+            };
+            let (args, _) = build_agy_command_args(&carbon, Duration::from_secs(30)).unwrap();
+            assert!(args.windows(2).any(|pair| pair == ["--effort", "high"]));
+        }
+
         let forbidden = ResolvedPromptRequest {
-            model: Some("gemini-4-carbon".into()),
+            model: Some("gemini-4-blocked".into()),
             ..req.clone()
         };
         assert!(matches!(
