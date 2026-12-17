@@ -518,7 +518,9 @@ fn poisoned_cache_is_cleared_only_once() {
 
 #[test]
 fn upgrades_legacy_drop_constraint_without_rewriting_history() {
-    let mut db = Ledger(Connection::open_in_memory().unwrap());
+    let root = TempDir::new("backlog-legacy-drop");
+    let path = validate_ledger_dir(root.path()).unwrap();
+    let mut db = Ledger(Connection::open(path).unwrap());
     db.0.execute_batch("PRAGMA foreign_keys=ON").unwrap();
     db.0.execute_batch(&schema::SCHEMA.replace("'dropped_by_owner',", ""))
         .unwrap();
@@ -531,7 +533,8 @@ fn upgrades_legacy_drop_constraint_without_rewriting_history() {
         params![receipt, old],
     )
     .unwrap();
-    schema::initialize(&db.0).unwrap();
+    drop(db);
+    let mut db = Ledger::open(root.path()).unwrap();
     schema::initialize(&db.0).unwrap();
     assert_eq!(events(&db), 1);
     assert_eq!(
