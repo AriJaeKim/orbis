@@ -20,6 +20,7 @@ async function readPacing(previous: PacingRegistry | null): Promise<PacingSettin
 function pacingSetting(state: Json, registry: PacingRegistry | null): PacingSetting {
   const pacing = object(state.provider_pacing);
   if (state.provider_pacing !== pacing) throw new Error("Invalid provider pacing");
+  const providers = object(state.providers);
   const value = createDefaultProviderPacing();
   const unverified = !registry || registry.effective_verified === false;
   const warnings = unverified ? ["Effective pacing could not be verified. Separate holds may still apply."] : [];
@@ -50,10 +51,16 @@ function pacingSetting(state: Json, registry: PacingRegistry | null): PacingSett
     // The status snapshot can lag a committed toggle. Only holds override an exact edit.
     const mode = held ? "hold" : object(pacing[owners.mode]).mode ??
       registry?.persisted_modes?.[owners.mode] ?? row?.mode ?? "auto";
+    // A pacing edit does not change the independent provider switch used by refill.
+    const refillBurn = aliases.find(alias => (alias === id || alias === owners.mode) &&
+      object(providers[alias]).burn_mode === true);
+    if (refillBurn && mode !== "burn") {
+      warnings.push(`${refillBurn} has a separate Burn switch enabled. Refill can still use Burn capacity.`);
+    }
     const burnAlias = aliases.find(alias => alias !== owners.mode && (
       object(pacing[alias]).mode === "burn" || registry?.persisted_modes?.[alias] === "burn" ||
       rows.some(p => p.provider_id === alias && p.mode === "burn") ||
-      object(object(state.providers)[alias]).burn_mode === true));
+      object(providers[alias]).burn_mode === true));
     if (burnAlias && mode !== "burn") {
       warnings.push(`${burnAlias} Burn can still prioritize ${id} in cloud routing. Refill uses its own provider mode.`);
     }
