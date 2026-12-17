@@ -73,7 +73,12 @@ pub(crate) fn directive(settings: &ToggleState, writes: bool) -> Option<Value> {
         "step":"oss_reuse_check",
         "search":if settings.air_gap_mode {"local only"} else {"local and authorized public sources using generic terms only"},
         "allowed_spdx":settings.oss_reuse_licenses,
-        "instruction":"Before coding, search OSS projects for reusable code. Report candidates or why none fit. Verify the exact license of each file at a pinned revision. Skip unknown, mixed or unlisted licenses. Respect scope and install restrictions. For reused code record source and revision in THANKS.md, preserve license and copyright text and applicable NOTICE entries."
+        "instruction":concat!(
+            "Before coding, search OSS projects for reusable code. Report candidates or why none fit. ",
+            "Verify the exact license of each file at a pinned revision. Skip unknown, mixed or unlisted licenses. ",
+            "Respect scope and install restrictions. For reused code record source and revision in THANKS.md, ",
+            "preserve license and copyright text and applicable NOTICE entries."
+        )
     }))
 }
 
