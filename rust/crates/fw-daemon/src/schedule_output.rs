@@ -102,18 +102,14 @@ impl ScheduleStore {
                     run.occurrence_id == occurrence_id && run.status == OccurrenceStatus::Pending
                 }) {
                     if let Some(output) = output {
-                        publications.push((
-                            schedule_id.to_owned(),
-                            occurrence_id.to_owned(),
-                            output,
-                        ));
+                        publications.push((schedule_id.to_owned(), occurrence_id.to_owned(), output));
                     }
                     run.status = status;
                     run.finished_at_ms = Some(finished_at_ms);
                     run.summary = summary;
                     let number = run.run_number;
+                    record.last_outcome = Some(cleaned.clone());
                     stall::terminal(record, number, status, &cleaned);
-                    record.last_outcome = Some(cleaned);
                     changed = true;
                 }
             }
@@ -344,7 +340,22 @@ impl ScheduleService {
                     continue;
                 }
             };
-            let ticket = if durable {
+            let admission_expired = || {
+                self.lock_retries()
+                    .busy_since
+                    .get(&run.occurrence_id)
+                    .is_some_and(|since| {
+                        now_ms
+                            .saturating_add(
+                                i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
+                            )
+                            .saturating_sub(*since)
+                            >= crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis()
+                                as i64
+                    })
+            };
+            let expired_before_reserve = admission_expired();
+            let ticket = if durable && !expired_before_reserve {
                 match self.store.reserve_execution(run) {
                     Ok(Some(ticket)) => Some(ticket),
                     Ok(None) => {
@@ -367,6 +378,12 @@ impl ScheduleService {
             } else { None };
             self.lock_retries().running.insert(run.occurrence_id.clone());
             let dispatched = catch_unwind(AssertUnwindSafe(|| {
+                // Earlier runs and claim I/O can consume the remaining busy
+                // window after the tick's initial reconciliation; check before
+                // core or normal dispatch so deferred retries never run past deadline.
+                if expired_before_reserve || admission_expired() {
+                    return Err(admission_timeout(effective_mode).into());
+                }
                 // Fail closed on a route that the store should never have kept.
                 if run.routing_violation().is_some() {
                     return Err("invalid_routing".into());
@@ -387,24 +404,14 @@ impl ScheduleService {
                         &mut task.model,
                         false,
                     )?;
+                    if admission_expired() {
+                        return Err(admission_timeout(effective_mode).into());
+                    }
                     let reply = self.dispatcher.dispatch(&task)?;
                     if evidence && !crate::cores::verified(&reply) {
                         return Err("core_evidence_missing".into());
                     }
                     return Ok(reply);
-                }
-                // Earlier runs and claim I/O can consume the remaining busy
-                // window after the tick's initial reconciliation.
-                if effective_mode == ExecutionMode::Console
-                    && let Some(since) = self.lock_retries().busy_since.get(&run.occurrence_id)
-                    && now_ms
-                        .saturating_add(
-                            i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
-                        )
-                        .saturating_sub(*since)
-                        >= crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as i64
-                {
-                    return Err("timed out waiting for console admission".into());
                 }
                 self.dispatcher.dispatch(run)
             }));
@@ -414,13 +421,16 @@ impl ScheduleService {
                 && let Err(e) = receipts::settle(ticket, &dispatched, effective_mode)
             {
                 report.store_error = Some(format_error_outcome(&ScheduleError::from(e)));
-                if effective_mode == ExecutionMode::Console
-                    && matches!(&dispatched, Ok(Err(reason)) if reason == CONSOLE_BUSY)
+                if matches!(&dispatched, Ok(Err(reason)) if is_deferrable_admission(effective_mode, reason))
                 {
                     journal_release_failed = true;
                 }
             }
             let (status, outcome) = match dispatched {
+                Ok(Ok(detail)) if crate::web_host_routes::schedule_runner::bounded_text::is_skip(run, &detail) => {
+                    outputs.push(Output::new(&detail));
+                    (OccurrenceStatus::Skipped, detail)
+                }
                 Ok(Ok(detail)) => {
                     report.succeeded += 1;
                     outputs.push(Output::new(&detail));
@@ -442,7 +452,7 @@ impl ScheduleService {
                     (OccurrenceStatus::Succeeded, receipt.append_to(text))
                 }
                 Ok(Err(reason)) => {
-                    if effective_mode == ExecutionMode::Console && reason == CONSOLE_BUSY {
+                    if is_deferrable_admission(effective_mode, &reason) {
                         // Admission failed before recording or submitting a turn.
                         let mut release_ok = !journal_release_failed;
                         let mut settled_in_place = false;
@@ -519,9 +529,10 @@ impl ScheduleService {
                                 .busy_since
                                 .entry(run.occurrence_id.clone())
                                 .or_insert(refused_at_ms);
+                            let delay = if reason == STALE_TELEMETRY { STALE_TELEMETRY_RETRY_DELAY_MS } else { 0 };
                             state.waiting.push(RetryEntry {
                                 run: run.clone(),
-                                ready_at_ms: now_ms,
+                                ready_at_ms: now_ms.saturating_add(delay),
                             });
                             report.deferred_busy += 1;
                             continue;
@@ -621,6 +632,13 @@ impl ScheduleService {
     }
 }
 
+pub(super) fn admission_timeout(mode: ExecutionMode) -> &'static str {
+    match mode {
+        ExecutionMode::Console => "timed out waiting for console admission",
+        ExecutionMode::Direct | ExecutionMode::Delegate => "timed out waiting for schedule admission",
+    }
+}
+
 #[path = "schedules/artifacts.rs"]
 mod artifacts;
 pub(super) use artifacts::Output;
@@ -658,34 +676,6 @@ fn sanitize_full(raw: &str) -> String {
         text.push(ch);
     }
     text
-}
-
-/// Ensure `.started` exists without replacing an existing inode (renaming over
-/// it on Unix would unlink a live flock held in `commit_claims`/`manual_claims`).
-fn ensure_started_marker(path: &Path, schedule_id: &str, occurrence_id: &str) {
-    let Ok(file) = output_path(path, schedule_id, occurrence_id) else {
-        return;
-    };
-    let marker = file.with_extension("started");
-    if crate::storage::ensure_dir_no_reparse(marker.parent().unwrap()).is_err()
-        || crate::storage::regular_exists_no_follow(&marker).unwrap_or(true)
-    {
-        return;
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    if let Ok((f, _)) = crate::storage::regular(&marker, &mut opts) {
-        let _ = f.sync_all();
-        #[cfg(unix)]
-        if let Some(parent) = marker.parent() {
-            let _ = crate::storage::sync_dir(parent);
-        }
-    }
 }
 
 // Canonical occurrence tokens contain colons, illegal in Windows file names.

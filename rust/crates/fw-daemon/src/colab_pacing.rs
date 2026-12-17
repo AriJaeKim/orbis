@@ -235,6 +235,15 @@ pub fn evaluate_colab_pacing_from_paths(
 /// Missing, unreadable, undated, and out-of-period balances are excluded from `used_cu`.
 /// Missing, unreadable, or undated ledgers mark `coverage_complete = false`.
 pub fn read_budget_snapshot(paths: &[&Path], period_id: &str) -> ColabBudgetSnapshot {
+    budget_snapshot(paths, period_id, false)
+}
+
+// Keep legacy undated subtotals visible without certifying current-period coverage.
+pub(crate) fn live_budget_snapshot(paths: &[&Path], period_id: &str) -> ColabBudgetSnapshot {
+    budget_snapshot(paths, period_id, true)
+}
+
+fn budget_snapshot(paths: &[&Path], period_id: &str, show_undated: bool) -> ColabBudgetSnapshot {
     let mut used_cu = 0.0_f64;
     let mut committed_cu = 0.0_f64;
     let mut active_runtimes = 0_usize;
@@ -257,19 +266,24 @@ pub fn read_budget_snapshot(paths: &[&Path], period_id: &str) -> ColabBudgetSnap
             sources_missing_or_unreadable.push(label);
             continue;
         };
-        let Some(file_period) = parsed
+        let file_period = parsed
             .period_id
             .as_deref()
             .map(str::trim)
-            .filter(|p| is_valid_period_id(p))
-        else {
-            sources_missing_or_unreadable.push(label);
-            continue;
-        };
-
-        if file_period != period_id {
-            sources_out_of_period.push(label);
-            continue;
+            .filter(|p| is_valid_period_id(p));
+        match file_period {
+            None if show_undated && parsed.period_id.is_none() => {
+                sources_missing_or_unreadable.push(label.clone());
+            }
+            None => {
+                sources_missing_or_unreadable.push(label);
+                continue;
+            }
+            Some(period) if period != period_id => {
+                sources_out_of_period.push(label);
+                continue;
+            }
+            Some(_) => {}
         }
 
         used_cu += spent;

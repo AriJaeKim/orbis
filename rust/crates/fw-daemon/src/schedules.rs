@@ -155,3 +155,11 @@ pub const TRANSIENT_RETRY_BACKOFF_MS: i64 = 60_000;
 pub const SCHEDULE_DEFER_REASON_RAM: &str = "ram_ceiling";
 
 pub(crate) const CONSOLE_BUSY: &str = "console_admission_busy";
+pub(crate) const STALE_TELEMETRY: &str = "stale_telemetry";
+/// Retry delay when a scheduled tick encounters stale telemetry (e.g. right after
+/// host reboot before the background poller writes a fresh status snapshot).
+pub(super) const STALE_TELEMETRY_RETRY_DELAY_MS: i64 = 15_000;
+
+pub(super) fn is_deferrable_admission(mode: ExecutionMode, reason: &str) -> bool {
+    reason == STALE_TELEMETRY || (mode == ExecutionMode::Console && reason == CONSOLE_BUSY)
+}

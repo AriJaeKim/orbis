@@ -59,6 +59,10 @@ CREATE TRIGGER IF NOT EXISTS keep_events BEFORE DELETE ON backlog_events
  BEGIN SELECT RAISE(ABORT,'immutable event'); END;
 CREATE TRIGGER IF NOT EXISTS immutable_events BEFORE UPDATE ON backlog_events
  BEGIN SELECT RAISE(ABORT,'immutable event'); END;
+CREATE TABLE IF NOT EXISTS queue_links (
+ queue_id TEXT PRIMARY KEY, item_id TEXT UNIQUE NOT NULL REFERENCES backlog_items(id),
+ fingerprint TEXT NOT NULL, paused_at TEXT
+);
 CREATE TABLE IF NOT EXISTS backlog_sync (
  singleton INTEGER PRIMARY KEY CHECK(singleton=1), last_reconciled_at TEXT NOT NULL, degraded TEXT
 );

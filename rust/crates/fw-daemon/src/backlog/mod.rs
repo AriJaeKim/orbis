@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 //! Local queue authority. Reconciliation accepts observations, never infers completion from absence.
+mod queue;
+pub(crate) use queue::QueueSync;
 mod routes;
 pub(crate) mod scheduled_actions;
 mod scheduled_work;
@@ -301,12 +303,7 @@ impl Ledger {
                 }
                 merge(tx, e, &now, "reconcile")?;
             }
-            tx.execute(
-                "INSERT INTO backlog_sync VALUES(1,?1,?2)
-                 ON CONFLICT(singleton) DO UPDATE SET last_reconciled_at=?1,degraded=?2",
-                params![now, degraded],
-            )?;
-            Ok(())
+            record_sync(tx, &now, degraded)
         })
     }
     fn close(&mut self, id: &str, c: Close) -> Result<()> {
@@ -352,6 +349,14 @@ impl Ledger {
         })
     }
 }
+fn record_sync(tx: &Transaction, now: &str, degraded: Option<&str>) -> Result<()> {
+    tx.execute(
+        "INSERT INTO backlog_sync VALUES(1,?1,?2)
+         ON CONFLICT(singleton) DO UPDATE SET last_reconciled_at=?1,degraded=?2",
+        params![now, degraded],
+    )?;
+    Ok(())
+}
 fn event(tx: &Transaction, id: &str, now: &str, kind: &str) -> Result<()> {
     let detail = serde_json::to_string(&snapshot::item(tx, id)?).map_err(|_| Error::Unavailable)?;
     tx.execute(
@@ -360,7 +365,7 @@ fn event(tx: &Transaction, id: &str, now: &str, kind: &str) -> Result<()> {
     )?;
     Ok(())
 }
-fn merge(tx: &Transaction, e: &Entry, now: &str, kind: &str) -> Result<String> {
+fn validate_entry(e: &Entry) -> Result<String> {
     let repo = normalize_repo(&e.repo)?;
     if blank(&e.title)
         || e.title.len() > MAX_TITLE_BYTES
@@ -383,6 +388,10 @@ fn merge(tx: &Transaction, e: &Entry, now: &str, kind: &str) -> Result<String> {
     {
         return Err(Error::Invalid);
     }
+    Ok(repo)
+}
+fn merge(tx: &Transaction, e: &Entry, now: &str, kind: &str) -> Result<String> {
+    let repo = validate_entry(e)?;
     let mut stmt = tx.prepare(
         "SELECT id,pr_number FROM backlog_items WHERE repo=?1 AND terminal_receipt_json IS NULL
          AND (pr_number=?2 OR branch=?3) ORDER BY pr_number=?2 DESC",
@@ -390,6 +399,7 @@ fn merge(tx: &Transaction, e: &Entry, now: &str, kind: &str) -> Result<String> {
     let mut matches = stmt.query(params![repo, e.pr_number, e.branch])?;
     let id = if let Some(row) = matches.next()? {
         let id: String = row.get(0)?;
+        if kind == "queue_added" { return Err(Error::Conflict); }
         let old: Option<i64> = row.get(1)?;
         if matches.next()?.is_some() || old.zip(e.pr_number).is_some_and(|(a, b)| a != b) {
             return Err(Error::Conflict);

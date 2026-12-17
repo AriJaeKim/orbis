@@ -21,16 +21,20 @@ use std::{
     time::Duration,
 };
 
-/// One budget for both planning scans and another for claim-time rechecks.
+mod refill;
+pub(crate) use refill::RefillRepos;
+
+/// Planning scans and claim-time rechecks have separate budgets.
 /// Missing directories never spawn Git and do not spend a probe.
 pub(crate) struct RefillChecks {
+    pub repos: RefillRepos,
     remaining: usize,
     time_left: Duration,
 }
 
 impl Default for RefillChecks {
     fn default() -> Self {
-        Self { remaining: 8, time_left: Duration::from_secs(1) }
+        Self { repos: Default::default(), remaining: 8, time_left: Duration::from_secs(1) }
     }
 }
 
