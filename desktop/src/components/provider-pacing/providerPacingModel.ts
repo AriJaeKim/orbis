@@ -49,7 +49,7 @@ export function validateProviderPacing(pacing: ProviderPacing, saved?: ProviderP
   const { mode, reserve5hPct, hardCapPct, maxParallelStreams } = pacing;
   const errors: string[] = [];
   if (!Object.hasOwnProperty.call(paceModes, mode)) errors.push("Select a pace mode.");
-  // The daemon accepts a wider range than the editor. Only validate percentages
+  // The daemon accepts a wider range than the editor. Only validate limits
   // that this patch will write, so a saved alias limit cannot block a hold.
   if (reserve5hPct !== saved?.reserve5hPct && !(reserve5hPct >= 50 && reserve5hPct <= 99)) {
     errors.push("5h reserve must be between 50% and 99%.");
@@ -59,7 +59,7 @@ export function validateProviderPacing(pacing: ProviderPacing, saved?: ProviderP
   } else if ((hardCapPct !== saved?.hardCapPct || reserve5hPct !== saved?.reserve5hPct) && hardCapPct < reserve5hPct) {
     errors.push("Hard cap must be at least the 5h reserve.");
   }
-  if (maxParallelStreams !== null &&
+  if (maxParallelStreams !== saved?.maxParallelStreams && maxParallelStreams !== null &&
       (!Number.isSafeInteger(maxParallelStreams) || maxParallelStreams < 1 || maxParallelStreams > MAX_PARALLEL_STREAMS)) {
     errors.push(`Max parallel streams must be a whole number from 1 to ${MAX_PARALLEL_STREAMS} or unlimited.`);
   }

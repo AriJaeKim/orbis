@@ -2,6 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadHardware, loadRefill, loadRouting, mapRagPolicy } from "./panelFeeds";
+import { ProviderPacingAndInstallPanel } from "../components/provider-pacing";
 import { loadPacing } from "./pacingFeed";
 import { api } from "../api";
 import { App } from "../App";
@@ -324,6 +325,23 @@ describe("live workbench writes", () => {
     expect(setting.value.rules.map(row => row.id)).toEqual(["standard"]);
     await setting.save({ ...setting.value, rules: [{ ...setting.value.rules[0], enabled: false }] });
     expect(patches).toEqual([{ auto_routing_rules: [{ ...rule, enabled: false }, pro] }]);
+  });
+
+  it("applies an unrelated hold without rewriting a legacy alias stream cap", async () => {
+    const patches = daemon({ provider_pacing: { openai: { max_streams: 65 } } });
+    vi.spyOn(api, "providersPacing").mockResolvedValue({
+      pacing: [{ provider_id: "codex", mode: "normal" }], effective_verified: true,
+    } as Awaited<ReturnType<typeof api.providersPacing>>);
+    const setting = await loadPacing();
+    expect(setting.value.codex.maxParallelStreams).toBe(65);
+    const draft = structuredClone(setting.value);
+    draft.claude.mode = "hold";
+    const apply = vi.fn(setting.save);
+    render(<ProviderPacingAndInstallPanel value={setting.value} draft={draft} onApply={apply} />);
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+    expect(apply).toHaveBeenCalledOnce();
+    await apply.mock.results[0].value;
+    expect(patches).toEqual([{ provider_pacing: { claude: { mode: "hold" } } }]);
   });
 
   it("keeps registered Burn authoritative over an alias with normal pacing", async () => {
