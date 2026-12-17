@@ -137,10 +137,27 @@ def evidence(settings, tools):
         ("rust/crates/fw-daemon/src/web_host_routes/prompt_dispatch.rs", "settings.always_delegate"),
         ("rust/crates/fw-daemon/src/http/prompt_routes.rs", "place_delegate("),
     )
-    delegation_status = "Live & Wired" if all(
-        token in atlas.read(ROOT / path) for path, token in delegation_wiring
-    ) else "Partially Wired / Drifted"
+    def wiring_status(checks):
+        return "Live & Wired" if all(
+            token in atlas.read(ROOT / path) for path, token in checks
+        ) else "Partially Wired / Drifted"
+
+    delegation_status = wiring_status(delegation_wiring)
+    daemon = "rust/crates/fw-daemon/src"
+    classification_status = wiring_status((
+        (f"{daemon}/auto_policy.rs", "store.classify_with_backend(&req)"),
+        (f"{daemon}/auto_policy.rs", "policy.classify_for_auto(Some(self)"),
+        (f"{daemon}/auto_policy/classification.rs", "get_or_init(OnnxGliClassClassifier::configured)"),
+        (f"{daemon}/auto_policy/classification.rs", "model.classify(&[question], &policy)"),
+        (f"{daemon}/decision_model/onnx_gliclass.rs", "impl Backend for OnnxGliClassClassifier"),
+    ))
     details[ROUTING].extend([
+        f"**Auto classification** \u00b7 {classification_status}. "
+        "`POST /v1/auto/classify` uses local GLiClass when built with "
+        "`onnx-decision` and started with `FW_DECISION_MODEL_DIR` and `ORT_DYLIB_PATH`. "
+        "The model directory contains `model.onnx` and `tokenizer.json`. "
+        "High-risk prompts bypass inference. Missing or incompatible models and uncertain predictions "
+        "keep the policy category and report `fallback_reason` with null confidence.",
         "The [Model Drift panel](../web/assets/model_drift_panel.js) reads health, saves thresholds, "
         "records observed turns and probes models. Alert acknowledgments last for the browser tab.",
         f"**Always delegate while on** \u00b7 {delegation_status}. Web and Desktop save `auto_delegation.always_delegate` "

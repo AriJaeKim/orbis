@@ -62,7 +62,13 @@ fn mapped_drives_fail_before_file_inspection() {
 #[test]
 fn canonical_drive_must_also_be_local() {
     let path = Path::new(r"C:\models\model.onnx");
-    let resolve = |letter| if letter == b'C' { DRIVE_FIXED } else { DRIVE_REMOTE };
+    let resolve = |letter| {
+        if letter == b'C' {
+            DRIVE_FIXED
+        } else {
+            DRIVE_REMOTE
+        }
+    };
     for target in [
         r"Z:\model.onnx",
         r"\\?\Z:\model.onnx",
@@ -176,6 +182,66 @@ fn runtime_routes_by_label_order_and_enforces_floor() {
 }
 
 #[test]
+fn auto_classify_loads_configured_model_and_recovers_after_shape_mismatch() {
+    use crate::auto_policy::{AutoPolicy, AutoPolicyStore, tests::post_classify};
+
+    // Only the child changes model configuration. Other tests run concurrently.
+    const CHILD: &str = "FW_TEST_AUTO_CLASSIFY_CONFIGURED";
+    if std::env::var_os(CHILD).is_none() {
+        let f = RedirectFixture::new("gli-config");
+        fs::write(f.target.join("tokenizer.json"), JSON).unwrap();
+        fs::write(f.target.join("model.onnx"), hex::decode(GRAPH).unwrap()).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg(std::thread::current().name().unwrap())
+            .arg("--exact")
+            .env(CHILD, "1")
+            .env("FW_DECISION_MODEL_DIR", &f.target)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let state = RedirectFixture::new("gli-state");
+    let store = AutoPolicyStore::new(&state.target);
+    let classify = || {
+        let response = post_classify(&store, br#"{"prompt":"notes"}"#);
+        assert_eq!(response.status, 200);
+        serde_json::from_slice::<serde_json::Value>(&response.body).unwrap()
+    };
+    // The graph has two columns, fewer than the default policy's categories.
+    let fallback = classify();
+    assert_eq!(fallback["backend"], "deterministic_heuristic");
+    assert_eq!(
+        fallback["suggested_category"],
+        crate::auto_policy::CATEGORY_GENERAL_CHAT
+    );
+    assert_eq!(fallback.get("confidence"), Some(&serde_json::Value::Null));
+    if std::env::var_os("ORT_DYLIB_PATH").is_none() {
+        assert_eq!(fallback["fallback_reason"], "model_or_runtime_unavailable");
+        return;
+    }
+    assert_eq!(fallback["fallback_reason"], "prediction_unavailable");
+    let mut policy = AutoPolicy::default();
+    policy.categories.truncate(2);
+    policy.categories[0].id = "low".into();
+    policy.categories[1].id = "high".into();
+    fs::write(store.policy_path(), serde_json::to_vec(&policy).unwrap()).unwrap();
+    let recovered = classify();
+    assert_eq!(recovered["backend"], "local_onnx");
+    assert_eq!(recovered["suggested_category"], "high");
+    assert_eq!(
+        recovered.get("fallback_reason"),
+        Some(&serde_json::Value::Null)
+    );
+}
+
+#[test]
 fn auto_classify_dispatches_to_gliclass_and_abstains_on_low_confidence() {
     use crate::auto_policy::{
         AutoPolicy, AutoPolicyStore, CATEGORY_HIGH_RISK_SENSITIVE, tests::post_classify,
@@ -217,7 +283,10 @@ fn auto_classify_dispatches_to_gliclass_and_abstains_on_low_confidence() {
     if std::env::var_os("ORT_DYLIB_PATH").is_some() {
         assert_eq!(result["backend"], "local_onnx");
         assert_eq!(result["suggested_category"], "high");
-        assert_eq!(result.get("fallback_reason"), Some(&serde_json::Value::Null));
+        assert_eq!(
+            result.get("fallback_reason"),
+            Some(&serde_json::Value::Null)
+        );
         // The fixture emits logits [1, 4] for the two labels.
         let expected = 1.0 / (1.0 + (-3.0_f64).exp());
         assert!((result["confidence"].as_f64().unwrap() - expected).abs() < 1e-12);
