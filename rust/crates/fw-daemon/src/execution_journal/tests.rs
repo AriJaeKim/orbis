@@ -314,7 +314,7 @@ fn t3_assignment(probe: bool) -> worker::Assignment {
 }
 
 #[test]
-fn recovery_probe_only_blocks_while_submitted_and_recent() {
+fn recovery_probe_blocks_until_host_reconciles() {
     let dir = crate::storage::tests::temp_root("t3-probe-window");
     let assign = |id| {
         let Admission::New(ticket) =
@@ -324,12 +324,12 @@ fn recovery_probe_only_blocks_while_submitted_and_recent() {
         };
         (ticket.assign(t3_assignment(true)).unwrap(), ticket)
     };
-    let (assigned, orphan) = assign("orphan");
+    let (assigned, _orphan) = assign("orphan");
     assert!(assigned);
     let (assigned, held) = assign("held");
     assert!(!assigned);
     held.release().unwrap();
-    orphan.unknown().unwrap();
+    assert!(worker::not_started(&dir, "orphan", "orphan").unwrap().is_some());
     let (assigned, expired) = assign("expired");
     assert!(assigned);
     mutate(&dir, |rows, now| {
@@ -338,7 +338,11 @@ fn recovery_probe_only_blocks_while_submitted_and_recent() {
         row.submitted_ms = Some(row.prepared_ms);
         Ok(((), true))
     }).unwrap();
-    assert_eq!(worker::active_count(&dir).unwrap(), 0);
+    assert_eq!(worker::active_count(&dir).unwrap(), 1);
+    let (assigned, blocked) = assign("blocked");
+    assert!(!assigned);
+    blocked.release().unwrap();
+    assert!(worker::not_started(&dir, "expired", "expired").unwrap().is_some());
     assert!(assign("next").0);
 }
 
