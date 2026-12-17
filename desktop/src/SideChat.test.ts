@@ -30,7 +30,7 @@ function mount(width = 1200, key = "adhoc_one") {
   vi.stubGlobal("fwVisibleInterval", (fn: () => void, ms: number) => setInterval(fn, ms));
   vi.stubGlobal("fwStopInterval", (id: ReturnType<typeof setInterval>) => clearInterval(id));
   const page = new DOMParser().parseFromString(html.match(/<aside id="sideChat"[\s\S]*?<\/aside>/)![0]
-    + html.match(/<button [\s\S]*?id="sideToggle"[\s\S]*?>ad-hoc<\/button>/)![0]
+    + html.match(/<button [^<]*id="sideToggle"[^<]*>ad-hoc<\/button>/)![0]
     + '<form id="orchForm"><div class="orch-compose-card"><textarea id="orchDraft">keep</textarea></div></form>', "text/html");
   document.body.replaceChildren(...page.body.children);
   for (const id of ["fwSteerQueueScript", "sideChatScript"]) {
