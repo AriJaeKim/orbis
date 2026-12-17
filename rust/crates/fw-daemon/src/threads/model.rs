@@ -178,6 +178,8 @@ pub struct ThreadRecord {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub settled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub starred: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub archived: bool,
@@ -207,6 +209,7 @@ impl ThreadRecord {
 pub struct ThreadPatch {
     pub title: Option<String>,
     pub pinned: Option<bool>,
+    pub settled: Option<bool>,
     pub starred: Option<bool>,
     pub archived: Option<bool>,
 }

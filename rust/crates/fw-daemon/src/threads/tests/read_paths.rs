@@ -146,3 +146,19 @@ fn globally_limited_delegates_validate_every_file() {
     assert!(store.latest_delegates(1).is_err());
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn settlement_controls_limit_recovery_across_reopen() {
+    let root = temp_root("threads-settled");
+    let store = ThreadStore::open(&root).unwrap();
+    new_thread(&store, "example");
+    for settled in [true, false] {
+        store.patch_thread("example", ThreadPatch {
+            settled: Some(settled),
+            ..Default::default()
+        }).unwrap();
+        let reopened = ThreadStore::open(&root).unwrap();
+        assert_eq!(reopened.allows_limit_recovery("example", 0), !settled);
+    }
+    fs::remove_dir_all(root).unwrap();
+}
