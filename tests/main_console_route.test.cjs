@@ -166,10 +166,40 @@ test("both automatic modes create and send on no match and leave existing thread
 test("a navigation during loading cannot send to the wrong thread", async () => {
   const { ctx, route, calls } = setup();
   route.set("auto_thread");
+  let click, restore;
+  ctx.document.addEventListener = (type, handler) => { if (type === "click") click = handler; };
+  ctx.addEntry = () => ({ row: { isConnected: true, remove() { this.isConnected = false; },
+    querySelector: () => null, append(button) { if (button.textContent === "Restore to composer") restore = button; } } });
+  ctx.document.createElement = () => ({ append: noop, addEventListener: noop,
+    setAttribute(key, value) { this[key] = value; }, getAttribute(key) { return this[key]; } });
   ctx.loadThread = async () => { ctx.window.__fwActiveChatThreadId = "elsewhere"; };
   const result = await ctx.dispatchLiveOrchPrompt("ocean shaders");
   assert.equal(result.ok, false);
+  assert.equal(result.error, "Thread changed while routing");
+  assert.equal(ctx.draft.value, "");
+  assert.equal(ctx.inline.value, "");
+  const [saved] = ctx.window.__fwFailedAttachmentRecoveries.values();
+  assert.equal(saved.promptText, "ocean shaders");
+  const restorePrompt = () => click({ target: { closest: () => restore } });
+  ctx.inline.value = "new draft";
+  restorePrompt();
+  assert.equal(ctx.inline.value, "new draft");
+  ctx.inline.value = "";
+  restorePrompt();
   assert.equal(ctx.draft.value, "ocean shaders");
+  assert.equal(ctx.inline.value, "ocean shaders");
+  assert.equal(ctx.window.__fwFailedAttachmentRecoveries.size, 0);
+  assert.deepEqual(calls, []);
+});
+
+test("a failed load restores the prompt in the original empty composer", async () => {
+  const { ctx, route, calls } = setup();
+  route.set("auto_thread");
+  ctx.loadThread = async () => { throw Error("Load failed"); };
+  const result = await ctx.dispatchLiveOrchPrompt("ocean shaders");
+  assert.equal(result.ok, false);
+  assert.equal(ctx.draft.value, "ocean shaders");
+  assert.equal(ctx.inline.value, "ocean shaders");
   assert.deepEqual(calls, []);
 });
 

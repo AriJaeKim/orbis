@@ -127,9 +127,9 @@ test("Thinking & Telemetry shows the executed provider/model instead of the pre-
 });
 
 test("live trace ingestion and the finished reply footer both apply the executed route", () => {
-  const ingest = section("function ingestTraceEvent(raw) {", "if (kind === \"done\") {");
+  const ingest = section("function ingestTraceEvent(raw) {", "function acceptTrace(item, seq)");
   assert.match(ingest, /fwRouteFromTraceEvent\(/);
-  assert.match(ingest, /fwResolvedRoute = /);
+  assert.match(ingest, /if \(turn\.key === fwViewedTurnKey\(\)\) fwResolvedRoute = turn\.route;/);
   const footer = section("function createReplyActivityDetails(snap, meta) {", "const extraThink");
   assert.match(footer, /fwApplyRouteToTelemetryLines\(/);
   assert.match(footer, /meta\.provider \|\| meta\.model/);

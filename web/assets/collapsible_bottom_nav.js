@@ -105,10 +105,8 @@
     try {
       const parsed = JSON.parse(localStorage.getItem(ORB_POS_KEY));
       if (parsed && Number.isFinite(parsed.rx) && Number.isFinite(parsed.ry)) {
-        savedRatio = {
-          rx: Math.min(1, Math.max(0, parsed.rx)),
-          ry: Math.min(1, Math.max(0, parsed.ry)),
-        };
+        const ratio = value => Math.min(1, Math.max(0, value));
+        savedRatio = { rx: ratio(parsed.rx), ry: ratio(parsed.ry) };
       }
     } catch (_) { /* Storage unavailable or invalid. */ }
   }
@@ -254,23 +252,16 @@
   }
 
   nav.addEventListener("pointerdown", onOrbPointerDown);
-  nav.addEventListener("touchstart", (ev) => {
-    if (window.innerWidth <= 1023 && !nav.classList.contains("is-pill-open")) {
-      window.__fwOrbDragging = true;
+  for (const event of ["touchstart", "touchmove"]) {
+    nav.addEventListener(event, (ev) => {
+      if (window.innerWidth > 1023 || nav.classList.contains("is-pill-open")) return;
+      if (event === "touchstart") window.__fwOrbDragging = true;
       ev.stopPropagation();
-    }
-  }, { passive: true });
-  nav.addEventListener("touchmove", (ev) => {
-    if (window.innerWidth <= 1023 && !nav.classList.contains("is-pill-open")) {
-      ev.stopPropagation();
-    }
-  }, { passive: true });
-  nav.addEventListener("touchend", () => {
-    window.__fwOrbDragging = false;
-  }, { passive: true });
-  nav.addEventListener("touchcancel", () => {
-    window.__fwOrbDragging = false;
-  }, { passive: true });
+    }, { passive: true });
+  }
+  for (const event of ["touchend", "touchcancel"]) {
+    nav.addEventListener(event, () => { window.__fwOrbDragging = false; }, { passive: true });
+  }
   window.addEventListener("pointermove", onOrbPointerMove, { passive: false });
   window.addEventListener("pointerup", onOrbPointerEnd);
   window.addEventListener("pointercancel", onOrbPointerEnd);
@@ -285,18 +276,15 @@
   const trigger = document.getElementById("openSettingsBtn");
   const gear = trigger.querySelector("svg");
   if (gear) settings.prepend(gear.cloneNode(true));
-  mode.addEventListener("click", () => {
-    setPillOpen(false);
-    window.fwOpenModePicker();
-  });
-  settings.addEventListener("click", () => {
-    setPillOpen(false);
-    trigger.click();
-  });
-  nav.querySelector(".bottom-new-chat").addEventListener("click", () => {
-    setPillOpen(false);
-    window.fwStartNewChat();
-  });
+  function bindAction(button, action) {
+    button.addEventListener("click", () => {
+      setPillOpen(false);
+      action();
+    });
+  }
+  bindAction(mode, () => window.fwOpenModePicker());
+  bindAction(settings, () => trigger.click());
+  bindAction(nav.querySelector(".bottom-new-chat"), () => window.fwStartNewChat());
   closeBtn?.addEventListener("click", (ev) => {
     ev.stopPropagation();
     setPillOpen(false);
@@ -360,10 +348,7 @@
   }
   if (compose && typeof MutationObserver === "function") {
     new MutationObserver(syncComposerHeight).observe(compose, {
-      attributes: true,
-      attributeFilter: ["hidden", "class", "style"],
-      childList: true,
-      subtree: true,
+      attributes: true, attributeFilter: ["hidden", "class", "style"], childList: true, subtree: true,
     });
   }
   document.addEventListener("scroll", (ev) => {
@@ -379,10 +364,7 @@
     if (window.innerWidth <= 1023) nav.classList.remove("is-scroll-hidden");
   }
   for (const event of ["resize", "orientationchange", "pageshow", "fw-ui-scale-change"]) {
-    window.addEventListener(event, () => {
-      recoverNav();
-      syncComposerHeight();
-    });
+    window.addEventListener(event, () => { recoverNav(); syncComposerHeight(); });
   }
   window.addEventListener("fw-tab-change", () => { recoverNav(); syncSavedOrbPos(); });
   document.addEventListener("visibilitychange", () => {
@@ -413,8 +395,6 @@
     }
   });
   document.addEventListener("focusout", (ev) => {
-    if (ev.target && ev.target.id === "orchDraft") {
-      setTimeout(clearStaleComposerFocus, 120);
-    }
+    if (ev.target?.id === "orchDraft") setTimeout(clearStaleComposerFocus, 120);
   });
 })();

@@ -36579,6 +36579,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             return;
           }
           if (action === "restore") {
+            if (!rec.items.length && (draft.value || inline.value || state.attachments.length)) {
+              window.showToast?.("Clear the composer before restoring the prompt");
+              return;
+            }
             if (Number(state.attachmentUploads) > 0) {
               window.showToast?.("Wait for current uploads to finish before restoring");
               return;
@@ -36606,7 +36610,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         });
       }
       const restoreOrStashDetachedAttachments = (items, failedPromptText) => {
-        if (!items.length) return false;
+        if (!items.length && !failedPromptText) return false;
         const composerIdle = isSameComposerThread()
           && !String(draft.value || "").trim() && !String(inline.value || "").trim()
           && !state.attachments.length && !(Number(state.attachmentUploads) > 0);
@@ -36626,7 +36630,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         failedRecoveries.set(recoveryId, { items: saved, promptText: failedPromptText || "" });
         const names = saved.map((a) => String(a?.name || "file")).join(", ");
         const entry = typeof addEntry === "function"
-          ? addEntry("system", "Attachments", "Send failed; kept separate from your current draft: " + names + " ")
+          ? addEntry("system", saved.length ? "Attachments" : "Prompt",
+              saved.length ? "Send failed; kept separate from your current draft: " + names + " " : "Prompt was not sent. ")
           : null;
         if (entry?.row && typeof document !== "undefined") {
           const restoreBtn = document.createElement("button");
@@ -36643,7 +36648,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           dismissBtn.setAttribute("data-fw-failed-attach-action", "discard");
           entry.row.append(restoreBtn, " ", dismissBtn);
         }
-        window.showToast?.("Previous send failed; its attachments were kept separate from your current draft");
+        if (saved.length) window.showToast?.("Previous send failed; its attachments were kept separate from your current draft");
         return false;
       };
       if (adhocSend) {
@@ -36738,10 +36743,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           if (opts?.queued && stayTargetId) opts.onTarget?.(stayTargetId);
         } catch (err) {
           if (!opts?.queued && !userEntry.row.isConnected) {
-            const restoredAttachments = detachedAttachments.length ? restoreOrStashDetachedAttachments(detachedAttachments, promptText) : false;
+            const composerIdle = restoreOrStashDetachedAttachments(detachedAttachments, promptText);
             detachedAttachments = [];
-            if (isSameComposerThread() && !String(draft.value || "").trim() && !String(inline.value || "").trim()
-              && (restoredAttachments || (!state.attachments.length && !(Number(state.attachmentUploads) > 0)))) {
+            if (composerIdle) {
               inline.value = promptText;
               draft.value = promptText;
             }
@@ -80497,7 +80501,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
         } else {
           events.push({ ...ev, id: evId });
         }
-      } else if (kind === "delta" && last?.kind === "delta" && running(last) && !last.id) {
+      } else if (kind === "delta" && last?.kind === "delta" && (!last.status || running(last)) && !last.id) {
         const last = Object.assign({}, events[events.length - 1]);
         last.detail = (last.detail || "") + (ev.detail || "");
         events[events.length - 1] = last;
