@@ -85,7 +85,7 @@ fn backlog(
         .collect::<Option<std::collections::BTreeSet<_>>>()?;
     let mut rows = tx
         .prepare(
-            "SELECT id,priority,worktree,updated_at,repo,title,coalesce(notes,''),coalesce(branch,''),seq,
+            "SELECT id,priority,worktree,updated_at,repo,title,coalesce(notes,''),branch,seq,
             coalesce(queue_id,id),head_sha,pr_number IS NOT NULL,queue_id IS NOT NULL FROM backlog_items q LEFT JOIN queue_links ON item_id=id
         WHERE status='todo' AND terminal_receipt_json IS NULL
         AND NOT EXISTS (SELECT 1 FROM backlog_items a
@@ -103,14 +103,16 @@ fn backlog(
             let repo: String = row.get(4)?;
             let title: String = row.get(5)?;
             let notes: String = row.get(6)?;
-            let mut branch: String = row.get(7)?;
+            let mut branch: Option<String> = row.get(7)?;
+            let head: Option<String> = row.get(10)?;
+            let pr: bool = row.get(11)?;
             let mut path = row.get::<_, Option<String>>(2)?.filter(|s| !s.trim().is_empty());
             let provision = path.is_none();
-            if provision && automatic && let Some(plan) = repos.plan(&repo, &id, (!branch.is_empty()).then_some(branch.as_str()), row.get::<_,Option<String>>(10)?.as_deref(), row.get(11)?) {
-                branch = plan.branch;
+            if provision && automatic && let Some(plan) = repos.plan(&repo, &id, branch.as_deref().filter(|s| !s.is_empty()), head.as_deref(), pr) {
+                branch = Some(plan.branch);
                 path = Some(plan.path);
             }
-            let prompt = crate::backlog::refill_prompt(&row.get::<_, String>(9)?, &repo, &branch, &title, &notes);
+            let prompt = crate::backlog::refill_prompt(&row.get::<_, String>(9)?, &repo, branch.as_deref().unwrap_or_default(), &title, &notes);
             Ok((RefillCandidate {
                 task_id: id,
                 priority: match row.get::<_, String>(1)?.as_str() {
@@ -124,7 +126,7 @@ fn backlog(
                 is_heavy_local: false,
                 remote_eligible: false,
                 conflict_key: path,
-            }, provision, row.get::<_,bool>(12)?.then_some(repo), prompt, row.get::<_,String>(3)?, (row.get(1)?, row.get(8)?)))
+            }, provision, row.get::<_,bool>(12)?.then_some((repo, branch, head, pr)), prompt, row.get::<_,String>(3)?, (row.get(1)?, row.get(8)?)))
         }).ok()?;
     let mut skipped_for_capacity = false;
     let mut last_position = None;
@@ -163,8 +165,11 @@ fn backlog(
             routes.selected.remove(&candidate.task_id);
             continue;
         }
-        let checkout = provision || (routes.checks.checkout(path).is_some()
-            && imported.is_none_or(|repo| repos.owns(&repo, path)));
+        let checkout = provision || routes.checks.checkout(path).is_some_and(|verified| {
+            imported.is_none_or(|(repo, branch, head, pr)| {
+                repos.matches_checkout(&repo, Path::new(&verified), branch.as_deref(), head.as_deref(), pr)
+            })
+        });
         // Resume only past an entirely invalid batch. A full pool must retry
         // the highest priority valid candidate when a slot opens.
         if routes.checks.exhausted() && !checkout && input.candidates.is_empty() && !skipped_for_capacity {

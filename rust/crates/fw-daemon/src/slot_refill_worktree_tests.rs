@@ -450,3 +450,65 @@ fn slot_refill_missing_pr_branch_cannot_be_verified_by_supplied_sha() {
     );
     assert_eq!(plan.create().unwrap().head_sha, tip.trim());
 }
+
+#[test]
+fn slot_refill_partial_sync_invalidates_previous_snapshot() {
+    let mut f = Fixture::new();
+    f.queue("Improve documentation", "todo");
+    f.run(99.);
+    f.db.execute("UPDATE backlog_items SET status='in_progress'", [])
+        .unwrap();
+    let path = f.git.base.join("backlog-queue.json");
+    fs::write(
+        &path,
+        json!({"schema_version":1,"items":[{"id":"BL-0004","status":"todo",
+        "repo":"Sample/Project","title":"Temporary task"}]})
+        .to_string(),
+    )
+    .unwrap();
+    f.run(99.);
+    assert_eq!(
+        f.count(
+            "SELECT count(*) FROM backlog_items WHERE title='Temporary task' AND status='todo'"
+        ),
+        1
+    );
+    f.queue("Improve documentation", "todo");
+    f.run(99.);
+    assert_eq!(
+        f.count(
+            "SELECT count(*) FROM backlog_items WHERE title='Temporary task' AND status='blocked'"
+        ),
+        1
+    );
+}
+
+#[test]
+fn slot_refill_resumes_after_mismatched_imported_checkouts() {
+    let mut f = Fixture::new();
+    let mut items: Vec<_> = (1..=8)
+        .map(|i| {
+            json!({
+                "id":format!("BL-{i:04}"),"status":"todo","repo":"Sample/Project",
+                "title":"Improve documentation","worktree_path":f.git.repo,
+                "branch":format!("wrong/{i}"),"priority":"P1"
+            })
+        })
+        .collect();
+    items.push(
+        json!({"id":"BL-0009","status":"todo","repo":"Sample/Project",
+        "title":"Improve documentation","worktree_path":f.git.repo,"priority":"P2"}),
+    );
+    fs::write(
+        f.git.base.join("backlog-queue.json"),
+        json!({"schema_version":1,"items":items}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(f.run(40.)["launched"], 0);
+    assert_eq!(f.count("SELECT count(*) FROM queue_links"), 9);
+    assert_eq!(f.run(40.)["launched"], 1);
+    assert_eq!(
+        f.count("SELECT count(*) FROM backlog_items WHERE status='in_progress' AND priority='P2'"),
+        1
+    );
+}

@@ -109,8 +109,10 @@ impl RefillRepos {
         path: &Path,
         branch: Option<&str>,
         head: Option<&str>,
+        pr: bool,
     ) -> bool {
-        self.owns(key, path)
+        (!pr || branch.is_some())
+            && self.owns(key, path)
             && branch.is_none_or(|name| {
                 super::validate_branch_name(name).is_ok()
                     && probe(path, &["symbolic-ref", "--quiet", "HEAD"])

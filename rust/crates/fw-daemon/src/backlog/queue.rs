@@ -50,9 +50,8 @@ impl QueueSync {
                 fw_core::json::parse_strict(&bytes, limits).map_err(|_| Error::Invalid)?,
             )?
         };
-        if ledger.write(|tx| apply(tx, entries))? {
-            self.last = Some(digest);
-        }
+        // Partial writes also invalidate the previous snapshot if it returns.
+        self.last = ledger.write(|tx| apply(tx, entries))?.then_some(digest);
         Ok(())
     }
 }

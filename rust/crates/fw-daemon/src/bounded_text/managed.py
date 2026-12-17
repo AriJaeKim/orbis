@@ -149,16 +149,17 @@ def active_heavy_jobs():
     query = r"""
     $ErrorActionPreference = 'Stop'
     $rows = @(Get-CimInstance Win32_Process | ForEach-Object {
-        $heavy = $_.Name -match '^(rustc|cl|msbuild|ninja|cmake|nvcc|ffmpeg|llama-bench)\.exe$' -or
-            ($_.Name -match '^cargo.*\.exe$' -and $_.CommandLine -match '\b(build|check|test|clippy|bench|run|rustc)\b') -or
-            $_.Name -match '^(pytest|torchrun)\.exe$' -or
-            ($_.Name -match '^python[\d.]*\.exe$' -and
-                $_.CommandLine -notmatch '\s-c\s' -and
-                $_.CommandLine -match '(?:^|[\s\\/"])(verify\.py|pytest|unittest|train\.py|torchrun)(?:["\s]|$)') -or
-            ($_.Name -eq 'node.exe' -and
-                $_.CommandLine -match '[\\/](vitest|jest|webpack|tsc|vite)(?:[.\\/"\s]|$)|npm-cli\.js"?\s+(run\s+)?(build|test)\b') -or
-            ($_.Name -eq 'java.exe' -and $_.CommandLine -match 'GradleWrapperMain|GradleMain') -or
-            ($_.Name -eq 'dotnet.exe' -and $_.CommandLine -match '\s(build|test|publish)\b')
+        # Cast nullable CIM fields to scalar strings before regex comparisons.
+        $heavy = [string] $_.Name -match '^(rustc|cl|msbuild|ninja|cmake|nvcc|ffmpeg|llama-bench)\.exe$' -or
+            ([string] $_.Name -match '^cargo.*\.exe$' -and [string] $_.CommandLine -match '\b(build|check|test|clippy|bench|run|rustc)\b') -or
+            [string] $_.Name -match '^(pytest|torchrun)\.exe$' -or
+            ([string] $_.Name -match '^python[\d.]*\.exe$' -and
+                [string] $_.CommandLine -notmatch '\s-c\s' -and
+                [string] $_.CommandLine -match '(?:^|[\s\\/"])(verify\.py|pytest|unittest|train\.py|torchrun)(?:["\s]|$)') -or
+            ([string] $_.Name -eq 'node.exe' -and
+                [string] $_.CommandLine -match '[\\/](vitest|jest|webpack|tsc|vite)(?:[.\\/"\s]|$)|npm-cli\.js"?\s+(run\s+)?(build|test)\b') -or
+            ([string] $_.Name -eq 'java.exe' -and [string] $_.CommandLine -match 'GradleWrapperMain|GradleMain') -or
+            ([string] $_.Name -eq 'dotnet.exe' -and [string] $_.CommandLine -match '\s(build|test|publish)\b')
         [pscustomobject]@{pid=$_.ProcessId; parent=$_.ParentProcessId; heavy=$heavy}
     })
     ConvertTo-Json -Compress -InputObject $rows

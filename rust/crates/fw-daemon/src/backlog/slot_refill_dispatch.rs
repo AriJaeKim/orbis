@@ -116,11 +116,10 @@ impl Ledger {
             return Ok("conflict");
         }
         let (worktree, plan) = match path.as_deref().filter(|p| !p.trim().is_empty()) {
-            Some(_) if imported && pr && old_branch.is_none() => return Ok("conflict"),
             Some(p) => {
                 let Some(verified) = checks.checkout(Path::new(p)) else { return Ok("conflict") };
                 if imported && !checks.repos.matches_checkout(
-                    &repo, Path::new(&verified), old_branch.as_deref(), head.as_deref(),
+                    &repo, Path::new(&verified), old_branch.as_deref(), head.as_deref(), pr,
                 ) {
                     return Ok("conflict");
                 }
