@@ -745,7 +745,7 @@ impl AdHocStore {
 
         let prompt_preview = bound_redacted(&prompt, MAX_ADHOC_PREVIEW_CHARS);
         let frozen = config.and_then(|cfg| cfg.frozen_context.as_ref());
-        let core = crate::frozen_context::Core::load(frozen, project.as_deref())
+        let mut core = crate::frozen_context::Core::load(frozen, project.as_deref())
             .map_err(AdHocError::InvalidInput)?;
         let original_len = prompt.len();
         let memory = config.filter(|cfg|cfg.authenticated_user && !cfg.demo_mode)
@@ -1004,7 +1004,7 @@ impl AdHocStore {
                     let raw=std::mem::replace(&mut worker_req.prompt,rag_result.prompt);
                     if let Some(store)=packet_store {
                         crate::web_host_routes::routine::assemble(
-                            &store, &core, &mut worker_req, &raw, Some(&thread_id),
+                            &store, &mut core, &mut worker_req, &raw, Some(&thread_id),
                         ).map_err(|_|PromptError::InvalidInput("protected_context_too_large".into()))?;
                     }
                     core.attach(&mut worker_req, Some(&thread_id), String::new(), false);

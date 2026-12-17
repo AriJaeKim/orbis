@@ -217,7 +217,7 @@ mod tests {
         assert!(!out.to_string().contains("private"));
         assert_eq!(out["learning_delta"], data["learning_delta"]);
         for value in [
-            "?".repeat(2048),
+            "\u{03c0}".repeat(2048),
             "user: private".into(),
             "API_KEY=synthetic".into(),
             "/tmp/input".into(),

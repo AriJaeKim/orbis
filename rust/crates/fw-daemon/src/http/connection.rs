@@ -266,8 +266,7 @@ impl LoopbackServer {
                 let status_owned = snap.status.clone();
                 let providers_owned = snap.providers.clone();
                 let mut web_host_owned = self.web_host.clone();
-                web_host_owned.authenticated_user = head.fw_run_id.is_none() && head.authorization.is_none()
-                    && request_token.is_some_and(|t| t.authorizes_cookie(head.cookie));
+                web_host_owned.authenticated_user = prompt_routes::user_input(&head, request_token);
                 web_host_owned.core_dir = self.modular_choices.as_ref().map(|s|s.state_dir().to_owned());
                 if request_token.is_some_and(|t| t.authorizes(head.authorization)) {
                     web_host_owned.harness_dir = self.custom_providers.as_ref()

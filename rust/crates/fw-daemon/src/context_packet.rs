@@ -75,19 +75,6 @@ impl Packet {
         }
     }
 
-    /// Hash the application-added portions without fingerprinting the submitted text.
-    pub(crate) fn supplemental(mut self, rendered: &str, user: &str) -> Self {
-        if let Some((prefix, suffix)) = rendered.split_once(user) {
-            if !prefix.is_empty() {
-                self.identity["prefix_sha256"] = json!(hash(prefix));
-            }
-            if !suffix.is_empty() {
-                self.identity["tail_sha256"] = json!(hash(suffix));
-            }
-        }
-        self
-    }
-
     /// Mandatory and already assembled bytes are charged but stay in their original
     /// transport slots (including the system prefix and any protected history).
     pub(crate) fn build(
@@ -153,7 +140,8 @@ mod tests {
     #[test]
     fn configured_privacy_blocks_queries_before_retrieval() {
         let root = crate::storage::tests::TempDir::new("synthetic-privacy");
-        let dir = root.path().join("sealed-fixture");
+        let fixture = crate::rag_indexer::Fixture::new();
+        let dir = fixture.0.join("sealed-fixture");
         std::fs::create_dir(&dir).unwrap();
         let file = dir.join("note.txt");
         std::fs::write(&file, b"synthetic").unwrap();
@@ -187,9 +175,9 @@ mod tests {
             (Audience::Local, 8),
         ] {
             let packet = Packet::new(kind, Some("demo"), None, None);
-            let request = "?".repeat(25000);
-            let mandatory = "?".repeat(512);
-            let optional = "??".repeat(kib * 256);
+            let request = "\u{03c0}".repeat(25000);
+            let mandatory = "\u{03c0}".repeat(512);
+            let optional = "\u{1f980}".repeat(kib * 256);
             let supplement = packet
                 .build(&mandatory, 0, &[("large", &optional), ("small", "brief")])
                 .unwrap();
@@ -197,7 +185,7 @@ mod tests {
             assert!(supplement.ends_with("brief"));
             assert!(supplement.contains(&hash("brief")));
             assert!(format!("{request}{mandatory}{supplement}").starts_with(&request));
-            assert!(packet.build(&"?".repeat(kib * 512), 0, &[]).is_err());
+            assert!(packet.build(&"\u{03c0}".repeat(kib * 512), 0, &[]).is_err());
             assert!(packet.build("", kib * 1024 + 1, &[]).is_err());
         }
     }

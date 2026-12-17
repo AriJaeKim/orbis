@@ -70,8 +70,8 @@ impl PromptTurn<'_> {
 }
 
 pub(crate) fn assemble(
-    store: &crate::frozen_context::Store,
-    core: &crate::frozen_context::Core,
+    store: &Arc<crate::frozen_context::Store>,
+    core: &mut crate::frozen_context::Core,
     request: &mut ResolvedPromptRequest,
     raw: &str,
     thread: Option<&str>,
@@ -79,8 +79,8 @@ pub(crate) fn assemble(
     use crate::context_packet::{Audience, Packet};
     let project = request.project.as_deref();
     let prefs = crate::project_memory::Store::new(&store.source.0).preferences(project, thread);
-    let packet = Packet::new(Audience::Orchestrator, project, Some(&store.source), None)
-        .supplemental(&request.prompt, raw);
+    let packet = Packet::new(Audience::Orchestrator, project, Some(&store.source), None);
+    core.include_packet(store, project, "");
     let spent = request.prompt.len().saturating_sub(raw.len());
     let block = packet
         .build(core.text(), spent, &[("routine", &prefs)])
@@ -107,6 +107,6 @@ pub(crate) fn assemble(
         true
     });
     request.history.reverse();
-    request.prompt.insert_str(0, &block);
+    core.include_packet(store, project, &block);
     Ok(())
 }

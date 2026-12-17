@@ -208,10 +208,13 @@ impl Store {
         if !db.table_exists(None, TABLE_NAME)? {
             return Ok(vec![]);
         }
-        let mut stmt = db.prepare("SELECT id,project,task,preference,status,created_ms,changed_ms,origin FROM routine_memory
-          WHERE ((project='' AND task='') OR project=coalesce(?1,'')) AND (?2 OR (status='active' AND (task='' OR task=?3)))
-          AND instr(lower(preference),lower(?4))>0 ORDER BY changed_ms DESC,id LIMIT ?5")?;
-        let rows = stmt.query_map(params![project, audit, task, q, MAX_ENTRIES], |r| {
+        let mut stmt = db.prepare(
+            "SELECT id,project,task,preference,status,created_ms,changed_ms,origin
+             FROM routine_memory WHERE ((project='' AND task='') OR project=coalesce(?1,''))
+             AND (?2 OR (status='active' AND (task='' OR task=?3)))
+             AND instr(lower(preference),lower(?4))>0 ORDER BY changed_ms DESC,id LIMIT ?5",
+        )?;
+        let rows = stmt.query_map(params![project, audit, task, q, MAX_ENTRIES as i64], |r| {
             let p: String = r.get(1)?;
             let t: String = r.get(2)?;
             let value: String = r.get(3)?;

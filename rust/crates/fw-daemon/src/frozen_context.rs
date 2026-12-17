@@ -189,7 +189,25 @@ impl Core {
         }
     }
 
-    pub(crate) fn text(&self)->&str { &self.text }
+    // Keep the user turn and retrieved tail byte-exact. Only stable, locally
+    // assembled packet metadata and normalized preferences join the cache prefix.
+    pub(crate) fn include_packet(
+        &mut self,
+        store: &Arc<Store>,
+        project: Option<&str>,
+        block: &str,
+    ) {
+        if self.store.is_none() {
+            self.store = Some(Arc::clone(store));
+            self.project = project.unwrap_or_default().to_owned();
+            self.text = format!("{HEADER}{FROZEN_CONTEXT_VERSION}{END}");
+        }
+        self.text.insert_str(self.text.len() - END.len(), block);
+    }
+
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
 
     pub(crate) fn len(&self) -> usize {
         self.text.len()

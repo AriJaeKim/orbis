@@ -8,7 +8,7 @@ pub(super) fn record_prompt<'a>(
     thread_id: Option<&str>,
     raw_prompt: &str,
     resolved: &mut ResolvedPromptRequest,
-    core: crate::frozen_context::Core,
+    mut core: crate::frozen_context::Core,
     has_harness: bool,
     config: Option<&'a WebHostConfig>,
     now: DateTime<Utc>,
@@ -20,7 +20,7 @@ pub(super) fn record_prompt<'a>(
     // Finish assembly inside the pre-write hook, before either log can persist the turn.
     let prepare = |resolved: &mut ResolvedPromptRequest, generation| -> Result<(), Response> {
         if let Some(store) = config.and_then(|cfg|cfg.frozen_context.as_ref()) {
-            super::routine::assemble(store, &core, resolved, raw_prompt, thread_id)?;
+            super::routine::assemble(store, &mut core, resolved, raw_prompt, thread_id)?;
         }
         core.attach(resolved, thread_id, generation, has_harness);
         if let Some(policy) = explicit {
