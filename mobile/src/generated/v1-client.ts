@@ -117,6 +117,8 @@ export const V1_ROUTES = Object.freeze({
   postToggles: "/v1/toggles",
   getTokenEconomics: "/v1/token-economics",
   postTranscribe: "/v1/transcribe",
+  getUiTheme: "/v1/ui/theme",
+  patchUiTheme: "/v1/ui/theme",
   postUpdaterCheck: "/v1/updater/check",
   postUpdaterRemove: "/v1/updater/remove",
   postUpdaterRestore: "/v1/updater/restore",
@@ -472,6 +474,12 @@ export const V1_CLIENT = Object.freeze({
   },
   async postTranscribe<T>(request: Request<"POST", typeof V1_ROUTES.postTranscribe, T>) {
     return request("POST", V1_ROUTES.postTranscribe);
+  },
+  async getUiTheme<T>(request: Request<"GET", typeof V1_ROUTES.getUiTheme, T>) {
+    return request("GET", V1_ROUTES.getUiTheme);
+  },
+  async patchUiTheme<T>(request: Request<"PATCH", typeof V1_ROUTES.patchUiTheme, T>) {
+    return request("PATCH", V1_ROUTES.patchUiTheme);
   },
   async postUpdaterCheck<T>(request: Request<"POST", typeof V1_ROUTES.postUpdaterCheck, T>) {
     return request("POST", V1_ROUTES.postUpdaterCheck);

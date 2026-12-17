@@ -5,10 +5,17 @@
 (function (root) {
   "use strict";
 
-  const UI_THEME_ENDPOINT = "/v1/ui/theme";
   const LOCAL_STORAGE_KEY = "fw.uiTheme.v1";
   const STYLE_ELEMENT_ID = "fwUiThemeSidebarStyle";
   const POLL_INTERVAL_MS = 3000;
+
+  let v1RoutesPromise = null;
+  function loadV1Routes() {
+    if (!v1RoutesPromise) {
+      v1RoutesPromise = import("./generated/v1-routes.js").then((mod) => mod.V1_ROUTES);
+    }
+    return v1RoutesPromise;
+  }
 
   const THEME_PRESETS = Object.freeze([
     "obsidian",
@@ -159,7 +166,7 @@
     const doc = o.document || (win && win.document) || null;
     const storage = o.storage !== undefined ? o.storage : (win && win.localStorage) || null;
     const fetchFn = o.fetch || (win && typeof win.fetch === "function" ? win.fetch.bind(win) : null);
-    const endpoint = o.endpoint || UI_THEME_ENDPOINT;
+    const endpoint = o.endpoint || null;
     const pollMs = typeof o.pollIntervalMs === "number" ? o.pollIntervalMs : POLL_INTERVAL_MS;
 
     let initialized = false;
@@ -187,7 +194,8 @@
       const force = Boolean(syncOpts && syncOpts.force);
       inFlight = true;
       try {
-        const res = await fetchFn(endpoint, {
+        const url = endpoint || (await loadV1Routes()).getUiTheme;
+        const res = await fetchFn(url, {
           method: "GET",
           cache: "no-store",
           credentials: "same-origin"
@@ -219,7 +227,8 @@
         return { ok: false, error: "invalid_patch" };
       }
       try {
-        const res = await fetchFn(endpoint, {
+        const url = endpoint || (await loadV1Routes()).patchUiTheme;
+        const res = await fetchFn(url, {
           method: "PATCH",
           cache: "no-store",
           credentials: "same-origin",
@@ -295,7 +304,6 @@
   }
 
   const api = {
-    UI_THEME_ENDPOINT,
     LOCAL_STORAGE_KEY,
     STYLE_ELEMENT_ID,
     THEME_PRESETS,
