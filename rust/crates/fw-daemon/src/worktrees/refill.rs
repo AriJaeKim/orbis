@@ -18,7 +18,7 @@ struct Repositories {
 pub(crate) struct RefillPlan {
     service: Arc<WorktreeService>,
     repo: PathBuf,
-    key: String,
+    expected_slug: Option<String>,
     id: String,
     pub path: String,
     pub branch: String,
@@ -130,7 +130,7 @@ impl RefillRepos {
         head: Option<&str>,
         pr: bool,
     ) -> Option<RefillPlan> {
-        let (repos, repo, _) = self.resolve(key)?;
+        let (repos, repo, expected) = self.resolve(key)?;
         if pr && branch.is_none() {
             return None;
         }
@@ -149,7 +149,7 @@ impl RefillRepos {
         Some(RefillPlan {
             service: repos.service.clone(),
             repo: repo.clone(),
-            key: key.replace('\\', "/"),
+            expected_slug: expected.map(str::to_owned),
             id,
             path,
             branch: branch.map_or_else(|| format!("refill/{item}"), str::to_owned),
@@ -162,8 +162,7 @@ impl RefillRepos {
 impl RefillPlan {
     pub fn create(&self) -> Result<WorktreeInfo, WorktreeError> {
         let repo = path_for_git(&self.repo);
-        if local_name(&repo).as_ref() != Some(&self.key) && slug(&repo).as_ref() != Some(&self.key)
-        {
+        if slug(&repo) != self.expected_slug {
             return Err(WorktreeError::Conflict("repository changed".into()));
         }
         let resolve = |r: &str| {
@@ -182,7 +181,6 @@ impl RefillPlan {
             let tip = local
                 .clone()
                 .or_else(|| resolve(&format!("refs/remotes/origin/{}", self.branch)))
-                .or_else(|| self.head.clone())
                 .ok_or_else(|| WorktreeError::Conflict("missing requested branch".into()))?;
             if self.head.as_ref().is_some_and(|sha| *sha != tip) {
                 return Err(WorktreeError::Conflict("requested branch changed".into()));

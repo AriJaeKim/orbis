@@ -385,3 +385,68 @@ fn slot_refill_queue_uses_existing_pr_branch_and_tip() {
         1
     );
 }
+
+#[test]
+fn slot_refill_imported_pr_rejects_unidentified_existing_checkout() {
+    let mut f = Fixture::new();
+    fs::write(
+        f.git.base.join("backlog-queue.json"),
+        json!({"schema_version":1,"items":[{"id":"BL-0001","status":"todo",
+            "repo":"Sample/Project","title":"Improve documentation","worktree_path":f.git.repo,
+            "pr_number":17}]})
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(f.run(40.)["launched"], 0);
+    assert_eq!(f.count("SELECT count(*) FROM queue_links"), 1);
+    assert_eq!(f.count("SELECT count(*) FROM refill_claims"), 0);
+    assert!(f.runner.recorded_runs().is_empty());
+}
+
+#[test]
+fn slot_refill_local_path_rechecks_origin_before_creation() {
+    let f = Fixture::new();
+    let repos = crate::worktrees::RefillRepos::new(f.runtime.worktrees.clone().unwrap());
+    let key = f.git.repo.to_str().unwrap().to_ascii_lowercase();
+    let plan = repos.plan(&key, "BL-0001", None, None, false).unwrap();
+    run_test_git(
+        &f.git.repo,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/other/project",
+        ],
+    );
+    assert!(matches!(
+        plan.create(),
+        Err(crate::worktrees::WorktreeError::Conflict(reason)) if reason == "repository changed"
+    ));
+    assert!(!Path::new(&plan.path).exists());
+}
+
+#[test]
+fn slot_refill_missing_pr_branch_cannot_be_verified_by_supplied_sha() {
+    let f = Fixture::new();
+    let repos = crate::worktrees::RefillRepos::new(f.runtime.worktrees.clone().unwrap());
+    let tip = run_test_git(&f.git.repo, &["rev-parse", "HEAD"]);
+    let plan = repos
+        .plan(
+            "sample/project",
+            "BL-0001",
+            Some("review/topic"),
+            Some(tip.trim()),
+            true,
+        )
+        .unwrap();
+    assert!(matches!(
+        plan.create(),
+        Err(crate::worktrees::WorktreeError::Conflict(reason)) if reason == "missing requested branch"
+    ));
+    assert!(!Path::new(&plan.path).exists());
+    run_test_git(
+        &f.git.repo,
+        &["update-ref", "refs/remotes/origin/review/topic", tip.trim()],
+    );
+    assert_eq!(plan.create().unwrap().head_sha, tip.trim());
+}
