@@ -56921,9 +56921,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     }
     // Threads
     const thList = byId("fwProjThreadsList");
-    const associated = window.fwProjectOrchestrator.ordered(p, [
+    const associated = thList ? window.fwProjectOrchestrator.ordered(p, [
       ...(window.__fwAllThreads || []), ...(window.__fwT3Threads || [])
-    ]);
+    ]) : p.threads;
     if (byId("fwProjThreadsCount")) byId("fwProjThreadsCount").textContent = associated.length + " threads";
     if (thList) {
       thList.innerHTML = associated.length
@@ -66697,6 +66697,14 @@ function fwRecentWork(host, work) {
     });
   }
   let t3Pending;
+  function bridgeRows() {
+    const rows = new Map([...t3Snapshot, ...t3Page].map(t => [t.id, { ...t, id: "t3:" + t.id, source: "T3" }]));
+    for (const p of window.FW_PROJECTS_API?.list() || []) {
+      const id = p.orchestrator_thread_id;
+      if (id?.startsWith("t3:") && !rows.has(id.slice(3))) rows.set(id.slice(3), { id, title: p.name, source: "T3" });
+    }
+    return Array.from(rows.values());
+  }
   async function t3Monitor() {
     if (t3Pending) return t3Pending;
     t3Pending = Promise.all([
@@ -66765,14 +66773,6 @@ function fwRecentWork(host, work) {
     return button;
   }
   const T3_RECENT_ROWS = 3;
-  function bridgeRows() {
-    const rows = new Map([...t3Snapshot, ...t3Page].map(t => [t.id, { ...t, id: "t3:" + t.id, source: "T3" }]));
-    for (const p of window.FW_PROJECTS_API?.list() || []) {
-      const id = p.orchestrator_thread_id;
-      if (id?.startsWith("t3:") && !rows.has(id.slice(3))) rows.set(id.slice(3), { id, title: p.name, source: "T3" });
-    }
-    return Array.from(rows.values());
-  }
   window.__fwRefreshAppointment = () => { renderThreadList(allThreads, false); t3Render(); };
   function t3Row(thread) {
     const row = t3Button("", () => loadThread("t3:" + thread.id, null, thread));
@@ -66792,8 +66792,8 @@ function fwRecentWork(host, work) {
     const previous = listEl.querySelectorAll("[data-t3-recent]");
     let recent = [];
     if (!searchInput.value && activeFilter === "running") {
-      const shown = new Set(Array.from(listEl.querySelectorAll("[data-chat-tid]"),
-        row => bareSubagentId(row.dataset.chatTid)));
+      const shown = new Set(Array.from(listEl.querySelectorAll("[data-chat-tid]:not([data-t3-recent])"),
+        row => row.dataset.chatTid.replace(/^delegate:/, "").replace(/^t3:/, "")));
       recent = t3RunningThreads().filter(t => !shown.has(t.id));
       if (recent.length) listEl.querySelector(".live-empty-note")?.remove();
     } else if (!searchInput.value && activeFilter === "all") {

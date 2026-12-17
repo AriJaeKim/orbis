@@ -40,7 +40,7 @@ fn save(path: &Path, value: &impl serde::Serialize) -> Result<()> {
     storage::atomic(path, &bytes, None).map_err(|_| failed())
 }
 fn snapshot(dir: &Path, id: &str) -> PathBuf {
-    dir.join(format!("t3-{}.json", blake3::hash(id.as_bytes())))
+    dir.join(format!("t3-history-{}.json", blake3::hash(id.as_bytes())))
 }
 fn own(
     dir: &Path,

@@ -140,6 +140,8 @@ class StoreRegistry(unittest.TestCase):
         # The isolated seam run never creates projects, blind receipts, external rules or images.
         # Require explicit owners without permitting these files in a blank profile.
         for entry in (
+            ("t3_thread_links", "t3-thread-links.json", "CanonicalJson", "http::thread_ownership"),
+            ("t3_thread_history", "t3-history-*.json", "CanonicalJson", "http::thread_ownership"),
             ("projects", "projects.json", "CanonicalJson", "http::projects"),
             ("projects_lock", "projects.json.lock", "LockOrLog", "http::projects"),
             ("project_delete_intent", "projects.json.deleting", "LockOrLog", "http::projects"),

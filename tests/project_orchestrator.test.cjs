@@ -49,7 +49,7 @@ test("both sources lead the project once and clearing restores ordinary order", 
 });
 
 test("appointed T3 preview and send use the literal bridge id", async () => {
-  const window = {};
+  const window = { V1_ROUTES: { getIntegrationsT3: "/v1/integrations/t3" } };
   const calls = [];
   vm.runInNewContext(source, { window, document: { createElement: element }, fetch: async (url, init) => {
     calls.push([url, init.body]);

@@ -8,7 +8,7 @@
     if (!id) return;
     try {
       const external = id.startsWith("t3:");
-      const response = external ? await fetch(bridgePath(id), { credentials: "same-origin", cache: "no-store" })
+      const response = external ? await fetch(await bridgePath(id), { credentials: "same-origin", cache: "no-store" })
         : typeof window.fwReadThread === "function"
         ? await window.fwReadThread(id)
         : await (async () => {
@@ -36,11 +36,12 @@
       if (pending.get(container) === ticket) container.textContent = "Could not load the Orchestrator conversation.";
     }
   }
-  function bridgePath(id) {
-    return "/v1/integrations/t3/threads/" + encodeURIComponent(id.slice(3));
+  async function bridgePath(id) {
+    const routes = window.V1_ROUTES || (await import("./generated/v1-routes.js")).V1_ROUTES;
+    return routes.getIntegrationsT3 + "/threads/" + encodeURIComponent(id.slice(3));
   }
   async function send(id, message) {
-    const response = await fetch(bridgePath(id) + "/send", {
+    const response = await fetch((await bridgePath(id)) + "/send", {
       method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ message })
     });
