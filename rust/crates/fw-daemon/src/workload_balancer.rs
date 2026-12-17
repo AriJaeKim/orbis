@@ -247,7 +247,7 @@ impl Capacity {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PeerEndpoint {
-    pub session: Option<crate::http::BearerToken>,
+    pub session: Option<Arc<crate::http::BearerToken>>,
     pub name: String,
     pub ip: String,
     pub config: PeerConfig,

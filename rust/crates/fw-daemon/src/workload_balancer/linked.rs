@@ -176,9 +176,9 @@ impl WorkloadBalancer {
         {
             return Err(error(403, "service_sharing_disabled"));
         }
-        endpoint.session = Some(tailnet_dispatch::login(
+        endpoint.session = Some(Arc::new(tailnet_dispatch::login(
             &store, &endpoint, username, password,
-        )?);
+        )?));
         let old = {
             let mut cache = self.cache();
             let name = endpoint.name.clone();
@@ -343,7 +343,9 @@ mod tests {
             name: name.into(),
             ip: "192.168.2.3".into(),
             config: PeerConfig { port: 8444 },
-            session: Some(crate::http::BearerToken::new(&"a".repeat(48)).unwrap()),
+            session: Some(Arc::new(
+                crate::http::BearerToken::new(&"a".repeat(48)).unwrap(),
+            )),
         }
     }
 
