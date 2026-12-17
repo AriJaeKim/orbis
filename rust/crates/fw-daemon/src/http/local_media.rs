@@ -93,11 +93,15 @@ fn safe_relative(path: &str) -> bool {
 }
 
 fn path_within_root(path: &Path, base: &Path) -> bool {
-    if path.starts_with(base) {
-        return true;
+    #[cfg(not(windows))]
+    {
+        path.starts_with(base)
     }
     #[cfg(windows)]
     {
+        if path.starts_with(base) {
+            return true;
+        }
         if path.is_absolute() && base.is_absolute() {
             let mut p_it = path.components();
             for b in base.components() {
@@ -110,8 +114,8 @@ fn path_within_root(path: &Path, base: &Path) -> bool {
             }
             return true;
         }
+        false
     }
-    false
 }
 
 fn read_image(
