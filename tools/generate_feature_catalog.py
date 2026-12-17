@@ -191,6 +191,13 @@ def evidence(settings, tools):
         details[KNOWLEDGE].append("SQLite FTS5 supports lexical lookup.")
     if "int8" in atlas.production(DAEMON / "rag_vector_provider.rs") and "HybridRrf" in dynamic:
         details[KNOWLEDGE].append("Hybrid RRF combines ranked results with compact int8 vector search.")
+    if "orchestrator_thread_id" in atlas.production(DAEMON / "http/projects.rs") and (
+        "fwProjectOrchestrator" in atlas.read(ROOT / "web/index.html")
+        and "orchestratorThreadId" in atlas.read(ROOT / "desktop/src/App.tsx")
+    ):
+        details[KNOWLEDGE].append(
+            "Each project has a pinned **Orchestrator** thread. Project Prompter and Chat share its history on web, mobile and desktop."
+        )
     if 'data-proj-card="rules"' in atlas.read(ROOT / "web/index.html"):
         details[KNOWLEDGE].append("The project page exposes **Project Rules**.")
     if 'data-proj-card="memory"' in atlas.read(ROOT / "web/index.html"):

@@ -101,6 +101,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/chat_execution.js"),
     ),
     (
+        "thread_transcript.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/thread_transcript.js"),
+    ),
+    (
         "chats_delegate_recovery.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/chats_delegate_recovery.js"),
@@ -214,6 +219,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         "project_memory_panel.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/project_memory_panel.js"),
+    ),
+    (
+        "project_orchestrator.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/project_orchestrator.js"),
     ),
     (
         "project_create.js",

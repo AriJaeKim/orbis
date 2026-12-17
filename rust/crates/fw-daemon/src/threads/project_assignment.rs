@@ -58,6 +58,13 @@ impl ThreadStore {
         &self,
         project: Option<&str>,
     ) -> Result<Option<Vec<String>>, &'static str> {
+        self.project_row(project)?.as_ref().map(assignment).transpose()
+    }
+
+    pub(crate) fn project_row(
+        &self,
+        project: Option<&str>,
+    ) -> Result<Option<Value>, &'static str> {
         let Some(id) = project else { return Ok(None) };
         let path = self
             .threads_dir
@@ -72,10 +79,7 @@ impl ThreadStore {
             crate::storage::read(&path, 16 * 1024 * 1024).map_err(|_| "invalid_project_store")?;
         let rows: Vec<Value> =
             serde_json::from_slice(&bytes).map_err(|_| "invalid_project_store")?;
-        rows.iter()
-            .find(|r| r["id"] == id)
-            .map(assignment)
-            .transpose()
+        Ok(rows.into_iter().find(|r| r["id"] == id))
     }
 }
 

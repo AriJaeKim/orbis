@@ -2884,6 +2884,16 @@ mod tests {
             .get_thread(body(&created)["project"]["mainThreadId"].as_str().unwrap())
             .unwrap();
         assert_eq!(thread.project_id.as_deref(), Some("demo"));
+        assert_eq!(thread.role.as_deref(), Some(crate::threads::PROJECT_FEED_ROLE));
+        assert_eq!(body(&created)["project"]["orchestrator_thread_id"], thread.id);
+        assert_eq!(send("PATCH", item, &hdr, json!({"orchestrator_thread_id":"other"})).status, 400);
+        let mut legacy = body(&created)["project"].clone();
+        legacy.as_object_mut().unwrap().remove("orchestrator_thread_id");
+        std::fs::write(root.join("projects.json"), json!([legacy]).to_string()).unwrap();
+        for _ in 0..2 {
+            assert_eq!(body(&send("GET", list, &hdr, Value::Null))["projects"][0]["orchestrator_thread_id"], thread.id);
+        }
+        assert_eq!(projects::read_projects(&root.join("projects.json")).unwrap()[0]["orchestrator_thread_id"], thread.id);
         assert!(
             DesignDocStore::new(&root)
                 .get("demo")

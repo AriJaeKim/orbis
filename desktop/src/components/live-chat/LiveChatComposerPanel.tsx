@@ -1,7 +1,8 @@
-import { type ReplyToggle, ReplyDisclosure, useReplyDisclosure } from "../ReplyDisclosure";
+import { type ReplyToggle, useReplyDisclosure } from "../ReplyDisclosure";
 import { useEffect, useId, useRef, useState, type ChangeEvent, type KeyboardEvent } from "react";
 import "./live-chat.css";
-import { RagTraceCard } from "../rag-trace";
+import { ActivityCard, ChatMessageContent } from "../ChatMessageContent";
+import "../orchestrator-page/orchestratorPage.css";
 import { loadProviderConnectConfigs, validateProviderConfig } from "../provider-connect/providerConnectPanelModel";
 import {
   AUTOMATIC_ORCHESTRATOR_LABEL,
@@ -563,22 +564,19 @@ interface MessageItemProps {
 }
 
 function MessageItem({ message, disclosure, onToggleCard, onApprove, onReject, pendingToolIds, onRestore }: MessageItemProps) {
+  const kind = message.role === "assistant" ? "orchestrator" : message.role;
   const roleLabel =
     message.role === "user" ? "You" : message.role === "assistant" ? "Agent" : "System";
 
   return (
-    <article className={`lc-msg lc-msg-${message.role}`}>
+    <article className={`orch-entry orch-${kind} lc-msg lc-msg-${message.role}`}>
       <div className="lc-msg-head">
         <span className="lc-msg-role">{roleLabel}</span>
         {message.streaming && <span className="lc-streaming-pill">Streaming</span>}
       </div>
 
-      {message.role === "assistant" ? (
-        <ReplyDisclosure {...disclosure} text={message.text}>
-          {message.ragTrace && <RagTraceCard trace={message.ragTrace} />}
-          {message.text && <p className="lc-msg-body">{message.text}</p>}
-        </ReplyDisclosure>
-      ) : message.text && <p className="lc-msg-body">{message.text}</p>}
+      <ChatMessageContent kind={kind}
+        text={message.text} createdAt={message.createdAt} ragTrace={message.ragTrace} disclosure={disclosure} />
 
       {message.attachments && message.attachments.length > 0 && (
         <div className="lc-chips" aria-label="Message attachments">
@@ -616,54 +614,36 @@ function MessageItem({ message, disclosure, onToggleCard, onApprove, onReject, p
             const isPending = card.status === "pending_approval";
             const waitingForHost = pendingToolIds?.has(card.id) ?? false;
             return (
-              <div
-                key={card.id}
-                className={`lc-tool-card${isPending ? " lc-tool-pending" : ""}`}
-              >
-                <button
-                  type="button"
-                  className="lc-tool-toggle"
-                  aria-expanded={expanded}
-                  onClick={() => onToggleCard(card.id)}
-                >
-                  <span className="lc-tool-title">{card.toolName}</span>
-                  <span className={`lc-tool-status lc-tool-status-${card.status}`}>
-                    {toolStatusLabel(card.status)}
-                  </span>
-                </button>
-
-                {expanded && (
-                  <div className="lc-tool-details">
-                    <p className="lc-tool-summary">{card.summary}</p>
-                    {card.argsPreview && <pre className="lc-tool-pre">{card.argsPreview}</pre>}
-                    {card.diffLines && card.diffLines.length > 0 && (
-                      <pre className="lc-tool-pre">{card.diffLines.join("\n")}</pre>
-                    )}
-                    {isPending && (
-                      <div className="lc-tool-actions">
-                        <button
-                          type="button"
-                          className="lc-btn lc-btn-approve"
-                          disabled={!onApprove || waitingForHost}
-                          onClick={() => onApprove?.(card.id)}
-                        >
-                          Approve
-                        </button>
-                        <button
-                          type="button"
-                          className="lc-btn lc-btn-danger"
-                          disabled={!onReject || waitingForHost}
-                          onClick={() => onReject?.(card.id)}
-                        >
-                          Reject
-                        </button>
-                        {waitingForHost && <span role="status">Waiting for host confirmation…</span>}
-                        {!onApprove && !onReject && <span>Tool decisions require an active run and a host backend.</span>}
-                      </div>
-                    )}
+              <ActivityCard key={card.id} title={card.toolName} status={card.status}
+                label={toolStatusLabel(card.status)} expanded={expanded} onToggle={() => onToggleCard(card.id)}
+                summary={card.summary}>
+                {card.argsPreview && <pre className="lc-tool-pre">{card.argsPreview}</pre>}
+                {card.diffLines && card.diffLines.length > 0 && (
+                  <pre className="lc-tool-pre">{card.diffLines.join("\n")}</pre>
+                )}
+                {isPending && (
+                  <div className="lc-tool-actions">
+                    <button
+                      type="button"
+                      className="lc-btn lc-btn-approve"
+                      disabled={!onApprove || waitingForHost}
+                      onClick={() => onApprove?.(card.id)}
+                    >
+                      Approve
+                    </button>
+                    <button
+                      type="button"
+                      className="lc-btn lc-btn-danger"
+                      disabled={!onReject || waitingForHost}
+                      onClick={() => onReject?.(card.id)}
+                    >
+                      Reject
+                    </button>
+                    {waitingForHost && <span role="status">Waiting for host confirmation…</span>}
+                    {!onApprove && !onReject && <span>Tool decisions require an active run and a host backend.</span>}
                   </div>
                 )}
-              </div>
+              </ActivityCard>
             );
           })}
         </div>

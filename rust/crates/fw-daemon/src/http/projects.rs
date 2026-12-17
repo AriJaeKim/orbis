@@ -125,6 +125,33 @@ pub(super) fn commit_delete(
     }
 }
 
+// Reuse the canonical project feed so upgrading never forks an existing transcript.
+fn backfill(dir: &Path, sessions: &SessionService, now: DateTime<Utc>) -> Result<Vec<Value>, Response> {
+    let _writer = lock_writer(dir)?;
+    let path = dir.join("projects.json");
+    let mut rows = read_projects(&path)?;
+    let store = sessions.thread_store();
+    let store = store.lock().map_err(|_| error(500, "thread_lock"))?;
+    for row in &mut rows {
+        let id = row["id"].as_str().unwrap();
+        let tid = crate::threads::canonical_project_thread_id(id).map_err(|e| map_service_error(e.into()))?;
+        if row["orchestrator_thread_id"] == tid && row["mainThreadId"] == tid {
+            continue;
+        }
+        store.ensure_project_thread_at(id, row["name"].as_str(), now)
+            .map_err(|e| map_service_error(e.into()))?;
+        row["orchestrator_thread_id"] = json!(tid);
+        row["mainThreadId"] = json!(tid);
+    }
+    drop(store);
+    let bytes = serde_json::to_vec(&rows).map_err(|_| error(500, "project_encoding"))?;
+    if bytes.len() > STORE_LIMIT {
+        return Err(error(413, "project_too_large"));
+    }
+    storage::atomic(&path, &bytes, None).map_err(|_| error(500, "project_write_failed"))?;
+    Ok(rows)
+}
+
 pub(super) fn respond(
     res: Resource<'_>,
     head: &Head<'_>,
@@ -165,6 +192,16 @@ pub(super) fn respond(
         Ok(rows) => rows,
         Err(response) => return response,
     };
+    if head.method == "GET" && !matches!(res, Resource::ProjectRules(_))
+        && let Some(svc) = sessions
+        && rows.iter().any(|row| row["orchestrator_thread_id"].is_null()
+            || row["orchestrator_thread_id"] != row["mainThreadId"])
+    {
+        rows = match backfill(dir, svc, now) {
+            Ok(updated) => updated,
+            Err(response) => return response,
+        };
+    }
     if writer.is_some() {
         match reconcile_delete(dir, &rows) {
             Err(response) => return response,
@@ -209,6 +246,7 @@ pub(super) fn respond(
             return error(400, "invalid_project");
         };
         if fields.contains_key("mainThreadId")
+            || fields.contains_key("orchestrator_thread_id")
             || fields.contains_key("revision")
             || fields.contains_key("ragProjectId")
         {
@@ -328,6 +366,7 @@ pub(super) fn respond(
                 return error(400, "invalid_project_id");
             };
             p["mainThreadId"] = json!(tid);
+            p["orchestrator_thread_id"] = json!(tid);
             if p.to_string().len() > LIMIT
                 || rows
                     .iter()

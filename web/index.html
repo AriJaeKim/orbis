@@ -15879,7 +15879,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                   <span class="mono" style="font-size:11.5px;color:var(--ink-3);">Project Orchestrator:</span>
                   <button class="mini-btn" type="button" id="fwProjDetOrchSel">Automatic</button>
-                  <button class="mini-btn" type="button" id="fwProjContinue">Continue in Chat</button>
+                  <button class="mini-btn" type="button" id="fwProjContinue">Open Orchestrator</button>
                 </div>
                 <label class="mono" style="font-size:11px;color:var(--ink-3);">Goal (what this project is trying to achieve)</label>
                 <textarea class="fw-proj-textarea" id="fwProjDetGoalInput" placeholder="Describe the project's end goal..."></textarea>
@@ -21785,6 +21785,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 <script src="assets/backlog_panel.js" defer></script>
 <script src="/assets/oss_onboarding.js" defer></script>
 <script src="assets/chat_execution.js"></script>
+<script src="assets/thread_transcript.js"></script>
 <script src="assets/schedule-compute.js"></script>
 <script src="assets/schedule-run.js"></script>
 <link rel="stylesheet" href="assets/styles/thread_media.css">
@@ -34933,7 +34934,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     function createReplyActivityDetails(snap, meta) {
       if (!snap && !(meta && (meta.thinking || meta.reasoning))) return null;
       const s = snap || {};
-      const finalElapsed = (meta && Number.isFinite(Number(meta.latency_ms)) && Number(meta.latency_ms) > 0)
+      const finalElapsed = s.transcript ? "" : (meta && Number.isFinite(Number(meta.latency_ms)) && Number(meta.latency_ms) > 0)
         ? (Number(meta.latency_ms) < 10000 ? (Number(meta.latency_ms) / 1000).toFixed(1) + "s" : fmtTraceDuration(Number(meta.latency_ms)))
         : (s.elapsedText || fmtTraceDuration(s.startedAt ? Date.now() - s.startedAt : 0));
       const provModel = meta && (meta.provider || meta.model)
@@ -34941,7 +34942,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         : (s.modelChip || "");
 
       const traceEvents = Array.isArray(s.traceEvents)
-        ? s.traceEvents.map((ev) => Object.assign({}, ev, {
+        ? s.traceEvents.map((ev) => s.transcript ? ev : Object.assign({}, ev, {
             status: ev.kind === "error" ? "error" : ev.status === "running" ? "ok" : ev.status
           }))
         : [];
@@ -34951,7 +34952,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             ...t, detail: t.label.startsWith("Model execution (") ? "" : t.detail,
             status: ["failed", "error"].includes(t.status) ? "failed" : "done"
           })
-        : [{ label: "Prompt routed & completed", detail: provModel || s.routeChip || "", status: "done" }];
+        : s.transcript ? [] : [{ label: "Prompt routed & completed", detail: provModel || s.routeChip || "", status: "done" }];
 
       const thinkingLines = fwApplyRouteToTelemetryLines(
         Array.isArray(s.thinkingLines) ? s.thinkingLines.slice() : [],
@@ -34971,9 +34972,12 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const sumLeft = document.createElement("span");
       sumLeft.className = "fw-reply-activity-left";
       const okDot = document.createElement("span");
-      okDot.className = "fw-task-dot is-done";
+      const tone = traceEvents.some(ev => ev.status === "error") ? "failed"
+        : traceEvents.some(ev => ev.status === "running") ? "active" : "done";
+      okDot.className = "fw-task-dot is-" + tone;
       okDot.setAttribute("aria-hidden", "true");
-      okDot.textContent = "✓";
+      okDot.textContent = tone === "failed" ? "!" : tone === "active" ? "" : "✓";
+      okDot.hidden = s.transcript && traceEvents.some(ev => !["done", "ok", "error", "running"].includes(ev.status));
       const sumTitle = document.createElement("span");
       sumTitle.textContent = traceEvents.length ? "Execution trace & tasks" : "Thinking & tasks";
       sumLeft.append(okDot, sumTitle);
@@ -35014,7 +35018,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         return parts.join("\n\n");
       };
       const copyAllBtn = createEngCopyButton("Copy All", "Copy full execution trace, thinking, and tool calls", formatAllActivityText);
-      sumRight.append(stepPill, timePill, copyAllBtn);
+      sumRight.append(stepPill, ...(finalElapsed ? [timePill] : []), copyAllBtn);
 
       summary.append(sumLeft, sumRight);
       details.appendChild(summary);
@@ -35034,7 +35038,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         const trFeed = document.createElement("div");
         trFeed.className = "fw-trace-feed";
         traceEvents.forEach((ev) => {
-          trFeed.appendChild(buildTraceRowElement(ev));
+          const step = buildTraceRowElement(ev);
+          if (s.transcript) step.dataset.traceId = ev.id;
+          trFeed.appendChild(step);
         });
         trBlock.append(trRow, trFeed);
         body.appendChild(trBlock);
@@ -35086,7 +35092,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         tkList.appendChild(row);
       });
       tkBlock.append(tkRow, tkList);
-      body.appendChild(tkBlock);
+      if (tasks.length) body.appendChild(tkBlock);
 
       details.appendChild(body);
       return details;
@@ -36028,10 +36034,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       chip.hidden = true;
     }
 
-    function addEntry(kind, label, message, meta) {
-      const follow = !meta?.sending && isOrchVisible() && atBottom();
-      const emptyBanner = stream.querySelector(".fw-gemini-empty");
-      if (emptyBanner) emptyBanner.remove();
+    function createChatEntry(stream, kind, label, message, meta, history) {
       const row = document.createElement("article");
       row.className = "orch-entry";
       row.dataset.kind = kind;
@@ -36041,11 +36044,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       heading.textContent = label;
       let activityEl = null;
       let ragTraceEl = null;
-      const inMainConsole = !window.__fwActiveChatThreadId || window.__fwActiveChatThreadId === "main-console";
-      if (kind === "assistant") {
+      const inMainConsole = history ? history.main : !window.__fwActiveChatThreadId || window.__fwActiveChatThreadId === "main-console";
+      if (kind === "assistant" || history?.activityOnly) {
         if (inMainConsole) row.dataset.editorial = "1";
         const turnSnapshot = meta?.snapshot || null;
-        if (!inMainConsole) {
+        if (!inMainConsole || history) {
           const snapRag = turnSnapshot && turnSnapshot.ragTrace ? turnSnapshot.ragTrace : null;
           const snapRagCtx = turnSnapshot && turnSnapshot.ragContextPreview ? turnSnapshot.ragContextPreview : null;
           const turnRag = (meta && (meta.rag_trace || meta.rag)) || snapRag;
@@ -36058,7 +36061,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       }
       const body = document.createElement("div");
       body.className = "fw-md";
-      if (typeof window.fwRenderRichText === "function") {
+      if (history?.wake) {
+        body.innerHTML = history.wake;
+      } else if (typeof window.fwRenderRichText === "function") {
         window.fwRenderRichText(body, message);
       } else {
         body.textContent = message;
@@ -36084,9 +36089,14 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       }
       const ts = document.createElement("span");
       ts.className = "fw-md-ts";
-      ts.textContent = new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-      foot.append(copyBtn, ts);
-      const provModel = meta && (meta.provider || meta.model)
+      const stamp = history ? window.fwThreadTranscript.time(meta.created_at ?? meta.timestamp) : Date.now();
+      foot.append(copyBtn);
+      if (Number.isFinite(stamp)) {
+        ts.textContent = new Date(stamp).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+        foot.append(ts);
+      }
+      const provModel = history ? (kind === "assistant" && window.fwChatExecution?.label(meta))
+        : meta && (meta.provider || meta.model)
         ? [meta.provider, meta.model].filter(Boolean).join(" · ")
         : (kind !== "user" && label && label !== "You" ? label : "");
       if (provModel) {
@@ -36101,8 +36111,17 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const rowParts = [heading];
       if (ragTraceEl) rowParts.push(ragTraceEl);
       if (activityEl) rowParts.push(activityEl);
-      rowParts.push(body, foot);
+      if (!history?.activityOnly) rowParts.push(body, foot);
       row.append(...rowParts);
+      return row;
+    }
+    window.__fwCreateChatEntry = createChatEntry;
+
+    function addEntry(kind, label, message, meta) {
+      const follow = !meta?.sending && isOrchVisible() && atBottom();
+      const emptyBanner = stream.querySelector(".fw-gemini-empty");
+      if (emptyBanner) emptyBanner.remove();
+      const row = createChatEntry(stream, kind, label, message, meta);
       let steerStateEl = null;
       let pendingStateEl = null;
       if (meta && meta.isSteer) {
@@ -55411,6 +55430,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
 <script id="fwNotifyBubblePrefs" src="assets/notify_bubble_prefs.js"></script>
 
 <script src="/assets/project_memory_panel.js"></script>
+<script src="/assets/project_orchestrator.js"></script>
 <script id="fwProjectsOverhaulScript">
 (function () {
   const STORAGE_KEY = "fw.projects.v1";
@@ -55628,6 +55648,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   function projectRecord(raw) {
     const { designDoc, milestones, ...p } = raw;
     delete p.pendingSync;
+    if (p.orchestrator_thread_id) p.mainThreadId = p.orchestrator_thread_id;
     if (!p.id || (window.location?.protocol?.startsWith("http") && !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(p.id))) {
       if (p.id) p.legacyId = p.id;
       p.id = "proj-" + crypto.randomUUID();
@@ -55697,13 +55718,14 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   }
 
   async function persist(p) {
-    const { id, revision, mainThreadId, ragProjectId, ...data } = p;
+    const { id, revision, mainThreadId, orchestrator_thread_id, ragProjectId, ...data } = p;
     const before = JSON.stringify(p);
     const { project } = revision
       ? await requestProject("PATCH", id, { ...data, expectedRevision: revision })
       : await requestProject("POST", "", { id, ...data });
     if (JSON.stringify(p) === before) dirty.delete(id);
-    Object.assign(p, { revision: project.revision, mainThreadId: project.mainThreadId, ragProjectId: project.ragProjectId });
+    Object.assign(p, { revision: project.revision, orchestrator_thread_id: project.orchestrator_thread_id,
+      mainThreadId: project.orchestrator_thread_id || project.mainThreadId, ragProjectId: project.ragProjectId });
     snapshots.set(id, JSON.stringify(p));
     cacheProjects();
     return p;
@@ -55756,13 +55778,14 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         populateRoots();
       }
       if (!dirty.size && projects.length === data.projects.length &&
-          data.projects.every((p, i) => p.revision && p.id === projects[i].id && p.revision === projects[i].revision)) return;
+          data.projects.every((p, i) => p.revision && p.id === projects[i].id && p.revision === projects[i].revision &&
+            p.orchestrator_thread_id === projects[i].orchestrator_thread_id)) return;
       const remote = new Map(data.projects.map(p => [p.id, projectRecord(p)]));
       for (const local of [...projects]) {
         const existing = remote.get(local.id);
         if (dirty.has(local.id) && local.revision && existing?.revision !== local.revision) {
           // Preserve unsent work separately instead of overwriting newer queue or doc edits.
-          const { revision, mainThreadId, ragProjectId, ...copy } = local;
+          const { revision, mainThreadId, orchestrator_thread_id, ragProjectId, ...copy } = local;
           copy.id = "proj-" + crypto.randomUUID();
           copy.name += " (conflict copy)";
           const beforeCopy = JSON.stringify(local);
@@ -55772,7 +55795,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             // Keep the edited object (including references captured by queued saves) on the copy.
             if (activeProjectId === local.id) activeProjectId = copy.id;
             Object.assign(local, { id: copy.id, name: local.name + " (conflict copy)",
-              revision: copy.revision, mainThreadId: copy.mainThreadId, ragProjectId: copy.ragProjectId });
+              revision: copy.revision, orchestrator_thread_id: copy.orchestrator_thread_id,
+              mainThreadId: copy.orchestrator_thread_id || copy.mainThreadId, ragProjectId: copy.ragProjectId });
             dirty.add(local.id);
             remote.set(copy.id, local);
             cacheProjects();
@@ -56782,28 +56806,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       byId("fwProjPrompterTarget").textContent = `→ ${p.orchestrator} · ${ovCount} active rule override(s)`;
     }
     const pLog = byId("fwProjPrompterLog");
-    if (pLog) {
-      pLog.replaceChildren();
-      (p.prompts || []).slice(-5).reverse().forEach((entry) => {
-        const row = document.createElement("div");
-        row.className = "fw-proj-row";
-        const main = document.createElement("div");
-        main.className = "fw-proj-row-main";
-        const title = document.createElement("div");
-        title.className = "fw-proj-row-title fw-md";
-        if (typeof window.fwRenderRichText === "function") {
-          window.fwRenderRichText(title, String(entry.text || ""));
-        } else {
-          title.textContent = String(entry.text || "");
-        }
-        const sub = document.createElement("div");
-        sub.className = "fw-proj-row-sub mono";
-        sub.textContent = `${entry.at || ""} · routed to ${entry.orch || ""}`;
-        main.append(title, sub);
-        row.append(main);
-        pLog.append(row);
-      });
-    }
+    if (pLog) window.fwProjectOrchestrator?.preview(pLog, p.mainThreadId);
     renderVisualizer(p);
   }
 
@@ -57068,29 +57071,16 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const p = projects.find((x) => x.id === activeProjectId);
     const text = (byId("fwProjPrompterInput")?.value || "").trim();
     if (!p || !text) return;
-    p.prompts = p.prompts || [];
-    const entry = {
-      text,
-      orch: p.orchestrator,
-      at: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-    };
-    p.prompts.push(entry);
-    byId("fwProjPrompterInput").value = "";
     const statusEl = byId("fwProjPrompterStatus");
     if (statusEl) statusEl.textContent = "Running live prompt…";
     sendBtn.disabled = true;
-    saveProjects();
-    renderDetail();
     try {
       if (!p.mainThreadId) throw new Error("Project thread unavailable");
       const data = await window.fwSubmitProjectPrompt(p, text);
       if (data?.ok && data.reply) {
         const sec = data.latency_ms ? (data.latency_ms / 1000).toFixed(1) + "s" : "ok";
-        p.prompts.push({
-          text: "↳ " + data.reply,
-          orch: (data.model || data.provider || "live") + " · " + sec,
-          at: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-        });
+        const input = byId("fwProjPrompterInput");
+        if (activeProjectId === p.id && input.value.trim() === text) input.value = "";
         if (statusEl) statusEl.textContent = "Answered via " + (data.model || data.provider) + " (" + sec + ")";
       } else {
         const rawErr = data && data.error;
@@ -57102,7 +57092,6 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       if (statusEl) statusEl.textContent = "Network error";
     } finally {
       sendBtn.disabled = false;
-      saveProjects();
       renderDetail();
     }
   });
@@ -66760,7 +66749,8 @@ function fwRecentWork(host, work) {
     filtered.sort((a, b) => {
       const pinned = (item) => Boolean((persistedById.get(String(item.thread_id || item.id || "")) || item).pinned);
       const isSubs = (item) => String(item.thread_id || item.id || "") === "subs-console";
-      const rank = (item) => (isSubs(item) ? 2 : Number(pinned(item)));
+      const rank = (item) => isSubs(item) ? 3 :
+        (persistedById.get(String(item.thread_id || item.id || "")) || item).role === "project_feed" ? 2 : Number(pinned(item));
       const rankDiff = rank(b) - rank(a);
       if (rankDiff !== 0) return rankDiff;
       if (useScheduledSort && typeof compareScheduledItems === "function") return compareScheduledItems(a, b, scheduledSortMode);
@@ -66778,6 +66768,7 @@ function fwRecentWork(host, work) {
         const rec = persistedById.get(tid) || item;
         const isSticky = tid === "subs-console"
           || (tid && tid === activeThreadId)
+          || rec.role === "project_feed"
           || Boolean(rec.pinned)
           || Boolean(rec.starred)
           || isRunningStatus(normStatus(item))
@@ -66830,7 +66821,11 @@ function fwRecentWork(host, work) {
         thread: flags,
         pinned: flags.pinned, starred: flags.starred, archived: flags.archived
       });
-      const markers = (isMain ? '<span class="tag">Main</span>' : '') + (isSubs ? '<span class="tag">Subs</span>' : '') + (flags.pinned && !isMain && !isSubs ? '<span class="tag">Pinned</span>' : '') + (flags.starred ? '<span class="tag">Starred</span>' : '');
+      const markers = ((record?.role || t.role) === "project_feed" ? '<span class="tag">Orchestrator</span>' : '')
+        + (isMain ? '<span class="tag">Main</span>' : '')
+        + (isSubs ? '<span class="tag">Subs</span>' : '')
+        + (flags.pinned && !isMain && !isSubs ? '<span class="tag">Pinned</span>' : '')
+        + (flags.starred ? '<span class="tag">Starred</span>' : '');
       const led = (isRunningStatus(st) || st === "scheduled") ? "accent" : (isFailedStatus(st) ? "danger" : (st === "paused" ? "warn" : "ok"));
       const src = formatThreadSource(t);
       const snippet = t.snippet || t.preview || "";
@@ -68020,17 +68015,6 @@ function fwRecentWork(host, work) {
         loadThread("t3:" + id, null, { id, title: link.getAttribute("data-t3-thread-title") || id, model: "T3" });
         return;
       }
-      const copyBtn = event.target && event.target.closest && event.target.closest(".fw-md-copy");
-      if (copyBtn && typeof copyBtn.closest === "function" && (!el.contains || el.contains(copyBtn))) {
-        const entry = copyBtn.closest(".orch-entry");
-        const raw = entry && entry.dataset && typeof entry.dataset.rawMessage === "string" ? entry.dataset.rawMessage : "";
-        if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-          navigator.clipboard.writeText(raw).then(() => {
-            copyBtn.textContent = "Copied";
-            setTimeout(() => { copyBtn.textContent = "Copy"; }, COPY_FEEDBACK_DURATION_MS);
-          }).catch(() => {});
-        }
-      }
     });
   }
 
@@ -68041,26 +68025,19 @@ function fwRecentWork(host, work) {
       const data = await t3Request(chat.path);
       if (currentT3() !== chat) return;
       if (!Array.isArray(data.messages)) throw new Error("Missing T3 transcript");
-      const snapshot = JSON.stringify([data.messages, data.traces || []]);
+      const snapshot = JSON.stringify([data.messages, data.traces || [], data.subagents || []]);
       if (srcTagEl) srcTagEl.textContent = "T3";
       if (chat.snapshot === snapshot) return;
       const stream = isDockedOrch && orchStream ? orchStream : streamEl;
       const top = stream.scrollTop;
       const follow = !chat.snapshot || top + stream.clientHeight >= stream.scrollHeight;
-      const messages = data.messages.map(m => ({ ...m, model: chat.thread.model || "T3", content: String(m.content ?? "") + (m.truncated ? " [truncated]" : "") }));
-      const wasTracesOpen = Boolean(stream?.querySelector("details[data-t3-traces]")?.open);
-      renderConversation(chat.tid, chat.thread, messages, [], true);
-      if (Array.isArray(data.traces) && data.traces.length && stream) {
-        const d = document.createElement("details"), s = document.createElement("summary"), pre = document.createElement("pre");
-        d.className = "fw-t3-wake"; d.dataset.t3Traces = "1"; d.open = wasTracesOpen;
-        s.textContent = "Thinking & tool calls (" + data.traces.length + ")";
-        pre.style.cssText = "margin:6px 0 0;white-space:pre-wrap;font-size:11.5px;";
-        pre.textContent = data.traces.map(tr => "[" + (tr.type || "trace") + (tr.status ? " · " + tr.status : "") + "] " + (tr.summary || "")).join("\n");
-        d.append(s, pre); stream.appendChild(d);
-      }
+      const messages = data.messages;
+      const restore = window.fwThreadTranscript.captureOpen(stream);
+      renderConversation(chat.tid, chat.thread, messages, Array.isArray(data.subagents) ? data.subagents : [], true, data.traces);
       chat.messages = messages;
       reattachWorkingTurn(stream, { ...chat.work, messages }, messages.at(-1));
-      if (!follow) stream.scrollTop = top;
+      restore();
+      stream.scrollTop = follow ? stream.scrollHeight : top;
       chat.snapshot = snapshot;
     } catch {
       if (currentT3() !== chat) return;
@@ -68264,7 +68241,7 @@ function fwRecentWork(host, work) {
       const delegates = Array.isArray(data.delegates) ? data.delegates : [];
       work = { ...(thread.status || thread.state ? thread : work), messages: msgs };
       last = msgs.at(-1);
-      renderConversation(tid, thread, msgs, delegates);
+      renderConversation(tid, thread, msgs, delegates, false, data.traces || thread.traces);
     } catch (e) {
       if (activeThreadId !== tid) return;
       if (tid === MAIN_CONSOLE_ID) { restoreMainConsoleView(); return; }
@@ -68272,35 +68249,7 @@ function fwRecentWork(host, work) {
       if (localThreadsCache.has(String(tid))) {
         const localThr = (allThreads || []).find((t) => String(t && (t.thread_id || t.id) || "") === String(tid));
         const localMsgs = localThreadsCache.get(String(tid)) || [];
-        if (titleEl) titleEl.textContent = (localThr && localThr.title) || tid;
-        if (orchTitleEl) orchTitleEl.textContent = (localThr && localThr.title) || MAIN_CONSOLE_TITLE;
-        if (srcTagEl) srcTagEl.textContent = "Native";
-        if (ts) {
-          ts.innerHTML = "";
-          localMsgs.forEach((m) => {
-            const kind = fwThreadMessageKind(m.role);
-            const row = document.createElement("article");
-            row.className = "orch-entry";
-            row.dataset.kind = kind;
-            const heading = document.createElement("strong");
-            heading.textContent = kind === "user" ? "You" : kind === "system" ? "Fleet Watch" : (m.model || "Fleet Watch");
-            const body = document.createElement("div");
-            body.className = "fw-md";
-            if (typeof window.fwRenderRichText === "function") window.fwRenderRichText(body, m.content);
-            else body.textContent = m.content;
-            row.dataset.replyThread = tid;
-            row.dataset.replyId = m.id ?? m.message_id ?? "";
-            row.dataset.rawMessage = m.content;
-            row.dataset.streaming = String(Boolean(m.streaming || m.status === "streaming" || m.status === "running"));
-            const localRag = kind === "assistant" && m.rag_trace && typeof window.fwCreateRagTraceCard === "function"
-              ? window.fwCreateRagTraceCard(m.rag_trace)
-              : null;
-            if (localRag) row.append(heading, localRag, body);
-            else row.append(heading, body);
-            ts.appendChild(row);
-          });
-          ts.scrollTop = ts.scrollHeight;
-        }
+        if (ts) renderConversation(tid, localThr || {}, localMsgs, []);
         return;
       }
       const subMatch = typeof findSubagentById === "function" ? findSubagentById(tid) : null;
@@ -68374,12 +68323,23 @@ function fwRecentWork(host, work) {
       row._start = start;
       appendWorkClock(row, start, "Working · ");
       fwRecentWork(row, work || { messages: [last] });
+      const recent = row.querySelector?.(".fw-recent-work");
+      if (recent && currentT3()) {
+        const details = document.createElement("details"), summary = document.createElement("summary");
+        details.className = "fw-reply-activity";
+        summary.className = "fw-reply-activity-sum";
+        summary.textContent = "Recent activity";
+        details.append(summary, recent);
+        row.appendChild(details);
+      }
       targetStream.appendChild(row);
     }
     targetStream.scrollTop = targetStream.scrollHeight;
   }
 
-  function renderConversation(tid, thread, msgs, delegates, isT3 = false) {
+  function renderConversation(tid, thread, msgs, delegates, isT3 = false, traces = thread.traces) {
+      isT3 = isT3 || String(thread.source).toLowerCase() === "t3" || String(tid).startsWith("t3:");
+      msgs = window.fwThreadTranscript.project(msgs, traces, isT3, t3WakeMarkup);
       const loadedIsMain = isMainConsoleThread({ id: tid, role: thread.role });
       if (titleEl) titleEl.textContent = loadedIsMain ? MAIN_CONSOLE_TITLE : (thread.title || thread.name || tid);
       if (orchTitleEl) orchTitleEl.textContent = loadedIsMain ? MAIN_CONSOLE_TITLE : (thread.title || thread.name || MAIN_CONSOLE_TITLE);
@@ -68390,135 +68350,29 @@ function fwRecentWork(host, work) {
         targetStream.innerHTML = '<div class="fw-gemini-empty"><div class="fw-gemini-sub">' + esc(thread.title || "Thread") + '</div><div class="live-empty-note">No messages recorded yet.</div></div>';
         return;
       }
-      if (isDockedOrch && orchStream) {
-        bindT3WakeLinks(orchStream);
-        orchStream.innerHTML = "";
-        msgs.forEach((m) => {
-          const role = String(m.role || "assistant").toLowerCase();
-          const kind = fwThreadMessageKind(role);
-          const content = String(m.content || m.text || "");
-          const row = document.createElement("article");
-          row.className = "orch-entry";
-          row.dataset.kind = kind;
-          if (loadedIsMain && kind === "assistant") row.dataset.editorial = "1";
-          const heading = document.createElement("strong");
-          heading.textContent = kind === "user" ? "You" : kind === "system" ? "Fleet Watch" : (m.model || m.provider || "Fleet Watch");
-          const body = document.createElement("div");
-          body.className = "fw-md";
-          const wake = isT3 && t3WakeMarkup(content);
-          if (wake) {
-            body.innerHTML = wake;
-          } else if (typeof window.fwRenderRichText === "function") {
-            window.fwRenderRichText(body, content);
-          } else {
-            body.textContent = content;
-          }
-          row.dataset.replyThread = tid;
-          row.dataset.replyId = m.id ?? m.message_id ?? "";
-          row.dataset.rawMessage = content;
-          row.dataset.streaming = String(Boolean(m.streaming || m.status === "streaming" || m.status === "running"));
-          const msgRag = kind === "assistant"
-            ? (m.rag_trace || (m.metadata && (m.metadata.rag_trace || m.metadata.rag)) || m.rag || null)
-            : null;
-          const msgRagCtx = kind === "assistant"
-            ? (m.rag_context_preview || (m.metadata && m.metadata.rag_context_preview) || "")
-            : "";
-          const ragCard = msgRag && typeof window.fwCreateRagTraceCard === "function"
-            ? window.fwCreateRagTraceCard(msgRag, msgRagCtx)
-            : null;
-          const histFoot = (kind === "assistant") ? (() => {
-            const f = document.createElement("div");
-            f.className = "fw-md-foot";
-            const cb = document.createElement("button");
-            cb.type = "button";
-            cb.className = "fw-md-copy";
-            cb.textContent = "Copy";
-            f.appendChild(cb);
-            const rawTs = m.created_at || m.timestamp || "";
-            if (rawTs) {
-              const parsed = Date.parse(rawTs);
-              const tsEl = document.createElement("span");
-              tsEl.className = "fw-md-ts";
-              tsEl.textContent = Number.isFinite(parsed)
-                ? new Date(parsed).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
-                : String(rawTs);
-              f.appendChild(tsEl);
-            }
-            const histProvModel = window.fwChatExecution?.label(m);
-            if (histProvModel) {
-              const usageRow = document.createElement("div");
-              usageRow.className = "fw-md-usage-row";
-              const badge = document.createElement("span");
-              badge.className = "tag mono fw-md-usage";
-              badge.textContent = histProvModel;
-              usageRow.appendChild(badge);
-              f.appendChild(usageRow);
-            }
-            return f;
-          })() : null;
-          if (ragCard) row.append(heading, ragCard, body);
-          else row.append(heading, body);
-          if (histFoot) row.appendChild(histFoot);
-          orchStream.appendChild(row);
-        });
-        if (delegates.length) {
-          delegates.forEach((d) => {
-            const st = subStatusLabel(d);
-            const led = classifySubStatus(d).tone;
-            const card = document.createElement("div");
-            card.className = "fw-chat-subagent-card";
-            card.innerHTML =
-              '<div style="display:flex;align-items:center;gap:8px;min-width:0;">' +
-              '<span class="led ' + led + '"></span>' +
-              '<span style="font-size:12.5px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(d.role || d.title || d.id || "Subagent") + '</span>' +
-              '</div><span class="tag mono">' + esc([d.model, st].filter(Boolean).join(" · ")) + '</span>';
-            card.addEventListener("click", openInspector);
-            orchStream.appendChild(card);
-          });
-        }
-        orchStream.scrollTop = orchStream.scrollHeight;
-        return;
-      }
-      let html = msgs.map((m) => {
-        const role = String(m.role || "assistant").toLowerCase();
-        const cls = role === "user" ? "is-user" : "is-assistant";
-        const content = m.content || m.text || "";
-        const ts = m.created_at || m.timestamp || "";
-        const executionLabel = role === "assistant" && window.fwChatExecution?.label(m);
-        return (
-          '<div class="fw-chat-msg ' + cls + '">' +
-          '<div class="fw-chat-bubble">' + ((isT3 && t3WakeMarkup(content)) || esc(content)) + '</div>' +
-          (executionLabel ? '<div class="fw-chat-msg-meta">' + esc(executionLabel) + '</div>' : '') +
-          (ts ? '<div class="fw-chat-msg-meta">' + esc(role) + ' · ' + esc(ts) + '</div>' : '') +
-          '</div>'
-        );
-      }).join("");
-      if (delegates.length) {
-        html += delegates.map((d) => {
-          const st = subStatusLabel(d);
-          const led = classifySubStatus(d).tone;
-          return (
-            '<div class="fw-chat-subagent-card" data-open-inspector="1">' +
-            '<div style="display:flex;align-items:center;gap:8px;min-width:0;">' +
-            '<span class="led ' + led + '"></span>' +
-            '<span style="font-size:12.5px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(d.role || d.title || d.id || "Subagent") + '</span>' +
-            '</div>' +
-            '<span class="tag mono">' + esc([d.model, st].filter(Boolean).join(" · ")) + '</span>' +
-            '</div>'
-          );
-        }).join("");
-      }
-      bindT3WakeLinks(streamEl);
-      streamEl.innerHTML = html;
-      if (typeof window.fwRenderRichText === "function") {
-        const bubbles = streamEl.querySelectorAll(".fw-chat-msg .fw-chat-bubble");
-        msgs.forEach((m, idx) => {
-          const b = bubbles[idx];
-          if (b && !b.querySelector(".fw-t3-wake")) window.fwRenderRichText(b, m.content || m.text || "");
-        });
-      }
-      streamEl.querySelectorAll("[data-open-inspector]").forEach((c) => c.addEventListener("click", openInspector));
-      streamEl.scrollTop = streamEl.scrollHeight;
+      bindT3WakeLinks(targetStream);
+      targetStream.replaceChildren();
+      msgs.forEach((m) => {
+        const kind = fwThreadMessageKind(m.role);
+        const model = m.model || (isT3 && kind === "assistant" ? thread.model || "T3" : "");
+        const label = kind === "user" ? "You" : kind === "system" ? "Fleet Watch" : model || m.provider || "Fleet Watch";
+        const row = window.__fwCreateChatEntry(targetStream, kind, label, m.content, {
+          ...m, model, rag_trace: m.rag_trace || m.metadata?.rag_trace || m.metadata?.rag || m.rag,
+          rag_context_preview: m.rag_context_preview || m.metadata?.rag_context_preview,
+          snapshot: m.activity?.length ? { transcript: true, traceEvents: m.activity } : null,
+        }, { main: loadedIsMain, activityOnly: m.activityOnly, wake: m.wake });
+        row.dataset.replyThread = tid;
+        row.dataset.replyId = m.id ?? m.message_id ?? "";
+        row.dataset.streaming = String(Boolean(m.streaming || m.status === "streaming" || m.status === "running"));
+        targetStream.appendChild(row);
+      });
+      delegates.forEach(d => {
+        const open = isT3 && d.child_thread_id
+          ? () => loadThread("t3:" + d.child_thread_id, null, { id: d.child_thread_id, title: d.title, model: d.model })
+          : openInspector;
+        targetStream.appendChild(window.fwThreadTranscript.subagentCard(d, subStatusLabel(d), classifySubStatus(d).tone, open));
+      });
+      targetStream.scrollTop = targetStream.scrollHeight;
   }
 
   window.__fwLoadChatThread = loadThread;

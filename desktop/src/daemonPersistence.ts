@@ -75,10 +75,12 @@ export function projectFromDaemon(value: unknown): CreatedProjectPayload | null 
   if (!isObj(value)) return null;
   const id = str(value.id);
   const name = str(value.name);
+  const threadId = str(value.orchestrator_thread_id) ?? str(value.mainThreadId);
   if (id === null || name === null) return null;
   return {
     id,
     name,
+    ...(threadId ? { orchestratorThreadId: threadId } : {}),
     goal: typeof value.goal === "string" ? value.goal : "",
     priority: priorityFromDaemon(value.priority),
     orchestrator: str(value.orchestrator) ?? "auto",

@@ -1,4 +1,5 @@
 /** Pure model for the full-screen Orchestrator page. No DOM, no network. */
+import type { TranscriptStep } from "../../threadTranscript";
 import type { RagTraceData } from "../rag-trace";
 import {
   COMPACT_ELLIPSIS,
@@ -60,6 +61,7 @@ export interface StreamEntry {
   partial?: boolean;
   finishReason?: string;
   ragTrace?: RagTraceData;
+  activity?: readonly TranscriptStep[];
 }
 
 export interface ThreadPillItem {

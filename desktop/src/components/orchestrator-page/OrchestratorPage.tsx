@@ -1,16 +1,14 @@
-import { type ReplyToggle, ReplyDisclosure, useReplyDisclosure } from "../ReplyDisclosure";
+import { type ReplyToggle, useReplyDisclosure } from "../ReplyDisclosure";
 import { memo, useEffect, useRef, useState, type KeyboardEvent, type RefObject } from "react";
 import "./orchestratorPage.css";
 import { StreamInput, useDelegateSettings } from "../streamSettings";
-import { RichText } from "../../RichText";
-import { RagTraceCard } from "../rag-trace";
+import { ChatMessageContent } from "../ChatMessageContent";
 import {
   AUTOMATIC_ORCHESTRATOR_LABEL,
   isOrchestratorLockedAutomatic,
   type UiComplexityMode,
 } from "../../releaseUx";
 import { SideChatsStrip, type SideChatItem } from "./SideChatsStrip";
-import { CopyEntryButton } from "./CopyEntryButton";
 import { DelegateActivityRow } from "./DelegateActivityRow";
 import { ThreadDensityToggle } from "../../ThreadDensityToggle";
 import { useThreadDensity, type ThreadDensity } from "../../threadDensity";
@@ -23,7 +21,6 @@ import {
   deriveExecutionStage,
   escapeAction,
   formatCompactThreadLabel,
-  formatEntryTimestamp,
   formatStageSummary,
   formatStreamsOption,
   isNearBottom,
@@ -113,7 +110,6 @@ export interface OrchestratorPageProps {
 
 const StreamRow = memo(function StreamRow({ entry: e, density, ...disclosure }: { entry: StreamEntry; density?: ThreadDensity } & ReplyToggle) {
   if (e.kind === "delegate" && density !== "cards") return <DelegateActivityRow entry={e} />;
-  const ts = e.kind === "orchestrator" ? formatEntryTimestamp(e.createdAt) : null;
   const isPartial = e.kind === "orchestrator" && Boolean(e.partial);
   const rawAgent = e.agent ?? "agent";
   const compactAgent = e.kind === "delegate"
@@ -130,23 +126,7 @@ const StreamRow = memo(function StreamRow({ entry: e, density, ...disclosure }: 
           {compactAgent}{e.status ? ` (${e.status})` : ""}:{" "}
         </span>
       )}
-      {e.kind === "orchestrator" ? (
-        <ReplyDisclosure {...disclosure} text={e.text}>
-          {e.ragTrace && <RagTraceCard trace={e.ragTrace} />}
-          <RichText text={e.text} />
-        </ReplyDisclosure>
-      ) : e.kind === "user" ? e.text : <RichText text={e.text} />}
-      {e.kind === "orchestrator" && (
-        <footer className="orch-msg-foot">
-          {isPartial && (
-            <span className="orch-partial-badge" role="status">
-              Partial (token limit reached)
-            </span>
-          )}
-          <CopyEntryButton text={e.text} />
-          {ts && <time className="orch-msg-time" dateTime={e.createdAt}>{ts}</time>}
-        </footer>
-      )}
+      <ChatMessageContent {...e} disclosure={disclosure} />
     </li>
   );
 });
