@@ -66596,6 +66596,7 @@ function fwRecentWork(host, work) {
     return runningIds;
   }
 
+  const optimisticSideChats = new Map();
   function collectRunningItems() {
     const out = [];
     const seen = new Set();
@@ -66680,6 +66681,35 @@ function fwRecentWork(host, work) {
         });
       });
     }
+
+    // 6. Optimistic side chats (immediately visible before first poll/SSE tick, deduplicated against live state)
+    optimisticSideChats.forEach((sc, scKey) => {
+      const tid = String(sc.thread_id || sc.id || "");
+      const liveMatch = (allThreads || []).find((t) => String(t && (t.thread_id || t.id) || "") === tid);
+      if (liveMatch && isRunningStatus(normStatus(liveMatch))) {
+        sc.seenLiveRunning = true;
+      } else if (
+        liveMatch && !isRunningStatus(normStatus(liveMatch)) && normStatus(liveMatch) !== ""
+        && (sc.seenLiveRunning || (Date.parse(liveMatch.completed_at || liveMatch.updated_at || "") || 0) > sc.startedMs)
+      ) {
+        optimisticSideChats.delete(scKey);
+        const liveMsgs = Array.isArray(liveMatch.messages) ? liveMatch.messages : [];
+        const lastMsg = liveMsgs.at(-1);
+        upsertSideChatBubble({
+          id: tid,
+          threadId: tid,
+          title: liveMatch.title || sc.title,
+          prompt: sc.snippet,
+          status: normStatus(liveMatch) || "completed",
+          reply: lastMsg?.content || lastMsg?.text || liveMatch.reply || liveMatch.last_reply || ""
+        });
+        return;
+      }
+      const key = "id:" + bareSubagentId(tid);
+      if (!tid || seen.has(key)) return;
+      seen.add(key);
+      out.push(Object.assign({}, sc, { status: "running", source: sc.source || "Side Chat" }));
+    });
 
     return out;
   }
@@ -67918,9 +67948,11 @@ function fwRecentWork(host, work) {
           if (mode === "auto_side_chat") {
             pendingRow?.remove();
             if (!window.__fwSideChat?.routeNote(threadId, promptText, { background: true })) throw Error("Side Chat unavailable");
+            window.__fwRegisterOptimisticSideChat?.({ threadId, title, prompt: promptText });
             window.showToast?.('Saved Side Chat draft in "' + title + '"' + STAY_NOTE);
             return { threadId, title, created: false, routedToSideChat: true, stayedInConsole: true };
           }
+          window.__fwRegisterOptimisticSideChat?.({ threadId, title, prompt: promptText });
           window.showToast?.('Sent to "' + title + '"' + STAY_NOTE);
           return { threadId, title, created: false, routed: true, stayedInConsole: true };
         }
@@ -68040,9 +68072,13 @@ function fwRecentWork(host, work) {
     window.__fwAllThreads = allThreads;
     if (stay) {
       // Create/route the thread but leave Main Console (and its live feed) on screen.
+      createdThread.snippet = createdThread.snippet || initialMessage.slice(0, 120);
+      createdThread.startedMs = createdThread.startedMs || Date.now();
+      window.__fwRegisterOptimisticSideChat?.({ threadId: newId, title: autoTitle, prompt: initialMessage, startedMs: createdThread.startedMs });
       const refreshStay = () => {
         renderThreadList(allThreads, false);
         renderSideChatsBar();
+        if (typeof renderMainConsoleLiveFeed === "function") renderMainConsoleLiveFeed();
       };
       if (afterPaint) afterPaint(refreshStay);
       else refreshStay();
@@ -68282,6 +68318,91 @@ function fwRecentWork(host, work) {
     const min = Math.round(sec / 60);
     return min < 60 ? (min + "m ago") : (Math.round(min / 60) + "h ago");
   };
+  function upsertSideChatBubble(info) {
+    const ts = (isDockedOrch && orchStream) ? orchStream : streamEl;
+    if (!ts || !info) return null;
+    const threadId = String(info.threadId || info.thread_id || info.id || "").trim();
+    if (!threadId) return null;
+    const title = String(info.title || threadId).trim();
+    const prompt = String(info.prompt || info.snippet || "").trim();
+    const reply = String(info.reply || "").trim();
+    const rawStatus = String(info.status || "running").trim().toLowerCase();
+    const running = isRunningStatus(rawStatus);
+    const failed = rawStatus === "failed" || rawStatus === "error" || rawStatus === "errored";
+    const statusLabel = running ? "Running" : (failed ? "Failed" : "Completed");
+    let bubble = Array.from(ts.querySelectorAll(".orch-entry.is-side-chat-bubble"))
+      .find((el) => el.dataset.sideChatId === threadId) || null;
+    if (!bubble) {
+      bubble = document.createElement("div");
+      bubble.className = "orch-entry is-side-chat-bubble";
+      bubble.dataset.sideChatId = threadId;
+      bubble.setAttribute("role", "button");
+      bubble.setAttribute("tabindex", "0");
+      bubble.style.cssText = [
+        "margin:6px 0;padding:10px 12px;border-radius:12px",
+        "border:1px solid var(--line,rgba(148,163,184,0.22))",
+        "background:var(--bg-inset,rgba(15,23,42,0.52))",
+        "cursor:pointer;display:flex;flex-direction:column;gap:4px;",
+      ].join(";");
+      const openSide = () => {
+        if (typeof loadThread === "function" && threadId !== "active-prompt") loadThread(threadId);
+      };
+      bubble.addEventListener("click", openSide);
+      bubble.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); openSide(); }
+      });
+      const liveFeedEl = ts.querySelector("#fwMainConsoleLiveFeed");
+      if (liveFeedEl && liveFeedEl.parentNode === ts) ts.insertBefore(bubble, liveFeedEl);
+      else ts.appendChild(bubble);
+    }
+    bubble.dataset.sideChatStatus = rawStatus;
+    bubble.replaceChildren();
+    const head = document.createElement("div");
+    head.className = "orch-side-chat-bubble-head";
+    head.style.cssText = "display:flex;align-items:center;gap:6px;font-size:12px;font-weight:600;color:var(--ink,#e6ebf5);";
+    const dot = document.createElement("span");
+    dot.className = "fw-gem-dot " + (running ? "is-working" : (failed ? "is-warn" : "is-idle"));
+    dot.setAttribute("aria-hidden", "true");
+    const label = document.createElement("span");
+    label.className = "orch-side-chat-bubble-title";
+    label.textContent = "Side Chat · " + title;
+    const badge = document.createElement("span");
+    badge.className = "mono orch-side-chat-bubble-status";
+    badge.style.cssText = "margin-left:auto;font-size:11px;color:var(--muted,#9aa4b2);";
+    badge.textContent = statusLabel;
+    head.append(dot, label, badge);
+    const body = document.createElement("div");
+    body.className = "orch-side-chat-bubble-body";
+    body.style.cssText = "font-size:12.5px;color:var(--muted,#cbd5e1);white-space:pre-wrap;word-break:break-word;";
+    body.textContent = reply || prompt || "Side chat started…";
+    bubble.append(head, body);
+    return bubble;
+  }
+  function registerOptimisticSideChat(info) {
+    if (!info) return null;
+    const threadId = String(info.threadId || info.thread_id || info.id || "").trim();
+    if (!threadId) return null;
+    const title = String(info.title || threadId).trim();
+    const prompt = String(info.prompt || info.snippet || "").trim();
+    const entry = {
+      id: threadId,
+      thread_id: threadId,
+      title,
+      snippet: prompt.slice(0, 120),
+      status: "running",
+      source: "Side Chat",
+      startedMs: Number(info.startedMs) || Date.now(),
+      _isSideChat: true
+    };
+    optimisticSideChats.set(threadId, entry);
+    upsertSideChatBubble({ threadId, title, prompt, status: "running" });
+    try { renderSideChatsBar(); } catch (_) {}
+    try { renderMainConsoleLiveFeed(); } catch (_) {}
+    return entry;
+  }
+  window.__fwUpsertSideChatBubble = upsertSideChatBubble;
+  window.__fwRegisterOptimisticSideChat = registerOptimisticSideChat;
+
   // Remembers the newest completion per thread so Main Console can show what just finished.
   window.__fwRecordFinishedThread = function recordFinishedThread(info) {
     const threadId = String(info && info.threadId || "");
@@ -68294,6 +68415,13 @@ function fwRecentWork(host, work) {
     }
     const finishedAt = Number(info.finishedAt) > 0 ? Number(info.finishedAt) : Date.now();
     const entry = { threadId, title: title || threadId, model: String(info.model || ""), provider: String(info.provider || ""), reply, finishedAt };
+    const hadOptimistic = optimisticSideChats.delete(threadId);
+    const ts = (isDockedOrch && orchStream) ? orchStream : streamEl;
+    const hasBubble = !!(ts && Array.from(ts.querySelectorAll(".orch-entry.is-side-chat-bubble"))
+      .some((el) => el.dataset.sideChatId === threadId));
+    if (hadOptimistic || hasBubble) {
+      upsertSideChatBubble({ threadId, title: entry.title, status: "completed", reply });
+    }
     const at = finishedThreads.findIndex((it) => it.threadId === threadId);
     if (at >= 0) finishedThreads.splice(at, 1);
     finishedThreads.unshift(entry);
