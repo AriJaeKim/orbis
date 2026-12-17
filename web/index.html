@@ -15114,6 +15114,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
 }
 </style>
+<style>
+.fw-proj-row.fw-project-lead,.fw-chats-thread-item.fw-project-lead {
+  border:1px solid var(--accent,#66baff);border-inline-start-width:4px;
+  background:color-mix(in srgb,var(--accent,#66baff) 14%,var(--surface,#151b26));
+  border-radius:12px;font-weight:650;
+}
+.fw-project-lead .tag,.fw-project-lead .fw-proj-row-sub {color:var(--accent,#66baff);font-weight:700}
+</style>
 </head>
 <body>
   <div class="fw-bg-backdrop" id="fwBgBackdrop" aria-hidden="true">
@@ -37917,7 +37925,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     return true;
   }
 
-  window.fwSubmitProjectPrompt = (project, prompt) => submitComposer(prompt, {
+  window.fwSubmitProjectPrompt = (project, prompt) => project.mainThreadId?.startsWith("t3:")
+    ? window.fwProjectOrchestrator.send(project.mainThreadId, prompt)
+    : submitComposer(prompt, {
     project, attachments: [], history: [], skipNlRoute: true, skipEnsureThread: true
   });
   async function submitComposer(promptOverride, submitOpts) {
@@ -55962,7 +55972,19 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     });
   }
 
+  function appoint(project, id) {
+    return serialize(async () => {
+      const { project: saved } = await requestProject("PATCH", project.id, {
+        expectedRevision: project.revision, orchestrator_thread_id: id
+      });
+      Object.assign(project, { mainThreadId: saved.mainThreadId, orchestrator_thread_id: saved.orchestrator_thread_id, revision: saved.revision });
+      cacheProjects();
+      if (activeProjectId === project.id) renderDetail();
+      window.__fwRefreshAppointment?.();
+    });
+  }
   window.FW_PROJECTS_API = {
+    appoint,
     resolved(p, provider) {
       resolvedProjects.set(p.id, provider);
       const label = projectProviderLabel(p, provider);
@@ -56899,25 +56921,30 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     }
     // Threads
     const thList = byId("fwProjThreadsList");
-    const associated = p.mainThreadId
-      ? [{ id: p.mainThreadId, title: p.name, role: "Orchestrator", status: "linked" }, ...p.threads.filter(t => t.id !== p.mainThreadId)]
-      : p.threads;
+    const associated = window.fwProjectOrchestrator.ordered(p, [
+      ...(window.__fwAllThreads || []), ...(window.__fwT3Threads || [])
+    ]);
     if (byId("fwProjThreadsCount")) byId("fwProjThreadsCount").textContent = associated.length + " threads";
     if (thList) {
       thList.innerHTML = associated.length
         ? associated.map((t) => `
-          <div class="fw-proj-row">
+          <div class="fw-proj-row ${t.id === p.mainThreadId ? "fw-project-lead" : ""}">
             <div class="fw-proj-row-main">
               <div class="fw-proj-row-title">${esc(t.title)}</div>
               <div class="fw-proj-row-sub mono">${esc(t.role || "Thread")} · ${esc((t.status || "waiting").toUpperCase())}</div>
             </div>
+            <button class="mini-btn" type="button" data-th-open="${esc(t.id)}">Open</button>
+            <button class="mini-btn" type="button" data-th-appoint="${esc(t.id)}">${t.id === p.mainThreadId ? "Clear" : "Appoint as Project Orchestrator"}</button>
             <button class="mini-btn" type="button" data-th-del="${esc(t.id)}" aria-label="Unlink thread" ${t.id === p.mainThreadId ? "hidden disabled" : ""}>×</button>
           </div>
         `).join("")
         : '<div class="live-empty-note">No associated threads yet.</div>';
+      thList.querySelectorAll("[data-th-open]").forEach(b => b.onclick = () => window.__fwLoadChatThread?.(b.dataset.thOpen));
+      thList.querySelectorAll("[data-th-appoint]").forEach(b => b.onclick = () =>
+        appoint(p, b.dataset.thAppoint === p.mainThreadId ? null : b.dataset.thAppoint).catch(() => {}));
       thList.querySelectorAll("[data-th-del]").forEach((b) => {
         b.addEventListener("click", () => {
-          p.threads = p.threads.filter((x) => x.id !== b.getAttribute("data-th-del"));
+          p.threads = p.threads.filter((x) => (x.thread_id || x.id) !== b.getAttribute("data-th-del"));
           saveProjects();
           renderDetail();
         });
@@ -57170,7 +57197,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const title = (byId("fwProjThreadTitle")?.value || "").trim();
     if (!p || !title) return;
     p.threads = p.threads || [];
-    const threads = [...(window.__fwAllThreads || []), ...(window.__fwAllAdhocThreads || [])];
+    const threads = [...(window.__fwAllThreads || []), ...(window.__fwAllAdhocThreads || []), ...(window.__fwT3Threads || [])];
     const match = threads.find(t => (t.thread_id || t.id) === title);
     const byTitle = threads.filter(t => t.title === title);
     const linked = match || (byTitle.length === 1 ? byTitle[0] : null);
@@ -57200,7 +57227,12 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     try {
       if (!p.mainThreadId) throw new Error("Project thread unavailable");
       const data = await window.fwSubmitProjectPrompt(p, text);
-      if (data?.ok && data.reply) {
+      if (data?.accepted) {
+        if (activeProjectId === p.id) {
+          byId("fwProjPrompterInput").value = "";
+          if (statusEl) statusEl.textContent = "Sent to T3";
+        }
+      } else if (data?.ok && data.reply) {
         const sec = data.latency_ms ? (data.latency_ms / 1000).toFixed(1) + "s" : "ok";
         const input = byId("fwProjPrompterInput");
         if (activeProjectId === p.id && input.value.trim() === text) input.value = "";
@@ -65595,7 +65627,7 @@ function fwRecentWork(host, work) {
   }
 
   function openThreadActions(row, coords) {
-    let item = renderedThreads.get(row.dataset.chatTid);
+    let item = row._fwThreadAction || renderedThreads.get(row.dataset.chatTid);
     if (row === mainConsoleBtn) {
       const thread = allThreads.find(isMainConsoleThread);
       item = {
@@ -65713,7 +65745,21 @@ function fwRecentWork(host, work) {
         button(item.starred ? "Unstar" : "Star", () => run(() => updateThreadAction(item.id, { starred: !item.starred })));
         if (item.id !== MAIN_CONSOLE_ID) button(item.archived ? "Unarchive" : "Archive", () => run(() => updateThreadAction(item.id, { archived: !item.archived })));
       }
-      if (item.persisted) button("Export Handoff", () => run(async () => {
+      if (item.persisted && item.id !== MAIN_CONSOLE_ID) {
+        const api = window.FW_PROJECTS_API;
+        const owner = api?.forThread(item.id);
+        if (owner) button("Clear Project Orchestrator", () => run(() => api.appoint(owner, null)));
+        else if (!item.archived && api) {
+          const select = document.createElement("select");
+          select.setAttribute("aria-label", "Project");
+          for (const p of api.list().filter(p => !p.archived)) select.add(new Option(p.name, p.id));
+          if (select.options.length) {
+            buttons.appendChild(select);
+            button("Appoint as Project Orchestrator", () => run(() => api.appoint(api.list().find(p => p.id === select.value), item.id)));
+          }
+        }
+      }
+      if (item.persisted && !item.id.startsWith("t3:")) button("Export Handoff", () => run(async () => {
         const response = await fetch("/v1/threads/" + encodeURIComponent(item.id) + "/handoff", {
           method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: "{}"
         });
@@ -65760,6 +65806,14 @@ function fwRecentWork(host, work) {
     if (deleting ? result.ok !== true : !result.thread || result.thread.id !== id) {
       throw new Error("The daemon returned an invalid thread update.");
     }
+    if (id.startsWith("t3:")) {
+      const revise = rows => rows.flatMap(t => "t3:" + t.id !== id ? [t] : deleting ? [] : [{ ...t, ...result.thread, id: t.id }]);
+      t3Page = revise(t3Page);
+      t3Snapshot = revise(t3Snapshot);
+      window.__fwT3Threads = bridgeRows();
+      t3Render();
+    }
+    if (deleting) window.FW_PROJECTS_API?.sync();
     threadPolls.clear();
     const matches = (thread) => String(thread.thread_id || thread.id || "") === id;
     const existing = allThreads.find(matches) || archivedThreads.find(matches);
@@ -66682,6 +66736,7 @@ function fwRecentWork(host, work) {
         snapshot.set(id, { id, openRun: true, status });
       }
       t3Snapshot = Array.from(snapshot.values());
+      window.__fwT3Threads = bridgeRows();
       const chat = typeof currentT3 === "function" ? currentT3() : null, live = chat && snapshot.get(chat.id);
       if (chat && (live || Array.isArray(leases))) {
         chat.work = live || {};
@@ -66709,13 +66764,27 @@ function fwRecentWork(host, work) {
     return button;
   }
   const T3_RECENT_ROWS = 3;
+  function bridgeRows() {
+    const rows = new Map([...t3Page, ...t3Snapshot].map(t => [t.id, { ...t, id: "t3:" + t.id, source: "T3" }]));
+    for (const p of window.FW_PROJECTS_API?.list() || []) {
+      const id = p.orchestrator_thread_id;
+      if (id?.startsWith("t3:") && !rows.has(id.slice(3))) rows.set(id.slice(3), { id, title: p.name, source: "T3" });
+    }
+    return Array.from(rows.values());
+  }
+  window.__fwRefreshAppointment = () => { renderThreadList(allThreads, false); t3Render(); };
   function t3Row(thread) {
     const row = t3Button("", () => loadThread("t3:" + thread.id, null, thread));
-    row.className = "fw-chats-thread-item" + (isScheduledThreadRecord(thread) ? " is-scheduled" : "");
+    const id = "t3:" + thread.id;
+    row.dataset.chatTid = id;
+    row._fwThreadAction = { ...thread, id, thread, persisted: true, running: thread.openRun || thread.status === "running" };
+    const owner = window.FW_PROJECTS_API?.forThread(id);
+    row.className = "fw-chats-thread-item" + (owner ? " fw-project-lead" : "") + (isScheduledThreadRecord(thread) ? " is-scheduled" : "");
     row.innerHTML = '<div class="fw-chats-thread-row1"><span class="tag">T3</span><span class="fw-chats-thread-title">' +
       esc(thread.title || thread.id) + '</span></div><div class="fw-chats-thread-snippet">' +
       esc(thread.preview || "") + '</div><div class="fw-chats-thread-meta">' +
       esc([thread.project, thread.status, thread.model || thread.provider, Number.isInteger(thread.subagents_count) && thread.subagents_count + " agents"].filter(Boolean).join(" / ")) + '</div>';
+    if (owner) row.querySelector(".tag").textContent = owner.name + " ? Project Orchestrator";
     return row;
   }
   function t3Recent() {
@@ -66727,10 +66796,12 @@ function fwRecentWork(host, work) {
       recent = t3RunningThreads().filter(t => !shown.has(t.id));
       if (recent.length) listEl.querySelector(".live-empty-note")?.remove();
     } else if (!searchInput.value && activeFilter === "all") {
-      recent = t3Page.slice(0, T3_RECENT_ROWS);
+      const shown = new Set(Array.from(listEl.querySelectorAll("[data-chat-tid]:not([data-t3-recent])"), row => row.dataset.chatTid));
+      recent = t3Page.filter(t => !shown.has("t3:" + t.id)).slice(0, T3_RECENT_ROWS);
     }
+    recent = recent.filter(t => !t.archived);
     const versions = recent.map(t => JSON.stringify([t.id, t.title, t.preview, t.project, t.status,
-      t.model, t.provider, t.subagents_count, isScheduledThreadRecord(t)]));
+      t.model, t.provider, t.subagents_count, t.pinned, t.starred, t.openRun, isScheduledThreadRecord(t)]));
     if (previous.length === recent.length && versions.every((v, i) => previous[i]._fwVersion === v)) {
       // The click must still open the latest thread metadata.
       recent.forEach((thread, i) => { previous[i].onclick = () => loadThread("t3:" + thread.id, null, thread); });
@@ -66750,7 +66821,8 @@ function fwRecentWork(host, work) {
     const scroll = listEl.scrollTop;
     listEl.replaceChildren(t3Button(t3Loading ? "Loading..." : "Refresh T3", () => t3Load()));
     if (t3Error) listEl.append(t3Error);
-    for (const thread of t3Page) {
+    const rank = t => window.FW_PROJECTS_API?.forThread("t3:" + t.id) ? 2 : Number(!!t.pinned);
+    for (const thread of t3Page.filter(t => !t.archived).sort((a,b) => rank(b) - rank(a))) {
       if (query && ![thread.title, thread.project, thread.preview].join(" ").toLowerCase().includes(query)) continue;
       listEl.append(t3Row(thread));
     }
@@ -66767,6 +66839,7 @@ function fwRecentWork(host, work) {
       const page = await t3Request(T3_THREADS + "?offset=" + offset);
       t3Page = offset ? Array.from(new Map(t3Page.concat(page.threads).map(t => [t.id, t])).values()) : page.threads;
       t3Next = page.next_offset;
+      window.__fwT3Threads = bridgeRows();
     } catch (e) {
       t3Error = "T3 unavailable: " + e.message;
       t3Page = [];
@@ -66829,8 +66902,10 @@ function fwRecentWork(host, work) {
     renderedThreads.clear();
     const runningIds = collectRunningIdSet();
     const viewingArchive = activeFilter === "archived";
+    const external = window.__fwT3Threads || [];
+    if (!isSearch && (activeFilter === "all" || viewingArchive)) items = (items || []).concat(external);
     const persistedById = new Map(
-      allThreads.concat(archivedThreads).map((thread) => [String(thread.thread_id || thread.id || ""), thread])
+      allThreads.concat(archivedThreads, external).map((thread) => [String(thread.thread_id || thread.id || ""), thread])
     );
     if (!isSearch && viewingArchive) items = archivedThreads;
     let filtered;
@@ -66885,8 +66960,8 @@ function fwRecentWork(host, work) {
     filtered.sort((a, b) => {
       const pinned = (item) => Boolean((persistedById.get(String(item.thread_id || item.id || "")) || item).pinned);
       const isSubs = (item) => String(item.thread_id || item.id || "") === "subs-console";
-      const rank = (item) => isSubs(item) ? 3 :
-        (persistedById.get(String(item.thread_id || item.id || "")) || item).role === "project_feed" ? 2 : Number(pinned(item));
+      const rank = (item) => window.FW_PROJECTS_API?.forThread(item.thread_id || item.id) ? 4 :
+        isSubs(item) ? 3 : Number(pinned(item));
       const rankDiff = rank(b) - rank(a);
       if (rankDiff !== 0) return rankDiff;
       if (useScheduledSort && typeof compareScheduledItems === "function") return compareScheduledItems(a, b, scheduledSortMode);
@@ -66904,7 +66979,7 @@ function fwRecentWork(host, work) {
         const rec = persistedById.get(tid) || item;
         const isSticky = tid === "subs-console"
           || (tid && tid === activeThreadId)
-          || rec.role === "project_feed"
+          || window.FW_PROJECTS_API?.forThread(tid)
           || Boolean(rec.pinned)
           || Boolean(rec.starred)
           || isRunningStatus(normStatus(item))
@@ -66957,7 +67032,8 @@ function fwRecentWork(host, work) {
         thread: flags,
         pinned: flags.pinned, starred: flags.starred, archived: flags.archived
       });
-      const markers = ((record?.role || t.role) === "project_feed" ? '<span class="tag">Orchestrator</span>' : '')
+      const owner = window.FW_PROJECTS_API?.forThread(tid);
+      const markers = (owner ? '<span class="tag">' + esc(owner.name) + ' ? Project Orchestrator</span>' : '')
         + (isMain ? '<span class="tag">Main</span>' : '')
         + (isSubs ? '<span class="tag">Subs</span>' : '')
         + (flags.pinned && !isMain && !isSubs ? '<span class="tag">Pinned</span>' : '')
@@ -66965,7 +67041,7 @@ function fwRecentWork(host, work) {
       const led = (isRunningStatus(st) || st === "scheduled") ? "accent" : (isFailedStatus(st) ? "danger" : (st === "paused" ? "warn" : "ok"));
       const src = formatThreadSource(t);
       const snippet = t.snippet || t.preview || "";
-      const activeCls = (tid && tid === activeThreadId ? " is-active" : "") + (useScheduledSort || isScheduledThreadRecord(t) ? " is-scheduled" : "");
+      const activeCls = (owner ? " fw-project-lead" : "") + (tid && tid === activeThreadId ? " is-active" : "") + (useScheduledSort || isScheduledThreadRecord(t) ? " is-scheduled" : "");
       const scheduleId = t._scheduleObj ? t.schedule_id : t.schedule_id && allSchedules.find(s => s?.id === t.schedule_id)?.id;
       const isSchedAttr = t._t3Task ? ' data-t3-task="1"' : !scheduleId ? ""
         : ' data-chat-is-sched="1" data-run-schedule="' + esc(scheduleId) + '" title="Hold to run now"';
@@ -66999,6 +67075,7 @@ function fwRecentWork(host, work) {
     }
 
     listEl.querySelectorAll("[data-chat-tid]").forEach((btn) => {
+      if (btn.dataset.t3Recent) return;
       btn.addEventListener("click", () => {
         if (btn.dataset.t3Task) {
           const task = renderedThreads.get(btn.dataset.chatTid)?.thread, id = task?._targetThreadId;
@@ -68175,7 +68252,7 @@ function fwRecentWork(host, work) {
       if (currentT3() !== chat) return;
       if (!Array.isArray(data.messages)) throw new Error("Missing T3 transcript");
       const snapshot = JSON.stringify([data.messages, data.traces || [], data.subagents || []]);
-      if (srcTagEl) srcTagEl.textContent = "T3";
+      if (srcTagEl) srcTagEl.textContent = data.detached ? "T3 ? Detached ? Saved history" : "T3";
       if (chat.snapshot === snapshot) return;
       const stream = isDockedOrch && orchStream ? orchStream : streamEl;
       const top = stream.scrollTop;

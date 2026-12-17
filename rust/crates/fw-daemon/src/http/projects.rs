@@ -135,7 +135,7 @@ fn backfill(dir: &Path, sessions: &SessionService, now: DateTime<Utc>) -> Result
     for row in &mut rows {
         let id = row["id"].as_str().unwrap();
         let tid = crate::threads::canonical_project_thread_id(id).map_err(|e| map_service_error(e.into()))?;
-        if row["orchestrator_thread_id"] == tid && row["mainThreadId"] == tid {
+        if row.get("orchestrator_thread_id").is_some() {
             continue;
         }
         store.ensure_project_thread_at(id, row["name"].as_str(), now)
@@ -152,6 +152,7 @@ fn backfill(dir: &Path, sessions: &SessionService, now: DateTime<Utc>) -> Result
     Ok(rows)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn respond(
     res: Resource<'_>,
     head: &Head<'_>,
@@ -160,6 +161,7 @@ pub(super) fn respond(
     roots: Option<&WorkspaceRoots>,
     policy_dir: Option<&std::path::Path>,
     now: DateTime<Utc>,
+    live: Option<&crate::live_routes::LiveServices>,
 ) -> Response {
     let Some(docs) = docs else {
         return error(503, "projects_unavailable");
@@ -194,8 +196,7 @@ pub(super) fn respond(
     };
     if head.method == "GET" && !matches!(res, Resource::ProjectRules(_))
         && let Some(svc) = sessions
-        && rows.iter().any(|row| row["orchestrator_thread_id"].is_null()
-            || row["orchestrator_thread_id"] != row["mainThreadId"])
+        && rows.iter().any(|row| row.get("orchestrator_thread_id").is_none())
     {
         rows = match backfill(dir, svc, now) {
             Ok(updated) => updated,
@@ -246,12 +247,13 @@ pub(super) fn respond(
             return error(400, "invalid_project");
         };
         if fields.contains_key("mainThreadId")
-            || fields.contains_key("orchestrator_thread_id")
+            || (index.is_none() && fields.contains_key("orchestrator_thread_id"))
             || fields.contains_key("revision")
             || fields.contains_key("ragProjectId")
         {
             return error(400, "reserved_project_field");
         }
+        let appointment = fields.get("orchestrator_thread_id").cloned();
         let mut p = if let Some(i) = index {
             let mut old = rows[i].clone();
             if fields.contains_key("id") {
@@ -262,6 +264,9 @@ pub(super) fn respond(
                 .is_some_and(|v| v != old["revision"])
             {
                 return error(409, "project_changed");
+            }
+            if let Some(value) = fields.get("orchestrator_thread_id") {
+                old["mainThreadId"] = value.clone();
             }
             let old_fields = old.as_object_mut().unwrap();
             let keys = ["target", "providers", "assigned_providers", "default_provider"];
@@ -345,6 +350,13 @@ pub(super) fn respond(
         p["revision"] = json!(p["revision"].as_u64().unwrap_or_default().saturating_add(1));
         p["ragProjectId"] = json!(id);
         if let Some(i) = index {
+            if let Some(value) = appointment {
+                let Some(svc) = sessions else { return error(503, "threads_unavailable") };
+                if p.to_string().len() > LIMIT { return error(413, "project_too_large") }
+                if let Err(response) = thread_ownership::appoint(dir, live, svc, &rows, i, &value) {
+                    return response;
+                }
+            }
             rows[i] = p.clone();
         } else {
             let Some(svc) = sessions else {

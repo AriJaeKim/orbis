@@ -26,6 +26,7 @@ mod auth;
 mod authority;
 mod dispatch_pool;
 pub(crate) mod projects;
+mod thread_ownership;
 mod status;
 mod worktree_activity;
 
@@ -729,20 +730,20 @@ fn respond_preflighted(
             _ => Target::Threads,
         };
         let uploads = web_host.and_then(|cfg| cfg.uploads_dir.as_deref());
-        return crate::t3_chat::respond(crate::t3_chat::deliver, head, target, live_services, uploads, |source| {
+        return thread_ownership::bridge(sessions, head, target, live_services, || crate::t3_chat::respond(crate::t3_chat::deliver, head, target, live_services, uploads, |source| {
             validate_id(source).map_err(|_| error(400, "invalid_id"))?;
             let svc = sessions.ok_or_else(|| error(503, "sessions_unavailable"))?;
             svc.get_thread(source).and_then(|thread| {
                 crate::portable_handoff::Export::default()
                     .build(&thread, &svc.context_policy()?).map_err(Into::into)
             }).map_err(map_service_error)
-        });
+        }));
     }
     if res == Resource::IntegrationStatus {
         if head.query.is_some_and(|q| !q.is_empty()) {
             return error(400, "invalid_query");
         }
-        return json_response(200, &crate::t3_integration::status(
+        return thread_ownership::inventory(sessions, crate::t3_integration::status(
             snap.status, t3_quota, now, live_services, worktrees, workspace_roots,
         ));
     }
@@ -793,7 +794,7 @@ fn respond_preflighted(
         return local_media::respond(head, workspace_roots, web_host, effective_daemon_dir, policy_dir);
     }
     if let Some(response) = workspace_routes::respond(
-        res, head, design_docs, sessions, workspace_roots, policy_dir, token, now,
+        res, head, design_docs, sessions, workspace_roots, policy_dir, token, now, live_services,
     ) {
         return response;
     }
@@ -2801,6 +2802,77 @@ mod tests {
         let stub = std::sync::Arc::new(crate::runner::StubAgentRunner::new());
         let svc = SessionService::new(store, stub.clone());
         (root, svc, stub)
+    }
+
+    #[test]
+    fn project_ownership_survives_bridge_changes_and_both_deletion_directions() {
+        use crate::live_routes::{LiveServices, LocalServiceStatus, ServiceProbeBackend};
+        struct Online;
+        impl ServiceProbeBackend for Online {
+            fn probe_services(&self) -> std::collections::BTreeMap<String, LocalServiceStatus> {
+                [("t3_code".into(), LocalServiceStatus { up:true, port:3773, latency_ms:None })].into()
+            }
+        }
+        let (root, svc, _) = session_harness();
+        let mut live = LiveServices::new().with_service_prober(Arc::new(Online));
+        live.bridge_userdata = Some(root.clone());
+        let db = rusqlite::Connection::open(root.join("statev2.sqlite")).unwrap();
+        db.execute_batch(r#"
+            CREATE TABLE projection_projects(project_id,title,workspace_root,deleted_at,archived_at);
+            INSERT INTO projection_projects VALUES('p','Demo','root',NULL,NULL);
+            CREATE TABLE orchestration_v2_projection_threads(thread_id,title,project_id,updated_at,payload_json,archived_at,deleted_at);
+            INSERT INTO orchestration_v2_projection_threads VALUES('mcp:1','Remote','p',1,'{}',NULL,NULL);
+            CREATE TABLE orchestration_v2_projection_runs(run_id,thread_id,status,ordinal,completed_at);
+            CREATE TABLE orchestration_v2_projection_messages(message_id,thread_id,role,created_at,payload_json);
+            INSERT INTO orchestration_v2_projection_messages VALUES('msg','mcp:1','user',1,'{"text":"hello"}');
+            CREATE TABLE orchestration_v2_projection_subagents(subagent_id,thread_id,status,updated_at,payload_json,child_thread_id,completed_at);
+        "#).unwrap();
+        let docs = DesignDocStore::new(&root);
+        let send = |method, path, data: Value| {
+            let bytes = if data.is_null() {vec![]} else {serde_json::to_vec(&data).unwrap()};
+            let response = route_full(
+                &json_request(method,path,&auth(&format!("Bearer {TOKEN}")),&bytes),
+                &Snapshot { status: &status(), providers: &providers() },
+                RouteServices { sessions: Some(&svc), design_docs: Some(&docs), live_services: Some(&live), ..Default::default() },
+                Some(&bearer()), &T3QuotaConfig::default(), at(NOW));
+            assert!(response.status < 300, "{method} {path} {:?}", body(&response));
+            body(&response)
+        };
+        let project = "/v1/projects/demo";
+        let threads = "/v1/integrations/t3/threads";
+        let external = "/v1/threads/t3%3Amcp%3A1";
+        let created = send("POST","/v1/projects",json!({"id":"demo","name":"Demo"}));
+        let native = created["project"]["mainThreadId"].clone();
+        let appoint = |id:Value| {
+            send("PATCH",project,json!({"orchestrator_thread_id":id}));
+            let saved = send("GET",project,Value::Null);
+            assert_eq!(saved["project"]["orchestrator_thread_id"],id);
+            assert_eq!(saved["project"]["mainThreadId"],id);
+        };
+        appoint(Value::Null);
+        appoint(native);
+        appoint(json!("t3:mcp:1"));
+        send("PATCH",external,json!({"title":"Local","pinned":true,"archived":true}));
+        let list = || send("GET",threads,Value::Null)["threads"].clone();
+        let row = &list()[0];
+        assert_eq!(row["title"],"Local");
+        assert_eq!(row["project_id"],"demo");
+        assert_eq!(row["pinned"],true);
+        assert_eq!(row["archived"],true);
+        send("PATCH",external,json!({"archived":false}));
+        db.execute(r#"INSERT INTO orchestration_v2_projection_messages VALUES('new','mcp:1','assistant',2,'{"text":"later"}')"#,[]).unwrap();
+        let detail = "/v1/integrations/t3/threads/mcp%3A1";
+        assert_eq!(send("GET",detail,Value::Null)["messages"][1]["content"],"later");
+        db.execute("UPDATE orchestration_v2_projection_threads SET deleted_at=1",[]).unwrap();
+        assert_eq!(list()[0]["detached"],true);
+        let saved = send("GET","/v1/integrations/t3/threads/mcp%3A1",Value::Null);
+        assert_eq!(saved["messages"][0]["content"],"hello");
+        assert_eq!(saved["messages"][1]["content"],"later");
+        assert_eq!(send("GET",project,Value::Null)["project"]["mainThreadId"],"t3:mcp:1");
+        send("DELETE",external,Value::Null);
+        db.execute("UPDATE orchestration_v2_projection_threads SET deleted_at=NULL",[]).unwrap();
+        assert_eq!(list(),json!([]));
+        assert!(send("GET",project,Value::Null)["project"]["orchestrator_thread_id"].is_null());
     }
 
     #[test]
