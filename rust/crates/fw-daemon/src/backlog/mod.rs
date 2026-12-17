@@ -47,6 +47,7 @@ pub use fw_contract::work::BacklogEntry as Entry;
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TerminalReceipt {
+    #[serde(deserialize_with = "schema::receipt_kind")]
     pub kind: String,
     pub reference: String,
     pub at: DateTime<Utc>,
@@ -214,7 +215,7 @@ impl Ledger {
         conn.execute_batch(
             "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA recursive_triggers=ON;",
         )?;
-        conn.execute_batch(schema::SCHEMA)?;
+        schema::initialize(&conn)?;
         Ok(Self(conn))
     }
     pub fn open(dir: &Path) -> Result<Self> {
@@ -311,7 +312,7 @@ impl Ledger {
         if !matches!(
             (c.status.as_str(), r.kind.as_str()),
             ("done", "merged_pr" | "already_merged_history")
-                | ("dropped", "dropped_by_ariel" | "superseded_by")
+                | ("dropped", "dropped_by_owner" | "superseded_by")
         ) || blank(&r.reference)
             || r.reference.len() > MAX_RECEIPT_REFERENCE_BYTES
             || r.note.len() > MAX_RECEIPT_NOTE_BYTES

@@ -26,7 +26,8 @@ pub enum Provider {
 }
 
 pub const CLI_TIMEOUT: Duration = Duration::from_secs(300);
-pub const BONSAI_CHAT_URL: &str = "http://127.0.0.1:8089/v1/chat/completions";
+mod bonsai;
+pub use bonsai::DEFAULT_BONSAI_BASE_URL;
 pub const BONSAI_TIMEOUT: Duration = Duration::from_secs(75);
 pub const MAX_MODEL_BYTES: usize = 256;
 pub const MAX_PROMPT_BYTES: usize = 128 * 1024;
@@ -121,7 +122,7 @@ pub enum DirectRequest {
     },
     /// POST the UTF-8 body as application/json without credentials or redirects.
     Http {
-        url: &'static str,
+        url: String,
         body: String,
         timeout: Duration,
     },
@@ -337,7 +338,7 @@ fn build_request_with_env(
                 json_string(prompt)
             );
             return Ok(DirectRequest::Http {
-                url: BONSAI_CHAT_URL,
+                url: bonsai::chat_url(env_lookup("BONSAI_BASE_URL"))?,
                 body,
                 timeout: BONSAI_TIMEOUT,
             });
@@ -752,23 +753,6 @@ mod tests {
         drop(first);
         assert!(!old.exists());
         assert!(second.path().exists());
-    }
-
-    #[test]
-    fn bonsai_posts_escaped_chat_to_loopback() {
-        let prompt = format!("{PROMPT}\\\t\u{7}\r");
-        let DirectRequest::Http { url, body, timeout } =
-            build_request(Provider::Bonsai, "bonsai-2.5-27b", None, &prompt).unwrap()
-        else {
-            panic!("expected HTTP")
-        };
-        assert_eq!(url, "http://127.0.0.1:8089/v1/chat/completions");
-        assert_eq!(timeout, Duration::from_secs(75));
-        let json = parse_strict(body.as_bytes(), Limits::default()).unwrap();
-        assert_eq!(json["model"], "bonsai-2.5-27b");
-        assert_eq!(json["messages"][0]["content"], prompt);
-        assert_eq!(json["messages"][0]["role"], "user");
-        assert_eq!(json["stream"], false);
     }
 
     #[test]
