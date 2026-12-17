@@ -205,8 +205,24 @@ function makeDataTransfer(initial = {}) {
 }
 
 test("CSS hides drag/resize handles and HTML removes hardcoded draggable when Full Edit is OFF", () => {
-  assert.match(html, /html body:not\(\.fw-full-edit\) \.fw-resize-edge,html body:not\(\.fw-full-edit\) \.fw-grid-drag-handle,html body:not\(\.fw-full-edit\) \.fw5-tile-handle\{display:none!important;pointer-events:none!important\}/);
-  assert.match(resizeCss, /body:not\(\.fw-full-edit\) \.fw-grid-drag-handle,\s*html\[data-mode\] body:not\(\.fw-full-edit\) \.fw-resize-edge,\s*html\[data-mode\] body:not\(\.fw-full-edit\) \.fw5-tile-handle \{\s*display: none !important;\s*pointer-events: none !important;\s*\}/);
+  const htmlRuleRe = new RegExp(
+    [
+      'html body:not\\(\\.fw-full-edit\\) \\.fw-resize-edge,',
+      'html body:not\\(\\.fw-full-edit\\) \\.fw-grid-drag-handle,',
+      'html body:not\\(\\.fw-full-edit\\) \\.fw5-tile-handle',
+      '\\{display:none!important;pointer-events:none!important\\}',
+    ].join('')
+  );
+  const cssRuleRe = new RegExp(
+    [
+      'body:not\\(\\.fw-full-edit\\) \\.fw-grid-drag-handle,\\s*',
+      'html\\[data-mode\\] body:not\\(\\.fw-full-edit\\) \\.fw-resize-edge,\\s*',
+      'html\\[data-mode\\] body:not\\(\\.fw-full-edit\\) \\.fw5-tile-handle \\{\\s*',
+      'display: none !important;\\s*pointer-events: none !important;\\s*\\}',
+    ].join('')
+  );
+  assert.match(html, htmlRuleRe);
+  assert.match(resizeCss, cssRuleRe);
   assert.doesNotMatch(html, /id="fleetAddAnyProviderBtn"[^>]*draggable="true"/);
   assert.doesNotMatch(html, /id="fleetViewJsonBtn"[^>]*draggable="true"/);
 });
