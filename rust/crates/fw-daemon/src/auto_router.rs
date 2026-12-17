@@ -404,6 +404,9 @@ impl Drop for LocalConcurrencyPermit {
 /// Injectable Colab availability & CU-budget checker.
 pub trait ColabAvailabilityChecker: Send + Sync {
     fn is_colab_available(&self) -> bool;
+    fn endpoint_available(&self, _url:&str) -> bool {
+        self.is_colab_available()
+    }
 }
 
 /// Injectable cloud auto-provider selector (`gemini` / `claude` / `codex`).

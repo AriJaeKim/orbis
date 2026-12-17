@@ -279,6 +279,7 @@ fn async_start_keeps_admitted_cap_across_settings_change_and_stop_has_none() {
     let ctrl = LocalColabController::new(&root, root.join("toggles.json"), runner.clone());
     let set_cap = |cap| {
         ctrl.update_settings(&ColabSettingsRequest {
+            max_concurrent_runtimes: None,
             daily_cu_cap: Some(cap),
             always_active: None,
         })

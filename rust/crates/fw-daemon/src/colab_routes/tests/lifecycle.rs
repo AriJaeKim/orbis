@@ -8,6 +8,7 @@ fn status_returns_live_fields() {
         providers: &p,
     };
     let mock = MockColabController::new(ColabStatus {
+        fleet: None,
         status: ColabRuntimeState::Running,
         gpu_tier: Some(GpuTier::A100),
         model: Some("deepseek-r1".into()),
@@ -87,6 +88,7 @@ fn status_sanitizes_non_finite_and_negative_cu_to_null_not_zero() {
         providers: &p,
     };
     let mock = MockColabController::new(ColabStatus {
+        fleet: None,
         status: ColabRuntimeState::Unknown,
         gpu_tier: None,
         model: None,
@@ -228,6 +230,7 @@ fn start_fails_closed_when_cu_cap_reached_or_unknown_or_controller_unavailable()
 
     // 2. Settled CU at cap (50.0 >= 50.0).
     let at_cap = MockColabController::new(ColabStatus {
+        fleet: None,
         status: ColabRuntimeState::Stopped,
         gpu_tier: Some(GpuTier::T4),
         model: None,
@@ -256,6 +259,7 @@ fn start_fails_closed_when_cu_cap_reached_or_unknown_or_controller_unavailable()
 
     // 3. Settled CU unknown (None) -> must NOT coerce to 0, must fail closed.
     let unknown_cu = MockColabController::new(ColabStatus {
+        fleet: None,
         status: ColabRuntimeState::Stopped,
         gpu_tier: Some(GpuTier::T4),
         model: None,
@@ -305,6 +309,7 @@ fn stop_triggers_shutdown_and_fails_closed_when_unavailable_or_body_present() {
     );
 
     let mock = MockColabController::new(ColabStatus {
+        fleet: None,
         status: ColabRuntimeState::Running,
         gpu_tier: Some(GpuTier::A100),
         model: Some("qwen3".into()),

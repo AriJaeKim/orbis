@@ -187,6 +187,7 @@ fn patch_settings_validates_and_updates_daily_cu_cap() {
         assert!(!validate_daily_cu_cap(bad), "expected reject for {bad}");
         assert_eq!(
             validate_settings_request(&ColabSettingsRequest {
+                max_concurrent_runtimes: None,
                 always_active: None,
                 daily_cu_cap: Some(bad),
             }),

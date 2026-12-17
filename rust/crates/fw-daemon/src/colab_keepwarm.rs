@@ -202,6 +202,11 @@ pub fn evaluate_keepwarm(
     }
 
     match status.status {
+        ColabRuntimeState::Running if status.fleet.as_ref().is_some_and(|f| {
+            f.max_concurrent_runtimes > 1 && preferred_tiers.first().is_some_and(|tier| {
+                !f.runtimes.iter().any(|r| r.tier == *tier && r.active())
+            })
+        }) => {}
         ColabRuntimeState::Running => return KeepWarmDecision::Healthy,
         // A stop in flight is also a wait: never start over unverified teardown.
         ColabRuntimeState::Starting | ColabRuntimeState::Stopping => {
@@ -579,6 +584,7 @@ mod tests {
 
     fn status_ready_to_start() -> ColabStatus {
         ColabStatus {
+            fleet: None,
             status: ColabRuntimeState::Stopped,
             gpu_tier: Some(GpuTier::L4),
             model: Some("qwen4-35b".into()),
@@ -765,6 +771,7 @@ mod tests {
         // below daily cap, colab_balance.json has 2891.27 CU banked, and always_active is true
         // -> must wake Colab instead of holding.
         let mut st = ColabStatus {
+            fleet: None,
             status: ColabRuntimeState::Stopped,
             gpu_tier: Some(GpuTier::L4),
             model: Some("qwen4-35b".into()),

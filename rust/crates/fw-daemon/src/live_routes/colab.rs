@@ -24,6 +24,8 @@ const COLAB_PROFILE_DIRS: &[(&str, &[&str])] = &[
     ("h100-abliterated", &["qwen4-abliterated-colab-h100-warm"]),
     ("g4-abliterated", &["qwen4-abliterated-colab-g4-warm"]),
     ("t4-abliterated", &["qwen4-abliterated-colab-t4-warm"]),
+    ("h100", &["qwen4-colab-h100-warm"]),
+    ("g4", &["qwen4-colab-g4-warm"]),
     ("a100", &["qwen4-colab-a100-warm"]),
     ("l4", &["qwen4-colab-warm", "qwen4-colab-l4-warm"]),
     ("t4", &["qwen-colab-t4-warm", "qwen4-colab-t4-warm"]),

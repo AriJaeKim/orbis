@@ -69,6 +69,21 @@ const COLAB_OUTPUT_CAPTURE_LIMIT: usize = 64 * 1024;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 mod controller;
+pub(crate) fn project_fleet(value: &mut Value, controller: Option<&Arc<dyn ColabController>>) {
+    if let Some(controller) = controller {
+        let status = controller.status().ok();
+        value["fleet"] = json!(status.as_ref().and_then(|s| s.fleet.as_ref()));
+        if !status
+            .as_ref()
+            .is_some_and(|s| s.fleet.as_ref().is_some_and(|f| f.has_headroom(s)))
+        {
+            value["dispatch_recommended"] = json!(false);
+        }
+    }
+}
+
+mod fleet;
+pub use fleet::{RuntimeFleet, RuntimeInfo};
 mod handlers;
 mod model;
 mod probe;

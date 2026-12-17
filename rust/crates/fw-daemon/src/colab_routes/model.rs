@@ -43,6 +43,8 @@ impl GpuTier {
 /// (JSON `null`) and are never coerced to `0`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ColabStatus {
+    #[serde(default)]
+    pub fleet: Option<RuntimeFleet>,
     pub status: ColabRuntimeState,
     pub gpu_tier: Option<GpuTier>,
     pub model: Option<String>,
@@ -61,6 +63,7 @@ impl ColabStatus {
     /// Fail-safe unknown status. Leaves CU fields `None` (never `0.0`).
     pub const fn unknown() -> Self {
         Self {
+            fleet: None,
             status: ColabRuntimeState::Unknown,
             gpu_tier: None,
             model: None,
@@ -169,6 +172,8 @@ pub struct ColabStartRequest {
 #[serde(deny_unknown_fields)]
 pub struct ColabSettingsRequest {
     #[serde(default)]
+    pub max_concurrent_runtimes: Option<u8>,
+    #[serde(default)]
     pub always_active: Option<bool>,
     #[serde(default)]
     pub daily_cu_cap: Option<f64>,
@@ -179,7 +184,16 @@ pub struct ColabSettingsRequest {
 /// Requires at least one setting to be present and enforces `daily_cu_cap`
 /// to be strictly finite and `> 0.0` when supplied.
 pub fn validate_settings_request(req: &ColabSettingsRequest) -> Result<(), &'static str> {
-    if req.always_active.is_none() && req.daily_cu_cap.is_none() {
+    if req
+        .max_concurrent_runtimes
+        .is_some_and(|n| !(1..=5).contains(&n))
+    {
+        return Err("invalid_max_concurrent_runtimes");
+    }
+    if req.always_active.is_none()
+        && req.daily_cu_cap.is_none()
+        && req.max_concurrent_runtimes.is_none()
+    {
         return Err("invalid_request");
     }
     if let Some(cap) = req.daily_cu_cap
@@ -221,6 +235,9 @@ pub trait ColabController: Send + Sync {
     fn start(&self, req: &ColabStartRequest) -> Result<ColabStatus, ColabError>;
     /// Trigger clean Colab runtime shutdown.
     fn stop(&self) -> Result<ColabStatus, ColabError>;
+    fn stop_runtime(&self, _id: &str, _lease: &str) -> Result<ColabStatus, ColabError> {
+        Err(ColabError::Conflict("targeted stop unavailable".into()))
+    }
     /// Update persistent Colab runtime settings (e.g. `always_active`).
     fn update_settings(&self, req: &ColabSettingsRequest) -> Result<ColabStatus, ColabError>;
     /// Clear a stale admission/teardown lock and `last_error`; `Conflict` while a runner is live.
@@ -276,6 +293,19 @@ pub trait ColabProcessRunner: Send + Sync {
     /// The controller supplies the daily ceiling from its locked admission snapshot
     /// on start only. Runners that can allocate must enforce it before spending.
     /// Keep the seven allowlisted spec arguments independent of transport details.
+    fn run_multi(
+        &self,
+        spec: &ColabCommandSpec,
+        cap: f64,
+        limit: u8,
+        job: Option<&str>,
+    ) -> Result<ColabCommandOutput, ColabError> {
+        let _ = (spec, cap, limit, job);
+        Err(ColabError::Unavailable(
+            "runner lacks managed runtime support".into(),
+        ))
+    }
+
     fn run_with_daily_cap(
         &self,
         spec: &ColabCommandSpec,

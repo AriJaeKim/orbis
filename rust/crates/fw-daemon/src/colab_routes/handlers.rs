@@ -20,9 +20,20 @@ fn status_response(status: ColabStatus, probe_runtime: bool) -> Response {
         "idle_timeout_s": status.idle_timeout_s,
         "always_active": status.always_active,
     });
+    if let Some(mut fleet) = status.fleet.clone() {
+        if probe_runtime {
+            for runtime in &mut fleet.runtimes {
+                if runtime.status == ColabRuntimeState::Running && runtime.endpoint_url.is_some() {
+                    runtime.endpoint_health = probe::runtime_health(runtime.tier).into();
+                }
+            }
+        }
+        payload["fleet"] = json!(fleet);
+    }
     if probe_runtime {
         payload["endpoint_health"] = json!(probe::health(
-            &status, &crate::provider_ingest::LoopbackIngestTransport,
+            &status,
+            &crate::provider_ingest::LoopbackIngestTransport,
         ));
     }
     if let Some(last_error) = status.last_error
@@ -199,13 +210,28 @@ pub(crate) fn respond_colab_stop(
     if let Err(resp) = reject_query(head) {
         return resp;
     }
-    if !head.body.iter().all(u8::is_ascii_whitespace) {
-        return error(400, "unexpected_body");
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Target {
+        runtime_id: String,
+        lease_id: String,
     }
+    let target = if head.body.iter().all(u8::is_ascii_whitespace) {
+        None
+    } else {
+        match parse_strict_json::<Target>(head.body) {
+            Ok(t) => Some(t),
+            Err(_) => return error(400, "unexpected_body"),
+        }
+    };
     let Some(controller) = controller else {
         return colab_no_controller();
     };
-    match controller.stop() {
+    let result = match target {
+        Some(t) => controller.stop_runtime(&t.runtime_id, &t.lease_id),
+        None => controller.stop(),
+    };
+    match result {
         Ok(status) => status_json_response(status),
         Err(err) => map_colab_error(err),
     }

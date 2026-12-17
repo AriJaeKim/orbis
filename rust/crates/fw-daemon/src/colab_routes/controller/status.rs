@@ -2,6 +2,7 @@ use super::*;
 
 #[derive(Clone, Debug)]
 struct TogglesColabSettings {
+    limit: u8,
     daily_cu_cap: Option<f64>,
     daily_cu_cap_explicit: bool,
     always_active: bool,
@@ -9,6 +10,7 @@ struct TogglesColabSettings {
 
 #[derive(Clone, Debug)]
 struct ProfileReading {
+    runtime: RuntimeInfo,
     tier: GpuTier,
     profile_name: &'static str,
     priority: u8,
@@ -82,6 +84,11 @@ impl LocalColabController {
             .map(|state| {
                 let (always_active, cap) = colab_settings(&state);
                 TogglesColabSettings {
+                    limit: state
+                        .provider_pacing
+                        .get("colab")
+                        .and_then(|p| p.max_concurrent_runtimes)
+                        .unwrap_or(1),
                     always_active,
                     daily_cu_cap: Some(cap),
                     daily_cu_cap_explicit: state
@@ -365,7 +372,78 @@ impl LocalColabController {
                 .and_then(|s| s.idle_timeout_s)
                 .or_else(|| parsed_last.as_ref().and_then(|s| s.idle_timeout_s));
 
+            let active = budget
+                .as_ref()
+                .and_then(|(doc, _)| doc.get("active"))
+                .and_then(Value::as_object);
+            let doc = status_file
+                .as_ref()
+                .or(last_result.as_ref())
+                .map(|(doc, _)| doc);
+            let field = |key: &str| active.and_then(|a| a.get(key));
+            let label = |key: &str| {
+                field(key)
+                    .and_then(Value::as_str)
+                    .filter(|v| validate_project_name(v))
+                    .map(str::to_owned)
+            };
+            let lease_id = label("lease_id");
+            let managed = lease_id.is_some();
+            let pinned = spec.profile_name == "t4-qwen4-abliterated"
+                || field("pinned").is_some_and(|v| v.as_bool() != Some(false))
+                || doc
+                    .and_then(|d| d.get("pinned"))
+                    .is_some_and(|v| v.as_bool() != Some(false));
+            let verified = !budget_active
+                && state == ColabRuntimeState::Stopped
+                && doc.is_some_and(|d| {
+                    d.get("teardown_verified") == Some(&Value::Bool(true))
+                        && d.get("target_assignments").and_then(Value::as_u64) == Some(0)
+                        && d.get("target_cu_per_hour").and_then(Value::as_f64) == Some(0.0)
+                });
+            let fresh = status_file.as_ref().is_some_and(|(d, mtime)| {
+                mtime.elapsed().is_ok_and(|age| age.as_secs() < 90)
+                    && d.get("lease_id").and_then(Value::as_str) == lease_id.as_deref()
+            });
+            let bad_receipt = doc.is_some_and(|d| d.contains_key("teardown_verified")) && !verified;
+            let state = if (managed && !fresh)
+                || (budget_active && state == ColabRuntimeState::Stopped)
+                || bad_receipt
+            {
+                ColabRuntimeState::Unknown
+            } else {
+                state
+            };
+            let positive = |key: &str| field(key).and_then(parse_nonneg_finite).filter(|n| *n > 0.);
+            let runtime = RuntimeInfo {
+                runtime_id: spec.profile_name.into(),
+                tier: spec.tier,
+                status: state,
+                endpoint_url: (spec.priority == 0).then(|| probe::endpoint(spec.tier).to_owned()),
+                endpoint_health: if managed && fresh && state == ColabRuntimeState::Running {
+                    "ready"
+                } else {
+                    "unknown"
+                }
+                .into(),
+                pinned,
+                lease_id,
+                job: label("job"),
+                busy: fresh.then(|| doc?.get("busy")?.as_bool()).flatten(),
+                idle_timeout_s,
+                settled_cu,
+                committed_cu: positive("committed_cu"),
+                cu_per_hour: if verified {
+                    Some(0.)
+                } else if fresh {
+                    positive("cu_per_hour")
+                } else {
+                    None
+                },
+                teardown_verified: verified,
+            };
             readings.push(ProfileReading {
+                runtime,
                 tier: spec.tier,
                 profile_name: spec.profile_name,
                 priority: spec.priority,
@@ -426,10 +504,20 @@ impl LocalColabController {
 
         let _ = selected.map(|r| (r.profile_name, r.settled_cu));
 
+        let fleet = RuntimeFleet::collect(
+            toggles.as_ref().map_or(1, |t| t.limit),
+            readings.iter().map(|r| r.runtime.clone()).collect(),
+            !any_corrupt
+                && saw_cu_ledger
+                && readings
+                    .iter()
+                    .all(|r| r.state != ColabRuntimeState::Unknown),
+        );
         let first_start_cap = toggles
             .filter(|t| !any_corrupt && !saw_cu_ledger && t.daily_cu_cap_explicit)
             .and_then(|t| t.daily_cu_cap);
         let status = ColabStatus {
+            fleet: Some(fleet),
             status,
             gpu_tier: selected.map(|r| r.tier),
             model: selected.and_then(|r| r.model.clone()),

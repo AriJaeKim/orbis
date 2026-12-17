@@ -166,7 +166,9 @@ fn read_budget_files_with_commitments(paths: &[&Path]) -> (f64, usize, f64, bool
     )
 }
 
-const COLAB_WARM_DIRS: [&str; 9] = [
+const COLAB_WARM_DIRS: [&str; 11] = [
+    "qwen4-colab-h100-warm",
+    "qwen4-colab-g4-warm",
     "qwen4-colab-warm",
     "qwen4-colab-a100-warm",
     "qwen4-colab-t4-warm",

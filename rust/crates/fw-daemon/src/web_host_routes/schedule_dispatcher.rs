@@ -133,6 +133,13 @@ impl PromptExecutorScheduleDispatcher {
         }
     }
 
+    pub(crate) fn with_colab_controller(mut self, controller: Arc<dyn ColabController>) -> Self {
+        if let SchedulePromptExecutor::Harness(exec) = self.executor {
+            self.executor = SchedulePromptExecutor::Harness(exec.with_colab_controller(controller));
+        }
+        self
+    }
+
     /// Return the scheduled CLI runner timeout when constructed via [`Self::for_harness`].
     #[must_use]
     pub fn cli_timeout(&self) -> Option<Duration> {
