@@ -95,3 +95,42 @@ fn recent_claim_survives_restart_and_refuses_a_different_target() {
     assert_eq!(body["target_node"], "first.net.ts.net");
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn policy_patch_preserves_disabled_peer_sharing_on_ram_edit() {
+    let root = crate::storage::tests::temp_root("fw-balance-policy-patch");
+    let balancer = WorkloadBalancer::new(root.clone());
+    let initial = BalancePolicy {
+        max_ram_pct: 80.0,
+        local_capabilities: vec!["os:linux".into(), "provider:codex".into()],
+        ..BalancePolicy::default()
+    };
+    balancer.replace_policy_for_test(&initial).unwrap();
+
+    // Disable provider:codex sharing via partial patch.
+    let after_disable = balancer
+        .patch_policy(BalancePolicyPatch {
+            local_capabilities: Some(vec!["os:linux".into()]),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(after_disable.local_capabilities, vec!["os:linux"]);
+    assert_eq!(after_disable.max_ram_pct, 80.0);
+
+    // Edit RAM 80 -> 79 via partial patch; provider:codex must remain disabled.
+    let after_ram_edit = balancer
+        .patch_policy(BalancePolicyPatch {
+            max_ram_pct: Some(79.0),
+            max_cpu_pct: Some(85.0),
+            max_heavy_jobs: Some(2),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(after_ram_edit.max_ram_pct, 79.0);
+    assert_eq!(after_ram_edit.local_capabilities, vec!["os:linux"]);
+    assert!(!after_ram_edit.local_capabilities.contains(&"provider:codex".to_string()));
+    let persisted = balancer.policy().unwrap();
+    assert_eq!(persisted.max_ram_pct, 79.0);
+    assert_eq!(persisted.local_capabilities, vec!["os:linux"]);
+    let _ = std::fs::remove_dir_all(root);
+}

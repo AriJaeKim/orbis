@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Only normalized preferences enter this table. No transcript, attachment or model output.
 use super::*;
 use fw_core::secrets::redact_rule;

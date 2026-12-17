@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! T3 owns the source profiles. A CLI can rotate tokens and write sessions even on
 //! a read-only probe, so never give a child a writable home inside T3.
 use crate::{storage, t3_quota::T3QuotaConfig, threads::validate_id};

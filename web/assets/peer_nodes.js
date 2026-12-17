@@ -260,7 +260,7 @@
       const managed = boxes.map(box => "provider:" + box.value);
       const caps = policy.local_capabilities.filter(key => !managed.includes(key));
       for (const box of boxes) if (box.checked) caps.push("provider:" + box.value);
-      await request(V1_ROUTES.putDelegationBalancePolicy, {...policy, local_capabilities: caps}, "PUT");
+      await request(V1_ROUTES.putDelegationBalancePolicy, {local_capabilities: caps}, "PUT");
       status.textContent = "Shared providers saved.";
     } catch { status.textContent = "Could not save shared providers."; }
   };

@@ -106,14 +106,41 @@ test("live peer data is text only, and offline nodes drop stale workers", async 
   assert.deepEqual(JSON.parse(calls.at(-1).opts.body),{action:"unlink",node_id:"office"});
   assert.match(status.textContent, /Remote sign-out unconfirmed/);
 });
-test("sharing preserves unrelated balance policy and capabilities", async () => {
+test("sharing sends a partial local_capabilities patch without clobbering unrelated fields", async () => {
   const {section,share,boxes,calls} = mount();
   await section.ontoggle();
   assert.equal(boxes[0].checked,true);
   boxes[1].checked = true;
   await share.onsubmit(event);
   assert.equal(calls.at(-1).url, "/v1/delegation/balance/policy");
-  assert.deepEqual(JSON.parse(calls.at(-1).opts.body),{local_capabilities:["os:linux","provider:codex","provider:agy"],max_heavy_jobs:2});
+  assert.deepEqual(JSON.parse(calls.at(-1).opts.body),{local_capabilities:["os:linux","provider:codex","provider:agy"]});
+});
+
+test("disabling provider:codex then editing RAM 80->79 keeps provider:codex disabled", async () => {
+  const {section,share,boxes,calls} = mount();
+  await section.ontoggle();
+  assert.equal(boxes[0].checked, true);
+  // Disable provider:codex
+  boxes[0].checked = false;
+  await share.onsubmit(event);
+  const disablePatch = JSON.parse(calls.at(-1).opts.body);
+  assert.deepEqual(disablePatch, {local_capabilities:["os:linux"]});
+
+  // Verify web/index.html persistProEnvPolicyToDaemon sends only gate fields (no local_capabilities)
+  const indexHtml = fs.readFileSync(path.resolve(__dirname, "../web/index.html"), "utf8");
+  const match = indexHtml.match(/async function persistProEnvPolicyToDaemon\(\)[\s\S]*?\n    \}/);
+  assert.ok(match, "persistProEnvPolicyToDaemon must exist in web/index.html");
+  assert.doesNotMatch(match[0], /\.\.\._proEnvPolicyCache/, "must not spread stale full policy cache");
+  assert.match(match[0], /max_ram_pct/, "must patch max_ram_pct");
+  assert.doesNotMatch(match[0], /local_capabilities/, "RAM edit must not overwrite local_capabilities");
+
+  // Simulate daemon merge of both patches in sequence
+  let policy = {max_ram_pct: 80, max_cpu_pct: 85, max_heavy_jobs: 2, local_capabilities: ["os:linux", "provider:codex"]};
+  policy = {...policy, ...disablePatch};
+  const ramPatch = {max_ram_pct: 79, max_cpu_pct: 85, max_heavy_jobs: 2};
+  policy = {...policy, ...ramPatch};
+  assert.equal(policy.max_ram_pct, 79);
+  assert.deepEqual(policy.local_capabilities, ["os:linux"]);
 });
 
 test("read-only handoff and results stay on the local daemon", async () => {

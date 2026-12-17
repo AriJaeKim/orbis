@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Supplemental bytes only. Never truncate a task or part of a mandatory section.
 use crate::{dynamic_rag::RagPolicyStore, personal_rag, project_rules::Source};
 use serde_json::json;
