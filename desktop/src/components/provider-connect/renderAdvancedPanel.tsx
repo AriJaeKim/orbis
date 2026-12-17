@@ -262,7 +262,12 @@ export function renderAdvancedPanel({
                       </option>
                     ))}
                   </select>
-                  <p className="muted small">Default reasoning depth: low, medium, high{modelEffort(row.config.defaultModel, "xhigh") === "xhigh" && ", or xhigh"}.</p>
+                  <p className="muted small">
+                    Default reasoning depth:{" "}
+                    {modelEffort(row.config.defaultModel, "xhigh") === "xhigh"
+                      ? "low, medium, high, or xhigh."
+                      : "low, medium, or high."}
+                  </p>
                 </div>
 
                 </>}

@@ -21887,6 +21887,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     return k ? (k.charAt(0).toUpperCase() + k.slice(1)) : "Auto";
   }
   window.fwFormatEffortLabel = formatEffortLabel;
+  function isCarbonModelId(raw) {
+    const tail = String(raw || "").trim().split("/").pop().split(":")[0].toLowerCase();
+    return tail === "gemini-4-carbon";
+  }
   window.fwModelDisplayLabel = (prov, slug) => {
     const p = String(prov || "").trim();
     const s = String(slug || "").trim();
@@ -21915,6 +21919,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       });
       return out.length ? out : ["Auto"];
     }
+    if (isCarbonModelId(mod)) return ["Auto", "Low", "Medium", "High"];
     const lowFam = fam.toLowerCase();
     if (lowFam.includes("bonsai")) return ["Auto"];
     if (lowFam.includes("claude")) return ["Auto", "Low", "Medium", "High", "XHigh", "Max"];
@@ -21949,9 +21954,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       if (!rows.has(family)) rows.set(family, new Map());
       const models = rows.get(family);
       if (models.has(id)) return;
-      if (id === "gemini-4-carbon") {
-        const carbon = DEFAULT_T3_MODEL_CATALOG.find(m => m.id === id);
-        models.set(id, { ...carbon, provider: family, provider_group: family });
+      if (isCarbonModelId(id)) {
+        const carbon = DEFAULT_T3_MODEL_CATALOG.find(m => m.id === "gemini-4-carbon");
+        models.set(id, { ...carbon, id, provider: family, provider_group: family });
         return;
       }
       const levels = model.supported_effort_levels || model.efforts;

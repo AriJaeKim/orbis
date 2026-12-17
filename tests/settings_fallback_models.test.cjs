@@ -67,8 +67,17 @@ test("Carbon quick switch, schedule presets and stale discovery use the same mod
     assert.ok(presets[family].some(([id, label]) => id === "gemini-4-carbon" && label === "Gemini 4 Carbon"));
   }
   ctx.mergeModelCatalog({providers: [{provider: "antigravity", available: true,
-    models: [{id: "gemini-4-carbon", supported_effort_levels: ["xhigh"]}]}]});
-  assert.deepEqual([...window.fwModelEfforts("Gemini", "gemini-4-carbon")], ["Auto", "Low", "Medium", "High"]);
+    models: [
+      {id: "gemini-4-carbon", supported_effort_levels: ["xhigh"]},
+      {id: "google/gemini-4-carbon:latest", supported_effort_levels: ["xhigh"]},
+      {id: "models/Gemini-4-Carbon", supported_effort_levels: ["xhigh"]},
+    ]}]});
+  for (const id of ["gemini-4-carbon", "google/gemini-4-carbon:latest", "models/Gemini-4-Carbon"]) {
+    assert.deepEqual([...window.fwModelEfforts("Gemini", id)], ["Auto", "Low", "Medium", "High"]);
+    const row = window.FW_T3_MODEL_CATALOG.find(m => m.id === id);
+    assert.deepEqual([...row.efforts], ["auto", "low", "medium", "high"]);
+    assert.equal(row.default_effort, "high");
+  }
 });
 
 test("live catalog, registry, profiles, custom and local models share the fallback picker", () => {

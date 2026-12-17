@@ -153,7 +153,14 @@ pub const CARBON_DEFAULT: &str = "high";
 
 pub fn is_carbon(model: &str) -> bool {
     let tail = model.trim().rsplit('/').next().unwrap_or_default();
-    tail.split(':').next().is_some_and(|id| id.eq_ignore_ascii_case("gemini-4-carbon"))
+    let Some(id) = tail.split(':').next() else {
+        return false;
+    };
+    let base = id
+        .rsplit_once('-')
+        .filter(|(_, level)| EFFORTS.iter().any(|e| level.eq_ignore_ascii_case(e)))
+        .map_or(id, |(base, _)| base);
+    base.eq_ignore_ascii_case("gemini-4-carbon")
 }
 
 pub fn agy_effort<'a>(model: &str, effort: Option<&'a str>) -> Option<&'a str> {
@@ -669,6 +676,9 @@ mod tests {
         }
         assert_eq!(agy_effort("gemini-4-carbon", None), Some("high"));
         assert_eq!(agy_effort("antigravity/GEMINI-4-CARBON", Some("xhigh")), Some("high"));
+        assert_eq!(agy_effort("gemini-4-carbon-xhigh", Some("xhigh")), Some("high"));
+        assert_eq!(agy_effort("gemini-4-carbon-xhigh", None), Some("high"));
+        assert!(is_carbon("google/GEMINI-4-CARBON-XHIGH:latest"));
         assert_eq!(agy_effort("gemini-pro-orchestrator", Some("xhigh")), Some("xhigh"));
     }
 
