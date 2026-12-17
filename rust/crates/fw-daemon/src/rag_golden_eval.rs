@@ -249,9 +249,11 @@ fn corpus() -> Vec<Chunk> {
     chunks
 }
 
-fn build_symbols(path: &std::path::Path) {
+fn build_symbols(path: &std::path::Path, chunks: &[Chunk]) {
     let conn = Connection::open(path).unwrap();
     conn.execute_batch(SYMBOL_SCHEMA).unwrap();
+    conn.execute_batch("ALTER TABLE symbols ADD COLUMN embed_digest TEXT DEFAULT '';")
+        .unwrap();
     conn.execute(
         "INSERT INTO repos(name, root) VALUES ('orbis', 'orbis')",
         [],
@@ -285,6 +287,20 @@ fn build_symbols(path: &std::path::Path) {
         )
         .unwrap();
     }
+    // The synthetic embedder emits one digest per source file, shared by its symbols.
+    for (i, c) in chunks
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.domain == "symbols")
+    {
+        let updated = conn
+            .execute(
+                "UPDATE symbols SET embed_digest=?1 WHERE repo=?2 AND file=?3",
+                params![digest(i), c.project, c.file],
+            )
+            .unwrap();
+        assert!(updated > 0, "missing symbol fixture for {}", c.file);
+    }
 }
 
 fn build_docs(path: &std::path::Path, chunks: &[Chunk]) {
@@ -298,8 +314,9 @@ fn build_docs(path: &std::path::Path, chunks: &[Chunk]) {
     .unwrap();
     for (i, c) in chunks.iter().enumerate() {
         let id = i as i64 + 1;
-        // Source-file chunks are findable through the symbol index; only prose and config
-        // are full-text indexed, so exact-symbol queries exercise the symbol path.
+        if c.domain != "docs" {
+            continue;
+        }
         conn.execute(
             "INSERT INTO files VALUES (?2, ?1, 4000, 1)",
             params![c.file, c.project],
@@ -310,13 +327,11 @@ fn build_docs(path: &std::path::Path, chunks: &[Chunk]) {
             params![id, c.file, c.body, digest(i), c.project],
         )
         .unwrap();
-        if c.domain == "docs" {
-            conn.execute(
-                "INSERT INTO chunks_fts(rowid,heading,body,path) VALUES (?1,?2,?3,?4)",
-                params![id, c.heading, c.body, c.file],
-            )
-            .unwrap();
-        }
+        conn.execute(
+            "INSERT INTO chunks_fts(rowid,heading,body,path) VALUES (?1,?2,?3,?4)",
+            params![id, c.heading, c.body, c.file],
+        )
+        .unwrap();
     }
 }
 
@@ -485,7 +500,7 @@ fn fixture_with(embedder: Arc<dyn QueryEmbedder>, cross_project: bool) -> Fixtur
     let root = temp_root("golden-rag");
     let chunks = corpus();
     let symbols_db = root.join("symbols.sqlite3");
-    build_symbols(&symbols_db);
+    build_symbols(&symbols_db, &chunks);
     build_docs(&root.join("docs.sqlite3"), &chunks);
     let vectors = root.join("index").join("vectors");
     std::fs::create_dir_all(&vectors).unwrap();
