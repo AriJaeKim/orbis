@@ -477,7 +477,7 @@ fn respond_preflighted(
     let panel_dir = || effective_daemon_dir.or_else(|| modular_choices.map(|s| s.state_dir()))
         .or_else(|| rag_policy.map(RagPolicyStore::state_dir));
     if matches!(res, Resource::Approvals | Resource::ApprovalDecide(_) | Resource::Bookmarks | Resource::Skills
-        | Resource::RagTelemetry | Resource::TeamRoster | Resource::TeamInvite | Resource::TeamRole | Resource::GlassesHud) {
+        | Resource::UiTheme | Resource::RagTelemetry | Resource::TeamRoster | Resource::TeamInvite | Resource::TeamRole | Resource::GlassesHud) {
         return panels::respond(res, head, panel_dir(), now, snap, sessions, live_services, resource_telemetry);
     }
     if matches!(res, Resource::Cores | Resource::CoreVerify) {

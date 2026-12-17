@@ -444,6 +444,7 @@ fn test_initialize_tools_list_ping_and_cancelled_notification() {
         "preview_open",
         "preview_screenshot",
         "html_render",
+        "theme_set",
     ];
     let devices = names.iter().position(|&name| name == "device_list").unwrap();
     for t in &tools[devices..] {

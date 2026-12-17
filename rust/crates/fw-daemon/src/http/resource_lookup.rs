@@ -22,6 +22,7 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         crate::approval_inbox::APPROVAL_INBOX_PATH => Some(Resource::Approvals),
         "/v1/skills" => Some(Resource::Skills),
         "/v1/backlog/bookmarks" => Some(Resource::Bookmarks),
+        crate::ui_theme::UI_THEME_PATH => Some(Resource::UiTheme),
         "/v1/rag/telemetry" => Some(Resource::RagTelemetry),
         "/v1/team/roster" => Some(Resource::TeamRoster),
         "/v1/team/invite" => Some(Resource::TeamInvite),

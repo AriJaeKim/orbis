@@ -3,6 +3,7 @@ use super::*;
 mod skills;
 use crate::{
     approval_inbox as approvals, backlog_bookmarks as bookmarks, glasses_hud as hud,
+    ui_theme,
     team_collab as team,
 };
 use std::path::Path;
@@ -105,6 +106,11 @@ pub(super) fn respond(
             None => error(503, "endpoint_unavailable"),
             Some(dir) if head.method == "PUT" => bookmarks::respond_bookmarks_put(dir, head.body),
             Some(dir) => bookmarks::respond_bookmarks_get(dir),
+        },
+        Resource::UiTheme => match dir {
+            None => error(503, "endpoint_unavailable"),
+            Some(dir) if head.method == "PATCH" => ui_theme::respond_ui_theme_patch(dir, head.body),
+            Some(dir) => ui_theme::respond_ui_theme_get(dir),
         },
         Resource::TeamRoster | Resource::TeamInvite | Resource::TeamRole => {
             // Serialize load through atomic replacement, including concurrent HTTP workers.

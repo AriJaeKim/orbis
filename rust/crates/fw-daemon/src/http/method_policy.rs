@@ -6,6 +6,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
     match res {
         Resource::ApprovalDecide(_) | Resource::TeamInvite | Resource::TeamRole => method == "POST",
         Resource::Bookmarks | Resource::Skills => matches!(method, "GET" | "HEAD" | "PUT"),
+        Resource::UiTheme => matches!(method, "GET" | "HEAD" | "PATCH"),
         Resource::Approvals | Resource::RagTelemetry | Resource::TeamRoster | Resource::GlassesHud => matches!(method, "GET" | "HEAD"),
         Resource::Peers => matches!(method, "GET" | "POST"),
         Resource::DelegationBalancePolicy => method == "PUT",
