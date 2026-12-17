@@ -1,4 +1,4 @@
-import { pacingAliases } from "../pacingPersistence";
+import { pacingAliases } from "../registry";
 import { api } from "../api";
 import { count, object } from "./panelFeedModels";
 import { toggles, type Setting } from "./panelFeeds";
@@ -8,18 +8,21 @@ import {
 
 type Json = Record<string, unknown>;
 type PacingRegistry = Awaited<ReturnType<typeof api.providersPacing>>;
+type PacingSetting = Setting<ProviderPacingConfig> & { unverified: boolean };
 export const loadPacing = () => readPacing(null);
 
-async function readPacing(previous: PacingRegistry | null): Promise<Setting<ProviderPacingConfig>> {
+async function readPacing(previous: PacingRegistry | null): Promise<PacingSetting> {
   const [state, registry] = await Promise.all([toggles(), api.providersPacing().catch(() => null)]);
   // A failed registry refresh must not make a known independent hold disappear.
   return pacingSetting(state, registry ?? (previous && { ...previous, effective_verified: false }));
 }
 
-function pacingSetting(state: Json, registry: PacingRegistry | null): Setting<ProviderPacingConfig> {
+function pacingSetting(state: Json, registry: PacingRegistry | null): PacingSetting {
   const pacing = object(state.provider_pacing);
   if (state.provider_pacing !== pacing) throw new Error("Invalid provider pacing");
   const value = createDefaultProviderPacing();
+  const unverified = !registry || registry.effective_verified === false;
+  const warnings = unverified ? ["Effective pacing could not be verified. Separate holds may still apply."] : [];
   const ids = new Map<string, Record<string, string>>();
   for (const id of providerIds) {
     const aliases = pacingAliases(id);
@@ -42,10 +45,18 @@ function pacingSetting(state: Json, registry: PacingRegistry | null): Setting<Pr
       }
     }
     ids.set(id, owners);
-    const held = rows.some(p => p.mode === "hold") ||
-      aliases.some(alias => object(pacing[alias]).mode === "hold");
-    // Holds apply across aliases. Burn authority belongs to the exact provider.
-    const mode = held ? "hold" : row?.mode ?? object(pacing[owners.mode]).mode ?? "auto";
+    const held = rows.some(p => p.mode === "hold") || aliases.some(alias =>
+      object(pacing[alias]).mode === "hold" || registry?.persisted_modes?.[alias] === "hold");
+    // The status snapshot can lag a committed toggle. Only holds override an exact edit.
+    const mode = held ? "hold" : object(pacing[owners.mode]).mode ??
+      registry?.persisted_modes?.[owners.mode] ?? row?.mode ?? "auto";
+    const burnAlias = aliases.find(alias => alias !== owners.mode && (
+      object(pacing[alias]).mode === "burn" || registry?.persisted_modes?.[alias] === "burn" ||
+      rows.some(p => p.provider_id === alias && p.mode === "burn") ||
+      object(object(state.providers)[alias]).burn_mode === true));
+    if (burnAlias && mode !== "burn") {
+      warnings.push(`${burnAlias} Burn can still prioritize ${id} in cloud routing. Refill uses its own provider mode.`);
+    }
     if (mode !== "normal" && (typeof mode !== "string" || !Object.prototype.hasOwnProperty.call(paceModes, mode))) {
       throw new Error("Unsupported provider mode");
     }
@@ -56,9 +67,8 @@ function pacingSetting(state: Json, registry: PacingRegistry | null): Setting<Pr
     config.maxParallelStreams = count(saved.max_streams);
   }
   return {
-    value,
-    note: !registry || registry.effective_verified === false
-      ? "Effective pacing could not be verified. Separate holds may still apply." : undefined,
+    value, unverified,
+    note: warnings.join(" ") || undefined,
     async save(next) {
       const changes: Json = {};
       const edits = new Map<string, Json>();
@@ -87,19 +97,19 @@ function pacingSetting(state: Json, registry: PacingRegistry | null): Setting<Pr
         if (!isProviderPacingDirty(value, current.value)) throw error;
         return { ...current, note: ["Save unconfirmed. Showing reloaded pacing settings.", current.note].join(" ").trim() };
       }
-      let current: Setting<ProviderPacingConfig>;
+      let current: PacingSetting;
       try {
         current = await readPacing(registry);
       } catch {
-        return { ...pacingSetting(committed, registry),
-          note: "Pacing settings saved. Refresh failed. Showing saved limits and last known modes. Check holds before resuming work." };
+        const fallback = pacingSetting(committed, registry && { ...registry, effective_verified: false });
+        return { ...fallback, note: `Pacing settings saved. Refresh failed. ${fallback.note}` };
       }
       const notes = current.note ? [`Pacing settings saved. ${current.note}`] : [];
       for (const id of providerIds) {
         const patch = edits.get(id)!;
         const actual = current.value[id];
         if (patch.mode && actual.mode !== (patch.mode === "normal" ? "auto" : patch.mode)) {
-          const status = current.note ? "was last seen in" : "is still in";
+          const status = current.unverified ? "was last seen in" : "is still in";
           notes.push(`${id} ${status} ${paceModes[actual.mode]} mode. Check separate provider holds.`);
         }
         if (("hard_cap_pct" in patch && actual.hardCapPct !== patch.hard_cap_pct) ||
@@ -108,7 +118,7 @@ function pacingSetting(state: Json, registry: PacingRegistry | null): Setting<Pr
           notes.push(`${id} limits differ from the request. Showing reloaded values.`);
         }
       }
-      return { ...current, note: notes.join(" ") };
+      return { ...current, note: notes.join(" ") || undefined };
     },
   };
 }
