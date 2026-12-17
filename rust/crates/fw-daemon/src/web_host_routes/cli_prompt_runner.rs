@@ -2,6 +2,8 @@
 
 use super::*;
 
+pub(super) mod live;
+
 impl StdCliPromptRunner {
     fn provider_auth(&self, program: &str) -> Result<Option<crate::t3_provider::Auth>, PromptError> {
         let quota = match (&self.path_override, self.codex_api_dir.as_deref()) {
@@ -71,6 +73,7 @@ impl CliPromptRunner for StdCliPromptRunner {
         let program;
         let mut resolved_model_override: Option<String> = None;
 
+        let live = live::current(request, effective_trace);
         let mut api_key = None;
         let mut auth = None;
         let (mut cmd, stdin_prompt): (Command, Option<String>) = if let Some(id) =
@@ -172,6 +175,9 @@ impl CliPromptRunner for StdCliPromptRunner {
             let (provider_program, mut direct_args) = build_cli_command_spec_for_mode(request, stream_json)?;
             program = provider_program;
             auth = self.provider_auth(program)?;
+            if live.is_some() {
+                direct_args = vec!["app-server".to_owned()];
+            }
             let scheduled_claude = self.scheduled && program == "claude";
             if scheduled_claude {
                 // Check once before selecting direct, Node, or Windows stdin shim arguments.
@@ -200,6 +206,9 @@ impl CliPromptRunner for StdCliPromptRunner {
                 ResolvedCliTarget::CmdShim(cmd_path) => {
                     let (_, mut stdin_args, stdin_prompt) =
                         build_cli_stdin_command_spec_for_mode(request, stream_json)?;
+                    if live.is_some() {
+                        stdin_args = direct_args;
+                    }
                     if scheduled_claude {
                         stdin_args.splice(..0, SCHEDULED_CLAUDE_ARGS.map(str::to_owned));
                     }
@@ -210,7 +219,11 @@ impl CliPromptRunner for StdCliPromptRunner {
             }
         };
 
-        prompt_budget::validate(&cmd, stdin_prompt.as_deref())?;
+        let live_prompt = live.as_ref().map(|_| format_cli_prompt_with_history(&request.prompt, &request.history));
+        prompt_budget::validate(&cmd, live_prompt.as_deref().or(stdin_prompt.as_deref()))?;
+        if live.is_some() {
+            cmd.stdin(Stdio::piped());
+        }
 
         // Image references for providers without a native image flag are relative to
         // the upload directory. Attachment preparation stores them in one directory.
@@ -298,7 +311,7 @@ impl CliPromptRunner for StdCliPromptRunner {
 
         // An argv prompt is delivered by spawn. A piped prompt remains
         // recoverable until a writer can start sending it.
-        if stdin_prompt.is_none() {
+        if live.is_none() && stdin_prompt.is_none() {
             handoff();
         }
 
@@ -322,6 +335,9 @@ impl CliPromptRunner for StdCliPromptRunner {
             "status", &format!("Running {} CLI", request.provider), "", "running", 0,
         ).with_execution(route));
 
+        if let (Some(session), Some(prompt), Some(store)) = (live, live_prompt, effective_trace) {
+            return session.run(self, &mut child, request, prompt, store, started, handoff, image_base);
+        }
         let input = if let Some(prompt) = stdin_prompt {
             Some(write_input(child.child_mut().stdin.take(), prompt, handoff)?)
         } else {

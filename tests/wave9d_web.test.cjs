@@ -30,7 +30,7 @@ function dom(fetchImpl) {
   const document = { createElement: element, createTextNode: String, body: element("body") };
   const calls = [];
   const fetchOptions = [];
-  const context = vm.createContext({ AbortController, document, window: {}, fwPrivateFetch: async (url, options) => {
+  const context = vm.createContext({ TextDecoder, AbortController, document, window: {}, fwPrivateFetch: async (url, options) => {
     calls.push(url);
     fetchOptions.push(options);
     if (fetchImpl) return fetchImpl(url, options);
@@ -227,4 +227,20 @@ test("edited dashboard scripts compile in their original scopes", () => {
   for (const match of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)) {
     if (markers.some(marker => match[1].includes(marker))) new vm.Script(match[1]);
   }
+});
+
+test("a slash-prefixed drive path opens the scoped document with a line number", async () => {
+  const { document, appendInlineRich, calls } = dom();
+  const root = document.createElement("div");
+  appendInlineRich(root, "[source](/C:/my%20repo/main.rs:2)");
+  await root.children[0].click();
+  assert.deepEqual(calls, ["/v1/workspace/file?path=C%3A%2Fmy%20repo%2Fmain.rs"]);
+});
+
+test("only Windows PowerShell trace output repairs misdecoded UTF-8", () => {
+  const { window } = dom();
+  const bad = "a\u00e2\u20ac\u201d\u65e5";
+  assert.equal(window.fwThreadMedia.shellText("powershell.exe -Command Get-Content", bad), "a\u2014\u65e5");
+  assert.equal(window.fwThreadMedia.shellText("pwsh.exe", bad), bad);
+  assert.equal(window.fwThreadMedia.shellText("powershell", "caf\u00e9"), "caf\u00e9");
 });

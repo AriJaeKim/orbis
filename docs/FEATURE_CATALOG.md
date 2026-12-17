@@ -136,7 +136,9 @@ The [Model Drift panel](../web/assets/model_drift_panel.js) reads health, saves 
 
 Delegate targets include Claude, Codex and Gemini (Agy). Qwen4/Colibri, Bonsai, Colab and registered loopback HTTP providers receive bounded text only. Text-only requests never fall back to a CLI. Custom CLIs need a loopback text bridge. Add endpoints under Providers and select a worker in Web delegation settings or Desktop Threads.
 
-Auto routing uses task tiers. Pro rules can be saved and reloaded, but dispatch ignores those rows.
+Interactive Codex turns send queued text through `turn/steer`. Only a matching turn acknowledgment removes the message. Unaccepted input stays available for the next turn.
+
+Auto routing uses task tiers. Unpinned Codex research uses Astra 6.3. Pro rules can be saved and reloaded, but dispatch ignores those rows.
 
 **Auto classification (Live & Wired).** `POST /v1/auto/classify`, Auto prompts, dispatch and slot refill share [category selection](../rust/crates/fw-daemon/src/auto_policy/classification.rs). Standard daemon builds include GLiClass. To opt in, set `FW_DECISION_MODEL_DIR` to a trusted absolute local directory containing `model.onnx` and `tokenizer.json` and `ORT_DYLIB_PATH` to the absolute local ONNX Runtime 1.24+ library. Restart after changes. The daemon caches the first load result. High-risk work skips inference. Missing artifacts, uncertain predictions and builds without `onnx-decision` use deterministic rules. Check `backend`, `confidence` and `fallback_reason` in the response. Category suggestions cannot relax confirmation, provider restrictions or Claude ML isolation.
 
@@ -186,6 +188,8 @@ Source · [rag_indexer](../rust/crates/fw-daemon/src/rag_indexer.rs), [rag_sqlit
 SQLite FTS5 supports lexical lookup.
 
 Hybrid RRF combines ranked results with compact int8 vector search.
+
+Hybrid retrieval searches conversations and the code index concurrently. Slow conversation scans yield to indexed results within the existing stage budget.
 
 Each project has a pinned **Orchestrator** thread. Project Prompter and Chat share its history on web, mobile and desktop.
 

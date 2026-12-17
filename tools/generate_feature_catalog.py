@@ -151,7 +151,10 @@ def evidence(settings, tools):
         "loopback HTTP providers receive bounded text only. Text-only requests never fall back to a CLI. "
         "Custom CLIs need a loopback text bridge. "
         "Add endpoints under Providers and select a worker in Web delegation settings or Desktop Threads.",
-        "Auto routing uses task tiers. Pro rules can be saved and reloaded, but dispatch ignores those rows.",
+        "Interactive Codex turns send queued text through `turn/steer`. Only a matching turn "
+        "acknowledgment removes the message. Unaccepted input stays available for the next turn.",
+        "Auto routing uses task tiers. Unpinned Codex research uses Astra 6.3. "
+        "Pro rules can be saved and reloaded, but dispatch ignores those rows.",
         "**Auto classification (Live & Wired).** `POST /v1/auto/classify`, "
         "Auto prompts, dispatch and slot refill share [category "
         "selection](../rust/crates/fw-daemon/src/auto_policy/classification.rs). "
@@ -212,6 +215,11 @@ def evidence(settings, tools):
         details[KNOWLEDGE].append("SQLite FTS5 supports lexical lookup.")
     if "int8" in atlas.production(DAEMON / "rag_vector_provider.rs") and "HybridRrf" in dynamic:
         details[KNOWLEDGE].append("Hybrid RRF combines ranked results with compact int8 vector search.")
+    if "start_thread_search(" in dynamic:
+        details[KNOWLEDGE].append(
+            "Hybrid retrieval searches conversations and the code index concurrently. "
+            "Slow conversation scans yield to indexed results within the existing stage budget."
+        )
     if "orchestrator_thread_id" in atlas.production(DAEMON / "http/projects.rs") and (
         "fwProjectOrchestrator" in atlas.read(ROOT / "web/index.html")
         and "orchestratorThreadId" in atlas.read(ROOT / "desktop/src/App.tsx")

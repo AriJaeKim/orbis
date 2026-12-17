@@ -235,6 +235,18 @@ impl PromptSteerQueue {
         before - bucket.awaiting_ack.len()
     }
 
+    pub(super) fn reserve_live(self: &Arc<Self>, target: &str) -> Option<SteerReservation> {
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bucket = inner.buckets.get_mut(target)?;
+        let item = bucket.items.pop_front()?;
+        bucket.reserved += 1;
+        Some(SteerReservation {
+            queue: Arc::clone(self),
+            target: target.to_owned(),
+            items: vec![item],
+        })
+    }
+
     /// Append queued input in delivery order and return the steers applied to this turn.
     /// The active-thread guard serializes turns for the same thread.
     pub(super) fn apply_to_prompt(
@@ -382,7 +394,7 @@ impl PromptSteerQueue {
 pub(super) struct SteerReservation {
     queue: Arc<PromptSteerQueue>,
     target: String,
-    items: Vec<PromptSteerItem>,
+    pub(super) items: Vec<PromptSteerItem>,
 }
 
 impl SteerReservation {
