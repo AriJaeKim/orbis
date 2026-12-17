@@ -38,7 +38,7 @@ pub(super) fn tool() -> Value {
         "dispatch_t3",
         concat!(
             "Prepare with prompt, task_kind, risk_level and can_isolate. ",
-            "Launch once only if launch=true using transport and the original task. ",
+            "Launch once only if launch=true using transport and the original task. Append oss_reuse_check to the task when returned. ",
             "On ambiguous launch repeat prepare and reconcile by run_id. ",
             "Only after the host confirms no launch occurred and prevents any late launch, ",
             "send not_started with the original client_request_id and run_id to release capacity. ",

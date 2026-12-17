@@ -142,6 +142,7 @@ mod resource_telemetry;
 mod tailnet_dispatch;
 mod workload_balancer;
 pub mod tls;
+pub mod oss_reuse;
 pub mod toggles;
 mod tokens;
 pub mod updater;

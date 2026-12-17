@@ -18022,6 +18022,16 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         <div class="settings-page is-active" id="settingsPageGeneral" role="tabpanel" aria-labelledby="settingsTabGeneral" data-settings-page-panel="general">
 
           <div class="fw-settings-tier-head">Everyday</div>
+          <div class="setting-group">
+            <div class="setting-group-label">OSS reuse</div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-name" id="ossReuseLabel">Check OSS projects before building (permissive licenses only)</div>
+                <div class="setting-desc" id="ossReuseHelp">Ask workers to look for reusable code, verify licenses and credit sources before implementation.</div>
+              </div>
+              <button type="button" class="hw-toggle" id="ossReuseCheck" role="switch" aria-checked="true" aria-labelledby="ossReuseLabel" aria-describedby="ossReuseHelp" disabled></button>
+            </div>
+          </div>
           <!-- Experience Tier (4-in-row) -->
           <div class="setting-group">
             <div class="setting-group-label">Experience Presets</div>
@@ -25166,45 +25176,48 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   }
 
   const delegatePreference = $("fleetDelegatePreference");
-  const delegatePreferenceKey = "prefer_local_colab_mesh_delegates";
-  let delegateRevision = 0;
-
-  function renderDelegatePreference(enabled) {
-    delegatePreference.setAttribute("aria-checked", String(enabled));
-    delegatePreference.querySelector(".hw-toggle").setAttribute("aria-checked", String(enabled));
-  }
-
-  function hydrateDelegatePreference(settings, revision = delegateRevision) {
-    const enabled = settings?.[delegatePreferenceKey];
-    if (typeof enabled !== "boolean" || delegatePreference.disabled || revision !== delegateRevision) return;
-    renderDelegatePreference(enabled);
-  }
-
-  delegatePreference.addEventListener("click", async () => {
-    if (delegatePreference.disabled) return;
-    const enabled = delegatePreference.getAttribute("aria-checked") !== "true";
-    delegateRevision++;
-    delegatePreference.disabled = true;
-    renderDelegatePreference(enabled);
-    try {
-      const response = await fetch("/v1/toggles", {
-        method: "PATCH", credentials: "same-origin", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ [delegatePreferenceKey]: enabled }),
-        signal: window.AbortSignal?.timeout?.(4000)
-      });
-      if (!response.ok || (await response.json()).toggles?.[delegatePreferenceKey] !== enabled) throw Error();
-    } catch {
-      renderDelegatePreference(!enabled);
-      showToast("Could not save the delegate preference. Restored the previous setting.");
-    } finally {
-      delegatePreference.disabled = false;
+  function bindDaemonSwitch(button, key, label) {
+    let revision = 0, saving = false;
+    function render(enabled) {
+      button.setAttribute("aria-checked", String(enabled));
+      button.querySelector(".hw-toggle")?.setAttribute("aria-checked", String(enabled));
     }
-  });
+    function hydrate(settings, expected = revision) {
+      const enabled = settings?.[key];
+      if (typeof enabled !== "boolean" || saving || expected !== revision) return;
+      render(enabled);
+      button.disabled = false;
+    }
+    button.addEventListener("click", async () => {
+      if (button.disabled || saving) return;
+      const enabled = button.getAttribute("aria-checked") !== "true";
+      revision++;
+      saving = button.disabled = true;
+      render(enabled);
+      try {
+        const response = await fetch("/v1/toggles", {
+          method: "PATCH", credentials: "same-origin", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ [key]: enabled }),
+          signal: window.AbortSignal?.timeout?.(4000)
+        });
+        if (!response.ok || (await response.json()).toggles?.[key] !== enabled) throw Error();
+      } catch {
+        render(!enabled);
+        showToast("Could not save " + label + ". Restored the previous setting.");
+      } finally {
+        saving = button.disabled = false;
+      }
+    });
+    return { hydrate, revision: () => revision };
+  }
+  const delegateSwitch = bindDaemonSwitch(delegatePreference, "prefer_local_colab_mesh_delegates", "the delegate preference");
+  const hydrateDelegatePreference = delegateSwitch.hydrate;
+  const ossSwitch = bindDaemonSwitch($("ossReuseCheck"), "oss_reuse_check", "the OSS reuse check");
 
   async function hydrateLiveMaximizeUsage() {
     if (!maxUsageLive()) return;
     const revision = maxUsageRevision;
-    const preferenceRevision = delegateRevision;
+    const preferenceRevision = delegateSwitch.revision(), ossRevision = ossSwitch.revision();
     try {
       const response = await fetch("/v1/toggles", {
         cache: "no-store",
@@ -25214,6 +25227,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       if (!response.ok) return;
       const settings = (await response.json()).toggles;
       hydrateDelegatePreference(settings, preferenceRevision);
+      ossSwitch.hydrate(settings, ossRevision);
       const saved = settings?.maximize_usage;
       if (revision !== maxUsageRevision || typeof saved?.enabled !== "boolean") return;
       state.maximizeUsage.enabled = saved.enabled;
@@ -43620,6 +43634,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   function hydrateFromLive(data, opts) {
     if (fwDemoActive() || fwSyntheticSnapshot(data)) return;
     hydrateDelegatePreference(data?.toggles);
+    ossSwitch.hydrate(data?.toggles);
     renderFallbackModels(data);
     const forceRender = !!(opts && opts.force);
     if (!forceRender && shouldSkipBackgroundHydrate()) {

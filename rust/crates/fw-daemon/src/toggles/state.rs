@@ -238,6 +238,10 @@ pub struct ToggleState {
     #[serde(default = "default_true")]
     pub auto_dispatch_feature_requests: bool,
     #[serde(default = "default_true")]
+    pub oss_reuse_check: bool,
+    #[serde(default = "crate::oss_reuse::defaults")]
+    pub oss_reuse_licenses: Vec<String>,
+    #[serde(default = "default_true")]
     pub share_tailscale_local_llms: bool,
     #[serde(default)]
     pub fleet_sharing: FleetSharingConfig,
@@ -297,6 +301,8 @@ impl Default for ToggleState {
             gate_queue_enabled: false,
             token_cache_economics_enabled: false,
             auto_dispatch_feature_requests: true,
+            oss_reuse_check: true,
+            oss_reuse_licenses: crate::oss_reuse::defaults(),
             share_tailscale_local_llms: true,
             fleet_sharing: FleetSharingConfig::default(),
             providers: BTreeMap::new(),
@@ -328,6 +334,7 @@ impl Default for ToggleState {
 impl ToggleState {
     /// Validate schema version, provider count/keys, and per-provider settings.
     pub fn validate(&self) -> Result<(), ToggleError> {
+        crate::oss_reuse::validate(&self.oss_reuse_licenses)?;
         if let Some(quote) = self.maximize_usage.as_ref().and_then(|m| m.cache_quote.as_ref()) {
             quote.validate()?;
         }
@@ -470,6 +477,10 @@ pub struct TogglePatch {
     pub token_cache_economics_enabled: Option<bool>,
     #[serde(default)]
     pub auto_dispatch_feature_requests: Option<bool>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub oss_reuse_check: Option<bool>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub oss_reuse_licenses: Option<Vec<String>>,
     #[serde(default)]
     pub share_tailscale_local_llms: Option<bool>,
     #[serde(default)]
@@ -540,8 +551,11 @@ where
 }
 
 impl TogglePatch {
-    /// Validate provider keys, provider patch count, fleet sharing keys, and numeric CU cap bounds.
+    /// Validate partial settings before applying them to the store.
     pub fn validate(&self) -> Result<(), ToggleError> {
+        if let Some(ids) = &self.oss_reuse_licenses {
+            crate::oss_reuse::validate(ids)?;
+        }
         if let Some(quote) = self.maximize_usage.as_ref().and_then(|m| m.cache_quote.as_ref()) {
             quote.validate()?;
         }

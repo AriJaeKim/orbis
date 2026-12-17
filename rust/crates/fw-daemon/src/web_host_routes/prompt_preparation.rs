@@ -50,6 +50,7 @@ pub(super) fn prepare_prompt(
     truncate_to: Option<usize>,
     options: &PromptOptions,
     auto_route_policy: Option<&AutoRoutePolicy>,
+    settings: Option<&ToggleState>,
     target: PromptTarget,
     history: Vec<ChatMessage>,
 ) -> Result<(ResolvedPromptRequest, PromptAugmentation), Response> {
@@ -131,6 +132,11 @@ pub(super) fn prepare_prompt(
     let rag_trace_payload =
         build_rag_trace_payload(&rag_result.trace, pre_rag_prompt_len, &rag_result.prompt);
     prompt_text = rag_result.prompt;
+    if req.read_only != Some(true) && crate::oss_reuse::is_build(&rag_category, raw_prompt)
+        && let Some(settings) = settings
+    {
+        crate::oss_reuse::append(&mut prompt_text, settings);
+    }
     if let (Some(pid), Some(cfg)) = (prompt_id, config) {
         cfg.prompt_trace_store.record_rag_stage_with_trace(
             pid,

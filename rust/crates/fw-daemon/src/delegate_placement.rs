@@ -247,6 +247,7 @@ fn place_admitted_delegate(
     {
         return Err(error(409, "claude_ml_context_excluded"));
     }
+    let mut build = input.task_kind.is_some_and(|kind| kind.requires_worktree(false));
     let mut pinned = None;
     let text_only = packet_allowed && isolation.is_none() && input.worktree.is_none()
         && matches!(input.permission_mode, None | Some(PermissionMode::ReadOnly));
@@ -288,6 +289,7 @@ fn place_admitted_delegate(
             })
             .map_err(|(status, code)| error(status, code))?;
         if input.task_kind.is_none() {
+            build = crate::oss_reuse::is_build(&route_policy.category, &packet_prompt);
             task.task_kind = DispatchEvalRequest::inferred(&route_policy.category, task.paths()).task_kind;
         }
         if admitted.auto_adjust_capabilities {
@@ -532,6 +534,12 @@ fn place_admitted_delegate(
             "isolation": {"mode": "none"},
             "target_node": "local",
         }))));
+    }
+    if build && mode != PermissionMode::ReadOnly && input.text_only != Some(true)
+        && let Some(store) = toggles
+    {
+        let settings = store.load().map_err(|_| error(503, "auto_routing_unavailable"))?;
+        crate::oss_reuse::append(&mut input.prompt, &settings);
     }
     if let Some(paths) = input.touched_paths.as_deref().filter(|paths| !paths.is_empty()) {
         input.prompt.push_str("\nFile ownership (only these paths): ");

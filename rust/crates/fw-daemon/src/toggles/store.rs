@@ -165,6 +165,12 @@ impl ToggleStore {
         if let Some(v) = patch.gate_queue_enabled {
             next.gate_queue_enabled = v;
         }
+        if let Some(enabled) = patch.oss_reuse_check {
+            next.oss_reuse_check = enabled;
+        }
+        if let Some(ids) = &patch.oss_reuse_licenses {
+            next.oss_reuse_licenses.clone_from(ids);
+        }
         if let Some(v) = patch.auto_dispatch_feature_requests {
             next.auto_dispatch_feature_requests = v;
         }
