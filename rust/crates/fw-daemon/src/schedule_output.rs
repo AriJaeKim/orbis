@@ -673,34 +673,6 @@ fn sanitize_full(raw: &str) -> String {
     text
 }
 
-/// Ensure `.started` exists without replacing an existing inode (renaming over
-/// it on Unix would unlink a live flock held in `commit_claims`/`manual_claims`).
-fn ensure_started_marker(path: &Path, schedule_id: &str, occurrence_id: &str) {
-    let Ok(file) = output_path(path, schedule_id, occurrence_id) else {
-        return;
-    };
-    let marker = file.with_extension("started");
-    if crate::storage::ensure_dir_no_reparse(marker.parent().unwrap()).is_err()
-        || crate::storage::regular_exists_no_follow(&marker).unwrap_or(true)
-    {
-        return;
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    if let Ok((f, _)) = crate::storage::regular(&marker, &mut opts) {
-        let _ = f.sync_all();
-        #[cfg(unix)]
-        if let Some(parent) = marker.parent() {
-            let _ = crate::storage::sync_dir(parent);
-        }
-    }
-}
-
 // Canonical occurrence tokens contain colons, illegal in Windows file names.
 // The monotonic run number is unique within a schedule.
 pub(super) fn output_path(store: &Path, id: &str, occ: &str) -> io::Result<PathBuf> {
