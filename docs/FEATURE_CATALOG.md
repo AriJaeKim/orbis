@@ -13,10 +13,10 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | MCP tools | 60 |
 | CLI commands | 15 |
 | Web tabs | 5 |
-| Settings groups | 55 |
+| Settings groups | 56 |
 | Desktop views | 8 |
 | Desktop panels | 31 |
-| Test suites (files) | 397 |
+| Test suites (files) | 398 |
 
 Workspace · `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
 
@@ -26,7 +26,7 @@ Route families follow the architecture map. Each namespace groups single-segment
 
 These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. Tauri commands need registration and a reachable literal call (including known bridges). Caller-only names indicate drift. API families need dispatch and a client request for each client-facing literal or prefix. A prefix match does not establish use of each action or HTTP method. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Hook modes need shim dispatch, compatible CLI events, matching config consumption, an authenticated handler, a mounted editor and custom creation. Curated loops need a resolved Rust prompt, persisted opt-in, authenticated editing and custom creation, and a scheduler that collects due work and executes prompts. Record-only dispatch cannot qualify. Legacy includes duplicate controls and aliases that may still serve callers.
 
-Found client requests for **201 of 209** distinct literals or dynamic prefixes across the full API. **31 of 31** desktop panels have reachable mounts before behavioral overrides. The scorecard uses registered, called successors for /api/(root). The legacy URLs have no callers. Static checks determine **305** entries. Manifest overrides determine **9** entries.
+Found client requests for **201 of 209** distinct literals or dynamic prefixes across the full API. **31 of 31** desktop panels have reachable mounts before behavioral overrides. The scorecard uses registered, called successors for /api/(root). The legacy URLs have no callers. Static checks determine **306** entries. Manifest overrides determine **9** entries.
 
 | Surface | Live & Wired | Built / Unwired | Partially Wired / Drifted | Dead / Legacy | Total |
 | --- | --- | --- | --- | --- | --- |
@@ -34,14 +34,14 @@ Found client requests for **201 of 209** distinct literals or dynamic prefixes a
 | MCP tools | 60 | 0 | 0 | 0 | 60 |
 | CLI commands | 15 | 0 | 0 | 0 | 15 |
 | Web tabs | 5 | 0 | 0 | 0 | 5 |
-| Settings groups | 52 | 0 | 3 | 0 | 55 |
+| Settings groups | 53 | 0 | 3 | 0 | 56 |
 | Tauri commands | 41 | 0 | 0 | 0 | 41 |
 | Desktop views | 7 | 1 | 0 | 0 | 8 |
 | Desktop panels | 30 | 0 | 1 | 0 | 31 |
 | Hook modes | 12 | 0 | 0 | 0 | 12 |
 | Curated loops | 16 | 0 | 0 | 0 | 16 |
 | Mobile shells and screens | 6 | 1 | 0 | 0 | 7 |
-| **Total** | 303 | 3 | 8 | 0 | 314 |
+| **Total** | 304 | 3 | 8 | 0 | 315 |
 
 <details><summary>Per-surface status matrix (API families omit the leading slash)</summary>
 
@@ -217,7 +217,7 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 | Suite | Files | Discovery |
 | --- | --- | --- |
 | Python | 69 | `tests/test_*.py` |
-| Web | 96 | `tests/*.test.*` |
+| Web | 97 | `tests/*.test.*` |
 | Android web settings | 1 | `tests/fw_android/*.test.js` |
 | Rust integration | 50 | `rust/crates/*/tests/*.rs` |
 | Desktop | 172 | `desktop/src/**/*.test.*` |
