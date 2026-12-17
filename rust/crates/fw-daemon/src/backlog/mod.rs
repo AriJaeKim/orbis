@@ -13,6 +13,7 @@ mod tests;
 pub(crate) use routes::{respond, save_prompt};
 pub use scheduled_work::{Backlogged, enqueue_scheduled, schedule_source};
 pub use snapshot::{Document, backlog_documents};
+pub(crate) use snapshot::ActiveBacklogRow;
 
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};

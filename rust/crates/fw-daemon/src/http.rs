@@ -26,6 +26,7 @@ mod auth;
 mod peers;
 mod authority;
 mod dispatch_pool;
+pub(crate) mod project_counts;
 pub(crate) mod projects;
 mod status;
 mod worktree_activity;

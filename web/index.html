@@ -56161,12 +56161,165 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   }
 
   let projectSync = null;
+  let projectCounts = {};
+
+  function projectMatchKeys(p) {
+    const exact = new Set();
+    const terms = new Set();
+    const addSlug = (raw) => {
+      const clean = String(raw || "").trim().toLowerCase();
+      if (clean.length < 2) return;
+      exact.add(clean);
+      const slashLeaf = clean.split(/[\\/]/).pop()?.trim();
+      if (slashLeaf && slashLeaf.length >= 2) exact.add(slashLeaf);
+    };
+    addSlug(p.id);
+    addSlug(p.workspace);
+    if (p.repoTag) {
+      for (const part of String(p.repoTag).split(/[·|,;]/)) {
+        const clean = part.trim();
+        if (!clean || /^(workspace|active threads)$/i.test(clean)) continue;
+        addSlug(clean);
+      }
+    }
+    if (Array.isArray(p.matchTerms)) {
+      for (const t of p.matchTerms) {
+        addSlug(t);
+        const low = String(t || "").trim().toLowerCase();
+        if (low.length >= 3) terms.add(low);
+      }
+    }
+    if (p.name) {
+      const low = String(p.name).trim().toLowerCase();
+      if (low.length >= 3) terms.add(low);
+      for (const part of String(p.name).split(/[\/·|()]/)) {
+        const clean = part.trim().toLowerCase();
+        if (clean.length >= 3) {
+          terms.add(clean);
+          exact.add(clean);
+        }
+      }
+    }
+    return { exact, terms };
+  }
+
+  function matchLiveRowToProject(row, allProjects) {
+    if (!row || typeof row !== "object") return null;
+    const pid = String(row.project_id || "").trim();
+    if (pid) {
+      const byId = allProjects.find((proj) => proj.id === pid);
+      if (byId) return byId.id;
+      return null;
+    }
+    const rowId = String(row.thread_id || row.id || "").trim();
+    if (rowId) {
+      const byMain = allProjects.find((proj) => proj.mainThreadId === rowId || proj.orchestrator_thread_id === rowId);
+      if (byMain) return byMain.id;
+    }
+    const repoRaw = String(row.repo || row.tag || row.project || row.workspace || "").trim().toLowerCase();
+    const repoLeaf = repoRaw.split(/[\\/]/).pop()?.trim() || "";
+    const cwdRaw = String(row.cwd || row.worktree_path || row.worktree || "").trim().toLowerCase();
+    const cwdSegs = new Set(cwdRaw.split(/[\\/]/).map((s) => s.trim()).filter((s) => s.length >= 2));
+    const titleRaw = String(row.title || row.name || row.headRefName || "").trim().toLowerCase();
+
+    const keysByProj = allProjects.map((proj) => ({ id: proj.id, ...projectMatchKeys(proj) }));
+    if (repoRaw) {
+      const hits = keysByProj.filter((k) => k.exact.has(repoRaw) || (repoLeaf && k.exact.has(repoLeaf)));
+      if (hits.length === 1) return hits[0].id;
+    }
+    if (cwdSegs.size) {
+      const hits = keysByProj.filter((k) => [...k.exact].some((key) => cwdSegs.has(key)));
+      if (hits.length === 1) return hits[0].id;
+    }
+    if (titleRaw) {
+      const hits = keysByProj.filter((k) => [...k.terms].some((term) => term.length >= 3 && titleRaw.includes(term)));
+      if (hits.length === 1) return hits[0].id;
+    }
+    return null;
+  }
+
+  function projectLiveThreads(p) {
+    const manual = Array.isArray(p.threads) ? p.threads : [];
+    const seen = new Set();
+    const result = [];
+    const pushUnique = (item) => {
+      const key = String(item.thread_id || item.id || "").trim();
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      result.push(item);
+    };
+    if (p.mainThreadId) {
+      pushUnique({ id: p.mainThreadId, title: p.name, role: "Orchestrator", status: "linked", isMain: true });
+    }
+    for (const t of manual) pushUnique(t);
+    const liveSources = [
+      ...(Array.isArray(liveQueueData?.threads) ? liveQueueData.threads : (Array.isArray(window.__fwAllThreads) ? window.__fwAllThreads : [])),
+      ...(Array.isArray(window.__fwAllAdhocThreads) ? window.__fwAllAdhocThreads : [])
+    ];
+    for (const row of liveSources) {
+      if (!row || row.archived) continue;
+      if (matchLiveRowToProject(row, projects) === p.id) {
+        pushUnique({
+          id: row.thread_id || row.id,
+          thread_id: row.thread_id || row.id,
+          title: row.title || row.name || row.thread_id || row.id || "Thread",
+          role: row.role || row.provider || "Thread",
+          status: row.status || row.state || "active",
+          autoMatched: true
+        });
+      }
+    }
+    return result;
+  }
+
+  function projectLiveQueue(p) {
+    const manual = (Array.isArray(p.queue) ? p.queue : []).filter((q) => {
+      const st = String(q?.status || "queued").toLowerCase();
+      return !["done", "dropped", "cancelled", "completed"].includes(st);
+    });
+    const seenIds = new Set(manual.map((q) => String(q.id || "").trim()).filter(Boolean));
+    const seenTitles = new Set(manual.map((q) => String(q.title || "").trim().toLowerCase()).filter(Boolean));
+    const result = [...manual];
+    const backlogItems = Array.isArray(liveQueueData?.backlog?.queue_items)
+      ? liveQueueData.backlog.queue_items
+      : (Array.isArray(liveQueueData?.backlog?.todo_items) ? liveQueueData.backlog.todo_items : []);
+    for (const row of backlogItems) {
+      if (!row) continue;
+      const st = String(row.status || "todo").toLowerCase();
+      if (["done", "dropped", "cancelled", "completed"].includes(st)) continue;
+      if (matchLiveRowToProject(row, projects) === p.id) {
+        const rid = String(row.id || "").trim();
+        const rtitle = String(row.title || "").trim().toLowerCase();
+        if ((rid && seenIds.has(rid)) || (rtitle && seenTitles.has(rtitle))) continue;
+        if (rid) seenIds.add(rid);
+        if (rtitle) seenTitles.add(rtitle);
+        result.push(row);
+      }
+    }
+    return result;
+  }
+
+  function projectThreadCount(p) {
+    const liveCount = projectLiveThreads(p).length;
+    const daemonCount = Number(projectCounts?.[p.id]?.threads || 0);
+    return Math.max(liveCount, daemonCount);
+  }
+
+  function projectQueueCount(p) {
+    const liveCount = projectLiveQueue(p).length;
+    const daemonCount = Number(projectCounts?.[p.id]?.queue || 0);
+    return Math.max(liveCount, daemonCount);
+  }
+
   function syncProjects() {
     if (!connected) return Promise.resolve();
     if (projectSync) return projectSync;
     projectSync = serialize(async () => {
       const data = await requestProject("GET");
       if (!Array.isArray(data.projects)) throw new Error("Invalid project response");
+      const nextCounts = data.counts && typeof data.counts === "object" ? data.counts : {};
+      const countsChanged = JSON.stringify(projectCounts) !== JSON.stringify(nextCounts);
+      if (countsChanged) projectCounts = nextCounts;
       const nextRoots = data.roots || [];
       if (JSON.stringify(roots) !== JSON.stringify(nextRoots)) {
         roots = nextRoots;
@@ -56174,7 +56327,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       }
       if (!dirty.size && projects.length === data.projects.length &&
           data.projects.every((p, i) => p.revision && p.id === projects[i].id && p.revision === projects[i].revision &&
-            p.orchestrator_thread_id === projects[i].orchestrator_thread_id)) return;
+            p.orchestrator_thread_id === projects[i].orchestrator_thread_id)) {
+        if (countsChanged) renderAll();
+        return;
+      }
       const remote = new Map(data.projects.map(p => [p.id, projectRecord(p)]));
       for (const local of [...projects]) {
         const existing = remote.get(local.id);
@@ -56371,8 +56527,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         <button type="button" class="fw-proj-name" style="font-size:14px;text-align:left;background:none;border:0;padding:0;cursor:pointer;">${esc(p.name)}</button>
         <div class="fw-proj-goal">${esc(p.goal)}</div>
         <div class="fw-proj-meta-row" style="margin-top:auto;">
-          <span class="fw-proj-chip">Queue: ${(p.queue || []).length}</span>
-          <span class="fw-proj-chip">Threads: ${(p.threads || []).length}</span>
+          <span class="fw-proj-chip">Queue: ${projectQueueCount(p)}</span>
+          <span class="fw-proj-chip">Threads: ${projectThreadCount(p)}</span>
           <span class="fw-proj-chip is-override">${(p.rules || []).filter((r) => r.enabled).length} overrides</span>
         </div>
       </div>
@@ -56418,8 +56574,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         <div data-project-reply-settings></div>
         <div class="fw-proj-meta-row">
           <span class="fw-proj-chip is-orch">Orch: ${esc(formatOrchestratorLabel(p.orchestrator))}</span>
-          <span class="fw-proj-chip">Queue: ${(p.queue || []).length}</span>
-          <span class="fw-proj-chip">Threads: ${(p.threads || []).length}</span>
+          <span class="fw-proj-chip">Queue: ${projectQueueCount(p)}</span>
+          <span class="fw-proj-chip">Threads: ${projectThreadCount(p)}</span>
           ${activeOverrides ? `<span class="fw-proj-chip is-override">${activeOverrides} Rule Override${activeOverrides > 1 ? "s" : ""}</span>` : ""}
           ${nextMile ? `<span class="fw-proj-chip">Next: ${esc(nextMile.date || nextMile.title)}</span>` : ""}
         </div>
@@ -56928,7 +57084,13 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   }
   function refreshQueueActivity(event) {
     liveQueueData = event.type === "fw:live-connected" ? event.detail : null;
-    if (activeProjectId && queueProject?.id === activeProjectId) renderLinkedActivity(queueProject);
+    renderOverviewPinned();
+    if (activeProjectId && queueProject?.id === activeProjectId) {
+      renderLinkedActivity(queueProject);
+      renderDetail();
+    } else if (!activeProjectId) {
+      renderHub();
+    }
   }
   window.addEventListener("fw:live-connected", refreshQueueActivity);
   window.addEventListener("fw:live-disconnected", refreshQueueActivity);
@@ -57171,10 +57333,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     }
     // Threads
     const thList = byId("fwProjThreadsList");
-    const associated = p.mainThreadId
-      ? [{ id: p.mainThreadId, title: p.name, role: "Orchestrator", status: "linked" }, ...p.threads.filter(t => t.id !== p.mainThreadId)]
-      : p.threads;
-    if (byId("fwProjThreadsCount")) byId("fwProjThreadsCount").textContent = associated.length + " threads";
+    const associated = projectLiveThreads(p);
+    if (byId("fwProjThreadsCount")) byId("fwProjThreadsCount").textContent = projectThreadCount(p) + " threads";
     if (thList) {
       thList.innerHTML = associated.length
         ? associated.map((t) => `
@@ -57183,7 +57343,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
               <div class="fw-proj-row-title">${esc(t.title)}</div>
               <div class="fw-proj-row-sub mono">${esc(t.role || "Thread")} · ${esc((t.status || "waiting").toUpperCase())}</div>
             </div>
-            <button class="mini-btn" type="button" data-th-del="${esc(t.id)}" aria-label="Unlink thread" ${t.id === p.mainThreadId ? "hidden disabled" : ""}>×</button>
+            <button class="mini-btn" type="button" data-th-del="${esc(t.id)}" aria-label="Unlink thread" ${(t.id === p.mainThreadId || t.autoMatched) ? "hidden disabled" : ""}>×</button>
           </div>
         `).join("")
         : '<div class="live-empty-note">No associated threads yet.</div>';
