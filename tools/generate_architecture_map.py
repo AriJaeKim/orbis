@@ -308,6 +308,10 @@ clients’ `src/generated/v1-client.ts` and `src/generated/v1-contract.ts`. Use 
 3. `rag_vector_provider.rs` handles vector retrieval. A local loopback embedder supplies query vectors for compact int8 shard search.
 4. `dynamic_rag.rs` combines ranked candidates with reciprocal rank fusion (RRF) in hybrid mode. `fw-core/src/rag_compact.rs` defines the compact format.
 
+Tool receipts use the admitted thread's JSONL log. `harness_api/context/receipts.rs` builds a
+request-local FTS5 index from one redacted result. It stays out of the shared RAG indexes.
+Native prompts and recorded web prompts both use `assemble_thread_messages`.
+
 ## Test Suites & CI Verification Gates
 
 | Scope | Discovery or command |

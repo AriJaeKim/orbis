@@ -299,17 +299,46 @@ pub(super) fn respond_session(
                 Ok(v) => v,
                 Err(r) => return r,
             };
-            match svc.append_message(
-                id,
-                NewMessage {
-                    id: input.id,
-                    role: input.role,
-                    content: input.content,
-                    finish_reason: input.finish_reason,
-                    partial: input.partial,
-                },
-                now,
-            ) {
+            let result = if let Some(output) = input.tool_result {
+                if input.role != "assistant"
+                    || input.partial
+                    || input.finish_reason.is_some()
+                    || input.id.is_some()
+                    || output.tool.trim().is_empty()
+                    || input.content.contains('\0')
+                {
+                    return error(400, "invalid_tool_output");
+                }
+                let redact = crate::harness_api::redact_text;
+                let store = svc.thread_store();
+                let Ok(store) = store.lock() else {
+                    return error(500, "internal_error");
+                };
+                store
+                    .append_tool_output(
+                        id,
+                        &output.project_id,
+                        &redact(&input.content),
+                        json!({"tool":redact(&output.tool), "exit_status":output.exit_status,
+                        "verdict":output.verdict.as_deref().map(redact),
+                        "stderr":output.stderr.as_deref().map(redact)}),
+                        now,
+                    )
+                    .map_err(ServiceError::from)
+            } else {
+                svc.append_message(
+                    id,
+                    NewMessage {
+                        id: input.id,
+                        role: input.role,
+                        content: input.content,
+                        finish_reason: input.finish_reason,
+                        partial: input.partial,
+                    },
+                    now,
+                )
+            };
+            match result {
                 Ok((message, thread)) => json_response(
                     201,
                     &json!({
@@ -500,6 +529,51 @@ mod tail_and_promoted_v1_tests {
         assert_eq!(msgs[0]["id"], m1.id);
         assert_eq!(tail_json["has_more"], false);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn typed_tool_output_requires_auth_and_existing_project_membership() {
+        let root = crate::storage::tests::TempDir::new("receipt-writer");
+        let store = ThreadStore::open(root.path()).unwrap();
+        let t = store.ensure_project_thread("demo", None).unwrap();
+        let svc = SessionService::without_runner(store);
+        let token = BearerToken::new(TOK).unwrap();
+        let empty = json!({});
+        let snap = Snapshot {
+            status: &empty,
+            providers: &empty,
+        };
+        let post = |project: &str, role: &str, auth: bool| {
+            let data = json!({"role":role, "content":"error: missing item\npassword: hiddenvalue",
+                "tool_result":{"project_id":project, "tool":"build", "exit_status":1,
+                    "verdict":"failed", "stderr":"password: hiddenstderr"}})
+            .to_string();
+            let header = if auth {
+                format!("Authorization: Bearer {TOK}\r\n")
+            } else {
+                String::new()
+            };
+            let raw = format!(
+                "POST /v1/threads/{}/messages HTTP/1.1\r\nHost: 127.0.0.1\r\n{header}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{data}",
+                t.id,
+                data.len()
+            );
+            route_with_sessions(raw.as_bytes(), &snap, Some(&svc), Some(&token), Utc::now())
+        };
+        assert_eq!(post("demo", "assistant", false).status, 401);
+        assert_eq!(post("other", "assistant", true).status, 400);
+        assert_eq!(post("demo", "user", true).status, 400);
+        let response = post("demo", "assistant", true);
+        assert_eq!(
+            response.status,
+            201,
+            "{:?}",
+            String::from_utf8_lossy(&response.body)
+        );
+        let stored = svc.get_thread(&t.id).unwrap();
+        assert_eq!(stored.messages.len(), 1);
+        assert_eq!(stored.messages[0].kind.as_deref(), Some("tool_output"));
+        assert!(!format!("{stored:?}").contains("hidden"));
     }
 
     #[test]

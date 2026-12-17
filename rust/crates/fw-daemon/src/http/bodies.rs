@@ -29,6 +29,17 @@ pub(super) struct CreateMessageBody {
     pub(super) finish_reason: Option<String>,
     #[serde(default)]
     pub(super) partial: bool,
+    pub(super) tool_result: Option<ToolOutputBody>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ToolOutputBody {
+    pub(super) project_id: String,
+    pub(super) tool: String,
+    pub(super) exit_status: Option<i32>,
+    pub(super) verdict: Option<String>,
+    pub(super) stderr: Option<String>,
 }
 
 #[derive(Deserialize)]

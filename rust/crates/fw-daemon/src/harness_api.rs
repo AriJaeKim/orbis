@@ -715,10 +715,10 @@ impl HarnessService {
                     .unwrap_or(DEFAULT_THREAD_CONTEXT_BYTES);
                 let system = context::thread_system(self, &thread, &input, budget)?;
                 let store = sessions.thread_store();
-                let registry = store.lock().map_err(|_| error(500, "internal_error"))?.registry.clone();
+                let source = store.lock().map_err(|_| error(500, "internal_error"))?.clone();
                 let policy = sessions.context_policy().map_err(|_| error(500, "context_policy_unavailable"))?;
                 let assembly = assemble_thread_messages(
-                    &thread, system, input.prompt.clone(), budget, &input, &policy, &registry,
+                    &thread, system, input.prompt.clone(), budget, &input, &policy, &source,
                 )?;
                 context_action = assembly.action;
                 if let Some(plan) = assembly.clear {
