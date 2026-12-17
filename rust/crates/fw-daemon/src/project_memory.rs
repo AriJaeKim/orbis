@@ -142,6 +142,21 @@ impl Store {
         Ok(Some(db))
     }
 
+    // Routine preferences share the canonical memory database and all of its
+    // no-follow and trigger protections. A read must never initialize the schema.
+    fn routine_connection(&self, access: Access) -> Result<Option<Connection>> {
+        let create = matches!(access, Access::Create);
+        let Some(db) = self.open(access)? else {
+            return Ok(None);
+        };
+        if create {
+            db.execute_batch(routine::SCHEMA_SQL)?;
+        } else if !db.table_exists(None, routine::TABLE_NAME)? {
+            return Ok(None);
+        }
+        Ok(Some(db))
+    }
+
     pub(crate) fn create(
         &self,
         project: &str,

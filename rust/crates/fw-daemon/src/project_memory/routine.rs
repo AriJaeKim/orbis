@@ -10,7 +10,7 @@ pub(super) fn scrub(m: &mut ProjectMemory) {
 }
 
 pub(crate) const TABLE_NAME: &str = "routine_memory";
-const SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS routine_memory(
+pub(super) const SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS routine_memory(
  id TEXT PRIMARY KEY, project TEXT NOT NULL, task TEXT NOT NULL, thread_id TEXT NOT NULL,
  preference TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('active','archived')),
  created_ms INTEGER NOT NULL, changed_ms INTEGER NOT NULL,
@@ -126,9 +126,8 @@ impl Capture {
 
     pub(crate) fn save(&self, now: i64, worker: Option<&str>) -> Result<()> {
         let db = Store::new(&self.dir)
-            .open(Access::Create)?
+            .routine_connection(Access::Create)?
             .ok_or(Error::Unavailable)?;
-        db.execute_batch(SCHEMA_SQL)?;
         let task = if self.task.is_empty() {
             ""
         } else {
@@ -164,8 +163,7 @@ pub(super) fn purge_project(db: &Connection, project: &str) -> Result<()> {
 impl Store {
     pub(crate) fn archive_task(&self, task: &str) -> Result<()> {
         if !task.is_empty()
-            && let Some(db) = self.open(Access::WriteExisting)?
-            && db.table_exists(None, TABLE_NAME)?
+            && let Some(db) = self.routine_connection(Access::WriteExisting)?
         {
             db.execute("UPDATE routine_memory SET status='archived', changed_ms=? WHERE task=? AND status='active'",
                 params![chrono::Utc::now().timestamp_millis(),task])?;
@@ -175,10 +173,7 @@ impl Store {
 
     pub(crate) fn restore(&self, project: &str, id: &str, now: i64) -> Result<()> {
         scope(project)?;
-        let db = self.open(Access::WriteExisting)?.ok_or(Error::Missing)?;
-        if !db.table_exists(None, TABLE_NAME)? {
-            return Err(Error::Missing);
-        }
+        let db = self.routine_connection(Access::WriteExisting)?.ok_or(Error::Missing)?;
         // A restored worker task belongs to the initiating thread, never a new
         // delegate with the same name or every prompt in this project.
         let changed = db.execute(
@@ -202,12 +197,9 @@ impl Store {
         if let Some(p) = project {
             scope(p)?;
         }
-        let Some(db) = self.open(Access::Read)? else {
+        let Some(db) = self.routine_connection(Access::Read)? else {
             return Ok(vec![]);
         };
-        if !db.table_exists(None, TABLE_NAME)? {
-            return Ok(vec![]);
-        }
         let mut stmt = db.prepare(
             "SELECT id,project,task,preference,status,created_ms,changed_ms,origin
              FROM routine_memory WHERE ((project='' AND task='') OR project=coalesce(?1,''))

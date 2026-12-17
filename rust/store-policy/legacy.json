@@ -732,13 +732,7 @@
   ],
   "crates/fw-daemon/src/rag_collections.rs": [
     "03ec95fe770e7825432b",
-    "4b728a668073f85e256b",
-    "9e805222ffc6197ab989",
-    "ecf99dcdae642ba78331",
-    "b7713403cbed35a5da76",
-    "ce6e83c3e9f337094506",
-    "a722f849080034be6bec",
-    "15cc7033fb5f89ee527e"
+    "4b728a668073f85e256b"
   ],
   "crates/fw-daemon/src/rag_fts_merge_bench.rs": [
     "ca405b07366b63175886"
