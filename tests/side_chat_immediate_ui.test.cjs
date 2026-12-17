@@ -169,7 +169,7 @@ function setupHarness() {
   });
 
   const code = [
-    section("  function collectRunningItems() {", "  function collectCompletedItems("),
+    section("  const optimisticSideChats = new Map();", "  function collectCompletedItems("),
     section("  const ORCH_OUTPUTS_COLLAPSED_KEY =", "    if (orchItems.length) {") + "\n    box.appendChild(summary);\n    if (!existing) ts.appendChild(box);\n  }\n",
     require("./chat_thread_selection.cjs")(html),
     section("  async function ensureConversationThread(", "  window.__fwEnsureConversationThread =")
@@ -226,4 +226,20 @@ test("side chat creation shows immediately in Running now and as a clickable mes
   assert.equal(reconciledBubbles[0].dataset.sideChatStatus, "completed");
   assert.equal(reconciledBubbles[0].querySelector(".orch-side-chat-bubble-status").textContent, "Completed");
   assert.equal(reconciledBubbles[0].querySelector(".orch-side-chat-bubble-body").textContent, "Shader uniforms updated.");
+});
+
+test("unrelated finished thread does not fabricate a side chat bubble", () => {
+  const { window, stream } = setupHarness();
+
+  window.__fwRecordFinishedThread({
+    threadId: "unrelated-thread-99",
+    title: "Background job",
+    reply: "Done."
+  });
+
+  assert.equal(
+    stream.querySelectorAll(".is-side-chat-bubble").length,
+    0,
+    "unrelated finished thread must not create a side chat bubble"
+  );
 });

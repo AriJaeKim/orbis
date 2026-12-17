@@ -66596,6 +66596,7 @@ function fwRecentWork(host, work) {
     return runningIds;
   }
 
+  const optimisticSideChats = new Map();
   function collectRunningItems() {
     const out = [];
     const seen = new Set();
@@ -66687,7 +66688,10 @@ function fwRecentWork(host, work) {
       const liveMatch = (allThreads || []).find((t) => String(t && (t.thread_id || t.id) || "") === tid);
       if (liveMatch && isRunningStatus(normStatus(liveMatch))) {
         sc.seenLiveRunning = true;
-      } else if (liveMatch && !isRunningStatus(normStatus(liveMatch)) && normStatus(liveMatch) !== "" && (sc.seenLiveRunning || (Date.parse(liveMatch.completed_at || liveMatch.updated_at || "") || 0) > sc.startedMs)) {
+      } else if (
+        liveMatch && !isRunningStatus(normStatus(liveMatch)) && normStatus(liveMatch) !== ""
+        && (sc.seenLiveRunning || (Date.parse(liveMatch.completed_at || liveMatch.updated_at || "") || 0) > sc.startedMs)
+      ) {
         optimisticSideChats.delete(scKey);
         const liveMsgs = Array.isArray(liveMatch.messages) ? liveMatch.messages : [];
         const lastMsg = liveMsgs.at(-1);
@@ -68314,7 +68318,6 @@ function fwRecentWork(host, work) {
     const min = Math.round(sec / 60);
     return min < 60 ? (min + "m ago") : (Math.round(min / 60) + "h ago");
   };
-  const optimisticSideChats = new Map();
   function upsertSideChatBubble(info) {
     const ts = (isDockedOrch && orchStream) ? orchStream : streamEl;
     if (!ts || !info) return null;
@@ -68327,15 +68330,20 @@ function fwRecentWork(host, work) {
     const running = isRunningStatus(rawStatus);
     const failed = rawStatus === "failed" || rawStatus === "error" || rawStatus === "errored";
     const statusLabel = running ? "Running" : (failed ? "Failed" : "Completed");
-    const escId = threadId.replace(/["\\]/g, "\\$&");
-    let bubble = ts.querySelector('.orch-entry.is-side-chat-bubble[data-side-chat-id="' + escId + '"]');
+    let bubble = Array.from(ts.querySelectorAll(".orch-entry.is-side-chat-bubble"))
+      .find((el) => el.dataset.sideChatId === threadId) || null;
     if (!bubble) {
       bubble = document.createElement("div");
       bubble.className = "orch-entry is-side-chat-bubble";
       bubble.dataset.sideChatId = threadId;
       bubble.setAttribute("role", "button");
       bubble.setAttribute("tabindex", "0");
-      bubble.style.cssText = "margin:6px 0;padding:10px 12px;border-radius:12px;border:1px solid var(--line,rgba(148,163,184,0.22));background:var(--bg-inset,rgba(15,23,42,0.52));cursor:pointer;display:flex;flex-direction:column;gap:4px;";
+      bubble.style.cssText = [
+        "margin:6px 0;padding:10px 12px;border-radius:12px",
+        "border:1px solid var(--line,rgba(148,163,184,0.22))",
+        "background:var(--bg-inset,rgba(15,23,42,0.52))",
+        "cursor:pointer;display:flex;flex-direction:column;gap:4px;",
+      ].join(";");
       const openSide = () => {
         if (typeof loadThread === "function" && threadId !== "active-prompt") loadThread(threadId);
       };
@@ -68407,8 +68415,13 @@ function fwRecentWork(host, work) {
     }
     const finishedAt = Number(info.finishedAt) > 0 ? Number(info.finishedAt) : Date.now();
     const entry = { threadId, title: title || threadId, model: String(info.model || ""), provider: String(info.provider || ""), reply, finishedAt };
-    if (optimisticSideChats.has(threadId)) optimisticSideChats.delete(threadId);
-    upsertSideChatBubble({ threadId, title: entry.title, status: "completed", reply });
+    const hadOptimistic = optimisticSideChats.delete(threadId);
+    const ts = (isDockedOrch && orchStream) ? orchStream : streamEl;
+    const hasBubble = !!(ts && Array.from(ts.querySelectorAll(".orch-entry.is-side-chat-bubble"))
+      .some((el) => el.dataset.sideChatId === threadId));
+    if (hadOptimistic || hasBubble) {
+      upsertSideChatBubble({ threadId, title: entry.title, status: "completed", reply });
+    }
     const at = finishedThreads.findIndex((it) => it.threadId === threadId);
     if (at >= 0) finishedThreads.splice(at, 1);
     finishedThreads.unshift(entry);
