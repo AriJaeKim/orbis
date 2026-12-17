@@ -122,9 +122,13 @@ class FeatureCatalogTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Remove additions.*fake"):
                 reality.check_base_debt(tampered)
 
-    def test_checked_in(self):
-        result = generate("--check")
-        self.assertEqual(result.returncode, 0, result.stderr)
+    @classmethod
+    def setUpClass(cls):
+        cls.document = catalog.render()
+
+    def test_checked_in_public_copy(self):
+        self.assertTrue(CATALOG.is_file())
+        self.assertEqual(list(findings(CATALOG.read_bytes(), b"docs/FEATURE_CATALOG.md")), [])
 
     def test_determinism_and_byte_drift(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -134,7 +138,7 @@ class FeatureCatalogTests(unittest.TestCase):
             for _ in range(2):
                 result = generate("--out", path)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(path.read_bytes(), CATALOG.read_bytes())
+                self.assertEqual(path.read_bytes(), self.document.encode("utf-8"))
             result = generate("--check", "--out", path)
             self.assertEqual(result.returncode, 0, result.stderr)
             modified = path.read_bytes().replace(b"\n", b"\r\n", 1)
@@ -145,7 +149,7 @@ class FeatureCatalogTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), modified)
 
     def test_sections_and_public_content(self):
-        doc = CATALOG.read_text(encoding="utf-8")
+        doc = self.document
         for heading, examples in {
             "Executive Feature Summary": ("Workspace crates", "API route families"),
             "Feature Reality Scorecard & Open Gaps": (*reality.STATUSES, "### Open gaps", "feature_reality_manifest.json"),
@@ -161,13 +165,13 @@ class FeatureCatalogTests(unittest.TestCase):
             for example in examples:
                 self.assertIn(example, section)
         self.assertNotRegex(doc, r"(?i)\b(?:TODO|TBD|FIXME|placeholder|[a-f0-9]{40})\b|\d{4}-\d\d-\d\d|\d\d:\d\d:\d\d")
-        self.assertEqual(list(findings(CATALOG.read_bytes(), b"docs/FEATURE_CATALOG.md")), [])
+        self.assertEqual(list(findings(self.document.encode("utf-8"), b"docs/FEATURE_CATALOG.md")), [])
         for link in re.findall(r"\]\(([^)]+)\)", doc):
             self.assertTrue((CATALOG.parent / link).is_file(), link)
 
     def test_inventory_matches_map_and_summary(self):
-        doc = CATALOG.read_text(encoding="utf-8")
-        atlas = (ROOT / "docs/ARCHITECTURE_MAP.md").read_text(encoding="utf-8")
+        doc = self.document
+        atlas = catalog.atlas.render()
         counts = dict(re.findall(r"(?m)^\| ([^|]+) \| (\d+) \|$", doc))
         pattern = r"`(/(?:api|v1)/[^`]+)`"
         routes = re.findall(pattern, doc)
@@ -192,7 +196,7 @@ class FeatureCatalogTests(unittest.TestCase):
         self.assertIn("(FEATURE_CATALOG.md)", atlas)
 
     def test_scorecard_reconciles_each_entry(self):
-        doc = CATALOG.read_text(encoding="utf-8")
+        doc = self.document
         section = doc.split("## Feature Reality Scorecard & Open Gaps\n")[1].split("\n## ")[0]
         summary = dict(re.findall(r"(?m)^\| ([^|]+) \| (\d+) \|$", doc))
         expected = {}
@@ -238,7 +242,7 @@ class FeatureCatalogTests(unittest.TestCase):
         self.assertEqual(entries["Mobile shells and screens"], set(reality.mobile()))
 
     def test_reality_section_only_drift(self):
-        original = CATALOG.read_bytes()
+        original = self.document.encode("utf-8")
         modified = original.replace(b"Live & Wired", b"Stale wiring", 1)
         self.assertNotEqual(original, modified)
         with tempfile.TemporaryDirectory() as directory:

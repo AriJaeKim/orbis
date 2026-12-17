@@ -577,7 +577,7 @@ python -I -B -X utf8 tools/generate_architecture_map.py
 python -I -B -X utf8 tools/generate_architecture_map.py --check
 ```
 
-Commit the refreshed document with the source change. The Python test suite checks drift.
+PR tests validate fresh output. A push to the development branch refreshes both references.
 Both check modes compare exact bytes because the map has no timestamp or commit ID.
 For a daily scheduler, run the generator with `--out <registered-root>/docs/ARCHITECTURE_MAP.md`
 and check that path with `--check --out`. The next enabled RAG sync picks up changed Markdown.
