@@ -384,6 +384,27 @@ fn delegate_placement_always_toggle_changes_real_prompt_dispatch_and_honors_off(
         assert_eq!(result.status, 200, "{}", body(&result));
         assert_eq!(stub.recorded_runs().len(), expected);
         if always && mode != "off" {
+            let photo = "It looks like we still can't see photos in Orbis when the agent generates or I send them";
+            let current = policy.load().unwrap().classify_prompt(photo, &[]);
+            assert!(current.matched_rules.is_empty());
+            assert!(!policy.frozen_security_flags().requires_confirmation(photo, &[]).unwrap());
+            let send_chat = |prompt: &str, mode: &str| {
+                let payload = json!({
+                    "thread_id":"main-console", "provider":"auto", "delegate_mode":mode,
+                    "prompt":prompt, "history":[{"role":"assistant","content":"Earlier: update the login page"}]
+                });
+                request(&post("/v1/prompt", &hdr, payload.to_string().as_bytes()))
+            };
+            for text in [photo, "when I send photos"] {
+                let result = send_chat(text, "smart");
+                assert_eq!(body(&result)["reply"], "inline", "{}", body(&result));
+            }
+            let sensitive = "Send email to all customers";
+            let denied = send_chat(sensitive, "smart");
+            assert_eq!(denied.status, 409);
+            assert_eq!(code(&denied), "auto_delegate_requires_confirmation");
+            assert_eq!(body(&send_chat(sensitive, "off"))["reply"], "inline");
+            assert_eq!(stub.recorded_runs().len(), expected);
             let protected =
                 br#"{"id":"protected","title":"Protected","provider":"claude","model":"claude-sonnet-4-5"}"#;
             assert_eq!(request(&post("/v1/threads", &hdr, protected)).status, 201);

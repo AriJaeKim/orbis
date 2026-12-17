@@ -3,17 +3,47 @@
   "use strict";
   const MEDIA_PATH = "/v1" + "/media/local?path=";
   const IMAGE = /\.(?:png|jpe?g|gif|webp)$/i;
+  const UPLOAD = /^att-[a-z0-9_-]{1,85}\.(?:png|jpe?g|gif|webp)$/i;
+  const UPLOADS = "/v1" + "/uploads/";
   function localPath(raw) {
-    let path = raw;
-    if (/^file:\/\/\//i.test(path)) {
-      try { path = decodeURIComponent(path.slice("file://".length)); }
-      catch { return null; }
-      path = path.replace(/^\/(?=[a-z]:\/)/i, "");
+    let path = String(raw || "").trim();
+    if (/^file:\/\//i.test(path)) {
+      if (!/^file:\/\/\//i.test(path)) return null;
+      path = path.slice(7);
     }
-    if (!/^(?:[a-z]:[\\/]|\/(?![\\/]))/i.test(path) || !IMAGE.test(path)
-        || /[\x00-\x1f]/.test(path) || path.split(/[\\/]/).includes("..")
-        || /^\/(?:api|v1)\//.test(path)) return null;
+    try { path = decodeURIComponent(path); } catch { return null; }
+    path = path.replace(/^\/(?=[a-z]:\/)/i, "").replace(/\\/g, "/").replace(/^\.\//, "");
+    if (!IMAGE.test(path) || /[\x00-\x1f]/.test(path) || path.startsWith("//")
+        || path.split("/").includes("..")) return null;
+    const upload = /^(?:\/(?:v1|api)\/uploads\/|uploads\/)([^/]+)$/.exec(path);
+    if (upload && UPLOAD.test(upload[1])) return UPLOADS + upload[1];
+    if (/^\/(?:api|v1)\//.test(path) || path.replace(/^(?:[a-z]:\/|workspace:\/\/)/i, "").includes(":")) return null;
     return path;
+  }
+
+  function withUploads(text, attachments) {
+    for (const item of attachments) {
+      const id = item?.upload_id;
+      if (typeof id === "string" && UPLOAD.test(id)) text += "\n\n![Attached image](" + UPLOADS + id + ")";
+    }
+    return text;
+  }
+
+  // A legacy inline upload has no ID until the daemon stages the prompt.
+  // Keep its preview out of the transcript and the composer blob URL lifecycle.
+  function appendInlineUploads(parent, attachments) {
+    if (!parent) return;
+    for (const item of attachments) {
+      if (!item?.upload_id && /^data:image\/(?:png|jpe?g|gif|webp);base64,[a-z0-9+/=]+$/i.test(item?.data_url)) {
+        thumbnail(parent, item.data_url, "Attached image", false);
+      }
+    }
+  }
+
+  function standalone(parent, line) {
+    const path = line.trim();
+    return /^(?:file:\/\/\/|workspace:\/\/|[a-z]:[\\/]|\/(?![\\/])|uploads\/|\.\/)/i.test(path)
+      && append(parent, path, "Local image");
   }
 
   function zoom(button, image) {
@@ -39,7 +69,11 @@
   function append(parent, raw, alt) {
     const path = localPath(raw);
     if (!path) return false;
-    const url = MEDIA_PATH + encodeURIComponent(path);
+    return thumbnail(parent, path, alt, true);
+  }
+
+  function thumbnail(parent, path, alt, privateMedia) {
+    const url = privateMedia ? MEDIA_PATH + encodeURIComponent(path) : path;
     const button = document.createElement("button");
     button.type = "button";
     button.className = "fw-media-thumb";
@@ -53,8 +87,9 @@
     const unavailable = () => button.replaceWith(document.createTextNode("[image unavailable: " + image.alt + "]"));
     image.addEventListener("error", async () => {
       try {
-        const response = await fwPrivateFetch(url);
-        if (!response.ok) return unavailable();
+        if (!privateMedia) return unavailable();
+        const response = await fwPrivateFetch(url, { cache: "no-store" });
+        if (!response.ok || !/^image\/(?:png|jpeg|gif|webp)$/i.test(response.headers.get("Content-Type"))) return unavailable();
         const blob = URL.createObjectURL(await response.blob());
         const release = () => URL.revokeObjectURL(blob);
         image.addEventListener("load", release, { once: true });
@@ -142,5 +177,5 @@
     parent.appendChild(button);
     return true;
   }
-  window.fwThreadMedia = Object.freeze({ append, documentLink });
+  window.fwThreadMedia = Object.freeze({ append, documentLink, standalone, withUploads, appendInlineUploads });
 })();

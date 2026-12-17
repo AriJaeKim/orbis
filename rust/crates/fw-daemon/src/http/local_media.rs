@@ -30,10 +30,38 @@ pub(super) fn respond(
     else {
         return error(400, "invalid_request");
     };
-    let path = Path::new(&raw);
     let empty = WorkspaceRoots::new();
     let roots = roots.unwrap_or(&empty);
     let uploads = web.and_then(|w| w.uploads_dir.as_deref());
+    // Resolve managed upload references through the same ID validator as POST
+    // /v1/prompt. The client never needs the host uploads directory.
+    let resolved;
+    let path = if let Some(id) = raw.strip_prefix("/v1/uploads/") {
+        let Some(dir) = uploads else { return error(403, "media_denied") };
+        let Ok(file) = crate::attachments_routes::resolve_upload_id(dir, id) else {
+            return error(403, "media_denied");
+        };
+        resolved = file;
+        resolved.as_path()
+    } else if let Some(rest) = raw.strip_prefix("workspace://") {
+        let Some((name, rel)) = rest.split_once('/') else { return error(403, "media_denied") };
+        let Some((_, base)) = roots.resolve_root(name) else { return error(403, "media_denied") };
+        if name.trim().is_empty() || !safe_relative(rel) {
+            return error(403, "media_denied");
+        }
+        resolved = base.join(rel);
+        resolved.as_path()
+    } else if safe_relative(&raw) {
+        // A bare relative path is ambiguous in a multi-root workspace.
+        let mut projects = roots.project_paths();
+        let (Some(base), None) = (projects.next(), projects.next()) else {
+            return error(403, "media_denied");
+        };
+        resolved = base.join(&raw);
+        resolved.as_path()
+    } else {
+        Path::new(&raw)
+    };
     let dirs = daemon
         .into_iter()
         .flat_map(|dir| MEDIA_DIRS.map(|name| dir.join(name)));
@@ -57,6 +85,11 @@ pub(super) fn respond(
         headers,
         body,
     }
+}
+
+fn safe_relative(path: &str) -> bool {
+    !path.is_empty() && !path.contains([':', '\\'])
+        && Path::new(path).components().all(|part| matches!(part, Component::Normal(_)))
 }
 
 fn read_image(
@@ -205,6 +238,38 @@ mod tests {
             .status,
             200
         );
+    }
+
+    #[test]
+    fn inline_photos_resolve_uploads_and_workspace_references_only_within_their_roots() {
+        let dir = TempDir::new("fw-inline");
+        let uploads = dir.path().join("uploads");
+        let project = dir.path().join("project");
+        fs::create_dir(&uploads).unwrap();
+        fs::create_dir(&project).unwrap();
+        fs::write(uploads.join("att-one.png"), PNG).unwrap();
+        fs::write(uploads.join("other.png"), PNG).unwrap();
+        fs::write(project.join("demo image.png"), PNG).unwrap();
+        let web = WebHostConfig::new().with_uploads_dir(&uploads);
+        let token = BearerToken::new(TOKEN).unwrap();
+        let auth = format!("Authorization: Bearer {TOKEN}\r\n");
+        let mut roots = WorkspaceRoots::new();
+        roots.insert("repo", project);
+        let get = |path: &str, roots: &WorkspaceRoots, header: &str| {
+            request(Path::new(path), roots, &web, Some(&token), header)
+        };
+        for path in ["/v1/uploads/att-one.png", "workspace://repo/demo image.png", "demo image.png"] {
+            assert_eq!(get(path, &roots, "").status, 401);
+            assert_eq!(get(path, &roots, &auth).body, PNG, "{path}");
+        }
+        roots.insert("another", uploads);
+        for path in [
+            "demo image.png", "/v1/uploads/other.png", "/v1/uploads/../project/demo image.png",
+            "workspace://absent/demo image.png", "workspace://repo/../uploads/att-one.png",
+            "workspace://repo//v1/uploads/att-one.png", "workspace:///demo image.png",
+        ] {
+            assert_eq!(get(path, &roots, &auth).status, 403, "{path}");
+        }
     }
 
     #[test]
