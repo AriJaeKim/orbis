@@ -241,7 +241,7 @@ mod schedule_admission_tests {
 
         // Case 1: stale on first tick (e.g. post-reboot), fresh after retry delay -> succeeds.
         let root1 = temp_dir("stale-telemetry-recover");
-        let store1 = ScheduleStore::open(&root1.join("schedules.json")).unwrap();
+        let store1 = ScheduleStore::open(root1.join("schedules.json")).unwrap();
         let svc1 = ScheduleService::new(
             store1,
             Box::new(StaleThenFresh { attempts: AtomicUsize::new(0), recover_after: 1 }),
@@ -282,7 +282,7 @@ mod schedule_admission_tests {
 
         // Case 2: telemetry never recovers -> fails closed once deferral timeout elapses.
         let root2 = temp_dir("stale-telemetry-fail-closed");
-        let store2 = ScheduleStore::open(&root2.join("schedules.json")).unwrap();
+        let store2 = ScheduleStore::open(root2.join("schedules.json")).unwrap();
         let svc2 = ScheduleService::new(
             store2,
             Box::new(StaleThenFresh { attempts: AtomicUsize::new(0), recover_after: usize::MAX }),
