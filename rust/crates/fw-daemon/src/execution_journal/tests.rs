@@ -472,3 +472,35 @@ fn reported_gateway_failure_survives_ttl_and_can_be_reconciled() {
     assert_eq!(worker::active_count(&dir).unwrap(), 0);
     assert_eq!(row.phase, Phase::Confirmed);
 }
+
+#[test]
+fn inline_unknown_overflow_preserves_replay_and_unrelated_admission() {
+    let dir = temp_root("inline-overflow");
+    let reserve = |id: &str, payload: &str| {
+        Ticket::begin_submitted(&dir, "prompt/p", id, &payload, "root", None)
+    };
+    let Admission::New(ticket) = reserve("original", "body").unwrap() else { panic!() };
+    ticket.unknown().unwrap();
+    mutate(&dir, |rows, _| {
+        for i in 1..MAX_TRACKED_REQUEST_IDS {
+            let mut row = rows[0].clone();
+            row.key = digest(&i)?;
+            rows.push(row);
+        }
+        Ok(((), true))
+    }).unwrap();
+    for scope in ["delegate/p", worker::SCOPE, "occurrence", "prompt/p"] {
+        assert!(matches!(
+            Ticket::begin_submitted(&dir, scope, "fresh", &"body", "new", None).unwrap(),
+            Admission::New(_)
+        ));
+    }
+    reconcile(&dir).unwrap();
+    assert!(matches!(reserve("original", "body").unwrap(),
+        Admission::Replay(r) if r.phase == Phase::OutcomeUnknown));
+    assert!(matches!(reserve("original", "other").unwrap(), Admission::Conflict));
+    let key = digest(&("prompt/p", "original")).unwrap();
+    std::fs::write(overflow_path(&dir, &key), b"broken").unwrap();
+    assert!(reserve("original", "body").is_err());
+    assert!(matches!(reserve("unrelated", "body").unwrap(), Admission::New(_)));
+}

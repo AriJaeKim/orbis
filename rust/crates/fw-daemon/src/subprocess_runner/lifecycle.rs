@@ -224,11 +224,10 @@ pub(super) fn abort_reserved_run(
 ) {
     kill_and_reap(&entry.child);
     if let Ok(mut ctrl) = entry.control.lock() {
-        ctrl.terminal_state = Some(if ctrl.cancel_requested {
-            DelegateState::Cancelled
-        } else {
-            DelegateState::Failed
-        });
+        // No monitor published a terminal event. A canceller holding this
+        // reservation must still be able to persist Cancelled. Otherwise the
+        // dispatch caller owns the launch error.
+        ctrl.terminal_state = ctrl.cancel_requested.then_some(DelegateState::Cancelled);
         ctrl.done = true;
         entry.cvar.notify_all();
     }

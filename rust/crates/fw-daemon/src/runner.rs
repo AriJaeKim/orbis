@@ -24,7 +24,7 @@ pub use completion::MAX_WAKE_SUMMARY_BYTES;
 pub(crate) use completion::{completion_message, completion_payload};
 pub use execution::{
     AgentRunner, CancelOutcome, ChannelSink, CompletionEvent, CompletionSink, OutputChunk,
-    OutputStream, RecordingSink, RunHandle, RunnerError, RunnerPermit,
+    LaunchGuard, OutputStream, RecordingSink, RunHandle, RunnerError, RunnerPermit,
 };
 pub use logs::{DelegateLogPage, LogCursor};
 pub(crate) use logs::{DelegateLogTail, LogText};

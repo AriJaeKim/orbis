@@ -251,9 +251,10 @@ impl SessionService {
         let guard = sink.guard_launch(
             &run.id, &run.parent_thread_id, &run.provider, PermissionMode::ReadOnly,
         );
-        let worker = guard.map_err(std::io::Error::other).and_then(|_guard| std::thread::Builder::new()
+        let worker = guard.map_err(std::io::Error::other).and_then(|guard| std::thread::Builder::new()
             .name("loopback-delegate".into())
             .spawn(move || {
+                let _live = guard.live;
                 let _permit = permit;
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let stopped = || cancelled.load(std::sync::atomic::Ordering::Acquire);
@@ -304,7 +305,9 @@ impl SessionService {
         if worker.is_err() {
             self.loopback_cancels.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&run.id);
-            sink.emit(spawn_failure);
+            if !self.cancellation_pending(&run.id) {
+                sink.emit(spawn_failure);
+            }
             return Err(ServiceError::Unavailable("delegate_worker_unavailable"));
         }
         let store = self
@@ -579,7 +582,7 @@ impl SessionService {
             Err(err) => {
                 release_provisioned(&provisioned);
                 // Cancellation owns the terminal event even if it raced runner registration.
-                if self.cancel_reasons.lock().is_ok_and(|reasons| reasons.contains_key(&created.id)) {
+                if self.cancellation_pending(&created.id) {
                     return Err(ServiceError::Runner(err));
                 }
                 let mut msg = err.to_string();
@@ -600,6 +603,10 @@ impl SessionService {
                 Err(ServiceError::Runner(err))
             }
         }
+    }
+
+    fn cancellation_pending(&self, id: &str) -> bool {
+        self.cancel_reasons.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains_key(id)
     }
 
     /// Cancel an active delegate run, persisting `cancelled` and emitting a parent wakeup
@@ -681,11 +688,14 @@ impl SessionService {
             emitted_at: now.to_rfc3339(),
         });
 
+        let persisted = self.get_delegate(id)?;
+        if !persisted.state.is_terminal() {
+            return Err(ServiceError::Internal("cancellation persistence failed".into()));
+        }
         if let Ok(mut reasons) = self.cancel_reasons.lock() {
             reasons.remove(id);
         }
-
-        self.get_delegate(id)
+        Ok(persisted)
     }
 }
 
@@ -740,7 +750,7 @@ fn delegate_policy(
 impl super::CoordinatedSink {
     pub(super) fn guard_launch(
         &self, id: &str, parent: &str, provider: &str, mode: PermissionMode,
-    ) -> Result<std::fs::File, ServiceError> {
+    ) -> Result<crate::runner::LaunchGuard, ServiceError> {
         let store = self.store.lock().map_err(|_| ServiceError::Internal("store poisoned".into()))?;
         // Keep recovery and terminal writes excluded until the OS accepts the spawn.
         let (guard, ceiling) = store.locked_permission_ceiling(parent)?;
@@ -754,6 +764,9 @@ impl super::CoordinatedSink {
         if authorized_mode(&self.managed_policy_path, parent, Some(mode), Some(provider), ceiling)? != mode {
             return Err(ServiceError::RuntimeModeCeiling);
         }
-        Ok(guard)
+        let live = crate::storage::lock(&store.delegate_live_path(id)?)
+            .map_err(crate::threads::StoreError::Io)?
+            .ok_or_else(|| ServiceError::Conflict("delegate already launching".into()))?;
+        Ok(crate::runner::LaunchGuard { _store: guard, live })
     }
 }

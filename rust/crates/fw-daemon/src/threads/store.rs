@@ -219,6 +219,10 @@ impl ThreadStore {
         Ok(self.delegates_dir.join(format!("{id}.json")))
     }
 
+    pub(crate) fn delegate_live_path(&self, id: &str) -> Result<PathBuf, StoreError> {
+        Ok(self.delegate_path(id)?.with_extension("live.lock"))
+    }
+
     pub(super) fn messages_path(&self, id: &str) -> PathBuf {
         self.threads_dir.join(format!("{id}.messages.jsonl"))
     }

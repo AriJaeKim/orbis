@@ -91,3 +91,30 @@ fn lowered_parent_ceiling_prevents_late_launch() {
 fn revoked_provider_prevents_late_launch() {
     interrupted_launch("policy", DelegateState::Failed);
 }
+
+#[test]
+fn cancelled_delivery_keeps_launch_fenced_until_persistence() {
+    let root = temp_root("cancel-delivery");
+    let store = ThreadStore::open(&root).unwrap();
+    let svc = SessionService::new(store, Arc::new(StubAgentRunner::new()));
+    parent_thread(&svc, "thr_001");
+    let req = sample_request(AgentProvider::Codex, "test");
+    svc.thread_store().lock().unwrap().create_delegate(crate::threads::NewDelegate {
+        id: Some(req.run_id.clone()), parent_thread_id: req.parent_thread_id.clone(),
+        provider: "codex".into(), model: req.model.clone(), worktree: None,
+    }, Utc::now()).unwrap();
+    svc.mark_cancelling(&req.run_id);
+    let sink = svc.coordinated_sink();
+    // Reject delivery before the terminal write and simulate the paused starter.
+    sink.emit(CompletionEvent {
+        run_id: req.run_id.clone(), parent_thread_id: "wrong".into(),
+        state: DelegateState::Cancelled, provider: "codex".into(),
+        model: req.model.clone(), summary: None, emitted_at: Utc::now().to_rfc3339(),
+    });
+    assert_eq!(svc.get_delegate(&req.run_id).unwrap().state, DelegateState::Starting);
+    assert!(sink.launch_guard(&req).is_err());
+    let run = svc.cancel_delegate(&req.run_id, Some("stop".into()), Utc::now()).unwrap();
+    assert_eq!(run.state, DelegateState::Cancelled);
+    assert_eq!(run.summary.as_deref(), Some("stop"));
+    assert_eq!(svc.wakeup_events().len(), 1);
+}
