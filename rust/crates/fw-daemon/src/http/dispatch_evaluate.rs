@@ -333,12 +333,13 @@ pub(super) fn respond_dispatch_evaluate(
         }
         if head.path == "/v1/dispatch/evaluate" && matches!(plan.action, Action::Delegate)
             && endpoint.is_none() && plan.isolation == "none"
+            && !input.task_packet.as_ref().is_some_and(|p| p.requires_worktree())
             && admitted.auto_delegate_mode == AutoDelegateMode::FullFleet
             && let Some(b) = balancer.filter(|b| b.linked())
             && let (Some(provider), Some(model)) = (plan.decision.provider, plan.model_id.as_deref())
         {
             use crate::workload_balancer::{linked, PlacementScope};
-            let provider = provider.as_str();
+            let provider = peers::provider_key(provider.as_str());
             let requirements = delegate_requirements(&[], provider)?;
             plan.placement = Some(b.filtered_snapshot(None, sessions, telemetry, PlacementScope::Fleet,
                 &requirements, |name, report| linked::permitted(&admitted, &classification.suggested_category, name)

@@ -22,6 +22,41 @@ enum Change {
     },
 }
 
+pub(super) fn change(body: &[u8], b: &WorkloadBalancer) -> Result<Response, Response> {
+    let revoked = match parse_json_body_with_limit(body, 8192)? {
+        Change::Link {
+            url,
+            username,
+            password,
+        } => {
+            b.connect(&url, &username, &password)?;
+            None
+        }
+        Change::Unlink { node_id } => Some(b.unlink(&node_id)?),
+    };
+    Ok(json_response(
+        200,
+        &json!({"schema_version":SCHEMA_VERSION,"peers":b.views(),"revoked":revoked}),
+    ))
+}
+
+pub(super) fn provider_key(provider: &str) -> &str {
+    crate::runner::AgentProvider::parse(provider)
+        .map(crate::runner::AgentProvider::as_str)
+        .unwrap_or(provider)
+}
+
+pub(super) fn portable_request(input: &CreateDelegateBody) -> bool {
+    matches!(
+        input.permission_mode,
+        Some(crate::runner::PermissionMode::ReadOnly)
+    ) && !input
+        .task_packet
+        .as_ref()
+        .is_some_and(|p| p.requires_worktree())
+        && !input.capability_grant.is_some_and(|grant| grant.edit)
+}
+
 fn metadata(run: crate::threads::DelegateRun) -> Agent {
     Agent {
         id: run.id,
@@ -81,6 +116,7 @@ fn report(
         .list_delegates(MAX_AGENTS)
         .map_err(map_service_error)?
         .into_iter()
+        .filter(|run| run.parent_thread_id.starts_with("peer_"))
         .map(metadata)
         .collect();
     Ok(json_response(
@@ -106,11 +142,8 @@ fn receive(
     telemetry: Option<&ResourceTelemetry>,
     now: DateTime<Utc>,
 ) -> Result<Response, Response> {
-    use crate::runner::PermissionMode;
     let mut input: CreateDelegateBody = parse_json_body(body)?;
-    if matches!(input.provider.as_str(), "gemini" | "antigravity") {
-        input.provider = "agy".into();
-    }
+    input.provider = provider_key(&input.provider).into();
     // Never attach peer work to an arbitrary existing local project or worktree.
     if input.target_node.as_deref() != Some("local")
         || input.worktree.is_some()
@@ -119,11 +152,8 @@ fn receive(
         || !matches!(input.isolation.as_deref(), None | Some("none"))
         || input.parent_run_id.is_some()
         || input.batch_group_id.is_some()
-        || input.task_kind.is_some_and(|k| k.requires_worktree(false))
-        || input
-            .task_packet
-            .as_ref()
-            .is_some_and(|p| p.requires_worktree())
+        || !portable_request(&input)
+        || input.task_kind.is_none_or(|k| k.requires_worktree(false))
         || !matches!(input.provider.as_str(), "codex" | "claude" | "agy")
         || !crate::web_host_routes::schedule_runner::admission::available(
             snap.status,
@@ -145,7 +175,6 @@ fn receive(
     validate_id(&input.parent_thread_id).map_err(|_| error(400, "invalid_parent_thread_id"))?;
     let original = input.parent_thread_id;
     input.parent_thread_id = remote_parent(&original);
-    input.permission_mode = Some(PermissionMode::ReadOnly);
     input.capability_grant = Some(fw_contract::delegation_contract::CapabilityGrant::NONE);
     let title = "Peer workers";
     match svc.get_thread(&input.parent_thread_id) {
@@ -219,24 +248,8 @@ pub(super) fn respond(
                 200,
                 &json!({"schema_version":SCHEMA_VERSION,"peers":b.views()}),
             )),
-            ("POST", None) => {
-                let change: Change = parse_json_body_with_limit(head.body, 8192)?;
-                let revoked = match change {
-                    Change::Link {
-                        url,
-                        username,
-                        password,
-                    } => {
-                        b.connect(&url, &username, &password)?;
-                        None
-                    }
-                    Change::Unlink { node_id } => Some(b.unlink(&node_id)?),
-                };
-                Ok(json_response(
-                    200,
-                    &json!({"schema_version":SCHEMA_VERSION,"peers":b.views(),"revoked":revoked}),
-                ))
-            }
+            // Direct in-process callers. Socket requests use the bounded worker.
+            ("POST", None) => change(head.body, b),
             ("GET", Some("scope=local")) => report(
                 snap,
                 b,

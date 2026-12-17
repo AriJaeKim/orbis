@@ -143,7 +143,7 @@ def evidence(settings, tools):
         "Choose providers on the receiving computer. Enter its private HTTPS address and Orbis login "
         "on the sender. Link in both directions for reciprocal work. Links last for the daemon session. "
         "GET /v1/peers reports capacity and worker metadata. POST /v1/delegates with target_node "
-        "set to auto balances portable work. Full Fleet applies peer roles to automatic requests. "
+        "set to auto and permission_mode set to read_only can place portable tasks from project-free threads. "
         "Linked workers run read-only. See [peer setup](PEER_NODES.md)."
     )
     delegation_wiring = (

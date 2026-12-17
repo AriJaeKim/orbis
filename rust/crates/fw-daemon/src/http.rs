@@ -439,7 +439,7 @@ fn respond_preflighted(
         res,
         Resource::Pacing | Resource::DashboardSnapshot | Resource::DispatchEvaluate | Resource::DispatchT3
     ) || (res == Resource::Delegates && head.method == "POST")
-        || (res == Resource::Peers && head.query == Some("scope=delegate"));
+        || (res == Resource::Peers && matches!(head.query, Some("scope=local" | "scope=delegate")));
     let preview_pacing = demo && matches!(res, Resource::Pacing | Resource::DashboardSnapshot);
     let snap = if needs_pacing && !preview_pacing && let Some(store) = toggles {
         let state = match store.load() {

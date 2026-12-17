@@ -271,8 +271,20 @@ struct PeerCache {
     links: BTreeMap<String, PeerEndpoint>,
     reports: BTreeMap<String, linked::Report>,
     observations: BTreeMap<String, PeerObservation>,
-    last_refresh: Option<Instant>,
-    refreshing: bool,
+    link_refresh: Refresh,
+    fleet_refresh: Refresh,
+}
+
+#[derive(Default)]
+struct Refresh {
+    last: Option<Instant>,
+    running: bool,
+}
+
+impl PeerCache {
+    fn refresh_state(&mut self, linked: bool) -> &mut Refresh {
+        if linked { &mut self.link_refresh } else { &mut self.fleet_refresh }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -318,7 +330,7 @@ impl WorkloadBalancer {
         policy.peers.insert(name.clone(), config.clone());
         self.replace_policy(&policy).unwrap();
         let mut cache = self.peers.lock().unwrap();
-        cache.refreshing = true; // Never contact the synthetic host.
+        cache.fleet_refresh.running = true; // Never contact the synthetic host.
         cache.observations.insert(name.clone(), PeerObservation {
             endpoint: PeerEndpoint { session: None, name, ip: "100.64.0.10".into(), config },
             capacity: Capacity {
@@ -431,7 +443,7 @@ impl WorkloadBalancer {
         recent.push_back((Instant::now(), id.to_owned()));
     }
 
-    fn refresh(&self, endpoints: Vec<PeerEndpoint>) {
+    fn refresh(&self, endpoints: Vec<PeerEndpoint>, linked: bool) {
         if endpoints.is_empty() {
             return;
         }
@@ -439,30 +451,27 @@ impl WorkloadBalancer {
             .peers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cache.refreshing
-            || cache
-                .last_refresh
-                .is_some_and(|at| at.elapsed() < PEER_REFRESH_INTERVAL)
-        {
+        let state = cache.refresh_state(linked);
+        if state.running || state.last.is_some_and(|at| at.elapsed() < PEER_REFRESH_INTERVAL) {
             return;
         }
-        cache.refreshing = true;
-        cache.last_refresh = Some(Instant::now());
+        state.running = true;
+        state.last = Some(Instant::now());
         let shared_cache = Arc::clone(&self.peers);
         let store = crate::toggles::ToggleStore::new(&self.state_dir);
-        struct RefreshResetGuard(Arc<Mutex<PeerCache>>);
+        struct RefreshResetGuard(Arc<Mutex<PeerCache>>, bool);
         impl Drop for RefreshResetGuard {
             fn drop(&mut self) {
                 self.0
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .refreshing = false;
+                    .refresh_state(self.1).running = false;
             }
         }
         if std::thread::Builder::new()
             .name("fw-delegation-peer-sampler".into())
             .spawn(move || {
-                let _reset = RefreshResetGuard(Arc::clone(&shared_cache));
+                let _reset = RefreshResetGuard(Arc::clone(&shared_cache), linked);
                 for endpoint in endpoints {
                     if endpoint.session.is_some() {
                         let reply = crate::tailnet_dispatch::report(&store, &endpoint);
@@ -474,6 +483,9 @@ impl WorkloadBalancer {
                     let mut cache = shared_cache
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if cache.links.contains_key(&endpoint.name) {
+                        continue; // A link superseded this Tailscale sample while the probe ran.
+                    }
                     cache.observations.remove(&endpoint.name);
                     if let Some(capacity) = capacity {
                         cache.observations.insert(
@@ -492,7 +504,7 @@ impl WorkloadBalancer {
             })
             .is_err()
         {
-            cache.refreshing = false;
+            state.running = false;
         }
     }
 
@@ -559,7 +571,9 @@ impl WorkloadBalancer {
                 observed_peers.entry(name.clone()).or_insert(false);
             }
             self.add_links(&mut endpoints, &mut observed_peers);
-            self.refresh(endpoints.values().cloned().collect());
+            let (links, fleet) = endpoints.values().cloned().partition(|e| e.session.is_some());
+            self.refresh(links, true);
+            self.refresh(fleet, false);
         }
         let mut recent = self
             .recent

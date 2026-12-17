@@ -136,6 +136,140 @@ fn auto_delegate_admits_local_work_and_stops_at_the_live_job_cap() {
 }
 
 #[test]
+fn peer_link_changes_use_bounded_workers() {
+    let (root, svc, _) = session_harness();
+    let svc = Arc::new(svc);
+    let server = LoopbackServer::bind(0, Some(bearer()))
+        .unwrap()
+        .with_workload_balancer(root);
+    let header = auth(&format!("Bearer {TOKEN}"));
+    let unlink = post(
+        "/v1/peers",
+        &header,
+        br#"{"action":"unlink","node_id":"missing"}"#,
+    );
+    let link = post(
+        "/v1/peers",
+        &header,
+        br#"{"action":"link","url":"invalid","username":"user","password":"test"}"#,
+    );
+    server.active_peer_dispatches.store(2, Ordering::SeqCst);
+    for raw in [&link, &unlink] {
+        assert_eq!(balance_request(&server, &svc, raw).0, 429);
+    }
+    server.active_peer_dispatches.store(0, Ordering::SeqCst);
+    assert_eq!(balance_request(&server, &svc, &unlink).0, 404);
+    assert_eq!(balance_request(&server, &svc, &link).0, 400);
+}
+
+#[test]
+fn peer_link_requires_explicit_read_only_and_matches_agy_catalog() {
+    let (root, svc, stub) = session_harness();
+    let svc = Arc::new(svc);
+    let server = LoopbackServer::bind(0, Some(bearer()))
+        .unwrap()
+        .with_workload_balancer(root);
+    server.workload_balancer.as_ref().unwrap().simulated_link();
+    // A selected linked peer hits the worker cap before any network operation.
+    server.active_peer_dispatches.store(2, Ordering::SeqCst);
+    let header = auth(&format!("Bearer {TOKEN}"));
+    let send = |input: &Value| {
+        balance_request(
+            &server,
+            &svc,
+            &post("/v1/delegates", &header, input.to_string().as_bytes()),
+        )
+    };
+    let mut input = json!({"parent_thread_id":"main-console","provider":"gemini",
+        "model":"gemini-4-neon","target_node":"auto","prompt":"Summarize","task_kind":"research"});
+    assert_eq!(send(&input).1["error"]["code"], "delegation_saturated");
+    input["permission_mode"] = json!("supervised");
+    assert_eq!(send(&input).1["error"]["code"], "delegation_saturated");
+    input["permission_mode"] = json!("read_only");
+    for alias in ["gemini", "antigravity", "agy"] {
+        input["provider"] = json!(alias);
+        input["required_capabilities"] = json!([format!("provider:{alias}")]);
+        let result = send(&input);
+        assert_eq!(result.0, 429, "{result:?}");
+    }
+    let parent = br#"{"id":"project_parent","title":"Project","provider":"codex","model":"gpt-6.2-sol","project_id":"demo"}"#;
+    assert_eq!(
+        balance_request(&server, &svc, &post("/v1/threads", &header, parent)).0,
+        201
+    );
+    input["parent_thread_id"] = json!("project_parent");
+    assert_eq!(send(&input).1["error"]["code"], "delegation_saturated");
+    input["parent_thread_id"] = json!("main-console");
+    input["model"] = json!("unadvertised");
+    assert_eq!(send(&input).1["error"]["code"], "delegation_saturated");
+    assert!(stub.recorded_runs().is_empty());
+}
+
+#[test]
+fn peer_auto_provider_needs_target_opt_in_even_with_mesh_preference() {
+    let (root, svc, stub) = session_harness();
+    let policy = AutoPolicyStore::new(&root);
+    let toggles = ToggleStore::new(&root);
+    let balancer = crate::workload_balancer::WorkloadBalancer::new(root);
+    balancer.simulated_link();
+    let mut fleet = crate::auto_policy::AutoPolicy {
+        auto_delegate_mode: crate::auto_policy::AutoDelegateMode::FullFleet,
+        ..Default::default()
+    };
+    fleet.peer_roles.insert(
+        "linked.example.org".into(),
+        crate::auto_policy::PeerRole::FullWorker,
+    );
+    std::fs::write(policy.policy_path(), serde_json::to_vec(&fleet).unwrap()).unwrap();
+    let live = delegate_guards::healthy();
+    for prefer in [false, true] {
+        toggles
+            .apply_patch(
+                &crate::toggles::TogglePatch {
+                    prefer_local_colab_mesh_delegates: Some(prefer),
+                    ..Default::default()
+                },
+                at(NOW).timestamp_millis(),
+            )
+            .unwrap();
+        for explicit in [false, true] {
+            let id = format!("opt_{prefer}_{explicit}");
+            let input = json!({"id":id, "parent_thread_id":"main-console","provider":"auto",
+                "permission_mode":"read_only","task_kind":"research","prompt":"Summarize this text",
+                "target_node":explicit.then_some("auto")});
+            let placement = place_delegate(
+                input.to_string().as_bytes(),
+                &svc,
+                &Snapshot {
+                    status: &dispatch_status(45., 20., 60.),
+                    providers: &json!({}),
+                },
+                Some(&toggles),
+                Some(&policy),
+                BalanceContext {
+                    authenticated: true,
+                    balancer: Some(&balancer),
+                    live: Some(&live),
+                    ..Default::default()
+                },
+                at(NOW),
+            )
+            .unwrap_or_else(|err| panic!("{id}: {}", body(&err)));
+            match placement {
+                DelegatePlacement::Local(response) => {
+                    assert!(!explicit, "{id}: {}", body(&response));
+                    stub.finish_success(&id, "done").unwrap();
+                }
+                DelegatePlacement::Remote { input, .. } => {
+                    assert!(explicit, "{id}");
+                    assert_eq!(input.provider, "codex");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn peer_http_routes_accept_scoped_work_but_reject_relay_and_arbitrary_projects() {
     let (root, svc, _) = session_harness();
     let svc = Arc::new(svc);
@@ -182,13 +316,24 @@ fn peer_http_routes_accept_scoped_work_but_reject_relay_and_arbitrary_projects()
     input["repo_path"] = json!("disallowed");
     assert_eq!(submit(&input).0, 403);
     input["repo_path"] = Value::Null;
+    input["task_kind"] = json!("research");
+    assert_eq!(submit(&input).0, 403);
+    input["permission_mode"] = json!("supervised");
+    assert_eq!(submit(&input).0, 403);
+    input["permission_mode"] = json!("read_only");
+    input["task_kind"] = json!("fix");
+    assert_eq!(submit(&input).0, 403);
+    input["task_kind"] = json!("research");
     let (status, result) = submit(&input);
     assert_eq!(status, 201, "{result}");
     assert_eq!(result["delegate"]["parent_thread_id"], "new_on_sender");
     assert!(svc.get_thread("new_on_sender").is_err());
+    let local = br#"{"id":"private","parent_thread_id":"main-console","provider":"codex","model":"gpt-6.2-sol","prompt":"Local work"}"#;
+    assert_eq!(send(&post("/v1/delegates", &header, local)).0, 201);
     let (status, report) = send(&get("/v1/peers?scope=local", &peer));
     assert_eq!(status, 200, "{report}");
-    assert_eq!(report["capacity"]["active_heavy_jobs"], 1);
+    assert_eq!(report["capacity"]["active_heavy_jobs"], 2);
+    assert_eq!(report["agents"].as_array().unwrap().len(), 1);
     assert_eq!(report["agents"][0]["id"], "del_peer");
     assert!(!report.to_string().contains("Summarize"));
     assert_eq!(send(&post("/v1/auth/logout", &peer, b"")).0, 200);

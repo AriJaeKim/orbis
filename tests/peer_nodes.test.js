@@ -27,14 +27,14 @@ function mount() {
   let peers = [];
   const fetch = async (url, opts) => {
     calls.push({url,opts});
-    return {ok:true, json:async () => ({peers, policy:{local_capabilities:["os:linux","provider:codex"], max_heavy_jobs:2}})};
+    return {ok:true, json:async () => ({peers, revoked:false, policy:{local_capabilities:["os:linux","provider:codex"], max_heavy_jobs:2}})};
   };
   const filename = path.resolve(__dirname, "../web/assets/peer_nodes.js");
   vm.runInNewContext(fs.readFileSync(filename, "utf8"), {window, document, fetch}, {
     filename, importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER
   });
   assert.equal(panel.children[0],section);
-  return {calls, form, share, boxes, window, section, list, set: rows => {peers = rows;}};
+  return {calls, status, form, share, boxes, window, section, list, set: rows => {peers = rows;}};
 }
 const event = {preventDefault() {}};
 
@@ -48,7 +48,7 @@ test("peer login stays on the local API and clears the password immediately", as
   assert.deepEqual(JSON.parse(calls[0].opts.body), {action:"link", url:"https://peer.test:8444", username:"worker", password:"test-only"});
 });
 test("live peer data is text only, and offline nodes drop stale workers", async () => {
-  const {window,list,set,calls} = mount();
+  const {window,list,set,calls,status} = mount();
   const peer = {node_id:"office",port:8444,status:"online",capacity:{ram_pct:22,active_heavy_jobs:1,capabilities:["provider:codex"]},
     agents:[{id:"<unsafe>",state:"working",model:"model-a"}]};
   set([peer]);
@@ -62,6 +62,7 @@ test("live peer data is text only, and offline nodes drop stale workers", async 
   assert.doesNotMatch(JSON.stringify(list),/unsafe/);
   await list.children[0].children.at(-1).onclick();
   assert.deepEqual(JSON.parse(calls.at(-1).opts.body),{action:"unlink",node_id:"office"});
+  assert.match(status.textContent, /Remote sign-out unconfirmed/);
 });
 test("sharing preserves unrelated balance policy and capabilities", async () => {
   const {section,share,boxes,calls} = mount();

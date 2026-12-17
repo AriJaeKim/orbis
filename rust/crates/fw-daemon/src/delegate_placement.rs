@@ -1,5 +1,10 @@
 fn delegate_requirements(required: &[String], provider: &str) -> Result<Vec<String>, Response> {
     let mut requirements = required.to_vec();
+    for cap in &mut requirements {
+        if matches!(cap.as_str(), "provider:gemini" | "provider:antigravity") {
+            *cap = "provider:agy".into();
+        }
+    }
     let capability = format!("provider:{provider}");
     if !requirements.contains(&capability) {
         requirements.push(capability);
@@ -184,6 +189,9 @@ fn place_admitted_delegate(
             return Err(error(400, "invalid_touched_paths"));
         }
     }
+    // Check caller intent before the lineage ceiling can turn a write request into read-only.
+    let requested_link = input.target_node.as_deref() == Some("auto")
+        && peers::portable_request(&input);
     lineage.enforce_on(&mut input)?;
     let mut lineage = lineage.into_lineage();
     lineage.prompt_fingerprint = balance.prompt_fingerprint.map(str::to_owned);
@@ -260,6 +268,7 @@ fn place_admitted_delegate(
     let mut live = balance.live;
     let mut link_policy = None;
     let mut local_limit = None;
+    let mut link_kind = task.task_kind;
     let routing = if input.provider == "auto" || balance.inherited_auto {
         if input.provider == "auto" && !matches!(input.model.as_deref(), None | Some("auto")) {
             return Err(error(400, "auto_delegate_requires_auto_model"));
@@ -294,6 +303,7 @@ fn place_admitted_delegate(
         if admitted.auto_adjust_capabilities {
             route_policy.feedback = crate::model_registry::Feedback::load(policy.state_dir(), task.task_kind, now);
         }
+        link_kind = task.task_kind;
         route_policy.task = Some(task);
         route_policy.managed = fw_core::managed_policy::read_system_managed_policy()
             .map_err(|_| error(503, crate::managed::UNAVAILABLE))?;
@@ -327,7 +337,10 @@ fn place_admitted_delegate(
         }
         &Snapshot { status: snap.status, providers: &restricted }
     };
-    let can_link = isolation.is_none() && input.worktree.is_none() && input.repo_path.is_none()
+    // Until linked workers can return results, never send implicit requests to them.
+    let can_link = requested_link && parent.project_id.is_none()
+        && !link_kind.requires_worktree(false)
+        && isolation.is_none() && input.worktree.is_none() && input.repo_path.is_none()
         && batch.is_none() && input.parent_run_id.is_none() && balance.caller_run_id.is_none()
         && input.text_only != Some(true) && input.base_branch.is_none();
     let link_allowed = |name: &str| can_link && link_policy.as_ref().is_none_or(|(p,c)|
@@ -366,10 +379,11 @@ fn place_admitted_delegate(
             && let Some(balancer) = balance.balancer
             && let Ok(route) = &cloud
         {
-            let requirements = delegate_requirements(&input.required_capabilities, &route.provider)?;
+            let provider = peers::provider_key(&route.provider);
+            let requirements = delegate_requirements(&input.required_capabilities, provider)?;
             let peers = balancer.filtered_snapshot(
                 live, Some(svc), balance.telemetry, PlacementScope::Peers, &requirements,
-                |name, report| link_allowed(name) && report.supports(&route.provider, &route.model),
+                |name, report| link_allowed(name) && report.supports(provider, &route.model),
             )?;
             if matches!(peers.decision, BalanceDecision::Selected { .. }) {
                 preferred_peer = Some(peers);
@@ -440,25 +454,7 @@ fn place_admitted_delegate(
         balance.is_orchestrator,
         now,
     )?;
-    let runner_provider = match provider.as_str() {
-        "antigravity" | "gemini" => "agy",
-        other => other,
-    };
-    // Full Fleet can spread portable tasks even with the mesh-preference toggle off.
-    // An offline link must not turn an otherwise valid implicit local launch into a hold.
-    if can_link && !prefer && balance.authenticated && input.target_node.is_none()
-        && input.provider == "auto" && loopback.is_none() && custom.is_none()
-        && let Some(b) = balance.balancer.filter(|b| b.linked())
-    {
-        let requirements = delegate_requirements(&[], &provider)?;
-        let placement = b.filtered_snapshot(None, Some(svc), balance.telemetry,
-            PlacementScope::Fleet, &requirements,
-            |name, report| link_allowed(name) && report.supports(&provider, &model))?;
-        if matches!(&placement.decision, BalanceDecision::Selected { node_id, .. } if node_id != "local") {
-            preferred_peer = Some(placement);
-            input.target_node = Some("auto".into());
-        }
-    }
+    let runner_provider = peers::provider_key(&provider);
     // A retry must not run locally if the previous peer has gone offline.
     if (prefer || input.target_node.is_some()) && let Some(balancer) = balance.balancer
         && let Some(id) = &input.id
@@ -474,13 +470,13 @@ fn place_admitted_delegate(
             || input.worktree.is_some()
             || input.repo_path.is_some()
             || batch.is_some();
-        let requirements = delegate_requirements(&input.required_capabilities, &provider)?;
+        let requirements = delegate_requirements(&input.required_capabilities, runner_provider)?;
         let scope = if local_only || prefer { PlacementScope::Local } else { PlacementScope::Fleet };
         let placement = match preferred_peer {
             Some(placement) => placement,
             None => balancer.filtered_snapshot(
                 live, Some(svc), balance.telemetry, scope, &requirements,
-                |name, report| link_allowed(name) && report.supports(&provider, &model),
+                |name, report| link_allowed(name) && report.supports(runner_provider, &model),
             )?,
         };
         match placement.decision {
@@ -511,9 +507,9 @@ fn place_admitted_delegate(
                 input.id = Some(id.clone());
                 input.target_node = Some("local".into());
                 if endpoint.session.is_some() {
-                    input.provider = provider.clone();
+                    input.provider = runner_provider.into();
+                    input.task_kind = Some(link_kind);
                     input.model = Some(model.clone());
-                    input.permission_mode = Some(PermissionMode::ReadOnly);
                     input.prompt = packet_prompt;
                 }
                 if input.provider == "auto" {

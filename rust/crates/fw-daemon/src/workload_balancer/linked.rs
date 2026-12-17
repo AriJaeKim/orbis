@@ -137,7 +137,7 @@ impl PeerCache {
         self.observations.remove(&name);
         self.reports.remove(&name);
         match reply {
-            Some((401 | 403, _)) => link.session = None,
+            Some((401, _)) => link.session = None,
             Some((200, bytes)) => {
                 if let Some(report) = decode(&bytes) {
                     self.observations.insert(
@@ -189,7 +189,7 @@ impl WorkloadBalancer {
             }
             cache.observations.remove(&name);
             cache.reports.remove(&name);
-            cache.last_refresh = None;
+            cache.link_refresh.last = None;
             cache.links.insert(name, endpoint)
         };
         if let Some(old) = old.filter(|e| e.session.is_some()) {
@@ -209,8 +209,8 @@ impl WorkloadBalancer {
             cache.reports.remove(name);
             link
         };
-        Ok(endpoint.session.is_none()
-            || tailnet_dispatch::logout(
+        Ok(endpoint.session.is_some()
+            && tailnet_dispatch::logout(
                 &crate::toggles::ToggleStore::new(&self.state_dir),
                 &endpoint,
             ))
@@ -242,7 +242,7 @@ impl WorkloadBalancer {
             .filter(|e| e.session.is_some())
             .cloned()
             .collect();
-        self.refresh(endpoints);
+        self.refresh(endpoints, true);
     }
 
     pub(crate) fn views(&self) -> Vec<Value> {
@@ -357,6 +357,44 @@ mod tests {
                 "state":"working","updated_at":"2026-12-17T10:00:00Z"}]})).unwrap()))
     }
 
+    impl WorkloadBalancer {
+        pub(crate) fn simulated_link(&self) {
+            let e = link("linked.example.org");
+            let mut cache = self.cache();
+            cache.link_refresh.running = true;
+            cache.links.insert(e.name.clone(), e.clone());
+            let (_, bytes) = sample(12.0).unwrap();
+            let mut report = decode(&bytes).unwrap();
+            report.capacity.capabilities.push("provider:agy".into());
+            report.models = BTreeMap::from([("agy".into(), vec!["gemini-4-neon".into()])]);
+            cache.observe(e, Some((200, serde_json::to_vec(&report).unwrap())));
+        }
+    }
+
+    #[test]
+    fn peer_forbidden_retains_session_and_unconfirmed_logout_is_false() {
+        let root = crate::storage::tests::temp_root("peer-forbidden");
+        let b = WorkloadBalancer::new(root);
+        let e = link("linked.example.org");
+        b.simulated_link();
+        b.cache().observe(e.clone(), Some((403, vec![])));
+        assert_eq!(b.views()[0]["status"], "offline");
+        b.cache().observe(e.clone(), sample(1.0));
+        assert_eq!(b.views()[0]["status"], "online");
+        b.reject_session(&e);
+        assert_eq!(b.views()[0]["status"], "login_required");
+        assert!(!b.unlink(&e.name).unwrap());
+    }
+
+    #[test]
+    fn peer_refresh_throttles_are_independent() {
+        let mut cache = PeerCache::default();
+        cache.refresh_state(true).running = true;
+        cache.refresh_state(true).last = Some(Instant::now());
+        assert!(!cache.refresh_state(false).running);
+        assert!(cache.refresh_state(false).last.is_none());
+    }
+
     #[test]
     fn peer_private_destinations_and_secret_free_debug() {
         let lan = Ipv4Addr::new(192, 168, 1, 2);
@@ -389,7 +427,7 @@ mod tests {
         let z = link("z.example.org");
         {
             let mut cache = b.cache();
-            cache.refreshing = true;
+            cache.link_refresh.running = true;
             for e in [&a, &z] {
                 cache.links.insert(e.name.clone(), e.clone());
             }

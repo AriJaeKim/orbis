@@ -19,7 +19,7 @@
     <p role="status"></p>
     <div class="stack" data-linked></div>
     <details><summary>Allow incoming read-only work</summary>
-      <p>Choose the providers this computer offers. Full Fleet uses peer roles for automatic delegation.</p>
+      <p>Choose the providers this computer offers. Linked work requires explicit read-only placement. View results on the receiving computer.</p>
       <form class="stack" data-share>
         <label><input type="checkbox" value="codex"> Codex</label>
         <label><input type="checkbox" value="claude"> Claude</label>

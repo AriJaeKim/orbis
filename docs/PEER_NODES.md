@@ -10,7 +10,7 @@
    on the sender to let its local node compete for those jobs.
 3. On the sender, enter the receiving computer's HTTPS URL and its Orbis username and password.
    Use a trusted computer only. The receiving daemon can see the original prompt and supplied task
-   metadata. A peer can see worker IDs, parent IDs, providers, models, states and update times.
+   metadata. A peer can see IDs, providers, models, states and update times for peer workers.
    Repeat on the other computer for two-way placement. Existing Tailscale discovery remains
    separate. LAN pairing uses an explicit address and does not scan the subnet.
 4. Check the peer's RAM, active jobs, provider capabilities and workers. A fresh link may
@@ -27,10 +27,14 @@ read the receiving node's own report, submit a local-only read-only delegate and
 It cannot manage links, relay work, request worktrees or read transcripts. Remote work
 runs under a dedicated parent on the receiver. Inspect logs or cancel there.
 
-Use `POST /v1/delegates` with `target_node` set to `auto` for explicit placement, or use
-Full Fleet with an eligible peer role for automatic work. Keep a stable client request ID.
+For linked placement, send `POST /v1/delegates` with `target_node: "auto"`,
+`permission_mode: "read_only"` and a portable task kind such as `research`.
+Use a parent without a project and keep a stable client request ID. When using
+`provider: "auto"`, enable Full Fleet and choose an eligible peer role. Provider selection
+alone never opts into linked placement. Remote status includes metadata only. Read the
+result on the receiving computer.
 The daemon compares eligible workers using its balance policy after admission checks.
 Unknown, stale and saturated samples cannot win. Existing local safety holds still apply.
 Remote rows in `GET /v1/delegates` carry `target_node` and `remote_id`. They consume slots
-on the host that runs them. The peer report includes up to 128 recent local delegates.
+on the host that runs them. The peer report includes up to 128 recent delegates under `peer_*` parents.
 A failed delivery is reconciled on that host only. No automatic retry runs a second copy.

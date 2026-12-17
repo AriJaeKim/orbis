@@ -504,12 +504,8 @@ pub(crate) fn recover(
     Ok(AuthResult::Granted(codes))
 }
 pub(crate) fn session(
-    root: &Path,
-    environment: RuntimeEnvironment,
-    source: &str,
-    now: u64,
-    id: Option<&str>,
-    logout: bool,
+    root: &Path, environment: RuntimeEnvironment, source: &str, now: u64,
+    id: Option<&str>, logout: bool,
 ) -> io::Result<(bool, u64)> {
     check_session(root, environment, source, now, id, logout, false)
 }
