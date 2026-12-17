@@ -176,7 +176,13 @@ impl Options {
         let http = HttpConfig::from_config(&config)?;
         let phone_pwa = PhonePwaRuntimeConfig::from_config(&config)?;
         let t3_quota = if http.enabled {
-            T3QuotaConfig::from_config(&config).unwrap_or_else(|_| T3QuotaConfig::disabled())
+            T3QuotaConfig::from_config(&config).unwrap_or_else(|err| {
+                eprintln!(
+                    "fw-daemon: invalid t3_provider_instance_ids ({:?}); disabling T3 provider bridge",
+                    err.kind()
+                );
+                T3QuotaConfig::disabled()
+            })
         } else {
             T3QuotaConfig::default()
         };

@@ -38,6 +38,22 @@ pub(crate) fn open_source(path: &Path) -> io::Result<fs::File> {
     storage::open_local_file(path)
 }
 
+pub(crate) fn native_oauth_ready(provider: &str) -> bool {
+    let set = |key: &str| env::var_os(key).is_some_and(|v| !v.is_empty());
+    let home = env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    match provider {
+        "codex" => set("CODEX_HOME") || home.is_some_and(|h| present(&h.join(".codex/auth.json"))),
+        "claude" => {
+            set("CLAUDE_CONFIG_DIR")
+                || set("CLAUDE_CODE_OAUTH_TOKEN")
+                || home.is_some_and(|h| present(&h.join(".claude/.credentials.json")))
+        }
+        _ => false,
+    }
+}
+
 fn present(path: &Path) -> bool {
     storage::verify_file_no_reparse(path).is_ok()
         && fs::symlink_metadata(path).is_ok_and(|m| m.len() > 0)
