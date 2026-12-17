@@ -57432,7 +57432,6 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
 
   const PREVIEW_MIN_HEIGHT_PX = 160;
   const PREVIEW_MAX_HEIGHT_PX = 720;
-  const PREVIEW_MAX_INLINE_BYTES = 512 * 1024;
 
   function clampVisualHeight(raw) {
     const n = Number(raw);
@@ -57480,6 +57479,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   }
 
   const PREVIEW_HTTP_PAYLOAD_TOO_LARGE = 413;
+  const PREVIEW_MAX_INLINE_BYTES = 512 * 1024;
   const PREVIEW_MARKER_PREFIX_RE = /^\s*(?:\uFEFF)?(?:<!--\s*orbis_html_(?:preview|render)\s*-->\s*)+/i;
   const PREVIEW_FULL_DOC_RE = /^\s*(?:\uFEFF)?(?:<!doctype\s+html\b|<html\b)/i;
   const PREVIEW_FRAGMENT_TAG_RE = /^<[a-z][a-z0-9-]*(?:[\s/>]|$)/i;
