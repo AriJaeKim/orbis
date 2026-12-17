@@ -306,8 +306,12 @@ fn handle(
     environment: RuntimeEnvironment,
     token: Option<&BearerToken>,
 ) -> io::Result<Response> {
-    if head.path == INIT {
-        return handle_init(head, head_bytes, root, source, now, secure, environment, token);
+    #[allow(clippy::single_match)]
+    match head.path {
+        INIT => {
+            return handle_init(head, head_bytes, root, source, now, secure, environment, token);
+        }
+        _ => {}
     }
     let Some(root) = root.filter(|p| !matches!(auth_store::enabled(p), Ok(false))) else {
         return Ok(if head.path == STATUS {
