@@ -78,13 +78,15 @@ fn resolve(run: &DueScheduleRun) -> Option<Checked<Task>> {
         .find(|d| d.name.eq_ignore_ascii_case(run.name.trim()) || d.prompt == run.prompt.trim());
     let Some(def) = def else {
         // Never let a detached Colibri pin or a custom bounded-loop pin reach Auto.
-        return (run
+        return run
             .model
             .as_deref()
-            .is_some_and(|m| m.trim().eq_ignore_ascii_case(LOCAL_MODEL))
-            || (run.category == ScheduleCategory::CustomLoopAutopilot
-                && run.model.as_deref() == Some(DEFAULT_QWEN4_COLAB_T4_MODEL)))
-        .then_some(Err("bounded_unclassified"));
+            .is_some_and(|m| {
+                m.trim().eq_ignore_ascii_case(LOCAL_MODEL)
+                    || (run.category == ScheduleCategory::CustomLoopAutopilot
+                        && m.trim().eq_ignore_ascii_case(DEFAULT_QWEN4_COLAB_T4_MODEL))
+            })
+            .then_some(Err("bounded_unclassified"));
     };
     let (provider, model, _) = def.task.endpoint().pin();
     Some(

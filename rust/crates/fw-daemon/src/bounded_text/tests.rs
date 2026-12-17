@@ -140,6 +140,15 @@ impl PromptExecutor for Never {
 }
 
 #[test]
+fn detached_t4_pin_cannot_reach_auto_with_case_or_whitespace_changes() {
+    let mut r = run(Task::Canary);
+    r.name = "detached".into();
+    r.prompt = "detached".into();
+    r.model = Some(format!(" {} ", DEFAULT_QWEN4_COLAB_T4_MODEL.to_uppercase()));
+    assert_eq!(resolve(&r), Some(Err("bounded_unclassified")));
+}
+
+#[test]
 fn no_custom_executor_cloud_fallback_or_auto_on_pin_loss() {
     let d = PromptExecutorScheduleDispatcher::new(Arc::new(Never));
     for task in [
@@ -305,6 +314,11 @@ fn reject_wrong_model_invalid_enum_tools_and_overruns() {
         1,
     );
     let p = packet::load(dir.path(), &run(Task::Coach), Task::Coach).unwrap();
+    let held = json!({"ready": false});
+    assert_eq!(
+        p.score(Task::Coach, &held, LOCAL_MODEL, Duration::ZERO),
+        Err(HELD)
+    );
     let mut v = reply(
         LOCAL_MODEL,
         json!({"id":"c1","hygiene":"redact","verdict":"uncertain"}),

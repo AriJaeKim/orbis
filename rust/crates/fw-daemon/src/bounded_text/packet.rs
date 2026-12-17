@@ -134,6 +134,9 @@ impl Packet {
         model: &str,
         elapsed: Duration,
     ) -> Checked<Value> {
+        if response == &json!({"ready": false}) {
+            return Err(HELD);
+        }
         if response["busy"] == true {
             return Err(BUSY);
         }

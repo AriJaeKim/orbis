@@ -76,6 +76,33 @@ class Bounded(unittest.TestCase):
         self.assertNotIn("private-marker", str(calls))
         self.local.request.assert_not_called()
 
+    def test_stopped_t4_holds_without_contacting_proxy(self):
+        self.t4.load_ledger = lambda _: {"active": None}
+        self.t4._plain_file.return_value = False
+        bridge.t4()
+        self.assertEqual(self.sent, [{"ready": False}])
+        self.t4.local_request.assert_not_called()
+        bridge.packet.assert_not_called()
+
+    def test_stopped_t4_still_rejects_unverified_teardown(self):
+        self.t4.load_ledger = lambda _: {"active": None}
+        self.t4.MARKER.touch()
+        with self.assertRaises(RuntimeError):
+            bridge.t4()
+        self.t4.MARKER.unlink()
+        self.lock["unverified"] = True
+        with self.assertRaises(RuntimeError):
+            bridge.t4()
+        self.assertEqual(self.sent, [])
+        self.t4.local_request.assert_not_called()
+
+    def test_t4_status_refused_holds_before_packet(self):
+        self.t4.local_request.side_effect = ConnectionRefusedError()
+        bridge.t4()
+        self.assertEqual(self.sent, [{"ready": False}])
+        self.t4.local_request.assert_called_once_with(self.t4.ROOT, 8099, "/status")
+        bridge.packet.assert_not_called()
+
     def test_t4_budget_holds_before_packet(self):
         self.t4._daily_total.return_value = 9
         bridge.t4()
@@ -117,15 +144,23 @@ class Bounded(unittest.TestCase):
 
     def test_local_never_evicts_an_owner_or_starts_without_vram(self):
         self.local.status.return_value = {"alive": False}
-        with self.assertRaises(RuntimeError):
-            bridge.local()
+        bridge.local()
+        self.assertEqual(self.sent, [{"busy": True}])
         self.swap.processes.return_value = []
         self.swap.gpu_sample = lambda: ("fixture", 8999)
-        with self.assertRaises(RuntimeError):
-            bridge.local()
+        bridge.local()
+        self.assertEqual(self.sent, [{"busy": True}] * 2)
         self.local.start.assert_not_called()
         bridge.packet.assert_not_called()
         self.t4.local_request.assert_not_called()
+
+    def test_local_gpu_claimed_under_transition_lock_is_busy(self):
+        self.local.status.return_value = {"alive": False}
+        self.swap.processes.return_value = []
+        self.local.start.side_effect = lambda: self.swap.release_bonsai([{"ProcessId": 2}])
+        bridge.local()
+        self.assertEqual(self.sent, [{"busy": True}])
+        bridge.packet.assert_not_called()
 
     def test_local_busy_does_not_read_input(self):
         self.swap.colibri_activity.return_value = (1, 2)
@@ -141,10 +176,26 @@ class Bounded(unittest.TestCase):
         self.assertEqual(self.local.request.call_count, 3)
         self.t4.local_request.assert_not_called()
 
-    def test_local_rejects_resource_pressure(self):
-        for readings in [(85, 50), (50, 85)]:
-            self.local.check_ram = lambda: readings
-            with self.assertRaises(RuntimeError):
-                bridge.local()
+    def test_local_holds_on_resource_pressure(self):
+        self.local.check_ram = Mock(side_effect=[
+            (85, 50), (50, 85), RuntimeError("RAM guard: physical 50% and commit 90%"),
+        ])
+        for _ in range(3):
+            bridge.local()
+        self.assertEqual(self.sent, [{"ready": False}] * 3)
+        bridge.packet.assert_not_called()
         self.local.request.assert_not_called()
         self.t4.local_request.assert_not_called()
+
+    def test_local_unknown_ram_still_fails(self):
+        self.local.check_ram = Mock(side_effect=RuntimeError("Invalid Windows RAM telemetry"))
+        with self.assertRaises(RuntimeError):
+            bridge.local()
+        self.assertEqual(self.sent, [])
+
+    def test_local_commit_pressure_after_packet_holds_before_forwarding(self):
+        self.local.check_ram = Mock(side_effect=[(50, 50), (50, 85)])
+        bridge.local()
+        self.assertTrue(self.sent[0]["ready"])
+        self.assertEqual(self.sent[1:], [{"ready": False}])
+        self.assertEqual([c.args[0] for c in self.local.request.call_args_list], ["/health"] * 2)

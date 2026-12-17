@@ -44,20 +44,37 @@ def t4():
     today = warm._today_utc_date()
     ledger = warm.load_ledger(root)
     active = ledger["active"]
-    require(active["session"].startswith(warm.PROFILE["session_prefix"]) and active["lock"])
     cw = warm.bench.cw
 
-    def verify():
-        require(not os.path.lexists(warm.MARKER) and warm._plain_file(cw.admission_path()))
+    def checked_lock():
+        require(not os.path.lexists(warm.MARKER))
+        if not warm._plain_file(cw.admission_path()):
+            return None
         lock = cw.admission_read()
+        require(lock and lock.get("status") in (None, "active") and not lock.get("unverified"))
+        return lock
+
+    if active is None:
+        checked_lock()
+        emit({"ready": False})
+        return
+    require(active["session"].startswith(warm.PROFILE["session_prefix"]) and active["lock"])
+
+    def verify():
+        lock = checked_lock()
+        require(lock)
         require(lock["token"] == active["lock"] and lock["session"] == active["session"])
         require(lock["owner"] == warm.PROFILE["session_prefix"].rstrip("-"))
-        require(lock.get("status") in (None, "active") and not lock.get("unverified"))
         require(warm._configured_cap(strict=True) == warm.CAP)
         return warm._daily_total(root, today, ledger)
 
     daily = verify()
-    status = warm.local_request(root, 8099, "/status")
+    try:
+        status = warm.local_request(root, 8099, "/status")
+    except ConnectionRefusedError:
+        checked_lock()
+        emit({"ready": False})
+        return
     if status["status"] != "ready":
         emit({"ready": False})
         return
@@ -88,11 +105,36 @@ def t4():
         emit({"busy": True})
 
 
+class ResourceHold(Exception):
+    pass
+
+
+class GpuBusy(Exception):
+    pass
+
+
 def check_load(warm):
-    require(max(warm.check_ram()) < 85)
+    try:
+        readings = warm.check_ram()
+    except RuntimeError as exc:
+        # The installed manager raises at 90%. Unknown telemetry still fails.
+        if not str(exc).startswith("RAM guard:"):
+            raise
+        raise ResourceHold from exc
+    if max(readings) >= 85:
+        raise ResourceHold
 
 
 def local():
+    try:
+        _local()
+    except ResourceHold:
+        emit({"ready": False})
+    except GpuBusy:
+        emit({"busy": True})
+
+
+def _local():
     import qwen4_local_warm_server as warm
     require(warm.HOST == "127.0.0.1" and warm.PORT == 8096 and warm.BACKEND == "colibri")
     require(warm.MODEL == "qwen4-35b-a3b-colibri")
@@ -100,7 +142,8 @@ def local():
     swap = warm.swap
 
     def no_eviction(rows, *_):
-        require(not rows and swap.gpu_sample()[1] >= 9000)
+        if rows or swap.gpu_sample()[1] < 9000:
+            raise GpuBusy
         check_load(warm)
 
     status = warm.status()
