@@ -39,16 +39,19 @@ pub(crate) fn open_source(path: &Path) -> io::Result<fs::File> {
 }
 
 pub(crate) fn native_oauth_ready(provider: &str) -> bool {
-    let set = |key: &str| env::var_os(key).is_some_and(|v| !v.is_empty());
+    let dir = |key: &str| env::var_os(key).filter(|v| !v.is_empty()).map(PathBuf::from);
     let home = env::var_os("HOME")
         .or_else(|| env::var_os("USERPROFILE"))
         .map(PathBuf::from);
     match provider {
-        "codex" => set("CODEX_HOME") || home.is_some_and(|h| present(&h.join(".codex/auth.json"))),
+        "codex" => dir("CODEX_HOME")
+            .or_else(|| home.map(|h| h.join(".codex")))
+            .is_some_and(|d| present(&d.join("auth.json"))),
         "claude" => {
-            set("CLAUDE_CONFIG_DIR")
-                || set("CLAUDE_CODE_OAUTH_TOKEN")
-                || home.is_some_and(|h| present(&h.join(".claude/.credentials.json")))
+            env::var_os("CLAUDE_CODE_OAUTH_TOKEN").is_some_and(|v| !v.is_empty())
+                || dir("CLAUDE_CONFIG_DIR")
+                    .or_else(|| home.map(|h| h.join(".claude")))
+                    .is_some_and(|d| present(&d.join(".credentials.json")))
         }
         _ => false,
     }
