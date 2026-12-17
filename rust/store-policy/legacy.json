@@ -230,10 +230,7 @@
   "crates/fw-daemon/src/auth_store.rs": [
     "aacbb36c4a37c46e862d",
     "8096c91fe5be7495f52c",
-    "9c3af916d6984e69a433",
-    "ca284893ad7de1ca69cd",
-    "67240f9f7a0953d5c7b9",
-    "1aa2fb4abafc7a2aa18f"
+    "9c3af916d6984e69a433"
   ],
   "crates/fw-daemon/src/auto_policy.rs": [
     "04ff38d5a8efcbb349d5",

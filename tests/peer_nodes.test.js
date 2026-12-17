@@ -29,7 +29,11 @@ function mount(hasBackdrop = true) {
     getElementById: id => ({overviewParallelLanesPanel:panel,settingsPageGeneral:settings,settingsBackdrop:hasBackdrop ? backdrop : null})[id],
     createElement: tag => tag === "details" ? section : {...make(),querySelector:key=>({button,output})[key]}
   };
-  const window = { __fwActiveChatThreadId:"source", crypto:{randomUUID:() => "uuid"}, addEventListener(){}, clearTimeout(){}, setTimeout(fn,ms){this.expire=fn;this.ttl=ms;}, setInterval(fn) { this.poll = fn; } };
+  const window = {
+    __fwActiveChatThreadId:"source", crypto:{randomUUID:() => "uuid"},
+    addEventListener(){}, clearTimeout(){},
+    setTimeout(fn,ms){this.expire=fn;this.ttl=ms;}, setInterval(fn) { this.poll = fn; }
+  };
   let peers = [];
   const fetch = async (url, opts) => {
     calls.push({url,opts});
