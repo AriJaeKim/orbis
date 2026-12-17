@@ -205,7 +205,7 @@ pub(crate) trait Cli {
     fn usage(&mut self, exe: &Path, now: f64) -> Result<UsageReport, MeterError>;
 }
 
-pub(crate) struct SystemCli;
+pub(crate) struct SystemCli(pub(crate) Option<crate::t3_quota::T3QuotaConfig>);
 
 fn is_valid_cli_executable(exe: &Path) -> bool {
     exe.is_absolute()
@@ -222,6 +222,7 @@ impl Cli for SystemCli {
             return Err("cli_unavailable");
         }
         let mut command = Command::new(exe);
+        crate::t3_provider::discover("agy", None).map_err(|_| "cli_unavailable")?;
         command.arg("--help");
         let (ok, output) = command_output(command, HELP_TIMEOUT, true, HELP_MAX_BYTES)?;
         Ok((ok, String::from_utf8_lossy(&output).into_owned()))
@@ -236,6 +237,8 @@ impl Cli for SystemCli {
         }
         let mut command = Command::new(exe);
         command.args(["usage", "--output-format", "json"]);
+        let _home = crate::t3_provider::configure(&mut command, "agy", self.0.as_ref())
+            .map_err(|_| MeterError::Unavailable)?;
         run_usage(command, now)
     }
 }
@@ -331,7 +334,7 @@ fn command_output(
     let poll_interval = Duration::from_millis(20);
     loop {
         if status.is_none() {
-            status = child.try_wait().map_err(|_| "cli_failed")?;
+            status = guard.try_wait_exited().map_err(|_| "cli_failed")?;
         }
 
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -630,8 +633,8 @@ pub(crate) struct Prober<C: Cli = SystemCli> {
 }
 
 impl Prober<SystemCli> {
-    pub(crate) fn system() -> Self {
-        Self::new(SystemCli, state_file())
+    pub(crate) fn system(quota: Option<crate::t3_quota::T3QuotaConfig>) -> Self {
+        Self::new(SystemCli(quota), state_file())
     }
 }
 

@@ -172,10 +172,13 @@ impl Poll {
             )
         });
         let codex_every = interval.max(Duration::from_secs_f64(MIN_POLL_S));
-        let codex =
-            has("codex").then(|| Worker::spawn("meter-codex", codex_every, meters::read_codex));
+        let quota = skill.map(crate::t3_quota::T3QuotaConfig::load).transpose().ok().flatten();
+        let codex = has("codex").then(|| {
+            let quota = quota.clone();
+            Worker::spawn("meter-codex", codex_every, move || meters::read_codex(quota.as_ref()))
+        });
         let gemini = (!config.meters.is_empty()).then(|| {
-            let mut probe = gemini::Prober::system();
+            let mut probe = gemini::Prober::system(quota);
             let expected_account = config.gemini_expected_account.clone();
             Worker::spawn(
                 "meter-gemini",

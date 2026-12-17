@@ -45,7 +45,10 @@ impl DelegateRunnerConfig {
         if section["enabled"] != Value::Bool(true) {
             return Ok(Self::default());
         }
-        let mut runner = SubprocessRunnerConfig::default();
+        let mut runner = SubprocessRunnerConfig {
+            t3_quota: crate::t3_quota::T3QuotaConfig::from_config(config).ok(),
+            ..Default::default()
+        };
 
         if !section["timeout_ms"].is_null() {
             let timeout_ms = section["timeout_ms"]

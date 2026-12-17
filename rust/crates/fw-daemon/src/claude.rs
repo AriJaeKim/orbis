@@ -51,9 +51,13 @@ impl Poller {
 
     pub(crate) fn tick(&mut self) -> io::Result<()> {
         let claude = self.claude.clone();
+        let skill = self.dir.parent().map(Path::to_path_buf);
         self.refresh(epoch_now(), Instant::now(), || {
             let exe = executable(claude.as_deref())
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Claude CLI unavailable"))?;
+            let mut command = Command::new(exe);
+            let quota = skill.as_deref().and_then(|dir| crate::t3_quota::T3QuotaConfig::load(dir).ok());
+            let _home = crate::t3_provider::configure(&mut command, "claude", quota.as_ref())?;
             let dir = env::temp_dir().join(format!("fw-meter-probe-{}", storage::nonce()?));
             let builder = fs::DirBuilder::new();
             #[cfg(unix)]
@@ -64,7 +68,6 @@ impl Poller {
                 builder
             };
             builder.create(&dir)?;
-            let mut command = Command::new(exe);
             command
                 .args(FLAGS)
                 .current_dir(&dir)
@@ -255,15 +258,7 @@ fn probe(mut command: Command, timeout: Duration) -> io::Result<(Value, f64)> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0200); // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
-    }
-    #[cfg(target_os = "macos")]
     let mut process = fw_meters::ChildGuard::spawn_in_tree(&mut command)?;
-    #[cfg(not(target_os = "macos"))]
-    let mut process = fw_meters::ChildGuard::new(command.spawn()?);
     let mut stdin = process.child_mut().stdin.take().expect("piped stdin");
     let stdout = process.child_mut().stdout.take().expect("piped stdout");
     let (tx, rx) = sync_channel(4);
@@ -513,6 +508,23 @@ mod tests {
         let Ok(mode) = env::var("FW_TEST_CLAUDE_CHILD") else {
             return;
         };
+        if mode == "grandchild" {
+            let lock = storage::lock(Path::new("child.lock")).unwrap().unwrap();
+            fs::write("ready", b"").unwrap();
+            thread::sleep(Duration::from_secs(10));
+            drop(lock);
+            return;
+        }
+        if mode == "tree" {
+            // Deliberately leave the descendant for the probe's tree guard.
+            #[allow(clippy::zombie_processes)]
+            let _child = fixture("grandchild").stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !Path::new("ready").exists() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
         let mut lines = io::stdin().lock().lines();
         let mut receive = || {
             let line = lines.next().unwrap().unwrap();
@@ -580,6 +592,20 @@ mod tests {
         assert_eq!(meter["five_hour"]["pct"], 0.0);
         assert_eq!(meter["seven_day"]["pct"], 34.5);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn successful_probe_reaps_grandchildren_before_home_cleanup() {
+        let dir = storage::tests::TempDir::new("claude-tree");
+        let mut cmd = fixture("tree");
+        cmd.current_dir(dir.path());
+        probe(cmd, Duration::from_secs(5)).unwrap();
+        assert!(dir.path().join("ready").exists());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while storage::is_locked(&dir.path().join("child.lock")).unwrap() {
+            assert!(Instant::now() < deadline, "meter grandchild survived");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]

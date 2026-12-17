@@ -27,6 +27,7 @@ const DEFAULT_NEW_FILE_MODE: u32 = 0o600;
 const UNIX_PERM_MASK: u32 = 0o777;
 
 mod private_file;
+pub(crate) use private_file::private_dir;
 mod local_paths;
 pub(crate) use local_paths::{atomic_private_local, open_local_file, reject_hard_links, verify_local_path};
 
@@ -219,7 +220,7 @@ fn probe_target_version(path: &Path) -> Option<TargetVersion> {
 }
 
 #[cfg(windows)]
-fn is_windows_rename_lock(err: &io::Error) -> bool {
+pub(crate) fn is_windows_rename_lock(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::PermissionDenied
         || matches!(
             err.raw_os_error(),

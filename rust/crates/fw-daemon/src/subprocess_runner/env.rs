@@ -87,6 +87,8 @@ pub(crate) fn provider_allowed_env_vars(provider: AgentProvider) -> &'static [&'
             "GEMINI_API_KEY",
             "GOOGLE_API_KEY",
             "GOOGLE_CLOUD_PROJECT",
+            "GEMINI_HOME",
+            "ANTIGRAVITY_APP_DATA_DIR",
             "AGY_HOME",
             "AGY_CONFIG_DIR",
         ],
@@ -116,7 +118,7 @@ pub(super) fn sanitize_path_env(raw: &OsStr) -> Option<OsString> {
     }
 }
 
-pub(super) fn build_child_env(
+pub(crate) fn build_child_env(
     provider: AgentProvider,
     plan_env: &BTreeMap<String, String>,
     lookup: impl Fn(&str) -> Option<OsString>,

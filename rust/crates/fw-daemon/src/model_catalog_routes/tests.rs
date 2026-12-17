@@ -398,3 +398,15 @@ fn model_registry_receives_only_allowed_catalog_entries() {
     assert_eq!(rows[0].model_id, "observed");
     assert_eq!(rows[0].capabilities.supports_reasoning_effort, Some(true));
 }
+
+#[test]
+fn refresh_reaps_on_success_failure_and_timeout() {
+    let run = |arg: &str, timeout| {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.arg(arg).stdout(Stdio::null()).stderr(Stdio::null());
+        refresh_succeeded(&mut cmd, timeout)
+    };
+    assert!(run("--list", REFRESH_PROBE_TIMEOUT));
+    assert!(!run("--invalid-test-option", REFRESH_PROBE_TIMEOUT));
+    assert!(!run("--list", Duration::ZERO));
+}

@@ -5460,56 +5460,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             Err(PromptError::Backend(_))
         ));
 
-        // 3. Authenticated agy home discovery prioritizes standalone ~/.agy, then standalone ~/.gemini,
-        //    before falling back to ~/.t3/userdata/providers/antigravity/*/usage-home.
-        let root = std::env::temp_dir().join(format!(
-            "fw-agy-home-test-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        let fallback_tok = root
-            .join(".gemini")
-            .join("antigravity-cli")
-            .join("antigravity-oauth-token");
-        fs::create_dir_all(fallback_tok.parent().unwrap()).unwrap();
-        fs::write(&fallback_tok, b"").unwrap();
-        assert_eq!(find_authenticated_agy_home(Some(&root)), None);
-
-        // T3 fallback is selected when no standalone non-T3 token exists.
-        let t3_home = root
-            .join(".t3")
-            .join("userdata")
-            .join("providers")
-            .join("antigravity")
-            .join("acct1")
-            .join("usage-home");
-        let t3_tok = t3_home
-            .join(".gemini")
-            .join("antigravity-cli")
-            .join("antigravity-oauth-token");
-        fs::create_dir_all(t3_tok.parent().unwrap()).unwrap();
-        fs::write(&t3_tok, b"t3-tok").unwrap();
-        assert_eq!(find_authenticated_agy_home(Some(&root)), Some(t3_home.clone()));
-
-        // Standalone ~/.gemini takes precedence over T3 fallback.
-        fs::write(&fallback_tok, b"tok").unwrap();
-        assert_eq!(find_authenticated_agy_home(Some(&root)), Some(root.clone()));
-
-        // Standalone ~/.agy takes precedence over both ~/.gemini and T3 fallback (ignoring 0-byte tokens).
-        let standalone_agy = root.join(".agy");
-        let agy_tok = standalone_agy
-            .join(".gemini")
-            .join("antigravity-cli")
-            .join("antigravity-oauth-token");
-        fs::create_dir_all(agy_tok.parent().unwrap()).unwrap();
-        fs::write(&agy_tok, b"").unwrap();
-        assert_eq!(find_authenticated_agy_home(Some(&root)), Some(root.clone()));
-        fs::write(&agy_tok, b"agy-tok").unwrap();
-        assert_eq!(find_authenticated_agy_home(Some(&root)), Some(standalone_agy));
-
-        // 4. HarnessPromptExecutor routes "antigravity" to CliPromptRunner.
+        // 3. HarnessPromptExecutor routes "antigravity" to CliPromptRunner.
         let svc = Arc::new(HarnessService::from_config(
             crate::harness_api::HarnessConfig {
                 enabled: true,
@@ -5521,8 +5472,6 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
         let out = exec.execute(&req).unwrap();
         assert_eq!(out.reply, "agy ok");
         assert_eq!(out.provider, "antigravity");
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

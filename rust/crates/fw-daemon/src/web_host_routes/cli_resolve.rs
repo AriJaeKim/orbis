@@ -301,59 +301,6 @@ pub(super) fn find_agy_executable(path_var: Option<&OsStr>, allow_default_locati
     None
 }
 
-/// Check whether `home_dir/.gemini/antigravity-cli/antigravity-oauth-token` is a non-empty regular
-/// file (rejecting symlinks/reparse points) and return its modification timestamp.
-pub(super) fn agy_home_token_mtime(home_dir: &Path) -> Option<std::time::SystemTime> {
-    let token_path = home_dir
-        .join(".gemini")
-        .join("antigravity-cli")
-        .join("antigravity-oauth-token");
-    let meta = fs::symlink_metadata(&token_path).ok()?;
-    if is_reparse_or_symlink(&meta) || !meta.is_file() || meta.len() == 0 {
-        return None;
-    }
-    Some(meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH))
-}
-
-/// Locate an authenticated Antigravity OAuth token home:
-/// 1. Standalone `~/.agy` home (`~/.agy/.gemini/antigravity-cli/antigravity-oauth-token`),
-/// 2. Standalone user home (`~/.gemini/antigravity-cli/antigravity-oauth-token`),
-/// 3. Fallback to newest T3 provider home (`~/.t3/userdata/providers/antigravity/*/usage-home`).
-pub(crate) fn find_authenticated_agy_home(user_home: Option<&Path>) -> Option<PathBuf> {
-    let home = user_home?;
-
-    let standalone_agy_home = home.join(".agy");
-    if let Ok(meta) = fs::symlink_metadata(&standalone_agy_home)
-        && !is_reparse_or_symlink(&meta)
-        && meta.is_dir()
-        && agy_home_token_mtime(&standalone_agy_home).is_some()
-    {
-        return Some(standalone_agy_home);
-    }
-
-    if agy_home_token_mtime(home).is_some() {
-        return Some(home.to_path_buf());
-    }
-
-    let providers_dir = home
-        .join(".t3")
-        .join("userdata")
-        .join("providers")
-        .join("antigravity");
-    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
-    if let Ok(entries) = fs::read_dir(&providers_dir) {
-        for entry in entries.flatten() {
-            let usage_home = entry.path().join("usage-home");
-            if let Some(mtime) = agy_home_token_mtime(&usage_home)
-                && best.as_ref().is_none_or(|(prev, _)| mtime > *prev)
-            {
-                best = Some((mtime, usage_home));
-            }
-        }
-    }
-    best.map(|(_, usage_home)| usage_home)
-}
-
 pub(super) fn normalize_agy_effort(raw: Option<&str>) -> Option<&'static str> {
     match raw?.trim().to_ascii_lowercase().as_str() {
         "low" => Some("low"),

@@ -19,8 +19,6 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    fs::File,
-    io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -117,24 +115,16 @@ impl LocalProbe {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(".t3")),
             codex_home: std::env::var_os("CODEX_HOME")
-                .map(PathBuf::from)
+                .filter(|v| !v.is_empty()).map(PathBuf::from)
                 .unwrap_or_else(|| home.join(".codex")),
         })
     }
 }
 
-fn read_json(path: &Path) -> Option<Value> {
-    let file = File::open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_CACHE_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    (bytes.len() as u64 <= MAX_CACHE_FILE_BYTES)
-        .then(|| serde_json::from_slice(&bytes).ok())
-        .flatten()
+pub(crate) fn read_json(path: &Path) -> Option<Value> {
+    let file = crate::t3_provider::open_source(path).ok()?;
+    let bytes = crate::storage::read_bounded(file, MAX_CACHE_FILE_BYTES as usize).ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// Returns `true` when `id` matches any entry in [`crate::dispatch_eval::FORBIDDEN_MODELS`].
@@ -186,12 +176,15 @@ fn build_model(
     })
 }
 
+pub(crate) fn ready(record: &Value) -> bool {
+    record["enabled"] == true
+        && record["installed"] == true
+        && record["status"] == "ready"
+        && record.pointer("/auth/status").and_then(Value::as_str) != Some("unauthenticated")
+}
+
 fn project_t3(record: &Value) -> Option<ProviderDiscovery> {
-    if record["enabled"] != true
-        || record["installed"] != true
-        || record["status"] != "ready"
-        || record.pointer("/auth/status").and_then(Value::as_str) == Some("unauthenticated")
-    {
+    if !ready(record) {
         return None;
     }
     let fetched_at = record["checkedAt"].as_str()?.parse().ok()?;
@@ -232,7 +225,7 @@ fn project_t3(record: &Value) -> Option<ProviderDiscovery> {
 
 // The CLI can fall back to bundled models. Accept only its on-disk
 // authenticated discovery receipt and only mark an advanced timestamp as live.
-fn refresh_codex() -> bool {
+fn refresh_codex(quota: &T3QuotaConfig, fallback: &Path) -> Option<ProviderDiscovery> {
     const ARGS: [&str; 2] = ["debug", "models"];
     #[cfg(windows)]
     let mut cmd = {
@@ -251,11 +244,11 @@ fn refresh_codex() -> bool {
             }
             Some(ResolvedCliTarget::CmdShim(shim)) => {
                 let Ok(command) = crate::windows_spawn::batch_command(&shim, &ARGS) else {
-                    return false;
+                    return None;
                 };
                 command
             }
-            None => return false,
+            None => return None,
         }
     };
     #[cfg(not(windows))]
@@ -264,6 +257,7 @@ fn refresh_codex() -> bool {
         command.args(ARGS);
         command
     };
+    let private = crate::t3_provider::configure(&mut cmd, "codex", Some(quota)).ok()?;
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -272,20 +266,30 @@ fn refresh_codex() -> bool {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let Ok(mut child) = cmd.spawn() else {
+    if !refresh_succeeded(&mut cmd, REFRESH_PROBE_TIMEOUT) {
+        return None;
+    }
+    let path = private.as_ref().map(|home| home.path().join("models_cache.json"));
+    codex_catalog(path.as_deref().unwrap_or(fallback))
+}
+
+fn refresh_succeeded(cmd: &mut Command, timeout: Duration) -> bool {
+    let Ok(mut guard) = fw_meters::ChildGuard::spawn_in_tree(cmd) else {
         return false;
     };
-    let deadline = Instant::now() + REFRESH_PROBE_TIMEOUT;
-    while Instant::now() < deadline {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) => std::thread::sleep(REFRESH_POLL_INTERVAL),
-            Err(_) => break,
+    let deadline = Instant::now() + timeout;
+    let success = loop {
+        if Instant::now() >= deadline {
+            break false;
         }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    false
+        match guard.try_wait_exited() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) => std::thread::sleep(REFRESH_POLL_INTERVAL),
+            Err(_) => break false,
+        }
+    };
+    guard.kill_and_wait();
+    success
 }
 
 fn codex_catalog(path: &Path) -> Option<ProviderDiscovery> {
@@ -403,7 +407,11 @@ impl ModelCatalogProbe for LocalProbe {
                 .cloned(),
         );
         let mut extra = Vec::new();
-        for entry in std::fs::read_dir(self.t3_home.join("caches"))
+        let caches = self.t3_home.join("caches");
+        if crate::storage::verify_dir_no_reparse(&caches).is_err() {
+            return ids;
+        }
+        for entry in std::fs::read_dir(caches)
             .into_iter()
             .flatten()
             .flatten()
@@ -450,17 +458,18 @@ impl ModelCatalogProbe for LocalProbe {
         if cache_id.contains(['/', '\\', ':']) || cache_id.is_empty() {
             return None;
         }
-        let cached = project_t3(&read_json(
-            &self.t3_home.join("caches").join(format!("{cache_id}.json")),
-        )?)?;
+        let record = read_json(&self.t3_home.join("caches").join(format!("{cache_id}.json")))?;
+        if record.get("instanceId").is_some_and(|id| id != cache_id) {
+            return None;
+        }
+        let cached = project_t3(&record)?;
         if provider != "codex" {
             return Some(cached);
         }
         let path = self.codex_home.join("models_cache.json");
         let previous = codex_catalog(&path);
         if refresh
-            && refresh_codex()
-            && let Some(mut updated) = codex_catalog(&path)
+            && let Some(mut updated) = refresh_codex(&self.t3_quota, &path)
             && previous
                 .as_ref()
                 .is_none_or(|old| old.fetched_at < updated.fetched_at)

@@ -2,6 +2,18 @@
 
 use super::*;
 
+impl StdCliPromptRunner {
+    fn provider_auth(&self, program: &str) -> Result<Option<crate::t3_provider::Auth>, PromptError> {
+        let quota = match (&self.path_override, self.codex_api_dir.as_deref()) {
+            (Some(_), _) => None,
+            (_, Some(dir)) => crate::t3_quota::T3QuotaConfig::load(dir).ok(),
+            _ => Some(Default::default()),
+        };
+        crate::t3_provider::discover(program, quota.as_ref())
+            .map_err(|_| PromptError::Unavailable("provider_home_unavailable".into()))
+    }
+}
+
 impl CliPromptRunner for StdCliPromptRunner {
     fn vision_provider_available(&self, provider: &str) -> bool {
         let path = self.path_override.clone().or_else(|| std::env::var_os("PATH"));
@@ -10,7 +22,7 @@ impl CliPromptRunner for StdCliPromptRunner {
             "codex" => "codex",
             "gemini" | "antigravity" | "agy" => {
                 if self.path_override.is_none()
-                    && find_authenticated_agy_home(default_user_home_dir().as_deref()).is_some()
+                    && self.provider_auth("agy").is_ok_and(|a| a.is_some())
                     && find_agy_executable(path.as_deref(), true).is_some()
                 {
                     return true;
@@ -60,6 +72,7 @@ impl CliPromptRunner for StdCliPromptRunner {
         let mut resolved_model_override: Option<String> = None;
 
         let mut api_key = None;
+        let mut auth = None;
         let (mut cmd, stdin_prompt): (Command, Option<String>) = if let Some(id) =
             fw_core::providers::codex_api_id(&request.provider)
         {
@@ -112,11 +125,7 @@ impl CliPromptRunner for StdCliPromptRunner {
             request.provider.as_str(),
             "gemini" | "antigravity" | "agy"
         ) {
-            let agy_home = if self.path_override.is_none() {
-                find_authenticated_agy_home(default_user_home_dir().as_deref())
-            } else {
-                None
-            };
+            let agy_home = self.provider_auth("agy")?;
             let agy_exe = agy_home
                 .as_ref()
                 .and_then(|_| find_agy_executable(path_var.as_deref(), self.path_override.is_none()));
@@ -127,10 +136,8 @@ impl CliPromptRunner for StdCliPromptRunner {
                 is_agy_json = true;
                 resolved_model_override = Some(agy_model);
                 let mut cmd = Command::new(exe);
-                cmd.args(&agy_args)
-                    .env("USERPROFILE", &home_dir)
-                    .env("HOME", &home_dir)
-                    .stdin(Stdio::null());
+                auth = Some(home_dir);
+                cmd.args(&agy_args).stdin(Stdio::null());
                 (cmd, None)
             } else {
                 let (provider_program, direct_args) =
@@ -164,6 +171,7 @@ impl CliPromptRunner for StdCliPromptRunner {
         } else {
             let (provider_program, mut direct_args) = build_cli_command_spec_for_mode(request, stream_json)?;
             program = provider_program;
+            auth = self.provider_auth(program)?;
             let scheduled_claude = self.scheduled && program == "claude";
             if scheduled_claude {
                 // Check once before selecting direct, Node, or Windows stdin shim arguments.
@@ -251,6 +259,8 @@ impl CliPromptRunner for StdCliPromptRunner {
         if thread_prompt_interrupted() {
             return Err(PromptError::InvalidInput("prompt_interrupted".into()));
         }
+        let _private_home = auth.as_ref().map(|a| a.configure(&mut cmd)).transpose()
+            .map_err(|_| PromptError::Unavailable("provider_home_unavailable".into()))?;
         // API profiles run with a private CODEX_HOME set by profile.configure.
         let image_base = if stream_json && program == "codex" {
             cmd.get_envs()

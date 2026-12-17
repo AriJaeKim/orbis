@@ -14,6 +14,9 @@ pub(super) fn registry_provider_id(provider: &str) -> &str {
 /// Whether the CLI that serves a subscription provider is on `PATH`.
 /// Providers without a known CLI are treated as installed.
 pub(crate) fn provider_cli_installed(id: &str) -> bool {
+    if matches!(id, "antigravity" | "gemini") && crate::gemini::cli_path().is_some() {
+        return true;
+    }
     let candidates: &[&str] = match id {
         "claude" => &["claude", "claude.exe", "claude.cmd"],
         "codex" => &["codex", "codex.exe", "codex.cmd"],
