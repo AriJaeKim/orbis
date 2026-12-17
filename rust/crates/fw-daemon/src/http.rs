@@ -3440,6 +3440,9 @@ mod tests {
         assert_eq!(patch(&auth, r#"{"title":"  "}"#).status, 400);
         assert_eq!(patch(&auth, r#"{"unknown":true}"#).status, 400);
         assert_eq!(patch(&auth, r#"{}"#).status, 400);
+        assert_eq!(patch(&auth, r#"{"settled":"false"}"#).status, 400);
+        let settled = patch(&auth, r#"{"settled":true}"#);
+        assert_eq!(serde_json::from_slice::<Value>(&settled.body).unwrap()["thread"]["settled"], true);
         assert_eq!(patch(&auth, r#"{"title":" Renamed ","pinned":true,"starred":true}"#).status, 200);
         let listed = send_session(Some(&svc), &get("/v1/threads?archived=false&limit=1", &auth));
         assert_eq!(serde_json::from_slice::<Value>(&listed.body).unwrap()["threads"][0]["id"], "thread_actions");
@@ -3456,6 +3459,9 @@ mod tests {
         let archived = get_json("/v1/threads?archived=true&limit=1");
         assert_eq!(archived["threads"][0]["title"], "Renamed");
         assert_eq!(archived["threads"][0]["starred"], true);
+        assert_eq!(archived["threads"][0]["settled"], true);
+        assert_eq!(patch(&auth, r#"{"settled":false}"#).status, 200);
+        assert_ne!(get_json(path)["thread"]["settled"], true);
         assert_eq!(get_json(path)["thread"]["messages"][0]["id"], "msg_keep");
 
         assert_eq!(patch(&auth, r#"{"archived":false,"pinned":false,"starred":false}"#).status, 200);

@@ -269,6 +269,7 @@ pub(super) fn respond_session(
                                 "id": thread.id,
                                 "title": thread.title,
                                 "pinned": thread.pinned,
+                                "settled": thread.settled,
                                 "starred": thread.starred,
                                 "archived": thread.archived,
                             },

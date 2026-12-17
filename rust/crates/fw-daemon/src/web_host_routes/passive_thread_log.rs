@@ -377,7 +377,7 @@ mod tests {
     fn archived_thread_is_not_logged() {
         let (store, config) = setup("archived", Reply::Ok("hi there"));
         store.lock().unwrap().patch_thread("thr_chat", ThreadPatch {
-            title: None, pinned: None, starred: None, archived: Some(true),
+            archived: Some(true), ..Default::default()
         }).unwrap();
         send(&config, logged("hello"));
         assert!(thread(&store).messages.is_empty());
@@ -400,7 +400,7 @@ mod tests {
         let (store, config) = setup("archived-later", Reply::Ok("hi there"));
         let log = PassiveThreadLog::begin(Some("thr_chat"), "hello", Some(&config), now()).unwrap();
         store.lock().unwrap().patch_thread("thr_chat", ThreadPatch {
-            title: None, pinned: None, starred: None, archived: Some(true),
+            archived: Some(true), ..Default::default()
         }).unwrap();
         log.finish(&Response { status: 200, headers: Vec::new(), body: br#"{"reply":"hi there"}"#.to_vec() });
         assert_eq!(turns(&thread(&store)), vec![pair("user", "hello")]);
