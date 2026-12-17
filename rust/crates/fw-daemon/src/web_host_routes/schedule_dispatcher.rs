@@ -155,6 +155,7 @@ impl PromptExecutorScheduleDispatcher {
         &self,
         req: &ResolvedPromptRequest,
         is_orchestrator: bool,
+        exclude_provider: Option<&str>,
     ) -> Result<PromptExecutionOutput, PromptError> {
         let no_provider = || PromptError::Unavailable(NO_TOOL_CAPABLE_PROVIDER.to_owned());
         let (status, mut providers) = self
@@ -162,6 +163,9 @@ impl PromptExecutorScheduleDispatcher {
             .as_ref()
             .and_then(|f| f())
             .ok_or_else(no_provider)?;
+        if let Some(excluded) = exclude_provider {
+            disable_provider_in_map(&mut providers, excluded);
+        }
         let memory = (self.memory_fn)();
         let state = self.toggles.as_ref().and_then(|store| store.load().ok());
         let policy = schedule_runner::admission::schedule_policy(req, state.as_ref());

@@ -391,10 +391,17 @@ impl ScheduleRoutes {
                     "prompt_id":id,"rag_auto_inject":true,"ad_hoc":false,"effort":req.effort});
                 let mut configured = self.web.clone();
                 configured.schedule_orchestrator = is_orchestrator;
+                let blind_review = run.compute.is_some_and(|c| c.blind_review);
                 let ml_auto_fallback =
                     requested_auto && run.use_schedule_provider && req.provider == "auto" && !computed;
                 configured.schedule_auto =
                     requested_auto && (!run.use_schedule_provider || ml_auto_fallback) && !computed;
+                configured.schedule_pinned_quota_fallback = allow_pinned_console_quota_fallback(
+                    computed,
+                    requested_auto,
+                    run.use_schedule_provider,
+                    blind_review,
+                );
                 if computed {
                     body["provider"] = json!(req.provider);
                     body["model"] = json!(req.model);
@@ -426,13 +433,14 @@ impl ScheduleRoutes {
                     self.eval.as_ref(),
                     Utc::now(),
                 );
-                if should_fallback_ml_auto(
+                let ml_fallback = should_fallback_ml_auto(
                     computed,
                     run.use_schedule_provider,
-                    run.compute.is_some_and(|c| c.blind_review),
+                    blind_review,
                     response.status,
                     &response.body,
-                ) {
+                );
+                if ml_fallback {
                     configured.schedule_auto = true;
                     body["provider"] = json!("auto");
                     if let Some(obj) = body.as_object_mut() {
@@ -501,7 +509,41 @@ impl ScheduleRoutes {
                 } else {
                     snap.providers.clone()
                 };
-                let mut event = attempt(&id, &req.provider, req.model.as_deref(), effort, exec, &remaining)?;
+                let blind_review = run.compute.is_some_and(|c| c.blind_review);
+                let mut event = match attempt(&id, &req.provider, req.model.as_deref(), effort, exec, &remaining) {
+                    Ok(ev) => ev,
+                    Err(err)
+                        if !requested_auto
+                            && !computed
+                            && !blind_review
+                            && req.provider != "auto"
+                            && is_prelaunch_delegate_quota_exhausted(&err) =>
+                    {
+                        eprintln!(
+                            "[schedule_dispatch] schedule {} delegate pinned provider '{}' returned quota_exhausted; falling back to auto",
+                            run.schedule_id, req.provider
+                        );
+                        let managed = crate::managed::load(Some(&self.web))
+                            .map_err(|_| crate::managed::UNAVAILABLE)?;
+                        remaining = delegate_auto_fallback_providers(
+                            snap,
+                            managed.as_ref(),
+                            &req.provider,
+                        );
+                        let fallback_id = format!("{id}-quota-auto");
+                        match attempt(&fallback_id, "auto", None, None, None, &remaining) {
+                            Ok(next) => next,
+                            Err(reason)
+                                if reason.contains("no_eligible_provider")
+                                    || reason.contains("no_tool_capable_provider") =>
+                            {
+                                return Err(err);
+                            }
+                            Err(reason) => return Err(reason),
+                        }
+                    }
+                    Err(err) => return Err(err),
+                };
                 let mut alternatives = attempts.alternatives.iter();
                 // Re-enter placement for each child. Classified runs can only use their
                 // admitted alternatives. An Astra-only decision has none.
@@ -620,6 +662,31 @@ fn should_fallback_ml_auto(
                 Some("ml_provider_excluded" | "claude_ml_context_excluded")
             )
         })
+}
+
+fn is_prelaunch_delegate_quota_exhausted(err: &str) -> bool {
+    err == "schedule dispatch HTTP 503: quota_exhausted"
+}
+
+fn delegate_auto_fallback_providers(
+    snap: &Snapshot<'_>,
+    managed: Option<&fw_core::managed_policy::ManagedPolicy>,
+    pinned_provider: &str,
+) -> Value {
+    let mut remaining = crate::web_host_routes::schedule_runner::admission::auto_providers(
+        snap, None, false, false, managed,
+    );
+    crate::web_host_routes::disable_provider_in_map(&mut remaining, pinned_provider);
+    remaining
+}
+
+fn allow_pinned_console_quota_fallback(
+    computed: bool,
+    requested_auto: bool,
+    use_schedule_provider: bool,
+    blind_review: bool,
+) -> bool {
+    !computed && !requested_auto && use_schedule_provider && !blind_review
 }
 
 #[cfg(test)]
