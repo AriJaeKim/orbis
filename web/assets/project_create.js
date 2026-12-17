@@ -182,7 +182,15 @@
       let projMode = localStorage.getItem(pmKey);
       if (projectCreateOn !== (projMode === "create")) setProjectCreate(projMode === "create");
       let adhocMode = localStorage.getItem(ahKey) || "auto";
-      let existingProj = localStorage.getItem(epKey) || "fleet-watch";
+      let existingProj = localStorage.getItem(epKey) || "";
+      // Only a user choice starts a new conversation. Refreshes and saved defaults are passive.
+      let pendingChoice = null;
+      function chooseExisting() {
+        const choice = () => {
+          if (pendingChoice === choice) pendingChoice = null;
+        };
+        pendingChoice = choice;
+      }
       const pmWrap = document.createElement("div");
       pmWrap.id = "orchProjectModeWrap";
       pmWrap.style.cssText = "display:flex;flex-direction:column;gap:6px;padding:6px 4px;border-top:1px solid var(--line,rgba(255,255,255,0.1));margin-top:2px;";
@@ -231,6 +239,7 @@
       existingSel.className = "fws-input";
       existingSel.style.cssText = "font-size:11.5px;padding:6px 8px;min-height:32px;border-radius:8px;";
       [
+        ["", "Choose an existing project"],
         ["sample-web", "Sample Web App"],
         ["api-service", "API Service"],
         ["orbis-core", "Orbis Core"],
@@ -246,19 +255,22 @@
           option.textContent = project.name;
           existingSel.append(option);
         }
-        existingSel.value = existingProj;
+        existingSel.value = Array.from(existingSel.options).some(o => o.value === existingProj) ? existingProj : "";
       }
       refreshProjectOptions();
-      window.addEventListener("fw:projects-updated", refreshProjectOptions);
+      window.addEventListener("fw:projects-updated", () => { refreshProjectOptions(); syncAll(); });
       existingSel.addEventListener("click", (ev) => ev.stopPropagation());
       existingSel.addEventListener("change", () => {
         existingProj = existingSel.value;
+        chooseExisting();
         try { localStorage.setItem(epKey, existingProj); } catch (_) {}
         syncAll();
       });
 
       const projGroup = mkGroup("Project", [["create", "Create"], ["existing", "Existing"], ["auto_rag", "Auto (RAG)"], ["none", "No Project"]], () => projMode, (v) => {
         projMode = v;
+        if (v === "existing") chooseExisting();
+        else pendingChoice = null;
         try { localStorage.setItem(pmKey, v); } catch (_) {}
         setProjectCreate(v === "create");
       });
@@ -306,14 +318,16 @@
         adhocGroup.hidden = false;
         existingSel.hidden = projMode !== "existing";
         workspace.hidden = projMode !== "create";
-        window.__fwPromptRouting = { projectMode: projMode, existingProject: existingProj, adhocMode: adhocMode, delegateMode: delMode, maxAgents: delAgents };
+        window.__fwPromptRouting = { projectMode: projMode, existingProject: existingSel.value, adhocMode: adhocMode, delegateMode: delMode, maxAgents: delAgents };
       }
+      window.FW_PROJECT_CREATE.pendingChoice = () => pendingChoice;
       const workspace = document.createElement("select");
       workspace.id = "orchProjectWorkspace";
       workspace.setAttribute("aria-label", "Project workspace");
       workspace.addEventListener("click", ev => ev.stopPropagation());
       window.addEventListener("fw:project-created", ev => {
         projMode = "existing";
+        pendingChoice = null;
         existingProj = ev.detail.id;
         setProjectCreate(false);
         localStorage.setItem(pmKey, projMode);

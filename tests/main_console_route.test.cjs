@@ -214,3 +214,84 @@ test("direct composer returns before the prompt API on a Side Chat match", async
   assert.equal(input.value, "");
   assert.deepEqual(calls, ["load sky"]);
 });
+
+function mountProjectPicker(ctx) {
+  ctx.window.FW_PROJECT_CREATE = {};
+  const src = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/assets/project_create.js"), "utf8");
+  const listeners = {};
+  let projects = [{ id: "SkySeas", name: "Sky Seas" }];
+  ctx.window.FW_PROJECTS_API = { list: () => projects };
+  ctx.window.addEventListener = (name, fn) => { listeners[name] = fn; };
+  ctx.quickBar = { appendChild: noop };
+  ctx.projectCreateOn = false;
+  ctx.setProjectCreate = noop;
+  ctx.document.querySelector = noop;
+  ctx.document.createElement = () => ({
+    children: [], dataset: {}, style: {}, classList: { toggle: noop }, setAttribute: noop,
+    append(...nodes) { nodes.forEach(n => this.appendChild(n)); },
+    appendChild(n) {
+      this.children.push(n);
+      n.remove = () => { this.children = this.children.filter(c => c !== n); };
+    },
+    get options() { return this.children; },
+    set value(v) { this.raw = v; },
+    get value() { return this.id === "orchExistingProjectSel" && !this.options.some(o => o.value === this.raw) ? "" : this.raw; },
+    querySelectorAll() { return this.children.filter(c => "userProject" in c.dataset); },
+    addEventListener(name, fn) { this[name] = fn; }
+  });
+  vm.runInContext(src.slice(src.indexOf("const pmKey ="), src.indexOf("pmWrap.append(")) +
+    "syncAll(); projGroup.children[1].children[1].click({stopPropagation(){}}); existingSel.value = 'SkySeas'; existingSel.change();", ctx);
+  return next => { if (next) projects = next; listeners["fw:projects-updated"](); };
+}
+
+for (const origin of ["sky", "main-console"]) {
+  test("explicit Existing selection creates once from " + origin + " despite a matching topic", async () => {
+    const { ctx, route, calls, window } = setup();
+    ctx.activeThreadId = window.__fwActiveChatThreadId = origin;
+    route.set("auto_thread");
+    const refresh = mountProjectPicker(ctx);
+    refresh();
+    assert.deepEqual(calls, []);
+    await ctx.dispatchLiveOrchPrompt("Ocean shaders");
+    assert.deepEqual(calls, ["POST /v1/threads", "prompt fresh"]);
+    assert.equal(ctx.allThreads[0].project_id, "SkySeas");
+    refresh();
+    assert.equal((await ctx.ensureConversationThread("next")).threadId, "fresh");
+    assert.equal(calls.length, 2);
+  });
+}
+
+test("an archived selection cannot silently route a prompt", async () => {
+  const { ctx, calls } = setup();
+  mountProjectPicker(ctx)([]);
+  await assert.rejects(ctx.ensureConversationThread("hello"), /choose an existing project/i);
+  assert.deepEqual(calls, []);
+});
+
+test("a rejected project create preserves the choice for retry even on a slow link", async () => {
+  const { ctx, window, calls } = setup();
+  ctx.activeThreadId = window.__fwActiveChatThreadId = "sky";
+  mountProjectPicker(ctx);
+  window.__fwIsSlowConnection = () => true;
+  const create = ctx.fetch;
+  ctx.fetch = async (_, init) => {
+    assert.equal(JSON.parse(init.body).project_id, "SkySeas");
+    return { ok: false, status: 400 };
+  };
+  await assert.rejects(ctx.ensureConversationThread("retry", { isConnected: true }), /Could not create/);
+  assert.equal(window.__fwActiveChatThreadId, "sky");
+  ctx.fetch = create;
+  await ctx.dispatchLiveOrchPrompt("retry");
+  assert.deepEqual(calls, ["POST /v1/threads", "prompt fresh"]);
+});
+
+test("a project change during creation stops dispatch and preserves the new choice", async () => {
+  const { ctx, calls } = setup();
+  mountProjectPicker(ctx);
+  const send = ctx.dispatchLiveOrchPrompt("Ocean shaders");
+  vm.runInContext("existingSel.value = 'api-service'; existingSel.change();", ctx);
+  assert.equal((await send).ok, false);
+  assert.deepEqual(calls, ["POST /v1/threads"]);
+  await ctx.dispatchLiveOrchPrompt("try again");
+  assert.equal(ctx.allThreads[0].project_id, "api-service");
+});

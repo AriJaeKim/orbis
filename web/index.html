@@ -37026,10 +37026,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
               return;
             }
           } catch (err) {
-            if (window.__fwMainConsoleRoute && window.__fwMainConsoleRoute.get() !== "new_thread") {
-              window.showToast?.(err.message);
-              return;
-            }
+            window.showToast?.(err.message);
+            return;
           }
         }
         addEntry("user", "You", message);
@@ -37913,9 +37911,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         }
         if (target?.stayedInConsole) stayTargetId = String(target.threadId || "");
       } catch (err) {
-        if (window.__fwMainConsoleRoute && window.__fwMainConsoleRoute.get() !== "new_thread") {
-          return { ok: false, error: err.message };
-        }
+        return { ok: false, error: err.message };
       }
     }
 
@@ -67267,15 +67263,18 @@ function fwRecentWork(host, work) {
   async function ensureConversationThread(promptText, pendingRow, afterPaint, hasAttachments) {
     if (pendingRow && window.innerWidth < 1024) setDrawerOpen(false);
     const cur = String(activeThreadId || window.__fwActiveChatThreadId || "");
-    if (cur && cur !== MAIN_CONSOLE_ID && cur !== "subs-console") {
+    const routing = window.__fwPromptRouting;
+    const existing = routing?.projectMode === "existing";
+    const project_id = existing ? routing.existingProject?.trim() : undefined;
+    const finishChoice = existing && window.FW_PROJECT_CREATE?.pendingChoice?.();
+    if (existing && !project_id) throw Error("Choose an existing project before sending");
+    if (!finishChoice && cur && cur !== MAIN_CONSOLE_ID && cur !== "subs-console") {
       return { threadId: cur, created: false };
     }
     const firstLine = String(promptText || "").trim().split(/\r?\n/)[0].trim().replace(/\s+/g, " ");
     const autoTitle = firstLine.length > 48 ? (firstLine.slice(0, 47).trimEnd() + "\u2026") : (firstLine || "New Chat");
-    const routing = window.__fwPromptRouting;
-    const project_id = routing?.projectMode === "existing" ? routing.existingProject : undefined;
     const route = cur === MAIN_CONSOLE_ID && window.__fwMainConsoleRoute;
-    const mode = route && route.get();
+    const mode = !finishChoice && route && route.get();
     const stay = cur === MAIN_CONSOLE_ID && route?.stayInConsole?.() === true;
     const STAY_NOTE = " \u00b7 staying in Main Console";
     if (mode === "auto_thread" || (mode === "auto_side_chat" && !hasAttachments)) {
@@ -67308,7 +67307,7 @@ function fwRecentWork(host, work) {
         return { threadId, created: false, routed: true };
       }
     }
-    if (pendingRow && !stay) {
+    if (pendingRow && !stay && !finishChoice) {
       if (orchTitleEl) orchTitleEl.textContent = autoTitle;
       if (cur === MAIN_CONSOLE_ID && orchStream) {
         orchStream.querySelectorAll(".orch-entry").forEach((el) => { if (el !== pendingRow) el.remove(); });
@@ -67340,7 +67339,8 @@ function fwRecentWork(host, work) {
     const initialMessage = String(promptText || "").trim();
     if (initialMessage) createBody.initial_message = initialMessage;
     let createdThread = null;
-    const isSlowLink = typeof window.__fwIsSlowConnection === "function" && window.__fwIsSlowConnection();
+    // An explicit choice needs a confirmed project thread before the prompt can run.
+    const isSlowLink = !finishChoice && typeof window.__fwIsSlowConnection === "function" && window.__fwIsSlowConnection();
     const requestThreadCreate = (clientId) => {
       const payload = clientId ? Object.assign({ id: clientId }, createBody) : createBody;
       return fetch("/v1/threads", {
@@ -67376,10 +67376,10 @@ function fwRecentWork(host, work) {
         }
       } catch (_) {}
     }
-    if (pendingRow && (!pendingRow.isConnected || String(activeThreadId || window.__fwActiveChatThreadId || "") !== cur)) {
+    if ((pendingRow && !pendingRow.isConnected) || ((pendingRow || finishChoice) && String(activeThreadId || window.__fwActiveChatThreadId || "") !== cur)) {
       throw new Error("Chat changed before sending");
     }
-    if (!createdThread && pendingRow && !isSlowLink) throw new Error("Could not create thread");
+    if (!createdThread && (pendingRow || finishChoice) && !isSlowLink) throw new Error("Could not create thread");
     if (!createdThread) {
       const localId = slowLocalId || ("thr_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6));
       createdThread = {
@@ -67393,6 +67393,15 @@ function fwRecentWork(host, work) {
         updated_at: new Date().toISOString(),
         messages: []
       };
+    }
+    if (finishChoice) {
+      if (finishChoice !== window.FW_PROJECT_CREATE.pendingChoice() || project_id !== window.__fwPromptRouting.existingProject) {
+        throw Error("Project changed before sending");
+      }
+      finishChoice();
+      if (!stay && orchStream) {
+        orchStream.querySelectorAll(".orch-entry").forEach(el => { if (el !== pendingRow) el.remove(); });
+      }
     }
     const newId = String(createdThread.thread_id || createdThread.id);
     localThreadsCache.set(newId, localThreadsCache.get(newId) || []);
