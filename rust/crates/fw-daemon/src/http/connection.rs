@@ -71,10 +71,19 @@ impl LoopbackServer {
                         reject_from_head(&mut stream, &response);
                         return;
                     }
+                    let stream_session = || match (root, scoped.as_ref()) {
+                        (Some(root), Some(BearerToken {
+                            browser: auth::Browser::Session(hash), environment, ..
+                        })) => {
+                            Some(crate::auth_store::StreamSession::new(root, *environment, *hash))
+                        }
+                        _ => None,
+                    };
                     if res == Resource::EventsStream && head.method == "GET" {
                         let last_event_id = crate::sse::request_cursor(head.last_event_id);
                         match self.events.subscribe(last_event_id) {
-                            Ok(subscription) => {
+                            Ok(mut subscription) => {
+                                subscription.session = stream_session();
                                 let config = self.sse_config;
                                 let shutdown = Arc::clone(&self.shutdown);
                                 let _ = std::thread::Builder::new()
@@ -111,6 +120,7 @@ impl LoopbackServer {
                                 if let Some(slot) =
                                     try_acquire_slot(&self.active_trace_sse, MAX_CONCURRENT_TRACE_SSE)
                                 {
+                                    let session = stream_session();
                                     let prompt_id = parsed.id.to_owned();
                                     let after = parsed.after;
                                     let store = Arc::clone(&self.web_host.prompt_trace_store);
@@ -124,6 +134,7 @@ impl LoopbackServer {
                                                 stream,
                                                 &prompt_id,
                                                 after,
+                                                session,
                                                 Some(&shutdown),
                                             );
                                         })

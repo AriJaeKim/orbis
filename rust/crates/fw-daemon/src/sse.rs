@@ -1211,6 +1211,7 @@ impl EventBus {
             replay_truncated,
             stream_reset_reason,
             reset_frame_emitted: false,
+            session: None,
         })
     }
 
@@ -1323,6 +1324,7 @@ pub struct EventSubscription {
     replay_truncated: bool,
     stream_reset_reason: Option<StreamResetReason>,
     reset_frame_emitted: bool,
+    pub(crate) session: Option<crate::auth_store::StreamSession>,
 }
 
 #[derive(Serialize)]
@@ -1486,6 +1488,8 @@ pub enum StreamExit {
     BusClosed,
     /// Shutdown signal was raised by the owning server.
     Shutdown,
+    /// Browser session expired, was revoked, or could no longer be verified.
+    SessionEnded,
     /// Socket write or flush failed (client disconnected or timed out).
     IoError,
 }
@@ -1591,6 +1595,9 @@ pub fn stream_to_writer<W: Write>(
 
     let mut last_activity = Instant::now();
 
+    if subscription.session.as_mut().is_some_and(|s| s.revoked()) {
+        return StreamExit::SessionEnded;
+    }
     if let Some(reason) = subscription.take_pending_reset_reason() {
         let frame = format_stream_reset_frame(reason) + &subscription.recovery_frame(reason.as_str());
         if writer.write_all(frame.as_bytes()).is_err() || writer.flush().is_err() {
@@ -1603,8 +1610,16 @@ pub fn stream_to_writer<W: Write>(
         if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             return StreamExit::Shutdown;
         }
-        let wait = next_stream_wait(last_activity, Instant::now(), config.heartbeat_interval);
-        match subscription.next_delivery(wait, shutdown) {
+        let mut wait = next_stream_wait(last_activity, Instant::now(), config.heartbeat_interval);
+        if let Some(session) = &subscription.session {
+            wait = wait.min(session.remaining());
+        }
+        let delivery = subscription.next_delivery(wait, shutdown);
+        // Check after waking, before writing even a queued replay or lag frame.
+        if subscription.session.as_mut().is_some_and(|s| s.revoked()) {
+            return StreamExit::SessionEnded;
+        }
+        match delivery {
             Delivery::Event(ev) => {
                 let frame = ev.frame();
                 if writer.write_all(frame.as_bytes()).is_err() || writer.flush().is_err() {
