@@ -554,12 +554,11 @@ pub(crate) fn probe_sqlite_stats_native_until(
                 })
             {
                 for p in rows.flatten() {
-                    if let Some(lang) = infer_language_from_path(Path::new(&p)) {
-                        if stats.languages.contains_key(lang)
-                            || stats.languages.len() < MAX_STATS_LANGUAGES
-                        {
-                            *stats.languages.entry(lang.to_owned()).or_insert(0) += 1;
-                        }
+                    if let Some(lang) = infer_language_from_path(Path::new(&p))
+                        && (stats.languages.contains_key(lang)
+                            || stats.languages.len() < MAX_STATS_LANGUAGES)
+                    {
+                        *stats.languages.entry(lang.to_owned()).or_insert(0) += 1;
                     }
                 }
             }
